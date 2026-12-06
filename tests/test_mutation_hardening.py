@@ -638,6 +638,18 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertEqual(scrub_public({"a\ud800": 1, "b": ["\udfff"], 3: "x", "holdout": 2}), {"b": ["?"], 3: "x"})
         json.dumps(scrub_public({"k": "x\ud800"}), ensure_ascii=False).encode("utf-8")
 
+    def test_host_path_values_are_detected_and_omitted(self):
+        from factonio.foundation.vocabulary import is_host_path_value, scrub_host_paths
+
+        for host in ("/x", "~/a", "C:/x", "a/.hermes/b", "see /home/u/x", "x (/tmp/y)"):
+            self.assertIs(is_host_path_value(host), True, host)
+        for safe in ("feat/x", "a...b", "GET /cards", "", None, 3, ["/x"], {"k": "/x"}):
+            self.assertIs(is_host_path_value(safe), False, repr(safe))
+        self.assertEqual(scrub_host_paths({"a": "/x", "b": "ok", "c": ["/y", "z", {"d": "~/e", "f": 1}]}),
+                         {"b": "ok", "c": ["z", {"f": 1}]})
+        self.assertEqual(scrub_host_paths(("/x", "y")), ["y"])
+        self.assertEqual(scrub_host_paths("/x"), "/x")
+
     def test_duration_and_timeout_normalization(self):
         from factonio.foundation.vocabulary import duration_or_none, timeout_or_none
 
