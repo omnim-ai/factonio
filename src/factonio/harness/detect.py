@@ -90,7 +90,17 @@ CLICK_RE = re.compile(r"@\s*[A-Za-z_][\w.]*\.command\(\s*(?:name\s*=\s*)?[\"']([
 # Typer / Click `@app.command()` without a name: the function name, `_` -> `-`.
 TYPER_RE = re.compile(r"@\s*[A-Za-z_][\w.]*\.command\(\s*\)[ \t]*\n(?:[ \t]*@[^\n]*\n)*[ \t]*(?:async\s+)?def\s+(\w+)")
 COBRA_USE_RE = re.compile(r"\bUse:\s*\"([A-Za-z0-9][\w.-]*)")
-CLAP_RE = re.compile(r"#\[(?:command|clap)\([^\]]*?\bname\s*=\s*\"([^\"]+)\"|\bCommand::new\(\s*\"([^\"]+)\"")
+# clap command names: `#[command(name = "x")]` / `#[clap(name = "x")]`, `.subcommand(<path::>Command::new("x"))` and
+# `SubCommand::with_name("x")`; a bare `Command::new("x")` is usually `std::process::Command`, never a CLI name.
+CLAP_RE = re.compile(
+    r"#\[(?:command|clap)\([^\]]*?\bname\s*=\s*\"([^\"]+)\""
+    r"|\.subcommand\(\s*(?:\w+::)*Command::new\(\s*\"([^\"]+)\""
+    r"|\bSubCommand::with_name\(\s*\"([^\"]+)\"")
+CLI_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+# `go list ./...` command dirs: import-path-legal ASCII, no leading `.`/`_`/`-`, no trailing `.`.
+GO_CMD_DIR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~+-]*(?<!\.)")
+GO_SPACE = " \t\r\n"
+LANGUAGE_TOKENS: frozenset[str] = frozenset(LANG_BY_EXT.values())
 MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)", re.MULTILINE)
 # Make / just targets that become build / test / lint / start commands.
 TARGET_KINDS: tuple[tuple[str, str], ...] = (
@@ -118,8 +128,23 @@ def _slash(path: str) -> str:
     return path if path.startswith("/") else "/" + path
 
 
+def is_hidden_scan_path(rel: str) -> bool:
+    """True when a directory component of the repo-relative ``rel`` starts with ``.`` (``.agents/x.py``)."""
+    return any(part.startswith(".") for part in rel.split("/")[:-1])
+
+
+def split_extension_stacks(stack: list[str], by_ext: list[str]) -> tuple[list[str], list[str]]:
+    """``(primary, secondary)``: languages seen only through source extensions are secondary once a manifest
+    declares any language; without one they stay primary (appended to ``stack``)."""
+    extra = [token for token in dict.fromkeys(by_ext) if token not in stack]
+    if any(token in LANGUAGE_TOKENS for token in stack):
+        return list(stack), extra
+    return [*stack, *extra], []
+
+
 def _js_routes_in(text: str) -> list[str]:
-    return [f"{verb.upper()} {path}" for verb, path in JS_ROUTE_RE.findall(text) if path.startswith("/")]
+    return [f"{verb.upper()} {path}" for verb, path in JS_ROUTE_RE.findall(text)
+            if path.startswith("/") and "${" not in path]
 
 
 def _go_routes_in(text: str) -> list[str]:
@@ -182,7 +207,8 @@ def _cobra_cli_in(text: str) -> list[str]:
 
 
 def _clap_cli_in(text: str) -> list[str]:
-    return [attr or new for attr, new in CLAP_RE.findall(text)]
+    names = [attr or sub or old for attr, sub, old in CLAP_RE.findall(text)]
+    return [name for name in names if CLI_NAME_RE.fullmatch(name)]
 
 
 _CLI_SCANNERS: dict[str, Callable[[str], list[str]]] = {".py": _py_cli_in, ".go": _cobra_cli_in, ".rs": _clap_cli_in}
@@ -348,6 +374,51 @@ def profile_workspace_bins(root: Path, file_set: set[str], workspaces: list[str]
                 cli_commands.setdefault(name, rel)
 
 
+def _skip_go_space(text: str, i: int) -> int | None:
+    """Index of the first token at or after ``i`` past whitespace and comments; ``None`` on an unclosed ``/*``."""
+    while i < len(text):
+        if text[i] in GO_SPACE:
+            i += 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = len(text) if end == -1 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return None
+            i = end + 2
+        else:
+            break
+    return i
+
+
+def go_declares_package_main(text: str) -> bool:
+    """True when the Go file's package clause (its first token after an optional BOM, whitespace and comments)
+    is ``package main``."""
+    start = _skip_go_space(text, 1 if text.startswith("\ufeff") else 0)
+    if start is None or not text.startswith("package", start):
+        return False
+    name = _skip_go_space(text, start + len("package"))
+    if name is None or name == start + len("package") or not text.startswith("main", name):
+        return False
+    end = name + len("main")
+    return end == len(text) or text[end] in GO_SPACE + "/;"
+
+
+def profile_go_cmd_bins(root: Path, file_set: set[str], go_dirs: list[str], cli_commands: dict[str, str]) -> None:
+    """CLI ``<name>`` for each ``cmd/<name>/`` of a Go module dir (``""`` = root) whose first non-test ``.go`` file
+    (sorted) declaring ``package main`` becomes its source."""
+    for go_dir in go_dirs:
+        prefix = f"{go_dir}/cmd/" if go_dir else "cmd/"
+        for rel in sorted(f for f in file_set if f.startswith(prefix) and not is_hidden_scan_path(f)):
+            parts = rel[len(prefix):].split("/")
+            if (len(parts) != 2 or not GO_CMD_DIR_RE.fullmatch(parts[0]) or parts[0] in ("testdata", *cli_commands)
+                    or not parts[1].endswith(".go") or parts[1].endswith("_test.go")):
+                continue
+            if go_declares_package_main(read_text(root / rel, CAPABILITY_TEXT_BYTES)):
+                cli_commands[parts[0]] = rel
+
+
 MAX_POLYGLOT_DOCS = 100
 
 
@@ -372,7 +443,8 @@ def profile_polyglot_subdirs(root: Path, file_set: set[str], workspaces: list[st
 
 def profile_workspaces(root: Path, file_set: set[str], pkg: dict[str, Any], cargo: dict[str, Any],
                        manifests: list[str]) -> list[str]:
-    """Nested workspace package directories (pure discovery over the inventory); their manifests join `manifests`."""
+    """Nested workspace package directories outside hidden directories (pure discovery over the inventory); their
+    manifests join `manifests`."""
     pnpm = read_text(root / "pnpm-workspace.yaml") if "pnpm-workspace.yaml" in file_set else ""
     go_work = read_text(root / "go.work") if "go.work" in file_set else ""
     sources = [
@@ -384,6 +456,8 @@ def profile_workspaces(root: Path, file_set: set[str], pkg: dict[str, Any], carg
     workspaces: set[str] = set()
     for manifest, includes, excludes, literal in sources:
         for ws in discover_workspace_packages(file_set, manifest, includes, excludes, literal=literal):
+            if is_hidden_scan_path(f"{ws}/{manifest}"):
+                continue
             workspaces.add(ws)
             if f"{ws}/{manifest}" not in manifests:
                 manifests.append(f"{ws}/{manifest}")
@@ -413,11 +487,16 @@ def profile_ci_commands(root: Path, workflows: list[str], gitlab: bool, add_stac
 
 def profile_scan_sources(root: Path, files: list[str], routes: dict[str, str], cli_commands: dict[str, str],
                           add_stack: Any) -> list[str]:
+    """Source files (all), plus extension stacks, routes and CLI commands from files outside hidden directories."""
     source_files: list[str] = []
+    visible: list[str] = []
     for rel in files:
         ext = Path(rel).suffix.lower()
         if ext in SOURCE_EXTS:
             source_files.append(rel)
+        if is_hidden_scan_path(rel):
+            continue
+        visible.append(rel)
         if ext in LANG_BY_EXT:
             add_stack(LANG_BY_EXT[ext])
         if ext not in SCAN_EXTS or ("/" in rel and rel.split("/", 1)[0] in TEST_DIRS):
@@ -429,7 +508,7 @@ def profile_scan_sources(root: Path, files: list[str], routes: dict[str, str], c
             routes.setdefault(route, rel)
         for cmd in cli_in(text, ext):
             cli_commands.setdefault(cmd, rel)
-    for route, source in discover_file_routes(files).items():
+    for route, source in discover_file_routes(visible).items():
         routes.setdefault(route, source)
     return source_files
 
@@ -438,7 +517,7 @@ def profile_entrypoint_files(files: list[str], entrypoints: list[str]) -> None:
     for name in ("__main__.py", "main.py", "app.py", "manage.py", "cli.py", "server.py", "index.js", "main.go"):
         for rel in files:
             if rel == name or rel.endswith("/" + name):
-                if rel.count("/") <= 2 and rel not in entrypoints:
+                if rel.count("/") <= 2 and rel not in entrypoints and not is_hidden_scan_path(rel):
                     entrypoints.append(rel)
 
 
@@ -545,11 +624,15 @@ def profile_repo_files(root: Path, files: list[str], truncated: bool, manifest: 
     root_tested = bool(commands["test"])  # subproject `cd <dir> && ...` tests never replace root Python defaults
     polyglot = profile_polyglot_subdirs(root, file_set, workspaces, manifests, add_stack, add_cmd)
     profile_workspace_bins(root, file_set, sorted({*workspaces, *(e["dir"] for e in polyglot)}), cli_commands)
+    go_work_dirs = [ws for ws in workspaces if f"{ws}/go.mod" in file_set] if "go.work" in file_set else []
+    profile_go_cmd_bins(root, file_set, ([""] if "go.mod" in file_set else []) + go_work_dirs, cli_commands)
 
     workflows = sorted(f for f in files if re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", f))
     ci_commands = profile_ci_commands(root, workflows, GITLAB_CI in file_set, add_stack)
 
-    source_files = profile_scan_sources(root, files, routes, cli_commands, add_stack)
+    by_ext: list[str] = []
+    source_files = profile_scan_sources(root, files, routes, cli_commands, by_ext.append)
+    stack, secondary_stacks = split_extension_stacks(stack, by_ext)
     if "python" in stack and not root_tested:
         profile_python_defaults(files, pyproject, add_cmd)
     profile_entrypoint_files(files, entrypoints)
@@ -562,6 +645,7 @@ def profile_repo_files(root: Path, files: list[str], truncated: bool, manifest: 
     return {
         "repo_path": str(root),
         "stack": stack,
+        "secondary_stacks": secondary_stacks,
         "manifests": manifests,
         "entrypoints": entrypoints,
         "workflows": workflows,

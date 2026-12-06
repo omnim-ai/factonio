@@ -22,7 +22,7 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
     HAND_VERIFY_MD, TemplateRepoTestCase, _commit_all, _FakeCtx, _formal, _git, _index_fingerprint, _make_repo, _write,
-    harness_cli, start_approval_stub,
+    as_v2_manifest, harness_cli, start_approval_stub,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -52,11 +52,11 @@ def _v1_harness(repo: Path) -> str:
         {"name": "model", "kind": "static_check", "command": "true"},
         {"name": "extra", "kind": "custom", "command": "true", "optional": True},
     ])
-    manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-    manifest["schema_version"] = 1
+    path = repo / ".factonio" / "harness.json"
+    manifest = as_v2_manifest(json.loads(path.read_text(encoding="utf-8")), schema_version=1)
     manifest["hooks"][0]["kind"] = "invariant"
     manifest["hooks"][1].update(kind="invariant", covers=["api/**"], sync_commit="HEAD")
-    _rewrite_manifest(repo, **manifest)
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return _commit_all(repo, "v1 harness")
 
 

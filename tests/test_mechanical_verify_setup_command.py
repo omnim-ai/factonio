@@ -18,7 +18,7 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._harness_fixtures import _make_repo, start_approval_stub
+from tests._harness_fixtures import _make_repo, as_v2_manifest, start_approval_stub
 from tests.test_mechanical_checks import _harnessed_repo
 from tests.test_verify_harness import _commit_all, _git, _write
 
@@ -42,7 +42,7 @@ def _manifest(repo: Path) -> Path:
 def _edit_manifest(repo: Path, **fields: Any) -> None:
     path = _manifest(repo)
     data = json.loads(path.read_text(encoding="utf-8"))
-    data.update({"schema_version": 2} if "setup_command" in fields else {}, **fields)  # `setup_command` is v2-only
+    data = as_v2_manifest(data, **fields) if "setup_command" in fields else {**data, **fields}  # v2-only key
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 

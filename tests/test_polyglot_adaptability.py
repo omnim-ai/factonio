@@ -12,7 +12,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _git, _write, start_approval_stub
+from tests._harness_fixtures import _commit_all, _git, _make_repo, _write, start_approval_stub
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -599,12 +599,114 @@ class TestSurfaceDiscovery(unittest.TestCase):
                           "@app.command()\n@other\nasync def serve():\n    pass\n",
             "cmd/root.go": 'var rootCmd = &cobra.Command{\n\tUse: "deploy [flags]",\n}\n',
             "src/main.rs": '#[derive(Parser)]\n#[command(version, name = "rtool", about)]\nstruct Cli {}\n'
-                           'let m = Command::new("legacy");\n',
+                           'let sh = Command::new("/bin/sh");\nlet m = Command::new("legacy");\n'
+                           '.subcommand(clap::Command::new("sub"))\n.subcommand(SubCommand::with_name("old"))\n'
+                           '.subcommand(Command::new("-bad"))\n#[command(name = "a b")]\n',
             "tests/test_cli.py": "@app.command()\ndef hidden():\n    pass\n",
         }
         with isolated_hermes_home() as home:
             profile = _profile(_repo(home, "clis", files, git=False))
-        self.assertEqual(profile["cli_commands"], ["deploy", "legacy", "rtool", "serve", "sync-all"])
+        self.assertEqual(profile["cli_commands"], ["deploy", "old", "rtool", "serve", "sub", "sync-all"])
+
+
+    def test_js_template_interpolated_routes_are_dropped(self) -> None:
+        files = {"server.ts": "app.get(`/users/${id}`, h)\nrouter.post(`${base}/x`, h)\napp.get(`/ok`, h)\n"
+                              "app.delete('/items/:id', h)\n"}
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "tpl", files, git=False))
+        self.assertEqual(profile["routes"], ["DELETE /items/:id", "GET /ok"])
+
+    def test_go_cmd_dirs_with_package_main_are_cli_commands(self) -> None:
+        main = "// Command x.\npackage main\n\nfunc main() {}\n"
+        files = {
+            "go.mod": "module example.com/x\n", "cmd/tzs/flags.go": "package main\n", "cmd/tzs/a_test.go": main,
+            "cmd/lib/lib.go": "package lib\n", "cmd/onlytest/x_test.go": main, "cmd/deep/sub/main.go": main,
+            "cmd/README.md": "package main\n", "cmd/-bad/main.go": main, "internal/cmd/inner/main.go": main,
+            "go.work": "go 1.22\n\nuse (\n\t.\n\t./svc\n)\n", "svc/go.mod": "module example.com/svc\n",
+            "svc/cmd/svcctl/main.go": main, "other/cmd/stray/main.go": main,
+            "cmd/library/doc.go": "/* Example:\npackage main\n*/\npackage library\n",
+            "cmd/indented/main.go": "  \tpackage main\n", "cmd/tool.v2/main.go": main, "cmd/a+b~c/main.go": main,
+            "cmd/mainlib/x.go": "package mainlib\n", "cmd/open/x.go": "/* package main\n",
+            "cmd/_skip/main.go": main, "cmd/testdata/main.go": main, "cmd/trail./main.go": main,
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "gocmd", files))
+            no_root = _profile(_repo(home, "work", {k: v for k, v in files.items() if k != "go.mod"}))
+        self.assertEqual(profile["cli_sources"], {
+            "a+b~c": "cmd/a+b~c/main.go", "indented": "cmd/indented/main.go", "svcctl": "svc/cmd/svcctl/main.go",
+            "tool.v2": "cmd/tool.v2/main.go", "tzs": "cmd/tzs/flags.go"})
+        self.assertEqual(no_root["cli_sources"], {"svcctl": "svc/cmd/svcctl/main.go"})
+
+    def test_go_package_main_reads_only_the_package_clause(self) -> None:
+        from factonio.harness.detect import go_declares_package_main as is_main
+        for text in ("package main", "\ufeffpackage main\n", " \t\r\npackage main;", "// c\npackage main\n",
+                     "/* a */ /**/package /* b */ main // x", "package//c\nmain", "package\tmain/*x*/",
+                     "//\n//\n\npackage main", "/* x */\npackage main"):
+            self.assertTrue(is_main(text), repr(text))
+        for text in ("", "package", "package main2", "package mainlib", "packagemain", "package_main",
+                     "/* package main", "/* x */ package /* main", "package lib\npackage main",
+                     "/* Example:\npackage main\n*/\npackage library\n", "// package main", "x\ufeffpackage main",
+                     "\ufeff\ufeffpackage main", "package mai", "Package main", "package\u00a0main", "package mainé",
+                     "/* package main */", "/*/ package main", "func main() {}\npackage main"):
+            self.assertFalse(is_main(text), repr(text))
+
+    def test_hidden_directory_files_never_add_stacks_routes_or_cli_commands(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, detect_repo_profile
+        from factonio.harness.detect import is_hidden_scan_path, split_extension_stacks
+
+        for rel, hidden in ((".agents/x.py", True), ("a/.hermes/b/c.go", True), (".gitlab-ci.yml", False),
+                            ("src/.eslintrc.js", False), ("src/a.py", False), ("..x/y.rs", True)):
+            self.assertIs(is_hidden_scan_path(rel), hidden, rel)
+        self.assertEqual(split_extension_stacks(["go", "make"], ["python", "go", "python"]),
+                         (["go", "make"], ["python"]))
+        self.assertEqual(split_extension_stacks(["make", "github-actions"], ["python", "cpp"]),
+                         (["make", "github-actions", "python", "cpp"], []))
+        hidden_files = {
+            ".agents/skills/x/s.py": "@app.get('/hidden')\ndef h():\n    pass\n\nsub.add_parser('bogus')\n",
+            ".hermes/plugins/p/server.ts": "app.post('/ts-hidden', h)\n", ".config/y/h.c": "int x;\n",
+            "svc/.claude/tool.rs": '#[command(name = "rhidden")]\n', ".web/app/api/z/route.ts": "export {}\n",
+            ".codex/main.go": 'var c = &cobra.Command{Use: "gohidden"}\n',
+        }
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            base = detect_repo_profile(repo)
+            for rel, text in hidden_files.items():
+                _write(repo, rel, text)
+            _commit_all(repo, "hidden")
+            profile = detect_repo_profile(repo)
+            for key in ("stack", "secondary_stacks", "routes", "route_sources", "cli_commands", "cli_sources"):
+                self.assertEqual(profile[key], base[key], key)
+            for rel in hidden_files:
+                self.assertIn(rel, profile["source_files"])
+            manifest = bootstrap_verify_harness(str(repo), dry_run=True)["manifest"]
+        scenarios = [s for f in manifest["feature_map"] for s in f["scenarios"]]
+        self.assertFalse([s for s in scenarios if "hidden" in s or "bogus" in s], scenarios)
+        self.assertEqual(manifest["stack"], ["python", "github-actions"])
+
+    def test_hidden_workspace_packages_never_add_cli_commands_manifests_or_entrypoints(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.harness.detect import is_hidden_scan_path
+
+        files = {
+            "package.json": json.dumps({"name": "m", "workspaces": ["packages/*", ".tools", "crates/*"]}),
+            "packages/.tools/package.json": json.dumps({"bin": {"secret": "bin/secret.js"}}),
+            ".tools/package.json": json.dumps({"bin": {"dotsecret": "x.js"}}),
+            "packages/visible/package.json": json.dumps({"bin": {"vis": "bin/vis.js"}}),
+            "Cargo.toml": "[workspace]\nmembers = [\"crates/*\", \".hidden/*\"]\n",
+            ".hidden/c/Cargo.toml": "[package]\nname = \"c\"\n", ".agents/x/main.py": "x = 1\n",
+        }
+        with isolated_hermes_home() as home:
+            repo = _repo(home, "ws", files)
+            profile = _profile(repo)
+            manifest = bootstrap_verify_harness(str(repo), dry_run=True)["manifest"]
+        self.assertEqual(profile["cli_commands"], ["vis"])
+        self.assertEqual(profile["workspaces"], ["packages/visible"])
+        self.assertEqual(manifest["discovered_surfaces"]["cli_commands"], ["vis"])
+        for rel in (*profile["manifests"], *profile["entrypoints"]):
+            self.assertFalse(is_hidden_scan_path(rel), rel)
+        scenarios = [s for f in manifest["feature_map"] for s in f["scenarios"]]
+        self.assertEqual([s for s in scenarios if "secret" in s], [])
+        self.assertFalse([f["id"] for f in manifest["feature_map"] if "tools" in f["id"] or "hidden" in f["id"]])
 
 
 class TestUncappedGitDiscovery(unittest.TestCase):

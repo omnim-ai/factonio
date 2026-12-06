@@ -299,6 +299,26 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 self.assertTrue(all(h["optional"] for h in hooks.values()), stack)
                 self.assertEqual(res["scaffolded_files"], [])
 
+    def test_stray_extension_files_never_add_python_c_or_node_gates(self):
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.harness.detect import phases_for
+
+        strays = {"scripts/gen.py": "print(1)\n", "native/x.c": "int x;\n", "web/tool.mjs": "export {}\n",
+                  ".agents/skills/s.py": "p.add_parser(\"bogus\")\n"}
+        with isolated_hermes_home() as home, _which(True):
+            plain = bootstrap_verify_harness(str(_new_repo(home, GO_FILES, name="plain")), dry_run=True)
+            res = bootstrap_verify_harness(str(_new_repo(home, {**GO_FILES, **strays}, name="strays")), dry_run=True)
+        self.assertEqual(res["scaffolded_files"], [])
+        self.assertEqual((res["manifest"]["stack"], res["profile"]["secondary_stacks"]),
+                         (["go"], ["cpp", "python", "node"]))
+        self.assertEqual(res["profile"]["stack_profiles"], ["go"])
+        self.assertEqual(res["manifest"]["hooks"], plain["manifest"]["hooks"])
+        self.assertFalse(any(not h["optional"] for h in res["manifest"]["hooks"]))
+        self.assertEqual(res["manifest"]["phases"]["doctor"], plain["manifest"]["phases"]["doctor"])
+        self.assertEqual(phases_for(res["profile"])["doctor"], ["git --version", "go version"])
+        self.assertEqual(res["manifest"]["cache_env"], plain["manifest"]["cache_env"])
+        self.assertEqual(res["manifest"]["discovered_surfaces"]["cli_commands"], [])
+
     def test_configured_native_checks_stay_optional_with_a_promotion_note(self):
         from factonio import harness
         from factonio.harness import bootstrap_verify_harness
@@ -348,6 +368,111 @@ def _arch_check(repo: Path) -> tuple[int, str]:
     proc = subprocess.run([sys.executable, ".factonio/architecture_check.py"], cwd=repo, capture_output=True,
                           text=True, timeout=60)
     return proc.returncode, proc.stdout
+
+
+GO_HIDDEN_PY = {
+    "go.mod": "module example.com/fx\n\ngo 1.22\n", "cmd/tool/main.go": "package main\n\nfunc main() {}\n",
+    ".agents/skills/x/s.py": "p.add_parser(\"bogus\")\n", ".config/y/h.c": "int x;\n", "scripts/gen.py": "print(1)\n",
+}
+
+
+class TestInitEmitsV3Fields(unittest.TestCase):
+    """`harness init` writes schema-v3 `runtime` / `cache_env` / `regenerable_dirs` for the primary stacks."""
+
+    @staticmethod
+    def _manifest(repo: Path) -> dict[str, Any]:
+        return json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+
+    def _go_repo(self, home: Path) -> Path:
+        return _new_repo(home, GO_HIDDEN_PY, name="fx")
+
+    def test_init_emits_primary_stack_defaults_that_validate(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._go_repo(home)
+            res = bootstrap_verify_harness(str(repo))
+            self.assertTrue(res["ok"] and res["written"], res.get("error"))
+            data = self._manifest(repo)
+            self.assertEqual((data["stack"], data["runtime"], res["profile"]["secondary_stacks"]),
+                             (["go"], {"runner": "host"}, ["python"]))
+            self.assertEqual(data["cache_env"], res["profile"]["effective_cache_env"])
+            self.assertIn("GOCACHE", data["cache_env"])
+            self.assertEqual(list(data)[4:8], ["stack", "runtime", "cache_env", "regenerable_dirs"])
+            self.assertEqual(data["regenerable_dirs"], [])
+            self.assertEqual(data["discovered_surfaces"]["cli_commands"], ["tool"])
+            self.assertTrue(check_harness(str(repo))["valid"])
+
+    def test_hidden_go_work_module_never_adds_cli_commands_or_scenarios(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        main = "package main\n\nfunc main() {}\n"
+        files = {**GO_HIDDEN_PY, "go.work": "go 1.22\n\nuse (\n\t.\n\t./.tools\n\t./svc\n)\n",
+                 ".tools/go.mod": "module example.com/tools\n", ".tools/cmd/secret/main.go": main,
+                 "svc/go.mod": "module example.com/svc\n", "svc/cmd/svcctl/main.go": main}
+        with isolated_hermes_home() as home:
+            manifest = bootstrap_verify_harness(str(_new_repo(home, files)), dry_run=True)["manifest"]
+        self.assertEqual(manifest["discovered_surfaces"]["cli_commands"], ["svcctl", "tool"])
+        self.assertIn("svcctl", json.dumps(manifest["feature_map"]))
+        self.assertNotIn("secret", json.dumps(manifest["feature_map"]))
+
+    def test_setup_steps_empty_list_equals_omitted_in_gate_comparison(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness, detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo = self._go_repo(home)
+            self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
+            omitted = self._manifest(repo)
+            self.assertNotIn("setup_steps", omitted)
+            path = repo / ".factonio" / "harness.json"
+            base = _commit_all(repo, "harness")
+
+            def gate(setup: Any) -> dict[str, Any]:
+                path.write_text(json.dumps({**omitted, "setup_steps": setup} if setup is not None else omitted),
+                                encoding="utf-8")
+                return detect_harness_gate_loosening(repo, base)
+
+            self.assertEqual((gate([])["loosened"], gate([])["findings"]), (False, []))
+            self.assertTrue(check_harness(str(repo))["valid"])
+            real = gate([{"cwd": ".", "argv": ["echo", "hi"]}])
+            self.assertTrue(real["loosened"])
+            self.assertIn("adds the committed `setup_steps`", real["findings"][0])
+            self.assertTrue(gate("make deps")["loosened"])
+            gate([])
+            empty_base = _commit_all(repo, "empty setup")
+            path.write_text(json.dumps(omitted), encoding="utf-8")
+            self.assertEqual(detect_harness_gate_loosening(repo, empty_base)["findings"], [])
+            path.write_text(json.dumps({**omitted, "setup_steps": [{"cwd": ".", "argv": ["echo", "hi"]}]}),
+                            encoding="utf-8")
+            self.assertIn("adds the committed `setup_steps`", detect_harness_gate_loosening(repo, empty_base)["findings"][0])
+
+    def test_init_always_emits_v3_cache_env_and_regenerable_dirs(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _new_repo(home, {**LEGACY_PY, "package.json": json.dumps({"name": "web"})})
+            dry = bootstrap_verify_harness(str(repo), dry_run=True)
+            manifest = dry["manifest"]
+            self.assertEqual(manifest["regenerable_dirs"], dry["profile"]["effective_regenerable_dirs"])
+            self.assertIn("node_modules", manifest["regenerable_dirs"])
+            bare = _new_repo(home, {"Makefile": "test:\n\ttrue\n"}, name="bare")
+            plain = bootstrap_verify_harness(str(bare), dry_run=True)["manifest"]
+            self.assertEqual((plain["stack"], plain["runtime"]), (["make"], {"runner": "host"}))
+            self.assertEqual((plain["cache_env"], plain["regenerable_dirs"]), ({}, []))
+
+    def test_prior_declarations_win_on_force(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._go_repo(home)
+            self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
+            mine = {"runtime": {"runner": "host"}, "cache_env": {"GOCACHE": "{cache_dir}/mine"},
+                    "regenerable_dirs": ["out"]}
+            path = repo / ".factonio" / "harness.json"
+            path.write_text(json.dumps({**self._manifest(repo), **mine}), encoding="utf-8")
+            res = bootstrap_verify_harness(str(repo), force=True)
+            self.assertTrue(res["ok"] and res["written"], res.get("error"))
+            self.assertEqual({k: self._manifest(repo)[k] for k in mine}, mine)
 
 
 class TestScaffoldingRunnability(unittest.TestCase):

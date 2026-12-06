@@ -141,7 +141,7 @@ class TestDetectRepoProfile(unittest.TestCase):
             _write(repo, "web/app.py", "@app.route('/login', methods=['GET', 'POST'])\ndef login():\n    pass\n")
             _write(repo, "node_modules/dep/index.js", "app.get('/ignored', h)\n")
             profile = detect_repo_profile(repo)  # not a git repo: bounded walk fallback
-            for lang in ("node", "rust", "go", "make", "python"):
+            for lang in ("node", "rust", "go", "make"):
                 self.assertIn(lang, profile["stack"])
             self.assertEqual(
                 profile["routes"],
@@ -264,7 +264,7 @@ class TestDetectRepoProfile(unittest.TestCase):
             self.assertEqual(profile["commands"]["setup"], ["pnpm install --frozen-lockfile"])
             self.assertIn("go test ./...", profile["commands"]["test"])
             self.assertIn("go.work", profile["entrypoints"])
-            self.assertEqual(set(profile["stack_profiles"]), {"js_ts", "go", "rust", "python"})
+            self.assertEqual((set(profile["stack_profiles"]), profile["secondary_stacks"]), ({"js_ts", "go", "rust"}, ["python"]))
             features = {f["id"]: f["paths"] for f in build_feature_map(profile)}
             self.assertEqual(features, {
                 "apps": ["apps/**"], "apps-web": ["apps/web/**"], "crates": ["crates/**"],

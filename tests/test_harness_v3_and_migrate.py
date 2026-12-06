@@ -20,8 +20,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
-    _commit_all, _git, _harnessed_repo, _make_repo, _write, approval_stub, approve_test_repo, fake_env_runner,
-    harness_cli,
+    _commit_all, _git, _harnessed_repo, _make_repo, _write, approval_stub, approve_test_repo, as_v2_manifest,
+    fake_env_runner, harness_cli,
 )
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
@@ -471,7 +471,7 @@ class TestDeeplyNestedJsonFailsClosed(unittest.TestCase):
 class TestGateLoosening(unittest.TestCase):
     def _repo(self, home: Path, **fields: Any) -> tuple[Path, str]:
         repo = _harnessed_repo(home)
-        _save(repo, {**_load(repo), **fields})
+        _save(repo, as_v2_manifest(_load(repo), **fields) if fields.get("schema_version") == 2 else {**_load(repo), **fields})
         return repo, _commit_all(repo, "base harness")
 
     def test_v2_setup_command_to_v3_setup_steps_is_no_loosening(self) -> None:
@@ -529,7 +529,9 @@ class TestGateLoosening(unittest.TestCase):
             self.assertEqual(gate["changed_runtime"], ["runtime"])
             self.assertIn(f"Gate loosening: harness.json removes the committed `runtime` (vs {base[:12]})",
                           gate["findings"])
-            host_repo, host_base = self._repo(home / "h", schema_version=3, runtime={"runner": "host"})
+            host_repo = _harnessed_repo(home / "h")  # init commits `runtime: {"runner": "host"}`
+            host_base = _git(host_repo, "rev-parse", "HEAD")
+            self.assertEqual(_load(host_repo)["runtime"], {"runner": "host"})
             _save(host_repo, {k: v for k, v in _load(host_repo).items() if k != "runtime"})
             self.assertEqual(detect_harness_gate_loosening(host_repo, host_base)["changed_runtime"], [])
 
@@ -717,7 +719,7 @@ class TestCheckAndAudit(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            data = hs.migrate_manifest_v2_to_v3({**_load(repo), "schema_version": 2})
+            data = hs.migrate_manifest_v2_to_v3(as_v2_manifest(_load(repo)))
             out = home / "env.txt"
             data["hooks"] = [{"name": "env", "kind": "static_check", "optional": False,
                               "command": _py(f"import os; open({str(out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])")}]
@@ -747,7 +749,7 @@ class TestMigrateHarness(unittest.TestCase):
     def _v2_repo(self, home: Path) -> Path:
         repo = _harnessed_repo(home)
         data = _load(repo)
-        _save(repo, {**data, "schema_version": 2, "setup_command": ["make", "deps"], "setup_timeout": 30})
+        _save(repo, as_v2_manifest(data, setup_command=["make", "deps"], setup_timeout=30))
         md = repo / ".factonio" / "verify.md"
         text = md.read_text(encoding="utf-8").replace("schema_version 3)", "schema_version 2)")
         md.write_text(text + "\nHand-written note (schema_version 2) stays.\r\n", encoding="utf-8")
@@ -1108,7 +1110,7 @@ def _runtime_repo(home: Path, marks: Path, runtime: dict[str, Any], *, setup: bo
     command, hook and read-only probe command each drop a marker in ``marks`` (outside the checkout)."""
     marks.mkdir()
     repo = _harnessed_repo(home)
-    data = hs.migrate_manifest_v2_to_v3({**_load(repo), "schema_version": 2})
+    data = hs.migrate_manifest_v2_to_v3(as_v2_manifest(_load(repo)))
     data["phases"]["doctor"] = [f"touch {shlex.quote(str(marks / 'doctor'))}"]
     data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
                       "command": _py(f"open({str(marks / 'hook')!r}, 'w')")}]
@@ -1937,3 +1939,29 @@ class TestReportSchema(unittest.TestCase):
                                                 '`{"parser":"sarif","path":"a.sarif"}`]\n')
             with self.assertRaisesRegex(ValueError, "requires a schema_version 3"):
                 hr.selected_hooks(repo, None, None)
+
+class TestEmptySetupSteps(unittest.TestCase):
+    """`"setup_steps": []` validates and behaves like an omitted key (no setup runs)."""
+
+    def test_empty_setup_steps_validates_and_runs_no_setup(self) -> None:
+        from factonio.harness import check_harness
+
+        self.assertEqual(hs.normalize_setup_steps({"setup_steps": []}), [])
+        self.assertEqual(hs.validate_manifest(_v3(setup_steps=[])), [])
+        for bad in (None, "make deps", {}, [{"cwd": ".", "argv": ["x"]}] * 33, [{"cwd": ".", "argv": "make"}]):
+            with self.subTest(bad=bad):
+                self.assertTrue(any("setup_steps" in e for e in hs.validate_manifest(_v3(setup_steps=bad))))
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            marker = home / "dep-hook"
+            data = _load(repo)
+            data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
+                              "command": _py(f"open({str(marker)!r}, 'w')")}]
+            _save(repo, {**data, "setup_steps": []})
+            _commit_all(repo, "empty setup")
+            approve_test_repo(repo)
+            res = check_harness(str(repo), run_hooks=True)
+            self.assertTrue(res["ok"] and res["valid"], res["errors"])
+            self.assertFalse(any("setup_steps" in e or "Setup failed" in e for e in res["errors"]))
+            self.assertEqual((res["setup"]["ran"], res["setup"]["status"]), (False, "skipped"))
+            self.assertTrue(marker.exists())
