@@ -56,7 +56,8 @@ class TestPersistentCacheRoot(unittest.TestCase):
         data = _load(repo)
         warm = "open(p + '.tmp', 'w').write('warm'); os.replace(p + '.tmp', p); "  # atomic: hooks may run in parallel
         writer = _py(_MARKER + warm + f"open({str(out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])")
-        reader = _py(_MARKER + "import sys; sys.exit(0 if open(p).read() == 'warm' else 7)")
+        reader = _py(_MARKER + "import sys, time; [time.sleep(0.05) for _ in range(100) if not os.path.exists(p)]; "
+                     "sys.exit(0 if open(p).read() == 'warm' else 7)")  # waits for a parallel writer
         data["hooks"] = [{"name": "writer", "kind": "custom", "optional": False, "command": writer},
                          {"name": "reader", "kind": "static_check", "optional": False, "command": reader}]
         data["feature_map"][2].update(read_only=True, commands=[shlex.join(reader)])
@@ -72,6 +73,13 @@ class TestPersistentCacheRoot(unittest.TestCase):
         root = hr.cache_root_path(Path("/h"), "repo:acme")
         self.assertEqual(root, Path("/h/plugin-data/factonio/caches") / hashlib.sha256(b"repo:acme").hexdigest()[:16])
         self.assertNotEqual(root, hr.cache_root_path(Path("/h"), "path:/src/acme"))
+
+    def test_a_shared_root_is_reused_as_is_and_never_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as shared:
+            for cache_env in ({"X": "{cache_dir}/x"}, None):
+                with hr.cache_root_scope(Path(shared), cache_env, shared=shared) as scope:
+                    self.assertEqual(scope, (shared, []))
+                self.assertTrue(os.path.isdir(shared))
 
     def test_hooks_across_runs_and_read_only_probes_share_the_persistent_root(self) -> None:
         from factonio.harness import check_harness, run_harness_hooks, run_read_only_probes
@@ -93,8 +101,8 @@ class TestPersistentCacheRoot(unittest.TestCase):
             self.assertNotIn(hr.CACHE_ROOT_WARNING, chk["warnings"])
             self._clean(repo)
 
-    def test_an_unusable_root_falls_back_to_one_throwaway_dir_per_call_and_writes_nothing_through_it(self) -> None:
-        from factonio.harness import check_harness
+    def test_an_unusable_root_falls_back_to_one_throwaway_dir_per_check_and_writes_nothing_through_it(self) -> None:
+        from factonio.harness import check_harness, run_mechanical_checks
 
         def symlinked_caches(caches: Path, outside: Path) -> None:
             caches.symlink_to(outside, target_is_directory=True)
@@ -120,14 +128,19 @@ class TestPersistentCacheRoot(unittest.TestCase):
                 uid = os.getuid() + 1 if foreign else os.getuid()
                 with mock.patch.object(hr.os, "getuid", return_value=uid):
                     chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
+                    first = out.read_text()
+                    mech = run_mechanical_checks(str(repo))
                     path, warning = hr.persistent_cache_root(ha.resolve_approval_key(repo))
                 shutil.rmtree(path)
-                self.assertFalse(chk["ok"])  # the read-only probe cannot see a marker in its own throwaway dir
-                self.assertEqual(chk["hook_results"]["passed"], 2)  # both hooks shared ONE dir within the call
+                # the read-only probe reads the marker the hooks warmed in the check's ONE throwaway dir
+                self.assertTrue(chk["ok"], chk["errors"])
+                self.assertEqual((chk["hook_results"]["passed"], chk["read_only_probes_results"]["passed"]), (2, 1))
+                self.assertTrue(mech["ok"], mech["errors"])
                 self.assertEqual(chk["warnings"].count(hr.CACHE_ROOT_WARNING), 1, chk["warnings"])
                 self.assertEqual(warning, hr.CACHE_ROOT_WARNING)
-                self.assertFalse(Path(out.read_text()).is_relative_to(caches))
-                self.assertFalse(os.path.lexists(out.read_text()), "the throwaway cache dir must be removed")
+                for used in (first, out.read_text()):
+                    self.assertFalse(Path(used).is_relative_to(caches))
+                    self.assertFalse(os.path.lexists(used), "the throwaway cache dir must be removed")
                 self.assertEqual(os.listdir(outside), [])
                 if foreign:
                     self.assertEqual(os.listdir(caches / root_name), [])
@@ -160,21 +173,33 @@ class TestPersistentCacheRoot(unittest.TestCase):
     def test_mechanical_verify_keys_setup_hooks_and_probes_by_the_registered_checkout(self) -> None:
         from factonio.harness import run_mechanical_verify_local
 
-        with isolated_hermes_home() as home:
-            out, setup_out = home / "cache-path", home / "setup-cache"
-            repo = self._cache_repo(home, out)
-            data = _load(repo)
-            data["setup_steps"] = [{"cwd": ".", "argv": _py(  # setup warms the cache for the (parallel) hooks
-                _MARKER + f"open(p, 'w').write('warm'); open({str(setup_out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])"
-            )}]
-            _save(repo, data)
-            head = _commit_all(repo, "cache env setup")
-            approve_test_repo(repo)
-            res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
-            self.assertEqual(res["mechanical_checks"]["status"], "pass", res["public_errors"])
-            want = os.path.realpath(hr.cache_root_path(home, ha.resolve_approval_key(repo)) / "shared")
-            self.assertEqual((setup_out.read_text(), out.read_text()), (want, want))  # never the clone's own key
-            self._clean(repo)
+        for unusable in (False, True):
+            with self.subTest(unusable=unusable), isolated_hermes_home() as home, \
+                    tempfile.TemporaryDirectory() as outside:
+                out, setup_out = home / "cache-path", home / "setup-cache"
+                repo = self._cache_repo(home, out)
+                data = _load(repo)
+                data["setup_steps"] = [{"cwd": ".", "argv": _py(  # setup warms the cache for the (parallel) hooks
+                    _MARKER + "open(p, 'w').write('warm'); "
+                    f"open({str(setup_out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])")}]
+                _save(repo, data)
+                head = _commit_all(repo, "cache env setup")
+                approve_test_repo(repo)
+                caches = home / "plugin-data" / "factonio" / "caches"
+                if unusable:  # setup, hooks and probes still share the run's ONE throwaway root
+                    caches.parent.mkdir(parents=True, exist_ok=True)
+                    caches.symlink_to(outside, target_is_directory=True)
+                res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
+                self.assertEqual(res["mechanical_checks"]["status"], "pass", res["public_errors"])
+                self.assertEqual(setup_out.read_text(), out.read_text())
+                if unusable:
+                    self.assertFalse(Path(out.read_text()).is_relative_to(caches))
+                    self.assertFalse(os.path.lexists(out.read_text()), "the throwaway cache dir must be removed")
+                    self.assertEqual(os.listdir(outside), [])
+                else:  # never the clone's own key
+                    want = os.path.realpath(hr.cache_root_path(home, ha.resolve_approval_key(repo)) / "shared")
+                    self.assertEqual(out.read_text(), want)
+                self._clean(repo)
 
 
 class TestCacheEnvRuns(unittest.TestCase):

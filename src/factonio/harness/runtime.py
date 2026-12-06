@@ -1216,11 +1216,14 @@ def cache_approval_key(root: Path, approval_key: Optional[str], approval: Option
 
 @contextlib.contextmanager
 def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approval_key: Optional[str] = None,
-                     approval: Optional[Mapping[str, Any]] = None) -> Iterator[tuple[Optional[str], list[str]]]:
-    """``(cache root, warnings)`` shared by everything one call runs: ``(None, [])`` without ``cache_env``, else
-    `persistent_cache_root` of `cache_approval_key`, whose throwaway fallback is removed when the scope exits."""
-    if not cache_env:
-        yield None, []
+                     approval: Optional[Mapping[str, Any]] = None, shared: Optional[str] = None
+                     ) -> Iterator[tuple[Optional[str], list[str]]]:
+    """``(cache root, warnings)`` shared by everything one call runs: ``(shared, [])`` when the caller already holds
+    its invocation's root (setup, hooks and read-only probes of one check share ONE root, fallback included),
+    ``(None, [])`` without ``cache_env``, else `persistent_cache_root` of `cache_approval_key`, whose throwaway
+    fallback is removed when the scope exits."""
+    if shared is not None or not cache_env:
+        yield shared, []
         return
     path, warning = persistent_cache_root(cache_approval_key(root, approval_key, approval))
     try:
@@ -1269,7 +1272,7 @@ def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float,
 def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float, *,
                     cache_env: Optional[Mapping[str, str]] = None, legacy: bool = False,
                     runner_session: Optional[EnvSession] = None, approval_key: Optional[str] = None,
-                    approval: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                    approval: Optional[dict[str, Any]] = None, cache_root: Optional[str] = None) -> dict[str, Any]:
     """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
     first failure, in the caller's ``runner_session`` (whose opener already validated, gate-checked and approved
     them). Standalone (no ``runner_session``) runs nothing (`STANDALONE_SETUP_ERROR`) unless ``steps`` and
@@ -1277,12 +1280,13 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
     (``approval_key`` / ``approval`` as in `run_doctor_default`); they then run in ONE session of that runtime
     (`runner_session_scope`) and fail closed when they changed the host-side `setup_state_snapshot`.
     ``cache_env`` resolves below the persistent per-repository `cache_root_scope` root (``warnings`` names a
-    throwaway fallback). ``label`` names the failed step (``setup_command`` for a ``legacy`` v2 manifest),
+    throwaway fallback), or below the caller's in-session ``cache_root``. ``label`` names the failed step (``setup_command`` for a ``legacy`` v2 manifest),
     ``error`` a precondition failure (spent budget, a missing or symlinked ``cwd``) where nothing ran, and
     ``stdout`` / ``stderr`` the failed step's output tails."""
     if runner_session is None:
         return _run_standalone_setup(Path(root), steps, timeout, (cache_env, legacy), (approval_key, approval))
-    return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session, (approval_key, approval))
+    return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session,
+                                 (approval_key, approval, cache_root))
 
 
 STANDALONE_SETUP_ERROR = "setup did not run: {}"
@@ -1348,8 +1352,7 @@ def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Seque
 
 def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float,
                           cache_env: Optional[Mapping[str, str]], legacy: bool,
-                          runner_session: EnvSession, approval: tuple[Optional[str], Any]
-                          ) -> dict[str, Any]:
+                          runner_session: EnvSession, approval: tuple[Any, ...]) -> dict[str, Any]:
     started = time.monotonic()
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
@@ -1434,6 +1437,7 @@ def run_harness_hooks(
     approval: Optional[dict[str, Any]] = None,
     cache_env: Optional[Mapping[str, str]] = None,
     runner_session: Optional[EnvSession] = None,
+    cache_root: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails or the session this
     call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup, and after a failed
@@ -1447,8 +1451,9 @@ def run_harness_hooks(
     (or `FACTONIO_PARALLEL_HOOKS=1`) runs them in a bounded thread pool; the report keeps manifest order. Each hook
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards; the
     schema-v3 ``cache_env`` templates (default: `effective_stack_metadata` of the discovered manifest when ``hooks``
-    is None, else none) resolve below ONE `cache_root_scope` root shared by every hook, keyed by ``approval_key`` (else
-    ``approval``'s key, else the checkout's); its fallback warning leads ``warnings``. Concurrent hooks each get their
+    is None, else none) resolve below the caller's ``cache_root``, else ONE `cache_root_scope` root shared by every
+    hook, keyed by ``approval_key`` (else ``approval``'s key, else the checkout's); its fallback warning leads
+    ``warnings``. Concurrent hooks each get their
     own persistent subdirectory of a `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache (`parallel_hook_cache_env`).
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
@@ -1474,7 +1479,7 @@ def run_harness_hooks(
     hook_cache_envs = [parallel_hook_cache_env(cache_env, h["name"]) if parallel else cache_env for h, _ in planned]
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
-                cache_root_scope(root, cache_env, approval_key, verdict) as (cache_root, cache_warnings), \
+                cache_root_scope(root, cache_env, approval_key, verdict, cache_root) as (shared_root, cache_warnings), \
                 runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
 
             def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> None:
@@ -1483,7 +1488,7 @@ def run_harness_hooks(
                     return
                 try:
                     entry = _execute_hook(hook, root, hook_timeout, base_ref,
-                                          (os.path.join(caches, str(index)), cache_root), progress_cb,
+                                          (os.path.join(caches, str(index)), shared_root), progress_cb,
                                           hook_cache_envs[index],
                                           session)
                 except EnvRunnerError:

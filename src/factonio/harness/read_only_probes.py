@@ -144,14 +144,16 @@ def run_read_only_probes(
     repo_path: str | Path, *, feature_map: Optional[list[Any]] = None, timeout: int = DEFAULT_HOOK_TIMEOUT,
     approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None,
     runner_session: Optional[EnvSession] = None, cache_env: Optional[Mapping[str, str]] = None,
+    cache_root: Optional[str] = None,
 ) -> dict[str, Any]:
     """Verify every `read_only: true` feature command is a pure query: each runs twice, must exit 0 both times,
     leave git status, the git index and every tracked/untracked/`watch_paths` file untouched, and return the same
     `(exit_code, stdout_sha256, stderr_sha256)`. ``ok`` is False on any violation. Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved every command and the active ``runtime`` (see
     `run_harness_hooks`); commands run in ``runner_session`` or ONE session of that runtime, while every snapshot
-    stays on the host. ``cache_env`` (default: the manifest's effective one) resolves below the `cache_root_scope`
-    root shared with setup and hooks; its fallback warning lands in ``warnings``."""
+    stays on the host. ``cache_env`` (default: the manifest's effective one) resolves below the caller's
+    ``cache_root`` (shared with setup and hooks), else its own `cache_root_scope` root, whose fallback warning lands
+    in ``warnings``."""
     root = Path(repo_path).expanduser()
     manifest = discover_harness(root)["manifest"]
     fmap = feature_map if feature_map is not None else str_feature_map(manifest)
@@ -166,9 +168,9 @@ def run_read_only_probes(
     errors: list[str] = []
     warnings: list[str] = []
     try:
-        with cache_root_scope(root, cache_env if plan else None, approval_key, verdict) as (cache_root, warnings), \
-                runner_session_scope(root, manifest, runner_session) as session:
-            cache_vars = cache_env_vars(session, cache_env, cache_root, root)
+        with cache_root_scope(root, cache_env if plan else None, approval_key, verdict, cache_root) as (
+                shared_root, warnings), runner_session_scope(root, manifest, runner_session) as session:
+            cache_vars = cache_env_vars(session, cache_env, shared_root, root)
             for feat, command in plan:
                 res = {"feature": str(feat.get("id")), **run_read_only_probe(
                     root, command, str_list(feat.get("watch_paths")), is_git, timeout, session, cache_vars)}
