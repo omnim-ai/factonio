@@ -466,7 +466,7 @@
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
         "verified_commit": "d3dd1182d22a4d167886b6ace885ce47113996a4",
-        "verified_at": "2026-12-06T08:24:18Z",
+        "verified_at": "2026-12-06T10:06:12Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json"
@@ -486,7 +486,7 @@
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
         "verified_commit": "d3dd1182d22a4d167886b6ace885ce47113996a4",
-        "verified_at": "2026-12-06T08:24:18Z",
+        "verified_at": "2026-12-06T10:06:12Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json"
