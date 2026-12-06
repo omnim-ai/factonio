@@ -217,6 +217,7 @@ describe('workstreamCompletion', () => {
     expect(workstreamCompletion([], GOLD_ROWS)).toEqual({ wallSeconds: null, activeSeconds: null })
     expect(workstreamCompletion([{ completed_at: 1796573900 }], GOLD_ROWS).wallSeconds).toBeNull()
     expect(workstreamCompletion([{ created_at: 1796572669 }], []).wallSeconds).toBeNull()
+    expect(workstreamCompletion([{ created_at: 1796572669 }], [land('x', LATE, { result: 'blocked' })]).wallSeconds).toBeNull()
     expect(workstreamCompletion([{ created_at: 1796572669 }], GOLD_ROWS).wallSeconds).toBe(1290)
     expect(workstreamCompletion([{ created_at: 100, completed_at: 50 }], []).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 100.4, completed_at: 101.3 }, { created_at: 100.9 }], []).wallSeconds).toBe(0)
