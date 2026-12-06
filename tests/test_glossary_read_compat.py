@@ -875,7 +875,7 @@ class TestCliAlias(unittest.TestCase):
         expected = {"add", "update", "edit", "remove", "list", "models", "trail", "eval", "metrics", "status", "verify"}
         self.assertTrue(expected <= set(_Cli().subcommands()))
         source = (PLUGIN_ROOT / "src/factonio/entrypoints/commands.py").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 24)
+        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 25)
 
     def test_help_text_uses_glossary_terms(self):
         cli = _Cli()

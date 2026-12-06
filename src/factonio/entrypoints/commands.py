@@ -60,11 +60,16 @@ from ..orchestrator import (
 )
 from ..setup.profile_setup import init_factonio_profile, run_doctor
 from ..repos import (
+    CountersignConflictError,
+    CountersignForgeError,
+    CountersignOwnerOnlyError,
+    CountersignUnavailableError,
     RepoNotFoundError,
     add_repo,
     archive_workstream,
     audit_worktrees,
     close_pr,
+    countersign_change,
     inspect_change_gate,
     inspect_stack_gate,
     land_change,
@@ -74,6 +79,7 @@ from ..repos import (
     remove_repo,
     restack_pr,
     restack_stack,
+    revoke_countersign,
     update_repo,
 )
 from ..foundation.store_kanban import resolve_env_workstream
@@ -1620,6 +1626,80 @@ def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _exit_unless(res.get("merged") or res.get("queued"))
 
 
+def _parser_countersign(sub: Any) -> Any:
+    p = sub.add_parser(
+        "countersign",
+        help="Owner-only: accept a rejected / inconclusive verification round of one Change at its exact HEAD SHA "
+             "(or --revoke a countersign), so land-change can land it.",
+    )
+    p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
+    p.add_argument("change_id", help="Change id: PR / MR number, or the branch on a local-forge Repository.")
+    p.add_argument("--expected-head-sha", default=None, help="Full commit SHA the rejected round ran on.")
+    p.add_argument("--card", dest="cards", action="append", default=[],
+                   help="A rejected / inconclusive Code Check or Behavior Check card id (repeat for each).")
+    p.add_argument("--panel", default=None, help="The rejecting / inconclusive Verification Panel id.")
+    p.add_argument("--revoke", default=None, metavar="DECISION_ID", help="Revoke this active countersign instead.")
+    p.add_argument("--why", default=None, help="Required owner rationale recorded in the Decision Trail.")
+    p.add_argument("--confirm", action="store_true", help="Required: confirm you accept the rejected round's risk.")
+    p.add_argument("--workstream", default=None, help="Workstream of the failing cards (needed when they span several).")
+    return p
+
+
+def _countersign_preflight(args: Any) -> Optional[str]:
+    if not args.confirm:
+        return "countersign needs --confirm (an explicit owner acceptance of the rejected round)"
+    if not isinstance(args.why, str) or not args.why.strip():
+        return "countersign needs a non-empty --why rationale"
+    if args.revoke is not None:
+        if args.cards or args.panel is not None or args.expected_head_sha is not None:
+            return "--revoke takes only --why and --confirm (no --card, --panel or --expected-head-sha)"
+        return None
+    if args.expected_head_sha is None:
+        return "countersign needs --expected-head-sha"
+    if not args.cards and args.panel is None:
+        return "countersign needs the failing --card id(s) and / or the failing --panel id"
+    return None
+
+
+def _print_countersign(res: dict[str, Any]) -> None:
+    if res.get("revoked"):
+        row = res["revoked"]
+        print(f"Revoked countersign {row.get('supersedes_id')} ({row.get('id')})")
+        return
+    row = res["countersign"]
+    ev = row.get("evidence") or {}
+    how = " (already countersigned)" if res.get("already_countersigned") else ""
+    print(f"Countersigned {ev.get('repo')}#{ev.get('change_id')} at {ev.get('head_sha')}: {row.get('id')}{how}")
+    if res.get("reconciled"):
+        print(f"  Reconciled the out-of-band merge: land_change {res['reconciled'].get('land_change_id')}")
+
+
+def _handle_countersign(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _refuse_in_worker("countersign", as_json)
+    error = _countersign_preflight(args)
+    if error is not None:
+        _emit_error_and_exit(error, as_json)
+    try:
+        if args.revoke is not None:
+            res = revoke_countersign(args.repo, args.change_id, args.revoke, why=args.why, actor="cli")
+        else:
+            res = countersign_change(
+                args.repo, args.change_id, expected_head_sha=args.expected_head_sha, verify_card_ids=args.cards,
+                panel_id=args.panel, why=args.why, actor="cli", workstream=args.workstream,
+            )
+    except CountersignConflictError as exc:
+        expected = exc.expected
+        _emit_error_and_exit(f"{exc} (expected verify_card_ids {expected.get('verify_card_ids')}, panel_id "
+                             f"{expected.get('panel_id')!r})", as_json)
+    except (CountersignOwnerOnlyError, CountersignForgeError, CountersignUnavailableError, RepoNotFoundError,
+            ValueError) as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+    else:
+        _print_countersign(res)
+
+
 def _parser_close_change(sub: Any) -> Any:
     p = sub.add_parser(
         "close-change",
@@ -2126,6 +2206,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("restack-change", _parser_restack, _handle_restack),
     CommandSpec("publish-change", _parser_publish_change, _handle_publish_change),
     CommandSpec("land-change", _parser_land_change, _handle_land_change),
+    CommandSpec("countersign", _parser_countersign, _handle_countersign),
     CommandSpec("close-change", _parser_close_change, _handle_close_change),
     CommandSpec("archive", _parser_archive, _handle_archive),
     CommandSpec("worktrees", _parser_worktrees, _handle_worktrees),
@@ -2144,7 +2225,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|change-gate|publish-change"
-    "|land-change|close-change|archive|restack-change|worktrees"
+    "|land-change|countersign|close-change|archive|restack-change|worktrees"
     "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
 )
 
@@ -2174,7 +2255,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, change-gate, publish-change, land-change, close-change, archive, restack-change, worktrees, "
+            "(init, add, update, models, start, status, verify, panel, change-gate, publish-change, land-change, countersign, close-change, archive, restack-change, worktrees, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, doctor)."

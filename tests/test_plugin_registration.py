@@ -283,6 +283,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
                      "factonio_publish_change", "factonio_evaluate_panel", "factonio_triage_issues"):
             self.assertIn(tool, manifest["provides_tools"])
+        # An owner countersign has no agent path: only `hermes factonio countersign` and `POST /countersign`.
+        self.assertEqual([t for t in manifest["provides_tools"] if "countersign" in t], [])
         self.assertEqual((manifest["name"], manifest["label"]), ("factonio", "Factonio"))
 
     def test_user_facing_copy_uses_glossary_terms(self):
@@ -1758,7 +1760,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.entrypoints.commands import COMMAND_SPECS
 
         readme = readme_and_guides()
-        self.assertEqual(len(COMMAND_SPECS), 24)
+        self.assertEqual(len(COMMAND_SPECS), 25)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]
@@ -1794,7 +1796,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             sys.path.pop(0)
         guide = self._read("docs/cli-and-tools.md")
         routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
-        self.assertEqual(len(routes), 24)
+        self.assertEqual(len(routes), 25)
         for verb, path in routes:
             self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
         self.assertEqual(len(integrity.EXPECTED_SKILLS), 8)
