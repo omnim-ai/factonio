@@ -591,6 +591,8 @@ class TestRepositoryRoot(unittest.TestCase):
     def test_root_holds_only_the_shim_and_allowlisted_directories(self):
         tracked = _tracked_paths()
         self.assertEqual({p for p in tracked if "/" not in p and p.endswith(".py")}, {"__init__.py"})
+        # The live filesystem too, so an untracked stray module fails before it is ever committed.
+        self.assertEqual(sorted(p.name for p in ROOT.glob("*.py")), ["__init__.py"])
         self.assertEqual({p.split("/")[0] for p in tracked if "/" in p}, ROOT_DIRS)
         self.assertEqual({p.split("/")[1] for p in tracked if p.startswith("src/") and p.count("/") > 1},
                          {"desktop", "factonio"})
