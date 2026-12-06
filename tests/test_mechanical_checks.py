@@ -230,13 +230,127 @@ class TestRunBlackboxMechanicalChecks(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
-            bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture", "command": "false"}])
+            top = home / "runs" / "t-la" / "holdout"
+            noisy = f"printf '\\n  \\n' ; echo '{repo}/src/x.py: missing {top}/x.md' >&2; exit 3"
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture", "command": noisy}])
             _commit_all(repo, "harness")
             approve_test_repo(repo)
             res = run_mechanical_checks(str(repo), holdout_dir=_scenarios(home, {"x.md": "x"}))
             self.assertEqual((res["ok"], res["hooks_ok"], res["mechanical_checks_result"]["hooks_ok"]), (False, False, False))
-            self.assertEqual(res["hook_results"], [{"name": "arch", "ok": False}])
+            self.assertEqual(res["hook_results"], [{
+                "name": "arch", "ok": False, "exit_code": 3, "timed_out": False,
+                "output_excerpt": "[worktree]/src/x.py: missing [scenario-dir]/x.md"}])
             self.assertIn("Required hook 'arch' failed", res["errors"])
+            self.assertNotIn(str(home), json.dumps(res))
+
+
+class TestFailingHookDiagnostics(unittest.TestCase):
+    """`failing_hook_diagnostics`: the barrier-safe exit code / excerpt / report fields of a failing hook result, added
+    only to failing required `hook_evidence` entries."""
+
+    def _diag(self, result: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        from factonio.harness.mechanical_checks import failing_hook_diagnostics
+
+        return failing_hook_diagnostics(result, **kw)
+
+    def test_first_nonblank_stderr_line_else_stdout(self):
+        from factonio.harness.mechanical_checks import first_output_line
+
+        self.assertEqual(first_output_line({"stderr": "\n  \n  boom  \nlater", "stdout": "out"}), "boom")
+        self.assertEqual(first_output_line({"stderr": " \n", "stdout": "\n out line \n"}), "out line")
+        self.assertEqual(first_output_line({"stderr": None}), "")
+        self.assertEqual(self._diag({"exit_code": 1, "timed_out": False}),
+                         {"exit_code": 1, "timed_out": False, "output_excerpt": ""})
+
+    def test_exit_code_and_timed_out_are_strictly_typed(self):
+        for raw, code in ((127, 127), (0, 0), (None, None), (True, None), ("1", None), (1.0, None)):
+            with self.subTest(raw=raw):
+                self.assertEqual(self._diag({"exit_code": raw})["exit_code"], code)
+        for raw, flag in ((True, True), (False, False), (1, False), ("true", False), (None, False)):
+            with self.subTest(timed_out=raw):
+                self.assertIs(self._diag({"timed_out": raw})["timed_out"], flag)
+
+    def test_excerpt_is_path_and_hidden_redacted_then_capped(self):
+        line = "/tmp/wt-x/src/a.go:3: undefined in /secret/scen/s.md " + "x" * 400
+        out = self._diag({"exit_code": 2, "stderr": line}, worktree_paths=("/tmp/wt-x",), hidden=("/secret/scen",))
+        self.assertTrue(out["output_excerpt"].startswith("[worktree]/src/a.go:3: undefined in [scenario-dir]/s.md x"))
+        self.assertEqual(len(out["output_excerpt"]), 200)
+        self.assertEqual(self._diag({"stderr": "see holdout/scenario-3.md"})["output_excerpt"], "[redacted]")
+        self.assertEqual(self._diag({"stdout": "bash: golangci-lint: command not found"})["output_excerpt"],
+                         "bash: golangci-lint: command not found")
+
+    def test_report_fields_only_with_a_report_capped_and_sanitized(self):
+        self.assertNotIn("report_violations", self._diag({"exit_code": 1}))
+        self.assertNotIn("report_error_code", self._diag({"exit_code": 1, "report": "not-a-mapping"}))
+        violations = [f"/tmp/wt-x/m{i} exceeds 0" for i in range(8)]
+        out = self._diag({"exit_code": 0, "report": {"ok": False, "error_code": None, "violations": violations}},
+                         worktree_paths=("/tmp/wt-x",))
+        self.assertEqual((out["report_error_code"], out["report_violations"]),
+                         (None, [f"[worktree]/m{i} exceeds 0" for i in range(5)]))
+        out = self._diag({"exit_code": None, "report": {"ok": False, "error_code": "stale", "violations": "bogus"}})
+        self.assertEqual((out["report_error_code"], out["report_violations"]), ("stale", []))
+        out = self._diag({"report": {"error_code": "invalid", "violations": ["holdout/x.md leaked", "y" * 300]}})
+        self.assertEqual(out["report_violations"], ["[redacted]", "y" * 200])
+
+    def test_passing_entries_are_unchanged_and_failing_ones_gain_diagnostics(self):
+        from factonio.harness.mechanical_checks import hook_evidence
+
+        passing = {"name": "a", "kind": "static_check", "optional": False, "ok": True, "exit_code": 0, "timed_out": False,
+                   "stdout": "/tmp/wt-x ok", "stderr": "warn", "timeout_s": 60, "duration_s": 1.5,
+                   "report": {"ok": True, "error_code": None, "violations": []}}
+        failing = {**passing, "name": "b", "ok": False, "exit_code": 1, "stderr": "/tmp/wt-x/f: bad"}
+        optional = {**failing, "name": "c", "optional": True}
+        chk = {"hook_results": {"results": [passing, failing, optional]}}
+        _, plain = hook_evidence(chk, worktree_paths=("/tmp/wt-x",))
+        self.assertEqual(json.dumps(plain[0]), json.dumps({"name": "a", "ok": True}))
+        self.assertEqual(plain[1], {"name": "b", "ok": False, "exit_code": 1, "timed_out": False,
+                                    "output_excerpt": "[worktree]/f: bad", "report_error_code": None,
+                                    "report_violations": []})
+        _, timed = hook_evidence(chk, timings=True)
+        self.assertEqual(json.dumps(timed[0]),
+                         json.dumps({"name": "a", "ok": True, "kind": "static_check", "duration_s": 1.5, "timeout_s": 60}))
+        self.assertEqual(list(timed[1]), ["name", "ok", "kind", "duration_s", "timeout_s", "exit_code", "timed_out",
+                                          "output_excerpt", "report_error_code", "report_violations"])
+        self.assertEqual(len(timed), 2, "optional hooks stay out of hook_results")
+
+    def test_formal_receipt_entries_accept_diagnostics_but_fail_closed_on_name_and_ok(self):
+        from factonio.verification import formal as fv
+
+        diag = {"exit_code": 127, "timed_out": False, "output_excerpt": "sh: golangci-lint: command not found",
+                "report_error_code": None, "report_violations": ["error_count 2 exceeds max_error_count 0"]}
+        self.assertTrue(fv._valid_hook_result({"name": "lint", "ok": False, **diag}))
+        for bad in ({"ok": False, **diag}, {"name": "/tmp/x", "ok": False, **diag}, {"name": "lint", "ok": 0, **diag},
+                    {"name": "lint", **diag}, {"name": "lint", "ok": False, "kind": "bogus", **diag}):
+            with self.subTest(bad=bad):
+                self.assertFalse(fv._valid_hook_result(bad))
+
+
+class TestFailingHookPublicError(unittest.TestCase):
+    """`failing_hook_error`: one public line per failing required hook in the Mechanical Verification ``public_errors``."""
+
+    def test_line_shapes(self):
+        from factonio.harness.mechanical_verify import failing_hook_error
+
+        base = {"name": "lint", "ok": False, "exit_code": 127, "timed_out": False, "timeout_s": 600,
+                "output_excerpt": "bash: golangci-lint: command not found"}
+        cases = [
+            (base, "Required hook 'lint' exited 127: bash: golangci-lint: command not found"),
+            ({**base, "output_excerpt": ""}, "Required hook 'lint' exited 127"),
+            ({**base, "exit_code": None, "timed_out": True, "output_excerpt": ""}, "Required hook 'lint' timed out after 600s"),
+            ({**base, "exit_code": None}, "Required hook 'lint' failed without an exit code: bash: golangci-lint: command not found"),
+            ({**base, "exit_code": 0, "output_excerpt": "", "report_error_code": None,
+              "report_violations": ["error_count 2 exceeds max_error_count 0", "x"]},
+             "Required hook 'lint' exited 0; report: error_count 2 exceeds max_error_count 0"),
+            ({**base, "exit_code": None, "output_excerpt": "", "report_error_code": "stale", "report_violations": []},
+             "Required hook 'lint' failed without an exit code; report: stale"),
+            ({**base, "report_error_code": None, "report_violations": []},
+             "Required hook 'lint' exited 127: bash: golangci-lint: command not found"),
+        ]
+        for entry, line in cases:
+            with self.subTest(line=line):
+                self.assertEqual(failing_hook_error(entry), line)
+        self.assertIsNone(failing_hook_error({"name": "lint", "ok": True}))
+        self.assertIsNone(failing_hook_error({"name": "lint"}))
 
     def test_cli_and_tool_entrypoints(self):
         from factonio.entrypoints.agent_tools import _tool_bootstrap_verify

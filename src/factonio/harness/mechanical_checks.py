@@ -6,7 +6,7 @@ import inspect
 import os
 import stat
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.ports import EnvSession
 from ..foundation.vocabulary import redact_holdout_text
@@ -23,6 +23,7 @@ from .schema import (
     is_ignored_scenario_dir,
     optional_unit_slug,
     resolve_unit_scenario_scope,
+    sanitize_public_excerpt,
     validate_timeout,
 )
 
@@ -192,15 +193,52 @@ def harness_flags(chk: dict[str, Any]) -> dict[str, bool]:
     }
 
 
-def hook_evidence(chk: dict[str, Any], *, timings: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths: Sequence[str] = (),
+                  hidden: Sequence[str] = ()) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """``(required_hooks, hook_results)`` fast-path evidence from a `check_harness` result; with ``timings`` (the
-    Mechanical Verification receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known."""
+    Mechanical Verification receipt) results also keep each hook's public ``kind`` and ``duration_s`` / ``timeout_s`` when known.
+    A failing result also carries its barrier-safe `failing_hook_diagnostics` (sanitized with ``worktree_paths`` and
+    ``hidden``); a passing one is unchanged."""
     required = [{"name": h["name"], "kind": h["kind"], "optional": False} for h in (chk.get("hooks") or [])
                 if isinstance(h, dict) and not h.get("optional", False) and h.get("name") and h.get("kind")]
-    results = [{"name": r["name"], "ok": bool(r.get("ok")), **(_hook_timing(r) if timings else {})}
+    results = [{"name": r["name"], "ok": bool(r.get("ok")), **(_hook_timing(r) if timings else {}),
+                **({} if r.get("ok") else failing_hook_diagnostics(r, worktree_paths, hidden))}
                for r in ((chk.get("hook_results") or {}).get("results") or [])
                if isinstance(r, dict) and not r.get("optional", False) and r.get("name")]
     return required, results
+
+
+MAX_REPORT_VIOLATIONS = 5
+
+
+def first_output_line(res: Mapping[str, Any]) -> str:
+    """The first non-blank line of stderr, else stdout (raw: callers sanitize it)."""
+    for stream in (res.get("stderr"), res.get("stdout")):
+        line = next((ln.strip() for ln in str(stream or "").splitlines() if ln.strip()), "")
+        if line:
+            return line
+    return ""
+
+
+def failing_hook_diagnostics(result: Mapping[str, Any], worktree_paths: Sequence[str] = (),
+                             hidden: Sequence[str] = ()) -> dict[str, Any]:
+    """Barrier-safe diagnostics of one failing hook ``result``: ``exit_code`` (int or ``None``), ``timed_out``, the
+    `sanitize_public_excerpt` of its `first_output_line` (``output_excerpt``, at most 200 chars) and, when it has a
+    ``report``, its ``report_error_code`` and first `MAX_REPORT_VIOLATIONS` ``report_violations`` (each sanitized)."""
+    def clean(text: Any) -> str:
+        return sanitize_public_excerpt(str(text), worktree_paths=worktree_paths, hidden=hidden)
+
+    code = result.get("exit_code")
+    out: dict[str, Any] = {"exit_code": code if type(code) is int else None, "timed_out": result.get("timed_out") is True,
+                           "output_excerpt": clean(first_output_line(result))}
+    report = result.get("report")
+    if isinstance(report, Mapping):
+        error_code = report.get("error_code")
+        violations = report.get("violations")
+        out["report_error_code"] = None if error_code is None else clean(error_code)
+        out["report_violations"] = [clean(v) for v in (violations if isinstance(violations, list) else [])
+                                    [:MAX_REPORT_VIOLATIONS]]
+    return out
 
 
 def _hook_timing(result: dict[str, Any]) -> dict[str, Any]:
@@ -214,6 +252,10 @@ def optional_hook_evidence(chk: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"name": r["name"], "ok": bool(r.get("ok")), **_hook_timing(r)}
             for r in ((chk.get("hook_results") or {}).get("results") or [])
             if isinstance(r, dict) and r.get("optional") is True and r.get("name")]
+
+
+def _path_spellings(path: Path) -> tuple[str, ...]:
+    return tuple(dict.fromkeys([str(path), os.path.realpath(path)]))
 
 
 def public_error(text: str, hidden: tuple[str, ...]) -> str:
@@ -271,7 +313,7 @@ def run_mechanical_checks(
                                            **({} if runner_session is None else {"runner_session": runner_session})))
     flags = harness_flags(chk)
     ok = all(flags.values())
-    required_hooks, hook_results = hook_evidence(chk)
+    required_hooks, hook_results = hook_evidence(chk, worktree_paths=_path_spellings(target["path"]), hidden=hidden)
     return {
         "ok": ok,
         "ran": True,

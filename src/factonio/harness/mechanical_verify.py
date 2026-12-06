@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import tempfile
 import time
@@ -19,6 +20,7 @@ from .approval import HarnessApprovalError, require_harness_approved, resolve_ap
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
     classify_scenarios,
+    first_output_line,
     harness_flags,
     hook_evidence,
     optional_hook_evidence,
@@ -490,19 +492,46 @@ def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> 
             "loosened": bool(removed) or gate.get("loosened") is not False, "findings": findings}
 
 
-def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
+def failing_hook_error(entry: Mapping[str, Any]) -> Optional[str]:
+    """The public error line of one failing ``hook_results`` entry (with its `failing_hook_diagnostics`), ``None``
+    for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``), ending
+    ``; report: <first violation or error_code>`` when the hook has a failing report."""
+    if entry.get("ok") is not False:
+        return None
+    if entry.get("timed_out") is True:
+        why = f"timed out after {entry.get('timeout_s')}s"
+    elif entry.get("exit_code") is None:
+        why = "failed without an exit code"
+    else:
+        why = f"exited {entry['exit_code']}"
+    excerpt = entry.get("output_excerpt")
+    line = f"Required hook '{entry['name']}' {why}" + (f": {excerpt}" if excerpt else "")
+    report = next(iter(entry.get("report_violations") or []), None) or entry.get("report_error_code")
+    return line + (f"; report: {report}" if report else "")
+
+
+def _raw_failure_text(chk: dict[str, Any]) -> list[str]:
+    """Private raw stdout / stderr of every failing hook (never persisted: only `submodule_failure_evidence` reads it)."""
+    return [str(r.get(stream) or "") for r in (chk.get("hook_results") or {}).get("results") or []
+            if isinstance(r, dict) and r.get("ok") is not True for stream in ("stdout", "stderr")]
+
+
+def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, PathSpellings],
                     progress_cb: Optional[ProgressCallback] = None, approval_key: Optional[str] = None,
                     runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, read-only probes, formal specs, gate loosening vs ``base_ref``) in ``work``,
-    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path), in ``runner_session``."""
+    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path), in ``runner_session``.
+    ``public`` is ``(worktree_paths, hidden)``; ``_raw_failure_text`` is private and stripped by `_run_in_worktree`."""
+    hidden = public[1]
     checker = facade().check_harness
     chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
                   progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key,
                                                               run_setup=False, runner_session=runner_session))
     flags = harness_flags(chk)
-    required, results = hook_evidence(chk, timings=True)
+    required, results = hook_evidence(chk, timings=True, worktree_paths=public[0], hidden=hidden)
     removed = _removed_harness_files(work, base_ref)
-    errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or [])]
+    errors = [*removed, *(public_error(str(e), hidden) for e in chk.get("errors") or []),
+              *(public_error(line, hidden) for line in map(failing_hook_error, results) if line)]
     return {
         "flags": flags,
         "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
@@ -512,6 +541,7 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
         "hook_results": results,
         "optional_hook_results": optional_hook_evidence(chk),
         "public_errors": errors,
+        "_raw_failure_text": _raw_failure_text(chk),
     }
 
 
@@ -546,15 +576,6 @@ def _setup_plan(info: dict[str, Any]) -> Optional[dict[str, Any]]:
         else DEFAULT_SETUP_TIMEOUT
     return {"steps": steps, "timeout": timeout, "cache_env": effective_stack_metadata(manifest)["cache_env"],
             "legacy": "setup_steps" not in manifest}
-
-
-def _first_output_line(res: dict[str, Any]) -> str:
-    """The first non-blank line of stderr, else stdout (raw: `format_setup_failure_error` sanitizes it)."""
-    for stream in (res.get("stderr"), res.get("stdout")):
-        line = next((ln.strip() for ln in str(stream or "").splitlines() if ln.strip()), "")
-        if line:
-            return line
-    return ""
 
 
 def _z_paths(out: str, *, status: bool) -> list[str]:
@@ -612,8 +633,8 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str,
 
 
 def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
-               runner_session: Optional[EnvSession] = None) -> tuple[dict[str, Any], Optional[str]]:
-    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` (in ``runner_session``) with
+               runner_session: Optional[EnvSession] = None) -> tuple[dict[str, Any], Optional[str], list[str]]:
+    """``(setup receipt, public error or None, private raw stdout / stderr)``: runs the setup steps once in ``work`` (in ``runner_session``) with
     ``shell=False``, then fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``)
     and the clone's whole `private_clone_snapshot` (every ref, ``shallow``, ``info/grafts``, ``objects/info/``, ...;
     only its private config / hooks / ``info/exclude`` may change) are untouched. ``public`` is
@@ -623,17 +644,18 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
     res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
                           runner_session=runner_session)
     setup = normalize_setup_receipt(res)
+    raw = [str(res.get("stdout") or ""), str(res.get("stderr") or "")]
     if not setup["ok"] and res["error"]:
-        return setup, public_error(f"{res['error']}; {_FAILED_CLOSED}", public[1])
+        return setup, public_error(f"{res['error']}; {_FAILED_CLOSED}", public[1]), raw
     if not setup["ok"]:
         return setup, format_setup_failure_error(
             exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
-            first_output_line=_first_output_line(res), worktree_paths=public[0], hidden=public[1],
-            label=res["label"])
+            first_output_line=first_output_line(res), worktree_paths=public[0], hidden=public[1],
+            label=res["label"]), raw
     mutation = setup_mutation_error(work, sha, index_before, public) or private_clone_setup_error(work, before)
     if mutation is None:
-        return setup, None
-    return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}"
+        return setup, None, []
+    return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}", []
 
 
 def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...],
@@ -688,23 +710,44 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str
                      worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None,
                      approval_key: Optional[str] = None) -> dict[str, Any]:
     """`_run_checks` plus the ``git_advisories`` of the pristine checkout (inspected before any repository command
-    runs); their remediation hints are appended to ``public_errors`` only when Mechanical Verification already failed."""
+    runs); their remediation hints are appended to ``public_errors`` only when Mechanical Verification already failed,
+    the uninitialized-submodule hint only on `submodule_failure_evidence`. The private raw failure text is dropped."""
     advisories = _detect_git_advisories(work)
     result = _run_checks(root, work, sha, refs, scenario_info, worktree_paths, progress_cb, approval_key)
+    raw = result.pop("_raw_failure_text", [])
     result["git_advisories"] = advisories
     if result["mechanical_checks"]["ok"] is not True and result["public_errors"]:
-        result["public_errors"] = list(dict.fromkeys([*result["public_errors"], *advisories["hints"]]))
+        uninit = advisories["uninitialized_submodules"]
+        evidence = submodule_failure_evidence(raw, result["public_errors"], uninit)
+        hints = format_git_advisory_hints({**advisories, "uninitialized_submodules": uninit if evidence else []})
+        result["public_errors"] = list(dict.fromkeys([*result["public_errors"], *hints]))
     return result
+
+
+def _names_path(text: str, path: str) -> bool:
+    """True when ``path`` occurs in ``text`` as whole path segments (``vendor/sub/x.c`` names ``vendor/sub``;
+    ``vendor/subway`` or ``myvendor/sub`` do not)."""
+    return re.search(rf"(?<![\w.-]){re.escape(path)}(?![\w-]|\.[\w-])", text) is not None
+
+
+def submodule_failure_evidence(raw_outputs: Sequence[str], public_errors: Sequence[str],
+                               uninitialized: Sequence[str]) -> bool:
+    """Whether a failing hook's or setup's raw output, or an existing public error, names an uninitialized submodule
+    path as a path segment (the uninitialized-submodule hint is noise for an unrelated failure)."""
+    texts = [t for t in (*raw_outputs, *public_errors) if isinstance(t, str) and t]
+    paths = [p.strip("/") for p in uninitialized if isinstance(p, str) and p.strip("/")]
+    return any(_names_path(text, path) for text in texts for path in paths)
 
 
 _RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
 
 
-def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], hidden: tuple[str, ...],
+def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
                    progress: tuple[Optional[ProgressCallback], Optional[str]],
                    session: Optional[EnvSession] = None) -> dict[str, bool]:
-    """`_harness_result` merged into ``result``; its harness flags. ``progress`` is ``(progress_cb, approval_key)``."""
-    harness = _harness_result(work, base_ref, hidden, progress[0], progress[1], session)
+    """`_harness_result` merged into ``result``; its harness flags. ``public`` is ``(worktree_paths, hidden)``,
+    ``progress`` ``(progress_cb, approval_key)``."""
+    harness = _harness_result(work, base_ref, public, progress[0], progress[1], session)
     flags: dict[str, bool] = harness.pop("flags")
     result.update(harness)
     return flags
@@ -723,7 +766,7 @@ def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: O
     why = None
     moved = _base_moved(work, base_ref, base_sha, "the harness runtime session startup")
     if moved is None and plan is not None:  # before Doctor, hooks, probes and gate loosening
-        result["setup"], why = _run_setup(work, sha, plan, public, session)
+        result["setup"], why, result["_raw_failure_text"] = _run_setup(work, sha, plan, public, session)
         moved = _base_moved(work, base_ref, base_sha, "setup_command")
         if why is not None or moved is not None:
             result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
@@ -731,7 +774,7 @@ def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: O
         gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
         _setup_failed(result, f"{moved}; {_FAILED_CLOSED}" if moved else str(why), hidden, gate)
         return None
-    return _harness_flags(work, base_ref, result, hidden, progress, session)
+    return _harness_flags(work, base_ref, result, public, progress, session)
 
 
 def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
@@ -780,7 +823,7 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     if info.get("mode") == "absent":
         result.update(_absent_harness_result(work, base_ref, hidden))
     elif not _valid_manifest(info):
-        flags = _harness_flags(work, base_ref, result, hidden, (progress_cb, approval_key))
+        flags = _harness_flags(work, base_ref, result, (worktree_paths, hidden), (progress_cb, approval_key))
     else:
         checked = _checks_in_runner(work, sha, refs, plan, result, (worktree_paths, hidden),
                                     (progress_cb, approval_key), info["manifest"])

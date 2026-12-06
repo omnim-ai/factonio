@@ -123,6 +123,22 @@ class TestPureHelpers(unittest.TestCase):
             self.assertFalse(_advisories(checked=truthy)["checked"])
             self.assertFalse(_advisories(lfs_scan_truncated=truthy)["lfs_scan_truncated"])
 
+    def test_submodule_failure_evidence_matches_whole_path_segments(self):
+        ev = _mv().submodule_failure_evidence
+        uninit = ["vendor/sub", "libs/a b"]
+        for text in ("vendor/sub/lib.h: No such file", "cannot read ./vendor/sub", "/tmp/wt/vendor/sub/x.c:1",
+                     "'vendor/sub' is empty", "path vendor/sub.", "open libs/a b/x"):
+            with self.subTest(text=text):
+                self.assertTrue(ev([text], [], uninit))
+                self.assertTrue(ev([], [text], uninit), "an existing public error counts too")
+        for text in ("vendor/subway/x", "myvendor/sub/x", "vendor/sub-tools", "vendor/sub_x", "vendor/sub.py",
+                     "vendor.sub", "libs/a", "", "golangci-lint: command not found"):
+            with self.subTest(text=text):
+                self.assertFalse(ev([text], [text], uninit))
+        self.assertTrue(ev(["see vendor/sub/"], [], ["vendor/sub/"]), "a trailing slash is ignored")
+        self.assertFalse(ev(["vendor/sub"], ["vendor/sub"], []))
+        self.assertFalse(ev([None, 3], [b"vendor/sub"], ["vendor/sub", "", "/", None]))
+
     def test_format_git_advisory_hints(self):
         fmt = _mv().format_git_advisory_hints
         adv = _advisories(uninitialized_submodules=["vendor/sub"], submodule_paths=["vendor/sub"],
@@ -268,17 +284,31 @@ class TestMechanicalVerifyGitEdges(_CloneCase):
         self._assert_advisories(res)
         self.assertEqual(registered, ((repo / "assets").exists(), sorted(os.listdir(repo))))
 
-    def test_failing_hook_appends_hints_once(self):
-        hook = {"name": "needs-assets", "kind": "static_check", "command": _py("import sys; sys.exit(3)")}
+    def test_failing_hook_naming_the_submodule_appends_hints_once(self):
+        code = "import sys; print('cannot open vendor/sub/lib.h', file=sys.stderr); sys.exit(3)"
+        hook = {"name": "needs-assets", "kind": "static_check", "command": _py(code)}
         repo, head = self._edge_repo("hook", hooks=[hook])
         res = self._phase(repo, head)
         self.assertEqual(res["mechanical_checks"]["status"], "fail")
         self._assert_advisories(res)
         hints = res["git_advisories"]["hints"]
         self.assertEqual(res["public_errors"][-2:], hints)
-        self.assertTrue(res["public_errors"][:-2], "the hook failure itself is still reported first")
+        self.assertIn("Required hook 'needs-assets' exited 3: cannot open vendor/sub/lib.h", res["public_errors"][:-2])
         for hint in hints:
             self.assertEqual(res["public_errors"].count(hint), 1)
+        self.assertNotIn("_raw_failure_text", res)
+
+    def test_failure_unrelated_to_the_submodule_omits_its_hint(self):
+        code = "import sys; print('bash: golangci-lint: command not found', file=sys.stderr); sys.exit(127)"
+        hook = {"name": "lint", "kind": "static_check", "command": _py(code)}
+        repo, head = self._edge_repo("unrelated", hooks=[hook])
+        res = self._phase(repo, head)
+        self._assert_advisories(res)
+        submodule_hint, lfs_hint = res["git_advisories"]["hints"]
+        self.assertNotIn(submodule_hint, res["public_errors"])
+        self.assertEqual(res["public_errors"][-2:],
+                         ["Required hook 'lint' exited 127: bash: golangci-lint: command not found", lfs_hint])
+        self.assertNotIn("_raw_failure_text", res)
 
     def test_carriage_return_pointer_path_gets_failure_hint(self):
         hook = {"name": "needs-assets", "kind": "static_check", "command": _py("import sys; sys.exit(3)")}
@@ -292,14 +322,22 @@ class TestMechanicalVerifyGitEdges(_CloneCase):
         self.assertEqual((adv["lfs_pointers_detected"], adv["lfs_pointer_count"], adv["lfs_pointer_paths"]),
                          (True, 1, [public_path]))
         self.assertIn(public_path, adv["hints"][-1])
-        self.assertEqual(res["public_errors"][-2:], adv["hints"])
+        self.assertEqual(res["public_errors"][-1], adv["hints"][-1])
+        self.assertNotIn(adv["hints"][0], res["public_errors"], "no failure output names the submodule")
 
     def test_failing_setup_command_appends_hints(self):
         repo, head = self._edge_repo("setup", setup_command=_py("import sys; sys.exit(4)"))
         res = self._phase(repo, head)
         self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("fail", "fail"))
         self.assertIn("exit", res["public_errors"][0])
+        self.assertEqual(res["public_errors"][1:], res["git_advisories"]["hints"][1:], "only the LFS hint")
+
+    def test_setup_output_naming_the_submodule_appends_its_hint(self):
+        code = "import sys; print('fatal: vendor/sub is empty'); sys.exit(4)"
+        repo, head = self._edge_repo("setup-sub", setup_command=_py(code))
+        res = self._phase(repo, head)
         self.assertEqual(res["public_errors"][1:], res["git_advisories"]["hints"])
+        self.assertNotIn("_raw_failure_text", res)
 
     def test_passing_setup_on_edges_stays_clean(self):
         repo, head = self._edge_repo("setup-ok", setup_command=_py("pass"))
