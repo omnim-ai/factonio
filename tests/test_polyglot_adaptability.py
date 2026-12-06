@@ -683,6 +683,31 @@ class TestSurfaceDiscovery(unittest.TestCase):
         self.assertFalse([s for s in scenarios if "hidden" in s or "bogus" in s], scenarios)
         self.assertEqual(manifest["stack"], ["python", "github-actions"])
 
+    def test_hidden_workspace_packages_never_add_cli_commands_manifests_or_entrypoints(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.harness.detect import is_hidden_scan_path
+
+        files = {
+            "package.json": json.dumps({"name": "m", "workspaces": ["packages/*", ".tools", "crates/*"]}),
+            "packages/.tools/package.json": json.dumps({"bin": {"secret": "bin/secret.js"}}),
+            ".tools/package.json": json.dumps({"bin": {"dotsecret": "x.js"}}),
+            "packages/visible/package.json": json.dumps({"bin": {"vis": "bin/vis.js"}}),
+            "Cargo.toml": "[workspace]\nmembers = [\"crates/*\", \".hidden/*\"]\n",
+            ".hidden/c/Cargo.toml": "[package]\nname = \"c\"\n", ".agents/x/main.py": "x = 1\n",
+        }
+        with isolated_hermes_home() as home:
+            repo = _repo(home, "ws", files)
+            profile = _profile(repo)
+            manifest = bootstrap_verify_harness(str(repo), dry_run=True)["manifest"]
+        self.assertEqual(profile["cli_commands"], ["vis"])
+        self.assertEqual(profile["workspaces"], ["packages/visible"])
+        self.assertEqual(manifest["discovered_surfaces"]["cli_commands"], ["vis"])
+        for rel in (*profile["manifests"], *profile["entrypoints"]):
+            self.assertFalse(is_hidden_scan_path(rel), rel)
+        scenarios = [s for f in manifest["feature_map"] for s in f["scenarios"]]
+        self.assertEqual([s for s in scenarios if "secret" in s], [])
+        self.assertFalse([f["id"] for f in manifest["feature_map"] if "tools" in f["id"] or "hidden" in f["id"]])
+
 
 class TestUncappedGitDiscovery(unittest.TestCase):
     """`list_repo_files` / `detect_repo_profile`: the full Git inventory past `MAX_SCAN_FILES` / `MAX_DEPTH`, pruned

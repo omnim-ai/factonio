@@ -443,7 +443,8 @@ def profile_polyglot_subdirs(root: Path, file_set: set[str], workspaces: list[st
 
 def profile_workspaces(root: Path, file_set: set[str], pkg: dict[str, Any], cargo: dict[str, Any],
                        manifests: list[str]) -> list[str]:
-    """Nested workspace package directories (pure discovery over the inventory); their manifests join `manifests`."""
+    """Nested workspace package directories outside hidden directories (pure discovery over the inventory); their
+    manifests join `manifests`."""
     pnpm = read_text(root / "pnpm-workspace.yaml") if "pnpm-workspace.yaml" in file_set else ""
     go_work = read_text(root / "go.work") if "go.work" in file_set else ""
     sources = [
@@ -455,6 +456,8 @@ def profile_workspaces(root: Path, file_set: set[str], pkg: dict[str, Any], carg
     workspaces: set[str] = set()
     for manifest, includes, excludes, literal in sources:
         for ws in discover_workspace_packages(file_set, manifest, includes, excludes, literal=literal):
+            if is_hidden_scan_path(f"{ws}/{manifest}"):
+                continue
             workspaces.add(ws)
             if f"{ws}/{manifest}" not in manifests:
                 manifests.append(f"{ws}/{manifest}")
@@ -514,7 +517,7 @@ def profile_entrypoint_files(files: list[str], entrypoints: list[str]) -> None:
     for name in ("__main__.py", "main.py", "app.py", "manage.py", "cli.py", "server.py", "index.js", "main.go"):
         for rel in files:
             if rel == name or rel.endswith("/" + name):
-                if rel.count("/") <= 2 and rel not in entrypoints:
+                if rel.count("/") <= 2 and rel not in entrypoints and not is_hidden_scan_path(rel):
                     entrypoints.append(rel)
 
 
