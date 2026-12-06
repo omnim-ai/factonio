@@ -21,6 +21,10 @@ export interface CountersignRequest {
   workstream: string | null
 }
 
+/** The canonical identity an owner acknowledges: repo, change, head, failing card set (order-free), panel, workstream. */
+export const countersignTargetKey = (req: CountersignRequest): string =>
+  JSON.stringify([req.repo, req.change_id, req.expected_head_sha, [...req.verify_card_ids].sort(), req.panel_id, req.workstream])
+
 /** The JSON body the sidebar posts (empty / null optional fields omitted). */
 export interface CountersignBody {
   repo: string

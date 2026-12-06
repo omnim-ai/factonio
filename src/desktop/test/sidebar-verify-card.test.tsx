@@ -424,6 +424,14 @@ const CS_CARDS = [
 ]
 const CS_ROW = { id: 'd_cs3000000001', ts: TS, workstream: CS, decision: 'countersign_rejection', phase: 'merge', result: 'countersigned', actor: 'human', why: 'Parser is behind a feature flag.', is_superseded: false, evidence: { change_id: 30, repo: 'acme/api', head_sha: HEAD, verify_card_ids: ['d30'] } }
 type Rec = Record<string, unknown>
+const HEAD2 = 'd'.repeat(40)
+// The next verification round: a new head and new card ids.
+const NEXT_PR = { ...csPr, head_sha: HEAD2 }
+const NEXT_ROUND = [
+  csCard({ id: 'i30new', phase: 'implement', title: '[implement] u30', pr: NEXT_PR, at: 400 }),
+  csCard({ id: 'd30new', phase: 'verify-diff', title: '[verify-diff] u30', parents: ['i30new'], pr: NEXT_PR, verdict: 'reject', summary: 'Unsafe parser on retries', at: 401 }),
+  csCard({ id: 'b30new', phase: 'verify-blackbox', title: '[verify-blackbox] u30', parents: ['i30new'], pr: NEXT_PR, verdict: 'pass', at: 402 }),
+]
 
 function csAnswer(cards: unknown[], meta: Rec) {
   return { data: { cards, workstreams: { [CS]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], ...meta } } }, isLoading: false, isError: false }
@@ -542,6 +550,49 @@ describe('owner Countersign action', () => {
     const t = m.render()
     expect(normText(get(drawer(t), hasCls('fc-banner')))).toBe('Not recorded. Factonio could not be reached. Your rationale is kept.')
     expect(field(t, 'countersign-why').props['value']).toBe('Parser is behind a feature flag.')
+  })
+
+  test('a refresh to a new head and failing set unchecks the acknowledgment, keeps the draft and rotates the key', async () => {
+    let answer: RestHandler = rejectWith(502, { detail: 'Forge read failed.' })
+    const { m, tree } = ready((path, o) => answer(path, o))
+    await press(tree, 'countersign-confirm')
+    expect(find(drawer(m.render()), hasCls('fc-banner'))).not.toBeNull()
+    env.queryData = { ...env.queryData, cards: csAnswer(NEXT_ROUND, {}) }
+    let t = m.render()
+    expect([field(t, 'countersign-ack').props['checked'], act(t, 'countersign-confirm').props['disabled'], field(t, 'countersign-why').props['value']]).toEqual([false, true, 'Parser is behind a feature flag.'])
+    expect([find(drawer(t), hasCls('fc-banner')), normText(get(drawer(t), hasCls('fc-sb-cs-facts')))]).toEqual([null, 'Change #30 Head ddddddd Covers Code Check'])
+    typeIn(field(t, 'countersign-ack'), { checked: true })
+    answer = () => ({ ok: true, countersign: { id: 'd_2' } })
+    await press(m.render(), 'countersign-confirm')
+    const [first, second] = csPosts(m)
+    expect([second?.['expected_head_sha'], second?.['verify_card_ids'], second?.['why']]).toEqual([HEAD2, ['d30new'], 'Parser is behind a feature flag.'])
+    expect(second?.['idempotency_key']).not.toBe(first?.['idempotency_key'])
+  })
+
+  test('an in-flight countersign stays pinned to the target it sent', async () => {
+    const gate = deferred<unknown>()
+    const { m, tree } = ready(() => gate.promise)
+    const sent = fire({ node: act(tree, 'countersign-confirm'), anc: [] })
+    env.queryData = { ...env.queryData, cards: csAnswer(NEXT_ROUND, {}) }
+    const busy = m.render()
+    expect([normText(get(drawer(busy), hasCls('fc-sb-cs-facts'))), field(busy, 'countersign-ack').props['checked']]).toEqual(['Change #30 Head ccccccc Covers Code Check', true])
+    gate.resolve({ ok: true, countersign: { id: 'd_1' } })
+    await Promise.all(sent.results)
+    expect(csPosts(m).map(b => [b['expected_head_sha'], b['verify_card_ids']])).toEqual([[HEAD, ['d30']]])
+  })
+
+  test('success invalidates the scoped summary-mode cards and trail at once', async () => {
+    const summary = { workstreams: [{ workstream: CS, repo: 'acme/api', mode: 'feature', state: 'attention', card_count: 3, running_count: 0, units: [] }], counts: { unresolved_attention: 1, total_cards: 3 } }
+    env.queryData = { workstreams: { data: summary, isLoading: false, isError: false }, 'workstream-cards': csAnswer(CS_CARDS, {}), 'workstream-trail': { data: { decisions: [] }, isLoading: false, isError: false } }
+    const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo', rest: () => ({ ok: true, countersign: { id: 'd_1' } }) })
+    const tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#30', 'code')
+    fire({ node: act(tree, 'countersign-open'), anc: [] })
+    typeIn(field(m.render(), 'countersign-why'), { value: 'ok' })
+    typeIn(field(m.render(), 'countersign-ack'), { checked: true })
+    const scoped = env.queries.filter(q => q.enabled && ['workstream-cards', 'workstream-trail'].includes(String(q.key[1]))).map(q => q.key.join('/'))
+    expect(new Set(scoped.map(k => k.split('/')[1]))).toEqual(new Set(['workstream-cards', 'workstream-trail']))
+    await press(m.render(), 'countersign-confirm')
+    expect(scoped.filter(k => !m.client.invalidated.some(prefix => k.startsWith(`${prefix}/`)))).toEqual([])
   })
 
   test('no trigger without a full head SHA or while Mechanical Verification blocks', () => {

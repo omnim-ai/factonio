@@ -4,8 +4,8 @@ import { COUNTERSIGN_INVALIDATE, invalidateKeys, postCountersign, useAction, use
 import { useQueryClient, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { Icon, SbIcon } from '../../components/Icons'
-import { countersignBody, countersignFailure, countersignRecordView, countersignSuccess } from '../../pure/countersignRequest'
-import type { CountersignFailure, CountersignRequest, CountersignSuccess } from '../../pure/countersignRequest'
+import { countersignBody, countersignFailure, countersignRecordView, countersignSuccess, countersignTargetKey } from '../../pure/countersignRequest'
+import type { CountersignBody, CountersignFailure, CountersignRequest, CountersignSuccess } from '../../pure/countersignRequest'
 import type { TrailDecision } from '../../types/domain'
 
 /** One `POST /countersign` attempt: recorded, or refused / unreachable (never thrown, so the 409 body survives). */
@@ -105,38 +105,56 @@ export interface CountersignActionProps {
   onEngage?: (() => void) | undefined
 }
 
+/** The target the form shows and posts, keyed by its canonical identity (`countersignTargetKey`). */
+interface Target { key: string; req: CountersignRequest; covers: readonly string[] }
+
+const targetOf = (req: CountersignRequest | null, covers: readonly string[]): Target | null => (req ? { key: countersignTargetKey(req), req, covers } : null)
+
+async function attemptCountersign(ctx: PluginContext, body: CountersignBody, key: string): Promise<Outcome> {
+  try {
+    return { ok: true, success: countersignSuccess(await postCountersign(ctx, body, key)) }
+  } catch (err) {
+    return { ok: false, failure: countersignFailure(err) }
+  }
+}
+
+// A refusal only describes the target it was sent for.
+const failureFor = (outcome: Outcome | null, sent: Target | null, shown: Target) => (outcome && !outcome.ok && sent?.key === shown.key ? outcome.failure : null)
+
 /** The owner Countersign of a rejected / inconclusive round: one inline confirmation with a required rationale and a
- *  single-flight `POST /countersign` whose idempotency key is reused on retry until success, cancel or an edit. */
+ *  single-flight `POST /countersign` whose idempotency key is reused on retry until success, cancel or an edit.
+ *  The acknowledgment and a shown failure bind to the target identity, and the key to the posted body: a refresh to
+ *  another head, failing set or panel unchecks the acknowledgment and posts under a fresh key (the rationale draft is
+ *  kept); an in-flight submission keeps showing the exact target it sent. */
 export function CountersignAction({ ctx, request, changeRef, covers, onEngage }: CountersignActionProps) {
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
   const [why, setWhy] = useState('')
-  const [ack, setAck] = useState(false)
+  const [ackKey, setAckKey] = useState<string | null>(null)
+  const [sent, setSent] = useState<Target | null>(null)
   const [action, run, setAction] = useAction<Outcome>()
+  const busy = action.status === 'busy'
+  const shown = busy && sent ? sent : targetOf(request, covers)
   const attempt = useDecisionAttempt()
   const outcome = action.status === 'ok' ? action.result : null
   if (outcome?.ok) return <div className="fc-sb-cs" data-state="recorded">{successBanner(outcome.success)}</div>
-  if (!request) return null
-  const busy = action.status === 'busy'
+  if (!shown) return null
+  const ack = ackKey === shown.key
   const send = async () => {
     if (busy || !why.trim() || !ack) return
-    const body = countersignBody(request, why)
+    const body = countersignBody(shown.req, why)
     const key = attempt.keyFor(body)
-    const res = await run(async (): Promise<Outcome> => {
-      try {
-        return { ok: true, success: countersignSuccess(await postCountersign(ctx, body, key)) }
-      } catch (err) {
-        return { ok: false, failure: countersignFailure(err) }
-      }
-    })
+    setSent(shown)
+    const res = await run(() => attemptCountersign(ctx, body, key))
     if (res.ok && res.result.ok) {
       attempt.clear()
       invalidateKeys(queryClient, COUNTERSIGN_INVALIDATE)
     }
   }
-  const cancel = () => { attempt.clear(); setOpen(false); setAck(false); setAction({ status: 'idle' }) }
+  const cancel = () => { attempt.clear(); setOpen(false); setAckKey(null); setAction({ status: 'idle' }) }
+  const setAck = (on: boolean) => setAckKey(on ? shown.key : null)
   const body = open
-    ? confirmForm({ req: request, changeRef, covers, why, ack, busy, failure: outcome && !outcome.ok ? outcome.failure : null, setWhy, setAck, send, cancel })
+    ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, sent, shown), setWhy, setAck, send, cancel })
     : triggerBar(() => { onEngage?.(); setOpen(true) })
   return <div className="fc-sb-cs" data-state={open ? 'confirm' : 'idle'} onClick={stopClick}>{body}</div>
 }

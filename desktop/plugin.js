@@ -3606,7 +3606,13 @@ async function postTrailDecision(ctx, body, key) {
   }
 }
 var postCountersign = (ctx, body, key) => ctx.rest("/countersign", { method: "POST", body: { ...body, idempotency_key: key } });
-var COUNTERSIGN_INVALIDATE = [["factonio", "cards"], ["factonio", "workstreams"], ["factonio", "trail"]];
+var COUNTERSIGN_INVALIDATE = [
+  ["factonio", "cards"],
+  ["factonio", "workstreams"],
+  ["factonio", "trail"],
+  ["factonio", "workstream-cards"],
+  ["factonio", "workstream-trail"]
+];
 function useDecisionAttempt() {
   const attemptRef = useRef(null);
   const keyFor = (body) => {
@@ -13785,6 +13791,7 @@ function CardRow(props) {
 }
 
 // src/desktop/pure/countersignRequest.ts
+var countersignTargetKey = (req) => JSON.stringify([req.repo, req.change_id, req.expected_head_sha, [...req.verify_card_ids].sort(), req.panel_id, req.workstream]);
 var SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 var OPEN_BADGES = new Set(["Rejected", "Inconclusive"]);
 var isSafeId = (v) => typeof v === "string" && SAFE_ID_RE.test(v) && barrierStr(v) === v;
@@ -14442,12 +14449,24 @@ function triggerBar(onOpen) {
     ]
   });
 }
+var targetOf = (req, covers) => req ? { key: countersignTargetKey(req), req, covers } : null;
+async function attemptCountersign(ctx, body, key) {
+  try {
+    return { ok: true, success: countersignSuccess(await postCountersign(ctx, body, key)) };
+  } catch (err) {
+    return { ok: false, failure: countersignFailure(err) };
+  }
+}
+var failureFor = (outcome, sent, shown) => outcome && !outcome.ok && sent?.key === shown.key ? outcome.failure : null;
 function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [why, setWhy] = useState("");
-  const [ack, setAck] = useState(false);
+  const [ackKey, setAckKey] = useState(null);
+  const [sent, setSent] = useState(null);
   const [action, run, setAction] = useAction();
+  const busy = action.status === "busy";
+  const shown = busy && sent ? sent : targetOf(request, covers);
   const attempt = useDecisionAttempt();
   const outcome = action.status === "ok" ? action.result : null;
   if (outcome?.ok)
@@ -14456,21 +14475,16 @@ function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
       "data-state": "recorded",
       children: successBanner(outcome.success)
     });
-  if (!request)
+  if (!shown)
     return null;
-  const busy = action.status === "busy";
+  const ack = ackKey === shown.key;
   const send = async () => {
     if (busy || !why.trim() || !ack)
       return;
-    const body = countersignBody(request, why);
+    const body = countersignBody(shown.req, why);
     const key = attempt.keyFor(body);
-    const res = await run(async () => {
-      try {
-        return { ok: true, success: countersignSuccess(await postCountersign(ctx, body, key)) };
-      } catch (err) {
-        return { ok: false, failure: countersignFailure(err) };
-      }
-    });
+    setSent(shown);
+    const res = await run(() => attemptCountersign(ctx, body, key));
     if (res.ok && res.result.ok) {
       attempt.clear();
       invalidateKeys(queryClient, COUNTERSIGN_INVALIDATE);
@@ -14479,10 +14493,11 @@ function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
   const cancel = () => {
     attempt.clear();
     setOpen(false);
-    setAck(false);
+    setAckKey(null);
     setAction({ status: "idle" });
   };
-  const body = open ? confirmForm({ req: request, changeRef, covers, why, ack, busy, failure: outcome && !outcome.ok ? outcome.failure : null, setWhy, setAck, send, cancel }) : triggerBar(() => {
+  const setAck = (on) => setAckKey(on ? shown.key : null);
+  const body = open ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, sent, shown), setWhy, setAck, send, cancel }) : triggerBar(() => {
     onEngage?.();
     setOpen(true);
   });

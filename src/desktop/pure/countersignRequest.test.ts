@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { Card, TrailDecision } from '../types/domain'
 import { settledCallouts } from './countersign'
-import { countersignBody, countersignCovers, countersignFailure, countersignRecordView, countersignRequest, countersignSuccess } from './countersignRequest'
+import { countersignBody, countersignCovers, countersignFailure, countersignRecordView, countersignRequest, countersignSuccess, countersignTargetKey } from './countersignRequest'
 import type { CountersignRequest } from './countersignRequest'
 import { computeWorkstreamPanels } from './panels'
 import { calloutKindLabel } from './sidebar'
@@ -113,6 +113,15 @@ describe('countersignBody and countersignCovers', () => {
 })
 
 const restError = (status: number, body: unknown) => new Error(`${status}: ${typeof body === 'string' ? body : JSON.stringify(body)}`)
+
+describe('countersignTargetKey', () => {
+  test('is the exact target identity, independent of card order and without mutating the request', () => {
+    const req: CountersignRequest = { repo: 'acme/api', change_id: 7, expected_head_sha: H, verify_card_ids: ['v2', 'v1'], panel_id: 'vp_1', workstream: 'ws' }
+    expect(countersignTargetKey(req)).toBe(JSON.stringify(['acme/api', 7, H, ['v1', 'v2'], 'vp_1', 'ws']))
+    expect(req.verify_card_ids).toEqual(['v2', 'v1'])
+    expect(countersignTargetKey({ ...req, verify_card_ids: ['v1', 'v2'] })).toBe(countersignTargetKey(req))
+  })
+})
 
 describe('countersign responses', () => {
   test('success: pre-land, or reconciled as merged; only a safe decision id is echoed', () => {

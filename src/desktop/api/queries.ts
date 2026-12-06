@@ -94,8 +94,10 @@ export async function postTrailDecision<T = unknown>(ctx: PluginContext, body: H
 export const postCountersign = <T = unknown>(ctx: PluginContext, body: CountersignBody, key: string): Promise<T> =>
   ctx.rest<T>('/countersign', { method: 'POST', body: { ...body, idempotency_key: key } })
 
-/** A recorded countersign refetches `/cards`, `/workstreams` and `/trail` at once. */
-export const COUNTERSIGN_INVALIDATE: readonly (readonly string[])[] = [['factonio', 'cards'], ['factonio', 'workstreams'], ['factonio', 'trail']]
+/** A recorded countersign refetches `/cards`, `/workstreams` and `/trail` at once, scoped summary-mode copies included. */
+export const COUNTERSIGN_INVALIDATE: readonly (readonly string[])[] = [
+  ['factonio', 'cards'], ['factonio', 'workstreams'], ['factonio', 'trail'], ['factonio', 'workstream-cards'], ['factonio', 'workstream-trail']
+]
 
 /** The `{ sig, key }` attempt of a decision form. */
 interface DecisionAttempt { sig: string; key: string }
