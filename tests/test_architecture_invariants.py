@@ -567,8 +567,8 @@ def _tracked_paths() -> list[str]:
 
 
 def _shim_violations(source: str) -> list[str]:
-    """The root shim is exactly: docstring, ``from __future__ import annotations``, one ``from .src.factonio import
-    ...`` and ``__all__`` (no ``sys.path`` mutation, no other statement)."""
+    """The root shim is exactly: docstring, ``from __future__ import annotations``,
+    ``from .src.factonio import register`` and ``__all__ = ["register"]`` (no re-export, alias or other statement)."""
     body = ast.parse(source).body
     kinds = [type(s).__name__ for s in body]
     if kinds != ["Expr", "ImportFrom", "ImportFrom", "Assign"]:
@@ -579,11 +579,15 @@ def _shim_violations(source: str) -> list[str]:
     if not (isinstance(future, ast.ImportFrom) and future.module == "__future__" and future.level == 0
             and [a.name for a in future.names] == ["annotations"]):
         found.append("second statement is not `from __future__ import annotations`")
-    if not (isinstance(shim, ast.ImportFrom) and shim.level == 1 and shim.module == "src.factonio"):
-        found.append("third statement is not `from .src.factonio import ...`")
+    if not (isinstance(shim, ast.ImportFrom) and shim.level == 1 and shim.module == "src.factonio"
+            and [(a.name, a.asname) for a in shim.names] == [("register", None)]):
+        found.append("third statement is not `from .src.factonio import register`")
     targets = [t.id for t in exports.targets if isinstance(t, ast.Name)] if isinstance(exports, ast.Assign) else []
-    if targets != ["__all__"]:
-        found.append("last statement is not `__all__ = [...]`")
+    value = exports.value if isinstance(exports, ast.Assign) else None
+    if not (targets == ["__all__"] and isinstance(value, (ast.List, ast.Tuple))
+            and [type(e).__name__ for e in value.elts] == ["Constant"]
+            and [e.value for e in value.elts if isinstance(e, ast.Constant)] == ["register"]):
+        found.append('last statement is not `__all__ = ["register"]`')
     return found
 
 
@@ -609,6 +613,18 @@ class TestRepositoryRoot(unittest.TestCase):
                     ok.replace(".src.factonio", ".commands"), ok.replace('"""d"""', "x = 1"),
                     ok.replace("annotations", "division"), ok.replace("__all__", "names")):
             self.assertTrue(_shim_violations(bad), bad)
+
+    def test_shim_scanner_rejects_extra_re_exports_and_aliases(self):
+        ok = '"""d"""\nfrom __future__ import annotations\nfrom .src.factonio import register\n__all__ = ["register"]\n'
+        for bad in (ok.replace("import register", "import PLUGIN_DIR, register"),
+                    ok.replace("import register", "import register as register"),
+                    ok.replace("import register", "import register as reg"),
+                    ok.replace("import register", "import *"),
+                    ok.replace('["register"]', '["PLUGIN_DIR", "register"]'),
+                    ok.replace('["register"]', '[]'), ok.replace('["register"]', '"register"'),
+                    ok.replace('["register"]', '[*names]'), ok.replace('["register"]', '[register]')):
+            self.assertTrue(_shim_violations(bad), bad)
+        self.assertEqual(_shim_violations(ok.replace('["register"]', '("register",)')), [])
 
 
 IO_IMPORTS = frozenset({
