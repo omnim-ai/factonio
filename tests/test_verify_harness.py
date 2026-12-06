@@ -2033,7 +2033,7 @@ class TestFacadeParity(unittest.TestCase):
     def test_architecture_template_resolves_from_the_package(self):
         from factonio import harness
 
-        expected = PLUGIN_ROOT / "templates" / "python_architecture_invariants.py"
+        expected = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates" / "python_architecture_invariants.py"
         self.assertEqual(harness._ARCHITECTURE_TEMPLATE, expected.resolve())
         self.assertTrue(harness._ARCHITECTURE_TEMPLATE.is_file())
 

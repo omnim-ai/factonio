@@ -103,7 +103,7 @@ jobs:
             exit 0
           fi
           echo "Triggered: $trigger"
-          if grep -qxF 'ARCHITECTURE.md' <<<"$changed"; then
+          if grep -qxF 'docs/ARCHITECTURE.md' <<<"$changed"; then
             echo "ARCHITECTURE.md updated alongside the change"
             exit 0
           fi
@@ -111,5 +111,5 @@ jobs:
             echo "no-arch-change label present: skipped"
             exit 0
           fi
-          echo "::error file=ARCHITECTURE.md::$trigger without updating ARCHITECTURE.md. Update its C4 Level 1/2 diagrams, tables or layer rules (see 'python3 tools/generate_arch_map.py'), or add the 'no-arch-change' label if the architecture is unchanged."
+          echo "::error file=docs/ARCHITECTURE.md::$trigger without updating docs/ARCHITECTURE.md. Update its C4 Level 1/2 diagrams, tables or layer rules (see 'python3 tools/generate_arch_map.py'), or add the 'no-arch-change' label if the architecture is unchanged."
           exit 1

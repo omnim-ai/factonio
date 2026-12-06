@@ -3,7 +3,7 @@
 - Keep changes scoped; prefer small, fail-closed contracts over complex parsers; never weaken assertions.
 - `desktop/plugin.js` is generated from `src/desktop/**`: edit `src/desktop/**` and run `bun run build:desktop`.
 - Do not edit `.factonio/harness.json` or `.factonio/verify.md` on routine changes.
-- Architecture: read `ARCHITECTURE.md` (C4 L1/L2) first; run `python3 tools/generate_arch_map.py [--focus <component> | --json]` before planning or making cross-module/layer changes (never commit `--out` files; `architecture-map*` paths are gitignored).
+- Architecture: read `docs/ARCHITECTURE.md` (C4 L1/L2) first; run `python3 tools/generate_arch_map.py [--focus <component> | --json]` before planning or making cross-module/layer changes (never commit `--out` files; `architecture-map*` paths are gitignored).
 
 ## Checks
 

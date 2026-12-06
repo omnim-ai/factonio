@@ -6,11 +6,12 @@ Validates:
 - plugin.yaml `provides_hooks` in exact parity with the hooks `src/factonio/__init__.py` registers
 - dashboard/manifest.json structure and version parity with plugin.yaml
 - All bundled skills/*/SKILL.md YAML frontmatter
-- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md,
-  ARCHITECTURE.md, docs/**/*.md and .agents/skills/*/SKILL.md: each target stays inside the repository root (symlinks
-  resolved), exists, and every `#fragment` on a `.md` target or the same file names a GitHub heading anchor
-- ARCHITECTURE.md names every Python layer in LAYER_ORDER and points to tools/generate_arch_map.py
-- Standalone reference templates (templates/*.py) exist and parse
+- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, AGENTS.md,
+  docs/**/*.md (including docs/ARCHITECTURE.md and docs/THREAT_MODEL.md) and .agents/skills/*/SKILL.md: each target
+  stays inside the repository root (symlinks resolved), exists, and every `#fragment` on a `.md` target or the same
+  file names a GitHub heading anchor
+- docs/ARCHITECTURE.md names every Python layer in LAYER_ORDER and points to tools/generate_arch_map.py
+- Standalone reference templates (src/factonio/harness/templates/*.py) exist and parse
 - Bundled skills, docs/**/*.md and live top-level docs name no retired `*_pr` tool, CLI, route, parameter or decision
 """
 
@@ -248,9 +249,7 @@ def check_markdown_links(errors: list[str]) -> None:
         REPO_ROOT / "GLOSSARY.md",
         REPO_ROOT / "CONTRIBUTING.md",
         REPO_ROOT / "SECURITY.md",
-        REPO_ROOT / "THREAT_MODEL.md",
         REPO_ROOT / "AGENTS.md",
-        REPO_ROOT / "ARCHITECTURE.md",
         *sorted((REPO_ROOT / "docs").rglob("*.md")),
         *sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md")),
     ]
@@ -266,6 +265,7 @@ def check_markdown_links(errors: list[str]) -> None:
 
 
 ARCH_MAP_TOOL = "tools/generate_arch_map.py"
+ARCHITECTURE_DOC = "docs/ARCHITECTURE.md"
 
 
 def _string_literals(value: ast.expr | None) -> list[str] | None:
@@ -292,9 +292,9 @@ def _extract_layer_order(invariants_path: Path) -> list[str] | None:
 
 def check_architecture_doc(errors: list[str]) -> None:
     """ARCHITECTURE.md must name every Python layer and point to the on-demand component map."""
-    doc = REPO_ROOT / "ARCHITECTURE.md"
+    doc = REPO_ROOT / ARCHITECTURE_DOC
     if not doc.is_file():
-        errors.append("Missing ARCHITECTURE.md")
+        errors.append(f"Missing {ARCHITECTURE_DOC}")
         return
     text = doc.read_text(encoding="utf-8")
     layers = _extract_layer_order(REPO_ROOT / "tests" / "test_architecture_invariants.py")
@@ -302,9 +302,9 @@ def check_architecture_doc(errors: list[str]) -> None:
         errors.append("Cannot read a non-empty string-literal LAYER_ORDER from tests/test_architecture_invariants.py")
     for name in layers or ():
         if name not in text:
-            errors.append(f"ARCHITECTURE.md does not name layer {name!r} from LAYER_ORDER")
+            errors.append(f"{ARCHITECTURE_DOC} does not name layer {name!r} from LAYER_ORDER")
     if ARCH_MAP_TOOL not in text:
-        errors.append(f"ARCHITECTURE.md does not reference {ARCH_MAP_TOOL}")
+        errors.append(f"{ARCHITECTURE_DOC} does not reference {ARCH_MAP_TOOL}")
 
 
 # Hard-renamed to the canonical `change` names with no alias, so prose naming one points at a dead surface.
@@ -315,7 +315,7 @@ RETIRED_CHANGE_NAME_RE = re.compile(
     r"\b(?:stack_parent_pr|stack_pr_numbers|parent_pr)\b|"
     r"`(?:pr_gate|merge_pr|publish_pr|restack_pr|close_pr)`"
 )
-CHANGE_NAME_DOCS = ("README.md", "SECURITY.md", "THREAT_MODEL.md", "AGENTS.md", "ARCHITECTURE.md",
+CHANGE_NAME_DOCS = ("README.md", "SECURITY.md", "docs/THREAT_MODEL.md", "AGENTS.md", "docs/ARCHITECTURE.md",
                     "THIRD_PARTY_NOTICES.md", ".github/pull_request_template.md")
 
 
@@ -325,8 +325,8 @@ def retired_change_name_hits(text: str) -> list[str]:
 
 
 def check_retired_change_names(errors: list[str]) -> None:
-    files = [*sorted((REPO_ROOT / "skills").rglob("*.md")), *sorted((REPO_ROOT / "docs").rglob("*.md")),
-             *(REPO_ROOT / rel for rel in CHANGE_NAME_DOCS)]
+    files = dict.fromkeys([*sorted((REPO_ROOT / "skills").rglob("*.md")), *sorted((REPO_ROOT / "docs").rglob("*.md")),
+                           *(REPO_ROOT / rel for rel in CHANGE_NAME_DOCS)])
     for path in files:
         if path.is_file():
             for hit in retired_change_name_hits(path.read_text(encoding="utf-8")):
@@ -335,19 +335,20 @@ def check_retired_change_names(errors: list[str]) -> None:
 
 
 EXPECTED_TEMPLATES = ("python_architecture_invariants.py",)
+TEMPLATES_DIR = "src/factonio/harness/templates"
 
 
 def check_templates(errors: list[str]) -> None:
     """`harness init` copies each template verbatim into other repositories, so it must exist and parse."""
     for name in EXPECTED_TEMPLATES:
-        path = REPO_ROOT / "templates" / name
+        path = REPO_ROOT / TEMPLATES_DIR / name
         if not path.is_file():
-            errors.append(f"Missing template: templates/{name}")
+            errors.append(f"Missing template: {TEMPLATES_DIR}/{name}")
             continue
         try:
             ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         except SyntaxError as exc:
-            errors.append(f"templates/{name} does not parse: {exc}")
+            errors.append(f"{TEMPLATES_DIR}/{name} does not parse: {exc}")
 
 
 def main() -> int:

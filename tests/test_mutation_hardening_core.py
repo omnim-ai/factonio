@@ -833,7 +833,7 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         self.assertIs(hooks[1]["optional"], True)
 
     def test_python_hooks_planned_baseline(self) -> None:
-        with self.assertRaisesRegex(ValueError, r"^templates/python_architecture_invariants\.py is required"):
+        with self.assertRaisesRegex(ValueError, r"^src/factonio/harness/templates/python_architecture_invariants\.py is required"):
             hp._python_hooks({}, set(), {}, None)
         sources = {"core.py": "import subprocess\n"}
         hooks, planned = hp._python_hooks({}, set(), sources, "TEMPLATE")

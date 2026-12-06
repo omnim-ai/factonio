@@ -1577,7 +1577,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
     LINK_TARGET = re.compile(r"\]\([^)\s]*\)")
 
     def _repo_docs(self) -> dict[str, str]:
-        rels = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "THREAT_MODEL.md",
+        rels = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md",
                 ".github/pull_request_template.md"]
         rels += [p.relative_to(PLUGIN_ROOT).as_posix() for p in sorted((PLUGIN_ROOT / "docs").rglob("*.md"))]
         return {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
@@ -1629,7 +1629,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
         self.assertEqual(errors, [])
         scanned = {p.relative_to(PLUGIN_ROOT).as_posix() for p in (PLUGIN_ROOT / "skills").rglob("*.md")}
         self.assertTrue({f"skills/{skill}/SKILL.md" for skill in self.CANONICAL} <= scanned)
-        self.assertTrue({"README.md", "SECURITY.md", "THREAT_MODEL.md", "AGENTS.md"} <= set(integrity.CHANGE_NAME_DOCS))
+        self.assertTrue({"README.md", "SECURITY.md", "docs/THREAT_MODEL.md", "AGENTS.md"} <= set(integrity.CHANGE_NAME_DOCS))
 
     def test_repo_docs_document_canonical_contracts_and_historical_read_compat(self):
         docs = self._repo_docs()
@@ -1814,7 +1814,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
     def test_readme_is_marketplace_markdown_with_disclosures(self):
         readme = self._read("README.md")
         self.assertLessEqual(len(readme.encode("utf-8")), 13000)
-        for doc in ("ARCHITECTURE.md", "SECURITY.md", "THREAT_MODEL.md", "AGENTS.md"):
+        for doc in ("docs/ARCHITECTURE.md", "SECURITY.md", "docs/THREAT_MODEL.md", "AGENTS.md"):
             self.assertIn(f"]({doc})", readme)
         banner, rest = readme.split("</picture>\n</p>\n", 1)
         self.assertIn("<picture>", banner)
