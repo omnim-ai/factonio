@@ -339,6 +339,7 @@ export interface SummaryHeaderView {
   view: CollapsedWorkstreamView
   mode: WorkstreamMode
   displayName: string | null
+  fallbackName: string | null
   subtitle: AttentionSubtitle | null
   canArchive: boolean
   cardCount: number
@@ -360,10 +361,12 @@ export function summaryCollapsedHeader(ws: WorkstreamSummary): SummaryHeaderView
   if (!Object.hasOwn(ws, 'created_at')) units.reverse()
   const part = { units, sharedCards: [], framing }
   const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true, completion: summaryCompletion(ws) })
+  const displayName = workstreamDisplayName(metaOf, workstream)
   return {
     workstream, view, mode,
     head: { workstream, state, name: wsName(workstream, [ws.repo]) },
-    displayName: workstreamDisplayName(metaOf, workstream),
+    displayName,
+    fallbackName: displayName ? null : barrierStr(ws.fallback_name),
     subtitle: summarySubtitle(ws),
     canArchive: summaryCanArchive(ws, workstream),
     cardCount: isCount(ws.card_count) ? ws.card_count : 0

@@ -3,7 +3,7 @@
 // breakdown (the blocking check group holds, validated head SHA), the live Merge Gate card carries CI, and popover
 // card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'
-import type { HostNode, Mounted, QueryAnswer } from './harness'
+import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
 import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, keydown, makeStorage, mountPane, must, normText, selectStage, textContent, unitByKey } from './harness'
 import { STYLES } from '../styles/styles'
 
@@ -781,6 +781,57 @@ describe('collapsed Done completion duration', () => {
     expect(rule('.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur)')).toBe(' flex-shrink: 0; ')
     // No container / media rule ever hides, clips or shrinks it.
     expect(css.match(/[^{}]*fc-sb-ws-dur[^{]*\{[^}]*\}/g)?.map(r => r.trim())).toEqual([`.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur) {${rule('.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur)')}}`, `.fc-sb-ws-dur {${rule('.fc-sb-ws-dur')}}`])
+  })
+})
+
+describe('summary header pre-PR fallback name', () => {
+  const W = 'acme-api-sidebar-framing-inline-l'
+  const TOPIC = 'Sidebar framing inline ledger'
+  const CARDS = [{ ...base, id: 'd', workstream: W, status: 'done', phase: 'define', title: `[define] ${TOPIC}`, local_target: { repo: 'acme/api' }, created_at: at(0) }]
+  // Label text, `data-human-name`, toggle tooltip and section aria-label of the single workstream.
+  function head(tree: unknown) {
+    const sec = get(tree, n => n.type === 'section', 'workstream')
+    const label = get(sec, byCls('fc-sb-ws-label'), 'label')
+    const toggle = get(sec, byAttr('data-action', 'toggle-ws'), 'toggle')
+    return { label: normText(label), human: label.props['data-human-name'], title: toggle.props['title'], aria: sec.props['aria-label'] }
+  }
+  function legacy(meta: Record<string, unknown> = {}): Mounted {
+    env.queryData = { cards: { data: { cards: CARDS, workstreams: { [W]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], ...meta } } }, isLoading: false, isError: false }, trail: { data: { decisions: [] }, isLoading: false, isError: false } }
+    return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
+  }
+  function summary(row: Record<string, unknown>, detail: QueryResult = { data: undefined, isLoading: true, isError: false }): Mounted {
+    env.queryData = {
+      workstreams: { data: { workstreams: [{ workstream: W, repo: 'acme/api', mode: 'feature', state: 'completed', card_count: 1, running_count: 0, framing: { define: 'done', design: null }, units: [], ...row }], counts: {} }, isLoading: false, isError: false },
+      'workstream-cards': () => detail,
+      trail: { data: { decisions: [] }, isLoading: false, isError: false },
+    }
+    return mountPane({ storage: makeStorage({}), focused: 'sess_demo' })
+  }
+  const setOpen = (m: Mounted, open: boolean) => {
+    if (get(m.render(), n => n.type === 'section', 'workstream').props['data-open'] !== String(open)) fire(find(m.render(), byAttr('data-action', 'toggle-ws')))
+    return m.render()
+  }
+
+  test('collapsed, loading and failed-detail summary headers match the card-backed header exactly', () => {
+    const want = { label: TOPIC, human: undefined, title: `${TOPIC} · ${W} · api`, aria: `${TOPIC} workstream, completed` }
+    for (const open of [false, true]) expect(head(setOpen(legacy(), open))).toEqual(want)
+    const row = { fallback_name: TOPIC }
+    expect(head(setOpen(summary(row), false))).toEqual(want)
+    expect(head(setOpen(summary(row), true))).toEqual(want)
+    expect(head(setOpen(summary(row, { data: undefined, isLoading: false, isError: true }), true))).toEqual(want)
+  })
+
+  test('a served display_name wins over fallback_name and alone sets data-human-name', () => {
+    const want = { label: 'Sidebar rewrite', human: 'true', title: `Sidebar rewrite · ${W} · api`, aria: 'Sidebar rewrite workstream, completed' }
+    expect(head(setOpen(summary({ display_name: 'Sidebar rewrite', fallback_name: TOPIC }), false))).toEqual(want)
+    expect(head(setOpen(legacy({ display_name: 'Sidebar rewrite' }), false))).toEqual(want)
+  })
+
+  test('omitted, null, non-string, blank or tainted fallback_name degrades to the slug label', () => {
+    const slug = { label: 'sidebar-framing-inline-l', human: undefined, title: `${W} · api`, aria: 'sidebar-framing-inline-l workstream, completed' }
+    for (const row of [{}, { fallback_name: null }, { fallback_name: 7 }, { fallback_name: '  ' }, { fallback_name: 'see holdout/x' }]) {
+      expect(head(setOpen(summary(row), false))).toEqual(slug)
+    }
   })
 })
 

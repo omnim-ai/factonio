@@ -899,6 +899,14 @@ describe('summaryCollapsedHeader', () => {
     for (const o of [{ can_archive: false }, { running_count: 1 }, { workstream: '-bad slug' }]) expect(summaryCollapsedHeader(wsum({ can_archive: true, ...o })).canArchive).toBe(false)
     expect(summaryCollapsedHeader(wsum({ can_archive: true, running_count: null })).canArchive).toBe(true)
   })
+  test('fallback_name: a barrier-clean served topic, null when omitted, invalid, tainted or a display_name is served', () => {
+    const fb = (o: Partial<WorkstreamSummary>) => { const h = summaryCollapsedHeader(wsum(o)); return [h.displayName, h.fallbackName] }
+    expect(fb({ fallback_name: 'Sidebar framing inline ledger' })).toEqual([null, 'Sidebar framing inline ledger'])
+    expect(fb({})).toEqual([null, null])
+    for (const v of [null, 7, '', '   ', 'see holdout/x']) expect(fb({ fallback_name: v as never })).toEqual([null, null])
+    expect(fb({ display_name: 'Sidebar rewrite', fallback_name: 'Sidebar framing inline ledger' })).toEqual(['Sidebar rewrite', null])
+    expect(fb({ display_name: 'see holdout/x', fallback_name: 'Sidebar framing inline ledger' })).toEqual([null, 'Sidebar framing inline ledger'])
+  })
 })
 
 describe('summaryFilterCounts / filterWorkstreamSummaries / summaryHasLiveChecks', () => {

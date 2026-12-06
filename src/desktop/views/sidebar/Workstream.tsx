@@ -468,9 +468,9 @@ interface SummarySectionArgs {
 }
 
 function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }: SummarySectionArgs) {
-  const head = InitiativeHeader({ ws: h.head, open, bodyId, view: h.view, mode: h.mode, archive: archive.trigger, displayName: h.displayName, subtitle: open ? null : h.subtitle, onToggle })
+  const head = InitiativeHeader({ ws: h.head, open, bodyId, view: h.view, mode: h.mode, archive: archive.trigger, displayName: h.displayName, fallbackName: h.fallbackName, subtitle: open ? null : h.subtitle, onToggle })
   if (archive.confirm) head.push(archive.confirm)
-  const sectionProps = wsSectionProps(h.head, h.mode, humanTurn, open, h.displayName || h.head.name.slug)
+  const sectionProps = wsSectionProps(h.head, h.mode, humanTurn, open, h.displayName || h.fallbackName || h.head.name.slug)
   return <section {...sectionProps}>{[...head, open ? body : null]}</section>
 }
 

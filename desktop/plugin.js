@@ -11713,12 +11713,14 @@ function summaryCollapsedHeader(ws) {
     units.reverse();
   const part = { units, sharedCards: [], framing };
   const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true, completion: summaryCompletion(ws) });
+  const displayName = workstreamDisplayName(metaOf, workstream);
   return {
     workstream,
     view,
     mode,
     head: { workstream, state, name: wsName(workstream, [ws.repo]) },
-    displayName: workstreamDisplayName(metaOf, workstream),
+    displayName,
+    fallbackName: displayName ? null : barrierStr(ws.fallback_name),
     subtitle: summarySubtitle(ws),
     canArchive: summaryCanArchive(ws, workstream),
     cardCount: isCount(ws.card_count) ? ws.card_count : 0
@@ -12091,7 +12093,7 @@ function topicOf(wsCards, arenas) {
   for (const a of arenas)
     if (barrierStr(a.title))
       return a.title;
-  const framing = wsCards.filter((c) => phaseRank(c) < 2).sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+  const framing = wsCards.filter((c) => phaseRank(c) < 2).sort((a, b) => (a.created_at || 0) - (b.created_at || 0) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
   for (const c of framing) {
     const t = barrierStr(stripTag(c.title));
     if (t)
@@ -17570,10 +17572,10 @@ function useSummaryTrails(ctx, workstream, detail, ui, key, poll, retryDetail) {
   return { governing, lazy: workstream ? lazy : null };
 }
 function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }) {
-  const head = InitiativeHeader({ ws: h.head, open, bodyId, view: h.view, mode: h.mode, archive: archive.trigger, displayName: h.displayName, subtitle: open ? null : h.subtitle, onToggle });
+  const head = InitiativeHeader({ ws: h.head, open, bodyId, view: h.view, mode: h.mode, archive: archive.trigger, displayName: h.displayName, fallbackName: h.fallbackName, subtitle: open ? null : h.subtitle, onToggle });
   if (archive.confirm)
     head.push(archive.confirm);
-  const sectionProps = wsSectionProps(h.head, h.mode, humanTurn, open, h.displayName || h.head.name.slug);
+  const sectionProps = wsSectionProps(h.head, h.mode, humanTurn, open, h.displayName || h.fallbackName || h.head.name.slug);
   return /* @__PURE__ */ jsx49("section", {
     ...sectionProps,
     children: [...head, open ? body : null]

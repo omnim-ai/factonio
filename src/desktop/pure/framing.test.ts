@@ -259,6 +259,15 @@ describe('workstreamFallbackTopic', () => {
     expect(topic(WS, [], [card({ id: 'u', phase: 'define', title: 'Sidebar framing inline ledger', created_at: null }), newer], [])).toBe('Sidebar framing inline ledger')
   })
 
+  test('equal created_at framing cards tie-break by id ascending (code-unit order), whatever the served order', () => {
+    const t = (id: string, title: string, created_at: number | null = 4) => card({ id, phase: 'define', title, created_at })
+    const b = t('t_b', 'Sidebar framing inline ledger b'), a = t('t_a', 'Sidebar framing inline ledger a'), upper = t('T_z', 'Sidebar framing inline ledger upper')
+    expect(topic(WS, [], [b, a], [])).toBe('Sidebar framing inline ledger a')
+    expect(topic(WS, [], [a, b], [])).toBe('Sidebar framing inline ledger a')
+    expect(topic(WS, [], [b, a, upper], [])).toBe('Sidebar framing inline ledger upper')
+    expect(topic(WS, [], [t('t_b', 'Sidebar framing inline ledger b', null), t('t_a', 'Sidebar framing inline ledger a', 0)], [])).toBe('Sidebar framing inline ledger a')
+  })
+
   test('non-truncated slugs stay: wave-5-desktop-ui, cache-miss-spike, improve-factonio-sidebar', () => {
     expect(topic('omnim-ai-factonio-wave-5-desktop-ui', ['omnim-ai/factonio'], [], ar('wave 5 desktop UI parity'))).toBeNull()
     expect(topic('cache-miss-spike', [], [], ar('Cache miss spike'))).toBeNull()
