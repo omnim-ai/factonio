@@ -203,6 +203,18 @@ describe('workstreamCompletion', () => {
       expect(workstreamCompletion(GOLD_CARDS, [land('x', ts)]).wallSeconds).toBe(1231)
     }
   })
+  test('trail ts must be a real calendar date and in-range time / offset (no Date.parse normalization)', () => {
+    const wallSince = (startIso: string, ts: string) => workstreamCompletion([{ created_at: Date.parse(startIso) / 1000 }], [land('x', ts)]).wallSeconds
+    expect(wallSince('2024-02-28T23:59:00Z', '2024-02-29T00:00:00Z')).toBe(60)
+    expect(wallSince('2026-12-31T23:58:59Z', '2026-12-31T23:59:59Z')).toBe(60)
+    expect(wallSince('2025-12-31T23:59:00Z', '2026-01-01T23:59:00+23:59')).toBe(60)
+    expect(wallSince('2025-12-31T23:59:00Z', '2025-12-31T00:01:00-23:59')).toBe(60)
+    for (const ts of ['2026-02-30T00:00:00Z', '2026-04-31T00:00:00Z', '2025-02-29T00:00:00Z', '2026-13-01T00:00:00Z', '2026-00-10T00:00:00Z', '2026-01-00T00:00:00Z',
+      '2026-01-01T24:00:00Z', '2026-01-01T00:60:00Z', '2026-01-01T00:00:60Z', '2026-01-01T00:00:00+00:60', '2026-01-01T00:00:00+24:00', '2026-01-01T00:00:00-24:00']) {
+      expect(workstreamCompletion([{ created_at: 1 }], [land('x', ts)]).wallSeconds).toBeNull()
+    }
+    expect(workstreamCompletion([{ created_at: Date.parse('2026-02-28T23:59:00Z') / 1000, completed_at: Date.parse('2026-02-28T23:59:00Z') / 1000 + 60 }], [land('x', '2026-02-30T00:00:00Z')]).wallSeconds).toBe(60)
+  })
   test('card timestamps and actives: numbers only (never bool / string / NaN / inf), positive times, non-negative actives', () => {
     for (const bad of [true, '1796572000', Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -5, null, undefined]) {
       expect(workstreamCompletion([...GOLD_CARDS, { created_at: bad, completed_at: bad, active_duration_seconds: bad }] as never, []).wallSeconds).toBe(1231)

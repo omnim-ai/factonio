@@ -93,15 +93,30 @@ export interface WorkstreamCompletion {
 
 type CompletionCard = Pick<Card, 'created_at' | 'completed_at' | 'active_duration_seconds'>
 
-const LANDING_DECISIONS = new Set(['land_change', 'merge_pr'])
 // ISO-8601 with an explicit `Z` / `±HH:MM` offset; an offset-less `ts` would parse as local time.
-const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/
+const ISO_WITH_OFFSET = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-](\d{2}):(\d{2}))$/
+
+// A real calendar date (Date.UTC normalizes Feb 30 to Mar 2, so it must round-trip).
+function isCalendarDate(y: number, m: number, d: number): boolean {
+  const at = new Date(Date.UTC(y, m - 1, d))
+  return at.getUTCFullYear() === y && at.getUTCMonth() === m - 1 && at.getUTCDate() === d
+}
+
+// The whole-ms time of an explicit-offset ISO `ts` with in-range fields (Python `fromisoformat` parity), else null.
+function landingTsMs(ts: unknown): number | null {
+  const m = typeof ts === 'string' ? ISO_WITH_OFFSET.exec(ts) : null
+  if (!m) return null
+  const [y, mo, d, h, mi, s, oh, om] = m.slice(1).map(g => Number(g ?? 0))
+  if (!isCalendarDate(y!, mo!, d!) || h! > 23 || mi! > 59 || s! > 59 || oh! > 23 || om! > 59) return null
+  return trailMs(ts)
+}
 
 // The whole-ms time of an unsuperseded merged landing row, else null.
 function mergedLandingMs(row: TrailDecision, vetoed: Set<unknown>): number | null {
   if (row.is_superseded === true || vetoed.has(row.id)) return null
-  if (!LANDING_DECISIONS.has(String(row.decision)) || row.result !== 'merged') return null
-  return typeof row.ts === 'string' && ISO_WITH_OFFSET.test(row.ts) ? trailMs(row.ts) : null
+  const landing = row.decision === 'land_change' || row.decision === 'merge_pr'
+  if (!landing || row.result !== 'merged') return null
+  return landingTsMs(row.ts)
 }
 
 function completionEndMs(cards: readonly CompletionCard[], rows: readonly TrailDecision[]): number | null {

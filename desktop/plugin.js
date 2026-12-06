@@ -3947,14 +3947,27 @@ function cardRowDurationView(card, anchorMs, nowMs) {
     title: `Active ${at(card?.active_duration_seconds)} · Wall ${at(card?.elapsed_seconds)}`
   };
 }
-var LANDING_DECISIONS = new Set(["land_change", "merge_pr"]);
-var ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+var ISO_WITH_OFFSET = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+function isCalendarDate(y, m, d) {
+  const at = new Date(Date.UTC(y, m - 1, d));
+  return at.getUTCFullYear() === y && at.getUTCMonth() === m - 1 && at.getUTCDate() === d;
+}
+function landingTsMs(ts) {
+  const m = typeof ts === "string" ? ISO_WITH_OFFSET.exec(ts) : null;
+  if (!m)
+    return null;
+  const [y, mo, d, h, mi, s, oh, om] = m.slice(1).map((g) => Number(g ?? 0));
+  if (!isCalendarDate(y, mo, d) || h > 23 || mi > 59 || s > 59 || oh > 23 || om > 59)
+    return null;
+  return trailMs(ts);
+}
 function mergedLandingMs(row, vetoed) {
   if (row.is_superseded === true || vetoed.has(row.id))
     return null;
-  if (!LANDING_DECISIONS.has(String(row.decision)) || row.result !== "merged")
+  const landing = row.decision === "land_change" || row.decision === "merge_pr";
+  if (!landing || row.result !== "merged")
     return null;
-  return typeof row.ts === "string" && ISO_WITH_OFFSET.test(row.ts) ? trailMs(row.ts) : null;
+  return landingTsMs(row.ts);
 }
 function completionEndMs(cards, rows) {
   const ends = [];
