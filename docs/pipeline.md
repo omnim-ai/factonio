@@ -1,0 +1,46 @@
+# Pipeline: Phases, Verify and the Merge Gate
+
+Scope: how a Workstream moves through Factonio's four Phases, two-stage Verify, bounded Retries, local-first publishing and the Merge Gate.
+
+**[← README](../README.md)** · [Configuration](configuration.md) · [CLI, tools and API](cli-and-tools.md) · [Compatibility](compatibility.md)
+
+Factonio runs autonomous software delivery on a dedicated headless `factonio` worker profile across four explicit Phases, with a strict **Information Barrier** during Verify to prevent confirmation bias and test overfitting:
+
+![Factonio pipeline: Define, optional Design, parallel Build, isolated Code Check and Behavior Check behind an Information Barrier, then the exact-HEAD Merge Gate](images/architecture.svg)
+
+Canonical domain terms and pipeline boundaries are enforced in `vocabulary.py` and `tests/test_architecture_invariants.py`.
+
+## The four Phases
+
+1. **Define (`factonio:define`)** explores the Repository, writes the **Specification** `spec.md` (acceptance criteria, technical plan, and a parallel Unit DAG) and the public **Acceptance Contract** `acceptance.md`, and authors hidden prose **Holdouts** (behavioral scenarios) under `holdout/`.
+2. **Design — Optional UI/UX (`factonio:design`)** runs when a Unit touches UI (`has_ui: true` or on request). By default (`design_provider: hermes`) it builds pure-Hermes HTML/CSS previews; set `design_provider: claude-design` to opt in to supervising interactive Claude Design (`/design`) through the `claude` CLI on `PATH`. With `design_approval: ask` (the default) the Orchestrator pauses after Design to present the previews and artifacts before Build; `design_approval: auto` proceeds immediately. `design_provider: off` skips the Design Phase.
+3. **Build — Parallel (`factonio:build`)** dispatches independent Specification Units as `[build]` Cards in parallel git Worktrees (reading `spec.md` and approved `design/` only — never `holdout/`), runs Repository tests, and opens Changes (GitHub pull requests or GitLab merge requests).
+4. **Verify — Isolated & Parallel (`factonio:verify-code` + `factonio:verify-behavior`)** verifies every Change in two stages:
+   - **Mechanical Verification (zero-LLM):** before any AI check runs, Factonio runs the Repository's **Harness** (Doctor, required hooks, read-only probes and Gate Loosening checks; hidden `holdout/` Holdouts are prose and never executed) and **Formal Check** on the exact `head_sha` in a throwaway worktree, plus an optional remote CI pre-gate set by `gate_verify_on_ci` (`auto`: wait for green CI only before `rigor: high` Verification Panels; `always`: wait for green CI before every AI check; `never`: local checks only, CI still enforced at the **Merge Gate**). It records a `head_sha`-pinned `mechanical_verify` receipt in the Decision Trail and spawns no AI check when it fails or is pending. A passing receipt also earns the fast path automatically (Behavior Check is skipped only when zero Holdouts exist).
+   - **AI Verification** launches two concurrent, mutually isolated checks that never repeat what Mechanical Verification already proved on that commit:
+     - **Code Check** (`[verify:code]`) inspects the Specification (`spec.md`) and `git diff` without ever seeing `holdout/`, spending its turns on Specification fidelity, semantics, blast radius and gate integrity (including `.factonio/formal/` models) instead of re-running tests, lint or type checks.
+     - **Behavior Check** (`[verify:behavior]`) runs the built artifact against the Acceptance Contract and Holdouts (`holdout/`) without reading source code or diffs, executing only the non-deterministic checks (prose, interactive, exploratory and UI/visual scenarios); it is skipped entirely when the earned fast path applies.
+
+## Retries and the Merge Gate
+
+On a rejected **Verdict**, Factonio runs bounded **Retries** (up to the Repository's `max_retries` limit; reporting only observable symptoms). Once forge CI (a `local` Repository has none) and both checks pass on the **exact live `head_sha`**, the Change lands with the Repository's `merge_method` (`squash` by default) when `merge_policy: auto`, or waits for your approval under the default `merge_policy: ask`.
+
+- **Merge Gate checks:** `factonio_change_gate` / `hermes factonio change-gate` read a Change's live HEAD SHA, mergeability, review threads and CI status on its forge, and `--stack` / `stack_change_ids` gate stacked Changes bottom-to-top. `factonio_land_change` / `hermes factonio land-change` land only at the exact verified HEAD SHA (see the [CLI reference](cli-and-tools.md#cli-subcommands-hermes-factonio-)).
+- **Forge operations:** with your existing `gh auth` / `glab auth` token Factonio reads Repository metadata, CI checks, and issues, and pushes branches, opens, closes, and merges pull / merge requests (with each Repository's `merge_method`, default `squash`) according to its `publish_policy` and `merge_policy`; on a `local` Repository it only merges verified branches into the default branch of your checkout. Both policies default to `ask`, keeping a human in the loop: a `pre_tool_call` hook blocks `factonio_land_change` / `factonio_publish_change` in the `factonio` worker profile and in unattended, YOLO or approvals-off sessions, and otherwise asks you to approve the exact call (every argument, `head_sha` included); only your approval, never a denial or timeout, authorizes that one call. Keep forge branch protection (GitHub Rulesets, GitLab protected branches) enabled too.
+- **Stacked Changes:** a Build Card can stack on a parent Change (`base_branch` / `stack_parent_change_id`); after the parent lands, `factonio_restack_change` / `hermes factonio restack-change` rebase the child Change(s) in a throwaway Worktree and report `git patch-id` Verdict continuity.
+
+## Local-first publishing (`publish_policy: ask`)
+
+`publish_policy` and `merge_policy` default to `ask` (globals `default_publish_policy` / `default_merge_policy`); Repositories that already persist an explicit `auto` keep it. With `publish_policy: auto`, Build pushes its branch and opens the Change itself. With `publish_policy: ask`, Build commits only on a local Worktree branch (no `git push`, no `gh pr create` / `glab mr create`), both checks (and `rigor="high"` Verification Panels) verify the unpublished branch at its exact `head_sha`, and nothing reaches the forge until you approve. The Orchestrator then publishes that exact verified SHA with `factonio_publish_change` (`hermes factonio publish-change`), and the normal forge CI, **Merge Gate**, and `merge_policy` flow takes over. A `local` Repository never publishes: its verified branches land directly on the default branch with `factonio_land_change` (`hermes factonio land-change`).
+
+## Verification Panels (`rigor: high`)
+
+A `rigor: "high"` Verify (per call, or a Repository's `default_rigor: high`) fans out one isolated Code Check + Behavior Check pair per model of a multi-vendor `verify_panel`, failing closed unless the panel spans >= 2 vendor families. With `gate_verify_on_ci: auto` it waits for green remote CI first. `factonio_evaluate_panel` (or `hermes factonio panel`) aggregates the lanes into a fail-closed consensus (`pass` / `reject` / `inconclusive` / `pending`; `merge_allowed` only on unanimous `pass`) with a `disagreement_summary` and aggregated findings, and logs `verify_panel_consensus` to `trail.db`. Single-provider multi-vendor routers can supply every lane (see [Configuration](configuration.md#phase-models)).
+
+## Arena (opt-in)
+
+For contested Specifications or Designs, `factonio_spawn_arena` (`hermes factonio arena spawn`) fans out isolated competing Define or Design candidates, one per vendor family (failing closed unless >= 2 vendor families), plus a dependent judge that hand-grafts the canonical artifact. `factonio_evaluate_arena` (`hermes factonio arena status`) reports read-only progress (`ready_for_synthesis`, `synthesized`).
+
+## Formal Backends
+
+`formal_spec` models run with the default `quint` backend (Quint via `npx`); the opt-in `tlc` backend runs TLA+ specs with the `tla2tools.jar` named by an absolute `$FACTONIO_TLA2TOOLS_JAR` and `java` on `PATH` (Factonio never downloads either). Both stage files in a throwaway temp dir, never write the checkout, and spawn argv lists only; a TLC trace replay that reports fewer distinct states than the trace has records is rejected, not passed. A `formal_spec` hook names the code it `covers`; when covered code changes, its `sync_commit` must be advanced only after the model check, broken-variant proof and trace replay pass, and `hermes factonio harness verify-trace` replays a formal trace against its model (Quint by default, or TLA+ with the trace config's opt-in `backend: "tlc"`).

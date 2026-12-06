@@ -1348,9 +1348,11 @@ class TestAttribution(unittest.TestCase):
         self.assertIn("pstack", ack)
         for pattern in self.PATTERNS:
             self.assertIn(pattern, ack)
-        self.assertIn("hermes factonio trail", readme)
-        self.assertIn("factonio_log_decision", readme)
-        self.assertIn("/api/plugins/factonio/trail", readme)
+        self.assertIn("](docs/cli-and-tools.md)", readme)
+        docs = readme + (PLUGIN_ROOT / "docs" / "cli-and-tools.md").read_text(encoding="utf-8")
+        self.assertIn("hermes factonio trail", docs)
+        self.assertIn("factonio_log_decision", docs)
+        self.assertIn("/api/plugins/factonio/trail", docs)
 
     def test_notices_keep_full_mit_text_and_list_wave2_patterns(self):
         notices = (PLUGIN_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
