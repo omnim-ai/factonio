@@ -452,7 +452,6 @@ def proof_failed_result(result: dict[str, Any], target: dict[str, Any], manifest
         card_id=trail["card_id"] or "",
         why=f"Harness proof failed; restored prior {HARNESS_DIR_NAME}/ state",
         evidence={
-            "repo_path": str(target["path"]),
             "proof": {
                 "errors": proof["errors"],
                 "doctor_ok": proof["doctor"]["ok"],
@@ -483,8 +482,7 @@ def written_result(result: dict[str, Any], target: dict[str, Any], manifest: dic
 
     existing = result["existing"]
     evidence: dict[str, Any] = {
-        "repo_path": str(target["path"]),
-        "files": [result["verify_md"], result["harness_json"]],
+        "files": [f"{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}", f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}"],
         "scaffolded_files": result["scaffolded_files"],
         "base_commit": manifest["base_commit"],
         "stack": manifest["stack"],

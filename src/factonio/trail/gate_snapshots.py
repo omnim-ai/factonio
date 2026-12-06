@@ -28,6 +28,7 @@ from typing import Any, Iterable, Mapping, Optional
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from ..foundation.validators import is_full_sha
 from ..foundation.vocabulary import (
+    HOST_PATH_RE,
     contains_holdout_reference,
     duration_or_none,
     forge_display_name,
@@ -66,10 +67,6 @@ _MAX_TEXT_CHARS = 500
 _SNAPSHOT_NAME_RE = re.compile(r"[0-9a-f]{64}\.json")
 _FORGE_ENUM_RE = re.compile(r"[A-Z][A-Z_]{0,39}")
 _CATEGORY_RE = re.compile(r"[a-z][a-z_]{0,39}")
-# Absolute / home-relative / Windows paths, backslashes, parent traversal and Hermes home markers.
-_HOST_PATH_RE = re.compile(
-    r"(?:^|[\s\"'=(\[:,])(?:/[\w.~-]|~/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data", re.IGNORECASE,
-)
 _ERROR_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("not_found", ("not found", "could not resolve", "http 404", "404 not found")),
     ("auth", ("http 401", "http 403", "bad credentials", "not logged", "auth login", "authentication",
@@ -115,7 +112,7 @@ def public_check_name(name: Any) -> str:
     `WITHHELD_CHECK_NAME` (the check stays listed, so counts and rows stay paired)."""
     if not is_utf8_text(name) or not name.strip() or len(name) > _MAX_NAME_CHARS or not name.isprintable():
         return WITHHELD_CHECK_NAME
-    if contains_holdout_reference(name) or _HOST_PATH_RE.search(name):
+    if contains_holdout_reference(name) or HOST_PATH_RE.search(name):
         return WITHHELD_CHECK_NAME
     return name.strip()
 

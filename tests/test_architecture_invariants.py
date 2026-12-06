@@ -986,8 +986,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "runner_contracts", "report_parser_contracts", "harness_report_gate"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
-              "pre_pr_sequential_unit_folding", "recall_and_principles", "tenant_first_cards_pagination", "trail", "trail_package",
-              "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api"),
+              "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
+              "tenant_first_cards_pagination", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api"),
     **_domain("orchestrator", "define_executable_tests", "mechanical_verify_gate", "orchestrator_and_repos",
               "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes"),
     **_domain("plugin", "plugin_registration"),
@@ -1007,6 +1007,7 @@ SINGLE_PR_TEST_RATCHET: dict[str, int] = {
     "tests/test_large_repo_scan_truncation.py": 209,
     "tests/test_merged_pr_unit_settlement.py": 223,
     "tests/test_pre_pr_sequential_unit_folding.py": 126,
+    "tests/test_publish_promote_and_trail_path_scrub.py": 205,
     "tests/test_skill_debias_behavior.py": 121,
     "tests/test_skill_debias_build_code.py": 117,
 }

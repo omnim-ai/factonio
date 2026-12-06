@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -1713,6 +1714,161 @@ class TestLocalTargetMetrics(unittest.TestCase):
             status = workstream_status(workstream="t-hand")
             self.assertIsNone(status["settings_publish_policy"])
             self.assertIn("default_publish_policy", status["settings_publish_policy_error"])
+
+
+class TestPublishPromotionAndGateKick(unittest.TestCase):
+    """A published local branch promotes to its Change on `GET /cards` (read-only overlay, fail closed), and a
+    successful `POST /publish-change` kicks a non-blocking Merge Gate refresh without changing its response."""
+
+    def _cards(self, client: Any, ws: str) -> list[dict]:
+        r = client.get(f"/api/plugins/factonio/cards?workstream={ws}")
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["cards"]
+
+    def test_promotion_fails_closed_then_promotes_every_lane_without_writing_kanban(self):
+        import hashlib
+
+        from factonio import trail
+        from tests import test_publish_promote_and_trail_path_scrub as fx
+
+        good = {"repo": fx.REPO, "branch": fx.BRANCH, "base_branch": "main", "head_sha": fx.SHA,
+                "change_id": fx.CHANGE_ID, "url": f"https://github.com/{fx.REPO}/pull/{fx.CHANGE_ID}"}
+        bad = [{"result": "refused"}, {"change_id": "42"}, {"change_id": True}, {"change_id": 0}, {"change_id": 4.2},
+               {"head_sha": fx.OTHER_SHA}, {"head_sha": "a" * 12}, {"repo": "acme/web"}, {"repo": "../x"},
+               {"branch": "feat/other"}, {"base_branch": "dev"}]
+        with isolated_hermes_home() as home:
+            fx._register(home)
+            fx._insert_verified_local_unit(home / "kanban.db")
+            mod = fx._load_plugin_api("factonio_publish_promote_matrix")
+            client = fx._client(mod)
+            superseded = trail.log_decision("publish_change", workstream=fx.WS, why="x", evidence=good, result="published")
+            trail.log_decision("note", workstream=fx.WS, why="retracted", supersedes_id=superseded["id"])
+            for over in bad:
+                ev = {k: v for k, v in {**good, **over}.items() if k != "result"}
+                trail.log_decision("publish_change", workstream=fx.WS, why="bad", evidence=ev,
+                                   result=over.get("result", "published"))
+            digest = hashlib.sha256((home / "kanban.db").read_bytes()).hexdigest()
+            with mock.patch.object(mod._repos, "kick_gate_refresh_if_due") as kick:
+                cards = self._cards(client, fx.WS)
+                self.assertEqual([(c["pr"], c["local_target"] is not None) for c in cards], [(None, True)] * 3)
+                kick.assert_called_once_with([])
+                trail.log_decision("publish_change", workstream="", why="cli", evidence=good, result="published")
+                cards = self._cards(client, fx.WS)
+            self.assertEqual({(c["pr"]["number"], c["pr"]["published"], c["change"]["change_id"]) for c in cards},
+                             {(fx.CHANGE_ID, True, fx.CHANGE_ID)})
+            self.assertTrue(all(c["local_target"]["branch"] == fx.BRANCH for c in cards))
+            self.assertEqual([(t["change_id"], t["head_sha"], t["merged"]) for t in kick.call_args.args[0]],
+                             [(fx.CHANGE_ID, fx.SHA, False)])
+            self.assertEqual(hashlib.sha256((home / "kanban.db").read_bytes()).hexdigest(), digest)
+
+    @staticmethod
+    def _insert_round(db_path: Path, tag: str, sha: str, branch: str, offset: int) -> None:
+        """A second done local Build at ``(branch, sha)`` plus passing Code / Behavior lanes stamped on that head."""
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tests import test_publish_promote_and_trail_path_scrub as fx
+
+        stamp = (f"- Repository: `{fx.REPO}`\n- Local branch target: `{branch}` (base=`main`, head=`{sha}`)\n"
+                 "- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n")
+        rows = [(f"t_{tag}_build", "build", "", {"repo": fx.REPO, "branch": branch, "base_branch": "main",
+                                                  "head_sha": sha}),
+                (f"t_{tag}_code", "verify-code", f"## Factonio Code Check Card\n{stamp}", {"verdict": "pass"}),
+                (f"t_{tag}_beh", "verify-behavior", f"## Factonio Behavior Check Card\n{stamp}", {"verdict": "pass"})]
+        base = time.time() - 1000 + offset
+        with connect_closing(db_path=db_path) as conn:
+            for i, (tid, skill, body, meta) in enumerate(rows):
+                conn.execute(
+                    "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at,"
+                    " started_at, completed_at, body) VALUES (?, ?, 'factonio', 'done', ?, ?, ?, ?, ?, ?, ?)",
+                    (tid, f"[{skill}] {branch}", fx.WS, fx.SESSION, json.dumps([f"factonio:{skill}"]), base + i,
+                     base + i, base + i + 5, body))
+                conn.execute(
+                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                    " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                    (tid, base + i, base + i + 5, json.dumps(meta)))
+                if i:
+                    conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (rows[0][0], tid))
+            conn.commit()
+
+    def test_only_the_newest_verified_round_of_a_branch_asks_to_publish(self):
+        from factonio import trail
+        from tests import test_publish_promote_and_trail_path_scrub as fx
+
+        def publish(sha: str, branch: str = fx.BRANCH, workstream: str = fx.WS) -> dict:
+            ev = {"repo": fx.REPO, "branch": branch, "base_branch": "main", "head_sha": sha, "change_id": fx.CHANGE_ID,
+                  "url": f"https://github.com/{fx.REPO}/pull/{fx.CHANGE_ID}"}
+            return trail.log_decision("publish_change", workstream=workstream, why="p", evidence=ev, result="published")
+
+        def view(client: Any) -> tuple[dict[str, Any], Any, list[tuple[str, str]]]:
+            cards = {c["id"]: c for c in self._cards(client, fx.WS)}
+            units, badge = fx._units(client)
+            return cards, badge, [(u["key"], u["badge"]) for u in units]
+
+        new = "e" * 40
+        # Newest head published by a workstream-less row (the older publish superseded): old round stays local.
+        with isolated_hermes_home() as home:
+            fx._register(home)
+            fx._insert_verified_local_unit(home / "kanban.db")
+            self._insert_round(home / "kanban.db", "r2", new, fx.BRANCH, 100)
+            client = fx._client(fx._load_plugin_api("factonio_publish_newest_round"))
+            self.assertEqual(view(client)[1:], ("Ready to publish", [(f"local:{fx.BRANCH}", "Ready to publish")]))
+            old = publish(fx.SHA)
+            trail.log_decision("note", workstream=fx.WS, why="retracted", supersedes_id=old["id"])
+            publish(new, workstream="")
+            cards, badge, units = view(client)
+            self.assertEqual({cid: (c["pr"] or {}).get("number") for cid, c in cards.items()}, {
+                "t_pub_build": None, "t_pub_code": None, "t_pub_beh": None,
+                "t_r2_build": fx.CHANGE_ID, "t_r2_code": fx.CHANGE_ID, "t_r2_beh": fx.CHANGE_ID})
+            self.assertTrue(all(c["local_target"]["head_sha"] in (fx.SHA, new) for c in cards.values()))
+            self.assertIsNone(badge)
+            self.assertEqual(units, [(f"local:{fx.BRANCH}", "Passed"), (f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed")])
+        # Reverse direction: the older head was published; the newer verified head still asks to publish.
+        with isolated_hermes_home() as home:
+            fx._register(home)
+            fx._insert_verified_local_unit(home / "kanban.db")
+            self._insert_round(home / "kanban.db", "r2", new, fx.BRANCH, 100)
+            client = fx._client(fx._load_plugin_api("factonio_publish_older_round"))
+            publish(fx.SHA)
+            cards, badge, units = view(client)
+            self.assertEqual((cards["t_pub_build"]["pr"]["number"], cards["t_r2_build"]["pr"]), (fx.CHANGE_ID, None))
+            self.assertEqual((badge, units), ("Ready to publish", [
+                (f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed"), (f"local:{fx.BRANCH}", "Ready to publish")]))
+        # Independent branches: publishing the newer branch never suppresses the older one.
+        with isolated_hermes_home() as home:
+            fx._register(home)
+            fx._insert_verified_local_unit(home / "kanban.db")
+            self._insert_round(home / "kanban.db", "r2", new, "feat/other", 100)
+            client = fx._client(fx._load_plugin_api("factonio_publish_other_branch"))
+            publish(new, branch="feat/other")
+            _, badge, units = view(client)
+            self.assertEqual((badge, units), ("Ready to publish", [
+                (f"local:{fx.BRANCH}", "Ready to publish"), (f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed")]))
+
+    def test_publish_route_kicks_gate_refresh_and_keeps_the_response(self):
+        from tests import test_publish_promote_and_trail_path_scrub as fx
+
+        with isolated_hermes_home() as home:
+            fx._register(home)
+            mod = fx._load_plugin_api("factonio_publish_route_kick")
+            client = fx._client(mod)
+            body = {"repo": fx.REPO, "branch": fx.BRANCH, "expected_head_sha": fx.SHA, "title": "t", "confirmed": True}
+            status = {"verified": True, "mode": "standard", "base_branch": "main"}
+            ok = {"ok": True, "published": True, "change_id": fx.CHANGE_ID, "head_sha": fx.SHA, "url": "u"}
+            cases = [(ok, None, 1), (ok, RuntimeError("boom"), 1), ({**ok, "change_id": "7"}, None, 0),
+                     ({**ok, "change_id": True}, None, 0), ({**ok, "published": False}, None, 0)]
+            for res, err, calls in cases:
+                with self.subTest(res=res, err=err), \
+                        mock.patch.object(mod._metrics, "local_branch_verification_status", return_value=status), \
+                        mock.patch.object(mod._repos, "publish_pr", return_value=dict(res)), \
+                        mock.patch.object(mod._repos, "kick_gate_refresh_if_due", side_effect=err) as kick:
+                    r = client.post("/api/plugins/factonio/publish-change", json=body)
+                    payload = r.json() if r.status_code == 200 else r.json()["detail"]
+                    self.assertEqual({k: payload[k] for k in res}, res)
+                    self.assertEqual(r.status_code, 200 if res["published"] else 502)
+                    self.assertEqual(kick.call_count, calls)
+                    if calls:
+                        self.assertEqual(kick.call_args.args[0], [{
+                            "forge": "github", "repo": fx.REPO, "repo_slug": "acme-api", "change_id": fx.CHANGE_ID,
+                            "head_sha": fx.SHA, "merged": False}])
 
 
 if __name__ == "__main__":

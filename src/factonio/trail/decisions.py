@@ -886,14 +886,87 @@ def merged_prs_from_trail(
     return {t: _dedupe_merged(v) for t, v in out.items()}
 
 
-# Every panel / design / merge decision the workstream summary reads: the exact `spawn_verify` /
-# `verify_panel_consensus` names, merged `land_change` (or historical read-only `merge_pr`) rows, plus a
-# case-insensitive ``design`` superset of the design approval / revision names (consumers re-filter).
+_PUBLISHED_CHANGES_SQL = (
+    "SELECT d.{ws} AS workstream, d.decision, d.evidence_json FROM decisions d "
+    "WHERE d.decision IN ('publish_change', 'publish_pr') AND d.result = 'published' "
+    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
+    "ORDER BY d.ts DESC, d.rowid DESC"
+)
+
+
+def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """``{"repo", "branch", "base_branch", "head_sha", "change_id", "url"}`` of one published ``publish_change`` (or
+    historical ``publish_pr``) row; ``None`` unless the change id is a positive int and repo / branch / head are valid.
+
+    ``base_branch`` is ``None`` when absent or invalid; ``url`` is kept only when it is the forge URL of that change."""
+    try:
+        ev = json.loads(row["evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(ev, dict):
+        return None
+    historical = row["decision"] == "publish_pr"
+    number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
+    if type(number) is not int or number < 1:
+        return None
+    try:
+        repo = validate_repo_path(ev.get("repo"))
+        branch = validate_default_branch(ev.get("branch"))
+        head = validate_full_sha(ev.get("head_sha")).lower()
+    except (TypeError, ValueError):
+        return None
+    try:
+        base: Optional[str] = validate_default_branch(ev.get("base_branch"))
+    except (TypeError, ValueError):
+        base = None
+    url = ev.get("url")
+    m = _PR_URL_RE.match(url) if isinstance(url, str) else None
+    return {"repo": repo, "branch": branch, "base_branch": base, "head_sha": head, "change_id": number,
+            "url": url if m and int(m.group(2)) == number else None}
+
+
+def published_changes_from_trail(
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None
+) -> dict[str, list[dict[str, Any]]]:
+    """``{workstream: [published entry, ...]}`` (`_published_entry`) from non-superseded ``publish_change`` /
+    historical ``publish_pr`` rows with ``result = 'published'``, newest first, one per ``(repo, branch, head_sha)``.
+
+    A row belongs to a workstream by its own ``workstream`` column or, when that is blank (a CLI publish without
+    ``--workstream``), to every requested workstream; consumers still require an exact target match. Strictly
+    read-only: an absent or unreadable `trail.db` yields ``{}``.
+    """
+    wanted = _wanted_workstreams(workstreams)
+    if not wanted:
+        return {}
+    rows = _read_rows_ro(resolve_db_path(db_path), _PUBLISHED_CHANGES_SQL, [])
+    if rows is None:
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
+    seen: dict[str, set[tuple[str, str, str]]] = {t: set() for t in wanted}
+    for row in rows:
+        entry = _published_entry(row)
+        if entry is None:
+            continue
+        row_ws = str(row["workstream"] or "").strip()
+        key = (entry["repo"].lower(), entry["branch"], entry["head_sha"])
+        for t in [row_ws] if row_ws else wanted:
+            if t in seen and key not in seen[t]:
+                seen[t].add(key)
+                out[t].append(dict(entry))
+    return out
+
+
+# Every panel / design / publish / merge decision the workstream summary reads: the exact `spawn_verify` /
+# `verify_panel_consensus` names, merged `land_change` (or historical read-only `merge_pr`) rows, published
+# `publish_change` (or historical `publish_pr`) rows, plus a case-insensitive ``design`` superset of the design
+# approval / revision names (consumers re-filter).
 # ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
     "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
-    "OR (decision IN ('land_change', 'merge_pr') AND result = 'merged') OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
+    "OR (decision IN ('land_change', 'merge_pr') AND result = 'merged') "
+    "OR (decision IN ('publish_change', 'publish_pr') AND result = 'published') "
+    "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
 )
 _GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
 

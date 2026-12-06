@@ -446,6 +446,7 @@ class TestMutationProof(unittest.TestCase):
             rows = [r for r in query_decisions(phase="harness") if r.get("result") == "proof_failed"]
             self.assertEqual(len(rows), 3)
             self.assertEqual(rows[0]["evidence"]["proof"]["failed_mutation_proofs"], ["model"])
+            self.assertEqual([r for r in rows if "repo_path" in r["evidence"]], [])
 
             dry = bootstrap_verify_harness(str(repo), hooks=[hook], dry_run=True, prove=True)
             self.assertTrue(dry["ok"])
@@ -1448,10 +1449,14 @@ class TestHarnessProof(TemplateRepoTestCase):
 
     def test_prove_failure_restores_existing_harness_bytes(self):
         from factonio import harness
+        from factonio.trail import query_decisions
 
         with isolated_hermes_home() as home:
             repo = self.template.clone(home)
-            harness.bootstrap_verify_harness(str(repo), hooks=[{"name": "gate", "kind": "static_check", "command": "exit 1"}])
+            first = harness.bootstrap_verify_harness(str(repo), hooks=[{"name": "gate", "kind": "static_check", "command": "exit 1"}])
+            ev = query_decisions(phase="harness")[0]["evidence"]  # host-path free; the tool result keeps repo_path
+            self.assertEqual(("repo_path" in first, "repo_path" in ev), (True, False))
+            self.assertEqual(ev["files"], [".factonio/verify.md", ".factonio/harness.json"])
             (repo / ".factonio" / "notes.txt").write_text("keep\n", encoding="utf-8")
             before = {n: (repo / ".factonio" / n).read_bytes() for n in ("verify.md", "harness.json")}
             res = harness.bootstrap_verify_harness(str(repo), force=True, prove=True)

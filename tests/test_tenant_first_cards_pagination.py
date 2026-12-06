@@ -540,6 +540,39 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         current = self._ws(rnd("a" * 40, 1), {"merged_prs": [landed]})
         self.assertEqual((current["human_turn"], current["human_badge"]), (True, "Ready to publish"))
 
+    def test_only_the_newest_round_of_a_local_branch_asks_to_publish(self):
+        def rnd(sha: str, at: int, branch: str = "feat/kept", repo: str = "acme/api", pr: Any = None,
+                **build: Any) -> list[dict[str, Any]]:
+            t = {"repo": repo, "branch": branch, "head_sha": sha, "base_branch": "main"}
+            return [_wire(f"b{sha[0]}{branch[-1]}", "build", at=at, local_target=t, pr=pr, **build),
+                    _wire(f"c{sha[0]}{branch[-1]}", "verify-code", at=at + 1, local_target=t, pr=pr, verdict="pass"),
+                    _wire(f"h{sha[0]}{branch[-1]}", "verify-behavior", at=at + 2, local_target=t, pr=pr,
+                          verdict="pass")]
+
+        def view(cards: list[dict[str, Any]]) -> tuple[Any, ...]:
+            ws = self._ws(cards)
+            return ws["human_badge"], ws["state"], [(u["key"], u["badge"], u["is_complete"]) for u in ws["units"]]
+
+        old, new, published = "a" * 40, "e" * 40, {**_pr(8), "published": True}
+        # The newer head was published as Change #8: the obsolete older local round never asks to publish.
+        self.assertEqual(view(rnd(old, 1) + rnd(new, 4, pr=published)), (None, "completed", [
+            ("local:feat/kept", "Passed", True), ("pr:acme/api#8", "Passed", True)]))
+        self.assertEqual(view(rnd(old, 1) + rnd(new, 4, repo="ACME/API", pr=published))[0], None)
+        # A newer, unverified head on the branch supersedes the older verified round too.
+        running = _wire("bn", "build", at=9, status="running", local_target=rnd(new, 4)[0]["local_target"])
+        self.assertEqual(view(rnd(old, 1) + [running])[0], None)
+        # Reverse direction: the older head was published; the newer verified head is the one to publish.
+        self.assertEqual(view(rnd(old, 1, pr=published) + rnd(new, 4)), ("Ready to publish", "completed", [
+            ("pr:acme/api#8", "Passed", True), ("local:feat/kept", "Ready to publish", False)]))
+        # Independent branches and repos never suppress each other.
+        for other in (rnd(new, 4, branch="feat/other", pr=published), rnd(new, 4, repo="acme/web", pr=published)):
+            with self.subTest(other=other[0]["local_target"]):
+                badge, _, units = view(rnd(old, 1) + other)
+                self.assertEqual((badge, units[0]), ("Ready to publish", ("local:feat/kept", "Ready to publish", False)))
+        # A newer verify lane (not a Build) on the same branch never supersedes the Build.
+        lane = _wire("lx", "verify-code", at=9, verdict="pass", local_target=rnd(new, 4)[0]["local_target"])
+        self.assertEqual(view(rnd(old, 1) + [lane])[0], "Ready to publish")
+
     def test_late_rejection_settles_only_with_its_landed_local_round(self):
         def rnd(sha: str, at: int, code: str = "pass") -> list[dict[str, Any]]:
             t = {"repo": "group/sub/app", "branch": "feat/kept", "head_sha": sha, "base_branch": "main"}
