@@ -112,6 +112,32 @@ class TestCountersignCore(unittest.TestCase):
         self.assertTrue(cs.countersign_covers(local, **{**target, "change_id": "feat/x"}))
         self.assertFalse(cs.countersign_covers(local, **{**target, "change_id": "feat/y"}))
 
+    def test_covers_identically_before_and_after_public_governing_projection(self):
+        from factonio import trail
+        from factonio.metrics.workstream_summary import public_governing_row
+        from factonio.trail import countersign as cs
+
+        target = {"repo": "acme/sample", "change_id": 7, "head_sha": _HEAD, "failing_card_ids": ["t_va", "t_vb"],
+                  "panel_id": None}
+        with isolated_hermes_home():
+            stored = self._countersign()
+            found = cs.find_countersigns("acme/sample", 7)
+            governing = trail.governing_decisions_from_trail(["ws-1"])["ws-1"]
+            assert found is not None and governing is not None
+            raw = next(r for r in governing if r["id"] == stored["id"])
+            self.assertEqual([r["id"] for r in found], [stored["id"]])
+            public = public_governing_row(raw)
+            self.assertNotIn("schema_version", public["evidence"])
+            for row in (found[0], raw, public):
+                with self.subTest(row=row is public):
+                    self.assertTrue(cs.countersign_covers(row, **target))
+                    self.assertFalse(cs.countersign_covers(row, **{**target, "head_sha": "b" * 40}))
+            for version in (2, 0, None, True, "1", 1.0):
+                with self.subTest(schema_version=version):
+                    for row in (raw, public):
+                        bad = {**row, "evidence": {**row["evidence"], "schema_version": version}}
+                        self.assertFalse(cs.countersign_covers(bad, **target))
+
     def test_find_is_read_only_target_filtered_and_fails_closed(self):
         from factonio import trail
         from factonio.trail import countersign as cs

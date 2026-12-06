@@ -152,6 +152,15 @@ def _failing_set(failing_card_ids: Iterable[Any], panel_id: Any) -> Optional[tup
     return (set(cards), panel_id) if cards or panel_id is not None else None
 
 
+def _supported_schema(ev: Mapping[str, Any]) -> bool:
+    """Stored evidence carries exact ``int`` `COUNTERSIGN_SCHEMA_VERSION`; the public governing-row projection
+    (``public_governing_row``) drops the key, so absence is accepted but any explicit other value is not."""
+    if "schema_version" not in ev:
+        return True
+    version = ev["schema_version"]
+    return type(version) is int and version == COUNTERSIGN_SCHEMA_VERSION
+
+
 def countersign_covers(
     countersign: Mapping[str, Any],
     *,
@@ -161,8 +170,8 @@ def countersign_covers(
     failing_card_ids: Iterable[Any],
     panel_id: Any,
 ) -> bool:
-    """Whether one enriched ``countersign_rejection`` trail row (`find_countersigns`, or a governing-trail row)
-    covers a target's current failing set. Pure and fail-closed:
+    """Whether one enriched ``countersign_rejection`` trail row (`find_countersigns`, a governing-trail row or its
+    `public_governing_row` projection) covers a target's current failing set. Pure and fail-closed:
 
     the row is an unsuperseded ``countersigned`` row by ``cli`` / ``human``; its evidence names the same repo
     (case-insensitive) and Change id, the same full ``head_sha``, a card-id superset of ``failing_card_ids`` and,
@@ -172,7 +181,7 @@ def countersign_covers(
         return False
     ev = countersign.get("evidence")
     failing = _failing_set(failing_card_ids, panel_id)
-    if not isinstance(ev, Mapping) or failing is None or ev.get("schema_version") != COUNTERSIGN_SCHEMA_VERSION:
+    if not isinstance(ev, Mapping) or failing is None or not _supported_schema(ev):
         return False
     named = ev.get("verify_card_ids")
     if not isinstance(named, list) or not is_full_sha(ev.get("head_sha")) or not is_full_sha(head_sha):
