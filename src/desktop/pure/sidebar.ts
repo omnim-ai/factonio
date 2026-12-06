@@ -467,7 +467,7 @@ export interface CollapsedStatus {
 
 /** One progress-bar segment: a spawned unit's tone, or a neutral planned-but-unspawned track. */
 export interface CollapsedSegment {
-  tone: StageTone | 'unspawned'
+  tone: StageTone | 'muted' | 'unspawned'
   label: string
 }
 
@@ -515,8 +515,8 @@ export function validPlannedUnits(wsMeta: unknown, mode: unknown): number | null
   return isPlannedCount(v) ? v : null
 }
 
-/** A unit's progress segment tone: its badge tone, `info` running reads blue, anything else waits. */
-export const unitSegmentTone = (unit: Pick<Unit, 'tone'>): StageTone => own(GIT_TONE, unit.tone) ?? 'wait'
+/** A unit's progress segment tone: its badge tone, `info` running reads blue, Countersigned `muted` reads settled, anything else waits. */
+export const unitSegmentTone = (unit: Pick<Unit, 'tone'>): StageTone | 'muted' => unit.tone === 'muted' ? 'muted' : own(GIT_TONE, unit.tone) ?? 'wait'
 
 const collapsed = (text: CollapsedStatusText, tone: StageTone): CollapsedStatus => ({ text, tone, running: tone === 'run' })
 

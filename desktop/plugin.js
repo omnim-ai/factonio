@@ -764,6 +764,8 @@ select.fc-input { padding: 0 22px 0 8px; }
   --fc-sb-run: var(--ui-info, var(--ui-accent));
   --fc-sb-run-text: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary));
   --fc-sb-seg-track: color-mix(in srgb, var(--ui-text-primary) 16%, transparent);
+  --fc-sb-settled: color-mix(in srgb, var(--fc-sb-warn) 44%, var(--ui-text-secondary));
+  --fc-sb-settled-text: color-mix(in srgb, var(--fc-sb-warn) 38%, var(--ui-text-primary));
   --fc-mtx-dim: 0.24;
   container: fc-sb / inline-size;
   position: relative; height: 100%; min-width: 0; display: flex; flex-direction: column;
@@ -814,6 +816,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-badge[data-tone="info"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary)); }
 .fc-sb-badge[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: var(--fc-sb-run-text); }
 .fc-sb-badge[data-tone="wait"] { background: color-mix(in srgb, var(--ui-text-tertiary) 13%, transparent); color: var(--ui-text-secondary); }
+.fc-sb-badge[data-tone="muted"] { background: color-mix(in srgb, var(--fc-sb-warn) 9%, var(--ui-row-active-background)); color: var(--fc-sb-settled-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fc-sb-warn) 26%, var(--ui-stroke-secondary)); }
 .fc-sb-ws-head { display: flex; align-items: flex-start; gap: 4px; min-width: 0; padding: 4px 8px 2px 4px; }
 .fc-sb-ws[data-open="false"] > .fc-sb-ws-head { padding-bottom: 5px; }
 .fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 5px; min-height: 26px; padding: 3px 4px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
@@ -829,6 +832,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ws-segs { flex: none; display: inline-flex; align-items: center; gap: 2px; }
 .fc-sb-ws-seg { flex: none; width: 12px; height: 4px; border-radius: 2px; background: var(--fc-sb-seg-track); }
 .fc-sb-ws-seg[data-tone="ok"], .fc-sb-ws-seg[data-tone="bad"], .fc-sb-ws-seg[data-tone="warn"], .fc-sb-ws-seg[data-tone="run"] { background: var(--fc-tone); }
+.fc-sb-ws-seg[data-tone="muted"] { background: var(--fc-sb-settled); }
 .fc-sb-ws-seg[data-tone="wait"] { background: color-mix(in srgb, var(--ui-text-tertiary) 45%, transparent); }
 .fc-sb-ws-bar-cont { flex: none; display: flex; width: 48px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--fc-sb-seg-track); }
 .fc-sb-ws-bar-fill { height: 100%; background: var(--ui-success); }
@@ -1492,7 +1496,8 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb [data-tone="bad"] { --fc-tone: var(--dt-destructive); }
 .fc-sb [data-tone="warn"] { --fc-tone: var(--fc-sb-warn); }
 .fc-sb [data-tone="run"] { --fc-tone: var(--fc-sb-run); }
-.fc-sb [data-tone="wait"], .fc-sb [data-tone="muted"] { --fc-tone: var(--ui-text-tertiary); }
+.fc-sb [data-tone="wait"] { --fc-tone: var(--ui-text-tertiary); }
+.fc-sb [data-tone="muted"] { --fc-tone: var(--fc-sb-settled); }
 /* The running cue: a 3x3 micro-LED Raster Scan lit row by row in a serpentine order (1 2 3 6 5 4 7 8 9). */
 .fc-mtx { display: inline-grid; grid-template-columns: repeat(3, 2.2px); grid-template-rows: repeat(3, 2.2px); gap: 1.3px; width: 9.2px; height: 9.2px; flex: none; color: var(--fc-tone, var(--fc-sb-run)); }
 .fc-mtx > i { display: block; width: 2.2px; height: 2.2px; border-radius: 0.65px; background: currentColor; animation: fc-mtx-scan 1.62s ease-out infinite; }
@@ -11659,7 +11664,7 @@ function validPlannedUnits(wsMeta, mode) {
   const v = fieldOf(wsMeta, "planned_units");
   return isPlannedCount(v) ? v : null;
 }
-var unitSegmentTone = (unit) => own2(GIT_TONE, unit.tone) ?? "wait";
+var unitSegmentTone = (unit) => unit.tone === "muted" ? "muted" : own2(GIT_TONE, unit.tone) ?? "wait";
 var collapsed = (text, tone) => ({ text, tone, running: tone === "run" });
 function humanTurnStatus(i) {
   return i.humanBadge?.text || i.part.framing.design === "awaiting" ? collapsed("Needs you", "warn") : null;
