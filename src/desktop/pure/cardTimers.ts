@@ -126,51 +126,71 @@ function mergedLandingMs(row: TrailDecision, vetoed: Set<unknown>): number | nul
   return landingTsMs(row.ts)
 }
 
-// Every finite double is an integer multiple of 2^-1074, so `x * 2^1074` is an exact bigint: wall and active arithmetic
-// stay exact over the whole finite domain (parity with the Python `Fraction` path), never rounding or overflowing.
-const EXACT_BITS = 1074n
-const MS_UNIT = 1000n << EXACT_BITS
-
-// `x * 2^1074` exactly for a finite `x >= 0`: whole part, then the fraction (a multiple of 2^-1074) in two exact halves.
-function exactScaled(x: number): bigint {
-  const whole = Math.floor(x)
-  const hi = (x - whole) * 2 ** 1023
-  const mid = Math.floor(hi)
-  return (BigInt(whole) << EXACT_BITS) + (BigInt(mid) << 51n) + BigInt((hi - mid) * 2 ** 51)
+// An exact decimal `n * 10^e`. `String(x)` is the shortest round-trip decimal of a double, the same digits as Python's
+// `str(x)` and JSON, so wall and active arithmetic match the backend's `Fraction(str(x))` exactly (`0.3 + 0.7` is 1).
+interface Decimal {
+  readonly n: bigint
+  readonly e: number
 }
 
-const maxOrNull = (a: bigint | null, b: bigint): bigint => (a === null || b > a ? b : a)
+const DECIMAL = /(\d+)(?:\.(\d+))?(?:e([+-]\d+))?/
 
-// The latest end candidate in exact `ms * 2^1074` units: card `completed_at` seconds or a landing's whole ms.
-function latestEndUnits(cards: readonly CompletionCard[], rows: readonly TrailDecision[]): bigint | null {
-  let end: bigint | null = null
+// The exact decimal of a finite `x >= 0` (callers validate it first).
+function decimalOf(x: number): Decimal {
+  const [, whole, frac = '', exp] = DECIMAL.exec(String(x)) as RegExpExecArray
+  return { n: BigInt(whole + frac), e: Number(exp ?? 0) - frac.length }
+}
+
+// `d` as a bigint count of `10^e` units, for `e <= d.e`.
+const scaledTo = (d: Decimal, e: number): bigint => d.n * 10n ** BigInt(d.e - e)
+
+function add(a: Decimal, b: Decimal): Decimal {
+  const e = Math.min(a.e, b.e)
+  return { n: scaledTo(a, e) + scaledTo(b, e), e }
+}
+
+const negate = (d: Decimal): Decimal => ({ n: -d.n, e: d.e })
+
+// floor(d), exact (bigint division truncates, so a negative `d` is clamped by its callers).
+function floorWhole(d: Decimal): bigint {
+  const e = Math.min(d.e, 0)
+  return scaledTo(d, e) / 10n ** BigInt(-e)
+}
+
+// Every end candidate in seconds: card `completed_at` values and landings' whole ms.
+function endCandidates(cards: readonly CompletionCard[], rows: readonly TrailDecision[]): Decimal[] {
+  const ends: Decimal[] = []
   for (const c of cards) {
     const done = positiveTs(c.completed_at)
-    if (done !== null) end = maxOrNull(end, exactScaled(done) * 1000n)
+    if (done !== null) ends.push(decimalOf(done))
   }
   const vetoed = supersededIds(rows)
   for (const row of rows) {
     const ms = mergedLandingMs(row, vetoed)
-    if (ms !== null) end = maxOrNull(end, BigInt(ms) << EXACT_BITS)
+    if (ms !== null) ends.push({ n: BigInt(ms), e: -3 })
   }
-  return end
+  return ends
 }
 
-// floor(max(0, end_ms - start_ms) / 1000) per the spec, exact; null without an end.
-function wallSecondsBetween(startSec: number, endUnits: bigint | null): number | null {
-  if (endUnits === null) return null
-  const span = endUnits - exactScaled(startSec) * 1000n
-  return span > 0n ? Number(span / MS_UNIT) : 0
+// floor(max(0, end_ms - start_ms) / 1000) per the spec, exact (floor is monotone, so the latest end wins); null without
+// an end. The span never exceeds the largest finite number.
+function wallSecondsBetween(startSec: number, ends: readonly Decimal[]): number | null {
+  const start = negate(decimalOf(startSec))
+  return ends.length === 0 ? null : ends.reduce((wall, end) => Math.max(wall, Number(floorWhole(add(end, start)))), 0)
 }
+
+const MAX_WHOLE = BigInt(Number.MAX_VALUE)
 
 // floor of the exact sum, or null when no card qualifies or it exceeds the largest finite number.
 function completionActiveSeconds(cards: readonly CompletionCard[]): number | null {
-  let sum: bigint | null = null
+  let sum: Decimal | null = null
   for (const c of cards) {
     const active = durationOrNull(c.active_duration_seconds)
-    if (active !== null) sum = (sum ?? 0n) + exactScaled(active)
+    if (active !== null) sum = add(sum ?? { n: 0n, e: 0 }, decimalOf(active))
   }
-  return sum === null ? null : durationOrNull(Number(sum >> EXACT_BITS))
+  if (sum === null) return null
+  const whole = floorWhole(sum)
+  return whole > MAX_WHOLE ? null : Number(whole)
 }
 
 /** The measurement contract (spec `completion duration`): wall = floor((latest card `completed_at` or unsuperseded
@@ -181,7 +201,7 @@ export function workstreamCompletion(cards: readonly CompletionCard[], rows: rea
     const created = positiveTs(c.created_at)
     if (created !== null) start = Math.min(start ?? created, created)
   }
-  const wallSeconds = start === null || rows === null ? null : wallSecondsBetween(start, latestEndUnits(cards, rows))
+  const wallSeconds = start === null || rows === null ? null : wallSecondsBetween(start, endCandidates(cards, rows))
   return { wallSeconds, activeSeconds: completionActiveSeconds(cards) }
 }
 

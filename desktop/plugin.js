@@ -3977,44 +3977,52 @@ function mergedLandingMs(row, vetoed) {
     return null;
   return landingTsMs(row.ts);
 }
-var EXACT_BITS = 1074n;
-var MS_UNIT = 1000n << EXACT_BITS;
-function exactScaled(x) {
-  const whole = Math.floor(x);
-  const hi = (x - whole) * 2 ** 1023;
-  const mid = Math.floor(hi);
-  return (BigInt(whole) << EXACT_BITS) + (BigInt(mid) << 51n) + BigInt((hi - mid) * 2 ** 51);
+var DECIMAL = /(\d+)(?:\.(\d+))?(?:e([+-]\d+))?/;
+function decimalOf(x) {
+  const [, whole, frac = "", exp] = DECIMAL.exec(String(x));
+  return { n: BigInt(whole + frac), e: Number(exp ?? 0) - frac.length };
 }
-var maxOrNull = (a, b) => a === null || b > a ? b : a;
-function latestEndUnits(cards, rows) {
-  let end = null;
+var scaledTo = (d, e) => d.n * 10n ** BigInt(d.e - e);
+function add(a, b) {
+  const e = Math.min(a.e, b.e);
+  return { n: scaledTo(a, e) + scaledTo(b, e), e };
+}
+var negate = (d) => ({ n: -d.n, e: d.e });
+function floorWhole(d) {
+  const e = Math.min(d.e, 0);
+  return scaledTo(d, e) / 10n ** BigInt(-e);
+}
+function endCandidates(cards, rows) {
+  const ends = [];
   for (const c of cards) {
     const done = positiveTs(c.completed_at);
     if (done !== null)
-      end = maxOrNull(end, exactScaled(done) * 1000n);
+      ends.push(decimalOf(done));
   }
   const vetoed = supersededIds(rows);
   for (const row of rows) {
     const ms = mergedLandingMs(row, vetoed);
     if (ms !== null)
-      end = maxOrNull(end, BigInt(ms) << EXACT_BITS);
+      ends.push({ n: BigInt(ms), e: -3 });
   }
-  return end;
+  return ends;
 }
-function wallSecondsBetween(startSec, endUnits) {
-  if (endUnits === null)
-    return null;
-  const span = endUnits - exactScaled(startSec) * 1000n;
-  return span > 0n ? Number(span / MS_UNIT) : 0;
+function wallSecondsBetween(startSec, ends) {
+  const start = negate(decimalOf(startSec));
+  return ends.length === 0 ? null : ends.reduce((wall, end) => Math.max(wall, Number(floorWhole(add(end, start)))), 0);
 }
+var MAX_WHOLE = BigInt(Number.MAX_VALUE);
 function completionActiveSeconds(cards) {
   let sum = null;
   for (const c of cards) {
     const active = durationOrNull(c.active_duration_seconds);
     if (active !== null)
-      sum = (sum ?? 0n) + exactScaled(active);
+      sum = add(sum ?? { n: 0n, e: 0 }, decimalOf(active));
   }
-  return sum === null ? null : durationOrNull(Number(sum >> EXACT_BITS));
+  if (sum === null)
+    return null;
+  const whole = floorWhole(sum);
+  return whole > MAX_WHOLE ? null : Number(whole);
 }
 function workstreamCompletion(cards, rows) {
   let start = null;
@@ -4023,7 +4031,7 @@ function workstreamCompletion(cards, rows) {
     if (created !== null)
       start = Math.min(start ?? created, created);
   }
-  const wallSeconds = start === null || rows === null ? null : wallSecondsBetween(start, latestEndUnits(cards, rows));
+  const wallSeconds = start === null || rows === null ? null : wallSecondsBetween(start, endCandidates(cards, rows));
   return { wallSeconds, activeSeconds: completionActiveSeconds(cards) };
 }
 function summaryCompletion(ws) {

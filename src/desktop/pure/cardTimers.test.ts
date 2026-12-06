@@ -242,14 +242,15 @@ describe('workstreamCompletion', () => {
     expect(workstreamCompletion([{ created_at: 1e306, completed_at: 1e306 }], GOLD_ROWS).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 1, completed_at: 1e306 }], []).wallSeconds).toBe(Math.floor(1e306 - 1))
     expect(workstreamCompletion([{ created_at: 1, completed_at: Number.MAX_VALUE }], GOLD_ROWS).wallSeconds).toBe(Number.MAX_VALUE)
-    expect(workstreamCompletion([{ created_at: 1e306, completed_at: 1e306 + 1e292 }], []).wallSeconds).toBe(1e306 + 1e292 - 1e306)
+    // 1e306 + 1e292 prints as 1.00000000000001e+306, exactly 1e292 above 1e306.
+    expect(workstreamCompletion([{ created_at: 1e306, completed_at: 1e306 + 1e292 }], []).wallSeconds).toBe(1e292)
     expect(workstreamCompletion([{ created_at: 1e306, completed_at: 5 }], GOLD_ROWS).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 1e306 }], GOLD_ROWS).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 1e306 }, { completed_at: -1 }], [land('x', '9999-12-31T23:59:59Z')]).wallSeconds).toBe(0)
   })
-  test('wall is exact over the doubles (parity with Python `Fraction`), never rounded by float scaling', () => {
-    // The doubles 1.4 and 0.4 differ by just under 1s exactly, though 1.4 * 1000 - 0.4 * 1000 rounds to 1000.
-    expect(workstreamCompletion([{ created_at: 0.4, completed_at: 1.4 }], []).wallSeconds).toBe(0)
+  test('wall is exact over the printed decimals (parity with Python `Fraction(str(x))`), never rounded by float scaling', () => {
+    expect(workstreamCompletion([{ created_at: 0.4, completed_at: 1.4 }], []).wallSeconds).toBe(1)
+    expect(workstreamCompletion([{ created_at: 0.3, completed_at: 1.2999 }], []).wallSeconds).toBe(0)
     expect(workstreamCompletion([...GOLD_CARDS].reverse(), []).wallSeconds).toBe(1231)
     // 1e14 * 1000 exceeds 2^53: float ms scaling rounds this exact 1s interval to 992ms.
     expect(workstreamCompletion([{ created_at: 100000000000000, completed_at: 100000000000001 }], []).wallSeconds).toBe(1)
@@ -259,6 +260,8 @@ describe('workstreamCompletion', () => {
     expect(workstreamCompletion([{ created_at: 0.25, completed_at: 1.24 }], []).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 5e-324, completed_at: 1 }], []).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 5e-324, completed_at: 1 + 2 ** -52 }], []).wallSeconds).toBe(1)
+    expect(workstreamCompletion([{ created_at: 1e-7, completed_at: 1e21 }], []).wallSeconds).toBe(1e21 - 1)
+    expect(workstreamCompletion([{ created_at: 1.5e-7, completed_at: 2.5e21 }, { created_at: 2e21 }], []).wallSeconds).toBe(2.5e21)
   })
   test('a fractional card start against a whole-ms landing compares exactly', () => {
     const at100 = (ts: string, created_at = 100.5) => workstreamCompletion([{ created_at }], [land('x', `1970-01-01T00:${ts}Z`)]).wallSeconds
@@ -267,9 +270,9 @@ describe('workstreamCompletion', () => {
     expect(at100('01:40.499')).toBe(0)
     expect(at100('01:42.499')).toBe(1)
     expect(at100('01:42.500')).toBe(2)
-    // The double 100.2 is just above 100.2, so a landing at 101.200 is just under 1s later; 100.1 is just below.
-    expect(at100('01:41.200', 100.2)).toBe(0)
-    expect(at100('01:41.201', 100.2)).toBe(1)
+    // 100.2 is the decimal 100.2 (not its binary double), so a landing at 101.200 is exactly 1s later.
+    expect(at100('01:41.199', 100.2)).toBe(0)
+    expect(at100('01:41.200', 100.2)).toBe(1)
     expect(at100('01:41.099', 100.1)).toBe(0)
     expect(at100('01:41.100', 100.1)).toBe(1)
     expect(at100('01:41.100', 100.125)).toBe(0)
@@ -287,13 +290,24 @@ describe('workstreamCompletion', () => {
     expect(JSON.stringify(completionDuration(done, workstreamCompletion([{ created_at: 1, completed_at: 1e306 }], [])))).not.toMatch(/NaN|Infinity/)
   })
   test('an overflowing active sum reads null, never Infinity', () => {
+    // 15-digit chunks print exactly, so these actives sum to exactly the largest finite whole number.
+    const digits = BigInt(Number.MAX_VALUE).toString()
+    const chunks = digits.match(/.{1,15}/g) ?? []
+    const maxParts = chunks.map((c, i) => ({ active_duration_seconds: Number(`${c}e${digits.length - 15 * i - c.length}`) }))
+    expect(workstreamCompletion(maxParts, []).activeSeconds).toBe(Number.MAX_VALUE)
+    expect(workstreamCompletion([...maxParts, { active_duration_seconds: 1 }], []).activeSeconds).toBeNull()
     expect(workstreamCompletion([{ active_duration_seconds: 1e308 }, { active_duration_seconds: 1e308 }], []).activeSeconds).toBeNull()
     expect(workstreamCompletion([{ active_duration_seconds: 1e308 }, { active_duration_seconds: 5 }], []).activeSeconds).toBe(1e308)
     expect(workstreamCompletion([{ active_duration_seconds: Number.MAX_VALUE }], []).activeSeconds).toBe(Number.MAX_VALUE)
   })
-  test('the active sum is floored exactly (parity with Python `Fraction`), not as a rounded float sum', () => {
+  test('the active sum is floored exactly (parity with Python `Fraction(str(x))`), not as a rounded float sum', () => {
     const active = (...xs: number[]) => workstreamCompletion(xs.map(a => ({ active_duration_seconds: a })), []).activeSeconds
-    expect(active(0.7, 0.1, 0.2)).toBe(0)
+    expect(active(0.7, 0.1, 0.2)).toBe(1)
+    expect(active(0.3, 0.7)).toBe(1)
+    expect(active(50.9, 0.1)).toBe(51)
+    expect(active(0.1, 0.2, 0.7)).toBe(1)
+    expect(active(0.3, 0.6999)).toBe(0)
+    expect(active(1e21, 0.5)).toBe(1e21)
     expect(active(1 - 2 ** -53, 2 ** -54)).toBe(0)
     expect(active(0.25, 0.75)).toBe(1)
     expect(active(0.5, 2.5, 5e-324)).toBe(3)
