@@ -593,7 +593,7 @@ function decisionCodeError(decision: unknown) {
 }
 
 function workstreamSlugError(workstream: string) {
-  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes('..')) ? 'Workstream must be a tenant slug (letters, digits, . _ -).' : null
+  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes('..')) ? 'Workstream must be a Workstream slug (letters, digits, . _ -).' : null
 }
 
 // Optional evidence must be a JSON object of at most 16 KiB; empty text is valid.
