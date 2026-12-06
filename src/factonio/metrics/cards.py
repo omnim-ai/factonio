@@ -698,7 +698,7 @@ def session_workstreams(
     """Workstream-first collapsed summaries of every live workstream of chat ``session_id`` (`GET /workstreams`).
 
     ``{session_id, workstreams: [...], counts: {all, active, attention, done, unresolved_attention, total_cards}}``,
-    ordered ``attention -> active -> completed`` then newest activity: never ``cards``, never
+    ordered newest Workstream first by creation time: never ``cards``, never
     ``mechanical_verifications``, never ``report_path``. A blank / missing ``session_id`` fails closed to the
     empty payload; `kanban.db` is opened at most once and a missing or unreadable one reads as empty.
     """

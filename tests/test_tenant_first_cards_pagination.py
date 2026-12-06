@@ -339,7 +339,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((ws["state"], ws["mode"], ws["planned_units"], ws["closed"], ws["card_count"]),
                          ("completed", "feature", 2, True, 5))
         self.assertEqual([(u["key"], u["state"], u["badge"], u["merged"], u["is_complete"]) for u in ws["units"]],
-                         [("pr:acme/api#7", "merged", "Merged", True, True), ("pr:acme/api#8", "merged", "Merged",
+                         [("pr:acme/api#8", "merged", "Merged", True, True), ("pr:acme/api#7", "merged", "Merged",
                                                                              True, True)])
         self.assertEqual(set(ws["units"][0]), {"key", "kind", "title", "state", "badge", "tone", "merged",
                                                "is_complete"})
@@ -358,7 +358,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((ws["state"], ws["human_badge"], ws["human_turn"]), ("attention", "Needs reply", True))
         merged = self._ws([blocked | {"pr": _pr(3)}, _wire("b1", "build", at=1, pr=_pr(3))], {"merged_prs": [{"number": 3}]})
         self.assertEqual((merged["human_badge"], merged["human_turn"]), (None, False), "a merged unit is settled")
-        self.assertEqual([u["badge"] for u in ws["units"]], ["Rejected", "Needs reply"])
+        self.assertEqual([u["badge"] for u in ws["units"]], ["Needs reply", "Rejected"])
         self.assertEqual(ws["attention_subtitle"], {"text": "Which DB?", "tone": "bad"})
         self.assertEqual(ws["unresolved_attention"], 2)
         reject["attention_summary"] = {"headline": "Two tests fail", "detail": "Fix the parser."}
@@ -556,19 +556,19 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         old, new, published = "a" * 40, "e" * 40, {**_pr(8), "published": True}
         # The newer head was published as Change #8: the obsolete older local round never asks to publish.
         self.assertEqual(view(rnd(old, 1) + rnd(new, 4, pr=published)), (None, "completed", [
-            ("local:feat/kept", "Passed", True), ("pr:acme/api#8", "Passed", True)]))
+            ("pr:acme/api#8", "Passed", True), ("local:feat/kept", "Passed", True)]))
         self.assertEqual(view(rnd(old, 1) + rnd(new, 4, repo="ACME/API", pr=published))[0], None)
         # A newer, unverified head on the branch supersedes the older verified round too.
         running = _wire("bn", "build", at=9, status="running", local_target=rnd(new, 4)[0]["local_target"])
         self.assertEqual(view(rnd(old, 1) + [running])[0], None)
         # Reverse direction: the older head was published; the newer verified head is the one to publish.
         self.assertEqual(view(rnd(old, 1, pr=published) + rnd(new, 4)), ("Ready to publish", "completed", [
-            ("pr:acme/api#8", "Passed", True), ("local:feat/kept", "Ready to publish", False)]))
+            ("local:feat/kept", "Ready to publish", False), ("pr:acme/api#8", "Passed", True)]))
         # Independent branches and repos never suppress each other.
         for other in (rnd(new, 4, branch="feat/other", pr=published), rnd(new, 4, repo="acme/web", pr=published)):
             with self.subTest(other=other[0]["local_target"]):
                 badge, _, units = view(rnd(old, 1) + other)
-                self.assertEqual((badge, units[0]), ("Ready to publish", ("local:feat/kept", "Ready to publish", False)))
+                self.assertEqual((badge, units[-1]), ("Ready to publish", ("local:feat/kept", "Ready to publish", False)))
         # A newer verify lane (not a Build) on the same branch never supersedes the Build.
         lane = _wire("lx", "verify-code", at=9, verdict="pass", local_target=rnd(new, 4)[0]["local_target"])
         self.assertEqual(view(rnd(old, 1) + [lane])[0], "Ready to publish")
@@ -596,13 +596,46 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual([(u["badge"], u["merged"]) for u in active["units"]], [("Rejected", False)])
         self.assertEqual((active["state"], active["unresolved_attention"]), ("attention", 1))
 
+    def test_creation_order_parity_status_stability_and_created_at(self):
+        from factonio.metrics.workstream_summary import order_workstreams
+
+        # Parity fixture shared with the Desktop `partitionWorkstreamUnits` test: Units newest-first, tie id DESC.
+        parity = [_wire("d", "define", at=1), _wire("b7", "build", at=2, pr=_pr(7)),
+                  _wire("v7", "verify-code", at=3, pr=_pr(7)), _wire("b8", "build", at=5, pr=_pr(8)),
+                  _wire("b9", "build", at=5, pr=_pr(9))]
+        self.assertEqual([u["key"] for u in self._ws(parity)["units"]], ["pr:acme/api#9", "pr:acme/api#8",
+                                                                        "pr:acme/api#7"])
+        self.assertEqual(self._ws(parity)["created_at"], 1.0)
+        bad = [_wire(f"x{i}", "build", at=0, created_at=at)
+               for i, at in enumerate((None, 0, -3.0, float("nan"), float("inf"), True, "5"))]
+        self.assertIsNone(self._ws(bad)["created_at"])
+        self.assertEqual(self._ws(bad + [_wire("y", "build", at=7), _wire("z", "define", at=4.5)])["created_at"], 4.5)
+
+        def order(variant: dict[str, Any], extra: tuple[dict[str, Any], ...] = ()) -> list[str]:
+            fixtures = {"old": [_wire("o1", "build", at=10, pr=_pr(1))], "new": [_wire("n1", "define", at=20)],
+                        "none": [_wire("u1", "build", at=0, created_at=None)]}
+            rows = [self._ws([c | variant for c in cards] + (list(extra) if ws == "old" else []), workstream=ws)
+                    for ws, cards in fixtures.items()]
+            return [w["workstream"] for w in order_workstreams(rows)]
+
+        self.assertEqual(order({}), ["new", "old", "none"])
+        for variant in ({"status": "running"}, {"status": "blocked", "block_kind": "needs_input"},
+                        {"verdict": "reject"}, {"started_at": 99.0}, {"status": "triage", "block_reason": "x"}):
+            with self.subTest(variant=variant):
+                self.assertEqual(order(variant), ["new", "old", "none"])
+        self.assertEqual(order({}, (_wire("o2", "build", at=30, status="blocked", block_kind="needs_input"),)),
+                         ["new", "old", "none"], "a newer card never moves an existing Workstream up")
+
     def test_session_ordering_and_counts(self):
         from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts
 
-        rows = [{"workstream": t, "state": s, "latest_activity_at": at, "unresolved_attention": a, "card_count": n}
+        rows = [{"workstream": t, "state": s, "created_at": at, "unresolved_attention": a, "card_count": n}
                 for t, s, at, a, n in (("b", "completed", 9.0, 0, 2), ("c", "active", 1.0, 0, 3),
-                                       ("a", "active", 1.0, 0, 1), ("d", "attention", 0.0, 2, 4))]
-        self.assertEqual([w["workstream"] for w in order_workstreams(rows)], ["d", "a", "c", "b"])
+                                       ("a", "active", 1.0, 0, 1), ("d", "attention", None, 2, 4))]
+        # Newest creation first whatever the state; ties by `workstream` code-point ASC; null created_at last.
+        self.assertEqual([w["workstream"] for w in order_workstreams(rows)], ["b", "a", "c", "d"])
+        nulls = [{"workstream": t, "created_at": None} for t in ("b", "B", "a")] + [{"workstream": "z"}]
+        self.assertEqual([w["workstream"] for w in order_workstreams(nulls)], ["B", "a", "b", "z"])
         self.assertEqual(session_counts(rows), {"all": 4, "active": 3, "attention": 1, "done": 1,
                                                 "unresolved_attention": 2, "total_cards": 10})
         self.assertEqual((served_line(" Name ", 55), served_line("a\tb", 55), served_line("x" * 56, 55)),
@@ -652,11 +685,13 @@ class TestWorkstreamsApi(unittest.TestCase):
                     self.assertEqual(opener.call_count, 1, path)
             self.assertEqual(body["session_id"], "sess_1")
             self.assertEqual([w["workstream"] for w in body["workstreams"]],
-                             ["acme-api-alpha", "acme-api-sub", "", "acme-api-beta"])
-            alpha = body["workstreams"][0]
+                             ["acme-api-sub", "", "acme-api-beta", "acme-api-alpha"])
+            self.assertEqual([type(w["created_at"]) for w in body["workstreams"]], [float] * 4)
+            self.assertEqual(sorted(body["workstreams"], key=lambda w: -w["created_at"]), body["workstreams"])
+            alpha = body["workstreams"][-1]
             self.assertEqual((alpha["state"], alpha["human_badge"], alpha["human_turn"], alpha["attention_subtitle"]),
                              ("attention", "Needs reply", True, {"text": "Pick a DB", "tone": "warn"}))
-            self.assertEqual([(w["human_badge"], w["human_turn"]) for w in body["workstreams"][1:]],
+            self.assertEqual([(w["human_badge"], w["human_turn"]) for w in body["workstreams"][:-1]],
                              [(None, False)] * 3)
             self.assertEqual(body["counts"], {"all": 4, "active": 4, "attention": 1, "done": 0,
                                               "unresolved_attention": 1, "total_cards": 4})

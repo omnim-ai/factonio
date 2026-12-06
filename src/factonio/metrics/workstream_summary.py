@@ -30,7 +30,6 @@ Card = Mapping[str, Any]
 UNIT_PHASES = frozenset({"build", "verify-code", "verify-behavior"})
 _ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 _OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
-WS_RANK = {"attention": 0, "active": 1, "completed": 2}
 EMPTY_COUNTS = {"all": 0, "active": 0, "attention": 0, "done": 0, "unresolved_attention": 0, "total_cards": 0}
 MAX_NAME_CHARS = 55
 MAX_HEADLINE_CHARS = 80
@@ -1024,6 +1023,11 @@ def _latest_activity(cards: Sequence[Card]) -> float:
     return max((_num(c.get("started_at")) or _num(c.get("created_at")) for c in cards), default=0.0)
 
 
+def _created_at(cards: Sequence[Card]) -> Optional[float]:
+    """Workstream creation time: the smallest positive finite card ``created_at``, else ``None``."""
+    return min((t for c in cards if 0 < (t := _num(c.get("created_at"))) < math.inf), default=None)
+
+
 def _repo_kebab(repo: str) -> str:
     """`make_workstream`'s lowercase kebab base of a repo path (``Acme/My.API`` -> ``acme-my-api``)."""
     return re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-")
@@ -1048,7 +1052,8 @@ def _partition(scope: _Scope, meta: Mapping[str, Any], panels: Panels
         if norm_phase(card) in UNIT_PHASES:
             groups.setdefault(scope.key(card), []).append(card)
     shared = [c for c in scope.cards if norm_phase(c) not in UNIT_PHASES]
-    return shared, [build_unit(key, cards, scope, meta, panels) for key, cards in groups.items()]
+    # Groups are inserted in first-card chrono order, so reversing yields newest Unit first (tie: id DESC).
+    return shared, [build_unit(key, cards, scope, meta, panels) for key, cards in reversed(groups.items())]
 
 
 def _human_turn(scope: _Scope, panels: Panels, trail_rows: Optional[Sequence[Mapping[str, Any]]],
@@ -1090,6 +1095,7 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
         "running_count": running,
         "can_archive": bool(WORKSTREAM_RE.fullmatch(workstream)) and bool(scope.cards) and running == 0,
         "latest_activity_at": _latest_activity(scope.cards),
+        "created_at": _created_at(scope.cards),
         "has_live_checks": has_live_checks(meta),
         "state": state,
         "human_turn": human_badge is not None,
@@ -1105,8 +1111,8 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
 
 
 def order_workstreams(workstreams: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """``attention -> active -> completed``, then ``latest_activity_at`` DESC, then ``workstream`` ASC."""
-    return sorted(workstreams, key=lambda w: (WS_RANK.get(w["state"], 3), -w["latest_activity_at"], w["workstream"]))
+    """Newest first by ``created_at`` (``None`` last), then ``workstream`` ASC; status never affects position."""
+    return sorted(workstreams, key=lambda w: (-(w.get("created_at") or 0), w["workstream"]))
 
 
 def session_counts(workstreams: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -1273,7 +1279,7 @@ def empty_session() -> dict[str, Any]:
 
 
 __all__ = [
-    "EMPTY_COUNTS", "UNIT_PHASES", "WS_RANK", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
+    "EMPTY_COUNTS", "UNIT_PHASES", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
     "card_unit_key", "chrono_key", "clip_line", "compute_panels", "design_awaiting", "empty_session",
     "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
     "positive_int", "public_governing_row", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
