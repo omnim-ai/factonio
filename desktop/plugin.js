@@ -189,7 +189,23 @@ function mentionsHoldout(v, depth = 0) {
     return Object.entries(v).some(([k, x]) => mentionsHoldout(k, depth + 1) || mentionsHoldout(x, depth + 1));
   return false;
 }
-var safeEvidence = (e) => Object.fromEntries(Object.entries(e).filter(([k, v]) => !mentionsHoldout(k) && !mentionsHoldout(v)));
+var HOST_PATH_RE = /(?:^|[\s"'=([:,])(?:\/[\w.~-]|~\/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data/i;
+var HOST_ROOTED_START_RE = /^(?:\/|~\/|~\\|[A-Za-z]:[\\/])/;
+var HERMES_MARKER_RE = /\.hermes|hermes_home|hermes-home|plugin-data/i;
+var HOST_ROOTED_TOKEN_RE = /(?:^|[\s"'=([:,`])(?:\/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)\/|~\/|[A-Za-z]:\\)/;
+var isHostPathValue = (v) => typeof v === "string" && (HOST_ROOTED_START_RE.test(v.trim()) || HERMES_MARKER_RE.test(v) || HOST_ROOTED_TOKEN_RE.test(v));
+function stripHostPaths(v) {
+  if (Array.isArray(v))
+    return v.filter((x) => !isHostPathValue(x)).map(stripHostPaths);
+  if (!isPlainRecord(v))
+    return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v))
+    if (!isHostPathValue(x))
+      out[k] = stripHostPaths(x);
+  return out;
+}
+var safeEvidence = (e) => stripHostPaths(Object.fromEntries(Object.entries(e).filter(([k, v]) => !mentionsHoldout(k) && !mentionsHoldout(v))));
 var barrierStr = (v) => typeof v === "string" && v.trim() && !mentionsHoldout(v) ? v : null;
 function safeBasename(p) {
   const s = barrierStr(p);
@@ -3573,6 +3589,7 @@ function sidebarTrail(query, queryClient) {
   return { status: "ready", stale: isError, byWorkstream: groupBy(all, (d) => d.workstream || ""), byCard: groupBy(all.filter((d) => d.card_id), (d) => d.card_id ?? ""), retry };
 }
 var ARCHIVE_INVALIDATE = [["factonio", "workstreams"], ["factonio", "cards"], ["factonio", "trail"], ["factonio", "status"]];
+var PUBLISH_INVALIDATE = [["factonio", "cards"], ["factonio", "trail"], ["factonio", "workstreams"], ["factonio", "workstream-cards"], ["factonio", "workstream-trail"]];
 
 // src/desktop/components/Icons.tsx
 import { jsx, jsxs } from "react/jsx-runtime";
@@ -6912,11 +6929,11 @@ function inspectorRows(d) {
     meta: INSPECTOR_META.filter(([k]) => !isBlank(d[k])).map(([k, label]) => ({ key: k, label, value: mentionsHoldout(d[k]) ? "[redacted]" : String(d[k]) }))
   };
 }
+var inspectorJson = (d) => JSON.stringify(stripHoldout(Object.hasOwn(d, "evidence") ? { ...d, evidence: isPlainRecord(d.evidence) ? safeEvidence(d.evidence) : {} } : { ...d }), null, 2);
 
 // src/desktop/pure/ci.ts
 var WITHHELD_CHECK = "Check name withheld";
 var fullSha = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
-var HOST_PATH_RE = /(?:^|[\s"'=([:,])(?:\/[\w.~-]|~\/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data/i;
 function sanitizeCheckName(v) {
   const s = barrierStr(v);
   return s && s === s.trim() && s.length <= 200 && !/\p{Cc}/u.test(s) && !HOST_PATH_RE.test(s) ? s : WITHHELD_CHECK;
@@ -7538,6 +7555,28 @@ function localTargetLanded(card, wsMeta) {
     return false;
   return arrayOr(recordOr(wsMeta).merged_prs).some((e) => landedLocalMatches(e, t));
 }
+function publishedChangeIdOf(decision, ev) {
+  const id = decision === "publish_change" ? ev.change_id : decision === "publish_pr" ? canonicalField(ev, "change_id", "pr_number") : undefined;
+  return posInt(id) ? id : null;
+}
+var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v);
+var sameBase = (a, b) => !a || !b || a === b;
+function publishRowMatches(d, t) {
+  const ev = fieldOf(d, "evidence");
+  if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== "published" || d.is_superseded || publishedChangeIdOf(d.decision, ev) == null)
+    return false;
+  return isRepoPath(ev.repo) && low(ev.repo) === low(t.repo) && ev.branch === t.branch && low(ev.head_sha) === low(t.head_sha) && sameBase(ev.base_branch, t.base_branch);
+}
+function localTargetPublished(card, wsMeta, wsTrail) {
+  const t = card?.local_target;
+  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !barrierStr(t.branch) || !FULL_SHA_RE.test(low(t.head_sha)))
+    return false;
+  for (const d of [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)])
+    if (publishRowMatches(d, t))
+      return true;
+  return false;
+}
+var targetDelivered = (c, wsMeta, wsTrail) => localTargetLanded(c, wsMeta) || localTargetPublished(c, wsMeta, wsTrail);
 function localRoundLanded(cards, wsMeta) {
   let current = null;
   let later = [];
@@ -7765,7 +7804,7 @@ function unitPr(key, cards) {
     url: prCards.map(cardChangeUrl).find(Boolean) || null
   };
 }
-var unitPublishIds = (merged, cards, wsCards, o) => merged ? [] : cards.filter((c) => publishEligibility(c, wsCards, o.panels).eligible && !localTargetLanded(c, o.wsMeta)).map((c) => c.id);
+var unitPublishIds = (merged, cards, wsCards, o) => merged ? [] : cards.filter((c) => publishEligibility(c, wsCards, o.panels).eligible && !targetDelivered(c, o.wsMeta, o.trailRows)).map((c) => c.id);
 var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
 function checkFacts(rounds, merged, checks) {
   return {
@@ -7952,7 +7991,7 @@ function isCardInMergedUnit(c, wsCards, wsMeta, wsTrail) {
   return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail);
 }
 function cardPublishState(c, wsCards, panels, wsMeta, wsTrail) {
-  if (!c.local_target || localTargetLanded(c, wsMeta) || isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
+  if (!c.local_target || targetDelivered(c, wsMeta, wsTrail) || isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
     return null;
   return publishEligibility(c, wsCards, panels);
 }
@@ -8407,7 +8446,7 @@ function inspectorKv(d, wsName) {
   }, "kv");
 }
 function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded, wsName }) {
-  const json = JSON.stringify(stripHoldout({ ...d }), null, 2);
+  const json = inspectorJson(d);
   return /* @__PURE__ */ jsxs11("div", {
     className: "fc-dh-insp",
     id: `insp-${domSafe(d.id)}`,
@@ -15884,7 +15923,7 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
     if (res.ok) {
       const n = publishedChangeId(res.result?.change_id);
       host.notify?.({ kind: "info", message: n ? `Published change #${n}` : "Published the change" });
-      invalidateKeys(queryClient, [["factonio", "cards"], ["factonio", "trail"]]);
+      invalidateKeys(queryClient, PUBLISH_INVALIDATE);
     }
   };
   const sha = shortSha(target.head_sha);
