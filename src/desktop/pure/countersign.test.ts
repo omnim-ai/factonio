@@ -87,6 +87,14 @@ describe('Python / TypeScript Countersigned parity', () => {
       expect(u.countersign?.id ?? null).toBe(u.countersigned ? 'd_cs1' : null)
     })
   }
+  test('a supersession either snapshot knows about vetoes a stale active countersign copy', () => {
+    const cards = csCards()
+    const covered = (rows: TrailDecision[], trail: TrailDecision[]) => partition(cards, {}, rows, trail).part.units[0]!.countersigned
+    expect(covered([cs({ is_superseded: true })], [cs()])).toBe(false)
+    expect(covered([cs()], [cs({ is_superseded: true })])).toBe(false)
+    expect(covered([cs()], [cs({ id: 'd_rv', result: 'revoked', supersedes_id: 'd_cs1' })])).toBe(false)
+    expect(covered([cs()], [cs()])).toBe(true)
+  })
   test('/trail rows count like governing_trail rows', () => {
     const cards = csCards()
     const { part } = partition(cards, {}, [], [cs()])

@@ -11,7 +11,7 @@ import { cardChangeUrl, changeUrlRepo } from './forge'
 import { groupBy, low, normalizeWirePhase, plural, verdictTone, wsName } from './formatters'
 import { PANEL_NODE, computeWorkstreamPanels, newestFirst } from './panels'
 import { publishEligibility } from './publish'
-import { designApprovalState, unsupersededRows } from './trail'
+import { designApprovalState, supersededIds, unsupersededRows } from './trail'
 
 type UnitPanels = PublishPanel[] | null | undefined
 
@@ -596,7 +596,10 @@ const NO_COVERAGE: Coverage = { byUnit: new Map(), byCard: new Map() }
 const COVERAGE = new WeakMap<LooseCard[], { wsMeta: unknown; wsTrail: unknown; cov: Coverage }>()
 
 function computeCoverage(wsCards: LooseCard[], wsMeta: unknown, wsTrail: WsTrail): Coverage {
-  const rows = countersignRows(wsMeta, wsTrail)
+  // A countersign either snapshot marks superseded (or a revoke names) never covers: a stale active copy loses.
+  const all = countersignRows(wsMeta, wsTrail)
+  const vetoed = supersededIds(all)
+  const rows = all.filter(d => !vetoed.has(d.id))
   if (!rows.length) return NO_COVERAGE
   const keys = unitKeysOf(wsCards, wsMeta, wsTrail)
   const panels = computeWorkstreamPanels(wsCards, [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)])

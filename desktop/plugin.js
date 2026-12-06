@@ -7837,7 +7837,9 @@ function unitCountersign(key, cards, rows, panels) {
 var NO_COVERAGE = { byUnit: new Map, byCard: new Map };
 var COVERAGE = new WeakMap;
 function computeCoverage(wsCards, wsMeta, wsTrail) {
-  const rows = countersignRows(wsMeta, wsTrail);
+  const all = countersignRows(wsMeta, wsTrail);
+  const vetoed = supersededIds(all);
+  const rows = all.filter((d) => !vetoed.has(d.id));
   if (!rows.length)
     return NO_COVERAGE;
   const keys = unitKeysOf(wsCards, wsMeta, wsTrail);
