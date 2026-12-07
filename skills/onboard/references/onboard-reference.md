@@ -35,7 +35,7 @@ Lookup tables for `factonio:onboard`. The Ground Rules in `SKILL.md` win over an
 - `runtime`: one registered runner (shapes below); `host` is the default, any other runner, unknown key or invalid option fails closed.
 - `setup_steps`: replaces v2 `setup_command`; `cwd` is a normalized relative directory inside the checkout (or `"."`), `argv` a non-empty list of strings. No shell strings, pipes or `&&`.
 - `watched_files`: normalized relative globs; edits are a non-blocking review warning, and removing a committed pattern counts as gate loosening.
-- `cache_env`: uppercase tool cache variables mapped to `{cache_dir}` or `{cache_dir}/<relpath>`; `PATH`, `HOME`, `LD_*`, `PYTHONPATH`, `*_TOKEN`, `*_OPTS`, `*_FLAGS` and similar are rejected.
+- `cache_env`: uppercase tool cache variables mapped to `{cache_dir}` or `{cache_dir}/<relpath>`; `PATH`, `HOME`, `LD_*`, `PYTHONPATH`, `*_TOKEN`, `*_OPTS`, `*_FLAGS` and similar are rejected. `"KEY": null` opts out of a Stack Pack default (the variable stays unset).
 - `regenerable_dirs`: normalized relative build/output directories; `.git` and `.factonio` are rejected. Tracked files under them are still checked.
 
 ### `runtime` Runners
@@ -91,5 +91,9 @@ Batch independent questions into one call; put the recommended choice first.
 | Same failure on the default branch in CI | real Repository failure | ask the owner via `clarify`; optional with a recorded reason, or fix upstream first |
 | Needs a service, network or secret | not a hermetic check | drop it and report it as a gap |
 | Passes locally, fails only here | hidden CI env or matrix flag | copy the exact CI env/flags into the hook command |
+| Diff-scoped hook (reads `FACTONIO_BASE_REF`, e.g. `--base "${FACTONIO_BASE_REF:-HEAD}"`) passes but ran 0 tests | `HEAD..HEAD` is an empty range, hiding host-environment quirks until the first real Change | re-probe against a non-empty range: `hermes factonio harness check <repo> --base HEAD~1 --run-hooks --json` |
+| Stack Pack cache default conflicts with the Repository's own build config | a `cache_env` default overrides a cache path the Repository already sets | opt out in `cache_env` with `"KEY": null` |
+
+Probe diff-scoped hooks (those reading `FACTONIO_BASE_REF`) with `hermes factonio harness check <repo> --base HEAD~1 --run-hooks --json`: the default `HEAD..HEAD` range runs zero tests and hides host-environment quirks until the first real Change.
 
 After every fix to an executable field, the owner re-runs `hermes factonio harness approve <repo>` before the next `check`.
