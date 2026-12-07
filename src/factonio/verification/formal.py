@@ -478,7 +478,8 @@ HIGH_RISK_PATTERNS: dict[str, tuple[str, ...]] = {
     "dependencies_workflows": (
         ".github/**", "pyproject.toml", "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
         "uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "plugin.yaml",
-        "requirements*.txt", "Dockerfile*",
+        "requirements*.txt", "Dockerfile*", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle",
+        "settings.gradle.kts", "gradle.lockfile", "gradle/libs.versions.toml", "gradle/wrapper/gradle-wrapper.properties",
     ),
     "db_schema": (
         "migrations/**", "sql/**", "prisma/**", "alembic/**", "supabase/**", "*.sql", "**/*schema*",
