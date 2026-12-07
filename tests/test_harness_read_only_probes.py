@@ -91,11 +91,16 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
         self.ctx.__exit__(None, None, None)
 
     def test_clean_repo_past_the_file_cap_passes_a_pure_query_with_unchanged_json_shape(self) -> None:
+        created_before = int(time.time()) - 1  # every bulk ctime is in the racy window however slow the runner
         repo = _probe_repo(self.home, ["git log -1 --format=%H", "cat a/f04499.txt tracked.txt"], bulk=4500)
         self.assertGreater(len(_git(repo, "ls-files", "-z").split("\0")), MAX_SCAN_FILES + 500)
-        fresh = rop.snapshot_probe_state(repo, ["watched/**"], True)
+        fresh = rop.snapshot_probe_state(repo, ["watched/**"], True, racy_since=created_before)
         self.assertEqual((fresh["inventory_error"], list(fresh["files"])), (rop.GIT_RACY_CAPPED, ["watched/w.txt"]))
-        res = _probe(repo)  # waits out the fresh checkout's ctime second once instead of hashing 4,500 files
+        clock = iter([created_before + 1])  # the probe's first window starts at created_before, then real time
+        fake_time = mock.Mock(time=lambda: next(clock, None) or time.time(), sleep=mock.Mock(side_effect=time.sleep))
+        with mock.patch.object(rop, "time", fake_time):
+            res = _probe(repo)  # waits out the fresh checkout's ctime second once instead of hashing 4,500 files
+        fake_time.sleep.assert_called_once()
         snap = rop.snapshot_probe_state(repo, ["watched/**"], True)
         self.assertEqual(sorted(snap["files"]), ["dirty.txt", "hidden-au.txt", "hidden-sw.txt", "untracked.txt",
                                                  "watched/w.txt"])
@@ -160,7 +165,7 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
     def test_same_second_rewrite_restoring_mtime_fails_closed_without_waiting(self) -> None:
         source = ("import os; from pathlib import Path; p = Path('f.txt'); s = p.stat(); p.write_bytes(b'jello\\n'); "
                   "os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))")
-        for attempt in range(3):  # commit, probe and rewrite inside one ctime second git cannot tell apart
+        for attempt in range(6):  # commit, probe and rewrite inside one ctime second git cannot tell apart
             with self.subTest(attempt=attempt), isolated_hermes_home() as home:
                 time.sleep(1.05 - time.time() % 1)
                 repo, target = home / "racy", home / "racy" / "f.txt"
