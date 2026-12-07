@@ -155,6 +155,8 @@ class TestRuntimeHelpers(unittest.TestCase):
             out = hr.resolve_cache_env({"A_DIR": "{cache_dir}", "B_DIR": "{cache_dir}/b/c"}, tmp)
             self.assertEqual(out, {"A_DIR": real, "B_DIR": os.path.join(real, "b", "c")})
             self.assertTrue(os.path.isdir(out["B_DIR"]))
+            self.assertEqual([os.lstat(os.path.join(real, *p)).st_mode & 0o777 for p in (["b"], ["b", "c"])],
+                             [0o700, 0o700])  # every created directory is private
             os.symlink(outside, os.path.join(tmp, "escape"))
             with self.assertRaisesRegex(ValueError, "cache_env E_DIR resolves outside the throwaway cache"):
                 hr.resolve_cache_env({"E_DIR": "{cache_dir}/escape/x"}, tmp)

@@ -1143,11 +1143,38 @@ def effective_stack_metadata(manifest: Any) -> dict[str, Any]:
     return merge_stack_pack_metadata(detect_stack_profiles(str_list(manifest.get("stack")), set()), manifest)
 
 
+_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+
+
+def _owned_dir_chain(base: str, rel: str, create: bool) -> None:
+    """Walk the ``/`` components of ``rel`` below the directory ``base`` by ``openat`` with ``O_NOFOLLOW`` (never
+    through a symlink), creating each missing one (mode ``0700``) when ``create``, else stopping at the first missing
+    one; `OSError` when an existing component is a symlink, not a directory or not owned by the current uid."""
+    fd = os.open(base, _DIR_OPEN_FLAGS)
+    try:
+        for part in filter(None, rel.split("/")):
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+            try:
+                child = os.open(part, _DIR_OPEN_FLAGS | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if create:
+                    raise
+                return
+            os.close(fd)
+            fd = child
+            _require_owned_dir(os.fstat(fd), part)
+    finally:
+        os.close(fd)
+
+
 def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> dict[str, str]:
     """``cache_env`` templates (`validators.validate_cache_env`) resolved below ``os.path.realpath(cache_dir)``,
-    creating each directory; ``ValueError`` when any resolved path is not inside that directory, raised before
-    anything is created (so a symlink escaping the cache directory never gets a directory made outside it), or
-    when an entry cannot be created (e.g. a regular file in its place)."""
+    creating each directory (`_owned_dir_chain`); ``ValueError`` when any resolved path is not inside that directory,
+    raised before anything is created (so a symlink escaping the cache directory never gets a directory made outside
+    it), or when an entry cannot be created without writing through a symlinked, non-directory or foreign-owned
+    component (e.g. a regular file or an internal symlink in its place)."""
     real = os.path.realpath(cache_dir)
     out: dict[str, str] = {}
     for key, rel in cache_env_subpaths(cache_env).items():
@@ -1156,7 +1183,7 @@ def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> di
         if resolved != real and not resolved.startswith(real + os.sep):
             raise ValueError(f"cache_env {key} resolves outside the throwaway cache directory")
         try:
-            os.makedirs(resolved, exist_ok=True)
+            _owned_dir_chain(real, rel, create=True)
         except OSError as exc:
             raise ValueError(f"cache_env {key} could not be created ({exc.strerror or type(exc).__name__})") from exc
         out[key] = resolved
@@ -1222,7 +1249,11 @@ def cache_root_path(hermes_root: Path, approval_key: str) -> Path:
 
 def _check_owned_dir(path: str | Path) -> None:
     """`OSError` unless ``path`` is a real directory (never a symlink) owned by the current uid."""
-    st = os.lstat(path)
+    _require_owned_dir(os.lstat(path), path)
+
+
+def _require_owned_dir(st: os.stat_result, path: str | Path) -> None:
+    """`OSError` unless the ``lstat`` / ``fstat`` result ``st`` of ``path`` is a directory owned by the current uid."""
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise OSError(errno.EPERM, "not a directory owned by the current user", str(path))
 
@@ -1234,18 +1265,30 @@ def _owned_private_dir(path: Path) -> None:
     _check_owned_dir(path)
 
 
-def persistent_cache_root(approval_key: str) -> tuple[str, Optional[str]]:
+def _cache_env_check_paths(cache_env: Optional[Mapping[str, str]]) -> list[str]:
+    """The ``{cache_dir}``-relative subpaths ``cache_env`` resolves into, each `PARALLEL_UNSAFE_CACHE_ENV_KEYS`
+    entry's ``slot-<n>`` directories included (`hook_cache_vars`)."""
+    subpaths = cache_env_subpaths(cache_env or {})
+    slots = [f"{rel}/slot-{n}" for key, rel in subpaths.items() if key in PARALLEL_UNSAFE_CACHE_ENV_KEYS
+             for n in range(CACHE_SLOTS)]
+    return [*subpaths.values(), *slots]
+
+
+def persistent_cache_root(approval_key: str, cache_env: Optional[Mapping[str, str]] = None
+                          ) -> tuple[str, Optional[str]]:
     """``(cache root, None)`` once `cache_root_path` and its ``caches/`` parent are real directories owned by the
-    current uid (created ``0700``), else ``(fresh throwaway directory, CACHE_ROOT_WARNING)``: nothing is created or
-    written through a symlinked, non-directory, foreign or unwritable component. The caller removes a throwaway
-    directory."""
+    current uid (created ``0700``) and every existing component of each `_cache_env_check_paths` below it is too,
+    else ``(fresh throwaway directory, CACHE_ROOT_WARNING)``: nothing is created or written through a symlinked,
+    non-directory, foreign or unwritable component. The caller removes a throwaway directory."""
     path = cache_root_path(get_root_hermes_home_path(), approval_key)
     try:
         os.makedirs(path.parent.parent, mode=0o700, exist_ok=True)
         for part in (path.parent, path):
             _owned_private_dir(part)
+        for rel in _cache_env_check_paths(cache_env):
+            _owned_dir_chain(str(path), rel, create=False)
         os.rmdir(tempfile.mkdtemp(dir=path))  # usable: an owned 0500 root is not
-    except OSError:
+    except (OSError, ValueError):  # ValueError: an invalid cache_env, refused again when it resolves
         return tempfile.mkdtemp(prefix="factonio-cache-"), CACHE_ROOT_WARNING
     return str(path), None
 
@@ -1262,12 +1305,12 @@ def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approva
                      ) -> Iterator[tuple[Optional[str], list[str]]]:
     """``(cache root, warnings)`` shared by everything one call runs: ``(shared, [])`` when the caller already holds
     its invocation's root (setup, hooks and read-only probes of one check share ONE root, fallback included),
-    ``(None, [])`` without ``cache_env``, else `persistent_cache_root` of `cache_approval_key`, whose throwaway
-    fallback is removed when the scope exits."""
+    ``(None, [])`` without ``cache_env``, else `persistent_cache_root` of `cache_approval_key` (validated against
+    every ``cache_env`` path before any consumer runs), whose throwaway fallback is removed when the scope exits."""
     if shared is not None or not cache_env:
         yield shared, []
         return
-    path, warning = persistent_cache_root(cache_approval_key(root, approval_key, approval))
+    path, warning = persistent_cache_root(cache_approval_key(root, approval_key, approval), cache_env)
     try:
         yield path, [] if warning is None else [warning]
     finally:

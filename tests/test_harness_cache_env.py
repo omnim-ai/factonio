@@ -50,9 +50,9 @@ _MARKER = "import os; p = os.path.join(os.environ['MY_CACHE_DIR'], 'marker'); "
 class TestPersistentCacheRoot(unittest.TestCase):
     """`{cache_dir}` resolves to ONE persistent per-repository root shared by setup, hooks and read-only probes."""
 
-    def _cache_repo(self, home: Path, out: Path) -> Path:
-        """A v3 harness whose ``writer`` hook warms ``MY_CACHE_DIR`` (recording its path in ``out``), whose ``reader``
-        hook and read-only ``tests`` probe require that warm marker."""
+    def _cache_repo(self, home: Path, out: Path, sub: str = "shared") -> Path:
+        """A v3 harness whose ``writer`` hook warms ``MY_CACHE_DIR`` (``{cache_dir}/<sub>``, recording its path in
+        ``out``), whose ``reader`` hook and read-only ``tests`` probe require that warm marker."""
         repo = _harnessed_repo(home)
         data = _load(repo)
         warm = "open(p + '.tmp', 'w').write('warm'); os.replace(p + '.tmp', p); "  # atomic: hooks may run in parallel
@@ -62,7 +62,7 @@ class TestPersistentCacheRoot(unittest.TestCase):
         data["hooks"] = [{"name": "writer", "kind": "custom", "optional": False, "command": writer},
                          {"name": "reader", "kind": "static_check", "optional": False, "command": reader}]
         data["feature_map"][2].update(read_only=True, commands=[shlex.join(reader)])
-        _save(repo, {**data, "cache_env": {"MY_CACHE_DIR": "{cache_dir}/shared"}})
+        _save(repo, {**data, "cache_env": {"MY_CACHE_DIR": "{cache_dir}/" + sub}})
         _commit_all(repo, "cache env hooks")
         approve_test_repo(repo)
         return repo
@@ -112,7 +112,12 @@ class TestPersistentCacheRoot(unittest.TestCase):
             caches.mkdir()
             (caches / root_name).symlink_to(outside, target_is_directory=True)
 
+        def internal_symlink(caches: Path, _: Path) -> None:  # stays inside the root, still never written through
+            (caches / root_name / "target").mkdir(parents=True)
+            (caches / root_name / "shared").symlink_to(caches / root_name / "target", target_is_directory=True)
+
         cases = {
+            "internal symlink": (internal_symlink, False),
             "symlinked caches": (symlinked_caches, False),
             "symlinked repo root": (symlinked_root, False),
             "caches is a file": (lambda caches, _: caches.write_text("x"), False),
@@ -120,9 +125,9 @@ class TestPersistentCacheRoot(unittest.TestCase):
         }
         real_root = hr.persistent_cache_root
 
-        def foreign_root(key: str) -> tuple[str, Optional[str]]:  # only the root check sees another uid
-            with mock.patch.object(hr.os, "getuid", return_value=os.getuid() + 1):
-                return real_root(key)
+        def foreign_root(key: str, cache_env: Any = None) -> tuple[str, Optional[str]]:  # only the root check
+            with mock.patch.object(hr.os, "getuid", return_value=os.getuid() + 1):  # sees another uid
+                return real_root(key, cache_env)
 
         for label, (plant, foreign) in cases.items():
             with self.subTest(label), isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
@@ -136,7 +141,7 @@ class TestPersistentCacheRoot(unittest.TestCase):
                     chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
                     first = out.read_text()
                     mech = run_mechanical_checks(str(repo))
-                    path, warning = hr.persistent_cache_root(ha.resolve_approval_key(repo))
+                    path, warning = hr.persistent_cache_root(ha.resolve_approval_key(repo), TestCacheRootFailsClosed.ENV)
                 shutil.rmtree(path)
                 # the read-only probe reads the marker the hooks warmed in the check's ONE throwaway dir
                 self.assertTrue(chk["ok"], chk["errors"])
@@ -150,7 +155,40 @@ class TestPersistentCacheRoot(unittest.TestCase):
                 self.assertEqual(os.listdir(outside), [])
                 if foreign:
                     self.assertEqual(os.listdir(caches / root_name), [])
+                if label == "internal symlink":
+                    self.assertEqual(os.listdir(caches / root_name / "target"), [])
                 self._clean(repo)
+
+    def test_an_internal_symlink_below_the_root_falls_back_once_for_setup_hooks_and_probes(self) -> None:
+        from factonio.harness import check_harness
+
+        cache_env = {"MY_CACHE_DIR": "{cache_dir}/linked/created"}
+        with isolated_hermes_home() as home:
+            out, setup_out = home / "cache-path", home / "setup-cache"
+            repo = self._cache_repo(home, out, "linked/created")
+            data = _load(repo)
+            data["setup_steps"] = [{"cwd": ".", "argv": _py(
+                _MARKER + f"open({str(setup_out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])")}]
+            _save(repo, data)
+            _commit_all(repo, "cache env setup")
+            approve_test_repo(repo)
+            root = hr.cache_root_path(home, ha.resolve_approval_key(repo))
+            (root / "target").mkdir(parents=True)
+            (root / "linked").symlink_to(root / "target", target_is_directory=True)
+            with hr.cache_root_scope(repo, cache_env) as (scoped, warnings):
+                self.assertEqual(warnings, [hr.CACHE_ROOT_WARNING])
+                self.assertFalse(Path(scoped).is_relative_to(root))
+            self.assertFalse(os.path.lexists(scoped))
+            chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
+            self.assertTrue(chk["ok"], chk["errors"])
+            self.assertEqual((chk["setup"]["ok"], chk["hook_results"]["passed"],
+                              chk["read_only_probes_results"]["passed"]), (True, 2, 1))
+            self.assertEqual(chk["warnings"].count(hr.CACHE_ROOT_WARNING), 1, chk["warnings"])
+            self.assertEqual(setup_out.read_text(), out.read_text())  # ONE throwaway root for the whole check
+            self.assertFalse(Path(out.read_text()).is_relative_to(root))
+            self.assertFalse(os.path.lexists(out.read_text()), "the throwaway cache dir must be removed")
+            self.assertEqual(os.listdir(root / "target"), [])  # nothing created through the symlink
+            self._clean(repo)
 
     def test_setup_steps_resolve_cache_env_under_the_same_root(self) -> None:
         with isolated_hermes_home() as home, hr.open_runner_session(home) as host:
@@ -168,13 +206,41 @@ class TestPersistentCacheRoot(unittest.TestCase):
             out = home / "setup-ran"
             root = Path(hr.persistent_cache_root("repo:acme")[0])
             (root / "s").symlink_to(outside, target_is_directory=True)
-            res = hr.run_setup_steps(home, [{"cwd": ".", "argv": _py(f"open({str(out)!r}, 'w')")}], 30,
-                                     cache_env={"MY_CACHE_DIR": "{cache_dir}/s"}, runner_session=host,
-                                     approval_key="repo:acme")
+            step = [{"cwd": ".", "argv": _py(f"open({str(out)!r}, 'w')")}]
+            # planted after the caller's scope validated its root: refused, nothing ran
+            res = hr.run_setup_steps(home, step, 30, cache_env={"MY_CACHE_DIR": "{cache_dir}/s"}, runner_session=host,
+                                     approval_key="repo:acme", cache_root=str(root))
             self.assertEqual((res["ok"], res["status"], res["label"]), (False, "fail", "setup_steps"))
             self.assertIn("cache_env MY_CACHE_DIR resolves outside", res["error"])
             self.assertFalse(out.exists())
+            # present when the scope opens: the call falls back to a throwaway root instead
+            fallback = hr.run_setup_steps(home, step, 30, cache_env={"MY_CACHE_DIR": "{cache_dir}/s"},
+                                          runner_session=host, approval_key="repo:acme")
+            self.assertEqual((fallback["ok"], fallback["warnings"]), (True, [hr.CACHE_ROOT_WARNING]))
             self.assertEqual(os.listdir(outside), [])
+
+    def test_an_internal_symlink_planted_mid_run_fails_closed_without_writing_through_it(self) -> None:
+        from factonio.harness import run_harness_hooks
+
+        with isolated_hermes_home() as home, approval_stub():
+            repo = _make_repo(home)
+            root = Path(hr.persistent_cache_root("repo:acme")[0])
+            (root / "target").mkdir()
+            (root / "linked").symlink_to(root / "target", target_is_directory=True)
+            linked = {"MY_CACHE_DIR": "{cache_dir}/linked/created", "NPM_CONFIG_CACHE": "{cache_dir}/linked"}
+            for env in ({"MY_CACHE_DIR": linked["MY_CACHE_DIR"]}, {"NPM_CONFIG_CACHE": linked["NPM_CONFIG_CACHE"]}):
+                with self.subTest(env=env):
+                    with self.assertRaisesRegex(ValueError, "could not be created"):
+                        hr.cache_env_vars(None, env, str(root), repo)
+                    with self.assertRaisesRegex(ValueError, "could not be created"), \
+                            hr.hook_cache_vars(None, env, str(root), str(home / "scratch"), repo):
+                        pass
+            hooks = [{"name": "h", "kind": "custom", "command": "true"}]
+            res = run_harness_hooks(repo, hooks=hooks, cache_env=linked, approval_key="repo:acme",
+                                    cache_root=str(root))
+            self.assertEqual((res["ok"], res["failed_required"]), (False, ["h"]))
+            self.assertIn("hook did not run: cache_env", res["results"][0]["stderr"])
+            self.assertEqual(os.listdir(root / "target"), [])
 
     def test_mechanical_verify_keys_setup_hooks_and_probes_by_the_registered_checkout(self) -> None:
         from factonio.harness import run_mechanical_verify_local
@@ -358,32 +424,35 @@ class TestCacheRootFailsClosed(unittest.TestCase):
             self.assertIn("cache_env root", res["results"][0]["stderr"])
             self.assertEqual(os.listdir(Path(outside) / "caches" / root.name), [])
 
-    def test_a_conflicting_cache_entry_is_a_structured_failure_of_every_step(self) -> None:
+    def test_a_conflicting_cache_entry_planted_mid_run_is_a_structured_failure_of_every_step(self) -> None:
         from factonio.harness import check_harness, run_harness_hooks, run_mechanical_verify_local, run_read_only_probes
 
         with isolated_hermes_home() as home:
             repo = TestPersistentCacheRoot()._cache_repo(home, home / "cache-path")
             data = _load(repo)
-            data["setup_steps"] = [{"cwd": ".", "argv": _py("pass")}]
+            data["setup_steps"] = [{"cwd": ".", "argv": _py(  # after the run's scope validated its root
+                "import os; p = os.environ['MY_CACHE_DIR']; os.rmdir(p); open(p, 'w').write('not a directory')")}]
             _save(repo, data)
             head = _commit_all(repo, "setup")
             approve_test_repo(repo)
-            root = Path(hr.persistent_cache_root(ha.resolve_approval_key(repo))[0])
-            (root / "shared").write_text("not a directory")
-            with hr.open_runner_session(repo) as host:
-                setup = hr.run_setup_steps(repo, data["setup_steps"], 30, cache_env=self.ENV, runner_session=host,
-                                           approval_key=ha.resolve_approval_key(repo))
-            hooks = run_harness_hooks(repo)
-            probes = run_read_only_probes(repo)
-            chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True, run_setup=False)
             mv = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
+            root = Path(hr.persistent_cache_root(ha.resolve_approval_key(repo))[0])
+            held = {"cache_root": str(root)}  # the caller's invocation root, validated before the entry appeared
+            with hr.open_runner_session(repo) as host:
+                setup = hr.run_setup_steps(repo, [{"cwd": ".", "argv": _py("pass")}], 30, cache_env=self.ENV,
+                                           runner_session=host, **held)
+            hooks = run_harness_hooks(repo, **held)
+            probes = run_read_only_probes(repo, **held)
+            chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True, run_setup=False, **held)
             self.assertEqual((setup["ok"], setup["label"]), (False, "setup_steps"))
             self.assertEqual((hooks["ok"], hooks["ran"]), (False, 2))  # every hook recorded, none skipped
             self.assertFalse(probes["ok"])
             self.assertFalse(chk["ok"])
             self.assertEqual(mv["mechanical_checks"]["status"], "fail")
+            self.assertEqual([h["ok"] for h in mv["hook_results"]], [False, False])  # setup ran, then planted it
             for text in (setup["error"], hooks["results"][1]["stderr"], *probes["errors"], *mv["public_errors"]):
                 self.assertNotIn("runtime session", text)
-            for text in (setup["error"], hooks["results"][1]["stderr"], probes["errors"][0], mv["public_errors"][0]):
+            for text in (setup["error"], hooks["results"][1]["stderr"], probes["errors"][0],
+                         *(h["output_excerpt"] for h in mv["hook_results"])):
                 self.assertIn("cache_env MY_CACHE_DIR could not be created", text)
             self.assertEqual((root / "shared").read_text(), "not a directory")
