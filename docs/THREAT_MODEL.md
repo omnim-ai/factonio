@@ -57,4 +57,5 @@ This document names what Factonio protects, where trust changes hands, which inp
 - **No protection from a trusted-but-malicious Repository.** Registering a Repository trusts its Harness commands to run locally.
 - **No defense against a compromised Hermes Agent, `gh`, `glab`, `git` or OS account.** Those are part of the trusted computing base.
 - **No replacement for forge branch protection.** Keep required status checks and reviews enabled on `main` (GitHub branch protection or Rulesets, GitLab protected branches) so the forge enforces merge rules independently of Factonio.
+- **No native Windows.** Store locks (`fcntl.flock`) and Harness process-group timeouts that enforce store integrity and timeouts are POSIX-only, so Factonio refuses to load on native Windows; use WSL2 on the Linux filesystem, because `/mnt/c/` (DrvFs) does not reliably preserve POSIX file modes or locking.
 - **No LLM API keys in CI.** CI never exposes model credentials to pull requests from forks, so it runs no model-judged review.

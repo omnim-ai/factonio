@@ -1902,5 +1902,80 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
             self.assertIn(phrase, body)
 
 
+_WIN32_PROBE = r"""
+import argparse, contextlib, importlib.util, io, json, logging, os, pathlib, shutil, sys
+root = sys.argv[1]
+sys.modules["fcntl"] = None
+os.name, sys.platform = sys.argv[2], "win32"
+logs = []
+handler = logging.Handler(); handler.emit = lambda r: logs.append([r.name, r.levelname, r.getMessage()])
+logging.getLogger("factonio").addHandler(handler)
+spec = importlib.util.spec_from_file_location("_fp", os.path.join(root, "__init__.py"), submodule_search_locations=[root])
+pkg = importlib.util.module_from_spec(spec); sys.modules["_fp"] = pkg; spec.loader.exec_module(pkg)
+calls = []
+class Ctx:
+    def register_cli_command(self, *a, **k): calls.append((a, k))
+    def __getattr__(self, name): raise AssertionError(name)
+pkg.register(Ctx())
+(name,), kw = calls[0]
+runs = []
+for argv in json.loads(sys.argv[3]):
+    parser = argparse.ArgumentParser(prog="hermes")
+    sp = parser.add_subparsers(dest="command").add_parser(name, help=kw["help"], description=kw["description"])
+    kw["setup_fn"](sp)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            kw["handler_fn"](parser.parse_args(argv)); code = None
+        except SystemExit as exc:
+            code = exc.code
+    runs.append([argv, code, out.getvalue(), err.getvalue()])
+print(json.dumps({"msg": sys.modules["_fp.src.factonio"].UNSUPPORTED_PLATFORM_ERROR, "calls": len(calls), "kw": sorted(kw),
+                  "help": [kw["help"], kw["description"]], "logs": logs, "runs": runs,
+                  "heavy": sorted(m for m in sys.modules if m.startswith("_fp.src.factonio.") and "foundation" not in m)}))
+"""
+
+
+class TestUnsupportedPlatform(unittest.TestCase):
+    TEXT_ARGVS = (["factonio"], ["factonio", "doctor"], ["factonio", "init"], ["factonio", "setup"],
+                  ["factonio", "status", "--all"], ["factonio", "harness", "check", ".", "--run-doctor", "--run-hooks"])
+    JSON_ARGVS = (["factonio", "--json", "doctor"], ["factonio", "doctor", "--json"],
+                  ["factonio", "harness", "check", ".", "--run-hooks", "--json"])
+
+    def test_simulated_native_windows_loads_degraded_cli_only(self):
+        import subprocess
+
+        argvs = [*self.TEXT_ARGVS, *self.JSON_ARGVS, ["factonio", "--help"]]
+        for os_name in ("nt", "posix"):
+            with self.subTest(os_name=os_name):
+                proc = subprocess.run([sys.executable, "-c", _WIN32_PROBE, str(PLUGIN_ROOT), os_name, json.dumps(argvs)],
+                                      capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+                res = json.loads(proc.stdout)
+                msg = res["msg"]
+                self.assertIn(f"os.name={os_name!r}, sys.platform='win32'", msg)
+                self.assertEqual((res["calls"], res["kw"], res["help"], res["heavy"]),
+                                 (1, ["description", "handler_fn", "help", "setup_fn"], [msg, msg], []))
+                self.assertEqual(res["logs"], [["factonio", "ERROR", msg]])
+                runs = {tuple(argv): (code, out, err) for argv, code, out, err in res["runs"]}
+                for argv in self.TEXT_ARGVS:
+                    self.assertEqual(runs[tuple(argv)], (1, "", f"Error: {msg}\n"), argv)
+                for argv in self.JSON_ARGVS:
+                    code, out, err = runs[tuple(argv)]
+                    self.assertEqual((code, json.loads(out), err), (1, {"ok": False, "error": msg}, ""), argv)
+                code, out, _ = runs[("factonio", "--help")]
+                self.assertEqual(code, 0)
+                self.assertIn(msg, " ".join(out.split()))
+
+    def test_posix_host_is_supported_and_docs_state_the_os_matrix(self):
+        import factonio
+
+        self.assertIsNone(factonio.UNSUPPORTED_PLATFORM_ERROR)
+        for rel in ("README.md", "docs/configuration.md"):
+            text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+            for phrase in ("WSL2", "/mnt/c/", "Native Windows", "macOS"):
+                self.assertIn(phrase, text, rel)
+
+
 if __name__ == "__main__":
     unittest.main()

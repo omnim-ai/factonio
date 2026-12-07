@@ -1074,5 +1074,21 @@ class TestReportAndFormalPorts(unittest.TestCase):
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "3"), proc.stderr)
 
 
+class TestPlatformSupport(unittest.TestCase):
+    def test_posix_support_error_accepts_only_non_win32_posix_hosts(self):
+        from factonio.foundation.platform_support import posix_support_error
+
+        for os_name, platform in (("posix", "linux"), ("posix", "darwin")):
+            self.assertIsNone(posix_support_error(os_name, platform))
+        for os_name, platform in (("nt", "win32"), ("posix", "win32"), ("nt", "cygwin"), ("java", "linux")):
+            msg = posix_support_error(os_name, platform)
+            assert msg is not None
+            self.assertNotIn("\n", msg)
+            self.assertNotRegex(msg, r"/(home|Users|root)/|HERMES_HOME|\.hermes")
+            for phrase in ("POSIX", "Linux", "macOS", "WSL2", "Linux filesystem", "/mnt/c/",
+                           "Native Windows is not supported", f"os.name={os_name!r}, sys.platform={platform!r}"):
+                self.assertIn(phrase, msg)
+
+
 if __name__ == "__main__":
     unittest.main()
