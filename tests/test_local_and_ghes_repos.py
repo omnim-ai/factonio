@@ -1162,6 +1162,50 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 self.assertEqual(self._branch(repo), sha)
                 self.assertEqual(self._snapshot(path), before)
 
+    def test_ignored_bare_repo_or_unlistable_dir_holds_the_worktree(self):
+        def bare_repo(path: Path) -> None:
+            bare = path / "node_modules" / "private.git"
+            _git(path, "init", "-q", "--bare", str(bare))
+            commit = _git(bare, "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "private history")
+            _git(bare, "update-ref", "refs/heads/main", commit)
+
+        def sealed_dir(path: Path) -> None:
+            sealed = path / "node_modules" / "sealed"
+            sealed.mkdir(parents=True)
+            (sealed / "data").write_text("x\n", encoding="utf-8")
+            sealed.chmod(0)
+
+        cases = [("ignored bare repo", bare_repo)]
+        if os.geteuid() != 0:  # root lists a mode-000 directory
+            cases.append(("unlistable ignored dir", sealed_dir))
+        for label, prepare in cases:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, _ = self._fixture(home)
+                with _git_env():
+                    _commit(path, {".gitignore": "node_modules/\n"}, "ignore node_modules")
+                    prepare(path)
+                sha = _git(path, "rev-parse", "HEAD").strip()
+                seed_local_verification("local/app", "feat/x", sha, "main")
+                before = self._snapshot(path)
+                sealed = path / "node_modules" / "sealed"
+                try:
+                    out = self._land(sha)
+                    after = self._snapshot(path)
+                finally:
+                    if sealed.is_dir():
+                        sealed.chmod(0o700)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                self.assertEqual(self._branch(repo), sha)
+                self.assertEqual(_git(repo, "show", "main:.gitignore"), "node_modules/")
+                self.assertEqual(after, before)
+                if prepare is bare_repo:
+                    log = _git(path / "node_modules" / "private.git", "log", "--format=%s", "main")
+                    self.assertEqual(log, "private history")
+                else:
+                    self.assertEqual((sealed / "data").read_text(encoding="utf-8"), "x\n")
+
     def test_files_appearing_after_the_first_scan_hold_the_worktree(self):
         from factonio.repos import worktrees
 

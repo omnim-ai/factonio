@@ -972,10 +972,20 @@ def _nested_worktree_refusal(registered: list[dict[str, Any]], wt_path: Path) ->
     return None
 
 
+def _is_git_dir(dirs: list[str], files: list[str]) -> bool:
+    """Git's own repository test: ``HEAD`` plus ``objects/`` and ``refs/`` (or a ``commondir`` pointer)."""
+    return "HEAD" in files and ("commondir" in files or {"objects", "refs"} <= set(dirs))
+
+
 def _nested_repo_refusal(wt_path: Path) -> Optional[_Refusal]:
-    for root, dirs, files in os.walk(wt_path):
-        if Path(root) != wt_path and (".git" in dirs or ".git" in files):
+    """Refuse when any directory below ``wt_path`` holds ``.git`` or is itself a (bare) git directory, or cannot be
+    listed (fail closed: it might hide one). Symlinked directories are never followed."""
+    unreadable: list[OSError] = []
+    for root, dirs, files in os.walk(wt_path, onerror=unreadable.append):
+        if Path(root) != wt_path and (".git" in dirs or ".git" in files or _is_git_dir(dirs, files)):
             return (("review", f"contains nested repository {root}; removal would delete it"), "", None)
+    if unreadable:
+        return (("review", f"cannot inspect {unreadable[0].filename} for nested repositories"), "", None)
     return None
 
 

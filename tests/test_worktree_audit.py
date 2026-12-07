@@ -1190,5 +1190,68 @@ class TestReleaseDecision(unittest.TestCase):
         self.assertEqual(release_decision([], self.ROOT, self.SHA, None), [])
 
 
+class TestNestedRepoRefusal(unittest.TestCase):
+    """Any directory below a worktree that is a git directory (bare or `.git`) or cannot be listed refuses removal;
+    symlinked directories are not followed."""
+
+    def _refusal(self, layout: dict[str, str]) -> Any:
+        from factonio.repos.worktrees import _nested_repo_refusal
+
+        with isolated_hermes_home() as home:
+            wt = home / "wt"
+            (wt / "node_modules").mkdir(parents=True)
+            for rel, kind in layout.items():
+                target = wt / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "dir":
+                    target.mkdir()
+                elif kind == "file":
+                    target.write_text("x\n", encoding="utf-8")
+                else:
+                    target.symlink_to(home / kind, target_is_directory=True)
+            outside = home / "outside"  # a bare repo outside the worktree, reachable only through a symlink
+            for name in ("objects", "refs"):
+                (outside / name).mkdir(parents=True)
+            (outside / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            return _nested_repo_refusal(wt)
+
+    def test_git_directory_markers(self):
+        bare = {"node_modules/p.git/HEAD": "file", "node_modules/p.git/objects": "dir"}
+        cases = [
+            ({}, False),
+            ({"node_modules/p.git/HEAD": "file"}, False),
+            (bare, False),
+            ({**bare, "node_modules/p.git/refs": "dir"}, True),
+            ({"node_modules/p.git/objects": "dir", "node_modules/p.git/refs": "dir"}, False),
+            ({"node_modules/p.git/HEAD": "dir", "node_modules/p.git/objects": "dir", "node_modules/p.git/refs": "dir"},
+             False),
+            ({"node_modules/p.git/HEAD": "file", "node_modules/p.git/commondir": "file"}, True),
+            ({"a/b/c/.git": "file"}, True),
+            ({"node_modules/link": "outside"}, False),
+            ({"HEAD": "file", "objects": "dir", "refs": "dir"}, False),  # the worktree root itself is not nested
+        ]
+        for layout, refused in cases:
+            with self.subTest(layout=layout):
+                refusal = self._refusal(layout)
+                self.assertEqual(refusal is not None, refused, refusal)
+                if refused:
+                    self.assertEqual(refusal[0][0], "review")
+                    self.assertIn("contains nested repository", refusal[0][1])
+
+    @unittest.skipIf(os.geteuid() == 0, "root lists a mode-000 directory")
+    def test_unlistable_directory_fails_closed(self):
+        from factonio.repos.worktrees import _nested_repo_refusal
+
+        with isolated_hermes_home() as home:
+            sealed = home / "wt" / "node_modules" / "sealed"
+            sealed.mkdir(parents=True)
+            sealed.chmod(0)
+            try:
+                refusal = _nested_repo_refusal(home / "wt")
+            finally:
+                sealed.chmod(0o700)
+            self.assertEqual(refusal, (("review", f"cannot inspect {sealed} for nested repositories"), "", None))
+
+
 if __name__ == "__main__":
     unittest.main()
