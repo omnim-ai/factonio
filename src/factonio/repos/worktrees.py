@@ -276,7 +276,7 @@ def _query_active_cards(
         return [], None
     try:
         conn = open_kanban_ro(kanban_db_path)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         return [], f"cannot open {kanban_db_path}: {exc}"
     if conn is None:  # vanished between the check above and the open
         return [], (f"{kanban_db_path} is missing or not a regular file" if required else None)
@@ -1085,6 +1085,21 @@ def _release_owners(
     return owners
 
 
+def _live_release_reason(
+    checkout: Path, path: str, branch: str, sha: str, root: Path, kanban_db_path: Optional[str | Path],
+) -> Optional[str]:
+    """Re-judge ``path`` right before removing it, from a fresh porcelain entry (HEAD, lock, branch), fresh
+    cleanliness and fresh Kanban ownership; nothing from the first scan is reused. A worktree that is no longer
+    listed or no longer holds ``branch`` has no verified HEAD, so it holds as not at ``sha``."""
+    current, err = _live_worktree_entry(checkout, path)
+    if err:
+        return f"could not be re-listed: {err}"
+    live = current if current and current.get("branch") == branch and not current.get("bare") else {"path": path}
+    holder = _release_holder(live)
+    ((_, reason),) = release_decision([holder], root, sha, _release_owners([holder], branch, kanban_db_path))
+    return reason
+
+
 def release_local_branch(
     entry: Mapping[str, Any], branch: str, sha: str, *, kanban_db_path: Optional[str | Path] = None,
 ) -> Optional[str]:
@@ -1116,10 +1131,9 @@ def _release_local_branch(
         if reason:
             return f"{kept}: worktree '{path}' {reason}"
     for holder in holders:
-        # Re-judge from disk right before removing: files may have appeared since the first scan.
-        ((path, reason),) = release_decision([_release_holder(holder)], root, sha, owners)
+        reason = _live_release_reason(checkout, holder["path"], branch, sha, root, kanban_db_path)
         if reason:
-            return f"{kept}: worktree '{path}' {reason}"
+            return f"{kept}: worktree '{holder['path']}' {reason}"
         proc = _facade._run_git(["worktree", "remove", holder["path"]], cwd=checkout, timeout=120)
         if proc.returncode != 0:
             return f"{kept}: worktree '{holder['path']}' could not be removed: {git_err(proc, 'worktree remove')}"

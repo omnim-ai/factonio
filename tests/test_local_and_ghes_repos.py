@@ -8,6 +8,7 @@ flow, and GHES ``host`` persistence and propagation across `gh` calls.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -1223,6 +1224,92 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             self.assertIn("branch 'feat/x' was kept: HEAD drift", moved or "")
             self.assertEqual(self._branch(repo), _git(repo, "rev-parse", "main").strip())
 
+    def test_unreadable_mode_000_kanban_refuses_cleanly_through_the_cli(self):
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        if os.geteuid() == 0:
+            self.skipTest("root reads mode-000 files")
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            main = _git(repo, "rev-parse", "main").strip()
+            db = resolve_kanban_db_path()
+            db.chmod(0o000)
+            try:
+                with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
+                    code, out, err = _cli()("--json", "land-change", "local-app", "feat/x", "--expected-head-sha", sha,
+                                            "--workstream", "t-pub")
+            finally:
+                db.chmod(0o600)
+            self.assertNotIn("Traceback", out + err)
+            res = json.loads(out)
+            self.assertEqual((code, res["ok"], res["merged"], res["refused"]), (1, False, False, True), res)
+            self.assertEqual(res["error"], f"Not locally verified at {sha}: kanban.db unreadable: local verification "
+                                           "cannot be confirmed.")
+            self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, sha))
+            self.assertTrue(path.is_dir())
+
+    def test_changes_after_the_first_scan_are_re_read_live_before_removal(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.repos import worktrees
+
+        def detach_and_commit(_repo: Path, path: Path, sha: str) -> str:
+            with _git_env():
+                _git(path, "checkout", "-q", "--detach")
+                _commit(path, {"new.txt": "new work\n"}, "detached work")
+            return f"is not at {sha[:12]}"
+
+        def commit_on_branch(_repo: Path, path: Path, sha: str) -> str:
+            with _git_env():
+                _commit(path, {"new.txt": "new work\n"}, "more work")
+            return f"is not at {sha[:12]}"
+
+        def lock(repo: Path, path: Path, _sha: str) -> str:
+            _git(repo, "worktree", "lock", "--reason", "busy", str(path))
+            return "is locked"
+
+        def bind_card(_repo: Path, path: Path, _sha: str) -> str:
+            with connect_closing() as conn:
+                card = kb.create_task(conn, title="[build] late", body="b", assignee="factonio", tenant="t-pub",
+                                      workspace_kind="dir", workspace_path=str(path))
+            return f"is the workspace of active card {card}"
+
+        def unreadable_kanban(_repo: Path, _path: Path, _sha: str) -> str:
+            resolve_kanban_db_path().chmod(0o000)
+            return "ownership could not be verified (Kanban unreadable)"
+
+        real_owners = worktrees._release_owners
+        for change in (detach_and_commit, commit_on_branch, lock, bind_card, unreadable_kanban):
+            if change is unreadable_kanban and os.geteuid() == 0:
+                continue
+            with self.subTest(change.__name__), isolated_hermes_home() as home:
+                repo, path, sha = self._fixture(home)
+                seen: dict[str, Any] = {}
+
+                def owners_then_change(holders: Any, *args: Any, _seen: Any = seen, _change: Any = change,
+                                       _at: Any = (repo, path, sha)) -> Any:
+                    owners = real_owners(holders, *args)
+                    if not _seen:  # once, right after the first porcelain snapshot and Kanban query
+                        _seen["reason"] = _change(*_at)
+                        _seen["files"] = self._snapshot(_at[1])
+                        _seen["head"] = _git(_at[1], "rev-parse", "HEAD").strip()
+                    return owners
+
+                try:
+                    with mock.patch.object(worktrees, "_release_owners", owners_then_change):
+                        out = self._land(sha)
+                finally:
+                    resolve_kanban_db_path().chmod(0o600)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree '{path.resolve()}' "
+                                               f"{seen['reason']}")
+                self.assertEqual(self._snapshot(path), seen["files"])
+                self.assertEqual(_git(path, "rev-parse", "HEAD").strip(), seen["head"])
+                self.assertIn(str(path.resolve()), _git(repo, "worktree", "list", "--porcelain"))
+                self.assertNotEqual(self._branch(repo), "")
+
     def test_build_title_lookup_validates_and_never_raises(self):
         from factonio.foundation.store_kanban import query_local_build_title, resolve_kanban_db_path
 
@@ -1257,6 +1344,12 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             garbage = home / "garbage.db"
             garbage.write_bytes(b"not a database")
             self.assertIsNone(query_local_build_title(garbage, repo="local/app", branch="feat/valid"))
+            if os.geteuid() != 0:  # root reads mode-000 files
+                db.chmod(0o000)
+                try:
+                    self.assertIsNone(query_local_build_title(db, repo="local/app", branch="feat/x"))
+                finally:
+                    db.chmod(0o600)
 
 
 class TestOfflineLocalFlow(unittest.TestCase):

@@ -240,9 +240,12 @@ def query_local_verify_cards(
     """Non-archived cards stamped ``- Local branch target: `<branch>```, plus their runs (read-only).
 
     Returns ``("ok", tasks, runs_by_task)``, ``("missing", [], {})`` when `kanban.db` is absent, or
-    ``("unreadable", [], {})`` on any ``sqlite3.Error``.
+    ``("unreadable", [], {})`` when it cannot be opened or queried (``sqlite3.Error`` / ``OSError``, e.g. mode 000).
     """
-    conn = (open_ro or open_kanban_ro)(Path(db_path))
+    try:
+        conn = (open_ro or open_kanban_ro)(Path(db_path))
+    except (sqlite3.Error, OSError):
+        return "unreadable", [], {}
     if conn is None:
         return "missing", [], {}
     where = ["assignee = ?", "status != 'archived'", "instr(body, ?) > 0"]
@@ -295,7 +298,7 @@ def query_local_build_title(
                 "AND json_extract(metadata, '$.branch') = ? END ORDER BY ended_at DESC, id DESC LIMIT 20",
                 (repo, branch),
             ).fetchall()
-    except sqlite3.Error:
+    except (sqlite3.Error, OSError):
         return None
     for row in rows:
         try:
