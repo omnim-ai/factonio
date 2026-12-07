@@ -949,6 +949,24 @@ class TestSameFsWorkRoot(_CloneCase):
                     self.assertTrue(work_root.release_run_dir(run, remove_temp_dir))
                 self.assertEqual(list(self.work.iterdir()), [])
 
+    def test_a_raising_checkout_releases_its_lock_and_removes_its_run_dir(self):
+        from factonio.harness import mechanical_verify as mv
+
+        repo, head = _setup_repo(self.home / "raises")
+        fds = set(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else set()
+        for step in ("_borrow_objects", "_pin_base_ref"):
+            with self.subTest(step), mock.patch.object(mv, step, side_effect=UnicodeDecodeError("utf-8", b"\xff", 0,
+                                                                                                 1, "bad")):
+                with self.assertRaises(UnicodeDecodeError):
+                    mv.create_private_checkout(repo, repo / ".git", head, ("HEAD", head, ""))
+                self.assertEqual(list(self.work.iterdir()), [], "run dir and owner lock removed")
+                if fds:
+                    self.assertEqual(set(os.listdir("/proc/self/fd")) - fds, set(), "owner lock fd closed")
+        run, _, _, ok = mv.create_private_checkout(repo, repo / ".git", head, ("HEAD", head, ""))
+        self.assertEqual((ok, run.root_kind), (True, "work"))  # caller owns cleanup on a normal return
+        self.assertTrue(mv.remove_private_checkout(run))
+        self.assertEqual(list(self.work.iterdir()), [])
+
     def test_mv_and_prove_red_fallback_still_pass_with_exactly_one_warning(self):
         from factonio.harness import prove_red_before_green, run_mechanical_verify_local
         from factonio.harness.work_root import WORK_ROOT_WARNING

@@ -420,21 +420,31 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
     a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. ``self_contained`` (a
     ``devcontainer`` runtime, which mounts only the clone) keeps ``base_sha`` reachable (`_retain_base`, so a raw-SHA,
     non-ancestor base survives the repack), copies the borrowed objects in and drops the alternates (`_dissociate`,
-    fail closed). The run dir is returned even when ``ok`` is False, so the caller rolls
-    back the partial clone."""
-    base_ref, base_sha, base_sym = base
+    fail closed). The run dir is returned even when ``ok`` is False, so the caller rolls back the partial clone; when
+    construction raises instead, the run dir is removed and its owner lock released before the exception propagates."""
     run = private_run_dir(prefix, remove_temp_dir)
-    tmp = run.path
+    try:
+        wt, effective = _build_checkout(run.path, root, common_dir, sha, base, self_contained)
+    except BaseException:
+        remove_private_checkout(run)
+        raise
+    return run, wt, effective, bool(effective)
+
+
+def _build_checkout(tmp: Path, root: Path, common_dir: Path, sha: str, base: tuple[str, str, str],
+                    self_contained: bool) -> tuple[Path, str]:
+    """``(checkout, effective_base_ref)`` of `create_private_checkout` below ``tmp``; ``""`` on a failed step."""
+    base_ref, base_sha, base_sym = base
     wt = tmp / "wt"
     if not (_clone_git([*_NO_HOOKS, "init", "-q", f"--object-format={_object_format(root)}", "--", str(wt)], tmp, 60)
             and _borrow_objects(common_dir, wt / ".git")
             and _clone_git([*_NO_HOOKS, "checkout", "-q", "--detach", sha], wt, 300)
             and _checkout_complete(wt, base_sha)):
-        return run, wt, "", False
+        return wt, ""
     effective = _pin_base_ref(wt, base_ref, base_sha, base_sym)
     if effective and self_contained and not (_retain_base(wt, effective, base_sha) and _dissociate(wt, base_sha)):
-        return run, wt, "", False
-    return run, wt, effective, bool(effective)
+        return wt, ""
+    return wt, effective
 
 
 def _container_runtime_at(root: Path, sha: str) -> bool:
