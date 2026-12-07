@@ -9,6 +9,7 @@ import math
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -1121,6 +1122,116 @@ class TestSetupBreakingGitMetadata(unittest.TestCase):
                 receipt = res["receipt"]
                 self._assert_failed_closed(receipt["setup"], receipt["gate_loosening"], receipt["public_errors"],
                                            code)
+
+
+def _husky_like(marker: Path) -> str:
+    """Husky's ``prepare``: record the ``HUSKY`` it saw, then write ``core.hooksPath`` unless ``HUSKY=0``."""
+    return (f"import os, subprocess; open({str(marker)!r}, 'w').write(os.environ.get('HUSKY', '<unset>')); "
+            "os.environ.get('HUSKY') == '0' or subprocess.run(['git', 'config', 'core.hooksPath', '.husky/_'], "
+            "check=True)")
+
+
+class TestSetupHuskyDefault(unittest.TestCase):
+    def test_husky_like_setup_passes_with_the_default_and_ignores_the_host_value(self):
+        from factonio.harness import check_harness
+
+        for field in ("setup_steps", "setup_command"):
+            with self.subTest(field), isolated_hermes_home() as home, mock.patch.dict(os.environ, {"HUSKY": "1"}):
+                marker, hook_marker = home / "husky", home / "hook-husky"
+                argv = _py(_husky_like(marker))
+                hook = {"name": "husky-env", "kind": "architecture", "optional": False, "command": _py(
+                    f"import os; open({str(hook_marker)!r}, 'w').write(os.environ.get('HUSKY', '<unset>'))")}
+                repo, head = _setup_repo(home, hooks=[hook], **({"setup_steps": [{"cwd": ".", "argv": argv}]}
+                                                                if field == "setup_steps" else {"setup_command": argv}))
+                if field == "setup_steps":  # `check` runs only schema-v3 setup; Mechanical Verification runs both
+                    chk = check_harness(str(repo), run_hooks=True)
+                    self.assertEqual((chk["ok"], chk["setup"]["status"]), (True, "pass"), chk["errors"])
+                    self.assertEqual((marker.read_text(), hook_marker.read_text()), ("0", "<unset>"))
+                    self.assertEqual(subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath"],
+                                                    capture_output=True).returncode, 1)
+                    marker.unlink()
+                mv = _mechanical_verify(repo, head)
+                self.assertEqual((mv["setup"]["status"], marker.read_text()), ("pass", "0"), mv["public_errors"])
+
+    def test_explicit_env_override_wins_and_names_the_mutated_git_config(self):
+        from factonio.harness import check_harness
+        from factonio.harness.runtime import SETUP_MUTATION_ERROR
+
+        with isolated_hermes_home() as home:
+            marker = home / "husky"
+            repo, _ = _setup_repo(home, setup_steps=[{"cwd": ".", "argv": ["env", "HUSKY=1",
+                                                                            *_py(_husky_like(marker))]}])
+            chk = check_harness(str(repo), run_hooks=True)
+            self.assertEqual((chk["ok"], chk["setup"]["status"], chk["hook_results"], marker.read_text()),
+                             (False, "fail", None, "1"))
+            self.assertIn(f"Setup failed (setup_steps: {SETUP_MUTATION_ERROR}: .git/config); Doctor, hooks and "
+                          "read-only probes were skipped", chk["errors"])
+
+
+def _snap(harness: Any = None, head: str = "c1\n", index: str = "", files: Any = None, meta: Any = None,
+          refs: str = "", head_ref: str = "refs/heads/main\n") -> tuple[Any, ...]:
+    return harness, head, index, files or {}, meta or {}, refs, head_ref
+
+
+class TestSetupStateChanges(unittest.TestCase):
+    def test_every_protected_category_is_named(self):
+        from factonio.harness.runtime import setup_state_changes
+
+        idx = "H 100644 {} 0\ta.py\0H 100644 b1 0\tb.py\0"
+        before = _snap({"": ("dir",), "harness.json": ("file", b"1")}, index=idx.format("a1"),
+                       files={"a.py": ("file", "x"), "gone.py": ("file", "y")},
+                       meta={"0:config": ("file", "c"), "1:packed-refs": ("file", "p")},
+                       refs="refs/heads/main\0c1\0\nrefs/tags/v1\0c0\0\n")
+        after = _snap({"": ("dir",), "harness.json": ("file", b"2"), "new": ("file", b"")}, head="c2\n",
+                      index=idx.format("a2"), files={"a.py": ("file", "z")},
+                      meta={"0:config": ("file", "d"), "1:packed-refs": ("file", "p"), "1:shallow": ("file", "")},
+                      refs="refs/heads/main\0c2\0\nrefs/heads/x\0c2\0\nrefs/tags/v1\0c0\0\n")
+        self.assertEqual(sorted(setup_state_changes(before, after, (".git/worktrees/wt", ".git"))),
+                         sorted([".factonio/harness.json", ".factonio/new", "HEAD", "a.py (index)", "a.py",
+                                 "gone.py", "refs/heads/main", "refs/heads/x", ".git/worktrees/wt/config",
+                                 ".git/shallow"]))
+        self.assertEqual(setup_state_changes(before, after[:6] + ("refs/heads/x\n",))[:3],
+                         [".factonio/harness.json", ".factonio/new", "HEAD"])
+        self.assertEqual(setup_state_changes(_snap(meta={"0:hooks/pre-commit": ("file", "a")}), _snap()),
+                         [".git/hooks/pre-commit"])
+        self.assertEqual(setup_state_changes(before, before), [])
+
+    def test_unparsable_or_reordered_index_is_named_git_index(self):
+        from factonio.harness.runtime import setup_state_changes
+
+        self.assertEqual(setup_state_changes(_snap(index="H 100644 a 0\ta\0"), _snap(index="garbage\0")),
+                         ["git index"])
+        self.assertEqual(setup_state_changes(_snap(index="H 1 a 0\ta\0H 1 b 0\tb\0"),
+                                             _snap(index="H 1 b 0\tb\0H 1 a 0\ta\0")), ["git index"])
+
+    def test_non_git_snapshot_compares_only_the_harness(self):
+        from factonio.harness.runtime import setup_state_changes
+
+        self.assertEqual(setup_state_changes((None,), ({"": ("dir",)},)), [".factonio"])
+        self.assertEqual(setup_state_changes(({"": ("dir",)},), ({"": ("dir",)},)), [])
+
+    def test_message_sorts_dedupes_caps_and_redacts_each_path(self):
+        from factonio.harness.runtime import SETUP_MUTATION_ERROR, setup_mutation_message
+
+        self.assertEqual(setup_mutation_message([]), SETUP_MUTATION_ERROR)
+        self.assertEqual(setup_mutation_message(["refs/heads/x", "HEAD", "HEAD", ".git/config"]),
+                         f"{SETUP_MUTATION_ERROR}: .git/config, HEAD, refs/heads/x")
+        self.assertEqual(setup_mutation_message([f"f{i}" for i in range(8)]),
+                         f"{SETUP_MUTATION_ERROR}: f0, f1, f2, f3, f4 (+3 more)")
+        self.assertEqual(setup_mutation_message(["holdout/s1.md", "bad\rname", "bad\udcff", "src/app.ts"]),
+                         f"{SETUP_MUTATION_ERROR}: [redacted], [redacted], [redacted], src/app.ts")
+
+    def test_unreadable_post_setup_snapshot_still_fails_closed(self):
+        from factonio.harness import runtime as hr
+
+        with isolated_hermes_home() as home:
+            repo, _ = _setup_repo(home)
+            before = hr.setup_state_snapshot(repo, True)
+            self.assertIsNotNone(before)
+            self.assertIsNone(hr.setup_mutation(repo, True, before))
+            with mock.patch.object(hr, "setup_state_snapshot", return_value=None):
+                self.assertEqual(hr.setup_mutation(repo, True, before), hr.SETUP_MUTATION_ERROR)
+            self.assertEqual(hr.private_clone_setup_error(repo, None), hr.SETUP_MUTATION_ERROR)
 
 
 class TestReadOnlySurfaces(unittest.TestCase):

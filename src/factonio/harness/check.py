@@ -32,7 +32,8 @@ from .runtime import (
     run_harness_hooks,
     run_setup_steps,
     runner_session_scope,
-    SETUP_MUTATION_ERROR,
+    SETUP_MUTATION_ERROR as SETUP_MUTATION_ERROR,
+    setup_mutation,
     setup_state_snapshot,
     verify_md_hook_errors,
 )
@@ -186,8 +187,9 @@ def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]
         res = run_setup_steps(root, steps, manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
                               cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session,
                               approval=approval, cache_root=cache_root)
-    if res["ok"] and setup_state_snapshot(root, is_git) != before:
-        res = {**res, "ok": False, "status": "fail", "label": "setup_steps", "error": SETUP_MUTATION_ERROR}
+    mutation = setup_mutation(root, is_git, before) if res["ok"] and before is not None else None
+    if mutation is not None:
+        res = {**res, "ok": False, "status": "fail", "label": "setup_steps", "error": mutation}
     if not res["ok"]:
         why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
         errors.append(f"Setup failed ({res['label']}: {why}); Doctor, hooks and read-only probes were skipped")

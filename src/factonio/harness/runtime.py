@@ -77,6 +77,7 @@ from .schema import (
     validate_manifest,
     validate_ref,
     validate_sensitivity_probes,
+    sanitize_mutation_paths,
     setup_command_errors,
     version_key_errors,
 )
@@ -454,6 +455,79 @@ def setup_state_changed(root: Path, is_git: bool, before: Optional[tuple[Any, ..
 
 SETUP_MUTATION_ERROR = (f"setup modified tracked files, the git index, HEAD, a git ref or other git metadata, or "
                         f"{HARNESS_DIR_NAME}/ (setup must only add untracked or ignored files such as dependencies)")
+# Every setup run's env defaults (an argv ``env KEY=...`` prefix or a manifest ``cache_env`` entry overrides them):
+# Husky's ``prepare`` script would otherwise write ``core.hooksPath`` into the checkout's git config.
+SETUP_ENV_DEFAULTS: dict[str, str] = {"HUSKY": "0"}
+
+
+def _index_records(listing: str) -> Optional[dict[str, tuple[str, ...]]]:
+    """The `git ls-files -s -v -z` ``listing`` records (``<tag> <mode> <oid> <stage>``) by path, or None when a
+    record is unparsable."""
+    out: dict[str, list[str]] = {}
+    for record in listing.split("\0"):
+        meta, sep, path = record.partition("\t")
+        if record and not (sep and path):
+            return None
+        if record:
+            out.setdefault(path, []).append(meta)
+    return {path: tuple(sorted(meta)) for path, meta in out.items()}
+
+
+def _changed_keys(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
+    return [k for k in sorted(before.keys() | after.keys()) if before.get(k, ()) != after.get(k, ())]
+
+
+def setup_state_changes(before: tuple[Any, ...], after: tuple[Any, ...],
+                        git_dir_labels: Sequence[str] = (".git",)) -> list[str]:
+    """What differs between two `setup_state_snapshot` tuples, as repo-relative names: ``.factonio/<rel>``, ``HEAD``
+    (commit or attached ref), ``<path> (index)`` (``git index`` when a listing is unparsable), tracked file paths,
+    ``refs/...`` and git-meta ``<git_dir_labels[idx]>/<rel>`` (``.git`` for an index past the labels)."""
+    changes = [f"{HARNESS_DIR_NAME}/{rel}" if rel else HARNESS_DIR_NAME
+               for rel in _changed_keys(before[0] or {}, after[0] or {})]
+    if len(before) < 7 or len(after) < 7:
+        return changes
+    if (before[1], before[6]) != (after[1], after[6]):
+        changes.append("HEAD")
+    if before[2] != after[2]:
+        old, new = _index_records(before[2]), _index_records(after[2])
+        paths = [f"{p} (index)" for p in _changed_keys(old, new)] if old is not None and new is not None else []
+        changes.extend(paths or ["git index"])
+    changes.extend(_changed_keys(before[3], after[3]))
+    refs = [{line.split("\0", 1)[0]: line for line in snap[5].splitlines() if line} for snap in (before, after)]
+    changes.extend(_changed_keys(*refs))
+    for key in _changed_keys(before[4], after[4]):
+        idx, _, rel = key.partition(":")
+        label = git_dir_labels[int(idx)] if idx.isdigit() and int(idx) < len(git_dir_labels) else ".git"
+        changes.append(f"{label}/{rel}")
+    return changes
+
+
+def setup_mutation_message(changes: Sequence[str]) -> str:
+    """`SETUP_MUTATION_ERROR` followed by the sorted, deduplicated, capped and sanitized `sanitize_mutation_paths` of
+    ``changes`` (the bare constant when there are none)."""
+    return f"{SETUP_MUTATION_ERROR}: {sanitize_mutation_paths(changes)}" if changes else SETUP_MUTATION_ERROR
+
+
+def git_dir_labels(root: Path) -> tuple[str, ...]:
+    """The `git_meta_snapshot` index labels of ``root``: ``.git`` for an ordinary checkout, else
+    ``(.git/worktrees/<name>, .git)`` for a linked worktree's own and common git dirs."""
+    own, common = git_dir(root), git_common_dir(root)
+    if own is None or common is None or own == common:
+        return (".git",)
+    return (f".git/worktrees/{own.name}", ".git")
+
+
+def setup_mutation(root: Path, is_git: bool, before: tuple[Any, ...], *, private_clone: bool = False
+                   ) -> Optional[str]:
+    """`setup_mutation_message` of what setup changed in ``root`` since its `setup_state_snapshot` ``before`` (one
+    post-setup snapshot serves both the equality test and the diff), or None when nothing changed; an unreadable
+    post-setup snapshot fails closed with the bare `SETUP_MUTATION_ERROR`."""
+    after = setup_state_snapshot(root, is_git, private_clone=private_clone)
+    if after == before:
+        return None
+    if after is None:
+        return SETUP_MUTATION_ERROR
+    return setup_mutation_message(setup_state_changes(before, after, git_dir_labels(root) if is_git else ()))
 
 
 def private_clone_snapshot(root: Path) -> Optional[tuple[Any, ...]]:
@@ -464,7 +538,7 @@ def private_clone_snapshot(root: Path) -> Optional[tuple[Any, ...]]:
 def private_clone_setup_error(root: Path, before: Optional[tuple[Any, ...]]) -> Optional[str]:
     """`SETUP_MUTATION_ERROR` when setup changed (or left unreadable) the private clone's `private_clone_snapshot`
     ``before`` (e.g. planted a ref or wrote ``shallow`` / ``info/grafts`` / ``objects/info/commit-graph``), else None."""
-    return SETUP_MUTATION_ERROR if before is None or private_clone_snapshot(root) != before else None
+    return SETUP_MUTATION_ERROR if before is None else setup_mutation(root, True, before, private_clone=True)
 
 
 def remove_path(path: Path) -> None:
@@ -1444,9 +1518,8 @@ def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Seque
                                         legacy, session, approval)
     except EnvRunnerError as exc:
         return SESSION_FAILED_ERROR.format(exc)
-    if res["ok"] and setup_state_snapshot(root, is_git) != before:
-        return SETUP_MUTATION_ERROR
-    return res
+    mutation = setup_mutation(root, is_git, before) if res["ok"] else None
+    return mutation or res
 
 
 def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float,
@@ -1458,7 +1531,7 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
     with cache_root_scope(Path(root), cache_env, *approval) as (cache_root, warnings):
         out["warnings"] = warnings
         try:
-            env = minimal_subprocess_env(cache_env_vars(runner_session, cache_env, cache_root, root))
+            env = minimal_subprocess_env({**SETUP_ENV_DEFAULTS, **cache_env_vars(runner_session, cache_env, cache_root, root)})
             failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session)
         except EnvRunnerError as exc:  # the session broke once setup started: a failed (never skipped) setup
             failed = (None, {"exit_code": None, "timed_out": False}, f"the runtime session failed: {exc}")
