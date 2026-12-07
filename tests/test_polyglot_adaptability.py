@@ -824,6 +824,18 @@ class TestKtorRouteDiscovery(unittest.TestCase):
         self.assertEqual(routes_in('route("/r") { get("/g") {} }', ".kts"), ["ANY /r", "GET /g"])
         self.assertEqual(routes_in('route("/r") { get("/g") {} }', ".java"), [])
 
+    def test_ktor_scanner_rejects_receivers_with_whitespace_after_dot(self) -> None:
+        from factonio.harness.detect import routes_in
+
+        for ext in (".kt", ".kts"):
+            for text in ('client. get("/outbound") {}', 'client.\n    get("/outbound") {}',
+                         'client?. route("/o") {}', 'Routing ::\n get("/o") {}', 'x.\n\t\r\n post("/o") {}'):
+                with self.subTest(ext=ext, text=text):
+                    self.assertEqual(routes_in(text, ext), [])
+            with self.subTest(ext=ext, case="bare calls after receiver lines"):
+                self.assertEqual(routes_in('client.call()\n  get("/a") {}\nval x = 1\n route("/b") {}', ext),
+                                 ["GET /a", "ANY /b"])
+
 
 if __name__ == "__main__":
     unittest.main()

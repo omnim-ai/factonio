@@ -85,7 +85,7 @@ SPRING_ROUTE_RE = re.compile(
     r"@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:(?:value|path)\s*=\s*)?[{\[]?\s*\"([^\"]*)\"")
 JAXRS_PATH_RE = re.compile(r"@Path\(\s*(?:value\s*=\s*)?\"([^\"]*)\"")
 # Ktor routing DSL `get("/x") {` / `route("/x") {`: receiver-free, literal absolute path, trailing lambda.
-KTOR_ROUTE_RE = re.compile(rf"(?<![\w.$:])({HTTP_VERBS}|route)\(\s*\"(/[^\"$\\\n]*)\"\s*\)\s*\{{")
+KTOR_ROUTE_RE = re.compile(rf"(?<!\w)({HTTP_VERBS}|route)\(\s*\"(/[^\"$\\\n]*)\"\s*\)\s*\{{")
 METHODS_RE = re.compile(r"methods\s*=\s*[\[(]([^\])]*)[\])]")
 ADD_PARSER_RE = re.compile(r"\.add_parser\(\s*[rbuf]?[\"']([^\"']+)[\"']")
 CLICK_RE = re.compile(r"@\s*[A-Za-z_][\w.]*\.command\(\s*(?:name\s*=\s*)?[\"']([^\"']+)[\"']")
@@ -175,9 +175,11 @@ def _jvm_routes_in(text: str) -> list[str]:
 
 
 def _kotlin_routes_in(text: str) -> list[str]:
-    """JVM annotation routes plus Ktor routing DSL calls (``route`` is ANY)."""
-    return _jvm_routes_in(text) + [f"{'ANY' if verb == 'route' else verb.upper()} {path}"
-                                   for verb, path in KTOR_ROUTE_RE.findall(text)]
+    """JVM annotation routes plus bare Ktor routing DSL calls (``route`` is ANY); receiver calls
+    (``.``/``?.``/``::``/``$`` before the verb, whitespace allowed) are not routes."""
+    return _jvm_routes_in(text) + [f"{'ANY' if m[1] == 'route' else m[1].upper()} {m[2]}"
+                                   for m in KTOR_ROUTE_RE.finditer(text)
+                                   if not text[:m.start()].rstrip().endswith((".", ":", "$"))]
 
 
 def _py_routes_in(text: str) -> list[str]:
