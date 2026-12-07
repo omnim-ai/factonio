@@ -153,6 +153,7 @@ Judge the diff against the target Repository's own `AGENTS.md`, contributing gui
 | React | a permission or pricing rule re-derived inside a component while the tested helper says otherwise | demanding a new store, layer, or folder split when the Repository's hooks/selectors already isolate pure logic |
 | Go | an ignored `error`, a data race (prove with `go test -race`), or SQL built by string concatenation | rejecting explicit `if err != nil` handling, consumer-side interfaces, or package-level functions as missing a core/shell split |
 | Rust | `unwrap()`/`expect()` on fallible input from a trust boundary, or `unsafe` without a stated invariant | asking for runtime validators where newtypes or enums already make the invalid state unrepresentable |
+| Kotlin | a coroutine scope leak (`GlobalScope`, an unowned `CoroutineScope`) or a `catch` that swallows `CancellationException`; `!!` on input from a trust boundary; a `when` over a sealed type whose `else` branch hides new subtypes; a `data class` `copy()` that bypasses `init` invariants | rejecting extension functions, top-level functions, `object` singletons, scope functions (`let`, `apply`, `run`), or nullable types instead of `Optional` as non-idiomatic |
 
 Applicability checks:
 
