@@ -777,6 +777,40 @@ class TestWorktreeAudit(unittest.TestCase):
                             bad.unlink()
             self.assertTrue(worktrees._is_real_tree("dist/", wt))
 
+    def test_deep_regenerable_guard_fails_closed_when_a_queued_dir_is_swapped_for_a_symlink(self):
+        from factonio.repos import worktrees
+
+        def open_fds() -> int:
+            return len(os.listdir("/dev/fd"))
+
+        with isolated_hermes_home() as home:
+            wt, outside = Path(home) / "wt", Path(home) / "outside"
+            (wt / "dist" / "a" / "b").mkdir(parents=True)
+            (wt / "dist" / "a" / "b" / "x.whl").write_text("w", encoding="utf-8")
+            outside.mkdir()
+            (outside / "secret.db").write_text("s", encoding="utf-8")
+            before = open_fds()
+            self.assertTrue(worktrees._is_real_tree("dist/", wt))
+            self.assertEqual(open_fds(), before)
+            real_list = worktrees._plain_subdirs
+
+            def list_then_swap(fd: int):
+                names = real_list(fd)
+                if names == ["a"]:  # dist/a is queued: replace it with a symlink before it is opened
+                    (wt / "dist" / "a").rename(Path(home) / "moved")
+                    (wt / "dist" / "a").symlink_to(outside, target_is_directory=True)
+                return names
+
+            with mock.patch.object(worktrees, "_plain_subdirs", list_then_swap):
+                self.assertFalse(worktrees._is_real_tree("dist/", wt))
+            self.assertEqual(open_fds(), before)
+            self.assertFalse(worktrees._is_real_tree("dist/a/", wt))  # a symlinked chain component
+            (wt / "dist" / "a").unlink()
+            (Path(home) / "moved").rename(wt / "dist" / "a")
+            os.mkfifo(wt / "dist" / "a" / "b" / "fifo")  # fail mid-depth with several levels open
+            self.assertFalse(worktrees._is_real_tree("dist/", wt))
+            self.assertEqual(open_fds(), before)
+
     def test_polyglot_regenerable_outputs_are_safe_and_pruned(self):
         from factonio import repos
 

@@ -159,26 +159,69 @@ def _is_real_chain(rel: str, worktree_path: Path) -> bool:
     return True
 
 
+_ROOT_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+_SUBDIR_FLAGS = _ROOT_DIR_FLAGS | getattr(os, "O_NOFOLLOW", 0)
+
+
 def _is_real_tree(rel: str, worktree_path: Path) -> bool:
     """`_is_real_chain`, plus every descendant of a reported (opaque) directory is a real directory or regular
-    file: git lists an ignored directory as one entry and never reveals a symlink inside it."""
-    return _is_real_chain(rel, worktree_path) and (not rel.endswith("/") or _is_plain_tree(worktree_path / rel))
-
-
-def _is_plain_tree(root: Path) -> bool:
-    """Never follows symlinks; False on any symlink, special file or unlistable directory below ``root``."""
-    stack = [root]
+    file: git lists an ignored directory as one entry and never reveals a symlink inside it. Each component is
+    opened ``O_NOFOLLOW`` relative to its parent's descriptor, so a directory swapped for a symlink mid-scan
+    raises `OSError` (False) instead of being followed."""
+    parts = [p for p in rel.strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
+    is_dir = rel.endswith("/")
     try:
-        while stack:
-            with os.scandir(stack.pop()) as entries:
-                for entry in entries:
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(Path(entry.path))
-                    elif not entry.is_file(follow_symlinks=False):
-                        return False
+        fd = os.open(worktree_path, _ROOT_DIR_FLAGS)
     except OSError:
         return False
-    return True
+    try:
+        for name in parts if is_dir else parts[:-1]:
+            child = os.open(name, _SUBDIR_FLAGS, dir_fd=fd)
+            fd, parent = child, fd
+            os.close(parent)
+        return _is_plain_tree_at(fd) if is_dir else stat.S_ISREG(os.lstat(parts[-1], dir_fd=fd).st_mode)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _plain_subdirs(fd: int) -> Optional[list[str]]:
+    """Subdirectory names of the directory ``fd``; None when it holds a symlink or special file."""
+    subdirs: list[str] = []
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                subdirs.append(entry.name)
+            elif not entry.is_file(follow_symlinks=False):
+                return None
+    return subdirs
+
+
+def _is_plain_tree_at(root_fd: int) -> bool:
+    """Depth-first walk below ``root_fd`` (caller keeps ownership) holding one descriptor per open level; False on
+    any symlink, special file or unopenable/unlistable directory."""
+    fds: list[int] = []  # owned; fds[k] is the directory whose pending subdirectories are levels[k + 1]
+    try:
+        top = _plain_subdirs(root_fd)
+        levels = [] if top is None else [top]
+        while levels and levels[-1]:
+            fds.append(os.open(levels[-1].pop(), _SUBDIR_FLAGS, dir_fd=fds[-1] if fds else root_fd))
+            subdirs = _plain_subdirs(fds[-1])
+            if subdirs is None:
+                return False
+            levels.append(subdirs)
+            while len(levels) > 1 and not levels[-1]:
+                levels.pop()
+                os.close(fds.pop())
+        return top is not None
+    except OSError:
+        return False
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def _classify_status_entries(
