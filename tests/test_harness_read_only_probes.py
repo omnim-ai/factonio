@@ -1,0 +1,247 @@
+"""`read_only: true` probe snapshots (`harness/read_only_probes.py`): git-native state (status, ``HEAD``, refs, index,
+git dirs, listed and hidden-flag paths) with no tracked-file cap, every mutation class (a)-(k) failing closed, and
+the bounded non-git walk."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _git, approve_test_repo
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.harness import read_only_probes as rop  # noqa: E402  (sys.path bootstrap above)
+from factonio.harness.schema import MAX_SCAN_FILES  # noqa: E402
+
+
+def _touch(root: Path, rel: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x\n", encoding="utf-8")
+
+
+def _bulk(root: Path, count: int) -> None:
+    (root / "a").mkdir(parents=True, exist_ok=True)
+    for i in range(count):
+        (root / f"a/f{i:05d}.txt").write_text("", encoding="utf-8")
+
+
+def _probe_repo(home: Path, commands: list[str], *, git: bool = True, bulk: int = 0, lax: bool = False) -> Path:
+    """A harnessed repo whose `read_only: true` feature runs ``commands`` (watching ignored ``watched/**``), with
+    ``bulk`` committed filler files and, in git, every pre-existing state class: a clean tracked file, a tracked
+    symlink, an already-modified file, an untracked file, an ``assume-unchanged`` and a ``skip-worktree`` file and a
+    second branch ``side``. ``lax`` sets the stat-trusting git config a probe snapshot must override."""
+    from factonio.harness import bootstrap_verify_harness
+
+    repo = home / "probe"
+    repo.mkdir()
+    if git:
+        _git(repo, "init", "-q")
+    for rel in ("tracked.txt", "dirty.txt", "hidden-au.txt", "hidden-sw.txt", "watched/w.txt"):
+        _touch(repo, rel)
+    (repo / ".gitignore").write_text("watched/\n", encoding="utf-8")
+    os.symlink("tracked.txt", repo / "link")
+    os.utime(repo / "tracked.txt", (1_700_000_000, 1_700_000_000))  # not racily clean: git trusts its stat data
+    _bulk(repo, bulk)
+    bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+    hj = repo / ".factonio" / "harness.json"
+    manifest = json.loads(hj.read_text(encoding="utf-8"))
+    manifest["feature_map"] = [{"id": "queries", "surface": "CLI", "paths": ["*.txt"], "read_only": True,
+                                "commands": commands, "watch_paths": ["watched/**"]}]
+    hj.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if git:
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "seed")
+        _git(repo, "branch", "side")
+        _git(repo, "update-index", "--assume-unchanged", "hidden-au.txt")
+        _git(repo, "update-index", "--skip-worktree", "hidden-sw.txt")
+        (repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        _touch(repo, "untracked.txt")
+        if lax:
+            for key, value in (("core.filemode", "false"), ("core.trustctime", "false"), ("core.checkStat", "minimal")):
+                _git(repo, "config", key, value)
+    approve_test_repo(repo)
+    return repo
+
+
+def _probe(repo: Path) -> dict:
+    from factonio.harness import run_read_only_probes
+
+    return run_read_only_probes(repo)
+
+
+class TestGitNativeReadOnlyProbes(unittest.TestCase):
+    """`snapshot_probe_state` in git hashes only what `git status` lists or flags hide, never every tracked file."""
+
+    def setUp(self) -> None:
+        self.ctx = isolated_hermes_home()
+        self.home = self.ctx.__enter__()
+
+    def tearDown(self) -> None:
+        self.ctx.__exit__(None, None, None)
+
+    def test_clean_repo_past_the_file_cap_passes_a_pure_query_with_unchanged_json_shape(self) -> None:
+        repo = _probe_repo(self.home, ["git log -1 --format=%H", "cat a/f04499.txt tracked.txt"], bulk=4500)
+        self.assertGreater(len(_git(repo, "ls-files", "-z").split("\0")), MAX_SCAN_FILES + 500)
+        snap = rop.snapshot_probe_state(repo, ["watched/**"], True)
+        self.assertEqual(sorted(snap["files"]), ["dirty.txt", "hidden-au.txt", "hidden-sw.txt", "untracked.txt",
+                                                 "watched/w.txt"])
+        self.assertIsNone(snap["inventory_error"])
+        res = _probe(repo)
+        self.assertTrue(res["ok"], res["errors"])
+        self.assertEqual((res["ran"], res["passed"]), (2, 2))
+        for result in res["results"]:
+            self.assertEqual(set(result), {"feature", "command", "ok", "reasons", "state_changes", "output_diverged",
+                                           "runs"})
+            self.assertEqual(result["state_changes"], {"run_1": [], "run_2": []})
+            self.assertFalse(result["output_diverged"])
+            self.assertEqual(rop.probe_digest(result["runs"][0]), rop.probe_digest(result["runs"][1]))
+        self.assertFalse(any("4000" in e for e in res["errors"]))
+
+    def test_edit_of_a_clean_file_past_the_file_cap_fails_closed(self) -> None:
+        repo = _probe_repo(self.home, ["printf q >> a/f04499.txt"], bulk=4500)
+        res = _probe(repo)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["results"][0]["state_changes"]["run_1"], ["git status", "a/f04499.txt"])
+
+    def test_every_mutation_class_fails_closed(self) -> None:
+        stamp = self.home / "stamp"
+        cases = (
+            ("a edit clean tracked", "printf q >> tracked.txt", "tracked.txt"),
+            ("a same-size rewrite restoring mtime",
+             f"cp -p tracked.txt '{stamp}' && printf 'y\\n' > tracked.txt && touch -r '{stamp}' tracked.txt",
+             "tracked.txt"),
+            ("a chmod clean tracked", "chmod 755 tracked.txt", "tracked.txt"),
+            ("b edit already-modified", "printf q >> dirty.txt", "dirty.txt"),
+            ("c stage a change", "git add dirty.txt", "git index"),
+            ("d create untracked", "printf n > new.txt", "new.txt"),
+            ("e edit pre-existing untracked", "printf q >> untracked.txt", "untracked.txt"),
+            ("f delete tracked", "rm tracked.txt", "tracked.txt"),
+            ("f delete untracked", "rm untracked.txt", "untracked.txt"),
+            ("g file to symlink", "rm tracked.txt && ln -s dirty.txt tracked.txt", "tracked.txt"),
+            ("g retarget symlink", "ln -sfn dirty.txt link", "link"),
+            ("h create tag", "git tag -f v1", "git refs"),
+            ("h move ref", "git update-ref refs/heads/side \"$(git -c user.name=t -c user.email=t@e commit-tree -m x 'HEAD^{tree}')\"", "git refs"),
+            ("h delete ref", "git update-ref -d refs/heads/side", "git refs"),
+            ("h move HEAD", "git symbolic-ref HEAD refs/heads/side", "HEAD"),
+            ("h detach HEAD", "git update-ref --no-deref HEAD HEAD", "HEAD"),
+            ("h rewrite index", "git read-tree HEAD", "git index"),
+            ("i git config", "git config probe.key x", "git metadata"),
+            ("i git hook", "printf '#!/bin/sh\\n' > .git/hooks/post-commit", "git metadata"),
+            ("i info/exclude", "printf 'x\\n' >> .git/info/exclude", "git metadata"),
+            ("j assume-unchanged", "printf q >> hidden-au.txt", "hidden-au.txt"),
+            ("j skip-worktree", "printf q >> hidden-sw.txt", "hidden-sw.txt"),
+            ("k watch_paths file", "printf q >> watched/w.txt", "watched/w.txt"),
+        )
+        lax = {"a same-size rewrite restoring mtime", "a chmod clean tracked"}
+        for label, command, changed in [*cases, *((f"{label} (lax config)", command, changed)
+                                                  for label, command, changed in cases if label in lax)]:
+            with self.subTest(case=label), isolated_hermes_home() as home:
+                repo = _probe_repo(home, [command], lax=label.endswith("(lax config)"))
+                if "restoring mtime" in label:  # git compares whole-second ctimes: rewrite in a later second
+                    time.sleep(max(0.0, os.lstat(repo / "tracked.txt").st_ctime_ns // 10**9 + 1.05 - time.time()))
+                res = _probe(repo)
+                self.assertFalse(res["ok"], res["results"])
+                self.assertIn(changed, res["results"][0]["state_changes"]["run_1"], res["results"][0])
+                self.assertTrue(any("run 1 changed" in e for e in res["errors"]), res["errors"])
+
+    def test_more_than_4000_status_and_hidden_flag_paths_fail_closed(self) -> None:
+        for listed, ok in ((MAX_SCAN_FILES, True), (MAX_SCAN_FILES + 1, False)):
+            with self.subTest(listed=listed), isolated_hermes_home() as home:
+                repo = _probe_repo(home, ["true"], bulk=2000)
+                _git(repo, "update-index", "--assume-unchanged", *(f"a/f{i:05d}.txt" for i in range(2000)))
+                # 4 pre-existing listed paths (dirty, untracked, two hidden-flag files) + 2000 hidden filler.
+                (repo / "u").mkdir()
+                for i in range(listed - 2004):
+                    (repo / "u" / f"{i:05d}").write_bytes(b"")
+                snap = rop.snapshot_probe_state(repo, [], True)
+                res = _probe(repo)
+                self.assertIs(res["ok"], ok, res["errors"])
+                if ok:
+                    self.assertEqual(len(snap["files"]), MAX_SCAN_FILES)
+                    continue
+                self.assertEqual((snap["inventory_error"], snap["files"]), (rop.GIT_LISTING_CAPPED, {}))
+                self.assertIn("Read-only probe for feature 'queries' command `true` is not a pure query: more than "
+                              "4000 modified, untracked or hidden-flag paths; unlisted files are unverifiable",
+                              res["errors"])
+
+    def test_git_failures_fail_closed(self) -> None:
+        from factonio import harness
+
+        repo = _probe_repo(self.home, ["true"])
+        real = harness._git_ro
+        for probe in rop._GIT_STATE_PROBES:
+            def failing(root: Path, args: list[str], probe: tuple[str, ...] = probe, **kw: object) -> object:
+                proc = real(root, args, **kw)
+                return proc if tuple(args) != probe else subprocess.CompletedProcess(args, 128, "", "fatal")
+            with self.subTest(probe=probe[-3:]), mock.patch.object(harness, "_git_ro", failing):
+                res = _probe(repo)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["results"][0]["reasons"], [rop.GIT_STATE_UNREADABLE])
+        for label, patch in (
+            ("git meta unreadable", mock.patch.object(rop, "git_meta_snapshot", side_effect=PermissionError(13, "x"))),
+            ("no git dir", mock.patch.object(rop, "git_dir", return_value=None)),
+            ("no common dir", mock.patch.object(rop, "git_common_dir", return_value=None)),
+            ("malformed status", mock.patch.object(rop, "git_listed_paths", return_value=None)),
+        ):
+            with self.subTest(case=label), patch:
+                self.assertEqual(_probe(repo)["results"][0]["reasons"], [rop.GIT_STATE_UNREADABLE])
+        self.assertTrue(_probe(repo)["ok"])
+
+    def test_unreadable_listed_path_fails_closed(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root bypasses file permissions")
+        repo = _probe_repo(self.home, ["true"])
+        os.chmod(repo / "untracked.txt", 0)
+        try:
+            res = _probe(repo)
+        finally:
+            os.chmod(repo / "untracked.txt", 0o600)
+        self.assertFalse(res["ok"])
+        self.assertIn("could not read untracked.txt; unreadable paths are unverifiable", res["results"][0]["reasons"])
+
+    def test_listing_parser_and_change_labels(self) -> None:
+        status = " M dirty.txt\0?? new dir/a b.txt\0D  gone\0UU both\0"
+        flags = "H tracked.txt\0h hidden-au.txt\0S hidden-sw.txt\0s both\0H dirty.txt\0"
+        self.assertEqual(rop.git_listed_paths(status, flags),
+                         ["both", "dirty.txt", "gone", "hidden-au.txt", "hidden-sw.txt", "new dir/a b.txt"])
+        self.assertEqual(rop.git_listed_paths("", ""), [])
+        for bad_status, bad_flags in (("?? \0", ""), ("M x\0", ""), ("", "Hx\0"), ("", "H \0"), (" Mxy\0", "")):
+            with self.subTest(status=bad_status, flags=bad_flags):
+                self.assertIsNone(rop.git_listed_paths(bad_status, bad_flags))
+        keys = ("git_status", "git_index", "head", "git_refs", "git_meta")
+        before = {**dict.fromkeys(keys), "files": {"b": ("reg",), "a": ("missing",)}}
+        after = {**{k: 1 for k in keys}, "files": {"a": ("reg",), "c": ("reg",)}}
+        self.assertEqual(rop.probe_state_changes(before, after),
+                         ["git status", "git index", "HEAD", "git refs", "git metadata", "a", "b", "c"])
+        self.assertEqual(rop.probe_state_changes(before, before), [])
+
+
+class TestNonGitReadOnlyProbeCap(unittest.TestCase):
+    def test_non_git_walk_keeps_the_4000_entry_cap(self) -> None:
+        for count, ok in ((10, True), (MAX_SCAN_FILES + 1, False)):
+            with self.subTest(count=count), isolated_hermes_home() as home:
+                repo = _probe_repo(home, ["cat tracked.txt"], git=False, bulk=count)
+                snap = rop.snapshot_probe_state(repo, [], False)
+                self.assertLessEqual(len(snap["files"]), MAX_SCAN_FILES)
+                self.assertIn("tracked.txt" if ok else "a/f00000.txt", snap["files"])
+                res = _probe(repo)
+                self.assertIs(res["ok"], ok, res["errors"])
+                if not ok:
+                    self.assertEqual(res["results"][0]["reasons"], [
+                        "repository inventory exceeded 4000 files or could not be listed; unlisted files are "
+                        "unverifiable"])
+
+
+
+if __name__ == "__main__":
+    unittest.main()

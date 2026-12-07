@@ -9,6 +9,7 @@ from typing import Any, Collection, Mapping, Optional
 from ..foundation.ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval
 from .runtime import (
+    STRICT_STAT_CONFIG,
     cache_env_vars,
     cache_root_scope,
     discover_harness,
@@ -16,6 +17,9 @@ from .runtime import (
     effective_stack_metadata,
     execution_approval_kwargs,
     facade,
+    git_common_dir,
+    git_dir,
+    git_meta_snapshot,
     is_git_repo_path,
     minimal_subprocess_env,
     owned_session_failure,
@@ -47,15 +51,9 @@ def watched_files(root: Path, globs: list[str]) -> tuple[set[str], bool]:
     return found, bool(walk_errors)
 
 
-def read_only_probe_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
-    """Every tracked + untracked non-ignored path (no `SKIP_DIRS` pruning, dangling symlinks kept); the flag is
-    True when the inventory is unreadable or exceeds `MAX_SCAN_FILES` (fail closed)."""
-    if is_git:
-        proc = facade()._git_ro(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
-        if proc.returncode != 0:
-            return [], True
-        files = sorted({rel for rel in proc.stdout.split("\0") if rel})
-        return files[:MAX_SCAN_FILES], len(files) > MAX_SCAN_FILES
+def read_only_probe_files(root: Path) -> tuple[list[str], bool]:
+    """Every path of the non-git tree ``root`` (no `SKIP_DIRS` pruning, dangling symlinks kept); the flag is True
+    when a directory is unreadable or the walk exceeds `MAX_SCAN_FILES` (fail closed)."""
     found: list[str] = []
     walk_errors: list[OSError] = []
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append, followlinks=False):
@@ -68,27 +66,95 @@ def read_only_probe_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
     return sorted(found), bool(walk_errors)
 
 
+GIT_STATE_UNREADABLE = "git state could not be read; the checkout is unverifiable"
+GIT_LISTING_CAPPED = (f"more than {MAX_SCAN_FILES} modified, untracked or hidden-flag paths; unlisted files are "
+                      "unverifiable")
+NON_GIT_INVENTORY_CAPPED = (f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; unlisted "
+                            "files are unverifiable")
+# Every `_git_ro` (`--no-optional-locks`) call of a git snapshot. Stat checks are pinned strict (ctime, exec bit, no
+# fsmonitor or untracked cache) so an in-place rewrite that restores the mtime still shows up in `git status`.
+_GIT_STATE_PROBES: tuple[tuple[str, ...], ...] = (
+    (*STRICT_STAT_CONFIG, "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z",
+     "--untracked-files=all", "--no-renames", "--ignore-submodules=none"),
+    ("ls-files", "-v", "-z", "--full-name"),
+    ("rev-parse", "--verify", "-q", "HEAD^{commit}"),
+    ("rev-parse", "--symbolic-full-name", "HEAD"),
+    ("for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)"),
+    ("rev-parse", "--git-path", "index"),
+    ("rev-parse", "--show-toplevel"),
+)
+
+
+def _tagged_paths(listing: str, width: int) -> Optional[list[tuple[str, str]]]:
+    """``(tag, path)`` of each ``-z`` record ``<tag of width chars> <path>``, or None when one is malformed."""
+    out: list[tuple[str, str]] = []
+    for rec in listing.split("\0"):
+        if not rec:
+            continue
+        if len(rec) <= width + 1 or rec[width] != " ":
+            return None
+        out.append((rec[:width], rec[width + 1:]))
+    return out
+
+
+def git_listed_paths(status: str, flags: str) -> Optional[list[str]]:
+    """Paths a git snapshot hashes: every path in the ``git status --porcelain=v1 -z --no-renames`` listing ``status``
+    plus every `ls-files -v -z` ``flags`` entry tagged other than ``H`` (``assume-unchanged``, ``skip-worktree``:
+    hidden from status). None (fail closed) when either listing is malformed."""
+    entries, hidden = _tagged_paths(status, 2), _tagged_paths(flags, 1)
+    if entries is None or hidden is None:
+        return None
+    return sorted({path for _, path in entries} | {path for tag, path in hidden if tag != "H"})
+
+
+def _git_snapshot(root: Path, state: dict[str, Any]) -> dict[str, tuple[Any, ...]]:
+    """Fill ``state``'s git keys from `_GIT_STATE_PROBES` and the git dirs; returns the fingerprint of every
+    `git_listed_paths` path (keyed from the top level). Sets ``inventory_error`` (and hashes no listed path) when git
+    fails or the listing is past `MAX_SCAN_FILES`."""
+    procs = [facade()._git_ro(root, list(args), timeout=60) for args in _GIT_STATE_PROBES]
+    status, flags, head, head_ref, refs, index, top = (p.stdout for p in procs)
+    listed = git_listed_paths(status, flags)
+    own, common = git_dir(root), git_common_dir(root)
+    index, top = index.removesuffix("\n"), top.removesuffix("\n")
+    if any(p.returncode != 0 for p in procs) or listed is None or own is None or common is None or not index or not top:
+        state["inventory_error"] = GIT_STATE_UNREADABLE
+        return {}
+    try:
+        state["git_meta"] = git_meta_snapshot((own, common))
+    except OSError:
+        state["inventory_error"] = GIT_STATE_UNREADABLE
+        return {}
+    state.update(git_status=status, head=(head, head_ref), git_refs=refs, git_index=path_fingerprint(root / index))
+    if len(listed) > MAX_SCAN_FILES:
+        state["inventory_error"] = GIT_LISTING_CAPPED
+        return {}
+    return {rel: path_fingerprint(Path(top) / rel) for rel in listed}
+
+
 def snapshot_probe_state(root: Path, watch_paths: list[str], is_git: bool) -> dict[str, Any]:
-    """Read-only snapshot: git status, the resolved git index file, and every tracked/untracked + watched file."""
-    state: dict[str, Any] = {"git_status": None, "git_index": None, "files": {}, "truncated": False,
-                             "inventory_truncated": False}
-    if is_git:
-        proc = facade()._git_ro(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], timeout=60)
-        state["git_status"] = (proc.returncode, proc.stdout)
-        index = facade()._git_ro(root, ["rev-parse", "--git-path", "index"]).stdout.strip()
-        state["git_index"] = path_fingerprint(root / index) if index else ("unresolved",)
+    """Read-only snapshot. Git: status, ``HEAD``, refs, the index file, the git dirs (`git_meta_snapshot`) and the
+    paths status lists or flags hidden (`git_listed_paths`), never every tracked file. Non-git: every path of the
+    bounded `read_only_probe_files` walk. Both: every ``watch_paths`` file."""
+    state: dict[str, Any] = {"git_status": None, "git_index": None, "head": None, "git_refs": None, "git_meta": None,
+                             "files": {}, "truncated": False, "inventory_error": None}
     watched, state["truncated"] = watched_files(root, watch_paths)
-    # A capped repository inventory would leave files past the cap unhashed, so read-only probes fail closed on it too.
-    inventory, state["inventory_truncated"] = read_only_probe_files(root, is_git)
-    for rel in sorted({*inventory, *watched}):
-        state["files"][rel] = path_fingerprint(root / rel)
+    if is_git:
+        listed = _git_snapshot(root, state)
+    else:
+        inventory, capped = read_only_probe_files(root)
+        state["inventory_error"] = NON_GIT_INVENTORY_CAPPED if capped else None
+        listed = {rel: path_fingerprint(root / rel) for rel in inventory}
+    state["files"] = {**{rel: path_fingerprint(root / rel) for rel in watched}, **listed}
     state["unreadable"] = sorted(rel for rel, fp in state["files"].items() if fp[0] == "error")
     return state
 
 
+_STATE_LABELS = (("git_status", "git status"), ("git_index", "git index"), ("head", "HEAD"), ("git_refs", "git refs"),
+                 ("git_meta", "git metadata"))
+
+
 def probe_state_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
-    changes = [label for key, label in (("git_status", "git status"), ("git_index", "git index"))
-               if before[key] != after[key]]
+    changes = [label for key, label in _STATE_LABELS if before[key] != after[key]]
     a, b = before["files"], after["files"]
     changes += sorted(rel for rel in {*a, *b} if a.get(rel) != b.get(rel))
     return changes
@@ -121,9 +187,7 @@ def run_read_only_probe(root: Path, command: str, watch: list[str], is_git: bool
     unreadable = sorted({rel for s in (s0, s1, s2) for rel in s["unreadable"]})
     if unreadable:
         reasons.append(f"could not read {', '.join(unreadable[:5])}; unreadable paths are unverifiable")
-    if any(s["inventory_truncated"] for s in (s0, s1, s2)):
-        reasons.append(f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; "
-                       "unlisted files are unverifiable")
+    reasons += dict.fromkeys(s["inventory_error"] for s in (s0, s1, s2) if s["inventory_error"])
     diverged = probe_digest(r1) != probe_digest(r2)
     if diverged:
         reasons.append("the two runs returned different exit codes or output")
@@ -149,7 +213,7 @@ def run_read_only_probes(
     cache_root: Optional[str] = None, cache_env_opt_outs: Optional[Collection[str]] = None,
 ) -> dict[str, Any]:
     """Verify every `read_only: true` feature command is a pure query: each runs twice, must exit 0 both times,
-    leave git status, the git index and every tracked/untracked/`watch_paths` file untouched, and return the same
+    leave the `snapshot_probe_state` (git state, listed and `watch_paths` files) untouched, and return the same
     `(exit_code, stdout_sha256, stderr_sha256)`. ``ok`` is False on any violation. Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved every command and the active ``runtime`` (see
     `run_harness_hooks`); commands run in ``runner_session`` or ONE session of that runtime, while every snapshot
