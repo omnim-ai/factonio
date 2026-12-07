@@ -84,6 +84,8 @@ RUST_AXUM_ROUTE_RE = re.compile(rf"\.route\(\s*\"(/[^\"]*)\"\s*,\s*(?:\w+::)*({H
 SPRING_ROUTE_RE = re.compile(
     r"@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:(?:value|path)\s*=\s*)?[{\[]?\s*\"([^\"]*)\"")
 JAXRS_PATH_RE = re.compile(r"@Path\(\s*(?:value\s*=\s*)?\"([^\"]*)\"")
+# Ktor routing DSL `get("/x") {` / `route("/x") {`: receiver-free, literal absolute path, trailing lambda.
+KTOR_ROUTE_RE = re.compile(rf"(?<![\w.$:])({HTTP_VERBS}|route)\(\s*\"(/[^\"$\\\n]*)\"\s*\)\s*\{{")
 METHODS_RE = re.compile(r"methods\s*=\s*[\[(]([^\])]*)[\])]")
 ADD_PARSER_RE = re.compile(r"\.add_parser\(\s*[rbuf]?[\"']([^\"']+)[\"']")
 CLICK_RE = re.compile(r"@\s*[A-Za-z_][\w.]*\.command\(\s*(?:name\s*=\s*)?[\"']([^\"']+)[\"']")
@@ -172,6 +174,12 @@ def _jvm_routes_in(text: str) -> list[str]:
     return routes + [f"ANY {_slash(path)}" for path in JAXRS_PATH_RE.findall(text)]
 
 
+def _kotlin_routes_in(text: str) -> list[str]:
+    """JVM annotation routes plus Ktor routing DSL calls (``route`` is ANY)."""
+    return _jvm_routes_in(text) + [f"{'ANY' if verb == 'route' else verb.upper()} {path}"
+                                   for verb, path in KTOR_ROUTE_RE.findall(text)]
+
+
 def _py_routes_in(text: str) -> list[str]:
     """FastAPI-style ``@app.<verb>(path)``, Flask ``@app.route(path, methods=[...])`` and Django ``path()`` /
     ``re_path()`` routes (in a module declaring ``urlpatterns``)."""
@@ -188,7 +196,7 @@ def _py_routes_in(text: str) -> list[str]:
 _ROUTE_SCANNERS: dict[str, Callable[[str], list[str]]] = {
     ".py": _py_routes_in, ".go": _go_routes_in, ".rb": _ruby_routes_in, ".rs": _rust_routes_in,
     **{ext: _js_routes_in for ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")},
-    **{ext: _jvm_routes_in for ext in (".java", ".kt", ".kts")},
+    ".java": _jvm_routes_in, ".kt": _kotlin_routes_in, ".kts": _kotlin_routes_in,
 }
 
 

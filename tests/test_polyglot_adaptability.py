@@ -784,5 +784,46 @@ class TestUncappedGitDiscovery(unittest.TestCase):
                     _profile(repo)
 
 
+class TestKtorRouteDiscovery(unittest.TestCase):
+    def test_ktor_routing_dsl_in_kotlin_files_only(self) -> None:
+        files = {
+            "app/src/main/kotlin/App.kt": 'routing {\n  get("/hello") { call.respondText("x") }\n'
+                                          '  route("/api") {\n    post("/users/{id}") {}\n  }\n'
+                                          '  put("/p"){}\n  patch( "/pa" ) {\n  }\n  delete("/d")\n  {\n  }\n'
+                                          '  head("/h") {}\n  options("/o") {}\n}\n',
+            "app/src/main/kotlin/Spring.kt": '@GetMapping("/spring")\n@Path("/kjaxrs")\n',
+            "build.gradle.kts": 'routing { get("/script") {} }\n@PostMapping("/kts-spring")\n',
+            "src/main/java/Api.java": '@GetMapping("/greet")\n@Path("/jaxrs")\nget("/java") {}\nroute("/jr") {}\n',
+            "app/src/main/kotlin/Neg.kt": 'client.get("/recv") { header() }\nval v = map.get("/mapget")\n'
+                                          'get("/nolambda", handler)\nget("/noparen")\nget("relative") {}\n'
+                                          'get("/u/$id") {}\nget("${base}/x") {}\nget("""/raw""") {}\n'
+                                          'GET("/upper") {}\nforget("/forget") {}\nmyroute("/mine") {}\n'
+                                          'Routing::get("/ref") {}\n$get("/dollar") {}\nget("/esc\\n") {}\n',
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "ktor", files, git=False))
+        kt = "app/src/main/kotlin/App.kt"
+        expected = {
+            "GET /hello": kt, "ANY /api": kt, "POST /users/{id}": kt, "PUT /p": kt, "PATCH /pa": kt,
+            "DELETE /d": kt, "HEAD /h": kt, "OPTIONS /o": kt,
+            "GET /spring": "app/src/main/kotlin/Spring.kt", "ANY /kjaxrs": "app/src/main/kotlin/Spring.kt",
+            "GET /script": "build.gradle.kts", "POST /kts-spring": "build.gradle.kts",
+            "GET /greet": "src/main/java/Api.java", "ANY /jaxrs": "src/main/java/Api.java",
+        }
+        self.assertEqual(profile["route_sources"], dict(sorted(expected.items())))
+        self.assertEqual(profile["routes"], sorted(expected))
+
+    def test_ktor_scanner_rejects_receivers_templates_and_identifiers(self) -> None:
+        from factonio.harness.detect import routes_in
+
+        for text in ('client.get("/x") {}', 'call.route("/x") {}', 'get("/u/$id") {}', 'get("${b}/x") {}',
+                     'get("""/x""") {}', 'GET("/x") {}', 'forget("/x") {}', 'get("x") {}', 'get("/x")',
+                     'get("/x", h) {}', 'get(path) {}', 'get(\n"/a\nb") {}'):
+            with self.subTest(text=text):
+                self.assertEqual(routes_in(text, ".kt"), [])
+        self.assertEqual(routes_in('route("/r") { get("/g") {} }', ".kts"), ["ANY /r", "GET /g"])
+        self.assertEqual(routes_in('route("/r") { get("/g") {} }', ".java"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
