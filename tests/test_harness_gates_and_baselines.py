@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -585,7 +586,7 @@ class TestFixRound2Regressions(unittest.TestCase):
             _write(repo, "z-target.txt", "orig\n")
             _commit_all(repo, "many files")
             (repo / "z-target.txt").write_text("dirty\n", encoding="utf-8")
-            snap = harness._snapshot_probe_state(repo, [], True)
+            snap = harness._snapshot_probe_state(repo, [], True, racy_since=int(time.time()) + 2)  # none racy
             self.assertIsNone(snap["inventory_error"])
             self.assertEqual(list(snap["files"]), ["z-target.txt"])
             res = harness.run_read_only_probes(repo)

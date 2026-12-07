@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
-from typing import Any, Collection, Mapping, Optional
+from typing import Any, Collection, Iterable, Mapping, Optional
 
 from ..foundation.ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval
@@ -69,6 +70,8 @@ def read_only_probe_files(root: Path) -> tuple[list[str], bool]:
 GIT_STATE_UNREADABLE = "git state could not be read; the checkout is unverifiable"
 GIT_LISTING_CAPPED = (f"more than {MAX_SCAN_FILES} modified, untracked or hidden-flag paths; unlisted files are "
                       "unverifiable")
+GIT_RACY_CAPPED = (f"more than {MAX_SCAN_FILES} tracked files changed within the last second; same-second rewrites "
+                   "are unverifiable")
 NON_GIT_INVENTORY_CAPPED = (f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; unlisted "
                             "files are unverifiable")
 # Every `_git_ro` (`--no-optional-locks`) call of a git snapshot. Stat checks are pinned strict (ctime, exec bit, no
@@ -107,10 +110,30 @@ def git_listed_paths(status: str, flags: str) -> Optional[list[str]]:
     return sorted({path for _, path in entries} | {path for tag, path in hidden if tag != "H"})
 
 
-def _git_snapshot(root: Path, state: dict[str, Any]) -> dict[str, tuple[Any, ...]]:
+def racy_paths(top: Path, index: Path, tracked: Iterable[str], since: int) -> list[str]:
+    """Tracked paths whose ctime is in second ``since`` or later (or cannot be read), none when the ``index`` file
+    predates ``since``: git compares whole-second ctimes, so a same-size rewrite restoring the mtime within the cached
+    ctime second never shows up in `git status`."""
+    try:
+        if os.lstat(index).st_mtime_ns < since * 10**9:
+            return []
+    except OSError:
+        pass
+    racy: list[str] = []
+    for rel in tracked:
+        try:
+            if os.lstat(top / rel).st_ctime_ns < since * 10**9:
+                continue
+        except OSError:
+            pass
+        racy.append(rel)
+    return racy
+
+
+def _git_snapshot(root: Path, state: dict[str, Any], since: int) -> dict[str, tuple[Any, ...]]:
     """Fill ``state``'s git keys from `_GIT_STATE_PROBES` and the git dirs; returns the fingerprint of every
-    `git_listed_paths` path (keyed from the top level). Sets ``inventory_error`` (and hashes no listed path) when git
-    fails or the listing is past `MAX_SCAN_FILES`."""
+    `git_listed_paths` and `racy_paths` path (keyed from the top level). Sets ``inventory_error`` (and hashes nothing)
+    when git fails or either set is past `MAX_SCAN_FILES`."""
     procs = [facade()._git_ro(root, list(args), timeout=60) for args in _GIT_STATE_PROBES]
     status, flags, head, head_ref, refs, index, top = (p.stdout for p in procs)
     listed = git_listed_paths(status, flags)
@@ -128,18 +151,25 @@ def _git_snapshot(root: Path, state: dict[str, Any]) -> dict[str, tuple[Any, ...
     if len(listed) > MAX_SCAN_FILES:
         state["inventory_error"] = GIT_LISTING_CAPPED
         return {}
-    return {rel: path_fingerprint(Path(top) / rel) for rel in listed}
+    tracked = {path for _, path in _tagged_paths(flags, 1) or ()}.difference(listed)
+    racy = racy_paths(Path(top), root / index, sorted(tracked), since)
+    if len(racy) > MAX_SCAN_FILES:
+        state["inventory_error"] = GIT_RACY_CAPPED
+        return {}
+    return {rel: path_fingerprint(Path(top) / rel) for rel in [*listed, *racy]}
 
 
-def snapshot_probe_state(root: Path, watch_paths: list[str], is_git: bool) -> dict[str, Any]:
-    """Read-only snapshot. Git: status, ``HEAD``, refs, the index file, the git dirs (`git_meta_snapshot`) and the
-    paths status lists or flags hidden (`git_listed_paths`), never every tracked file. Non-git: every path of the
-    bounded `read_only_probe_files` walk. Both: every ``watch_paths`` file."""
+def snapshot_probe_state(root: Path, watch_paths: list[str], is_git: bool, racy_since: Optional[int] = None
+                         ) -> dict[str, Any]:
+    """Read-only snapshot. Git: status, ``HEAD``, refs, the index file, the git dirs (`git_meta_snapshot`), the
+    paths status lists or flags hidden (`git_listed_paths`) and the tracked files changed since second ``racy_since``
+    (default: the previous second; `racy_paths`), never every tracked file. Non-git: every path of the bounded
+    `read_only_probe_files` walk. Both: every ``watch_paths`` file."""
     state: dict[str, Any] = {"git_status": None, "git_index": None, "head": None, "git_refs": None, "git_meta": None,
                              "files": {}, "truncated": False, "inventory_error": None}
     watched, state["truncated"] = watched_files(root, watch_paths)
     if is_git:
-        listed = _git_snapshot(root, state)
+        listed = _git_snapshot(root, state, int(time.time()) - 1 if racy_since is None else racy_since)
     else:
         inventory, capped = read_only_probe_files(root)
         state["inventory_error"] = NON_GIT_INVENTORY_CAPPED if capped else None
@@ -170,11 +200,18 @@ def run_read_only_probe(root: Path, command: str, watch: list[str], is_git: bool
     """Run ``command`` twice (in ``session``, with the resolved ``cache_env`` ``cache_vars`` and every ``opt_outs``
     name unset) between host-side snapshots; a query must succeed, change nothing and answer identically."""
     env = without_opt_outs(minimal_subprocess_env({**(cache_vars or {}), "PYTHONDONTWRITEBYTECODE": "1"}), opt_outs)
-    s0 = snapshot_probe_state(root, watch, is_git)
+    # One `racy_paths` second for all three snapshots, a second before the first: the filesystem clock may lag
+    # `time.time()` by under a second (shortcut: a larger skew is unguarded; compare git's cached ctimes if it matters).
+    since = int(time.time()) - 1
+    s0 = snapshot_probe_state(root, watch, is_git, since)
+    if s0["inventory_error"] == GIT_RACY_CAPPED:  # a fresh large checkout: wait until its ctime seconds are past
+        time.sleep(2 - time.time() % 1)
+        since = int(time.time()) - 1
+        s0 = snapshot_probe_state(root, watch, is_git, since)
     r1 = session_command(session, command, root, timeout, env, opt_outs)
-    s1 = snapshot_probe_state(root, watch, is_git)
+    s1 = snapshot_probe_state(root, watch, is_git, since)
     r2 = session_command(session, command, root, timeout, env, opt_outs)
-    s2 = snapshot_probe_state(root, watch, is_git)
+    s2 = snapshot_probe_state(root, watch, is_git, since)
     reasons = [f"{label} {'timed out' if r['timed_out'] else 'exited ' + str(r['exit_code'])}"
                for label, r in (("run 1", r1), ("run 2", r2)) if not r["ok"]]
     changes = {"run_1": probe_state_changes(s0, s1), "run_2": probe_state_changes(s0, s2)}

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -92,11 +93,13 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
     def test_clean_repo_past_the_file_cap_passes_a_pure_query_with_unchanged_json_shape(self) -> None:
         repo = _probe_repo(self.home, ["git log -1 --format=%H", "cat a/f04499.txt tracked.txt"], bulk=4500)
         self.assertGreater(len(_git(repo, "ls-files", "-z").split("\0")), MAX_SCAN_FILES + 500)
+        fresh = rop.snapshot_probe_state(repo, ["watched/**"], True)
+        self.assertEqual((fresh["inventory_error"], list(fresh["files"])), (rop.GIT_RACY_CAPPED, ["watched/w.txt"]))
+        res = _probe(repo)  # waits out the fresh checkout's ctime second once instead of hashing 4,500 files
         snap = rop.snapshot_probe_state(repo, ["watched/**"], True)
         self.assertEqual(sorted(snap["files"]), ["dirty.txt", "hidden-au.txt", "hidden-sw.txt", "untracked.txt",
                                                  "watched/w.txt"])
         self.assertIsNone(snap["inventory_error"])
-        res = _probe(repo)
         self.assertTrue(res["ok"], res["errors"])
         self.assertEqual((res["ran"], res["passed"]), (2, 2))
         for result in res["results"]:
@@ -154,6 +157,45 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                 self.assertIn(changed, res["results"][0]["state_changes"]["run_1"], res["results"][0])
                 self.assertTrue(any("run 1 changed" in e for e in res["errors"]), res["errors"])
 
+    def test_same_second_rewrite_restoring_mtime_fails_closed_without_waiting(self) -> None:
+        source = ("import os; from pathlib import Path; p = Path('f.txt'); s = p.stat(); p.write_bytes(b'jello\\n'); "
+                  "os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))")
+        for attempt in range(3):  # commit, probe and rewrite inside one ctime second git cannot tell apart
+            with self.subTest(attempt=attempt), isolated_hermes_home() as home:
+                time.sleep(1.05 - time.time() % 1)
+                repo, target = home / "racy", home / "racy" / "f.txt"
+                repo.mkdir()
+                _git(repo, "init", "-q")
+                target.write_bytes(b"hello\n")
+                os.utime(target, ns=(1_700_000_000 * 10**9, 1_700_000_000 * 10**9))
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-q", "-m", "seed")
+                cached = os.lstat(target).st_ctime_ns // 10**9
+                res = rop.run_read_only_probe(repo, f"{shlex.quote(sys.executable)} -c {shlex.quote(source)}", [], True,
+                                              30)
+                if os.lstat(target).st_ctime_ns // 10**9 != cached:
+                    continue
+                self.assertEqual(target.read_bytes(), b"jello\n")
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["state_changes"], {"run_1": ["f.txt"], "run_2": ["f.txt"]})
+                return
+        self.fail("the rewrite never shared the committed ctime second")
+
+    def test_racy_paths_window(self) -> None:
+        top = self.home / "top"
+        top.mkdir()
+        (top / "fresh").write_bytes(b"")
+        (top / "index").write_bytes(b"")
+        second = os.lstat(top / "fresh").st_ctime_ns // 10**9
+        for index_ns, since, racy in (((second + 1) * 10**9, second, ["fresh", "gone"]),
+                                      ((second + 1) * 10**9, second + 1, ["gone"]),
+                                      (second * 10**9, second, ["fresh", "gone"]),
+                                      (second * 10**9 - 1, second, [])):
+            with self.subTest(index_ns=index_ns, since=since):
+                os.utime(top / "index", ns=(index_ns, index_ns))
+                self.assertEqual(rop.racy_paths(top, top / "index", ["fresh", "gone"], since), racy)
+        self.assertEqual(rop.racy_paths(top, top / "no-index", ["fresh", "gone"], second + 1), ["gone"])
+
     def test_more_than_4000_status_and_hidden_flag_paths_fail_closed(self) -> None:
         for listed, ok in ((MAX_SCAN_FILES, True), (MAX_SCAN_FILES + 1, False)):
             with self.subTest(listed=listed), isolated_hermes_home() as home:
@@ -163,7 +205,7 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                 (repo / "u").mkdir()
                 for i in range(listed - 2004):
                     (repo / "u" / f"{i:05d}").write_bytes(b"")
-                snap = rop.snapshot_probe_state(repo, [], True)
+                snap = rop.snapshot_probe_state(repo, [], True, racy_since=int(time.time()) + 2)  # none racy
                 res = _probe(repo)
                 self.assertIs(res["ok"], ok, res["errors"])
                 if ok:
