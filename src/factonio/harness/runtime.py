@@ -1097,8 +1097,9 @@ def hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> dict[str, str]:
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
                     kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
     """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``. A hook
-    declaring ``report`` is rejected unless the harness (the discovered one, else ``manifest``: explicit ``hooks``
-    run against the caller's discovered manifest) is a schema-v3 harness.json (`hook_report_version_errors`)."""
+    declaring ``report`` or ``exclusive`` is rejected unless the harness (the discovered one, else ``manifest``:
+    explicit ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json
+    (`hook_report_version_errors`)."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
@@ -1149,6 +1150,17 @@ MAX_PARALLEL_HOOKS = 8
 def resolve_parallel_hooks(parallel_hooks: bool = False, env_value: Optional[str] = None) -> bool:
     """Whether hooks run concurrently: the explicit flag, or a `FACTONIO_PARALLEL_HOOKS` value of 1/true/yes."""
     return bool(parallel_hooks) or (env_value or "").strip().lower() in ("1", "true", "yes")
+
+
+def hook_schedule(hooks: Sequence[Mapping[str, Any]], parallel: bool) -> list[tuple[int, ...]]:
+    """The batches of ``hooks`` indexes `run_harness_hooks` runs one after another: without ``parallel`` each hook
+    alone in manifest order; with it each ``exclusive`` hook alone (manifest order), then one concurrent batch of all
+    the others, so no hook overlaps an exclusive one."""
+    if not parallel:
+        return [(index,) for index in range(len(hooks))]
+    solo: list[tuple[int, ...]] = [(index,) for index, hook in enumerate(hooks) if hook.get("exclusive") is True]
+    pooled = tuple(index for index, hook in enumerate(hooks) if hook.get("exclusive") is not True)
+    return [*solo, pooled] if pooled else solo
 
 
 def _report_failure_reason(report: Mapping[str, Any]) -> str:
@@ -1698,7 +1710,8 @@ def run_harness_hooks(
     Hooks run in the caller's ``runner_session``, else in ONE session of that runtime opened after approval
     (`runner_session_scope`). ``base_ref``
     reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base. ``parallel_hooks``
-    (or `FACTONIO_PARALLEL_HOOKS=1`) runs them in a bounded thread pool; the report keeps manifest order. Each hook
+    (or `FACTONIO_PARALLEL_HOOKS=1`) runs each ``exclusive`` hook alone, then the others in a bounded thread pool
+    (`hook_schedule`); the report keeps manifest order. Each hook
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards; the
     schema-v3 ``cache_env`` templates (default: `effective_stack_metadata` of the discovered manifest when ``hooks``
     is None, else none) resolve below the caller's ``cache_root``, else ONE `cache_root_scope` root shared by every
@@ -1751,13 +1764,13 @@ def run_harness_hooks(
                 with lock:
                     completed[index] = entry
 
-            if parallel:
-                workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
+            for batch in hook_schedule(hook_list, parallel):
+                if len(batch) == 1:
+                    run((batch[0], planned[batch[0]]))
+                    continue
+                workers = max(1, min(len(batch), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    list(pool.map(run, enumerate(planned)))
-            else:
-                for indexed in enumerate(planned):
-                    run(indexed)
+                    list(pool.map(run, [(index, planned[index]) for index in batch]))
     except EnvRunnerError as exc:
         done = summarize_hook_results([completed[i] for i in sorted(completed)], cache_warnings)
         return {**done, "ok": False, "error": owned_session_failure(exc, runner_session)}
