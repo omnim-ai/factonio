@@ -708,6 +708,11 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "Host-only boundaries: Git probes, gate-loosening detection, owner approval, hidden scenario isolation and LLM"
             " worker sessions always stay on the host", '"Where should deterministic checks run?" choices: `host`',
         ), "onboard runtime ref")
+        self._assert_all_in(ref, ("hermes factonio harness check <repo> --base HEAD~1 --run-hooks --json",
+                                  "`HEAD..HEAD`", "`FACTONIO_BASE_REF`", '`"KEY": null`'), "onboard probe/triage ref")
+        self._assert_all_in(self._read("docs/configuration.md"), (
+            "local repositories are named 'local/<name>'; got", "`HUSKY=0`", "`env HUSKY=1 ...`", '`"KEY": null`',
+        ), "configuration docs")
         self.assertLess(measure_skill_bloat(PLUGIN_ROOT / "skills" / "onboard" / "SKILL.md")["estimated_tokens"], 1500)
         self.assertEqual([c["id"] for c in rubric_checks("onboard")], [
             "repo_confirmed", "sources_inspected", "owner_confirmed", "harness_written", "owner_approval",
