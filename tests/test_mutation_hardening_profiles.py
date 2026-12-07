@@ -184,6 +184,48 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
         self.assertEqual(sorted(java), ["checkstyle"])
         self.assertEqual(self._jvm_caps({"build.gradle"}, "x"), {})
 
+    def test_jvm_build_probes_require_a_token_boundary(self) -> None:
+        declared = ['id("checkstyle")', "apply plugin: 'checkstyle'", "plugins { java; checkstyle }",
+                    "<artifactId>maven-checkstyle-plugin</artifactId>", "<artifactId>checkstyle</artifactId>",
+                    "checkstyle {", "configFile = file('checkstyle.xml')", "config/checkstyle/checkstyle.xml",
+                    "tasks.checkstyleMain", 'checkstyle = "10.12"', "CHECKSTYLE", "checkstyle_x", "checkstyle"]
+        embedded = ["runtimeOnly(projects.ktlintCliReporterCheckstyle)", "myCheckstyle()", "ktlintcheckstylereporter",
+                    "checkstyles", "checkstyle2", "Checkstyle9", "x9checkstyle", "Xcheckstyle"]
+        probe = hp._declares(("a", "b"), "checkstyle")
+        for text in declared:
+            with self.subTest(text=text):
+                self.assertTrue(probe({"a": None, "b": text}))
+                self.assertIn("checkstyle", self._jvm_caps({"build.gradle.kts", "gradlew"}, text))
+        for text in embedded:
+            with self.subTest(text=text):
+                self.assertFalse(probe({"a": text, "b": text}))
+                self.assertNotIn("checkstyle", self._jvm_caps({"build.gradle.kts", "gradlew"}, text))
+        self.assertFalse(probe({}))
+        self.assertTrue(hp._declares(("a",), "a.b")({"a": "A.B"}))
+        self.assertFalse(hp._declares(("a",), "a.b")({"a": "aXb"}))
+        jvm = {s.name: s for s in hp.CAPABILITY_SPECS if s.stack == "jvm"}
+        for name, hit, miss in (
+                ("spotbugs", "SpotBugs-maven", "fooSpotbugs"),
+                ("detekt", "detektPlugins(libs.x)", "notdetekt"),
+                ("ktlint", "ktlint {", "ktlintx"),
+                ("jqwik", "net.jqwik:jqwik:1", "jqwiks"),
+                ("pitest", "info.solidsoft.pitest", "pitest2"),
+                ("ktlint-gradle", "org.jlleitschuh.gradle.ktlint",
+                 "xorg.jlleitschuh.gradle.ktlint"),
+                ("spotless", "com.diffplug.SPOTLESS", "spotlessy"),
+                ("konsist", "Konsist", "konsistent"),
+                ("archunit", "ArchUnit", "archunits"),
+                ("kotest-property", "io.kotest:kotest-property:5.9", "kotest-property2")):
+            with self.subTest(name=name):
+                self.assertTrue(jvm[name].probe({"gradle_catalog": hit}))
+                self.assertFalse(jvm[name].probe({"pom_xml": miss, "gradle_build": miss, "gradle_catalog": miss}))
+        for text in ("aFsCheckb", "xdotnet-strykery", "notrubocop", "xdialyxirx", "a:credob"):
+            with self.subTest(text=text):
+                manifests = {"dotnet_proj": text, "dotnet_tools": text, "gemfile": text, "mix_exs": text}
+                out = hp.detect_capabilities(set(), manifests=manifests, stack_profiles=list(hp.OPTIONAL_HOOK_STACKS),
+                                             which=_which_none)
+                self.assertEqual(sum(len(v) for v in out.values()), 1)
+
 
 class TestHarnessProfilesStackCommandsHardening(unittest.TestCase):
     def test_tier2_commands(self) -> None:
@@ -642,6 +684,50 @@ class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
         self.assertEqual(hooks["lint-ruby"]["command"], "bundle exec rubocop")
         self.assertNotIn("make it required", hooks["lint-ruby"]["description"])
         self.assertEqual(hooks["lint-cpp"]["command"], "cppcheck --error-exitcode=1 --quiet .")
+
+    def test_lint_jvm_prefers_a_configured_alternative_linter(self) -> None:
+        self.assertEqual(hp._CAPABILITY_ALTERNATIVES, {"checkstyle": ("detekt", "ktlint-gradle", "spotless")})
+        specs = {s.name: s for s in hp.CAPABILITY_SPECS}
+        for bound, alternatives in hp._CAPABILITY_ALTERNATIVES.items():
+            for alt in alternatives:
+                with self.subTest(alt=alt):
+                    self.assertEqual((specs[alt].category, specs[alt].stack),
+                                     (specs[bound].category, specs[bound].stack))
+
+        def lint(entries: list[dict[str, Any]], files: tuple[str, ...] = ()) -> dict[str, Any]:
+            profile = {"capabilities": {"code_health_tools": entries}}
+            return hp._optional_stack_hooks(profile, ["jvm"], files)[0]
+
+        def cap(name: str, command: Any = None, configured: bool = True, installed: bool = False) -> dict[str, Any]:
+            return {"name": name, "configured": configured, "installed": installed,
+                    "command": command if command is not None else (f"run-{name}" if configured else None)}
+
+        detekt, ktg, spotless = cap("detekt"), cap("ktlint-gradle"), cap("spotless")
+        self.assertEqual(lint([spotless, ktg, detekt])["command"], "run-detekt")
+        self.assertEqual(lint([spotless, ktg])["command"], "run-ktlint-gradle")
+        self.assertEqual(lint([spotless])["command"], "run-spotless")
+        self.assertEqual(lint([cap("checkstyle"), detekt, spotless])["command"], "run-checkstyle")
+        self.assertEqual(lint([cap("checkstyle", configured=False), detekt])["command"], "run-detekt")
+        self.assertEqual(lint([cap("checkstyle", "unconfigured", configured=False), cap("detekt", configured=False),
+                               cap("spotbugs")], ("gradlew",))["command"], "./gradlew checkstyleMain")
+        self.assertEqual(lint([cap("detekt", configured=False, command="d")])["command"], "mvn -B checkstyle:check")
+        no_command = {"name": "ktlint-gradle", "configured": True, "installed": True, "command": None}
+        empty = {"name": "detekt", "configured": True, "installed": True, "command": ""}
+        hook = lint([empty, no_command, spotless])
+        self.assertEqual(hook["command"], "run-spotless")
+        self.assertNotIn("make it required", hook["description"])
+        hook = lint([empty, no_command], ("pom.xml",))
+        self.assertEqual((hook["command"], hook["optional"]), ("mvn -B checkstyle:check", True))
+        self.assertNotIn("make it required", hook["description"])
+        ready = lint([cap("checkstyle", configured=False, installed=True), cap("detekt", installed=True)])
+        self.assertEqual((ready["command"], ready["optional"]), ("run-detekt", True))
+        self.assertIn("make it required", ready["description"])
+        self.assertTrue(ready["description"].startswith(
+            "JVM / Kotlin lint: detekt, ktlint-gradle or Spotless when configured, else Checkstyle."))
+        not_ready = lint([cap("checkstyle", configured=False, installed=True), cap("detekt")])
+        self.assertNotIn("make it required", not_ready["description"])
+        property_hook = hp._optional_stack_hooks({"capabilities": {"code_health_tools": [detekt]}}, ["jvm"])[1]
+        self.assertEqual(property_hook["command"], "mvn -B test")
 
     def test_scaffold_tier2(self) -> None:
         hooks, planned = hp.scaffold_hooks_for_profile({"stack_profiles": ["php"]})

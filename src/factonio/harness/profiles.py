@@ -120,6 +120,13 @@ def _mentions(keys: tuple[str, ...], needle: str) -> Callable[[Mapping[str, Any]
     return lambda m: any(needle in str(m.get(k) or "").lower() for k in keys)
 
 
+def _declares(keys: tuple[str, ...], needle: str) -> Callable[[Mapping[str, Any]], bool]:
+    """Case-insensitive ``needle`` as a token in any of ``keys``: no letter/digit before it and no lowercase
+    letter/digit after it, so ``checkstyleMain`` matches but ``projects.ktlintCliReporterCheckstyle`` does not."""
+    rx = re.compile(rf"(?<![A-Za-z0-9])(?i:{re.escape(needle)})(?![a-z0-9])")
+    return lambda m: any(rx.search(str(m.get(k) or "")) for k in keys)
+
+
 _JVM_BUILD = ("pom_xml", "gradle_build", "gradle_catalog")
 _MAVEN = "mvn -B"
 
@@ -179,29 +186,29 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    (".cargo/mutants.toml", "mutants.toml")),
     # Optional-hook stacks: same 7 categories; every hook scaffolded from them stays optional.
     CapabilitySpec("code_health_tools", "spotbugs", "jvm", "mvn", f"{_MAVEN} spotbugs:check",
-                   ("spotbugs-exclude.xml",), probe=_mentions(_JVM_BUILD, "spotbugs"), gradle_task="spotbugsMain"),
+                   ("spotbugs-exclude.xml",), probe=_declares(_JVM_BUILD, "spotbugs"), gradle_task="spotbugsMain"),
     CapabilitySpec("code_health_tools", "checkstyle", "jvm", "mvn", f"{_MAVEN} checkstyle:check",
-                   ("checkstyle.xml", "config/checkstyle/checkstyle.xml"), probe=_mentions(_JVM_BUILD, "checkstyle"),
+                   ("checkstyle.xml", "config/checkstyle/checkstyle.xml"), probe=_declares(_JVM_BUILD, "checkstyle"),
                    gradle_task="checkstyleMain"),
-    CapabilitySpec("code_health_tools", "ktlint", "jvm", "ktlint", "ktlint", probe=_mentions(_JVM_BUILD, "ktlint")),
-    CapabilitySpec("property_frameworks", "jqwik", "jvm", "mvn", f"{_MAVEN} test", probe=_mentions(_JVM_BUILD, "jqwik"),
+    CapabilitySpec("code_health_tools", "ktlint", "jvm", "ktlint", "ktlint", probe=_declares(_JVM_BUILD, "ktlint")),
+    CapabilitySpec("property_frameworks", "jqwik", "jvm", "mvn", f"{_MAVEN} test", probe=_declares(_JVM_BUILD, "jqwik"),
                    gradle_task="test"),
     CapabilitySpec("mutation_tools", "pitest", "jvm", "mvn", f"{_MAVEN} org.pitest:pitest-maven:mutationCoverage",
-                   probe=_mentions(_JVM_BUILD, "pitest"), gradle_task="pitest"),
+                   probe=_declares(_JVM_BUILD, "pitest"), gradle_task="pitest"),
     CapabilitySpec("code_health_tools", "detekt", "jvm", "detekt",
                    "detekt --report sarif:build/reports/detekt/detekt.sarif", ("detekt.yml", "config/detekt/detekt.yml"),
-                   probe=_mentions(_JVM_BUILD, "detekt"), gradle_task="detekt"),
+                   probe=_declares(_JVM_BUILD, "detekt"), gradle_task="detekt"),
     CapabilitySpec("code_health_tools", "ktlint-gradle", "jvm",
-                   probe=_mentions(_JVM_BUILD, "org.jlleitschuh.gradle.ktlint"),
+                   probe=_declares(_JVM_BUILD, "org.jlleitschuh.gradle.ktlint"),
                    gradle_task="ktlintCheck"),
     CapabilitySpec("code_health_tools", "spotless", "jvm", "mvn", f"{_MAVEN} spotless:check",
-                   probe=_mentions(_JVM_BUILD, "spotless"), gradle_task="spotlessCheck"),
+                   probe=_declares(_JVM_BUILD, "spotless"), gradle_task="spotlessCheck"),
     CapabilitySpec("architecture_linters", "konsist", "jvm", "mvn", f"{_MAVEN} test",
-                   probe=_mentions(_JVM_BUILD, "konsist"), gradle_task="test"),
+                   probe=_declares(_JVM_BUILD, "konsist"), gradle_task="test"),
     CapabilitySpec("architecture_linters", "archunit", "jvm", "mvn", f"{_MAVEN} test",
-                   probe=_mentions(_JVM_BUILD, "archunit"), gradle_task="test"),
+                   probe=_declares(_JVM_BUILD, "archunit"), gradle_task="test"),
     CapabilitySpec("property_frameworks", "kotest-property", "jvm", "mvn", f"{_MAVEN} test",
-                   probe=_mentions(_JVM_BUILD, "kotest-property"), gradle_task="test"),
+                   probe=_declares(_JVM_BUILD, "kotest-property"), gradle_task="test"),
     CapabilitySpec("code_health_tools", "dotnet-format", "dotnet", "dotnet", "dotnet format --verify-no-changes",
                    (".editorconfig",)),
     CapabilitySpec("property_frameworks", "fscheck", "dotnet", "dotnet", "dotnet test",
@@ -1663,19 +1670,25 @@ def _optional_stack_hook_rows() -> tuple[tuple[str, str, str, str, str, str, str
                  for p in stack_packs() for h in p.default_hooks)
 
 
+# A pack hook's bound capability -> same-category alternatives, in preference order, used when it is not configured.
+_CAPABILITY_ALTERNATIVES: dict[str, tuple[str, ...]] = {"checkstyle": ("detekt", "ktlint-gradle", "spotless")}
+
+
 def _optional_stack_hooks(profile: Mapping[str, Any], stacks: list[str],
                           files: Iterable[str] = ()) -> list[dict[str, Any]]:
     """Always-optional native hooks of the matched optional-hook stacks (a configured capability's command wins,
-    else the capability's Gradle task in a Gradle repository, else the pack's fallback command)."""
+    then a configured `_CAPABILITY_ALTERNATIVES` entry's, else the bound capability's Gradle task in a Gradle
+    repository, else the pack's fallback command)."""
     runner = jvm_gradle_runner(files)
     hooks: list[dict[str, Any]] = []
     for stack, name, kind, category, cap_name, fallback, description in _optional_stack_hook_rows():
         if stack in stacks:
-            cap = _caps(profile, category, cap_name)
+            candidates = [_caps(profile, category, n) for n in (cap_name, *_CAPABILITY_ALTERNATIVES.get(cap_name, ()))]
+            chosen = next((c for c in candidates if c.get("configured") and c.get("command")), candidates[0])
             task = _GRADLE_TASKS.get(cap_name)
             fallback = f"{runner} {task}" if runner and task else fallback
-            command = str(cap["command"]) if cap.get("configured") and cap.get("command") else fallback
-            hooks.append(_native(name, kind, command, _ready(cap), description))
+            command = str(chosen["command"]) if chosen.get("configured") and chosen.get("command") else fallback
+            hooks.append(_native(name, kind, command, _ready(chosen), description))
     return hooks
 
 

@@ -11,7 +11,7 @@ default_hooks:
     command: "mvn -B checkstyle:check"
     category: "code_health_tools"
     capability: "checkstyle"
-    description: "Checkstyle rules over the JVM sources."
+    description: "JVM / Kotlin lint: detekt, ktlint-gradle or Spotless when configured, else Checkstyle."
     optional: true
   - name: "property-tests-jvm"
     kind: "property_test"
