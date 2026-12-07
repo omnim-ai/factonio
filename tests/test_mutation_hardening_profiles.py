@@ -38,7 +38,7 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
         self.assertEqual(hp.OPTIONAL_HOOK_STACKS, ("jvm", "dotnet", "ruby", "php", "elixir", "cpp"))
         self.assertEqual(hp.LOCKFILES, {"pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "package-lock.json",
                                         "uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum",
-                                        "Gemfile.lock", "composer.lock", "mix.lock", "packages.lock.json"})
+                                        "Gemfile.lock", "composer.lock", "mix.lock", "packages.lock.json", "gradle.lockfile"})
 
     def test_manifest_names(self) -> None:
         files = {"pom.xml", "a/pom.xml", "a/b/c.txt", ".hidden/x", "tests/pom.xml", "spec/a", "node_modules/p.json",
@@ -1072,6 +1072,136 @@ class TestPureHelpers(unittest.TestCase):
         with mock.patch.object(hs, "cache_env_subpaths", return_value={"A_DIR": "../3x"}), \
                 self.assertRaisesRegex(ValueError, "resolves outside"):
             hs.resolve_container_cache_env({}, root)
+
+
+class TestHarnessProfilesGradleSettingsHardening(unittest.TestCase):
+    def test_include_forms_and_module_paths(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse('rootProject.name = "r"\ninclude(":app", ":lib:core")\n'), ["app", "lib/core"])
+        self.assertEqual(parse("include ':app', ':lib:core'"), ["app", "lib/core"])
+        self.assertEqual(parse('include(":x")\n\tinclude \t":y"\n  include (\'z\')'), ["x", "y", "z"])
+        self.assertEqual(parse('include(\n  ":a",\n  ":b", // c\n)\ninclude ":c"'), ["a", "b", "c"])
+        self.assertEqual(parse("include ':a', \t\n  ':b'\ninclude ':c'\n':d'"), ["a", "b", "c"])
+        self.assertEqual(parse("include ':a'\n  ':b'"), ["a"])
+        self.assertEqual(parse("include ':a',\n\n':b'"), ["a"])
+        self.assertEqual(parse("include ':a', ':b'"), ["a", "b"])
+        self.assertEqual(parse('include(":a", ":a", "b")'), ["a", "b"])
+        self.assertEqual(parse('include(":a"\ninclude(":b")\ninclude(":c")'), [])
+        self.assertEqual(parse('include(":a")\ninclude(":b"'), ["a"])
+        self.assertEqual(parse('x include(":a")\nincludeBuild("b")\nincludeFlat("c")\ninclude\n(":d")'), [])
+
+    def test_non_literal_and_unsafe_arguments_are_dropped(self) -> None:
+        bad = ['"$x"', '"${b}/x"', 'listOf(":l", ":m")', 'p', '":a\\\\b"', '"../x"', '":."', '":.."', '"::a"',
+               '"a::b"', '"a:"', '":"', '""', '"a*"', '"a?"', '"[a]"', '"/abs"', '"a b"', '":a\'"', "':a\"'",
+               '":a" + ":b"']
+        for arg in bad:
+            with self.subTest(arg=arg):
+                self.assertEqual(hp.parse_gradle_settings_includes(f"include({arg}, \":ok\")"), ["ok"])
+        self.assertEqual(hp.parse_gradle_settings_includes('include("a:b", \':c\', " :d ")'), ["a/b", "c"])
+        self.assertEqual(hp._gradle_module_dir("  ':x:y'  "), "x/y")
+        self.assertEqual(hp._gradle_module_dir("'x\""), None)
+        for token in ("'", '"', '":a', "':a\"", ":a"):
+            self.assertIsNone(hp._gradle_module_dir(token))
+        self.assertEqual(hp.parse_gradle_settings_includes('include(":a, ":ok")'), [])
+
+    def test_comments_quotes_and_bounds(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse('/* include(":h")\n */include(":a")\n/* open\ninclude(":lost")'), ["a"])
+        self.assertEqual(parse('/*\n*/ include ":a",\n/* c */ ":b"'), ["a", "b"])
+        self.assertEqual(parse('x // include(":no")\n  include(":y") // ":z")'), ["y"])
+        self.assertEqual(parse('include(":a//b", ":c/*d*/")\ninclude(":e")'), ["e"])
+        self.assertEqual(parse("include(\":it's\", ':q\"x', \":ok\")"), ["ok"])
+        self.assertEqual(parse('val s = "\ninclude(\":a\")'), ["a"])
+        self.assertEqual(hp._strip_gradle_comments('a/*x\ny*/b//c\nd'), "a\nb\nd")
+        self.assertEqual(hp._strip_gradle_comments('"/*" \'//\' /'), '"/*" \'//\' /')
+        self.assertEqual(hp._strip_gradle_comments("x // c"), "x ")
+        for bad in (None, 7, [":a"], b'include(":a")'):
+            self.assertEqual(parse(bad), [])
+        pad = "\n" * (hp.MAX_WORKSPACE_LINES - 1)
+        self.assertEqual(parse(pad + 'include(":a")\ninclude(":b")'), ["a"])
+        self.assertEqual(len(parse("".join(f'include(":m{i}")\n' for i in range(hp.MAX_WORKSPACE_PATTERNS + 5)))),
+                         hp.MAX_WORKSPACE_PATTERNS)
+
+    def test_nested_expressions_split_only_top_level_commas(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse("include moduleNames(':a', ':phantom', ':c')"), [])
+        self.assertEqual(parse("include ':a', moduleNames(':p', ':q'), [':r', ':s'], {':t'}, ':c'"), ["a", "c"])
+        self.assertEqual(parse('include(":a", listOf(":p", ":q"), mapOf(":r" to ":s"), ":c")'), ["a", "c"])
+        self.assertEqual(parse("include names(\n':p',\n':q')\ninclude ':ok'"), ["ok"])
+        self.assertEqual(parse('include(f(":p"]), ":ok")\ninclude ":z")\ninclude ":y"'), ["y"])
+        self.assertEqual(parse("include ':a', ':b'])\ninclude ':c'"), ["a", "c"])
+        self.assertEqual(parse("include names(':p'\ninclude ':lost'"), [])
+
+    def test_triple_quoted_strings_hide_includes(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse('val example = """\ninclude(":phantom")\n"""\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse("def s = \'\'\'\ninclude \':phantom\'\n\'\'\'\ninclude \':ok\'"), ["ok"])
+        self.assertEqual(parse('include(":a")\nval s = """\ninclude(":phantom")\ninclude(":b")'), ["a"])
+        self.assertEqual(parse("include(':a')\ndef s = \'\'\'\ninclude ':phantom'"), ["a"])
+        self.assertEqual(parse('include("""x""", """\n""", ":ok")'), ["ok"])
+        self.assertEqual(parse('val s = """ // x\n/* """\ninclude(":ok") // """'), ["ok"])
+        self.assertEqual(hp._strip_gradle_comments('a"""x\ny"""b\'\'\'\'\'\'c'), 'a"""\n"""b\'\'\'\'\'\'c')
+        self.assertEqual(hp._strip_gradle_comments('a """x\ny'), "a ")
+
+    def test_escaped_quotes_stay_inside_ordinary_strings(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse('include(":bad\\"", ":ok")'), ["ok"])
+        self.assertEqual(parse("include ':bad\\'', ':ok'"), ["ok"])
+        self.assertEqual(parse('val message = "\\"/*"\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse("def m = '\\'//'\ninclude ':ok'"), ["ok"])
+        self.assertEqual(parse('include("\\\\", ":ok")\nval s = "\\\\" /* x */\ninclude(":b")'), ["ok", "b"])
+        self.assertEqual(parse('val s = "a\\\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse('val s = "a\nval t = ""/*\ninclude(":x")\n*/\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse("include ':a', 'x,\n'', ':ok'"), ["a", "ok"])
+        self.assertEqual(hp._strip_gradle_comments('"\\"/*" /* c */x'), '"\\"/*" x')
+        self.assertEqual(hp._quote_after('"', False, "\\"), ('"', True))
+        self.assertEqual(hp._quote_after('"', True, '"'), ('"', False))
+        self.assertEqual(hp._quote_after('"', False, '"'), ("", False))
+
+    def test_nested_block_comments_hide_includes(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse('/* outer\n/* inner */\ninclude(":phantom")\n*/\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse('/* a /* b /* c */ */ include(":p") */include(":ok")'), ["ok"])
+        self.assertEqual(parse('/**/include(":a")\n/*/ include(":p") */include(":b")'), ["a", "b"])
+        self.assertEqual(parse('include(":a")\n/* a /* b */\ninclude(":lost")'), ["a"])
+        self.assertEqual(hp._strip_gradle_comments("a/*\n/*\n*/\n*/b"), "a\n\n\nb")
+        self.assertEqual(hp._gradle_skip_end("x/* /* */ */", 1, "/*", "*/"), 10)
+        self.assertEqual(hp._gradle_skip_end("/* /* */", 0, "/*", "*/"), -1)
+
+    def test_projectdir_remapping_drops_module_or_fails_closed(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        inc = 'include(":app", ":ok", ":app:sub", ":apple")\n'
+        for remap in ('project(":app").projectDir = file("c")', "project(':app').projectDir = file('c')",
+                      'project ( ":app" ) . setProjectDir(file("c"))', 'settings.project(":app").projectDir = x'):
+            with self.subTest(remap=remap):
+                self.assertEqual(parse(inc + remap), ["ok", "apple"])
+        for dynamic in ('rootProject.children.forEach { it.projectDir = file("o/${it.name}") }',
+                        'findProject(":app")?.projectDir = file("c")', 'project(name).projectDir = x',
+                        'project("$n").projectDir = x', 'project(":a\\"b").projectDir = x',
+                        'project(":").projectDir = x', 'project(":app") { projectDir = x }',
+                        'myproject(":app").projectDir = x', '$project(":app").projectDir = x'):
+            with self.subTest(dynamic=dynamic):
+                self.assertEqual(parse(inc + dynamic), [])
+        self.assertEqual(parse('// project(":app").projectDir = file("c")\ninclude(":app")'), ["app"])
+        self.assertEqual(parse('/* x.projectDir */ include(":app")\nval s = "a.projectDir" + \'.setProjectDir\''),
+                         ["app"])
+        self.assertEqual(parse(inc + 'project(":app").projectDirs = x\nval projectDirectory = 1'),
+                         ["app", "ok", "app/sub", "apple"])
+        self.assertEqual(hp._mask_gradle_strings('a"b\\"c"d\'e\nf'), 'a"    "d\' \nf')
+        self.assertEqual(hp._mask_gradle_strings('""x"\\\n""y'), '""x" \n""y')
+        self.assertEqual(hp._gradle_remapped_dirs('project(":a:b").projectDir = x'), {"a/b"})
+
+    def test_gradle_lockfile_is_own_build_signal_only_with_settings(self) -> None:
+        root = {"settings.gradle.kts", "build.gradle.kts"}
+        module = {"app/build.gradle.kts", "app/gradle.lockfile"}
+        self.assertEqual(hp.detect_subdir_polyglot(root | module, ["app"]), [])
+        for settings in ("settings.gradle", "settings.gradle.kts"):
+            with self.subTest(settings=settings):
+                out = hp.detect_subdir_polyglot(root | module | {f"app/{settings}"})
+                self.assertEqual([(e["dir"], e["commands"]["test"]) for e in out], [("app", ["cd app && gradle test"])])
+        out = hp.detect_subdir_polyglot(root | {"app/pom.xml", "app/yarn.lock", "app/package.json"})
+        self.assertEqual([e["dir"] for e in out], ["app"])
+        self.assertEqual([e["dir"] for e in hp.detect_subdir_polyglot({"package.json"} | module)], ["app"])
 
 
 class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):

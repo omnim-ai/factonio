@@ -29,6 +29,7 @@ from .profiles import (
     optional_hook_stacks,
     parse_cargo_workspaces,
     parse_go_work_uses,
+    parse_gradle_settings_includes,
     parse_package_json_workspaces,
     parse_pnpm_workspace_yaml,
     scoped_command_body,
@@ -457,11 +458,15 @@ def profile_workspaces(root: Path, file_set: set[str], pkg: dict[str, Any], carg
     manifests join `manifests`."""
     pnpm = read_text(root / "pnpm-workspace.yaml") if "pnpm-workspace.yaml" in file_set else ""
     go_work = read_text(root / "go.work") if "go.work" in file_set else ""
+    gradle = [p for name in ("settings.gradle.kts", "settings.gradle") if name in file_set
+              for p in parse_gradle_settings_includes(read_text(root / name))]
     sources = [
         ("package.json", *parse_pnpm_workspace_yaml(pnpm), False),
         ("package.json", *parse_package_json_workspaces(pkg), False),
         ("Cargo.toml", *parse_cargo_workspaces(cargo), False),
         ("go.mod", parse_go_work_uses(go_work), [], True),
+        ("build.gradle.kts", gradle, [], True),
+        ("build.gradle", gradle, [], True),
     ]
     workspaces: set[str] = set()
     for manifest, includes, excludes, literal in sources:

@@ -903,5 +903,77 @@ class TestGradleKotlinJvm(unittest.TestCase):
                 self.assertEqual("detekt" in names, detected)
 
 
+class TestGradleMultiModuleWorkspaces(unittest.TestCase):
+    MODULES = {"app/build.gradle.kts": "plugins {}\n", "lib/core/build.gradle": "apply plugin: 'java'\n",
+               "app/gradle.lockfile": "# lock\n", "docs/README.md": "# no build file\n",
+               "app/src/main/kotlin/App.kt": "fun main() {}\n"}
+
+    def test_kotlin_and_groovy_settings_make_module_workspaces_without_polyglot_subprojects(self) -> None:
+        settings = {
+            "settings.gradle.kts": ('rootProject.name = "r"\ninclude(\n  ":app", // c\n  ":lib:core",\n)\n'
+                                    'include(":docs")\nincludeBuild("../x")\n'),
+            "settings.gradle": "include ':app',\n  ':lib:core'\ninclude ':docs'\n",
+        }
+        for name, text in settings.items():
+            with isolated_hermes_home() as home, self.subTest(settings=name):
+                files = {name: text, "build.gradle.kts": "plugins {}\n", "gradle.lockfile": "", **self.MODULES}
+                profile = _profile(_repo(home, name.replace(".", "-"), files))
+                self.assertEqual(profile["workspaces"], ["app", "lib/core"])
+                self.assertIn("app/build.gradle.kts", profile["manifests"])
+                self.assertIn("lib/core/build.gradle", profile["manifests"])
+                self.assertEqual(profile["polyglot_subdirs"], [])
+                self.assertFalse([c for kind in profile["commands"].values() for c in kind if c.startswith("cd ")])
+
+    def test_projectdir_remapping_fails_closed(self) -> None:
+        files = {"build.gradle.kts": "", "app/build.gradle.kts": "", "app/gradle.lockfile": "",
+                 "custom-app/build.gradle.kts": "", "ok/build.gradle.kts": ""}
+        for name, text, expected in (
+            ("settings.gradle.kts", 'include(":app", ":ok")\nproject(":app").projectDir = file("custom-app")\n', ["ok"]),
+            ("settings.gradle", "include ':app', ':ok'\nproject(':app').projectDir = file('custom-app')\n", ["ok"]),
+            ("settings.gradle.kts", 'include(":app", ":ok")\n'
+             'rootProject.children.forEach { it.projectDir = file("other/${it.name}") }\n', []),
+        ):
+            with isolated_hermes_home() as home, self.subTest(settings=text):
+                profile = _profile(_repo(home, "remap", {name: text, **files}))
+                self.assertEqual(profile["workspaces"], expected)
+                self.assertNotIn("app/build.gradle.kts", profile["manifests"])
+        text = '// project(":app").projectDir = file("custom-app")\ninclude(":app")\n'
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "commented", {"settings.gradle.kts": text, **files}))
+        self.assertEqual(profile["workspaces"], ["app"])
+        self.assertIn("app/build.gradle.kts", profile["manifests"])
+
+    def test_nested_comments_and_escaped_quotes_add_no_phantom_manifests(self) -> None:
+        text = '/* outer\n/* inner */\ninclude(":phantom")\n*/\nval m = "\\"/*"\ninclude(":bad\\"", ":app")\n'
+        files = {"settings.gradle.kts": text, "build.gradle.kts": "", "phantom/build.gradle.kts": "", **self.MODULES}
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "nested-comment", files))
+        self.assertEqual(profile["workspaces"], ["app"])
+        self.assertIn("app/build.gradle.kts", profile["manifests"])
+        self.assertNotIn("phantom/build.gradle.kts", profile["manifests"])
+
+    def test_fail_closed_includes_and_independent_nested_build(self) -> None:
+        files = {"settings.gradle.kts": 'include("$m", "../app", ":lib::core")\ninclude(":app"\n',
+                 "build.gradle.kts": "", **self.MODULES}
+        with isolated_hermes_home() as home:
+            self.assertEqual(_profile(_repo(home, "bad", files))["workspaces"], [])
+        phantom = {"phantom/build.gradle.kts": "", "build.gradle.kts": "", **self.MODULES}
+        for name, text in {
+            "settings.gradle": "include moduleNames(':a', ':phantom', ':c')\ndef s = '''\ninclude ':phantom'\n'''\n",
+            "settings.gradle.kts": 'val example = """\ninclude(":phantom")\n"""\ninclude(":app")\nval s = """\n',
+        }.items():
+            with isolated_hermes_home() as home, self.subTest(settings=name):
+                profile = _profile(_repo(home, name.replace(".", "-"), {name: text, **phantom}))
+                self.assertEqual(profile["workspaces"], [] if name == "settings.gradle" else ["app"])
+                self.assertNotIn("phantom/build.gradle.kts", profile["manifests"])
+        files = {"package.json": json.dumps({"name": "web"}), "tool/settings.gradle": "include ':x'\n",
+                 "tool/build.gradle": "", "tool/gradle.lockfile": "", "tool/x/build.gradle": ""}
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "nested", files))
+        self.assertEqual(profile["workspaces"], [])
+        self.assertEqual([e["dir"] for e in profile["polyglot_subdirs"]], ["tool"])
+        self.assertIn("cd tool && gradle test", profile["commands"]["test"])
+
+
 if __name__ == "__main__":
     unittest.main()

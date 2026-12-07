@@ -615,6 +615,153 @@ def parse_go_work_uses(text: Any) -> list[str]:
     return _clean_patterns(paths, literal=True)
 
 
+_GRADLE_SKIPS = (("/*", "*/"), ("//", "\n"), ('"""', '"""'), ("'''", "'''"))
+_BLOCK_COMMENT_RE = re.compile(r"(/\*)|\*/")
+
+
+def _gradle_skip_end(text: str, index: int, opener: str, closer: str) -> int:
+    """Start of the ``closer`` ending the region opened at ``index`` (``/* */`` nest, as in Kotlin), or -1."""
+    if opener != "/*":
+        return text.find(closer, index + len(opener))
+    depth = 0
+    for match in _BLOCK_COMMENT_RE.finditer(text, index):
+        depth += 1 if match.group(1) else -1
+        if depth == 0:
+            return match.start()
+    return -1
+
+
+def _quote_after(quote: str, escaped: bool, ch: str) -> tuple[str, bool]:
+    """``(quote, escaped)`` after ``ch`` inside a ``quote``-delimited string: ``\\`` escapes the next character."""
+    if escaped:
+        return quote, False
+    return ("" if ch == quote else quote), ch == "\\"
+
+
+def _gradle_skip(text: str, index: int) -> Optional[tuple[str, int]]:
+    """``(replacement, resume index)`` for a comment or triple-quoted string opening at ``index`` (newlines kept; a
+    string keeps only its delimiters), ``("", -1)`` when unterminated, else None."""
+    for opener, closer in _GRADLE_SKIPS:
+        if text.startswith(opener, index):
+            end = _gradle_skip_end(text, index, opener, closer)
+            if end == -1:
+                return "", -1
+            keep = opener if opener == closer else ""
+            return keep + "\n" * text.count("\n", index, end) + keep, end + len(closer.strip("\n"))
+    return None
+
+
+def _strip_gradle_comments(text: str) -> str:
+    """``text`` without (nested) ``/* */`` blocks, ``//`` comments outside quotes, or triple-quoted string contents
+    (newlines kept); an unterminated block or triple-quoted string drops the rest."""
+    out: list[str] = []
+    quote, escaped, index = "", False, 0
+    while index < len(text):
+        ch = text[index]
+        skip = None if quote else _gradle_skip(text, index)
+        if skip is not None:
+            if skip[1] == -1:
+                break
+            out.append(skip[0])
+            index = skip[1]
+            continue
+        if quote:
+            quote, escaped = ("", False) if ch == "\n" else _quote_after(quote, escaped, ch)
+        elif ch in "'\"":
+            quote = ch
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _gradle_args(text: str, start: int, paren: bool) -> tuple[list[str], int]:
+    """Top-level comma-split arguments from ``start`` (outside quotes and nested ``()[]{}``) and the index where they
+    end: the matching ``)`` when ``paren`` (``([], -1)`` when unclosed), else the end of the first top-level line
+    not ending in ``,``."""
+    tokens: list[str] = []
+    quote, escaped, nested, begin, line = "", False, 0, start, start
+    for index in range(start, len(text)):
+        ch = text[index]
+        if ch == "\n" and not (paren or nested):
+            if not text[line:index].rstrip().endswith(","):
+                return tokens + [text[begin:index]], index
+            quote, escaped, line = "", False, index + 1
+        elif quote:
+            quote, escaped = _quote_after(quote, escaped, ch)
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "," and not nested:
+            tokens.append(text[begin:index])
+            begin = index + 1
+        elif ch == ")" and paren and not nested:
+            return tokens + [text[begin:index]], index
+        elif ch in "([{)]}":
+            nested = max(nested + (1 if ch in "([{" else -1), 0)
+    return ([], -1) if paren else (tokens + [text[begin:]], len(text))
+
+
+def _gradle_module_dir(token: str) -> Optional[str]:
+    """``a/b`` for a plain ``':a:b'`` / ``\":a:b\"`` literal, else None (templates, escapes, empty or traversal
+    segments, separators, whitespace); glob characters are left to the literal `_clean_patterns`."""
+    value = token.strip()
+    if value[:1] not in ("'", '"') or value[-1] != value[0]:
+        return None
+    name = value[1:-1].removeprefix(":")
+    if any(ch in "$\\'\"/" or ch.isspace() for ch in name):
+        return None
+    parts = name.split(":")
+    return None if any(p in ("", ".", "..") for p in parts) else "/".join(parts)
+
+
+_GRADLE_INCLUDE_RE = re.compile(r"^[ \t]*include(?:[ \t]*(\()|[ \t]+)", re.MULTILINE)
+_GRADLE_PROJECT_DIR_RE = re.compile(r"\b(?:projectDir|setProjectDir)\b")
+_GRADLE_LITERAL_REMAP_RE = re.compile(
+    r"(?<![\w$])project\s*\(\s*(\"[^\"\n]*\"|'[^'\n]*')\s*\)\s*\.\s*(?:projectDir|setProjectDir)\b")
+
+
+def _mask_gradle_strings(text: str) -> str:
+    """``text`` with ordinary quoted string contents blanked (delimiters and newlines kept)."""
+    out: list[str] = []
+    quote, escaped = "", False
+    for ch in text:
+        if quote:
+            quote, escaped = ("", False) if ch == "\n" else _quote_after(quote, escaped, ch)
+            out.append(" " if quote else ch)
+        else:
+            quote = ch if ch in "'\"" else ""
+            out.append(ch)
+    return "".join(out)
+
+
+def _gradle_remapped_dirs(clean: str) -> Optional[set[str]]:
+    """Module directories remapped by literal ``project(":x").projectDir`` / ``.setProjectDir``; None (fail closed)
+    when ``projectDir`` appears outside quotes in any other form (dynamic remapping) or with a non-literal path."""
+    literal = {m.end(): _gradle_module_dir(m.group(1)) for m in _GRADLE_LITERAL_REMAP_RE.finditer(clean)}
+    dirs = {literal.get(m.end()) for m in _GRADLE_PROJECT_DIR_RE.finditer(_mask_gradle_strings(clean))}
+    return None if None in dirs else {d for d in dirs if d}
+
+
+def parse_gradle_settings_includes(text: Any) -> list[str]:
+    """Module directories of literal ``include(...)`` / Groovy ``include ...`` calls in ``settings.gradle(.kts)``
+    (bounded lines; ``:a:b`` -> ``a/b``). Non-literal arguments are dropped; an unclosed ``include(`` and
+    everything after it yields nothing. Modules under a literal ``projectDir`` remapping are dropped; any other
+    ``projectDir`` use yields nothing."""
+    lines = text.splitlines()[:MAX_WORKSPACE_LINES] if isinstance(text, str) else []
+    clean = _strip_gradle_comments("\n".join(lines))
+    remapped = _gradle_remapped_dirs(clean)
+    if remapped is None:
+        return []
+    paths: list[Optional[str]] = []
+    pos = 0
+    while (match := _GRADLE_INCLUDE_RE.search(clean, pos)) is not None:
+        tokens, pos = _gradle_args(clean, match.end(), match.group(1) is not None)
+        if pos == -1:
+            break
+        paths += [_gradle_module_dir(token) for token in tokens]
+    return [p for p in _clean_patterns(paths, literal=True)
+            if not any(p == r or p.startswith(r + "/") for r in remapped)]
+
+
 def _glob_match(parts: list[str], pattern: list[str]) -> bool:
     """Segment-wise glob (``**`` = zero or more segments) as a set-of-positions scan: no backtracking."""
     reach = {0}
@@ -656,7 +803,9 @@ MAX_POLYGLOT_DIRS = 50
 LOCKFILES: frozenset[str] = frozenset({
     *(name for name, _ in NODE_LOCKFILES), *(name for name, _ in PYTHON_SETUP_LOCKFILES if name != "Pipfile"),
     "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock", "mix.lock", "packages.lock.json",
+    "gradle.lockfile",
 })
+_GRADLE_SETTINGS: frozenset[str] = frozenset({"settings.gradle", "settings.gradle.kts"})
 _SAFE_SHELL_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
 _Commands = dict[str, list[str]]
 
@@ -789,7 +938,9 @@ def _dir_names(file_set: Iterable[str], directory: str) -> set[str]:
 def _subdir_entry(directory: str, names: set[str], root_stacks: set[str],
                   manifests: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     stacks = [p for p in stack_packs() if p.id != "generic" and matched_manifests(p, names)]
-    if not stacks or not ({p.id for p in stacks} - root_stacks or names & LOCKFILES):
+    # A Gradle module's `gradle.lockfile` belongs to the root build unless the directory is its own build.
+    locks = names & LOCKFILES if names & _GRADLE_SETTINGS else names & LOCKFILES - {"gradle.lockfile"}
+    if not stacks or not ({p.id for p in stacks} - root_stacks or locks):
         return None
     docs = {name: manifests.get(f"{directory}/{name}") for name in STACK_DOC_NAMES}
     scoped: _Commands = {kind: [] for kind in COMMAND_KINDS}
