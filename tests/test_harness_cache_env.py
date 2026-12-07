@@ -15,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -456,3 +456,71 @@ class TestCacheRootFailsClosed(unittest.TestCase):
                          *(h["output_excerpt"] for h in mv["hook_results"])):
                 self.assertIn("cache_env MY_CACHE_DIR could not be created", text)
             self.assertEqual((root / "shared").read_text(), "not a directory")
+
+
+class TestCacheEnvNullOptOut(unittest.TestCase):
+    """A schema-v3 ``cache_env`` ``null`` leaves its variable unset in real setup, hook and read-only probe child
+    processes of `harness check` and Mechanical Verification, even when the host allowlist or a default cache redirect
+    would set it."""
+
+    KEYS = ("MYPY_CACHE_DIR", "RUFF_CACHE_DIR", "GOCACHE", "CARGO_TARGET_DIR", "GOPATH", "PYTHONPYCACHEPREFIX",
+            "GOMODCACHE", "UV_CACHE_DIR")
+    UNSET = ("MYPY_CACHE_DIR", "RUFF_CACHE_DIR", "GOCACHE", "CARGO_TARGET_DIR", "GOPATH")
+    OPT_OUTS = {**dict.fromkeys(UNSET), "UNSET_DIR": None}
+    HOST = {"GOCACHE": "/host/go-cache", "CARGO_TARGET_DIR": "/host/target", "GOPATH": "/host/gopath"}
+
+    def _runs(self, cache_env: dict[str, Any]) -> Iterator[tuple[str, dict[str, Optional[str]]]]:
+        """``(where, env KEYS)`` seen by each setup step, hook and read-only probe child of `check_harness` then
+        `run_mechanical_verify_local` (stack ``python`` + ``go`` + ``rust``) with ``HOST`` in the parent environment."""
+        from factonio.harness import check_harness, run_mechanical_verify_local
+
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, self.HOST):
+            out = home / "env.jsonl"
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+
+            def dump(where: str) -> list[str]:
+                return _py(f"import json, os; open({str(out)!r}, 'a').write(json.dumps([{where!r}, "
+                           f"{{k: os.environ.get(k) for k in {self.KEYS!r}}}]) + '\\n')")
+
+            data["hooks"] = [{"name": "env", "kind": "custom", "optional": False, "command": dump("hook")}]
+            data["feature_map"][2].update(read_only=True, commands=[shlex.join(dump("probe"))])
+            data["setup_steps"] = [{"cwd": ".", "argv": dump("setup")}]
+            _save(repo, {**data, "stack": ["python", "go", "rust"], "cache_env": cache_env})
+            head = _commit_all(repo, "cache_env opt-outs")
+            approve_test_repo(repo)
+            chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
+            self.assertTrue(chk["ok"], chk["errors"])
+            mv = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
+            self.assertEqual(mv["mechanical_checks"]["status"], "pass", mv["public_errors"])
+            manifest = _load(repo)  # standalone setup (e.g. `prove-red` without a session) applies its own opt-outs
+            alone = hr.run_setup_steps(repo, manifest["setup_steps"], 30,
+                                       cache_env=hr.effective_stack_metadata(manifest)["cache_env"])
+            self.assertTrue(alone["ok"], alone)
+            seen = [json.loads(line) for line in out.read_text().splitlines()]
+        self.assertEqual(sorted(w for w, _ in seen), sorted(["setup", "hook", "probe", "probe"] * 2 + ["setup"]))
+        yield from ((w, env) for w, env in seen)
+
+    def test_null_unsets_pack_defaults_hook_cache_redirects_and_allowlisted_host_values(self) -> None:
+        for where, env in self._runs(self.OPT_OUTS):
+            with self.subTest(where):
+                self.assertEqual({k: env[k] for k in self.UNSET}, dict.fromkeys(self.UNSET))
+                self.assertTrue(env["GOMODCACHE"] and env["UV_CACHE_DIR"])  # other pack defaults still apply
+                if where == "hook":  # only the opted-out hook cache redirects are dropped
+                    self.assertTrue(env["PYTHONPYCACHEPREFIX"])
+
+    def test_without_null_the_same_variables_are_set(self) -> None:  # the probe above is sensitive
+        for where, env in self._runs({}):
+            with self.subTest(where):
+                self.assertTrue(env["GOCACHE"] and env["GOCACHE"] != self.HOST["GOCACHE"])
+                self.assertTrue(env["CARGO_TARGET_DIR"] and env["MYPY_CACHE_DIR"] and env["RUFF_CACHE_DIR"])
+                self.assertEqual(env["GOPATH"], self.HOST["GOPATH"])
+
+    def test_opt_outs_are_v3_only_and_validated(self) -> None:
+        v3 = {"schema_version": 3, "cache_env": {"GOCACHE": None, "X_DIR": "{cache_dir}/x"}}
+        self.assertEqual(hr.effective_cache_env_opt_outs(v3), frozenset({"GOCACHE"}))
+        self.assertEqual(hr.effective_cache_env_opt_outs({**v3, "schema_version": 2}), frozenset())
+        self.assertEqual(hr.effective_cache_env_opt_outs({"schema_version": 3}), frozenset())
+        with self.assertRaises(ValueError):
+            hr.effective_cache_env_opt_outs({"schema_version": 3, "cache_env": {"GOCACHE": 0}})
+        self.assertEqual(hr.without_opt_outs({"A": "1", "B": "2"}, {"B", "C"}), {"A": "1"})

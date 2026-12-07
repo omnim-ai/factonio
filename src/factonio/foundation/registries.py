@@ -181,6 +181,14 @@ def merge_stack_pack_metadata(stack_ids: Iterable[str], manifest: Optional[Mappi
     return {"cache_env": cache_env, "regenerable_dirs": sorted(dirs)}
 
 
+def manifest_cache_env_opt_outs(manifest: Optional[Mapping[str, Any]]) -> frozenset[str]:
+    """The names a Harness ``manifest`` sets to ``null`` in its ``cache_env`` (``ValueError`` on an invalid
+    declaration, fail closed): `merge_stack_pack_metadata` drops them, and every subprocess runs with them unset."""
+    if not manifest or "cache_env" not in manifest:
+        return frozenset()
+    return frozenset(k for k, v in validate_manifest_cache_env(manifest["cache_env"]).items() if v is None)
+
+
 def resolve_repo_forge_id(entry: Mapping[str, Any]) -> str:
     """The forge id of a registry entry: its explicit ``forge`` (one of `FORGE_IDS`, else ``ValueError``), or for a
     legacy entry without one, ``local`` when it is local-only (``local_only`` / ``local/`` owner) else ``github``."""

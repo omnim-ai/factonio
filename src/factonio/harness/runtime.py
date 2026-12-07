@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Collection, Iterator, Mapping, Optional, Sequence
 
 try:
     import tomllib
@@ -43,7 +43,7 @@ from ..foundation.git_cli import (
 )
 from .profiles import detect_stack_profiles, merge_stack_pack_metadata
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
-from ..foundation.registries import ENV_RUNNER_REGISTRY, validate_runtime_config
+from ..foundation.registries import ENV_RUNNER_REGISTRY, manifest_cache_env_opt_outs, validate_runtime_config
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from .approval import HarnessApprovalError, enforce_harness_approval, resolve_approval_key
 from .markdown import effective_hooks_and_phases, split_sections
@@ -1217,6 +1217,18 @@ def effective_stack_metadata(manifest: Any) -> dict[str, Any]:
     return merge_stack_pack_metadata(detect_stack_profiles(str_list(manifest.get("stack")), set()), manifest)
 
 
+def effective_cache_env_opt_outs(manifest: Any) -> frozenset[str]:
+    """The ``cache_env`` names a schema-v3 manifest sets to ``null`` (`manifest_cache_env_opt_outs`); empty for any
+    other manifest (v2 keeps its exact pre-v3 environment)."""
+    return manifest_cache_env_opt_outs(manifest) if is_v3_manifest(manifest) else frozenset()
+
+
+def without_opt_outs(env: Mapping[str, str], opt_outs: Collection[str]) -> dict[str, str]:
+    """``env`` without any `effective_cache_env_opt_outs` name. Applied last, after the host allowlist and every default or
+    ``cache_env`` cache variable, so neither restores an opted-out name in the subprocess."""
+    return {k: v for k, v in env.items() if k not in opt_outs}
+
+
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
 
 
@@ -1445,7 +1457,8 @@ def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float,
 def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float, *,
                     cache_env: Optional[Mapping[str, str]] = None, legacy: bool = False,
                     runner_session: Optional[EnvSession] = None, approval_key: Optional[str] = None,
-                    approval: Optional[dict[str, Any]] = None, cache_root: Optional[str] = None) -> dict[str, Any]:
+                    approval: Optional[dict[str, Any]] = None, cache_root: Optional[str] = None,
+                    cache_env_opt_outs: Optional[Collection[str]] = None) -> dict[str, Any]:
     """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
     first failure, in the caller's ``runner_session`` (whose opener already validated, gate-checked and approved
     them). Standalone (no ``runner_session``) runs nothing (`STANDALONE_SETUP_ERROR`) unless ``steps`` and
@@ -1455,11 +1468,14 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
     ``cache_env`` resolves below the persistent per-repository `cache_root_scope` root (``warnings`` names a
     throwaway fallback), or below the caller's in-session ``cache_root``. ``label`` names the failed step (``setup_command`` for a ``legacy`` v2 manifest),
     ``error`` a precondition failure (spent budget, a missing or symlinked ``cwd``) where nothing ran, and
-    ``stdout`` / ``stderr`` the failed step's output tails."""
+    ``stdout`` / ``stderr`` the failed step's output tails. Every ``cache_env_opt_outs`` name (default: the
+    discovered manifest's; standalone: always its own) is unset in each step (`without_opt_outs`)."""
     if runner_session is None:
         return _run_standalone_setup(Path(root), steps, timeout, (cache_env, legacy), (approval_key, approval))
+    if cache_env_opt_outs is None:
+        cache_env_opt_outs = effective_cache_env_opt_outs(discover_harness(root)["manifest"])
     return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session,
-                                 (approval_key, approval, cache_root))
+                                 (approval_key, approval, cache_root), opt_outs=cache_env_opt_outs)
 
 
 STANDALONE_SETUP_ERROR = "setup did not run: {}"
@@ -1515,7 +1531,7 @@ def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Seque
     try:
         with runner_session_scope(root, manifest, None) as session:
             res = _run_setup_in_session(root, steps, timeout, effective_stack_metadata(manifest)["cache_env"],
-                                        legacy, session, approval)
+                                        legacy, session, approval, opt_outs=effective_cache_env_opt_outs(manifest))
     except EnvRunnerError as exc:
         return SESSION_FAILED_ERROR.format(exc)
     mutation = setup_mutation(root, is_git, before) if res["ok"] else None
@@ -1524,14 +1540,17 @@ def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Seque
 
 def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float,
                           cache_env: Optional[Mapping[str, str]], legacy: bool,
-                          runner_session: EnvSession, approval: tuple[Any, ...]) -> dict[str, Any]:
+                          runner_session: EnvSession, approval: tuple[Any, ...], *,
+                          opt_outs: Collection[str] = ()) -> dict[str, Any]:
     started = time.monotonic()
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
     with cache_root_scope(Path(root), cache_env, *approval) as (cache_root, warnings):
         out["warnings"] = warnings
         try:
-            env = minimal_subprocess_env({**SETUP_ENV_DEFAULTS, **cache_env_vars(runner_session, cache_env, cache_root, root)})
+            env = without_opt_outs(minimal_subprocess_env({**SETUP_ENV_DEFAULTS,
+                                                           **cache_env_vars(runner_session, cache_env, cache_root, root)}),
+                                   opt_outs)
             failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session)
         except EnvRunnerError as exc:  # the session broke once setup started: a failed (never skipped) setup
             failed = (None, {"exit_code": None, "timed_out": False}, f"the runtime session failed: {exc}")
@@ -1559,11 +1578,12 @@ def _failed_setup_step(root: Path, steps: Sequence[Mapping[str, Any]], budget: t
 
 
 def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
-                  caches: tuple[str, Optional[str], Optional[Mapping[str, str]]], session: Optional[EnvSession]
-                  ) -> dict[str, Any]:
+                  caches: tuple[str, Optional[str], Optional[Mapping[str, str]]], session: Optional[EnvSession],
+                  opt_outs: Collection[str] = ()) -> dict[str, Any]:
     """The command result of ``hook`` run in ``session`` with its own throwaway `hook_cache_env` below
     ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
-    ``(scratch_dir, cache_root, cache_env)``); a failed hook that never ran when those cannot resolve."""
+    ``(scratch_dir, cache_root, cache_env)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
+    that never ran when those cannot resolve."""
     scratch_dir, cache_root, cache_env = caches
     with contextlib.ExitStack() as stack:
         try:
@@ -1572,14 +1592,14 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
             return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
                     "stderr": f"hook did not run: {exc}"}
         scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
-        env = {**hook_cache_env(hook_env(hook, base_ref), scratch), **cache_vars}
+        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref), scratch), **cache_vars}, opt_outs)
         return session_command(session, hook["command"], root, hook_timeout, env)
 
 
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   cache_dirs: tuple[str, Optional[str]], progress_cb: Optional[ProgressCallback],
-                  cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None
-                  ) -> dict[str, Any]:
+                  cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
+                  opt_outs: Collection[str] = ()) -> dict[str, Any]:
     """One hook's result. A hook declaring ``report`` is gated on the host around its command: an entry already at
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
     the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise)."""
@@ -1588,7 +1608,8 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     config = report_config(hook)
     blocked = check_preexisting_report(root, config) if config is not None else None
     started = time.monotonic()
-    res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env), session) if blocked is None else {
+    res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env), session,
+                        opt_outs) if blocked is None else {
         "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
     report = blocked if blocked is not None or config is None else gate_report(
         root, config, timed_out=res["timed_out"] is True)
@@ -1615,6 +1636,7 @@ def run_harness_hooks(
     cache_env: Optional[Mapping[str, str]] = None,
     runner_session: Optional[EnvSession] = None,
     cache_root: Optional[str] = None,
+    cache_env_opt_outs: Optional[Collection[str]] = None,
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails or the session this
     call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup, and after a failed
@@ -1632,6 +1654,7 @@ def run_harness_hooks(
     hook, keyed by ``approval_key`` (else ``approval``'s key, else the checkout's); its fallback warning leads
     ``warnings``. Each hook holds its own persistent slot of a `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache
     (`hook_cache_vars`); a hook whose ``cache_env`` cannot resolve fails without running, the others still run.
+    Every ``cache_env_opt_outs`` name (default: the discovered manifest's) is unset in each hook.
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
     best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
@@ -1643,6 +1666,7 @@ def run_harness_hooks(
     if cache_env is None and hooks is None:
         cache_env = effective_stack_metadata(manifest)["cache_env"]
     hook_list = selected_hooks(root, hooks, kinds, manifest)
+    opt_outs = effective_cache_env_opt_outs(manifest) if cache_env_opt_outs is None else cache_env_opt_outs
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
                                        runtime=active_runtime(manifest))
     planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]
@@ -1665,7 +1689,7 @@ def run_harness_hooks(
                 try:
                     entry = _execute_hook(hook, root, hook_timeout, base_ref,
                                           (os.path.join(caches, str(index)), shared_root), progress_cb,
-                                          cache_env, session)
+                                          cache_env, session, opt_outs)
                 except EnvRunnerError:
                     aborted.set()
                     raise
