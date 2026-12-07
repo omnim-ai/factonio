@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -211,12 +212,31 @@ def hook_evidence(chk: dict[str, Any], *, timings: bool = False, worktree_paths:
 MAX_REPORT_VIOLATIONS = 5
 
 
+STRONG_FAILURE_RE = re.compile(r"--- FAIL:|\bFAILED\b|::error\b|\bpanic:|\bAssertionError\b|\berror(\[E\d+\]| TS\d+)"
+                               r"|\(fail\)|^[✗✖×] ")
+WEAK_FAILURE_RE = re.compile(r"\bFAIL\b|\berrors?\b|\bfail(ed|ures?)?\b", re.IGNORECASE)
+ZERO_COUNT_RE = re.compile(r"\b0 (failed|failures?|errors?|fail)\b", re.IGNORECASE)
+
+
+def _stream_lines(stream: Any) -> list[str]:
+    """The stripped non-blank lines of one output stream, minus a leading ``...`` truncated partial line whenever
+    another non-blank line remains."""
+    text = str(stream or "")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines[1:] if text.startswith("...") and len(lines) > 1 else lines
+
+
 def first_output_line(res: Mapping[str, Any]) -> str:
-    """The first non-blank line of stderr, else stdout (raw: callers sanitize it)."""
-    for stream in (res.get("stderr"), res.get("stdout")):
-        line = next((ln.strip() for ln in str(stream or "").splitlines() if ln.strip()), "")
-        if line:
-            return line
+    """The most relevant failure line of a hook result (raw: callers sanitize it), chosen bottom-up: the last strong
+    failure marker line, else the last weak one ignoring zero counts, else the last non-blank line; each tier searches
+    stderr before stdout. ``""`` when both streams are blank."""
+    streams = [_stream_lines(res.get("stderr")), _stream_lines(res.get("stdout"))]
+    tiers = (STRONG_FAILURE_RE.search, lambda ln: WEAK_FAILURE_RE.search(ZERO_COUNT_RE.sub("", ln)), bool)
+    for matches in tiers:
+        for lines in streams:
+            line = next((ln for ln in reversed(lines) if matches(ln)), "")
+            if line:
+                return line
     return ""
 
 

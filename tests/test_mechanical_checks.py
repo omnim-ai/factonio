@@ -253,14 +253,85 @@ class TestFailingHookDiagnostics(unittest.TestCase):
 
         return failing_hook_diagnostics(result, **kw)
 
-    def test_first_nonblank_stderr_line_else_stdout(self):
+    def test_last_nonblank_stderr_line_else_stdout(self):
         from factonio.harness.mechanical_checks import first_output_line
 
-        self.assertEqual(first_output_line({"stderr": "\n  \n  boom  \nlater", "stdout": "out"}), "boom")
+        self.assertEqual(first_output_line({"stderr": "\n  \n  boom  \nlater  \n", "stdout": "out"}), "later")
         self.assertEqual(first_output_line({"stderr": " \n", "stdout": "\n out line \n"}), "out line")
         self.assertEqual(first_output_line({"stderr": None}), "")
         self.assertEqual(self._diag({"exit_code": 1, "timed_out": False}),
                          {"exit_code": 1, "timed_out": False, "output_excerpt": ""})
+
+    def test_bottom_up_failure_line_across_stacks(self):
+        from factonio.harness.mechanical_checks import first_output_line
+
+        bun_tail = "\n".join(f"(pass) test/ok{i}.test.ts > case" for i in range(150))
+        bun = "...ror] partial cut line\n" + bun_tail + "\nplain test/x.test.ts FAILED\n 1 fail\n"
+        self.assertGreater(len(bun), 4000)
+        cases = (
+            ("go multi-package", {"stdout": "ok   pkg 6.0s\n--- FAIL: TestLocate (0.00s)\nFAIL\nFAIL\tpkg2\t0.01s\n"},
+             "--- FAIL: TestLocate (0.00s)"),
+            ("truncated bun stderr", {"stderr": bun}, "plain test/x.test.ts FAILED"),
+            ("bun (fail) marker", {"stderr": "(pass) a\n(fail) b > c [1.2ms]\n 1 pass\n 1 fail"}, "(fail) b > c [1.2ms]"),
+            ("zero-count cargo summary", {"stdout": "test result: ok. 17 passed; 0 failed\ndone"}, "done"),
+            ("zero-count pytest summary", {"stdout": "==== 3 passed, 0 errors, 0 failures ====\nbye"}, "bye"),
+            ("cargo test", {"stdout": "running 2 tests\ntest a ... ok\ntest b ... FAILED\nfailures:\n    b\n"
+                                      "test result: FAILED. 1 passed; 1 failed\n"},
+             "test result: FAILED. 1 passed; 1 failed"),
+            ("cargo check", {"stderr": "error[E0425]: cannot find value `x`\n --> src/main.rs:2:5\n"
+                                       "error: could not compile `app` due to 1 previous error\n"},
+             "error[E0425]: cannot find value `x`"),
+            ("pytest", {"stdout": "tests/t.py::test_a PASSED\nE   AssertionError: 1 != 2\n"
+                                  "FAILED tests/t.py::test_b - AssertionError\n=== 1 failed, 1 passed ===\n"},
+             "FAILED tests/t.py::test_b - AssertionError"),
+            ("tsc", {"stdout": "src/a.ts(3,1): error TS2304: Cannot find name 'x'.\nFound 1 error in src/a.ts:3\n"},
+             "src/a.ts(3,1): error TS2304: Cannot find name 'x'."),
+            ("github ::error", {"stdout": "::error file=a.py,line=1::bad\nall done\n"}, "::error file=a.py,line=1::bad"),
+            ("unittest", {"stderr": "..F\nFAIL: test_x (t.T.test_x)\nAssertionError: False is not true\n"
+                                    "Ran 3 tests in 0.1s\nFAILED (failures=1)\n"}, "FAILED (failures=1)"),
+            ("cross marker", {"stdout": "✓ a\n✗ b fails here\n✓ c\n"}, "✗ b fails here"),
+            ("go panic", {"stderr": "goroutine 1\npanic: runtime error: nil map\nexit status 2"},
+             "panic: runtime error: nil map"),
+            ("strong stdout beats weak stderr", {"stderr": "1 error generated", "stdout": "--- FAIL: TestX\nok"},
+             "--- FAIL: TestX"),
+            ("weak stdout beats plain stderr", {"stderr": "warning: x", "stdout": "make: *** Error 2\ndone"},
+             "make: *** Error 2"),
+            ("stderr first within a tier", {"stderr": "a FAILED\nz", "stdout": "b FAILED"}, "a FAILED"),
+            ("truncation-only stream kept", {"stderr": "...cut partial line"}, "...cut partial line"),
+            ("truncated stderr falls back", {"stderr": "...cut\n\n", "stdout": "out"}, "...cut"),
+            ("empty", {"stderr": "", "stdout": " \n\t\n"}, ""),
+        )
+        for name, res, want in cases:
+            with self.subTest(name):
+                self.assertEqual(first_output_line(res), want)
+
+    def test_excerpt_is_one_stripped_input_line_property(self):
+        import random
+
+        from factonio.harness.mechanical_checks import first_output_line
+
+        vocab = ("ok", "FAIL", "FAILED", "0 failed", "1 error", "...", "error[E1]", "--- FAIL: T", "(fail) x", "✗ y",
+                 "panic: z", "::error x", "", " ", "\t", "done", "0 errors", "Errors", "pass")
+        rng = random.Random(20261207)
+        for _ in range(500):
+            streams = {k: "\n".join(" ".join(rng.choice(vocab) for _ in range(rng.randint(0, 3)))
+                                    for _ in range(rng.randint(0, 6)))
+                       for k in ("stderr", "stdout")}
+            got = first_output_line(streams)
+            lines = {ln.strip() for s in streams.values() for ln in s.splitlines() if ln.strip()}
+            with self.subTest(streams=streams):
+                self.assertEqual(got == "", not lines)
+                self.assertTrue(got == "" or got in lines)
+                self.assertEqual(got, got.strip())
+
+    def test_bottom_up_excerpt_is_capped_and_redacted(self):
+        noise = "ok pkg 0.1s\n" * 5
+        out = self._diag({"stdout": noise + "--- FAIL: /tmp/wt-x/a_test.go reads holdout/s.md\n" + noise})
+        self.assertEqual(out["output_excerpt"], "[redacted]")
+        out = self._diag({"stderr": noise + "/tmp/wt-x/a.go: FAILED " + "x" * 400 + "\ntrailer"},
+                         worktree_paths=("/tmp/wt-x",))
+        self.assertTrue(out["output_excerpt"].startswith("[worktree]/a.go: FAILED x"))
+        self.assertEqual(len(out["output_excerpt"]), 200)
 
     def test_exit_code_and_timed_out_are_strictly_typed(self):
         for raw, code in ((127, 127), (0, 0), (None, None), (True, None), ("1", None), (1.0, None)):
