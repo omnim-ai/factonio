@@ -518,6 +518,22 @@ class TestCacheRootFailsClosed(unittest.TestCase):
             self.assertNotEqual(path, str(root))
             self.assertEqual(os.listdir(root), [])
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unwritable_owned_component_above_a_missing_entry_falls_back_to_a_throwaway_root(self) -> None:
+        env = {"MY_CACHE_DIR": "{cache_dir}/a/b"}
+        with isolated_hermes_home() as home:
+            root = hr.cache_root_path(home, "repo:acme")
+            self.assertEqual(hr.persistent_cache_root("repo:acme", env), (str(root), None))
+            (root / "a").mkdir(0o500)
+            try:
+                path, warning = hr.persistent_cache_root("repo:acme", env)
+            finally:
+                os.chmod(root / "a", 0o700)
+            shutil.rmtree(path)
+            self.assertEqual((warning, os.listdir(root / "a")), (hr.CACHE_ROOT_WARNING, []))
+            self.assertNotEqual(path, str(root))
+            self.assertEqual(hr.persistent_cache_root("repo:acme", env), (str(root), None))
+
     def test_a_shared_root_replaced_by_a_symlink_fails_closed_before_resolving(self) -> None:
         from factonio.harness import run_harness_hooks
 

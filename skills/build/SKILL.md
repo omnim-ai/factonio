@@ -29,7 +29,7 @@ Confirm `git status`/branch; read the Unit, `spec.md`, and `AGENTS.md`/contribut
 
 **Scope before writing:** list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break.
 
-**Worktree setup:** run `hermes factonio harness setup .` (shared caches); `eval "$(hermes factonio harness env .)"` before ad hoc installs.
+**Worktree setup:** if the Card has `Setup:`, run `hermes factonio harness setup .`; `eval "$(hermes factonio harness env .)"` before ad hoc installs.
 
 ### 1b. Crash-Pickup Protocol
 

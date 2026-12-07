@@ -1256,7 +1256,8 @@ _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
 def _owned_dir_chain(base: str, rel: str, create: bool) -> None:
     """Walk the ``/`` components of ``rel`` below the directory ``base`` by ``openat`` with ``O_NOFOLLOW`` (never
     through a symlink), creating each missing one (mode ``0700``) when ``create``, else stopping at the first missing
-    one; `OSError` when an existing component is a symlink, not a directory or not owned by the current uid."""
+    one; `OSError` when an existing component is a symlink, not a directory or not owned by the current uid, or (not
+    ``create``) when the component holding the first missing one is not writable, so the later create would fail."""
     fd = os.open(base, _DIR_OPEN_FLAGS)
     try:
         for part in filter(None, rel.split("/")):
@@ -1268,6 +1269,8 @@ def _owned_dir_chain(base: str, rel: str, create: bool) -> None:
             except FileNotFoundError:
                 if create:
                     raise
+                if not os.access(".", os.W_OK | os.X_OK, dir_fd=fd):
+                    raise OSError(errno.EACCES, "cache_env component is not writable", part) from None
                 return
             os.close(fd)
             fd = child
