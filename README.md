@@ -58,6 +58,7 @@ A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) installed and configured
 - `git`, plus `gh` (GitHub) or `glab` (GitLab), authenticated; a local Repository needs only `git`
 - Optional: the `claude` CLI, only for opt-in `design_provider: claude-design`
+- Linux or macOS; Windows only via WSL2, with Hermes home and Repositories on the Linux filesystem (e.g. under `~/`), not `/mnt/c/`. Native Windows is unsupported: Factonio refuses to load there with an actionable message
 
 ### 1. Install and enable the plugin
 

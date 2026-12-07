@@ -6,6 +6,7 @@ Scope: phase models, Repository registration and per-Repository settings, the `.
 
 ## Prerequisites and forges
 
+- Supported OS: Linux or macOS; Windows only via WSL2, with Hermes home and Repositories on the Linux filesystem (e.g. under `~/`), not `/mnt/c/`. Native Windows is unsupported: Factonio loads only a `hermes factonio` CLI that prints this message and exits 1
 - `git`, plus the CLI of each forge you register: GitHub CLI (`gh`, authenticated via `gh auth login`) for GitHub or GitHub Enterprise, GitLab CLI (`glab`, authenticated via `glab auth login`) for GitLab; registering a local Repository needs only `git`, but on a fresh install with no registered Repository `hermes factonio doctor` (step 2) still checks `gh` and reports a failing `gh` row until a local Repository is registered or `gh` is installed
 - Optional: the `claude` CLI on `PATH`, only if you explicitly opt in to interactive Claude Design (`/design`) for Design with `design_provider: claude-design`; the default `design_provider: hermes` needs nothing beyond Hermes
 

@@ -2,31 +2,40 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
-from .entrypoints.commands import register_cli
-from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
-from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
-from .arena.arena import add_evaluate_listener, add_spawn_listener
-from .summaries import set_plugin_llm
-from .runtime.summary_hooks import (
-    on_arena_evaluated,
-    on_arena_spawned,
-    on_dispatch_tick_drain,
-    on_task_blocked,
-    on_task_completed,
-    on_worker_exited,
-)
-from .runtime.watchdog import run_watchdog_tick
-from .adapters import register_builtin_adapters
+from .foundation.platform_support import posix_support_error
 
 logger = logging.getLogger("factonio")
 
-register_builtin_adapters()
+UNSUPPORTED_PLATFORM_ERROR = posix_support_error(os.name, sys.platform)
 
-PLUGIN_DIR = Path(__file__).resolve().parents[2]
+if UNSUPPORTED_PLATFORM_ERROR is None:
+    from .entrypoints.commands import register_cli
+    from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
+    from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
+    from .arena.arena import add_evaluate_listener, add_spawn_listener
+    from .summaries import set_plugin_llm
+    from .runtime.summary_hooks import (
+        on_arena_evaluated,
+        on_arena_spawned,
+        on_dispatch_tick_drain,
+        on_task_blocked,
+        on_task_completed,
+        on_worker_exited,
+    )
+    from .runtime.watchdog import run_watchdog_tick
+    from .adapters import register_builtin_adapters
+
+    register_builtin_adapters()
+
+    PLUGIN_DIR = Path(__file__).resolve().parents[2]
 
 SKILL_NAMES: tuple[str, ...] = (
     "orchestrator",
@@ -247,9 +256,30 @@ def _register_blueprints(ctx: Any) -> None:
             logger.debug("factonio %s registration skipped: %s", spec["log_label"], exc)
 
 
+def _register_unsupported_platform(ctx: Any, message: str) -> None:
+    """Degraded load on a non-POSIX host: only a `hermes factonio` CLI that explains the error and exits 1."""
+    logger.error("%s", message)
+
+    def _setup(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--json", action="store_true")
+        parser.add_argument("rest", nargs=argparse.REMAINDER)
+
+    def _handler(args: argparse.Namespace) -> None:
+        if args.json or "--json" in args.rest:
+            print(json.dumps({"ok": False, "error": message}, indent=2))
+        else:
+            print(f"Error: {message}", file=sys.stderr)
+        sys.exit(1)
+
+    ctx.register_cli_command("factonio", help=message, description=message, setup_fn=_setup, handler_fn=_handler)
+
+
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
     and blueprints."""
+    if UNSUPPORTED_PLATFORM_ERROR is not None:
+        _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
+        return
     _register_auxiliary_tasks(ctx)
     set_plugin_llm(getattr(ctx, "llm", None))
     _register_skills(ctx)
