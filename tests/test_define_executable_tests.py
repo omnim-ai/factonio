@@ -585,7 +585,8 @@ class TestSkillContracts(unittest.TestCase):
         scenarios = ref.split("## Hidden scenario authoring (long form)", 1)[1].split("\n## ", 1)[0]
         read_only = scenarios.split("- Read-only scenarios:", 1)[1].split("\n- ", 1)[0]
         for needle in ("never ask Behavior Check to create, edit or append source or test files",
-                       "- Compliant: run `cargo test -p crate module::tests -- --test-threads=1` under `HOME=$(mktemp -d)`",
+                       "- Compliant: run `RUSTUP_HOME=\"${RUSTUP_HOME:-$HOME/.rustup}\" CARGO_HOME=\"${CARGO_HOME:-$HOME/.cargo}\" "
+                       "HOME=$(mktemp -d) cargo test -p crate module::tests -- --test-threads=1`",
                        "- Non-compliant: append a `#[test]` that calls a private helper"):
             self.assertIn(needle, read_only)
         scoped = ref.split("## `acceptance.md` (long form)", 1)[1].split("\n## ", 1)[0]
