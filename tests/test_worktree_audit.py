@@ -1138,5 +1138,128 @@ class TestWorktreesCli(unittest.TestCase):
             self.assertIn("worktrees", out)
 
 
+class TestReleaseDecision(unittest.TestCase):
+    """Pure `release_decision`: only a clean, unlocked ``<checkout>/.worktrees/t_<hex>`` worktree at exactly the
+    landed SHA that no active card owns is released; anything else holds the branch with an exact reason."""
+
+    ROOT = "/repo"
+    SHA = "ab" * 20
+
+    def _holder(self, name: str = "t_0a1b", **over: Any) -> dict[str, Any]:
+        path = f"{self.ROOT}/.worktrees/{name}"
+        return {"path": path, "real": path, "locked": False, "head_sha": self.SHA, "clean": True, **over}
+
+    def test_reason_table(self):
+        from factonio.repos.worktrees import release_decision
+
+        managed = "is not a managed .worktrees/<task> worktree"
+        cases = [
+            ("clean managed", self._holder(), {}, None),
+            ("uppercase head sha", self._holder(head_sha=self.SHA.upper()), {}, None),
+            ("dirty", self._holder(clean=False), {}, "has uncommitted or untracked changes"),
+            ("clean unknown", self._holder(clean=None), {}, "has uncommitted or untracked changes"),
+            ("locked", self._holder(locked="maintenance"), {}, "is locked"),
+            ("wrong head", self._holder(head_sha="cd" * 20), {}, f"is not at {self.SHA[:12]}"),
+            ("missing head", self._holder(head_sha=None), {}, f"is not at {self.SHA[:12]}"),
+            ("active card", self._holder(), {f"{self.ROOT}/.worktrees/t_0a1b": "t_beef"},
+             "is the workspace of active card t_beef"),
+            ("kanban unreadable", self._holder(), None, "ownership could not be verified (Kanban unreadable)"),
+            ("main checkout", {**self._holder(), "path": self.ROOT, "real": self.ROOT}, {}, managed),
+            ("not a real directory", self._holder(real=None), {}, managed),
+            ("symlinked elsewhere", self._holder(real="/elsewhere/.worktrees/t_0a1b"), {}, managed),
+            ("nested deeper", self._holder(real=f"{self.ROOT}/.worktrees/t_0a1b/sub"), {}, managed),
+            ("non-task name", self._holder("feature"), {}, managed),
+            ("uppercase hex", self._holder("t_0A1B"), {}, managed),
+            ("bare prefix", self._holder("t_"), {}, managed),
+            ("other dir", {**self._holder(), "real": f"{self.ROOT}/worktrees/t_0a1b"}, {}, managed),
+        ]
+        for label, holder, owners, reason in cases:
+            with self.subTest(label):
+                self.assertEqual(release_decision([holder], self.ROOT, self.SHA, owners), [(holder["path"], reason)])
+
+    def test_first_failing_check_wins_and_every_holder_is_judged(self):
+        from factonio.repos.worktrees import release_decision
+
+        worst = self._holder(real=None, locked=True, clean=False, head_sha=None)
+        locked_dirty = self._holder("t_2", locked=True, clean=False)
+        self.assertEqual(release_decision([self._holder(), worst, locked_dirty], self.ROOT, self.SHA, None), [
+            (self._holder()["path"], "ownership could not be verified (Kanban unreadable)"),
+            (worst["path"], "is not a managed .worktrees/<task> worktree"),
+            (locked_dirty["path"], "is locked"),
+        ])
+        self.assertEqual(release_decision([], self.ROOT, self.SHA, None), [])
+
+
+class TestReleaseNestedRepoRefusal(unittest.TestCase):
+    """Local-landing release: any directory below a worktree that is a git directory (bare or `.git`) or cannot be
+    listed refuses removal; symlinked directories are not followed. The prune fallback keeps its narrower guard."""
+
+    def _refusal(self, layout: dict[str, str], guard: str = "_release_nested_repo_refusal") -> Any:
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            wt = home / "wt"
+            (wt / "node_modules").mkdir(parents=True)
+            for rel, kind in layout.items():
+                target = wt / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "dir":
+                    target.mkdir()
+                elif kind == "file":
+                    target.write_text("x\n", encoding="utf-8")
+                else:
+                    target.symlink_to(home / kind, target_is_directory=True)
+            outside = home / "outside"  # a bare repo outside the worktree, reachable only through a symlink
+            for name in ("objects", "refs"):
+                (outside / name).mkdir(parents=True)
+            (outside / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            return getattr(worktrees, guard)(wt)
+
+    def test_git_directory_markers(self):
+        bare = {"node_modules/p.git/HEAD": "file", "node_modules/p.git/objects": "dir"}
+        cases = [
+            ({}, False),
+            ({"node_modules/p.git/HEAD": "file"}, False),
+            (bare, False),
+            ({**bare, "node_modules/p.git/refs": "dir"}, True),
+            ({"node_modules/p.git/objects": "dir", "node_modules/p.git/refs": "dir"}, False),
+            ({"node_modules/p.git/HEAD": "dir", "node_modules/p.git/objects": "dir", "node_modules/p.git/refs": "dir"},
+             False),
+            ({"node_modules/p.git/HEAD": "file", "node_modules/p.git/commondir": "file"}, True),
+            ({"a/b/c/.git": "file"}, True),
+            ({"node_modules/link": "outside"}, False),
+            ({"HEAD": "file", "objects": "dir", "refs": "dir"}, False),  # the worktree root itself is not nested
+        ]
+        for layout, refused in cases:
+            with self.subTest(layout=layout):
+                refusal = self._refusal(layout)
+                self.assertEqual(refusal is not None, refused, refusal)
+                if refused:
+                    self.assertEqual(refusal[0][0], "review")
+                    self.assertIn("contains nested repository", refusal[0][1])
+
+    def test_prune_guard_is_unchanged(self):
+        """`worktree-prune` policy is a non-goal: its fallback still refuses only ``.git`` entries, not bare repos."""
+        bare = {"node_modules/p.git/HEAD": "file", "node_modules/p.git/objects": "dir", "node_modules/p.git/refs": "dir"}
+        self.assertIsNone(self._refusal(bare, "_nested_repo_refusal"))
+        self.assertIsNotNone(self._refusal({"a/b/.git": "file"}, "_nested_repo_refusal"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root lists a mode-000 directory")
+    def test_unlistable_directory_fails_closed_only_for_release(self):
+        from factonio.repos.worktrees import _nested_repo_refusal, _release_nested_repo_refusal
+
+        with isolated_hermes_home() as home:
+            sealed = home / "wt" / "node_modules" / "sealed"
+            sealed.mkdir(parents=True)
+            sealed.chmod(0)
+            try:
+                refusal = _release_nested_repo_refusal(home / "wt")
+                prune_refusal = _nested_repo_refusal(home / "wt")
+            finally:
+                sealed.chmod(0o700)
+            self.assertEqual(refusal, (("review", f"cannot inspect {sealed} for nested repositories"), "", None))
+            self.assertIsNone(prune_refusal)
+
+
 if __name__ == "__main__":
     unittest.main()

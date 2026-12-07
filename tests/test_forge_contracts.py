@@ -1027,6 +1027,73 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertIn("already merged", self._land("merge").error)
         self.assertEqual(self.local.inspect_change(self.repo, "feat/x", checkout=self.cwd).state, "merged")
 
+    def test_a_squash_or_cherry_pick_copy_already_on_base_lands_as_a_no_op(self) -> None:
+        self._advance_main()
+        landed = self._land("squash")
+        self.assertTrue(landed.ok, landed.error)
+        for method in ("squash", "rebase"):  # the replay publishes nothing and reports the current base tip
+            again = self._land(method)
+            self.assertEqual((again.ok, again.merged, again.landed_sha, again.error),
+                             (True, True, landed.landed_sha, None))
+            self.assertEqual(_git(self.cwd, "rev-parse", "main"), landed.landed_sha)
+        merged = self._land("merge")  # a merge commit records ancestry, so it is never a no-op
+        self.assertTrue(merged.ok, merged.error)
+        self.assertEqual(_git(self.cwd, "rev-parse", "main^2"), self.head)
+
+    def test_a_landed_copy_replay_honors_delete_branch(self) -> None:
+        self._advance_main()
+        self.assertTrue(self._land("squash").ok)
+        wt = self.cwd.parent / "wt"
+        _git(self.cwd, "worktree", "add", "-q", str(wt), "feat/x")
+        held = self._land("squash", delete_branch=True)  # guarded compare-and-delete: a checked-out branch stays
+        self.assertEqual((held.ok, held.merged, held.error),
+                         (True, True, "landed, but branch 'feat/x' is checked out in a worktree"))
+        self.assertEqual(_git(self.cwd, "rev-parse", "feat/x"), self.head)
+        _git(self.cwd, "worktree", "remove", str(wt))
+        kept = self._land("squash")
+        self.assertEqual((kept.ok, kept.error, _git(self.cwd, "rev-parse", "feat/x")), (True, None, self.head))
+        done = self._land("squash", delete_branch=True)
+        self.assertEqual((done.ok, done.merged, done.error), (True, True, None))
+        self.assertEqual(_git(self.cwd, "for-each-ref", "refs/heads/feat/x"), "")
+
+    def test_a_landed_copy_replay_moves_a_checkout_still_on_the_branch_then_deletes_it(self) -> None:
+        _commit(self.cwd, {"new.txt": "main\n"}, "main adds new.txt")
+        landed = self._land("squash")
+        self.assertTrue(landed.ok, landed.error)
+        _git(self.cwd, "switch", "-q", "feat/x")
+        (self.cwd / ".git" / "info" / "exclude").write_text("new.txt\n", encoding="utf-8")
+        (self.cwd / "new.txt").write_text("local only\n", encoding="utf-8")  # ignored: the precheck sees no edit
+        held = self._land("squash", delete_branch=True)  # the switch would overwrite new.txt: collision first
+        self.assertEqual((held.ok, held.merged), (True, True), held.error)
+        self.assertEqual(held.error, "landed, but the checkout was not moved onto 'main': untracked or ignored path "
+                                     "'new.txt' is in the way; branch 'feat/x' is checked out in a worktree")
+        self.assertEqual((self.cwd / "new.txt").read_text(encoding="utf-8"), "local only\n")
+        self.assertEqual((_git(self.cwd, "branch", "--show-current"), _git(self.cwd, "rev-parse", "feat/x")),
+                         ("feat/x", self.head))
+        kept = self._land("squash")  # without deletion the checkout is left on the branch
+        self.assertEqual((kept.ok, kept.error, _git(self.cwd, "branch", "--show-current")), (True, None, "feat/x"))
+        (self.cwd / "new.txt").unlink()
+        done = self._land("squash", delete_branch=True)
+        self.assertEqual((done.ok, done.merged, done.landed_sha, done.error), (True, True, landed.landed_sha, None))
+        self.assertEqual((_git(self.cwd, "branch", "--show-current"), _git(self.cwd, "rev-parse", "main")),
+                         ("main", landed.landed_sha))
+        self.assertEqual((self.cwd / "new.txt").read_text(encoding="utf-8"), "main\n")
+        self.assertEqual(_git(self.cwd, "status", "--porcelain"), "")
+        self.assertEqual(_git(self.cwd, "for-each-ref", "refs/heads/feat/x"), "")
+
+    def test_a_branch_without_changes_of_its_own_is_never_a_landed_copy(self) -> None:
+        _git(self.cwd, "switch", "-q", "feat/x")
+        _git(self.cwd, "reset", "-q", "--hard", self.base)
+        _git(self.cwd, "commit", "-q", "--allow-empty", "-m", "empty")
+        self.head = _git(self.cwd, "rev-parse", "HEAD")
+        _git(self.cwd, "switch", "-q", "main")
+        self._advance_main()
+        self.assertIn("git commit failed", self._land("squash").error)
+        self.assertIn("cherry-pick", self._land("rebase").error)
+        _git(self.cwd, "reset", "-q", "--hard", self.base)
+        ff = self._land("rebase")  # a fast-forward still moves the base onto the branch
+        self.assertEqual((ff.ok, ff.landed_sha), (True, self.head))
+
     def test_an_untracked_file_colliding_with_the_change_refuses_before_publishing(self) -> None:
         _git(self.cwd, "switch", "-q", "feat/x")
         self.head = _commit(self.cwd, {"new.txt": "verified feature\n"}, "add new.txt")

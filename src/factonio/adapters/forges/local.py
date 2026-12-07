@@ -241,6 +241,47 @@ def _delete_branch(cwd: Path, branch: str, sha: str) -> None:
     _git(cwd, ["update-ref", "-d", f"refs/heads/{branch}", sha], "git update-ref -d")
 
 
+def _requested_deletion_problem(cwd: Path, req: LandReq, branch: str, sha: str) -> Optional[str]:
+    """`_delete_branch` when ``req.delete_branch`` asks for it; why it failed, else ``None``."""
+    if not req.delete_branch:
+        return None
+    try:
+        _delete_branch(cwd, branch, sha)
+    except (ForgeError, OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    return None
+
+
+def _leave_source_branch(cwd: Path, req: LandReq, branch: str, base: str, base_sha: str) -> Optional[str]:
+    """On a replayed landing that deletes ``branch``, move a checkout still on it onto ``base`` (collision-checked
+    first, as `_sync_checkout` overwrites untracked and ignored files) so the deletion can proceed; why it could
+    not, else ``None``. Any other checkout is left alone: the replay publishes nothing."""
+    if not req.delete_branch:
+        return None
+    try:
+        if _head_branch(cwd) != branch:
+            return None
+        clash = _collision(cwd, base_sha)
+    except (ForgeError, OSError, subprocess.SubprocessError) as exc:
+        return f"the checkout was not moved onto {base!r}: {exc}"
+    if clash is not None:
+        return f"the checkout was not moved onto {base!r}: untracked or ignored path {clash!r} is in the way"
+    return _sync_checkout(cwd, base, base_sha, base_sha)
+
+
+def _holds_landed_copy(cwd: Path, method: str, sha: str, base_sha: str, tree: str) -> bool:
+    """Whether ``base_sha`` already holds every change of ``sha`` that a squash or cherry-pick landing would copy
+    (e.g. an earlier landing interrupted before its branch was deleted): the merge adds nothing although ``sha``
+    differs from its fork point. A branch without changes of its own, a fast-forward and a merge commit (which
+    records ancestry) are never a landed copy."""
+    if method not in ("squash", "rebase") or tree != _rev(cwd, base_sha, "tree"):
+        return False
+    if method == "rebase" and _is_ancestor(cwd, base_sha, sha):
+        return False
+    fork = require_ok(_ro(["merge-base", base_sha, sha], cwd), "git merge-base").strip()
+    return _rev(cwd, fork, "tree") != _rev(cwd, sha, "tree")
+
+
 class LocalForgeAdapter:
     id = "local"
     default_host: Optional[str] = None
@@ -366,6 +407,12 @@ class LocalForgeAdapter:
 
     def _land(self, req: LandReq, cwd: Path, branch: str, base: str, sha: str) -> LandResult:
         base_sha, tree = self._land_precheck(cwd, req, branch, base, sha)
+        if _holds_landed_copy(cwd, req.method, sha, base_sha, tree):  # nothing to publish: only the release remains
+            problems = [_leave_source_branch(cwd, req, branch, base, base_sha),
+                        _requested_deletion_problem(cwd, req, branch, sha)]
+            found = "; ".join(p for p in problems if p)
+            return LandResult(ok=True, change_id=branch, method=req.method, merged=True, landed_sha=base_sha,
+                              error=f"landed, but {found}" if found else None)
         try:
             landed = self._build_landing(cwd, req, branch, sha, base_sha, tree)
         except (ForgeError, OSError, subprocess.SubprocessError) as exc:
@@ -377,12 +424,7 @@ class LocalForgeAdapter:
         refused = _publish(cwd, branch, base, base_sha, landed)
         if refused:
             return land_refusal(req, branch, refused)
-        problems = [_sync_checkout(cwd, base, base_sha, landed)]
-        if req.delete_branch:
-            try:
-                _delete_branch(cwd, branch, sha)
-            except (ForgeError, OSError, subprocess.SubprocessError) as exc:
-                problems.append(str(exc))
+        problems = [_sync_checkout(cwd, base, base_sha, landed), _requested_deletion_problem(cwd, req, branch, sha)]
         found = "; ".join(p for p in problems if p)
         return LandResult(ok=True, change_id=branch, method=req.method, merged=True, landed_sha=landed,
                           error=f"landed, but {found}" if found else None)

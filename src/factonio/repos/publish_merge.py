@@ -25,6 +25,7 @@ from ..foundation.store_kanban import (
     chunked_in_query,
     load_runs_by_task,
     open_kanban_ro,
+    query_local_build_title,
     query_local_verify_cards,
     resolve_kanban_db_path,
     select_list,
@@ -94,6 +95,7 @@ from .pr_gate import (
     record_gate_row,
 )
 from .registry import registered_checkout
+from .worktrees import release_local_branch
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -1806,6 +1808,27 @@ def _gate_refusal(gate: dict[str, Any], sha: str, allow_stacked_merge: bool) -> 
     return None
 
 
+def _land_with_adapter(
+    res: dict[str, Any], entry: dict[str, Any], cid: Any, sha: str, method: str, base_branch: Any,
+    delete_branch: bool, local: bool,
+) -> bool:
+    """Land through the forge adapter into ``res``; ``False`` when the adapter raised (``res`` is then a refusal).
+    A local landing commits under the Build card's pr_title and defers branch deletion to `release_local_branch`."""
+    title = query_local_build_title(resolve_kanban_db_path(), repo=str(entry["repo"]), branch=str(cid)) if local else None
+    try:
+        landed = repo_forge(entry).land_change(LandReq(
+            repo=repo_identity(entry), change_id=cid, expected_head_sha=sha, method=method,
+            base_branch=base_branch, delete_branch=delete_branch and not local,
+            commit_title=title, checkout=entry_checkout(entry),
+        ))
+    except FORGE_ERRORS as exc:
+        _refusal(res, f"land failed: {exc}", refused=False)
+        return False
+    res.update(ok=landed.ok, merged=landed.merged, queued=landed.state == "QUEUED", refused=landed.refused,
+               landed_sha=landed.landed_sha, url=landed.url or res["url"], error=landed.error)
+    return True
+
+
 def _land_via_forge(
     repo_spec: str, entry: dict[str, Any], cid: Any, res: dict[str, Any], *, expected_head_sha: Any,
     method: Any, delete_branch: bool, allow_stacked_merge: bool, check_trunk_drift: bool, fetch: bool,
@@ -1825,19 +1848,26 @@ def _land_via_forge(
     gate = inspect_forge_gate(repo_spec, entry, cid, verified_head_sha=sha, check_trunk_drift=check_trunk_drift, fetch=fetch,
                                remote="origin", merge_pinned=True, source="land_change")
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"))
-    refusal = _base_refusal(gate, expected_base_branch) or _gate_refusal(gate, sha, allow_stacked_merge) or \
+    local = forge == "local"
+    if local and str(cid) == gate.get("base_branch"):  # before the MERGED shortcut, which would skip this refusal
+        return _refusal(res, f"cannot land {cid!r} onto itself")
+    # A verified local branch still at ``sha`` but already merged into its base is a landing interrupted before its
+    # branch was released: it skips the Merge Gate (nothing is merged again) and only finishes the release.
+    landed_before = local and delete_branch and gate.get("ok") and gate.get("state") == "MERGED" \
+        and gate.get("head_sha") == sha
+    refusal = _base_refusal(gate, expected_base_branch) or \
+        (None if landed_before else _gate_refusal(gate, sha, allow_stacked_merge)) or \
         _bind_local_workstream(res, entry, gate, sha) or _verification_refusal(res, entry, gate, sha, res["workstream"])
     if refusal is not None:
         return _refusal(res, refusal)
-    try:
-        landed = repo_forge(entry).land_change(LandReq(
-            repo=repo_identity(entry), change_id=cid, expected_head_sha=sha, method=resolved,
-            base_branch=gate.get("base_branch"), delete_branch=delete_branch, checkout=entry_checkout(entry),
-        ))
-    except FORGE_ERRORS as exc:
-        return _refusal(res, f"land failed: {exc}", refused=False)
-    res.update(ok=landed.ok, merged=landed.merged, queued=landed.state == "QUEUED", refused=landed.refused,
-               landed_sha=landed.landed_sha, url=landed.url or res["url"], error=landed.error)
+    if landed_before:
+        res.update(ok=True, merged=True, refused=False)
+    elif not _land_with_adapter(res, entry, cid, sha, resolved, gate.get("base_branch"), delete_branch, local):
+        return res
+    warning = release_local_branch(entry, str(cid), sha, base_branch=gate.get("base_branch"),
+                                   landed_sha=res["landed_sha"]) if local and res["merged"] and delete_branch else None
+    if warning:
+        res["error"] = f"{res['error']}; {warning}" if res["error"] else f"landed, but {warning}"
     return res
 
 

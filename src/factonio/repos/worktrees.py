@@ -3,23 +3,27 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, BinaryIO, Callable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo, list_repos
-from ..foundation.git_cli import git_err, parse_status_z
+from ..foundation.git_cli import clean_git_env, git_err, parse_status_z, run_git, run_git_ro
+from ..foundation.ports import CloseChangeReq
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
-from ..foundation.validators import normalize_repo
+from ..foundation.validators import normalize_repo, validate_change_id, validate_full_sha
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
-from .forge import FORGE_ERRORS, is_github, repo_forge, repo_identity
+from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
 from .registry import RepoNotFoundError
 
@@ -274,7 +278,7 @@ def _query_active_cards(
         return [], None
     try:
         conn = open_kanban_ro(kanban_db_path)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, OSError) as exc:
         return [], f"cannot open {kanban_db_path}: {exc}"
     if conn is None:  # vanished between the check above and the open
         return [], (f"{kanban_db_path} is missing or not a regular file" if required else None)
@@ -1011,3 +1015,364 @@ def _fallback_refusal(
         or _nested_path_refusal(wt_path, main_path)
         or _kanban_leftover_refusal(wt_path, branch, db_path, db_required)
     )
+
+
+# --- Local-forge landing: release the landed branch's managed Build worktree, then delete the branch ---------------
+
+_MANAGED_WORKTREE_RE = re.compile(r"\At_[0-9a-f]+\Z")
+_CHECKOUT_BATCH = 256  # raw-vs-blob mismatches re-checked per `git checkout-index` run
+_READ_CHUNK = 64 * 1024  # tracked files are hashed and compared in bounded chunks, never read whole
+
+
+def _release_hold_reason(
+    holder: Mapping[str, Any], managed_root: Path, sha: str, owners: Optional[Mapping[str, str]],
+) -> Optional[str]:
+    real = holder.get("real")
+    if not real or Path(real).parent != managed_root or not _MANAGED_WORKTREE_RE.fullmatch(Path(real).name):
+        return "is not a managed .worktrees/<task> worktree"
+    if holder.get("locked"):
+        return "is locked"
+    if str(holder.get("head_sha") or "").lower() != sha.lower():
+        return f"is not at {sha[:12]}"
+    if holder.get("clean") is not True:
+        return "has uncommitted or untracked changes"
+    if owners is None:
+        return "ownership could not be verified (Kanban unreadable)"
+    card = owners.get(str(holder["path"]))
+    return f"is the workspace of active card {card}" if card else None
+
+
+def release_decision(
+    holders: Sequence[Mapping[str, Any]], checkout_root: str | Path, sha: str,
+    active_cards: Optional[Mapping[str, str]],
+) -> list[tuple[str, Optional[str]]]:
+    """Pure (no I/O): ``(path, hold reason or None)`` for every worktree holding a landed branch.
+
+    Each holder carries ``path`` (as git lists it), ``real`` (its resolved path when it is a real, non-symlink
+    directory, else ``None``), ``locked``, ``head_sha`` and ``clean``. ``checkout_root`` is the resolved main checkout;
+    ``active_cards`` maps a holder ``path`` to the id of the active Kanban card owning it, or is ``None`` when Kanban
+    ownership could not be read. Only a clean, unlocked ``<checkout_root>/.worktrees/t_<hex>`` worktree at exactly
+    ``sha`` that no active card owns may be released."""
+    managed_root = Path(checkout_root) / ".worktrees"
+    return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards)) for h in holders]
+
+
+def _is_git_dir(dirs: list[str], files: list[str]) -> bool:
+    """Git's own repository test: ``HEAD`` plus ``objects/`` and ``refs/`` (or a ``commondir`` pointer)."""
+    return "HEAD" in files and ("commondir" in files or {"objects", "refs"} <= set(dirs))
+
+
+def _release_nested_repo_refusal(wt_path: Path) -> Optional[_Refusal]:
+    """Local-landing release only (the prune fallback keeps `_nested_repo_refusal`): refuse when any directory below
+    ``wt_path`` holds ``.git`` or is itself a (bare) git directory, or cannot be listed (fail closed: it might hide
+    one). Symlinked directories are never followed."""
+    unreadable: list[OSError] = []
+    for root, dirs, files in os.walk(wt_path, onerror=unreadable.append):
+        if Path(root) != wt_path and (".git" in dirs or ".git" in files or _is_git_dir(dirs, files)):
+            return (("review", f"contains nested repository {root}; removal would delete it"), "", None)
+    if unreadable:
+        return (("review", f"cannot inspect {unreadable[0].filename} for nested repositories"), "", None)
+    return None
+
+
+def _hides_index_entries(path: Path) -> bool:
+    """Whether any index entry is not a plain cached (``H``) one, e.g. assume-unchanged (lowercase tag) or
+    skip-worktree (``S``), or the index cannot be listed: `git status` and `git worktree remove` skip edits to
+    such files."""
+    proc = _facade._run_git_ro(["ls-files", "-v", "-z"], cwd=path)
+    return proc.returncode != 0 or any(not e.startswith("H ") for e in proc.stdout.split("\0") if e)
+
+
+def _open_tracked(path: Path, mode: str) -> Optional[BinaryIO]:
+    """``path`` opened for reading when it is a regular file (never a followed symlink) whose executable bit matches
+    the index ``mode``, else ``None``; `OSError` when it cannot be opened."""
+    fh = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    try:
+        st = os.fstat(fh.fileno())
+    except OSError:
+        fh.close()
+        raise
+    if stat.S_ISREG(st.st_mode) and bool(st.st_mode & stat.S_IXUSR) == (mode == "100755"):
+        return fh
+    fh.close()
+    return None
+
+
+def _tracked_oid(path: Path, mode: str, algo: str) -> Optional[str]:
+    """The object id git computes when hashing ``path`` raw as an index entry of ``mode`` (a symlink's target, or a
+    regular file's content streamed in `_READ_CHUNK` pieces), else ``None`` (missing, another file type, unreadable,
+    or changed size while being read)."""
+    try:
+        if mode == "120000":
+            target = os.fsencode(os.readlink(path))
+            return hashlib.new(algo, b"blob %d\0" % len(target) + target).hexdigest()
+        fh = _open_tracked(path, mode)
+        if fh is None:
+            return None
+        with fh:
+            size = os.fstat(fh.fileno()).st_size
+            digest, seen = hashlib.new(algo, b"blob %d\0" % size), 0
+            while chunk := fh.read(_READ_CHUNK):
+                digest.update(chunk)
+                seen += len(chunk)
+            return digest.hexdigest() if seen == size else None
+    except OSError:
+        return None
+
+
+def _same_as_checkout(path: Path, mode: str, written: Path) -> bool:
+    """Whether regular file ``path`` (of index ``mode``) holds exactly the bytes of ``written``, compared in
+    `_READ_CHUNK` pieces; any read error is a difference."""
+    try:
+        fh = _open_tracked(path, mode)
+        if fh is None:
+            return False
+        with fh, open(written, "rb") as out:
+            while True:
+                mine, theirs = fh.read(_READ_CHUNK), out.read(_READ_CHUNK)
+                if mine != theirs:
+                    return False
+                if not mine:
+                    return True
+    except OSError:
+        return False
+
+
+def _differs_from_checkout(path: Path, suspects: Sequence[tuple[str, str]]) -> bool:
+    """Whether any ``(name, mode)`` file's raw bytes differ from what checking out its index entry writes (smudge,
+    eol, ident applied). The checkout goes to a throwaway directory, never the worktree; any git error differs."""
+    with _facade.tempfile.TemporaryDirectory(prefix="factonio-checkout-") as tmp:
+        out = run_git(["--no-optional-locks", "checkout-index", f"--prefix={tmp}{os.sep}", "-z", "--stdin"], cwd=path,
+                      input_text=b"".join(os.fsencode(name) + b"\0" for name, _ in suspects), text=False,
+                      capture_errors=True, timeout=120, env=clean_git_env())
+        return out.returncode != 0 or not all(_same_as_checkout(path / name, mode, Path(tmp) / name)
+                                              for name, mode in suspects)
+
+
+def _smudged(path: Path, names: Sequence[str]) -> Optional[set[str]]:
+    """The ``names`` with a ``filter`` attribute (a clean/smudge pair can store bytes its checkout rewrites, so a raw
+    hash matching the blob proves nothing), or ``None`` when git cannot tell (fail closed)."""
+    if not names:
+        return set()
+    attrs = run_git(["--no-optional-locks", "check-attr", "-z", "--stdin", "filter"], cwd=path,
+                    input_text=b"".join(os.fsencode(n) + b"\0" for n in names), text=False, capture_errors=True,
+                    timeout=120, env=clean_git_env())
+    if attrs.returncode != 0:
+        return None
+    fields = attrs.stdout.split(b"\0")
+    return {os.fsdecode(fields[i]) for i in range(0, len(fields) - 2, 3)
+            if fields[i + 2] not in (b"unspecified", b"unset")}
+
+
+def _gitlink_holds_data(path: Path) -> bool:
+    """Whether a gitlink (submodule) path holds anything: a file or symlink in its place, an entry in its directory
+    (an uninitialized submodule directory with local files passes `git status` and `git worktree remove` deletes
+    them), or a directory that cannot be listed. A missing or empty directory holds nothing."""
+    if not os.path.lexists(path):
+        return False
+    if path.is_symlink() or not path.is_dir():
+        return True
+    try:
+        with os.scandir(path) as listing:
+            return next(listing, None) is not None
+    except OSError:
+        return True
+
+
+def _staged_entries(path: Path) -> Optional[tuple[str, list[tuple[str, str, str, str]]]]:
+    """``(object format, [(name, mode, oid, stage)])`` for every index entry but gitlinks, or ``None`` on any git
+    error, unknown object format or a gitlink that is unmerged or holds data (`_gitlink_holds_data`)."""
+    env = clean_git_env()
+    fmt = run_git_ro(["rev-parse", "--show-object-format"], cwd=path, capture_errors=True, env=env)
+    listing = run_git_ro(["ls-files", "--stage", "-z"], cwd=path, text=False, capture_errors=True, timeout=120, env=env)
+    algo = fmt.stdout.strip()
+    if fmt.returncode or listing.returncode or algo not in ("sha1", "sha256"):
+        return None
+    entries: list[tuple[str, str, str, str]] = []
+    for entry in filter(None, listing.stdout.split(b"\0")):
+        meta, _, raw_name = entry.partition(b"\t")
+        mode, oid, stage = meta.decode("ascii").split(" ")
+        name = os.fsdecode(raw_name)
+        if mode != "160000":
+            entries.append((name, mode, oid, stage))
+        elif stage != "0" or _gitlink_holds_data(path / name):
+            return None
+    return algo, entries
+
+
+def _raw_tracked_drift(path: Path) -> bool:
+    """Whether any tracked file's raw bytes differ from what checking out its index entry would write.
+
+    `git status` and `git worktree remove` trust cached stat data (``core.trustctime``/``core.checkStat`` config, or a
+    same-size rewrite with restored mtime inside the cached ctime's second) and compare through clean filters, so
+    they can miss a real edit. This trusts neither: every tracked file is hashed raw (streamed) and compared with its
+    index blob; every mismatch, and every filtered file (`_smudged`) even when its raw hash matches, is re-checked
+    against its checkout bytes in batches of ``_CHECKOUT_BATCH``, stopping at the first real difference. Fails closed on any git error, unmerged entry, changed file type or changed symlink."""
+    staged = _staged_entries(path)
+    if staged is None:
+        return True
+    algo, entries = staged
+    smudged = _smudged(path, [name for name, mode, _, _ in entries if mode != "120000"])
+    if smudged is None:
+        return True
+    suspects: list[tuple[str, str]] = []
+    for name, mode, oid, stage in entries:
+        raw_oid = _tracked_oid(path / name, mode, algo)
+        if stage != "0" or raw_oid is None:
+            return True
+        if raw_oid != oid or name in smudged:
+            if mode == "120000":
+                return True
+            suspects.append((name, mode))
+            if len(suspects) == _CHECKOUT_BATCH:
+                if _differs_from_checkout(path, suspects):
+                    return True
+                suspects = []
+    return bool(suspects) and _differs_from_checkout(path, suspects)
+
+
+def _release_clean(path: Path) -> bool:
+    """No tracked, untracked or ignored file, no hidden-flag index entry, no tracked edit hidden from `git status` and
+    no nested repository at any depth (`git worktree remove` would delete ignored files, hidden edits and a nested
+    repository's history)."""
+    inventory = _facade._dirty_inventory(path)
+    return (inventory["dirty"] == "clean" and not inventory.get("nested_repos") and not _hides_index_entries(path)
+            and _release_nested_repo_refusal(path) is None and not _raw_tracked_drift(path))
+
+
+def _release_holder(raw: Mapping[str, Any]) -> dict[str, Any]:
+    path = Path(str(raw["path"]))
+    real_dir = path.is_dir() and not path.is_symlink()
+    clean = _release_clean(path) if real_dir else False
+    return {"path": str(path), "real": str(path.resolve()) if real_dir else None, "locked": bool(raw.get("locked")),
+            "head_sha": raw.get("head_sha"), "clean": clean}
+
+
+def _release_board(kanban_db_path: Optional[str | Path]) -> tuple[Optional[Path], bool]:
+    """``(board path, required)``, resolved once per release: a board that existed (even as a dangling symlink) or
+    was named explicitly stays required, so its later disappearance fails closed instead of reading as empty."""
+    db_path = _resolve_kanban_db(kanban_db_path)
+    return db_path, bool(kanban_db_path) or db_path is None or os.path.lexists(db_path)
+
+
+def _release_owners(
+    holders: list[dict[str, Any]], branch: str, board: tuple[Optional[Path], bool],
+) -> Optional[dict[str, str]]:
+    """``{holder path: active card id}``, or ``None`` when a Kanban board that should exist cannot be read."""
+    db_path, required = board
+    cards, err = _query_active_cards(db_path, required=required)
+    if err:
+        return None
+    owners: dict[str, str] = {}
+    for holder in holders:
+        card = _match_active_card(cards, Path(holder["path"]), branch)
+        if card:
+            owners[holder["path"]] = str(card.get("id"))
+    return owners
+
+
+def _live_release_reason(
+    checkout: Path, path: str, branch: str, sha: str, root: Path, board: tuple[Optional[Path], bool],
+) -> Optional[str]:
+    """Re-judge ``path`` right before removing it, from a fresh porcelain entry (HEAD, lock, branch), fresh
+    cleanliness and fresh Kanban ownership; nothing from the first scan is reused. A worktree that is no longer
+    listed or no longer holds ``branch`` has no verified HEAD, so it holds as not at ``sha``."""
+    current, err = _live_worktree_entry(checkout, path)
+    if err:
+        return f"could not be re-listed: {err}"
+    live = current if current and current.get("branch") == branch and not current.get("bare") else {"path": path}
+    holder = _release_holder(live)
+    ((_, reason),) = release_decision([holder], root, sha, _release_owners([holder], branch, board))
+    return reason or _moved_during_scan(checkout, path, branch, sha)
+
+
+def _moved_during_scan(checkout: Path, path: str, branch: str, sha: str) -> Optional[str]:
+    """HEAD, branch and lock re-read after the slow cleanliness scan, right before the removal. ``git worktree
+    remove`` takes no expected HEAD, so a commit landing between this read and the removal is the residual window."""
+    current, err = _live_worktree_entry(checkout, path)
+    if err:
+        return f"could not be re-listed: {err}"
+    if not current or current.get("branch") != branch or current.get("bare") \
+            or str(current.get("head_sha") or "").lower() != sha.lower():
+        return f"is not at {sha[:12]}"
+    return "is locked" if current.get("locked") else None
+
+
+def _release_base_refusal(checkout: Path, branch: str, base_branch: str, landed: str) -> Optional[str]:
+    """Why ``branch`` must not be deleted as landed on ``base_branch``: it is the base, or the base no
+    longer contains ``landed`` (the landing commit, or ``sha`` itself when it was merged)."""
+    if base_branch == branch:
+        return f"base branch {base_branch!r} is not another branch"
+    proc = run_git_ro(["merge-base", "--is-ancestor", landed, f"refs/heads/{base_branch}"], cwd=checkout,
+                      capture_errors=True, env=clean_git_env())
+    if proc.returncode == 1:
+        return f"'{base_branch}' no longer contains {landed[:12]}"
+    return None if proc.returncode == 0 else f"could not confirm '{base_branch}' contains {landed[:12]}: " \
+        f"{git_err(proc, 'merge-base')}"
+
+
+def release_local_branch(
+    entry: Mapping[str, Any], branch: str, sha: str, *, base_branch: Any, landed_sha: Optional[str] = None,
+    kanban_db_path: Optional[str | Path] = None,
+) -> Optional[str]:
+    """After a local-forge landing onto ``base_branch``, delete ``branch`` (compare-and-delete at ``sha``) once every
+    worktree holding it has been removed. Each holder must pass `release_decision`; it is removed with ``git worktree
+    remove`` (never ``--force``, so git re-refuses a worktree that became dirty or locked). ``branch`` equal to the
+    base, or a base no longer containing ``landed_sha`` (default ``sha``) before the removals and again right before
+    the deletion, keeps it. Returns why the branch was kept (nothing is touched when any holder is held), else
+    ``None``. Re-running after a crash, or with the branch already gone, succeeds."""
+    kept = f"branch {branch!r} was kept"  # repr: an invalid name is echoed escaped
+    try:  # fail closed before any git call
+        validate_full_sha(sha, "sha")
+        landed = validate_full_sha(landed_sha, "landed_sha") if landed_sha is not None else sha
+        validate_change_id(branch, forge="local", field="branch")
+        base = str(validate_change_id(base_branch, forge="local", field="base_branch"))
+    except ValueError as exc:
+        return f"{kept}: {exc}"
+    try:
+        return _release_local_branch(entry, branch, sha, (base, landed), kanban_db_path, kept)
+    except FORGE_ERRORS as exc:  # the landing already happened: report, never lose its trail row
+        return f"{kept}: {exc}"
+
+
+def _remove_holders(checkout: Path, branch: str, sha: str, board: tuple[Optional[Path], bool]) -> Optional[str]:
+    """Remove every worktree holding ``branch`` once all of them pass `release_decision`, each re-judged live right
+    before its removal; why one was held or could not be removed, else ``None``."""
+    listing, err = _live_worktree_listing(checkout)
+    if err or not listing:
+        return err or "git worktree list returned no worktrees"
+    holders = [_release_holder(e) for e in listing if e.get("branch") == branch and not e.get("bare")]
+    owners = _release_owners(holders, branch, board) if holders else {}
+    root = Path(str(listing[0]["path"])).resolve()
+    for path, reason in release_decision(holders, root, sha, owners):
+        if reason:
+            return f"worktree '{path}' {reason}"
+    for holder in holders:
+        reason = _live_release_reason(checkout, holder["path"], branch, sha, root, board)
+        if reason:
+            return f"worktree '{holder['path']}' {reason}"
+        proc = _facade._run_git(["worktree", "remove", holder["path"]], cwd=checkout, timeout=120)
+        if proc.returncode != 0:
+            return f"worktree '{holder['path']}' could not be removed: {git_err(proc, 'worktree remove')}"
+    return None
+
+
+def _release_local_branch(
+    entry: Mapping[str, Any], branch: str, sha: str, base: tuple[str, str], kanban_db_path: Optional[str | Path],
+    kept: str,
+) -> Optional[str]:
+    checkout = entry_checkout(entry)
+    if checkout is None:
+        return f"{kept}: the repository checkout is missing"
+    # The base is re-checked after the removals to narrow (not close) a base move right before the deletion.
+    problem = _release_base_refusal(checkout, branch, *base) or \
+        _remove_holders(checkout, branch, sha, _release_board(kanban_db_path)) or \
+        _release_base_refusal(checkout, branch, *base)
+    if problem:
+        return f"{kept}: {problem}"
+    # The local adapter ignores the reason; "superseded" is the closest `CLOSE_CHANGE_REASONS` value for a landing.
+    closed = repo_forge(entry).close_change(CloseChangeReq(
+        repo=repo_identity(entry), change_id=branch, reason="superseded", delete_branch=True,
+        expected_head_sha=sha, checkout=checkout,
+    ))
+    return None if closed.ok else f"{kept}: {closed.error}"
