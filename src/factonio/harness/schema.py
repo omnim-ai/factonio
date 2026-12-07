@@ -349,10 +349,8 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
         raise ValueError(f"duplicate hook name {name!r}")
     kind = validate_hook_kind(raw, idx)
     command = validate_hook_command(raw.get("command"), idx)
-    optional = raw.get("optional", False)
-    if not isinstance(optional, bool):
-        raise ValueError(f"hooks[{idx}].optional must be a boolean")
-    hook: dict[str, Any] = {"name": name, "kind": kind, "command": command, "optional": optional}
+    hook: dict[str, Any] = {"name": name, "kind": kind, "command": command,
+                            "optional": _hook_flag(raw, idx, "optional")}
     if raw.get("timeout") is not None:
         try:
             hook["timeout"] = validate_timeout(raw["timeout"])
@@ -360,11 +358,21 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
             raise ValueError(f"hooks[{idx}].timeout must be an integer from 1 to {MAX_HOOK_TIMEOUT} (seconds)") from None
     if raw.get("description"):
         hook["description"] = str(raw["description"])
+    if _hook_flag(raw, idx, "exclusive"):  # an explicit `false` normalizes away: such hooks stay byte-identical
+        hook["exclusive"] = True
     reject_unknown_hook_keys(raw, f"hooks[{idx}] ({name})")
     hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
     if "report" in raw:
         hook["report"] = validate_hook_report(raw["report"], kind, f"hooks[{idx}] ({name})")
     return hook
+
+
+def _hook_flag(raw: Mapping[Any, Any], idx: int, key: str) -> bool:
+    """``raw[key]`` (default ``False``); ``ValueError`` naming ``hooks[<idx>].<key>`` unless it is a boolean."""
+    value = raw.get(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"hooks[{idx}].{key} must be a boolean")
+    return value
 
 
 def reject_unknown_hook_keys(raw: Mapping[Any, Any], label: str) -> None:
@@ -413,13 +421,14 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
 
 
 def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
-    """One error per hook of ``hooks`` declaring ``report`` unless ``manifest`` is a schema-v3 harness.json (``report``
-    is a schema-v3 hook key: a v2, unsupported or absent manifest never runs a report gate)."""
+    """One error per `V3_ONLY_HOOK_KEYS` key a hook of ``hooks`` declares unless ``manifest`` is a schema-v3
+    harness.json (a v2, unsupported or absent manifest never runs a report gate nor schedules an exclusive hook)."""
     version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
     if type(version) is int and version == 3:
         return []
-    return [f"{label}[{idx}].report requires a schema_version 3 harness.json ({MIGRATE_HINT})"
-            for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict) and "report" in hook]
+    return [f"{label}[{idx}].{key} requires a schema_version 3 harness.json ({MIGRATE_HINT})"
+            for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict)
+            for key in V3_ONLY_HOOK_KEYS if key in hook]
 
 
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
@@ -438,9 +447,12 @@ MUTATION_META_KEYS: tuple[str, ...] = ("manifest_path", "min_kill_rate", "max_mu
 HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
     (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS, *FORMAL_SPEC_DIGEST_META_KEYS, *VISUAL_META_KEYS,
      *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS)))
+# Hook keys only a schema-v3 harness.json may declare (`hook_report_version_errors`); `exclusive` is a scheduling hint
+# (`runtime.hook_schedule`), outside the approval digest and gate-loosening checks.
+V3_ONLY_HOOK_KEYS: tuple[str, ...] = ("report", "exclusive")
 # Every key a hook may declare: any other key is rejected rather than silently dropped, so a gate a newer Factonio
 # adds (like `report`) can never run ungated on a version that does not know it.
-HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "optional", "timeout", "description", "report",
+HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "optional", "timeout", "description", *V3_ONLY_HOOK_KEYS,
                               *HOOK_META_KEYS)
 META_OWNERS: dict[str, tuple[str, ...]] = {
     **{k: ("formal_spec",) for k in (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS,

@@ -72,6 +72,10 @@ A schema-v3 hook may declare `report` when its command already writes a machine-
 - Adding, changing or removing any `report` changes the approval digest: the owner re-runs `hermes factonio harness approve <repo>` before Doctor or hooks run again.
 - Against the committed Harness, a removed `report`, a changed `parser` or `path`, or any weakened effective threshold (a `max_*` raised or unbounded, a `min_*` lowered or unbounded) is gate loosening; adding a report or tightening a threshold is not.
 
+### Hook `exclusive` (opt-in)
+
+Set `"exclusive": true` on a schema-v3 hook that must not share the machine (heavy builds, daemon-spawning tools): under parallel hooks it runs alone, before the pooled hooks, in manifest order. It must be a boolean, is v3-only, and is a scheduling hint outside the approval digest and gate-loosening checks.
+
 ## 3. `clarify` Templates
 
 Batch independent questions into one call; put the recommended choice first.
