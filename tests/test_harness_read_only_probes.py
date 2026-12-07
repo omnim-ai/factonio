@@ -12,6 +12,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from typing import Any, Callable
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -121,33 +122,45 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
         self.assertFalse(any("4000" in e for e in res["errors"]))
 
     def test_touched_but_byte_identical_checkout_past_the_file_cap_passes_and_raw_edits_still_fail(self) -> None:
-        """Stale index stat data alone (4,500 touched, unchanged files; empty `git status`) is no listed path, while a
-        clean-filter-hidden raw edit of one of them still fails closed."""
-        repo = self.home / "touched"
-        repo.mkdir()
-        _git(repo, "init", "-q")
-        _git(repo, "config", "filter.lower.clean", "tr A-Z a-z")
-        _git(repo, "config", "filter.lower.smudge", "cat")
-        (repo / ".gitattributes").write_text("target.txt filter=lower\n", encoding="utf-8")
-        (repo / "target.txt").write_bytes(b"hello\n")
-        for i in range(4500):
-            (repo / f"f{i:05d}.txt").write_bytes(b"unchanged\n")
-        _git(repo, "add", ".")
-        _git(repo, "commit", "-q", "-m", "seed")
-        time.sleep(1.1)  # the index predates every touch
-        for path in repo.glob("*.txt"):
-            os.utime(path, None)
-        time.sleep(2.05 - time.time() % 1)  # every ctime predates the probe's racy window
-        self.assertEqual(_git(repo, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"), "")
-        stale = _git(repo, "--no-optional-locks", "diff-files", "--name-only", "-z").split("\0")
-        self.assertEqual(len([p for p in stale if p]), 4501)
-        res = rop.run_read_only_probe(repo, "true", [], True, 30)
-        self.assertTrue(res["ok"], res["reasons"])
-        self.assertEqual((res["reasons"], res["state_changes"]), ([], {"run_1": [], "run_2": []}))
-        res = rop.run_read_only_probe(repo, "printf 'HELLO\\n' > target.txt", [], True, 30)
-        self.assertEqual(_git(repo, "--no-optional-locks", "status", "--porcelain=v1"), "")
-        self.assertFalse(res["ok"])
-        self.assertEqual(res["state_changes"], {"run_1": ["target.txt"], "run_2": ["target.txt"]})
+        """Stale index stat data alone (4,500 touched, unchanged files; empty `git status`) is no listed path, even
+        when the raw bytes are a normalized CRLF checkout, while a raw edit `git status` normalizes away (clean filter,
+        CRLF to LF) of one of them still fails closed."""
+        cases = (  # (label, config, .gitattributes, committed bytes, rewrite command)
+            ("clean filter", (("filter.lower.clean", "tr A-Z a-z"), ("filter.lower.smudge", "cat")),
+             "target.txt filter=lower\n", b"hello\n", "printf 'HELLO\\n' > target.txt"),
+            ("autocrlf", (("core.autocrlf", "true"),), "", b"hello\r\n", "printf 'hello\\n' > target.txt"),
+        )
+        for label, config, attributes, committed, rewrite in cases:
+            with self.subTest(case=label), isolated_hermes_home() as home:
+                repo = home / "touched"
+                repo.mkdir()
+                _git(repo, "init", "-q")
+                for key, value in config:
+                    _git(repo, "config", key, value)
+                if attributes:
+                    (repo / ".gitattributes").write_text(attributes, encoding="utf-8")
+                for name in ("target.txt", *(f"f{i:05d}.txt" for i in range(4500))):
+                    (repo / name).write_bytes(committed)
+                _git(repo, "add", ".")
+                _git(repo, "commit", "-q", "-m", "seed")
+                time.sleep(1.1)  # the index predates every touch
+                for path in repo.glob("*.txt"):
+                    os.utime(path, None)
+                time.sleep(2.05 - time.time() % 1)  # every ctime predates the probe's racy window
+                status = ("--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")
+                self.assertEqual(_git(repo, *status), "")
+                stale = _git(repo, "--no-optional-locks", "diff-files", "--name-only", "-z").split("\0")
+                self.assertEqual(len([p for p in stale if p]), 4501)
+                res = rop.run_read_only_probe(repo, "true", [], True, 30)
+                self.assertTrue(res["ok"], res["reasons"])
+                self.assertEqual((res["reasons"], res["state_changes"]), ([], {"run_1": [], "run_2": []}))
+                res = rop.run_read_only_probe(repo, rewrite, [], True, 30)
+                hidden = label == "clean filter"  # `git status` cannot see it
+                if hidden:
+                    self.assertEqual(_git(repo, *status), "")
+                self.assertFalse(res["ok"])
+                changed = [*([] if hidden else ["git status"]), "target.txt"]
+                self.assertEqual(res["state_changes"], {"run_1": changed, "run_2": changed})
 
     def test_edit_of_a_clean_file_past_the_file_cap_fails_closed(self) -> None:
         repo = _probe_repo(self.home, ["printf q >> a/f04499.txt"], bulk=4500)
@@ -197,10 +210,16 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                 self.assertTrue(any("run 1 changed" in e for e in res["errors"]), res["errors"])
 
     def test_same_second_rewrite_restoring_mtime_fails_closed_without_waiting(self) -> None:
+        """Also when the index file's own mtime is older than the ctime it caches (`racy_paths` reads live ctimes)."""
         source = ("import os; from pathlib import Path; p = Path('f.txt'); s = p.stat(); p.write_bytes(b'jello\\n'); "
                   "os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))")
-        for attempt in range(6):  # commit, probe and rewrite inside one ctime second git cannot tell apart
-            with self.subTest(attempt=attempt), isolated_hermes_home() as home:
+        for aged_index in (False, True):
+            with self.subTest(aged_index=aged_index):
+                self._same_second_rewrite(source, aged_index)
+
+    def _same_second_rewrite(self, source: str, aged_index: bool) -> None:
+        for _ in range(6):  # commit, probe and rewrite inside one ctime second git cannot tell apart
+            with isolated_hermes_home() as home:
                 time.sleep(1.05 - time.time() % 1)
                 repo, target = home / "racy", home / "racy" / "f.txt"
                 repo.mkdir()
@@ -209,12 +228,15 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                 os.utime(target, ns=(1_700_000_000 * 10**9, 1_700_000_000 * 10**9))
                 _git(repo, "add", ".")
                 _git(repo, "commit", "-q", "-m", "seed")
+                if aged_index:  # newer than f.txt's mtime (not racily clean to git), older than its cached ctime
+                    os.utime(repo / ".git" / "index", (1_700_000_100, 1_700_000_100))
                 cached = os.lstat(target).st_ctime_ns // 10**9
                 res = rop.run_read_only_probe(repo, f"{shlex.quote(sys.executable)} -c {shlex.quote(source)}", [], True,
                                               30)
                 if os.lstat(target).st_ctime_ns // 10**9 != cached:
                     continue
                 self.assertEqual(target.read_bytes(), b"jello\n")
+                self.assertEqual(_git(repo, "--no-optional-locks", "status", "--porcelain=v1"), "")
                 self.assertFalse(res["ok"])
                 self.assertEqual(res["state_changes"], {"run_1": ["f.txt"], "run_2": ["f.txt"]})
                 return
@@ -261,16 +283,10 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
         top = self.home / "top"
         top.mkdir()
         (top / "fresh").write_bytes(b"")
-        (top / "index").write_bytes(b"")
         second = os.lstat(top / "fresh").st_ctime_ns // 10**9
-        for index_ns, since, racy in (((second + 1) * 10**9, second, ["fresh", "gone"]),
-                                      ((second + 1) * 10**9, second + 1, ["gone"]),
-                                      (second * 10**9, second, ["fresh", "gone"]),
-                                      (second * 10**9 - 1, second, [])):
-            with self.subTest(index_ns=index_ns, since=since):
-                os.utime(top / "index", ns=(index_ns, index_ns))
-                self.assertEqual(rop.racy_paths(top, top / "index", ["fresh", "gone"], since), racy)
-        self.assertEqual(rop.racy_paths(top, top / "no-index", ["fresh", "gone"], second + 1), ["gone"])
+        for since, racy in ((second - 1, ["fresh", "gone"]), (second, ["fresh", "gone"]), (second + 1, ["gone"])):
+            with self.subTest(since=since):
+                self.assertEqual(rop.racy_paths(top, ["fresh", "gone"], since), racy)
 
     def test_more_than_4000_status_and_hidden_flag_paths_fail_closed(self) -> None:
         for listed, ok in ((MAX_SCAN_FILES, True), (MAX_SCAN_FILES + 1, False)):
@@ -346,6 +362,40 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
             with self.subTest(stdout=stdout), mock.patch.object(
                     harness, "_git_ro", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
                 self.assertEqual(rop.raw_content_dirty(top, [(same, "same"), (same, "x")]), ["same", "x"])
+
+    def test_checkout_identical_drops_only_exact_checkout_bytes_and_fails_closed(self) -> None:
+        from factonio import harness
+
+        top = self.home / "crlf"
+        top.mkdir()
+        _git(top, "init", "-q")
+        _git(top, "config", "core.autocrlf", "true")
+        names = ("clean", "eol", "edited", " lead", "trail ", "gone", "fifo")
+        for name in names:
+            (top / name).write_bytes(b"a\r\nb\r\n")
+        _git(top, "add", ".")
+        _git(top, "commit", "-q", "-m", "seed")
+        (top / "eol").write_bytes(b"a\nb\r\n")  # same normalized blob, other raw bytes
+        (top / "edited").write_bytes(b"a\r\nB\r\n")
+        (top / "gone").unlink()
+        (top / "fifo").unlink()
+        os.mkfifo(top / "fifo")
+        check = [(_git(top, "rev-parse", f":{name}").strip(), name) for name in names]
+        self.assertEqual(rop.checkout_identical(top, check), {"clean"})
+        self.assertEqual(rop.checkout_identical(top, [(check[0][0], "eol"), check[0]]), {"clean"})
+        self.assertEqual(rop.raw_content_dirty(top, check[:5]), ["eol", "edited", " lead", "trail "])
+        with mock.patch.object(rop, "_FILTER_BATCH", 1):
+            self.assertEqual(rop.checkout_identical(top, [check[0], check[0]]), {"clean"})
+        real = harness._git_ro
+        for label, reply in (("git error", lambda out: subprocess.CompletedProcess([], 128, out, b"fatal")),
+                             ("truncated", lambda out: subprocess.CompletedProcess([], 0, out[:-1], b"")),
+                             ("missing blob", lambda out: subprocess.CompletedProcess(
+                                 [], 0, out.replace(b" blob ", b" tree ", 1), b""))):
+            def fake(root: Path, args: list[str], reply: Callable[[bytes], object] = reply, **kw: Any) -> object:
+                proc = real(root, args, **kw)
+                return reply(proc.stdout) if args[0] == "cat-file" else proc
+            with self.subTest(case=label), mock.patch.object(harness, "_git_ro", fake):
+                self.assertEqual(rop.checkout_identical(top, check[:1]), set())
 
     def test_listing_parser_and_change_labels(self) -> None:
         status = " M dirty.txt\0?? new dir/a b.txt\0D  gone\0UU both\0"

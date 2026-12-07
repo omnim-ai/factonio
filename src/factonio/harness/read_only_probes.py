@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import secrets
+import stat
 import time
 from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping, Optional
@@ -78,7 +80,7 @@ NON_GIT_INVENTORY_CAPPED = (f"repository inventory exceeded {MAX_SCAN_FILES} fil
 # fsmonitor or untracked cache) so an in-place rewrite that restores the mtime still shows up in `git status`.
 # `git status` compares clean-filter / `ident` / eol / encoding-normalized content, so `diff-files` (no index refresh,
 # no content comparison) also lists every tracked path whose stat data changed; `raw_content_dirty` keeps those whose
-# raw bytes differ from the index blob: raw bytes are covered either way.
+# raw bytes differ from both the index blob and git's checkout of it: raw bytes are covered either way.
 _GIT_STATE_PROBES: tuple[tuple[str, ...], ...] = (
     (*STRICT_STAT_CONFIG, "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z",
      "--untracked-files=all", "--no-renames", "--ignore-submodules=none"),
@@ -137,9 +139,66 @@ def diff_files_records(raw: str) -> Optional[list[tuple[str, str]]]:
     return out
 
 
+_FILTER_BATCH, _FILTER_BATCH_BYTES = 512, 32 << 20
+
+
+def _worktree_bytes(top: Path, rel: str) -> Optional[bytes]:
+    """Raw bytes of the regular file ``rel`` (never following a final symlink nor blocking on a FIFO), None when it
+    cannot be read."""
+    try:
+        fd = os.open(top / rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read() if stat.S_ISREG(os.fstat(fh.fileno()).st_mode) else None
+    except OSError:
+        return None
+
+
+def _checkout_matches(top: Path, batch: list[tuple[str, str, bytes]]) -> set[str]:
+    """Paths of ``batch`` (``(index_oid, path, raw bytes)``) whose raw bytes equal git's checkout of that blob
+    (`cat-file --filters --batch`: smudge, eol, ``ident``, encoding). A fresh random object name after each request
+    answers ``missing`` and delimits the replies (the reply header's size is the unfiltered one); none on any git error
+    or malformed reply."""
+    token = secrets.token_hex(20)
+    stdin = "".join(f"{oid} {path}\n{token} -\n" for oid, path, _ in batch).encode("utf-8", "surrogateescape")
+    proc = facade()._git_ro(top, ["cat-file", "--filters", "--batch"], timeout=60, text=False, input_bytes=stdin)
+    replies = proc.stdout.split(f"{token} missing\n".encode())
+    if proc.returncode != 0 or len(replies) != len(batch) + 1 or replies[-1]:
+        return set()
+    same: set[str] = set()
+    for (oid, path, data), reply in zip(batch, replies[:-1], strict=True):
+        header, _, body = reply.partition(b"\n")
+        size = header.removeprefix(f"{oid} blob ".encode())
+        if size != header and size.isdigit() and body == data + b"\n":
+            same.add(path)
+    return same
+
+
+def checkout_identical(top: Path, check: Iterable[tuple[str, str]]) -> set[str]:
+    """Paths of ``check`` (``(index_oid, path)``) whose raw working-tree bytes equal git's checkout of the index blob,
+    compared in batches of `_FILTER_BATCH` paths or `_FILTER_BATCH_BYTES` bytes. Unreadable paths and paths
+    `cat-file --batch` would mangle (leading or trailing whitespace) never match (fail closed)."""
+    same: set[str] = set()
+    batch: list[tuple[str, str, bytes]] = []
+    size = 0
+    for oid, path in check:
+        data = None if path != path.strip(" \t") else _worktree_bytes(top, path)
+        if data is None:
+            continue
+        batch.append((oid, path, data))
+        size += len(data)
+        if len(batch) >= _FILTER_BATCH or size >= _FILTER_BATCH_BYTES:
+            same |= _checkout_matches(top, batch)
+            batch, size = [], 0
+    return same | (_checkout_matches(top, batch) if batch else set())
+
+
 def raw_content_dirty(top: Path, records: list[tuple[str, str]]) -> list[str]:
     """`diff_files_records` paths whose raw working-tree bytes may differ from the index: every one without an oid,
-    plus each whose `git hash-object --no-filters` blob differs from it (stale stat data alone is no change). All of
+    plus each whose `git hash-object --no-filters` blob differs from it and whose bytes also differ from git's
+    checkout of it (`checkout_identical`: a clean normalized CRLF file); stale stat data alone is no change. All of
     them when hashing fails or answers malformed (fail closed: the caller fingerprints them)."""
     check = [(oid, path) for oid, path in records if oid]
     dirty = [path for oid, path in records if not oid]
@@ -150,18 +209,16 @@ def raw_content_dirty(top: Path, records: list[tuple[str, str]]) -> list[str]:
     hashed = proc.stdout.split("\n")
     if proc.returncode != 0 or len(hashed) != len(check) + 1 or hashed[-1]:
         return [*dirty, *(path for _, path in check)]
-    return [*dirty, *(path for (oid, path), raw_oid in zip(check, hashed[:-1], strict=True) if raw_oid != oid)]
+    differ = [(oid, path) for (oid, path), raw_oid in zip(check, hashed[:-1], strict=True) if raw_oid != oid]
+    same = checkout_identical(top, differ)
+    return [*dirty, *(path for _, path in differ if path not in same)]
 
 
-def racy_paths(top: Path, index: Path, tracked: Iterable[str], since: int) -> list[str]:
-    """Tracked paths whose ctime is in second ``since`` or later (or cannot be read), none when the ``index`` file
-    predates ``since``: git compares whole-second ctimes, so a same-size rewrite restoring the mtime within the cached
-    ctime second never shows up in `git status`."""
-    try:
-        if os.lstat(index).st_mtime_ns < since * 10**9:
-            return []
-    except OSError:
-        pass
+def racy_paths(top: Path, tracked: Iterable[str], since: int) -> list[str]:
+    """Tracked paths whose live ctime is in second ``since`` or later (or cannot be read): git compares whole-second
+    ctimes, so a same-size rewrite restoring the mtime within the cached ctime second never shows up in `git status`.
+    A live ctime is never older than the cached one, so every path whose cached ctime is in that window is here, and a
+    write during the probe to any other path moves its ctime past the cached second (or into this list)."""
     racy: list[str] = []
     for rel in tracked:
         try:
@@ -199,7 +256,7 @@ def _git_snapshot(root: Path, state: dict[str, Any], since: int) -> dict[str, tu
         state["inventory_error"] = GIT_LISTING_CAPPED
         return {}
     tracked = {path for _, path in _tagged_paths(flags, 1) or ()}.difference(listed)
-    racy = racy_paths(Path(top), root / index, sorted(tracked), since)
+    racy = racy_paths(Path(top), sorted(tracked), since)
     if len(racy) > MAX_SCAN_FILES:
         state["inventory_error"] = GIT_RACY_CAPPED
         return {}
