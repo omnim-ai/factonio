@@ -4,8 +4,10 @@ commands run while unapproved, revoked or mismatched) at every execution entrypo
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 import shlex
@@ -418,6 +420,53 @@ class TestApprovalStore(unittest.TestCase):
                     self.assertIn("owner-only", str(ctx.exception))
             self.assertFalse(_store_path(home).exists())
             self.assertTrue(approve_harness(str(repo), actor="human")["approved"])  # owner Dashboard session
+
+    def test_every_owner_only_gate_refuses_an_env_stripped_worker_descendant(self):
+        """The F1-8 bypass: the worker strips its markers and redirects ``HERMES_HOME``; only a still-set
+        ``HERMES_KANBAN_WORKSPACE`` or an ancestor process's initial environment gives it away."""
+        from factonio.config import config
+        from factonio.entrypoints import agent_tools, commands
+        from factonio.harness import approve_harness
+        from factonio.harness.approval import HarnessOwnerOnlyError
+        from factonio.repos import CountersignOwnerOnlyError, countersign_change
+
+        def gates() -> list[Any]:
+            return [
+                lambda: approve_harness(str(repo)), lambda: approve_harness(str(repo), revoke=True),
+                lambda: approve_harness(str(repo), actor="human"),
+                lambda: countersign_change("acme/svc", 1, expected_head_sha="a" * 40, why="w", actor="human"),
+                lambda: commands._refuse_in_worker("countersign", True),
+                lambda: commands._refuse_owner_only_in_worker(["merge_policy"], True),
+                lambda: agent_tools.require_policy_clearance("factonio_land_change", {"repo": "acme/svc"}),
+                lambda: agent_tools._harness_migrate(str(repo), {"dry_run": False}),
+            ]
+
+        errors = (HarnessOwnerOnlyError, CountersignOwnerOnlyError, SystemExit, PermissionError)
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            _register(repo)
+            before = sorted(p.relative_to(home) for p in home.rglob("*"))
+            ancestry = (
+                {"HERMES_PROFILE": "factonio", "HERMES_KANBAN_WORKSPACE": "/w"},  # the terminal bash
+                {"HERMES_HOME": str(home / "profiles" / "factonio")},  # the agent process
+            )
+            for label, env, ancestors in (("workspace env", {"HERMES_KANBAN_WORKSPACE": "/w"}, []),
+                                          ("ancestor", {}, [{"PATH": "/bin"}, ancestry[0]]),
+                                          ("agent ancestor", {}, [ancestry[1]])):
+                with mock.patch.dict(os.environ, env), \
+                        mock.patch.object(config, "_ancestor_environs", return_value=ancestors), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertFalse(config.is_worker_profile(), label)  # role selection is unchanged
+                    for i, gate in enumerate(gates()):
+                        with self.subTest(label=label, gate=i), self.assertRaises(errors) as ctx:
+                            gate()
+                        if isinstance(ctx.exception, SystemExit):
+                            self.assertEqual(ctx.exception.code, 1)
+                        else:
+                            self.assertRegex(str(ctx.exception), "owner-only|is refused in the factonio worker")
+            self.assertEqual(sorted(p.relative_to(home) for p in home.rglob("*")), before)
+            self.assertFalse(_store_path(home).exists())
+            self.assertTrue(approve_harness(str(repo))["approved"])  # the owner, outside any worker ancestry
 
     def test_ref_approval_is_read_only_and_pins_the_committed_harness(self):
         from factonio.harness import approve_harness, compute_harness_command_digest, read_harness_at_ref

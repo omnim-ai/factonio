@@ -114,8 +114,10 @@ A `bug` Workstream's Define Card authors one failing regression test under `runs
 2. Confirm it fails on the base and passes on your branch (after the fix):
 
    ```sh
-   hermes factonio harness prove-red . --base origin/<base> --cmd "<repro command>" --test-file <repo destination> --json
+   hermes factonio harness prove-red . --base <base ref> --cmd "<repro command>" --test-file <repo destination> --json
    ```
+
+   Use the `--base` the Build Card renders: the target base branch itself for a `local` forge, `origin/<base>` for GitHub / GitLab.
 
    `red_proven: true` is the proof; quote the command and outcome under the PR briefing's Verification heading. When the Repository cannot run `prove-red`, run the command on a base checkout yourself and record the failing exit code.
 3. Fix the bug. Never delete, skip, `xfail`, or loosen the regression test's assertions to make it pass; a test that is wrong is a Specification question (`needs_input`), not something to edit away.
@@ -129,7 +131,7 @@ Code Check enforces these non-secret rules, applied where relevant to the diff a
 - DB/Schema invariants: enforce invariants with constraints, types, or one canonical validator, not scattered ad-hoc checks; migrations are idempotent and safe to re-run.
 - Gate & ratchet integrity: never loosen baselines, thresholds, budgets, ratchets, lint rules, or `.factonio/` hooks to turn a check green. Fix the code, or get explicit Specification authorization.
 - `MUST KILL` surprise comments: replace `IMPORTANT` / `do not remove` comments guarding a hidden invariant with a structural guard (type, assertion, or test) and delete the comment.
-- Local `.factonio/` pre-flight (mandatory when present): run `hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json` and `hermes factonio harness audit . --json` from the Worktree (isolated `HERMES_HOME`); fix every required-hook failure and `gate_loosening` finding before pushing.
+- Local `.factonio/` pre-flight (mandatory when present): from the Worktree run the validate-only `hermes factonio harness check . --json` and `hermes factonio harness audit . --json` (neither needs owner approval), then run each declared hook's command and the Repository's own build / test / lint commands directly in the Worktree; fix every failure and `gate_loosening` finding before pushing. Never run `hermes factonio harness approve`: it is owner-only (refused in any Kanban worker run, including its child processes), and Mechanical Verification runs the approved hooks after push.
 - Formal Check awareness: when you edit files matched by a `formal_spec` hook's `covers` globs, rerun that hook; if the modeled behavior changed, update the model or flag it in the PR so `sync_commit` is re-advanced, never silently leave it stale.
 
 Self-audit points (reread the diff once per point):

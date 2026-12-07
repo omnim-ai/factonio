@@ -173,8 +173,6 @@ def spawn_build_locked(
 
     overrides, replay = spawn_build_guards(workstream, board, repo, clean_unit, allow_overflow, allow_closed,
                                            idempotency_key)
-    repro_block, repro_barrier_note, repro_dir = format_impl_repro_section(workstream, repro_test_path)
-
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
     repo_path = str(repo["path"])
@@ -189,6 +187,9 @@ def spawn_build_locked(
     default_branch = str(repo.get("default_branch") or "main")
     target_base = base_branch or default_branch
     is_stacked = bool(stack_parent_pr is not None or target_base != default_branch)
+    repro_base = target_base if resolve_repo_forge_id(repo) == "local" else f"origin/{target_base}"
+    repro_block, repro_barrier_note, repro_dir = format_impl_repro_section(workstream, repro_test_path,
+                                                                           base_ref=repro_base)
 
     stack_lines, stack_section = ("", "")
     if is_stacked:

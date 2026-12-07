@@ -1516,7 +1516,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
                 "- Formal spec `consensus-formal` covers `svc/*.py`, `api/server.py`; model "
                 "`.factonio/formal/model.qnt`; trace config `.factonio/formal/trace.json`",
                 "- Formal models: `.factonio/formal/extra.tla`",
-                "hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json",
+                "hermes factonio harness check . --json",
                 "hermes factonio harness audit . --json",
             ):
                 self.assertIn(needle, contract)

@@ -14,7 +14,7 @@ import sqlite3
 from contextlib import closing
 from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar
 
-from ..config.config import get_repo, is_worker_profile
+from ..config.config import get_repo, in_worker_context
 from ..foundation.validators import (
     validate_change_id,
     validate_default_branch,
@@ -75,7 +75,7 @@ class CountersignUnavailableError(RuntimeError):
 
 
 def _require_owner() -> None:
-    if is_worker_profile():
+    if in_worker_context():
         raise CountersignOwnerOnlyError(COUNTERSIGN_OWNER_ONLY_ERROR)
 
 

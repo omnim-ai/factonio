@@ -34,7 +34,7 @@ try:  # POSIX cross-process advisory locking; absent on Windows.
 except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock only)
     fcntl = None  # type: ignore[assignment]
 
-from ..config.config import PLUGIN_ID, get_repo, get_root_hermes_home_path, is_worker_profile, list_repos
+from ..config.config import PLUGIN_ID, get_repo, get_root_hermes_home_path, in_worker_context, list_repos
 from ..foundation.git_cli import run_git_ro
 from ..foundation.registries import validate_report_config
 from .markdown import effective_hooks_and_phases, split_sections
@@ -498,7 +498,7 @@ def _now_iso() -> str:
 def _validate_approve_args(actor: Any, revoke: bool, ref: Any, expected_digest: Any) -> None:
     if actor not in _ACTORS:
         raise ValueError(f"actor must be one of {', '.join(_ACTORS)}; got {actor!r}")
-    if is_worker_profile():
+    if in_worker_context():
         raise HarnessOwnerOnlyError(OWNER_ONLY_ERROR)
     if revoke and (ref is not None or expected_digest is not None):
         raise ValueError("revoke clears the active approval; it takes no ref or expected_digest")

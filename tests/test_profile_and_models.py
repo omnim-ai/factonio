@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -407,6 +407,91 @@ class TestPolicyPrimitives(unittest.TestCase):
             worker_home.mkdir(parents=True)
             with _profile_env(worker_home):
                 self.assertTrue(is_worker_profile())
+
+    def test_environ_marks_worker_table(self):
+        from factonio.config.config import environ_marks_worker
+
+        marked = (
+            {"HERMES_KANBAN_TASK": "t_1"}, {"HERMES_KANBAN_WORKSPACE": "/w"}, {"HERMES_PROFILE": "factonio"},
+            {"HERMES_PROFILE": " factonio "}, {"HERMES_HOME": "/r/.hermes/profiles/factonio"},
+            {"HERMES_HOME": "/r/.hermes/profiles/factonio/"}, {"HERMES_HOME": "/r/profiles/x/../factonio"},
+            {"HERMES_HOME": "profiles/factonio"}, {"HERMES_PROFILE": "default", "HERMES_KANBAN_WORKSPACE": "w"},
+        )
+        clean: tuple[dict[str, Any], ...] = (
+            {}, {"HERMES_KANBAN_TASK": ""}, {"HERMES_KANBAN_WORKSPACE": " \t"}, {"HERMES_PROFILE": "default"},
+            {"HERMES_PROFILE": "Factonio"}, {"HERMES_PROFILE": "factonio2"}, {"HERMES_HOME": "/r/.hermes"},
+            {"HERMES_HOME": "/r/profiles/factonio/.."}, {"HERMES_HOME": "/r/profiles/factonio-x"},
+            {"HERMES_HOME": "/r/factonio"}, {"HERMES_HOME": "/r/xprofiles/factonio"}, {"HERMES_HOME": ""},
+            {"HERMES_KANBAN_TASK_ID": "t_1", "HERMES_KANBAN_DB": "/k.db", "HERMES_KANBAN_WORKSPACES_ROOT": "/w"},
+            {"HERMES_KANBAN_TASK": None, "HERMES_PROFILE": 1, "HERMES_HOME": b"/r/profiles/factonio"},
+        )
+        for env in marked:
+            self.assertTrue(environ_marks_worker(env), env)
+        for env in clean:
+            self.assertFalse(environ_marks_worker(env), env)
+
+    def test_ancestor_environs_walks_a_fake_proc_root(self):
+        from factonio.config.config import _ancestor_environs
+
+        def proc(root: Path, pid: int, ppid: int, environ: Optional[bytes], comm: str = "python3") -> None:
+            (root / str(pid)).mkdir()
+            (root / str(pid) / "stat").write_bytes(f"{pid} ({comm}) S {ppid} 1 1 0 -1".encode())
+            if environ is None:
+                (root / str(pid) / "environ").mkdir()  # unreadable: read_bytes raises IsADirectoryError
+            else:
+                (root / str(pid) / "environ").write_bytes(environ)
+
+        me = os.getpid()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc(root, me, 100, b"HERMES_KANBAN_TASK=self\0")
+            proc(root, 100, 200, b"HERMES_PROFILE=factonio\0PATH=/bin\0junk\0\0EMPTY=\0", comm="evil) S 999 (x")
+            proc(root, 200, 300, None)
+            proc(root, 300, 0, b"HERMES_HOME=/r/profiles/factonio\0A=b=c\0")
+            self.assertEqual(_ancestor_environs(root), [
+                {"HERMES_PROFILE": "factonio", "PATH": "/bin", "EMPTY": ""},
+                {"HERMES_HOME": "/r/profiles/factonio", "A": "b=c"},
+            ])
+            self.assertEqual(_ancestor_environs(root, max_depth=1), [{"HERMES_PROFILE": "factonio", "PATH": "/bin",
+                                                                      "EMPTY": ""}])
+            self.assertEqual(_ancestor_environs(root, max_depth=0), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc(root, me, 100, b"")
+            proc(root, 100, 200, b"X=1\0")
+            proc(root, 200, 100, b"X=2\0")  # cycle back to 100
+            self.assertEqual(_ancestor_environs(root), [{"X": "1"}, {"X": "2"}])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc(root, me, 1000, b"")
+            for pid in range(1000, 1040):
+                proc(root, pid, pid + 1, f"N={pid}".encode())
+            self.assertEqual([e["N"] for e in _ancestor_environs(root)], [str(p) for p in range(1000, 1032)])
+            (root / "1000" / "stat").write_bytes(b"1000 (x) S notanint")
+            self.assertEqual(_ancestor_environs(root), [{"N": "1000"}])  # malformed stat stops the walk
+        self.assertEqual(_ancestor_environs(Path(tmp) / "missing"), [])  # no /proc (non-Linux): env checks only
+
+    def test_in_worker_context_adds_env_and_ancestor_markers_without_widening_is_worker_profile(self):
+        from factonio.config import config
+
+        with isolated_hermes_home() as home:
+            with _profile_env(home):
+                self.assertFalse(config.in_worker_context())
+                for env in ({"HERMES_KANBAN_TASK": "t_1"}, {"HERMES_PROFILE": "factonio"}):
+                    with mock.patch.dict(os.environ, env):
+                        self.assertTrue(config.in_worker_context(), env)
+                with mock.patch.object(config, "_ancestor_environs", return_value=[{"PATH": "/bin"}]):
+                    self.assertFalse(config.in_worker_context())
+                ctx = mock.Mock(profile_name=lambda: "factonio")
+                self.assertTrue(config.in_worker_context(ctx))
+                with mock.patch.dict(os.environ, {"HERMES_KANBAN_WORKSPACE": "/w"}):
+                    self.assertFalse(config.is_worker_profile())
+                    self.assertTrue(config.in_worker_context())
+                for anc in ({"HERMES_KANBAN_WORKSPACE": "/w"}, {"HERMES_PROFILE": "factonio"},
+                            {"HERMES_HOME": str(home / "profiles" / "factonio")}):
+                    with mock.patch.object(config, "_ancestor_environs", return_value=[{}, anc]):
+                        self.assertFalse(config.is_worker_profile())
+                        self.assertTrue(config.in_worker_context(), anc)
 
     def test_default_merge_policy_is_auto_only_when_explicitly_configured(self):
         from factonio.config.config import resolve_default_merge_policy

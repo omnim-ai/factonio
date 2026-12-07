@@ -1083,6 +1083,67 @@ def is_worker_profile(ctx: Any = None) -> bool:
     return WORKER_PROFILE in names or _home_is_worker_profile()
 
 
+WORKER_ENV_MARKERS = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE")
+
+
+def _env_text(env: Mapping[str, str], key: str) -> str:
+    value = env.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def environ_marks_worker(env: Mapping[str, str]) -> bool:
+    """Pure: ``env`` carries a Kanban worker marker, ``HERMES_PROFILE=factonio`` or a ``.../profiles/factonio`` home."""
+    if any(_env_text(env, key) for key in WORKER_ENV_MARKERS) or _env_text(env, "HERMES_PROFILE") == WORKER_PROFILE:
+        return True
+    home = _env_text(env, "HERMES_HOME")
+    return bool(home) and Path(os.path.normpath(home)).parts[-2:] == ("profiles", WORKER_PROFILE)
+
+
+def _parse_environ(raw: bytes) -> dict[str, str]:
+    pairs = (entry.partition(b"=") for entry in raw.split(b"\0") if entry)
+    return {os.fsdecode(k): os.fsdecode(v) for k, sep, v in pairs if sep}
+
+
+def _proc_ppid(proc_root: Path, pid: int) -> Optional[int]:
+    """``ppid`` field of ``<proc_root>/<pid>/stat`` (after the parenthesised ``comm``); ``None`` when unreadable."""
+    try:
+        fields = (proc_root / str(pid) / "stat").read_bytes().rpartition(b")")[2].split()
+        return int(fields[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _ancestor_environs(proc_root: Path = Path("/proc"), max_depth: int = 32) -> list[dict[str, str]]:
+    """Thin shell: the initial environments of up to ``max_depth`` ancestor processes, nearest first.
+
+    Unreadable ``environ`` files are skipped; the walk stops at an unreadable ``stat``, ``ppid`` 0 or a cycle.
+    Non-Linux hosts have no ``/proc`` and yield ``[]``.
+    """
+    environs: list[dict[str, str]] = []
+    pid, seen = os.getpid(), set[int]()
+    for _ in range(max_depth):
+        ppid = _proc_ppid(proc_root, pid)
+        if ppid is None or ppid <= 0 or ppid in seen:
+            break
+        seen.add(ppid)
+        try:
+            environs.append(_parse_environ((proc_root / str(ppid) / "environ").read_bytes()))
+        except OSError:
+            pass
+        pid = ppid
+    return environs
+
+
+def in_worker_context(ctx: Any = None) -> bool:
+    """Owner-only gates: `is_worker_profile`, a worker-marked current env, or a worker-marked ancestor process.
+
+    The ancestry probe catches a worker that strips its own env and redirects ``HERMES_HOME`` before calling an
+    owner-only command; role and tool selection keep the cheaper `is_worker_profile`.
+    """
+    return (is_worker_profile(ctx) or environ_marks_worker(os.environ)
+            or any(environ_marks_worker(env) for env in _ancestor_environs()))
+
+
 def _merge_policy_or_ask(value: Any) -> str:
     """``"auto"`` only for an explicit ``"auto"``; anything else (``None``, blank, unknown, non-string) is ``"ask"``."""
     return "auto" if isinstance(value, str) and value.strip().lower() == "auto" else "ask"
