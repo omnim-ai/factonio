@@ -513,8 +513,7 @@ def _set_required_hooks(repo: Path, hooks: list[dict[str, Any]]) -> None:
 
 
 def _private_parent(home: Path) -> Path:
-    """Create ``<P>`` (``plugin-data/factonio``) ``0700`` before anything else does: every other writer creates it
-    ``0755`` as a ``mkdir(parents=True)`` intermediate, which the work root rejects (`temp_fallback`)."""
+    """Create ``<P>`` (``plugin-data/factonio``) ``0700`` before anything else does, independent of the umask."""
     parent = home / "plugin-data" / "factonio"
     parent.parent.mkdir(parents=True, exist_ok=True)
     parent.mkdir(mode=0o700)
@@ -888,8 +887,9 @@ class TestSameFsWorkRoot(_CloneCase):
 
         return {"symlinked work/": symlinked_work, "symlinked <P>": symlinked_p, "work/ is a file": file_work,
                 "<P> is a file": file_p, "group bits": mode(0o750), "other bits": mode(0o701),
-                "unwritable 0500": mode(0o500), "<P> 0755": parent_mode(0o755), "<P> 0770": parent_mode(0o770),
-                "<P> unwritable 0500": parent_mode(0o500)}
+                "work/ 0755": mode(0o755), "work/ 0770": mode(0o770), "unwritable 0500": mode(0o500),
+                "<P> 0770": parent_mode(0o770), "<P> 0775": parent_mode(0o775), "<P> 0777": parent_mode(0o777),
+                "<P> 0757": parent_mode(0o757), "<P> unwritable 0500": parent_mode(0o500)}
 
     @_no_root
     def test_unusable_work_root_falls_back_to_system_temp_with_one_warning(self):
@@ -930,6 +930,24 @@ class TestSameFsWorkRoot(_CloneCase):
         run = work_root.private_run_dir("mv", remove_temp_dir)  # the same private root is usable
         self.assertEqual((run.root_kind, run.path.parent), ("work", self.work))
         self.assertTrue(work_root.release_run_dir(run, remove_temp_dir))
+
+    def test_a_default_0755_parent_is_accepted_and_work_is_created_private(self):
+        from factonio.harness import work_root
+        from factonio.harness.mechanical_checks import remove_temp_dir
+
+        for bits in (0o755, 0o750, 0o705, 0o700):
+            with self.subTest(oct(bits)):
+                shutil.rmtree(self.home / "plugin-data", ignore_errors=True)
+                self.work.parent.mkdir(parents=True)
+                self.work.parent.chmod(bits)
+                run = work_root.private_run_dir("mv", remove_temp_dir)
+                try:
+                    self.assertEqual((run.root_kind, run.path.parent), ("work", self.work))
+                    self.assertEqual(stat.S_IMODE(self.work.lstat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(self.work.parent.lstat().st_mode), bits, "never chmodded")
+                finally:
+                    self.assertTrue(work_root.release_run_dir(run, remove_temp_dir))
+                self.assertEqual(list(self.work.iterdir()), [])
 
     def test_mv_and_prove_red_fallback_still_pass_with_exactly_one_warning(self):
         from factonio.harness import prove_red_before_green, run_mechanical_verify_local
@@ -1335,12 +1353,11 @@ class TestReceipt(unittest.TestCase):
         from tests._repo_fixtures import _cli
 
         cli = ("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--mechanical-only")
-        for private, kind, warnings in ((False, "temp_fallback", [WORK_ROOT_WARNING]), (True, "work", [])):
+        for parent_bits, kind, warnings in ((0o775, "temp_fallback", [WORK_ROOT_WARNING]), (0o755, "work", [])):
             with self.subTest(kind=kind), isolated_hermes_home() as home:
-                if private:
-                    _private_parent(home)
-                else:  # the default: other writers create <P> 0755 first
-                    (home / "plugin-data" / "factonio").mkdir(parents=True, mode=0o755)
+                parent = home / "plugin-data" / "factonio"  # 0755 is the default other writers create first
+                parent.mkdir(parents=True)
+                parent.chmod(parent_bits)
                 res = self._verify(home / "a")
                 head = res["head_sha"]
                 self.assertEqual((res["status"], res["reused"], res["receipt"]["checkout_root"]), ("pass", False, kind))

@@ -53,25 +53,26 @@ def work_root_spellings() -> tuple[str, ...]:
     return tuple(dict.fromkeys(out))
 
 
-def _require_private_dir(path: Path) -> None:
-    """`OSError` unless ``path`` (``lstat``, never followed) is a real directory owned by the current uid, with no
-    group/other permission bits, that the current user can write and enter. Never changes its permissions."""
+def _require_owned_dir(path: Path, forbidden_bits: int) -> None:
+    """`OSError` unless ``path`` (``lstat``, never followed) is a real directory owned by the current uid, with none
+    of ``forbidden_bits`` set, that the current user can write and enter. Never changes its permissions."""
     st = os.lstat(path)
-    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & forbidden_bits
             or not os.access(path, os.W_OK | os.X_OK)):
         raise PermissionError(f"unusable throwaway checkout root component: {path.name}")
 
 
 def _usable_work_root() -> Path:
-    """``<P>/work`` once both ``<P>`` and ``work/`` pass `_require_private_dir` (each created ``0700`` when absent,
-    ``<P>`` checked before ``work/`` is created in it); `OSError` otherwise, before anything is written below an
-    unusable component."""
+    """``<P>/work`` once ``<P>`` has no group/other write bits (``0755``, what other Factonio writers create, is fine)
+    and ``work/`` has no group/other bits at all, both owned, writable, real directories (each created ``0700`` when
+    absent, ``<P>`` checked before ``work/`` is created in it); `OSError` otherwise, before anything is written below
+    an unusable component."""
     work = work_root_path()
     os.makedirs(work.parent.parent, mode=0o700, exist_ok=True)
-    for part in (work.parent, work):
+    for part, forbidden_bits in ((work.parent, 0o022), (work, 0o077)):
         with contextlib.suppress(FileExistsError):
             os.mkdir(part, 0o700)
-        _require_private_dir(part)
+        _require_owned_dir(part, forbidden_bits)
     return work
 
 
