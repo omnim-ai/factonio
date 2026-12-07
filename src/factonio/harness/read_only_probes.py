@@ -156,30 +156,45 @@ def _worktree_bytes(top: Path, rel: str) -> Optional[bytes]:
         return None
 
 
-def _checkout_matches(top: Path, batch: list[tuple[str, str, bytes]]) -> set[str]:
+def _readable_regular(path: Path) -> bool:
+    """Whether ``path`` is a regular file this process can open (never following a final symlink)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        return stat.S_ISREG(os.fstat(fd).st_mode)
+    finally:
+        os.close(fd)
+
+
+def _checkout_matches(top: Path, batch: list[tuple[str, str, bytes]]) -> Optional[set[str]]:
     """Paths of ``batch`` (``(index_oid, path, raw bytes)``) whose raw bytes equal git's checkout of that blob
     (`cat-file --filters --batch`: smudge, eol, ``ident``, encoding). A fresh random object name after each request
-    answers ``missing`` and delimits the replies (the reply header's size is the unfiltered one); none on any git error
-    or malformed reply."""
+    answers ``missing`` and delimits the replies (the reply header's size is the unfiltered one); None (fail closed:
+    the git state is unreadable) when git exits non-zero or replies malformed."""
     token = secrets.token_hex(20)
     stdin = "".join(f"{oid} {path}\n{token} -\n" for oid, path, _ in batch).encode("utf-8", "surrogateescape")
     proc = facade()._git_ro(top, ["cat-file", "--filters", "--batch"], timeout=60, text=False, input_bytes=stdin)
     replies = proc.stdout.split(f"{token} missing\n".encode())
     if proc.returncode != 0 or len(replies) != len(batch) + 1 or replies[-1]:
-        return set()
+        return None
     same: set[str] = set()
     for (oid, path, data), reply in zip(batch, replies[:-1], strict=True):
         header, _, body = reply.partition(b"\n")
         size = header.removeprefix(f"{oid} blob ".encode())
-        if size != header and size.isdigit() and body == data + b"\n":
+        if size == header or not size.isdigit():
+            return None
+        if body == data + b"\n":
             same.add(path)
     return same
 
 
-def checkout_identical(top: Path, check: Iterable[tuple[str, str]]) -> set[str]:
+def checkout_identical(top: Path, check: Iterable[tuple[str, str]]) -> Optional[set[str]]:
     """Paths of ``check`` (``(index_oid, path)``) whose raw working-tree bytes equal git's checkout of the index blob,
     compared in batches of `_FILTER_BATCH` paths or `_FILTER_BATCH_BYTES` bytes. Unreadable paths and paths
-    `cat-file --batch` would mangle (leading or trailing whitespace) never match (fail closed)."""
+    `cat-file --batch` would mangle (leading or trailing whitespace) never match (fail closed); None when a
+    `_checkout_matches` batch fails."""
     same: set[str] = set()
     batch: list[tuple[str, str, bytes]] = []
     size = 0
@@ -190,28 +205,34 @@ def checkout_identical(top: Path, check: Iterable[tuple[str, str]]) -> set[str]:
         batch.append((oid, path, data))
         size += len(data)
         if len(batch) >= _FILTER_BATCH or size >= _FILTER_BATCH_BYTES:
-            same |= _checkout_matches(top, batch)
+            matched = _checkout_matches(top, batch)
+            if matched is None:
+                return None
+            same |= matched
             batch, size = [], 0
-    return same | (_checkout_matches(top, batch) if batch else set())
+    last = _checkout_matches(top, batch) if batch else set()
+    return None if last is None else same | last
 
 
-def raw_content_dirty(top: Path, records: list[tuple[str, str]]) -> list[str]:
-    """`diff_files_records` paths whose raw working-tree bytes may differ from the index: every one without an oid,
-    plus each whose `git hash-object --no-filters` blob differs from it and whose bytes also differ from git's
-    checkout of it (`checkout_identical`: a clean normalized CRLF file); stale stat data alone is no change. All of
-    them when hashing fails or answers malformed (fail closed: the caller fingerprints them)."""
-    check = [(oid, path) for oid, path in records if oid]
-    dirty = [path for oid, path in records if not oid]
+def raw_content_dirty(top: Path, records: list[tuple[str, str]]) -> Optional[list[str]]:
+    """`diff_files_records` paths whose raw working-tree bytes may differ from the index: every one without an oid or
+    not a readable regular file (the caller fingerprints it), plus each whose `git hash-object --no-filters` blob
+    differs from it and whose bytes also differ from git's checkout of it (`checkout_identical`: a clean normalized
+    CRLF file); stale stat data alone is no change. None (fail closed: the git state is unreadable) when hash-object
+    or cat-file exits non-zero or answers malformed."""
+    check = [(oid, path) for oid, path in records if oid and _readable_regular(top / path)]
+    hashable = {path for _, path in check}
+    dirty = [path for _, path in records if path not in hashable]
     if not check:
         return dirty
     stdin = "".join(f"{path}\n" for _, path in check).encode("utf-8", "surrogateescape")
     proc = facade()._git_ro(top, ["hash-object", "--no-filters", "--stdin-paths"], timeout=60, input_bytes=stdin)
     hashed = proc.stdout.split("\n")
     if proc.returncode != 0 or len(hashed) != len(check) + 1 or hashed[-1]:
-        return [*dirty, *(path for _, path in check)]
+        return None
     differ = [(oid, path) for (oid, path), raw_oid in zip(check, hashed[:-1], strict=True) if raw_oid != oid]
     same = checkout_identical(top, differ)
-    return [*dirty, *(path for _, path in differ if path not in same)]
+    return None if same is None else [*dirty, *(path for _, path in differ if path not in same)]
 
 
 def racy_paths(top: Path, tracked: Iterable[str], since: int) -> list[str]:
@@ -242,7 +263,8 @@ def _git_snapshot(root: Path, state: dict[str, Any], since: int) -> dict[str, tu
     if any(p.returncode != 0 for p in procs) or records is None or own is None or common is None or not index or not top:
         state["inventory_error"] = GIT_STATE_UNREADABLE
         return {}
-    listed = git_listed_paths(status, raw_content_dirty(Path(top), records), flags)
+    content_dirty = raw_content_dirty(Path(top), records)
+    listed = None if content_dirty is None else git_listed_paths(status, content_dirty, flags)
     if listed is None:
         state["inventory_error"] = GIT_STATE_UNREADABLE
         return {}

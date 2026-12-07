@@ -335,13 +335,36 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
         if os.geteuid() == 0:
             self.skipTest("root bypasses file permissions")
         repo = _probe_repo(self.home, ["true"])
-        os.chmod(repo / "untracked.txt", 0)
-        try:
-            res = _probe(repo)
-        finally:
-            os.chmod(repo / "untracked.txt", 0o600)
+        for rel in ("untracked.txt", "tracked.txt"):  # stat-dirty tracked: never handed to `hash-object`
+            with self.subTest(path=rel):
+                os.chmod(repo / rel, 0)
+                try:
+                    res = _probe(repo)
+                finally:
+                    os.chmod(repo / rel, 0o600)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["results"][0]["reasons"],
+                                 [f"could not read {rel}; unreadable paths are unverifiable"])
+
+    def test_failing_required_smudge_filter_fails_closed(self) -> None:
+        """`cat-file --filters` exits 128 on a failing required smudge filter: the checkout is unverifiable."""
+        repo = self.home / "smudge"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        for key, value in (("filter.lower.clean", "tr A-Z a-z"), ("filter.lower.smudge", "exit 1"),
+                           ("filter.lower.required", "true")):
+            _git(repo, "config", key, value)
+        (repo / ".gitattributes").write_text("f.txt filter=lower\n", encoding="utf-8")
+        (repo / "f.txt").write_bytes(b"hello\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "seed")
+        time.sleep(1.05 - time.time() % 1)  # the index predates the rewrite
+        (repo / "f.txt").write_bytes(b"HELLO\n")  # same clean-filtered blob: `git status` stays empty
+        time.sleep(2.05 - time.time() % 1)  # every ctime predates the probe's racy window
+        self.assertEqual(_git(repo, "--no-optional-locks", "status", "--porcelain=v1"), "")
+        res = rop.run_read_only_probe(repo, "true", [], True, 30)
         self.assertFalse(res["ok"])
-        self.assertIn("could not read untracked.txt; unreadable paths are unverifiable", res["results"][0]["reasons"])
+        self.assertEqual(res["reasons"], [rop.GIT_STATE_UNREADABLE])
 
     def test_raw_content_dirty_drops_only_byte_identical_paths_and_fails_closed(self) -> None:
         from factonio import harness
@@ -351,17 +374,18 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
         _git(top, "init", "-q")
         (top / "same").write_bytes(b"a\n")
         (top / "edited").write_bytes(b"b\n")
-        same, edited = (_git(top, "hash-object", "--no-filters", name) for name in ("same", "edited"))
+        same, edited = (_git(top, "hash-object", "-w", "--no-filters", name) for name in ("same", "edited"))
         records = [(same, "same"), (same, "edited"), ("", "link")]
         self.assertNotEqual(same, edited)
         self.assertEqual(rop.raw_content_dirty(top, records), ["link", "edited"])
         self.assertEqual(rop.raw_content_dirty(top, [("", "link")]), ["link"])
         self.assertEqual(rop.raw_content_dirty(top, []), [])
-        self.assertEqual(rop.raw_content_dirty(top, [(same, "same"), (same, "missing")]), ["same", "missing"])
-        for stdout in (f"{same}\n", f"{same}\n{same}\n{same}\n", f"{same}\n{same}"):
-            with self.subTest(stdout=stdout), mock.patch.object(
-                    harness, "_git_ro", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
-                self.assertEqual(rop.raw_content_dirty(top, [(same, "same"), (same, "x")]), ["same", "x"])
+        self.assertEqual(rop.raw_content_dirty(top, [(same, "same"), (same, "missing")]), ["missing"])
+        for rc, stdout in ((0, f"{same}\n"), (0, f"{same}\n{same}\n{same}\n"), (0, f"{same}\n{same}"),
+                           (128, f"{same}\n{same}\n")):
+            with self.subTest(rc=rc, stdout=stdout), mock.patch.object(
+                    harness, "_git_ro", return_value=subprocess.CompletedProcess([], rc, stdout, "")):
+                self.assertIsNone(rop.raw_content_dirty(top, [(same, "same"), (same, "edited")]))
 
     def test_checkout_identical_drops_only_exact_checkout_bytes_and_fails_closed(self) -> None:
         from factonio import harness
@@ -395,7 +419,11 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                 proc = real(root, args, **kw)
                 return reply(proc.stdout) if args[0] == "cat-file" else proc
             with self.subTest(case=label), mock.patch.object(harness, "_git_ro", fake):
-                self.assertEqual(rop.checkout_identical(top, check[:1]), set())
+                self.assertIsNone(rop.checkout_identical(top, check[:1]))
+                self.assertIsNone(rop.raw_content_dirty(top, check[1:2]))
+            with self.subTest(case=f"{label} in an early batch"), mock.patch.object(harness, "_git_ro", fake), \
+                    mock.patch.object(rop, "_FILTER_BATCH", 1):
+                self.assertIsNone(rop.checkout_identical(top, [check[0], check[0]]))
 
     def test_listing_parser_and_change_labels(self) -> None:
         status = " M dirty.txt\0?? new dir/a b.txt\0D  gone\0UU both\0"
