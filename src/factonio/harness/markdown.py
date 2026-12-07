@@ -66,7 +66,7 @@ def parse_report_md(text: str) -> Any:
 
 HOOK_META_RE = re.compile(
     r"\b(covers|sync_commit|bounds|mutation_proof|baseline_paths|frozen_baseline|max_diff|max_crap|max_clone_percent"
-    r"|changed_only|manifest_path|min_kill_rate|max_mutants|trace_config|report):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"|changed_only|manifest_path|min_kill_rate|max_mutants|trace_config|covered_sha256|report):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 

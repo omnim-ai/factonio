@@ -42,6 +42,7 @@ Prove that the promises a Repository makes about a stateful core (consensus, lif
    {"name": "<name>-formal", "kind": "formal_spec", "optional": false,
     "command": "python3 tools/formal_trace_check.py --config .factonio/formal/<name>_trace.json --self-trace-panel --json",
     "covers": ["<covered file>"], "sync_commit": "<full sha the model was proven against>",
+    "covered_sha256": "<live_covered_sha256 from harness check --json>",
     "bounds": "<one-line bounds>", "trace_config": ".factonio/formal/<name>_trace.json",
     "mutation_proof": {"command": "<model check of <name>_broken.qnt, must exit nonzero>"}}
    ```
@@ -63,7 +64,7 @@ When the model check or a replay fails, never paste raw Quint output as the find
 
 ## 3. Formal Drift Maintenance Loop
 
-Run this whenever covered files changed since `sync_commit` (the hook fails closed as stale until it is done).
+Run this whenever covered files changed since `sync_commit` or no longer match `covered_sha256` (the hook fails closed as stale until it is done).
 
 1. List covered-file diffs: `git log --oneline <sync_commit>..HEAD -- <covers>` and read each diff.
 2. Classify every change into exactly one of 4 classes:
@@ -74,7 +75,7 @@ Run this whenever covered files changed since `sync_commit` (the hook fails clos
 3. **Update the model from code before rerunning** (for `model_drifted` / `intentional_promise_change`): edit actions and invariants to match the code and evidence, never to silence a failing check.
 4. **Re-prove:** rerun the model check and trace replay (must pass), and the broken variant (must still fail nonzero); update the broken variant when the promise itself moved.
 5. **Report model drift and product bugs separately:** model drift is a Harness update (one commit to `.factonio/formal/`); each confirmed `bug_candidate` is a product bug for a scoped `[build]` fix Card. Never advance `sync_commit` past a `bug_candidate`.
-6. **Advance `sync_commit` only after the proof passes** (zero bug candidates, model updated from code, model check + broken variant + trace replay all green). `formal_verification.classify_formal_drift` encodes this gate; its `can_advance_sync_commit` must be `true`.
+6. **Advance `sync_commit` only after the proof passes** (zero bug candidates, model updated from code, model check + broken variant + trace replay all green). `formal_verification.classify_formal_drift` encodes this gate; its `can_advance_sync_commit` must be `true`. With `covered_sha256`, set it to the `live_covered_sha256` that `hermes factonio harness check . --json` reports in the same commit (squash-safe: freshness compares content, never `sync_commit`).
 
 Gate integrity: removing or downgrading a required `formal_spec`, dropping a `covers` glob, or changing / removing a committed `trace_config` is flagged as `gate_loosening.loosened_formal_hooks`. Never weaken the hook to make drift disappear.
 
