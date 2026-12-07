@@ -294,6 +294,56 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         self.assertIn("`/r/repro/a.py`", ok)
         self.assertEqual(_render_impl_repro_section("/r/repro", ["/r/repro/a`b.py"], None), "")
 
+    def test_prove_red_base_ref_is_rendered_or_fails_closed_to_the_placeholder(self):
+        from factonio.orchestrator.contracts import render_impl_repro_section, repro_prove_red
+
+        tail = ' --cmd "<test command>" --test-file <test path> --json'
+        for ref in ("main", "origin/main", "origin/release/1.x", "feature/stack-2"):
+            self.assertEqual(repro_prove_red(ref), f"hermes factonio harness prove-red . --base {ref}{tail}")
+        for bad in (None, "", "  ", "a`b", "a\nb", "a b", "--upload-pack=x", "-x", "origin/holdout", 7, "x" * 1025):
+            self.assertIn(" --base origin/<base> --cmd", repro_prove_red(bad), repr(bad))
+        section = render_impl_repro_section("/r/repro", ["/r/repro/a.py"], None, base_ref="trunk")
+        self.assertIn("`hermes factonio harness prove-red . --base trunk --cmd", section)
+        self.assertIn("--base origin/<base>", render_impl_repro_section("/r/repro", ["/r/repro/a.py"], None))
+
+    def test_verification_contract_preflight_is_validate_only(self):
+        from factonio.orchestrator import IMPL_PREFLIGHT_COMMANDS
+        from factonio.orchestrator.contracts import render_impl_verification_contract
+
+        self.assertEqual(IMPL_PREFLIGHT_COMMANDS, ("hermes factonio harness check . --json",
+                                                   "hermes factonio harness audit . --json"))
+        out = render_impl_verification_contract({"present": True, "verify_md": "/r/.factonio/verify.md"}, [], [])
+        self.assertIn("```sh\nhermes factonio harness check . --json\nhermes factonio harness audit . --json\n```", out)
+        for needle in ("validate-only", "neither needs owner approval",
+                       "run each declared hook's command and the repository's own build, test and lint commands "
+                       "directly in the worktree", "Never run `hermes factonio harness approve`: it is owner-only",
+                       "Mechanical Verification runs the approved hooks after push"):
+            self.assertIn(needle, out)
+        for stale in ("--run-hooks", "--run-doctor", "isolated `HERMES_HOME`"):
+            self.assertNotIn(stale, out)
+
+    def test_spawned_card_prove_red_base_follows_the_repository_forge(self):
+        from factonio.repos import add_repo
+
+        for forge, base, expected in (("github", None, "origin/main"), ("gitlab", None, "origin/main"),
+                                      ("local", None, "main"), ("github", "feat/x", "origin/feat/x"),
+                                      ("local", "feat/x", "feat/x")):
+            with self.subTest(forge=forge, base=base), isolated_hermes_home() as home:
+                local = home / "dev" / "sample"
+                local.mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", "-b", "main", str(local)], check=True)
+                spec = "local/sample" if forge == "local" else "acme/sample"
+                add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, forge=forge)
+                _seed_repro()
+                with mock.patch("factonio.repos.seed_stacked_branch", return_value={"ok": False}):
+                    from factonio.orchestrator import spawn_build_card
+
+                    res = spawn_build_card(spec, WORKSTREAM, "Fix crash", "Fix it.",
+                                           **({"base_branch": base} if base else {}))
+                section = _task(res["task_id"]).body.split(REPRO_HEADING, 1)[1].split("\n## ", 1)[0]
+                self.assertIn(f"`hermes factonio harness prove-red . --base {expected} --cmd ", section)
+                self.assertEqual(section.count("--base "), 1)
+
     def test_tool_schema_and_raw_forwarding(self):
         tool = _spawn_tool()
         props = tool["schema"]["parameters"]["properties"]

@@ -19,6 +19,7 @@ from ..config.config import (
     PLUGIN_ID,
     check_cross_model_warning,
     get_repo,
+    in_worker_context,
     is_worker_profile,
     list_repos,
     resolve_all_phase_models,
@@ -1217,7 +1218,7 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[E
     mismatched authorizations fail closed). Returns the consumed escalation key (``None`` under ``auto``) so the
     handler executes exactly what the human approved."""
     surface = _OWNER_SURFACE[tool_name]
-    if is_worker_profile():
+    if in_worker_context():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
                               f"worker runs; the owner runs {surface}.")
     if effective_tool_policy(tool_name, args.get("repo")) == "auto":
@@ -1426,7 +1427,7 @@ def _harness_migrate(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     dry_run = args.get("dry_run", False)
     if not isinstance(dry_run, bool):
         raise ValueError("dry_run must be a boolean")
-    if not dry_run and is_worker_profile():
+    if not dry_run and in_worker_context():
         raise PermissionError("action=migrate writes the owner's .factonio/ harness and is refused in the factonio "
                               "worker profile and Kanban worker runs (nothing was written): preview it with "
                               "dry_run=true or `hermes factonio harness migrate <repo> --dry-run --json`, then the "

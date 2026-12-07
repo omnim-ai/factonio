@@ -16,7 +16,7 @@ from .common import facade, shell_block
 
 
 IMPL_PREFLIGHT_COMMANDS: tuple[str, ...] = (
-    "hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json",
+    "hermes factonio harness check . --json",
     "hermes factonio harness audit . --json",
 )
 
@@ -192,9 +192,12 @@ def render_impl_verification_contract(
     lines += contract_runtime_lines(info.get("manifest"))
     lines += [
         "",
-        "Before opening or updating the PR (and after every fix round), run both pre-flight commands from the "
-        "worktree root in an isolated `HERMES_HOME` and fix every failure:",
+        "Before opening or updating the PR (and after every fix round), run both validate-only pre-flight commands "
+        "from the worktree root (neither needs owner approval) and fix every failure:",
         shell_block("\n".join(IMPL_PREFLIGHT_COMMANDS)).rstrip("\n"),
+        "Then run each declared hook's command and the repository's own build, test and lint commands directly in "
+        "the worktree. Never run `hermes factonio harness approve`: it is owner-only, and Mechanical Verification "
+        "runs the approved hooks after push.",
         "A failing required hook or a non-clean audit (gate loosening, uncovered changes, stale formal specs) "
         "blocks the PR. Never loosen a hook, threshold, baseline or `sync_commit` to pass. When you edit a file "
         "matched by a formal spec's `covers` globs, re-check that model and advance its `sync_commit` only after "
@@ -295,7 +298,16 @@ def format_impl_verification_contract(repo_path: str | Path) -> str:
 REPRO_MAX_FILES = 16
 
 
-REPRO_PROVE_RED = 'hermes factonio harness prove-red . --base origin/<base> --cmd "<test command>" --test-file <test path> --json'
+REPRO_BASE_PLACEHOLDER = "origin/<base>"
+
+
+def repro_prove_red(base_ref: Any) -> str:
+    """Pure: the `prove-red` command against ``base_ref``; an unsafe ref (`contract_token`, whitespace or a leading
+    ``-``) renders the literal ``origin/<base>`` placeholder instead."""
+    token = contract_token(base_ref)
+    safe = token is not None and not token.startswith("-") and not any(ch.isspace() for ch in token)
+    base = token if safe else REPRO_BASE_PLACEHOLDER
+    return f'hermes factonio harness prove-red . --base {base} --cmd "<test command>" --test-file <test path> --json'
 
 
 def validate_repro_test_path(repro_test_path: Any) -> Optional[str]:
@@ -344,7 +356,8 @@ def discover_repro_files(workstream: str) -> tuple[Optional[Path], list[str]]:
     return repro_dir, [f for f in files if contract_token(f)][:REPRO_MAX_FILES]
 
 
-def render_impl_repro_section(repro_dir: Optional[str], files: list[str], repro_test_path: Optional[str]) -> str:
+def render_impl_repro_section(repro_dir: Optional[str], files: list[str], repro_test_path: Optional[str], *,
+                              base_ref: Optional[str] = None) -> str:
     """Pure: the `## Failing Bug Regression Test (from define)` section (``""`` when nothing safe is linked)."""
     explicit = contract_token(repro_test_path)
     others = [f for f in (contract_token(x) for x in files) if f and f != explicit]
@@ -362,14 +375,15 @@ def render_impl_repro_section(repro_dir: Optional[str], files: list[str], repro_
         "",
         "1. Copy the regression test into the repository test suite verbatim and commit it before the fix; "
         "only trivial import/path boilerplate may change (note it in the PR body).",
-        f"2. Prove it fails on the base and passes on the PR (`{REPRO_PROVE_RED}` when applicable).",
+        f"2. Prove it fails on the base and passes on the PR (`{repro_prove_red(base_ref)}` when applicable).",
         "3. Fix the bug without deleting, skipping, or weakening any of its assertions.",
     ]
     rendered = "\n".join(lines) + "\n"
     return "" if contains_holdout_reference(rendered) else rendered
 
 
-def format_impl_repro_section(workstream: str, repro_test_path: Optional[str]) -> tuple[str, str, Optional[str]]:
+def format_impl_repro_section(workstream: str, repro_test_path: Optional[str], *,
+                              base_ref: str) -> tuple[str, str, Optional[str]]:
     """Thin shell: ``(section block, barrier note, repro dir)`` for an Implementation card.
 
     An explicit invalid ``repro_test_path`` raises ``ValueError`` (before any card exists); discovery
@@ -380,7 +394,7 @@ def format_impl_repro_section(workstream: str, repro_test_path: Optional[str]) -
         explicit = validate_explicit_repro_file(explicit)
     repro_dir, files = discover_repro_files(workstream)
     dir_ref = str(repro_dir) if repro_dir else None
-    section = render_impl_repro_section(dir_ref, files, explicit)
+    section = render_impl_repro_section(dir_ref, files, explicit, base_ref=base_ref)
     if not section:
         return "", "", None
     barrier_note = "".join(f", `{ref}`" for ref in (dir_ref, explicit) if ref)

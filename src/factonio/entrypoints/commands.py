@@ -17,7 +17,7 @@ from ..config.config import (
     DESIGN_PROVIDERS,
     OPT_IN_PHASES,
     check_cross_model_warning,
-    is_worker_profile,
+    in_worker_context,
     list_repos,
     resolve_all_phase_models,
     resolve_phase_model,
@@ -893,13 +893,13 @@ def _max_retries_label(r: dict[str, Any]) -> str:
 
 def _refuse_owner_only_in_worker(fields: Any, as_json: bool) -> None:
     """Worker-profile CLI runs never set ``OWNER_ONLY_REPO_FIELDS``; the owner CLI keeps every field."""
-    error = owner_only_fields_error(fields) if is_worker_profile() else None
+    error = owner_only_fields_error(fields) if in_worker_context() else None
     if error:
         _emit_error_and_exit(error, as_json)
 
 
 def _refuse_in_worker(command: str, as_json: bool) -> None:
-    if is_worker_profile():
+    if in_worker_context():
         _emit_error_and_exit(
             f"`hermes factonio {command}` is owner-only: run it outside the factonio worker profile and outside any "
             "Kanban worker run (HERMES_KANBAN_TASK).", as_json,

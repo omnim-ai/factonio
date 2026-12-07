@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Iterator
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
@@ -44,6 +45,7 @@ def isolated_hermes_home() -> Iterator[Path]:
             "HERMES_KANBAN_BOARD",
             "HERMES_KANBAN_WORKSPACES_ROOT",
             "HERMES_KANBAN_TASK",
+            "HERMES_KANBAN_WORKSPACE",
             *(k for k in os.environ if k.startswith("HERMES_SESSION_")),
         ]
         saved = {k: os.environ.get(k) for k in keys}
@@ -54,6 +56,7 @@ def isolated_hermes_home() -> Iterator[Path]:
         os.environ["HERMES_KANBAN_WORKSPACES_ROOT"] = str(ws_root)
         os.environ.pop("HERMES_PROFILE", None)
         os.environ.pop("HERMES_KANBAN_TASK", None)
+        os.environ.pop("HERMES_KANBAN_WORKSPACE", None)
         for k in list(os.environ):
             if k.startswith("HERMES_SESSION_"):
                 os.environ.pop(k, None)
@@ -72,8 +75,10 @@ def isolated_hermes_home() -> Iterator[Path]:
         except Exception:
             pass
 
+        # Test seam: the owner-only `/proc` ancestry probe would see the Kanban worker running this suite.
         try:
-            yield home
+            with mock.patch("factonio.config.config._ancestor_environs", return_value=[]):
+                yield home
         finally:
             _join_gate_refresher()
             for k, v in saved.items():
