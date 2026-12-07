@@ -1168,6 +1168,29 @@ class TestHarnessProfilesGradleSettingsHardening(unittest.TestCase):
         self.assertEqual(hp._gradle_skip_end("x/* /* */ */", 1, "/*", "*/"), 10)
         self.assertEqual(hp._gradle_skip_end("/* /* */", 0, "/*", "*/"), -1)
 
+    def test_projectdir_remapping_drops_module_or_fails_closed(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        inc = 'include(":app", ":ok", ":app:sub", ":apple")\n'
+        for remap in ('project(":app").projectDir = file("c")', "project(':app').projectDir = file('c')",
+                      'project ( ":app" ) . setProjectDir(file("c"))', 'settings.project(":app").projectDir = x'):
+            with self.subTest(remap=remap):
+                self.assertEqual(parse(inc + remap), ["ok", "apple"])
+        for dynamic in ('rootProject.children.forEach { it.projectDir = file("o/${it.name}") }',
+                        'findProject(":app")?.projectDir = file("c")', 'project(name).projectDir = x',
+                        'project("$n").projectDir = x', 'project(":a\\"b").projectDir = x',
+                        'project(":").projectDir = x', 'project(":app") { projectDir = x }',
+                        'myproject(":app").projectDir = x', '$project(":app").projectDir = x'):
+            with self.subTest(dynamic=dynamic):
+                self.assertEqual(parse(inc + dynamic), [])
+        self.assertEqual(parse('// project(":app").projectDir = file("c")\ninclude(":app")'), ["app"])
+        self.assertEqual(parse('/* x.projectDir */ include(":app")\nval s = "a.projectDir" + \'.setProjectDir\''),
+                         ["app"])
+        self.assertEqual(parse(inc + 'project(":app").projectDirs = x\nval projectDirectory = 1'),
+                         ["app", "ok", "app/sub", "apple"])
+        self.assertEqual(hp._mask_gradle_strings('a"b\\"c"d\'e\nf'), 'a"    "d\' \nf')
+        self.assertEqual(hp._mask_gradle_strings('""x"\\\n""y'), '""x" \n""y')
+        self.assertEqual(hp._gradle_remapped_dirs('project(":a:b").projectDir = x'), {"a/b"})
+
     def test_gradle_lockfile_is_own_build_signal_only_with_settings(self) -> None:
         root = {"settings.gradle.kts", "build.gradle.kts"}
         module = {"app/build.gradle.kts", "app/gradle.lockfile"}

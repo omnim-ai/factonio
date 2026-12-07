@@ -714,14 +714,43 @@ def _gradle_module_dir(token: str) -> Optional[str]:
 
 
 _GRADLE_INCLUDE_RE = re.compile(r"^[ \t]*include(?:[ \t]*(\()|[ \t]+)", re.MULTILINE)
+_GRADLE_PROJECT_DIR_RE = re.compile(r"\b(?:projectDir|setProjectDir)\b")
+_GRADLE_LITERAL_REMAP_RE = re.compile(
+    r"(?<![\w$])project\s*\(\s*(\"[^\"\n]*\"|'[^'\n]*')\s*\)\s*\.\s*(?:projectDir|setProjectDir)\b")
+
+
+def _mask_gradle_strings(text: str) -> str:
+    """``text`` with ordinary quoted string contents blanked (delimiters and newlines kept)."""
+    out: list[str] = []
+    quote, escaped = "", False
+    for ch in text:
+        if quote:
+            quote, escaped = ("", False) if ch == "\n" else _quote_after(quote, escaped, ch)
+            out.append(" " if quote else ch)
+        else:
+            quote = ch if ch in "'\"" else ""
+            out.append(ch)
+    return "".join(out)
+
+
+def _gradle_remapped_dirs(clean: str) -> Optional[set[str]]:
+    """Module directories remapped by literal ``project(":x").projectDir`` / ``.setProjectDir``; None (fail closed)
+    when ``projectDir`` appears outside quotes in any other form (dynamic remapping) or with a non-literal path."""
+    literal = {m.end(): _gradle_module_dir(m.group(1)) for m in _GRADLE_LITERAL_REMAP_RE.finditer(clean)}
+    dirs = {literal.get(m.end()) for m in _GRADLE_PROJECT_DIR_RE.finditer(_mask_gradle_strings(clean))}
+    return None if None in dirs else {d for d in dirs if d}
 
 
 def parse_gradle_settings_includes(text: Any) -> list[str]:
     """Module directories of literal ``include(...)`` / Groovy ``include ...`` calls in ``settings.gradle(.kts)``
     (bounded lines; ``:a:b`` -> ``a/b``). Non-literal arguments are dropped; an unclosed ``include(`` and
-    everything after it yields nothing."""
+    everything after it yields nothing. Modules under a literal ``projectDir`` remapping are dropped; any other
+    ``projectDir`` use yields nothing."""
     lines = text.splitlines()[:MAX_WORKSPACE_LINES] if isinstance(text, str) else []
     clean = _strip_gradle_comments("\n".join(lines))
+    remapped = _gradle_remapped_dirs(clean)
+    if remapped is None:
+        return []
     paths: list[Optional[str]] = []
     pos = 0
     while (match := _GRADLE_INCLUDE_RE.search(clean, pos)) is not None:
@@ -729,7 +758,8 @@ def parse_gradle_settings_includes(text: Any) -> list[str]:
         if pos == -1:
             break
         paths += [_gradle_module_dir(token) for token in tokens]
-    return _clean_patterns(paths, literal=True)
+    return [p for p in _clean_patterns(paths, literal=True)
+            if not any(p == r or p.startswith(r + "/") for r in remapped)]
 
 
 def _glob_match(parts: list[str], pattern: list[str]) -> bool:

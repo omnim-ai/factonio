@@ -924,6 +924,25 @@ class TestGradleMultiModuleWorkspaces(unittest.TestCase):
                 self.assertEqual(profile["polyglot_subdirs"], [])
                 self.assertFalse([c for kind in profile["commands"].values() for c in kind if c.startswith("cd ")])
 
+    def test_projectdir_remapping_fails_closed(self) -> None:
+        files = {"build.gradle.kts": "", "app/build.gradle.kts": "", "app/gradle.lockfile": "",
+                 "custom-app/build.gradle.kts": "", "ok/build.gradle.kts": ""}
+        for name, text, expected in (
+            ("settings.gradle.kts", 'include(":app", ":ok")\nproject(":app").projectDir = file("custom-app")\n', ["ok"]),
+            ("settings.gradle", "include ':app', ':ok'\nproject(':app').projectDir = file('custom-app')\n", ["ok"]),
+            ("settings.gradle.kts", 'include(":app", ":ok")\n'
+             'rootProject.children.forEach { it.projectDir = file("other/${it.name}") }\n', []),
+        ):
+            with isolated_hermes_home() as home, self.subTest(settings=text):
+                profile = _profile(_repo(home, "remap", {name: text, **files}))
+                self.assertEqual(profile["workspaces"], expected)
+                self.assertNotIn("app/build.gradle.kts", profile["manifests"])
+        text = '// project(":app").projectDir = file("custom-app")\ninclude(":app")\n'
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "commented", {"settings.gradle.kts": text, **files}))
+        self.assertEqual(profile["workspaces"], ["app"])
+        self.assertIn("app/build.gradle.kts", profile["manifests"])
+
     def test_nested_comments_and_escaped_quotes_add_no_phantom_manifests(self) -> None:
         text = '/* outer\n/* inner */\ninclude(":phantom")\n*/\nval m = "\\"/*"\ninclude(":bad\\"", ":app")\n'
         files = {"settings.gradle.kts": text, "build.gradle.kts": "", "phantom/build.gradle.kts": "", **self.MODULES}
