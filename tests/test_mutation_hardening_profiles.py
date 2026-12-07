@@ -1143,6 +1143,31 @@ class TestHarnessProfilesGradleSettingsHardening(unittest.TestCase):
         self.assertEqual(hp._strip_gradle_comments('a"""x\ny"""b\'\'\'\'\'\'c'), 'a"""\n"""b\'\'\'\'\'\'c')
         self.assertEqual(hp._strip_gradle_comments('a """x\ny'), "a ")
 
+    def test_escaped_quotes_stay_inside_ordinary_strings(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse('include(":bad\\"", ":ok")'), ["ok"])
+        self.assertEqual(parse("include ':bad\\'', ':ok'"), ["ok"])
+        self.assertEqual(parse('val message = "\\"/*"\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse("def m = '\\'//'\ninclude ':ok'"), ["ok"])
+        self.assertEqual(parse('include("\\\\", ":ok")\nval s = "\\\\" /* x */\ninclude(":b")'), ["ok", "b"])
+        self.assertEqual(parse('val s = "a\\\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse('val s = "a\nval t = ""/*\ninclude(":x")\n*/\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse("include ':a', 'x,\n'', ':ok'"), ["a", "ok"])
+        self.assertEqual(hp._strip_gradle_comments('"\\"/*" /* c */x'), '"\\"/*" x')
+        self.assertEqual(hp._quote_after('"', False, "\\"), ('"', True))
+        self.assertEqual(hp._quote_after('"', True, '"'), ('"', False))
+        self.assertEqual(hp._quote_after('"', False, '"'), ("", False))
+
+    def test_nested_block_comments_hide_includes(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse('/* outer\n/* inner */\ninclude(":phantom")\n*/\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse('/* a /* b /* c */ */ include(":p") */include(":ok")'), ["ok"])
+        self.assertEqual(parse('/**/include(":a")\n/*/ include(":p") */include(":b")'), ["a", "b"])
+        self.assertEqual(parse('include(":a")\n/* a /* b */\ninclude(":lost")'), ["a"])
+        self.assertEqual(hp._strip_gradle_comments("a/*\n/*\n*/\n*/b"), "a\n\n\nb")
+        self.assertEqual(hp._gradle_skip_end("x/* /* */ */", 1, "/*", "*/"), 10)
+        self.assertEqual(hp._gradle_skip_end("/* /* */", 0, "/*", "*/"), -1)
+
     def test_gradle_lockfile_is_own_build_signal_only_with_settings(self) -> None:
         root = {"settings.gradle.kts", "build.gradle.kts"}
         module = {"app/build.gradle.kts", "app/gradle.lockfile"}

@@ -924,6 +924,15 @@ class TestGradleMultiModuleWorkspaces(unittest.TestCase):
                 self.assertEqual(profile["polyglot_subdirs"], [])
                 self.assertFalse([c for kind in profile["commands"].values() for c in kind if c.startswith("cd ")])
 
+    def test_nested_comments_and_escaped_quotes_add_no_phantom_manifests(self) -> None:
+        text = '/* outer\n/* inner */\ninclude(":phantom")\n*/\nval m = "\\"/*"\ninclude(":bad\\"", ":app")\n'
+        files = {"settings.gradle.kts": text, "build.gradle.kts": "", "phantom/build.gradle.kts": "", **self.MODULES}
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "nested-comment", files))
+        self.assertEqual(profile["workspaces"], ["app"])
+        self.assertIn("app/build.gradle.kts", profile["manifests"])
+        self.assertNotIn("phantom/build.gradle.kts", profile["manifests"])
+
     def test_fail_closed_includes_and_independent_nested_build(self) -> None:
         files = {"settings.gradle.kts": 'include("$m", "../app", ":lib::core")\ninclude(":app"\n',
                  "build.gradle.kts": "", **self.MODULES}

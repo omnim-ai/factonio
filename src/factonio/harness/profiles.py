@@ -616,6 +616,26 @@ def parse_go_work_uses(text: Any) -> list[str]:
 
 
 _GRADLE_SKIPS = (("/*", "*/"), ("//", "\n"), ('"""', '"""'), ("'''", "'''"))
+_BLOCK_COMMENT_RE = re.compile(r"(/\*)|\*/")
+
+
+def _gradle_skip_end(text: str, index: int, opener: str, closer: str) -> int:
+    """Start of the ``closer`` ending the region opened at ``index`` (``/* */`` nest, as in Kotlin), or -1."""
+    if opener != "/*":
+        return text.find(closer, index + len(opener))
+    depth = 0
+    for match in _BLOCK_COMMENT_RE.finditer(text, index):
+        depth += 1 if match.group(1) else -1
+        if depth == 0:
+            return match.start()
+    return -1
+
+
+def _quote_after(quote: str, escaped: bool, ch: str) -> tuple[str, bool]:
+    """``(quote, escaped)`` after ``ch`` inside a ``quote``-delimited string: ``\\`` escapes the next character."""
+    if escaped:
+        return quote, False
+    return ("" if ch == quote else quote), ch == "\\"
 
 
 def _gradle_skip(text: str, index: int) -> Optional[tuple[str, int]]:
@@ -623,7 +643,7 @@ def _gradle_skip(text: str, index: int) -> Optional[tuple[str, int]]:
     string keeps only its delimiters), ``("", -1)`` when unterminated, else None."""
     for opener, closer in _GRADLE_SKIPS:
         if text.startswith(opener, index):
-            end = text.find(closer, index + len(opener))
+            end = _gradle_skip_end(text, index, opener, closer)
             if end == -1:
                 return "", -1
             keep = opener if opener == closer else ""
@@ -632,10 +652,10 @@ def _gradle_skip(text: str, index: int) -> Optional[tuple[str, int]]:
 
 
 def _strip_gradle_comments(text: str) -> str:
-    """``text`` without ``/* */`` blocks, ``//`` comments outside quotes, or triple-quoted string contents (newlines
-    kept); an unterminated block or triple-quoted string drops the rest."""
+    """``text`` without (nested) ``/* */`` blocks, ``//`` comments outside quotes, or triple-quoted string contents
+    (newlines kept); an unterminated block or triple-quoted string drops the rest."""
     out: list[str] = []
-    quote, index = "", 0
+    quote, escaped, index = "", False, 0
     while index < len(text):
         ch = text[index]
         skip = None if quote else _gradle_skip(text, index)
@@ -646,7 +666,7 @@ def _strip_gradle_comments(text: str) -> str:
             index = skip[1]
             continue
         if quote:
-            quote = "" if ch in (quote, "\n") else quote
+            quote, escaped = ("", False) if ch == "\n" else _quote_after(quote, escaped, ch)
         elif ch in "'\"":
             quote = ch
         out.append(ch)
@@ -659,15 +679,15 @@ def _gradle_args(text: str, start: int, paren: bool) -> tuple[list[str], int]:
     end: the matching ``)`` when ``paren`` (``([], -1)`` when unclosed), else the end of the first top-level line
     not ending in ``,``."""
     tokens: list[str] = []
-    quote, nested, begin, line = "", 0, start, start
+    quote, escaped, nested, begin, line = "", False, 0, start, start
     for index in range(start, len(text)):
         ch = text[index]
         if ch == "\n" and not (paren or nested):
             if not text[line:index].rstrip().endswith(","):
                 return tokens + [text[begin:index]], index
-            quote, line = "", index + 1
+            quote, escaped, line = "", False, index + 1
         elif quote:
-            quote = "" if ch == quote else quote
+            quote, escaped = _quote_after(quote, escaped, ch)
         elif ch in "'\"":
             quote = ch
         elif ch == "," and not nested:
