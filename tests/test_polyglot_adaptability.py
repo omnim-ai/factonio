@@ -864,7 +864,7 @@ class TestGradleKotlinJvm(unittest.TestCase):
         hooks = {h["name"]: h for h in dry["manifest"]["hooks"]}
         self.assertEqual({n: (hooks[n]["command"], hooks[n]["optional"])
                           for n in ("lint-jvm", "property-tests-jvm", "mutation")},
-                         {"lint-jvm": ("./gradlew checkstyleMain", True),
+                         {"lint-jvm": ("./gradlew detekt", True),
                           "property-tests-jvm": ("./gradlew test", True), "mutation": ("./gradlew pitest", True)})
         self.assertNotIn("mvn", json.dumps([profile["capabilities"], profile["commands"], dry["manifest"]["hooks"]]))
         self.assertIn(".kotlin", profile["effective_regenerable_dirs"])
