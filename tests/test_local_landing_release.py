@@ -434,6 +434,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                      ({"branch": "HEAD"}, "branch 'HEAD' is not a valid local branch name"),
                      ({"branch": "main~1"}, "branch 'main~1' is not a valid local branch name"),
                      ({"branch": "-x"}, "branch must not start with"),
+                     ({"branch": "x\x1b[31m"}, "branch must not contain control characters"),
                      ({"base_branch": None}, "base_branch must be a non-empty branch name"),
                      ({"base_branch": "@"}, "base_branch '@' is not a valid local branch name"),
                      ({"base_branch": "main^"}, "base_branch 'main^' is not a valid local branch name"),
@@ -446,7 +447,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     args = {**ok, **over}
                     out = release_local_branch(entry, args["branch"], args["sha"], base_branch=args["base_branch"],
                                                landed_sha=args["landed_sha"])
-                    kept = f"branch '{args['branch']}' was kept: "
+                    kept = f"branch {args['branch']!r} was kept: "
                     self.assertTrue((out or "").startswith(kept + why), (over, out))
             untouchable.assert_not_called()
             self.assertTrue(path.is_dir())

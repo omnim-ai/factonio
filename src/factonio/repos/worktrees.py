@@ -1299,7 +1299,7 @@ def _moved_during_scan(checkout: Path, path: str, branch: str, sha: str) -> Opti
 
 
 def _release_base_refusal(checkout: Path, branch: str, base_branch: str, landed: str) -> Optional[str]:
-    """Why ``branch`` must not be deleted as landed on ``base_branch``: it is (or names no) base, or the base no
+    """Why ``branch`` must not be deleted as landed on ``base_branch``: it is the base, or the base no
     longer contains ``landed`` (the landing commit, or ``sha`` itself when it was merged)."""
     if base_branch == branch:
         return f"base branch {base_branch!r} is not another branch"
@@ -1321,7 +1321,7 @@ def release_local_branch(
     base, or a base no longer containing ``landed_sha`` (default ``sha``) before the removals and again right before
     the deletion, keeps it. Returns why the branch was kept (nothing is touched when any holder is held), else
     ``None``. Re-running after a crash, or with the branch already gone, succeeds."""
-    kept = f"branch '{branch}' was kept"
+    kept = f"branch {branch!r} was kept"  # repr: an invalid name is echoed escaped
     try:  # fail closed before any git call
         validate_full_sha(sha, "sha")
         landed = validate_full_sha(landed_sha, "landed_sha") if landed_sha is not None else sha
