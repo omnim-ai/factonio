@@ -281,17 +281,19 @@ def query_local_build_title(
     db_path: PathLike, *, repo: str, branch: str, open_ro: Optional[RoOpener] = None,
 ) -> Optional[str]:
     """The `valid_build_title` ``pr_title`` of the newest completed run whose metadata is ``phase: build`` for exactly
-    ``repo`` and ``branch`` (read-only; at most 20 candidate runs). ``None`` when there is none, its title is invalid,
-    or `kanban.db` is missing or unreadable."""
+    ``repo`` and ``branch`` (read-only; the exact match is filtered in SQL before the bound, so newer runs of other
+    branches never displace it). ``None`` when there is none, its title is invalid, or `kanban.db` is missing or
+    unreadable."""
     try:
         conn = (open_ro or open_kanban_ro)(db_path)
         if conn is None:
             return None
         with closing(conn):
             rows = conn.execute(
-                "SELECT metadata FROM task_runs WHERE outcome = 'completed' AND instr(metadata, ?) > 0 "
-                "ORDER BY ended_at DESC, id DESC LIMIT 20",
-                (branch,),
+                "SELECT metadata FROM task_runs WHERE outcome = 'completed' AND CASE WHEN json_valid(metadata) THEN "
+                "json_extract(metadata, '$.phase') = 'build' AND json_extract(metadata, '$.repo') = ? "
+                "AND json_extract(metadata, '$.branch') = ? END ORDER BY ended_at DESC, id DESC LIMIT 20",
+                (repo, branch),
             ).fetchall()
     except sqlite3.Error:
         return None

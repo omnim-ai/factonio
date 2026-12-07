@@ -8,9 +8,11 @@ flow, and GHES ``host`` persistence and propagation across `gh` calls.
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -1109,6 +1111,17 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             (path / ".env").write_text("SECRET=1\n", encoding="utf-8")
             return "has uncommitted or untracked changes"
 
+        def deep_nested_repo(_repo: Path, path: Path) -> str:
+            (path / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+            with _git_env():
+                _git(path, "add", ".gitignore")
+                _git(path, "commit", "-q", "--amend", "--no-edit")
+                nested = path / "node_modules" / "private"
+                nested.mkdir(parents=True)
+                _git(nested, "init", "-q")
+                _commit(nested, {"index.js": "x\n"}, "private history")
+            return "has uncommitted or untracked changes"
+
         def locked(repo: Path, path: Path) -> str:
             _git(repo, "worktree", "lock", "--reason", "busy", str(path))
             return "is locked"
@@ -1119,7 +1132,8 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                                       workspace_kind="dir", workspace_path=str(path))
             return f"is the workspace of active card {card}"
 
-        cases = [("dirty", self.WT, dirty), ("ignored local data", self.WT, ignored_data), ("locked", self.WT, locked),
+        cases = [("dirty", self.WT, dirty), ("ignored local data", self.WT, ignored_data),
+                 ("ignored nested repo at depth 2", self.WT, deep_nested_repo), ("locked", self.WT, locked),
                  ("active card", self.WT, active_card),
                  ("unmanaged name", ".worktrees/feature", None), ("outside .worktrees", "../elsewhere", None)]
         for label, wt, prepare in cases:
@@ -1127,7 +1141,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 repo, path, sha = self._fixture(home, wt)
                 reason = prepare(repo, path) if prepare else "is not a managed .worktrees/<task> worktree"
                 sha = _git(path, "rev-parse", "HEAD").strip()
-                if label == "ignored local data":
+                if prepare in (ignored_data, deep_nested_repo):  # amended HEAD needs fresh verification
                     seed_local_verification("local/app", "feat/x", sha, "main")
                 before = self._snapshot(path)
                 out = self._land(sha)
@@ -1136,6 +1150,25 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                                                 f"'{path.resolve()}' {reason}")
                 self.assertEqual(self._branch(repo), sha)
                 self.assertEqual(self._snapshot(path), before)
+
+    def test_files_appearing_after_the_first_scan_hold_the_worktree(self):
+        from factonio.repos import worktrees
+
+        real_owners = worktrees._release_owners
+
+        def owners_then_write(holders: Any, *args: Any) -> Any:
+            (Path(holders[0]["path"]) / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            return real_owners(holders, *args)
+
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            with mock.patch.object(worktrees, "_release_owners", owners_then_write):
+                out = self._land(sha)
+            self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+            self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                            f"'{path.resolve()}' has uncommitted or untracked changes")
+            self.assertEqual((path / ".env").read_text(encoding="utf-8"), "SECRET=1\n")
+            self.assertEqual(self._branch(repo), sha)
 
     def test_release_warning_joins_an_adapter_landing_problem(self):
         with isolated_hermes_home() as home:
@@ -1174,6 +1207,12 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 self.assertEqual(release_local_branch(entry, "feat/x", sha, kanban_db_path=bad_db),
                                  f"branch 'feat/x' was kept: worktree '{path.resolve()}' ownership could not be "
                                  "verified (Kanban unreadable)")
+                dangling = home / "dangling-kanban.db"
+                dangling.symlink_to(home / "nowhere.db")
+                with mock.patch("factonio.repos.worktrees._default_kanban_db_path", return_value=dangling):
+                    self.assertEqual(release_local_branch(entry, "feat/x", sha),
+                                     f"branch 'feat/x' was kept: worktree '{path.resolve()}' ownership could not "
+                                     "be verified (Kanban unreadable)")
                 self.assertTrue(path.is_dir())
                 _git(repo, "worktree", "remove", str(path))  # crash after removal, before branch deletion
                 self.assertIsNone(release_local_branch(entry, "feat/x", sha))
@@ -1208,6 +1247,12 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     meta_repo = over.get("repo", "local/app")
                     _build_run(meta_repo, branch, title, phase=over.get("phase", "build"))
                     self.assertEqual(query_local_build_title(db, repo="local/app", branch=branch), want)
+            _build_run("local/app", "feat/x", "feat: exact x")
+            for _ in range(25):  # newer runs whose metadata contains "feat/x" must not displace the exact match
+                _build_run("local/app", "feat/x2", "feat: x2")
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE task_runs SET metadata = '{not json' WHERE id = (SELECT max(id) FROM task_runs)")
+            self.assertEqual(query_local_build_title(db, repo="local/app", branch="feat/x"), "feat: exact x")
             self.assertIsNone(query_local_build_title(home / "missing.db", repo="local/app", branch="feat/valid"))
             garbage = home / "garbage.db"
             garbage.write_bytes(b"not a database")

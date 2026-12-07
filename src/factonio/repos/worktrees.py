@@ -1053,13 +1053,17 @@ def release_decision(
     return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards)) for h in holders]
 
 
+def _release_clean(path: Path) -> bool:
+    """No tracked, untracked or ignored file and no nested repository at any depth (`git worktree remove` would
+    delete ignored files and a nested repository's history)."""
+    inventory = _facade._dirty_inventory(path)
+    return inventory["dirty"] == "clean" and not inventory.get("nested_repos") and _nested_repo_refusal(path) is None
+
+
 def _release_holder(raw: Mapping[str, Any]) -> dict[str, Any]:
     path = Path(str(raw["path"]))
     real_dir = path.is_dir() and not path.is_symlink()
-    clean = False
-    if real_dir:
-        inventory = _facade._dirty_inventory(path)
-        clean = inventory["dirty"] == "clean" and not inventory.get("nested_repos")
+    clean = _release_clean(path) if real_dir else False
     return {"path": str(path), "real": str(path.resolve()) if real_dir else None, "locked": bool(raw.get("locked")),
             "head_sha": raw.get("head_sha"), "clean": clean}
 
@@ -1069,7 +1073,7 @@ def _release_owners(
 ) -> Optional[dict[str, str]]:
     """``{holder path: active card id}``, or ``None`` when a Kanban board that should exist cannot be read."""
     db_path = _resolve_kanban_db(kanban_db_path)
-    required = bool(kanban_db_path) or db_path is None or db_path.exists()
+    required = bool(kanban_db_path) or db_path is None or os.path.lexists(db_path)  # a dangling symlink fails closed
     cards, err = _query_active_cards(db_path, required=required)
     if err:
         return None
@@ -1112,6 +1116,10 @@ def _release_local_branch(
         if reason:
             return f"{kept}: worktree '{path}' {reason}"
     for holder in holders:
+        # Re-judge from disk right before removing: files may have appeared since the first scan.
+        ((path, reason),) = release_decision([_release_holder(holder)], root, sha, owners)
+        if reason:
+            return f"{kept}: worktree '{path}' {reason}"
         proc = _facade._run_git(["worktree", "remove", holder["path"]], cwd=checkout, timeout=120)
         if proc.returncode != 0:
             return f"{kept}: worktree '{holder['path']}' could not be removed: {git_err(proc, 'worktree remove')}"
