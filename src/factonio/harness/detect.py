@@ -136,6 +136,29 @@ def is_hidden_scan_path(rel: str) -> bool:
     return any(part.startswith(".") for part in rel.split("/")[:-1])
 
 
+TEST_SOURCE_SEGMENTS = TEST_DIRS | {"testdata", "fixtures", "testFixtures", "androidTest", "integrationTest"}
+# Gradle/Maven source set right after ``src``: ``it``, ``test*``, ``jvmTest``, ``androidUnitTest``, ``androidTestDebug``.
+_TEST_SOURCE_SET_RE = re.compile(r"it|test[A-Za-z0-9]*|[a-z][A-Za-z0-9]*Test(?:[A-Z][A-Za-z0-9]*)?")
+_TEST_FILE_RE = re.compile(
+    r".*(?:Tests?|IT)\.(?:java|kt)|.+\.(?:test|spec)\..+|.+_test\.go|test_.*\.py|.+_test\.py|.+_spec\.rb")
+
+
+def is_test_source_path(rel: str) -> bool:
+    """True when repo-relative ``rel`` is a test source: a test directory segment, a test source set right
+    after ``src``, or a test file name."""
+    *dirs, name = rel.split("/")
+    if any(part in TEST_SOURCE_SEGMENTS for part in dirs):
+        return True
+    if any(part == "src" and _TEST_SOURCE_SET_RE.fullmatch(nxt) for part, nxt in zip(dirs, dirs[1:], strict=False)):
+        return True
+    return bool(_TEST_FILE_RE.fullmatch(name))
+
+
+def source_routes_in(rel: str, text: str, ext: str) -> list[str]:
+    """Source-text routes of ``rel``; none for test sources."""
+    return [] if is_test_source_path(rel) else routes_in(text, ext)
+
+
 def split_extension_stacks(stack: list[str], by_ext: list[str]) -> tuple[list[str], list[str]]:
     """``(primary, secondary)``: languages seen only through source extensions are secondary once a manifest
     declares any language; without one they stay primary (appended to ``stack``)."""
@@ -502,7 +525,8 @@ def profile_ci_commands(root: Path, workflows: list[str], gitlab: bool, add_stac
 
 def profile_scan_sources(root: Path, files: list[str], routes: dict[str, str], cli_commands: dict[str, str],
                           add_stack: Any) -> list[str]:
-    """Source files (all), plus extension stacks, routes and CLI commands from files outside hidden directories."""
+    """Source files (all), plus extension stacks, routes and CLI commands from files outside hidden directories;
+    source-text routes also skip test sources."""
     source_files: list[str] = []
     visible: list[str] = []
     for rel in files:
@@ -519,7 +543,7 @@ def profile_scan_sources(root: Path, files: list[str], routes: dict[str, str], c
         text = read_text(root / rel)
         if not text:
             continue
-        for route in routes_in(text, ext):
+        for route in source_routes_in(rel, text, ext):
             routes.setdefault(route, rel)
         for cmd in cli_in(text, ext):
             cli_commands.setdefault(cmd, rel)
