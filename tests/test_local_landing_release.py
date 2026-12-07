@@ -1,0 +1,573 @@
+"""Local-forge landing releases the landed branch's managed Build worktree, then deletes the branch.
+
+A deleting local landing removes a clean, unlocked, unowned ``.worktrees/t_<hex>`` worktree (re-judged live right
+before removal) and compare-and-deletes the branch while the base still contains the landing; it holds the branch
+and every byte otherwise. Also covers the Build-title squash subject and crash-replay of an interrupted release.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import unittest
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import _cli, _commit, _git, _git_env, seed_local_verification
+from tests.test_local_and_ghes_repos import _local_git, _NoGh
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+
+def _build_run(repo: str, branch: str, title: Any, *, phase: str = "build", status: str = "done") -> str:
+    """A Build card for ``repo@branch`` whose (``done``) run metadata carries ``pr_title`` ``title``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        task_id = kb.create_task(conn, title=f"[build] {branch}", body="b", assignee="factonio", tenant="t-pub")
+        if status == "done":
+            meta = {"phase": phase, "repo": repo, "branch": branch, "pr_title": title, "head_sha": "a" * 40}
+            assert kb.complete_task(conn, task_id, summary="built", metadata=meta), task_id
+    return task_id
+
+
+class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
+    """A deleting local landing removes the branch's clean, managed ``.worktrees/t_<hex>`` Build worktree before the
+    compare-and-delete of the branch, holds the branch (untouched worktree) otherwise, and squashes / merges under the
+    latest completed Build run's ``pr_title``."""
+
+    WT = ".worktrees/t_0a1b2c"
+
+    def _fixture(self, home: Path, wt: str = WT) -> tuple[Path, Path, str]:
+        from factonio.repos import add_repo
+
+        repo = _local_git(home, branch="main")
+        (repo / ".git" / "info" / "exclude").write_text(".worktrees/\n", encoding="utf-8")
+        path = repo / wt
+        with _git_env():
+            _git(repo, "worktree", "add", "-q", "-b", "feat/x", str(path), "main")
+            sha = _commit(path, {"x.txt": "x\n"}, "wip commit")
+        add_repo("local/app", local_path=str(repo))
+        seed_local_verification("local/app", "feat/x", sha, "main")
+        return repo, path, sha
+
+    def _land(self, sha: str, **kw: Any) -> dict[str, Any]:
+        from factonio.repos import land_change
+
+        with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
+            return land_change("local-app", "feat/x", expected_head_sha=sha, workstream="t-pub", **kw)
+
+    def _branch(self, repo: Path) -> str:
+        return _git(repo, "for-each-ref", "--format=%(objectname)", "refs/heads/feat/x").strip()
+
+    def _snapshot(self, path: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*"))
+                if p.is_file() and ".git" not in p.relative_to(path).parts[:1]}
+
+    def test_clean_managed_worktree_is_removed_and_the_build_title_is_the_squash_subject(self):
+        from tests._repo_fixtures import _trail_rows
+
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            _build_run("local/app", "feat/x", "  feat: older title ")
+            _build_run("local/app", "feat/x", "feat: add x  ")
+            _build_run("local/app", "feat/x", "feat: still running", status="running")
+            out = self._land(sha)
+            self.assertEqual((out["ok"], out["merged"], out["error"]), (True, True, None), out)
+            self.assertFalse(path.exists())
+            self.assertNotIn(str(path), _git(repo, "worktree", "list", "--porcelain"))
+            self.assertEqual(self._branch(repo), "")
+            self.assertEqual(_git(repo, "log", "-1", "--format=%s", "main").strip(), "feat: add x")
+            (row,) = _trail_rows("land_change")
+            self.assertEqual((row["evidence"]["delete_branch"], row["evidence"]["merged"]), (True, True))
+
+    def test_held_worktrees_keep_branch_and_files_byte_identical(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        def dirty(_repo: Path, path: Path) -> str:
+            (path / "notes.txt").write_text("scratch\n", encoding="utf-8")
+            return "has uncommitted or untracked changes"
+
+        def ignored_data(_repo: Path, path: Path) -> str:
+            (path / ".gitignore").write_text(".env\n", encoding="utf-8")
+            with _git_env():
+                _git(path, "add", ".gitignore")
+                _git(path, "commit", "-q", "--amend", "--no-edit")
+            (path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            return "has uncommitted or untracked changes"
+
+        def deep_nested_repo(_repo: Path, path: Path) -> str:
+            (path / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+            with _git_env():
+                _git(path, "add", ".gitignore")
+                _git(path, "commit", "-q", "--amend", "--no-edit")
+                nested = path / "node_modules" / "private"
+                nested.mkdir(parents=True)
+                _git(nested, "init", "-q")
+                _commit(nested, {"index.js": "x\n"}, "private history")
+            return "has uncommitted or untracked changes"
+
+        def locked(repo: Path, path: Path) -> str:
+            _git(repo, "worktree", "lock", "--reason", "busy", str(path))
+            return "is locked"
+
+        def hidden_edit(flag: str) -> Any:
+            def prepare(_repo: Path, path: Path) -> str:  # status and `git worktree remove` both skip this edit
+                _git(path, "update-index", flag, "x.txt")
+                (path / "x.txt").write_text("valuable uncommitted local work\n", encoding="utf-8")
+                self.assertEqual(_git(path, "status", "--porcelain"), "")
+                return "has uncommitted or untracked changes"
+            return prepare
+
+        def active_card(_repo: Path, path: Path) -> str:
+            with connect_closing() as conn:
+                card = kb.create_task(conn, title="[build] busy", body="b", assignee="factonio", tenant="t-pub",
+                                      workspace_kind="dir", workspace_path=str(path))
+            return f"is the workspace of active card {card}"
+
+        cases = [("dirty", self.WT, dirty), ("ignored local data", self.WT, ignored_data),
+                 ("ignored nested repo at depth 2", self.WT, deep_nested_repo), ("locked", self.WT, locked),
+                 ("active card", self.WT, active_card),
+                 ("assume-unchanged edit", self.WT, hidden_edit("--assume-unchanged")),
+                 ("skip-worktree edit", self.WT, hidden_edit("--skip-worktree")),
+                 ("unmanaged name", ".worktrees/feature", None), ("outside .worktrees", "../elsewhere", None)]
+        for label, wt, prepare in cases:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, sha = self._fixture(home, wt)
+                reason = prepare(repo, path) if prepare else "is not a managed .worktrees/<task> worktree"
+                sha = _git(path, "rev-parse", "HEAD").strip()
+                if prepare in (ignored_data, deep_nested_repo):  # amended HEAD needs fresh verification
+                    seed_local_verification("local/app", "feat/x", sha, "main")
+                before = self._snapshot(path)
+                out = self._land(sha)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                                f"'{path.resolve()}' {reason}")
+                self.assertEqual(self._branch(repo), sha)
+                self.assertEqual(self._snapshot(path), before)
+
+    def test_ignored_bare_repo_or_unlistable_dir_holds_the_worktree(self):
+        def bare_repo(path: Path) -> None:
+            bare = path / "node_modules" / "private.git"
+            _git(path, "init", "-q", "--bare", str(bare))
+            commit = _git(bare, "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "private history")
+            _git(bare, "update-ref", "refs/heads/main", commit)
+
+        def sealed_dir(path: Path) -> None:
+            sealed = path / "node_modules" / "sealed"
+            sealed.mkdir(parents=True)
+            (sealed / "data").write_text("x\n", encoding="utf-8")
+            sealed.chmod(0)
+
+        cases = [("ignored bare repo", bare_repo)]
+        if os.geteuid() != 0:  # root lists a mode-000 directory
+            cases.append(("unlistable ignored dir", sealed_dir))
+        for label, prepare in cases:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, _ = self._fixture(home)
+                with _git_env():
+                    _commit(path, {".gitignore": "node_modules/\n"}, "ignore node_modules")
+                    prepare(path)
+                sha = _git(path, "rev-parse", "HEAD").strip()
+                seed_local_verification("local/app", "feat/x", sha, "main")
+                before = self._snapshot(path)
+                sealed = path / "node_modules" / "sealed"
+                try:
+                    out = self._land(sha)
+                    after = self._snapshot(path)
+                finally:
+                    if sealed.is_dir():
+                        sealed.chmod(0o700)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                self.assertEqual(self._branch(repo), sha)
+                self.assertEqual(_git(repo, "show", "main:.gitignore"), "node_modules/")
+                self.assertEqual(after, before)
+                if prepare is bare_repo:
+                    log = _git(path / "node_modules" / "private.git", "log", "--format=%s", "main")
+                    self.assertEqual(log, "private history")
+                else:
+                    self.assertEqual((sealed / "data").read_text(encoding="utf-8"), "x\n")
+
+    def test_tracked_edits_hidden_from_git_status_hold_the_worktree(self):
+        """Edits `git status` and `git worktree remove` miss (stat-cache config, a same-size rewrite with restored
+        mtime inside the cached ctime's second, a clean filter) hold the worktree; bytes checkout recreates release."""
+        def rewrite(path: Path, data: str, *, backdate: bool = True) -> None:
+            f = path / "x.txt"
+            if backdate:  # a settled (non-racy) index entry whose ctime is cached right now
+                st = f.stat()
+                os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 5_000_000_000))
+                _git(path, "update-index", "--refresh")
+            st = f.stat()
+            f.write_text(data, encoding="utf-8")
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        def stat_cache(path: Path) -> str:
+            _git(path, "config", "core.trustctime", "false")
+            _git(path, "config", "core.checkStat", "minimal")
+            rewrite(path, "valuable\n")
+            self.assertEqual(_git(path, "status", "--porcelain"), "")
+            return "valuable\n"
+
+        def racy_ctime(path: Path) -> str:
+            rewrite(path, "valuable\n")
+            return "valuable\n"
+
+        def clean_filter(path: Path) -> str:
+            _git(path, "config", "filter.lower.clean", "tr A-Z a-z")
+            _commit(path, {".gitattributes": "x.txt filter=lower\n", "x.txt": "hello\n"}, "lower")
+            rewrite(path, "HELLO\n", backdate=False)
+            self.assertEqual(_git(path, "status", "--porcelain"), "")
+            return "HELLO\n"
+
+        def recreatable_checkout(path: Path) -> None:  # eol=crlf, an executable and a symlink release
+            (path / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (path / "run.sh").chmod(0o755)
+            (path / "link").symlink_to("x.txt")
+            _commit(path, {".gitattributes": "*.txt text eol=crlf\n", "x.txt": "a\nb\n"}, "crlf")
+            (path / "x.txt").unlink()
+            _git(path, "checkout", "--", "x.txt")
+            self.assertEqual((path / "x.txt").read_bytes(), b"a\r\nb\r\n")
+
+        for label, prepare in [("stat cache", stat_cache), ("racy ctime", racy_ctime),
+                               ("clean filter", clean_filter), ("recreatable checkout", recreatable_checkout)]:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, _ = self._fixture(home)
+                with _git_env():
+                    _commit(path, {"x.txt": "original\n"}, "original")
+                    kept = prepare(path)
+                    sha = _git(path, "rev-parse", "HEAD").strip()
+                    seed_local_verification("local/app", "feat/x", sha, "main")
+                out = self._land(sha)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                if kept is None:
+                    self.assertEqual(out["error"], None)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(self._branch(repo), "")
+                    continue
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                self.assertEqual((path / "x.txt").read_text(encoding="utf-8"), kept)
+                self.assertEqual(self._branch(repo), sha)
+
+    def test_many_recreatable_checkouts_release_unless_one_hides_an_edit(self):
+        """Every raw-vs-blob mismatch is re-checked against checkout bytes (more than one batch of 300 CRLF files):
+        a clean checkout releases, one edit hidden from `git status` anywhere in it holds."""
+        names = [f"f{i:03}.txt" for i in range(300)]
+
+        def stat_cache_edit(path: Path, name: str) -> bytes:  # same size, restored mtime, stat cache trusted
+            _git(path, "config", "core.trustctime", "false")
+            _git(path, "config", "core.checkStat", "minimal")
+            f = path / name
+            st = f.stat()
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 5_000_000_000))
+            _git(path, "update-index", "--refresh")
+            st = f.stat()
+            f.write_bytes(f"EDIT\r\n{name}\r\n".encode())
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return f.read_bytes()
+
+        for label, edited in [("clean", None), ("first batch edit", names[0]), ("last batch edit", names[-1])]:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, _ = self._fixture(home)
+                with _git_env():
+                    _commit(path, {".gitattributes": "*.txt text eol=crlf\n",
+                                   **{n: f"line\n{n}\n" for n in names}}, "crlf")
+                    for n in names:
+                        (path / n).unlink()
+                    _git(path, "checkout", "--", ".")
+                    self.assertEqual((path / names[0]).read_bytes(), b"line\r\nf000.txt\r\n")
+                    kept = stat_cache_edit(path, edited) if edited else None
+                    self.assertEqual(_git(path, "status", "--porcelain"), "")
+                    sha = _git(path, "rev-parse", "HEAD").strip()
+                    seed_local_verification("local/app", "feat/x", sha, "main")
+                out = self._land(sha)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                if kept is None:
+                    self.assertEqual(out["error"], None)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(self._branch(repo), "")
+                    continue
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                self.assertEqual((path / str(edited)).read_bytes(), kept)
+                self.assertEqual(self._branch(repo), sha)
+
+    def test_files_appearing_after_the_first_scan_hold_the_worktree(self):
+        from factonio.repos import worktrees
+
+        real_owners = worktrees._release_owners
+
+        def owners_then_write(holders: Any, *args: Any) -> Any:
+            (Path(holders[0]["path"]) / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            return real_owners(holders, *args)
+
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            with mock.patch.object(worktrees, "_release_owners", owners_then_write):
+                out = self._land(sha)
+            self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+            self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                            f"'{path.resolve()}' has uncommitted or untracked changes")
+            self.assertEqual((path / ".env").read_text(encoding="utf-8"), "SECRET=1\n")
+            self.assertEqual(self._branch(repo), sha)
+
+    def test_release_warning_joins_an_adapter_landing_problem(self):
+        with isolated_hermes_home() as home:
+            _repo, path, sha = self._fixture(home)
+            (path / "notes.txt").write_text("scratch\n", encoding="utf-8")
+            with mock.patch("factonio.adapters.forges.local._sync_checkout", return_value="sync failed"):
+                out = self._land(sha)
+            self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+            self.assertEqual(out["error"], f"landed, but sync failed; branch 'feat/x' was kept: worktree "
+                                            f"'{path.resolve()}' has uncommitted or untracked changes")
+
+    def test_keep_branch_never_touches_worktrees_and_titles_fall_back(self):
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            _build_run("local/app", "feat/x", "feat: multi\nline")
+            out = self._land(sha, delete_branch=False, method="merge")
+            self.assertEqual((out["ok"], out["merged"], out["error"]), (True, True, None), out)
+            self.assertTrue(path.is_dir())
+            self.assertEqual(self._branch(repo), sha)
+            self.assertEqual(_git(repo, "log", "-1", "--format=%s", "main").strip(), "Merge branch 'feat/x'")
+
+    def test_release_is_idempotent_and_fails_closed_on_wrong_head_or_unreadable_kanban(self):
+        from factonio.config.config import get_repo
+        from factonio.repos.worktrees import release_local_branch
+
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            entry = get_repo("local-app")
+            assert entry is not None
+            other = "c" * 40
+            with _git_env():
+                self.assertEqual(release_local_branch(entry, "feat/x", other),
+                                 f"branch 'feat/x' was kept: worktree '{path.resolve()}' is not at {other[:12]}")
+                bad_db = home / "kanban-dir"
+                bad_db.mkdir()
+                self.assertEqual(release_local_branch(entry, "feat/x", sha, kanban_db_path=bad_db),
+                                 f"branch 'feat/x' was kept: worktree '{path.resolve()}' ownership could not be "
+                                 "verified (Kanban unreadable)")
+                dangling = home / "dangling-kanban.db"
+                dangling.symlink_to(home / "nowhere.db")
+                with mock.patch("factonio.repos.worktrees._default_kanban_db_path", return_value=dangling):
+                    self.assertEqual(release_local_branch(entry, "feat/x", sha),
+                                     f"branch 'feat/x' was kept: worktree '{path.resolve()}' ownership could not "
+                                     "be verified (Kanban unreadable)")
+                self.assertTrue(path.is_dir())
+                _git(repo, "worktree", "remove", str(path))  # crash after removal, before branch deletion
+                self.assertIsNone(release_local_branch(entry, "feat/x", sha))
+                self.assertEqual(self._branch(repo), "")
+                self.assertIsNone(release_local_branch(entry, "feat/x", sha))  # already gone = deleted
+                _git(repo, "branch", "feat/x", "main")
+                moved = release_local_branch(entry, "feat/x", sha)
+            self.assertIn("branch 'feat/x' was kept: HEAD drift", moved or "")
+            self.assertEqual(self._branch(repo), _git(repo, "rev-parse", "main").strip())
+
+    def test_unreadable_mode_000_kanban_refuses_cleanly_through_the_cli(self):
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        if os.geteuid() == 0:
+            self.skipTest("root reads mode-000 files")
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            main = _git(repo, "rev-parse", "main").strip()
+            db = resolve_kanban_db_path()
+            db.chmod(0o000)
+            try:
+                with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
+                    code, out, err = _cli()("--json", "land-change", "local-app", "feat/x", "--expected-head-sha", sha,
+                                            "--workstream", "t-pub")
+            finally:
+                db.chmod(0o600)
+            self.assertNotIn("Traceback", out + err)
+            res = json.loads(out)
+            self.assertEqual((code, res["ok"], res["merged"], res["refused"]), (1, False, False, True), res)
+            self.assertEqual(res["error"], f"Not locally verified at {sha}: kanban.db unreadable: local verification "
+                                           "cannot be confirmed.")
+            self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, sha))
+            self.assertTrue(path.is_dir())
+
+    def test_changes_after_the_first_scan_are_re_read_live_before_removal(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+
+        def detach_and_commit(_repo: Path, path: Path, sha: str) -> str:
+            with _git_env():
+                _git(path, "checkout", "-q", "--detach")
+                _commit(path, {"new.txt": "new work\n"}, "detached work")
+            return f"is not at {sha[:12]}"
+
+        def commit_on_branch(_repo: Path, path: Path, sha: str) -> str:
+            with _git_env():
+                _commit(path, {"new.txt": "new work\n"}, "more work")
+            return f"is not at {sha[:12]}"
+
+        def lock(repo: Path, path: Path, _sha: str) -> str:
+            _git(repo, "worktree", "lock", "--reason", "busy", str(path))
+            return "is locked"
+
+        def bind_card(_repo: Path, path: Path, _sha: str) -> str:
+            with connect_closing() as conn:
+                card = kb.create_task(conn, title="[build] late", body="b", assignee="factonio", tenant="t-pub",
+                                      workspace_kind="dir", workspace_path=str(path))
+            return f"is the workspace of active card {card}"
+
+        def unreadable_kanban(_repo: Path, _path: Path, _sha: str) -> str:
+            resolve_kanban_db_path().chmod(0o000)
+            return "ownership could not be verified (Kanban unreadable)"
+
+        def bind_card_then_vanish_kanban(repo: Path, path: Path, sha: str) -> str:
+            bind_card(repo, path, sha)
+            db = resolve_kanban_db_path()
+            db.rename(db.with_name("kanban.saved"))
+            return "ownership could not be verified (Kanban unreadable)"
+
+        def hide_edit(_repo: Path, path: Path, _sha: str) -> str:
+            _git(path, "update-index", "--skip-worktree", "x.txt")
+            (path / "x.txt").write_text("valuable uncommitted local work\n", encoding="utf-8")
+            return "has uncommitted or untracked changes"
+
+        for change in (detach_and_commit, commit_on_branch, lock, bind_card, unreadable_kanban,
+                       bind_card_then_vanish_kanban, hide_edit):
+            if change is unreadable_kanban and os.geteuid() == 0:
+                continue
+            with self.subTest(change.__name__), isolated_hermes_home() as home:
+                self._assert_held_after_first_scan(home, change)
+
+    def _assert_held_after_first_scan(self, home: Path, change: Any) -> None:
+        """``change(repo, path, sha)`` runs once, right after the first porcelain snapshot and Kanban query, and
+        returns the hold reason the live pre-removal recheck must report (touching nothing)."""
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.repos import worktrees
+
+        real_owners = worktrees._release_owners
+        repo, path, sha = self._fixture(home)
+        seen: dict[str, Any] = {}
+
+        def owners_then_change(holders: Any, *args: Any) -> Any:
+            owners = real_owners(holders, *args)
+            if not seen:
+                seen["reason"] = change(repo, path, sha)
+                seen["files"] = self._snapshot(path)
+                seen["head"] = _git(path, "rev-parse", "HEAD").strip()
+            return owners
+
+        try:
+            with mock.patch.object(worktrees, "_release_owners", owners_then_change):
+                out = self._land(sha)
+        finally:
+            if resolve_kanban_db_path().exists():
+                resolve_kanban_db_path().chmod(0o600)
+        self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+        self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree '{path.resolve()}' "
+                                       f"{seen['reason']}")
+        self.assertEqual(self._snapshot(path), seen["files"])
+        self.assertEqual(_git(path, "rev-parse", "HEAD").strip(), seen["head"])
+        self.assertIn(str(path.resolve()), _git(repo, "worktree", "list", "--porcelain"))
+        self.assertNotEqual(self._branch(repo), "")
+
+    def test_replay_after_a_crash_before_branch_deletion_finishes_the_release(self):
+        from factonio.adapters.forges import local as local_forge
+        from factonio.foundation.ports import ForgeError
+        from tests._repo_fixtures import _trail_rows
+
+        for method, diverged, later_main_commit in (("squash", False, False), ("squash", True, True),
+                                                     ("merge", False, False), ("merge", True, False),
+                                                     ("rebase", False, False), ("rebase", True, True)):
+            with self.subTest(method=method, diverged=diverged), isolated_hermes_home() as home:
+                repo, path, sha = self._fixture(home)
+                if diverged:
+                    with _git_env():
+                        _commit(repo, {"main.txt": "main\n"}, "main moves on")
+                with mock.patch.object(local_forge, "_delete_branch", side_effect=ForgeError("interrupted")):
+                    first = self._land(sha, method=method)
+                self.assertEqual((first["ok"], first["merged"]), (True, True), first)
+                self.assertEqual(first["error"], "landed, but branch 'feat/x' was kept: interrupted")
+                self.assertFalse(path.exists())
+                self.assertEqual(self._branch(repo), sha)
+                if later_main_commit:
+                    with _git_env():
+                        _commit(repo, {"later.txt": "later\n"}, "later work on main")
+                main = _git(repo, "rev-parse", "main").strip()
+                again = self._land(sha, method=method)
+                self.assertEqual((again["ok"], again["merged"], again["refused"], again["error"]),
+                                 (True, True, False, None), again)
+                self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)  # no duplicate landing commit
+                self.assertEqual(self._branch(repo), "")
+                self.assertEqual([r["evidence"]["merged"] for r in _trail_rows("land_change")], [True, True])
+
+    def test_replay_still_refuses_a_moved_missing_or_conflicting_branch(self):
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            with _git_env():
+                _commit(repo, {"x.txt": "conflicting main\n"}, "main conflicts")
+            main = _git(repo, "rev-parse", "main").strip()
+            conflict = self._land(sha, method="squash")
+            self.assertEqual((conflict["ok"], conflict["merged"], conflict["refused"]), (False, False, True), conflict)
+            self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, sha))
+            self.assertTrue(path.is_dir())
+            with _git_env():
+                moved = _commit(path, {"y.txt": "y\n"}, "moved on")
+            drift = self._land(sha, method="squash")
+            self.assertEqual((drift["ok"], drift["merged"]), (False, False), drift)
+            self.assertIn("HEAD mismatch", drift["error"])
+            self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, moved))
+            _git(repo, "worktree", "remove", str(path))
+            _git(repo, "branch", "-D", "feat/x")
+            gone = self._land(sha, method="squash")
+            self.assertEqual((gone["ok"], gone["merged"]), (False, False), gone)
+            self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)
+
+    def test_build_title_lookup_validates_and_never_raises(self):
+        from factonio.foundation.store_kanban import query_local_build_title, resolve_kanban_db_path
+
+        with isolated_hermes_home() as home:
+            db = resolve_kanban_db_path()
+            self.assertIsNone(query_local_build_title(db, repo="local/app", branch="feat/x"))  # no board yet
+            cases = [
+                ("valid", "feat: ok", {}, "feat: ok"),
+                ("max length", "x" * 200, {}, "x" * 200),
+                ("too long", "x" * 201, {}, None),
+                ("blank", "   ", {}, None),
+                ("not a string", 42, {}, None),
+                ("control char", "feat:\x1b[31m red", {}, None),
+                ("line separator", "feat:\u2028two", {}, None),
+                ("barrier reference", "feat: read holdout/scenario.md", {}, None),
+                ("other repo", "feat: ok", {"repo": "local/other"}, None),
+                ("other phase", "feat: ok", {"phase": "verify"}, None),
+            ]
+            for label, title, over, want in cases:
+                with self.subTest(label):
+                    branch = f"feat/{label.replace(' ', '-')}"
+                    meta_repo = over.get("repo", "local/app")
+                    _build_run(meta_repo, branch, title, phase=over.get("phase", "build"))
+                    self.assertEqual(query_local_build_title(db, repo="local/app", branch=branch), want)
+            _build_run("local/app", "feat/x", "feat: exact x")
+            for _ in range(25):  # newer runs whose metadata contains "feat/x" must not displace the exact match
+                _build_run("local/app", "feat/x2", "feat: x2")
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute("UPDATE task_runs SET metadata = '{not json' WHERE id = (SELECT max(id) FROM task_runs)")
+            self.assertEqual(query_local_build_title(db, repo="local/app", branch="feat/x"), "feat: exact x")
+            self.assertIsNone(query_local_build_title(home / "missing.db", repo="local/app", branch="feat/valid"))
+            garbage = home / "garbage.db"
+            garbage.write_bytes(b"not a database")
+            self.assertIsNone(query_local_build_title(garbage, repo="local/app", branch="feat/valid"))
+            if os.geteuid() != 0:  # root reads mode-000 files
+                db.chmod(0o000)
+                try:
+                    self.assertIsNone(query_local_build_title(db, repo="local/app", branch="feat/x"))
+                finally:
+                    db.chmod(0o600)
