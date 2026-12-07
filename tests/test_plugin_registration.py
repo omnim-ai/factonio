@@ -1229,10 +1229,16 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         cells = brown[kotlin + 1:].split("\n", 1)[0].split(" | ")
         self.assertEqual(len(cells), 3, cells)
         self._assert_all_in(cells[1], ("coroutine scope leak", "`CancellationException`", "`!!`", "trust boundary",
-                                       "`when`", "sealed type", "`else`", "`data class` `copy()`", "`init` invariants"),
-                            "Kotlin real finding")
+                                       "`when`", "sealed type", "`else`", "`data class` `copy()`", "companion factory",
+                                       "private primary constructor", "`@ConsistentCopyVisibility`", "shallow `copy()`",
+                                       "mutable references", "`MutableList`"), "Kotlin real finding")
+        self.assertNotRegex(cells[1], r"`init`", "copy() reruns init; init invariants are not a real finding")
         self._assert_all_in(cells[2], ("extension functions", "top-level functions", "`object` singletons",
-                                       "scope functions", "nullable types instead of `Optional`"), "Kotlin false positive")
+                                       "scope functions", "nullable types instead of `Optional`",
+                                       "flagging `copy()` on a `data class` whose invariants are enforced in `init`",
+                                       "`init` reruns"), "Kotlin false positive")
+        self.assertNotRegex(" | ".join(cells), r"(?i)copy\(\)`?[^|;]*\b(bypass|skip)\w* `init`",
+                            "copy() bypasses init")
 
     def test_define_skill_documents_planned_units_within_budget(self):
         from factonio.evals.eval_skills import measure_skill_bloat
