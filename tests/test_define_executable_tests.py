@@ -570,6 +570,30 @@ class TestSkillContracts(unittest.TestCase):
         for gone in ("executable_holdout_count", "prose_holdout_count", "Executable boundary scripts"):
             self.assertNotIn(gone, ref)
 
+    def test_define_read_only_scenarios_and_scoped_acceptance_criteria(self):
+        text = self._read("skills/define/SKILL.md")
+        holdout = self._section(text, "### 3. Author Hidden Holdout Checks")
+        rule = holdout.split("**Read-only scenarios:**", 1)[1].split("\n", 1)[0]
+        for needle in ("never ask Behavior Check to create, edit or append source or test files",
+                       "nor call private / unexported / test-only helpers", "no external entrypoint",
+                       "drive existing test binaries or filters", "`--test-threads`", "permissions", "isolated fixtures"):
+            self.assertIn(needle, rule)
+        acceptance = self._section(text, "### 2b. Write `acceptance.md`")
+        self.assertIn("Scope test criteria to affected packages / test filters plus the Repository's Harness hooks, "
+                      "never a full-workspace failure-set comparison against base.", acceptance)
+        ref = self._read("skills/define/references/spec-and-modes-reference.md")
+        scenarios = ref.split("## Hidden scenario authoring (long form)", 1)[1].split("\n## ", 1)[0]
+        read_only = scenarios.split("- Read-only scenarios:", 1)[1].split("\n- ", 1)[0]
+        for needle in ("never ask Behavior Check to create, edit or append source or test files",
+                       "- Compliant: run `cargo test -p crate module::tests -- --test-threads=1` under `HOME=$(mktemp -d)`",
+                       "- Non-compliant: append a `#[test]` that calls a private helper"):
+            self.assertIn(needle, read_only)
+        scoped = ref.split("## `acceptance.md` (long form)", 1)[1].split("\n## ", 1)[0]
+        for needle in ("never a full-workspace failure-set comparison against base",
+                       "- Compliant: `go test ./pkg/locate/...` passes, plus every declared Harness hook passes.",
+                       "- Non-compliant: run `cargo test --workspace` on base and on the PR"):
+            self.assertIn(needle, scoped)
+
     def test_implement_commits_repro_verbatim(self):
         text = self._read("skills/build/SKILL.md")
         self.assertIn("repro/", self._section(text, "## Information Barrier"))
