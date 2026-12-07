@@ -306,6 +306,24 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         self.assertIn("`hermes factonio harness prove-red . --base trunk --cmd", section)
         self.assertIn("--base origin/<base>", render_impl_repro_section("/r/repro", ["/r/repro/a.py"], None))
 
+    def test_prove_red_base_ref_reaches_the_shell_as_one_literal_argument(self):
+        from factonio.orchestrator.contracts import repro_prove_red
+
+        stub = 'hermes() { printf "%s\\n" "$@"; }; '
+        for ref in ("release/$REVISION", "origin/release/$REVISION", "it's", 'a"b', "x;y", "a|b&c", "$(id)",
+                    "a>b", "r/${REVISION}", "glob*", "#hash", "main", "origin/main"):
+            for prefix in ("", "origin/"):
+                ref_in = ref if ref.startswith("origin/") else prefix + ref
+                with self.subTest(ref=ref_in), tempfile.TemporaryDirectory() as tmp:
+                    head = repro_prove_red(ref_in).split(" --cmd ", 1)[0]
+                    out = subprocess.run(["/bin/sh", "-c", stub + head], cwd=tmp, capture_output=True, text=True,
+                                         env={**os.environ, "REVISION": "different"}, check=True).stdout
+                    self.assertEqual(out.splitlines(), ["factonio", "harness", "prove-red", ".", "--base", ref_in])
+                    self.assertEqual(os.listdir(tmp), [])
+        for plain in ("main", "origin/main", "origin/release/1.x"):
+            self.assertIn(f" --base {plain} --cmd", repro_prove_red(plain))
+        self.assertIn(" --base 'release/$REVISION' --cmd", repro_prove_red("release/$REVISION"))
+
     def test_verification_contract_preflight_is_validate_only(self):
         from factonio.orchestrator import IMPL_PREFLIGHT_COMMANDS
         from factonio.orchestrator.contracts import render_impl_verification_contract

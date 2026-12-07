@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import unicodedata
 from pathlib import Path
@@ -302,11 +303,13 @@ REPRO_BASE_PLACEHOLDER = "origin/<base>"
 
 
 def repro_prove_red(base_ref: Any) -> str:
-    """Pure: the `prove-red` command against ``base_ref``; an unsafe ref (`contract_token`, whitespace or a leading
-    ``-``) renders the literal ``origin/<base>`` placeholder instead."""
+    """Pure: the `prove-red` command against ``base_ref`` shell-quoted as one literal argument; an unsafe ref
+    (`contract_token`, whitespace or a leading ``-``) renders the literal ``origin/<base>`` placeholder instead."""
     token = contract_token(base_ref)
-    safe = token is not None and not token.startswith("-") and not any(ch.isspace() for ch in token)
-    base = token if safe else REPRO_BASE_PLACEHOLDER
+    if token is None or token.startswith("-") or any(ch.isspace() for ch in token):
+        base = REPRO_BASE_PLACEHOLDER
+    else:
+        base = shlex.quote(token)
     return f'hermes factonio harness prove-red . --base {base} --cmd "<test command>" --test-file <test path> --json'
 
 
