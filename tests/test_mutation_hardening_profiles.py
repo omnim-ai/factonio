@@ -160,15 +160,18 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
                           "spotless": "mvn -B spotless:check", "konsist": "mvn -B test", "archunit": "mvn -B test",
                           "kotest-property": "mvn -B test", "pitest": "mvn -B org.pitest:pitest-maven:mutationCoverage",
                           "checkstyle": "mvn -B checkstyle:check", "spotbugs": "mvn -B spotbugs:check",
-                          "jqwik": "mvn -B test", "ktlint": "ktlint"})
+                          "jqwik": "mvn -B test", "ktlint": "ktlint", "ktlint-gradle": None})
         self.assertTrue(all(not e["installed"] for e in maven.values()))
+        self.assertTrue(maven["ktlint-gradle"]["configured"])
         mvn = self._jvm_caps({"pom.xml", "gradlew"}, "pitest", key="pom_xml", which=lambda b: f"/bin/{b}")
         self.assertEqual((mvn["pitest"]["installed"], mvn["spotless"]["installed"]), (True, True))
         self.assertNotIn("ktlint-gradle", mvn)
         self.assertEqual(self._jvm_caps({"pom.xml"}, "org.jlleitschuh.gradle.ktlint", key="gradle_build")
                          ["ktlint-gradle"]["command"], None)
-        self.assertNotIn("ktlint-gradle", self._jvm_caps({"build.gradle"}, "org.jlleitschuh.gradle.ktlint",
-                                                         key="pom_xml"))
+        pom_only = self._jvm_caps({"pom.xml"}, "org.jlleitschuh.gradle.ktlint", key="pom_xml")["ktlint-gradle"]
+        self.assertEqual((pom_only["configured"], pom_only["command"]), (True, None))
+        self.assertEqual(self._jvm_caps({"build.gradle"}, "org.jlleitschuh.gradle.ktlint", key="pom_xml")
+                         ["ktlint-gradle"]["command"], "gradle ktlintCheck")
 
     def test_jvm_capabilities_from_catalog_and_config_files(self) -> None:
         catalog = 'detekt = { id = "io.gitlab.arturbosch.detekt" }\nkp = "io.kotest:kotest-property:5"\n'

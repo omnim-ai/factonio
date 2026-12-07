@@ -192,7 +192,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    "detekt --report sarif:build/reports/detekt/detekt.sarif", ("detekt.yml", "config/detekt/detekt.yml"),
                    probe=_mentions(_JVM_BUILD, "detekt"), gradle_task="detekt"),
     CapabilitySpec("code_health_tools", "ktlint-gradle", "jvm",
-                   probe=_mentions(("gradle_build", "gradle_catalog"), "org.jlleitschuh.gradle.ktlint"),
+                   probe=_mentions(_JVM_BUILD, "org.jlleitschuh.gradle.ktlint"),
                    gradle_task="ktlintCheck"),
     CapabilitySpec("code_health_tools", "spotless", "jvm", "mvn", f"{_MAVEN} spotless:check",
                    probe=_mentions(_JVM_BUILD, "spotless"), gradle_task="spotlessCheck"),
