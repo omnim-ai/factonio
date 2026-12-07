@@ -8,7 +8,7 @@ import re
 import shutil
 import stat
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Collection, Iterator, Mapping, Optional, Sequence, Union
 
 from ...foundation.ports import EnvCommandResult, EnvRunner, EnvRunnerConfig, EnvRunnerError
 
@@ -121,6 +121,24 @@ def validate_command(command: Any) -> Union[str, list[str]]:
     elif isinstance(command, Sequence) and command and all(isinstance(a, str) and "\0" not in a for a in command):
         return list(command)
     raise ValueError("command must be a non-empty string or a non-empty list of strings without NUL bytes")
+
+
+ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+
+def without_env(env: Mapping[str, str], unset_env: Collection[str]) -> dict[str, str]:
+    return {k: v for k, v in env.items() if k not in unset_env}
+
+
+def unset_env_argv(argv: list[str], unset_env: Collection[str]) -> list[str]:
+    """``argv`` behind ``env -u NAME... --`` (sorted, de-duplicated), so each name is unset even where the runtime
+    itself sets it (image ``ENV``, ``containerEnv``, mise ``[env]``) and never set to an empty string; ``argv`` as is
+    when ``unset_env`` is empty. `ValueError` on anything but a plain environment variable name."""
+    if not unset_env:
+        return argv
+    if any(not isinstance(name, str) or ENV_NAME_RE.fullmatch(name) is None for name in unset_env):
+        raise ValueError("unset_env must hold only environment variable names")
+    return ["env", *(arg for name in sorted(set(unset_env)) for arg in ("-u", name)), "--", *argv]
 
 
 def result_from_dict(raw: Mapping[str, Any], command: Any) -> EnvCommandResult:

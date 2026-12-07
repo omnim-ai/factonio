@@ -105,9 +105,9 @@ def run_read_only_probe(root: Path, command: str, watch: list[str], is_git: bool
     name unset) between host-side snapshots; a query must succeed, change nothing and answer identically."""
     env = without_opt_outs(minimal_subprocess_env({**(cache_vars or {}), "PYTHONDONTWRITEBYTECODE": "1"}), opt_outs)
     s0 = snapshot_probe_state(root, watch, is_git)
-    r1 = session_command(session, command, root, timeout, env)
+    r1 = session_command(session, command, root, timeout, env, opt_outs)
     s1 = snapshot_probe_state(root, watch, is_git)
-    r2 = session_command(session, command, root, timeout, env)
+    r2 = session_command(session, command, root, timeout, env, opt_outs)
     s2 = snapshot_probe_state(root, watch, is_git)
     reasons = [f"{label} {'timed out' if r['timed_out'] else 'exited ' + str(r['exit_code'])}"
                for label, r in (("run 1", r1), ("run 2", r2)) if not r["ok"]]

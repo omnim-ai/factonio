@@ -524,3 +524,103 @@ class TestCacheEnvNullOptOut(unittest.TestCase):
         with self.assertRaises(ValueError):
             hr.effective_cache_env_opt_outs({"schema_version": 3, "cache_env": {"GOCACHE": 0}})
         self.assertEqual(hr.without_opt_outs({"A": "1", "B": "2"}, {"B", "C"}), {"A": "1"})
+
+
+_CONTAINER_CLI = """#!{python}
+import json, os, sys
+args = sys.argv[1:]
+if args[0] == "up":
+    root = args[args.index("--workspace-folder") + 1]
+    print(json.dumps({{"outcome": "success", "containerId": "c0ffee", "remoteWorkspaceFolder": root}}))
+    sys.exit(0)
+env, i = {{"PATH": os.environ["PATH"], **{image}}}, 1
+while args[i].startswith("--"):
+    if args[i] == "--remote-env":
+        key, _, value = args[i + 1].partition("=")
+        env[key] = value
+    i += 2
+os.execvpe(args[i], args[i:], env)
+"""
+
+
+class TestCacheEnvNullOptOutInContainer(unittest.TestCase):
+    """A ``null`` ``cache_env`` name is unset inside a Dev Container even when its image ``ENV`` / ``containerEnv``
+    sets it: an emulated ``devcontainer exec`` (the image environment plus every ``--remote-env``) runs the real
+    `DevcontainerEnvSession` argv for setup, hooks and read-only probes."""
+
+    IMAGE = {"CARGO_TARGET_DIR": "/image/target", "KEEP_DIR": "/image/keep"}
+
+    def _session(self, root: Path, workspace: str = "/workspaces/repo") -> Any:
+        from factonio.adapters.runners.devcontainer import DevcontainerEnvSession, _Container
+
+        return DevcontainerEnvSession(_Container("devcontainer", "docker", root, root / "dc.json", "0" * 16), workspace)
+
+    def test_argv_unsets_each_name_right_before_the_command_and_never_forwards_it(self) -> None:
+        from factonio.adapters.runners.devcontainer import CD_AND_EXEC
+        from factonio.adapters.runners.mise import MiseEnvSession
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp))
+            (root / "sub").mkdir()
+            session = self._session(root)
+            env = {"CARGO_TARGET_DIR": "/tmp/factonio-cache-ab/t", "CI": "1"}
+            unset = ("CARGO_TARGET_DIR", "B_DIR", "CARGO_TARGET_DIR")
+            argv = session.argv(["make", "test"], root, env, unset_env=unset)
+            self.assertEqual(argv[-8:], ["env", "-u", "B_DIR", "-u", "CARGO_TARGET_DIR", "--", "make", "test"])
+            self.assertEqual([a for a in argv if a.startswith("CARGO_TARGET_DIR=")], [])  # never `--remote-env KEY=...`
+            self.assertIn("CI=1", argv)
+            self.assertEqual(session.argv("make", root / "sub", env, unset_env=["B_DIR"])[-12:],
+                             ["sh", "-c", CD_AND_EXEC, "_", "/workspaces/repo/sub", "env", "-u", "B_DIR", "--",
+                              "sh", "-c", "make"])
+            plain = session.argv(["make", "test"], root, env)
+            self.assertEqual((plain[-2:], "env" in plain, "CARGO_TARGET_DIR=/tmp/factonio-cache-ab/t" in plain),
+                             (["make", "test"], False, True))
+            for bad in (["A=B"], [""], ["-u"], [1], ["A B"]):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    session.argv(["make"], root, env, unset_env=bad)
+        self.assertEqual(MiseEnvSession("mise", ("python@3",), {}).argv("x", unset_env={"B_DIR"}),
+                         ["mise", "exec", "python@3", "--", "env", "-u", "B_DIR", "--", "sh", "-c", "x"])
+
+    def test_host_session_leaves_unset_names_out_of_the_child_environment(self) -> None:
+        from factonio.adapters.runners.host import HostEnvSession
+
+        res = HostEnvSession().run(["sh", "-c", 'printf "%s:%s" "${B_DIR+x}" "$C_DIR"'], cwd=Path.cwd(), timeout=30,
+                                   env={"PATH": os.environ["PATH"], "B_DIR": "1", "C_DIR": "2"}, unset_env=("B_DIR",))
+        self.assertEqual(res.stdout, ":2")
+
+    def test_setup_hooks_and_probes_in_a_devcontainer_see_opted_out_image_values_unset(self) -> None:
+        from factonio.harness import check_harness
+
+        before = set(Path("/tmp").glob("factonio-cache-*"))
+        self.addCleanup(lambda: [shutil.rmtree(p, ignore_errors=True)
+                                 for p in set(Path("/tmp").glob("factonio-cache-*")) - before])
+        with isolated_hermes_home() as home:
+            bindir, out = home / "bin", home / "seen.txt"
+            bindir.mkdir()
+            for tool, text in (("devcontainer", _CONTAINER_CLI.format(python=sys.executable, image=self.IMAGE)),
+                               ("docker", "#!/bin/sh\nexit 0\n")):
+                (bindir / tool).write_text(text, encoding="utf-8")
+                (bindir / tool).chmod(0o700)
+
+            def show(where: str) -> str:
+                return f'printf "{where}:%s:%s\\n" "${{CARGO_TARGET_DIR+x}}" "$KEEP_DIR" >> {shlex.quote(str(out))}'
+
+            repo = _harnessed_repo(home)
+            (repo / ".devcontainer").mkdir()
+            (repo / ".devcontainer" / "devcontainer.json").write_text('{"image": "x"}\n', encoding="utf-8")
+            data = _load(repo)
+            override = ["env", "CARGO_TARGET_DIR=/override", "sh", "-c",
+                        f'printf "override:%s\\n" "$CARGO_TARGET_DIR" >> {shlex.quote(str(out))}']
+            data["hooks"] = [{"name": "env", "kind": "custom", "optional": False, "command": ["sh", "-c", show("hook")]},
+                             {"name": "override", "kind": "custom", "optional": False, "command": override}]
+            data["feature_map"][2].update(read_only=True, commands=[show("probe")])
+            _save(repo, {**data, "setup_steps": [{"cwd": ".", "argv": ["sh", "-c", show("setup")]}],
+                         "runtime": {"runner": "devcontainer"}, "cache_env": {"CARGO_TARGET_DIR": None}})
+            _commit_all(repo, "devcontainer cache_env opt-out")
+            approve_test_repo(repo)
+            with mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}"}):
+                chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
+            seen = sorted(out.read_text(encoding="utf-8").splitlines())
+        self.assertTrue(chk["ok"], chk["errors"])
+        self.assertEqual(seen, sorted(["setup::/image/keep", "hook::/image/keep", "probe::/image/keep",
+                                       "probe::/image/keep", "override:/override"]))

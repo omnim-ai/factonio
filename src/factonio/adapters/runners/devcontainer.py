@@ -11,27 +11,29 @@ import re
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Collection, Iterator, Mapping, Optional, Sequence, Union
 
 from ...foundation.git_cli import minimal_subprocess_env, run_command, run_process_captured
 from ...foundation.ports import EnvCommandResult, EnvRunnerConfig, EnvRunnerError, EnvSession
 from ...foundation.validators import validate_cache_env_key, validate_container_abs_path, validate_runner_rel_path
 from .common import (
+    ENV_NAME_RE,
     read_confined_file,
     real_root,
     require_runner_mapping,
     result_from_dict,
     revalidate,
     strip_jsonc,
+    unset_env_argv,
     validate_command,
     which_binary,
+    without_env,
 )
 
 DEFAULT_CONFIG_PATH = ".devcontainer/devcontainer.json"
 UP_TIMEOUT_S = 1800
 TEARDOWN_TIMEOUT_S = 120
 CD_AND_EXEC = 'cd "$1" && shift && exec "$@"'
-_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _CACHE_ROOT_RE = re.compile(r"factonio-cache-[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _KEYS = frozenset({"runner", "config_path", "workspace_folder"})
@@ -78,7 +80,7 @@ def _is_container_cache_path(value: str) -> bool:
 
 
 def _forwardable(key: str, value: str) -> bool:
-    if _ENV_NAME_RE.fullmatch(key) is None or _CONTROL_RE.search(value):
+    if ENV_NAME_RE.fullmatch(key) is None or _CONTROL_RE.search(value):
         return False
     control = key in _FORWARD_NAMES or key.startswith("FACTONIO_")
     if value.startswith("/"):
@@ -146,20 +148,25 @@ class DevcontainerEnvSession:
             raise EnvRunnerError("devcontainer commands must run inside the repository checkout") from None
         return self.workspace if rel == "." else posixpath.join(self.workspace, rel)
 
-    def argv(self, command: Union[str, list[str]], cwd: Path, env: Mapping[str, str]) -> list[str]:
-        inner = ["sh", "-c", command] if isinstance(command, str) else command
+    def argv(self, command: Union[str, list[str]], cwd: Path, env: Mapping[str, str], *,
+             unset_env: Collection[str] = ()) -> list[str]:
+        """The host ``devcontainer exec`` argv; each ``unset_env`` name is unset (`unset_env_argv`) right before
+        ``command`` runs, so a ``containerEnv`` or image ``ENV`` value never reaches it."""
+        inner = unset_env_argv(["sh", "-c", command] if isinstance(command, str) else command, unset_env)
         target = self.container_cwd(cwd)
         if target != self.workspace or self.cd_root:
             inner = ["sh", "-c", CD_AND_EXEC, "_", target, *inner]
-        remote_env = [arg for k, v in container_env(env).items() for arg in ("--remote-env", f"{k}={v}")]
+        remote_env = [arg for k, v in container_env(without_env(env, unset_env)).items()
+                      for arg in ("--remote-env", f"{k}={v}")]
         return [self.container.cli, "exec", *self.container.target_args(), *remote_env, *inner]
 
     def run(
         self, command: Union[str, Sequence[str]], *, cwd: Path, timeout: Union[int, float],
-        env: Optional[Mapping[str, str]] = None,
+        env: Optional[Mapping[str, str]] = None, unset_env: Collection[str] = (),
     ) -> EnvCommandResult:
         """Run ``command`` inside the session container (``shell=False`` on the host)."""
-        argv = self.argv(validate_command(command), cwd, minimal_subprocess_env() if env is None else env)
+        argv = self.argv(validate_command(command), cwd, minimal_subprocess_env() if env is None else env,
+                         unset_env=unset_env)
         raw = run_process_captured(argv, self.container.root, timeout, _engine_env())
         return result_from_dict(raw, command)
 

@@ -1031,13 +1031,14 @@ def runner_session_scope(repo_root: Path, manifest: Any, session: Optional[EnvSe
 
 
 def session_command(session: Optional[EnvSession], command: Any, cwd: Path, timeout: int | float,
-                    env: Optional[dict[str, str]] = None) -> dict[str, Any]:
-    """The Harness command-result dict of ``command`` run in ``session``. ``host`` (and no session) runs through the
-    patchable `_run_command` seam (`run_command_default`: the same `git_cli.run_process_captured` the host session
-    uses); every other runner through its `EnvSession.run`."""
+                    env: Optional[dict[str, str]] = None, unset_env: Collection[str] = ()) -> dict[str, Any]:
+    """The Harness command-result dict of ``command`` run in ``session`` with every ``unset_env`` name unset.
+    ``host`` (and no session) runs through the patchable `_run_command` seam (`run_command_default`: the same
+    `git_cli.run_process_captured` the host session uses) with exactly ``env``, which must leave those names out;
+    every other runner through its `EnvSession.run`, which also unsets them inside the runtime."""
     if session is None or session.runner_id == "host":
         return facade()._run_command(*((command, cwd, timeout) if env is None else (command, cwd, timeout, env)))
-    return session.run(command, cwd=cwd, timeout=timeout, env=env).to_dict()
+    return session.run(command, cwd=cwd, timeout=timeout, env=env, unset_env=unset_env).to_dict()
 
 
 def is_container_session(session: Optional[EnvSession]) -> bool:
@@ -1443,7 +1444,7 @@ def execution_approval_kwargs(manifest: Any, steps: Sequence[Mapping[str, Any]])
 
 
 def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float, env: dict[str, str],
-                session: Optional[EnvSession]) -> tuple[dict[str, Any], Optional[str]]:
+                session: Optional[EnvSession], opt_outs: Collection[str]) -> tuple[dict[str, Any], Optional[str]]:
     """``(command result, precondition error)`` of one setup step; nothing runs when the wall budget is spent or
     its ``cwd`` is not a real directory below ``root``."""
     skipped = {"exit_code": None, "ok": False, "timed_out": remaining <= 0, "stdout": "", "stderr": ""}
@@ -1451,7 +1452,7 @@ def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float,
         return skipped, f"setup_steps[{idx}] did not start: the setup_timeout budget is exhausted"
     if not is_real_dir_under(root, step["cwd"]):
         return skipped, f"setup_steps[{idx}].cwd is not a real directory in the checkout (missing or a symlink)"
-    return session_command(session, list(step["argv"]), root / step["cwd"], remaining, env), None
+    return session_command(session, list(step["argv"]), root / step["cwd"], remaining, env, opt_outs), None
 
 
 def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float, *,
@@ -1551,7 +1552,7 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
             env = without_opt_outs(minimal_subprocess_env({**SETUP_ENV_DEFAULTS,
                                                            **cache_env_vars(runner_session, cache_env, cache_root, root)}),
                                    opt_outs)
-            failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session)
+            failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session, opt_outs)
         except EnvRunnerError as exc:  # the session broke once setup started: a failed (never skipped) setup
             failed = (None, {"exit_code": None, "timed_out": False}, f"the runtime session failed: {exc}")
         except ValueError as exc:  # e.g. a persistent cache entry symlinked out of the root: nothing ran
@@ -1565,13 +1566,13 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
 
 
 def _failed_setup_step(root: Path, steps: Sequence[Mapping[str, Any]], budget: tuple[float, int | float],
-                       env: dict[str, str], session: Optional[EnvSession]
+                       env: dict[str, str], session: Optional[EnvSession], opt_outs: Collection[str]
                        ) -> Optional[tuple[Optional[int], dict[str, Any], Optional[str]]]:
     """``(index, command result, precondition error)`` of the first failed step, run in order within ``budget``
     (``(started, timeout)``), else ``None``."""
     started, timeout = budget
     for idx, step in enumerate(steps):
-        res, error = _setup_step(root, idx, step, timeout - (time.monotonic() - started), env, session)
+        res, error = _setup_step(root, idx, step, timeout - (time.monotonic() - started), env, session, opt_outs)
         if error is not None or res["ok"] is not True:
             return idx, res, error
     return None
@@ -1593,7 +1594,7 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                     "stderr": f"hook did not run: {exc}"}
         scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
         env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref), scratch), **cache_vars}, opt_outs)
-        return session_command(session, hook["command"], root, hook_timeout, env)
+        return session_command(session, hook["command"], root, hook_timeout, env, opt_outs)
 
 
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
