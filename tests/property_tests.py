@@ -550,6 +550,25 @@ class TestWorkspaceDetectionProperties(unittest.TestCase):
         self.assertLessEqual(len(includes) + len(excludes), harness_profiles.MAX_WORKSPACE_PATTERNS)
 
     @BOUNDED
+    @given(text=st.text(alphabet="include()'\":/*$\\., \t\nab", max_size=80))
+    def test_gradle_settings_includes_are_always_safe_literals(self, text: str) -> None:
+        paths = harness_profiles.parse_gradle_settings_includes(text)
+        for path in paths:
+            self._assert_safe(path, literal=True)
+            self.assertFalse(set(path) & set("$:'\" \t"))
+        self.assertEqual(paths, sorted(set(paths), key=paths.index))
+        self.assertEqual(paths, harness_profiles.parse_gradle_settings_includes(text))
+
+    @BOUNDED
+    @given(modules=st.lists(st.lists(st.text(alphabet="abz09_-", min_size=1, max_size=4), min_size=1, max_size=3),
+                            max_size=6), groovy=st.booleans(), quote=st.sampled_from(["'", '"']))
+    def test_gradle_literal_includes_round_trip(self, modules: list[list[str]], groovy: bool, quote: str) -> None:
+        args = [f"{quote}:{':'.join(parts)}{quote}" for parts in modules]
+        text = f"include {', '.join(args)}\n" if groovy else "include(\n" + ",\n".join(args) + "\n)\n"
+        expected = list(dict.fromkeys("/".join(parts) for parts in modules))
+        self.assertEqual(harness_profiles.parse_gradle_settings_includes(text), expected)
+
+    @BOUNDED
     @given(dirs=st.lists(REL_PATH, max_size=10), patterns=st.lists(st.sampled_from(
         ["*", "**", "a*/**", "b?/*", "**/c*", "abc", "a/**/b"]), max_size=3))
     def test_discovered_packages_are_sorted_backed_and_excluded(self, dirs: list[str], patterns: list[str]) -> None:

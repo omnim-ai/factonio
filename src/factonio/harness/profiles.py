@@ -615,6 +615,86 @@ def parse_go_work_uses(text: Any) -> list[str]:
     return _clean_patterns(paths, literal=True)
 
 
+def _strip_gradle_comments(text: str) -> str:
+    """``text`` without ``/* */`` blocks (keeping their newlines) and ``//`` comments outside quotes; an
+    unterminated block drops the rest."""
+    out: list[str] = []
+    quote, index = "", 0
+    while index < len(text):
+        ch = text[index]
+        if not quote and text.startswith(("/*", "//"), index):
+            end = text.find("*/" if ch + text[index + 1] == "/*" else "\n", index + 2)
+            if end == -1:
+                break
+            out.append("\n" * text.count("\n", index, end))
+            index = end + (2 if text[end] == "*" else 0)
+            continue
+        if quote:
+            quote = "" if ch in (quote, "\n") else quote
+        elif ch in "'\"":
+            quote = ch
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _gradle_args(text: str, start: int, paren: bool) -> tuple[list[str], int]:
+    """Comma-split arguments from ``start`` (outside quotes) and the index where they end: the matching ``)``
+    when ``paren`` (``([], -1)`` when unclosed), else the end of the first line not ending in ``,``."""
+    tokens: list[str] = []
+    quote, depth, begin, line = "", 1, start, start
+    for index in range(start, len(text)):
+        ch = text[index]
+        if ch == "\n" and not paren:
+            if not text[line:index].rstrip().endswith(","):
+                return tokens + [text[begin:index]], index
+            quote, line = "", index + 1
+        elif quote:
+            quote = "" if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "," and depth == 1:
+            tokens.append(text[begin:index])
+            begin = index + 1
+        elif paren and ch in "()":
+            depth += 1 if ch == "(" else -1
+            if not depth:
+                return tokens + [text[begin:index]], index
+    return ([], -1) if paren else (tokens + [text[begin:]], len(text))
+
+
+def _gradle_module_dir(token: str) -> Optional[str]:
+    """``a/b`` for a plain ``':a:b'`` / ``\":a:b\"`` literal, else None (templates, escapes, empty or traversal
+    segments, separators, whitespace); glob characters are left to the literal `_clean_patterns`."""
+    value = token.strip()
+    if value[:1] not in ("'", '"') or value[-1] != value[0]:
+        return None
+    name = value[1:-1].removeprefix(":")
+    if any(ch in "$\\'\"/" or ch.isspace() for ch in name):
+        return None
+    parts = name.split(":")
+    return None if any(p in ("", ".", "..") for p in parts) else "/".join(parts)
+
+
+_GRADLE_INCLUDE_RE = re.compile(r"^[ \t]*include(?:[ \t]*(\()|[ \t]+)", re.MULTILINE)
+
+
+def parse_gradle_settings_includes(text: Any) -> list[str]:
+    """Module directories of literal ``include(...)`` / Groovy ``include ...`` calls in ``settings.gradle(.kts)``
+    (bounded lines; ``:a:b`` -> ``a/b``). Non-literal arguments are dropped; an unclosed ``include(`` and
+    everything after it yields nothing."""
+    lines = text.splitlines()[:MAX_WORKSPACE_LINES] if isinstance(text, str) else []
+    clean = _strip_gradle_comments("\n".join(lines))
+    paths: list[Optional[str]] = []
+    pos = 0
+    while (match := _GRADLE_INCLUDE_RE.search(clean, pos)) is not None:
+        tokens, pos = _gradle_args(clean, match.end(), match.group(1) is not None)
+        if pos == -1:
+            break
+        paths += [_gradle_module_dir(token) for token in tokens]
+    return _clean_patterns(paths, literal=True)
+
+
 def _glob_match(parts: list[str], pattern: list[str]) -> bool:
     """Segment-wise glob (``**`` = zero or more segments) as a set-of-positions scan: no backtracking."""
     reach = {0}
@@ -656,7 +736,9 @@ MAX_POLYGLOT_DIRS = 50
 LOCKFILES: frozenset[str] = frozenset({
     *(name for name, _ in NODE_LOCKFILES), *(name for name, _ in PYTHON_SETUP_LOCKFILES if name != "Pipfile"),
     "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock", "mix.lock", "packages.lock.json",
+    "gradle.lockfile",
 })
+_GRADLE_SETTINGS: frozenset[str] = frozenset({"settings.gradle", "settings.gradle.kts"})
 _SAFE_SHELL_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
 _Commands = dict[str, list[str]]
 
@@ -789,7 +871,9 @@ def _dir_names(file_set: Iterable[str], directory: str) -> set[str]:
 def _subdir_entry(directory: str, names: set[str], root_stacks: set[str],
                   manifests: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     stacks = [p for p in stack_packs() if p.id != "generic" and matched_manifests(p, names)]
-    if not stacks or not ({p.id for p in stacks} - root_stacks or names & LOCKFILES):
+    # A Gradle module's `gradle.lockfile` belongs to the root build unless the directory is its own build.
+    locks = names & LOCKFILES if names & _GRADLE_SETTINGS else names & LOCKFILES - {"gradle.lockfile"}
+    if not stacks or not ({p.id for p in stacks} - root_stacks or locks):
         return None
     docs = {name: manifests.get(f"{directory}/{name}") for name in STACK_DOC_NAMES}
     scoped: _Commands = {kind: [] for kind in COMMAND_KINDS}
