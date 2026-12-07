@@ -2046,8 +2046,8 @@ class TestSeamsResolveAtCallTime(unittest.TestCase):
         sha = "a" * 40
         with mock.patch.object(harness, "_git_ro", return_value=_completed(sha)) as probe:
             self.assertEqual(runtime.head_commit(Path("/nonexistent")), sha)
-            self.assertEqual(read_only_probes.read_only_probe_files(Path("/nonexistent"), True), ([sha], False))
-        self.assertEqual(probe.call_count, 2)
+            self.assertIsNone(read_only_probes.snapshot_probe_state(Path("/nonexistent"), [], True)["git_status"])
+        self.assertEqual(probe.call_count, 2 + len(read_only_probes._GIT_STATE_PROBES) + 1)
 
     def test_run_command_seam_reaches_run_doctor(self):
         from factonio import harness

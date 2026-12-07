@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -575,7 +576,7 @@ class TestFixRound2Regressions(unittest.TestCase):
     """Panel vp_6a811fdb2f: read-only probe inventory truncation, full `.factonio/` rollback on failed `init --prove`, and
     `formal_spec` freshness of covered files hidden by `assume-unchanged` / `skip-worktree`."""
 
-    def test_read_only_probe_fails_closed_when_repo_inventory_is_truncated(self):
+    def test_read_only_probe_hashes_dirty_files_past_4000_tracked_files(self):
         from factonio import harness
 
         with isolated_hermes_home() as home:
@@ -585,13 +586,13 @@ class TestFixRound2Regressions(unittest.TestCase):
             _write(repo, "z-target.txt", "orig\n")
             _commit_all(repo, "many files")
             (repo / "z-target.txt").write_text("dirty\n", encoding="utf-8")
-            snap = harness._snapshot_probe_state(repo, [], True)
-            self.assertTrue(snap["inventory_truncated"])
-            self.assertNotIn("z-target.txt", snap["files"])
+            snap = harness._snapshot_probe_state(repo, [], True, racy_since=int(time.time()) + 2)  # none racy
+            self.assertIsNone(snap["inventory_error"])
+            self.assertEqual((list(snap["files"]), snap["watched"]), (["z-target.txt"], {}))
             res = harness.run_read_only_probes(repo)
             self.assertFalse(res["ok"])
-            self.assertEqual(res["results"][0]["state_changes"], {"run_1": [], "run_2": []})
-            self.assertTrue(any("repository inventory exceeded 4000 files" in e for e in res["errors"]), res["errors"])
+            self.assertEqual(res["results"][0]["state_changes"]["run_1"], ["z-target.txt"])
+            self.assertFalse(any("4000" in e for e in res["errors"]), res["errors"])
             chk = harness.check_harness(str(repo), run_read_only_probes=True)
             self.assertFalse(chk["valid"])
 
@@ -729,7 +730,7 @@ class TestFixRound3Regressions(unittest.TestCase):
             (root / "vendor").mkdir(parents=True)
             (root / "vendor" / "pkg.py").write_text("x\n", encoding="utf-8")
             os.symlink("missing", root / "dangling")
-            files, truncated = harness._read_only_probe_files(root, False)
+            files, truncated = harness._read_only_probe_files(root)
             self.assertEqual((files, truncated), (["dangling", "vendor", "vendor/pkg.py"], False))
 
     def _proof_repo(self, home: Path) -> tuple[Path, dict[str, Any]]:
@@ -1030,10 +1031,10 @@ class TestFixRound6Regressions(unittest.TestCase):
             root = home / "plain"
             (root / "locked").mkdir(parents=True)
             (root / "locked" / "f.txt").write_text("x\n", encoding="utf-8")
-            self.assertEqual(harness._read_only_probe_files(root, False)[1], False)
+            self.assertEqual(harness._read_only_probe_files(root)[1], False)
             os.chmod(root / "locked", 0)
             try:
-                self.assertEqual(harness._read_only_probe_files(root, False)[1], True)
+                self.assertEqual(harness._read_only_probe_files(root)[1], True)
             finally:
                 os.chmod(root / "locked", 0o700)
 
