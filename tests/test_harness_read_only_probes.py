@@ -36,11 +36,13 @@ def _bulk(root: Path, count: int) -> None:
         (root / f"a/f{i:05d}.txt").write_text("", encoding="utf-8")
 
 
-def _probe_repo(home: Path, commands: list[str], *, git: bool = True, bulk: int = 0, lax: bool = False) -> Path:
+def _probe_repo(home: Path, commands: list[str], *, git: bool = True, bulk: int = 0, lax: bool = False,
+                attributes: str = "") -> Path:
     """A harnessed repo whose `read_only: true` feature runs ``commands`` (watching ignored ``watched/**``), with
     ``bulk`` committed filler files and, in git, every pre-existing state class: a clean tracked file, a tracked
     symlink, an already-modified file, an untracked file, an ``assume-unchanged`` and a ``skip-worktree`` file and a
-    second branch ``side``. ``lax`` sets the stat-trusting git config a probe snapshot must override."""
+    second branch ``side``. ``lax`` sets the stat-trusting git config a probe snapshot must override; ``attributes``
+    is the committed ``.gitattributes``."""
     from factonio.harness import bootstrap_verify_harness
 
     repo = home / "probe"
@@ -50,6 +52,8 @@ def _probe_repo(home: Path, commands: list[str], *, git: bool = True, bulk: int 
     for rel in ("tracked.txt", "dirty.txt", "hidden-au.txt", "hidden-sw.txt", "watched/w.txt"):
         _touch(repo, rel)
     (repo / ".gitignore").write_text("watched/\n", encoding="utf-8")
+    if attributes:
+        (repo / ".gitattributes").write_text(attributes, encoding="utf-8")
     os.symlink("tracked.txt", repo / "link")
     os.utime(repo / "tracked.txt", (1_700_000_000, 1_700_000_000))  # not racily clean: git trusts its stat data
     _bulk(repo, bulk)
@@ -92,7 +96,8 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
 
     def test_clean_repo_past_the_file_cap_passes_a_pure_query_with_unchanged_json_shape(self) -> None:
         created_before = int(time.time()) - 1  # every bulk ctime is in the racy window however slow the runner
-        repo = _probe_repo(self.home, ["git log -1 --format=%H", "cat a/f04499.txt tracked.txt"], bulk=4500)
+        repo = _probe_repo(self.home, ["git log -1 --format=%H", "cat a/f04499.txt tracked.txt"], bulk=4500,
+                           attributes="* text=auto\n")  # eol normalization must not list (or cap) clean files
         self.assertGreater(len(_git(repo, "ls-files", "-z").split("\0")), MAX_SCAN_FILES + 500)
         fresh = rop.snapshot_probe_state(repo, ["watched/**"], True, racy_since=created_before)
         self.assertEqual((fresh["inventory_error"], list(fresh["files"])), (rop.GIT_RACY_CAPPED, ["watched/w.txt"]))
@@ -186,6 +191,43 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                 return
         self.fail("the rewrite never shared the committed ctime second")
 
+    def test_rewrites_hidden_by_git_content_normalization_fail_closed(self) -> None:
+        """`git status` compares clean-filtered / `ident` / eol / encoding-normalized bytes; raw edits still fail."""
+        lower = (("filter.lower.clean", "tr A-Z a-z"), ("filter.lower.smudge", "cat"))
+        cases = (  # (label, config, .gitattributes, committed f.txt, rewritten f.txt)
+            ("clean filter", lower, "f.txt filter=lower\n", b"hello\n", b"HELLO\n"),
+            ("required clean filter", (*lower, ("filter.lower.required", "true")), "f.txt filter=lower\n",
+             b"hello\n", b"HELLO\n"),
+            ("ident", (), "f.txt ident\n", b"$Id$\n", b"$Id: " + b"0" * 40 + b" $\n"),
+            ("text lf to crlf", (), "*.txt text\n", b"a\nb\n", b"a\r\nb\r\n"),
+            ("autocrlf crlf to lf", (("core.autocrlf", "true"),), "", b"a\r\nb\r\n", b"a\nb\n"),
+            ("text=auto mixed eol line", (), "* text=auto\n", b"a\r\nb\nc\r\n", b"a\r\nb\r\nc\n"),
+            ("working-tree-encoding", (), "f.txt working-tree-encoding=UTF-16LE\n", b"h\0i\0\n\0",
+             b"\xff\xfeh\0i\0\n\0"),
+        )
+        repos = []
+        for label, config, attributes, committed, _ in cases:
+            repo = self.home / label.replace(" ", "-")
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            for key, value in config:
+                _git(repo, "config", key, value)
+            (repo / ".gitattributes").write_text(attributes, encoding="utf-8")
+            (repo / "f.txt").write_bytes(committed)
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "seed")
+            repos.append(repo)
+        time.sleep(2.05 - time.time() % 1)  # every ctime and the index predate the probe's racy window
+        for (label, _, _, _, rewritten), repo in zip(cases, repos, strict=True):
+            with self.subTest(case=label):
+                source = repo / "rewritten"
+                source.write_bytes(rewritten)
+                res = rop.run_read_only_probe(repo, f"cat {shlex.quote(str(source))} > f.txt", [], True, 30)
+                self.assertEqual((repo / "f.txt").read_bytes(), rewritten)
+                self.assertFalse(res["ok"], res)
+                self.assertIn("f.txt", res["state_changes"]["run_1"])
+                self.assertIn("f.txt", res["state_changes"]["run_2"])
+
     def test_racy_paths_window(self) -> None:
         top = self.home / "top"
         top.mkdir()
@@ -218,7 +260,8 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                     continue
                 self.assertEqual((snap["inventory_error"], snap["files"]), (rop.GIT_LISTING_CAPPED, {}))
                 self.assertIn("Read-only probe for feature 'queries' command `true` is not a pure query: more than "
-                              "4000 modified, untracked or hidden-flag paths; unlisted files are unverifiable",
+                              "4000 modified, stat-dirty, untracked or hidden-flag paths; unlisted files are "
+                              "unverifiable (`git update-index --refresh` clears stale stat data)",
                               res["errors"])
 
     def test_git_failures_fail_closed(self) -> None:
@@ -258,13 +301,14 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
 
     def test_listing_parser_and_change_labels(self) -> None:
         status = " M dirty.txt\0?? new dir/a b.txt\0D  gone\0UU both\0"
-        flags = "H tracked.txt\0h hidden-au.txt\0S hidden-sw.txt\0s both\0H dirty.txt\0"
-        self.assertEqual(rop.git_listed_paths(status, flags),
-                         ["both", "dirty.txt", "gone", "hidden-au.txt", "hidden-sw.txt", "new dir/a b.txt"])
-        self.assertEqual(rop.git_listed_paths("", ""), [])
+        flags = "H tracked.txt\0h hidden-au.txt\0S hidden-sw.txt\0s both\0H dirty.txt\0H filtered\0"
+        self.assertEqual(rop.git_listed_paths(status, "dirty.txt\0filtered\0", flags),
+                         ["both", "dirty.txt", "filtered", "gone", "hidden-au.txt", "hidden-sw.txt",
+                          "new dir/a b.txt"])
+        self.assertEqual(rop.git_listed_paths("", "", ""), [])
         for bad_status, bad_flags in (("?? \0", ""), ("M x\0", ""), ("", "Hx\0"), ("", "H \0"), (" Mxy\0", "")):
             with self.subTest(status=bad_status, flags=bad_flags):
-                self.assertIsNone(rop.git_listed_paths(bad_status, bad_flags))
+                self.assertIsNone(rop.git_listed_paths(bad_status, "", bad_flags))
         keys = ("git_status", "git_index", "head", "git_refs", "git_meta")
         before = {**dict.fromkeys(keys), "files": {"b": ("reg",), "a": ("missing",)}}
         after = {**{k: 1 for k in keys}, "files": {"a": ("reg",), "c": ("reg",)}}

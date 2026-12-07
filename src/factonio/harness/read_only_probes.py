@@ -68,17 +68,20 @@ def read_only_probe_files(root: Path) -> tuple[list[str], bool]:
 
 
 GIT_STATE_UNREADABLE = "git state could not be read; the checkout is unverifiable"
-GIT_LISTING_CAPPED = (f"more than {MAX_SCAN_FILES} modified, untracked or hidden-flag paths; unlisted files are "
-                      "unverifiable")
+GIT_LISTING_CAPPED = (f"more than {MAX_SCAN_FILES} modified, stat-dirty, untracked or hidden-flag paths; unlisted "
+                      "files are unverifiable (`git update-index --refresh` clears stale stat data)")
 GIT_RACY_CAPPED = (f"more than {MAX_SCAN_FILES} tracked files changed within the last second; same-second rewrites "
                    "are unverifiable")
 NON_GIT_INVENTORY_CAPPED = (f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; unlisted "
                             "files are unverifiable")
 # Every `_git_ro` (`--no-optional-locks`) call of a git snapshot. Stat checks are pinned strict (ctime, exec bit, no
 # fsmonitor or untracked cache) so an in-place rewrite that restores the mtime still shows up in `git status`.
+# `git status` compares clean-filter / `ident` / eol / encoding-normalized content, so `diff-files` (no index refresh,
+# no content comparison) also lists every tracked path whose stat data changed: raw bytes are covered either way.
 _GIT_STATE_PROBES: tuple[tuple[str, ...], ...] = (
     (*STRICT_STAT_CONFIG, "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z",
      "--untracked-files=all", "--no-renames", "--ignore-submodules=none"),
+    (*STRICT_STAT_CONFIG, "diff-files", "--name-only", "-z", "--ignore-submodules=none"),
     ("ls-files", "-v", "-z", "--full-name"),
     ("rev-parse", "--verify", "-q", "HEAD^{commit}"),
     ("rev-parse", "--symbolic-full-name", "HEAD"),
@@ -100,14 +103,17 @@ def _tagged_paths(listing: str, width: int) -> Optional[list[tuple[str, str]]]:
     return out
 
 
-def git_listed_paths(status: str, flags: str) -> Optional[list[str]]:
-    """Paths a git snapshot hashes: every path in the ``git status --porcelain=v1 -z --no-renames`` listing ``status``
-    plus every `ls-files -v -z` ``flags`` entry tagged other than ``H`` (``assume-unchanged``, ``skip-worktree``:
-    hidden from status). None (fail closed) when either listing is malformed."""
+def git_listed_paths(status: str, stat_dirty: str, flags: str) -> Optional[list[str]]:
+    """Paths a git snapshot hashes: every path in the ``git status --porcelain=v1 -z --no-renames`` listing ``status``,
+    every `diff-files --name-only -z` ``stat_dirty`` path, plus every `ls-files -v -z` ``flags`` entry tagged other
+    than ``H`` (``assume-unchanged``, ``skip-worktree``: hidden from both). None (fail closed) when a listing is
+    malformed."""
     entries, hidden = _tagged_paths(status, 2), _tagged_paths(flags, 1)
     if entries is None or hidden is None:
         return None
-    return sorted({path for _, path in entries} | {path for tag, path in hidden if tag != "H"})
+    dirty = set(stat_dirty.split("\0"))
+    dirty.discard("")
+    return sorted({path for _, path in entries} | dirty | {path for tag, path in hidden if tag != "H"})
 
 
 def racy_paths(top: Path, index: Path, tracked: Iterable[str], since: int) -> list[str]:
@@ -135,8 +141,8 @@ def _git_snapshot(root: Path, state: dict[str, Any], since: int) -> dict[str, tu
     `git_listed_paths` and `racy_paths` path (keyed from the top level). Sets ``inventory_error`` (and hashes nothing)
     when git fails or either set is past `MAX_SCAN_FILES`."""
     procs = [facade()._git_ro(root, list(args), timeout=60) for args in _GIT_STATE_PROBES]
-    status, flags, head, head_ref, refs, index, top = (p.stdout for p in procs)
-    listed = git_listed_paths(status, flags)
+    status, stat_dirty, flags, head, head_ref, refs, index, top = (p.stdout for p in procs)
+    listed = git_listed_paths(status, stat_dirty, flags)
     own, common = git_dir(root), git_common_dir(root)
     index, top = index.removesuffix("\n"), top.removesuffix("\n")
     if any(p.returncode != 0 for p in procs) or listed is None or own is None or common is None or not index or not top:
@@ -162,7 +168,7 @@ def _git_snapshot(root: Path, state: dict[str, Any], since: int) -> dict[str, tu
 def snapshot_probe_state(root: Path, watch_paths: list[str], is_git: bool, racy_since: Optional[int] = None
                          ) -> dict[str, Any]:
     """Read-only snapshot. Git: status, ``HEAD``, refs, the index file, the git dirs (`git_meta_snapshot`), the
-    paths status lists or flags hidden (`git_listed_paths`) and the tracked files changed since second ``racy_since``
+    paths status or `diff-files` lists or flags hidden (`git_listed_paths`) and the tracked files changed since second ``racy_since``
     (default: the previous second; `racy_paths`), never every tracked file. Non-git: every path of the bounded
     `read_only_probe_files` walk. Both: every ``watch_paths`` file."""
     state: dict[str, Any] = {"git_status": None, "git_index": None, "head": None, "git_refs": None, "git_meta": None,
