@@ -4,13 +4,14 @@ controls, the `formal_spec` `trace_config` hook metadata and `harness verify-tra
 `spawn_verification_pair(fast_path=...)`, the `panel-consensus-formal` model of
 `verification.aggregate_panel_verdicts`, the `fast-path-formal` model of
 `formal_verification.evaluate_verification_fast_path` (isolated from CI's panel-scoped
-`$FACTONIO_FORMAL_TRACE_JSONL`), and both hooks' manifest wiring and `sync_commit` pins. CI's `harness` job runs
+`$FACTONIO_FORMAL_TRACE_JSONL`), and both hooks' manifest wiring and squash-safe `covered_sha256` freshness. CI's `harness` job runs
 both live `formal_spec` hooks on every PR."""
 
 from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import importlib.util
 import io
 import json
@@ -48,9 +49,7 @@ from factonio.verification import formal as fv
 TOOL = PLUGIN_ROOT / "tools" / "formal_trace_check.py"
 FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
 PANEL_CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
-PANEL_SYNC_COMMIT = "d3dd1182d22a4d167886b6ace885ce47113996a4"
 FAST_PATH_CONFIG_REL = ".factonio/formal/fast_path_trace.json"
-FAST_PATH_SYNC_COMMIT = "6aebd518364cdd11033e2b5163de7819baae752f"
 HAS_NPX = shutil.which("npx") is not None
 
 
@@ -146,6 +145,48 @@ def _records() -> list[dict[str, Any]]:
 
 def _harness_manifest() -> dict[str, Any]:
     return json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+
+
+@functools.cache
+def _live_audit() -> dict[str, Any]:
+    from factonio.harness import audit_harness
+
+    with isolated_hermes_home():
+        return audit_harness(str(PLUGIN_ROOT), record_trail=False)
+
+
+def _assert_covered_digest_fresh(case: unittest.TestCase, name: str, covered: str) -> None:
+    """``name`` declares a `covered_sha256` (mirrored in `verify.md`) equal to the digest of its covered file, so its
+    freshness never resolves the provenance-only `sync_commit` (squash merges cannot orphan it), at HEAD and live."""
+    from factonio.harness import check_formal_specs_at_commit, validate_hooks
+    from factonio.harness.markdown import parse_md_hooks
+    from factonio.harness.schema import covered_content_digest
+
+    hook = {h["name"]: h for h in validate_hooks(_harness_manifest()["hooks"])}[name]
+    declared = hook["covered_sha256"]
+    case.assertRegex(declared, r"^[0-9a-f]{64}$")
+    case.assertRegex(hook["sync_commit"], r"^[0-9a-f]{40}$")
+    case.assertEqual(hook["sync_commit"], hook["mutation_proof"]["verified_commit"])
+    md_hook = {h["name"]: h for h in parse_md_hooks(
+        (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))}[name]
+    case.assertEqual((md_hook["covers"], md_hook["sync_commit"], md_hook["covered_sha256"]),
+                     (hook["covers"], hook["sync_commit"], declared))
+    path = PLUGIN_ROOT / covered
+    case.assertTrue(path.is_file() and not path.is_symlink(), covered)
+    mode = "100755" if os.stat(path).st_mode & 0o100 else "100644"
+    content_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    case.assertEqual(covered_content_digest([(covered, mode, content_sha)]), declared)
+    at_head = check_formal_specs_at_commit(PLUGIN_ROOT, "HEAD")
+    case.assertIn(name, at_head["formal_specs"])
+    case.assertEqual((at_head["ok"], at_head["findings"], at_head["stale_formal_specs"],
+                      at_head["unresolved_sync_commits"]), (True, [], [], []), at_head)
+    audit = _live_audit()
+    formal = audit["formal_invariants"]
+    case.assertEqual((formal["unresolved_sync_commits"], formal["stale_formal_specs"], audit["unresolved_sync_commits"],
+                      audit["stale_formal_specs"]), ([], [], [], []), formal)
+    entry = {i["name"]: i for i in formal["invariants"]}[name]
+    case.assertEqual((entry["status"], entry["sync_source"], entry["covered_sha256"], entry["live_covered_sha256"],
+                      entry["changed_files"]), ("in_sync", "covered_sha256", declared, declared, []), entry)
 
 
 # The Quint (`npx`) cases are independent `tools/formal_trace_check.py` subprocesses: `setUpModule` starts them all on a
@@ -1278,8 +1319,8 @@ class TestPanelConsensusManifestWiring(unittest.TestCase):
 
         manifest = _harness_manifest()
         hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["panel-consensus-formal"]
-        self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["sync_commit"], hook["trace_config"]),
-                         ("formal_spec", False, ["src/factonio/verification/panel.py"], PANEL_SYNC_COMMIT, PANEL_CONFIG_REL))
+        self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["trace_config"]),
+                         ("formal_spec", False, ["src/factonio/verification/panel.py"], PANEL_CONFIG_REL))
         self.assertIn("tools/formal_trace_check.py", hook["command"])
         self.assertIn("panel_consensus_broken.qnt", json.dumps(hook["mutation_proof"]["command"]))
         probes = {p["name"]: p for p in validate_sensitivity_probes(manifest["sensitivity_probes"])}
@@ -1303,13 +1344,7 @@ class TestPanelConsensusManifestWiring(unittest.TestCase):
             self.assertIn(needle, ci)
 
     def test_verification_py_is_in_sync_with_the_formal_model(self):
-        proc = subprocess.run(["git", "--no-optional-locks", "cat-file", "-e", f"{PANEL_SYNC_COMMIT}^{{commit}}"],
-                              cwd=PLUGIN_ROOT, capture_output=True, check=False)
-        if proc.returncode != 0:
-            self.skipTest("sync_commit is not in this checkout's history (shallow clone)")
-        diff = subprocess.run(["git", "--no-optional-locks", "diff", "--name-only", PANEL_SYNC_COMMIT, "--",
-                               "src/factonio/verification/panel.py"], cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True)
-        self.assertEqual(diff.stdout.strip(), "")
+        _assert_covered_digest_fresh(self, "panel-consensus-formal", "src/factonio/verification/panel.py")
 
 
 class TestFastPathTraceEmission(unittest.TestCase):
@@ -1453,9 +1488,8 @@ class TestFastPathManifestWiring(unittest.TestCase):
 
         manifest = _harness_manifest()
         hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["fast-path-formal"]
-        self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["sync_commit"], hook["trace_config"],
-                          hook["timeout"]), ("formal_spec", False, ["src/factonio/verification/formal.py"], FAST_PATH_SYNC_COMMIT,
-                                             FAST_PATH_CONFIG_REL, 600))
+        self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["trace_config"], hook["timeout"]),
+                         ("formal_spec", False, ["src/factonio/verification/formal.py"], FAST_PATH_CONFIG_REL, 600))
         self.assertEqual(hook["command"], f"python3 tools/formal_trace_check.py --config {FAST_PATH_CONFIG_REL} "
                                           "--self-trace-fast-path --json")
         self.assertIn("--max-steps 12", hook["bounds"])
@@ -1478,13 +1512,7 @@ class TestFastPathManifestWiring(unittest.TestCase):
             self.assertIn(name, " ".join(feature["scenarios"]))
 
     def test_formal_verification_py_is_in_sync_with_the_model(self):
-        proc = subprocess.run(["git", "--no-optional-locks", "cat-file", "-e", f"{FAST_PATH_SYNC_COMMIT}^{{commit}}"],
-                              cwd=PLUGIN_ROOT, capture_output=True, check=False)
-        if proc.returncode != 0:
-            self.skipTest("sync_commit is not in this checkout's history (shallow clone)")
-        diff = subprocess.run(["git", "--no-optional-locks", "diff", "--name-only", FAST_PATH_SYNC_COMMIT, "--",
-                               "src/factonio/verification/formal.py"], cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True)
-        self.assertEqual(diff.stdout.strip(), "")
+        _assert_covered_digest_fresh(self, "fast-path-formal", "src/factonio/verification/formal.py")
 
 
 class TestFormalCoversCommittedRename(unittest.TestCase):
