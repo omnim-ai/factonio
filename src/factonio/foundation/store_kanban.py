@@ -303,7 +303,7 @@ def query_local_build_title(
     for row in rows:
         try:
             meta = json.loads(row[0]) if isinstance(row[0], str) else None
-        except ValueError:
+        except (ValueError, TypeError, RecursionError):  # corrupt or too deeply nested to decode: not a title
             continue
         if isinstance(meta, dict) and (meta.get("phase"), meta.get("repo"), meta.get("branch")) == ("build", repo, branch):
             return valid_build_title(meta.get("pr_title"))

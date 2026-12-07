@@ -1849,6 +1849,8 @@ def _land_via_forge(
                                remote="origin", merge_pinned=True, source="land_change")
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"))
     local = forge == "local"
+    if local and str(cid) == gate.get("base_branch"):  # before the MERGED shortcut, which would skip this refusal
+        return _refusal(res, f"cannot land {cid!r} onto itself")
     # A verified local branch still at ``sha`` but already merged into its base is a landing interrupted before its
     # branch was released: it skips the Merge Gate (nothing is merged again) and only finishes the release.
     landed_before = local and delete_branch and gate.get("ok") and gate.get("state") == "MERGED" \
@@ -1862,7 +1864,8 @@ def _land_via_forge(
         res.update(ok=True, merged=True, refused=False)
     elif not _land_with_adapter(res, entry, cid, sha, resolved, gate.get("base_branch"), delete_branch, local):
         return res
-    warning = release_local_branch(entry, str(cid), sha) if local and res["merged"] and delete_branch else None
+    warning = release_local_branch(entry, str(cid), sha, base_branch=gate.get("base_branch"),
+                                   landed_sha=res["landed_sha"]) if local and res["merged"] and delete_branch else None
     if warning:
         res["error"] = f"{res['error']}; {warning}" if res["error"] else f"landed, but {warning}"
     return res

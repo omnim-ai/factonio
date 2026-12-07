@@ -1040,6 +1040,22 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertTrue(merged.ok, merged.error)
         self.assertEqual(_git(self.cwd, "rev-parse", "main^2"), self.head)
 
+    def test_a_landed_copy_replay_honors_delete_branch(self) -> None:
+        self._advance_main()
+        self.assertTrue(self._land("squash").ok)
+        wt = self.cwd.parent / "wt"
+        _git(self.cwd, "worktree", "add", "-q", str(wt), "feat/x")
+        held = self._land("squash", delete_branch=True)  # guarded compare-and-delete: a checked-out branch stays
+        self.assertEqual((held.ok, held.merged, held.error),
+                         (True, True, "landed, but branch 'feat/x' is checked out in a worktree"))
+        self.assertEqual(_git(self.cwd, "rev-parse", "feat/x"), self.head)
+        _git(self.cwd, "worktree", "remove", str(wt))
+        kept = self._land("squash")
+        self.assertEqual((kept.ok, kept.error, _git(self.cwd, "rev-parse", "feat/x")), (True, None, self.head))
+        done = self._land("squash", delete_branch=True)
+        self.assertEqual((done.ok, done.merged, done.error), (True, True, None))
+        self.assertEqual(_git(self.cwd, "for-each-ref", "refs/heads/feat/x"), "")
+
     def test_a_branch_without_changes_of_its_own_is_never_a_landed_copy(self) -> None:
         _git(self.cwd, "switch", "-q", "feat/x")
         _git(self.cwd, "reset", "-q", "--hard", self.base)

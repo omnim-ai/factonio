@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-from ..foundation.git_cli import git_err, run_gh, run_git
+from ..foundation.git_cli import clean_git_env, git_err, run_gh, run_git
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST,
     DEFAULT_GITLAB_HOST,
@@ -84,8 +84,9 @@ def run_git_default(
     input_text: Optional[str] = None,
     timeout: int = 30,
 ) -> subprocess.CompletedProcess[str]:
-    """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``."""
-    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout)
+    """Default `git` runner, bound as the facade seam ``factonio.repos._run_git``. Every call targets its explicit
+    ``cwd``, so an inherited ``GIT_DIR`` / ``GIT_WORK_TREE`` (e.g. from a Git hook) never redirects it."""
+    return run_git(args, cwd=cwd, input_text=input_text, timeout=timeout, env=clean_git_env())
 
 
 def run_git_ro_default(args: list[str], *, cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:
