@@ -974,20 +974,10 @@ def _nested_worktree_refusal(registered: list[dict[str, Any]], wt_path: Path) ->
     return None
 
 
-def _is_git_dir(dirs: list[str], files: list[str]) -> bool:
-    """Git's own repository test: ``HEAD`` plus ``objects/`` and ``refs/`` (or a ``commondir`` pointer)."""
-    return "HEAD" in files and ("commondir" in files or {"objects", "refs"} <= set(dirs))
-
-
 def _nested_repo_refusal(wt_path: Path) -> Optional[_Refusal]:
-    """Refuse when any directory below ``wt_path`` holds ``.git`` or is itself a (bare) git directory, or cannot be
-    listed (fail closed: it might hide one). Symlinked directories are never followed."""
-    unreadable: list[OSError] = []
-    for root, dirs, files in os.walk(wt_path, onerror=unreadable.append):
-        if Path(root) != wt_path and (".git" in dirs or ".git" in files or _is_git_dir(dirs, files)):
+    for root, dirs, files in os.walk(wt_path):
+        if Path(root) != wt_path and (".git" in dirs or ".git" in files):
             return (("review", f"contains nested repository {root}; removal would delete it"), "", None)
-    if unreadable:
-        return (("review", f"cannot inspect {unreadable[0].filename} for nested repositories"), "", None)
     return None
 
 
@@ -1065,6 +1055,24 @@ def release_decision(
     ``sha`` that no active card owns may be released."""
     managed_root = Path(checkout_root) / ".worktrees"
     return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards)) for h in holders]
+
+
+def _is_git_dir(dirs: list[str], files: list[str]) -> bool:
+    """Git's own repository test: ``HEAD`` plus ``objects/`` and ``refs/`` (or a ``commondir`` pointer)."""
+    return "HEAD" in files and ("commondir" in files or {"objects", "refs"} <= set(dirs))
+
+
+def _release_nested_repo_refusal(wt_path: Path) -> Optional[_Refusal]:
+    """Local-landing release only (the prune fallback keeps `_nested_repo_refusal`): refuse when any directory below
+    ``wt_path`` holds ``.git`` or is itself a (bare) git directory, or cannot be listed (fail closed: it might hide
+    one). Symlinked directories are never followed."""
+    unreadable: list[OSError] = []
+    for root, dirs, files in os.walk(wt_path, onerror=unreadable.append):
+        if Path(root) != wt_path and (".git" in dirs or ".git" in files or _is_git_dir(dirs, files)):
+            return (("review", f"contains nested repository {root}; removal would delete it"), "", None)
+    if unreadable:
+        return (("review", f"cannot inspect {unreadable[0].filename} for nested repositories"), "", None)
+    return None
 
 
 def _hides_index_entries(path: Path) -> bool:
@@ -1158,7 +1166,7 @@ def _smudged(path: Path, names: Sequence[str]) -> Optional[set[str]]:
 
 def _staged_entries(path: Path) -> Optional[tuple[str, list[tuple[str, str, str, str]]]]:
     """``(object format, [(name, mode, oid, stage)])`` for every index entry but gitlinks (nested repositories are
-    held by `_nested_repo_refusal`), or ``None`` on any git error or unknown object format."""
+    held by `_release_nested_repo_refusal`), or ``None`` on any git error or unknown object format."""
     env = clean_git_env()
     fmt = run_git_ro(["rev-parse", "--show-object-format"], cwd=path, capture_errors=True, env=env)
     listing = run_git_ro(["ls-files", "--stage", "-z"], cwd=path, text=False, capture_errors=True, timeout=120, env=env)
@@ -1211,7 +1219,7 @@ def _release_clean(path: Path) -> bool:
     repository's history)."""
     inventory = _facade._dirty_inventory(path)
     return (inventory["dirty"] == "clean" and not inventory.get("nested_repos") and not _hides_index_entries(path)
-            and _nested_repo_refusal(path) is None and not _raw_tracked_drift(path))
+            and _release_nested_repo_refusal(path) is None and not _raw_tracked_drift(path))
 
 
 def _release_holder(raw: Mapping[str, Any]) -> dict[str, Any]:
