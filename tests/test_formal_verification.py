@@ -766,6 +766,23 @@ class TestEarnedFastPath(unittest.TestCase):
         }
         for path, cats in expect.items():
             self.assertEqual(fv.high_risk_categories(path), cats, path)
+        backend = {
+            "desktop/src-tauri/src/supervisor/tests/notify_wake.rs": [], "src-tauri/src/main.rs": [],
+            "a/b/src-tauri/build.ts": [], "src-tauri/index.html": [], "desktop/backend.rs": [],
+            "desktop/sub/foo.rs": [], "desktop/sub/main.go": [], "desktop/helper.py": [],
+            "desktop/native/foo.c": [], "desktop/native/foo.cc": [], "desktop/native/foo.cpp": [],
+            "desktop/native/foo.h": [], "desktop/native/foo.hpp": [],
+            "desktop/src-tauri/Cargo.toml": ["dependencies_workflows"],
+            "desktop/src-tauri/src/auth.rs": ["auth_security"], "desktop/auth_bridge.go": ["auth_security"],
+        }
+        visual = ["desktop/plugin.js", "src/desktop/index.tsx", "src/desktop/pure/cards.ts", "src/desktop/tool.py",
+                  "desktop/src/main.ts", "desktop/index.html", "desktop/sub/style.css", "foo.tsx", "bar.jsx",
+                  "a.css", "b.scss", "c.html", "d.svg", "e.vue", "f.svelte", "img.png", "docs/images/shot.png",
+                  "web/main.rs.html", "tauri-src/x.tsx"]
+        for path, cats in backend.items():
+            self.assertEqual(fv.high_risk_categories(path), cats, path)
+        for path in visual:
+            self.assertEqual(fv.high_risk_categories(path), ["ui_visual"], path)
         self.assertTrue(fv.glob_match("a/b/c.py", "**/*.py"))
         self.assertTrue(fv.glob_match("c.py", "**/*.py"))
         self.assertFalse(fv.glob_match("a/c.py", "*.py"))

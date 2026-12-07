@@ -493,8 +493,15 @@ HIGH_RISK_PATTERNS: dict[str, tuple[str, ...]] = {
         "**/*openapi*", "**/*graphql*", "**/*_api.py", "**/api/**", "**/cli.py",
     ),
     "ui_visual": (
-        "desktop/**", "docs/images/**", "*.html", "*.css", "*.scss", "*.jsx", "*.tsx", "*.vue", "*.svelte", "*.svg",
+        "desktop/**", "desktop/plugin.js", "src/desktop/**", "docs/images/**", "*.html", "*.css", "*.scss", "*.jsx", "*.tsx", "*.vue", "*.svelte", "*.svg",
         "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp",
+    ),
+}
+# Excludes win over `HIGH_RISK_PATTERNS`: native desktop backends are not visual surface.
+HIGH_RISK_EXCLUDES: dict[str, tuple[str, ...]] = {
+    "ui_visual": (
+        "**/src-tauri/**", "desktop/**/*.rs", "desktop/**/*.go", "desktop/**/*.py", "desktop/**/*.c",
+        "desktop/**/*.cc", "desktop/**/*.cpp", "desktop/**/*.h", "desktop/**/*.hpp",
     ),
 }
 
@@ -524,9 +531,10 @@ def glob_match(path: str, pattern: str, *, basename_fallback: bool = False) -> b
 
 
 def high_risk_categories(path: str) -> list[str]:
-    """The `HIGH_RISK_PATTERNS` categories ``path`` falls in (slash-free patterns match any basename)."""
+    """The `HIGH_RISK_PATTERNS` categories ``path`` falls in (slash-free patterns match any basename), minus excludes."""
     return [cat for cat, pats in HIGH_RISK_PATTERNS.items()
-            if any(glob_match(path, p, basename_fallback=True) for p in pats)]
+            if any(glob_match(path, p, basename_fallback=True) for p in pats)
+            and not any(glob_match(path, p) for p in HIGH_RISK_EXCLUDES.get(cat, ()))]
 
 
 def _canonical_changed_file(value: Any) -> bool:
