@@ -588,7 +588,7 @@ class TestFixRound2Regressions(unittest.TestCase):
             (repo / "z-target.txt").write_text("dirty\n", encoding="utf-8")
             snap = harness._snapshot_probe_state(repo, [], True, racy_since=int(time.time()) + 2)  # none racy
             self.assertIsNone(snap["inventory_error"])
-            self.assertEqual(list(snap["files"]), ["z-target.txt"])
+            self.assertEqual((list(snap["files"]), snap["watched"]), (["z-target.txt"], {}))
             res = harness.run_read_only_probes(repo)
             self.assertFalse(res["ok"])
             self.assertEqual(res["results"][0]["state_changes"]["run_1"], ["z-target.txt"])

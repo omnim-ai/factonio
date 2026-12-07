@@ -290,18 +290,21 @@ def snapshot_probe_state(root: Path, watch_paths: list[str], is_git: bool, racy_
     """Read-only snapshot. Git: status, ``HEAD``, refs, the index file, the git dirs (`git_meta_snapshot`), the
     paths status lists, `diff-files` lists with changed raw bytes or flags hide (`git_listed_paths`) and the tracked files changed since second ``racy_since``
     (default: the previous second; `racy_paths`), never every tracked file. Non-git: every path of the bounded
-    `read_only_probe_files` walk. Both: every ``watch_paths`` file."""
+    `read_only_probe_files` walk. Both: every ``watch_paths`` file, in ``watched`` (keyed from ``root``) apart from
+    ``files`` (keyed from the git top level) so a nested ``root`` never lets one path's fingerprint replace another's."""
     state: dict[str, Any] = {"git_status": None, "git_index": None, "head": None, "git_refs": None, "git_meta": None,
-                             "files": {}, "truncated": False, "inventory_error": None}
+                             "files": {}, "watched": {}, "truncated": False, "inventory_error": None}
     watched, state["truncated"] = watched_files(root, watch_paths)
+    state["watched"] = {rel: path_fingerprint(root / rel) for rel in watched}
     if is_git:
         listed = _git_snapshot(root, state, int(time.time()) - 1 if racy_since is None else racy_since)
     else:
         inventory, capped = read_only_probe_files(root)
         state["inventory_error"] = NON_GIT_INVENTORY_CAPPED if capped else None
         listed = {rel: path_fingerprint(root / rel) for rel in inventory}
-    state["files"] = {**{rel: path_fingerprint(root / rel) for rel in watched}, **listed}
-    state["unreadable"] = sorted(rel for rel, fp in state["files"].items() if fp[0] == "error")
+    state["files"] = listed
+    state["unreadable"] = sorted({rel for key in ("files", "watched") for rel, fp in state[key].items()
+                                  if fp[0] == "error"})
     return state
 
 
@@ -311,9 +314,11 @@ _STATE_LABELS = (("git_status", "git status"), ("git_index", "git index"), ("hea
 
 def probe_state_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     changes = [label for key, label in _STATE_LABELS if before[key] != after[key]]
-    a, b = before["files"], after["files"]
-    changes += sorted(rel for rel in {*a, *b} if a.get(rel) != b.get(rel))
-    return changes
+    changed: set[str] = set()
+    for key in ("files", "watched"):
+        a, b = before[key], after[key]
+        changed.update(rel for rel in {*a, *b} if a.get(rel) != b.get(rel))
+    return changes + sorted(changed)
 
 
 def probe_digest(res: dict[str, Any]) -> tuple[Any, ...]:

@@ -101,15 +101,16 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                            attributes="* text=auto\n")  # eol normalization must not list (or cap) clean files
         self.assertGreater(len(_git(repo, "ls-files", "-z").split("\0")), MAX_SCAN_FILES + 500)
         fresh = rop.snapshot_probe_state(repo, ["watched/**"], True, racy_since=created_before)
-        self.assertEqual((fresh["inventory_error"], list(fresh["files"])), (rop.GIT_RACY_CAPPED, ["watched/w.txt"]))
+        self.assertEqual((fresh["inventory_error"], fresh["files"], list(fresh["watched"])),
+                         (rop.GIT_RACY_CAPPED, {}, ["watched/w.txt"]))
         clock = iter([created_before + 1])  # the probe's first window starts at created_before, then real time
         fake_time = mock.Mock(time=lambda: next(clock, None) or time.time(), sleep=mock.Mock(side_effect=time.sleep))
         with mock.patch.object(rop, "time", fake_time):
             res = _probe(repo)  # waits out the fresh checkout's ctime second once instead of hashing 4,500 files
         fake_time.sleep.assert_called_once()
         snap = rop.snapshot_probe_state(repo, ["watched/**"], True)
-        self.assertEqual(sorted(snap["files"]), ["dirty.txt", "hidden-au.txt", "hidden-sw.txt", "untracked.txt",
-                                                 "watched/w.txt"])
+        self.assertEqual((sorted(snap["files"]), list(snap["watched"])),
+                         (["dirty.txt", "hidden-au.txt", "hidden-sw.txt", "untracked.txt"], ["watched/w.txt"]))
         self.assertIsNone(snap["inventory_error"])
         self.assertTrue(res["ok"], res["errors"])
         self.assertEqual((res["ran"], res["passed"]), (2, 2))
@@ -278,6 +279,23 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                 self.assertFalse(res["ok"], res)
                 self.assertIn("f.txt", res["state_changes"]["run_1"])
                 self.assertIn("f.txt", res["state_changes"]["run_2"])
+
+    def test_nested_root_watched_file_never_shares_a_key_with_a_top_level_git_path(self) -> None:
+        repo = self.home / "nested"
+        (repo / "sub").mkdir(parents=True)
+        _git(repo, "init", "-q")
+        (repo / "watched.txt").write_text("tracked\n", encoding="utf-8")
+        (repo / ".gitignore").write_text("sub/watched.txt\n", encoding="utf-8")
+        (repo / "sub" / "watched.txt").write_text("ignored original\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=p", "-c", "user.email=p@example.invalid", "commit", "-qm", "seed")
+        (repo / "watched.txt").write_text("already dirty\n", encoding="utf-8")  # top-level git path watched.txt
+        index = (repo / ".git" / "index").read_bytes()
+        res = rop.run_read_only_probe(repo / "sub", "printf 'changed\\n' > watched.txt", ["watched.txt"], True, 30)
+        self.assertEqual((repo / "sub" / "watched.txt").read_text(encoding="utf-8"), "changed\n")
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["reasons"], ["run 1 changed watched.txt", "run 2 changed watched.txt"])
+        self.assertEqual((repo / ".git" / "index").read_bytes(), index)
 
     def test_racy_paths_window(self) -> None:
         top = self.home / "top"
@@ -449,10 +467,12 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
             with self.subTest(raw=bad):
                 self.assertIsNone(rop.diff_files_records(bad))
         keys = ("git_status", "git_index", "head", "git_refs", "git_meta")
-        before = {**dict.fromkeys(keys), "files": {"b": ("reg",), "a": ("missing",)}}
-        after = {**{k: 1 for k in keys}, "files": {"a": ("reg",), "c": ("reg",)}}
+        before = {**dict.fromkeys(keys), "files": {"b": ("reg",), "a": ("missing",)}, "watched": {"a": ("x",)}}
+        after = {**{k: 1 for k in keys}, "files": {"a": ("reg",), "c": ("reg",)}, "watched": {"a": ("y",), "d": ()}}
         self.assertEqual(rop.probe_state_changes(before, after),
-                         ["git status", "git index", "HEAD", "git refs", "git metadata", "a", "b", "c"])
+                         ["git status", "git index", "HEAD", "git refs", "git metadata", "a", "b", "c", "d"])
+        same = {**after, "files": {"w": ("reg",)}, "watched": {"w": ("old",)}}
+        self.assertEqual(rop.probe_state_changes(same, {**same, "watched": {"w": ("new",)}}), ["w"])
         self.assertEqual(rop.probe_state_changes(before, before), [])
 
 
