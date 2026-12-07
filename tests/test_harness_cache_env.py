@@ -250,6 +250,7 @@ class TestPersistentCacheRoot(unittest.TestCase):
             with self.subTest(unusable=unusable), isolated_hermes_home() as home, \
                     tempfile.TemporaryDirectory() as outside:
                 out, setup_out = home / "cache-path", home / "setup-cache"
+                (home / "plugin-data" / "factonio").mkdir(parents=True, mode=0o700)  # a usable work root: no warning
                 repo = self._cache_repo(home, out)
                 data = _load(repo)
                 data["setup_steps"] = [{"cwd": ".", "argv": _py(  # setup warms the cache for the (parallel) hooks

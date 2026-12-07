@@ -18,8 +18,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-
-WORK_ROOT_WARNING = "throwaway checkout root unusable; using the system temp directory"
+from ..foundation.vocabulary import WORK_ROOT_WARNING as WORK_ROOT_WARNING
 LOCK_SUFFIX = ".lock"
 _ALLOC_ATTEMPTS = 3
 _LOCK_NAME = re.compile(r"[a-z]+-[0-9]+-[a-z0-9_]+\.lock")
@@ -54,23 +53,25 @@ def work_root_spellings() -> tuple[str, ...]:
     return tuple(dict.fromkeys(out))
 
 
-def _require_private_dir(path: Path, *, private: bool) -> None:
-    """`OSError` unless ``path`` (``lstat``, never followed) is a real directory owned by the current uid and, when
-    ``private``, carries no group/other permission bits."""
+def _require_private_dir(path: Path) -> None:
+    """`OSError` unless ``path`` (``lstat``, never followed) is a real directory owned by the current uid, with no
+    group/other permission bits, that the current user can write and enter. Never changes its permissions."""
     st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (private and st.st_mode & 0o077):
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077
+            or not os.access(path, os.W_OK | os.X_OK)):
         raise PermissionError(f"unusable throwaway checkout root component: {path.name}")
 
 
 def _usable_work_root() -> Path:
-    """``<P>/work`` once ``<P>`` is an owned real directory and ``work/`` an owned real ``0700`` directory (each
-    created ``0700`` when absent); `OSError` otherwise, before anything is written below an unusable component."""
+    """``<P>/work`` once both ``<P>`` and ``work/`` pass `_require_private_dir` (each created ``0700`` when absent,
+    ``<P>`` checked before ``work/`` is created in it); `OSError` otherwise, before anything is written below an
+    unusable component."""
     work = work_root_path()
     os.makedirs(work.parent.parent, mode=0o700, exist_ok=True)
-    for part, private in ((work.parent, False), (work, True)):
+    for part in (work.parent, work):
         with contextlib.suppress(FileExistsError):
             os.mkdir(part, 0o700)
-        _require_private_dir(part, private=private)
+        _require_private_dir(part)
     return work
 
 

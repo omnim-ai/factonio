@@ -21,7 +21,7 @@ from ..repos.forge import change_head_refspec
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
 from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
-from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNING
 from .common import facade, mapping_or_empty, optional_unit, unit_field
 from .verify_cards import resolve_verify_target, verification_mode, verify_task_ids
 
@@ -112,6 +112,7 @@ def mv_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, Any
         "reused": reused,
         "reasons": list(reasons or []),
         "public_errors": list(rec.get("public_errors") or []),
+        "warnings": checkout_root_warnings(rec),
         "verification_mode": mode,
         "workstream": t["workstream"],
         "repo": t["full_repo"],
@@ -125,6 +126,12 @@ def mv_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, Any
         "ci_required": t["ci_required"],
         **unit_field(t["unit"]),
     }
+
+
+def checkout_root_warnings(receipt: Mapping[str, Any]) -> list[str]:
+    """The public non-blocking warnings derived from a (fresh or reused) receipt: exactly `WORK_ROOT_WARNING` when its
+    throwaway checkout fell back to the system temp directory, else none (legacy receipts included)."""
+    return [WORK_ROOT_WARNING] if receipt.get("checkout_root") == "temp_fallback" else []
 
 
 def mv_mode(t: dict[str, Any], receipt: dict[str, Any], has_ui: Any, globs: Any) -> Optional[dict[str, Any]]:
