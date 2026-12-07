@@ -120,6 +120,35 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
             self.assertEqual(rop.probe_digest(result["runs"][0]), rop.probe_digest(result["runs"][1]))
         self.assertFalse(any("4000" in e for e in res["errors"]))
 
+    def test_touched_but_byte_identical_checkout_past_the_file_cap_passes_and_raw_edits_still_fail(self) -> None:
+        """Stale index stat data alone (4,500 touched, unchanged files; empty `git status`) is no listed path, while a
+        clean-filter-hidden raw edit of one of them still fails closed."""
+        repo = self.home / "touched"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        _git(repo, "config", "filter.lower.clean", "tr A-Z a-z")
+        _git(repo, "config", "filter.lower.smudge", "cat")
+        (repo / ".gitattributes").write_text("target.txt filter=lower\n", encoding="utf-8")
+        (repo / "target.txt").write_bytes(b"hello\n")
+        for i in range(4500):
+            (repo / f"f{i:05d}.txt").write_bytes(b"unchanged\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "seed")
+        time.sleep(1.1)  # the index predates every touch
+        for path in repo.glob("*.txt"):
+            os.utime(path, None)
+        time.sleep(2.05 - time.time() % 1)  # every ctime predates the probe's racy window
+        self.assertEqual(_git(repo, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"), "")
+        stale = _git(repo, "--no-optional-locks", "diff-files", "--name-only", "-z").split("\0")
+        self.assertEqual(len([p for p in stale if p]), 4501)
+        res = rop.run_read_only_probe(repo, "true", [], True, 30)
+        self.assertTrue(res["ok"], res["reasons"])
+        self.assertEqual((res["reasons"], res["state_changes"]), ([], {"run_1": [], "run_2": []}))
+        res = rop.run_read_only_probe(repo, "printf 'HELLO\\n' > target.txt", [], True, 30)
+        self.assertEqual(_git(repo, "--no-optional-locks", "status", "--porcelain=v1"), "")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["state_changes"], {"run_1": ["target.txt"], "run_2": ["target.txt"]})
+
     def test_edit_of_a_clean_file_past_the_file_cap_fails_closed(self) -> None:
         repo = _probe_repo(self.home, ["printf q >> a/f04499.txt"], bulk=4500)
         res = _probe(repo)
@@ -260,8 +289,7 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
                     continue
                 self.assertEqual((snap["inventory_error"], snap["files"]), (rop.GIT_LISTING_CAPPED, {}))
                 self.assertIn("Read-only probe for feature 'queries' command `true` is not a pure query: more than "
-                              "4000 modified, stat-dirty, untracked or hidden-flag paths; unlisted files are "
-                              "unverifiable (`git update-index --refresh` clears stale stat data)",
+                              "4000 modified, untracked or hidden-flag paths; unlisted files are unverifiable",
                               res["errors"])
 
     def test_git_failures_fail_closed(self) -> None:
@@ -299,16 +327,49 @@ class TestGitNativeReadOnlyProbes(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("could not read untracked.txt; unreadable paths are unverifiable", res["results"][0]["reasons"])
 
+    def test_raw_content_dirty_drops_only_byte_identical_paths_and_fails_closed(self) -> None:
+        from factonio import harness
+
+        top = self.home / "hashed"
+        top.mkdir()
+        _git(top, "init", "-q")
+        (top / "same").write_bytes(b"a\n")
+        (top / "edited").write_bytes(b"b\n")
+        same, edited = (_git(top, "hash-object", "--no-filters", name) for name in ("same", "edited"))
+        records = [(same, "same"), (same, "edited"), ("", "link")]
+        self.assertNotEqual(same, edited)
+        self.assertEqual(rop.raw_content_dirty(top, records), ["link", "edited"])
+        self.assertEqual(rop.raw_content_dirty(top, [("", "link")]), ["link"])
+        self.assertEqual(rop.raw_content_dirty(top, []), [])
+        self.assertEqual(rop.raw_content_dirty(top, [(same, "same"), (same, "missing")]), ["same", "missing"])
+        for stdout in (f"{same}\n", f"{same}\n{same}\n{same}\n", f"{same}\n{same}"):
+            with self.subTest(stdout=stdout), mock.patch.object(
+                    harness, "_git_ro", return_value=subprocess.CompletedProcess([], 0, stdout, "")):
+                self.assertEqual(rop.raw_content_dirty(top, [(same, "same"), (same, "x")]), ["same", "x"])
+
     def test_listing_parser_and_change_labels(self) -> None:
         status = " M dirty.txt\0?? new dir/a b.txt\0D  gone\0UU both\0"
         flags = "H tracked.txt\0h hidden-au.txt\0S hidden-sw.txt\0s both\0H dirty.txt\0H filtered\0"
-        self.assertEqual(rop.git_listed_paths(status, "dirty.txt\0filtered\0", flags),
+        self.assertEqual(rop.git_listed_paths(status, ["dirty.txt", "filtered"], flags),
                          ["both", "dirty.txt", "filtered", "gone", "hidden-au.txt", "hidden-sw.txt",
                           "new dir/a b.txt"])
-        self.assertEqual(rop.git_listed_paths("", "", ""), [])
+        self.assertEqual(rop.git_listed_paths("", [], ""), [])
         for bad_status, bad_flags in (("?? \0", ""), ("M x\0", ""), ("", "Hx\0"), ("", "H \0"), (" Mxy\0", "")):
             with self.subTest(status=bad_status, flags=bad_flags):
-                self.assertIsNone(rop.git_listed_paths(bad_status, "", bad_flags))
+                self.assertIsNone(rop.git_listed_paths(bad_status, [], bad_flags))
+        oid, zero = "1" * 40, "0" * 40
+        raw = "".join(f":{a} {b} {oid} {zero} {s}\0{p}\0" for a, b, s, p in (
+            ("100644", "100644", "M", "plain"), ("100755", "100755", "M", "exec"), ("100644", "100755", "M", "chmod"),
+            ("120000", "120000", "M", "link"), ("100644", "000000", "D", "gone"), ("160000", "160000", "M", "sub"),
+            ("100644", "100644", "M", "new\nline"), ("100644", "100644", "M", "cr\r"), ("100644", "100644", "M", '"q')))
+        self.assertEqual(rop.diff_files_records(raw), [
+            (oid, "plain"), (oid, "exec"), ("", "chmod"), ("", "link"), ("", "gone"), ("", "sub"), ("", "new\nline"),
+            ("", "cr\r"), ("", '"q')])
+        self.assertEqual(rop.diff_files_records(""), [])
+        for bad in (f":100644 100644 {oid} {zero} M\0", f":100644 100644 {oid} M\0p\0", f"100644 100644 {oid} {zero} M\0p\0",
+                    f":100644 100644 {oid} {zero} M\0\0", f":100644 100644 {oid} {zero} M\0p"):
+            with self.subTest(raw=bad):
+                self.assertIsNone(rop.diff_files_records(bad))
         keys = ("git_status", "git_index", "head", "git_refs", "git_meta")
         before = {**dict.fromkeys(keys), "files": {"b": ("reg",), "a": ("missing",)}}
         after = {**{k: 1 for k in keys}, "files": {"a": ("reg",), "c": ("reg",)}}

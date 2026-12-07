@@ -68,8 +68,8 @@ def read_only_probe_files(root: Path) -> tuple[list[str], bool]:
 
 
 GIT_STATE_UNREADABLE = "git state could not be read; the checkout is unverifiable"
-GIT_LISTING_CAPPED = (f"more than {MAX_SCAN_FILES} modified, stat-dirty, untracked or hidden-flag paths; unlisted "
-                      "files are unverifiable (`git update-index --refresh` clears stale stat data)")
+GIT_LISTING_CAPPED = (f"more than {MAX_SCAN_FILES} modified, untracked or hidden-flag paths; unlisted files are "
+                      "unverifiable")
 GIT_RACY_CAPPED = (f"more than {MAX_SCAN_FILES} tracked files changed within the last second; same-second rewrites "
                    "are unverifiable")
 NON_GIT_INVENTORY_CAPPED = (f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; unlisted "
@@ -77,11 +77,12 @@ NON_GIT_INVENTORY_CAPPED = (f"repository inventory exceeded {MAX_SCAN_FILES} fil
 # Every `_git_ro` (`--no-optional-locks`) call of a git snapshot. Stat checks are pinned strict (ctime, exec bit, no
 # fsmonitor or untracked cache) so an in-place rewrite that restores the mtime still shows up in `git status`.
 # `git status` compares clean-filter / `ident` / eol / encoding-normalized content, so `diff-files` (no index refresh,
-# no content comparison) also lists every tracked path whose stat data changed: raw bytes are covered either way.
+# no content comparison) also lists every tracked path whose stat data changed; `raw_content_dirty` keeps those whose
+# raw bytes differ from the index blob: raw bytes are covered either way.
 _GIT_STATE_PROBES: tuple[tuple[str, ...], ...] = (
     (*STRICT_STAT_CONFIG, "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z",
      "--untracked-files=all", "--no-renames", "--ignore-submodules=none"),
-    (*STRICT_STAT_CONFIG, "diff-files", "--name-only", "-z", "--ignore-submodules=none"),
+    (*STRICT_STAT_CONFIG, "diff-files", "--raw", "--no-abbrev", "-z", "--ignore-submodules=none"),
     ("ls-files", "-v", "-z", "--full-name"),
     ("rev-parse", "--verify", "-q", "HEAD^{commit}"),
     ("rev-parse", "--symbolic-full-name", "HEAD"),
@@ -103,17 +104,53 @@ def _tagged_paths(listing: str, width: int) -> Optional[list[tuple[str, str]]]:
     return out
 
 
-def git_listed_paths(status: str, stat_dirty: str, flags: str) -> Optional[list[str]]:
+def git_listed_paths(status: str, content_dirty: Iterable[str], flags: str) -> Optional[list[str]]:
     """Paths a git snapshot hashes: every path in the ``git status --porcelain=v1 -z --no-renames`` listing ``status``,
-    every `diff-files --name-only -z` ``stat_dirty`` path, plus every `ls-files -v -z` ``flags`` entry tagged other
-    than ``H`` (``assume-unchanged``, ``skip-worktree``: hidden from both). None (fail closed) when a listing is
+    every ``content_dirty`` path (`raw_content_dirty`), plus every `ls-files -v -z` ``flags`` entry tagged other than
+    ``H`` (``assume-unchanged``, ``skip-worktree``: hidden from both). None (fail closed) when a listing is
     malformed."""
     entries, hidden = _tagged_paths(status, 2), _tagged_paths(flags, 1)
     if entries is None or hidden is None:
         return None
-    dirty = set(stat_dirty.split("\0"))
-    dirty.discard("")
-    return sorted({path for _, path in entries} | dirty | {path for tag, path in hidden if tag != "H"})
+    return sorted({path for _, path in entries} | set(content_dirty) | {path for tag, path in hidden if tag != "H"})
+
+
+_REGULAR_MODES = ("100644", "100755")
+
+
+def diff_files_records(raw: str) -> Optional[list[tuple[str, str]]]:
+    """``(index_oid, path)`` of each `diff-files --raw --no-abbrev -z` record, the oid empty unless both modes are the
+    same regular-file mode and `hash-object --stdin-paths` can read the path back verbatim (no newline or carriage
+    return, no leading quote); None (fail closed) when the listing is malformed."""
+    fields = raw.split("\0")
+    if fields[-1] != "" or len(fields) % 2 == 0:
+        return None
+    out: list[tuple[str, str]] = []
+    for meta, path in zip(fields[0:-1:2], fields[1:-1:2], strict=True):
+        parts = meta.split(" ")
+        if len(parts) != 5 or not parts[0].startswith(":") or not path:
+            return None
+        old_mode, new_mode, old_oid = parts[0][1:], parts[1], parts[2]
+        plain = (old_mode == new_mode and old_mode in _REGULAR_MODES and "\n" not in path and "\r" not in path
+                 and not path.startswith('"'))
+        out.append((old_oid if plain else "", path))
+    return out
+
+
+def raw_content_dirty(top: Path, records: list[tuple[str, str]]) -> list[str]:
+    """`diff_files_records` paths whose raw working-tree bytes may differ from the index: every one without an oid,
+    plus each whose `git hash-object --no-filters` blob differs from it (stale stat data alone is no change). All of
+    them when hashing fails or answers malformed (fail closed: the caller fingerprints them)."""
+    check = [(oid, path) for oid, path in records if oid]
+    dirty = [path for oid, path in records if not oid]
+    if not check:
+        return dirty
+    stdin = "".join(f"{path}\n" for _, path in check).encode("utf-8", "surrogateescape")
+    proc = facade()._git_ro(top, ["hash-object", "--no-filters", "--stdin-paths"], timeout=60, input_bytes=stdin)
+    hashed = proc.stdout.split("\n")
+    if proc.returncode != 0 or len(hashed) != len(check) + 1 or hashed[-1]:
+        return [*dirty, *(path for _, path in check)]
+    return [*dirty, *(path for (oid, path), raw_oid in zip(check, hashed[:-1], strict=True) if raw_oid != oid)]
 
 
 def racy_paths(top: Path, index: Path, tracked: Iterable[str], since: int) -> list[str]:
@@ -142,10 +179,14 @@ def _git_snapshot(root: Path, state: dict[str, Any], since: int) -> dict[str, tu
     when git fails or either set is past `MAX_SCAN_FILES`."""
     procs = [facade()._git_ro(root, list(args), timeout=60) for args in _GIT_STATE_PROBES]
     status, stat_dirty, flags, head, head_ref, refs, index, top = (p.stdout for p in procs)
-    listed = git_listed_paths(status, stat_dirty, flags)
+    records = diff_files_records(stat_dirty)
     own, common = git_dir(root), git_common_dir(root)
     index, top = index.removesuffix("\n"), top.removesuffix("\n")
-    if any(p.returncode != 0 for p in procs) or listed is None or own is None or common is None or not index or not top:
+    if any(p.returncode != 0 for p in procs) or records is None or own is None or common is None or not index or not top:
+        state["inventory_error"] = GIT_STATE_UNREADABLE
+        return {}
+    listed = git_listed_paths(status, raw_content_dirty(Path(top), records), flags)
+    if listed is None:
         state["inventory_error"] = GIT_STATE_UNREADABLE
         return {}
     try:
@@ -168,7 +209,7 @@ def _git_snapshot(root: Path, state: dict[str, Any], since: int) -> dict[str, tu
 def snapshot_probe_state(root: Path, watch_paths: list[str], is_git: bool, racy_since: Optional[int] = None
                          ) -> dict[str, Any]:
     """Read-only snapshot. Git: status, ``HEAD``, refs, the index file, the git dirs (`git_meta_snapshot`), the
-    paths status or `diff-files` lists or flags hidden (`git_listed_paths`) and the tracked files changed since second ``racy_since``
+    paths status lists, `diff-files` lists with changed raw bytes or flags hide (`git_listed_paths`) and the tracked files changed since second ``racy_since``
     (default: the previous second; `racy_paths`), never every tracked file. Non-git: every path of the bounded
     `read_only_probe_files` walk. Both: every ``watch_paths`` file."""
     state: dict[str, Any] = {"git_status": None, "git_index": None, "head": None, "git_refs": None, "git_meta": None,

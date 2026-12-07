@@ -103,14 +103,15 @@ def location_free_env() -> Optional[dict[str, str]]:
     return clean_git_env() if GIT_LOCATION_ENV_VARS.intersection(os.environ) else None
 
 
-def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30,
-                   text: bool = True) -> subprocess.CompletedProcess[Any]:
+def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30, text: bool = True,
+                   input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess[Any]:
     """Read-only git probe: never refreshes/rewrites the index or takes optional locks; never raises. ``text=False``
     returns raw ``bytes``. Text mode decodes those bytes itself (UTF-8, ``surrogateescape``, so a path round-trips
     through `os.fsencode`) instead of subprocess's universal newlines, which would turn a filename's ``\\r`` or
     ``\\r\\n`` in a ``-z`` listing into ``\\n`` and collapse distinct paths. Inherited `GIT_LOCATION_ENV_VARS`
     (a caller's Git hook environment) are stripped, so the probe always reads ``repo_path``."""
-    proc = run_git_ro(args, cwd=repo_path, timeout=timeout, text=False, capture_errors=True, env=location_free_env())
+    proc = run_git_ro(args, cwd=repo_path, input_text=input_bytes, timeout=timeout, text=False, capture_errors=True,
+                      env=location_free_env())
     if not text:
         return proc
     return facade().subprocess.CompletedProcess(proc.args, proc.returncode,
