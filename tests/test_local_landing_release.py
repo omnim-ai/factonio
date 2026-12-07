@@ -1,8 +1,9 @@
 """Local-forge landing releases the landed branch's managed Build worktree, then deletes the branch.
 
 A deleting local landing removes a clean, unlocked, unowned ``.worktrees/t_<hex>`` worktree (re-judged live right
-before removal) and compare-and-deletes the branch while the base still contains the landing; it holds the branch
-and every byte otherwise. Also covers the Build-title squash subject and crash-replay of an interrupted release.
+before removal), or only detaches one whose sole local data is non-regenerable ignored files, and compare-and-deletes
+the branch while the base still contains the landing; it holds the branch with a specific reason and every byte
+otherwise. Also covers the Build-title squash subject and crash-replay of an interrupted release.
 """
 
 from __future__ import annotations
@@ -37,6 +38,19 @@ def _build_run(repo: str, branch: str, title: Any, *, phase: str = "build", stat
             meta = {"phase": phase, "repo": repo, "branch": branch, "pr_title": title, "head_sha": "a" * 40}
             assert kb.complete_task(conn, task_id, summary="built", metadata=meta), task_id
     return task_id
+
+
+def _untracked(_repo: Path, path: Path) -> str:
+    for name in ("b.txt", "a/c.txt"):
+        (path / name).parent.mkdir(exist_ok=True)
+        (path / name).write_text("scratch\n", encoding="utf-8")
+    return "has 2 untracked file(s), e.g. a/c.txt"
+
+
+def _status_nested_repo(_repo: Path, path: Path) -> str:
+    with _git_env():
+        _git(path, "init", "-q", "vendor")
+    return f"contains nested repository {path.resolve() / 'vendor'}"
 
 
 class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
@@ -95,15 +109,10 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
 
         def dirty(_repo: Path, path: Path) -> str:
             (path / "notes.txt").write_text("scratch\n", encoding="utf-8")
-            return "has uncommitted or untracked changes"
+            (path / "x.txt").write_text("edited\n", encoding="utf-8")
+            (path / "y.txt").write_text("new\n", encoding="utf-8")
+            return "has 1 uncommitted tracked change(s), e.g. x.txt"
 
-        def ignored_data(_repo: Path, path: Path) -> str:
-            (path / ".gitignore").write_text(".env\n", encoding="utf-8")
-            with _git_env():
-                _git(path, "add", ".gitignore")
-                _git(path, "commit", "-q", "--amend", "--no-edit")
-            (path / ".env").write_text("SECRET=1\n", encoding="utf-8")
-            return "has uncommitted or untracked changes"
 
         def deep_nested_repo(_repo: Path, path: Path) -> str:
             (path / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
@@ -114,7 +123,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 nested.mkdir(parents=True)
                 _git(nested, "init", "-q")
                 _commit(nested, {"index.js": "x\n"}, "private history")
-            return "has uncommitted or untracked changes"
+            return f"contains nested repository {path.resolve() / 'node_modules' / 'private'}"
 
         def locked(repo: Path, path: Path) -> str:
             _git(repo, "worktree", "lock", "--reason", "busy", str(path))
@@ -125,7 +134,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 _git(path, "update-index", flag, "x.txt")
                 (path / "x.txt").write_text("valuable uncommitted local work\n", encoding="utf-8")
                 self.assertEqual(_git(path, "status", "--porcelain"), "")
-                return "has uncommitted or untracked changes"
+                return "has index entries hidden from git status (assume-unchanged or skip-worktree)"
             return prepare
 
         def active_card(_repo: Path, path: Path) -> str:
@@ -134,7 +143,8 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                                       workspace_kind="dir", workspace_path=str(path))
             return f"is the workspace of active card {card}"
 
-        cases = [("dirty", self.WT, dirty), ("ignored local data", self.WT, ignored_data),
+        cases = [("tracked beats untracked", self.WT, dirty), ("untracked", self.WT, _untracked),
+                 ("nested repo listed by status", self.WT, _status_nested_repo),
                  ("ignored nested repo at depth 2", self.WT, deep_nested_repo), ("locked", self.WT, locked),
                  ("active card", self.WT, active_card),
                  ("assume-unchanged edit", self.WT, hidden_edit("--assume-unchanged")),
@@ -145,7 +155,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 repo, path, sha = self._fixture(home, wt)
                 reason = prepare(repo, path) if prepare else "is not a managed .worktrees/<task> worktree"
                 sha = _git(path, "rev-parse", "HEAD").strip()
-                if prepare in (ignored_data, deep_nested_repo):  # amended HEAD needs fresh verification
+                if prepare is deep_nested_repo:  # amended HEAD needs fresh verification
                     seed_local_verification("local/app", "feat/x", sha, "main")
                 before = self._snapshot(path)
                 out = self._land(sha)
@@ -188,8 +198,9 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     if sealed.is_dir():
                         sealed.chmod(0o700)
                 self.assertEqual((out["ok"], out["merged"]), (True, True), out)
-                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
-                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                why = f"contains nested repository {path.resolve() / 'node_modules' / 'private.git'}" \
+                    if prepare is bare_repo else f"cannot inspect {sealed.resolve()} for nested repositories"
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree '{path.resolve()}' {why}")
                 self.assertEqual(self._branch(repo), sha)
                 self.assertEqual(_git(repo, "show", "main:.gitignore"), "node_modules/")
                 self.assertEqual(after, before)
@@ -256,7 +267,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     self.assertEqual(self._branch(repo), "")
                     continue
                 self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
-                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                                                f"'{path.resolve()}' has tracked edits hidden from git status")
                 self.assertEqual((path / "x.txt").read_text(encoding="utf-8"), kept)
                 self.assertEqual(self._branch(repo), sha)
 
@@ -299,7 +310,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     self.assertEqual(self._branch(repo), "")
                     continue
                 self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
-                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                                                f"'{path.resolve()}' has tracked edits hidden from git status")
                 self.assertEqual((path / str(edited)).read_bytes(), kept)
                 self.assertEqual(self._branch(repo), sha)
 
@@ -318,7 +329,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 out = self._land(sha)
             self.assertEqual((out["ok"], out["merged"]), (True, True), out)
             self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
-                                            f"'{path.resolve()}' has uncommitted or untracked changes")
+                                            f"'{path.resolve()}' has 1 untracked file(s), e.g. .env")
             self.assertEqual((path / ".env").read_text(encoding="utf-8"), "SECRET=1\n")
             self.assertEqual(self._branch(repo), sha)
 
@@ -330,7 +341,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 out = self._land(sha)
             self.assertEqual((out["ok"], out["merged"]), (True, True), out)
             self.assertEqual(out["error"], f"landed, but sync failed; branch 'feat/x' was kept: worktree "
-                                            f"'{path.resolve()}' has uncommitted or untracked changes")
+                                            f"'{path.resolve()}' has 1 untracked file(s), e.g. notes.txt")
 
     def test_keep_branch_never_touches_worktrees_and_titles_fall_back(self):
         with isolated_hermes_home() as home:
@@ -350,7 +361,9 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             sub.rmdir()
             sub.write_text("not a directory\n", encoding="utf-8")
 
-        for label, prepare in (("empty", None), ("unique local file", unique_file), ("file in place", file_in_place)):
+        for label, prepare, why in (("empty", None, ""),
+                                    ("unique local file", unique_file, "has tracked edits hidden from git status"),
+                                    ("file in place", file_in_place, "has 1 uncommitted tracked change(s), e.g. sub")):
             with self.subTest(label), isolated_hermes_home() as home:
                 repo, path, sha = self._fixture(home)
                 with _git_env():  # an uninitialized submodule: a gitlink entry and its (empty) directory, no .git
@@ -370,7 +383,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     self.assertEqual(self._branch(repo), "")
                     continue
                 self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
-                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                                                f"'{path.resolve()}' {why}")
                 self.assertEqual(self._branch(repo), sha)
                 self.assertEqual(self._snapshot(path), before)
                 if prepare is unique_file:
@@ -388,33 +401,33 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             with _git_env():
                 _git(repo, "merge", "-q", "--ff-only", "feat/x")  # landed: main contains sha
                 self.assertEqual(release_local_branch(entry, "feat/x", other, base_branch="main", landed_sha=sha),
-                                 f"branch 'feat/x' was kept: worktree '{path.resolve()}' is not at {other[:12]}")
+                                 (f"branch 'feat/x' was kept: worktree '{path.resolve()}' is not at {other[:12]}", []))
                 bad_db = home / "kanban-dir"
                 bad_db.mkdir()
                 self.assertEqual(release_local_branch(entry, "feat/x", sha, base_branch="main", kanban_db_path=bad_db),
-                                 f"branch 'feat/x' was kept: worktree '{path.resolve()}' ownership could not be "
-                                 "verified (Kanban unreadable)")
+                                 (f"branch 'feat/x' was kept: worktree '{path.resolve()}' ownership could not be "
+                                  "verified (Kanban unreadable)", []))
                 dangling = home / "dangling-kanban.db"
                 dangling.symlink_to(home / "nowhere.db")
                 with mock.patch("factonio.repos.worktrees._default_kanban_db_path", return_value=dangling):
                     self.assertEqual(release_local_branch(entry, "feat/x", sha, base_branch="main"),
-                                     f"branch 'feat/x' was kept: worktree '{path.resolve()}' ownership could not "
-                                     "be verified (Kanban unreadable)")
+                                     (f"branch 'feat/x' was kept: worktree '{path.resolve()}' ownership could not "
+                                      "be verified (Kanban unreadable)", []))
                 _git(repo, "branch", "old", "main~1")
                 for base, why in (("feat/x", "base branch 'feat/x' is not another branch"),
                                   (None, "base_branch must be a non-empty branch name; got None"),
                                   ("old", f"'old' no longer contains {sha[:12]}"),
                                   ("gone", f"could not confirm 'gone' contains {sha[:12]}: ")):
-                    self.assertTrue((release_local_branch(entry, "feat/x", sha, base_branch=base) or "")
+                    self.assertTrue((release_local_branch(entry, "feat/x", sha, base_branch=base)[0] or "")
                                     .startswith(f"branch 'feat/x' was kept: {why}"), base)
                 self.assertTrue(path.is_dir())
                 self.assertEqual(self._branch(repo), sha)
                 _git(repo, "worktree", "remove", str(path))  # crash after removal, before branch deletion
-                self.assertIsNone(release_local_branch(entry, "feat/x", sha, base_branch="main"))
+                self.assertEqual(release_local_branch(entry, "feat/x", sha, base_branch="main"), (None, []))
                 self.assertEqual(self._branch(repo), "")
-                self.assertIsNone(release_local_branch(entry, "feat/x", sha, base_branch="main"))  # already gone = deleted
+                self.assertEqual(release_local_branch(entry, "feat/x", sha, base_branch="main"), (None, []))  # gone
                 _git(repo, "branch", "feat/x", "main~1")
-                moved = release_local_branch(entry, "feat/x", sha, base_branch="main")
+                moved, _ = release_local_branch(entry, "feat/x", sha, base_branch="main")
             self.assertIn("branch 'feat/x' was kept: HEAD drift", moved or "")
             self.assertEqual(self._branch(repo), _git(repo, "rev-parse", "main~1").strip())
 
@@ -445,8 +458,9 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     mock.patch.object(worktrees, "entry_checkout", untouchable):
                 for over, why in cases:
                     args = {**ok, **over}
-                    out = release_local_branch(entry, args["branch"], args["sha"], base_branch=args["base_branch"],
-                                               landed_sha=args["landed_sha"])
+                    out, notes = release_local_branch(entry, args["branch"], args["sha"],
+                                                      base_branch=args["base_branch"], landed_sha=args["landed_sha"])
+                    self.assertEqual(notes, [])
                     kept = f"branch {args['branch']!r} was kept: "
                     self.assertTrue((out or "").startswith(kept + why), (over, out))
             untouchable.assert_not_called()
@@ -517,7 +531,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         def hide_edit(_repo: Path, path: Path, _sha: str) -> str:
             _git(path, "update-index", "--skip-worktree", "x.txt")
             (path / "x.txt").write_text("valuable uncommitted local work\n", encoding="utf-8")
-            return "has uncommitted or untracked changes"
+            return "has index entries hidden from git status (assume-unchanged or skip-worktree)"
 
         for change in (detach_and_commit, commit_on_branch, lock, bind_card, unreadable_kanban,
                        bind_card_then_vanish_kanban, hide_edit):
@@ -618,7 +632,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     self.assertFalse(path.exists())
                     continue
                 self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
-                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                                                f"'{path.resolve()}' has tracked edits hidden from git status")
                 self.assertEqual(self._snapshot(path), before)
                 self.assertEqual(self._branch(repo), sha)
 
@@ -725,6 +739,152 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             gone = self._land(sha, method="squash")
             self.assertEqual((gone["ok"], gone["merged"]), (False, False), gone)
             self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)
+
+    def _ignore_and_fill(self, path: Path, ignore: str, files: dict[str, str], manifest: Any = None) -> str:
+        """Commit ``.gitignore`` (and ``.factonio/harness.json`` when ``manifest`` is given: a dict as JSON, else the
+        raw text), write the ignored ``files``, re-seed verification and return the new HEAD."""
+        tracked = {".gitignore": ignore}
+        if manifest is not None:
+            tracked[".factonio/harness.json"] = manifest if isinstance(manifest, str) else json.dumps(manifest)
+        with _git_env():
+            sha = _commit(path, tracked, "ignore local data")
+        for rel, data in files.items():
+            (path / rel).parent.mkdir(parents=True, exist_ok=True)
+            (path / rel).write_text(data, encoding="utf-8")
+        seed_local_verification("local/app", "feat/x", sha, "main")
+        return sha
+
+    def _assert_detached(self, repo: Path, path: Path, sha: str, out: dict[str, Any], detail: str,
+                         before: dict[str, bytes]) -> None:
+        self.assertEqual((out["ok"], out["merged"], out["error"]), (True, True, None), out)
+        self.assertEqual(out["release_notes"], [f"worktree '{path.resolve()}' was kept, detached at {sha[:12]}: it "
+                                                f"holds {detail}"])
+        self.assertEqual(self._snapshot(path), before)  # nothing deleted, ignored data intact
+        self.assertEqual(_git(path, "symbolic-ref", "-q", "HEAD", check=False), "")
+        self.assertEqual(_git(path, "rev-parse", "HEAD"), sha)
+        self.assertIn("factonio: release landed branch feat/x", _git(path, "reflog", "-1", "HEAD"))
+        self.assertIn(f"worktree {path.resolve()}\nHEAD {sha}\ndetached", _git(repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(self._branch(repo), "")
+
+    def test_non_regenerable_ignored_files_detach_the_worktree_and_delete_the_branch(self):
+        with isolated_hermes_home() as home:
+            repo, path, _ = self._fixture(home)
+            sha = self._ignore_and_fill(path, ".env\n*.log\n__pycache__/\n", {
+                ".env": "SECRET=1\n", "logs/a.log": "x\n", "logs/b.log": "y\n", "__pycache__/m.pyc": "c\n"})
+            before = self._snapshot(path)
+            out = self._land(sha)
+            self._assert_detached(repo, path, sha, out,
+                                  "3 ignored file(s) outside regenerable paths, e.g. .env", before)
+
+    def test_manifest_regenerable_dirs_are_removable_only_through_real_directories(self):
+        v3 = {"schema_version": 3, "regenerable_dirs": ["out", "gen/cache"]}
+        ignore = "out/\ngen/cache/\n.env\n"
+        regen = {"out/app.bin": "b\n", "gen/cache/k/v.txt": "v\n"}
+        for label, manifest, extra, detail in [
+            ("v3 regenerable dirs", v3, {}, None),
+            ("plus local data", v3, {".env": "S=1\n"}, "1 ignored file(s) outside regenerable paths, e.g. .env"),
+            ("no manifest", None, {}, "2 ignored file(s) outside regenerable paths, e.g. gen/cache/"),
+            ("v2 manifest", {**v3, "schema_version": 2}, {},
+             "2 ignored file(s) outside regenerable paths, e.g. gen/cache/"),
+            ("invalid declaration", {**v3, "regenerable_dirs": "out"}, {},
+             "2 ignored file(s) outside regenerable paths, e.g. gen/cache/"),
+            ("unparsable manifest", "{not json", {}, "2 ignored file(s) outside regenerable paths, e.g. gen/cache/"),
+        ]:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, _ = self._fixture(home)
+                sha = self._ignore_and_fill(path, ignore, {**regen, **extra}, manifest)
+                before = self._snapshot(path)
+                out = self._land(sha)
+                if detail:
+                    self._assert_detached(repo, path, sha, out, detail, before)
+                    continue
+                self.assertEqual((out["ok"], out["merged"], out["error"]), (True, True, None), out)
+                self.assertNotIn("release_notes", out)
+                self.assertFalse(path.exists())
+                self.assertEqual(self._branch(repo), "")
+
+    def test_a_symlink_inside_a_regenerable_dir_is_never_removed_through(self):
+        with isolated_hermes_home() as home:
+            repo, path, _ = self._fixture(home)
+            outside = home / "precious"
+            outside.mkdir()
+            (outside / "data.txt").write_text("only copy\n", encoding="utf-8")
+            sha = self._ignore_and_fill(path, "out/*\n", {"out/app.bin": "b\n"},
+                                        {"schema_version": 3, "regenerable_dirs": ["out"]})
+            (path / "out" / "link").symlink_to(outside, target_is_directory=True)
+            before = self._snapshot(path)
+            out = self._land(sha)
+            self._assert_detached(repo, path, sha, out, "1 ignored file(s) outside regenerable paths, e.g. out/link",
+                                  before)
+            self.assertTrue((path / "out" / "link").is_symlink())
+            self.assertEqual((outside / "data.txt").read_text(encoding="utf-8"), "only copy\n")
+
+    def test_release_state_precedence_and_status_failure(self):
+        from factonio import repos
+        from factonio.repos.worktrees import _release_state
+
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            self.assertEqual(_release_state(path, sha, repo), ("clean", None))
+            (path / "scratch.txt").write_text("", encoding="utf-8")
+            _git(path, "update-index", "--skip-worktree", "x.txt")
+            self.assertEqual(_release_state(path, sha, repo), ("held", "has 1 untracked file(s), e.g. scratch.txt"))
+            (path / "scratch.txt").unlink()
+            self.assertEqual(_release_state(path, sha, repo), ("held", "has index entries hidden from git status "
+                                                                       "(assume-unchanged or skip-worktree)"))
+            real = repos._run_git_ro
+
+            def failing_status(args: list[str], **kw: Any) -> Any:
+                proc = real(args, **kw)
+                return proc if args[0] != "status" else type(proc)(proc.args, 128, "", "fatal")
+
+            with mock.patch.object(repos, "_run_git_ro", side_effect=failing_status):
+                self.assertEqual(_release_state(path, sha, repo), ("held", "could not be inspected (git status failed)"))
+
+    def test_head_moving_before_the_detach_is_refused_by_compare_and_swap(self):
+        from factonio import repos
+
+        real_run_git = repos._run_git
+        with isolated_hermes_home() as home:
+            repo, path, _ = self._fixture(home)
+            sha = self._ignore_and_fill(path, ".env\n", {".env": "SECRET=1\n"})
+            moved: list[str] = []
+
+            def commit_then_detach(args: list[str], **kw: Any) -> Any:
+                if args[:2] == ["update-ref", "--no-deref"]:
+                    with _git_env():
+                        moved.append(_commit(path, {"late.txt": "late\n"}, "late work"))
+                return real_run_git(args, **kw)
+
+            with mock.patch.object(repos, "_run_git", side_effect=commit_then_detach):
+                out = self._land(sha)
+            self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+            self.assertTrue(out["error"].startswith(f"landed, but branch 'feat/x' was kept: worktree "
+                                                    f"'{path.resolve()}' could not be detached: "), out)
+            self.assertNotIn("release_notes", out)
+            self.assertEqual(_git(path, "symbolic-ref", "HEAD"), "refs/heads/feat/x")
+            self.assertEqual(self._branch(repo), moved[0])
+            self.assertEqual((path / ".env").read_text(encoding="utf-8"), "SECRET=1\n")
+
+    def test_replay_after_a_crash_between_detach_and_branch_deletion_deletes_the_branch(self):
+        from factonio.adapters.forges import local as local_forge
+        from factonio.foundation.ports import ForgeError
+
+        with isolated_hermes_home() as home:
+            repo, path, _ = self._fixture(home)
+            sha = self._ignore_and_fill(path, ".env\n", {".env": "SECRET=1\n"})
+            with mock.patch.object(local_forge, "_delete_branch", side_effect=ForgeError("interrupted")):
+                first = self._land(sha)
+            self.assertEqual((first["ok"], first["merged"]), (True, True), first)
+            self.assertEqual(first["error"], "landed, but branch 'feat/x' was kept: interrupted")
+            self.assertEqual(len(first["release_notes"]), 1, first)
+            self.assertEqual(_git(path, "symbolic-ref", "-q", "HEAD", check=False), "")
+            self.assertEqual(self._branch(repo), sha)
+            again = self._land(sha)
+            self.assertEqual((again["ok"], again["merged"], again["error"]), (True, True, None), again)
+            self.assertEqual(self._branch(repo), "")
+            self.assertEqual((_git(path, "rev-parse", "HEAD"), (path / ".env").read_text(encoding="utf-8")),
+                             (sha, "SECRET=1\n"))
 
     def test_build_title_lookup_validates_and_never_raises(self):
         from factonio.foundation.store_kanban import query_local_build_title, resolve_kanban_db_path

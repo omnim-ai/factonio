@@ -1864,8 +1864,11 @@ def _land_via_forge(
         res.update(ok=True, merged=True, refused=False)
     elif not _land_with_adapter(res, entry, cid, sha, resolved, gate.get("base_branch"), delete_branch, local):
         return res
-    warning = release_local_branch(entry, str(cid), sha, base_branch=gate.get("base_branch"),
-                                   landed_sha=res["landed_sha"]) if local and res["merged"] and delete_branch else None
+    warning, notes = release_local_branch(entry, str(cid), sha, base_branch=gate.get("base_branch"),
+                                          landed_sha=res["landed_sha"]) \
+        if local and res["merged"] and delete_branch else (None, [])
+    if notes:
+        res["release_notes"] = notes
     if warning:
         res["error"] = f"{res['error']}; {warning}" if res["error"] else f"landed, but {warning}"
     return res

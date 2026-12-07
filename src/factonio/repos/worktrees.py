@@ -23,6 +23,8 @@ from ..foundation.ports import CloseChangeReq
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..foundation.validators import normalize_repo, validate_change_id, validate_full_sha
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
+from ..harness.audit import audit_regenerable_dirs
+from ..harness.schema import pruned_path_filter
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
 from .registry import RepoNotFoundError
@@ -138,12 +140,16 @@ def _is_real_entry(path: Path, want_dir: bool) -> bool:
 def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None) -> bool:
     if _match_regenerable_ignored(rel) is None:
         return False
-    if worktree_path is None:
-        return True
-    # Never follow symlinks: validate the FULL reported path (not just the matched prefix). Every
-    # ancestor must be a real directory and the reported leaf a real directory ("/"-suffixed) or
-    # regular file, so a symlink anywhere in the path never authorizes removal.
+    return worktree_path is None or _is_real_chain(rel, worktree_path)
+
+
+def _is_real_chain(rel: str, worktree_path: Path) -> bool:
+    """Never follow symlinks: validate the FULL reported path (not just a matched prefix). Every ancestor must be a
+    real directory and the reported leaf a real directory ("/"-suffixed) or regular file, so a symlink anywhere in
+    the path never authorizes removal."""
     parts = [p for p in rel.strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return False
     leaf_is_dir = rel.endswith("/")
     current = worktree_path
     for i, part in enumerate(parts):
@@ -1020,6 +1026,7 @@ def _fallback_refusal(
 # --- Local-forge landing: release the landed branch's managed Build worktree, then delete the branch ---------------
 
 _MANAGED_WORKTREE_RE = re.compile(r"\At_[0-9a-f]+\Z")
+_STATUS_FAILED = "could not be inspected (git status failed)"
 _CHECKOUT_BATCH = 256  # raw-vs-blob mismatches re-checked per `git checkout-index` run
 _READ_CHUNK = 64 * 1024  # tracked files are hashed and compared in bounded chunks, never read whole
 
@@ -1034,8 +1041,8 @@ def _release_hold_reason(
         return "is locked"
     if str(holder.get("head_sha") or "").lower() != sha.lower():
         return f"is not at {sha[:12]}"
-    if holder.get("clean") is not True:
-        return "has uncommitted or untracked changes"
+    if holder.get("state") not in ("clean", "ignored"):
+        return str(holder.get("detail") or _STATUS_FAILED)
     if owners is None:
         return "ownership could not be verified (Kanban unreadable)"
     card = owners.get(str(holder["path"]))
@@ -1045,16 +1052,19 @@ def _release_hold_reason(
 def release_decision(
     holders: Sequence[Mapping[str, Any]], checkout_root: str | Path, sha: str,
     active_cards: Optional[Mapping[str, str]],
-) -> list[tuple[str, Optional[str]]]:
-    """Pure (no I/O): ``(path, hold reason or None)`` for every worktree holding a landed branch.
+) -> list[tuple[str, Optional[str], str]]:
+    """Pure (no I/O): ``(path, hold reason or None, action)`` for every worktree holding a landed branch.
 
     Each holder carries ``path`` (as git lists it), ``real`` (its resolved path when it is a real, non-symlink
-    directory, else ``None``), ``locked``, ``head_sha`` and ``clean``. ``checkout_root`` is the resolved main checkout;
-    ``active_cards`` maps a holder ``path`` to the id of the active Kanban card owning it, or is ``None`` when Kanban
-    ownership could not be read. Only a clean, unlocked ``<checkout_root>/.worktrees/t_<hex>`` worktree at exactly
-    ``sha`` that no active card owns may be released."""
+    directory, else ``None``), ``locked``, ``head_sha`` and the `_release_state` ``state`` / ``detail``.
+    ``checkout_root`` is the resolved main checkout; ``active_cards`` maps a holder ``path`` to the id of the active
+    Kanban card owning it, or is ``None`` when Kanban ownership could not be read. Only an unlocked
+    ``<checkout_root>/.worktrees/t_<hex>`` worktree at exactly ``sha`` that no active card owns may be released: a
+    ``clean`` one is removed (``"remove"``), one holding non-regenerable ignored files is only detached
+    (``"detach"``, nothing deleted); any other state holds with its ``detail``."""
     managed_root = Path(checkout_root) / ".worktrees"
-    return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards)) for h in holders]
+    return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards),
+             "detach" if h.get("state") == "ignored" else "remove") for h in holders]
 
 
 def _is_git_dir(dirs: list[str], files: list[str]) -> bool:
@@ -1069,7 +1079,7 @@ def _release_nested_repo_refusal(wt_path: Path) -> Optional[_Refusal]:
     unreadable: list[OSError] = []
     for root, dirs, files in os.walk(wt_path, onerror=unreadable.append):
         if Path(root) != wt_path and (".git" in dirs or ".git" in files or _is_git_dir(dirs, files)):
-            return (("review", f"contains nested repository {root}; removal would delete it"), "", None)
+            return (("review", f"contains nested repository {root}"), "", None)
     if unreadable:
         return (("review", f"cannot inspect {unreadable[0].filename} for nested repositories"), "", None)
     return None
@@ -1231,21 +1241,71 @@ def _raw_tracked_drift(path: Path) -> bool:
     return bool(suspects) and _differs_from_checkout(path, suspects)
 
 
-def _release_clean(path: Path) -> bool:
-    """No tracked, untracked or ignored file, no hidden-flag index entry, no tracked edit hidden from `git status` and
-    no nested repository at any depth (`git worktree remove` would delete ignored files, hidden edits and a nested
-    repository's history)."""
-    inventory = _facade._dirty_inventory(path)
-    return (inventory["dirty"] == "clean" and not inventory.get("nested_repos") and not _hides_index_entries(path)
-            and _release_nested_repo_refusal(path) is None and not _raw_tracked_drift(path))
+def _manifest_regenerable_dirs(checkout: Path, sha: str) -> list[str]:
+    """The effective ``regenerable_dirs`` of ``.factonio/harness.json`` at ``sha``, read from the main checkout's
+    object store; ``[]`` on any read or parse error (fewer paths count as regenerable, never more)."""
+    proc = run_git_ro(["show", f"{sha}:.factonio/harness.json"], cwd=checkout, capture_errors=True, env=clean_git_env())
+    if proc.returncode != 0:
+        return []
+    try:
+        manifest = json.loads(proc.stdout)
+    except (ValueError, RecursionError):
+        return []
+    return audit_regenerable_dirs(manifest) if isinstance(manifest, dict) else []
 
 
-def _release_holder(raw: Mapping[str, Any]) -> dict[str, Any]:
+def _held_ignored(ignored: Sequence[str], is_real_chain: Callable[[str], bool], dirs: Sequence[str]) -> list[str]:
+    """Pure: the ``ignored`` entries (already outside the built-in regenerable list) NOT under a manifest
+    ``regenerable_dirs`` path (`pruned_path_filter`) whose every component is a real directory / regular file."""
+    pruned = pruned_path_filter((), dirs)
+    return [rel for rel in ignored if not (pruned(rel) and is_real_chain(rel))]
+
+
+def _status_hold(path: Path, tracked: list[str], untracked: list[str], nested: list[str]) -> Optional[str]:
+    if tracked:
+        return f"has {len(tracked)} uncommitted tracked change(s), e.g. {tracked[0]}"
+    if untracked:
+        return f"has {len(untracked)} untracked file(s), e.g. {untracked[0]}"
+    return f"contains nested repository {path / nested[0]}" if nested else None
+
+
+def _hidden_hold(path: Path) -> Optional[str]:
+    """A nested repository at any depth, a hidden-flag index entry or a tracked edit `git status` misses."""
+    nested = _release_nested_repo_refusal(path)
+    if nested is not None and nested[0] is not None:
+        return nested[0][1]
+    if _hides_index_entries(path):
+        return "has index entries hidden from git status (assume-unchanged or skip-worktree)"
+    return "has tracked edits hidden from git status" if _raw_tracked_drift(path) else None
+
+
+def _release_state(path: Path, sha: str, checkout: Path) -> tuple[str, Optional[str]]:
+    """The only cleanliness source for a release: ``("clean", None)``, ``("ignored", <what>)`` when the worktree's
+    only local data is ignored files outside regenerable paths (it may be detached, never removed), or ``("held",
+    <reason>)``. Judged on the full ``git status`` list (never a capped one) in this order: status failure, tracked,
+    untracked, nested repository, hidden index entry, raw drift, then ignored."""
+    proc = _facade._run_git_ro(
+        ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"], cwd=path
+    )
+    if proc.returncode != 0:
+        return "held", _STATUS_FAILED
+    tracked, ignored, untracked, nested = _classify_status_entries(path, proc.stdout)
+    reason = _status_hold(path, tracked, untracked, nested) or _hidden_hold(path)
+    if reason:
+        return "held", reason
+    kept = _held_ignored(ignored, lambda rel: _is_real_chain(rel, path), _manifest_regenerable_dirs(checkout, sha)) \
+        if ignored else []
+    if kept:
+        return "ignored", f"{len(kept)} ignored file(s) outside regenerable paths, e.g. {kept[0]}"
+    return "clean", None
+
+
+def _release_holder(raw: Mapping[str, Any], sha: str, checkout: Path) -> dict[str, Any]:
     path = Path(str(raw["path"]))
     real_dir = path.is_dir() and not path.is_symlink()
-    clean = _release_clean(path) if real_dir else False
+    state, detail = _release_state(path, sha, checkout) if real_dir else ("held", None)
     return {"path": str(path), "real": str(path.resolve()) if real_dir else None, "locked": bool(raw.get("locked")),
-            "head_sha": raw.get("head_sha"), "clean": clean}
+            "head_sha": raw.get("head_sha"), "state": state, "detail": detail}
 
 
 def _release_board(kanban_db_path: Optional[str | Path]) -> tuple[Optional[Path], bool]:
@@ -1273,17 +1333,18 @@ def _release_owners(
 
 def _live_release_reason(
     checkout: Path, path: str, branch: str, sha: str, root: Path, board: tuple[Optional[Path], bool],
-) -> Optional[str]:
-    """Re-judge ``path`` right before removing it, from a fresh porcelain entry (HEAD, lock, branch), fresh
-    cleanliness and fresh Kanban ownership; nothing from the first scan is reused. A worktree that is no longer
-    listed or no longer holds ``branch`` has no verified HEAD, so it holds as not at ``sha``."""
+) -> tuple[Optional[str], str, Optional[str]]:
+    """``(hold reason, action, state detail)`` of ``path`` re-judged right before releasing it, from a fresh porcelain
+    entry (HEAD, lock, branch), fresh cleanliness and fresh Kanban ownership; nothing from the first scan is reused.
+    A worktree that is no longer listed or no longer holds ``branch`` has no verified HEAD, so it holds as not at
+    ``sha``."""
     current, err = _live_worktree_entry(checkout, path)
     if err:
-        return f"could not be re-listed: {err}"
+        return f"could not be re-listed: {err}", "remove", None
     live = current if current and current.get("branch") == branch and not current.get("bare") else {"path": path}
-    holder = _release_holder(live)
-    ((_, reason),) = release_decision([holder], root, sha, _release_owners([holder], branch, board))
-    return reason or _moved_during_scan(checkout, path, branch, sha)
+    holder = _release_holder(live, sha, checkout)
+    ((_, reason, action),) = release_decision([holder], root, sha, _release_owners([holder], branch, board))
+    return reason or _moved_during_scan(checkout, path, branch, sha), action, holder["detail"]
 
 
 def _moved_during_scan(checkout: Path, path: str, branch: str, sha: str) -> Optional[str]:
@@ -1314,59 +1375,88 @@ def _release_base_refusal(checkout: Path, branch: str, base_branch: str, landed:
 def release_local_branch(
     entry: Mapping[str, Any], branch: str, sha: str, *, base_branch: Any, landed_sha: Optional[str] = None,
     kanban_db_path: Optional[str | Path] = None,
-) -> Optional[str]:
-    """After a local-forge landing onto ``base_branch``, delete ``branch`` (compare-and-delete at ``sha``) once every
-    worktree holding it has been removed. Each holder must pass `release_decision`; it is removed with ``git worktree
-    remove`` (never ``--force``, so git re-refuses a worktree that became dirty or locked). ``branch`` equal to the
-    base, or a base no longer containing ``landed_sha`` (default ``sha``) before the removals and again right before
-    the deletion, keeps it. Returns why the branch was kept (nothing is touched when any holder is held), else
-    ``None``. Re-running after a crash, or with the branch already gone, succeeds."""
+) -> tuple[Optional[str], list[str]]:
+    """After a local-forge landing onto ``base_branch``, delete ``branch`` (compare-and-delete at ``sha``) once no
+    worktree holds it. Each holder must pass `release_decision`: a clean one is removed with ``git worktree remove``
+    (never ``--force``, so git re-refuses a worktree that became dirty or locked); one holding ignored files outside
+    regenerable paths is kept and only detached at ``sha`` (compare-and-swap of its HEAD, no file touched).
+    ``branch`` equal to the base, or a base no longer containing ``landed_sha`` (default ``sha``) before the releases
+    and again right before the deletion, keeps it. Returns ``(why the branch was kept or None, release notes)``, one
+    note per detached worktree (nothing is touched when any holder is held). Re-running after a crash, or with the
+    branch already gone, succeeds."""
     kept = f"branch {branch!r} was kept"  # repr: an invalid name is echoed escaped
+    notes: list[str] = []
     try:  # fail closed before any git call
         validate_full_sha(sha, "sha")
         landed = validate_full_sha(landed_sha, "landed_sha") if landed_sha is not None else sha
         validate_change_id(branch, forge="local", field="branch")
         base = str(validate_change_id(base_branch, forge="local", field="base_branch"))
     except ValueError as exc:
-        return f"{kept}: {exc}"
+        return f"{kept}: {exc}", notes
     try:
-        return _release_local_branch(entry, branch, sha, (base, landed), kanban_db_path, kept)
+        return _release_local_branch(entry, branch, sha, (base, landed), kanban_db_path, kept, notes), notes
     except FORGE_ERRORS as exc:  # the landing already happened: report, never lose its trail row
-        return f"{kept}: {exc}"
+        return f"{kept}: {exc}", notes
 
 
-def _remove_holders(checkout: Path, branch: str, sha: str, board: tuple[Optional[Path], bool]) -> Optional[str]:
-    """Remove every worktree holding ``branch`` once all of them pass `release_decision`, each re-judged live right
-    before its removal; why one was held or could not be removed, else ``None``."""
+def _remove_holders(
+    checkout: Path, branch: str, sha: str, board: tuple[Optional[Path], bool], notes: list[str],
+) -> Optional[str]:
+    """Release every worktree holding ``branch`` once all of them pass `release_decision`, each re-judged live right
+    before it is removed or detached (a note appended per detached one); why one was held or could not be released,
+    else ``None``."""
     listing, err = _live_worktree_listing(checkout)
     if err or not listing:
         return err or "git worktree list returned no worktrees"
-    holders = [_release_holder(e) for e in listing if e.get("branch") == branch and not e.get("bare")]
+    holders = [_release_holder(e, sha, checkout) for e in listing if e.get("branch") == branch and not e.get("bare")]
     owners = _release_owners(holders, branch, board) if holders else {}
     root = Path(str(listing[0]["path"])).resolve()
-    for path, reason in release_decision(holders, root, sha, owners):
+    for path, reason, _ in release_decision(holders, root, sha, owners):
         if reason:
             return f"worktree '{path}' {reason}"
     for holder in holders:
-        reason = _live_release_reason(checkout, holder["path"], branch, sha, root, board)
-        if reason:
-            return f"worktree '{holder['path']}' {reason}"
-        proc = _facade._run_git(["worktree", "remove", holder["path"]], cwd=checkout, timeout=120)
-        if proc.returncode != 0:
-            return f"worktree '{holder['path']}' could not be removed: {git_err(proc, 'worktree remove')}"
+        reason, action, detail = _live_release_reason(checkout, holder["path"], branch, sha, root, board)
+        problem = reason or _release_worktree(checkout, holder["path"], branch, sha, action)
+        if problem:
+            return f"worktree '{holder['path']}' {problem}"
+        if action == "detach":
+            notes.append(f"worktree '{holder['path']}' was kept, detached at {sha[:12]}: it holds {detail}")
+    return None
+
+
+def _release_worktree(checkout: Path, path: str, branch: str, sha: str, action: str) -> Optional[str]:
+    """``git worktree remove`` (never ``--force``) or `_detach_worktree`; why it failed, else ``None``."""
+    if action == "detach":
+        return _detach_worktree(Path(path), branch, sha)
+    proc = _facade._run_git(["worktree", "remove", path], cwd=checkout, timeout=120)
+    return None if proc.returncode == 0 else f"could not be removed: {git_err(proc, 'worktree remove')}"
+
+
+def _detach_worktree(wt: Path, branch: str, sha: str) -> Optional[str]:
+    """Detach ``wt``'s HEAD at ``sha`` only while it still resolves to ``sha`` (compare-and-swap; no file is touched),
+    then confirm HEAD is detached at exactly ``sha``; why not, else ``None``."""
+    proc = _facade._run_git(["update-ref", "--no-deref", "-m", f"factonio: release landed branch {branch}", "HEAD",
+                             sha, sha], cwd=wt, timeout=120)
+    if proc.returncode != 0:
+        return f"could not be detached: {git_err(proc, 'update-ref')}"
+    env = clean_git_env()
+    symbolic = run_git_ro(["symbolic-ref", "-q", "HEAD"], cwd=wt, capture_errors=True, env=env)
+    head = run_git_ro(["rev-parse", "--verify", "-q", "HEAD"], cwd=wt, capture_errors=True, env=env)
+    if symbolic.returncode != 1 or head.returncode != 0 or head.stdout.strip().lower() != sha.lower():
+        return f"could not be confirmed detached at {sha[:12]}"
     return None
 
 
 def _release_local_branch(
     entry: Mapping[str, Any], branch: str, sha: str, base: tuple[str, str], kanban_db_path: Optional[str | Path],
-    kept: str,
+    kept: str, notes: list[str],
 ) -> Optional[str]:
     checkout = entry_checkout(entry)
     if checkout is None:
         return f"{kept}: the repository checkout is missing"
-    # The base is re-checked after the removals to narrow (not close) a base move right before the deletion.
+    # The base is re-checked after the releases to narrow (not close) a base move right before the deletion.
     problem = _release_base_refusal(checkout, branch, *base) or \
-        _remove_holders(checkout, branch, sha, _release_board(kanban_db_path)) or \
+        _remove_holders(checkout, branch, sha, _release_board(kanban_db_path), notes) or \
         _release_base_refusal(checkout, branch, *base)
     if problem:
         return f"{kept}: {problem}"

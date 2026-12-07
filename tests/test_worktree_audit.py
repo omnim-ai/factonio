@@ -1139,53 +1139,69 @@ class TestWorktreesCli(unittest.TestCase):
 
 
 class TestReleaseDecision(unittest.TestCase):
-    """Pure `release_decision`: only a clean, unlocked ``<checkout>/.worktrees/t_<hex>`` worktree at exactly the
-    landed SHA that no active card owns is released; anything else holds the branch with an exact reason."""
+    """Pure `release_decision`: only an unlocked ``<checkout>/.worktrees/t_<hex>`` worktree at exactly the landed SHA
+    that no active card owns is released (``remove`` when clean, ``detach`` when it holds ignored local data);
+    anything else holds the branch with an exact reason."""
 
     ROOT = "/repo"
     SHA = "ab" * 20
 
     def _holder(self, name: str = "t_0a1b", **over: Any) -> dict[str, Any]:
         path = f"{self.ROOT}/.worktrees/{name}"
-        return {"path": path, "real": path, "locked": False, "head_sha": self.SHA, "clean": True, **over}
+        return {"path": path, "real": path, "locked": False, "head_sha": self.SHA, "state": "clean", "detail": None,
+                **over}
 
     def test_reason_table(self):
         from factonio.repos.worktrees import release_decision
 
         managed = "is not a managed .worktrees/<task> worktree"
+        failed = "could not be inspected (git status failed)"
+        ignored = {"state": "ignored", "detail": "1 ignored file(s) outside regenerable paths, e.g. .env"}
         cases = [
-            ("clean managed", self._holder(), {}, None),
-            ("uppercase head sha", self._holder(head_sha=self.SHA.upper()), {}, None),
-            ("dirty", self._holder(clean=False), {}, "has uncommitted or untracked changes"),
-            ("clean unknown", self._holder(clean=None), {}, "has uncommitted or untracked changes"),
-            ("locked", self._holder(locked="maintenance"), {}, "is locked"),
-            ("wrong head", self._holder(head_sha="cd" * 20), {}, f"is not at {self.SHA[:12]}"),
-            ("missing head", self._holder(head_sha=None), {}, f"is not at {self.SHA[:12]}"),
+            ("clean managed", self._holder(), {}, None, "remove"),
+            ("ignored local data", self._holder(**ignored), {}, None, "detach"),
+            ("ignored but locked", self._holder(locked=True, **ignored), {}, "is locked", "detach"),
+            ("ignored but owned", self._holder(**ignored), {f"{self.ROOT}/.worktrees/t_0a1b": "t_beef"},
+             "is the workspace of active card t_beef", "detach"),
+            ("uppercase head sha", self._holder(head_sha=self.SHA.upper()), {}, None, "remove"),
+            ("held", self._holder(state="held", detail="has 1 untracked file(s), e.g. a"), {},
+             "has 1 untracked file(s), e.g. a", "remove"),
+            ("held without detail", self._holder(state="held"), {}, failed, "remove"),
+            ("unknown state", self._holder(state=None, detail="x"), {}, "x", "remove"),
+            ("missing state", {k: v for k, v in self._holder().items() if k != "state"}, {}, failed, "remove"),
+            ("locked", self._holder(locked="maintenance"), {}, "is locked", "remove"),
+            ("wrong head", self._holder(head_sha="cd" * 20), {}, f"is not at {self.SHA[:12]}", "remove"),
+            ("missing head", self._holder(head_sha=None), {}, f"is not at {self.SHA[:12]}", "remove"),
             ("active card", self._holder(), {f"{self.ROOT}/.worktrees/t_0a1b": "t_beef"},
-             "is the workspace of active card t_beef"),
-            ("kanban unreadable", self._holder(), None, "ownership could not be verified (Kanban unreadable)"),
-            ("main checkout", {**self._holder(), "path": self.ROOT, "real": self.ROOT}, {}, managed),
-            ("not a real directory", self._holder(real=None), {}, managed),
-            ("symlinked elsewhere", self._holder(real="/elsewhere/.worktrees/t_0a1b"), {}, managed),
-            ("nested deeper", self._holder(real=f"{self.ROOT}/.worktrees/t_0a1b/sub"), {}, managed),
-            ("non-task name", self._holder("feature"), {}, managed),
-            ("uppercase hex", self._holder("t_0A1B"), {}, managed),
-            ("bare prefix", self._holder("t_"), {}, managed),
-            ("other dir", {**self._holder(), "real": f"{self.ROOT}/worktrees/t_0a1b"}, {}, managed),
+             "is the workspace of active card t_beef", "remove"),
+            ("kanban unreadable", self._holder(), None, "ownership could not be verified (Kanban unreadable)",
+             "remove"),
+            ("main checkout", {**self._holder(), "path": self.ROOT, "real": self.ROOT}, {}, managed, "remove"),
+            ("not a real directory", self._holder(real=None), {}, managed, "remove"),
+            ("symlinked elsewhere", self._holder(real="/elsewhere/.worktrees/t_0a1b"), {}, managed, "remove"),
+            ("nested deeper", self._holder(real=f"{self.ROOT}/.worktrees/t_0a1b/sub"), {}, managed, "remove"),
+            ("non-task name", self._holder("feature"), {}, managed, "remove"),
+            ("uppercase hex", self._holder("t_0A1B"), {}, managed, "remove"),
+            ("bare prefix", self._holder("t_"), {}, managed, "remove"),
+            ("other dir", {**self._holder(), "real": f"{self.ROOT}/worktrees/t_0a1b"}, {}, managed, "remove"),
         ]
-        for label, holder, owners, reason in cases:
+        for label, holder, owners, reason, action in cases:
             with self.subTest(label):
-                self.assertEqual(release_decision([holder], self.ROOT, self.SHA, owners), [(holder["path"], reason)])
+                self.assertEqual(release_decision([holder], self.ROOT, self.SHA, owners),
+                                 [(holder["path"], reason, action)])
 
     def test_first_failing_check_wins_and_every_holder_is_judged(self):
         from factonio.repos.worktrees import release_decision
 
-        worst = self._holder(real=None, locked=True, clean=False, head_sha=None)
-        locked_dirty = self._holder("t_2", locked=True, clean=False)
-        self.assertEqual(release_decision([self._holder(), worst, locked_dirty], self.ROOT, self.SHA, None), [
-            (self._holder()["path"], "ownership could not be verified (Kanban unreadable)"),
-            (worst["path"], "is not a managed .worktrees/<task> worktree"),
-            (locked_dirty["path"], "is locked"),
+        worst = self._holder(real=None, locked=True, state="held", detail="d", head_sha=None)
+        locked_dirty = self._holder("t_2", locked=True, state="held", detail="d")
+        stale_held = self._holder("t_3", head_sha=None, state="held", detail="d")
+        self.assertEqual(release_decision([self._holder(), worst, locked_dirty, stale_held], self.ROOT, self.SHA,
+                                          None), [
+            (self._holder()["path"], "ownership could not be verified (Kanban unreadable)", "remove"),
+            (worst["path"], "is not a managed .worktrees/<task> worktree", "remove"),
+            (locked_dirty["path"], "is locked", "remove"),
+            (stale_held["path"], f"is not at {self.SHA[:12]}", "remove"),
         ])
         self.assertEqual(release_decision([], self.ROOT, self.SHA, None), [])
 
