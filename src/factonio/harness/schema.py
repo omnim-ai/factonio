@@ -424,28 +424,32 @@ def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") 
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
 # declare frozen baselines and a declarative threshold. Each key is rejected on every other kind.
 FORMAL_SPEC_META_KEYS: tuple[str, ...] = ("covers", "sync_commit", "bounds", "mutation_proof")
-# Optional `formal_spec` metadata: the repo-relative trace config replayed by `harness verify-trace`, and the
-# squash-safe `covered_content_digest` of the covered files (when set, it alone decides freshness).
-FORMAL_SPEC_OPTIONAL_META_KEYS: tuple[str, ...] = ("trace_config", "covered_sha256")
+# Optional `formal_spec` metadata: the repo-relative trace config replayed by `harness verify-trace`.
+FORMAL_SPEC_OPTIONAL_META_KEYS: tuple[str, ...] = ("trace_config",)
+# Optional squash-safe `covered_content_digest` of the covered files (when set, it alone decides freshness). Unlike
+# `trace_config` it is not explicit-null metadata: `null` means absent, i.e. the stricter `sync_commit` contract.
+FORMAL_SPEC_DIGEST_META_KEYS: tuple[str, ...] = ("covered_sha256",)
 VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_diff")
 # `code_health` hooks may declare CRAP / clone thresholds and their changed-file scope (exported as FACTONIO_*).
 CODE_HEALTH_META_KEYS: tuple[str, ...] = ("max_crap", "max_clone_percent", "changed_only")
 # `mutation` hooks may declare a mutant manifest, a kill-rate floor, a mutant budget and the changed-file scope.
 MUTATION_META_KEYS: tuple[str, ...] = ("manifest_path", "min_kill_rate", "max_mutants", "changed_only")
 HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
-    (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS,
-     *MUTATION_META_KEYS)))
+    (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS, *FORMAL_SPEC_DIGEST_META_KEYS, *VISUAL_META_KEYS,
+     *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS)))
 # Every key a hook may declare: any other key is rejected rather than silently dropped, so a gate a newer Factonio
 # adds (like `report`) can never run ungated on a version that does not know it.
 HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "optional", "timeout", "description", "report",
                               *HOOK_META_KEYS)
 META_OWNERS: dict[str, tuple[str, ...]] = {
-    **{k: ("formal_spec",) for k in (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS)},
+    **{k: ("formal_spec",) for k in (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS,
+                                     *FORMAL_SPEC_DIGEST_META_KEYS)},
     **{k: ("visual_diff",) for k in VISUAL_META_KEYS},
     **{k: ("code_health",) for k in CODE_HEALTH_META_KEYS}, **{k: ("mutation",) for k in MUTATION_META_KEYS},
     "changed_only": ("code_health", "mutation"),
 }
-EXPLICIT_NULL_META = frozenset({"max_diff", "trace_config", *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS})
+EXPLICIT_NULL_META = frozenset({"max_diff", *FORMAL_SPEC_OPTIONAL_META_KEYS, *CODE_HEALTH_META_KEYS,
+                                 *MUTATION_META_KEYS})
 MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
 
 

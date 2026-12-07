@@ -468,8 +468,7 @@
         "verified_at": "2026-12-06T10:06:12Z",
         "exit_code": 1
       },
-      "trace_config": ".factonio/formal/panel_consensus_trace.json",
-      "covered_sha256": "b9523676d1384440f2548bb72c21cb9ce0ed0c7b7c28a22b385df375ef0183f4"
+      "trace_config": ".factonio/formal/panel_consensus_trace.json"
     },
     {
       "name": "fast-path-formal",
@@ -489,8 +488,7 @@
         "verified_at": "2026-12-06T22:43:50Z",
         "exit_code": 1
       },
-      "trace_config": ".factonio/formal/fast_path_trace.json",
-      "covered_sha256": "8af571cd173ca87382c897875742d5a2a9a3a8ac6af05bd25099c5b1f531706e"
+      "trace_config": ".factonio/formal/fast_path_trace.json"
     },
     {
       "name": "desktop-syntax",

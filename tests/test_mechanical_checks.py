@@ -1215,6 +1215,55 @@ def _model_entry(chk: dict[str, Any]) -> dict[str, Any]:
     return {e["name"]: e for e in chk["formal_invariants"]["invariants"]}["model"]
 
 
+DIGEST = "0123456789abcdef" * 4
+TRACE_CFG = ".factonio/formal/m_trace.json"
+
+
+class TestCoveredSha256HookMetadata(unittest.TestCase):
+    def test_covered_sha256_validation_is_fail_closed(self):
+        from factonio.harness import FORMAL_SPEC_OPTIONAL_META_KEYS, validate_hooks
+        from factonio.harness.schema import EXPLICIT_NULL_META, FORMAL_SPEC_DIGEST_META_KEYS
+        from tests.test_verify_harness import _formal
+
+        self.assertEqual((FORMAL_SPEC_OPTIONAL_META_KEYS, FORMAL_SPEC_DIGEST_META_KEYS),
+                         (("trace_config",), ("covered_sha256",)))
+        self.assertNotIn("covered_sha256", EXPLICIT_NULL_META)
+        hook = validate_hooks([_formal("m", ["api/**"], "ab" * 20, covered_sha256=DIGEST)])[0]
+        self.assertEqual(hook["covered_sha256"], DIGEST)
+        self.assertNotIn("covered_sha256", validate_hooks([_formal("m", ["api/**"], "ab" * 20)])[0])
+        # `null` is an absent key (not in EXPLICIT_NULL_META), like `sync_commit`: the stricter sync_commit contract.
+        self.assertNotIn("covered_sha256", validate_hooks([_formal("m", ["api/**"], "ab" * 20, covered_sha256=None)])[0])
+        for bad in ("", DIGEST.upper(), DIGEST[:-1], DIGEST + "0", f" {DIGEST}", f"{DIGEST}\n", "g" * 64,
+                    "\u0661" * 64, 5, True, [DIGEST], {"sha": DIGEST}):
+            with self.assertRaisesRegex(ValueError, "covered_sha256 must be 64 lowercase hex", msg=repr(bad)):
+                validate_hooks([_formal("m", ["api/**"], "ab" * 20, covered_sha256=bad)])
+        with self.assertRaisesRegex(ValueError, "sync_commit"):
+            validate_hooks([{k: v for k, v in _formal("m", ["api/**"], "ab" * 20, covered_sha256=DIGEST).items()
+                             if k != "sync_commit"}])
+        for kind in ("static_check", "architecture", "code_health", "property_test", "mutation", "visual_diff",
+                     "custom"):
+            with self.assertRaisesRegex(ValueError, "only allowed on `formal_spec` hooks", msg=kind):
+                validate_hooks([{"name": "x", "kind": kind, "command": "true", "covered_sha256": DIGEST}])
+
+    def test_verify_md_round_trips_covered_sha256(self):
+        from factonio.harness import bootstrap_verify_harness, discover_harness
+        from factonio.harness.markdown import parse_md_hooks, render_verify_md
+        from tests.test_verify_harness import _formal, _git
+
+        hook = _formal("m", ["api/**"], "ab" * 20, trace_config=TRACE_CFG, covered_sha256=DIGEST)
+        md = render_verify_md({"hooks": [hook]})
+        self.assertIn(f"trace_config: `{TRACE_CFG}`; covered_sha256: `{DIGEST}`]", md)
+        self.assertEqual(parse_md_hooks(md)[0]["covered_sha256"], DIGEST)
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[{**hook, "sync_commit": _git(repo, "rev-parse", "HEAD")}])
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["hooks"][0]["covered_sha256"], DIGEST)
+            path.write_text(json.dumps({k: v for k, v in manifest.items() if k != "hooks"}), encoding="utf-8")
+            self.assertEqual(discover_harness(repo)["hooks"][0]["covered_sha256"], DIGEST)
+
+
 class TestCoveredDigestFreshness(unittest.TestCase):
     """`covered_sha256` alone decides `formal_spec` freshness, live and at a commit, and fails closed."""
 
