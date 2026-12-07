@@ -137,10 +137,10 @@ def _is_real_entry(path: Path, want_dir: bool) -> bool:
     return path.is_dir() if want_dir else path.is_file()
 
 
-def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None) -> bool:
+def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None, deep: bool = False) -> bool:
     if _match_regenerable_ignored(rel) is None:
         return False
-    return worktree_path is None or _is_real_chain(rel, worktree_path)
+    return worktree_path is None or (_is_real_tree if deep else _is_real_chain)(rel, worktree_path)
 
 
 def _is_real_chain(rel: str, worktree_path: Path) -> bool:
@@ -159,10 +159,33 @@ def _is_real_chain(rel: str, worktree_path: Path) -> bool:
     return True
 
 
+def _is_real_tree(rel: str, worktree_path: Path) -> bool:
+    """`_is_real_chain`, plus every descendant of a reported (opaque) directory is a real directory or regular
+    file: git lists an ignored directory as one entry and never reveals a symlink inside it."""
+    return _is_real_chain(rel, worktree_path) and (not rel.endswith("/") or _is_plain_tree(worktree_path / rel))
+
+
+def _is_plain_tree(root: Path) -> bool:
+    """Never follows symlinks; False on any symlink, special file or unlistable directory below ``root``."""
+    stack = [root]
+    try:
+        while stack:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    elif not entry.is_file(follow_symlinks=False):
+                        return False
+    except OSError:
+        return False
+    return True
+
+
 def _classify_status_entries(
-    wt_path: Path, stdout: str
+    wt_path: Path, stdout: str, deep: bool = False
 ) -> tuple[list[str], list[str], list[str], list[str]]:
-    """Split ``git status -z`` output into ``(tracked, ignored_data, scratch, nested_repos)``."""
+    """Split ``git status -z`` output into ``(tracked, ignored_data, scratch, nested_repos)``; ``deep`` also
+    walks regenerable ignored directories (`_is_real_tree`)."""
     tracked: list[str] = []
     ignored_data: list[str] = []
     scratch: list[str] = []
@@ -174,7 +197,7 @@ def _classify_status_entries(
         elif code == "??":
             scratch.append(rel)
         elif code == "!!":
-            if not _is_regenerable_ignored(rel, wt_path):
+            if not _is_regenerable_ignored(rel, wt_path, deep):
                 ignored_data.append(rel)
         else:
             tracked.append(rel)
@@ -1256,7 +1279,7 @@ def _manifest_regenerable_dirs(checkout: Path, sha: str) -> list[str]:
 
 def _held_ignored(ignored: Sequence[str], is_real_chain: Callable[[str], bool], dirs: Sequence[str]) -> list[str]:
     """Pure: the ``ignored`` entries (already outside the built-in regenerable list) NOT under a manifest
-    ``regenerable_dirs`` path (`pruned_path_filter`) whose every component is a real directory / regular file."""
+    ``regenerable_dirs`` path (`pruned_path_filter`) that passes ``is_real_chain``."""
     pruned = pruned_path_filter((), dirs)
     return [rel for rel in ignored if not (pruned(rel) and is_real_chain(rel))]
 
@@ -1289,11 +1312,11 @@ def _release_state(path: Path, sha: str, checkout: Path) -> tuple[str, Optional[
     )
     if proc.returncode != 0:
         return "held", _STATUS_FAILED
-    tracked, ignored, untracked, nested = _classify_status_entries(path, proc.stdout)
+    tracked, ignored, untracked, nested = _classify_status_entries(path, proc.stdout, deep=True)
     reason = _status_hold(path, tracked, untracked, nested) or _hidden_hold(path)
     if reason:
         return "held", reason
-    kept = _held_ignored(ignored, lambda rel: _is_real_chain(rel, path), _manifest_regenerable_dirs(checkout, sha)) \
+    kept = _held_ignored(ignored, lambda rel: _is_real_tree(rel, path), _manifest_regenerable_dirs(checkout, sha)) \
         if ignored else []
     if kept:
         return "ignored", f"{len(kept)} ignored file(s) outside regenerable paths, e.g. {kept[0]}"

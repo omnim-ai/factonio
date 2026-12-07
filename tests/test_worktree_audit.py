@@ -744,6 +744,39 @@ class TestWorktreeAudit(unittest.TestCase):
                         "target/sub/secret.txt", "target/sub/target/", "target/real/obj.o/", "target/missing"):
                 self.assertFalse(ok(rel, wt), rel)
 
+    def test_deep_regenerable_guard_rejects_anything_but_plain_dirs_and_files_below_an_opaque_dir(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            wt = Path(home) / "wt"
+            (wt / "dist" / "a" / "b").mkdir(parents=True)
+            (wt / "dist" / "a" / "b" / "x.whl").write_text("w", encoding="utf-8")
+            (wt / "dist" / "f.txt").write_text("f", encoding="utf-8")
+            for deep in (False, True):
+                self.assertTrue(worktrees._is_regenerable_ignored("dist/", wt, deep), deep)
+            bad = wt / "dist" / "a" / "b" / "bad"
+            cases = [("file symlink", lambda: bad.symlink_to(wt / "dist" / "f.txt")),
+                     ("dangling symlink", lambda: bad.symlink_to(wt / "missing")),
+                     ("dir symlink", lambda: bad.symlink_to(wt / "dist" / "a", target_is_directory=True)),
+                     ("fifo", lambda: os.mkfifo(bad))]
+            if os.geteuid() != 0:
+                cases.append(("unlistable dir", lambda: (bad.mkdir(), bad.chmod(0))))
+            for label, make in cases:
+                with self.subTest(label):
+                    make()
+                    try:
+                        self.assertTrue(worktrees._is_regenerable_ignored("dist/", wt), label)  # shallow: unchanged
+                        self.assertFalse(worktrees._is_regenerable_ignored("dist/", wt, deep=True), label)
+                        self.assertFalse(worktrees._is_real_tree("dist/a/", wt), label)
+                        self.assertTrue(worktrees._is_real_tree("dist/f.txt", wt), label)
+                    finally:
+                        if bad.is_dir() and not bad.is_symlink():
+                            bad.chmod(0o755)
+                            bad.rmdir()
+                        else:
+                            bad.unlink()
+            self.assertTrue(worktrees._is_real_tree("dist/", wt))
+
     def test_polyglot_regenerable_outputs_are_safe_and_pruned(self):
         from factonio import repos
 

@@ -819,6 +819,30 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             self.assertTrue((path / "out" / "link").is_symlink())
             self.assertEqual((outside / "data.txt").read_text(encoding="utf-8"), "only copy\n")
 
+    def test_an_opaque_ignored_dir_hiding_a_symlink_is_detached_not_removed(self):
+        # `out/` (not `out/*`) makes git report only the opaque `!! out/`, never what is inside it.
+        v3 = {"schema_version": 3, "regenerable_dirs": ["out"]}
+        for label, rel, make in [
+            ("manifest dir, file symlink", "out/", lambda p, t: (p / "out" / "link").symlink_to(t / "data.txt")),
+            ("manifest dir, nested dir symlink", "out/",
+             lambda p, t: (p / "out" / "k" / "link").symlink_to(t, target_is_directory=True)),
+            ("built-in dir, nested symlink", "dist/", lambda p, t: (p / "dist" / "k" / "link").symlink_to(t)),
+        ]:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, _ = self._fixture(home)
+                outside = home / "precious"
+                outside.mkdir()
+                (outside / "data.txt").write_text("only copy\n", encoding="utf-8")
+                sha = self._ignore_and_fill(path, "out/\ndist/\n", {"out/k/app.bin": "b\n", "dist/k/w.whl": "w\n"},
+                                            v3)
+                make(path, outside)
+                before = self._snapshot(path)
+                out = self._land(sha)
+                self._assert_detached(repo, path, sha, out,
+                                      f"1 ignored file(s) outside regenerable paths, e.g. {rel}", before)
+                self.assertTrue(any(p.is_symlink() for p in (path / rel).rglob("*")), label)
+                self.assertEqual((outside / "data.txt").read_text(encoding="utf-8"), "only copy\n")
+
     def test_release_state_precedence_and_status_failure(self):
         from factonio import repos
         from factonio.repos.worktrees import _release_state
