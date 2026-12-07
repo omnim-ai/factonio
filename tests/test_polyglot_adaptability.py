@@ -683,6 +683,59 @@ class TestSurfaceDiscovery(unittest.TestCase):
         self.assertFalse([s for s in scenarios if "hidden" in s or "bogus" in s], scenarios)
         self.assertEqual(manifest["stack"], ["python", "github-actions"])
 
+    def test_test_source_files_never_add_routes(self) -> None:
+        from factonio.harness.detect import build_feature_map, is_test_source_path
+
+        cases = {
+            "m/src/test/kotlin/a/AnnotationRuleTest.kt": True, "m/src/testFixtures/kotlin/F.kt": True,
+            "m/src/testDebug/A.kt": True, "m/src/it/java/A.java": True, "m/src/jvmTest/A.kt": True,
+            "m/src/commonTest/A.kt": True, "m/src/androidUnitTest/A.kt": True, "m/src/androidTestDebug/A.kt": True,
+            "a/integrationTest/A.kt": True, "a/testdata/x.go": True, "a/fixtures/app.py": True,
+            "a/test/x.rb": True, "a/__tests__/x.ts": True, "lib/FooTests.java": True, "lib/FooIT.kt": True,
+            "lib/FooTest.java": True, "web/a.test.ts": True, "web/a.spec.js": True, "svc/h_test.go": True,
+            "app/test_api.py": True, "app/api_test.py": True, "app/api_spec.rb": True,
+            "m/src/main/kotlin/com/acme/testing/Api.kt": False, "m/src/main/kotlin/ContestController.kt": False,
+            "m/src/main/kotlin/LatestApi.kt": False, "m/src/main/java/Api.java": False, "src/Test/A.kt": False,
+            "src/contest/A.kt": False, "src/jvmtest/A.kt": False, "src/it.kt": False, "lib/Testing.kt": False,
+            "lib/FooTestHelper.kt": False, "lib/FooIT.py": False, "web/contest.ts": False, "web/spec.ts": False,
+            "svc/test.go": False, "app/tests.py": False, "app/attest_x.py": False, "app/spec_helper.rb": False,
+            "a/src/main/test.kt": False, "fixture/app.py": False, "app.py": False,
+            "lib/Order2IT.java": True, "lib/user_IT.kt": True, "web/a.test.mts": True, "web/a.spec.cjs": True,
+            "web/a.spec.tsx": True, "lib/EDIT.kt": False, "lib/AUDIT.java": False, "lib/SPLIT.kt": False,
+            "lib/IT.kt": False, "svc/api.spec.rb": False, "svc/api.test.py": False, "svc/api.spec.kt": False,
+            "web/a.spec.vue": False,
+        }
+        for rel, expected in cases.items():
+            with self.subTest(rel=rel):
+                self.assertIs(is_test_source_path(rel), expected)
+        test_kt = 'class AnnotationRuleTest {\n    @Path("/bar")\n    val x = route("/fooId") { }\n}\n'
+        files = {
+            "ktlint-ruleset-standard/src/test/kotlin/com/x/AnnotationRuleTest.kt": test_kt,
+            "ktlint-ruleset-standard/src/main/kotlin/com/x/Rule.kt": "class Rule\n",
+            "web/src/commonTest/kotlin/Fake.kt": '@GetMapping("/fake")\n', "web/routes.test.ts": "app.get('/t', h)\n",
+            "api/src/main/kotlin/com/acme/testing/ContestController.kt": '@GetMapping("/contest")\n',
+            "api/src/main/kotlin/LatestApi.kt": 'routing {\n    get("/latest") { }\n}\n',
+            "tool/src/test/kotlin/cli_test.py": "@app.command()\ndef hidden():\n    pass\n",
+            "tool/app_test.py": "@app.command()\ndef kept():\n    pass\n",
+            "api/src/main/kotlin/EDIT.kt": '@GetMapping("/edit")\n',
+            "api/src/main/kotlin/FooIT.kt": '@GetMapping("/foo-it")\n',
+            "service/api.spec.rb": 'get "/production" do\nend\n',
+            "app/routes.test.ts": "app.get('/ts-test', h)\n", "app/routes.spec.js": "app.get('/js-spec', h)\n",
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "testsrc", files, git=False))
+        self.assertEqual(profile["route_sources"], {
+            "GET /latest": "api/src/main/kotlin/LatestApi.kt",
+            "GET /contest": "api/src/main/kotlin/com/acme/testing/ContestController.kt",
+            "GET /edit": "api/src/main/kotlin/EDIT.kt", "GET /production": "service/api.spec.rb",
+        })
+        self.assertEqual(profile["cli_sources"], {"hidden": "tool/src/test/kotlin/cli_test.py",
+                                                  "kept": "tool/app_test.py"})
+        surfaces = {f["id"]: f["surface"] for f in build_feature_map(profile)}
+        self.assertEqual(surfaces["ktlint-ruleset-standard"], "Module")
+        self.assertEqual(surfaces["web"], "Module")
+        self.assertEqual(surfaces["api"], "HTTP API")
+
     def test_hidden_workspace_packages_never_add_cli_commands_manifests_or_entrypoints(self) -> None:
         from factonio.harness import bootstrap_verify_harness
         from factonio.harness.detect import is_hidden_scan_path
