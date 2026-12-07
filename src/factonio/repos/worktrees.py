@@ -37,7 +37,7 @@ _facade = sys.modules[__package__]
 _REGENERABLE_IGNORED_DIRS: tuple[str, ...] = (
     "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", ".venv", "venv",
     "build", "dist", ".tox", ".eggs", "*.egg-info",
-    "target", ".next", ".nuxt", ".turbo", ".gradle", ".svelte-kit", ".parcel-cache", ".cache",
+    "target", ".next", ".nuxt", ".turbo", ".gradle", ".kotlin", ".svelte-kit", ".parcel-cache", ".cache",
     "coverage", "htmlcov", ".nox", ".zig-cache", "zig-out", ".dart_tool", ".angular", ".vite",
 )
 _REGENERABLE_IGNORED_FILES: tuple[str, ...] = (

@@ -96,6 +96,13 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
             stacks._yaml_loader()
             sys.modules["ruamel.yaml"].YAML.assert_called_with(typ="safe", pure=True)
 
+    def test_jvm_pack_regenerates_kotlin_and_keeps_its_default_hook_bindings(self) -> None:
+        jvm = STACK_PACK_REGISTRY.get("jvm")
+        self.assertEqual(jvm.regenerable_dirs, ("target", "build", ".gradle", ".kotlin"))
+        self.assertEqual([(h.name, h.kind, h.category, h.capability, h.command) for h in jvm.default_hooks],
+                         [("lint-jvm", "static_check", "code_health_tools", "checkstyle", "mvn -B checkstyle:check"),
+                          ("property-tests-jvm", "property_test", "property_frameworks", "jqwik", "mvn -B test")])
+
     def test_document_shape_fails_closed(self) -> None:
         good = stacks.parse_stack_pack_yaml((PACK_DIR / "jvm.yaml").read_text(encoding="utf-8"))
         hook = dict(good["default_hooks"][0])

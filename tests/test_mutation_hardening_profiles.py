@@ -111,6 +111,76 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
                          {"php", "vimeo/psalm"})
         self.assertEqual(hp._dependency_names({"composer_json": {"require": ["x"]}}), {"x"})
 
+    def test_jvm_gradle_runner(self) -> None:
+        cases: list[tuple[set[str], Any]] = [
+            ({"pom.xml", "build.gradle", "gradlew"}, None), ({"pom.xml", "mvnw"}, None), (set(), None),
+            ({"gradlew"}, "./gradlew"), ({"build.gradle.kts", "gradlew"}, "./gradlew"), ({"build.gradle"}, "gradle"),
+            ({"build.gradle.kts"}, "gradle"), ({"settings.gradle"}, "gradle"), ({"settings.gradle.kts"}, "gradle"),
+            ({"settings.gradle", "a/pom.xml"}, "gradle"), ({"a/build.gradle.kts"}, "gradle"),
+            ({"a/gradlew"}, "gradle"), ({"a/build.gradle", "b/pom.xml"}, None), ({"a/pom.xml"}, None),
+            ({"a/b/build.gradle", "README.md"}, None), ({"tests/build.gradle", ".x/build.gradle"}, None),
+            ({"gradle/libs.versions.toml"}, None), ({"a/build.gradle.kts.bak", "a/x"}, None),
+        ]
+        for files, expected in cases:
+            with self.subTest(files=files):
+                self.assertEqual(hp.jvm_gradle_runner(files), expected)
+        self.assertEqual(hp.GRADLE_MARKERS, {"build.gradle", "build.gradle.kts", "settings.gradle",
+                                             "settings.gradle.kts", "gradlew"})
+        self.assertEqual(hp._GRADLE_TASKS, {"spotbugs": "spotbugsMain", "checkstyle": "checkstyleMain", "jqwik": "test",
+                                            "pitest": "pitest", "detekt": "detekt", "ktlint-gradle": "ktlintCheck",
+                                            "spotless": "spotlessCheck", "konsist": "test", "archunit": "test",
+                                            "kotest-property": "test"})
+        self.assertIsNone(hp.CapabilitySpec("c", "n", "s").gradle_task)
+
+    def _jvm_caps(self, files: set[str], text: str, *, key: str = "gradle_build",
+                  which: Any = _which_none) -> dict[str, dict[str, Any]]:
+        out = hp.detect_capabilities(files, manifests={key: text}, stack_profiles=["jvm"], which=which)
+        return {e["name"]: e for entries in out.values() for e in entries}
+
+    def test_jvm_capabilities_resolve_per_build_tool(self) -> None:
+        text = ("io.gitlab.arturbosch.detekt org.jlleitschuh.gradle.ktlint com.diffplug.SPOTLESS Konsist ArchUnit "
+                "io.kotest:kotest-property info.solidsoft.pitest checkstyle spotbugs jqwik")
+        expected = {"detekt": "./gradlew detekt", "ktlint-gradle": "./gradlew ktlintCheck",
+                    "spotless": "./gradlew spotlessCheck", "konsist": "./gradlew test", "archunit": "./gradlew test",
+                    "kotest-property": "./gradlew test", "pitest": "./gradlew pitest",
+                    "checkstyle": "./gradlew checkstyleMain", "spotbugs": "./gradlew spotbugsMain",
+                    "jqwik": "./gradlew test", "ktlint": "ktlint"}
+        caps = self._jvm_caps({"build.gradle.kts", "gradlew"}, text)
+        self.assertEqual({n: e["command"] for n, e in caps.items()}, expected)
+        self.assertTrue(all(e["configured"] for e in caps.values()))
+        self.assertEqual({n for n, e in caps.items() if e["installed"]}, set(expected) - {"ktlint"})
+        bare = self._jvm_caps({"build.gradle"}, text)
+        self.assertEqual(bare["pitest"]["command"], "gradle pitest")
+        self.assertEqual({n for n, e in bare.items() if e["installed"]}, set())
+        on_path = self._jvm_caps({"build.gradle"}, text, which=lambda b: "/bin/gradle" if b == "gradle" else None)
+        self.assertEqual({n for n, e in on_path.items() if e["installed"]}, set(expected) - {"ktlint"})
+        maven = self._jvm_caps({"pom.xml", "build.gradle", "gradlew"}, text, key="pom_xml")
+        self.assertEqual({n: e["command"] for n, e in maven.items()},
+                         {"detekt": "detekt --report sarif:build/reports/detekt/detekt.sarif",
+                          "spotless": "mvn -B spotless:check", "konsist": "mvn -B test", "archunit": "mvn -B test",
+                          "kotest-property": "mvn -B test", "pitest": "mvn -B org.pitest:pitest-maven:mutationCoverage",
+                          "checkstyle": "mvn -B checkstyle:check", "spotbugs": "mvn -B spotbugs:check",
+                          "jqwik": "mvn -B test", "ktlint": "ktlint"})
+        self.assertTrue(all(not e["installed"] for e in maven.values()))
+        mvn = self._jvm_caps({"pom.xml", "gradlew"}, "pitest", key="pom_xml", which=lambda b: f"/bin/{b}")
+        self.assertEqual((mvn["pitest"]["installed"], mvn["spotless"]["installed"]), (True, True))
+        self.assertNotIn("ktlint-gradle", mvn)
+        self.assertEqual(self._jvm_caps({"pom.xml"}, "org.jlleitschuh.gradle.ktlint", key="gradle_build")
+                         ["ktlint-gradle"]["command"], None)
+        self.assertNotIn("ktlint-gradle", self._jvm_caps({"build.gradle"}, "org.jlleitschuh.gradle.ktlint",
+                                                         key="pom_xml"))
+
+    def test_jvm_capabilities_from_catalog_and_config_files(self) -> None:
+        catalog = 'detekt = { id = "io.gitlab.arturbosch.detekt" }\nkp = "io.kotest:kotest-property:5"\n'
+        caps = self._jvm_caps({"settings.gradle.kts"}, catalog, key="gradle_catalog")
+        self.assertEqual(sorted(caps), ["detekt", "kotest-property"])
+        configs = self._jvm_caps({"build.gradle", "config/detekt/detekt.yml", "detekt.yml"}, "")
+        self.assertEqual((sorted(configs), configs["detekt"]["paths"]),
+                         (["detekt"], ["config/detekt/detekt.yml", "detekt.yml"]))
+        java = self._jvm_caps({"build.gradle.kts", "gradlew"}, "plugins { java; checkstyle }\n")
+        self.assertEqual(sorted(java), ["checkstyle"])
+        self.assertEqual(self._jvm_caps({"build.gradle"}, "x"), {})
+
 
 class TestHarnessProfilesStackCommandsHardening(unittest.TestCase):
     def test_tier2_commands(self) -> None:
@@ -318,6 +388,14 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
         self.assertEqual(jl(["a \\", "b\\", "c"]), [])
         self.assertTrue(hp._safe_continuation("a 'b c' "))
         self.assertFalse(hp._safe_continuation(""))
+
+    def test_detekt_is_a_verification_command(self) -> None:
+        self.assertEqual(hp._shell_commands(["make a", "detekt --config d.yml", "detekt", "detektx", "make b"]),
+                         ["make a", "detekt --config d.yml", "detekt"])
+        for bad in ("detektx", "detekt-cli", "detekt:1", "xdetekt"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(hp.CI_VERIFY_RE.match(bad))
+        self.assertIsNotNone(hp.CI_VERIFY_RE.match("DETEKT\t--all-rules"))
 
     def test_shell_working_directory(self) -> None:
         sc = hp._shell_commands
@@ -575,6 +653,33 @@ class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
         for stack, command in (("jvm", "mvn -B org.pitest:pitest-maven:mutationCoverage"),
                                ("dotnet", "dotnet stryker"), ("ruby", hp._placeholder("mutation"))):
             self.assertEqual(hp.scaffold_hooks_for_profile({"stack_profiles": [stack]})[0][-1]["command"], command)
+
+    def test_gradle_fallback_hooks(self) -> None:
+        jvm = {"stack_profiles": ["jvm"]}
+        for files, runner in (({"build.gradle.kts", "gradlew"}, "./gradlew"), ({"settings.gradle"}, "gradle"),
+                              ({"svc/build.gradle"}, "gradle")):
+            with self.subTest(files=files):
+                hooks = {h["name"]: h for h in hp.scaffold_hooks_for_profile(jvm, files=files)[0]}
+                self.assertEqual({n: (hooks[n]["command"], hooks[n]["optional"])
+                                  for n in ("lint-jvm", "property-tests-jvm", "mutation")},
+                                 {"lint-jvm": (f"{runner} checkstyleMain", True),
+                                  "property-tests-jvm": (f"{runner} test", True),
+                                  "mutation": (f"{runner} pitest", True)})
+        maven = {h["name"]: h["command"] for h in hp.scaffold_hooks_for_profile(
+            jvm, files={"pom.xml", "build.gradle", "gradlew"})[0]}
+        self.assertEqual((maven["lint-jvm"], maven["property-tests-jvm"], maven["mutation"]),
+                         ("mvn -B checkstyle:check", "mvn -B test", "mvn -B org.pitest:pitest-maven:mutationCoverage"))
+        caps = {"code_health_tools": [{"name": "checkstyle", "configured": True, "installed": True, "command": "c1"},
+                                      {"name": "rubocop", "configured": False, "installed": True, "command": "r1"}],
+                "mutation_tools": [{"name": "pitest", "stack": "jvm", "configured": True, "installed": False,
+                                    "command": "p1"}]}
+        profile = {"stack_profiles": ["jvm", "ruby"], "capabilities": caps}
+        hooks = {h["name"]: h["command"] for h in hp.scaffold_hooks_for_profile(profile, files={"gradlew"})[0]}
+        self.assertEqual((hooks["lint-jvm"], hooks["property-tests-jvm"], hooks["lint-ruby"], hooks["mutation"]),
+                         ("c1", "./gradlew test", "bundle exec rubocop", "p1"))
+        ruby = hp.scaffold_hooks_for_profile({"stack_profiles": ["ruby"]}, files={"gradlew"})[0]
+        self.assertEqual(ruby[-1]["command"], hp._placeholder("mutation"))
+        self.assertEqual(hp._optional_stack_hooks(jvm, ["jvm"])[0]["command"], "mvn -B checkstyle:check")
 
 
 class TestHarnessSchemaTier2LanguagesHardening(unittest.TestCase):
