@@ -1159,7 +1159,7 @@ class TestMechanicalVerifyParallelHooks(unittest.TestCase):
         seen: list[dict[str, Any]] = []
 
         def spy(repo_spec: str, **kwargs: Any) -> dict[str, Any]:
-            seen.append({k: getattr(v, "runner_id", v) for k, v in kwargs.items() if k not in ("base_ref", "approval_key")})
+            seen.append({k: getattr(v, "runner_id", v) for k, v in kwargs.items() if k not in ("base_ref", "approval_key", "cache_root")})
             return real(repo_spec, **kwargs)
 
         def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_read_only_probes: bool, base_ref: Any,

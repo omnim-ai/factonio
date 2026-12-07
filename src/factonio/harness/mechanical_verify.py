@@ -33,6 +33,7 @@ from .loosening import committed_text, existed_at
 from .runtime import (
     CONTAINER_RUNNER,
     ProgressCallback,
+    cache_root_scope,
     discover_harness,
     effective_stack_metadata,
     execution_approval_kwargs,
@@ -166,6 +167,7 @@ def _base_result(*, harness_present: bool, scenarios: Optional[list[dict[str, An
         "setup": normalize_setup_receipt(None),
         "watched_file_changes": [],
         "git_advisories": _unchecked_advisories(),
+        "warnings": [],
     }
 
 
@@ -518,15 +520,17 @@ def _raw_failure_text(chk: dict[str, Any]) -> list[str]:
 
 def _harness_result(work: Path, base_ref: str, public: tuple[PathSpellings, PathSpellings],
                     progress_cb: Optional[ProgressCallback] = None, approval_key: Optional[str] = None,
-                    runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
+                    runner_session: Optional[EnvSession] = None, cache_root: Optional[str] = None) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, read-only probes, formal specs, gate loosening vs ``base_ref``) in ``work``,
-    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path), in ``runner_session``.
-    ``public`` is ``(worktree_paths, hidden)``; ``_raw_failure_text`` is private and stripped by `_run_in_worktree`."""
+    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path), in ``runner_session``
+    with the run's shared ``cache_root``. ``public`` is ``(worktree_paths, hidden)``; ``_raw_failure_text`` is private
+    and stripped by `_run_in_worktree`."""
     hidden = public[1]
     checker = facade().check_harness
     chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
                   progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key,
-                                                              run_setup=False, runner_session=runner_session))
+                                                              run_setup=False, runner_session=runner_session,
+                                                              cache_root=cache_root))
     flags = harness_flags(chk)
     required, results = hook_evidence(chk, timings=True, worktree_paths=public[0], hidden=hidden)
     removed = _removed_harness_files(work, base_ref)
@@ -633,16 +637,17 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str,
 
 
 def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
-               runner_session: Optional[EnvSession] = None) -> tuple[dict[str, Any], Optional[str], list[str]]:
+               runner_session: Optional[EnvSession] = None, cache_root: Optional[str] = None
+               ) -> tuple[dict[str, Any], Optional[str], list[str]]:
     """``(setup receipt, public error or None, private raw stdout / stderr)``: runs the setup steps once in ``work`` (in ``runner_session``) with
     ``shell=False``, then fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``)
     and the clone's whole `private_clone_snapshot` (every ref, ``shallow``, ``info/grafts``, ``objects/info/``, ...;
     only its private config / hooks / ``info/exclude`` may change) are untouched. ``public`` is
-    ``(worktree_paths, hidden)``."""
+    ``(worktree_paths, hidden)``; ``cache_env`` resolves below the run's shared ``cache_root``."""
     before = private_clone_snapshot(work)
     index_before = setup_index_listing(work)
     res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
-                          runner_session=runner_session)
+                          runner_session=runner_session, cache_root=cache_root)
     setup = normalize_setup_receipt(res)
     raw = [str(res.get("stdout") or ""), str(res.get("stderr") or "")]
     if not setup["ok"] and res["error"]:
@@ -744,10 +749,10 @@ _RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
 
 def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
                    progress: tuple[Optional[ProgressCallback], Optional[str]],
-                   session: Optional[EnvSession] = None) -> dict[str, bool]:
+                   session: Optional[EnvSession] = None, cache_root: Optional[str] = None) -> dict[str, bool]:
     """`_harness_result` merged into ``result``; its harness flags. ``public`` is ``(worktree_paths, hidden)``,
     ``progress`` ``(progress_cb, approval_key)``."""
-    harness = _harness_result(work, base_ref, public, progress[0], progress[1], session)
+    harness = _harness_result(work, base_ref, public, progress[0], progress[1], session, cache_root)
     flags: dict[str, bool] = harness.pop("flags")
     result.update(harness)
     return flags
@@ -755,18 +760,19 @@ def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], public: tu
 
 def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
                        result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
-                       progress: tuple[Optional[ProgressCallback], Optional[str]], session: EnvSession
-                       ) -> Optional[dict[str, bool]]:
+                       progress: tuple[Optional[ProgressCallback], Optional[str]], session: EnvSession,
+                       cache_root: Optional[str] = None) -> Optional[dict[str, bool]]:
     """Setup (when ``plan``) then `check_harness` in ``work``, both in ``session`` (whose startup `open_runner_session`
     already proved left the clone untouched): the harness flags, or ``None`` once ``result`` records a startup that
     moved the pinned base or a setup that failed closed (still reporting what they loosened, read-only on the host).
-    ``public`` is ``(worktree_paths, hidden)``, ``progress`` ``(progress_cb, approval_key)``."""
+    ``public`` is ``(worktree_paths, hidden)``, ``progress`` ``(progress_cb, approval_key)``; setup, hooks and
+    probes share ``cache_root``."""
     _, base_ref, base_sha = refs
     hidden = public[1]
     why = None
     moved = _base_moved(work, base_ref, base_sha, "the harness runtime session startup")
     if moved is None and plan is not None:  # before Doctor, hooks, probes and gate loosening
-        result["setup"], why, result["_raw_failure_text"] = _run_setup(work, sha, plan, public, session)
+        result["setup"], why, result["_raw_failure_text"] = _run_setup(work, sha, plan, public, session, cache_root)
         moved = _base_moved(work, base_ref, base_sha, "setup_command")
         if why is not None or moved is not None:
             result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
@@ -774,19 +780,23 @@ def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: O
         gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
         _setup_failed(result, f"{moved}; {_FAILED_CLOSED}" if moved else str(why), hidden, gate)
         return None
-    return _harness_flags(work, base_ref, result, public, progress, session)
+    return _harness_flags(work, base_ref, result, public, progress, session, cache_root)
 
 
 def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
                       result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
                       progress: tuple[Optional[ProgressCallback], Optional[str]], manifest: Any
                       ) -> Optional[dict[str, bool]]:
-    """`_checks_in_session` in ONE runner session of ``manifest``'s runtime, closed before the clone is removed; a
+    """`_checks_in_session` in ONE runner session of ``manifest``'s runtime and ONE `cache_root_scope` root keyed by
+    the registered checkout's approval key, both closed before the clone is removed; a
     runner that cannot start, or whose startup tampered with the clone, fails closed (``None``) reporting the gate
-    loosening of the clone as it stands against the pinned base and ``sha`` (read-only)."""
+    loosening of the clone as it stands against the pinned base and ``sha`` (read-only). The root's fixed fallback
+    warning lands once in ``warnings`` (nested consumers share the root, so add none)."""
     try:
-        with open_runner_session(work, manifest) as session:
-            return _checks_in_session(work, sha, refs, plan, result, public, progress, session)
+        with cache_root_scope(work, effective_stack_metadata(manifest)["cache_env"], progress[1]) as (
+                cache_root, cache_warnings), open_runner_session(work, manifest) as session:
+            result["warnings"].extend(cache_warnings)
+            return _checks_in_session(work, sha, refs, plan, result, public, progress, session, cache_root)
     except EnvRunnerError as exc:
         gate = _tamper_gate(work, (refs[2], sha), public[1])
         _setup_failed(result, _RUNTIME_FAILED.format(exc), public[1], gate)

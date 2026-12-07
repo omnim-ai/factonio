@@ -155,6 +155,8 @@ class TestRuntimeHelpers(unittest.TestCase):
             out = hr.resolve_cache_env({"A_DIR": "{cache_dir}", "B_DIR": "{cache_dir}/b/c"}, tmp)
             self.assertEqual(out, {"A_DIR": real, "B_DIR": os.path.join(real, "b", "c")})
             self.assertTrue(os.path.isdir(out["B_DIR"]))
+            self.assertEqual([os.lstat(os.path.join(real, *p)).st_mode & 0o777 for p in (["b"], ["b", "c"])],
+                             [0o700, 0o700])  # every created directory is private
             os.symlink(outside, os.path.join(tmp, "escape"))
             with self.assertRaisesRegex(ValueError, "cache_env E_DIR resolves outside the throwaway cache"):
                 hr.resolve_cache_env({"E_DIR": "{cache_dir}/escape/x"}, tmp)
@@ -172,19 +174,23 @@ class TestRuntimeHelpers(unittest.TestCase):
         cache_env = {"MY_CACHE_DIR": "{cache_dir}/m"}
         hook = {"name": "h", "kind": "static_check", "optional": False, "command": "true"}
         writes = [{"cwd": ".", "argv": _py("import os; open(os.environ['MY_CACHE_DIR'] + '/f', 'w')")}]
-        with tempfile.TemporaryDirectory() as tmp, fake_env_runner("devcontainer") as rec, \
+        with isolated_hermes_home(), tempfile.TemporaryDirectory() as tmp, fake_env_runner("devcontainer") as rec, \
                 hr.open_runner_session(Path(tmp), _v3(runtime={"runner": "devcontainer"})) as session:
             setup = hr.run_setup_steps(Path(tmp), writes, 30, cache_env=cache_env, runner_session=session)
-            hooked = hr._execute_hook(hook, Path(tmp), 30, None, os.path.join(tmp, "0"), None, cache_env, session)
-            host = hr._execute_hook(hook, Path(tmp), 30, None, os.path.join(tmp, "1"), None, cache_env, None)
+            cache_root, warning = hr.persistent_cache_root(ha.resolve_approval_key(tmp))
+            scratch = os.path.join(tmp, "0")
+            hooked = hr._execute_hook(hook, Path(tmp), 30, None, (scratch, cache_root), None, cache_env, session)
+            host = hr._execute_hook(hook, Path(tmp), 30, None, (os.path.join(tmp, "1"), cache_root), None, cache_env,
+                                    None)
         self.assertTrue(setup["ok"] and hooked["ok"] and host["ok"], setup)  # the declared dir existed in the session
+        self.assertIsNone(warning)
         setup_env, hook_env = rec["runs"][1][2], rec["runs"][3][2]
+        container_root = hr.container_cache_dir(cache_root)  # stable across setup and hooks: the persistent host root
         for idx, env in ((0, setup_env), (2, hook_env)):
-            self.assertRegex(env["MY_CACHE_DIR"], r"\A/tmp/factonio-cache-[0-9a-f]{16}/m\Z")
+            self.assertEqual(env["MY_CACHE_DIR"], f"{container_root}/m")
             self.assertEqual(rec["runs"][idx][0], ["mkdir", "-p", "--", env["MY_CACHE_DIR"]])  # in the container first
-        container_root = hook_env["MY_CACHE_DIR"].rsplit("/", 1)[0]
-        for var, sub in hr.HOOK_CACHE_ENV:
-            self.assertEqual(hook_env[var], f"{container_root}/{sub}")
+        for var, sub in hr.HOOK_CACHE_ENV:  # the built-in Python caches stay per hook
+            self.assertEqual(hook_env[var], f"{hr.container_cache_dir(scratch)}/{sub}")
         self.assertEqual(len(rec["runs"]), 4)  # the session-less hook ran on the host, through `_run_command`
         self.assertFalse(os.path.exists(container_root))  # the fake's host-side stand-in was cleaned up
 
@@ -195,9 +201,9 @@ class TestRuntimeHelpers(unittest.TestCase):
         session = mock.Mock(runner_id="devcontainer", run=mock.Mock(return_value=failed))
         cache_env = {"MY_CACHE_DIR": "{cache_dir}/m"}
         hook = {"name": "h", "kind": "static_check", "optional": False, "command": "true"}
-        with tempfile.TemporaryDirectory() as tmp:
+        with isolated_hermes_home(), tempfile.TemporaryDirectory() as tmp:
             with self.assertRaisesRegex(EnvRunnerError, r"could not create the cache_env directories.*\(exit 1\)"):
-                hr._execute_hook(hook, Path(tmp), 30, None, tmp, None, cache_env, session)
+                hr._execute_hook(hook, Path(tmp), 30, None, (tmp, tmp), None, cache_env, session)
             setup = hr.run_setup_steps(Path(tmp), [{"cwd": ".", "argv": ["true"]}], 30, cache_env=cache_env,
                                        runner_session=session)
             with fake_env_runner(fail_run="engine gone") as rec, hr.open_runner_session(
@@ -264,7 +270,8 @@ class TestRuntimeHelpers(unittest.TestCase):
                          {"setup_steps": None, "cache_env": None, "runtime": {"runner": "host"}})
 
     def test_run_setup_steps(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, hr.open_runner_session(Path(tmp)) as host:  # the in-session core
+        with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as tmp, \
+                hr.open_runner_session(Path(tmp)) as host:  # the in-session core
             root = Path(tmp)
             (root / "sub").mkdir()
             os.symlink(root / "sub", root / "link")
@@ -274,7 +281,10 @@ class TestRuntimeHelpers(unittest.TestCase):
             self.assertEqual((res["ok"], res["status"], res["exit_code"], res["label"]), (True, "pass", 0, None))
             cache, cwd = (root / "sub" / "out.txt").read_text().split("|")
             self.assertEqual(os.path.realpath(cwd), os.path.realpath(root / "sub"))
-            self.assertTrue(cache.endswith(os.sep + "c") and not os.path.exists(cache), cache)
+            expected = os.path.realpath(hr.cache_root_path(home, ha.resolve_approval_key(tmp)) / "c")
+            self.assertEqual(cache, expected)
+            self.assertTrue(os.path.isdir(cache))  # persistent: kept for later runs
+            self.assertEqual(res["warnings"], [])
             fail = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("import sys; sys.exit(3)")},
                                              {"cwd": ".", "argv": _py("open('never', 'w')")}], 30,
                                      runner_session=host)
