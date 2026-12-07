@@ -1967,6 +1967,22 @@ class TestUnsupportedPlatform(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn(msg, " ".join(out.split()))
 
+    def test_degraded_registration_in_process(self):
+        import argparse, factonio, io
+        from contextlib import redirect_stderr, redirect_stdout
+        ctx, msg, body = mock.Mock(spec=["register_cli_command"]), "unsupported host", '{\n  "ok": false,\n  "error": "unsupported host"\n}\n'
+        with mock.patch.object(factonio, "UNSUPPORTED_PLATFORM_ERROR", msg), self.assertLogs("factonio", "ERROR") as logs:
+            factonio.register(ctx)
+        (name,), kw = ctx.register_cli_command.call_args
+        self.assertEqual((logs.output, name, kw["help"], kw["description"]), ([f"ERROR:factonio:{msg}"], "factonio", msg, msg))
+        parser = argparse.ArgumentParser()
+        kw["setup_fn"](parser)
+        for argv, want in ((["doctor"], ("", f"Error: {msg}\n")), (["--json", "x"], (body, "")), (["x", "--json"], (body, ""))):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                kw["handler_fn"](parser.parse_args(argv))
+            self.assertEqual((stop.exception.code, out.getvalue(), err.getvalue()), (1, *want), argv)
+
     def test_posix_host_is_supported_and_docs_state_the_os_matrix(self):
         import factonio
 
