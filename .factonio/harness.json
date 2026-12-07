@@ -481,16 +481,16 @@
       "covers": [
         "src/factonio/verification/formal.py"
       ],
-      "sync_commit": "9f492528412c4100941b32d3f6713ecb79e8c694",
+      "sync_commit": "cbf3c257c13ddf5b1eb6255d8adafe21bc3a7b3a",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "9f492528412c4100941b32d3f6713ecb79e8c694",
-        "verified_at": "2026-12-07T14:27:00Z",
+        "verified_commit": "cbf3c257c13ddf5b1eb6255d8adafe21bc3a7b3a",
+        "verified_at": "2026-12-07T16:49:23Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json",
-      "covered_sha256": "6a694eb47e8f824baabd6d789efc50217fd8d03570538900407fd51be4a6a600"
+      "covered_sha256": "e841637542c811f190a15881fa00d6c9fc86aa4abfdfd2abdb45b5ad6b97e8c1"
     },
     {
       "name": "desktop-syntax",
