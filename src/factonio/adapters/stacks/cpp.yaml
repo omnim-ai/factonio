@@ -15,5 +15,6 @@ default_hooks:
     optional: true
 cache_env:
   CCACHE_DIR: "{cache_dir}/ccache"
+slotted_cache_env: []
 regenerable_dirs: ["build", "builddir", "cmake-build-debug", "cmake-build-release"]
 mutation_template: null

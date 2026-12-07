@@ -11,5 +11,9 @@ cache_env:
   YARN_CACHE_FOLDER: "{cache_dir}/yarn"
   PNPM_STORE_DIR: "{cache_dir}/pnpm-store"
   BUN_INSTALL_CACHE_DIR: "{cache_dir}/bun"
+  TURBO_CACHE_DIR: "{cache_dir}/turbo"
+  NX_CACHE_DIRECTORY: "{cache_dir}/nx"
+  COREPACK_HOME: "{cache_dir}/corepack"
+slotted_cache_env: ["NPM_CONFIG_CACHE"]
 regenerable_dirs: ["node_modules", "dist", "coverage", ".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache"]
 mutation_template: "npx --no-install stryker run"

@@ -1877,15 +1877,38 @@ class TestStackPackRegistryHardening(unittest.TestCase):
                                       default_hooks=(StackHookDefault("a", "custom", "c", "mutation_tools", "0", "d"),))
         self.assertIs(validate_stack_pack(longest), longest)
 
+    def test_stack_pack_slotted_cache_env_is_a_distinct_subset_merged_minus_opt_outs(self):
+        import dataclasses
+        from unittest import mock
+
+        from factonio.foundation.registries import STACK_PACK_REGISTRY, merge_stack_pack_metadata, validate_stack_pack
+
+        js, npm, yarn = self._pack("js_ts"), "NPM_CONFIG_CACHE", "YARN_CACHE_FOLDER"
+        for bad in ([npm], ("GRADLE_USER_HOME",), (npm, npm), (1,), ((npm,),), (npm, "PIP_CACHE_DIR")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                    ValueError, r"^stack pack 'js_ts' slotted_cache_env must be a tuple of distinct cache_env names$"):
+                validate_stack_pack(dataclasses.replace(js, slotted_cache_env=bad))
+        both = dataclasses.replace(js, slotted_cache_env=(yarn, npm))
+        for ok in ((), (npm,), both):
+            item = ok if ok is both else dataclasses.replace(js, slotted_cache_env=ok)
+            self.assertIs(validate_stack_pack(item), item)
+        with mock.patch.dict(STACK_PACK_REGISTRY._items, {"js_ts": both}):
+            self.assertEqual(merge_stack_pack_metadata(["go", "js_ts"], {})["slotted_cache_env"], [npm, yarn])
+            self.assertEqual(merge_stack_pack_metadata(["js_ts"], {"cache_env": {yarn: None}})["slotted_cache_env"],
+                             [npm])
+        mine = {"cache_env": {npm: "{cache_dir}/n"}}
+        self.assertEqual(merge_stack_pack_metadata(["js_ts"], mine)["slotted_cache_env"], [npm])
+        self.assertEqual(merge_stack_pack_metadata(["go"], mine)["slotted_cache_env"], [])
+
     def test_merge_stack_pack_metadata_validates_present_manifest_keys(self):
         from factonio.foundation.registries import merge_stack_pack_metadata
 
         go = merge_stack_pack_metadata(["go"], {})
         self.assertEqual(go, {"cache_env": {"GOCACHE": "{cache_dir}/go-build", "GOMODCACHE": "{cache_dir}/go-mod"},
-                              "regenerable_dirs": []})
+                              "slotted_cache_env": [], "regenerable_dirs": []})
         both = merge_stack_pack_metadata(["go"], {"cache_env": {"GOCACHE": "{cache_dir}/g"}, "regenerable_dirs": ["z", "a"]})
         self.assertEqual(both, {"cache_env": {"GOCACHE": "{cache_dir}/g", "GOMODCACHE": "{cache_dir}/go-mod"},
-                                "regenerable_dirs": ["a", "z"]})
+                                "slotted_cache_env": [], "regenerable_dirs": ["a", "z"]})
         for bad in ({"cache_env": None}, {"regenerable_dirs": None}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 merge_stack_pack_metadata(["go"], bad)

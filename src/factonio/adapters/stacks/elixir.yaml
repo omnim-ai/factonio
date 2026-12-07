@@ -22,5 +22,6 @@ default_hooks:
     optional: true
 cache_env:
   HEX_HOME: "{cache_dir}/hex"
+slotted_cache_env: []
 regenerable_dirs: ["_build", "deps", ".elixir_ls"]
 mutation_template: null

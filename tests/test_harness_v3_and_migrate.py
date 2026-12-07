@@ -252,8 +252,9 @@ class TestRuntimeHelpers(unittest.TestCase):
                 self.assertEqual((hr.head_commit(mine), hr.is_git_repo_path(mine)), (mine_head, True))
 
     def test_effective_stack_metadata_is_v3_only_and_manifest_wins(self) -> None:
-        self.assertEqual(hr.effective_stack_metadata(_v2(stack=["python"])), {"cache_env": {}, "regenerable_dirs": []})
-        self.assertEqual(hr.effective_stack_metadata(None), {"cache_env": {}, "regenerable_dirs": []})
+        empty = {"cache_env": {}, "slotted_cache_env": [], "regenerable_dirs": []}
+        self.assertEqual(hr.effective_stack_metadata(_v2(stack=["python"])), empty)
+        self.assertEqual(hr.effective_stack_metadata(None), empty)
         eff = hr.effective_stack_metadata(_v3(stack=["python"], cache_env={"UV_CACHE_DIR": "{cache_dir}/mine"},
                                               regenerable_dirs=["out"]))
         self.assertEqual(eff["cache_env"]["UV_CACHE_DIR"], "{cache_dir}/mine")

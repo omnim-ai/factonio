@@ -15,5 +15,6 @@ default_hooks:
     optional: true
 cache_env:
   BUNDLE_USER_CACHE: "{cache_dir}/bundler"
+slotted_cache_env: []
 regenerable_dirs: [".bundle", "vendor/bundle", "tmp"]
 mutation_template: null

@@ -23,8 +23,8 @@ BUILTIN_STACK_PACK_FILES: tuple[str, ...] = (
     "elixir.yaml", "cpp.yaml", "generic.yaml",
 )
 PACK_KEYS: tuple[str, ...] = (
-    "id", "label", "stack_tokens", "manifests", "optional_hooks", "default_hooks", "cache_env", "regenerable_dirs",
-    "mutation_template",
+    "id", "label", "stack_tokens", "manifests", "optional_hooks", "default_hooks", "cache_env", "slotted_cache_env",
+    "regenerable_dirs", "mutation_template",
 )
 HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "category", "capability", "description", "optional")
 MAX_PACK_BYTES = 16 * 1024
@@ -163,6 +163,7 @@ def stack_pack_from_document(doc: Any, source: str) -> StackPack:
         id=raw["id"], label=raw["label"], stack_tokens=_tuple(raw["stack_tokens"], f"stack pack {source} stack_tokens"),
         manifests=_tuple(raw["manifests"], f"stack pack {source} manifests"), optional_hooks=raw["optional_hooks"],
         default_hooks=hooks, cache_env=cache_env,
+        slotted_cache_env=_tuple(raw["slotted_cache_env"], f"stack pack {source} slotted_cache_env"),
         regenerable_dirs=_tuple(raw["regenerable_dirs"], f"stack pack {source} regenerable_dirs"),
         mutation_template=raw["mutation_template"],
     ))

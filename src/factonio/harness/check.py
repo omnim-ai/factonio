@@ -212,9 +212,10 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
         return out
     run_doctor, run_hooks, run_probes = runs
     baseline = session_baseline(root, steps)
-    cache_env = effective_stack_metadata(info["manifest"])["cache_env"]
+    effective = effective_stack_metadata(info["manifest"])
     try:  # a non-host startup that tampered with the checkout raises before anything runs (`open_runner_session`)
-        with cache_root_scope(root, cache_env, None, opts["approval"], opts["cache_root"]) as (
+        with cache_root_scope(root, effective["cache_env"], None, opts["approval"], opts["cache_root"],
+                              slotted=effective["slotted_cache_env"]) as (
                 cache_root, cache_warnings), \
                 runner_session_scope(root, info["manifest"], runner_session, preflighted=True) as session:
             warnings.extend(cache_warnings)

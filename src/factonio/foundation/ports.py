@@ -289,8 +289,9 @@ class StackHookDefault:
 class StackPack:
     """Declarative metadata of one built-in stack (validated by `registries.validate_stack_pack`): detection
     tokens and manifests (``*.ext`` matches by suffix), fallback hooks (only on ``optional_hooks`` stacks), safe
-    ``cache_env`` templates (frozen into a read-only mapping), ``regenerable_dirs`` pruned from discovery and an
-    optional fallback ``mutation_template``."""
+    ``cache_env`` templates (frozen into a read-only mapping), the ``slotted_cache_env`` subset of its names each
+    concurrent process gets its own ``slot-<n>`` of, ``regenerable_dirs`` pruned from discovery and an optional
+    fallback ``mutation_template``."""
 
     id: str
     label: str
@@ -299,6 +300,7 @@ class StackPack:
     optional_hooks: bool = False
     default_hooks: tuple[StackHookDefault, ...] = ()
     cache_env: Mapping[str, str] = field(default_factory=dict, hash=False)  # MappingProxyType is unhashable
+    slotted_cache_env: tuple[str, ...] = ()
     regenerable_dirs: tuple[str, ...] = ()
     mutation_template: Optional[str] = None
 

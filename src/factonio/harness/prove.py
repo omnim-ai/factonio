@@ -743,7 +743,7 @@ def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], resul
     index_before = setup_index_listing(wt)
     res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
                           runner_session=session, approval_key=approval_key,
-                          cache_env_opt_outs=plan["cache_env_opt_outs"])
+                          cache_env_opt_outs=plan["cache_env_opt_outs"], slotted_cache_env=plan["slotted_cache_env"])
     if res["ok"]:
         why = (setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
                or private_clone_setup_error(wt, before))
