@@ -6,7 +6,8 @@ Repository key in ``<HERMES_HOME>/plugin-data/factonio/harness_approvals.json`` 
 locked, atomic fsync + replace), the read-only `git show` reader for ``--ref`` approvals, the owner-only
 `approve_harness` and the fail-closed `require_harness_approved` / `enforce_harness_approval` guards that run before
 any Doctor command, hook, `mutation_proof`, sensitivity probe, read-only probe command, ``setup_command`` or schema-v3
-``setup_steps`` executes.
+``setup_steps`` executes. `find_worktree_owner` maps a registered checkout or one of its listed Worktrees to the
+registered Repository (pure decision: `resolve_worktree_owner`), so a Worktree always runs under ``repo:<slug>``.
 
 Deliberately imports only `config`, `git_cli`, `registries` (to canonicalize hook ``report`` configs) and
 `harness.markdown` (never `harness.runtime` / `harness.schema`) so it stays more stable than every harness module
@@ -21,13 +22,14 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import tempfile
 import threading
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Optional
+from typing import Any, Collection, Iterable, Iterator, Optional
 
 try:  # POSIX cross-process advisory locking; absent on Windows.
     import fcntl
@@ -35,7 +37,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
     fcntl = None  # type: ignore[assignment]
 
 from ..config.config import PLUGIN_ID, get_repo, get_root_hermes_home_path, in_worker_context, list_repos
-from ..foundation.git_cli import run_git_ro
+from ..foundation.git_cli import GIT_LOCATION_ENV_VARS, clean_git_env, run_git_ro
 from ..foundation.registries import validate_report_config
 from .markdown import effective_hooks_and_phases, split_sections
 
@@ -266,6 +268,30 @@ def active_runtime_entries(manifest: Any, runtime: Any = None) -> list[Any]:
     return v3_required_entries(runtime=manifest["runtime"])
 
 
+NOT_A_REGISTERED_WORKTREE = "not a Worktree of a registered Repository"
+# ``(registered entry, checkout realpath, its common-dir realpath, realpaths its `git worktree list` names)``
+OwnerCandidate = tuple[dict[str, Any], str, str, Collection[str]]
+
+
+def listed_worktree_paths(listing: str) -> list[str]:
+    """The ``worktree <path>`` attribute of every record of a ``git worktree list --porcelain -z`` listing."""
+    return [field[len("worktree "):] for field in listing.split("\0") if field.startswith("worktree ")]
+
+
+def resolve_worktree_owner(toplevel: str, common_dir: str, candidates: Iterable[OwnerCandidate]
+                           ) -> tuple[dict[str, Any], str]:
+    """``(registered entry, worktree root)`` for the realpaths of ``git rev-parse --show-toplevel --git-common-dir``
+    run in a path: exactly one registered Repository must share ``common_dir`` and either be checked out at
+    ``toplevel`` or list it as a Worktree. Paths compare as exact realpath strings (never case-folded), so the
+    shell resolves ``/private/var`` and symlinks first; anything else raises `ValueError`."""
+    owners = {str(entry.get("slug")): entry for entry, checkout, common, listed in candidates
+              if common == common_dir and (toplevel == checkout or toplevel in listed)}
+    if len(owners) != 1:
+        why = "" if not owners else f" (it matches {len(owners)} registered Repositories)"
+        raise ValueError(f"{toplevel!r} is {NOT_A_REGISTERED_WORKTREE}{why}; nothing was run")
+    return next(iter(owners.values())), toplevel
+
+
 # --- thin I/O shell ---------------------------------------------------------------------------------------------
 
 
@@ -425,6 +451,47 @@ def resolve_approval_key(repo_spec_or_path: Any) -> str:
     return f"repo:{slug}" if slug else f"path:{path}"
 
 
+def _git_stdout(cwd: str, args: list[str]) -> Optional[str]:
+    """Stdout of a read-only git probe in ``cwd`` (inherited `GIT_LOCATION_ENV_VARS` stripped, so it reads ``cwd``),
+    else None."""
+    env = clean_git_env() if GIT_LOCATION_ENV_VARS.intersection(os.environ) else None
+    proc = run_git_ro(args, cwd=cwd, text=False, capture_errors=True, env=env)
+    return os.fsdecode(proc.stdout) if proc.returncode == 0 and isinstance(proc.stdout, bytes) else None
+
+
+def _toplevel_and_common_dir(cwd: str) -> Optional[tuple[str, str]]:
+    """Realpaths of ``git rev-parse --path-format=absolute --show-toplevel --git-common-dir`` in ``cwd`` (None when
+    git fails or a path holds a newline)."""
+    out = _git_stdout(cwd, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"])
+    lines = out[:-1].split("\n") if out and out.endswith("\n") else []
+    return (os.path.realpath(lines[0]), os.path.realpath(lines[1])) if len(lines) == 2 else None
+
+
+def find_worktree_owner(path: str | Path) -> tuple[dict[str, Any], Path]:
+    """`resolve_worktree_owner` of ``path`` over every registered checkout sharing its git common dir (read-only
+    git probes only); ``ValueError`` when ``path`` is not the registered checkout or one of its listed Worktrees."""
+    spec = os.path.expanduser(str(path or "").strip())
+    facts = _toplevel_and_common_dir(spec) if spec and os.path.isdir(spec) else None
+    if facts is None:
+        raise ValueError(f"{spec!r} is not a git work tree, so it is {NOT_A_REGISTERED_WORKTREE}; nothing was run")
+    try:
+        repos = list_repos()
+    except Exception:  # an unreadable registry means "not registered", never a crash
+        repos = {}
+    candidates: list[OwnerCandidate] = []
+    for slug, info in sorted(repos.items()):
+        raw = info.get("path") if isinstance(info, dict) else None
+        checkout = os.path.realpath(os.path.expanduser(raw)) if isinstance(raw, str) and raw.strip() else ""
+        theirs = _toplevel_and_common_dir(checkout) if checkout and os.path.isdir(checkout) else None
+        if theirs is None or theirs[1] != facts[1]:
+            continue
+        listing = _git_stdout(checkout, ["worktree", "list", "--porcelain", "-z"]) or ""
+        listed = [os.path.realpath(p) for p in listed_worktree_paths(listing)]
+        candidates.append(({**info, "slug": str(slug)}, checkout, theirs[1], listed))
+    entry, root = resolve_worktree_owner(*facts, candidates)
+    return entry, Path(root)
+
+
 def _resolve_target(repo_spec: Any) -> tuple[Path, str, str]:
     """``(checkout, approval_key, repo label)`` of a registered Repository or an existing local directory."""
     spec = str(repo_spec or "").strip()
@@ -568,9 +635,13 @@ def get_harness_approval_status(repo_spec: str) -> dict[str, Any]:
 
 
 def approval_error(approval_key: str, live_digest: str, reason: Optional[str]) -> str:
+    """The refusal naming the owner's exact approve target: the slug of a ``repo:<slug>`` key, the path of a
+    ``path:<path>`` key (shell-quoted)."""
+    kind, _, name = approval_key.partition(":")
+    target = shlex.quote(name) if kind in ("repo", "path") and name else "<repo>"
     return (f"Harness commands are not approved by the owner ({reason or 'not approved'}; key {approval_key}, live "
             f"digest {live_digest[:12]}): nothing was executed. Review the command list, then run `hermes factonio "
-            "harness approve <repo>` as the owner (outside the factonio worker profile) or approve it in the "
+            f"harness approve {target}` as the owner (outside the factonio worker profile) or approve it in the "
             "Dashboard.")
 
 

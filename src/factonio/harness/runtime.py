@@ -45,11 +45,18 @@ from .profiles import detect_stack_profiles, merge_stack_pack_metadata, stack_pa
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY, manifest_cache_env_opt_outs, validate_runtime_config
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
-from .approval import HarnessApprovalError, enforce_harness_approval, resolve_approval_key
+from .approval import (
+    HarnessApprovalError,
+    enforce_harness_approval,
+    find_worktree_owner,
+    require_harness_approved,
+    resolve_approval_key,
+)
 from .markdown import effective_hooks_and_phases, split_sections
 from .reports import check_preexisting_report, gate_report, report_config
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
+    DEFAULT_SETUP_TIMEOUT,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
     HOOK_KINDS,
@@ -67,6 +74,7 @@ from .schema import (
     glob_matches,
     hook_report_version_errors,
     is_str_list,
+    normalize_setup_receipt,
     normalize_setup_steps,
     pruned_path_filter,
     schema_deprecation_error,
@@ -77,6 +85,7 @@ from .schema import (
     validate_manifest,
     validate_ref,
     validate_sensitivity_probes,
+    validate_setup_timeout,
     sanitize_mutation_paths,
     setup_command_errors,
     version_key_errors,
@@ -1625,6 +1634,72 @@ def _failed_setup_step(root: Path, steps: Sequence[Mapping[str, Any]], budget: t
         if error is not None or res["ok"] is not True:
             return idx, res, error
     return None
+
+
+def _owned_worktree(path: str | Path) -> dict[str, Any]:
+    """``{entry, root, approval_key, manifest, steps}`` of a registered checkout or one of its listed Worktrees
+    (`find_worktree_owner`) once its valid `.factonio/` setup, ``cache_env`` and ``runtime`` match the owner approval
+    of ``repo:<slug>`` (never a ``path:`` key); ``ValueError`` (naming `hermes factonio harness approve <slug>` when
+    unapproved) otherwise. Read-only: no approval is created, changed or revoked."""
+    entry, root = find_worktree_owner(path)
+    key = f"repo:{entry['slug']}"
+    info = discover_harness(root)
+    manifest = info["manifest"]
+    problems = [info["manifest_error"]] if info["unreadable"] or info["manifest_error"] else \
+        validate_manifest(manifest) if isinstance(manifest, dict) else []
+    if problems:
+        raise ValueError(f"harness.json is invalid ({'; '.join(map(str, problems))}); nothing was run")
+    steps = normalize_setup_steps(manifest) if isinstance(manifest, dict) else []
+    verdict = require_harness_approved(root, approval_key=key, snapshot=(manifest, info.get("verify_md_text")),
+                                       **execution_approval_kwargs(manifest, steps))
+    if verdict["approved"] is not True:
+        raise ValueError(verdict["error"])
+    return {"entry": entry, "root": root, "approval_key": key, "manifest": manifest, "steps": steps}
+
+
+def _owned_label(owned: Mapping[str, Any]) -> str:
+    return str(owned["entry"].get("repo") or owned["entry"]["slug"])
+
+
+def harness_env(path: str | Path) -> dict[str, Any]:
+    """The owner-approved effective ``cache_env`` of a registered checkout or one of its Worktrees resolved below the
+    Repository's persistent ``{cache_dir}`` (`_owned_worktree`): ``{ok, repo, approval_key, cache_root, env, omitted,
+    warnings}``. Slotted names and ``null`` opt-outs are only ``omitted`` (``"slotted"`` / ``"opt_out"``); an unusable
+    cache root yields no ``env`` and `CACHE_ROOT_WARNING`."""
+    owned = _owned_worktree(path)
+    manifest = owned["manifest"]
+    effective = effective_stack_metadata(manifest)
+    slotted = set(effective["slotted_cache_env"])
+    omitted = {**dict.fromkeys(effective_cache_env_opt_outs(manifest), "opt_out"), **dict.fromkeys(slotted, "slotted")}
+    out: dict[str, Any] = {"ok": True, "repo": _owned_label(owned), "approval_key": owned["approval_key"],
+                           "cache_root": None, "env": {}, "omitted": dict(sorted(omitted.items())), "warnings": []}
+    if not effective["cache_env"]:
+        return out
+    cache_root, warning = persistent_cache_root(owned["approval_key"], effective["cache_env"], slotted)
+    if warning is not None:
+        facade().shutil.rmtree(cache_root, ignore_errors=True)
+        return {**out, "warnings": [warning]}
+    shared = {k: v for k, v in effective["cache_env"].items() if k not in slotted}
+    return {**out, "cache_root": cache_root, "env": dict(sorted(resolve_cache_env(shared, cache_root).items()))}
+
+
+def harness_setup(path: str | Path, timeout: Optional[int | float] = None) -> dict[str, Any]:
+    """Run the `_owned_worktree` setup once under ``repo:<slug>`` (the standalone `run_setup_steps` path: approval
+    re-check, one session of the active ``runtime``, persistent caches and slots, `setup_state_snapshot` guard) within
+    ``timeout`` (default: the manifest's ``setup_timeout``): ``{ok, repo, approval_key, setup, label, error, warnings,
+    stdout, stderr}`` with the fixed-key `normalize_setup_receipt` ``setup``."""
+    owned = _owned_worktree(path)
+    manifest, steps = owned["manifest"], owned["steps"]
+    res: dict[str, Any] = {}
+    if steps:
+        budget = validate_setup_timeout(timeout if timeout is not None
+                                        else manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT))
+        res = run_setup_steps(owned["root"], steps, budget, cache_env=effective_stack_metadata(manifest)["cache_env"],
+                              legacy="setup_steps" not in manifest, approval_key=owned["approval_key"])
+    receipt = normalize_setup_receipt(res)
+    return {"ok": receipt["ok"], "repo": _owned_label(owned), "approval_key": owned["approval_key"], "setup": receipt,
+            "label": res.get("label"), "error": res.get("error"), "warnings": list(res.get("warnings") or []),
+            "stdout": tail(res.get("stdout")), "stderr": tail(res.get("stderr"))}
 
 
 def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],

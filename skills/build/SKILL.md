@@ -29,6 +29,8 @@ Confirm `git status`/branch; read the Unit, `spec.md`, and `AGENTS.md`/contribut
 
 **Scope before writing:** list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break.
 
+**Worktree setup:** run `hermes factonio harness setup .` (shared caches); `eval "$(hermes factonio harness env .)"` before ad hoc installs.
+
 ### 1b. Crash-Pickup Protocol
 
 On a Retry, first inspect prior Retries/comments (`kanban_show`), `git status`, `git log origin/<base>..HEAD`, the remote branch, and any open PR (forge: `gh pr list --head <branch>`).
@@ -44,7 +46,7 @@ Write failing tests first; run targeted, then full test/build/lint suites.
 
 **Smallest-complete-change ladder** (first rung that fully works): (1) skip if unnecessary, (2) reuse a Repository helper/component/pattern, (3) stdlib/platform feature unless the Repository has its own, (4) installed dependency, (5) one readable line, (6) minimum working code.
 
-**Minimal diff & root-cause discipline:** no unrequested abstractions, wrappers, options, config, or speculative boilerplate; deletion beats addition; for bug fixes, grep callers first and fix the root cause once in shared code; moved/merged code keeps error handling and validation; between equal-size options pick the edge-case-correct one.
+**Minimal diff & root-cause discipline:** no unrequested abstractions, wrappers, options, config, or speculative boilerplate; deletion beats addition; for bug fixes, grep callers first and fix the root cause once in shared code; moved/merged code keeps error handling and validation.
 
 **Never-cut safety floor:** never cut trust-boundary validation, data-loss error handling, security, accessibility, tests for new non-trivial logic, or anything required by the Specification/Unit.
 
@@ -155,4 +157,3 @@ Call `kanban_complete` with a concise `summary` (what was skipped/unchecked; rev
 - **Merge conflicts:** rebase on `origin/<default_branch>`, re-run tests, push `--force-with-lease`.
 - **Missing secrets/services:** never fabricate output; `kanban_block(kind="needs_input", ...)` with the exact blocker.
 - **Exceeded Retries** or **same gate fails twice:** run §3c, then block with `needs_input` if still failing.
-- **Base-branch defects:** note, never block on, defects your change didn't reach or copy.
