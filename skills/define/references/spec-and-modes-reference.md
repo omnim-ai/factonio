@@ -132,6 +132,11 @@ When the Card lists an `acceptance.md` output path, also write it next to `spec.
 
 No Technical approach, file/function names beyond public entrypoints, Task DAG, or `holdout/` content. Keep it consistent with `spec.md`; when it diverges, `spec.md` wins and you fix `acceptance.md`.
 
+Scoped test criteria: acceptance test criteria scope to the affected packages / test filters plus the Repository's Harness hooks, never a full-workspace failure-set comparison against base. Unrelated flaky or pre-existing failures elsewhere in the workspace then cannot turn a correct Unit `inconclusive`, and the criteria stay runnable in minutes.
+
+- Compliant: `go test ./pkg/locate/...` passes, plus every declared Harness hook passes.
+- Non-compliant: run `cargo test --workspace` on base and on the PR and require the two failure sets to match.
+
 ## Hidden scenario authoring (long form)
 
 Write 2 to 5 concrete Holdout scenarios under the `holdout/` directory as prose `.md` files (for example `holdout/01-happy-path.md`, `holdout/02-edge-case.md`). Each scenario states:
@@ -147,6 +152,9 @@ Guardrails that keep Behavior Check Verdicts decisive:
 
 - Prose only, never executable: Holdouts are `.md` files. Never write `.py`, `.js`, `.mjs`, `.cjs` or `.sh` scripts under `holdout/`: nothing there is ever executed, and Mechanical Verification runs only deterministic Repository checks. A Unit with any Holdout always needs Behavior Check (the earned fast path skips it only when zero Holdouts exist). Executable regression proof for `mode: bug` belongs in `repro/`, never `holdout/`.
 - Strictly public-surface observable: every scenario must be exercisable through public entrypoints (CLI, HTTP, UI, documented import surface) and judged on observable output. Never require reading source files, AST inspection, `git diff`, or grepping source code; Behavior Check cannot do that and would return `inconclusive`.
+- Read-only scenarios: never ask Behavior Check to create, edit or append source or test files, nor to call private / unexported / test-only helpers; Behavior Check never writes code, so such a scenario can only end `inconclusive`. For internal modules with no external entrypoint, drive the existing test binaries or filters under varied env, flags, `--test-threads`, permissions or isolated fixtures.
+  - Compliant: run `RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" HOME=$(mktemp -d) cargo test -p crate module::tests -- --test-threads=1` (pin the toolchain homes before overriding `HOME`) and expect every test to pass.
+  - Non-compliant: append a `#[test]` that calls a private helper to `src/module.rs` and run it.
 - Per-Unit scoping for multi-PR DAGs: a Task DAG with more than one Unit puts each Unit's scenarios in its own directory, `holdout/<unit-slug>/`, named exactly as `units[].slug`. The Unit's Behavior Check card (`spawn_verification_pair(..., unit=...)`, `hermes factonio verify --unit`) is then pointed at `holdout/<unit-slug>/`, so unimplemented future Units never fail or go `inconclusive` there. A single-Unit DAG keeps the flat layout. Inside a unit directory, scenarios may still carry a first line `Unit: <unit-slug>` for readers.
 
   ```text
