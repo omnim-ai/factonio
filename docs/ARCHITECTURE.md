@@ -126,8 +126,9 @@ as immutable `ports.StackPack` records. [harness/profiles.py](../src/factonio/ha
 hooks, mutation templates, `cache_env`, `slotted_cache_env` and `regenerable_dirs` from that registry with zero I/O,
 reaching Foundation through `registries` alone so it stays at one efferent component under the Stable Dependencies
 check. Each pack declares which of its own `cache_env` names are `slotted_cache_env` (`validate_stack_pack` enforces
-the subset); `harness/runtime.py` gives setup and every hook its own `flock`ed `slot-<n>` of exactly the effective
-slotted names (the matched packs' union minus manifest `null` opt-outs), so no pack-specific key is hard-coded there.
+the subset); `harness/runtime.py` gives setup and every hook the lowest free `flock`ed `slot-<n>` (of `CACHE_SLOTS`)
+for exactly the effective slotted names (the matched packs' union minus manifest `null` opt-outs), falling back to an
+unlocked throwaway scratch directory when every slot is busy or unlockable, so no pack-specific key is hard-coded there.
 
 ### Desktop layers
 
