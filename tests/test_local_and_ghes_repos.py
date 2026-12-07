@@ -1206,6 +1206,67 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 else:
                     self.assertEqual((sealed / "data").read_text(encoding="utf-8"), "x\n")
 
+    def test_tracked_edits_hidden_from_git_status_hold_the_worktree(self):
+        """Edits `git status` and `git worktree remove` miss (stat-cache config, a same-size rewrite with restored
+        mtime inside the cached ctime's second, a clean filter) hold the worktree; bytes checkout recreates release."""
+        def rewrite(path: Path, data: str, *, backdate: bool = True) -> None:
+            f = path / "x.txt"
+            if backdate:  # a settled (non-racy) index entry whose ctime is cached right now
+                st = f.stat()
+                os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 5_000_000_000))
+                _git(path, "update-index", "--refresh")
+            st = f.stat()
+            f.write_text(data, encoding="utf-8")
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        def stat_cache(path: Path) -> str:
+            _git(path, "config", "core.trustctime", "false")
+            _git(path, "config", "core.checkStat", "minimal")
+            rewrite(path, "valuable\n")
+            self.assertEqual(_git(path, "status", "--porcelain"), "")
+            return "valuable\n"
+
+        def racy_ctime(path: Path) -> str:
+            rewrite(path, "valuable\n")
+            return "valuable\n"
+
+        def clean_filter(path: Path) -> str:
+            _git(path, "config", "filter.lower.clean", "tr A-Z a-z")
+            _commit(path, {".gitattributes": "x.txt filter=lower\n", "x.txt": "hello\n"}, "lower")
+            rewrite(path, "HELLO\n", backdate=False)
+            self.assertEqual(_git(path, "status", "--porcelain"), "")
+            return "HELLO\n"
+
+        def recreatable_checkout(path: Path) -> None:  # eol=crlf, an executable and a symlink release
+            (path / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (path / "run.sh").chmod(0o755)
+            (path / "link").symlink_to("x.txt")
+            _commit(path, {".gitattributes": "*.txt text eol=crlf\n", "x.txt": "a\nb\n"}, "crlf")
+            (path / "x.txt").unlink()
+            _git(path, "checkout", "--", "x.txt")
+            self.assertEqual((path / "x.txt").read_bytes(), b"a\r\nb\r\n")
+
+        for label, prepare in [("stat cache", stat_cache), ("racy ctime", racy_ctime),
+                               ("clean filter", clean_filter), ("recreatable checkout", recreatable_checkout)]:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, _ = self._fixture(home)
+                with _git_env():
+                    _commit(path, {"x.txt": "original\n"}, "original")
+                    kept = prepare(path)
+                    sha = _git(path, "rev-parse", "HEAD").strip()
+                    seed_local_verification("local/app", "feat/x", sha, "main")
+                out = self._land(sha)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                if kept is None:
+                    self.assertEqual(out["error"], None)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(self._branch(repo), "")
+                    continue
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                self.assertEqual((path / "x.txt").read_text(encoding="utf-8"), kept)
+                self.assertEqual(self._branch(repo), sha)
+
     def test_files_appearing_after_the_first_scan_hold_the_worktree(self):
         from factonio.repos import worktrees
 

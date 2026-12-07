@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -16,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo, list_repos
-from ..foundation.git_cli import git_err, parse_status_z
+from ..foundation.git_cli import git_err, parse_status_z, run_git_ro
 from ..foundation.ports import CloseChangeReq
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..foundation.validators import normalize_repo
@@ -1028,6 +1030,7 @@ def _fallback_refusal(
 # --- Local-forge landing: release the landed branch's managed Build worktree, then delete the branch ---------------
 
 _MANAGED_WORKTREE_RE = re.compile(r"\At_[0-9a-f]+\Z")
+_MAX_RAW_MISMATCHES = 64  # raw-vs-blob mismatches re-checked through `git cat-file --filters`; more holds
 
 
 def _release_hold_reason(
@@ -1071,12 +1074,65 @@ def _hides_index_entries(path: Path) -> bool:
     return proc.returncode != 0 or any(not e.startswith("H ") for e in proc.stdout.split("\0") if e)
 
 
+def _tracked_bytes(path: Path, mode: str) -> Optional[bytes]:
+    """The raw bytes git hashes for ``path`` as an index entry of ``mode`` (a symlink's target, or a regular file's
+    content when its executable bit matches), else ``None`` (missing, another file type, unreadable)."""
+    try:
+        if mode == "120000":
+            return os.fsencode(os.readlink(path))
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or bool(st.st_mode & stat.S_IXUSR) != (mode == "100755"):
+                return None
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _differs_from_checkout(path: Path, name: str, mode: str, oid: str) -> bool:
+    """Whether ``name``'s raw bytes differ from what checking out blob ``oid`` writes (smudge, eol, ident applied)."""
+    out = run_git_ro(["cat-file", "--filters", f"--path={name}", oid], cwd=path, text=False, capture_errors=True,
+                     timeout=120)
+    return out.returncode != 0 or out.stdout != _tracked_bytes(path / name, mode)
+
+
+def _raw_tracked_drift(path: Path) -> bool:
+    """Whether any tracked file's raw bytes differ from what checking out its index entry would write.
+
+    `git status` and `git worktree remove` trust cached stat data (``core.trustctime``/``core.checkStat`` config, or a
+    same-size rewrite with restored mtime inside the cached ctime's second) and compare through clean filters, so
+    they can miss a real edit. This trusts neither: every tracked file is hashed raw and compared with its index blob,
+    and only a mismatch is re-checked against the blob's checkout bytes. Fails closed on any git error, unmerged
+    entry, changed file type, or more than ``_MAX_RAW_MISMATCHES`` mismatches."""
+    fmt = run_git_ro(["rev-parse", "--show-object-format"], cwd=path, capture_errors=True)
+    listing = run_git_ro(["ls-files", "--stage", "-z"], cwd=path, text=False, capture_errors=True, timeout=120)
+    algo = fmt.stdout.strip()
+    if fmt.returncode or listing.returncode or algo not in ("sha1", "sha256"):
+        return True
+    suspects: list[tuple[str, str, str]] = []
+    for entry in filter(None, listing.stdout.split(b"\0")):
+        meta, _, raw_name = entry.partition(b"\t")
+        mode, oid, stage = meta.decode("ascii").split(" ")
+        if mode == "160000":  # a gitlink: nested repositories are held by `_nested_repo_refusal`
+            continue
+        name = os.fsdecode(raw_name)
+        data = _tracked_bytes(path / name, mode)
+        if stage != "0" or data is None:
+            return True
+        if hashlib.new(algo, b"blob %d\0" % len(data) + data).hexdigest() != oid:
+            if mode == "120000" or len(suspects) >= _MAX_RAW_MISMATCHES:
+                return True
+            suspects.append((name, mode, oid))
+    return any(_differs_from_checkout(path, *suspect) for suspect in suspects)
+
+
 def _release_clean(path: Path) -> bool:
-    """No tracked, untracked or ignored file, no hidden-flag index entry and no nested repository at any depth
-    (`git worktree remove` would delete ignored files, hidden edits and a nested repository's history)."""
+    """No tracked, untracked or ignored file, no hidden-flag index entry, no tracked edit hidden from `git status` and
+    no nested repository at any depth (`git worktree remove` would delete ignored files, hidden edits and a nested
+    repository's history)."""
     inventory = _facade._dirty_inventory(path)
     return (inventory["dirty"] == "clean" and not inventory.get("nested_repos") and not _hides_index_entries(path)
-            and _nested_repo_refusal(path) is None)
+            and _nested_repo_refusal(path) is None and not _raw_tracked_drift(path))
 
 
 def _release_holder(raw: Mapping[str, Any]) -> dict[str, Any]:
