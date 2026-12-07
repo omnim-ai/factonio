@@ -837,5 +837,71 @@ class TestKtorRouteDiscovery(unittest.TestCase):
                                  ["GET /a", "ANY /b"])
 
 
+class TestGradleKotlinJvm(unittest.TestCase):
+    """Gradle-vs-Maven resolved JVM capabilities and hooks, the version catalog and the `.kotlin` cache dir."""
+
+    GRADLE = {"settings.gradle.kts": 'rootProject.name = "k"\n', "gradlew": "#!/bin/sh\n",
+              "build.gradle.kts": 'plugins { id("io.gitlab.arturbosch.detekt") }\n',
+              "gradle/libs.versions.toml": 'kotest = "io.kotest:kotest-property:5.9"\npit = "info.solidsoft.pitest"\n',
+              "src/main/kotlin/App.kt": "fun main() {}\n", ".kotlin/sessions/gen.kt": "fun gen() {}\n"}
+
+    def _dry(self, repo: Path) -> dict[str, Any]:
+        from factonio import harness
+
+        with mock.patch("shutil.which", return_value=None):
+            return harness.bootstrap_verify_harness(str(repo), dry_run=True)
+
+    def test_gradle_repository_never_gets_maven_commands(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _repo(home, "gradle-kt", self.GRADLE, git=False)
+            profile, dry = _profile(repo), self._dry(repo)
+        caps = {e["name"]: e for entries in profile["capabilities"].values() for e in entries}
+        self.assertEqual({n: (caps[n]["command"], caps[n]["configured"], caps[n]["installed"])
+                          for n in ("detekt", "kotest-property", "pitest")},
+                         {"detekt": ("./gradlew detekt", True, True), "kotest-property": ("./gradlew test", True, True),
+                          "pitest": ("./gradlew pitest", True, True)})
+        self.assertFalse({"ktlint", "ktlint-gradle", "konsist", "spotless", "archunit"} & set(caps))
+        hooks = {h["name"]: h for h in dry["manifest"]["hooks"]}
+        self.assertEqual({n: (hooks[n]["command"], hooks[n]["optional"])
+                          for n in ("lint-jvm", "property-tests-jvm", "mutation")},
+                         {"lint-jvm": ("./gradlew checkstyleMain", True),
+                          "property-tests-jvm": ("./gradlew test", True), "mutation": ("./gradlew pitest", True)})
+        self.assertNotIn("mvn", json.dumps([profile["capabilities"], profile["commands"], dry["manifest"]["hooks"]]))
+        self.assertIn(".kotlin", profile["effective_regenerable_dirs"])
+        self.assertEqual(profile["source_files"], ["build.gradle.kts", "settings.gradle.kts", "src/main/kotlin/App.kt"])
+
+    def test_maven_repository_keeps_maven_commands_and_oversized_catalog_reads_empty(self) -> None:
+        from factonio.harness.detect import CAPABILITY_TEXT_BYTES
+
+        files = {"pom.xml": "<project/>", "build.gradle": "", "gradlew": "#!/bin/sh\n",
+                 "gradle/libs.versions.toml": "detekt = 1\n" + "#" * CAPABILITY_TEXT_BYTES}
+        with isolated_hermes_home() as home:
+            repo = _repo(home, "maven", files, git=False)
+            profile, dry = _profile(repo), self._dry(repo)
+        hooks = {h["name"]: h["command"] for h in dry["manifest"]["hooks"]}
+        self.assertEqual((hooks["lint-jvm"], hooks["property-tests-jvm"], hooks["mutation"]),
+                         ("mvn -B checkstyle:check", "mvn -B test", "mvn -B org.pitest:pitest-maven:mutationCoverage"))
+        self.assertEqual((profile["commands"]["build"], profile["commands"]["test"]),
+                         (["mvn -B -DskipTests package"], ["mvn -B test"]))
+        self.assertNotIn("detekt", [e["name"] for e in profile["capabilities"]["code_health_tools"]])
+        with isolated_hermes_home() as home:
+            small = _profile(_repo(home, "small", files | {"gradle/libs.versions.toml": "detekt = 1\n"}, git=False))
+        self.assertEqual([e["command"] for e in small["capabilities"]["code_health_tools"] if e["name"] == "detekt"],
+                         ["detekt --report sarif:build/reports/detekt/detekt.sarif"])
+
+    def test_catalog_byte_cap_counts_raw_bytes_not_decoded_replacements(self) -> None:
+        from factonio.harness.detect import CAPABILITY_TEXT_BYTES
+
+        head = b"detekt = 1\n"
+        files = {"build.gradle": "", "gradlew": "#!/bin/sh\n"}
+        for size, detected in ((CAPABILITY_TEXT_BYTES, True), (CAPABILITY_TEXT_BYTES + 1, False)):
+            with self.subTest(size=size), isolated_hermes_home() as home:
+                repo = _repo(home, "invalid-utf8", files, git=False)
+                (repo / "gradle").mkdir()
+                (repo / "gradle/libs.versions.toml").write_bytes(head + b"\xff" * (size - len(head)))
+                names = [e["name"] for e in _profile(repo)["capabilities"]["code_health_tools"]]
+                self.assertEqual("detekt" in names, detected)
+
+
 if __name__ == "__main__":
     unittest.main()

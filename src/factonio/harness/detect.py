@@ -547,6 +547,19 @@ def _texts(root: Path, rels: list[str]) -> str:
     return "\n".join(read_text(root / rel, CAPABILITY_TEXT_BYTES) for rel in sorted(rels)[:MAX_CAPABILITY_TEXTS])
 
 
+GRADLE_CATALOG = "gradle/libs.versions.toml"
+
+
+def _whole_text(root: Path, rel: str) -> str:
+    """``rel``'s text when it fits `CAPABILITY_TEXT_BYTES`; a missing, unreadable or oversized file reads empty."""
+    try:
+        with (root / rel).open("rb") as fh:
+            data = fh.read(CAPABILITY_TEXT_BYTES + 1)
+    except OSError:
+        return ""
+    return "" if len(data) > CAPABILITY_TEXT_BYTES else data.decode("utf-8", errors="replace")
+
+
 def optional_stack_capability_manifests(root: Path, file_set: set[str]) -> dict[str, Any]:
     """Bounded optional-hook stack manifest texts (root and 1-level subprojects) for the capability probes."""
     def named(*names: str) -> list[str]:
@@ -555,6 +568,7 @@ def optional_stack_capability_manifests(root: Path, file_set: set[str]) -> dict[
     return {
         "pom_xml": _texts(root, named("pom.xml")),
         "gradle_build": _texts(root, named("build.gradle", "build.gradle.kts")),
+        "gradle_catalog": _whole_text(root, GRADLE_CATALOG) if GRADLE_CATALOG in file_set else "",
         "dotnet_proj": _texts(root, [f for f in file_set if f.count("/") <= 1 and f.endswith((".csproj", ".fsproj"))]),
         "dotnet_tools": _texts(root, [f for f in (".config/dotnet-tools.json",) if f in file_set]),
         "gemfile": _texts(root, named("Gemfile")),

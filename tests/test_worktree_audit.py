@@ -697,7 +697,7 @@ class TestWorktreeAudit(unittest.TestCase):
         from factonio.repos import worktrees
 
         match = worktrees._match_regenerable_ignored
-        for name in ("target", ".next", ".nuxt", ".turbo", ".gradle", ".svelte-kit", ".parcel-cache", ".cache",
+        for name in ("target", ".next", ".nuxt", ".turbo", ".gradle", ".kotlin", ".svelte-kit", ".parcel-cache", ".cache",
                      "coverage", "htmlcov", ".nox", ".zig-cache", "zig-out", ".dart_tool", ".angular", ".vite",
                      "__pycache__", "node_modules", "pkg.egg-info"):
             self.assertEqual(match(f"{name}/"), ("dir", (name,)), name)

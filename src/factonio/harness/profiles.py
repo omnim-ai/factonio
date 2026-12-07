@@ -82,7 +82,8 @@ _VENDOR_DIRS = frozenset({
 class CapabilitySpec:
     """One detectable tool: configured when a path pattern, a declared dependency or ``probe`` matches;
     installed when ``binary`` is on ``PATH`` or a repo-local ``installs`` path (``node_modules/...``,
-    ``vendor/bin/...``) exists. A package runner such as ``npx`` never counts as the tool itself."""
+    ``vendor/bin/...``) exists. A package runner such as ``npx`` never counts as the tool itself. In a Gradle
+    repository (`jvm_gradle_runner`) a spec with a ``gradle_task`` runs ``<runner> <gradle_task>`` instead."""
 
     category: str
     name: str
@@ -93,6 +94,7 @@ class CapabilitySpec:
     deps: tuple[str, ...] = ()
     probe: Optional[Callable[[Mapping[str, Any]], bool]] = None
     installs: tuple[str, ...] = ()
+    gradle_task: Optional[str] = None
 
 
 def _node_installs(package: str, binary: Optional[str] = None) -> tuple[str, ...]:
@@ -118,7 +120,7 @@ def _mentions(keys: tuple[str, ...], needle: str) -> Callable[[Mapping[str, Any]
     return lambda m: any(needle in str(m.get(k) or "").lower() for k in keys)
 
 
-_JVM_BUILD = ("pom_xml", "gradle_build")
+_JVM_BUILD = ("pom_xml", "gradle_build", "gradle_catalog")
 _MAVEN = "mvn -B"
 
 
@@ -177,13 +179,29 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    (".cargo/mutants.toml", "mutants.toml")),
     # Optional-hook stacks: same 7 categories; every hook scaffolded from them stays optional.
     CapabilitySpec("code_health_tools", "spotbugs", "jvm", "mvn", f"{_MAVEN} spotbugs:check",
-                   ("spotbugs-exclude.xml",), probe=_mentions(_JVM_BUILD, "spotbugs")),
+                   ("spotbugs-exclude.xml",), probe=_mentions(_JVM_BUILD, "spotbugs"), gradle_task="spotbugsMain"),
     CapabilitySpec("code_health_tools", "checkstyle", "jvm", "mvn", f"{_MAVEN} checkstyle:check",
-                   ("checkstyle.xml", "config/checkstyle/checkstyle.xml"), probe=_mentions(_JVM_BUILD, "checkstyle")),
+                   ("checkstyle.xml", "config/checkstyle/checkstyle.xml"), probe=_mentions(_JVM_BUILD, "checkstyle"),
+                   gradle_task="checkstyleMain"),
     CapabilitySpec("code_health_tools", "ktlint", "jvm", "ktlint", "ktlint", probe=_mentions(_JVM_BUILD, "ktlint")),
-    CapabilitySpec("property_frameworks", "jqwik", "jvm", "mvn", f"{_MAVEN} test", probe=_mentions(_JVM_BUILD, "jqwik")),
+    CapabilitySpec("property_frameworks", "jqwik", "jvm", "mvn", f"{_MAVEN} test", probe=_mentions(_JVM_BUILD, "jqwik"),
+                   gradle_task="test"),
     CapabilitySpec("mutation_tools", "pitest", "jvm", "mvn", f"{_MAVEN} org.pitest:pitest-maven:mutationCoverage",
-                   probe=_mentions(_JVM_BUILD, "pitest")),
+                   probe=_mentions(_JVM_BUILD, "pitest"), gradle_task="pitest"),
+    CapabilitySpec("code_health_tools", "detekt", "jvm", "detekt",
+                   "detekt --report sarif:build/reports/detekt/detekt.sarif", ("detekt.yml", "config/detekt/detekt.yml"),
+                   probe=_mentions(_JVM_BUILD, "detekt"), gradle_task="detekt"),
+    CapabilitySpec("code_health_tools", "ktlint-gradle", "jvm",
+                   probe=_mentions(_JVM_BUILD, "org.jlleitschuh.gradle.ktlint"),
+                   gradle_task="ktlintCheck"),
+    CapabilitySpec("code_health_tools", "spotless", "jvm", "mvn", f"{_MAVEN} spotless:check",
+                   probe=_mentions(_JVM_BUILD, "spotless"), gradle_task="spotlessCheck"),
+    CapabilitySpec("architecture_linters", "konsist", "jvm", "mvn", f"{_MAVEN} test",
+                   probe=_mentions(_JVM_BUILD, "konsist"), gradle_task="test"),
+    CapabilitySpec("architecture_linters", "archunit", "jvm", "mvn", f"{_MAVEN} test",
+                   probe=_mentions(_JVM_BUILD, "archunit"), gradle_task="test"),
+    CapabilitySpec("property_frameworks", "kotest-property", "jvm", "mvn", f"{_MAVEN} test",
+                   probe=_mentions(_JVM_BUILD, "kotest-property"), gradle_task="test"),
     CapabilitySpec("code_health_tools", "dotnet-format", "dotnet", "dotnet", "dotnet format --verify-no-changes",
                    (".editorconfig",)),
     CapabilitySpec("property_frameworks", "fscheck", "dotnet", "dotnet", "dotnet test",
@@ -208,6 +226,8 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    (".cppcheck", "cppcheck.cfg")),
 )
 LOCAL_INSTALL_PATHS: tuple[str, ...] = tuple(sorted({p for spec in CAPABILITY_SPECS for p in spec.installs}))
+_GRADLE_TASKS: dict[str, str] = {spec.name: spec.gradle_task for spec in CAPABILITY_SPECS if spec.gradle_task}
+GRADLE_MARKERS = frozenset({"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew"})
 
 
 def _path_matches(rel: str, pattern: str) -> bool:
@@ -287,15 +307,43 @@ def detect_stack_profiles(stack: Iterable[str], file_set: set[str]) -> list[str]
     return matched or ["generic"]
 
 
+def jvm_gradle_runner(file_set: Iterable[str]) -> Optional[str]:
+    """``"./gradlew"`` / ``"gradle"`` when the repository builds with Gradle, ``None`` for Maven or no JVM build.
+
+    A root ``pom.xml`` means Maven; a root `GRADLE_MARKERS` file means Gradle (``./gradlew`` iff a root ``gradlew``).
+    With no root JVM manifest, ``gradle`` only when a 1-level project directory has a Gradle marker and none has a
+    ``pom.xml``."""
+    dirs = manifest_names(file_set)
+    root = dirs.pop("")
+    if "pom.xml" in root:
+        return None
+    if root & GRADLE_MARKERS:
+        return _gradle_tool(root)
+    if any("pom.xml" in names for names in dirs.values()):
+        return None
+    return "gradle" if any(names & GRADLE_MARKERS for names in dirs.values()) else None
+
+
+def _gradle_tool(names: set[str]) -> str:
+    return "./gradlew" if "gradlew" in names else "gradle"
+
+
 def _capability(spec: CapabilitySpec, file_set: set[str], manifests: Mapping[str, Any], deps: set[str],
-                which: Callable[[str], Optional[str]], local: set[str]) -> Optional[dict[str, Any]]:
+                which: Callable[[str], Optional[str]], local: set[str],
+                runner: Optional[str] = None) -> Optional[dict[str, Any]]:
     paths = sorted(f for f in file_set if any(_path_matches(f, p) for p in spec.patterns))[:20]
     configured = bool(paths) or bool(deps & set(spec.deps)) or bool(spec.probe and spec.probe(manifests))
-    installed = bool(local & set(spec.installs)) or (bool(spec.binary) and which(spec.binary or "") is not None)
+    command = spec.command
+    if runner and spec.gradle_task:
+        # A Gradle task exists only once its plugin is configured: the runner alone never lists the tool.
+        command = f"{runner} {spec.gradle_task}"
+        installed = configured and ("gradlew" in file_set or which("gradle") is not None)
+    else:
+        installed = bool(local & set(spec.installs)) or (bool(spec.binary) and which(spec.binary or "") is not None)
     if not configured and not installed:
         return None
     return {"name": spec.name, "stack": spec.stack, "configured": configured, "installed": installed,
-            "command": spec.command, "paths": paths}
+            "command": command, "paths": paths}
 
 
 def detect_capabilities(
@@ -314,11 +362,12 @@ def detect_capabilities(
     the `LOCAL_INSTALL_PATHS` present in the repository."""
     deps = _dependency_names(manifests)
     local = set(local_installs)
+    runner = jvm_gradle_runner(file_set)
     out: dict[str, list[dict[str, Any]]] = {c: [] for c in CAPABILITY_CATEGORIES}
     for spec in CAPABILITY_SPECS:
         if spec.stack != "any" and spec.stack not in stack_profiles:
             continue
-        entry = _capability(spec, file_set, manifests, deps, which, local)
+        entry = _capability(spec, file_set, manifests, deps, which, local, runner)
         if entry is not None:
             out[spec.category].append(entry)
     return {c: sorted(entries, key=lambda e: e["name"]) for c, entries in out.items()}
@@ -651,7 +700,7 @@ def _jvm_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
     if "pom.xml" in names:
         tool = "./mvnw -B" if "mvnw" in names else _MAVEN
         return {"build": [f"{tool} -DskipTests package"], "test": [f"{tool} test"]}
-    tool = "./gradlew" if "gradlew" in names else "gradle"
+    tool = _gradle_tool(names)
     return {"build": [f"{tool} assemble"], "test": [f"{tool} test"]}
 
 
@@ -800,7 +849,7 @@ CI_VERIFY_RE = re.compile(
     r"node\s+(?:--check|--test)|vitest|jest|playwright|eslint|tsc|prettier|"
     r"cargo\s+(?:test|check|clippy|fmt|build)|go\s+(?:test|vet|build)|"
     r"make(?:\s+(?:test|check|lint|verify|build))?|just|ctest|"
-    r"mvn|\./mvnw|\./gradlew|gradle|ktlint|dotnet\s+(?:test|build|format|stryker)|"
+    r"mvn|\./mvnw|\./gradlew|gradle|ktlint|detekt|dotnet\s+(?:test|build|format|stryker)|"
     r"bundle\s+exec|rspec|rubocop|rake\s+(?:test|spec)|"
     r"composer\s+(?:test|validate|run-script|run)|vendor/bin/(?:phpunit|phpstan|psalm|infection|pest)|"
     r"phpunit|phpstan|psalm|mix\s+(?:test|format|credo|compile|dialyzer)|"
@@ -1370,6 +1419,9 @@ def _mutation_hook(profile: Mapping[str, Any], files: set[str]) -> dict[str, Any
             meta["manifest_path"] = MUTATION_MANIFEST
     else:
         templates = _mutation_templates()
+        runner = jvm_gradle_runner(files)
+        if runner:
+            templates["jvm"] = f"{runner} {_GRADLE_TASKS['pitest']}"
         command = next((templates[s] for s in stacks if s in templates), _placeholder("mutation"))
         ready = False
     return _native("mutation", "mutation", command, ready,
@@ -1460,12 +1512,17 @@ def _optional_stack_hook_rows() -> tuple[tuple[str, str, str, str, str, str, str
                  for p in stack_packs() for h in p.default_hooks)
 
 
-def _optional_stack_hooks(profile: Mapping[str, Any], stacks: list[str]) -> list[dict[str, Any]]:
-    """Always-optional native hooks of the matched optional-hook stacks (a configured capability's command wins)."""
+def _optional_stack_hooks(profile: Mapping[str, Any], stacks: list[str],
+                          files: Iterable[str] = ()) -> list[dict[str, Any]]:
+    """Always-optional native hooks of the matched optional-hook stacks (a configured capability's command wins,
+    else the capability's Gradle task in a Gradle repository, else the pack's fallback command)."""
+    runner = jvm_gradle_runner(files)
     hooks: list[dict[str, Any]] = []
     for stack, name, kind, category, cap_name, fallback, description in _optional_stack_hook_rows():
         if stack in stacks:
             cap = _caps(profile, category, cap_name)
+            task = _GRADLE_TASKS.get(cap_name)
+            fallback = f"{runner} {task}" if runner and task else fallback
             command = str(cap["command"]) if cap.get("configured") and cap.get("command") else fallback
             hooks.append(_native(name, kind, command, _ready(cap), description))
     return hooks
@@ -1497,5 +1554,5 @@ def scaffold_hooks_for_profile(
         hooks += _go_hooks(profile)
     if "rust" in stacks:
         hooks += _rust_hooks(profile)
-    hooks = (hooks or _generic_hooks()) + _optional_stack_hooks(profile, stacks)
+    hooks = (hooks or _generic_hooks()) + _optional_stack_hooks(profile, stacks, file_set)
     return hooks + [_code_health_hook(), _mutation_hook(profile, file_set)], planned

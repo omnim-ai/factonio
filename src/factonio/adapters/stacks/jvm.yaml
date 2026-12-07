@@ -22,5 +22,5 @@ default_hooks:
     optional: true
 cache_env:
   GRADLE_USER_HOME: "{cache_dir}/gradle"
-regenerable_dirs: ["target", "build", ".gradle"]
+regenerable_dirs: ["target", "build", ".gradle", ".kotlin"]
 mutation_template: "mvn -B org.pitest:pitest-maven:mutationCoverage"
