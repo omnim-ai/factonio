@@ -81,7 +81,7 @@ class TestCodeCheckSkillDebias(unittest.TestCase):
         ref = _read(CODE_REF)
         brown = _section(ref, "### Brownfield and external Repositories", "\n## ")
         self.assertIn("| Stack | Real finding | False-positive rejection to avoid |", brown)
-        for stack in STACKS:
+        for stack in (*STACKS, "Kotlin"):
             self.assertRegex(brown, rf"\n\| {stack} \|", stack)
         for needle in ("Item 12 (DB-level constraints)", "Item 13 (Pure Core vs Thin Shell)", "git `-z` plumbing",
                        "only when `.factonio/` exists", "`AGENTS.md`"):

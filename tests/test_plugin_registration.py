@@ -1221,6 +1221,25 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(gate, ("Not Gate Loosening: behavior-preserving test consolidation or fixture deduplication",
                                    "every assertion is preserved", "still a `reject`"), "verify-code reference item 10")
 
+    def test_verify_code_reference_kotlin_brownfield_row(self):
+        ref = self._read("skills/verify-code/references/review-reference.md")
+        brown = ref.split("### Brownfield and external Repositories", 1)[1].split("\n## ", 1)[0]
+        rust, kotlin = brown.index("\n| Rust |"), brown.index("\n| Kotlin |")
+        self.assertEqual(brown.index("\n", rust + 1), kotlin, "Kotlin row must directly follow Rust")
+        cells = brown[kotlin + 1:].split("\n", 1)[0].split(" | ")
+        self.assertEqual(len(cells), 3, cells)
+        self._assert_all_in(cells[1], ("coroutine scope leak", "`CancellationException`", "`!!`", "trust boundary",
+                                       "`when`", "sealed type", "`else`", "`data class` `copy()`", "companion factory",
+                                       "private primary constructor", "`@ConsistentCopyVisibility`", "shallow `copy()`",
+                                       "mutable references", "`MutableList`"), "Kotlin real finding")
+        self.assertNotRegex(cells[1], r"`init`", "copy() reruns init; init invariants are not a real finding")
+        self._assert_all_in(cells[2], ("extension functions", "top-level functions", "`object` singletons",
+                                       "scope functions", "nullable types instead of `Optional`",
+                                       "flagging `copy()` on a `data class` whose invariants are enforced in `init`",
+                                       "`init` reruns"), "Kotlin false positive")
+        self.assertNotRegex(" | ".join(cells), r"(?i)copy\(\)`?[^|;]*\b(bypass|skip)\w* `init`",
+                            "copy() bypasses init")
+
     def test_define_skill_documents_planned_units_within_budget(self):
         from factonio.evals.eval_skills import measure_skill_bloat
 
