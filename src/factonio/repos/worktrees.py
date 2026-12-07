@@ -1053,11 +1053,20 @@ def release_decision(
     return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards)) for h in holders]
 
 
+def _hides_index_entries(path: Path) -> bool:
+    """Whether any index entry is not a plain cached (``H``) one, e.g. assume-unchanged (lowercase tag) or
+    skip-worktree (``S``), or the index cannot be listed: `git status` and `git worktree remove` skip edits to
+    such files."""
+    proc = _facade._run_git_ro(["ls-files", "-v", "-z"], cwd=path)
+    return proc.returncode != 0 or any(not e.startswith("H ") for e in proc.stdout.split("\0") if e)
+
+
 def _release_clean(path: Path) -> bool:
-    """No tracked, untracked or ignored file and no nested repository at any depth (`git worktree remove` would
-    delete ignored files and a nested repository's history)."""
+    """No tracked, untracked or ignored file, no hidden-flag index entry and no nested repository at any depth
+    (`git worktree remove` would delete ignored files, hidden edits and a nested repository's history)."""
     inventory = _facade._dirty_inventory(path)
-    return inventory["dirty"] == "clean" and not inventory.get("nested_repos") and _nested_repo_refusal(path) is None
+    return (inventory["dirty"] == "clean" and not inventory.get("nested_repos") and not _hides_index_entries(path)
+            and _nested_repo_refusal(path) is None)
 
 
 def _release_holder(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -1068,12 +1077,18 @@ def _release_holder(raw: Mapping[str, Any]) -> dict[str, Any]:
             "head_sha": raw.get("head_sha"), "clean": clean}
 
 
+def _release_board(kanban_db_path: Optional[str | Path]) -> tuple[Optional[Path], bool]:
+    """``(board path, required)``, resolved once per release: a board that existed (even as a dangling symlink) or
+    was named explicitly stays required, so its later disappearance fails closed instead of reading as empty."""
+    db_path = _resolve_kanban_db(kanban_db_path)
+    return db_path, bool(kanban_db_path) or db_path is None or os.path.lexists(db_path)
+
+
 def _release_owners(
-    holders: list[dict[str, Any]], branch: str, kanban_db_path: Optional[str | Path],
+    holders: list[dict[str, Any]], branch: str, board: tuple[Optional[Path], bool],
 ) -> Optional[dict[str, str]]:
     """``{holder path: active card id}``, or ``None`` when a Kanban board that should exist cannot be read."""
-    db_path = _resolve_kanban_db(kanban_db_path)
-    required = bool(kanban_db_path) or db_path is None or os.path.lexists(db_path)  # a dangling symlink fails closed
+    db_path, required = board
     cards, err = _query_active_cards(db_path, required=required)
     if err:
         return None
@@ -1086,7 +1101,7 @@ def _release_owners(
 
 
 def _live_release_reason(
-    checkout: Path, path: str, branch: str, sha: str, root: Path, kanban_db_path: Optional[str | Path],
+    checkout: Path, path: str, branch: str, sha: str, root: Path, board: tuple[Optional[Path], bool],
 ) -> Optional[str]:
     """Re-judge ``path`` right before removing it, from a fresh porcelain entry (HEAD, lock, branch), fresh
     cleanliness and fresh Kanban ownership; nothing from the first scan is reused. A worktree that is no longer
@@ -1096,7 +1111,7 @@ def _live_release_reason(
         return f"could not be re-listed: {err}"
     live = current if current and current.get("branch") == branch and not current.get("bare") else {"path": path}
     holder = _release_holder(live)
-    ((_, reason),) = release_decision([holder], root, sha, _release_owners([holder], branch, kanban_db_path))
+    ((_, reason),) = release_decision([holder], root, sha, _release_owners([holder], branch, board))
     return reason
 
 
@@ -1121,17 +1136,18 @@ def _release_local_branch(
     checkout = entry_checkout(entry)
     if checkout is None:
         return f"{kept}: the repository checkout is missing"
+    board = _release_board(kanban_db_path)
     listing, err = _live_worktree_listing(checkout)
     if err or not listing:
         return f"{kept}: {err or 'git worktree list returned no worktrees'}"
     holders = [_release_holder(e) for e in listing if e.get("branch") == branch and not e.get("bare")]
-    owners = _release_owners(holders, branch, kanban_db_path) if holders else {}
+    owners = _release_owners(holders, branch, board) if holders else {}
     root = Path(str(listing[0]["path"])).resolve()
     for path, reason in release_decision(holders, root, sha, owners):
         if reason:
             return f"{kept}: worktree '{path}' {reason}"
     for holder in holders:
-        reason = _live_release_reason(checkout, holder["path"], branch, sha, root, kanban_db_path)
+        reason = _live_release_reason(checkout, holder["path"], branch, sha, root, board)
         if reason:
             return f"{kept}: worktree '{holder['path']}' {reason}"
         proc = _facade._run_git(["worktree", "remove", holder["path"]], cwd=checkout, timeout=120)

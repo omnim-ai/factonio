@@ -1027,6 +1027,32 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertIn("already merged", self._land("merge").error)
         self.assertEqual(self.local.inspect_change(self.repo, "feat/x", checkout=self.cwd).state, "merged")
 
+    def test_a_squash_or_cherry_pick_copy_already_on_base_lands_as_a_no_op(self) -> None:
+        self._advance_main()
+        landed = self._land("squash")
+        self.assertTrue(landed.ok, landed.error)
+        for method in ("squash", "rebase"):  # the replay publishes nothing and reports the current base tip
+            again = self._land(method)
+            self.assertEqual((again.ok, again.merged, again.landed_sha, again.error),
+                             (True, True, landed.landed_sha, None))
+            self.assertEqual(_git(self.cwd, "rev-parse", "main"), landed.landed_sha)
+        merged = self._land("merge")  # a merge commit records ancestry, so it is never a no-op
+        self.assertTrue(merged.ok, merged.error)
+        self.assertEqual(_git(self.cwd, "rev-parse", "main^2"), self.head)
+
+    def test_a_branch_without_changes_of_its_own_is_never_a_landed_copy(self) -> None:
+        _git(self.cwd, "switch", "-q", "feat/x")
+        _git(self.cwd, "reset", "-q", "--hard", self.base)
+        _git(self.cwd, "commit", "-q", "--allow-empty", "-m", "empty")
+        self.head = _git(self.cwd, "rev-parse", "HEAD")
+        _git(self.cwd, "switch", "-q", "main")
+        self._advance_main()
+        self.assertIn("git commit failed", self._land("squash").error)
+        self.assertIn("cherry-pick", self._land("rebase").error)
+        _git(self.cwd, "reset", "-q", "--hard", self.base)
+        ff = self._land("rebase")  # a fast-forward still moves the base onto the branch
+        self.assertEqual((ff.ok, ff.landed_sha), (True, self.head))
+
     def test_an_untracked_file_colliding_with_the_change_refuses_before_publishing(self) -> None:
         _git(self.cwd, "switch", "-q", "feat/x")
         self.head = _commit(self.cwd, {"new.txt": "verified feature\n"}, "add new.txt")

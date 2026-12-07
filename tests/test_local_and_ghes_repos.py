@@ -1127,6 +1127,14 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             _git(repo, "worktree", "lock", "--reason", "busy", str(path))
             return "is locked"
 
+        def hidden_edit(flag: str) -> Any:
+            def prepare(_repo: Path, path: Path) -> str:  # status and `git worktree remove` both skip this edit
+                _git(path, "update-index", flag, "x.txt")
+                (path / "x.txt").write_text("valuable uncommitted local work\n", encoding="utf-8")
+                self.assertEqual(_git(path, "status", "--porcelain"), "")
+                return "has uncommitted or untracked changes"
+            return prepare
+
         def active_card(_repo: Path, path: Path) -> str:
             with connect_closing() as conn:
                 card = kb.create_task(conn, title="[build] busy", body="b", assignee="factonio", tenant="t-pub",
@@ -1136,6 +1144,8 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         cases = [("dirty", self.WT, dirty), ("ignored local data", self.WT, ignored_data),
                  ("ignored nested repo at depth 2", self.WT, deep_nested_repo), ("locked", self.WT, locked),
                  ("active card", self.WT, active_card),
+                 ("assume-unchanged edit", self.WT, hidden_edit("--assume-unchanged")),
+                 ("skip-worktree edit", self.WT, hidden_edit("--skip-worktree")),
                  ("unmanaged name", ".worktrees/feature", None), ("outside .worktrees", "../elsewhere", None)]
         for label, wt, prepare in cases:
             with self.subTest(label), isolated_hermes_home() as home:
@@ -1253,7 +1263,6 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
         from hermes_cli.kanban_db_connect import connect_closing
 
         from factonio.foundation.store_kanban import resolve_kanban_db_path
-        from factonio.repos import worktrees
 
         def detach_and_commit(_repo: Path, path: Path, sha: str) -> str:
             with _git_env():
@@ -1280,35 +1289,107 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             resolve_kanban_db_path().chmod(0o000)
             return "ownership could not be verified (Kanban unreadable)"
 
-        real_owners = worktrees._release_owners
-        for change in (detach_and_commit, commit_on_branch, lock, bind_card, unreadable_kanban):
+        def bind_card_then_vanish_kanban(repo: Path, path: Path, sha: str) -> str:
+            bind_card(repo, path, sha)
+            db = resolve_kanban_db_path()
+            db.rename(db.with_name("kanban.saved"))
+            return "ownership could not be verified (Kanban unreadable)"
+
+        def hide_edit(_repo: Path, path: Path, _sha: str) -> str:
+            _git(path, "update-index", "--skip-worktree", "x.txt")
+            (path / "x.txt").write_text("valuable uncommitted local work\n", encoding="utf-8")
+            return "has uncommitted or untracked changes"
+
+        for change in (detach_and_commit, commit_on_branch, lock, bind_card, unreadable_kanban,
+                       bind_card_then_vanish_kanban, hide_edit):
             if change is unreadable_kanban and os.geteuid() == 0:
                 continue
             with self.subTest(change.__name__), isolated_hermes_home() as home:
+                self._assert_held_after_first_scan(home, change)
+
+    def _assert_held_after_first_scan(self, home: Path, change: Any) -> None:
+        """``change(repo, path, sha)`` runs once, right after the first porcelain snapshot and Kanban query, and
+        returns the hold reason the live pre-removal recheck must report (touching nothing)."""
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
+        from factonio.repos import worktrees
+
+        real_owners = worktrees._release_owners
+        repo, path, sha = self._fixture(home)
+        seen: dict[str, Any] = {}
+
+        def owners_then_change(holders: Any, *args: Any) -> Any:
+            owners = real_owners(holders, *args)
+            if not seen:
+                seen["reason"] = change(repo, path, sha)
+                seen["files"] = self._snapshot(path)
+                seen["head"] = _git(path, "rev-parse", "HEAD").strip()
+            return owners
+
+        try:
+            with mock.patch.object(worktrees, "_release_owners", owners_then_change):
+                out = self._land(sha)
+        finally:
+            if resolve_kanban_db_path().exists():
+                resolve_kanban_db_path().chmod(0o600)
+        self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+        self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree '{path.resolve()}' "
+                                       f"{seen['reason']}")
+        self.assertEqual(self._snapshot(path), seen["files"])
+        self.assertEqual(_git(path, "rev-parse", "HEAD").strip(), seen["head"])
+        self.assertIn(str(path.resolve()), _git(repo, "worktree", "list", "--porcelain"))
+        self.assertNotEqual(self._branch(repo), "")
+
+    def test_replay_after_a_crash_before_branch_deletion_finishes_the_release(self):
+        from factonio.adapters.forges import local as local_forge
+        from factonio.foundation.ports import ForgeError
+        from tests._repo_fixtures import _trail_rows
+
+        for method, diverged, later_main_commit in (("squash", False, False), ("squash", True, True),
+                                                     ("merge", False, False), ("merge", True, False),
+                                                     ("rebase", False, False), ("rebase", True, True)):
+            with self.subTest(method=method, diverged=diverged), isolated_hermes_home() as home:
                 repo, path, sha = self._fixture(home)
-                seen: dict[str, Any] = {}
+                if diverged:
+                    with _git_env():
+                        _commit(repo, {"main.txt": "main\n"}, "main moves on")
+                with mock.patch.object(local_forge, "_delete_branch", side_effect=ForgeError("interrupted")):
+                    first = self._land(sha, method=method)
+                self.assertEqual((first["ok"], first["merged"]), (True, True), first)
+                self.assertEqual(first["error"], "landed, but branch 'feat/x' was kept: interrupted")
+                self.assertFalse(path.exists())
+                self.assertEqual(self._branch(repo), sha)
+                if later_main_commit:
+                    with _git_env():
+                        _commit(repo, {"later.txt": "later\n"}, "later work on main")
+                main = _git(repo, "rev-parse", "main").strip()
+                again = self._land(sha, method=method)
+                self.assertEqual((again["ok"], again["merged"], again["refused"], again["error"]),
+                                 (True, True, False, None), again)
+                self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)  # no duplicate landing commit
+                self.assertEqual(self._branch(repo), "")
+                self.assertEqual([r["evidence"]["merged"] for r in _trail_rows("land_change")], [True, True])
 
-                def owners_then_change(holders: Any, *args: Any, _seen: Any = seen, _change: Any = change,
-                                       _at: Any = (repo, path, sha)) -> Any:
-                    owners = real_owners(holders, *args)
-                    if not _seen:  # once, right after the first porcelain snapshot and Kanban query
-                        _seen["reason"] = _change(*_at)
-                        _seen["files"] = self._snapshot(_at[1])
-                        _seen["head"] = _git(_at[1], "rev-parse", "HEAD").strip()
-                    return owners
-
-                try:
-                    with mock.patch.object(worktrees, "_release_owners", owners_then_change):
-                        out = self._land(sha)
-                finally:
-                    resolve_kanban_db_path().chmod(0o600)
-                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
-                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree '{path.resolve()}' "
-                                               f"{seen['reason']}")
-                self.assertEqual(self._snapshot(path), seen["files"])
-                self.assertEqual(_git(path, "rev-parse", "HEAD").strip(), seen["head"])
-                self.assertIn(str(path.resolve()), _git(repo, "worktree", "list", "--porcelain"))
-                self.assertNotEqual(self._branch(repo), "")
+    def test_replay_still_refuses_a_moved_missing_or_conflicting_branch(self):
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            with _git_env():
+                _commit(repo, {"x.txt": "conflicting main\n"}, "main conflicts")
+            main = _git(repo, "rev-parse", "main").strip()
+            conflict = self._land(sha, method="squash")
+            self.assertEqual((conflict["ok"], conflict["merged"], conflict["refused"]), (False, False, True), conflict)
+            self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, sha))
+            self.assertTrue(path.is_dir())
+            with _git_env():
+                moved = _commit(path, {"y.txt": "y\n"}, "moved on")
+            drift = self._land(sha, method="squash")
+            self.assertEqual((drift["ok"], drift["merged"]), (False, False), drift)
+            self.assertIn("HEAD mismatch", drift["error"])
+            self.assertEqual((_git(repo, "rev-parse", "main").strip(), self._branch(repo)), (main, moved))
+            _git(repo, "worktree", "remove", str(path))
+            _git(repo, "branch", "-D", "feat/x")
+            gone = self._land(sha, method="squash")
+            self.assertEqual((gone["ok"], gone["merged"]), (False, False), gone)
+            self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)
 
     def test_build_title_lookup_validates_and_never_raises(self):
         from factonio.foundation.store_kanban import query_local_build_title, resolve_kanban_db_path

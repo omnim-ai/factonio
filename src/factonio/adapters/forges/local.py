@@ -241,6 +241,19 @@ def _delete_branch(cwd: Path, branch: str, sha: str) -> None:
     _git(cwd, ["update-ref", "-d", f"refs/heads/{branch}", sha], "git update-ref -d")
 
 
+def _holds_landed_copy(cwd: Path, method: str, sha: str, base_sha: str, tree: str) -> bool:
+    """Whether ``base_sha`` already holds every change of ``sha`` that a squash or cherry-pick landing would copy
+    (e.g. an earlier landing interrupted before its branch was deleted): the merge adds nothing although ``sha``
+    differs from its fork point. A branch without changes of its own, a fast-forward and a merge commit (which
+    records ancestry) are never a landed copy."""
+    if method not in ("squash", "rebase") or tree != _rev(cwd, base_sha, "tree"):
+        return False
+    if method == "rebase" and _is_ancestor(cwd, base_sha, sha):
+        return False
+    fork = require_ok(_ro(["merge-base", base_sha, sha], cwd), "git merge-base").strip()
+    return _rev(cwd, fork, "tree") != _rev(cwd, sha, "tree")
+
+
 class LocalForgeAdapter:
     id = "local"
     default_host: Optional[str] = None
@@ -366,6 +379,8 @@ class LocalForgeAdapter:
 
     def _land(self, req: LandReq, cwd: Path, branch: str, base: str, sha: str) -> LandResult:
         base_sha, tree = self._land_precheck(cwd, req, branch, base, sha)
+        if _holds_landed_copy(cwd, req.method, sha, base_sha, tree):  # nothing to publish; the caller may release
+            return LandResult(ok=True, change_id=branch, method=req.method, merged=True, landed_sha=base_sha)
         try:
             landed = self._build_landing(cwd, req, branch, sha, base_sha, tree)
         except (ForgeError, OSError, subprocess.SubprocessError) as exc:
