@@ -655,6 +655,11 @@ class TestCheckAndAudit(unittest.TestCase):
             "pre-existing edit left alone": "open('dep', 'w')",
             "CR-named tracked file": "open('tracked\\rfile', 'w').write('changed\\n')",
         }
+        changed = {"clean tracked file": "other.txt", "dirty tracked file": "flag.txt", "index": "flag.txt (index)",
+                   "HEAD": ".git/COMMIT_EDITMSG, .git/logs/HEAD, .git/logs/refs/heads/main, .git/refs/heads/main, "
+                           "HEAD (+1 more)",
+                   "new harness file": ".factonio/extra", "edited harness file": ".factonio/verify.md",
+                   "CR-named tracked file": "[redacted]"}
         for label, code in mutations.items():
             with self.subTest(label), isolated_hermes_home() as home:
                 marker = home / "hook-ran"
@@ -677,8 +682,8 @@ class TestCheckAndAudit(unittest.TestCase):
                     continue
                 self.assertEqual((res["ok"], res["setup"]["status"], res["setup"]["ok"], res["hook_results"]),
                                  (False, "fail", False, None))
-                self.assertIn(f"Setup failed (setup_steps: {SETUP_MUTATION_ERROR}); Doctor, hooks and read-only "
-                              "probes were skipped", res["errors"])
+                self.assertIn(f"Setup failed (setup_steps: {SETUP_MUTATION_ERROR}: {changed[label]}); Doctor, hooks "
+                              "and read-only probes were skipped", res["errors"])
                 self.assertFalse(marker.exists())
                 self.assertEqual(_git(repo, "rev-parse", "HEAD") == head, label != "HEAD")
 
@@ -1436,8 +1441,9 @@ class TestEnvRunnerExecution(unittest.TestCase):
                 res = prove_red_before_green(str(repo), base_ref="main", command=MAIN_IS_HEAD)
             self.assertEqual((res["red_proven"], res["base_result"], res["setup"]["status"]), (False, None, "fail"))
             self.assertEqual([c for c, _, _ in rec["runs"]][-1], ["git", "update-ref", "refs/heads/main", "HEAD^"])
-            self.assertEqual(res["errors"], [f"setup failed at the base (setup_steps: {hr.SETUP_MUTATION_ERROR}): a setup "
-                                             "failure is no red proof"])
+            self.assertEqual(res["errors"], [f"setup failed at the base (setup_steps: {hr.SETUP_MUTATION_ERROR}: "
+                                             ".git/logs/refs/heads/main, .git/refs/heads/main, refs/heads/main): a "
+                                             "setup failure is no red proof"])
 
     def test_prove_red_opens_no_session_for_an_invalid_manifest(self) -> None:
         from factonio.harness import prove_red_before_green
@@ -1598,7 +1604,9 @@ class TestWholeGitMetadataAndStandalonePreflight(unittest.TestCase):
     def test_a_setup_step_planting_a_ref_fails_closed_in_every_setup_runner(self) -> None:
         from factonio.harness import check_harness, prove_red_before_green, run_mechanical_verify_local
 
-        for argv in (["git", "tag", "planted"], ["git", "update-ref", "refs/hidden/sneaky", "HEAD"]):
+        for argv, changed in ((["git", "tag", "planted"], ".git/refs/tags/planted, refs/tags/planted"),
+                              (["git", "update-ref", "refs/hidden/sneaky", "HEAD"],
+                               ".git/refs/hidden, .git/refs/hidden/sneaky, refs/hidden/sneaky")):
             with self.subTest(argv[1]), isolated_hermes_home() as home:
                 repo = _runtime_repo(home, home / "m", MISE, setup=False)
                 _save(repo, {**_load(repo), "setup_steps": [{"cwd": ".", "argv": argv}]})
@@ -1608,10 +1616,11 @@ class TestWholeGitMetadataAndStandalonePreflight(unittest.TestCase):
                     red = prove_red_before_green(str(repo), base_ref=head, command=NO_PLANTED_REF)
                     mv = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
                 self.assertEqual((red["red_proven"], red["base_result"], red["setup"]["status"]), (False, None, "fail"))
-                self.assertEqual(red["errors"], [f"setup failed at the base (setup_steps: {hr.SETUP_MUTATION_ERROR}): "
-                                                 "a setup failure is no red proof"])
+                self.assertEqual(red["errors"], [f"setup failed at the base (setup_steps: {hr.SETUP_MUTATION_ERROR}: "
+                                                 f"{changed}): a setup failure is no red proof"])
                 self.assertEqual((mv["mechanical_checks"]["status"], mv["setup"]["status"]), ("fail", "fail"))
                 self.assertTrue(mv["public_errors"][0].startswith(hr.SETUP_MUTATION_ERROR), mv["public_errors"])
+                self.assertIn(changed, mv["public_errors"][0])
                 self.assertEqual(sum(c == argv for c, _, _ in rec["runs"]), 2)  # each ran setup once, nothing after
                 with fake_env_runner():
                     chk = check_harness(str(repo), run_doctor=True)
@@ -1807,7 +1816,8 @@ class TestStandaloneSetupSteps(unittest.TestCase):
             approve_test_repo(repo)
             res, rec, _ = self._run(repo, _load(repo)["setup_steps"])
             self.assertEqual((res["ok"], res["error"], len(rec["closed"])),
-                             (False, hr.STANDALONE_SETUP_ERROR.format(hr.SETUP_MUTATION_ERROR), 1))
+                             (False, hr.STANDALONE_SETUP_ERROR.format(hr.setup_mutation_message(
+                                 [".git/refs/tags/planted", "refs/tags/planted"])), 1))
             for fail, why in (("mise is gone", hr.SESSION_FAILED_ERROR.format("mise is gone")), (None, "snapshotted")):
                 snapshot = mock.patch.object(hr, "setup_state_snapshot", return_value=None) if fail is None else None
                 with self.subTest(why), snapshot or contextlib.nullcontext():
