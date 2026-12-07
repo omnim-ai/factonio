@@ -36,7 +36,6 @@ from .runtime import (
     active_runtime,
     atomic_write,
     discover_harness,
-    effective_stack_metadata,
     execution_approval_kwargs,
     facade,
     git_common_dir,
@@ -56,6 +55,7 @@ from .runtime import (
     run_harness_hooks,
     run_setup_steps,
     runner_session_scope,
+    snapshot_cache_env,
     private_clone_setup_error,
     private_clone_snapshot,
     runtime_runner,
@@ -152,8 +152,8 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
     try:  # ONE session of ``manifest``'s runtime; a failed (e.g. tampering) startup runs nothing and proves nothing
         with runner_session_scope(repo_path, manifest, None) as session:
             doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval, runner_session=session)
-            hooks = run_harness_hooks(repo_path, hooks=required, approval=approval,
-                                      cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session)
+            hooks = run_harness_hooks(repo_path, hooks=required, approval=approval, runner_session=session,
+                                      **snapshot_cache_env(manifest))
             mutation = run_mutation_proofs(repo_path, manifest["hooks"], runner_session=session)
             sensitivity = run_sensitivity_probes(repo_path, probes, runner_session=session)
     except EnvRunnerError as exc:
@@ -669,7 +669,7 @@ def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
         return None
     return {"manifest": manifest, "snapshot": (manifest, md_text), "steps": steps,
             "timeout": manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
-            "cache_env": effective_stack_metadata(manifest)["cache_env"], "legacy": "setup_steps" not in manifest}
+            **snapshot_cache_env(manifest), "legacy": "setup_steps" not in manifest}
 
 
 def red_setup_unapproved(repo_spec: str, root: Path, plan: Optional[dict[str, Any]]) -> Optional[str]:
@@ -742,7 +742,8 @@ def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], resul
     before = private_clone_snapshot(wt)
     index_before = setup_index_listing(wt)
     res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
-                          runner_session=session, approval_key=approval_key)
+                          runner_session=session, approval_key=approval_key,
+                          cache_env_opt_outs=plan["cache_env_opt_outs"])
     if res["ok"]:
         why = (setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
                or private_clone_setup_error(wt, before))

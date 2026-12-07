@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Collection, Mapping, Optional
 
 from ..foundation.ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval
 from .runtime import (
-    active_runtime,
     cache_env_vars,
     cache_root_scope,
     discover_harness,
+    effective_cache_env_opt_outs,
     effective_stack_metadata,
+    execution_approval_kwargs,
     facade,
     is_git_repo_path,
     minimal_subprocess_env,
@@ -21,6 +22,7 @@ from .runtime import (
     path_fingerprint,
     runner_session_scope,
     session_command,
+    without_opt_outs,
 )
 from .schema import DEFAULT_HOOK_TIMEOUT, MAX_SCAN_FILES, any_match, could_prefix_match, str_feature_map, str_list
 
@@ -97,15 +99,15 @@ def probe_digest(res: dict[str, Any]) -> tuple[Any, ...]:
 
 
 def run_read_only_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout: int,
-                        session: Optional[EnvSession] = None, cache_vars: Optional[Mapping[str, str]] = None
-                        ) -> dict[str, Any]:
-    """Run ``command`` twice (in ``session``, with the resolved ``cache_env`` ``cache_vars``) between host-side
-    snapshots; a query must succeed, change nothing and answer identically."""
-    env = minimal_subprocess_env({**(cache_vars or {}), "PYTHONDONTWRITEBYTECODE": "1"})
+                        session: Optional[EnvSession] = None, cache_vars: Optional[Mapping[str, str]] = None,
+                        opt_outs: Collection[str] = ()) -> dict[str, Any]:
+    """Run ``command`` twice (in ``session``, with the resolved ``cache_env`` ``cache_vars`` and every ``opt_outs``
+    name unset) between host-side snapshots; a query must succeed, change nothing and answer identically."""
+    env = without_opt_outs(minimal_subprocess_env({**(cache_vars or {}), "PYTHONDONTWRITEBYTECODE": "1"}), opt_outs)
     s0 = snapshot_probe_state(root, watch, is_git)
-    r1 = session_command(session, command, root, timeout, env)
+    r1 = session_command(session, command, root, timeout, env, opt_outs)
     s1 = snapshot_probe_state(root, watch, is_git)
-    r2 = session_command(session, command, root, timeout, env)
+    r2 = session_command(session, command, root, timeout, env, opt_outs)
     s2 = snapshot_probe_state(root, watch, is_git)
     reasons = [f"{label} {'timed out' if r['timed_out'] else 'exited ' + str(r['exit_code'])}"
                for label, r in (("run 1", r1), ("run 2", r2)) if not r["ok"]]
@@ -144,7 +146,7 @@ def run_read_only_probes(
     repo_path: str | Path, *, feature_map: Optional[list[Any]] = None, timeout: int = DEFAULT_HOOK_TIMEOUT,
     approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None,
     runner_session: Optional[EnvSession] = None, cache_env: Optional[Mapping[str, str]] = None,
-    cache_root: Optional[str] = None,
+    cache_root: Optional[str] = None, cache_env_opt_outs: Optional[Collection[str]] = None,
 ) -> dict[str, Any]:
     """Verify every `read_only: true` feature command is a pure query: each runs twice, must exit 0 both times,
     leave git status, the git index and every tracked/untracked/`watch_paths` file untouched, and return the same
@@ -153,16 +155,18 @@ def run_read_only_probes(
     `run_harness_hooks`); commands run in ``runner_session`` or ONE session of that runtime, while every snapshot
     stays on the host. ``cache_env`` (default: the manifest's effective one) resolves below the caller's
     ``cache_root`` (shared with setup and hooks), else its own `cache_root_scope` root, whose fallback warning lands
-    in ``warnings``."""
+    in ``warnings``. Every ``cache_env_opt_outs`` name (default: the manifest's) is unset in each probe."""
     root = Path(repo_path).expanduser()
     manifest = discover_harness(root)["manifest"]
     fmap = feature_map if feature_map is not None else str_feature_map(manifest)
     if cache_env is None:
         cache_env = effective_stack_metadata(manifest)["cache_env"]
+    if cache_env_opt_outs is None:
+        cache_env_opt_outs = effective_cache_env_opt_outs(manifest)
     plan = _probe_plan(fmap)
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key,
                                        read_only_probe_commands=read_only_commands(fmap),
-                                       runtime=active_runtime(manifest))
+                                       **execution_approval_kwargs(manifest, []))
     is_git = is_git_repo_path(root)
     results: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -173,7 +177,8 @@ def run_read_only_probes(
             cache_vars = cache_env_vars(session, cache_env, shared_root, root)
             for feat, command in plan:
                 res = {"feature": str(feat.get("id")), **run_read_only_probe(
-                    root, command, str_list(feat.get("watch_paths")), is_git, timeout, session, cache_vars)}
+                    root, command, str_list(feat.get("watch_paths")), is_git, timeout, session, cache_vars,
+                    cache_env_opt_outs)}
                 results.append(res)
                 if not res["ok"]:
                     errors.append(f"Read-only probe for feature {res['feature']!r} command `{command}` is not a pure "

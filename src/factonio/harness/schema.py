@@ -19,6 +19,7 @@ from ..foundation.validators import (
     validate_cache_env,
     validate_container_abs_path,
     validate_full_sha,
+    validate_manifest_cache_env,
     validate_regenerable_dirs,
     validate_unit_slug,
 )
@@ -825,7 +826,7 @@ def validate_watched_files(value: Any) -> list[str]:
 
 V3_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "runtime": validate_runtime, "setup_steps": validate_setup_steps, "watched_files": validate_watched_files,
-    "cache_env": validate_cache_env, "regenerable_dirs": validate_regenerable_dirs,
+    "cache_env": validate_manifest_cache_env, "regenerable_dirs": validate_regenerable_dirs,
 }
 
 

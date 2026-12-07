@@ -297,7 +297,8 @@ def fake_env_runner(runner_id: str = "mise", *, fail: Optional[str] = None, fail
         def __init__(self) -> None:
             self.runner_id = runner_id
 
-        def run(self, command: Any, *, cwd: Path, timeout: float, env: Optional[dict[str, str]] = None) -> Any:
+        def run(self, command: Any, *, cwd: Path, timeout: float, env: Optional[dict[str, str]] = None,
+                unset_env: Any = ()) -> Any:  # ``env`` already leaves those names out on the host
             rec["runs"].append((command, Path(cwd), dict(env or {})))
             if fail_run is not None:
                 raise EnvRunnerError(fail_run)

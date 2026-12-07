@@ -212,8 +212,10 @@ def omitted_report_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[
 
 
 def evaluate_approval_match(live_digest: str, record: Any, *, required_commands: Optional[Iterable[Any]] = None,
-                            hooks: Optional[Iterable[Any]] = None) -> tuple[bool, Optional[str]]:
-    """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, every one of
+                            hooks: Optional[Iterable[Any]] = None, cache_env: Optional[tuple[Any]] = None
+                            ) -> tuple[bool, Optional[str]]:
+    """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, the raw
+    ``cache_env`` (when given as ``(value,)``; ``None`` = absent) must equal the approved one exactly, every one of
     ``required_commands`` (when given) must belong to the approved command set, and no hook of ``hooks`` may drop
     the ``report`` its approved form declares (`omitted_report_hooks`)."""
     digest = record.get("digest") if isinstance(record, dict) else None
@@ -221,6 +223,9 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
         return False, "no owner approval is recorded"
     if digest != live_digest:
         return False, f"the commands changed since the owner approved digest {digest[:12]}"
+    commands = record.get("commands") if isinstance(record.get("commands"), dict) else {}
+    if cache_env is not None and command_key(cache_env[0]) != command_key(commands.get("cache_env")):
+        return False, "the cache_env changed since the owner approved it"
     if required_commands is not None:
         approved = approved_command_keys(record.get("commands"))
         missing = [c for c in required_commands if command_key(c) not in approved]
@@ -608,7 +613,9 @@ def require_harness_approved(
 def enforce_harness_approval(repo_path: str | Path, *, approval: Optional[dict[str, Any]] = None,
                              **kwargs: Any) -> dict[str, Any]:
     """`require_harness_approved`, raising `HarnessApprovalError` unless approved. A caller that already holds an
-    approved verdict passes it as ``approval``: only its command set is re-checked against the commands to run."""
+    approved verdict passes it as ``approval``: only its command set is re-checked against the commands to run, and
+    a passed raw ``cache_env`` (``None`` = absent) must equal the approved one exactly, so adding, changing, nulling
+    or removing it after approval fails closed."""
     if approval is None:
         verdict = require_harness_approved(repo_path, **kwargs)
     else:
@@ -626,7 +633,8 @@ def _recheck(approval: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]
         return approval
     record = {"digest": approval.get("approved_digest"), "commands": approval.get("commands")}
     ok, reason = evaluate_approval_match(str(approval.get("live_digest")), record, required_commands=required,
-                                         hooks=kwargs.get("hooks"))
+                                         hooks=kwargs.get("hooks"),
+                                         cache_env=(kwargs["cache_env"],) if "cache_env" in kwargs else None)
     if ok:
         return approval
     key, digest = str(approval.get("approval_key")), str(approval.get("live_digest"))

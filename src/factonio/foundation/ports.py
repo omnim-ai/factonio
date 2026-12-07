@@ -14,7 +14,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
+from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
 ChangeId = Union[int, str]
 
@@ -404,13 +404,14 @@ class EnvCommandResult:
 
 @runtime_checkable
 class EnvSession(Protocol):
-    """An open execution environment: a shell-string ``command`` runs via ``sh -c``, an argv never through a shell."""
+    """An open execution environment: a shell-string ``command`` runs via ``sh -c``, an argv never through a shell.
+    Every ``unset_env`` name is unset in the command, including values the runtime itself would set."""
 
     runner_id: str
 
     def run(
         self, command: Union[str, Sequence[str]], *, cwd: Path, timeout: Union[int, float],
-        env: Optional[Mapping[str, str]] = None,
+        env: Optional[Mapping[str, str]] = None, unset_env: Collection[str] = (),
     ) -> EnvCommandResult: ...
 
 

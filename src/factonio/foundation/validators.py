@@ -540,13 +540,25 @@ def validate_cache_env_template(value: Any, field: str = "cache_env") -> str:
     return value
 
 
-def validate_cache_env(value: Any, field: str = "cache_env") -> dict[str, str]:
-    """A ``{NAME: template}`` mapping of at most `MAX_CACHE_ENV_ENTRIES` validated entries (a copy, in order)."""
+def _cache_env_mapping(value: Any, field: str) -> Mapping[Any, Any]:
     if not isinstance(value, Mapping):
         raise ValueError(f"{field} must be a mapping of environment variable names to templates")
     if len(value) > MAX_CACHE_ENV_ENTRIES:
         raise ValueError(f"{field} must declare at most {MAX_CACHE_ENV_ENTRIES} variables")
-    return {validate_cache_env_key(k, field): validate_cache_env_template(v, f"{field}.{k}") for k, v in value.items()}
+    return value
+
+
+def validate_cache_env(value: Any, field: str = "cache_env") -> dict[str, str]:
+    """A ``{NAME: template}`` mapping of at most `MAX_CACHE_ENV_ENTRIES` validated entries (a copy, in order)."""
+    return {validate_cache_env_key(k, field): validate_cache_env_template(v, f"{field}.{k}")
+            for k, v in _cache_env_mapping(value, field).items()}
+
+
+def validate_manifest_cache_env(value: Any, field: str = "cache_env") -> dict[str, Optional[str]]:
+    """A schema-v3 manifest ``cache_env``: `validate_cache_env`, except a ``None`` value opts a key out of every
+    Stack Pack default (only ``None`` itself; any other non-string still fails closed)."""
+    return {validate_cache_env_key(k, field): None if v is None else validate_cache_env_template(v, f"{field}.{k}")
+            for k, v in _cache_env_mapping(value, field).items()}
 
 
 def validate_regenerable_dir(value: Any, field: str = "regenerable_dirs") -> str:

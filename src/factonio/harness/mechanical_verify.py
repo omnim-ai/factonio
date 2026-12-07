@@ -47,6 +47,7 @@ from .runtime import (
     private_clone_setup_error,
     private_clone_snapshot,
     runtime_runner,
+    snapshot_cache_env,
     strict_git_probe,
 )
 from .schema import (
@@ -578,8 +579,7 @@ def _setup_plan(info: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
     timeout = validate_setup_timeout(manifest["setup_timeout"]) if "setup_timeout" in manifest \
         else DEFAULT_SETUP_TIMEOUT
-    return {"steps": steps, "timeout": timeout, "cache_env": effective_stack_metadata(manifest)["cache_env"],
-            "legacy": "setup_steps" not in manifest}
+    return {"steps": steps, "timeout": timeout, **snapshot_cache_env(manifest), "legacy": "setup_steps" not in manifest}
 
 
 def _z_paths(out: str, *, status: bool) -> list[str]:
@@ -647,7 +647,8 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
     before = private_clone_snapshot(work)
     index_before = setup_index_listing(work)
     res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
-                          runner_session=runner_session, cache_root=cache_root)
+                          runner_session=runner_session, cache_root=cache_root,
+                          cache_env_opt_outs=plan["cache_env_opt_outs"])
     setup = normalize_setup_receipt(res)
     raw = [str(res.get("stdout") or ""), str(res.get("stderr") or "")]
     if not setup["ok"] and res["error"]:

@@ -1890,6 +1890,18 @@ class TestStackPackRegistryHardening(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 merge_stack_pack_metadata(["go"], bad)
 
+    def test_manifest_cache_env_opt_outs_are_exactly_the_null_entries(self):
+        from factonio.foundation.registries import manifest_cache_env_opt_outs
+
+        for empty in (None, {}, {"schema_version": 3}, {"cache_env": {}}, {"cache_env": {"A_DIR": "{cache_dir}/a"}}):
+            with self.subTest(empty=empty):
+                self.assertEqual(manifest_cache_env_opt_outs(empty), frozenset())
+        mixed = {"cache_env": {"GOCACHE": None, "A_DIR": "{cache_dir}/a", "UNSET_DIR": None}}
+        self.assertEqual(manifest_cache_env_opt_outs(mixed), frozenset({"GOCACHE", "UNSET_DIR"}))
+        for bad in ({"cache_env": None}, {"cache_env": {"GOCACHE": 0}}, {"cache_env": {"PATH": None}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                manifest_cache_env_opt_outs(bad)
+
 
 class TestEnvRunnerFoundationHardening(unittest.TestCase):
     def test_runner_path_tool_and_container_validators(self):

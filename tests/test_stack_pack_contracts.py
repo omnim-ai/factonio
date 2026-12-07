@@ -103,7 +103,8 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
             None, [], {k: v for k, v in good.items() if k != "label"}, good | {"extra": 1},
             good | {"stack_tokens": "jvm"}, good | {"cache_env": []}, good | {"default_hooks": [hook | {"x": 1}]},
             good | {"default_hooks": [hook | {"optional": False}]}, good | {"default_hooks": [hook | {"kind": "lint"}]},
-            good | {"cache_env": {"PATH": "{cache_dir}"}}, good | {"regenerable_dirs": [".factonio"]},
+            good | {"cache_env": {"PATH": "{cache_dir}"}}, good | {"cache_env": {"A_DIR": None}},
+            good | {"regenerable_dirs": [".factonio"]},
             good | {"optional_hooks": False}, good | {"default_hooks": [hook, hook]}, good | {"id": "Java"},
         ]
         for doc in bad_docs:
@@ -186,6 +187,47 @@ class TestRegistryDerivedHarnessProfiles(unittest.TestCase):
                 hp.merge_stack_pack_metadata(["python"], bad)
         with self.assertRaises(KeyError):
             hp.merge_stack_pack_metadata(["cobol"], {})
+
+    def test_manifest_cache_env_null_opts_out_of_a_stack_pack_default(self) -> None:
+        rust = dict(STACK_PACK_REGISTRY.get("rust").cache_env)
+        self.assertIn("CARGO_TARGET_DIR", rust)
+        merged = hp.merge_stack_pack_metadata(["rust"], {"cache_env": {"CARGO_TARGET_DIR": None, "UNSET_DIR": None,
+                                                                       "X_DIR": "{cache_dir}/x"}})
+        self.assertEqual(merged["cache_env"], {**{k: v for k, v in rust.items() if k != "CARGO_TARGET_DIR"},
+                                               "X_DIR": "{cache_dir}/x"})
+        self.assertEqual(hp.merge_stack_pack_metadata([], {"cache_env": {"UNSET_DIR": None}})["cache_env"], {})
+
+    def test_manifest_cache_env_allows_only_null_beyond_the_pack_contract(self) -> None:
+        from factonio.foundation.validators import validate_cache_env, validate_manifest_cache_env
+
+        ok = {"A_DIR": None, "B_DIR": "{cache_dir}/b"}
+        self.assertEqual(validate_manifest_cache_env(ok), ok)
+        with self.assertRaisesRegex(ValueError, r"cache_env\.A_DIR value must be"):
+            validate_cache_env({"A_DIR": None})  # Stack Packs and resolution stay strict
+        bad_values: list[Any] = [0, False, True, [], {}, 1.5, "", " ", "/abs", "{cache_dir}/../x", "{cache_dir}/a b"]
+        bad_maps: list[Any] = [None, [], [("A_DIR", None)], {f"K{i}_DIR": None for i in range(65)},
+                               *({"A_DIR": v} for v in bad_values),
+                               *({k: None} for k in ("PATH", "GIT_DIR", "LD_PRELOAD", "A_TOKEN", "lower", "", 1,
+                                                     "HOLDOUT_DIR"))]
+        for bad in bad_maps:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_manifest_cache_env(bad)
+
+    def test_v3_manifest_validates_null_cache_env_and_v2_keeps_its_environment(self) -> None:
+        from factonio.harness import runtime as hr
+        from factonio.harness import schema as hs
+
+        phases = {k: ["true"] for k in hs.PHASE_KEYS}
+        v3 = {"schema_version": 3, "phases": phases, "feature_map": [{"id": "a", "paths": ["x"]}], "stack": ["rust"],
+              "cache_env": {"CARGO_TARGET_DIR": None, "UNSET_DIR": None}}
+        self.assertEqual(hs.validate_manifest(v3), [])
+        for value in (0, False, [], {}, 1.5, "{cache_dir}/.."):
+            with self.subTest(value=value):
+                self.assertTrue(hs.validate_manifest({**v3, "cache_env": {"CARGO_TARGET_DIR": value}}))
+        self.assertEqual(hr.effective_stack_metadata(v3)["cache_env"], {})
+        self.assertIn("CARGO_TARGET_DIR", hr.effective_stack_metadata({**v3, "cache_env": {}})["cache_env"])
+        v2 = {**v3, "schema_version": 2}
+        self.assertEqual(hr.effective_stack_metadata(v2), {"cache_env": {}, "regenerable_dirs": []})
 
 
 class TestStackPackRegistry(unittest.TestCase):

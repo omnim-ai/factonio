@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Collection, Iterator, Mapping, Optional, Sequence, Union
 
 from ...foundation.git_cli import minimal_subprocess_env, run_process_captured
 from ...foundation.ports import EnvCommandResult, EnvRunnerConfig, EnvRunnerError, EnvSession
@@ -15,8 +15,10 @@ from .common import (
     require_runner_mapping,
     result_from_dict,
     revalidate,
+    unset_env_argv,
     validate_command,
     which_binary,
+    without_env,
 )
 
 MAX_MISE_TOOLS = 16
@@ -40,17 +42,19 @@ class MiseEnvSession:
         self.tools = tools
         self.extra_env = dict(extra_env)
 
-    def argv(self, command: Union[str, list[str]]) -> list[str]:
-        inner = ["sh", "-c", command] if isinstance(command, str) else command
+    def argv(self, command: Union[str, list[str]], *, unset_env: Collection[str] = ()) -> list[str]:
+        """The ``mise exec`` argv; each ``unset_env`` name is unset (`unset_env_argv`) even when mise ``[env]``
+        sets it."""
+        inner = unset_env_argv(["sh", "-c", command] if isinstance(command, str) else command, unset_env)
         return [self.mise_bin, "exec", *self.tools, "--", *inner]
 
     def run(
         self, command: Union[str, Sequence[str]], *, cwd: Path, timeout: Union[int, float],
-        env: Optional[Mapping[str, str]] = None,
+        env: Optional[Mapping[str, str]] = None, unset_env: Collection[str] = (),
     ) -> EnvCommandResult:
         """Run ``command`` under ``mise exec`` (``shell=False``); ``env=None`` means `minimal_subprocess_env()`."""
-        argv = self.argv(validate_command(command))
-        child_env = {**(minimal_subprocess_env() if env is None else env), **self.extra_env}
+        argv = self.argv(validate_command(command), unset_env=unset_env)
+        child_env = {**without_env(minimal_subprocess_env() if env is None else env, unset_env), **self.extra_env}
         return result_from_dict(run_process_captured(argv, cwd, timeout, child_env), command)
 
 
