@@ -1122,6 +1122,27 @@ class TestHarnessProfilesGradleSettingsHardening(unittest.TestCase):
         self.assertEqual(len(parse("".join(f'include(":m{i}")\n' for i in range(hp.MAX_WORKSPACE_PATTERNS + 5)))),
                          hp.MAX_WORKSPACE_PATTERNS)
 
+    def test_nested_expressions_split_only_top_level_commas(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse("include moduleNames(':a', ':phantom', ':c')"), [])
+        self.assertEqual(parse("include ':a', moduleNames(':p', ':q'), [':r', ':s'], {':t'}, ':c'"), ["a", "c"])
+        self.assertEqual(parse('include(":a", listOf(":p", ":q"), mapOf(":r" to ":s"), ":c")'), ["a", "c"])
+        self.assertEqual(parse("include names(\n':p',\n':q')\ninclude ':ok'"), ["ok"])
+        self.assertEqual(parse('include(f(":p"]), ":ok")\ninclude ":z")\ninclude ":y"'), ["y"])
+        self.assertEqual(parse("include ':a', ':b'])\ninclude ':c'"), ["a", "c"])
+        self.assertEqual(parse("include names(':p'\ninclude ':lost'"), [])
+
+    def test_triple_quoted_strings_hide_includes(self) -> None:
+        parse = hp.parse_gradle_settings_includes
+        self.assertEqual(parse('val example = """\ninclude(":phantom")\n"""\ninclude(":ok")'), ["ok"])
+        self.assertEqual(parse("def s = \'\'\'\ninclude \':phantom\'\n\'\'\'\ninclude \':ok\'"), ["ok"])
+        self.assertEqual(parse('include(":a")\nval s = """\ninclude(":phantom")\ninclude(":b")'), ["a"])
+        self.assertEqual(parse("include(':a')\ndef s = \'\'\'\ninclude ':phantom'"), ["a"])
+        self.assertEqual(parse('include("""x""", """\n""", ":ok")'), ["ok"])
+        self.assertEqual(parse('val s = """ // x\n/* """\ninclude(":ok") // """'), ["ok"])
+        self.assertEqual(hp._strip_gradle_comments('a"""x\ny"""b\'\'\'\'\'\'c'), 'a"""\n"""b\'\'\'\'\'\'c')
+        self.assertEqual(hp._strip_gradle_comments('a """x\ny'), "a ")
+
     def test_gradle_lockfile_is_own_build_signal_only_with_settings(self) -> None:
         root = {"settings.gradle.kts", "build.gradle.kts"}
         module = {"app/build.gradle.kts", "app/gradle.lockfile"}

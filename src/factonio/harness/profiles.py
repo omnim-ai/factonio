@@ -615,19 +615,35 @@ def parse_go_work_uses(text: Any) -> list[str]:
     return _clean_patterns(paths, literal=True)
 
 
+_GRADLE_SKIPS = (("/*", "*/"), ("//", "\n"), ('"""', '"""'), ("'''", "'''"))
+
+
+def _gradle_skip(text: str, index: int) -> Optional[tuple[str, int]]:
+    """``(replacement, resume index)`` for a comment or triple-quoted string opening at ``index`` (newlines kept; a
+    string keeps only its delimiters), ``("", -1)`` when unterminated, else None."""
+    for opener, closer in _GRADLE_SKIPS:
+        if text.startswith(opener, index):
+            end = text.find(closer, index + len(opener))
+            if end == -1:
+                return "", -1
+            keep = opener if opener == closer else ""
+            return keep + "\n" * text.count("\n", index, end) + keep, end + len(closer.strip("\n"))
+    return None
+
+
 def _strip_gradle_comments(text: str) -> str:
-    """``text`` without ``/* */`` blocks (keeping their newlines) and ``//`` comments outside quotes; an
-    unterminated block drops the rest."""
+    """``text`` without ``/* */`` blocks, ``//`` comments outside quotes, or triple-quoted string contents (newlines
+    kept); an unterminated block or triple-quoted string drops the rest."""
     out: list[str] = []
     quote, index = "", 0
     while index < len(text):
         ch = text[index]
-        if not quote and text.startswith(("/*", "//"), index):
-            end = text.find("*/" if ch + text[index + 1] == "/*" else "\n", index + 2)
-            if end == -1:
+        skip = None if quote else _gradle_skip(text, index)
+        if skip is not None:
+            if skip[1] == -1:
                 break
-            out.append("\n" * text.count("\n", index, end))
-            index = end + (2 if text[end] == "*" else 0)
+            out.append(skip[0])
+            index = skip[1]
             continue
         if quote:
             quote = "" if ch in (quote, "\n") else quote
@@ -639,13 +655,14 @@ def _strip_gradle_comments(text: str) -> str:
 
 
 def _gradle_args(text: str, start: int, paren: bool) -> tuple[list[str], int]:
-    """Comma-split arguments from ``start`` (outside quotes) and the index where they end: the matching ``)``
-    when ``paren`` (``([], -1)`` when unclosed), else the end of the first line not ending in ``,``."""
+    """Top-level comma-split arguments from ``start`` (outside quotes and nested ``()[]{}``) and the index where they
+    end: the matching ``)`` when ``paren`` (``([], -1)`` when unclosed), else the end of the first top-level line
+    not ending in ``,``."""
     tokens: list[str] = []
-    quote, depth, begin, line = "", 1, start, start
+    quote, nested, begin, line = "", 0, start, start
     for index in range(start, len(text)):
         ch = text[index]
-        if ch == "\n" and not paren:
+        if ch == "\n" and not (paren or nested):
             if not text[line:index].rstrip().endswith(","):
                 return tokens + [text[begin:index]], index
             quote, line = "", index + 1
@@ -653,13 +670,13 @@ def _gradle_args(text: str, start: int, paren: bool) -> tuple[list[str], int]:
             quote = "" if ch == quote else quote
         elif ch in "'\"":
             quote = ch
-        elif ch == "," and depth == 1:
+        elif ch == "," and not nested:
             tokens.append(text[begin:index])
             begin = index + 1
-        elif paren and ch in "()":
-            depth += 1 if ch == "(" else -1
-            if not depth:
-                return tokens + [text[begin:index]], index
+        elif ch == ")" and paren and not nested:
+            return tokens + [text[begin:index]], index
+        elif ch in "([{)]}":
+            nested = max(nested + (1 if ch in "([{" else -1), 0)
     return ([], -1) if paren else (tokens + [text[begin:]], len(text))
 
 

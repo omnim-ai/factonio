@@ -929,6 +929,15 @@ class TestGradleMultiModuleWorkspaces(unittest.TestCase):
                  "build.gradle.kts": "", **self.MODULES}
         with isolated_hermes_home() as home:
             self.assertEqual(_profile(_repo(home, "bad", files))["workspaces"], [])
+        phantom = {"phantom/build.gradle.kts": "", "build.gradle.kts": "", **self.MODULES}
+        for name, text in {
+            "settings.gradle": "include moduleNames(':a', ':phantom', ':c')\ndef s = '''\ninclude ':phantom'\n'''\n",
+            "settings.gradle.kts": 'val example = """\ninclude(":phantom")\n"""\ninclude(":app")\nval s = """\n',
+        }.items():
+            with isolated_hermes_home() as home, self.subTest(settings=name):
+                profile = _profile(_repo(home, name.replace(".", "-"), {name: text, **phantom}))
+                self.assertEqual(profile["workspaces"], [] if name == "settings.gradle" else ["app"])
+                self.assertNotIn("phantom/build.gradle.kts", profile["manifests"])
         files = {"package.json": json.dumps({"name": "web"}), "tool/settings.gradle": "include ':x'\n",
                  "tool/build.gradle": "", "tool/gradle.lockfile": "", "tool/x/build.gradle": ""}
         with isolated_hermes_home() as home:
