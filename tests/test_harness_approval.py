@@ -682,6 +682,78 @@ class TestEnforcement(unittest.TestCase):
                         call()
             self.assertEqual((sessions["opened"], _markers(marks)), ([], []))
 
+    def test_held_approval_verdicts_require_the_exact_raw_cache_env(self):
+        """A held verdict re-checked by setup, hooks and read-only probes rejects ANY later ``cache_env`` edit:
+        adding a ``null`` opt-out, changing a value, or removing the key, before anything runs."""
+        from factonio import harness
+        from factonio.adapters.runners.host import HostEnvSession
+        from factonio.harness.schema import migrate_manifest_v2_to_v3
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            steps = [{"cwd": ".", "argv": ["touch", str(marks / "setup")]}]
+            v3 = {**migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8"))), "stack": ["rust"],
+                  "setup_steps": steps}
+            calls = (lambda held: harness.run_harness_hooks(repo, approval=held),
+                     lambda held: harness.run_read_only_probes(repo, approval=held))
+            for approved, edited in (({}, {"cache_env": {"CARGO_TARGET_DIR": None}}),
+                                     ({"cache_env": {"X_DIR": "{cache_dir}/x"}}, {"cache_env": {"X_DIR": "{cache_dir}/y"}}),
+                                     ({"cache_env": {"CARGO_TARGET_DIR": None}}, {})):
+                with self.subTest(approved=approved, edited=edited):
+                    path.write_text(json.dumps({**v3, **approved}), encoding="utf-8")
+                    approve_test_repo(repo)
+                    held = harness.require_harness_approved(repo, hooks=[], setup_steps=steps)
+                    self.assertTrue(held["approved"], held["error"])
+                    path.write_text(json.dumps({**v3, **edited}), encoding="utf-8")  # edited after the verdict
+                    for call in calls:
+                        with self.assertRaisesRegex(harness.HarnessApprovalError, "the cache_env changed"):
+                            call(held)
+                    res = harness.run_setup_steps(repo, steps, 30, runner_session=HostEnvSession(), approval=held)
+                    self.assertEqual((res["ok"], res["label"]), (False, "setup_steps"))
+                    self.assertRegex(res["error"], "setup did not run: .*the cache_env changed")
+                    self.assertEqual(_markers(marks), [])
+            path.write_text(json.dumps({**v3, "cache_env": {"CARGO_TARGET_DIR": None}}), encoding="utf-8")
+            self.assertTrue(harness.run_setup_steps(repo, steps, 30, runner_session=HostEnvSession(),
+                                                    approval=held)["ok"])  # the unedited approved manifest runs
+            self.assertEqual(_markers(marks), ["setup"])
+
+    def test_check_harness_never_runs_with_a_live_cache_env_opt_out_it_did_not_approve(self):
+        """`check_harness` approves the snapshot it discovered (no opt-out); a ``null`` opt-out written to disk
+        afterwards neither unsets the approved cache redirect in setup / hooks / probes nor runs anything."""
+        from factonio.harness import check as check_mod
+        from factonio.harness import check_harness
+        from factonio.harness.schema import migrate_manifest_v2_to_v3
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            dump = (f"import json, os, sys; open({str(marks / 'env.jsonl')!r}, 'a').write("
+                    "json.dumps([sys.argv[1], os.environ.get('CARGO_TARGET_DIR')]) + '\\n')")
+            v3 = migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8")))
+            v3["hooks"][0]["command"] = shlex.join([sys.executable, "-c", dump, "hook"])
+            v3["feature_map"][-1]["commands"] = [shlex.join([sys.executable, "-c", dump, "probe"])]
+            approved = {**v3, "stack": ["rust"], "setup_steps": [{"cwd": ".", "argv": [sys.executable, "-c", dump,
+                                                                                      "setup"]}]}
+            path.write_text(json.dumps(approved), encoding="utf-8")
+            _commit_all(repo, "rust stack")
+            approve_test_repo(repo)
+            real_discover = check_mod.discover_harness
+
+            def discover_then_opt_out(root: Any) -> dict[str, Any]:
+                info = real_discover(root)  # the approved snapshot ...
+                path.write_text(json.dumps({**approved, "cache_env": {"CARGO_TARGET_DIR": None}}), encoding="utf-8")
+                return info  # ... then an unapproved opt-out lands on disk
+
+            with mock.patch.object(check_mod, "discover_harness", side_effect=discover_then_opt_out):
+                res = check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
+            seen = (marks / "env.jsonl").read_text(encoding="utf-8").splitlines() if (marks / "env.jsonl").exists() else []
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("the cache_env changed" in e for e in res["errors"]), res["errors"])
+            self.assertEqual([line for line in seen if json.loads(line)[1] is None], [])  # never ran opted out
+
     def test_check_harness_approves_the_exact_snapshot_it_discovered(self):
         from factonio.harness import check as check_mod
         from factonio.harness import check_harness

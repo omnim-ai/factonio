@@ -35,6 +35,7 @@ from .runtime import (
     SETUP_MUTATION_ERROR as SETUP_MUTATION_ERROR,
     setup_mutation,
     setup_state_snapshot,
+    snapshot_cache_env,
     verify_md_hook_errors,
 )
 from .schema import (
@@ -88,8 +89,7 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
     try:
         hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref, progress_cb=progress_cb,
                                       parallel_hooks=parallel_hooks, approval=approval,
-                                      cache_env=effective_stack_metadata(info["manifest"])["cache_env"],
-                                      runner_session=session, cache_root=cache_root)
+                                      runner_session=session, cache_root=cache_root, **snapshot_cache_env(info["manifest"]))
         warnings.extend(hooks_res["warnings"])
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
@@ -124,7 +124,7 @@ def check_run_read_only_probes(root: Path, info: dict[str, Any], errors: list[st
                                approval: Optional[dict[str, Any]] = None, session: Optional[EnvSession] = None,
                                cache_root: Optional[str] = None) -> dict[str, Any]:
     probes = run_read_only_probes(root, feature_map=str_feature_map(info["manifest"]), approval=approval,
-                                  runner_session=session, cache_root=cache_root)
+                                  runner_session=session, cache_root=cache_root, **snapshot_cache_env(info["manifest"]))
     errors.extend(probes["errors"])
     return probes
 
@@ -185,8 +185,8 @@ def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]
                                "label": "setup_steps", "error": SETUP_SNAPSHOT_ERROR}
     else:
         res = run_setup_steps(root, steps, manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
-                              cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session,
-                              approval=approval, cache_root=cache_root)
+                              runner_session=session, approval=approval, cache_root=cache_root,
+                              **snapshot_cache_env(manifest))
     mutation = setup_mutation(root, is_git, before) if res["ok"] and before is not None else None
     if mutation is not None:
         res = {**res, "ok": False, "status": "fail", "label": "setup_steps", "error": mutation}

@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -516,6 +517,30 @@ class TestCacheEnvNullOptOut(unittest.TestCase):
                 self.assertTrue(env["CARGO_TARGET_DIR"] and env["MYPY_CACHE_DIR"] and env["RUFF_CACHE_DIR"])
                 self.assertEqual(env["GOPATH"], self.HOST["GOPATH"])
 
+    def test_check_harness_hands_its_approved_snapshot_opt_outs_to_setup_hooks_and_probes(self) -> None:
+        from factonio.harness import check as check_mod
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            data["feature_map"][2].update(read_only=True, commands=["true"])
+            manifest = {**data, "stack": ["rust"], "cache_env": {"CARGO_TARGET_DIR": None},
+                        "setup_steps": [{"cwd": ".", "argv": ["true"]}]}
+            _save(repo, manifest)
+            _commit_all(repo, "rust opt-out")
+            approve_test_repo(repo)
+            names = ("run_setup_steps", "run_harness_hooks", "run_read_only_probes")
+            spies = {n: mock.patch.object(check_mod, n, wraps=getattr(check_mod, n)) for n in names}
+            with spies["run_setup_steps"] as setup, spies["run_harness_hooks"] as hooks, \
+                    spies["run_read_only_probes"] as probes:
+                chk = check_mod.check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
+        self.assertTrue(chk["ok"], chk["errors"])
+        want = {"cache_env": hr.effective_stack_metadata(manifest)["cache_env"],
+                "cache_env_opt_outs": frozenset({"CARGO_TARGET_DIR"})}
+        for spy in (setup, hooks, probes):
+            with self.subTest(spy=spy):
+                self.assertEqual({k: spy.call_args.kwargs[k] for k in want}, want)
+
     def test_opt_outs_are_v3_only_and_validated(self) -> None:
         v3 = {"schema_version": 3, "cache_env": {"GOCACHE": None, "X_DIR": "{cache_dir}/x"}}
         self.assertEqual(hr.effective_cache_env_opt_outs(v3), frozenset({"GOCACHE"}))
@@ -527,12 +552,14 @@ class TestCacheEnvNullOptOut(unittest.TestCase):
 
 
 _CONTAINER_CLI = """#!{python}
-import json, os, sys
+import json, os, re, sys
 args = sys.argv[1:]
 if args[0] == "up":
     root = args[args.index("--workspace-folder") + 1]
     print(json.dumps({{"outcome": "success", "containerId": "c0ffee", "remoteWorkspaceFolder": root}}))
     sys.exit(0)
+with open({roots!r}, "a") as log:  # the container cache roots this emulated exec may create on the host
+    log.writelines(m + "\\n" for m in re.findall(r"/tmp/factonio-cache-[0-9a-f]{{16}}", " ".join(args)))
 env, i = {{"PATH": os.environ["PATH"], **{image}}}, 1
 while args[i].startswith("--"):
     if args[i] == "--remote-env":
@@ -541,6 +568,13 @@ while args[i].startswith("--"):
     i += 2
 os.execvpe(args[i], args[i:], env)
 """
+
+
+def _remove_container_roots(log: Path) -> None:
+    """Remove exactly the ``/tmp/factonio-cache-<16 hex>`` roots an emulated exec logged to ``log``."""
+    for line in set(log.read_text(encoding="utf-8").splitlines()) if log.exists() else ():
+        if re.fullmatch(r"/tmp/factonio-cache-[0-9a-f]{16}", line):
+            shutil.rmtree(line, ignore_errors=True)
 
 
 class TestCacheEnvNullOptOutInContainer(unittest.TestCase):
@@ -591,13 +625,14 @@ class TestCacheEnvNullOptOutInContainer(unittest.TestCase):
     def test_setup_hooks_and_probes_in_a_devcontainer_see_opted_out_image_values_unset(self) -> None:
         from factonio.harness import check_harness
 
-        before = set(Path("/tmp").glob("factonio-cache-*"))
-        self.addCleanup(lambda: [shutil.rmtree(p, ignore_errors=True)
-                                 for p in set(Path("/tmp").glob("factonio-cache-*")) - before])
+        roots = Path(tempfile.mkdtemp()) / "container-roots.txt"  # outlives the home; cleanups run LIFO
+        self.addCleanup(shutil.rmtree, roots.parent, ignore_errors=True)
+        self.addCleanup(_remove_container_roots, roots)  # only the roots this test's emulator touched
         with isolated_hermes_home() as home:
             bindir, out = home / "bin", home / "seen.txt"
             bindir.mkdir()
-            for tool, text in (("devcontainer", _CONTAINER_CLI.format(python=sys.executable, image=self.IMAGE)),
+            cli = _CONTAINER_CLI.format(python=sys.executable, image=self.IMAGE, roots=str(roots))
+            for tool, text in (("devcontainer", cli),
                                ("docker", "#!/bin/sh\nexit 0\n")):
                 (bindir / tool).write_text(text, encoding="utf-8")
                 (bindir / tool).chmod(0o700)

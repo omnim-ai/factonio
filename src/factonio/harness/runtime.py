@@ -1224,6 +1224,13 @@ def effective_cache_env_opt_outs(manifest: Any) -> frozenset[str]:
     return manifest_cache_env_opt_outs(manifest) if is_v3_manifest(manifest) else frozenset()
 
 
+def snapshot_cache_env(manifest: Any) -> dict[str, Any]:
+    """``{cache_env, cache_env_opt_outs}`` of ONE (approved) ``manifest`` snapshot: the keywords its caller passes to
+    `run_setup_steps` / `run_harness_hooks` / `run_read_only_probes`, so neither half is re-read from disk."""
+    return {"cache_env": effective_stack_metadata(manifest)["cache_env"],
+            "cache_env_opt_outs": effective_cache_env_opt_outs(manifest)}
+
+
 def without_opt_outs(env: Mapping[str, str], opt_outs: Collection[str]) -> dict[str, str]:
     """``env`` without any `effective_cache_env_opt_outs` name. Applied last, after the host allowlist and every default or
     ``cache_env`` cache variable, so neither restores an opted-out name in the subprocess."""
@@ -1462,7 +1469,8 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
                     cache_env_opt_outs: Optional[Collection[str]] = None) -> dict[str, Any]:
     """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
     first failure, in the caller's ``runner_session`` (whose opener already validated, gate-checked and approved
-    them). Standalone (no ``runner_session``) runs nothing (`STANDALONE_SETUP_ERROR`) unless ``steps`` and
+    them; a held ``approval`` verdict is re-checked against the live manifest's steps, raw ``cache_env`` and
+    ``runtime``, else nothing runs). Standalone (no ``runner_session``) runs nothing (`STANDALONE_SETUP_ERROR`) unless ``steps`` and
     ``cache_env`` are the discovered valid manifest's own and the owner approved them with its active ``runtime``
     (``approval_key`` / ``approval`` as in `run_doctor_default`); they then run in ONE session of that runtime
     (`runner_session_scope`) and fail closed when they changed the host-side `setup_state_snapshot`.
@@ -1473,8 +1481,14 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
     discovered manifest's; standalone: always its own) is unset in each step (`without_opt_outs`)."""
     if runner_session is None:
         return _run_standalone_setup(Path(root), steps, timeout, (cache_env, legacy), (approval_key, approval))
+    manifest = discover_harness(root)["manifest"]
+    if approval is not None:
+        try:
+            enforce_harness_approval(root, approval=approval, **execution_approval_kwargs(manifest, steps))
+        except HarnessApprovalError as exc:
+            return refused_setup(str(exc), legacy, time.monotonic())
     if cache_env_opt_outs is None:
-        cache_env_opt_outs = effective_cache_env_opt_outs(discover_harness(root)["manifest"])
+        cache_env_opt_outs = effective_cache_env_opt_outs(manifest)
     return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session,
                                  (approval_key, approval, cache_root), opt_outs=cache_env_opt_outs)
 
@@ -1511,11 +1525,14 @@ def _run_standalone_setup(root: Path, steps: Sequence[Mapping[str, Any]], timeou
     manifest = discover_harness(root)["manifest"]
     why = standalone_setup_refusal(root, manifest, steps, cache_env, approval)
     res = why if why is not None else _guarded_standalone_setup(root, manifest, steps, timeout, (legacy, approval))
-    if not isinstance(res, str):
-        return res
+    return res if not isinstance(res, str) else refused_setup(res, legacy, started)
+
+
+def refused_setup(why: str, legacy: bool, started: float) -> dict[str, Any]:
+    """The failed setup result of a refusal (`STANDALONE_SETUP_ERROR` of ``why``) where nothing ran."""
     # ``ran: True`` so `normalize_setup_receipt` reads the refusal as a failure, never as a skipped setup
     return {"ran": True, "ok": False, "status": "fail", "exit_code": None, "timed_out": False,
-            "label": "setup_command" if legacy else "setup_steps", "error": STANDALONE_SETUP_ERROR.format(res),
+            "label": "setup_command" if legacy else "setup_steps", "error": STANDALONE_SETUP_ERROR.format(why),
             "stdout": "", "stderr": "", "duration_s": round(time.monotonic() - started, 3)}
 
 
@@ -1669,7 +1686,7 @@ def run_harness_hooks(
     hook_list = selected_hooks(root, hooks, kinds, manifest)
     opt_outs = effective_cache_env_opt_outs(manifest) if cache_env_opt_outs is None else cache_env_opt_outs
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
-                                       runtime=active_runtime(manifest))
+                                       **execution_approval_kwargs(manifest, []))
     planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]
     emit_progress(progress_cb, {"event": "hooks_planned", "hooks": [_hook_public(h, t) for h, t in planned]})
     parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1

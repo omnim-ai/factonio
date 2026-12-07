@@ -9,12 +9,12 @@ from typing import Any, Collection, Mapping, Optional
 from ..foundation.ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval
 from .runtime import (
-    active_runtime,
     cache_env_vars,
     cache_root_scope,
     discover_harness,
     effective_cache_env_opt_outs,
     effective_stack_metadata,
+    execution_approval_kwargs,
     facade,
     is_git_repo_path,
     minimal_subprocess_env,
@@ -166,7 +166,7 @@ def run_read_only_probes(
     plan = _probe_plan(fmap)
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key,
                                        read_only_probe_commands=read_only_commands(fmap),
-                                       runtime=active_runtime(manifest))
+                                       **execution_approval_kwargs(manifest, []))
     is_git = is_git_repo_path(root)
     results: list[dict[str, Any]] = []
     errors: list[str] = []
