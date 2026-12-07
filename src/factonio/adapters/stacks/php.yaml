@@ -15,5 +15,6 @@ default_hooks:
     optional: true
 cache_env:
   COMPOSER_CACHE_DIR: "{cache_dir}/composer"
+slotted_cache_env: []
 regenerable_dirs: ["vendor", "var/cache"]
 mutation_template: "vendor/bin/infection"

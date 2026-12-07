@@ -77,6 +77,7 @@ class StackPackContract:
 
         text = self._text()
         doc = parse_stack_pack_yaml(text)
+        self.assertEqual(doc["slotted_cache_env"], list(self._pack().slotted_cache_env))
         for name, load in yaml_loaders().items():
             with self.subTest(loader=name):
                 self.assertEqual(load(text), doc)
@@ -90,6 +91,8 @@ class StackPackContract:
         for template in pack.cache_env.values():
             self.assertTrue(template.startswith("{cache_dir}/"), template)
         self.assertEqual(validate_regenerable_dirs(list(pack.regenerable_dirs)), list(pack.regenerable_dirs))
+        self.assertTrue(set(pack.slotted_cache_env) <= set(pack.cache_env), pack.slotted_cache_env)
+        self.assertEqual(len(set(pack.slotted_cache_env)), len(pack.slotted_cache_env))
         for protected in (".git", ".factonio"):
             self.assertTrue(all(protected not in d.split("/") for d in pack.regenerable_dirs))
 

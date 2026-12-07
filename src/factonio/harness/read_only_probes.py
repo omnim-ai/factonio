@@ -379,6 +379,7 @@ def run_read_only_probes(
     approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None,
     runner_session: Optional[EnvSession] = None, cache_env: Optional[Mapping[str, str]] = None,
     cache_root: Optional[str] = None, cache_env_opt_outs: Optional[Collection[str]] = None,
+    slotted_cache_env: Optional[Collection[str]] = None,
 ) -> dict[str, Any]:
     """Verify every `read_only: true` feature command is a pure query: each runs twice, must exit 0 both times,
     leave the `snapshot_probe_state` (git state, listed and `watch_paths` files) untouched, and return the same
@@ -387,12 +388,15 @@ def run_read_only_probes(
     `run_harness_hooks`); commands run in ``runner_session`` or ONE session of that runtime, while every snapshot
     stays on the host. ``cache_env`` (default: the manifest's effective one) resolves below the caller's
     ``cache_root`` (shared with setup and hooks), else its own `cache_root_scope` root, whose fallback warning lands
-    in ``warnings``. Every ``cache_env_opt_outs`` name (default: the manifest's) is unset in each probe."""
+    in ``warnings``, validated with its ``slotted_cache_env`` slots (default: the manifest's when ``cache_env`` is
+    too). Every ``cache_env_opt_outs`` name (default: the manifest's) is unset in each probe."""
     root = Path(repo_path).expanduser()
     manifest = discover_harness(root)["manifest"]
     fmap = feature_map if feature_map is not None else str_feature_map(manifest)
     if cache_env is None:
-        cache_env = effective_stack_metadata(manifest)["cache_env"]
+        effective = effective_stack_metadata(manifest)
+        cache_env = effective["cache_env"]
+        slotted_cache_env = effective["slotted_cache_env"] if slotted_cache_env is None else slotted_cache_env
     if cache_env_opt_outs is None:
         cache_env_opt_outs = effective_cache_env_opt_outs(manifest)
     plan = _probe_plan(fmap)
@@ -404,7 +408,8 @@ def run_read_only_probes(
     errors: list[str] = []
     warnings: list[str] = []
     try:
-        with cache_root_scope(root, cache_env if plan else None, approval_key, verdict, cache_root) as (
+        with cache_root_scope(root, cache_env if plan else None, approval_key, verdict, cache_root,
+                              slotted=slotted_cache_env) as (
                 shared_root, warnings), runner_session_scope(root, manifest, runner_session) as session:
             cache_vars = cache_env_vars(session, cache_env, shared_root, root)
             for feat, command in plan:

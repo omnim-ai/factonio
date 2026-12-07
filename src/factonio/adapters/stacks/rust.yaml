@@ -8,5 +8,7 @@ optional_hooks: false
 default_hooks: []
 cache_env:
   CARGO_TARGET_DIR: "{cache_dir}/cargo-target"
+  SCCACHE_DIR: "{cache_dir}/sccache"
+slotted_cache_env: []
 regenerable_dirs: ["target"]
 mutation_template: "cargo mutants --in-place"

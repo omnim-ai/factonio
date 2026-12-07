@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Collection, Iterator, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, Optional, Sequence
 
 try:
     import tomllib
@@ -41,7 +41,7 @@ from ..foundation.git_cli import (
     run_git_ro,
     run_process_captured,
 )
-from .profiles import detect_stack_profiles, merge_stack_pack_metadata
+from .profiles import detect_stack_profiles, merge_stack_pack_metadata, stack_packs
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY, manifest_cache_env_opt_outs, validate_runtime_config
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
@@ -1211,11 +1211,12 @@ def is_v3_manifest(manifest: Any) -> bool:
 
 
 def effective_stack_metadata(manifest: Any) -> dict[str, Any]:
-    """``{cache_env, regenerable_dirs}`` of a schema-v3 manifest: the defaults of the Stack Packs its ``stack``
-    tokens match, overridden / extended by its own declarations (`merge_stack_pack_metadata`); empty for any other
-    manifest (v2 keeps its exact pre-v3 environment). ``ValueError`` on an invalid declaration (fail closed)."""
+    """``{cache_env, slotted_cache_env, regenerable_dirs}`` of a schema-v3 manifest: the defaults of the Stack Packs
+    its ``stack`` tokens match, overridden / extended by its own declarations (`merge_stack_pack_metadata`); empty for
+    any other manifest (v2 keeps its exact pre-v3 environment). ``ValueError`` on an invalid declaration (fail
+    closed)."""
     if not is_v3_manifest(manifest):
-        return {"cache_env": {}, "regenerable_dirs": []}
+        return {"cache_env": {}, "slotted_cache_env": [], "regenerable_dirs": []}
     return merge_stack_pack_metadata(detect_stack_profiles(str_list(manifest.get("stack")), set()), manifest)
 
 
@@ -1226,9 +1227,11 @@ def effective_cache_env_opt_outs(manifest: Any) -> frozenset[str]:
 
 
 def snapshot_cache_env(manifest: Any) -> dict[str, Any]:
-    """``{cache_env, cache_env_opt_outs}`` of ONE (approved) ``manifest`` snapshot: the keywords its caller passes to
-    `run_setup_steps` / `run_harness_hooks` / `run_read_only_probes`, so neither half is re-read from disk."""
-    return {"cache_env": effective_stack_metadata(manifest)["cache_env"],
+    """``{cache_env, slotted_cache_env, cache_env_opt_outs}`` of ONE (approved) ``manifest`` snapshot: the keywords
+    its caller passes to `run_setup_steps` / `run_harness_hooks` / `run_read_only_probes`, so none is re-read from
+    disk."""
+    effective = effective_stack_metadata(manifest)
+    return {"cache_env": effective["cache_env"], "slotted_cache_env": effective["slotted_cache_env"],
             "cache_env_opt_outs": effective_cache_env_opt_outs(manifest)}
 
 
@@ -1285,9 +1288,27 @@ def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> di
     return out
 
 
-# npm / npx unpack into ``$NPM_CONFIG_CACHE/_npx/<hash>/`` without locking: two hooks sharing it corrupt it.
-PARALLEL_UNSAFE_CACHE_ENV_KEYS: frozenset[str] = frozenset({"NPM_CONFIG_CACHE"})
 CACHE_SLOTS = 8
+
+
+def parallel_unsafe_cache_env_keys() -> frozenset[str]:
+    """Every registered Stack Pack's ``slotted_cache_env`` (e.g. npm / npx unpack into
+    ``$NPM_CONFIG_CACHE/_npx/<hash>/`` without locking): the slotted names when a caller names no effective set."""
+    return frozenset(k for pack in stack_packs() for k in pack.slotted_cache_env)
+
+
+if TYPE_CHECKING:
+    PARALLEL_UNSAFE_CACHE_ENV_KEYS: frozenset[str]
+else:
+    def __getattr__(name: str) -> Any:
+        # Stack Packs register after this module imports, so the legacy constant is derived on access.
+        if name == "PARALLEL_UNSAFE_CACHE_ENV_KEYS":
+            return parallel_unsafe_cache_env_keys()
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _slotted_keys(slotted: Optional[Collection[str]]) -> Collection[str]:
+    return parallel_unsafe_cache_env_keys() if slotted is None else slotted
 
 
 def _hold_free_slot(cache_root: str, stack: contextlib.ExitStack) -> Optional[int]:
@@ -1311,12 +1332,14 @@ def _hold_free_slot(cache_root: str, stack: contextlib.ExitStack) -> Optional[in
 
 @contextlib.contextmanager
 def hook_cache_vars(session: Optional[EnvSession], cache_env: Optional[Mapping[str, str]], cache_root: Optional[str],
-                    scratch_dir: str, cwd: Path) -> Iterator[dict[str, str]]:
-    """`cache_env_vars` of one hook: each `PARALLEL_UNSAFE_CACHE_ENV_KEYS` entry below its ``slot-<n>`` of the
-    lowest free slot (held until exit, so concurrent hooks and overlapping runs never share one while sequential runs
-    reuse ``slot-0``), else below the hook's throwaway ``scratch_dir`` when every slot is busy."""
+                    scratch_dir: str, cwd: Path, slotted: Optional[Collection[str]] = None) -> Iterator[dict[str, str]]:
+    """`cache_env_vars` of one hook or setup run: each ``slotted`` entry (default:
+    `parallel_unsafe_cache_env_keys`) below its ``slot-<n>`` of the lowest free slot (held until exit, so concurrent
+    hooks, setup and overlapping runs never share one while sequential runs reuse ``slot-0``), else below the
+    throwaway ``scratch_dir`` when every slot is busy."""
     env = dict(cache_env or {})
-    unsafe = {k: v for k, v in env.items() if k in PARALLEL_UNSAFE_CACHE_ENV_KEYS}
+    keys = _slotted_keys(slotted)
+    unsafe = {k: v for k, v in env.items() if k in keys}
     if not unsafe or cache_root is None:
         yield cache_env_vars(session, env, cache_root, cwd)
         return
@@ -1360,17 +1383,18 @@ def _owned_private_dir(path: Path) -> None:
     _check_owned_dir(path)
 
 
-def _cache_env_check_paths(cache_env: Optional[Mapping[str, str]]) -> list[str]:
-    """The ``{cache_dir}``-relative subpaths ``cache_env`` resolves into, each `PARALLEL_UNSAFE_CACHE_ENV_KEYS`
-    entry's ``slot-<n>`` directories included (`hook_cache_vars`)."""
+def _cache_env_check_paths(cache_env: Optional[Mapping[str, str]],
+                           slotted: Optional[Collection[str]] = None) -> list[str]:
+    """The ``{cache_dir}``-relative subpaths ``cache_env`` resolves into, each ``slotted`` entry's (`hook_cache_vars`)
+    ``slot-<n>`` directories included."""
     subpaths = cache_env_subpaths(cache_env or {})
-    slots = [f"{rel}/slot-{n}" for key, rel in subpaths.items() if key in PARALLEL_UNSAFE_CACHE_ENV_KEYS
-             for n in range(CACHE_SLOTS)]
+    keys = _slotted_keys(slotted)
+    slots = [f"{rel}/slot-{n}" for key, rel in subpaths.items() if key in keys for n in range(CACHE_SLOTS)]
     return [*subpaths.values(), *slots]
 
 
-def persistent_cache_root(approval_key: str, cache_env: Optional[Mapping[str, str]] = None
-                          ) -> tuple[str, Optional[str]]:
+def persistent_cache_root(approval_key: str, cache_env: Optional[Mapping[str, str]] = None,
+                          slotted: Optional[Collection[str]] = None) -> tuple[str, Optional[str]]:
     """``(cache root, None)`` once `cache_root_path` and its ``caches/`` parent are real directories owned by the
     current uid (created ``0700``) and every existing component of each `_cache_env_check_paths` below it is too,
     else ``(fresh throwaway directory, CACHE_ROOT_WARNING)``: nothing is created or written through a symlinked,
@@ -1380,7 +1404,7 @@ def persistent_cache_root(approval_key: str, cache_env: Optional[Mapping[str, st
         os.makedirs(path.parent.parent, mode=0o700, exist_ok=True)
         for part in (path.parent, path):
             _owned_private_dir(part)
-        for rel in _cache_env_check_paths(cache_env):
+        for rel in _cache_env_check_paths(cache_env, slotted):
             _owned_dir_chain(str(path), rel, create=False)
         os.rmdir(tempfile.mkdtemp(dir=path))  # usable: an owned 0500 root is not
     except (OSError, ValueError):  # ValueError: an invalid cache_env, refused again when it resolves
@@ -1396,16 +1420,17 @@ def cache_approval_key(root: Path, approval_key: Optional[str], approval: Option
 
 @contextlib.contextmanager
 def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approval_key: Optional[str] = None,
-                     approval: Optional[Mapping[str, Any]] = None, shared: Optional[str] = None
-                     ) -> Iterator[tuple[Optional[str], list[str]]]:
+                     approval: Optional[Mapping[str, Any]] = None, shared: Optional[str] = None, *,
+                     slotted: Optional[Collection[str]] = None) -> Iterator[tuple[Optional[str], list[str]]]:
     """``(cache root, warnings)`` shared by everything one call runs: ``(shared, [])`` when the caller already holds
     its invocation's root (setup, hooks and read-only probes of one check share ONE root, fallback included),
     ``(None, [])`` without ``cache_env``, else `persistent_cache_root` of `cache_approval_key` (validated against
-    every ``cache_env`` path before any consumer runs), whose throwaway fallback is removed when the scope exits."""
+    every ``cache_env`` path and ``slotted`` slot before any consumer runs), whose throwaway fallback is removed when
+    the scope exits."""
     if shared is not None or not cache_env:
         yield shared, []
         return
-    path, warning = persistent_cache_root(cache_approval_key(root, approval_key, approval), cache_env)
+    path, warning = persistent_cache_root(cache_approval_key(root, approval_key, approval), cache_env, slotted)
     try:
         yield path, [] if warning is None else [warning]
     finally:
@@ -1467,7 +1492,8 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
                     cache_env: Optional[Mapping[str, str]] = None, legacy: bool = False,
                     runner_session: Optional[EnvSession] = None, approval_key: Optional[str] = None,
                     approval: Optional[dict[str, Any]] = None, cache_root: Optional[str] = None,
-                    cache_env_opt_outs: Optional[Collection[str]] = None) -> dict[str, Any]:
+                    cache_env_opt_outs: Optional[Collection[str]] = None,
+                    slotted_cache_env: Optional[Collection[str]] = None) -> dict[str, Any]:
     """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
     first failure, in the caller's ``runner_session`` (whose opener already validated, gate-checked and approved
     them; a held ``approval`` verdict is re-checked against the live manifest's steps, raw ``cache_env`` and
@@ -1479,7 +1505,9 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
     throwaway fallback), or below the caller's in-session ``cache_root``. ``label`` names the failed step (``setup_command`` for a ``legacy`` v2 manifest),
     ``error`` a precondition failure (spent budget, a missing or symlinked ``cwd``) where nothing ran, and
     ``stdout`` / ``stderr`` the failed step's output tails. Every ``cache_env_opt_outs`` name (default: the
-    discovered manifest's; standalone: always its own) is unset in each step (`without_opt_outs`)."""
+    discovered manifest's; standalone: always its own) is unset in each step (`without_opt_outs`). Setup holds a
+    ``slot-<n>`` of each ``slotted_cache_env`` name exactly as a hook does (`hook_cache_vars`; standalone: always
+    the manifest's own slotted names)."""
     if runner_session is None:
         return _run_standalone_setup(Path(root), steps, timeout, (cache_env, legacy), (approval_key, approval))
     manifest = discover_harness(root)["manifest"]
@@ -1491,7 +1519,8 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
     if cache_env_opt_outs is None:
         cache_env_opt_outs = effective_cache_env_opt_outs(manifest)
     return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session,
-                                 (approval_key, approval, cache_root), opt_outs=cache_env_opt_outs)
+                                 (approval_key, approval, cache_root), opt_outs=cache_env_opt_outs,
+                                 slotted=slotted_cache_env)
 
 
 STANDALONE_SETUP_ERROR = "setup did not run: {}"
@@ -1549,8 +1578,10 @@ def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Seque
         return f"the checkout (git metadata, tracked files or {HARNESS_DIR_NAME}/) could not be snapshotted"
     try:
         with runner_session_scope(root, manifest, None) as session:
-            res = _run_setup_in_session(root, steps, timeout, effective_stack_metadata(manifest)["cache_env"],
-                                        legacy, session, approval, opt_outs=effective_cache_env_opt_outs(manifest))
+            effective = effective_stack_metadata(manifest)
+            res = _run_setup_in_session(root, steps, timeout, effective["cache_env"], legacy, session, approval,
+                                        opt_outs=effective_cache_env_opt_outs(manifest),
+                                        slotted=effective["slotted_cache_env"])
     except EnvRunnerError as exc:
         return SESSION_FAILED_ERROR.format(exc)
     mutation = setup_mutation(root, is_git, before) if res["ok"] else None
@@ -1560,17 +1591,17 @@ def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Seque
 def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float,
                           cache_env: Optional[Mapping[str, str]], legacy: bool,
                           runner_session: EnvSession, approval: tuple[Any, ...], *,
-                          opt_outs: Collection[str] = ()) -> dict[str, Any]:
+                          opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None) -> dict[str, Any]:
     started = time.monotonic()
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
-    with cache_root_scope(Path(root), cache_env, *approval) as (cache_root, warnings):
+    with cache_root_scope(Path(root), cache_env, *approval, slotted=slotted) as (cache_root, warnings), \
+            tempfile.TemporaryDirectory(prefix="factonio-setup-caches-", ignore_cleanup_errors=True) as scratch:
         out["warnings"] = warnings
         try:
-            env = without_opt_outs(minimal_subprocess_env({**SETUP_ENV_DEFAULTS,
-                                                           **cache_env_vars(runner_session, cache_env, cache_root, root)}),
-                                   opt_outs)
-            failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session, opt_outs)
+            with hook_cache_vars(runner_session, cache_env, cache_root, scratch, root, slotted) as cache_vars:
+                env = without_opt_outs(minimal_subprocess_env({**SETUP_ENV_DEFAULTS, **cache_vars}), opt_outs)
+                failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session, opt_outs)
         except EnvRunnerError as exc:  # the session broke once setup started: a failed (never skipped) setup
             failed = (None, {"exit_code": None, "timed_out": False}, f"the runtime session failed: {exc}")
         except ValueError as exc:  # e.g. a persistent cache entry symlinked out of the root: nothing ran
@@ -1597,16 +1628,16 @@ def _failed_setup_step(root: Path, steps: Sequence[Mapping[str, Any]], budget: t
 
 
 def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
-                  caches: tuple[str, Optional[str], Optional[Mapping[str, str]]], session: Optional[EnvSession],
-                  opt_outs: Collection[str] = ()) -> dict[str, Any]:
+                  caches: tuple[str, Optional[str], Optional[Mapping[str, str]], Optional[Collection[str]]],
+                  session: Optional[EnvSession], opt_outs: Collection[str] = ()) -> dict[str, Any]:
     """The command result of ``hook`` run in ``session`` with its own throwaway `hook_cache_env` below
     ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
-    ``(scratch_dir, cache_root, cache_env)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
+    ``(scratch_dir, cache_root, cache_env, slotted)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
     that never ran when those cannot resolve."""
-    scratch_dir, cache_root, cache_env = caches
+    scratch_dir, cache_root, cache_env, slotted = caches
     with contextlib.ExitStack() as stack:
         try:
-            cache_vars = stack.enter_context(hook_cache_vars(session, cache_env, cache_root, scratch_dir, root))
+            cache_vars = stack.enter_context(hook_cache_vars(session, cache_env, cache_root, scratch_dir, root, slotted))
         except ValueError as exc:
             return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
                     "stderr": f"hook did not run: {exc}"}
@@ -1618,7 +1649,7 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   cache_dirs: tuple[str, Optional[str]], progress_cb: Optional[ProgressCallback],
                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
-                  opt_outs: Collection[str] = ()) -> dict[str, Any]:
+                  opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None) -> dict[str, Any]:
     """One hook's result. A hook declaring ``report`` is gated on the host around its command: an entry already at
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
     the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise)."""
@@ -1627,7 +1658,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     config = report_config(hook)
     blocked = check_preexisting_report(root, config) if config is not None else None
     started = time.monotonic()
-    res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env), session,
+    res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
                         opt_outs) if blocked is None else {
         "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
     report = blocked if blocked is not None or config is None else gate_report(
@@ -1656,6 +1687,7 @@ def run_harness_hooks(
     runner_session: Optional[EnvSession] = None,
     cache_root: Optional[str] = None,
     cache_env_opt_outs: Optional[Collection[str]] = None,
+    slotted_cache_env: Optional[Collection[str]] = None,
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails or the session this
     call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup, and after a failed
@@ -1671,8 +1703,9 @@ def run_harness_hooks(
     schema-v3 ``cache_env`` templates (default: `effective_stack_metadata` of the discovered manifest when ``hooks``
     is None, else none) resolve below the caller's ``cache_root``, else ONE `cache_root_scope` root shared by every
     hook, keyed by ``approval_key`` (else ``approval``'s key, else the checkout's); its fallback warning leads
-    ``warnings``. Each hook holds its own persistent slot of a `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache
-    (`hook_cache_vars`); a hook whose ``cache_env`` cannot resolve fails without running, the others still run.
+    ``warnings``. Each hook holds its own persistent slot of each ``slotted_cache_env`` cache (default: the
+    discovered manifest's when ``cache_env`` is too, else `parallel_unsafe_cache_env_keys`; `hook_cache_vars`); a
+    hook whose ``cache_env`` cannot resolve fails without running, the others still run.
     Every ``cache_env_opt_outs`` name (default: the discovered manifest's) is unset in each hook.
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
@@ -1683,7 +1716,9 @@ def run_harness_hooks(
     base_ref = validate_ref(base_ref) if base_ref is not None else None
     manifest = discover_harness(root)["manifest"]
     if cache_env is None and hooks is None:
-        cache_env = effective_stack_metadata(manifest)["cache_env"]
+        effective = effective_stack_metadata(manifest)
+        cache_env = effective["cache_env"]
+        slotted_cache_env = effective["slotted_cache_env"] if slotted_cache_env is None else slotted_cache_env
     hook_list = selected_hooks(root, hooks, kinds, manifest)
     opt_outs = effective_cache_env_opt_outs(manifest) if cache_env_opt_outs is None else cache_env_opt_outs
     verdict = enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
@@ -1698,7 +1733,8 @@ def run_harness_hooks(
     cache_warnings: list[str] = []
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
-                cache_root_scope(root, cache_env, approval_key, verdict, cache_root) as (shared_root, cache_warnings), \
+                cache_root_scope(root, cache_env, approval_key, verdict, cache_root, slotted=slotted_cache_env) as (
+                    shared_root, cache_warnings), \
                 runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
 
             def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> None:
@@ -1708,7 +1744,7 @@ def run_harness_hooks(
                 try:
                     entry = _execute_hook(hook, root, hook_timeout, base_ref,
                                           (os.path.join(caches, str(index)), shared_root), progress_cb,
-                                          cache_env, session, opt_outs)
+                                          cache_env, session, opt_outs, slotted_cache_env)
                 except EnvRunnerError:
                     aborted.set()
                     raise

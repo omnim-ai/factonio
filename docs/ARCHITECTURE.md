@@ -123,8 +123,12 @@ The declarative Stack Packs ([adapters/stacks/](../src/factonio/adapters/stacks/
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
 fallback, validated by `registries.validate_stack_pack` and registered once into `registries.STACK_PACK_REGISTRY`
 as immutable `ports.StackPack` records. [harness/profiles.py](../src/factonio/harness/profiles.py) derives stack profiles, fallback
-hooks, mutation templates, `cache_env` and `regenerable_dirs` from that registry with zero I/O, reaching Foundation
-through `registries` alone so it stays at one efferent component under the Stable Dependencies check.
+hooks, mutation templates, `cache_env`, `slotted_cache_env` and `regenerable_dirs` from that registry with zero I/O,
+reaching Foundation through `registries` alone so it stays at one efferent component under the Stable Dependencies
+check. Each pack declares which of its own `cache_env` names are `slotted_cache_env` (`validate_stack_pack` enforces
+the subset); `harness/runtime.py` gives setup and every hook the lowest free `flock`ed `slot-<n>` (of `CACHE_SLOTS`)
+for exactly the effective slotted names (the matched packs' union minus manifest `null` opt-outs), falling back to an
+unlocked throwaway scratch directory when every slot is busy or unlockable, so no pack-specific key is hard-coded there.
 
 ### Desktop layers
 

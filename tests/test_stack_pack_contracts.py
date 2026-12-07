@@ -68,10 +68,14 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
     def test_bare_python_s_imports_the_packs_with_the_stdlib_parser(self) -> None:
         code = ("import sys, types, importlib; pkg = types.ModuleType('_sp'); pkg.__path__ = [sys.argv[1]]; "
                 "sys.modules['_sp'] = pkg; s = importlib.import_module('_sp.adapters.stacks'); "
-                "print(s._yaml_loader() is s.parse_stack_pack_yaml, len(s.load_builtin_stack_packs()))")
+                "packs = s.load_builtin_stack_packs(); print(s._yaml_loader() is s.parse_stack_pack_yaml, len(packs)); "
+                "print(repr([(p.id, dict(p.cache_env), p.slotted_cache_env) for p in packs]))")
         proc = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(PLUGIN_ROOT / "src" / "factonio")], capture_output=True,
                               text=True, timeout=60, check=False)
-        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "True 11"), proc.stderr)
+        flag, packs = proc.stdout.strip().split("\n")
+        self.assertEqual((proc.returncode, flag), (0, "True 11"), proc.stderr)
+        self.assertEqual(ast.literal_eval(packs), [(p.id, dict(p.cache_env), p.slotted_cache_env)
+                                                   for _, p in STACK_PACK_REGISTRY.items()])
 
     def test_yaml_loader_falls_back_in_order_to_the_stdlib_parser(self) -> None:
         def ruamel_yaml() -> Any:
@@ -103,6 +107,44 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
                          [("lint-jvm", "static_check", "code_health_tools", "checkstyle", "mvn -B checkstyle:check"),
                           ("property-tests-jvm", "property_test", "property_frameworks", "jqwik", "mvn -B test")])
 
+    def test_cache_defaults_and_slotted_cache_env_per_pack(self) -> None:
+        packs = dict(STACK_PACK_REGISTRY.items())
+        self.assertEqual({i: p.slotted_cache_env for i, p in packs.items() if p.slotted_cache_env},
+                         {"js_ts": ("NPM_CONFIG_CACHE",)})
+        self.assertEqual(dict(packs["js_ts"].cache_env), {
+            "NPM_CONFIG_CACHE": "{cache_dir}/npm", "YARN_CACHE_FOLDER": "{cache_dir}/yarn",
+            "PNPM_STORE_DIR": "{cache_dir}/pnpm-store", "BUN_INSTALL_CACHE_DIR": "{cache_dir}/bun",
+            "TURBO_CACHE_DIR": "{cache_dir}/turbo", "NX_CACHE_DIRECTORY": "{cache_dir}/nx",
+            "COREPACK_HOME": "{cache_dir}/corepack"})
+        self.assertEqual(dict(packs["rust"].cache_env), {"CARGO_TARGET_DIR": "{cache_dir}/cargo-target",
+                                                         "SCCACHE_DIR": "{cache_dir}/sccache"})
+        self.assertEqual(dict(packs["jvm"].cache_env), {"GRADLE_USER_HOME": "{cache_dir}/gradle"})
+        self.assertFalse(any("PLAYWRIGHT_BROWSERS_PATH" in p.cache_env or any("MAVEN" in k for k in p.cache_env)
+                             for p in packs.values()))
+        from factonio.foundation.validators import validate_manifest_cache_env
+
+        opt_in = {"PLAYWRIGHT_BROWSERS_PATH": "{cache_dir}/ms-playwright"}  # a manifest may still declare it
+        self.assertEqual(validate_manifest_cache_env(opt_in), opt_in)
+
+    def test_slotted_cache_env_must_be_distinct_names_of_the_packs_own_cache_env(self) -> None:
+        from factonio.foundation.registries import validate_stack_pack
+
+        js = STACK_PACK_REGISTRY.get("js_ts")
+        for bad in (("PIP_CACHE_DIR",), ("NPM_CONFIG_CACHE", "NPM_CONFIG_CACHE"), ["NPM_CONFIG_CACHE"], (1,),
+                    (["NPM_CONFIG_CACHE"],), None, "NPM_CONFIG_CACHE"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "slotted_cache_env must be"):
+                validate_stack_pack(dataclasses.replace(js, slotted_cache_env=bad))
+        both = ("NPM_CONFIG_CACHE", "YARN_CACHE_FOLDER")
+        self.assertEqual(validate_stack_pack(dataclasses.replace(js, slotted_cache_env=both)).slotted_cache_env, both)
+
+    def test_merge_unions_the_matched_packs_slotted_names_minus_null_opt_outs(self) -> None:
+        self.assertEqual(hp.merge_stack_pack_metadata(["rust", "js_ts", "python"], {})["slotted_cache_env"],
+                         ["NPM_CONFIG_CACHE"])
+        self.assertEqual(hp.merge_stack_pack_metadata(["js_ts"], {"cache_env": {"NPM_CONFIG_CACHE": None}})[
+            "slotted_cache_env"], [])
+        self.assertEqual(hp.merge_stack_pack_metadata(["python"], {"cache_env": {
+            "NPM_CONFIG_CACHE": "{cache_dir}/npm"}})["slotted_cache_env"], [])
+
     def test_document_shape_fails_closed(self) -> None:
         good = stacks.parse_stack_pack_yaml((PACK_DIR / "jvm.yaml").read_text(encoding="utf-8"))
         hook = dict(good["default_hooks"][0])
@@ -113,6 +155,10 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
             good | {"cache_env": {"PATH": "{cache_dir}"}}, good | {"cache_env": {"A_DIR": None}},
             good | {"regenerable_dirs": [".factonio"]},
             good | {"optional_hooks": False}, good | {"default_hooks": [hook, hook]}, good | {"id": "Java"},
+            {k: v for k, v in good.items() if k != "slotted_cache_env"}, good | {"slotted_cache_env": None},
+            good | {"slotted_cache_env": "GRADLE_USER_HOME"}, good | {"slotted_cache_env": ["MAVEN_HOME"]},
+            good | {"slotted_cache_env": ["GRADLE_USER_HOME", "GRADLE_USER_HOME"]},
+            good | {"slotted_cache_env": [["GRADLE_USER_HOME"]]},
         ]
         for doc in bad_docs:
             with self.subTest(doc=doc), self.assertRaises(ValueError):
@@ -182,12 +228,13 @@ class TestRegistryDerivedHarnessProfiles(unittest.TestCase):
             "cache_env": {"PIP_CACHE_DIR": "{cache_dir}/mine", "X_HOME": "{cache_dir}"},
             "regenerable_dirs": ["target", "gen/out"]})
         self.assertEqual(merged["cache_env"], {"CARGO_TARGET_DIR": "{cache_dir}/cargo-target",
-                                               "PIP_CACHE_DIR": "{cache_dir}/mine", "UV_CACHE_DIR": "{cache_dir}/uv",
+                                               "SCCACHE_DIR": "{cache_dir}/sccache", "PIP_CACHE_DIR": "{cache_dir}/mine", "UV_CACHE_DIR": "{cache_dir}/uv",
                                                "MYPY_CACHE_DIR": "{cache_dir}/mypy", "RUFF_CACHE_DIR": "{cache_dir}/ruff",
                                                "X_HOME": "{cache_dir}"})
         self.assertEqual(merged["regenerable_dirs"], sorted({*STACK_PACK_REGISTRY.get("python").regenerable_dirs,
                                                              "target", "gen/out"}))
-        self.assertEqual(hp.merge_stack_pack_metadata([], None), {"cache_env": {}, "regenerable_dirs": []})
+        self.assertEqual(hp.merge_stack_pack_metadata([], None), {"cache_env": {}, "slotted_cache_env": [],
+                                                                  "regenerable_dirs": []})
         for bad in ({"cache_env": None}, {"regenerable_dirs": None}, {"cache_env": {"GIT_DIR": "{cache_dir}"}},
                     {"regenerable_dirs": ["../x"]}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -226,7 +273,7 @@ class TestRegistryDerivedHarnessProfiles(unittest.TestCase):
 
         phases = {k: ["true"] for k in hs.PHASE_KEYS}
         v3 = {"schema_version": 3, "phases": phases, "feature_map": [{"id": "a", "paths": ["x"]}], "stack": ["rust"],
-              "cache_env": {"CARGO_TARGET_DIR": None, "UNSET_DIR": None}}
+              "cache_env": {"CARGO_TARGET_DIR": None, "SCCACHE_DIR": None, "UNSET_DIR": None}}
         self.assertEqual(hs.validate_manifest(v3), [])
         for value in (0, False, [], {}, 1.5, "{cache_dir}/.."):
             with self.subTest(value=value):
@@ -234,7 +281,8 @@ class TestRegistryDerivedHarnessProfiles(unittest.TestCase):
         self.assertEqual(hr.effective_stack_metadata(v3)["cache_env"], {})
         self.assertIn("CARGO_TARGET_DIR", hr.effective_stack_metadata({**v3, "cache_env": {}})["cache_env"])
         v2 = {**v3, "schema_version": 2}
-        self.assertEqual(hr.effective_stack_metadata(v2), {"cache_env": {}, "regenerable_dirs": []})
+        self.assertEqual(hr.effective_stack_metadata(v2), {"cache_env": {}, "slotted_cache_env": [],
+                                                           "regenerable_dirs": []})
 
 
 class TestStackPackRegistry(unittest.TestCase):

@@ -133,8 +133,9 @@ def _validate_stack_hook(hook: Any, pack_id: str) -> None:
 def validate_stack_pack(pack: Any) -> StackPack:
     """``pack`` unchanged when it is a well-formed `StackPack`, else ``ValueError``: a `STACK_PACK_ID_RE` id, a
     single-line label, unique token / manifest-name tuples, `default_hooks` exactly on ``optional_hooks`` stacks
-    (unique names, known kinds and capability categories, always optional), a safe ``cache_env``, valid
-    ``regenerable_dirs`` and an optional single-line ``mutation_template``."""
+    (unique names, known kinds and capability categories, always optional), a safe ``cache_env``, a
+    ``slotted_cache_env`` tuple of distinct ``cache_env`` names, valid ``regenerable_dirs`` and an optional
+    single-line ``mutation_template``."""
     _require(isinstance(pack, StackPack), "stack pack must be a StackPack")
     _require(isinstance(pack.id, str) and STACK_PACK_ID_RE.fullmatch(pack.id) is not None,
              f"stack pack id must match {STACK_PACK_ID_RE.pattern}")
@@ -149,6 +150,10 @@ def validate_stack_pack(pack: Any) -> StackPack:
     _require(pack.optional_hooks is (len(hooks) > 0),
              f"stack pack {pack.id!r} declares default_hooks exactly when optional_hooks is true")
     validate_cache_env(pack.cache_env, f"stack pack {pack.id!r} cache_env")
+    slotted = pack.slotted_cache_env
+    _require(isinstance(slotted, tuple) and all(isinstance(k, str) and k in pack.cache_env for k in slotted)
+             and len(set(slotted)) == len(slotted),
+             f"stack pack {pack.id!r} slotted_cache_env must be a tuple of distinct cache_env names")
     _require(isinstance(pack.regenerable_dirs, tuple), f"stack pack {pack.id!r} regenerable_dirs must be a tuple")
     validate_regenerable_dirs(list(pack.regenerable_dirs), f"stack pack {pack.id!r} regenerable_dirs")
     _require(pack.mutation_template is None or _is_line(pack.mutation_template),
@@ -157,18 +162,22 @@ def validate_stack_pack(pack: Any) -> StackPack:
 
 
 def merge_stack_pack_metadata(stack_ids: Iterable[str], manifest: Optional[Mapping[str, Any]]) -> dict[str, Any]:
-    """Effective ``{cache_env, regenerable_dirs}`` of the registered packs ``stack_ids`` plus a Harness ``manifest``.
+    """Effective ``{cache_env, slotted_cache_env, regenerable_dirs}`` of the registered packs ``stack_ids`` plus a
+    Harness ``manifest``.
 
     Pack ``cache_env`` defaults merge in stack order (the first pack declaring a name wins) and every manifest
-    ``cache_env`` entry overrides them (a ``null`` entry drops that name); ``regenerable_dirs`` is the sorted union
-    of the manifest's and the packs'.
+    ``cache_env`` entry overrides them (a ``null`` entry drops that name); ``slotted_cache_env`` is the sorted union
+    of the packs' slotted names still in the merged ``cache_env``; ``regenerable_dirs`` is the sorted union of the
+    manifest's and the packs'.
     A manifest key that is present is validated even when ``null``; an unregistered stack id raises."""
     manifest = manifest or {}
     cache_env: dict[str, str] = {}
+    slotted: set[str] = set()
     dirs: set[str] = set()
     for pack in (STACK_PACK_REGISTRY.get(s) for s in dict.fromkeys(stack_ids)):
         for key, template in pack.cache_env.items():
             cache_env.setdefault(key, template)
+        slotted.update(pack.slotted_cache_env)
         dirs.update(pack.regenerable_dirs)
     if "cache_env" in manifest:
         for key, value in validate_manifest_cache_env(manifest["cache_env"]).items():
@@ -178,7 +187,8 @@ def merge_stack_pack_metadata(stack_ids: Iterable[str], manifest: Optional[Mappi
                 cache_env[key] = value
     if "regenerable_dirs" in manifest:
         dirs.update(validate_regenerable_dirs(manifest["regenerable_dirs"]))
-    return {"cache_env": cache_env, "regenerable_dirs": sorted(dirs)}
+    return {"cache_env": cache_env, "slotted_cache_env": sorted(slotted & cache_env.keys()),
+            "regenerable_dirs": sorted(dirs)}
 
 
 def manifest_cache_env_opt_outs(manifest: Optional[Mapping[str, Any]]) -> frozenset[str]:

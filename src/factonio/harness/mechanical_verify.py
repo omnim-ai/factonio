@@ -568,8 +568,9 @@ def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -
 
 
 def _setup_plan(info: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """``{steps, timeout, cache_env, legacy}`` of the setup of a valid manifest (a v2 ``setup_command`` as one
-    ``legacy`` root step, or the v3 ``setup_steps`` under their effective ``cache_env``), else ``None``
+    """``{steps, timeout, cache_env, slotted_cache_env, cache_env_opt_outs, legacy}`` of the setup of a valid
+    manifest (a v2 ``setup_command`` as one ``legacy`` root step, or the v3 ``setup_steps`` under their effective
+    ``cache_env``), else ``None``
     (zero-install; an invalid manifest is left to fail `check_harness`)."""
     if not _valid_manifest(info):
         return None
@@ -648,7 +649,7 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
     index_before = setup_index_listing(work)
     res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
                           runner_session=runner_session, cache_root=cache_root,
-                          cache_env_opt_outs=plan["cache_env_opt_outs"])
+                          cache_env_opt_outs=plan["cache_env_opt_outs"], slotted_cache_env=plan["slotted_cache_env"])
     setup = normalize_setup_receipt(res)
     raw = [str(res.get("stdout") or ""), str(res.get("stderr") or "")]
     if not setup["ok"] and res["error"]:
@@ -794,7 +795,8 @@ def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Op
     loosening of the clone as it stands against the pinned base and ``sha`` (read-only). The root's fixed fallback
     warning lands once in ``warnings`` (nested consumers share the root, so add none)."""
     try:
-        with cache_root_scope(work, effective_stack_metadata(manifest)["cache_env"], progress[1]) as (
+        effective = effective_stack_metadata(manifest)
+        with cache_root_scope(work, effective["cache_env"], progress[1], slotted=effective["slotted_cache_env"]) as (
                 cache_root, cache_warnings), open_runner_session(work, manifest) as session:
             result["warnings"].extend(cache_warnings)
             return _checks_in_session(work, sha, refs, plan, result, public, progress, session, cache_root)

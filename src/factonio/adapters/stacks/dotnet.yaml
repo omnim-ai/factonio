@@ -22,5 +22,6 @@ default_hooks:
     optional: true
 cache_env:
   NUGET_PACKAGES: "{cache_dir}/nuget"
+slotted_cache_env: []
 regenerable_dirs: ["bin", "obj"]
 mutation_template: "dotnet stryker"

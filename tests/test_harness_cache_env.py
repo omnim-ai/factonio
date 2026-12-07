@@ -126,9 +126,9 @@ class TestPersistentCacheRoot(unittest.TestCase):
         }
         real_root = hr.persistent_cache_root
 
-        def foreign_root(key: str, cache_env: Any = None) -> tuple[str, Optional[str]]:  # only the root check
-            with mock.patch.object(hr.os, "getuid", return_value=os.getuid() + 1):  # sees another uid
-                return real_root(key, cache_env)
+        def foreign_root(key: str, cache_env: Any = None, slotted: Any = None) -> tuple[str, Optional[str]]:
+            with mock.patch.object(hr.os, "getuid", return_value=os.getuid() + 1):  # only the root sees another uid
+                return real_root(key, cache_env, slotted)
 
         for label, (plant, foreign) in cases.items():
             with self.subTest(label), isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
@@ -381,6 +381,121 @@ class TestNpmCacheSlots(unittest.TestCase):
             self.assertFalse(Path(npm).is_relative_to(real), npm)
             self.assertFalse(os.path.lexists(npm), "the throwaway npm cache must be removed")
             self.assertEqual(go, os.path.join(real, "go"))
+
+
+    def test_setup_holds_its_own_slot_exactly_like_a_hook(self) -> None:
+        """A setup step runs holding its ``slot-<n>`` lock, so a concurrent hook (or setup) takes another slot."""
+        with isolated_hermes_home() as home, hr.open_runner_session(home) as host:
+            out = home / "seen"
+            record = (f"import fcntl, os, pathlib\nn = pathlib.Path(os.environ['NPM_CONFIG_CACHE'])\nstate = 'shared'\n"
+                      "if n.name.startswith('slot-'):\n"
+                      "    fd = os.open(n.parent.parent / (n.name + '.lock'), os.O_RDWR)\n"
+                      "    try:\n        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n        state = 'free'\n"
+                      "    except BlockingIOError:\n        state = 'held'\n"
+                      f"open({str(out)!r}, 'w').write(f\"{{n}}|{{os.environ['GOCACHE']}}|{{state}}\")")
+
+            def setup(**kw: Any) -> list[str]:
+                res = hr.run_setup_steps(home, [{"cwd": ".", "argv": _py(record)}], 30, cache_env=self.CACHE_ENV,
+                                         runner_session=host, approval_key="repo:acme", **kw)
+                self.assertTrue(res["ok"], res)
+                return out.read_text().split("|")
+
+            root = Path(hr.persistent_cache_root("repo:acme")[0])
+            real = os.path.realpath(root)
+            self.assertEqual(setup(), [os.path.join(real, "npm", "slot-0"), os.path.join(real, "go"), "held"])
+            fd = self._hold(root, 0)  # an overlapping hook holds slot-0
+            try:
+                self.assertEqual(setup(), [os.path.join(real, "npm", "slot-1"), os.path.join(real, "go"), "held"])
+                with mock.patch.object(hr, "CACHE_SLOTS", 1):
+                    busy = setup()
+            finally:
+                os.close(fd)
+            self.assertEqual(busy[1:], [os.path.join(real, "go"), "shared"])
+            self.assertFalse(Path(busy[0]).is_relative_to(real), busy)
+            self.assertFalse(os.path.lexists(busy[0]), "the throwaway npm cache must be removed")
+            self.assertEqual(setup(slotted_cache_env=()), [os.path.join(real, "npm"), os.path.join(real, "go"),
+                                                           "shared"])
+
+    def test_slotted_keys_come_from_the_stack_pack_registry_or_the_callers_effective_set(self) -> None:
+        from factonio.foundation.registries import STACK_PACK_REGISTRY
+
+        union = frozenset(k for _, p in STACK_PACK_REGISTRY.items() for k in p.slotted_cache_env)
+        self.assertEqual(hr.PARALLEL_UNSAFE_CACHE_ENV_KEYS, union)
+        self.assertEqual(union, frozenset({"NPM_CONFIG_CACHE"}))
+        self.assertEqual(hr.parallel_unsafe_cache_env_keys(), union)
+        with self.assertRaises(AttributeError):
+            hr.NOT_A_RUNTIME_CONSTANT  # noqa: B018 - module __getattr__ serves only the legacy constant
+        env = {"NPM_CONFIG_CACHE": "{cache_dir}/npm", "X_DIR": "{cache_dir}/x"}
+        slots = [f"npm/slot-{n}" for n in range(hr.CACHE_SLOTS)]
+        self.assertEqual(hr._cache_env_check_paths(env), ["npm", "x", *slots])
+        self.assertEqual(hr._cache_env_check_paths(env, ()), ["npm", "x"])
+        self.assertEqual(hr._cache_env_check_paths(env, {"X_DIR"}), ["npm", "x",
+                                                                    *(f"x/slot-{n}" for n in range(hr.CACHE_SLOTS))])
+
+
+class TestStackCacheDefaults(unittest.TestCase):
+    """The ``js_ts`` / ``rust`` Stack Pack cache defaults resolve below ``{cache_dir}`` in real setup, hook and
+    read-only probe children; only the pack's ``slotted_cache_env`` gets a ``slot-<n>``; ``null`` opts out."""
+
+    KEYS = ("NPM_CONFIG_CACHE", "TURBO_CACHE_DIR", "NX_CACHE_DIRECTORY", "COREPACK_HOME", "SCCACHE_DIR",
+            "CARGO_TARGET_DIR", "PLAYWRIGHT_BROWSERS_PATH")
+
+    def _runs(self, cache_env: dict[str, Any]) -> tuple[Path, list[tuple[str, dict[str, Optional[str]]]]]:
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            out = home / "env.jsonl"
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+
+            def dump(where: str) -> list[str]:
+                return _py(f"import json, os; open({str(out)!r}, 'a').write(json.dumps([{where!r}, "
+                           f"{{k: os.environ.get(k) for k in {self.KEYS!r}}}]) + '\\n')")
+
+            data["hooks"] = [{"name": "env", "kind": "custom", "optional": False, "command": dump("hook")}]
+            data["feature_map"][2].update(read_only=True, commands=[shlex.join(dump("probe"))])
+            data["setup_steps"] = [{"cwd": ".", "argv": dump("setup")}]
+            _save(repo, {**data, "stack": ["node", "rust"], "cache_env": cache_env})
+            _commit_all(repo, "node + rust caches")
+            approve_test_repo(repo)
+            chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
+            self.assertTrue(chk["ok"], chk["errors"])
+            root = Path(os.path.realpath(hr.cache_root_path(home, ha.resolve_approval_key(repo))))
+            return root, [(where, env) for where, env in map(json.loads, out.read_text().splitlines())]
+
+    def test_new_defaults_resolve_below_cache_dir_and_only_npm_is_slotted(self) -> None:
+        root, seen = self._runs({})
+        self.assertEqual(sorted(w for w, _ in seen), ["hook", "probe", "probe", "setup"])
+        for where, env in seen:
+            with self.subTest(where):
+                for key, sub in (("TURBO_CACHE_DIR", "turbo"), ("NX_CACHE_DIRECTORY", "nx"),
+                                 ("COREPACK_HOME", "corepack"), ("SCCACHE_DIR", "sccache"),
+                                 ("CARGO_TARGET_DIR", "cargo-target")):
+                    self.assertEqual(env[key], str(root / sub))
+                self.assertIsNone(env["PLAYWRIGHT_BROWSERS_PATH"])  # opt-in only, never a default
+                npm = str(root / "npm" / "slot-0") if where != "probe" else str(root / "npm")
+                self.assertEqual(env["NPM_CONFIG_CACHE"], npm)
+
+    def test_null_opts_out_of_each_new_default_and_of_the_npm_slot(self) -> None:
+        opt_outs = dict.fromkeys(("TURBO_CACHE_DIR", "NX_CACHE_DIRECTORY", "COREPACK_HOME", "SCCACHE_DIR",
+                                  "NPM_CONFIG_CACHE"))
+        _, seen = self._runs(opt_outs)
+        for where, env in seen:
+            with self.subTest(where):
+                self.assertEqual({k: env[k] for k in opt_outs}, opt_outs)
+                self.assertTrue(env["CARGO_TARGET_DIR"])
+
+    def test_effective_slotted_set_is_the_matched_packs_minus_null_opt_outs(self) -> None:
+        v3 = {"schema_version": 3, "stack": ["node", "rust"]}
+        self.assertEqual(hr.effective_stack_metadata(v3)["slotted_cache_env"], ["NPM_CONFIG_CACHE"])
+        self.assertEqual(hr.snapshot_cache_env(v3)["slotted_cache_env"], ["NPM_CONFIG_CACHE"])
+        off = {**v3, "cache_env": {"NPM_CONFIG_CACHE": None}}
+        self.assertEqual(hr.snapshot_cache_env(off)["slotted_cache_env"], [])
+        mine = {**v3, "cache_env": {"NPM_CONFIG_CACHE": "{cache_dir}/mine"}}  # an override stays slotted
+        self.assertEqual(hr.snapshot_cache_env(mine)["slotted_cache_env"], ["NPM_CONFIG_CACHE"])
+        py = {"schema_version": 3, "stack": ["python"], "cache_env": {"NPM_CONFIG_CACHE": "{cache_dir}/npm"}}
+        self.assertEqual(hr.snapshot_cache_env(py)["slotted_cache_env"], [])  # no matched pack slots it
+        self.assertEqual(hr.snapshot_cache_env({**v3, "schema_version": 2})["slotted_cache_env"], [])
 
 
 class TestCacheRootFailsClosed(unittest.TestCase):
