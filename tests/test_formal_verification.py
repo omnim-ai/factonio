@@ -783,6 +783,15 @@ class TestEarnedFastPath(unittest.TestCase):
             self.assertEqual(fv.high_risk_categories(path), cats, path)
         for path in visual:
             self.assertEqual(fv.high_risk_categories(path), ["ui_visual"], path)
+        jvm = ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+               "gradle.lockfile", "app/build.gradle.kts", "core/pom.xml", "app/gradle.lockfile",
+               "gradle/libs.versions.toml", "gradle/wrapper/gradle-wrapper.properties"]
+        for path in jvm:
+            self.assertEqual(fv.high_risk_categories(path), ["dependencies_workflows"], path)
+            res = fv.evaluate_verification_fast_path(**_eligible(changed_files=[path], pure_core_globs=["**"]))
+            self.assertEqual((res["diff_mode"], res["high_risk_files"]), ("full", [{"file": path, "categories": ["dependencies_workflows"]}]), path)
+        for path in ("src/main/kotlin/Build.kt", "docs/gradle.md"):
+            self.assertEqual(fv.high_risk_categories(path), [], path)
         self.assertTrue(fv.glob_match("a/b/c.py", "**/*.py"))
         self.assertTrue(fv.glob_match("c.py", "**/*.py"))
         self.assertFalse(fv.glob_match("a/c.py", "*.py"))
