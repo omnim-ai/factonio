@@ -552,8 +552,12 @@ GRADLE_CATALOG = "gradle/libs.versions.toml"
 
 def _whole_text(root: Path, rel: str) -> str:
     """``rel``'s text when it fits `CAPABILITY_TEXT_BYTES`; a missing, unreadable or oversized file reads empty."""
-    text = read_text(root / rel, CAPABILITY_TEXT_BYTES + 1)
-    return "" if len(text.encode("utf-8", "surrogatepass")) > CAPABILITY_TEXT_BYTES else text
+    try:
+        with (root / rel).open("rb") as fh:
+            data = fh.read(CAPABILITY_TEXT_BYTES + 1)
+    except OSError:
+        return ""
+    return "" if len(data) > CAPABILITY_TEXT_BYTES else data.decode("utf-8", errors="replace")
 
 
 def optional_stack_capability_manifests(root: Path, file_set: set[str]) -> dict[str, Any]:

@@ -889,6 +889,19 @@ class TestGradleKotlinJvm(unittest.TestCase):
         self.assertEqual([e["command"] for e in small["capabilities"]["code_health_tools"] if e["name"] == "detekt"],
                          ["detekt --report sarif:build/reports/detekt/detekt.sarif"])
 
+    def test_catalog_byte_cap_counts_raw_bytes_not_decoded_replacements(self) -> None:
+        from factonio.harness.detect import CAPABILITY_TEXT_BYTES
+
+        head = b"detekt = 1\n"
+        files = {"build.gradle": "", "gradlew": "#!/bin/sh\n"}
+        for size, detected in ((CAPABILITY_TEXT_BYTES, True), (CAPABILITY_TEXT_BYTES + 1, False)):
+            with self.subTest(size=size), isolated_hermes_home() as home:
+                repo = _repo(home, "invalid-utf8", files, git=False)
+                (repo / "gradle").mkdir()
+                (repo / "gradle/libs.versions.toml").write_bytes(head + b"\xff" * (size - len(head)))
+                names = [e["name"] for e in _profile(repo)["capabilities"]["code_health_tools"]]
+                self.assertEqual("detekt" in names, detected)
+
 
 if __name__ == "__main__":
     unittest.main()
