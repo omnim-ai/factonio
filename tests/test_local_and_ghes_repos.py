@@ -1267,6 +1267,49 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 self.assertEqual((path / "x.txt").read_text(encoding="utf-8"), kept)
                 self.assertEqual(self._branch(repo), sha)
 
+    def test_many_recreatable_checkouts_release_unless_one_hides_an_edit(self):
+        """Every raw-vs-blob mismatch is re-checked against checkout bytes (more than one batch of 300 CRLF files):
+        a clean checkout releases, one edit hidden from `git status` anywhere in it holds."""
+        names = [f"f{i:03}.txt" for i in range(300)]
+
+        def stat_cache_edit(path: Path, name: str) -> bytes:  # same size, restored mtime, stat cache trusted
+            _git(path, "config", "core.trustctime", "false")
+            _git(path, "config", "core.checkStat", "minimal")
+            f = path / name
+            st = f.stat()
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns - 5_000_000_000))
+            _git(path, "update-index", "--refresh")
+            st = f.stat()
+            f.write_bytes(f"EDIT\r\n{name}\r\n".encode())
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return f.read_bytes()
+
+        for label, edited in [("clean", None), ("first batch edit", names[0]), ("last batch edit", names[-1])]:
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, _ = self._fixture(home)
+                with _git_env():
+                    _commit(path, {".gitattributes": "*.txt text eol=crlf\n",
+                                   **{n: f"line\n{n}\n" for n in names}}, "crlf")
+                    for n in names:
+                        (path / n).unlink()
+                    _git(path, "checkout", "--", ".")
+                    self.assertEqual((path / names[0]).read_bytes(), b"line\r\nf000.txt\r\n")
+                    kept = stat_cache_edit(path, edited) if edited else None
+                    self.assertEqual(_git(path, "status", "--porcelain"), "")
+                    sha = _git(path, "rev-parse", "HEAD").strip()
+                    seed_local_verification("local/app", "feat/x", sha, "main")
+                out = self._land(sha)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                if kept is None:
+                    self.assertEqual(out["error"], None)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(self._branch(repo), "")
+                    continue
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                self.assertEqual((path / str(edited)).read_bytes(), kept)
+                self.assertEqual(self._branch(repo), sha)
+
     def test_files_appearing_after_the_first_scan_hold_the_worktree(self):
         from factonio.repos import worktrees
 

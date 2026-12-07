@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo, list_repos
-from ..foundation.git_cli import git_err, parse_status_z, run_git_ro
+from ..foundation.git_cli import git_err, parse_status_z, run_git, run_git_ro
 from ..foundation.ports import CloseChangeReq
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..foundation.validators import normalize_repo
@@ -1030,7 +1030,7 @@ def _fallback_refusal(
 # --- Local-forge landing: release the landed branch's managed Build worktree, then delete the branch ---------------
 
 _MANAGED_WORKTREE_RE = re.compile(r"\At_[0-9a-f]+\Z")
-_MAX_RAW_MISMATCHES = 64  # raw-vs-blob mismatches re-checked through `git cat-file --filters`; more holds
+_CHECKOUT_BATCH = 256  # raw-vs-blob mismatches re-checked per `git checkout-index` run
 
 
 def _release_hold_reason(
@@ -1089,11 +1089,23 @@ def _tracked_bytes(path: Path, mode: str) -> Optional[bytes]:
         return None
 
 
-def _differs_from_checkout(path: Path, name: str, mode: str, oid: str) -> bool:
-    """Whether ``name``'s raw bytes differ from what checking out blob ``oid`` writes (smudge, eol, ident applied)."""
-    out = run_git_ro(["cat-file", "--filters", f"--path={name}", oid], cwd=path, text=False, capture_errors=True,
-                     timeout=120)
-    return out.returncode != 0 or out.stdout != _tracked_bytes(path / name, mode)
+def _differs_from_checkout(path: Path, suspects: Sequence[tuple[str, str]]) -> bool:
+    """Whether any ``(name, mode)`` file's raw bytes differ from what checking out its index entry writes (smudge,
+    eol, ident applied). The checkout goes to a throwaway directory, never the worktree; any git error differs."""
+    with _facade.tempfile.TemporaryDirectory(prefix="factonio-checkout-") as tmp:
+        out = run_git(["--no-optional-locks", "checkout-index", f"--prefix={tmp}{os.sep}", "-z", "--stdin"], cwd=path,
+                      input_text=b"".join(os.fsencode(name) + b"\0" for name, _ in suspects), text=False,
+                      capture_errors=True, timeout=120)
+        if out.returncode != 0:
+            return True
+        for name, mode in suspects:
+            data = _tracked_bytes(path / name, mode)
+            try:
+                if data is None or data != (Path(tmp) / name).read_bytes():
+                    return True
+            except OSError:
+                return True
+    return False
 
 
 def _raw_tracked_drift(path: Path) -> bool:
@@ -1102,14 +1114,14 @@ def _raw_tracked_drift(path: Path) -> bool:
     `git status` and `git worktree remove` trust cached stat data (``core.trustctime``/``core.checkStat`` config, or a
     same-size rewrite with restored mtime inside the cached ctime's second) and compare through clean filters, so
     they can miss a real edit. This trusts neither: every tracked file is hashed raw and compared with its index blob,
-    and only a mismatch is re-checked against the blob's checkout bytes. Fails closed on any git error, unmerged
-    entry, changed file type, or more than ``_MAX_RAW_MISMATCHES`` mismatches."""
+    and every mismatch is re-checked against its checkout bytes in batches of ``_CHECKOUT_BATCH``, stopping at the
+    first real difference. Fails closed on any git error, unmerged entry, changed file type or changed symlink."""
     fmt = run_git_ro(["rev-parse", "--show-object-format"], cwd=path, capture_errors=True)
     listing = run_git_ro(["ls-files", "--stage", "-z"], cwd=path, text=False, capture_errors=True, timeout=120)
     algo = fmt.stdout.strip()
     if fmt.returncode or listing.returncode or algo not in ("sha1", "sha256"):
         return True
-    suspects: list[tuple[str, str, str]] = []
+    suspects: list[tuple[str, str]] = []
     for entry in filter(None, listing.stdout.split(b"\0")):
         meta, _, raw_name = entry.partition(b"\t")
         mode, oid, stage = meta.decode("ascii").split(" ")
@@ -1120,10 +1132,14 @@ def _raw_tracked_drift(path: Path) -> bool:
         if stage != "0" or data is None:
             return True
         if hashlib.new(algo, b"blob %d\0" % len(data) + data).hexdigest() != oid:
-            if mode == "120000" or len(suspects) >= _MAX_RAW_MISMATCHES:
+            if mode == "120000":
                 return True
-            suspects.append((name, mode, oid))
-    return any(_differs_from_checkout(path, *suspect) for suspect in suspects)
+            suspects.append((name, mode))
+            if len(suspects) == _CHECKOUT_BATCH:
+                if _differs_from_checkout(path, suspects):
+                    return True
+                suspects = []
+    return bool(suspects) and _differs_from_checkout(path, suspects)
 
 
 def _release_clean(path: Path) -> bool:
