@@ -521,6 +521,7 @@ class _CloneCase(unittest.TestCase):
         patcher = mock.patch.object(tempfile, "tempdir", str(self.tmp))
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.work = self.home / "plugin-data" / "factonio" / "work"
 
     def tearDown(self) -> None:
         self._home_cm.__exit__(None, None, None)
@@ -539,10 +540,13 @@ class _CloneCase(unittest.TestCase):
         self.assertEqual(_git_state(owner), git_before, "zero writes to the registered checkout's .git/")
         self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")))
         self.assertEqual(list(self.tmp.iterdir()), [], "no leftover temp clone directory")
+        self.assertEqual(sorted(self.work.iterdir()), [], "no leftover run directory or owner lock")
+        self.assertEqual(res["checkout_root"], "work")
         self.assertNotIn("prunable", _worktrees(repo))
         public = json.dumps([res["public_errors"], res["gate_loosening"]["findings"], res["formal_spec"]["errors"]])
         self.assertNotIn("factonio-mechanical-verify-wt-", public)
         self.assertNotIn(str(self.tmp), public)
+        self.assertNotIn(str(self.work), public)
         return res
 
     def _assert_pass(self, res: dict[str, Any], setup: str = "pass") -> None:
@@ -803,6 +807,201 @@ class TestIssue237PrivateCheckoutHardening(_CloneCase):
         self.assertEqual((res["red_proven"], res["worktree_removed"]), (False, True))
         self.assertEqual(res["errors"], ["the command already passes at the base: the test does not prove the change"])
         self.assertEqual(list(self.tmp.iterdir()), [])
+        self.assertEqual((res["checkout_root"], res["warnings"], sorted(self.work.iterdir())), ("work", [], []))
+
+
+_RUN_FACTS = ("import json, os, sys; wt = os.getcwd(); run = os.path.dirname(wt); "
+              "json.dump({'wt': wt, 'mode': os.stat(run).st_mode & 0o777, 'dev': os.stat(wt).st_dev}, "
+              "open(sys.argv[1], 'w'))")
+
+
+class TestSameFsWorkRoot(_CloneCase):
+    """Mechanical Verification and prove-red check out under the same-FS `<P>/work/` root (owner-locked `0700` run
+    dirs, removed on every exit, stale ones swept by lock liveness), fall back to system temp with exactly one warning
+    when that root is unusable, and never leak a work-root spelling."""
+
+    def _facts_repo(self, label: str) -> tuple[Path, str, Path]:
+        marker = self.home / f"{label}.json"
+        repo, head = _setup_repo(self.home / label, setup_command=[PY, "-c", _RUN_FACTS, str(marker)])
+        return repo, head, marker
+
+    def test_mv_checkout_lives_in_a_private_run_dir_on_the_cache_filesystem(self):
+        from factonio.harness.work_root import WORK_ROOT_WARNING
+
+        repo, head, marker = self._facts_repo("same-fs")
+        res = self._phase(repo, head)
+        self._assert_pass(res)
+        facts = json.loads(marker.read_text(encoding="utf-8"))
+        run = Path(facts["wt"]).parent
+        self.assertEqual(run.parent, Path(os.path.realpath(self.work)))
+        self.assertTrue(run.name.startswith(f"mv-{os.getpid()}-"), run.name)
+        self.assertEqual((facts["mode"], stat.S_IMODE(self.work.lstat().st_mode)), (0o700, 0o700))
+        self.assertEqual(facts["dev"], os.stat(self.home / "plugin-data" / "factonio").st_dev)
+        self.assertEqual(self.work.lstat().st_uid, os.getuid())
+        self.assertNotIn(WORK_ROOT_WARNING, res["warnings"])
+
+    def _unusable_cases(self) -> dict[str, Any]:
+        outside = self.home / "outside"
+
+        def symlinked_work() -> None:
+            outside.mkdir(mode=0o700)
+            self.work.parent.mkdir(parents=True)
+            self.work.symlink_to(outside, target_is_directory=True)
+
+        def symlinked_p() -> None:
+            outside.mkdir(mode=0o700)
+            self.work.parent.parent.mkdir(parents=True)
+            self.work.parent.symlink_to(outside, target_is_directory=True)
+
+        def file_work() -> None:
+            self.work.parent.mkdir(parents=True)
+            self.work.write_text("not a directory", encoding="utf-8")
+
+        def mode(bits: int) -> Any:
+            def make() -> None:
+                self.work.mkdir(parents=True)
+                self.work.chmod(bits)
+            return make
+
+        return {"symlinked work/": symlinked_work, "symlinked <P>": symlinked_p, "work/ is a file": file_work,
+                "group bits": mode(0o750), "other bits": mode(0o701), "unwritable 0500": mode(0o500)}
+
+    @_no_root
+    def test_unusable_work_root_falls_back_to_system_temp_with_one_warning(self):
+        from factonio.harness import work_root
+        from factonio.harness.mechanical_checks import remove_temp_dir
+
+        for label, make in self._unusable_cases().items():
+            with self.subTest(label):
+                shutil.rmtree(self.home / "plugin-data", ignore_errors=True)
+                shutil.rmtree(self.home / "outside", ignore_errors=True)
+                make()
+                before = sorted(p.name for p in (self.home / "outside").iterdir()) if label.startswith("sym") else []
+                run = work_root.private_run_dir("mv", remove_temp_dir)
+                try:
+                    self.assertEqual((run.root_kind, run.owner_lock_fd, run.path.parent), ("temp_fallback", None,
+                                                                                            self.tmp))
+                finally:
+                    self.assertTrue(work_root.release_run_dir(run, remove_temp_dir))
+                if label.startswith("sym"):  # nothing created through the symlink
+                    self.assertEqual(sorted(p.name for p in (self.home / "outside").iterdir()), before)
+                self.assertEqual(list(self.tmp.iterdir()), [])
+        shutil.rmtree(self.home / "plugin-data", ignore_errors=True)
+        self.work.mkdir(parents=True, mode=0o700)
+        with mock.patch.object(work_root.os, "getuid", return_value=os.getuid() + 1):  # a foreign-owned root
+            run = work_root.private_run_dir("mv", remove_temp_dir)
+        self.assertEqual(run.root_kind, "temp_fallback")
+        self.assertTrue(work_root.release_run_dir(run, remove_temp_dir))
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_mv_and_prove_red_fallback_still_pass_with_exactly_one_warning(self):
+        from factonio.harness import prove_red_before_green, run_mechanical_verify_local
+        from factonio.harness.work_root import WORK_ROOT_WARNING
+
+        outside = self.home / "outside"
+        outside.mkdir(mode=0o700)
+        self.work.parent.mkdir(parents=True)
+        self.work.symlink_to(outside, target_is_directory=True)
+        repo, head = _setup_repo(self.home / "fallback")
+        res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+        self.assertEqual((res["mechanical_checks"]["status"], res["checkout_root"]), ("pass", "temp_fallback"))
+        self.assertEqual(res["warnings"].count(WORK_ROOT_WARNING), 1, res["warnings"])
+        _git(repo, "checkout", "-q", "feat")
+        red = prove_red_before_green(str(repo), base_ref="main", command=_py("import pathlib, sys; "
+                                                                             "sys.exit(0 if pathlib.Path('svc/core.py')"
+                                                                             ".read_text() == 'X = 1\\n' else 1)"))
+        self.assertEqual((red["red_proven"], red["checkout_root"], red["warnings"]),
+                         (True, "temp_fallback", [WORK_ROOT_WARNING]), red["errors"])
+        self.assertEqual((list(outside.iterdir()), list(self.tmp.iterdir())), ([], []))
+
+    def test_stale_run_dirs_are_swept_by_lock_liveness_and_live_ones_are_kept(self):
+        import fcntl
+
+        from factonio.harness import work_root
+        from factonio.harness.mechanical_checks import remove_temp_dir
+
+        self.work.mkdir(parents=True, mode=0o700)
+        victim = self.home / "victim"
+        victim.mkdir()
+        (victim / "keep.txt").write_text("keep", encoding="utf-8")
+        stale = self.work / f"mv-{os.getpid()}-stale"  # a live PID, yet its lock is free: swept
+        (stale / "wt").mkdir(parents=True)
+        (stale / "wt" / "escape").symlink_to(victim, target_is_directory=True)
+        (stale / "wt").chmod(0o500)
+        (self.work / f"{stale.name}.lock").write_text("", encoding="utf-8")
+        orphan_lock = self.work / "prove-1-orphan.lock"  # a crash between lock and mkdir
+        orphan_lock.write_text("", encoding="utf-8")
+        live = self.work / "mv-1-live"
+        live.mkdir()
+        held = os.open(self.work / "mv-1-live.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        decoys = {"notes.txt": "x", "Mixed-1-a.lock": "x"}
+        for name, text in decoys.items():
+            (self.work / name).write_text(text, encoding="utf-8")
+        (self.work / "mv-2-link.lock").symlink_to(victim / "keep.txt")
+        (self.work / "mv-2-link").symlink_to(victim, target_is_directory=True)
+
+        run = work_root.private_run_dir("mv", remove_temp_dir)
+        try:
+            names = {p.name for p in self.work.iterdir()}
+            self.assertNotIn(stale.name, names)
+            self.assertNotIn(f"{stale.name}.lock", names)
+            self.assertNotIn(orphan_lock.name, names)
+            self.assertTrue({"mv-1-live", "mv-1-live.lock", "mv-2-link", "mv-2-link.lock", *decoys} <= names, names)
+            self.assertEqual((victim / "keep.txt").read_text(encoding="utf-8"), "keep")
+            self.assertEqual((run.root_kind, run.path.parent), ("work", self.work))
+            self.assertEqual(stat.S_IMODE(run.path.lstat().st_mode), 0o700)
+            lock = Path(f"{run.path}.lock")
+            self.assertEqual(stat.S_IMODE(lock.lstat().st_mode), 0o600)
+            probe = os.open(lock, os.O_RDONLY)
+            try:  # its owner lock is held while the run lives, so a concurrent sweep leaves it alone
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertNotIn(run.path.name, work_root.sweep_stale(self.work, remove_temp_dir))
+            finally:
+                os.close(probe)
+        finally:
+            self.assertTrue(work_root.release_run_dir(run, remove_temp_dir))
+        self.assertFalse(os.path.lexists(run.path) or os.path.lexists(f"{run.path}.lock"))
+        fcntl.flock(held, fcntl.LOCK_UN)  # the live owner ends: the next sweep takes it
+        self.assertEqual(work_root.sweep_stale(self.work, remove_temp_dir), ["mv-1-live"])
+
+    def test_run_dir_and_lock_are_removed_when_the_run_raises(self):
+        from factonio.harness import mechanical_verify as mv
+
+        repo, head = _setup_repo(self.home / "boom")
+        with mock.patch.object(mv, "_run_in_worktree", side_effect=RuntimeError("boom")), \
+                self.assertRaises(RuntimeError):
+            mv.run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+        self.assertEqual(sorted(self.work.iterdir()), [])
+
+    def test_every_work_root_spelling_is_scrubbed(self):
+        from factonio.harness import mechanical_verify as mv
+        from factonio.harness import work_root
+
+        with mock.patch.object(work_root, "work_root_path", return_value=Path("/var/h/plugin-data/factonio/work")):
+            spellings = work_root.work_root_spellings()
+        self.assertTrue({"/var/h/plugin-data/factonio/work", "/private/var/h/plugin-data/factonio/work"}
+                        <= set(spellings), spellings)
+        with mock.patch.object(work_root, "work_root_path",
+                               return_value=Path("/private/var/h/plugin-data/factonio/work")):
+            self.assertIn("/var/h/plugin-data/factonio/work", work_root.work_root_spellings())
+        work = str(self.work)
+        paths = mv._worktree_paths(self.work / "mv-1-x", self.work / "mv-1-x" / "wt")
+        result = {"public_errors": [f"see {work}/mv-9-other.lock", f"in {os.path.realpath(work)}"],
+                  "gate_loosening": {"findings": [f"{work}/y"]}, "formal_spec": {"errors": [work]},
+                  "git_advisories": {k: [] for k in mv._ADVISORY_LISTS}}
+        out = json.dumps(mv._scrub_worktree_paths(result, paths, ()))
+        self.assertNotIn(work, out)
+        self.assertNotIn(os.path.realpath(work), out)
+        self.assertIn("[worktree]", out)
+
+    def test_setup_output_naming_the_work_root_is_scrubbed(self):
+        repo, head = _setup_repo(self.home / "leak", setup_command=_py(
+            "import os, sys; print(os.path.dirname(os.path.dirname(os.getcwd())), file=sys.stderr); sys.exit(4)"))
+        res = self._phase(repo, head)
+        self.assertTrue(res["public_errors"][0].endswith("(first output line: [worktree])"), res["public_errors"])
 
 
 class TestExcerptOnlyRedaction(_CloneCase):
@@ -1047,6 +1246,25 @@ class TestUnreadableFormalAndSubdirs(_CloneCase):
 
 
 class TestReceipt(unittest.TestCase):
+    def test_checkout_root_is_optional_and_enum_checked(self):
+        from factonio.foundation.vocabulary import CHECKOUT_ROOT_KINDS
+        from factonio.verification.formal import validate_mechanical_verify_receipt
+        from tests._mechanical_verify import SHA, _receipt
+
+        def valid(r: dict[str, Any]) -> tuple[bool, list[str]]:
+            return validate_mechanical_verify_receipt(r, target_mode="pr", head_sha=SHA, pr_number=7)
+
+        self.assertNotIn("checkout_root", _receipt())  # legacy receipts stay unchanged and valid
+        for kind in CHECKOUT_ROOT_KINDS:
+            with self.subTest(kind=kind):
+                r = _receipt(checkout_root=kind)
+                self.assertEqual((r["checkout_root"], valid(r)), (kind, (True, [])))
+        for bad in ("elsewhere", "", None, 1, ["work"], "WORK"):
+            with self.subTest(bad=bad):
+                self.assertNotIn("checkout_root", _receipt(checkout_root=bad))
+                r = {**_receipt(), "checkout_root": bad}
+                self.assertEqual(valid(r), (False, ["receipt checkout_root must be one of work, temp_fallback"]))
+
     def _verify(self, home: Path, **fields: Any) -> dict[str, Any]:
         from factonio.orchestrator import run_mechanical_verify
         from factonio.repos import add_repo
@@ -1060,6 +1278,7 @@ class TestReceipt(unittest.TestCase):
         with isolated_hermes_home() as home:
             res = self._verify(home / "a")
             self.assertEqual((res["status"], res["receipt"]["setup"]), ("pass", SKIPPED))
+            self.assertEqual(res["receipt"]["checkout_root"], "work")
         with isolated_hermes_home() as home:
             res = self._verify(home / "b", setup_command=_py("pass"))
             self.assertEqual(res["status"], "pass")

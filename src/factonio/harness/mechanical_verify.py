@@ -7,7 +7,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -68,6 +67,7 @@ from .schema import (
     validate_setup_timeout,
     validate_timeout,
 )
+from .work_root import WORK_ROOT_WARNING, RunDir, private_run_dir, release_run_dir, work_root_spellings
 
 _SKIPPED_MECHANICAL_CHECKS: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 _HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")
@@ -412,27 +412,29 @@ def _dissociate(wt: Path, base_sha: str) -> bool:
 
 
 def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str], *,
-                            self_contained: bool = False) -> tuple[Path, Path, str, bool]:
-    """``(tmp_dir, checkout, effective_base_ref, ok)``: a private throwaway repository (`git init`, never `clone`, so
-    no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
+                            self_contained: bool = False, prefix: str = "mv") -> tuple[RunDir, Path, str, bool]:
+    """``(run_dir, checkout, effective_base_ref, ok)``, the checkout below ``run_dir`` (`private_run_dir` of
+    ``prefix``: on the persistent caches' filesystem unless it fell back to the system temp directory): a private
+    throwaway repository (`git init`, never `clone`, so no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
     ``objects/info/alternates`` (zero copying, zero writes to the registered ``.git/``, no registered hook ever runs;
     a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. ``self_contained`` (a
     ``devcontainer`` runtime, which mounts only the clone) keeps ``base_sha`` reachable (`_retain_base`, so a raw-SHA,
     non-ancestor base survives the repack), copies the borrowed objects in and drops the alternates (`_dissociate`,
-    fail closed). The temp dir is returned even when ``ok`` is False, so the caller rolls
+    fail closed). The run dir is returned even when ``ok`` is False, so the caller rolls
     back the partial clone."""
     base_ref, base_sha, base_sym = base
-    tmp = Path(tempfile.mkdtemp(prefix="factonio-mechanical-verify-wt-"))
+    run = private_run_dir(prefix, remove_temp_dir)
+    tmp = run.path
     wt = tmp / "wt"
     if not (_clone_git([*_NO_HOOKS, "init", "-q", f"--object-format={_object_format(root)}", "--", str(wt)], tmp, 60)
             and _borrow_objects(common_dir, wt / ".git")
             and _clone_git([*_NO_HOOKS, "checkout", "-q", "--detach", sha], wt, 300)
             and _checkout_complete(wt, base_sha)):
-        return tmp, wt, "", False
+        return run, wt, "", False
     effective = _pin_base_ref(wt, base_ref, base_sha, base_sym)
     if effective and self_contained and not (_retain_base(wt, effective, base_sha) and _dissociate(wt, base_sha)):
-        return tmp, wt, "", False
-    return tmp, wt, effective, bool(effective)
+        return run, wt, "", False
+    return run, wt, effective, bool(effective)
 
 
 def _container_runtime_at(root: Path, sha: str) -> bool:
@@ -446,10 +448,11 @@ def _container_runtime_at(root: Path, sha: str) -> bool:
     return runtime_runner(manifest) == CONTAINER_RUNNER
 
 
-def remove_private_checkout(tmp: Path) -> bool:
-    """Remove the throwaway clone's temp dir after restoring owner ``rwx`` on every real directory (never following a
-    symlink); no git command touches the registered checkout. True only when nothing is left."""
-    return remove_temp_dir(tmp)
+def remove_private_checkout(run: RunDir) -> bool:
+    """Remove the throwaway clone's run dir after restoring owner ``rwx`` on every real directory (never following a
+    symlink), then release and unlink its owner lock (`release_run_dir`); no git command touches the registered
+    checkout. True only when nothing is left."""
+    return release_run_dir(run, remove_temp_dir)
 
 
 def _changed_files(root: Path, base_ref: Optional[str], sha: str) -> list[str]:
@@ -909,17 +912,19 @@ def run_mechanical_verify_local(
     if common_dir is None:
         return _pin_failure(root, scenarios, "could not resolve the git directory of the registered checkout")
     started = time.monotonic()
-    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, symbolic_full_name(root, ref)),
+    run, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, symbolic_full_name(root, ref)),
                                                   self_contained=_container_runtime_at(root, sha))
+    worktree_paths = _worktree_paths(run.path, wt)
     if not ok:
         why = f"could not check out {sha[:12]} in a private throwaway clone"
-        return _pin_failure(root, scenarios, why if remove_private_checkout(tmp) else f"{why}; partial cleanup failed")
-    worktree_paths = _worktree_paths(tmp, wt)
+        failed = _pin_failure(root, scenarios, why if remove_private_checkout(run) else f"{why}; partial cleanup failed")
+        return _scrub_worktree_paths(_with_checkout_root(failed, run), worktree_paths, scenario_info[1])
     try:
         result = _run_in_worktree(root, wt, sha, (ref, pinned, base_sha), scenario_info, worktree_paths,
                                   progress_cb, approval_key)
     finally:
-        cleaned = remove_private_checkout(tmp)
+        cleaned = remove_private_checkout(run)
+    result = _with_checkout_root(result, run)
     result["mechanical_checks"]["duration_s"] = round(time.monotonic() - started, 3)
     if not cleaned:
         result["public_errors"].append("Mechanical Verification worktree cleanup failed.")
@@ -927,9 +932,19 @@ def run_mechanical_verify_local(
     return _scrub_worktree_paths(result, worktree_paths, scenario_info[1])
 
 
+def _with_checkout_root(result: dict[str, Any], run: RunDir) -> dict[str, Any]:
+    """``result`` with the run's ``checkout_root`` and, on the system temp fallback, `WORK_ROOT_WARNING` once."""
+    result["checkout_root"] = run.root_kind
+    if run.root_kind != "work" and WORK_ROOT_WARNING not in result["warnings"]:
+        result["warnings"].append(WORK_ROOT_WARNING)
+    return result
+
+
 def _worktree_paths(tmp: Path, wt: Path) -> PathSpellings:
-    """Every spelling of the throwaway clone's location (taken before any command could break it)."""
-    return tuple(dict.fromkeys([str(wt), str(tmp), os.path.realpath(wt), os.path.realpath(tmp), tmp.name]))
+    """Every spelling of the throwaway clone's location and of the work root holding it (taken before any command
+    could break it)."""
+    return tuple(dict.fromkeys([str(wt), str(tmp), os.path.realpath(wt), os.path.realpath(tmp), tmp.name,
+                                *work_root_spellings()]))
 
 
 def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: tuple[str, ...]) -> dict[str, Any]:
