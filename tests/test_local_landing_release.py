@@ -342,6 +342,40 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             self.assertEqual(self._branch(repo), sha)
             self.assertEqual(_git(repo, "log", "-1", "--format=%s", "main").strip(), "Merge branch 'feat/x'")
 
+    def test_uninitialized_gitlink_with_local_files_holds_and_an_empty_one_releases(self):
+        def unique_file(sub: Path) -> None:
+            (sub / "unique.txt").write_bytes(b"only copy\x00\xff\n")
+
+        def file_in_place(sub: Path) -> None:
+            sub.rmdir()
+            sub.write_text("not a directory\n", encoding="utf-8")
+
+        for label, prepare in (("empty", None), ("unique local file", unique_file), ("file in place", file_in_place)):
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo, path, sha = self._fixture(home)
+                with _git_env():  # an uninitialized submodule: a gitlink entry and its (empty) directory, no .git
+                    _git(path, "update-index", "--add", "--cacheinfo", f"160000,{sha},sub")
+                    _git(path, "commit", "-q", "-m", "add uninitialized submodule")
+                (path / "sub").mkdir()
+                if prepare:
+                    prepare(path / "sub")
+                sha = _git(path, "rev-parse", "HEAD").strip()
+                seed_local_verification("local/app", "feat/x", sha, "main")
+                before = self._snapshot(path)
+                out = self._land(sha)
+                self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+                if prepare is None:
+                    self.assertIsNone(out["error"], out)
+                    self.assertFalse(path.exists())
+                    self.assertEqual(self._branch(repo), "")
+                    continue
+                self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: worktree "
+                                                f"'{path.resolve()}' has uncommitted or untracked changes")
+                self.assertEqual(self._branch(repo), sha)
+                self.assertEqual(self._snapshot(path), before)
+                if prepare is unique_file:
+                    self.assertEqual((path / "sub" / "unique.txt").read_bytes(), b"only copy\x00\xff\n")
+
     def test_release_is_idempotent_and_fails_closed_on_wrong_head_or_unreadable_kanban(self):
         from factonio.config.config import get_repo
         from factonio.repos.worktrees import release_local_branch
@@ -368,7 +402,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                                      "be verified (Kanban unreadable)")
                 _git(repo, "branch", "old", "main~1")
                 for base, why in (("feat/x", "base branch 'feat/x' is not another branch"),
-                                  (None, "base branch None is not another branch"),
+                                  (None, "base_branch must be a non-empty branch name; got None"),
                                   ("old", f"'old' no longer contains {sha[:12]}"),
                                   ("gone", f"could not confirm 'gone' contains {sha[:12]}: ")):
                     self.assertTrue((release_local_branch(entry, "feat/x", sha, base_branch=base) or "")
@@ -383,6 +417,40 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 moved = release_local_branch(entry, "feat/x", sha, base_branch="main")
             self.assertIn("branch 'feat/x' was kept: HEAD drift", moved or "")
             self.assertEqual(self._branch(repo), _git(repo, "rev-parse", "main~1").strip())
+
+    def test_release_refuses_invalid_inputs_before_any_git_call(self):
+        from factonio.config.config import get_repo
+        from factonio.repos import worktrees
+        from factonio.repos.worktrees import release_local_branch
+
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._fixture(home)
+            entry = get_repo("local-app")
+            assert entry is not None
+            ok: dict[str, Any] = {"branch": "feat/x", "sha": sha, "base_branch": "main", "landed_sha": None}
+            cases = [({"sha": "HEAD"}, "sha must be a full"), ({"sha": sha[:12]}, "sha must be a full"),
+                     ({"sha": f" {sha}"}, "sha must be a full"), ({"landed_sha": "HEAD"}, "landed_sha must be a full"),
+                     ({"landed_sha": sha + "\n"}, "landed_sha must be a full"),
+                     ({"branch": "HEAD"}, "branch 'HEAD' is not a valid local branch name"),
+                     ({"branch": "main~1"}, "branch 'main~1' is not a valid local branch name"),
+                     ({"branch": "-x"}, "branch must not start with"),
+                     ({"base_branch": None}, "base_branch must be a non-empty branch name"),
+                     ({"base_branch": "@"}, "base_branch '@' is not a valid local branch name"),
+                     ({"base_branch": "main^"}, "base_branch 'main^' is not a valid local branch name"),
+                     ({"base_branch": "a b"}, "base_branch must not contain whitespace")]
+            untouchable = mock.Mock(side_effect=AssertionError("git called"))
+            with mock.patch.object(worktrees, "run_git_ro", untouchable), \
+                    mock.patch.object(worktrees, "run_git", untouchable), \
+                    mock.patch.object(worktrees, "entry_checkout", untouchable):
+                for over, why in cases:
+                    args = {**ok, **over}
+                    out = release_local_branch(entry, args["branch"], args["sha"], base_branch=args["base_branch"],
+                                               landed_sha=args["landed_sha"])
+                    kept = f"branch '{args['branch']}' was kept: "
+                    self.assertTrue((out or "").startswith(kept + why), (over, out))
+            untouchable.assert_not_called()
+            self.assertTrue(path.is_dir())
+            self.assertEqual(self._branch(repo), sha)
 
     def test_unreadable_mode_000_kanban_refuses_cleanly_through_the_cli(self):
         from factonio.foundation.store_kanban import resolve_kanban_db_path

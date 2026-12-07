@@ -21,7 +21,7 @@ from ..config.config import get_repo, list_repos
 from ..foundation.git_cli import clean_git_env, git_err, parse_status_z, run_git, run_git_ro
 from ..foundation.ports import CloseChangeReq
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
-from ..foundation.validators import normalize_repo
+from ..foundation.validators import normalize_repo, validate_change_id, validate_full_sha
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
@@ -1164,9 +1164,24 @@ def _smudged(path: Path, names: Sequence[str]) -> Optional[set[str]]:
             if fields[i + 2] not in (b"unspecified", b"unset")}
 
 
+def _gitlink_holds_data(path: Path) -> bool:
+    """Whether a gitlink (submodule) path holds anything: a file or symlink in its place, an entry in its directory
+    (an uninitialized submodule directory with local files passes `git status` and `git worktree remove` deletes
+    them), or a directory that cannot be listed. A missing or empty directory holds nothing."""
+    if not os.path.lexists(path):
+        return False
+    if path.is_symlink() or not path.is_dir():
+        return True
+    try:
+        with os.scandir(path) as listing:
+            return next(listing, None) is not None
+    except OSError:
+        return True
+
+
 def _staged_entries(path: Path) -> Optional[tuple[str, list[tuple[str, str, str, str]]]]:
-    """``(object format, [(name, mode, oid, stage)])`` for every index entry but gitlinks (nested repositories are
-    held by `_release_nested_repo_refusal`), or ``None`` on any git error or unknown object format."""
+    """``(object format, [(name, mode, oid, stage)])`` for every index entry but gitlinks, or ``None`` on any git
+    error, unknown object format or a gitlink that is unmerged or holds data (`_gitlink_holds_data`)."""
     env = clean_git_env()
     fmt = run_git_ro(["rev-parse", "--show-object-format"], cwd=path, capture_errors=True, env=env)
     listing = run_git_ro(["ls-files", "--stage", "-z"], cwd=path, text=False, capture_errors=True, timeout=120, env=env)
@@ -1177,8 +1192,11 @@ def _staged_entries(path: Path) -> Optional[tuple[str, list[tuple[str, str, str,
     for entry in filter(None, listing.stdout.split(b"\0")):
         meta, _, raw_name = entry.partition(b"\t")
         mode, oid, stage = meta.decode("ascii").split(" ")
+        name = os.fsdecode(raw_name)
         if mode != "160000":
-            entries.append((os.fsdecode(raw_name), mode, oid, stage))
+            entries.append((name, mode, oid, stage))
+        elif stage != "0" or _gitlink_holds_data(path / name):
+            return None
     return algo, entries
 
 
@@ -1280,10 +1298,10 @@ def _moved_during_scan(checkout: Path, path: str, branch: str, sha: str) -> Opti
     return "is locked" if current.get("locked") else None
 
 
-def _release_base_refusal(checkout: Path, branch: str, base_branch: Any, landed: str) -> Optional[str]:
+def _release_base_refusal(checkout: Path, branch: str, base_branch: str, landed: str) -> Optional[str]:
     """Why ``branch`` must not be deleted as landed on ``base_branch``: it is (or names no) base, or the base no
     longer contains ``landed`` (the landing commit, or ``sha`` itself when it was merged)."""
-    if not isinstance(base_branch, str) or not base_branch or base_branch == branch:
+    if base_branch == branch:
         return f"base branch {base_branch!r} is not another branch"
     proc = run_git_ro(["merge-base", "--is-ancestor", landed, f"refs/heads/{base_branch}"], cwd=checkout,
                       capture_errors=True, env=clean_git_env())
@@ -1304,8 +1322,15 @@ def release_local_branch(
     the deletion, keeps it. Returns why the branch was kept (nothing is touched when any holder is held), else
     ``None``. Re-running after a crash, or with the branch already gone, succeeds."""
     kept = f"branch '{branch}' was kept"
+    try:  # fail closed before any git call
+        validate_full_sha(sha, "sha")
+        landed = validate_full_sha(landed_sha, "landed_sha") if landed_sha is not None else sha
+        validate_change_id(branch, forge="local", field="branch")
+        base = str(validate_change_id(base_branch, forge="local", field="base_branch"))
+    except ValueError as exc:
+        return f"{kept}: {exc}"
     try:
-        return _release_local_branch(entry, branch, sha, (base_branch, landed_sha or sha), kanban_db_path, kept)
+        return _release_local_branch(entry, branch, sha, (base, landed), kanban_db_path, kept)
     except FORGE_ERRORS as exc:  # the landing already happened: report, never lose its trail row
         return f"{kept}: {exc}"
 
@@ -1333,7 +1358,7 @@ def _remove_holders(checkout: Path, branch: str, sha: str, board: tuple[Optional
 
 
 def _release_local_branch(
-    entry: Mapping[str, Any], branch: str, sha: str, base: tuple[Any, str], kanban_db_path: Optional[str | Path],
+    entry: Mapping[str, Any], branch: str, sha: str, base: tuple[str, str], kanban_db_path: Optional[str | Path],
     kept: str,
 ) -> Optional[str]:
     checkout = entry_checkout(entry)
