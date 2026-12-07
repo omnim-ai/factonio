@@ -139,8 +139,10 @@ def is_hidden_scan_path(rel: str) -> bool:
 TEST_SOURCE_SEGMENTS = TEST_DIRS | {"testdata", "fixtures", "testFixtures", "androidTest", "integrationTest"}
 # Gradle/Maven source set right after ``src``: ``it``, ``test*``, ``jvmTest``, ``androidUnitTest``, ``androidTestDebug``.
 _TEST_SOURCE_SET_RE = re.compile(r"it|test[A-Za-z0-9]*|[a-z][A-Za-z0-9]*Test(?:[A-Z][A-Za-z0-9]*)?")
+# ``IT`` needs a lowercase/digit/underscore before it so ALL-CAPS production names (``EDIT.kt``) stay routes.
 _TEST_FILE_RE = re.compile(
-    r".*(?:Tests?|IT)\.(?:java|kt)|.+\.(?:test|spec)\..+|.+_test\.go|test_.*\.py|.+_test\.py|.+_spec\.rb")
+    r".*(?:Tests?|[a-z0-9_]IT)\.(?:java|kt)|.+\.(?:test|spec)\.(?:[cm]?js|jsx|[cm]?ts|tsx)"
+    r"|.+_test\.go|test_.*\.py|.+_test\.py|.+_spec\.rb")
 
 
 def is_test_source_path(rel: str) -> bool:

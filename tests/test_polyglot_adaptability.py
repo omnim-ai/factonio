@@ -700,6 +700,10 @@ class TestSurfaceDiscovery(unittest.TestCase):
             "lib/FooTestHelper.kt": False, "lib/FooIT.py": False, "web/contest.ts": False, "web/spec.ts": False,
             "svc/test.go": False, "app/tests.py": False, "app/attest_x.py": False, "app/spec_helper.rb": False,
             "a/src/main/test.kt": False, "fixture/app.py": False, "app.py": False,
+            "lib/Order2IT.java": True, "lib/user_IT.kt": True, "web/a.test.mts": True, "web/a.spec.cjs": True,
+            "web/a.spec.tsx": True, "lib/EDIT.kt": False, "lib/AUDIT.java": False, "lib/SPLIT.kt": False,
+            "lib/IT.kt": False, "svc/api.spec.rb": False, "svc/api.test.py": False, "svc/api.spec.kt": False,
+            "web/a.spec.vue": False,
         }
         for rel, expected in cases.items():
             with self.subTest(rel=rel):
@@ -713,12 +717,17 @@ class TestSurfaceDiscovery(unittest.TestCase):
             "api/src/main/kotlin/LatestApi.kt": 'routing {\n    get("/latest") { }\n}\n',
             "tool/src/test/kotlin/cli_test.py": "@app.command()\ndef hidden():\n    pass\n",
             "tool/app_test.py": "@app.command()\ndef kept():\n    pass\n",
+            "api/src/main/kotlin/EDIT.kt": '@GetMapping("/edit")\n',
+            "api/src/main/kotlin/FooIT.kt": '@GetMapping("/foo-it")\n',
+            "service/api.spec.rb": 'get "/production" do\nend\n',
+            "app/routes.test.ts": "app.get('/ts-test', h)\n", "app/routes.spec.js": "app.get('/js-spec', h)\n",
         }
         with isolated_hermes_home() as home:
             profile = _profile(_repo(home, "testsrc", files, git=False))
         self.assertEqual(profile["route_sources"], {
             "GET /latest": "api/src/main/kotlin/LatestApi.kt",
             "GET /contest": "api/src/main/kotlin/com/acme/testing/ContestController.kt",
+            "GET /edit": "api/src/main/kotlin/EDIT.kt", "GET /production": "service/api.spec.rb",
         })
         self.assertEqual(profile["cli_sources"], {"hidden": "tool/src/test/kotlin/cli_test.py",
                                                   "kept": "tool/app_test.py"})
