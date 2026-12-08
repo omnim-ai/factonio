@@ -1,6 +1,7 @@
 """Real `hermes factonio` CLI subprocesses on the owner-only surfaces (`harness approve`, `cache prune`).
 
-The worker-context refusal controls always run, Kanban workers included. The owner-context flows (register ->
+The worker-context refusal controls always run, Kanban workers included (the worker-ancestor ones need Linux
+`/proc`). The owner-context flows (register ->
 approve -> setup -> check -> cache status / prune) run only outside a Kanban worker, since `in_worker_context()`
 refuses them by design; ``FACTONIO_REQUIRE_OWNER_CLI_TESTS=1`` (set in CI) turns that skip into a failure.
 """
@@ -186,10 +187,16 @@ class TestWorkerContextRefusal(unittest.TestCase):
             orphan.mkdir(parents=True)
             (orphan / "blob").write_text("keep", encoding="utf-8")
             self._assert_refused(h, lambda *argv: h.run(*argv, HERMES_KANBAN_TASK="t_probe"), "env marker")
-            self._assert_refused(h, h.via_worker_ancestor, "ancestor marker")
             self.assertEqual(h.approvals(), {})
             self.assertTrue((orphan / "blob").is_file())
 
+    @unittest.skipUnless(os.path.isdir("/proc"), "ancestor-environ check requires Linux /proc")
+    def test_a_worker_ancestor_refuses_approve_and_prune_with_zero_mutations(self) -> None:
+        with _hermes() as h:
+            self._assert_refused(h, h.via_worker_ancestor, "ancestor marker")
+            self.assertEqual(h.approvals(), {})
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "ancestor-environ check requires Linux /proc")
     def test_a_cleared_env_with_a_disposable_home_still_reads_as_worker_context_under_a_worker_ancestor(self) -> None:
         probe = "from factonio.config.config import in_worker_context; print(in_worker_context())"
         with _hermes() as h:
