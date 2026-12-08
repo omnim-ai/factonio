@@ -209,14 +209,14 @@ def _deps(caches: Path, repos: list[tuple[str, str]], known: set[str]) -> list[C
 
 
 def _dep_candidate(slug: str, deps: Path, name: str) -> Candidate:
-    """A sealed entry (under the exclusive store lock and its own ``<key>.lock``, both dropped with its ``.used``
-    stamp) or a ``.tmp-`` staging leftover (under the store lock and the root's `INUSE_LOCK`: no seal is running
-    then, nor a ``cache_env`` tool cache that may resolve below ``deps/.tmp-*``)."""
-    store = deps / ".store.lock"
+    """A sealed entry (also under its own ``<key>.lock``, dropped with its ``.used`` stamp) or a ``.tmp-`` staging
+    leftover, each under the root's `INUSE_LOCK` (taken first, as `cache_root_scope` does) and the store lock: no
+    seal is running then, nor a ``cache_env`` tool cache that may resolve below ``deps/<name>``."""
+    locks = (deps.parent / INUSE_LOCK, deps / ".store.lock")
     if name.startswith(".tmp-"):
-        return Candidate("deps", slug, name, deps / name, (store, deps.parent / INUSE_LOCK))
+        return Candidate("deps", slug, name, deps / name, locks)
     lock = deps / f"{name}.lock"
-    return Candidate("deps", slug, name, deps / name, (store, lock), (deps / f"{name}.used", lock))
+    return Candidate("deps", slug, name, deps / name, (*locks, lock), (deps / f"{name}.used", lock))
 
 
 def _work(work: Path, repos: list[tuple[str, str]], known: set[str]) -> list[Candidate]:

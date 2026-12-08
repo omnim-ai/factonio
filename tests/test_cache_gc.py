@@ -351,6 +351,20 @@ class TestCachePrune(unittest.TestCase):
                 self.assertTrue((lay.deps / ".tmp-uv" / "wheel").is_file())
             self.assertIn(".tmp-uv", [r["name"] for r in self._prune("deps")["removed"]])
 
+    def test_a_scoped_tool_cache_at_a_deps_key_name_is_kept_by_deps_prune(self) -> None:
+        tool = "b" * 64
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            _write(lay.deps / tool / "wheel", 7)
+            with hr.cache_root_scope(home, {"UV_CACHE_DIR": f"{{cache_dir}}/deps/{tool}"}, f"repo:{lay.slug}") as (
+                    root, warnings):
+                self.assertEqual((root, warnings), (str(lay.root), []))
+                res = self._prune("deps")
+                self.assertEqual(sorted(b["name"] for b in res["busy"]), sorted([KEY, tool]))
+                self.assertTrue((lay.deps / tool / "wheel").is_file())
+            self.assertEqual(sorted(r["name"] for r in self._prune("deps")["removed"]), sorted([KEY, tool]))
+            self.assertFalse((lay.deps / tool).exists())
+
     def test_a_refused_area_is_an_error_and_left_untouched(self) -> None:
         with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
             lay = _Layout(home)

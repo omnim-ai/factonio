@@ -1734,6 +1734,47 @@ class TestStripRegenerable(unittest.TestCase):
                     self.assertTrue((wt / "node_modules" / "mnt" / "data.bin").is_file())
                     self.assertTrue((wt / "node_modules" / "pkg" / "index.js").is_file())
 
+    def test_an_entry_below_a_mounted_ancestor_directory_is_never_stripped(self):
+        from factonio.repos import worktrees
+
+        real_lstat, real_fstat = os.lstat, os.fstat
+        with isolated_hermes_home() as home:
+            wt = _strip_fixture(home)["idle"]
+            _write_tree(wt / "mnt", {"node_modules/pkg.js": 4, "a.pyc": 3})
+            mounted = {real_lstat(p).st_ino for p in (wt / "mnt", *(wt / "mnt").rglob("*"))}
+
+            def shifted(st: os.stat_result) -> os.stat_result:  # `mnt/` and all below it on another device
+                if st.st_ino not in mounted:
+                    return st
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1, st.st_nlink, st.st_uid, st.st_gid,
+                                       st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+
+            with mock.patch.object(worktrees.os, "lstat", side_effect=lambda *a, **kw: shifted(real_lstat(*a, **kw))), \
+                    mock.patch.object(worktrees.os, "fstat", side_effect=lambda fd: shifted(real_fstat(fd))):
+                for rel in ("mnt/node_modules/", "mnt/a.pyc"):
+                    for dry_run in (True, False):
+                        self.assertEqual(worktrees._strip_entry(wt, rel, dry_run),
+                                         (0, "refused: it crosses a filesystem mount boundary"), (rel, dry_run))
+            self.assertTrue((wt / "mnt" / "node_modules" / "pkg.js").is_file())
+            self.assertTrue((wt / "mnt" / "a.pyc").is_file())
+
+    def test_a_failure_once_deletion_began_is_reported_as_possibly_partial(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            wt = _strip_fixture(home)["idle"]
+            real_rmdir = os.rmdir
+
+            def busy_rmdir(path: Any, *args: Any, **kw: Any) -> None:
+                if path == "node_modules":
+                    raise OSError(errno.EBUSY, "Device or resource busy")
+                real_rmdir(path, *args, **kw)
+
+            with mock.patch.object(worktrees.os, "rmdir", side_effect=busy_rmdir):
+                self.assertEqual(worktrees._strip_entry(wt, "node_modules/", False),
+                                 (0, "removal failed, entry may be partly deleted: Device or resource busy"))
+            self.assertEqual(os.listdir(wt / "node_modules"), [])
+
     def _strip_locking(self, paths: dict[str, Path], lock_self: bool) -> tuple[dict[str, Any], Path]:
         """Strip while ``git worktree lock`` hits the first worktree inventoried (``lock_self``, once it still holds
         ``node_modules/``) or the other idle one."""

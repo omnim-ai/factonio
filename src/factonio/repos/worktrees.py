@@ -1311,13 +1311,15 @@ def _strip_worktree(wt_path: Path, lock: Path, dry_run: bool, out: dict[str, Any
 @contextlib.contextmanager
 def _parent_dir_fd(wt_path: Path, parts: Sequence[str]) -> Iterator[int]:
     """The directory holding ``parts[-1]``, every component from ``wt_path`` down opened ``O_NOFOLLOW`` relative to
-    its parent (`OSError` on a symlink or a missing component)."""
+    its parent (`OSError` on a symlink, a missing component or one on another filesystem than ``wt_path``)."""
     fd = os.open(wt_path, _SUBDIR_FLAGS)
     try:
+        wt_dev = os.fstat(fd).st_dev
         for name in parts[:-1]:
             child = os.open(name, _SUBDIR_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
+            _same_device(os.fstat(fd), wt_dev)
         yield fd
     finally:
         os.close(fd)
@@ -1352,7 +1354,7 @@ def _holds_bare_repo(dir_fd: int) -> bool:
 def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[str]]:
     """``(logical bytes, None)`` once the regenerable entry ``rel`` is removed (``dry_run``: measured only), else
     ``(0, refusal)``: a symlink on its path, a changed type, or a different ``(st_dev, st_ino)`` right before the
-    removal."""
+    removal; ``(0, failure)`` once a directory's deletion began and failed (some of it may be gone)."""
     parts = [p for p in rel.strip("/").split("/") if p]
     is_dir = rel.endswith("/")
     try:
@@ -1361,9 +1363,15 @@ def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[
             size = _inspected_size(fd, parts[-1], ident[:2]) if is_dir else ident[2]
         if not dry_run:
             _remove_unchanged(wt_path, parts, is_dir, ident[:2])
+    except _PartlyRemoved as exc:
+        return 0, f"removal failed, entry may be partly deleted: {exc.strerror or type(exc).__name__}"
     except OSError as exc:
         return 0, f"refused: {exc.strerror or type(exc).__name__}"
     return size, None
+
+
+class _PartlyRemoved(OSError):
+    """An `OSError` raised after a directory's deletion began: unlike a refusal, part of it may already be gone."""
 
 
 _O_PATH = getattr(os, "O_PATH", 0)
@@ -1449,12 +1457,18 @@ def _inspected_size(parent_fd: int, name: str, ident: tuple[int, int]) -> int:
 
 def _remove_unchanged(wt_path: Path, parts: Sequence[str], is_dir: bool, ident: tuple[int, int]) -> None:
     """Remove ``parts`` below ``wt_path`` once its ancestors are reached ``O_NOFOLLOW`` and it is still ``ident``
-    (a directory through `_remove_tree`)."""
+    (a directory made writable by `_tree_at`, then deleted by `_remove_tree`: a failure there is `_PartlyRemoved`)."""
     with _parent_dir_fd(wt_path, parts) as fd:
         if _leaf_ident(fd, parts[-1], is_dir)[:2] != ident:
             raise OSError(errno.ESTALE, "it changed since it was scanned")
         if is_dir:
-            _remove_tree(fd, parts[-1], ident)
+            with contextlib.closing(_tree_at(fd, parts[-1], ident, _owner_rwx)) as entries:
+                collections.deque(entries, maxlen=0)  # every directory made writable, none holding a .git
+            listed = _listing(fd, parts[-1], ident)
+            try:
+                _remove_tree(fd, parts[-1], ident, listed)
+            except OSError as exc:
+                raise _PartlyRemoved(exc.errno, exc.strerror) from exc
         else:
             os.unlink(parts[-1], dir_fd=fd)
 
@@ -1469,14 +1483,12 @@ def _listing(parent_fd: int, name: str, ident: tuple[int, int]) -> tuple[int, It
         raise
 
 
-def _remove_tree(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
-    """Delete the directory ``name`` of ``parent_fd`` (``ident``) once `_tree_at` made all of it writable. Every
-    entry is unlinked relative to a descriptor pinned to its verified directory, never by re-resolving a path, and
-    each directory is re-checked right before its own ``rmdir``: one swapped in meanwhile is refused (``ESTALE``) and
-    never touched."""
-    with contextlib.closing(_tree_at(parent_fd, name, ident, _owner_rwx)) as entries:
-        collections.deque(entries, maxlen=0)  # every directory made writable, none holding a .git
-    stack = [(parent_fd, name, ident, *_listing(parent_fd, name, ident))]
+def _remove_tree(parent_fd: int, name: str, ident: tuple[int, int], listed: tuple[int, Iterator[str]]) -> None:
+    """Delete the directory ``name`` of ``parent_fd`` (``ident``, its `_listing` ``listed``, closed here), all of it
+    already made writable. Every entry is unlinked relative to a descriptor pinned to its verified directory, never
+    by re-resolving a path, and each directory is re-checked right before its own ``rmdir``: one swapped in meanwhile
+    is refused (``ESTALE``) and never touched."""
+    stack = [(parent_fd, name, ident, *listed)]
     try:
         while stack:
             up, own, own_ident, fd, names = stack[-1]
