@@ -700,6 +700,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "summaries.core": frozenset(),
     "foundation.ports": frozenset(),
     "foundation.registries": frozenset(),
+    "harness.dep_policy": frozenset(),
 }
 
 
@@ -1034,13 +1035,13 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
-              "mutation_hardening_profiles"),
+              "mutation_hardening_profiles", "mutation_hardening_dep_cache"),
     **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
               "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env",
-              "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots"),
+              "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",

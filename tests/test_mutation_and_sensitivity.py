@@ -57,8 +57,11 @@ FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80
 PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "foundation/ports.py", "foundation/registries.py", "foundation/validators.py", "foundation/vocabulary.py",
     "verification/panel.py", "verification/formal.py", "harness/profiles.py", "trail/render.py", "harness/schema.py",
-    "harness/markdown.py", "summaries/core.py")]
+    "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[:5]
+# Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
+_DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
+                                                     "foundation/validators.py", "harness/schema.py")}
 
 
 class TestMutationHookContract(unittest.TestCase):
@@ -976,10 +979,13 @@ class TestMutationManifestWiring(unittest.TestCase):
         self.assertEqual({k: mutants[k] for k in ("min_kill_rate", "max_mutants", "workers", "per_mutant_timeout_s")},
                          {"min_kill_rate": 80, "max_mutants": 60, "workers": 4, "per_mutant_timeout_s": 20})
         polyglot = {"src/factonio/harness/profiles.py", "src/factonio/harness/schema.py"}
+        dep = ["tests.test_mutation_hardening_dep_cache"]
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
-                         {p: ["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
-                          else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
-                                                                         if p in polyglot else [])]
+                         {p: dep if p.endswith("dep_policy.py") else [
+                             *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
+                               else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
+                                                                              if p in polyglot else [])]),
+                             *(dep if p in _DEP_CACHE_TARGETS else [])]
                           for p in PURE_CORE_TARGETS})
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],

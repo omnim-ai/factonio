@@ -18,3 +18,4 @@ cache_env:
 slotted_cache_env: []
 regenerable_dirs: ["build", "builddir", "cmake-build-debug", "cmake-build-release"]
 mutation_template: null
+dep_cache: []

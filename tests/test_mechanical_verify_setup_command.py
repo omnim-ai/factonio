@@ -29,7 +29,9 @@ setUpModule = start_approval_stub
 
 WORKSTREAM = "t-setup"
 PY = sys.executable
-SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0}
+DEP_CACHE_OFF = {"status": "disabled", "reason": None, "trees": 0, "hydrated": 0, "sealed": 0}
+SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0,
+           "dep_cache": DEP_CACHE_OFF}
 INVALID_COMMANDS: tuple[Any, ...] = (
     None, "pip install -r requirements.txt", True, 3, 1.5, {"argv": ["true"]}, [], ["true", 1], ["true", None],
     [""], ["   "], ["true", "\t\n"], ["tr\x00ue"], [["true"]], ["true", "\ud800"],
@@ -175,7 +177,8 @@ class TestSetupSchema(unittest.TestCase):
         ok = {"ran": True, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False, "duration_s": 1.25,
               "stderr": "secret holdout text"}
         self.assertEqual(normalize_setup_receipt(ok), {"ran": True, "status": "pass", "ok": True, "exit_code": 0,
-                                                       "timed_out": False, "duration_s": 1.25})
+                                                       "timed_out": False, "duration_s": 1.25,
+                                                       "dep_cache": DEP_CACHE_OFF})
         for over in ({"ok": False}, {"ok": 1}, {"status": "fail"}, {"exit_code": 2}, {"exit_code": None},
                      {"exit_code": False}, {"timed_out": True}, {"timed_out": None}, {"ran": "yes"}):
             with self.subTest(over=over):
@@ -185,7 +188,7 @@ class TestSetupSchema(unittest.TestCase):
             self.assertEqual(normalize_setup_receipt({**ok, "duration_s": duration})["duration_s"], 0.0)
         timed = normalize_setup_receipt({**ok, "ok": False, "status": "fail", "exit_code": None, "timed_out": True})
         self.assertEqual(timed, {"ran": True, "status": "fail", "ok": False, "exit_code": None, "timed_out": True,
-                                 "duration_s": 1.25})
+                                 "duration_s": 1.25, "dep_cache": DEP_CACHE_OFF})
         self.assertIsInstance(normalize_setup_receipt({**ok, "duration_s": 2})["duration_s"], float)
 
 

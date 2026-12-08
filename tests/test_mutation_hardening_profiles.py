@@ -974,7 +974,7 @@ class TestSchemaVersions(unittest.TestCase):
         self.assertEqual((hs.HARNESS_SCHEMA_VERSION, hs.SUPPORTED_HARNESS_SCHEMA_VERSIONS), (3, (2, 3)))
         self.assertEqual(hs.SUPPORTED_RUNTIME_RUNNERS, ("host", "mise", "devcontainer"))
         self.assertEqual(hs.V3_ONLY_MANIFEST_KEYS,
-                         {"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs"})
+                         {"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs", "dep_cache"})
         self.assertTrue(hs.V3_ONLY_MANIFEST_KEYS < hs.V3_MANIFEST_KEYS)
         self.assertNotIn("setup_command", hs.V3_MANIFEST_KEYS)
 

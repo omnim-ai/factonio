@@ -128,7 +128,8 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     ``command``, every ``mutation_proof.command``, every sensitivity probe ``command`` / ``negative_command`` pair
     and every ``read_only: true`` feature command; a v3 manifest (`declares_v3_execution`) adds its raw
     ``setup_steps``, ``cache_env`` and ``runtime`` (``None`` when absent; v3 validation accepts only their
-    canonical form, so raw is normalized), so editing any of them invalidates the approval; when any hook declares a
+    canonical form, so raw is normalized) plus its raw ``dep_cache`` (only when declared and not ``null``, so a
+    ``dep_cache``-free digest is unchanged), so editing any of them invalidates the approval; when any hook declares a
     ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
     unchanged). Hooks and Doctor follow the same per-field harness.json /
     verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
@@ -141,6 +142,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     probes = data.get("sensitivity_probes")
     v3 = {key: data.get(key) for key in V3_COMMAND_SOURCES} if declares_v3_execution(raw) else {}
     reports = hook_report_entries(hooks)
+    dep_cache = data.get("dep_cache") if declares_v3_execution(raw) else None
     return {
         "setup_command": data.get("setup_command"),
         "doctor": list(phases.get("doctor") or []),
@@ -151,6 +153,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
                                for p in (probes if isinstance(probes, list) else []) if isinstance(p, dict)],
         "read_only_probe_commands": _read_only_probe_commands(data.get("feature_map")),
         **v3,
+        **({"dep_cache": dep_cache} if dep_cache is not None else {}),
         **({"hook_reports": reports} if reports else {}),
     }
 
@@ -184,17 +187,21 @@ def approved_command_keys(commands: Any) -> frozenset[str]:
     for probe in commands.get("sensitivity_probes") or []:
         if isinstance(probe, dict):
             flat.extend([probe.get("command"), probe.get("negative_command")])
-    flat.extend(v3_required_entries(commands.get("setup_steps"), commands.get("cache_env"), commands.get("runtime")))
+    flat.extend(v3_required_entries(commands.get("setup_steps"), commands.get("cache_env"), commands.get("runtime"),
+                                    dep_cache=commands.get("dep_cache")))
     flat.extend(commands.get("hook_reports") or [])
     return frozenset(command_key(c) for c in flat)
 
 
-def v3_required_entries(setup_steps: Any = None, cache_env: Any = None, runtime: Any = None) -> list[Any]:
+def v3_required_entries(setup_steps: Any = None, cache_env: Any = None, runtime: Any = None, *,
+                        dep_cache: Any = None) -> list[Any]:
     """The approval identities of schema-v3 executable fields: each ``{cwd, argv}`` setup step as is, and the
-    ``cache_env`` / ``runtime`` values wrapped as ``{"cache_env": ...}`` / ``{"runtime": ...}`` (``None`` = absent)."""
+    ``cache_env`` / ``runtime`` / ``dep_cache`` values wrapped as ``{"cache_env": ...}`` / ``{"runtime": ...}`` /
+    ``{"dep_cache": ...}`` (``None`` = absent)."""
     steps = list(setup_steps) if isinstance(setup_steps, list) else []
     return [*steps, *([{"cache_env": cache_env}] if cache_env is not None else []),
-            *([{"runtime": runtime}] if runtime is not None else [])]
+            *([{"runtime": runtime}] if runtime is not None else []),
+            *([{"dep_cache": dep_cache}] if dep_cache is not None else [])]
 
 
 def omitted_report_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[str]:
@@ -243,11 +250,12 @@ def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
                       hooks: Optional[Iterable[Any]] = None, read_only_probe_commands: Optional[Iterable[Any]] = None,
                       setup_command: Any = None, extra_commands: Optional[Iterable[Any]] = None,
                       setup_steps: Any = None, cache_env: Any = None, runtime: Any = None,
-                      ) -> Optional[list[Any]]:
+                      dep_cache: Any = None) -> Optional[list[Any]]:
     """Every command an entrypoint is about to run (hook dicts contribute their ``command`` and, when they declare
-    one, their `hook_report_entry`; v3 ``setup_steps`` / ``cache_env`` / ``runtime`` their `v3_required_entries`), or
+    one, their `hook_report_entry`; v3 ``setup_steps`` / ``cache_env`` / ``runtime`` / ``dep_cache`` their
+    `v3_required_entries`), or
     None when the caller named none (a digest-only check)."""
-    v3 = v3_required_entries(setup_steps, cache_env, runtime)
+    v3 = v3_required_entries(setup_steps, cache_env, runtime, dep_cache=dep_cache)
     hook_list = list(hooks) if hooks is not None else None
     # Hooks always run through `validate_command` (stripped), exactly like their approved form.
     groups = (doctor_commands, [*(_stripped(h.get("command")) for h in hook_list if isinstance(h, dict)),
@@ -673,7 +681,7 @@ def require_harness_approved(
     hooks: Optional[Iterable[Any]] = None, read_only_probe_commands: Optional[Iterable[Any]] = None, setup_command: Any = None,
     extra_commands: Optional[Iterable[Any]] = None,
     snapshot: Optional[tuple[Optional[dict[str, Any]], Optional[str]]] = None,
-    setup_steps: Any = None, cache_env: Any = None, runtime: Any = None,
+    setup_steps: Any = None, cache_env: Any = None, runtime: Any = None, dep_cache: Any = None,
 ) -> dict[str, Any]:
     """Fail-closed approval verdict before any repository command runs: the live digest of ``manifest`` /
     ``verify_md_text`` (default: the checkout's `.factonio/` files) must equal the active approval of
@@ -685,7 +693,7 @@ def require_harness_approved(
     hooks = list(hooks) if hooks is not None else None
     required = required_commands(doctor_commands=doctor_commands, hooks=hooks, read_only_probe_commands=read_only_probe_commands,
                                  setup_command=setup_command, extra_commands=extra_commands, setup_steps=setup_steps,
-                                 cache_env=cache_env, runtime=runtime)
+                                 cache_env=cache_env, runtime=runtime, dep_cache=dep_cache)
     if required is not None and not required:
         return {"approved": True, "approval_key": key, "live_digest": None, "approved_digest": None,
                 "commands": None, "error": None}
@@ -721,7 +729,7 @@ def enforce_harness_approval(repo_path: str | Path, *, approval: Optional[dict[s
 def _recheck(approval: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
     required = required_commands(**{k: kwargs.get(k) for k in ("doctor_commands", "hooks", "read_only_probe_commands",
                                                                "setup_command", "extra_commands", "setup_steps",
-                                                               "cache_env", "runtime")})
+                                                               "cache_env", "runtime", "dep_cache")})
     if approval.get("approved") is not True or (required is not None and not required):
         return approval
     record = {"digest": approval.get("approved_digest"), "commands": approval.get("commands")}

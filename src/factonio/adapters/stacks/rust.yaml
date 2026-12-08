@@ -12,3 +12,4 @@ cache_env:
 slotted_cache_env: []
 regenerable_dirs: ["target"]
 mutation_template: "cargo mutants --in-place"
+dep_cache: []

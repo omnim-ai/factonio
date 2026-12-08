@@ -25,3 +25,4 @@ cache_env:
 slotted_cache_env: []
 regenerable_dirs: ["bin", "obj"]
 mutation_template: "dotnet stryker"
+dep_cache: []

@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 try:
     import tomllib
@@ -43,7 +43,9 @@ from ..foundation.git_cli import (
 )
 from .profiles import detect_stack_profiles, merge_stack_pack_metadata, stack_packs
 from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
-from ..foundation.registries import ENV_RUNNER_REGISTRY, manifest_cache_env_opt_outs, validate_runtime_config
+from ..foundation.registries import (
+    ENV_RUNNER_REGISTRY, manifest_cache_env_opt_outs, pack_dep_trees, validate_runtime_config,
+)
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from .approval import (
     HarnessApprovalError,
@@ -1241,6 +1243,14 @@ def effective_stack_metadata(manifest: Any) -> dict[str, Any]:
     return merge_stack_pack_metadata(detect_stack_profiles(str_list(manifest.get("stack")), set()), manifest)
 
 
+def effective_pack_dep_trees(manifest: Any) -> list[dict[str, Any]]:
+    """The default ``dep_cache`` trees of the Stack Packs a schema-v3 manifest's ``stack`` tokens match (`[]` for any
+    other manifest)."""
+    if not is_v3_manifest(manifest):
+        return []
+    return pack_dep_trees(detect_stack_profiles(str_list(manifest.get("stack")), set()))
+
+
 def effective_cache_env_opt_outs(manifest: Any) -> frozenset[str]:
     """The ``cache_env`` names a schema-v3 manifest sets to ``null`` (`manifest_cache_env_opt_outs`); empty for any
     other manifest (v2 keeps its exact pre-v3 environment)."""
@@ -1493,11 +1503,12 @@ def is_real_dir_under(base: Path, rel: str) -> bool:
 
 def execution_approval_kwargs(manifest: Any, steps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The `require_harness_approved` keywords covering setup and its environment: a v2 ``setup_command`` argv, or
-    for schema v3 the ``setup_steps`` plus the ``cache_env`` / ``runtime`` every setup step and hook runs under."""
+    for schema v3 the ``setup_steps`` plus the ``cache_env`` / ``runtime`` every setup step and hook runs under and
+    the raw ``dep_cache`` that decides which steps are served from a snapshot."""
     if not is_v3_manifest(manifest):
         return {"setup_command": steps[0]["argv"]} if steps else {}
     return {"setup_steps": [dict(s) for s in steps] or None, "cache_env": manifest.get("cache_env"),
-            "runtime": active_runtime(manifest)}
+            "runtime": active_runtime(manifest), "dep_cache": manifest.get("dep_cache")}
 
 
 def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float, env: dict[str, str],
@@ -1544,7 +1555,7 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
         cache_env_opt_outs = effective_cache_env_opt_outs(manifest)
     return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session,
                                  (approval_key, approval, cache_root), opt_outs=cache_env_opt_outs,
-                                 slotted=slotted_cache_env)
+                                 slotted=slotted_cache_env, manifest=manifest)
 
 
 STANDALONE_SETUP_ERROR = "setup did not run: {}"
@@ -1605,7 +1616,7 @@ def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Seque
             effective = effective_stack_metadata(manifest)
             res = _run_setup_in_session(root, steps, timeout, effective["cache_env"], legacy, session, approval,
                                         opt_outs=effective_cache_env_opt_outs(manifest),
-                                        slotted=effective["slotted_cache_env"])
+                                        slotted=effective["slotted_cache_env"], manifest=manifest)
     except EnvRunnerError as exc:
         return SESSION_FAILED_ERROR.format(exc)
     mutation = setup_mutation(root, is_git, before) if res["ok"] else None
@@ -1615,7 +1626,11 @@ def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Seque
 def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float,
                           cache_env: Optional[Mapping[str, str]], legacy: bool,
                           runner_session: EnvSession, approval: tuple[Any, ...], *,
-                          opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None) -> dict[str, Any]:
+                          opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
+                          manifest: Any = None) -> dict[str, Any]:
+    """Run ``steps`` in order in ``runner_session`` (`DepCacheRequest`: a step a ``manifest`` ``dep_cache`` tree
+    matches may be served from a copy-on-write snapshot instead) and return the raw setup result with its
+    ``dep_cache`` receipt field."""
     started = time.monotonic()
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
@@ -1625,7 +1640,16 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
         try:
             with hook_cache_vars(runner_session, cache_env, cache_root, scratch, root, slotted) as cache_vars:
                 env = without_opt_outs(minimal_subprocess_env({**SETUP_ENV_DEFAULTS, **cache_vars}), opt_outs)
-                failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session, opt_outs)
+
+                def run_step(idx: int) -> tuple[dict[str, Any], Optional[str]]:
+                    remaining = timeout - (time.monotonic() - started)
+                    return _setup_step(root, idx, steps[idx], remaining, env, runner_session, opt_outs)
+
+                request = dep_cache_request(Path(root), steps, manifest, (runner_session, env, opt_outs),
+                                            frozenset(cache_vars),
+                                            cache_approval_key(Path(root), approval[0], approval[1]),
+                                            (started, timeout))
+                failed, out["dep_cache"] = facade().setup_with_dep_cache(request, run_step)
         except EnvRunnerError as exc:  # the session broke once setup started: a failed (never skipped) setup
             failed = (None, {"exit_code": None, "timed_out": False}, f"the runtime session failed: {exc}")
         except ValueError as exc:  # e.g. a persistent cache entry symlinked out of the root: nothing ran
@@ -1638,17 +1662,55 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
     return {**out, "duration_s": round(time.monotonic() - started, 3)}
 
 
-def _failed_setup_step(root: Path, steps: Sequence[Mapping[str, Any]], budget: tuple[float, int | float],
-                       env: dict[str, str], session: Optional[EnvSession], opt_outs: Collection[str]
-                       ) -> Optional[tuple[Optional[int], dict[str, Any], Optional[str]]]:
-    """``(index, command result, precondition error)`` of the first failed step, run in order within ``budget``
-    (``(started, timeout)``), else ``None``."""
-    started, timeout = budget
-    for idx, step in enumerate(steps):
-        res, error = _setup_step(root, idx, step, timeout - (time.monotonic() - started), env, session, opt_outs)
-        if error is not None or res["ok"] is not True:
-            return idx, res, error
-    return None
+class DepCacheRequest(NamedTuple):
+    """The facts `dep_snapshot.setup_with_dep_cache` needs for one setup, gathered here so the copy-on-write shell
+    never imports this module: the checkout ``root`` and its ``steps``; the raw ``dep_cache``, its Stack Packs'
+    default ``pack_trees`` and the effective ``regenerable_dirs`` (``dep_cache`` is ``None`` when off or not schema
+    v3); the ``runner`` id and raw ``runtime``; the ``store`` (``{cache_dir}/deps``); the ``approval_key``; the step
+    ``env`` and its per-run ``cache_names``; the ``(started, timeout)`` wall ``budget``; ``run_command(argv, cwd,
+    timeout)`` for probes in the step's session and environment; whether that session is a ``container``; the
+    read-only ``git(root, args, timeout=)`` probe; ``is_real_dir(root, rel)``; and the symlink-safe
+    ``remove(path)``."""
+
+    root: Path
+    steps: Sequence[Mapping[str, Any]]
+    dep_cache: Any
+    pack_trees: list[dict[str, Any]]
+    regenerable_dirs: list[str]
+    runner: str
+    runtime: Any
+    store: Path
+    approval_key: str
+    env: dict[str, str]
+    cache_names: frozenset[str]
+    budget: tuple[float, int | float]
+    run_command: Callable[[list[str], Path, float], dict[str, Any]]
+    container: bool
+    git: Callable[..., Any]
+    is_real_dir: Callable[[Path, str], bool]
+    remove: Callable[[Path], bool]
+
+
+def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: Any,
+                      run: tuple[Optional[EnvSession], dict[str, str], Collection[str]], cache_names: frozenset[str],
+                      approval_key: str, budget: tuple[float, int | float]) -> DepCacheRequest:
+    """The `DepCacheRequest` of one setup run in ``run`` (``(session, step env, opt_outs)``)."""
+    session, env, opt_outs = run
+    on = is_v3_manifest(manifest) and manifest.get("dep_cache") is not None
+    try:
+        regenerable = list(effective_stack_metadata(manifest)["regenerable_dirs"]) if on else []
+    except ValueError:  # an invalid manifest never reaches setup; nothing is cached either way
+        on, regenerable = False, []
+    runner = runtime_runner(manifest) or "invalid"
+
+    def run_command(argv: list[str], cwd: Path, timeout: float) -> dict[str, Any]:
+        return session_command(session, argv, cwd, timeout, env, opt_outs)
+
+    return DepCacheRequest(
+        root, steps, manifest["dep_cache"] if on else None, effective_pack_dep_trees(manifest) if on else [],
+        regenerable, runner, active_runtime(manifest), cache_root_path(get_root_hermes_home_path(), approval_key) / "deps",
+        approval_key, env, cache_names, budget, run_command, is_container_session(session) or runner == CONTAINER_RUNNER,
+        facade()._git_ro, is_real_dir_under, facade()._remove_temp_dir)
 
 
 def _owned_worktree(path: str | Path) -> dict[str, Any]:

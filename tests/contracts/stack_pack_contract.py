@@ -96,6 +96,17 @@ class StackPackContract:
         for protected in (".git", ".factonio"):
             self.assertTrue(all(protected not in d.split("/") for d in pack.regenerable_dirs))
 
+    def test_contract_dep_cache_trees_are_relocatable_regenerable_defaults(self) -> None:
+        from factonio.foundation.validators import validate_dep_tree
+
+        pack = self._pack()
+        for tree in pack.dep_cache:
+            raw = {"installer": list(tree.installer), "dir": tree.dir, "lockfiles": list(tree.lockfiles)}
+            self.assertEqual(validate_dep_tree(raw), {**raw, "probes": []})
+            self.assertIn(tree.dir, pack.regenerable_dirs)
+            self.assertTrue(tree.installer[0] != "pnpm", tree)  # pnpm `.bin` shims embed absolute paths
+        self.assertEqual(len({t.installer for t in pack.dep_cache}), len(pack.dep_cache))
+
     def test_contract_pack_is_immutable(self) -> None:
         pack = self._pack()
         with self.assertRaises(dataclasses.FrozenInstanceError):
