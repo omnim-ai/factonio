@@ -144,7 +144,8 @@ def registered_repos(repo_spec: Optional[str] = None) -> list[tuple[str, dict[st
 # --- candidates per selector ----------------------------------------------------------------------------------------
 
 def _trash(base: Path, kind: str) -> list[Candidate]:
-    return [Candidate(kind, None, name, base / name) for name in _names(base) if name.startswith(_TRASH)]
+    return [Candidate(kind, None, name, base / name) for name in _names(base)
+            if name.startswith(_TRASH) and _is_dir(base / name)]
 
 
 def _orphans(caches: Path, repos: list[tuple[str, str]], known: set[str]) -> list[Candidate]:
@@ -299,12 +300,11 @@ class _Prune:
     def take(self, cand: Candidate, base: Path) -> None:
         """Rename ``cand`` into ``base/.trash-<random>`` once every one of its locks is held exclusively (else it is
         ``busy`` and kept), unlinking its leftovers while still holding them; a dry run only reports it."""
-        item: dict[str, Any] = {"kind": cand.kind, "repo": cand.repo, "name": cand.name}
-        with contextlib.ExitStack() as stack:
+        item: dict[str, Any] = {"kind": cand.kind, "repo": cand.repo, "name": cand.name, **_measured(cand.path)}
+        with contextlib.ExitStack() as stack:  # held only around the rename: a waiting `cache_root_scope` blocks
             if not all(_hold(stack, lock, create=not self.dry_run) for lock in cand.locks):
                 self.busy.append(item)
                 return
-            item.update(_measured(cand.path))
             if not self.dry_run:
                 try:
                     self.trash.append((item, self._rename(cand, base)))

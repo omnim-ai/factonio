@@ -261,7 +261,10 @@ class TestCachePrune(unittest.TestCase):
             _write(Path(outside) / "mv-1-x" / "f", 5)
             lay.work.rename(home / "work-real")
             lay.work.symlink_to(outside, target_is_directory=True)
+            (lay.caches / ".trash-link").symlink_to(outside, target_is_directory=True)  # never followed or removed
             res = self._prune("work", "orphans")
+            self.assertTrue((lay.caches / ".trash-link").is_symlink())
+            self.assertNotIn(".trash-link", [r["name"] for r in res["removed"]])
             self.assertFalse(res["ok"])
             self.assertEqual([(e["kind"], e["name"]) for e in res["errors"]], [("work", "work")])
             self.assertTrue((Path(outside) / "mv-1-x" / "f").is_file())
