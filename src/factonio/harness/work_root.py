@@ -5,11 +5,17 @@ lets package managers (``uv``, ``pnpm``, ``bun``, ``yarn``) hardlink or clone fr
 Each run directory is paired with a ``<name>.lock`` its owner holds an exclusive ``flock`` on for the whole run, so a
 later run sweeps only directories whose owner died (the kernel drops the lock with the process; PID reuse cannot
 fool it). An unusable root falls back to the system temp directory; nothing is created through it.
+
+Mechanical Verification instead reuses one of a Repository's ``work/mv-slots/<sha256(key)[:16]>/slot-<n>/`` slots
+(`slot_run_dir`), so build tools keyed on the checkout path (Cargo fingerprints) find their earlier work; a slot is
+held by an ``flock`` on its sibling ``slot-<n>.lock`` and is emptied before use and again before that lock is
+released. `sweep_stale` never looks inside ``mv-slots/``.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import stat
@@ -21,6 +27,7 @@ from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from ..foundation.vocabulary import WORK_ROOT_WARNING as WORK_ROOT_WARNING
 LOCK_SUFFIX = ".lock"
 _ALLOC_ATTEMPTS = 3
+SLOT_COUNT = 8
 _LOCK_NAME = re.compile(r"[a-z]+-[0-9]+-[a-z0-9_]+\.lock")
 # The symlink-safe tree remover (`mechanical_checks.remove_temp_dir`): True only when nothing is left. Injected so
 # this low-level module stays free of the volatile harness runtime.
@@ -28,11 +35,12 @@ Remover = Callable[[Path], bool]
 
 
 class RunDir(NamedTuple):
-    """A private run directory, its held owner-lock fd (``None`` on the fallback) and its ``root_kind``
-    (``"work"`` or ``"temp_fallback"``, `vocabulary.CHECKOUT_ROOT_KINDS`)."""
+    """A private run directory, its held owner-lock fd (``None`` on the fallback), its ``root_kind`` (``"work"`` or
+    ``"temp_fallback"``, `vocabulary.CHECKOUT_ROOT_KINDS`) and whether it is a reusable `slot_run_dir` slot."""
     path: Path
     owner_lock_fd: Optional[int]
     root_kind: str
+    slot: bool = False
 
 
 def work_root_path() -> Path:
@@ -155,9 +163,101 @@ def private_run_dir(prefix: str, remove: Remover) -> RunDir:
         return RunDir(Path(tempfile.mkdtemp(prefix=f"{prefix}-{os.getpid()}-")), None, "temp_fallback")
 
 
+def slot_key_name(key: str) -> str:
+    """The ``<prefix>-slots/`` subdirectory name of a Repository ``key``: ``sha256(key)[:16]`` (hex)."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _private_subdir(parent: Path, name: str) -> Path:
+    """``parent/name``, created ``0700`` when absent; `OSError` unless it is an owned real directory with no
+    group/other bits."""
+    path = parent / name
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    _require_owned_dir(path, 0o077)
+    return path
+
+
+def _empty_slot(path: Path, remove: Remover, forbidden_bits: int) -> bool:
+    """Restore ``0700`` on the real (never followed) owned directory ``path`` with none of ``forbidden_bits`` set and
+    ``remove`` every child entry; True only when it is empty afterwards."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & forbidden_bits:
+            return False
+        os.fchmod(fd, 0o700)
+        for name in os.listdir(fd):
+            remove(path / name)
+        return not os.listdir(fd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _slot_ready(fd: int, key_dir: Path, n: int, remove: Remover) -> bool:
+    """Whether ``fd`` is an owned private regular lock file now ``flock``ed by us and ``slot-<n>/`` (created ``0700``
+    when absent) an owned directory without group/other bits that is empty after wiping it."""
+    import fcntl
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # busy: a live run holds this slot
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(key_dir / f"slot-{n}", 0o700)
+        return _empty_slot(key_dir / f"slot-{n}", remove, 0o077)
+    except OSError:
+        return False
+
+
+def _held_slot(key_dir: Path, n: int, remove: Remover) -> Optional[RunDir]:
+    """Slot ``n`` of ``key_dir`` with its lock held and its directory empty, else None (nothing held)."""
+    try:
+        fd = os.open(key_dir / f"slot-{n}{LOCK_SUFFIX}", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None
+    try:
+        if _slot_ready(fd, key_dir, n, remove):
+            return RunDir(key_dir / f"slot-{n}", fd, "work", slot=True)
+    except BaseException:
+        os.close(fd)
+        raise
+    os.close(fd)
+    return None
+
+
+def slot_run_dir(prefix: str, key: str, remove: Remover, slots: int = SLOT_COUNT) -> RunDir:
+    """The lowest free, empty reusable slot ``work/<prefix>-slots/<slot_key_name(key)>/slot-<n>/`` (``n < slots``)
+    with its ``slot-<n>.lock`` ``flock`` held; every component is an owned real ``0700`` directory, never written
+    through otherwise. No usable slot (all busy, unusable, or not empty after wiping) -> `private_run_dir`."""
+    try:
+        key_dir = _private_subdir(_private_subdir(_usable_work_root(), f"{prefix}-slots"), slot_key_name(key))
+        for n in range(slots):
+            run = _held_slot(key_dir, n, remove)
+            if run is not None:
+                return run
+    except (OSError, ImportError):
+        pass
+    return private_run_dir(prefix, remove)
+
+
 def release_run_dir(run: RunDir, remove: Remover) -> bool:
     """Remove (``remove``) ``run``'s directory, then unlink and release its owner lock; the lock is kept (so the next
-    sweep retries) when the directory could not be removed. True only when the directory is gone."""
+    sweep retries) when the directory could not be removed. True only when the directory is gone. A slot instead
+    keeps its directory and lock file: every child is removed BEFORE the lock is released; True only when empty."""
+    if run.slot:
+        try:
+            return _empty_slot(run.path, remove, 0)
+        finally:
+            if run.owner_lock_fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(run.owner_lock_fd)
     removed = remove(run.path)
     if run.owner_lock_fd is not None:
         lock_path = f"{run.path}{LOCK_SUFFIX}"

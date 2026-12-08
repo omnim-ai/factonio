@@ -67,7 +67,14 @@ from .schema import (
     validate_setup_timeout,
     validate_timeout,
 )
-from .work_root import WORK_ROOT_WARNING, RunDir, private_run_dir, release_run_dir, work_root_spellings
+from .work_root import (
+    WORK_ROOT_WARNING,
+    RunDir,
+    private_run_dir,
+    release_run_dir,
+    slot_run_dir,
+    work_root_spellings,
+)
 
 _SKIPPED_MECHANICAL_CHECKS: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 _HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")
@@ -412,9 +419,11 @@ def _dissociate(wt: Path, base_sha: str) -> bool:
 
 
 def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str], *,
-                            self_contained: bool = False, prefix: str = "mv") -> tuple[RunDir, Path, str, bool]:
+                            self_contained: bool = False, prefix: str = "mv",
+                            slot_key: Optional[str] = None) -> tuple[RunDir, Path, str, bool]:
     """``(run_dir, checkout, effective_base_ref, ok)``, the checkout below ``run_dir`` (`private_run_dir` of
-    ``prefix``: on the persistent caches' filesystem unless it fell back to the system temp directory): a private
+    ``prefix``, or with ``slot_key`` that Repository's reusable `slot_run_dir`: on the persistent caches' filesystem
+    unless it fell back to the system temp directory): a private
     throwaway repository (`git init`, never `clone`, so no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
     ``objects/info/alternates`` (zero copying, zero writes to the registered ``.git/``, no registered hook ever runs;
     a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. ``self_contained`` (a
@@ -422,7 +431,7 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
     non-ancestor base survives the repack), copies the borrowed objects in and drops the alternates (`_dissociate`,
     fail closed). The run dir is returned even when ``ok`` is False, so the caller rolls back the partial clone; when
     construction raises instead, the run dir is removed and its owner lock released before the exception propagates."""
-    run = private_run_dir(prefix, remove_temp_dir)
+    run = slot_run_dir(prefix, slot_key, remove_temp_dir) if slot_key else private_run_dir(prefix, remove_temp_dir)
     try:
         wt, effective = _build_checkout(run.path, root, common_dir, sha, base, self_contained)
     except BaseException:
@@ -460,8 +469,8 @@ def _container_runtime_at(root: Path, sha: str) -> bool:
 
 def remove_private_checkout(run: RunDir) -> bool:
     """Remove the throwaway clone's run dir after restoring owner ``rwx`` on every real directory (never following a
-    symlink), then release and unlink its owner lock (`release_run_dir`); no git command touches the registered
-    checkout. True only when nothing is left."""
+    symlink), then release and unlink its owner lock (`release_run_dir`; a slot is emptied, then its lock released);
+    no git command touches the registered checkout. True only when nothing is left."""
     return release_run_dir(run, remove_temp_dir)
 
 
@@ -925,7 +934,7 @@ def run_mechanical_verify_local(
         return _pin_failure(root, scenarios, "could not resolve the git directory of the registered checkout")
     started = time.monotonic()
     run, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, symbolic_full_name(root, ref)),
-                                                  self_contained=_container_runtime_at(root, sha))
+                                                  self_contained=_container_runtime_at(root, sha), slot_key=approval_key)
     worktree_paths = _worktree_paths(run.path, wt)
     if not ok:
         why = f"could not check out {sha[:12]} in a private throwaway clone"

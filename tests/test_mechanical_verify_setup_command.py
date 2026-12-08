@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -521,6 +523,20 @@ def _private_parent(home: Path) -> Path:
     return parent
 
 
+def _leftovers(work: Path) -> list[str]:
+    """Everything below ``work`` except the reusable ``mv-slots/<key16>/`` slot lock files and EMPTY slot dirs."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(work):
+        rel = Path(dirpath).relative_to(work).parts
+        for name in dirnames + filenames:
+            kept = (rel == () and name == "mv-slots") or (len(rel) == 1 and rel[0] == "mv-slots") or (
+                len(rel) == 2 and rel[0] == "mv-slots" and re.fullmatch(r"slot-[0-7](\.lock)?", name)
+                and not (name in dirnames and os.listdir(os.path.join(dirpath, name))))
+            if not kept:
+                out.append("/".join((*rel, name)))
+    return sorted(out)
+
+
 class _CloneCase(unittest.TestCase):
     def setUp(self) -> None:
         self._home_cm = isolated_hermes_home()
@@ -550,7 +566,7 @@ class _CloneCase(unittest.TestCase):
         self.assertEqual(_git_state(owner), git_before, "zero writes to the registered checkout's .git/")
         self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")))
         self.assertEqual(list(self.tmp.iterdir()), [], "no leftover temp clone directory")
-        self.assertEqual(sorted(self.work.iterdir()), [], "no leftover run directory or owner lock")
+        self.assertEqual(_leftovers(self.work), [], "no leftover run directory, owner lock or slot content")
         self.assertEqual(res["checkout_root"], "work")
         self.assertNotIn("prunable", _worktrees(repo))
         public = json.dumps([res["public_errors"], res["gate_loosening"]["findings"], res["formal_spec"]["errors"]])
@@ -835,7 +851,8 @@ class TestSameFsWorkRoot(_CloneCase):
         repo, head = _setup_repo(self.home / label, setup_command=[PY, "-c", _RUN_FACTS, str(marker)])
         return repo, head, marker
 
-    def test_mv_checkout_lives_in_a_private_run_dir_on_the_cache_filesystem(self):
+    def test_mv_checkout_lives_in_a_reusable_slot_on_the_cache_filesystem(self):
+        from factonio.harness import resolve_approval_key
         from factonio.harness.work_root import WORK_ROOT_WARNING
 
         repo, head, marker = self._facts_repo("same-fs")
@@ -843,8 +860,10 @@ class TestSameFsWorkRoot(_CloneCase):
         self._assert_pass(res)
         facts = json.loads(marker.read_text(encoding="utf-8"))
         run = Path(facts["wt"]).parent
-        self.assertEqual(run.parent, Path(os.path.realpath(self.work)))
-        self.assertTrue(run.name.startswith(f"mv-{os.getpid()}-"), run.name)
+        key16 = hashlib.sha256(resolve_approval_key(str(repo)).encode()).hexdigest()[:16]
+        self.assertEqual(run, Path(os.path.realpath(self.work)) / "mv-slots" / key16 / "slot-0")
+        for part in (run.parent.parent, run.parent):
+            self.assertEqual(stat.S_IMODE(part.lstat().st_mode), 0o700, part)
         self.assertEqual((facts["mode"], stat.S_IMODE(self.work.lstat().st_mode)), (0o700, 0o700))
         self.assertEqual(facts["dev"], os.stat(self.home / "plugin-data" / "factonio").st_dev)
         self.assertEqual(self.work.lstat().st_uid, os.getuid())
@@ -1046,7 +1065,8 @@ class TestSameFsWorkRoot(_CloneCase):
         with mock.patch.object(mv, "_run_in_worktree", side_effect=RuntimeError("boom")), \
                 self.assertRaises(RuntimeError):
             mv.run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
-        self.assertEqual(sorted(self.work.iterdir()), [])
+        self.assertEqual(_leftovers(self.work), [])
+        self.assertEqual([p.name for p in self.work.iterdir()], ["mv-slots"], "the emptied slot is reused")
 
     def test_every_work_root_spelling_is_scrubbed(self):
         from factonio.harness import mechanical_verify as mv
@@ -1071,9 +1091,179 @@ class TestSameFsWorkRoot(_CloneCase):
 
     def test_setup_output_naming_the_work_root_is_scrubbed(self):
         repo, head = _setup_repo(self.home / "leak", setup_command=_py(
-            "import os, sys; print(os.path.dirname(os.path.dirname(os.getcwd())), file=sys.stderr); sys.exit(4)"))
+            "import os, sys; print(os.path.realpath(os.path.join(os.getcwd(), *['..'] * 4)), file=sys.stderr); "
+            "sys.exit(4)"))
         res = self._phase(repo, head)
         self.assertTrue(res["public_errors"][0].endswith("(first output line: [worktree])"), res["public_errors"])
+
+
+_SLOT_RUN = ("import json, os, sys; wt = os.getcwd(); slot = os.path.dirname(wt); out, victim = sys.argv[1:3]; "
+             "json.dump({'slot': slot, 'entries': sorted(os.listdir(slot)), 'mode': os.stat(slot).st_mode & 0o777}, "
+             "open(out, 'a')); open(out, 'a').write('\\n'); "
+             "open(os.path.join(slot, 'planted.txt'), 'w').write('x'); "
+             "os.symlink(victim, os.path.join(slot, 'escape')); ro = os.path.join(slot, 'ro'); os.mkdir(ro); "
+             "open(os.path.join(ro, 'f'), 'w').write('x'); os.chmod(ro, 0o500); os.chmod(os.path.join(wt, '.git'), 0o500); "
+             "os.chmod(slot, 0o755); sys.exit(4 if os.path.exists(out + '.fail') else 0)")
+
+
+class TestMvCheckoutSlots(_CloneCase):
+    """Mechanical Verification reuses a `flock`-held `work/mv-slots/<key16>/slot-<n>/` slot, emptied before checkout
+    and before its lock is released; unusable slot components are never written through."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from factonio.harness import work_root
+        from factonio.harness.mechanical_checks import remove_temp_dir
+
+        self.wr, self.remove = work_root, remove_temp_dir
+        self.key_dir = self.work / "mv-slots" / work_root.slot_key_name("repo:demo")
+        self.victim = self.home / "victim"
+        self.victim.mkdir()
+        (self.victim / "keep.txt").write_text("keep", encoding="utf-8")
+        self.fds = set(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else set()
+
+    def _assert_no_fd_leak(self) -> None:
+        if self.fds:
+            held = {os.path.realpath(f"/proc/self/fd/{fd}") for fd in set(os.listdir("/proc/self/fd")) - self.fds}
+            self.assertEqual({p for p in held if p.endswith(".lock")}, set(), "no leaked lock fd")
+
+    def _slot(self) -> Any:
+        return self.wr.slot_run_dir("mv", "repo:demo", self.remove)
+
+    def test_sequential_runs_reuse_slot_0_and_nothing_survives_pass_or_fail(self):
+        marker = self.home / "slot.jsonl"
+        repo, head = _setup_repo(self.home / "seq", setup_command=[PY, "-c", _SLOT_RUN, str(marker), str(self.victim)])
+        statuses = []
+        for fail in (False, True, False):
+            Path(f"{marker}.fail").unlink(missing_ok=True)
+            if fail:
+                Path(f"{marker}.fail").write_text("", encoding="utf-8")
+            statuses.append(self._phase(repo, head)["setup"]["status"])
+        self.assertEqual(statuses, ["pass", "fail", "pass"])
+        runs = [json.loads(line) for line in marker.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual({Path(r["slot"]).relative_to(os.path.realpath(self.work)).parts[::2] for r in runs},
+                         {("mv-slots", "slot-0")}, "every sequential run reuses slot-0")
+        self.assertEqual([(r["entries"], r["mode"]) for r in runs], [(["wt"], 0o700)] * 3, "empty, private slot")
+        self.assertEqual([p.name for p in self.victim.iterdir()], ["keep.txt"])
+        self._assert_no_fd_leak()
+
+    def test_a_held_slot_is_skipped_and_all_busy_falls_back_to_a_private_run_dir(self):
+        held = [self._slot() for _ in range(8)]
+        self.assertEqual([(r.path, r.slot, r.root_kind) for r in held],
+                         [(self.key_dir / f"slot-{n}", True, "work") for n in range(8)])
+        extra = self._slot()
+        self.assertEqual((extra.slot, extra.root_kind, extra.path.parent), (False, "work", self.work))
+        self.assertTrue(extra.path.name.startswith(f"mv-{os.getpid()}-"))
+        self.assertTrue(self.wr.release_run_dir(extra, self.remove))
+        (held[3].path / "left.txt").write_text("x", encoding="utf-8")
+        self.assertTrue(self.wr.release_run_dir(held[3], self.remove))
+        again = self._slot()
+        self.assertEqual(again.path, held[3].path)
+        self.assertEqual(list(again.path.iterdir()), [])
+        for run in (again, *held[:3], *held[4:]):
+            self.assertTrue(self.wr.release_run_dir(run, self.remove))
+        self.assertEqual(_leftovers(self.work), [])
+        self._assert_no_fd_leak()
+
+    def test_a_dirty_slot_is_emptied_before_use_without_following_symlinks(self):
+        first = self._slot()
+        self.assertTrue(self.wr.release_run_dir(first, self.remove))
+        slot = first.path
+        (slot / "wt" / ".git").mkdir(parents=True)
+        (slot / "wt" / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        (slot / "wt").chmod(0o500)
+        (slot / "escape").symlink_to(self.victim, target_is_directory=True)
+        (slot / "file.lnk").symlink_to(self.victim / "keep.txt")
+        slot.chmod(0o500)  # a crashed run's owner-only permission change
+        run = self._slot()
+        try:
+            self.assertEqual((run.path, list(run.path.iterdir())), (slot, []))
+            self.assertEqual(stat.S_IMODE(slot.lstat().st_mode), 0o700)
+        finally:
+            self.assertTrue(self.wr.release_run_dir(run, self.remove))
+        self.assertEqual((self.victim / "keep.txt").read_text(encoding="utf-8"), "keep")
+        self._assert_no_fd_leak()
+
+    def _unsafe_slot_cases(self) -> dict[str, tuple[Any, str]]:
+        outside = self.home / "outside"
+        kd = self.key_dir
+
+        def link(path: Path, target: Path) -> Any:
+            return lambda: path.symlink_to(target, target_is_directory=target.is_dir())
+
+        def chmod(path: Path, bits: int) -> Any:
+            return lambda: path.chmod(bits)
+
+        def write(path: Path) -> Any:
+            return lambda: (shutil.rmtree(path), path.write_text("x", encoding="utf-8"))
+
+        return {"symlinked mv-slots/": (lambda: (shutil.rmtree(kd.parent), link(kd.parent, outside)()), "private"),
+                "mv-slots/ 0755": (chmod(kd.parent, 0o755), "private"),
+                "symlinked key dir": (lambda: (shutil.rmtree(kd), link(kd, outside)()), "private"),
+                "key dir 0750": (chmod(kd, 0o750), "private"), "key dir is a file": (write(kd), "private"),
+                "symlinked slot-0": (lambda: (shutil.rmtree(kd / "slot-0"), link(kd / "slot-0", outside)()), "slot-1"),
+                "slot-0 0701": (chmod(kd / "slot-0", 0o701), "slot-1"),
+                "slot-0 is a file": (write(kd / "slot-0"), "slot-1"),
+                "symlinked slot-0.lock": (lambda: ((kd / "slot-0.lock").unlink(),
+                                                   link(kd / "slot-0.lock", outside / "f")()), "slot-1"),
+                "slot-0.lock 0644": (chmod(kd / "slot-0.lock", 0o644), "slot-1")}
+
+    @_no_root
+    def test_unsafe_slot_components_are_never_written_through(self):
+        outside = self.home / "outside"
+        for label, (make, want) in self._unsafe_slot_cases().items():
+            with self.subTest(label):
+                shutil.rmtree(self.work, ignore_errors=True)
+                shutil.rmtree(outside, ignore_errors=True)
+                outside.mkdir(mode=0o700)
+                (outside / "f").write_text("keep", encoding="utf-8")
+                self.assertTrue(self.wr.release_run_dir(self._slot(), self.remove))
+                make()
+                run = self._slot()
+                try:
+                    got = run.path.name if run.slot else ("private" if run.path.parent == self.work else run.path)
+                    self.assertEqual((got, run.root_kind), (want, "work"))
+                finally:
+                    self.assertTrue(self.wr.release_run_dir(run, self.remove))
+                self.assertEqual(sorted(p.name for p in outside.iterdir()), ["f"])
+                self.assertEqual((outside / "f").read_text(encoding="utf-8"), "keep")
+        self._assert_no_fd_leak()
+
+    def test_unwipeable_slot_and_foreign_owner_are_skipped(self):
+        self.assertTrue(self.wr.release_run_dir(self._slot(), self.remove))
+        (self.key_dir / "slot-0" / "stuck").write_text("x", encoding="utf-8")
+        stubborn = self.wr.slot_run_dir("mv", "repo:demo", lambda p: p.name != "stuck" and self.remove(p))
+        self.assertEqual(stubborn.path.name, "slot-1")
+        self.assertTrue(self.wr.release_run_dir(stubborn, self.remove))
+        with mock.patch.object(self.wr.os, "getuid", return_value=os.getuid() + 1):
+            foreign = self._slot()
+        self.assertEqual((foreign.slot, foreign.root_kind), (False, "temp_fallback"))
+        self.assertTrue(self.wr.release_run_dir(foreign, self.remove))
+        self.assertTrue((self.key_dir / "slot-0" / "stuck").exists(), "nothing written through")
+        self._assert_no_fd_leak()
+
+    def test_a_tampered_slot_fails_release_but_frees_its_lock(self):
+        import fcntl
+
+        run = self._slot()
+        shutil.rmtree(run.path)
+        run.path.symlink_to(self.victim, target_is_directory=True)
+        self.assertFalse(self.wr.release_run_dir(run, self.remove))
+        self.assertEqual((self.victim / "keep.txt").read_text(encoding="utf-8"), "keep")
+        probe = os.open(self.key_dir / "slot-0.lock", os.O_RDONLY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the lock was released
+        finally:
+            os.close(probe)
+        self._assert_no_fd_leak()
+
+    def test_sweep_never_touches_mv_slots(self):
+        run = self._slot()
+        self.assertTrue(self.wr.release_run_dir(run, self.remove))
+        (run.path / "busy").write_text("x", encoding="utf-8")
+        self.assertEqual(self.wr.sweep_stale(self.work, self.remove), [])
+        self.assertTrue((run.path / "busy").exists())
+        self.assertEqual(sorted(p.name for p in self.key_dir.iterdir())[:2], ["slot-0", "slot-0.lock"])
 
 
 class TestExcerptOnlyRedaction(_CloneCase):
