@@ -189,12 +189,13 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
                          {("node_modules", ("package-lock.json", "package.json"), ("node", "--version")),
                           ("node_modules", ("yarn.lock", "package.json"), ("node", "--version")),
                           ("node_modules", ("bun.lock", "package.json"), ("bun", "--version"))})
-        php = StackDepTree(("composer", "install"), "vendor", ("composer.lock", "composer.json"), ("php", "--version"))
+        php = StackDepTree(("composer", "install"), "vendor", ("composer.lock", "composer.json"),
+                           ("php", "-r", "echo PHP_VERSION;"))
         self.assertEqual(packs["php"].dep_cache, (php,))
         doc = stacks.parse_stack_pack_yaml((PACK_DIR / "php.yaml").read_text(encoding="utf-8"))
         self.assertEqual(doc["dep_cache"], [{"installer": ["composer", "install"], "dir": "vendor",
                                              "lockfiles": ["composer.lock", "composer.json"],
-                                             "probe": ["php", "--version"]}])
+                                             "probe": ["php", "-r", "echo PHP_VERSION;"]}])
 
     def test_file_id_mismatch_and_oversized_files_fail_closed(self) -> None:
         go = (PACK_DIR / "go.yaml").read_text(encoding="utf-8")

@@ -33,7 +33,9 @@ def tree(installer: tuple[str, ...] | list[str] = ("npm", "ci"), d: str = "node_
 class TestValidateDepCache(unittest.TestCase):
     def test_argv_bounds_and_tokens(self) -> None:
         self.assertEqual(v.validate_dep_argv(["a"] * 8, "f"), ["a"] * 8)
-        for bad in ([], ["a"] * 9, "npm ci", [""], [" "], ["a\x00"], [1], ["\ud800"], ["cat", "holdout/s.txt"]):
+        self.assertEqual(v.validate_dep_argv(["php", "-r", "echo PHP_VERSION;"], "f"), ["php", "-r", "echo PHP_VERSION;"])
+        for bad in ([], ["a"] * 9, "npm ci", [""], [" "], ["a\x00"], [1], ["\ud800"], ["cat", "holdout/s.txt"],
+                    ["node", "--version\n"], ["a\tb"], ["a\x1b[0m"], ["a\x7f"], ["a\u2028"]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 v.validate_dep_argv(bad, "f")
 
@@ -109,13 +111,13 @@ class TestStackPackDepTrees(unittest.TestCase):
                           ("bun", "install", "--frozen-lockfile")])
         self.assertEqual(STACK_PACK_REGISTRY.get("php").dep_cache,
                          (StackDepTree(("composer", "install"), "vendor", ("composer.lock", "composer.json"),
-                                       ("php", "--version")),))
+                                       ("php", "-r", "echo PHP_VERSION;")),))
         others = {pid for pid, p in STACK_PACK_REGISTRY.items() if p.dep_cache}
         self.assertEqual(others, {"js_ts", "php"})
         merged = pack_dep_trees(["php", "js_ts", "php"])
         self.assertEqual([t["installer"][0] for t in merged], ["composer", "npm", "yarn", "yarn", "bun"])
         self.assertEqual(merged[0], {"installer": ["composer", "install"], "dir": "vendor",
-                                     "lockfiles": ["composer.lock", "composer.json"], "probes": [["php", "--version"]]})
+                                     "lockfiles": ["composer.lock", "composer.json"], "probes": [["php", "-r", "echo PHP_VERSION;"]]})
         self.assertEqual(pack_dep_trees(["generic"]), [])
         self.assertEqual([t["probes"] for t in pack_dep_trees(["js_ts"])][-1], [["bun", "--version"]])
         self.assertEqual(token_stack_ids(["node", "php"]), ["js_ts", "php"])
@@ -179,10 +181,11 @@ class TestPlanAndKey(unittest.TestCase):
             with self.assertRaises(KeyError):
                 dp.snapshot_key({k: x for k, x in base.items() if k != field})
         env = {"PATH": "/bin", "NPM_CONFIG_CACHE": "/c/slot-0"}
-        self.assertEqual(dp.env_digest(env, {"NPM_CONFIG_CACHE"}),
-                         dp.env_digest({**env, "NPM_CONFIG_CACHE": "/c/slot-3"}, {"NPM_CONFIG_CACHE"}))
-        self.assertNotEqual(dp.env_digest(env, {"NPM_CONFIG_CACHE"}), dp.env_digest(env, set()))
-        self.assertNotEqual(dp.env_digest(env, set()), dp.env_digest({**env, "PATH": "/usr/bin"}, set()))
+        npm = {"NPM_CONFIG_CACHE": "{cache_dir}/npm"}
+        self.assertEqual(dp.env_digest(env, npm), dp.env_digest({**env, "NPM_CONFIG_CACHE": "/c/slot-3"}, npm))
+        self.assertNotEqual(dp.env_digest(env, npm), dp.env_digest(env, {"NPM_CONFIG_CACHE": "{cache_dir}/other"}))
+        self.assertNotEqual(dp.env_digest(env, npm), dp.env_digest(env, {}))
+        self.assertNotEqual(dp.env_digest(env, {}), dp.env_digest({**env, "PATH": "/usr/bin"}, {}))
         self.assertEqual(dp.digest(None), dp.digest(None))
 
     def test_plan_and_bypass_are_immutable(self) -> None:

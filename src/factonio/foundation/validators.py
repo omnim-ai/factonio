@@ -638,15 +638,15 @@ DEFAULT_DEP_BYTES = 20 * GIB
 
 
 def validate_dep_argv(value: Any, field: str) -> list[str]:
-    """1..`MAX_DEP_ARGV_TOKENS` argv tokens, each a non-blank UTF-8 string without NUL bytes or an Information
-    Barrier reference (kept verbatim)."""
+    """1..`MAX_DEP_ARGV_TOKENS` argv tokens, each a non-blank UTF-8 string without NUL or other control characters
+    or an Information Barrier reference (kept verbatim)."""
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_DEP_ARGV_TOKENS:
         raise ValueError(f"{field} must be an argv list of 1 to {MAX_DEP_ARGV_TOKENS} strings; got {_safe_repr(value)}")
     for idx, token in enumerate(value):
-        if not isinstance(token, str) or not token.strip() or "\x00" in token or not is_utf8_text(token) \
-                or contains_holdout_reference(token):
-            raise ValueError(f"{field}[{idx}] must be a non-blank UTF-8 string without NUL bytes or Information "
-                             f"Barrier references; got {_safe_repr(token)}")
+        if not isinstance(token, str) or not token.strip() or _CONTROL_CHARS_RE.search(token) \
+                or not is_utf8_text(token) or contains_holdout_reference(token):
+            raise ValueError(f"{field}[{idx}] must be a non-blank UTF-8 string without control characters or "
+                             f"Information Barrier references; got {_safe_repr(token)}")
     return list(value)
 
 

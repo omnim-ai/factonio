@@ -1647,7 +1647,7 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
                     return _setup_step(root, idx, steps[idx], remaining, env, runner_session, opt_outs)
 
                 request = dep_cache_request(Path(root), steps, manifest, (runner_session, env, opt_outs),
-                                            (cache_root, frozenset(cache_vars)),
+                                            (cache_root, {k: (cache_env or {}).get(k) for k in cache_vars}),
                                             cache_approval_key(Path(root), approval[0], approval[1]),
                                             (started, timeout))
                 failed, out["dep_cache"] = facade().setup_with_dep_cache(request, run_step)
@@ -1669,10 +1669,11 @@ class DepCacheRequest(NamedTuple):
     default ``pack_trees`` and the effective ``regenerable_dirs`` (``dep_cache`` is ``None`` when off or not schema
     v3); the ``runner`` id and raw ``runtime``; the ``store`` (``{cache_dir}/deps``, ``None`` when this run's cache
     root fell back to a throwaway directory: ``store_unusable``); the ``approval_key``; the step
-    ``env`` and its per-run ``cache_names``; the ``(started, timeout)`` wall ``budget``; ``run_command(argv, cwd,
-    timeout)`` for probes in the step's session and environment; whether that session is a ``container``; the
-    read-only ``git(root, args, timeout=)`` probe; ``is_real_dir(root, rel)``; and the symlink-safe
-    ``remove(path)``."""
+    ``env`` and the approved ``{cache_dir}`` template of each of its ``cache_env`` names; the ``(started, timeout)``
+    wall ``budget``; ``run_command(argv, cwd, timeout)`` for probes in the step's session and environment; whether
+    that session is a ``container``; the read-only ``git(root, args, timeout=)`` probe; ``is_real_dir(root, rel)``;
+    the symlink-safe ``remove(path)``; and ``state()``, the `setup_state_snapshot` the setup mutation guards
+    compare (``None`` when unreadable)."""
 
     root: Path
     steps: Sequence[Mapping[str, Any]]
@@ -1684,24 +1685,25 @@ class DepCacheRequest(NamedTuple):
     store: Optional[Path]
     approval_key: str
     env: dict[str, str]
-    cache_names: frozenset[str]
+    cache_env: dict[str, Optional[str]]
     budget: tuple[float, int | float]
     run_command: Callable[[list[str], Path, float], dict[str, Any]]
     container: bool
     git: Callable[..., Any]
     is_real_dir: Callable[[Path, str], bool]
     remove: Callable[[Path], bool]
+    state: Callable[[], Optional[tuple[Any, ...]]]
 
 
 def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: Any,
                       run: tuple[Optional[EnvSession], dict[str, str], Collection[str]],
-                      cache: tuple[Optional[str], frozenset[str]], approval_key: str,
+                      cache: tuple[Optional[str], dict[str, Optional[str]]], approval_key: str,
                       budget: tuple[float, int | float]) -> DepCacheRequest:
     """The `DepCacheRequest` of one setup run in ``run`` (``(session, step env, opt_outs)``) under ``cache``
-    (``(the run's `cache_root_scope` root, its per-run cache names)``): no store unless that root is the persistent
+    (``(the run's `cache_root_scope` root, its cache names' templates)``): no store unless that root is the persistent
     `cache_root_path` of ``approval_key`` (or the run resolves no ``cache_env``)."""
     session, env, opt_outs = run
-    cache_root, cache_names = cache
+    cache_root, cache_templates = cache
     persistent = cache_root_path(get_root_hermes_home_path(), approval_key)
     store = persistent / "deps" if cache_root is None or Path(cache_root) == persistent else None
     on = is_v3_manifest(manifest) and manifest.get("dep_cache") is not None
@@ -1716,9 +1718,10 @@ def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: 
 
     return DepCacheRequest(
         root, steps, manifest["dep_cache"] if on else None, effective_pack_dep_trees(manifest) if on else [],
-        regenerable, runner, active_runtime(manifest), store, approval_key, env, cache_names, budget, run_command,
+        regenerable, runner, active_runtime(manifest), store, approval_key, env, cache_templates, budget, run_command,
         is_container_session(session) or runner == CONTAINER_RUNNER,
-        facade()._git_ro, is_real_dir_under, facade()._remove_temp_dir)
+        facade()._git_ro, is_real_dir_under, facade()._remove_temp_dir,
+        lambda: setup_state_snapshot(root, is_git_repo_path(root)))
 
 
 def _owned_worktree(path: str | Path) -> dict[str, Any]:

@@ -48,6 +48,9 @@ exec(open("extra.py").read())
 """
 
 
+ROOT_BYPASSES_MODES = hasattr(os, "geteuid") and os.geteuid() == 0
+
+
 def _fake_ficlone(src_fd: int, dst_fd: int) -> None:
     """Test-only stand-in for FICLONE on filesystems without reflinks (a byte copy the module itself never does)."""
     os.lseek(src_fd, 0, os.SEEK_SET)
@@ -101,7 +104,7 @@ class DepRepo:
         return self.log.read_text().count("ran") if self.log.exists() else 0
 
     def reset(self) -> None:
-        shutil.rmtree(self.repo / "node_modules")
+        hr.facade()._remove_temp_dir(self.repo / "node_modules")  # read-only payload dirs too
 
     @property
     def store(self) -> Path:
@@ -125,8 +128,99 @@ def fake_cow() -> Iterator[None]:
         yield
 
 
-class TestRealCopyOnWrite(unittest.TestCase):
+class SealGuardScenarios:
+    """Miss / hit scenarios shared by the real-reflink class and the portable `fake_cow` class (which always runs,
+    e.g. on a CI ``ext4`` runner): ``cow()`` is the clone context of a case."""
+
+    cow: Any
+
+    def _seals_nothing_and_keeps_outputs(self: Any, arrange: Any, extra: str, check: Any) -> None:
+        """A step whose ``extra`` side effect (after ``arrange``) lands outside the tree is never sealed, so a
+        repeat run still produces it."""
+        with isolated_hermes_home() as home, self.cow():
+            dep = DepRepo(home, extra=extra)
+            arrange(dep)
+            for run in (1, 2):
+                res = dep.setup()
+                self.assertTrue(res["ok"], res)
+                self.assertEqual((receipt(res), dep.runs()), (("miss_not_cacheable", "step_side_effects", 0, 0), run))
+                self.assertTrue(check(dep), run)
+                self.assertEqual(dep.entries(), [])
+                dep.reset()
+
+    def test_a_write_inside_an_existing_ignored_directory_refuses_the_seal(self: Any) -> None:
+        def arrange(dep: DepRepo) -> None:
+            (dep.repo / ".gitignore").write_text("node_modules/\nbuild/\n", encoding="utf-8")
+            _commit_all(dep.repo, "ignore build")
+            (dep.repo / "build").mkdir()
+            (dep.repo / "build" / "keep").write_text("k", encoding="utf-8")
+
+        self._seals_nothing_and_keeps_outputs(
+            arrange, "os.makedirs('build/gen', exist_ok=True); open('build/gen/out.txt', 'w').write('x')",
+            lambda dep: (dep.repo / "build/gen/out.txt").is_file())
+
+    def test_a_content_edit_of_an_existing_outside_file_refuses_the_seal(self: Any) -> None:
+        def arrange(dep: DepRepo) -> None:
+            (dep.repo / "generated.txt").write_text("old", encoding="utf-8")
+
+        def check(dep: DepRepo) -> bool:
+            done = (dep.repo / "generated.txt").read_text(encoding="utf-8") == "new"
+            (dep.repo / "generated.txt").write_text("old", encoding="utf-8")  # an earlier step's output again
+            return done
+
+        self._seals_nothing_and_keeps_outputs(arrange, "open('generated.txt', 'w').write('new')", check)
+
+    def test_an_empty_directory_made_outside_the_tree_refuses_the_seal(self: Any) -> None:
+        def check(dep: DepRepo) -> bool:  # git status never lists an empty directory
+            made = (dep.repo / "generated/out").is_dir()
+            shutil.rmtree(dep.repo / "generated")
+            return made
+
+        self._seals_nothing_and_keeps_outputs(lambda dep: None, "os.makedirs('generated/out')", check)
+
+    def test_a_planted_git_tag_is_never_sealed(self: Any) -> None:
+        with isolated_hermes_home() as home, self.cow():
+            dep = DepRepo(home, extra="import subprocess; subprocess.run(['git', 'tag', 'planted'], check=True)")
+            res = dep.setup()
+            self.assertIn("refs/tags/planted", str(res["error"]))  # the setup mutation guard rejects the run
+            self.assertEqual((dep.runs(), dep.entries()), (1, []))  # and no later clean clone skips the step
+
+    def test_an_edited_cache_env_template_is_a_new_key(self: Any) -> None:
+        extra = "open('node_modules/pkg/cache.txt', 'w').write(os.path.basename(os.environ['MY_CACHE_DIR']))"
+        with isolated_hermes_home() as home, self.cow():
+            dep = DepRepo(home, extra=extra, cache_env={"MY_CACHE_DIR": "{cache_dir}/first"})
+            self.assertEqual(receipt(dep.setup()), ("miss_sealed", None, 0, 1))
+            dep.reset()
+            self.assertEqual(receipt(dep.setup()), ("hit", None, 1, 0))  # the same template still hits
+            dep.reset()
+            dep.write({"cache_env": {"MY_CACHE_DIR": "{cache_dir}/second"}})  # changed and re-approved
+            res = dep.setup()
+            self.assertEqual((receipt(res), dep.runs()), (("miss_sealed", None, 0, 1), 2))
+            self.assertEqual((dep.repo / "node_modules/pkg/cache.txt").read_text(), "second")
+            self.assertEqual(len(dep.entries()), 2)
+
+    def test_a_hit_of_read_only_payload_entries_is_owner_writable(self: Any) -> None:
+        extra = ("os.chmod('node_modules/pkg/index.js', 0o444); os.makedirs('node_modules/ro/sub');"
+                 "open('node_modules/ro/sub/f', 'w').write('f'); os.chmod('node_modules/ro/sub/f', 0o444);"
+                 "os.chmod('node_modules/ro/sub', 0o555); os.chmod('node_modules/ro', 0o555)")
+        with isolated_hermes_home() as home, self.cow():
+            dep = DepRepo(home, extra=extra)
+            self.assertEqual(receipt(dep.setup()), ("miss_sealed", None, 0, 1))
+            dep.reset()
+            self.assertEqual((receipt(dep.setup()), dep.runs()), (("hit", None, 1, 0), 1))
+            tree = dep.repo / "node_modules"
+            for rel, mode in (("pkg/index.js", 0o644), ("ro", 0o755), ("ro/sub", 0o755), ("ro/sub/f", 0o644)):
+                self.assertEqual(stat.S_IMODE(os.lstat(tree / rel).st_mode), mode, rel)
+            (tree / "pkg/index.js").write_text("edited")
+            (tree / "ro/sub/f").write_text("edited")
+            (tree / "ro/sub/new").write_text("new")
+            self.assertEqual(dep.leftovers(), [])
+
+
+class TestRealCopyOnWrite(SealGuardScenarios, unittest.TestCase):
     """Real reflinks on this host (btrfs / XFS): miss seals, hit hydrates real, owner-writable, unshared inodes."""
+
+    cow = staticmethod(contextlib.nullcontext)
 
     def setUp(self) -> None:
         directory = os.environ.get("FACTONIO_COW_TEST_DIR") or tempfile.gettempdir()
@@ -195,41 +289,11 @@ class TestRealCopyOnWrite(unittest.TestCase):
             self.assertEqual(dep.leftovers(), [])
             self.assertEqual(len(dep.entries()), 1)
 
-    def _seals_nothing_and_keeps_outputs(self, arrange: Any, extra: str, check: Any) -> None:
-        """A step whose ``extra`` side effect (after ``arrange``) lands outside the tree is never sealed, so a
-        repeat run still produces it."""
-        with isolated_hermes_home() as home:
-            dep = DepRepo(home, extra=extra)
-            arrange(dep)
-            for run in (1, 2):
-                res = dep.setup()
-                self.assertTrue(res["ok"], res)
-                self.assertEqual((receipt(res), dep.runs()), (("miss_not_cacheable", "step_side_effects", 0, 0), run))
-                self.assertTrue(check(dep), run)
-                self.assertEqual(dep.entries(), [])
-                dep.reset()
 
-    def test_a_write_inside_an_existing_ignored_directory_refuses_the_seal(self) -> None:
-        def arrange(dep: DepRepo) -> None:
-            (dep.repo / ".gitignore").write_text("node_modules/\nbuild/\n", encoding="utf-8")
-            _commit_all(dep.repo, "ignore build")
-            (dep.repo / "build").mkdir()
-            (dep.repo / "build" / "keep").write_text("k", encoding="utf-8")
+class TestPortableSealGuard(SealGuardScenarios, unittest.TestCase):
+    """The `SealGuardScenarios` through the test-only `fake_cow` clone: always run, whatever the filesystem."""
 
-        self._seals_nothing_and_keeps_outputs(
-            arrange, "os.makedirs('build/gen', exist_ok=True); open('build/gen/out.txt', 'w').write('x')",
-            lambda dep: (dep.repo / "build/gen/out.txt").is_file())
-
-    def test_a_content_edit_of_an_existing_outside_file_refuses_the_seal(self) -> None:
-        def arrange(dep: DepRepo) -> None:
-            (dep.repo / "generated.txt").write_text("old", encoding="utf-8")
-
-        def check(dep: DepRepo) -> bool:
-            done = (dep.repo / "generated.txt").read_text(encoding="utf-8") == "new"
-            (dep.repo / "generated.txt").write_text("old", encoding="utf-8")  # an earlier step's output again
-            return done
-
-        self._seals_nothing_and_keeps_outputs(arrange, "open('generated.txt', 'w').write('new')", check)
+    cow = staticmethod(fake_cow)
 
 
 class TestFailClosedBypass(unittest.TestCase):
@@ -366,7 +430,9 @@ class TestFailClosedBypass(unittest.TestCase):
             self.assertEqual(dep.runs(), 2)
 
     def test_a_throwaway_cache_root_bypasses_instead_of_using_the_persistent_store(self) -> None:
-        for spoil in ("symlinked_cache_entry", "read_only_cache_dir"):
+        # a privileged runner ignores mode bits, so only the symlink case is meaningful there
+        spoils = ("symlinked_cache_entry",) + (() if ROOT_BYPASSES_MODES else ("read_only_cache_dir",))
+        for spoil in spoils:
             with self.subTest(spoil=spoil), isolated_hermes_home() as home, fake_cow():
                 dep = DepRepo(home, cache_env={"MY_CACHE_DIR": "{cache_dir}/m"})
                 self.assertEqual(receipt(dep.setup())[0], "miss_sealed")
@@ -416,30 +482,32 @@ class TestFailClosedBypass(unittest.TestCase):
                              [0o700] * 3)
         spoils = {"symlinked <P>": symlinked_plugin, "world-writable <P>": lambda p, d: p.chmod(0o777),
                   "group-readable caches/": lambda p, d: d.parent.parent.chmod(0o750),
-                  "read-only {cache_dir}": lambda p, d: d.parent.chmod(0o500),
                   "group-readable deps/": lambda p, d: d.chmod(0o750)}
+        if not ROOT_BYPASSES_MODES:  # a privileged runner can still write a read-only directory
+            spoils["read-only {cache_dir}"] = lambda p, d: d.parent.chmod(0o500)
         for name, spoil in spoils.items():
             with self.subTest(spoil=name):
                 self.assertTrue(unusable(spoil))
         self.assertFalse(unusable(lambda p, d: p.chmod(0o755)))  # what other Factonio writers create
 
-    @staticmethod
-    def _race_cold_probes(store: str, threads: int = 8) -> list[ds.DepCacheError]:
+    def _race_cold_probes(self, store: str, threads: int = 8) -> list[BaseException]:
+        """Every exception the ``threads`` concurrent cold `probe_cow` workers raised (each must also finish)."""
         gate = threading.Barrier(threads)
-        errors: list[ds.DepCacheError] = []
+        errors: list[BaseException] = []
 
         def probe(n: int) -> None:
-            gate.wait()
             try:
+                gate.wait(30)
                 ds.probe_cow(Path(store), Path(store) / f"scratch-{n}")
-            except ds.DepCacheError as exc:
+            except BaseException as exc:  # any worker failure fails the test, not only DepCacheError
                 errors.append(exc)
 
-        workers = [threading.Thread(target=probe, args=(n,)) for n in range(threads)]
+        workers = [threading.Thread(target=probe, args=(n,), daemon=True) for n in range(threads)]
         for worker in workers:
             worker.start()
         for worker in workers:
             worker.join(30)
+        self.assertEqual([w for w in workers if w.is_alive()], [], "a cold-probe worker did not finish")
         return errors
 
     def test_concurrent_cold_store_probes_never_race(self) -> None:
@@ -511,7 +579,103 @@ class TestSealVerifier(unittest.TestCase):
                 os.close(fd)
 
 
+class TestOutsideInventory(unittest.TestCase):
+    """`dep_snapshot.outside_inventory`: the guard state plus every checkout entry outside the tree, bounded."""
+
+    def _checkout(self, tmp: str) -> Path:
+        root = Path(tmp)
+        for rel in (".git/objects", "node_modules/pkg", "src/empty", "build"):
+            (root / rel).mkdir(parents=True)
+        (root / "src" / "a.py").write_text("a")
+        (root / "build" / "out").write_text("o")
+        os.symlink("a.py", root / "src" / "link")
+        return root
+
+    def test_records_every_outside_entry_but_the_tree_and_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp)
+            state, entries = ds.outside_inventory(root, "node_modules", lambda: ("guard",), float("inf")) or ((), {})
+            self.assertEqual(state, ("guard",))
+            self.assertEqual(sorted(entries), ["build", "build/out", "src", "src/a.py", "src/empty", "src/link"])
+            self.assertEqual(entries["src/empty"][0], "dir")
+            self.assertEqual(entries["src/link"][-1], "a.py")
+            before = ds.outside_inventory(root, "node_modules", lambda: ("guard",), float("inf"))
+            (root / "node_modules" / "pkg" / "i.js").write_text("inside")
+            (root / ".git" / "objects" / "x").write_text("git dir")
+            self.assertEqual(ds.outside_inventory(root, "node_modules", lambda: ("guard",), float("inf")), before)
+            for change in (lambda: (root / "src" / "new").mkdir(), lambda: (root / "build" / "out").write_text("2"),
+                           lambda: (root / "build" / "out").unlink()):
+                change()
+                after = ds.outside_inventory(root, "node_modules", lambda: ("guard",), float("inf"))
+                self.assertNotEqual(after, before)
+                before = after
+            self.assertNotEqual(ds.outside_inventory(root, "node_modules", lambda: ("moved",), float("inf")), before)
+
+    def test_fails_closed_when_it_cannot_be_established(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._checkout(tmp)
+            self.assertIsNone(ds.outside_inventory(root, "node_modules", lambda: None, float("inf")))
+            self.assertIsNone(ds.outside_inventory(root, "node_modules", lambda: (), 0.0))  # out of time
+            self.assertIsNone(ds.outside_inventory(root / "missing", "node_modules", lambda: (), float("inf")))
+            with mock.patch.object(ds, "MAX_INVENTORY_ENTRIES", 3):
+                self.assertIsNone(ds.outside_inventory(root, "node_modules", lambda: (), float("inf")))
+            with mock.patch.object(ds, "MAX_TREE_DEPTH", 0):
+                self.assertIsNone(ds.outside_inventory(root, "node_modules", lambda: (), float("inf")))
+
+    def test_a_pre_step_inventory_past_its_budget_share_runs_the_step_unsealed(self) -> None:
+        with isolated_hermes_home() as home, fake_cow():
+            dep = DepRepo(home)
+            with mock.patch.object(ds, "INVENTORY_BUDGET_SHARE", 0.0):
+                res = dep.setup()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((receipt(res), dep.runs(), dep.entries()),
+                             (("miss_not_cacheable", "step_side_effects", 0, 0), 1, []))
+
+
+class TestSnapshotPayload(unittest.TestCase):
+    def test_grant_owner_write_adds_only_owner_bits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            top = Path(tmp, "tree")
+            (top / "d" / "e").mkdir(parents=True)
+            (top / "d" / "f").write_text("f")
+            os.symlink("f", top / "d" / "link")
+            (top / "d" / "f").chmod(0o404)
+            (top / "d" / "e").chmod(0o050)
+            (top / "d").chmod(0o555)
+            with ds._open_dir(top) as fd:
+                ds.grant_owner_write(fd)
+            modes = {rel: stat.S_IMODE(os.lstat(top / rel).st_mode) for rel in ("d", "d/e", "d/f")}
+            self.assertEqual(modes, {"d": 0o755, "d/e": 0o750, "d/f": 0o604})
+            self.assertEqual(os.readlink(top / "d" / "link"), "f")
+
+    def test_php_version_probe_fits_but_the_version_banner_never_did(self) -> None:
+        def run(out: str) -> dict[str, Any]:
+            return {"ok": True, "exit_code": 0, "timed_out": False, "stdout": out}
+
+        self.assertEqual(ds.probe_line(run("8.3.6")), "8.3.6")  # php -r 'echo PHP_VERSION;'
+        banner = ("PHP 8.3.6 (cli) (built: Apr 15 2024 19:21:47) (NTS)\nCopyright (c) The PHP Group\n"
+                  "Zend Engine v4.3.6, Copyright (c) Zend Technologies\n"
+                  "    with Zend OPcache v8.3.6, Copyright (c), by Zend Technologies\n")
+        with self.assertRaises(ds.DepCacheError) as ctx:
+            ds.probe_line(run(banner))
+        self.assertEqual(ctx.exception.reason, "probe_failed")
+
+
 class TestStoreLocksAndEviction(unittest.TestCase):
+    def test_dropping_a_corrupt_entry_keeps_a_replacement_sealed_meanwhile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store, key = Path(tmp), "k" * 64
+            (store / key).mkdir()
+            run = ds.DepCacheRun(mock.Mock(remove=hr.facade()._remove_temp_dir), [], store, {})
+            corrupt = ds._identity(store / key)
+            (store / key).rename(store / "aside")  # another run discards it and seals a replacement
+            (store / key).mkdir()
+            run.drop(store / key, key, corrupt)
+            self.assertTrue((store / key).is_dir())
+            run.drop(store / key, key, ds._identity(store / key))
+            self.assertFalse(os.path.lexists(store / key))
+            run.drop(store / key, key, corrupt)  # already gone: nothing to do
+
     def test_a_busy_store_bypasses_and_a_busy_entry_falls_back(self) -> None:
         with isolated_hermes_home() as home, fake_cow():
             dep = DepRepo(home)

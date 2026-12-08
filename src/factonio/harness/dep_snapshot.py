@@ -8,7 +8,8 @@ partial directory is removed, the step runs as usual and the receipt names a fix
 
 Store layout (``deps/`` is ``0700``): ``.store.lock`` (shared by hit / seal, exclusive by eviction), ``<key>.lock``
 (shared while hydrating, exclusive while sealing), ``<key>/`` (a ``0500`` container of ``meta.json`` ``0400`` and
-``tree/``), ``<key>.used`` (its mtime is the last use), ``.tmp-<random>/`` staging and ``.cow-probe`` (4 KiB, published
+``tree/``, whose files and directories keep their modes plus the owner's write bits, so a hit is owner-writable as
+cloned), ``<key>.used`` (its mtime is the last use), ``.tmp-<random>/`` staging and ``.cow-probe`` (4 KiB, published
 through a hard link of a ``.cow-probe.<random>`` file).
 """
 
@@ -46,6 +47,9 @@ SCAN_CHUNK = 1 << 20
 # shortcut: an outside-tree inventory past this many entries refuses the seal (`step_side_effects`); raise it when
 # repositories with larger ignored trees beside a cached one need seals.
 MAX_INVENTORY_ENTRIES = 250_000
+# shortcut: the pre-step inventory may spend at most this share of the remaining setup budget (else the step runs
+# unsealed); tune it if large checkouts miss seals under tight setup timeouts.
+INVENTORY_BUDGET_SHARE = 0.25
 _UNSUPPORTED = frozenset({errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP), errno.ENOSYS, errno.ENOTTY,
                           errno.EINVAL})
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -304,6 +308,19 @@ def _file_has(dir_fd: int, name: str, needles: Sequence[bytes], fold: bool) -> b
     return False
 
 
+def grant_owner_write(dir_fd: int) -> None:
+    """Add the owner's read/write bits to every regular file and read/write/search bits to every directory below the
+    staged ``dir_fd`` (already verified and bounded by `clone_tree`), so every hydrated tree is owner-writable as
+    cloned, with no chmod walk on a hit."""
+    for name, st in _entries(dir_fd):
+        if stat.S_ISREG(st.st_mode):
+            os.chmod(name, stat.S_IMODE(st.st_mode) | stat.S_IRUSR | stat.S_IWUSR, dir_fd=dir_fd)
+        elif stat.S_ISDIR(st.st_mode):
+            os.chmod(name, stat.S_IMODE(st.st_mode) | stat.S_IRWXU, dir_fd=dir_fd)
+            with _open_dir(name, dir_fd) as sub:
+                grant_owner_write(sub)
+
+
 def scan_baked(dir_fd: int, needles: Sequence[bytes], fold: bool, depth: int = 0) -> None:
     """`DepCacheError` ``baked_path`` when a regular file below ``dir_fd`` contains any of ``needles``."""
     if depth > MAX_TREE_DEPTH:
@@ -388,6 +405,12 @@ def _write_meta(container: Path, meta: Mapping[str, Any]) -> None:
         os.write(fd, json.dumps(dict(meta), sort_keys=True).encode("ascii"))
     finally:
         os.close(fd)
+
+
+def _identity(path: Path) -> tuple[int, int]:
+    """``(st_dev, st_ino)`` of ``path`` itself (never followed): a sealed entry replaced by a later seal differs."""
+    st = os.lstat(path)
+    return st.st_dev, st.st_ino
 
 
 def _touch(path: Path) -> None:
@@ -501,64 +524,44 @@ def _inside(path: str, rel: str) -> bool:
     return path == rel or path.startswith(rel + "/")
 
 
-def _inventory_walk(dir_fd: int, prefix: str, rel: str, out: dict[str, Signature], depth: int) -> None:
-    """lstat-only walk adding every entry below ``dir_fd`` (checkout path ``prefix``) outside ``rel`` to ``out``."""
-    if depth > MAX_TREE_DEPTH:
-        raise OSError(errno.ELOOP, "outside-tree inventory too deep")
+def _inventory_walk(dir_fd: int, prefix: str, rel: str, out: dict[str, Signature], deadline: float,
+                    depth: int = 0) -> None:
+    """lstat-only walk adding every entry below ``dir_fd`` (checkout path ``prefix``, ``""`` at the root) outside
+    ``rel`` and the top-level ``.git`` to ``out``; `OSError` past ``deadline`` (`time.monotonic`), `MAX_TREE_DEPTH`
+    or `MAX_INVENTORY_ENTRIES`."""
+    if depth > MAX_TREE_DEPTH or time.monotonic() > deadline:
+        raise OSError(errno.ETIMEDOUT, "outside-tree inventory too deep or out of time")
     for name, st in _entries(dir_fd):
-        path = f"{prefix}/{name}"
-        if _inside(path, rel):
+        path = f"{prefix}/{name}" if prefix else name
+        if _inside(path, rel) or path == ".git":
             continue
         out[path] = _signature(st, os.readlink(name, dir_fd=dir_fd) if stat.S_ISLNK(st.st_mode) else None)
         if len(out) > MAX_INVENTORY_ENTRIES:
             raise OSError(errno.EFBIG, "outside-tree inventory too large")
         if stat.S_ISDIR(st.st_mode):
             with _open_dir(name, dir_fd) as sub:
-                _inventory_walk(sub, path, rel, out, depth + 1)
+                _inventory_walk(sub, path, rel, out, deadline, depth + 1)
 
 
-def _status_records(stdout: str) -> list[str]:
-    """The ``git status --porcelain=v1 -z`` records, a rename / copy joined with its origin path; `ValueError` on
-    truncated or malformed output."""
-    parts = stdout.split("\0")
-    if parts[-1]:
-        raise ValueError("truncated git status output")
-    records: list[str] = []
-    items = iter(parts[:-1])
-    for record in items:
-        if len(record) < 4 or record[2] != " ":
-            raise ValueError("malformed git status record")
-        records.append(f"{record}\0{next(items)}" if {"R", "C"} & set(record[:2]) else record)
-    return records
+Inventory = tuple[tuple[Any, ...], dict[str, Signature]]
 
 
-def outside_inventory(git: Callable[..., Any], root: Path, rel: str) -> Optional[dict[str, Signature]]:
-    """Every ``git status --porcelain=v1 -z --ignored=matching --untracked-files=all`` record outside the tree
-    ``rel`` with the `_signature` of its path (``("absent",)`` once deleted), plus every entry below a collapsed
-    ignored (or nested-repository) directory record: an installer writing beneath an existing ignored directory
-    or rewriting an existing untracked / ignored / modified file changes it. ``None`` when it cannot be established
-    (git fails, unreadable entries, more than `MAX_INVENTORY_ENTRIES`)."""
-    proc = git(root, ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"], timeout=120)
-    out: dict[str, Signature] = {}
+def outside_inventory(root: Path, rel: str, state: Callable[[], Optional[tuple[Any, ...]]],
+                      deadline: float) -> Optional[Inventory]:
+    """What a step must leave untouched for its tree ``rel`` to be sealed: the setup mutation guards' ``state()``
+    (git refs, ``HEAD``, index, git dirs, tracked bytes, ``.factonio/``) and the `_signature` of every checkout entry
+    outside ``rel`` and ``.git`` (an empty directory, an ignored file or a write beneath an ignored directory
+    included). ``None`` when it cannot be established by ``deadline``."""
     try:
-        if proc.returncode != 0:
+        before = state()
+        if before is None:
             return None
-        for record in _status_records(proc.stdout):
-            path = record[3:].split("\0")[0].rstrip("/")
-            if _inside(path, rel):
-                continue
-            try:
-                st = os.lstat(root / path)
-            except FileNotFoundError:
-                out[record] = ("absent",)
-                continue
-            out[record] = _signature(st, os.readlink(root / path) if stat.S_ISLNK(st.st_mode) else None)
-            if stat.S_ISDIR(st.st_mode):
-                with _open_dir(root / path) as top:
-                    _inventory_walk(top, path, rel, out, 0)
-    except (OSError, ValueError, StopIteration):
+        out: dict[str, Signature] = {}
+        with _open_dir(root) as top:
+            _inventory_walk(top, "", rel, out, deadline)
+    except OSError:
         return None
-    return out
+    return before, out
 
 
 def _tracked(git: Callable[..., Any], root: Path, rel: str) -> bool:
@@ -597,7 +600,7 @@ class DepCacheRun:
                   for argv in plan.probes]
         return snapshot_key({
             "approval_key": self.req.approval_key, "runner": self.req.runner,
-            "runtime_digest": digest(self.req.runtime), "env_digest": env_digest(self.req.env, self.req.cache_names),
+            "runtime_digest": digest(self.req.runtime), "env_digest": env_digest(self.req.env, self.req.cache_env),
             "steps": [{"cwd": s["cwd"], "argv": list(s["argv"])} for s in self.req.steps[:plan.step + 1]],
             "dir": plan.dir, "lockfiles": lockfiles, "probes": probes,
             "platform": [sys.platform, platform.machine(), " ".join(platform.libc_ver())],
@@ -654,11 +657,13 @@ class DepCacheRun:
             return (*run_step(plan.step), ("fallback", exc.reason))
         if hit:
             return dict(_SKIPPED_STEP), None, ("hit", None)
-        before = outside_inventory(self.req.git, self.req.root, plan.rel)
+        share = max(self.remaining(), 0) * INVENTORY_BUDGET_SHARE  # the step keeps the rest of the budget
+        before = outside_inventory(self.req.root, plan.rel, self.req.state, time.monotonic() + share)
         res, error = run_step(plan.step)
         if error is not None or res.get("ok") is not True:
             return res, error, ("miss_not_cacheable", None)
-        if before is None or outside_inventory(self.req.git, self.req.root, plan.rel) != before:
+        if before is None or before != outside_inventory(self.req.root, plan.rel, self.req.state,
+                                                         time.monotonic() + max(self.remaining(), 0)):
             return res, error, ("miss_not_cacheable", "step_side_effects")
         return res, error, self.seal(plan, target, key)
 
@@ -669,8 +674,10 @@ class DepCacheRun:
         entry = self.store / key
         if not os.path.lexists(entry):
             return False
+        ident: Optional[tuple[int, int]] = None
         try:
             with flocked(self.store / f"{key}.lock", fcntl.LOCK_SH):
+                ident = _identity(entry)
                 meta = read_meta(entry, key, plan.rel)
                 staging = target.parent / f".{target.name}.factonio-hydrate-{secrets.token_hex(8)}"
                 tally = self.clone_entry(entry / "tree", staging, plan.rel)
@@ -688,8 +695,8 @@ class DepCacheRun:
         except OSError as exc:
             raise DepCacheError(os_reason(exc)) from exc
         except DepCacheError as exc:
-            if exc.reason == "entry_corrupt":
-                self.drop(entry, key)
+            if exc.reason == "entry_corrupt" and ident is not None:
+                self.drop(entry, key, ident)
             raise
         _touch(self.store / f"{key}.used")
         return True
@@ -702,10 +709,12 @@ class DepCacheRun:
                 raise DepCacheError("entry_corrupt") from exc
             raise
 
-    def drop(self, entry: Path, key: str) -> None:
-        """Discard a corrupt ``entry`` once no other process hydrates or seals it."""
-        with contextlib.suppress(DepCacheError), flocked(self.store / f"{key}.lock", fcntl.LOCK_EX):
-            _discard(self.store, entry, self.req.remove)
+    def drop(self, entry: Path, key: str, ident: tuple[int, int]) -> None:
+        """Discard the corrupt ``entry`` read as ``ident`` (`_identity`) once no other process hydrates or seals it;
+        a valid replacement another run sealed meanwhile (a new directory) is kept."""
+        with contextlib.suppress(DepCacheError, OSError), flocked(self.store / f"{key}.lock", fcntl.LOCK_EX):
+            if _identity(entry) == ident:
+                _discard(self.store, entry, self.req.remove)
 
     def seal(self, plan: Plan, target: Path, key: str) -> Outcome:
         """Publish a verified copy-on-write snapshot of ``target`` as entry ``key`` (atomic rename under the
@@ -729,6 +738,8 @@ class DepCacheRun:
             fold = case_insensitive(self.req.root)
             needles = [os.fsencode(p.lower() if fold else p) for p in path_spellings(self.req.root)]
             with _open_dir(staging / "tree") as top:
+                os.fchmod(top, stat.S_IMODE(os.fstat(top).st_mode) | stat.S_IRWXU)
+                grant_owner_write(top)
                 scan_baked(top, needles, fold)
             _write_meta(staging, {"schema": SCHEMA_TAG, "key": key, "tree": plan.rel, **tally.counts(),
                                   "created_at": int(time.time())})

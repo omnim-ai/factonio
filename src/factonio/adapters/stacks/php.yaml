@@ -22,4 +22,4 @@ dep_cache:
   - installer: ["composer", "install"]
     dir: "vendor"
     lockfiles: ["composer.lock", "composer.json"]
-    probe: ["php", "--version"]
+    probe: ["php", "-r", "echo PHP_VERSION;"]

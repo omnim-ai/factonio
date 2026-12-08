@@ -132,10 +132,11 @@ def snapshot_key(inputs: Mapping[str, Any]) -> str:
     return digest({"schema": SCHEMA_TAG, **{key: inputs[key] for key in KEY_FIELDS}})
 
 
-def env_digest(env: Mapping[str, str], cache_names: Collection[str]) -> str:
-    """Digest of a step environment: every value except the per-run cache directories of ``cache_names`` (their
-    names still count), so a different ``slot-<n>`` or throwaway cache path never changes the key."""
-    return digest({"env": {k: v for k, v in env.items() if k not in cache_names}, "cache": sorted(cache_names)})
+def env_digest(env: Mapping[str, str], cache_env: Mapping[str, Optional[str]]) -> str:
+    """Digest of a step environment: every value, except that each ``cache_env`` name counts by its approved
+    ``{cache_dir}`` template instead of its resolved path, so a different ``slot-<n>`` or throwaway cache path never
+    changes the key while an edited template (``{cache_dir}/a`` -> ``{cache_dir}/b``) does."""
+    return digest({"env": {k: v for k, v in env.items() if k not in cache_env}, "cache": dict(cache_env)})
 
 
 def _leading_parent_refs_only(target: str) -> bool:
