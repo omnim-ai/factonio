@@ -26,7 +26,6 @@ from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..foundation.validators import normalize_repo, validate_change_id, validate_full_sha
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
 from ..harness.audit import audit_regenerable_dirs
-from ..harness import make_tree_writable
 from ..harness.schema import pruned_path_filter
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
@@ -69,7 +68,7 @@ SIZE_NOTE = ("sizes are logical (apparent) bytes; copy-on-write clones (btrfs/XF
 
 
 class SizeReport(NamedTuple):
-    """Logical bytes below a directory: outside / inside regenerable directories, and whether the walk finished
+    """Logical bytes below a directory: outside / inside regenerable directories, and whether the walk read everything
     within its budget (``False``: both are lower bounds)."""
 
     local: int
@@ -84,18 +83,20 @@ class _SizeWalk:
                  clock: Callable[[], float]) -> None:
         self.is_regenerable, self.max_entries, self.clock = is_regenerable, max_entries, clock
         self.deadline = clock() + max_seconds
-        self.entries, self.totals, self.exact = 0, [0, 0], True
+        self.entries, self.totals, self.exact, self.spent = 0, [0, 0], True, False
         self.seen: set[tuple[int, int]] = set()
 
     def add(self, entry: os.DirEntry[str], rel: str, regen: int, stack: list[tuple[str, str, int]]) -> bool:
-        """Count ``entry`` (queueing a directory); False once the budget is spent (the totals become lower bounds)."""
+        """Count ``entry`` (queueing a directory); False once the budget is spent. The totals become lower bounds
+        (``exact`` false) then and when ``entry`` cannot be ``lstat``ed."""
         self.entries += 1
         if self.entries > self.max_entries or self.clock() > self.deadline:
-            self.exact = False
+            self.exact, self.spent = False, True
             return False
         try:
             st = entry.stat(follow_symlinks=False)
         except OSError:
+            self.exact = False
             return True
         if stat.S_ISDIR(st.st_mode):
             child = f"{rel}/{entry.name}" if rel else entry.name
@@ -116,15 +117,19 @@ def logical_size(path: Path, is_regenerable: Callable[[str], bool] = lambda rel:
                  clock: Callable[[], float] = time.monotonic) -> SizeReport:
     """Iterative ``scandir`` walk (never following a symlink) summing every non-directory's ``st_size``; an inode
     with ``st_nlink > 1`` counts once. A directory whose ``/``-separated relative path ``is_regenerable`` (and all
-    below it) counts as regenerable. Stops after ``max_entries`` entries or ``max_seconds`` of ``clock``."""
+    below it) counts as regenerable. Stops after ``max_entries`` entries or ``max_seconds`` of ``clock``; an unreadable
+    directory or entry is skipped and makes the report inexact."""
     walk = _SizeWalk(is_regenerable, max_entries, max_seconds, clock)
     stack: list[tuple[str, str, int]] = [(str(path), "", 0)]
-    while stack and walk.exact:
+    while stack and not walk.spent:
         current, rel, regen = stack.pop()
-        with contextlib.suppress(OSError), os.scandir(current) as it:
-            for entry in it:
-                if not walk.add(entry, rel, regen, stack):
-                    break
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    if not walk.add(entry, rel, regen, stack):
+                        break
+        except OSError:
+            walk.exact = False
     return SizeReport(walk.totals[0], walk.totals[1], walk.exact)
 
 
@@ -1269,7 +1274,7 @@ def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[
     try:
         with _parent_dir_fd(wt_path, parts) as fd:
             ident = _leaf_ident(fd, parts[-1], is_dir)
-        size = logical_size(wt_path.joinpath(*parts)).local if is_dir else ident[2]
+            size = _pinned_size(fd, parts[-1], ident[:2], wt_path.joinpath(*parts)) if is_dir else ident[2]
         if not dry_run:
             _remove_unchanged(wt_path, parts, is_dir, ident[:2])
     except OSError as exc:
@@ -1277,13 +1282,76 @@ def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[
     return size, None
 
 
+_O_PATH = getattr(os, "O_PATH", 0)
+_PIN_FLAGS = _O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC if _O_PATH else _SUBDIR_FLAGS
+
+
+def _pin_dir(parent_fd: int, name: str, ident: tuple[int, int], flags: int) -> int:
+    """``name`` of ``parent_fd`` opened with ``flags`` (never followed) once it is the real directory ``ident``;
+    `OSError` (``ESTALE``) otherwise."""
+    fd = os.open(name, flags, dir_fd=parent_fd)
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != ident:
+        os.close(fd)
+        raise OSError(errno.ESTALE, "it changed since it was scanned")
+    return fd
+
+
+def _pinned_size(parent_fd: int, name: str, ident: tuple[int, int], path: Path) -> int:
+    """Logical bytes below the verified directory ``name`` of ``parent_fd``, walked through its pinned descriptor
+    (``/proc/self/fd``) so a symlink swapped onto an ancestor cannot redirect the walk."""
+    if not _O_PATH:  # shortcut: no O_PATH (macOS/BSD) walks ``path`` after the identity check; pin it if that matters
+        return logical_size(path).local
+    fd = _pin_dir(parent_fd, name, ident, _PIN_FLAGS)
+    try:
+        return logical_size(Path(f"/proc/self/fd/{fd}")).local
+    finally:
+        os.close(fd)
+
+
+def _push_writable(stack: list[tuple[int, Iterator[str]]], parent_fd: int, name: str, ident: tuple[int, int]) -> None:
+    """``chmod u+rwx`` the directory ``name`` of ``parent_fd`` once it is ``ident`` (`_pin_dir`), then push its open
+    descriptor and entry names onto ``stack``."""
+    pin = _pin_dir(parent_fd, name, ident, _PIN_FLAGS)
+    try:
+        mode = stat.S_IMODE(os.fstat(pin).st_mode)
+        if mode & 0o700 != 0o700:
+            os.chmod(f"/proc/self/fd/{pin}" if _O_PATH else pin, mode | 0o700)
+    finally:
+        os.close(pin)
+    fd = _pin_dir(parent_fd, name, ident, _SUBDIR_FLAGS)
+    stack.append((fd, iter(os.listdir(fd))))
+
+
+def _writable_tree_at(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
+    """``chmod u+rwx`` the real directory ``name`` of ``parent_fd`` (only while it is ``ident``) and every real
+    directory below it, each reached ``O_NOFOLLOW`` relative to its verified parent descriptor: nothing outside it is
+    ever changed and a symlink is never followed. At most one descriptor per depth level is open."""
+    stack: list[tuple[int, Iterator[str]]] = []
+    try:
+        _push_writable(stack, parent_fd, name, ident)
+        while stack:
+            fd, names = stack[-1]
+            child = next(names, None)
+            if child is None:
+                os.close(stack.pop()[0])
+                continue
+            st = os.lstat(child, dir_fd=fd)
+            if stat.S_ISDIR(st.st_mode):
+                _push_writable(stack, fd, child, (st.st_dev, st.st_ino))
+    finally:
+        for fd, _ in stack:
+            os.close(fd)
+
+
 def _remove_unchanged(wt_path: Path, parts: Sequence[str], is_dir: bool, ident: tuple[int, int]) -> None:
-    if is_dir:
-        make_tree_writable(wt_path.joinpath(*parts))
+    """Remove ``parts`` below ``wt_path`` once its ancestors are reached ``O_NOFOLLOW`` and it is still ``ident``;
+    a directory is made writable through those pinned descriptors first (`_writable_tree_at`)."""
     with _parent_dir_fd(wt_path, parts) as fd:
         if _leaf_ident(fd, parts[-1], is_dir)[:2] != ident:
             raise OSError(errno.ESTALE, "it changed since it was scanned")
         if is_dir:
+            _writable_tree_at(fd, parts[-1], ident)
             shutil.rmtree(parts[-1], dir_fd=fd)
         else:
             os.unlink(parts[-1], dir_fd=fd)

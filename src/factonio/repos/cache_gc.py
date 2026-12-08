@@ -7,8 +7,9 @@
 the reusable ``mv-slots/<id>/slot-<n>/`` checkout slots. An ``<id>`` is ``sha256(approval_key)[:16]``; an orphan is
 one matching no registered Repository's ``repo:<slug>``.
 
-Nothing here follows a symlink: ``<P>``, ``caches/`` and ``work/`` must be real directories owned by the current uid
-without group/other write bits, else that area is refused. Pruning takes every lock of an entry exclusively without
+Nothing here follows a symlink: ``<P>``, ``caches/`` and ``work/`` must be writable real directories owned by the
+current uid without group/other write bits (``work/``: no group/other bits at all, as `work_root` requires), else that
+area is refused. Pruning takes every lock of an entry exclusively without
 blocking (a busy entry is reported and kept), renames the entry to ``caches/.trash-<random>`` /
 ``work/.trash-<random>`` (same filesystem) while still holding them, then removes it with `remove_temp_dir`.
 """
@@ -64,14 +65,15 @@ def plugin_data_dir() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID
 
 
-def _safe_dir(path: Path) -> bool:
-    """Whether ``path`` (``lstat``, never followed) is a real directory owned by the current uid that no group or
-    other user can write."""
+def _safe_dir(path: Path, forbidden: int = 0o022) -> bool:
+    """Whether ``path`` (``lstat``, never followed) is a real directory owned by the current uid, with none of the
+    ``forbidden`` mode bits, that the user can write and enter."""
     try:
         st = os.lstat(path)
     except OSError:
         return False
-    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o022
+    return (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & forbidden
+            and os.access(path, os.W_OK | os.X_OK))
 
 
 def _is_dir(path: Path) -> bool:
@@ -89,12 +91,14 @@ def _names(path: Path) -> list[str]:
 
 
 def area(name: str) -> tuple[Path, Optional[str]]:
-    """``(<P>/<name>, refusal)``: a refusal unless the area is absent or it and ``<P>`` are `_safe_dir`."""
+    """``(<P>/<name>, refusal)``: a refusal unless ``<P>`` is absent or `_safe_dir`, and the area is absent or
+    `_safe_dir` too (``work/`` with no group/other bits at all)."""
     path = plugin_data_dir() / name
-    if not os.path.lexists(path) or (_safe_dir(path.parent) and _safe_dir(path)):
+    forbidden = 0o077 if name == "work" else 0o022
+    if all(not os.path.lexists(p) or _safe_dir(p, bits) for p, bits in ((path.parent, 0o022), (path, forbidden))):
         return path, None
-    return path, (f"{name}/ (or plugin-data/factonio/) is a symlink, not a directory, owned by another user or "
-                  "group/other-writable; refusing it")
+    return path, (f"{name}/ (or plugin-data/factonio/) is a symlink, not a directory, owned by another user, not "
+                  "writable or open to group/other; refusing it")
 
 
 def _hold(stack: contextlib.ExitStack, path: Path, create: bool) -> bool:
@@ -148,8 +152,15 @@ def _trash(base: Path, kind: str) -> list[Candidate]:
             if name.startswith(_TRASH) and _is_dir(base / name)]
 
 
+def _root_locks(root: Path) -> tuple[Path, ...]:
+    """Every lock a user of the cache root ``root`` may hold: `INUSE_LOCK` and each ``slot-<n>.lock``."""
+    return (root / INUSE_LOCK, *(root / f"slot-{n}.lock" for n in range(CACHE_SLOTS)))
+
+
 def _orphans(caches: Path, repos: list[tuple[str, str]], known: set[str]) -> list[Candidate]:
-    roots = [Candidate("orphans", None, name, caches / name, (caches / name / INUSE_LOCK,))
+    roots = [Candidate("orphans", None, name, caches / name,
+                       _root_locks(caches / name) + ((caches / name / "deps" / ".store.lock",)
+                                                     if _safe_dir(caches / name / "deps") else ()))
              for name in _names(caches) if _ROOT_ID.fullmatch(name) and name not in known and _is_dir(caches / name)]
     return roots + _trash(caches, "orphans")
 
@@ -159,7 +170,7 @@ def _tool_caches(caches: Path, repos: list[tuple[str, str]], known: set[str]) ->
     for slug, root_id in repos:
         root = caches / root_id
         if _safe_dir(root):
-            out += [Candidate("tool_caches", slug, name, root / name, (root / INUSE_LOCK,))
+            out += [Candidate("tool_caches", slug, name, root / name, _root_locks(root))
                     for name in _names(root) if name != "deps" and _is_dir(root / name)]
     return out
 

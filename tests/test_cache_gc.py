@@ -172,6 +172,26 @@ class TestCacheStatus(unittest.TestCase):
             with mock.patch.object(cache_gc.os, "getuid", return_value=os.getuid() + 1):
                 self.assertEqual(cache_gc.area("work")[1] is not None, True)
 
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
+    def test_an_unwritable_root_a_group_readable_work_or_a_symlinked_plugin_dir_is_unusable(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            lay.root.chmod(0o500)
+            lay.work.chmod(0o750)
+            try:
+                res = cache_gc.cache_status()
+            finally:
+                lay.root.chmod(0o700)
+            self.assertFalse(res["repos"][0]["cache_root"]["usable"])
+            self.assertEqual((res["ok"], res["caches"]["usable"], res["work"]["usable"]), (False, True, False))
+        with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as empty:
+            plugin = home / "plugin-data" / "factonio"
+            plugin.parent.mkdir(parents=True)
+            plugin.symlink_to(empty, target_is_directory=True)
+            res = cache_gc.cache_status()
+            self.assertEqual((res["ok"], res["caches"]["usable"], res["work"]["usable"]), (False, False, False))
+            self.assertEqual(os.listdir(empty), [])
+
 
 class TestCachePrune(unittest.TestCase):
     def _prune(self, *selectors: str, dry_run: bool = False) -> dict:
@@ -245,6 +265,28 @@ class TestCachePrune(unittest.TestCase):
                 res = self._prune("deps")
             self.assertEqual([b["name"] for b in res["busy"]], [KEY])
             self.assertTrue((lay.deps / KEY).is_dir())
+
+    def test_an_active_dep_store_or_cache_slot_keeps_its_root_busy(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            checkout = hr.cache_root_path(home, f"path:{home / 'checkout'}")  # an unregistered (orphan) root
+            _write(checkout / "deps" / KEY / "tree" / "x", 5)
+            _write(lay.root / "npm" / "slot-0" / "y", 5)
+            with _held(checkout / "deps" / ".store.lock", fcntl.LOCK_SH), _held(lay.root / "slot-0.lock"):
+                status = cache_gc.cache_status()
+                res = self._prune("orphans", "tool_caches")
+            self.assertIn((checkout.name, True), [(o["name"], o["busy"]) for o in status["caches"]["orphans"]])
+            self.assertEqual(sorted((b["kind"], b["name"]) for b in res["busy"]),
+                             [("orphans", checkout.name), ("tool_caches", "npm")])
+            self.assertTrue((checkout / "deps" / KEY / "tree" / "x").is_file())
+            self.assertTrue((lay.root / "npm" / "slot-0" / "y").is_file())
+            self.assertFalse(lay.orphan.exists())  # a free orphan still goes
+            _mkdir(lay.orphan)
+            with _held(lay.orphan / "slot-7.lock"):
+                res = self._prune("orphans")
+            self.assertEqual(([b["name"] for b in res["busy"]], [r["name"] for r in res["removed"]]),
+                             ([ORPHAN], [checkout.name]))
+            self.assertEqual(sorted(r["name"] for r in self._prune("orphans", "tool_caches")["removed"]), [ORPHAN, "npm"])
 
     def test_a_scoped_cache_root_in_use_is_kept_by_tool_cache_prune(self) -> None:
         with isolated_hermes_home() as home:

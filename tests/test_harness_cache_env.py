@@ -819,6 +819,22 @@ class TestCacheRootInUseLock(unittest.TestCase):
                 self.assertFalse(self._try_ex(lock))
             self.assertTrue(self._try_ex(lock))
 
+    def test_a_dep_store_without_cache_env_is_held_too(self) -> None:
+        with isolated_hermes_home() as home:
+            lock = hr.cache_root_path(home, "repo:acme") / hr.INUSE_LOCK
+            with hr.cache_root_scope(home, {}, "repo:acme") as scope:
+                self.assertEqual(scope, (None, []))
+            with hr.cache_root_scope(home, {}, "repo:acme", dep_store=True) as scope:
+                self.assertEqual(scope, (str(lock.parent), []))
+                self.assertFalse(self._try_ex(lock))
+            self.assertTrue(self._try_ex(lock))
+            lock.unlink()
+            lock.symlink_to(home / "elsewhere")
+            with hr.cache_root_scope(home, {}, "repo:acme", dep_store=True) as (path, warnings):
+                self.assertEqual(warnings, [])  # a throwaway root: dep_cache_request reports store_unusable
+                self.assertNotEqual(path, str(lock.parent))
+            self.assertFalse(os.path.exists(path))
+
     def test_a_root_pruned_or_a_symlinked_lock_falls_back_to_a_throwaway_root(self) -> None:
         with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
             root = hr.cache_root_path(home, "repo:acme")

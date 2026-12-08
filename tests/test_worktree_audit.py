@@ -8,11 +8,12 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -1229,6 +1230,21 @@ def _strip_fixture(home: Path) -> dict[str, Path]:
     return paths
 
 
+@contextlib.contextmanager
+def _before_removal(swap: Callable[[], None]) -> Iterator[None]:
+    """Run ``swap`` between `_strip_entry`'s scan and its `_remove_unchanged` (a racing writer)."""
+    from factonio.repos import worktrees
+
+    real = worktrees._remove_unchanged
+
+    def racing(*args: Any) -> None:
+        swap()
+        real(*args)
+
+    with mock.patch.object(worktrees, "_remove_unchanged", side_effect=racing):
+        yield
+
+
 def _write_tree(root: Path, files: dict[str, int]) -> None:
     for rel, size in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -1268,6 +1284,53 @@ class TestLogicalSizeAudit(unittest.TestCase):
             ticks = iter([0.0, 0.0, 5.0])
             timed = logical_size(home / "top", max_seconds=3.0, clock=lambda: next(ticks))
             self.assertEqual((timed.local, timed.exact), (10, False))
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
+    def test_an_unreadable_directory_or_entry_makes_the_size_a_lower_bound(self):
+        from factonio import repos
+        from factonio.repos import worktrees
+        from factonio.repos.worktrees import logical_size
+
+        with isolated_hermes_home() as home:
+            _write_tree(home / "top", {"a.txt": 100, "locked/b": 50})
+            (home / "top" / "locked").chmod(0o000)
+            try:
+                self.assertEqual(logical_size(home / "top"), worktrees.SizeReport(100, 0, False))
+            finally:
+                (home / "top" / "locked").chmod(0o700)
+            self.assertEqual(logical_size(home / "top"), worktrees.SizeReport(150, 0, True))
+
+            real_scandir = os.scandir
+
+            class _Unstatable:
+                def __init__(self, entry: os.DirEntry[str]) -> None:
+                    self.name, self.path, self._entry = entry.name, entry.path, entry
+
+                def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                    if self.name == "a.txt":
+                        raise PermissionError(13, "denied")
+                    return self._entry.stat(follow_symlinks=follow_symlinks)
+
+            @contextlib.contextmanager
+            def scandir(path: str) -> Iterator[list[_Unstatable]]:
+                with real_scandir(path) as it:
+                    yield [_Unstatable(e) for e in it]
+
+            with mock.patch.object(worktrees.os, "scandir", scandir):
+                self.assertEqual(logical_size(home / "top"), worktrees.SizeReport(50, 0, False))
+
+            paths = _strip_fixture(home)
+            hidden = paths["idle"] / "node_modules" / "pkg"
+            hidden.chmod(0o000)
+            try:
+                res = repos.audit_worktrees(str(paths["main"]), check_pr=False)
+                code, out, _ = _cli()("worktrees", str(paths["main"]))
+            finally:
+                hidden.chmod(0o700)
+            idle = next(w for w in res["worktrees"] if w["path"] == str(paths["idle"]))
+            self.assertEqual((idle["size_exact"], res["summary"]["size_exact"]), (False, False))
+            self.assertEqual(code, 0)
+            self.assertIn(">=", out)
 
     def test_audit_json_and_text_report_logical_sizes(self):
         from factonio import repos
@@ -1376,12 +1439,12 @@ class TestStripRegenerable(unittest.TestCase):
             self.assertIn("refused", error or "")
             self.assertTrue((wt / "real" / "node_modules" / "q.js").is_file())
 
-            def swap(path: Path) -> None:  # the directory is replaced between the scan and the removal
-                path.rename(wt / "moved")
-                path.mkdir()
-                (path / "new.js").write_text("new", encoding="utf-8")
+            def swap() -> None:  # the directory is replaced between the scan and the removal
+                (wt / "node_modules").rename(wt / "moved")
+                (wt / "node_modules").mkdir()
+                (wt / "node_modules" / "new.js").write_text("new", encoding="utf-8")
 
-            with mock.patch.object(worktrees, "make_tree_writable", side_effect=swap):
+            with _before_removal(swap):
                 size, error = worktrees._strip_entry(wt, "node_modules/", False)
             self.assertEqual(size, 0)
             self.assertIn("changed since it was scanned", error or "")
@@ -1390,6 +1453,67 @@ class TestStripRegenerable(unittest.TestCase):
             self.assertIn("refused", worktrees._strip_entry(wt, "__pycache__/p.pyc", False)[1] or "")
             self.assertEqual(worktrees._strip_entry(wt, "__pycache__/m.pyc", False), (200, None))
             self.assertFalse((wt / "__pycache__" / "m.pyc").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
+    def test_a_swapped_ancestor_or_leaf_never_has_its_permissions_changed(self):
+        with isolated_hermes_home() as home:
+            wt = _strip_fixture(home)["idle"]
+            _write_tree(wt / "pkg", {"node_modules/a.js": 4})
+            victim = home / "victim"
+            _write_tree(victim, {"node_modules/sub/f": 1, "inner/f": 1})
+            read_only = [victim / "node_modules" / "sub", victim / "node_modules", victim / "inner", victim]
+            for path in read_only:
+                path.chmod(0o500)
+            try:
+                self._race_ancestor_and_leaf(wt, victim)
+            finally:
+                for path in [*reversed(read_only), wt / "node_modules"]:
+                    with contextlib.suppress(FileNotFoundError):
+                        path.chmod(0o700)
+
+    def _race_ancestor_and_leaf(self, wt: Path, victim: Path) -> None:
+        from factonio.repos import worktrees
+
+        def swap_ancestor() -> None:  # Probe 1A: pkg/ becomes a symlink to a read-only outside tree
+            (wt / "pkg").rename(wt / "pkg-moved")
+            (wt / "pkg").symlink_to(victim, target_is_directory=True)
+
+        def swap_leaf() -> None:  # Probe 1B: node_modules/ is replaced by a read-only victim directory
+            (wt / "node_modules").rename(wt / "nm-moved")
+            for path in (victim, victim / "inner"):
+                path.chmod(0o700)
+            (victim / "inner").rename(wt / "node_modules")
+            for path in (victim, wt / "node_modules"):
+                path.chmod(0o500)
+
+        for rel, swap, error in (("pkg/node_modules/", swap_ancestor, "refused"),
+                                 ("node_modules/", swap_leaf, "changed since it was scanned")):
+            with _before_removal(swap):
+                self.assertIn(error, worktrees._strip_entry(wt, rel, False)[1] or "")
+        for path in (victim, victim / "node_modules", victim / "node_modules" / "sub", wt / "node_modules"):
+            self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o500, path)
+        self.assertTrue((victim / "node_modules" / "sub" / "f").is_file())
+        self.assertTrue((wt / "node_modules" / "f").is_file())
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
+    def test_read_only_and_unreadable_directories_are_stripped_without_touching_symlink_targets(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt, outside = paths["idle"], paths["outside"]
+            _write_tree(wt / "node_modules", {"ro/deep/x.js": 5, "none/y.js": 6})
+            (wt / "node_modules" / "ro" / "out").symlink_to(outside, target_is_directory=True)
+            outside.chmod(0o500)
+            try:
+                for rel, mode in (("ro/deep", 0o500), ("ro", 0o500), ("none", 0o000)):
+                    (wt / "node_modules" / rel).chmod(mode)
+                self.assertEqual(worktrees._strip_entry(wt, "node_modules/", False)[1], None)
+                self.assertFalse((wt / "node_modules").exists())
+                self.assertEqual(stat.S_IMODE(os.lstat(outside).st_mode), 0o500)
+                self.assertTrue((outside / "keep.txt").is_file())
+            finally:
+                outside.chmod(0o700)
 
     def test_cli_rejects_combinations_and_reports_text(self):
         with isolated_hermes_home() as home:

@@ -1479,13 +1479,15 @@ def hold_inuse_lock(root: str) -> Optional[int]:
 @contextlib.contextmanager
 def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approval_key: Optional[str] = None,
                      approval: Optional[Mapping[str, Any]] = None, shared: Optional[str] = None, *,
-                     slotted: Optional[Collection[str]] = None) -> Iterator[tuple[Optional[str], list[str]]]:
+                     slotted: Optional[Collection[str]] = None,
+                     dep_store: bool = False) -> Iterator[tuple[Optional[str], list[str]]]:
     """``(cache root, warnings)`` shared by everything one call runs: ``(shared, [])`` when the caller already holds
     its invocation's root (setup, hooks and read-only probes of one check share ONE root, fallback included),
-    ``(None, [])`` without ``cache_env``, else `persistent_cache_root` of `cache_approval_key` (validated against
-    every ``cache_env`` path and ``slotted`` slot before any consumer runs) held in use (`hold_inuse_lock`, so
-    ``cache prune`` keeps it) until the scope exits, or a throwaway fallback removed when the scope exits."""
-    if shared is not None or not cache_env:
+    ``(None, [])`` without ``cache_env`` unless the ``dep_store`` (``dep_cache`` snapshots) lives below it, else
+    `persistent_cache_root` of `cache_approval_key` (validated against every ``cache_env`` path and ``slotted`` slot
+    before any consumer runs) held in use (`hold_inuse_lock`, so ``cache prune`` keeps it) until the scope exits, or a
+    throwaway fallback removed when the scope exits (warned about only with a ``cache_env``)."""
+    if shared is not None or not (cache_env or dep_store):
         yield shared, []
         return
     path, warning = persistent_cache_root(cache_approval_key(root, approval_key, approval), cache_env, slotted)
@@ -1493,7 +1495,7 @@ def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approva
     if warning is None and inuse is None:
         path, warning = tempfile.mkdtemp(prefix="factonio-cache-"), CACHE_ROOT_WARNING
     try:
-        yield path, [] if warning is None else [warning]
+        yield path, [warning] if warning is not None and cache_env else []
     finally:
         if inuse is not None:
             os.close(inuse)
@@ -1663,7 +1665,9 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
     started = time.monotonic()
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
-    with cache_root_scope(Path(root), cache_env, *approval, slotted=slotted) as (cache_root, warnings), \
+    dep_store = is_v3_manifest(manifest) and manifest.get("dep_cache") is not None
+    with cache_root_scope(Path(root), cache_env, *approval, slotted=slotted, dep_store=dep_store) as (
+            cache_root, warnings), \
             tempfile.TemporaryDirectory(prefix="factonio-setup-caches-", ignore_cleanup_errors=True) as scratch:
         out["warnings"] = warnings
         try:

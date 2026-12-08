@@ -689,6 +689,25 @@ class TestStoreLocksAndEviction(unittest.TestCase):
                 self.assertEqual(receipt(dep.setup())[:2], ("fallback", "lock_busy"))
             self.assertEqual((dep.runs(), dep.leftovers()), (3, []))
 
+    def test_a_setup_without_cache_env_holds_its_store_root_in_use(self) -> None:
+        with isolated_hermes_home() as home, fake_cow():
+            seen = home / "inuse.txt"
+            probe = (f"import fcntl, glob\nlocks = glob.glob({str(home)!r} + '/plugin-data/factonio/caches/*/.inuse.lock')\n"
+                     "fd = os.open(locks[0], os.O_RDONLY)\n"
+                     "try:\n    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); held = 'free'\n"
+                     "except BlockingIOError:\n    held = 'held'\n"
+                     f"open({str(seen)!r}, 'w').write(f'{{held}} {{len(locks)}}')\n")
+            dep = DepRepo(home, extra=probe)
+            dep.write({"cache_env": dict.fromkeys(hr.effective_stack_metadata(dep.manifest)["cache_env"])})
+            self.assertEqual(hr.effective_stack_metadata(dep.manifest)["cache_env"], {})
+            self.assertEqual(receipt(dep.setup())[0], "miss_sealed")
+            self.assertEqual(seen.read_text(), "held 1")
+            fd = os.open(dep.store.parent / hr.INUSE_LOCK, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released once setup ends
+            finally:
+                os.close(fd)
+
     def test_eviction_keeps_the_newest_entry_within_max_entries(self) -> None:
         with isolated_hermes_home() as home, fake_cow():
             dep = DepRepo(home, dep_cache={"max_entries": 1, "trees": [
