@@ -40,6 +40,10 @@ MECHANICAL_VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipp
 MECHANICAL_CHECK_GROUPS: tuple[str, ...] = ("harness", "formal", "ci")
 MECHANICAL_CHECK_STATES: tuple[str, ...] = ("queued", "running", "pass", "fail", "pending", "skipped")
 MECHANICAL_HOOK_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "fail")
+# Where the Mechanical Verification / prove-red throwaway checkout lived: the same-FS work root or system temp.
+CHECKOUT_ROOT_KINDS: tuple[str, ...] = ("work", "temp_fallback")
+# The single non-blocking public warning of a `temp_fallback` checkout root (MV result and prove-red result).
+WORK_ROOT_WARNING = "throwaway checkout root unusable; using the system temp directory"
 # `trail.db` decision name of the immutable, `head_sha`-pinned Mechanical Verification receipt.
 MECHANICAL_VERIFY_DECISION = "mechanical_verify"
 # Every decision name a reader accepts: the canonical one, then the historical pre-rename `trail.db` name.

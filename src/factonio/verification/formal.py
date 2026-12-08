@@ -17,6 +17,7 @@ import re
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import (
+    CHECKOUT_ROOT_KINDS,
     GATE_VERIFY_ON_CI_POLICIES,
     HOOK_KINDS,
     MECHANICAL_VERIFY_STATUSES,
@@ -945,6 +946,15 @@ def _timing_errors(receipt: Mapping[str, Any]) -> list[str]:
                      for label, holder in hook_holders if _bad_timing(holder, "timeout_s", _timeout_or_none)]
 
 
+def _checkout_root_errors(receipt: Mapping[str, Any]) -> list[str]:
+    """Absent ``checkout_root`` (legacy receipts) is fine; present, it must be one of `CHECKOUT_ROOT_KINDS`."""
+    if "checkout_root" not in receipt:
+        return []
+    if receipt["checkout_root"] in CHECKOUT_ROOT_KINDS:
+        return []
+    return [f"receipt checkout_root must be one of {', '.join(CHECKOUT_ROOT_KINDS)}"]
+
+
 def _optional_hook_errors(receipt: Mapping[str, Any]) -> list[str]:
     """Absent ``optional_hook_results`` (legacy receipts) is fine; present, it must be a list of hook results."""
     raw = receipt.get("optional_hook_results", [])
@@ -1123,6 +1133,7 @@ def build_mechanical_verify_evidence(
     public_errors: Sequence[Any] = (),
     duration_s: Optional[float] = None,
     optional_hook_results: Sequence[Mapping[str, Any]] = (),
+    checkout_root: Optional[str] = None,
 ) -> dict[str, Any]:
     """The canonical schema-v1 ``mechanical_verify`` receipt (the `trail.db` row's evidence).
 
@@ -1138,7 +1149,8 @@ def build_mechanical_verify_evidence(
     absent or invalid timings are omitted, so a timing-free call yields the exact legacy receipt.
     ``optional_hook_results`` (executed optional hooks: ``name`` / ``kind`` / ``ok`` plus timings) are display-only
     and kept apart from ``hook_results``, so an optional hook never gates the receipt or the fast path; the key is
-    present only when at least one well-formed entry remains.
+    present only when at least one well-formed entry remains. ``checkout_root`` (`CHECKOUT_ROOT_KINDS`: where the
+    throwaway checkout lived) is kept only when it is one of those values; absent, the legacy receipt is unchanged.
     """
     out: dict[str, Any] = {
         "schema_version": MECHANICAL_VERIFY_SCHEMA_VERSION,
@@ -1158,6 +1170,8 @@ def build_mechanical_verify_evidence(
         "public_errors": _str_list(public_errors),
     }
     out = _with_duration(out, {"duration_s": duration_s})
+    if checkout_root in CHECKOUT_ROOT_KINDS:
+        out["checkout_root"] = checkout_root
     optional = [e for e in map(_public_named, _timed_hook_results(optional_hook_results)) if _valid_hook_result(e)]
     out = scrub_public({**out, "optional_hook_results": optional} if optional else out)
     fail, waiting = mechanical_verify_blocking_reasons(out)
@@ -1203,8 +1217,9 @@ def validate_mechanical_verify_receipt(
     """``(ok, errors)``: whether ``receipt`` is a passing schema-v1 Mechanical Verification receipt for exactly this target and
     ``head_sha``. Fails closed on any schema, SHA, target, strict-flag, formal-spec, gate-loosening, CI (when
     ``require_ci_pass``), present-but-malformed timing (``duration_s`` / hook ``timeout_s``) or
-    ``optional_hook_results``, or hidden-scenario barrier violation; absent timings and optional hook results (legacy
-    receipts) are fine. Never raises on malformed values (e.g. a ``duration_s`` of ``10**400``)."""
+    ``optional_hook_results``, a present ``checkout_root`` outside `CHECKOUT_ROOT_KINDS`, or hidden-scenario barrier
+    violation; absent timings, optional hook results and ``checkout_root`` (legacy receipts) are fine. Never raises
+    on malformed values (e.g. a ``duration_s`` of ``10**400``)."""
     if not isinstance(receipt, Mapping):
         return False, ["receipt must be an object"]
     errors: list[str] = []
@@ -1218,7 +1233,7 @@ def validate_mechanical_verify_receipt(
         errors.append(f"receipt status is {receipt.get('status')!r}, not a passing gate")
     fail, waiting = mechanical_verify_blocking_reasons(receipt)
     errors += fail + waiting + _receipt_ci_errors(receipt, require_ci_pass is True) + _timing_errors(receipt)
-    errors += _optional_hook_errors(receipt)
+    errors += _optional_hook_errors(receipt) + _checkout_root_errors(receipt)
     if not _barrier_clean(receipt):
         errors.append("receipt is not barrier-safe (hidden-scenario reference or unserializable value)")
     return not errors, errors

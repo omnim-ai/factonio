@@ -1479,15 +1479,18 @@ class TestSelfContainedPrivateCheckout(unittest.TestCase):
         from factonio.harness import mechanical_verify as mv
         from factonio.harness.mechanical_verify import create_private_checkout, remove_private_checkout
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
             sha = _git(repo, "rev-parse", "HEAD")
             made = {flag: create_private_checkout(repo, repo / ".git", sha, ("HEAD", sha, ""), self_contained=flag)
                     for flag in (False, True)}
+            work = home / "plugin-data" / "factonio" / "work"
             try:
-                for flag, (_, wt, pinned, ok) in made.items():
+                for flag, (run, wt, pinned, ok) in made.items():
                     alternates = wt / ".git" / "objects" / "info" / "alternates"
                     self.assertEqual((ok, pinned, alternates.exists()), (True, "HEAD", not flag))
+                    # the devcontainer (self-contained) clone shares the same-FS work root
+                    self.assertEqual((run.root_kind, run.path.parent, wt.parent), ("work", work, run.path))
                 hidden = repo.rename(Path(tmp) / "moved")  # as inside a container that mounts only the clone
                 for flag, (_, wt, _, _) in made.items():
                     probe = [subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True)
@@ -1504,12 +1507,13 @@ class TestSelfContainedPrivateCheckout(unittest.TestCase):
                 failed = create_private_checkout(hidden, hidden / ".git", sha, ("HEAD", sha, ""), self_contained=True)
             self.assertEqual(failed[2:], ("", False))  # a failed repack fails closed
             self.assertTrue(remove_private_checkout(failed[0]))
+            self.assertEqual(sorted(work.iterdir()), [], "every run dir and owner lock is gone")
 
     def test_self_contained_clone_keeps_a_raw_sha_base_that_is_not_an_ancestor_of_head(self) -> None:
         from factonio.harness import mechanical_verify as mv
         from factonio.harness.mechanical_verify import create_private_checkout, remove_private_checkout
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with isolated_hermes_home(), tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
             _git(repo, "checkout", "-q", "-b", "side")
             _write(repo, "side.txt", "only on the side branch\n")
@@ -1538,7 +1542,7 @@ class TestSelfContainedPrivateCheckout(unittest.TestCase):
         from factonio.harness import mechanical_verify as mv
         from factonio.harness.mechanical_verify import create_private_checkout, remove_private_checkout
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with isolated_hermes_home(), tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
             _git(repo, "checkout", "-q", "-b", "side")
             _write(repo, "side.txt", "only on the release base\n")

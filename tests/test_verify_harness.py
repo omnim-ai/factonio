@@ -1947,7 +1947,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 # -- `harness/` package: facade parity, call-time seam resolution and alternate package roots ----------
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
-              "audit", "approval", "reports")
+              "audit", "approval", "reports", "work_root")
 
 
 PUBLIC = (

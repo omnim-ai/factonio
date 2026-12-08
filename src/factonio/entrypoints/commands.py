@@ -1331,6 +1331,8 @@ def _print_verify(res: dict[str, Any]) -> None:
         print(f"  - {reason}")
     for err in res.get("public_errors") or []:
         print(f"  ! {err}")
+    for warning in res.get("warnings") or []:
+        print(f"  warning: {warning}")
     mode = res.get("verification_mode")
     if isinstance(mode, dict) and not res.get("blocked_by"):
         print(f"Verification: diff_mode={mode.get('diff_mode')} blackbox_mode={res.get('blackbox_mode')}")

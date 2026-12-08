@@ -30,6 +30,7 @@ from .mechanical_verify import (
     setup_mutation_error,
     symbolic_full_name,
 )
+from .work_root import WORK_ROOT_WARNING
 from .runtime import (
     CONTAINER_RUNNER,
     SESSION_FAILED_ERROR,
@@ -797,7 +798,8 @@ def prove_red_before_green(
     result: dict[str, Any] = {
         "ok": False, "red_proven": False, "repo": target["repo"], "repo_path": str(root), "base_ref": ref,
         "base_commit": base_sha, "head_commit": head_commit(root), "command": cmd, "test_files": rels,
-        "head_result": None, "base_result": None, "worktree_removed": None, "errors": [],
+        "head_result": None, "base_result": None, "worktree_removed": None, "errors": [], "warnings": [],
+        "checkout_root": None,
         "setup": normalize_setup_receipt(None),
     }
     unapproved = (red_manifest_invalid(root, base_sha, head_manifest, plan)
@@ -824,9 +826,13 @@ def prove_red_before_green(
         return result
     # A private alternates-backed clone, never a linked worktree: base setup cannot touch the registered .git/.
     base_manifest = plan["manifest"] if plan else None
-    tmp_dir, wt, pinned, cloned = create_private_checkout(root, common_dir, base_sha,
-                                                          (ref, base_sha, symbolic_full_name(root, ref)),
-                                                          self_contained=runtime_runner(base_manifest) == CONTAINER_RUNNER)
+    run, wt, pinned, cloned = create_private_checkout(root, common_dir, base_sha,
+                                                      (ref, base_sha, symbolic_full_name(root, ref)),
+                                                      self_contained=runtime_runner(base_manifest) == CONTAINER_RUNNER,
+                                                      prefix="prove")
+    result["checkout_root"] = run.root_kind
+    if run.root_kind != "work":
+        result["warnings"].append(WORK_ROOT_WARNING)
     try:
         if not cloned:
             result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
@@ -836,7 +842,7 @@ def prove_red_before_green(
     except (OSError, ValueError, EnvRunnerError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
-        result["worktree_removed"] = remove_private_checkout(tmp_dir)
+        result["worktree_removed"] = remove_private_checkout(run)
     result["red_proven"] = result["ok"] = not result["errors"]
     return result
 
