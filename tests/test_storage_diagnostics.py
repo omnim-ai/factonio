@@ -92,15 +92,42 @@ class TestMountinfo(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             info = Path(tmp, "mountinfo")
             info.write_text(f"1 0 0:1 / / rw - ext4 /dev/a rw\n2 1 0:2 / {os.path.realpath(tmp)} rw - tmpfs t rw\n")
-            with mock.patch.object(hd.tempfile, "gettempdir", return_value=tmp), \
+            with mock.patch.object(hd, "_readonly_temp_dir", return_value=os.path.realpath(tmp)), \
                     mock.patch.object(hd.sys, "platform", "linux"):
                 self.assertIs(hd.temp_is_memory_backed(info), True)
                 self.assertIsNone(hd.temp_is_memory_backed(Path(tmp, "missing")))
-            with mock.patch.object(hd.tempfile, "gettempdir", side_effect=FileNotFoundError("no usable temp dir")), \
+            with mock.patch.object(hd, "_readonly_temp_dir", return_value=None), \
                     mock.patch.object(hd.sys, "platform", "linux"):
                 self.assertIsNone(hd.temp_is_memory_backed(info))
             with mock.patch.object(hd.sys, "platform", "darwin"):
                 self.assertIsNone(hd.temp_is_memory_backed(info))
+
+    def test_the_temp_dir_is_resolved_without_tempfile_discovery(self) -> None:
+        """The cached ``tempfile.tempdir`` wins; else the first usable env / fixed candidate; never a write."""
+        with tempfile.TemporaryDirectory() as tmp:
+            good, locked, link = Path(tmp, "good"), Path(tmp, "locked"), Path(tmp, "link")
+            good.mkdir()
+            locked.mkdir(mode=0o500)
+            link.symlink_to(good)
+            plain = Path(tmp, "file")
+            plain.write_text("x")
+            env = {"TMPDIR": str(plain), "TEMP": "", "TMP": str(link)}
+            with mock.patch.object(hd.tempfile, "tempdir", None), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(hd.tempfile, "gettempdir", side_effect=AssertionError("gettempdir")):
+                self.assertEqual(hd._readonly_temp_dir(), os.path.realpath(good))
+                with mock.patch.dict(os.environ, {"TMP": ""}), mock.patch.object(hd, "TEMP_DIRS", (str(good),)):
+                    self.assertEqual(hd._readonly_temp_dir(), os.path.realpath(good))
+                    with mock.patch.object(hd.os, "access", return_value=False):
+                        self.assertIsNone(hd._readonly_temp_dir())
+                with mock.patch.dict(os.environ, {"TMP": ""}), mock.patch.object(hd, "TEMP_DIRS", ()):
+                    self.assertIsNone(hd._readonly_temp_dir())
+                if os.geteuid() != 0:  # root ignores the missing write bit
+                    with mock.patch.dict(os.environ, {"TMPDIR": str(locked)}):
+                        self.assertEqual(hd._readonly_temp_dir(), os.path.realpath(good))
+                with mock.patch.object(hd.tempfile, "tempdir", str(link)):
+                    self.assertEqual(hd._readonly_temp_dir(), os.path.realpath(good))
+                with mock.patch.object(hd.tempfile, "tempdir", str(plain)):
+                    self.assertIsNone(hd._readonly_temp_dir())
 
 
 class TestProbeCow(unittest.TestCase):
@@ -312,6 +339,31 @@ class TestHarnessCheckStorage(unittest.TestCase):
             roots = (os.path.realpath(work), os.path.realpath(cache))
             self.assertTrue(all(os.path.dirname(os.path.realpath(p)) in roots for p in seen), seen)
             self.assertIs(storage["work_root_fs_matches_cache"], True)
+
+    def test_a_cold_temp_dir_cache_never_writes_a_checkout_tmpdir(self) -> None:
+        """``tempfile.gettempdir`` on a cold cache creates a probe file in ``$TMPDIR``; the check must not."""
+        with _npm_repo() as (_home, repo):
+            root = os.path.realpath(repo)
+            writes: list[str] = []
+            real_open = os.open
+
+            def spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+                if flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR) and kwargs.get("dir_fd") is None:
+                    full = os.path.realpath(os.fsdecode(path))
+                    if full == root or full.startswith(root + os.sep):
+                        writes.append(full)
+                return real_open(path, flags, *args, **kwargs)
+
+            cached = tempfile.tempdir
+            tempfile.tempdir = None
+            try:
+                with mock.patch.dict(os.environ, {"TMPDIR": str(repo)}), mock.patch.object(os, "open", spy_open):
+                    storage = check_harness(str(repo))["storage"]
+                resolved = tempfile.tempdir
+            finally:
+                tempfile.tempdir = cached
+            self.assertEqual((writes, resolved), ([], None))
+            self.assertIn(storage["temp_is_memory_backed"], (True, False, None))
 
     def _assert_no_probe_through(self, repo: Path, targets: tuple[Path, ...]) -> None:
         """``check_harness`` reports ``cow_clone`` ``unknown`` with no ``O_CREAT`` anywhere (no probe at all), the

@@ -34,6 +34,7 @@ LOCKFILE_CAP_BYTES = 32 * 1024 * 1024
 PACKAGE_JSON_CAP_BYTES = 1024 * 1024
 _READ_CHUNK = 1 << 20
 MOUNTINFO = Path("/proc/self/mountinfo")
+TEMP_DIRS: tuple[str, ...] = ("/tmp", "/var/tmp", "/usr/tmp")
 STORAGE_FACT_KEYS: tuple[str, ...] = ("checkout_fs_matches_cache", "work_root_fs_matches_cache",
                                       "temp_is_memory_backed", "cow_clone", "js_lockfile_packages")
 
@@ -99,17 +100,29 @@ def storage_repo_facts(root: Path, commands: list[str], cache_env: Any) -> dict[
     }
 
 
+def _readonly_temp_dir() -> Optional[str]:
+    """Realpath of `tempfile`'s cached temp directory, else of the first ``TMPDIR`` / ``TEMP`` / ``TMP`` /
+    `TEMP_DIRS` entry that is a writable, searchable directory per ``access`` (None when none is). Never calls
+    ``tempfile.gettempdir()``: on a cold cache it creates a probe file in ``$TMPDIR``, possibly the checkout."""
+    cached = tempfile.tempdir
+    names = [cached] if cached else [*(os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")), *TEMP_DIRS]
+    for name in names:
+        if name and os.path.isdir(name) and os.access(name, os.W_OK | os.X_OK):
+            return os.path.realpath(name)
+    return None
+
+
 def temp_is_memory_backed(mountinfo: Path = MOUNTINFO) -> Optional[bool]:
-    """Whether the system temp directory (its realpath) is on ``tmpfs`` / ``ramfs`` per ``mountinfo``
+    """Whether the system temp directory (`_readonly_temp_dir`) is on ``tmpfs`` / ``ramfs`` per ``mountinfo``
     (`memory_backed_mount`); ``None`` off Linux, when unreadable or with no usable temp directory."""
     if not sys.platform.startswith("linux"):
         return None
     try:
         text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
-        temp = os.path.realpath(tempfile.gettempdir())
     except OSError:
         return None
-    return memory_backed_mount(text, temp)
+    temp = _readonly_temp_dir()
+    return None if temp is None else memory_backed_mount(text, temp)
 
 
 def _same_device(a: Optional[int], b: Optional[int]) -> Optional[bool]:
