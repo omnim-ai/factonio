@@ -1080,7 +1080,7 @@ class TestSameFsWorkRoot(_CloneCase):
                                return_value=Path("/private/var/h/plugin-data/factonio/work")):
             self.assertIn("/var/h/plugin-data/factonio/work", work_root.work_root_spellings())
         work = str(self.work)
-        paths = mv._worktree_paths(self.work / "mv-1-x", self.work / "mv-1-x" / "wt")
+        paths = mv._worktree_paths(work_root.RunDir(self.work / "mv-1-x", None, "work"), self.work / "mv-1-x" / "wt")
         result = {"public_errors": [f"see {work}/mv-9-other.lock", f"in {os.path.realpath(work)}"],
                   "gate_loosening": {"findings": [f"{work}/y"]}, "formal_spec": {"errors": [work]},
                   "git_advisories": {k: [] for k in mv._ADVISORY_LISTS}}
@@ -1125,7 +1125,7 @@ class TestMvCheckoutSlots(_CloneCase):
     def _assert_no_fd_leak(self) -> None:
         if self.fds:
             held = {os.path.realpath(f"/proc/self/fd/{fd}") for fd in set(os.listdir("/proc/self/fd")) - self.fds}
-            self.assertEqual({p for p in held if p.endswith(".lock")}, set(), "no leaked lock fd")
+            self.assertEqual({p for p in held if not p.startswith("/proc/")}, set(), "no leaked fd")
 
     def _slot(self) -> Any:
         return self.wr.slot_run_dir("mv", "repo:demo", self.remove)
@@ -1232,7 +1232,15 @@ class TestMvCheckoutSlots(_CloneCase):
     def test_unwipeable_slot_and_foreign_owner_are_skipped(self):
         self.assertTrue(self.wr.release_run_dir(self._slot(), self.remove))
         (self.key_dir / "slot-0" / "stuck").write_text("x", encoding="utf-8")
-        stubborn = self.wr.slot_run_dir("mv", "repo:demo", lambda p: p.name != "stuck" and self.remove(p))
+        real_unlink = os.unlink
+
+        def unlink(name: Any, *args: Any, **kwargs: Any) -> None:
+            if name == "stuck":
+                raise PermissionError(name)
+            real_unlink(name, *args, **kwargs)
+
+        with mock.patch.object(self.wr.os, "unlink", side_effect=unlink):
+            stubborn = self._slot()
         self.assertEqual(stubborn.path.name, "slot-1")
         self.assertTrue(self.wr.release_run_dir(stubborn, self.remove))
         with mock.patch.object(self.wr.os, "getuid", return_value=os.getuid() + 1):
@@ -1255,6 +1263,107 @@ class TestMvCheckoutSlots(_CloneCase):
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the lock was released
         finally:
             os.close(probe)
+        self._assert_no_fd_leak()
+
+    def _outside_slot(self, label: str, tag: str) -> tuple[Path, Path]:
+        """``(replaced component, outside slot-0)``: a directory ``outside-<tag>`` laid out like the ``label``
+        ancestor (``mv-slots`` or ``key dir``), holding ``slot-0/keep.txt`` with non-default modes."""
+        replaced = self.key_dir.parent if label == "mv-slots" else self.key_dir
+        outside = self.home / f"outside-{tag}"
+        slot = outside / self.key_dir.name / "slot-0" if label == "mv-slots" else outside / "slot-0"
+        slot.mkdir(parents=True)
+        (slot / "keep.txt").write_text("keep", encoding="utf-8")
+        (slot / "keep.txt").chmod(0o640)
+        slot.chmod(0o750)
+        return replaced, slot
+
+    @_no_root
+    def test_a_replaced_slot_ancestor_fails_release_and_touches_nothing_outside(self):
+        for label, swap in (("key dir", "symlink"), ("mv-slots", "symlink"), ("key dir", "real dir")):
+            with self.subTest(label=label, swap=swap):
+                shutil.rmtree(self.work, ignore_errors=True)
+                replaced, outside = self._outside_slot(label, f"{label}-{swap}".replace(" ", "-"))
+                run = self._slot()
+                (run.path / "wt").mkdir()
+                replaced.rename(replaced.with_name(replaced.name + ".moved"))
+                if swap == "symlink":
+                    replaced.symlink_to(outside.parent if label == "key dir" else outside.parent.parent,
+                                        target_is_directory=True)
+                else:
+                    shutil.copytree(outside.parent, replaced)
+                    outside = replaced / "slot-0"
+                self.assertFalse(self.wr.release_run_dir(run, self.remove))
+                self.assertEqual(((outside / "keep.txt").read_text(encoding="utf-8"),
+                                  stat.S_IMODE(outside.lstat().st_mode),
+                                  stat.S_IMODE((outside / "keep.txt").lstat().st_mode)), ("keep", 0o750, 0o640))
+                self._assert_no_fd_leak()
+
+    def _wedging_cases(self) -> tuple[int, ...]:
+        return 0o000, 0o100, 0o200, 0o300
+
+    @_no_root
+    def test_a_crashed_slot_with_owner_bits_cleared_is_reclaimed_clean(self):
+        o_paths = (getattr(os, "O_PATH", 0), 0)  # 0: the lstat + chmod(follow_symlinks=False) fallback (macOS)
+        for mode, o_path in ((m, o) for m in self._wedging_cases() for o in dict.fromkeys(o_paths)):
+            with self.subTest(mode=oct(mode), o_path=o_path), mock.patch.object(self.wr.os, "O_PATH", o_path,
+                                                                                create=True):
+                shutil.rmtree(self.work, ignore_errors=True)
+                crashed = self._slot()
+                slot = crashed.path
+                (slot / "wt" / "deep").mkdir(parents=True)
+                (slot / "wt" / "deep" / "f").write_text("x", encoding="utf-8")
+                (slot / "wt" / "deep").chmod(mode)
+                (slot / "wt").chmod(mode)
+                slot.chmod(mode)
+                assert crashed.owner_lock_fd is not None
+                os.close(crashed.owner_lock_fd)  # the owner died without releasing its slot
+                run = self._slot()
+                try:
+                    self.assertEqual((run.path, list(run.path.iterdir()), stat.S_IMODE(slot.lstat().st_mode)),
+                                     (slot, [], 0o700))
+                finally:
+                    self.assertTrue(self.wr.release_run_dir(run, self.remove))
+                self._assert_no_fd_leak()
+
+    @_no_root
+    def test_a_run_that_clears_the_slot_owner_bits_is_still_wiped(self):
+        for mode in self._wedging_cases():
+            with self.subTest(mode=oct(mode)):
+                repo, head = _setup_repo(self.home / f"wedge-{mode:o}", setup_command=_py(
+                    "import os; os.mkdir('../junk'); os.mkdir('../junk/d'); os.chmod('../junk/d', 0o000); "
+                    f"os.chmod(os.path.dirname(os.getcwd()), {mode})"))
+                res = self._phase(repo, head)
+                self.assertNotIn("Mechanical Verification worktree cleanup failed.", res["public_errors"])
+                if mode & 0o100:  # still traversable: the run passes; else it fails closed, cleanup still succeeds
+                    self._assert_pass(res)
+                else:
+                    self.assertEqual(res["mechanical_checks"]["status"], "fail")
+                slots = list((self.work / "mv-slots").iterdir())[0]
+                self.assertEqual((list((slots / "slot-0").iterdir()), stat.S_IMODE((slots / "slot-0").lstat().st_mode)),
+                                 ([], 0o700))
+
+    def test_a_bare_slot_name_in_hook_output_is_not_scrubbed(self):
+        repo, head = _setup_repo(self.home / "slotname", hooks=[{"name": "names", "kind": "static_check", "command": _py(
+            "import os, sys; print(os.getcwd(), 'AssertionError: expected slot-0, got slot-1'); sys.exit(1)")}])
+        res = self._phase(repo, head)
+        hook = next(h for h in res["hook_results"] if h["name"] == "names")
+        for text in (hook["output_excerpt"], json.dumps(res["public_errors"])):
+            self.assertIn("[worktree] AssertionError: expected slot-0, got slot-1", text)
+
+    def test_a_stale_private_run_dir_is_swept_when_a_slot_is_used(self):
+        kept = self._slot()
+        self.assertTrue(self.wr.release_run_dir(kept, self.remove))
+        stale = self.work / "mv-1-abandoned"
+        (stale / "wt").mkdir(parents=True)
+        Path(f"{stale}.lock").write_text("", encoding="utf-8")
+        before = sorted(p.name for p in self.key_dir.iterdir())
+        run = self._slot()
+        try:
+            self.assertEqual((run.slot, run.path), (True, kept.path))
+            self.assertFalse(os.path.lexists(stale) or os.path.lexists(f"{stale}.lock"))
+            self.assertEqual(sorted(p.name for p in self.key_dir.iterdir()), before)
+        finally:
+            self.assertTrue(self.wr.release_run_dir(run, self.remove))
         self._assert_no_fd_leak()
 
     def test_sweep_never_touches_mv_slots(self):

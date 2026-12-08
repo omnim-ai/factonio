@@ -935,7 +935,7 @@ def run_mechanical_verify_local(
     started = time.monotonic()
     run, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, symbolic_full_name(root, ref)),
                                                   self_contained=_container_runtime_at(root, sha), slot_key=approval_key)
-    worktree_paths = _worktree_paths(run.path, wt)
+    worktree_paths = _worktree_paths(run, wt)
     if not ok:
         why = f"could not check out {sha[:12]} in a private throwaway clone"
         failed = _pin_failure(root, scenarios, why if remove_private_checkout(run) else f"{why}; partial cleanup failed")
@@ -961,10 +961,12 @@ def _with_checkout_root(result: dict[str, Any], run: RunDir) -> dict[str, Any]:
     return result
 
 
-def _worktree_paths(tmp: Path, wt: Path) -> PathSpellings:
+def _worktree_paths(run: RunDir, wt: Path) -> PathSpellings:
     """Every spelling of the throwaway clone's location and of the work root holding it (taken before any command
-    could break it)."""
-    return tuple(dict.fromkeys([str(wt), str(tmp), os.path.realpath(wt), os.path.realpath(tmp), tmp.name,
+    could break it). A reusable slot's bare ``slot-<n>`` name is ordinary text, so only ``<key16>/slot-<n>`` is."""
+    tmp = run.path
+    name = f"{tmp.parent.name}/{tmp.name}" if run.slot else tmp.name
+    return tuple(dict.fromkeys([str(wt), str(tmp), os.path.realpath(wt), os.path.realpath(tmp), name,
                                 *work_root_spellings()]))
 
 
