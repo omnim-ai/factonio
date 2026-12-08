@@ -505,6 +505,12 @@ HIGH_RISK_EXCLUDES: dict[str, tuple[str, ...]] = {
         "**/src-tauri/**", "desktop/**/*.rs", "desktop/**/*.go", "desktop/**/*.py", "desktop/**/*.c",
         "desktop/**/*.cc", "desktop/**/*.cpp", "desktop/**/*.h", "desktop/**/*.hpp",
     ),
+    # Test sources under an `api` path are not public surface; `spec` dirs stay flagged (API contracts).
+    "public_api": (
+        "**/tests/**", "**/test/**", "**/__tests__/**", "**/src/it/**", "**/src/*Test/**", "**/src/testFixtures/**",
+        "**/*_test.go", "**/test_*.py", "**/*_test.py", "**/*.test.ts", "**/*.test.tsx", "**/*.test.js",
+        "**/*.spec.ts", "**/*.spec.js",
+    ),
 }
 
 
