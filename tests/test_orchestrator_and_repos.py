@@ -1024,6 +1024,26 @@ class TestCardRuntimeWrapperInstructions(unittest.TestCase):
             impl = sections["mise"][0]
             self.assertLess(impl.index("- Runtime:"), impl.index("Before opening or updating the PR"))
 
+    def test_build_cards_carry_the_setup_line_only_when_setup_steps_are_declared(self):
+        from factonio.orchestrator import _format_harness_section, _format_impl_verification_contract
+        from factonio.orchestrator.contracts import SETUP_CONTRACT_LINE, contract_setup_lines
+
+        self.assertIn("`hermes factonio harness setup .` from the Worktree root", SETUP_CONTRACT_LINE)
+        self.assertIn('`eval "$(hermes factonio harness env .)"` before ad hoc installs', SETUP_CONTRACT_LINE)
+        for manifest in (None, [], {}, {"setup_steps": []}, {"setup_steps": "x"}, {"setup_command": ["make"]}):
+            with self.subTest(manifest=manifest):
+                self.assertEqual(contract_setup_lines(manifest), [])
+        hooks = [{"name": "unit", "kind": "static_check", "command": "true"}]
+        with isolated_hermes_home() as home:
+            steps = [{"cwd": ".", "argv": ["npm", "ci"]}]
+            repo = _write_harness(home / "s", {"schema_version": 3, "hooks": hooks, "setup_steps": steps})
+            impl = _format_impl_verification_contract(repo)
+            self.assertEqual(impl.count(SETUP_CONTRACT_LINE), 1)
+            self.assertLess(impl.index(SETUP_CONTRACT_LINE), impl.index("Before opening or updating the PR"))
+            self.assertNotIn("harness setup", _format_harness_section(repo))
+            bare = _write_harness(home / "b", {"schema_version": 3, "hooks": hooks})
+            self.assertNotIn("- Setup:", _format_impl_verification_contract(bare))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -167,6 +167,17 @@ def contract_runtime_lines(manifest: Any, *, strict_barrier: bool = True) -> lis
     ]
 
 
+SETUP_CONTRACT_LINE = (
+    "- Setup: run `hermes factonio harness setup .` from the Worktree root (owner-approved steps, shared Repository "
+    "caches); use `eval \"$(hermes factonio harness env .)\"` before ad hoc installs; never run `harness approve`.")
+
+
+def contract_setup_lines(manifest: Any) -> list[str]:
+    """Pure: the `SETUP_CONTRACT_LINE` when ``manifest`` declares non-empty ``setup_steps``, else ``[]``."""
+    steps = manifest.get("setup_steps") if isinstance(manifest, Mapping) else None
+    return [SETUP_CONTRACT_LINE] if isinstance(steps, list) and steps else []
+
+
 def render_impl_verification_contract(
     info: Mapping[str, Any],
     formal_entries: list[FormalContractEntry],
@@ -191,6 +202,7 @@ def render_impl_verification_contract(
     if specs:
         lines.append(f"- Formal models: {', '.join(f'`{s}`' for s in specs)}")
     lines += contract_runtime_lines(info.get("manifest"))
+    lines += contract_setup_lines(info.get("manifest"))
     lines += [
         "",
         "Before opening or updating the PR (and after every fix round), run both validate-only pre-flight commands "

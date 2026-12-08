@@ -1005,5 +1005,112 @@ class TestHardenedBoundaries(unittest.TestCase):
             self.assertIn("pos", _markers(marks))
 
 
+def _worktree_harness(home: Path) -> tuple[Path, Path]:
+    """``(registered checkout, linked Worktree)``: a registered `acme/svc` with a v3 `node` harness
+    (``TURBO_CACHE_DIR`` opted out) whose one setup step drops ``setup-env.json`` (its environment) in the checkout."""
+    from factonio.harness import bootstrap_verify_harness
+    from factonio.harness.schema import migrate_manifest_v2_to_v3
+
+    repo = _make_repo(home)
+    bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture", "command": "true"}])
+    path = repo / ".factonio" / "harness.json"
+    manifest = migrate_manifest_v2_to_v3(as_v2_manifest(json.loads(path.read_text(encoding="utf-8"))))
+    dump = "import json, os; json.dump(dict(os.environ), open('setup-env.json', 'w'))"
+    manifest.update(stack=["node"], cache_env={"TURBO_CACHE_DIR": None},
+                    setup_steps=[{"cwd": ".", "argv": [sys.executable, "-c", dump]}])
+    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _write(repo, ".gitignore", "setup-env.json\n")
+    _commit_all(repo, "v3 harness with setup")
+    _register(repo)
+    _git(repo, "worktree", "add", "-q", "--detach", str(home / "wt"))
+    return repo, home / "wt"
+
+
+class TestWorktreeHydration(unittest.TestCase):
+    """`harness env|setup` resolve a linked Worktree to its registered Repository and run only under ``repo:<slug>``."""
+
+    def test_resolve_worktree_owner_accepts_only_the_checkout_or_a_listed_worktree(self):
+        from factonio.harness.approval import listed_worktree_paths, resolve_worktree_owner
+
+        listing = "worktree /r\0HEAD " + SHA + "\0branch refs/heads/main\0\0worktree /w t\nx\0detached\0\0"
+        self.assertEqual(listed_worktree_paths(listing), ["/r", "/w t\nx"])
+        svc, other = {"slug": "svc"}, {"slug": "other"}
+        candidates = [(svc, "/r", "/r/.git", ["/r", "/w"]), (other, "/o", "/o/.git", ["/o"])]
+        self.assertEqual(resolve_worktree_owner("/w", "/r/.git", candidates), (svc, "/w"))
+        self.assertEqual(resolve_worktree_owner("/r", "/r/.git", candidates), (svc, "/r"))
+        for toplevel, common, cands in (("/x", "/r/.git", candidates), ("/W", "/r/.git", candidates),
+                                        ("/w", "/o/.git", candidates), ("/w", "/r/.git", []),
+                                        ("/w", "/r/.git", [*candidates, ({"slug": "dup"}, "/d", "/r/.git", ["/w"])])):
+            with self.subTest(toplevel=toplevel, common=common, n=len(cands)), \
+                    self.assertRaisesRegex(ValueError, "not a Worktree of a registered Repository"):
+                resolve_worktree_owner(toplevel, common, cands)
+
+    def test_env_and_setup_hydrate_a_linked_worktree_from_the_registered_approval(self):
+        import subprocess
+
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo, wt = _worktree_harness(home)
+            for argv in (("env", str(wt), "--json"), ("setup", str(wt), "--json")):
+                code, out, _ = run("harness", *argv)
+                self.assertEqual(code, 1, argv)
+                self.assertIn("`hermes factonio harness approve acme-svc`", json.loads(out)["error"])
+            self.assertFalse((wt / "setup-env.json").exists())
+            approve_test_repo(repo)
+            code, out, _ = run("harness", "env", str(wt), "--json")
+            env = json.loads(out)
+            self.assertEqual(code, 0, out)
+            self.assertEqual(set(env), {"ok", "repo", "approval_key", "cache_root", "env", "omitted", "warnings"})
+            self.assertEqual((env["approval_key"], env["omitted"], env["warnings"]),
+                             ("repo:acme-svc", {"NPM_CONFIG_CACHE": "slotted", "TURBO_CACHE_DIR": "opt_out"}, []))
+            self.assertEqual(env["env"]["COREPACK_HOME"], os.path.join(env["cache_root"], "corepack"))
+            self.assertTrue(Path(env["env"]["COREPACK_HOME"]).is_dir())
+            self.assertFalse({"NPM_CONFIG_CACHE", "TURBO_CACHE_DIR"} & set(env["env"]))
+            code, text, _ = run("harness", "env", str(wt))
+            self.assertEqual(text.count("export "), len(env["env"]))
+            shown = subprocess.run(["sh", "-c", 'eval "$1"; printf %s "$COREPACK_HOME"', "sh", text],
+                                   capture_output=True, text=True, check=True).stdout
+            self.assertEqual(shown, env["env"]["COREPACK_HOME"])
+            code, out, _ = run("harness", "setup", str(wt), "--json")
+            res = json.loads(out)
+            self.assertEqual((code, res["approval_key"], res["setup"]["status"], res["setup"]["exit_code"]),
+                             (0, "repo:acme-svc", "pass", 0), out)
+            seen = json.loads((wt / "setup-env.json").read_text(encoding="utf-8"))
+            self.assertEqual(seen["COREPACK_HOME"], env["env"]["COREPACK_HOME"])
+            self.assertEqual(seen["NPM_CONFIG_CACHE"], os.path.join(env["cache_root"], "npm", "slot-0"))
+            self.assertNotIn("TURBO_CACHE_DIR", seen)
+            self.assertFalse((repo / "setup-env.json").exists())
+
+    def test_env_and_setup_fail_closed_off_the_registered_worktree_list_or_approval(self):
+        from factonio.harness import approve_harness
+
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo, wt = _worktree_harness(home)
+            approve_test_repo(repo)
+            clone = home / "clone"
+            _git(home, "clone", "-q", str(repo), str(clone))
+            for target in (clone, home, home / "missing"):
+                for action in ("env", "setup"):
+                    code, _, err = run("harness", action, str(target))
+                    with self.subTest(target=target.name, action=action):
+                        self.assertEqual(code, 1)
+                        self.assertIn("not a Worktree of a registered Repository", err)
+            self.assertFalse((clone / "setup-env.json").exists())
+            path = wt / ".factonio" / "harness.json"
+            drifted = json.loads(path.read_text(encoding="utf-8"))
+            drifted["setup_steps"][0]["argv"].append("--drift")
+            path.write_text(json.dumps(drifted), encoding="utf-8")
+            approve_harness(str(wt))  # a path:<worktree> approval is never consulted for a linked Worktree
+            store = _store_path(home).read_bytes()
+            for action in ("env", "setup"):
+                code, _, err = run("harness", action, str(wt))
+                self.assertEqual(code, 1)
+                self.assertIn("key repo:acme-svc", err)
+                self.assertIn("`hermes factonio harness approve acme-svc`", err)
+            self.assertEqual(_store_path(home).read_bytes(), store)  # neither action writes an approval
+            self.assertFalse((wt / "setup-env.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

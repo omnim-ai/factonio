@@ -77,6 +77,8 @@ from .markdown import (
 )
 from .runtime import (
     discover_harness as discover_harness,
+    harness_env as harness_env,
+    harness_setup as harness_setup,
     resolve_cache_env as resolve_cache_env,
     resolve_parallel_hooks as resolve_parallel_hooks,
     run_harness_hooks as run_harness_hooks,
@@ -230,6 +232,8 @@ __all__ = [
     "effective_hooks_and_phases",
     "evaluate_report",
     "glob_matches",
+    "harness_env",
+    "harness_setup",
     "migrate_harness",
     "migrate_manifest_v2_to_v3",
     "normalize_setup_receipt",

@@ -42,6 +42,8 @@ from ..harness import (
     audit_harness,
     bootstrap_verify_harness,
     check_harness,
+    harness_env,
+    harness_setup,
     migrate_harness,
     prove_probe_sensitivity,
     prove_red_before_green,
@@ -421,6 +423,26 @@ def _print_harness_migrate(res: dict[str, Any]) -> None:
         print(f"  -> {res['approval_reminder']}")
 
 
+def _print_harness_env(res: dict[str, Any]) -> None:
+    for name, value in res["env"].items():
+        quoted = "'" + value.replace("'", "'\"'\"'") + "'"
+        print(f"export {name}={quoted}")
+    for warn in res["warnings"]:
+        print(f"Warning: {warn}", file=sys.stderr)
+
+
+def _print_harness_setup(res: dict[str, Any]) -> None:
+    setup = res["setup"]
+    print(f"{'OK' if res['ok'] else 'FAIL'}: {res['repo']} setup {setup['status']} ({res['approval_key']}; exit "
+          f"{setup['exit_code']}{', timed out' if setup['timed_out'] else ''}; {setup['duration_s']}s)")
+    for line in ([f"Error: {res['label']}: {res['error']}"] if res.get("error") else []) + \
+            [f"Warning: {w}" for w in res["warnings"]]:
+        print(f"  {line}")
+    for stream in ("stdout", "stderr"):
+        if not res["ok"] and res.get(stream):
+            print(f"  {stream}:\n{res[stream]}")
+
+
 _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "init": _print_harness_init,
     "show": _print_harness_show,
@@ -432,6 +454,8 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "run-mechanical-checks": _print_harness_run_mechanical_checks,
     "approve": _print_harness_approve,
     "migrate": _print_harness_migrate,
+    "env": _print_harness_env,
+    "setup": _print_harness_setup,
 }
 
 
@@ -1925,13 +1949,15 @@ def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
-        "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2 to v3, or (owner only) approve "
-        "the exact auto-executed command digest of a Repository's .factonio/ harness.",
+        "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2 to v3, print (env) or run (setup) "
+        "the owner-approved cache environment and setup of a Worktree, or (owner only) approve the exact "
+        "auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                      "verify-trace", "run-mechanical-checks", "approve", "migrate"],
+                                      "verify-trace", "run-mechanical-checks", "approve", "migrate", "env", "setup"],
                    help="Harness action.")
-    p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path.")
+    p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path (env / setup: the registered "
+                   "checkout or one of its linked Worktrees).")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
     p.add_argument("--dry-run", action="store_true",
                    help="init / migrate: print the generated or migrated harness without writing (migrate "
@@ -1974,8 +2000,9 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--unit", default=None,
                    help="run-mechanical-checks: Unit slug; list only <holdout-dir>/<unit>/ (flat dirs whole; an unresolvable "
                    "scope leaves the inventory unclassified).")
-    p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT,
-                   help="prove-red / prove-sensitivity / verify-trace / run-mechanical-checks: per-run timeout in seconds.")
+    p.add_argument("--timeout", type=int, default=None,
+                   help=f"prove-red / prove-sensitivity / verify-trace / run-mechanical-checks: per-run timeout in "
+                   f"seconds (default {DEFAULT_HOOK_TIMEOUT}); setup: wall budget (default: the manifest's setup_timeout).")
     p.add_argument("--ref", default=None,
                    help="approve: approve the harness committed at this git ref (read with git show; the checkout "
                    "is never touched) instead of the working tree.")
@@ -1983,12 +2010,17 @@ def _parser_harness(sub: Any) -> Any:
     return p
 
 
+def _hook_timeout(args: Any) -> int:
+    timeout = getattr(args, "timeout", None)
+    return DEFAULT_HOOK_TIMEOUT if timeout is None else timeout
+
+
 def _run_harness_prove_red(args: Any) -> dict[str, Any]:
     if not args.base_ref or not getattr(args, "cmd", None):
         raise ValueError("harness prove-red requires --base <ref> and --cmd \"<command>\"")
     return prove_red_before_green(
         args.repo, base_ref=args.base_ref, command=args.cmd, test_files=getattr(args, "test_files", None),
-        timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT),
+        timeout=_hook_timeout(args),
     )
 
 
@@ -1996,7 +2028,7 @@ def _run_harness_prove_sensitivity(args: Any) -> dict[str, Any]:
     if not getattr(args, "cmd", None) or not getattr(args, "negative_cmd", None):
         raise ValueError("harness prove-sensitivity requires --cmd \"<positive>\" and --negative-cmd \"<faulted>\"")
     return prove_probe_sensitivity(args.repo, command=args.cmd, negative_command=args.negative_cmd,
-                                   timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT))
+                                   timeout=_hook_timeout(args))
 
 
 def _run_harness_verify_trace(args: Any) -> dict[str, Any]:
@@ -2004,12 +2036,12 @@ def _run_harness_verify_trace(args: Any) -> dict[str, Any]:
         raise ValueError("harness verify-trace requires --config <trace_config.json> and --trace <trace.jsonl>")
     return verify_formal_trace(args.repo, config_path=args.config_path, trace_path=args.trace_path,
                                spec_path=getattr(args, "spec_path", None),
-                               timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT))
+                               timeout=_hook_timeout(args))
 
 
 def _run_harness_run_mechanical_checks(args: Any) -> dict[str, Any]:
     return run_mechanical_checks(args.repo, holdout_dir=getattr(args, "holdout_dir", None), base_ref=args.base_ref,
-                                timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT), unit=getattr(args, "unit", None))
+                                timeout=_hook_timeout(args), unit=getattr(args, "unit", None))
 
 
 def _run_harness_migrate(args: Any) -> dict[str, Any]:
@@ -2028,6 +2060,8 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "approve": lambda args: approve_harness(args.repo, ref=getattr(args, "ref", None),
                                             revoke=bool(getattr(args, "revoke", False))),
     "migrate": _run_harness_migrate,
+    "env": lambda args: harness_env(args.repo),
+    "setup": lambda args: harness_setup(args.repo, timeout=getattr(args, "timeout", None)),
 }
 
 
@@ -2055,7 +2089,7 @@ def _handle_harness(args: Any, as_json: bool, plugin_dir: Path) -> None:
     except ValueError as exc:
         _emit_error_and_exit(exc, as_json)
     if as_json:
-        _emit_json({"action": action, **res})
+        _emit_json(res if action == "env" else {"action": action, **res})  # env: exactly its documented keys
     else:
         _print_harness(action, res)
     _exit_unless(res.get("ok") and not (action == "audit" and res.get("drifted")))

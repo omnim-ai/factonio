@@ -681,6 +681,29 @@ class TestHumanCliPrinters(unittest.TestCase):
             "WARNING: PR listing failed; automation is blocked for every issue.",
         ]))
 
+    def test_harness_env_and_setup_print_quoted_exports_and_the_setup_receipt(self):
+        env = {"ok": True, "repo": "acme/svc", "approval_key": "repo:acme-svc", "cache_root": "/c",
+               "env": {"A_DIR": "/c/a", "B_DIR": "/c/it's here"}, "omitted": {}, "warnings": ["w"]}
+        code, out, stub = self._run("harness_env", env, "harness", "env", "/wt")
+        self.assertEqual((code, stub.call_args.args), (0, ("/wt",)))
+        self.assertEqual(out, "export A_DIR='/c/a'\nexport B_DIR='/c/it'\"'\"'s here'\n")
+        receipt = {"ran": True, "status": "fail", "ok": False, "exit_code": 2, "timed_out": True, "duration_s": 1.5}
+        res = {"ok": False, "repo": "acme/svc", "approval_key": "repo:acme-svc", "setup": receipt,
+               "label": "setup_steps[0]", "error": "boom", "warnings": ["w"], "stdout": "o", "stderr": ""}
+        code, out, stub = self._run("harness_setup", res, "harness", "setup", "/wt", "--timeout", "30")
+        self.assertEqual((code, stub.call_args.kwargs), (1, {"timeout": 30}))
+        self.assertEqual(out.splitlines(), [
+            "FAIL: acme/svc setup fail (repo:acme-svc; exit 2, timed out; 1.5s)",
+            "  Error: setup_steps[0]: boom", "  Warning: w", "  stdout:", "o"])
+        ok = {**res, "ok": True, "setup": {**receipt, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False},
+              "error": None, "warnings": []}
+        code, out, stub = self._run("harness_setup", ok, "harness", "setup", "/wt")
+        self.assertEqual((code, stub.call_args.kwargs, out), (0, {"timeout": None},
+                                                               "OK: acme/svc setup pass (repo:acme-svc; exit 0; 1.5s)\n"))
+        _, _, stub = self._run("prove_red_before_green", {"repo": "r"}, "harness", "prove-red", "/r", "--base", "b",
+                               "--cmd", "true")
+        self.assertEqual(stub.call_args.kwargs["timeout"], 120)  # hook actions keep the hook default
+
 
 if __name__ == "__main__":
     unittest.main()
