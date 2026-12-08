@@ -1720,3 +1720,100 @@ def scaffold_hooks_for_profile(
         hooks += _rust_hooks(profile)
     hooks = (hooks or _generic_hooks()) + _optional_stack_hooks(profile, stacks, file_set)
     return hooks + [_code_health_hook(), _mutation_hook(profile, file_set)], planned
+
+
+# --- storage diagnostics (`harness check` `storage`, `harness init` `storage_advisories`) ---------------------------
+
+STORAGE_ADVISORY_CODES: tuple[str, ...] = (
+    "cross_fs_checkout_cache", "work_root_fallback", "cow_unavailable", "large_npm_repo_consider_pnpm_or_bun",
+    "playwright_browsers_cache_opt_in",
+)
+# The advisories decided from Repository files alone (what `harness init --dry-run` can report before any run).
+STATIC_STORAGE_ADVISORIES: frozenset[str] = frozenset({"large_npm_repo_consider_pnpm_or_bun",
+                                                       "playwright_browsers_cache_opt_in"})
+STORAGE_ADVISORY_TEXT: dict[str, str] = {
+    "cross_fs_checkout_cache": "the checkout and its {cache_dir} are on different filesystems; installs copy "
+                               "instead of linking or cloning",
+    "work_root_fallback": "the throwaway checkout root work/ is unusable or not on the {cache_dir} filesystem; "
+                          "Mechanical Verification installs copy instead of linking or cloning",
+    "cow_unavailable": "no copy-on-write clone between work/ and {cache_dir}; dep_cache snapshots are bypassed "
+                       "(btrfs, XFS reflink=1 and APFS support it)",
+    "large_npm_repo_consider_pnpm_or_bun": "a large package-lock.json installed with npm; pnpm or bun link from a "
+                                           "shared store, or opt in to dep_cache",
+    "playwright_browsers_cache_opt_in": "Playwright without PLAYWRIGHT_BROWSERS_PATH in cache_env; declare "
+                                        "\"{cache_dir}/ms-playwright\" when a setup step runs `playwright install`",
+}
+LARGE_NPM_LOCKFILE_PACKAGES = 1000
+PLAYWRIGHT_CACHE_ENV = "PLAYWRIGHT_BROWSERS_PATH"
+MEMORY_FS_TYPES: frozenset[str] = frozenset({"tmpfs", "ramfs"})
+_NPM_INSTALL_RE = re.compile(r"(?:^|[\s;&|(])npm\s+(?:ci|install|i)(?=$|[\s;&|)])")
+_PLAYWRIGHT_INSTALL_RE = re.compile(r"(?<![\w-])playwright\s+install(?![\w-])")
+_PLAYWRIGHT_DEPS = frozenset({"playwright", "@playwright/test"})
+_MOUNT_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+
+
+def runs_npm_install(commands: Iterable[str]) -> bool:
+    """Whether any setup command runs ``npm ci`` / ``npm install`` / ``npm i``."""
+    return any(_NPM_INSTALL_RE.search(c) for c in commands)
+
+
+def uses_playwright(package_json: Any, commands: Iterable[str]) -> bool:
+    """Whether ``package.json`` declares ``playwright`` / ``@playwright/test`` or a setup command runs
+    ``playwright install``."""
+    declared = {n for key in ("dependencies", "devDependencies") for n in _strings(_dig(package_json, key))}
+    return bool(declared & _PLAYWRIGHT_DEPS) or any(_PLAYWRIGHT_INSTALL_RE.search(c) for c in commands)
+
+
+def lockfile_package_count(lockfile: Any) -> Optional[int]:
+    """The number of keys of a parsed ``package-lock.json``'s top-level ``packages`` object (v2/v3, the ``""`` root
+    entry included), else ``None``."""
+    packages = lockfile.get("packages") if isinstance(lockfile, dict) else None
+    return len(packages) if isinstance(packages, dict) else None
+
+
+def _mount_contains(mount_point: str, path: str) -> bool:
+    return mount_point == "/" or path == mount_point or path.startswith(mount_point + "/")
+
+
+def memory_backed_mount(mountinfo: str, path: str) -> Optional[bool]:
+    """Whether the mount holding the absolute ``path`` in a ``/proc/self/mountinfo`` text is ``tmpfs`` / ``ramfs``:
+    the longest containing mount point (octal escapes such as ``\\040`` decoded; the last line wins a tie, it is
+    mounted on top), its filesystem type the first field after the `` - `` separator. ``None`` when none parses."""
+    best: Optional[tuple[int, str]] = None
+    for line in mountinfo.splitlines():
+        head, sep, tail = line.partition(" - ")
+        fields, fs_type = head.split(" "), tail.split(" ")[0]
+        if not sep or len(fields) < 5 or not fs_type:
+            continue
+        mount_point = _MOUNT_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 8)), fields[4])
+        if _mount_contains(mount_point, path) and (best is None or len(mount_point) >= best[0]):
+            best = (len(mount_point), fs_type)
+    return None if best is None else best[1] in MEMORY_FS_TYPES
+
+
+def _large_npm_lockfile(facts: Mapping[str, Any]) -> bool:
+    count = facts.get("js_lockfile_packages")
+    large = facts.get("js_lockfile_over_cap") is True or (type(count) is int and count >= LARGE_NPM_LOCKFILE_PACKAGES)
+    return large and facts.get("npm_install") is True
+
+
+def storage_advisories(facts: Any) -> list[str]:
+    """The `STORAGE_ADVISORY_CODES` (in that order, each at most once) the gathered storage ``facts`` warrant; any
+    missing, ``None`` or ill-typed fact warrants nothing. Advisory only: never an error or warning."""
+    if not isinstance(facts, Mapping):
+        return []
+    warranted = {
+        "cross_fs_checkout_cache": facts.get("checkout_fs_matches_cache") is False,
+        "work_root_fallback": facts.get("work_root_unusable") is True
+        or facts.get("work_root_fs_matches_cache") is False,
+        "cow_unavailable": facts.get("cow_clone") in ("unsupported", "cross_device"),
+        "large_npm_repo_consider_pnpm_or_bun": _large_npm_lockfile(facts),
+        "playwright_browsers_cache_opt_in": facts.get("playwright") is True
+        and facts.get("playwright_cache_configured") is not True,
+    }
+    return [code for code in STORAGE_ADVISORY_CODES if warranted[code]]
+
+
+def static_storage_advisories(facts: Any) -> list[str]:
+    """The `STATIC_STORAGE_ADVISORIES` subset of `storage_advisories` (Repository-file facts only)."""
+    return [code for code in storage_advisories(facts) if code in STATIC_STORAGE_ADVISORIES]

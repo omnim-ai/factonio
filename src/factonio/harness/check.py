@@ -19,12 +19,14 @@ from .loosening import (
 from .runtime import (
     ProgressCallback,
     audit_base,
+    cache_root_path,
     cache_root_scope,
     discover_harness,
     effective_stack_metadata,
     execution_approval_kwargs,
     facade,
     find_dead_globs,
+    get_root_hermes_home_path,
     invariant_files,
     is_git_repo_path,
     is_v3_manifest,
@@ -333,7 +335,19 @@ def check_harness(
         "setup": normalize_setup_receipt(ran["setup"]),
         "formal_invariants": formal,
         "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
+        "storage": check_storage(root, info["manifest"], approval_key or resolve_approval_key(repo_spec)),
     }
+
+
+def check_storage(root: Path, manifest: Any, approval_key: str) -> dict[str, Any]:
+    """The advisory `storage.storage_diagnostics` of ``approval_key``'s ``{cache_dir}`` and the manifest's effective
+    ``cache_env`` (none when invalid): never feeds ``ok``, ``errors`` or ``warnings``."""
+    try:
+        cache_env = effective_stack_metadata(manifest)["cache_env"]
+    except ValueError:
+        cache_env = {}
+    cache_dir = cache_root_path(get_root_hermes_home_path(), approval_key)
+    return facade().storage_diagnostics(root, manifest, cache_dir, cache_env)
 
 
 POST_EXECUTION_FORMAL_ERROR = "formal_spec post-execution re-check failed: repository files became unreadable"

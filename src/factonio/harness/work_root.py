@@ -67,13 +67,38 @@ def work_root_spellings() -> tuple[str, ...]:
     return tuple(dict.fromkeys(out))
 
 
-def _require_owned_dir(path: Path, forbidden_bits: int) -> None:
+def _require_owned_dir(path: Path, forbidden_bits: int) -> os.stat_result:
     """`OSError` unless ``path`` (``lstat``, never followed) is a real directory owned by the current uid, with none
-    of ``forbidden_bits`` set, that the current user can write and enter. Never changes its permissions."""
+    of ``forbidden_bits`` set, that the current user can write and enter (its ``lstat``). Never changes its
+    permissions."""
     st = os.lstat(path)
     if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & forbidden_bits
             or not os.access(path, os.W_OK | os.X_OK)):
         raise PermissionError(f"unusable throwaway checkout root component: {path.name}")
+    return st
+
+
+def owned_dir_device(chain: tuple[tuple[Path, int], ...]) -> tuple[bool, Optional[int]]:
+    """``(unusable, st_dev)`` of the deepest existing ``(path, forbidden_bits)`` component of ``chain`` (outermost
+    first), read-only (``lstat`` only, nothing created): ``(True, None)`` once an existing component fails
+    `_require_owned_dir`, ``(False, None)`` when none exists. An absent component reports the device of the
+    existing parent it would be created on."""
+    dev: Optional[int] = None
+    for path, forbidden_bits in chain:
+        try:
+            dev = _require_owned_dir(path, forbidden_bits).st_dev
+        except FileNotFoundError:
+            break
+        except OSError:
+            return True, None
+    return False, dev
+
+
+def work_root_device() -> tuple[bool, Optional[int]]:
+    """`owned_dir_device` of ``<P>`` (no group/other write bits) and ``<P>/work`` (no group/other bits), the checks
+    `private_run_dir` applies before falling back to the system temp directory."""
+    work = work_root_path()
+    return owned_dir_device(((work.parent, 0o022), (work, 0o077)))
 
 
 def _usable_work_root() -> Path:

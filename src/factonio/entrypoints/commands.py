@@ -38,6 +38,7 @@ from ..config.config import (
 from ..evals.eval_skills import add_eval_arguments, run_eval_cli
 from ..harness import (
     DEFAULT_HOOK_TIMEOUT,
+    STORAGE_ADVISORY_TEXT,
     approve_harness,
     audit_harness,
     bootstrap_verify_harness,
@@ -258,6 +259,11 @@ def _print_visual_baseline_changes(res: dict[str, Any]) -> None:
         print(f"  visual_baseline_changes: {change['name']}: {', '.join(change.get('changed_files') or [])}")
 
 
+def _print_storage_advisories(codes: Any) -> None:
+    for code in codes or []:
+        print(f"  advisory: {code} ({STORAGE_ADVISORY_TEXT.get(code, '')})")
+
+
 def _print_harness_init(res: dict[str, Any]) -> None:
     if res.get("refused"):
         print(f"Refused: {res['error']}")
@@ -282,6 +288,7 @@ def _print_harness_init(res: dict[str, Any]) -> None:
         )
         for err in proof.get("errors") or []:
             print(f"  Error: {err}")
+    _print_storage_advisories(res.get("storage_advisories"))
     if res.get("dry_run"):
         print("\n" + res["verify_md_content"])
 
@@ -312,6 +319,7 @@ def _print_harness_check(res: dict[str, Any]) -> None:
         why = "" if r["ok"] else " (" + "; ".join(r.get("reasons") or []) + ")"
         print(f"  Read-Only Probe: [{'OK  ' if r['ok'] else 'FAIL'}] {r.get('feature')}: {r.get('command')}{why}")
     _print_visual_baseline_changes(res)
+    _print_storage_advisories((res.get("storage") or {}).get("advisories"))
 
 
 def _print_harness_prove_red(res: dict[str, Any]) -> None:

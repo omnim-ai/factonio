@@ -28,7 +28,7 @@ import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence, Union
 
 from ..foundation.validators import validate_dep_cache
 from .dep_policy import (
@@ -253,7 +253,7 @@ def _published_probe(store: Path) -> Path:
     return src
 
 
-def probe_cow(store: Path, scratch: Path) -> None:
+def probe_store_cow(store: Path, scratch: Path) -> None:
     """Clone the store's `_published_probe` to ``scratch`` (on the checkout's filesystem, removed at once):
     `DepCacheError` (`os_reason`) when copy-on-write does not work between the two."""
     try:
@@ -268,6 +268,84 @@ def probe_cow(store: Path, scratch: Path) -> None:
     finally:
         with contextlib.suppress(OSError):
             os.unlink(scratch)
+
+
+CowProbe = Literal["supported", "unsupported", "cross_device", "unknown"]
+_COW_PROBE_VERDICTS: dict[str, CowProbe] = {"cross_device": "cross_device", "cow_unsupported": "unsupported"}
+
+
+def _open_owned_dir(name: Union[str, Path], dir_fd: Optional[int], forbidden_bits: int) -> int:
+    """A descriptor of the directory ``name`` (``O_NOFOLLOW``), `PermissionError` unless its ``fstat`` shows the
+    current uid and none of ``forbidden_bits``: the checked inode is the one held."""
+    fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid() or st.st_mode & forbidden_bits:
+        os.close(fd)
+        raise PermissionError(errno.EACCES, "not a private owned directory")
+    return fd
+
+
+@contextlib.contextmanager
+def _owned_chain(root: Path, anchor: Optional[Path]) -> Iterator[int]:
+    """A verified descriptor of ``root``: without ``anchor`` ``root`` itself is private (no group/other bits); with
+    it ``anchor`` has no group/other write bits and every component below it, walked one ``openat`` at a time with
+    ``O_NOFOLLOW``, is private, so no ancestor symlink or loose directory is ever traversed. `ValueError` when
+    ``root`` is not strictly below ``anchor``."""
+    parts = () if anchor is None else root.relative_to(anchor).parts
+    if anchor is not None and (not parts or ".." in parts):
+        raise ValueError("probe root is not below its anchor")
+    fd = _open_owned_dir(root if anchor is None else anchor, None, 0o022 if parts else 0o077)
+    try:
+        for part in parts:
+            parent, fd = fd, -1
+            try:
+                fd = _open_owned_dir(part, parent, 0o077)
+            finally:
+                os.close(parent)
+        yield fd
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _probe_at(src_dir: int, dst_dir: int, cache_root: Path, work_root: Path) -> CowProbe:
+    name = f".factonio-cow-probe-{secrets.token_hex(8)}"
+    try:
+        try:
+            fd = os.open(name, _CREATE_FLAGS, 0o600, dir_fd=src_dir)
+            try:
+                os.write(fd, bytes(PROBE_BYTES))
+            finally:
+                os.close(fd)
+            if _cow_platform() == "darwin":
+                # shortcut: clonefile re-resolves the paths, safe only because every verified component is
+                # owner-only (just this uid could swap one); move to clonefileat once a macOS runner exists.
+                clonefile(str(cache_root / name), str(work_root / name))
+            else:
+                _clone_regular_at(src_dir, dst_dir, name, os.lstat(name, dir_fd=src_dir))
+            return "supported"
+        finally:
+            for dir_fd in (src_dir, dst_dir):
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=dir_fd)
+    except DepCacheError:
+        return "unsupported"
+    except OSError as exc:
+        return _COW_PROBE_VERDICTS.get(os_reason(exc), "unknown")
+
+
+def probe_cow(work_root: Path, cache_root: Path, anchor: Optional[Path] = None) -> CowProbe:
+    """Whether a copy-on-write clone works from ``cache_root`` (``{cache_dir}``) to ``work_root`` (``<P>/work``): one
+    `PROBE_BYTES` file created in ``cache_root`` and cloned to ``work_root`` through `_owned_chain` descriptors
+    (walked from ``anchor``, ``<P>``, when given), both probe files removed whatever happens. A root or component
+    absent, a symlink, foreign or too loose: ``unknown`` with nothing written. A failed clone maps through
+    `os_reason`; no CoW on this platform is ``unsupported``."""
+    with contextlib.ExitStack() as stack:
+        try:
+            src_dir, dst_dir = (stack.enter_context(_owned_chain(r, anchor)) for r in (cache_root, work_root))
+        except (OSError, ValueError):
+            return "unknown"
+        return _probe_at(src_dir, dst_dir, cache_root, work_root)
 
 
 # --- verification of a staged snapshot ------------------------------------------------------------------------------
@@ -610,7 +688,7 @@ class DepCacheRun:
         if not self.probed:
             self.probed = True
             try:
-                probe_cow(self.store, target.parent / f".{target.name}.factonio-probe-{secrets.token_hex(8)}")
+                probe_store_cow(self.store, target.parent / f".{target.name}.factonio-probe-{secrets.token_hex(8)}")
             except DepCacheError as exc:
                 self.probe = exc.reason
         if self.probe is not None:

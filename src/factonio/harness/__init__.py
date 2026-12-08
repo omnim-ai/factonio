@@ -91,6 +91,9 @@ from .runtime import (
 from .detect import (
     detect_repo_profile as detect_repo_profile,
 )
+from .profiles import (
+    STORAGE_ADVISORY_TEXT as STORAGE_ADVISORY_TEXT,
+)
 from .read_only_probes import (
     run_read_only_probes as run_read_only_probes,
 )
@@ -137,6 +140,9 @@ from .reports import (
     canonical_report as canonical_report,
     evaluate_report as evaluate_report,
     report_loosening as report_loosening,
+)
+from .storage import (
+    storage_diagnostics as storage_diagnostics,
 )
 from .dep_snapshot import (
     setup_with_dep_cache as setup_with_dep_cache,
@@ -269,6 +275,7 @@ __all__ = [
     "setup_with_dep_cache",
     "show_harness",
     "split_sections",
+    "storage_diagnostics",
     "summarize_harness_readonly",
     "summarize_hook_results",
     "validate_hooks",
