@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import sys
 import unittest
+from collections import deque
 
 from tests._env import PLUGIN_ROOT
 
@@ -242,6 +243,9 @@ class TestSymlinkChainVerdict(unittest.TestCase):
         self.assertEqual(dp.symlink_chain_verdict({"up": "../..", "x": "up/.git"}, "web/node_modules"),
                          "unsafe_symlink")
         self.assertEqual(dp.MAX_SYMLINK_HOPS, 40)
+        # every validated link keeps its own `..` run inside the checkout; the resolver still refuses to climb out
+        self.assertTrue(dp._chain_unsafe([], deque([".."]), {}))
+        self.assertFalse(dp._chain_unsafe(["a"], deque([".."]), {}))
 
 
 class TestEvictionAndReceipt(unittest.TestCase):
