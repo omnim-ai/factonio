@@ -12,7 +12,7 @@ Produce a codebase-grounded Specification, a parallel Unit DAG, and Holdouts bef
 
 - Preloaded on `[define]` Kanban Cards.
 - Handles `mode: feature`, `bug`, `refactor`, `perf`, and read-only `investigate` (§1c).
-- Templates and full completion payload: [references/spec-and-modes-reference.md](references/spec-and-modes-reference.md) (`skill_view(name="factonio:define", file_path="references/spec-and-modes-reference.md")`).
+- Templates, completion payload: [references/spec-and-modes-reference.md](references/spec-and-modes-reference.md) (`skill_view(name="factonio:define", file_path="references/spec-and-modes-reference.md")`).
 
 ## Inputs
 
@@ -30,7 +30,7 @@ Read from the Card body:
 - **Build the Lever:** plan a small tool, test, or Harness hook for any manual step (probe, check, fixture) that will recur.
 - **Idempotency:** every Unit is safe to re-run after a crash or Retry; say how in the approach.
 - **Minimize Reader Load:** write `spec.md` for a zero-context reader: short sections, concrete paths.
-- **"No is an acceptable answer":** if the request is unsafe, already solved, contradicted by the codebase, or not worth its cost, say so with evidence and recommend the alternative (block with `needs_input`).
+- **"No is an acceptable answer":** if the request is unsafe, already solved, contradicted by the codebase, or not worth its cost, say so with evidence and an alternative (block with `needs_input`).
 
 ## Procedure
 
@@ -74,10 +74,10 @@ Keep independent Units parallel (`depends on: none`). Never mention or leak `hol
 
 1. **Blocking first steps:** which Unit must land first (shared types, schema, migration)?
 2. **Independent disjoint Workstreams:** which Units touch disjoint files and can run in parallel?
-3. **Shared mutable state:** where do Units share a file, schema, config, or global? Put it behind an explicit interface (or its own blocking Unit) before serializing.
+3. **Shared mutable state:** where do Units share a file, schema, config, or global? Put it behind an explicit interface or its own blocking Unit.
 4. **Smallest safe decomposition:** is each Unit the smallest independently verifiable, mergeable PR?
 
-**Rigor:** mark Units touching security, auth, data migrations, money movement, or a public API contract `rigor: high recommended` (Verification Panel opt-in).
+**Rigor:** mark Units touching security, auth, data migrations, money movement, or a public API contract `rigor: high recommended`.
 
 ### 2b. Write `acceptance.md`
 
@@ -91,12 +91,12 @@ Zero Technical approach, internal names, Task DAG, or `holdout/` content. On div
 
 ### 3. Author Hidden Holdout Checks
 
-Write 2 to 5 prose `.md` scenarios under `holdout/`, each with **Setup**, **Action**, **Expected result**, and **Failure signal**, focused on edge cases, failure modes, and integration seams.
+Write 2 to 5 prose `.md` scenarios under `holdout/`, each with **Setup**, **Action**, **Expected result**, and **Failure signal**, on edge cases, failure modes, and seams.
 
 - **Prose only, never executable:** never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh` scripts under `holdout/`; nothing there is ever executed. Executable `mode: bug` proof lives in `repro/`.
 - **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads and output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
 - **Read-only scenarios:** never ask Behavior Check to create, edit or append source or test files, nor call private / unexported / test-only helpers; for internal modules with no external entrypoint, drive existing test binaries or filters under varied env, flags, `--test-threads`, permissions or isolated fixtures.
-- **Baseline-check assumed CLI contracts:** before a scenario relies on a CLI flag, stdout vs stderr, log noise, or default formatting, run it on an unmodified base checkout when runnable; expect what base does.
+- **Baseline-check assumed CLI contracts:** before a scenario relies on an unchanged/incidental CLI flag, stdout vs stderr, log noise, or default formatting, run it on an unmodified base checkout when runnable; expect what base does. Behavior the Change intentionally modifies comes from the Acceptance Contract.
 - **Per-Unit scoping for multi-PR DAGs:** with >1 Unit, put each Unit's scenarios in `holdout/<unit-slug>/` (= `units[].slug`); that Unit's Behavior Check reads only them.
 
 ### 3b. Verification Gap Analysis (Escaped Regressions)
@@ -113,7 +113,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`).
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a 2-sentence `summary` and `metadata` (full example in reference): `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only, no names; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Set `"has_ui": true` when UI is added or visibly altered. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios") so they are never scrubbed to `[redacted]`.
+Call `kanban_complete` with a 2-sentence `summary` and `metadata` (example in reference): `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only, no names; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Set `"has_ui": true` when UI is added or visibly altered. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios") so they are never scrubbed to `[redacted]`.
 
 ## Error Handling
 

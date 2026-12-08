@@ -711,7 +711,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(ref, ("hermes factonio harness check <repo> --base HEAD~1 --run-hooks --json",
                                   "`HEAD..HEAD`", "`FACTONIO_BASE_REF`", '`"KEY": null`'), "onboard probe/triage ref")
         row = next(r for r in ref.split("## 4. Failing Hook Triage", 1)[1].splitlines() if "`.worktrees/**`" in r and r[0] == "|")
-        self._assert_all_in(row, ("Detekt", "ESLint", "Ruff", "`.claude/worktrees**`", "exclude globs"), "onboard triage row")
+        self._assert_all_in(row, ("Detekt", "ESLint", "Ruff", "`.claude/worktrees**`", "exclude globs", "explicit file lists", "`force-exclude`"), "onboard triage row")
         local_slug_error = "a local-only repository is named 'local/<name>' with a letter or digit in <name>; got"
         self._assert_all_in(self._read("docs/configuration.md"), (
             f"`{local_slug_error} '<slug>'`", "`HUSKY=0`", "`env HUSKY=1 ...`", '`"KEY": null`',

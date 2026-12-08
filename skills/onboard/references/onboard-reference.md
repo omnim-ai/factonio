@@ -96,10 +96,10 @@ Batch independent questions into one call; put the recommended choice first.
 | Needs a service, network or secret | not a hermetic check | drop it and report it as a gap |
 | Passes locally, fails only here | hidden CI env or matrix flag | copy the exact CI env/flags into the hook command |
 | Diff-scoped hook (reads `FACTONIO_BASE_REF`, e.g. `--base "${FACTONIO_BASE_REF:-HEAD}"`) passes but ran 0 tests | `HEAD..HEAD` is an empty range, hiding host-environment quirks until the first real Change | re-probe against a non-empty range: `hermes factonio harness check <repo> --base HEAD~1 --run-hooks --json` |
-| Linter/formatter hook (Detekt, Spotless, Checkstyle, ESLint, Ruff, ...) is many times slower or reports findings in files from other Worktrees | the tool scans Factonio's `.worktrees/**` because the Repository only ignores `.claude/worktrees**` | add `.worktrees/**` to the tool's exclude globs |
+| Linter/formatter hook (Detekt, Spotless, Checkstyle, ESLint, Ruff, ...) is many times slower or reports findings in files from other Worktrees | the tool scans Factonio's `.worktrees/**` because the Repository only ignores `.claude/worktrees**` | add `.worktrees/**` to the tool's exclude globs; when the hook passes explicit file lists, also enable `force-exclude` (Ruff) or filter `.worktrees/**` out of the list first |
 | Stack Pack cache default conflicts with the Repository's own build config | a `cache_env` default overrides a cache path the Repository already sets | opt out in `cache_env` with `"KEY": null` |
 
-While inspecting lint/format configs, check that their excludes cover `.worktrees/**` (not only `.claude/worktrees**`): Factonio's Build Worktrees live there, and scanning them multiplies hook time and leaks cross-Worktree findings.
+While inspecting lint/format configs, check that their excludes cover `.worktrees/**` (not only `.claude/worktrees**`): Factonio's Build Worktrees live there, and scanning them multiplies hook time and leaks cross-Worktree findings. Explicit file arguments bypass most exclude globs: enable `force-exclude` (Ruff) or filter `.worktrees/**` before passing file lists to a linter.
 
 Probe diff-scoped hooks (those reading `FACTONIO_BASE_REF`) with `hermes factonio harness check <repo> --base HEAD~1 --run-hooks --json`: the default `HEAD..HEAD` range runs zero tests and hides host-environment quirks until the first real Change.
 

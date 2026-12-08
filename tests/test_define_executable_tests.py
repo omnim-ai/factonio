@@ -579,7 +579,8 @@ class TestSkillContracts(unittest.TestCase):
                        "drive existing test binaries or filters", "`--test-threads`", "permissions", "isolated fixtures"):
             self.assertIn(needle, rule)
         baseline = holdout.split("**Baseline-check assumed CLI contracts:**", 1)[1].split("\n", 1)[0]
-        for needle in ("CLI flag", "stdout vs stderr", "log noise", "default formatting", "unmodified base checkout"):
+        for needle in ("unchanged/incidental CLI flag", "stdout vs stderr", "log noise", "default formatting",
+                       "unmodified base checkout", "Behavior the Change intentionally modifies comes from the Acceptance Contract"):
             self.assertIn(needle, baseline)
         acceptance = self._section(text, "### 2b. Write `acceptance.md`")
         self.assertIn("Scope test criteria to affected packages / test filters plus the Repository's Harness hooks, "
@@ -594,7 +595,10 @@ class TestSkillContracts(unittest.TestCase):
             self.assertIn(needle, read_only)
         baseline = scenarios.split("- Baseline-check assumed CLI contracts:", 1)[1].split("\n- ", 1)[0]
         for needle in ("unmodified base checkout", "`ktlint --stdin -F`", "`INFO` log lines to stdout",
-                       "`--log-level=none`", "`pre-existing-scenario-mismatch`"):
+                       "`--log-level=none`", "`pre-existing-scenario-mismatch`",
+                       "applies only to unchanged / incidental CLI contracts outside the Change's scope",
+                       "the Change intentionally modifies (e.g. text -> JSON output, malformed -> valid JSON) comes from "
+                       "the specification / Acceptance Contract, never from base output"):
             self.assertIn(needle, baseline)
         scoped = ref.split("## `acceptance.md` (long form)", 1)[1].split("\n## ", 1)[0]
         for needle in ("never a full-workspace failure-set comparison against base",
@@ -608,8 +612,18 @@ class TestSkillContracts(unittest.TestCase):
         for needle in ("separate scratch checkout of the unmodified base commit", "`git merge-base <head_sha> <base ref>`",
                        "identical command and assertion", "Never use `git diff`", "the Verdict is `inconclusive`, never `pass`",
                        "outranked by `reject`", "fails differently on head than on base, is a head regression (`reject`)",
-                       "required hooks and acceptance criteria are never downgraded to `inconclusive`"):
+                       "required hooks and acceptance criteria are never downgraded to `inconclusive`",
+                       "applies only to a failure caused by an incidental, out-of-scope scenario precondition or "
+                       "CLI-formatting assumption", "never covers the Change's own target bug, new feature, or required "
+                       "edge-case behavior", "target behavior that fails on head is `reject` even when base fails identically"):
             self.assertIn(needle, rule)
+        verdict = self._section(self._read("skills/verify-behavior/SKILL.md"), "### 3. Record Verdict")
+        for needle in ("only an incidental, out-of-scope precondition or CLI-format assumption",
+                       "Target bug/feature/edge-case failures stay `reject` even if base fails identically",
+                       "| `reject` | Any scenario fails, crashes, or disagrees with expected observable behavior "
+                       "(except `pre-existing-scenario-mismatch`). |",
+                       "could not run, or only a `pre-existing-scenario-mismatch` failed. |"):
+            self.assertIn(needle, verdict)
         self.assertIn('"pre-existing-scenario-mismatch: clean stdout on format — `ktlint --stdin -F < Foo.kt` -> base: ', ref)
 
     def test_implement_commits_repro_verbatim(self):
