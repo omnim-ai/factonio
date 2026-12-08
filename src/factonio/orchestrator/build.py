@@ -25,6 +25,7 @@ from ..foundation.store_kanban import (
 from ..summaries import enqueue_best_effort
 from ..foundation.registries import resolve_repo_forge_id
 from ..trail import record_transition
+from ..foundation.vocabulary import contains_holdout_reference
 from ..foundation.validators import (
     validate_branch_field,
     validate_default_branch,
@@ -48,6 +49,7 @@ from .common import (
 )
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .guards import guard_closed_workstream, guard_unit_retry_budget
+from .verify_cards import validate_local_branch
 
 
 def stack_sections(
@@ -93,15 +95,36 @@ def branch_plan(
     return is_stacked, (target_base if target_base != default_branch else None)
 
 
-def retry_continuation_section(seed_branch: str, target_base: str) -> str:
-    """``## Retry Continuation`` section of a Build card seeded from a previous attempt's branch."""
+def retry_continuation_section(seed_branch: str, target_base: str, repro_base: str) -> str:
+    """``## Retry Continuation`` section of a Build card seeded from a previous attempt's branch.
+
+    ``repro_base`` is the forge-aware ref ``prove-red`` runs against (``origin/<target_base>`` on a hosted forge).
+    """
     return (
         f"\n## Retry Continuation\n"
         f"This Retry continues the previous attempt: the worktree branch starts at the tip of `{seed_branch}`. "
         f"Keep those commits and fix on top of them. Rebase onto and diff against `{target_base}`, run "
-        f"`prove-red` against `{target_base}`, and write `pr_title` / `pr_body` for the full Change against "
+        f"`prove-red` against `{repro_base}`, and write `pr_title` / `pr_body` for the full Change against "
         f"`{target_base}`, never only the Retry delta.\n"
     )
+
+
+def validate_seed_branch(
+    repo: Mapping[str, Any], seed_branch: str, *, base_branch: Optional[str], stack_parent_pr: Optional[int],
+) -> str:
+    """A ``seed_branch`` that may continue a Retry of ``repo``; ``ValueError`` before any side effect otherwise.
+
+    Only ``publish_policy: ask`` repos qualify, and the name must be a literal branch git accepts
+    (`validate_local_branch`): a revision expression such as ``main^0`` or ``feat/child~1`` would otherwise resolve
+    past the target-base guard or drop the previous attempt's tip.
+    """
+    if resolve_publish_policy(repo=repo) != "ask":
+        raise ValueError("seed_branch is only supported for publish_policy 'ask' (local-only Retries)")
+    name = validate_local_branch(seed_branch, "seed_branch", Path(str(repo["path"])))
+    default_branch = str(repo.get("default_branch") or "main")
+    branch_plan(target_base=base_branch or default_branch, default_branch=default_branch,
+                stack_parent_pr=stack_parent_pr, seed_branch=name)
+    return name
 
 
 def seed_worktree_branch(
@@ -176,9 +199,9 @@ def spawn_build_card(
     starts on the parent, and the body instructs the worker to open the PR with ``--base``.
 
     ``seed_branch`` (``publish_policy: ask`` only) continues a local Retry: the worktree branch is a fresh branch at
-    the tip of that previous attempt's branch, while the target base and ``is_stacked`` stay unchanged. An unsafe,
-    unresolvable or target-base ``seed_branch``, or any other publish policy, raises ``ValueError`` before any
-    card, branch or trail row exists.
+    the tip of that previous attempt's branch, while the target base and ``is_stacked`` stay unchanged. A
+    ``seed_branch`` that is not a literal branch name (e.g. ``main^0``), references holdout, is unresolvable or equals
+    the target base, or any other publish policy, raises ``ValueError`` before any card, branch or trail row exists.
     """
     validate_workstream_slug(workstream)
     clean_unit = optional_unit(unit)
@@ -193,17 +216,15 @@ def spawn_build_card(
         validate_explicit_repro_file(explicit_repro)
     if seed_branch is not None:
         seed_branch = validate_branch_field(seed_branch, "seed_branch")
+        if contains_holdout_reference(seed_branch):
+            raise ValueError("seed_branch must not reference an Information Barrier (holdout) path")
     require_supplied_unit_stamp(clean_unit, workstream, unit_body)
 
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     if seed_branch is not None:
-        if resolve_publish_policy(repo=repo) != "ask":
-            raise ValueError("seed_branch is only supported for publish_policy 'ask' (local-only Retries)")
-        default_branch = str(repo.get("default_branch") or "main")
-        branch_plan(target_base=base_branch or default_branch, default_branch=default_branch,
-                    stack_parent_pr=stack_parent_pr, seed_branch=seed_branch)
+        seed_branch = validate_seed_branch(repo, seed_branch, base_branch=base_branch, stack_parent_pr=stack_parent_pr)
     with kanban_spawn_lock(resolve_kanban_db_path(board)):
         return spawn_build_locked(
             repo, workstream, unit_title, unit_body, parents=parents, session_id=session_id, board=board,
@@ -262,7 +283,7 @@ def spawn_build_locked(
             stack_parent_pr=stack_parent_pr, publish_policy=publish_policy, forge=resolve_repo_forge_id(repo),
         )
     seed_line, retry_section = (
-        (f"- Seed branch: `{seed_branch}`\n", retry_continuation_section(seed_branch, target_base))
+        (f"- Seed branch: `{seed_branch}`\n", retry_continuation_section(seed_branch, target_base, repro_base))
         if seed_branch is not None else ("", "")
     )
     if publish_policy == "ask":

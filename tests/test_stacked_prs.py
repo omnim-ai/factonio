@@ -326,6 +326,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertLess(task.body.index("## Unit\nFix A"), retry_at)
             self.assertLess(retry_at, task.body.index("## Local-Only Delivery"))
             self.assertIn("full Change against `main`, never only the Retry delta", task.body)
+            self.assertIn("run `prove-red` against `origin/main`,", task.body)
             self.assertIn("`base_branch` (`main`)", task.body)
             ev = {r["card_id"]: r for r in _trail_rows("spawn_build")}[res["task_id"]]["evidence"]
             self.assertEqual((ev["seed_branch"], ev["is_stacked"], ev["base_branch"], ev["branch_name"]),
@@ -352,7 +353,25 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertLess(task.body.index("## Stacked Change"), task.body.index("## Retry Continuation"))
             self.assertLess(task.body.index("## Retry Continuation"), task.body.index("## Local-Only Delivery"))
             self.assertIn("full Change against `feat/parent`", task.body)
+            self.assertIn("run `prove-red` against `origin/feat/parent`,", task.body)
             self.assertIn("`base_branch` (`feat/parent`)", task.body)
+
+    def test_seeded_retry_on_local_forge_proves_red_against_the_local_base(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from factonio.orchestrator import spawn_build_card
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            add_repo("local/sample", local_path=str(fx.local))
+            res = spawn_build_card("local/sample", "local-sample-t1", "Unit A retry", "Fix A", seed_branch="feat/child")
+            self.assertEqual(_git(fx.local, "rev-parse", f"refs/heads/{res['branch_name']}"), fx.child_sha)
+            with connect_closing() as conn:
+                task = kb.get_task(conn, res["task_id"])
+            assert task and task.body
+            self.assertIn("run `prove-red` against `main`,", task.body)
+            self.assertNotIn("origin/main", task.body.split("## Retry Continuation", 1)[1].split("\n## ", 1)[0])
 
     def test_seed_branch_fails_closed_without_any_side_effect(self):
         from factonio.orchestrator import spawn_build_card
@@ -362,7 +381,15 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             _register_ask(fx.local)
             before = _side_effects(fx.local)
             cases: list[tuple[dict[str, Any], str]] = [
-                ({"seed_branch": bad}, "seed_branch") for bad in ("", "-evil", "a..b", "x:y", "a b", 7)
+                ({"seed_branch": bad}, "seed_branch") for bad in ("", "-evil", "a..b", "x:y", "a b", 7, "a`b")
+            ] + [
+                # Revision expressions resolve past the target-base guard or drop the previous tip.
+                ({"seed_branch": rev}, "seed_branch .* is not a valid branch name")
+                for rev in ("main^0", "feat/child~1", "main@{0}", "feat/child^{commit}", "HEAD", "@")
+            ] + [
+                ({"seed_branch": "feat/parent^0", "base_branch": "feat/parent"}, "not a valid branch name"),
+                ({"seed_branch": "holdout/payment-decline.md"}, "must not reference an Information Barrier"),
+                ({"seed_branch": "feat/HOLDOUT-x"}, "must not reference an Information Barrier"),
             ] + [
                 ({"seed_branch": "main"}, "must differ"),
                 ({"seed_branch": "feat/parent", "base_branch": "feat/parent"}, "must differ"),
