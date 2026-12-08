@@ -1413,7 +1413,7 @@ class TestSetupCommandProperties(unittest.TestCase):
                                                     FIELD_VALUE, max_size=7)))
     def test_receipt_is_fixed_key_and_fails_closed(self, raw: Any) -> None:
         out = self.schema.normalize_setup_receipt(raw)
-        self.assertEqual(sorted(out), ["duration_s", "exit_code", "ok", "ran", "status", "timed_out"])
+        self.assertEqual(sorted(out), ["dep_cache", "duration_s", "exit_code", "ok", "ran", "status", "timed_out"])
         self.assertIn(out["status"], self.schema.SETUP_STATUSES)
         self.assertEqual(out["ok"], out["status"] != "fail")
         self.assertTrue(isinstance(out["duration_s"], float) and math.isfinite(out["duration_s"])
@@ -2140,6 +2140,88 @@ class TestReportGateProperties(unittest.TestCase):
         # An unchanged report is never a finding.
         self.assertEqual(harness_reports.report_loosening([{**hook, "report": {**report, "thresholds": base}}],
                                                           [{**hook, "report": {**report, "thresholds": base}}]), [])
+
+
+dep_policy = _load("harness.dep_policy")
+KEY_VALUE = st.one_of(ANY_TEXT, st.integers(), st.lists(st.integers(), max_size=3))
+LINK_PART = st.sampled_from(["..", ".", "a", "b", ".git", ".factonio", ".GIT", ".Factonio", ""])
+
+
+class TestDepPolicyProperties(unittest.TestCase):
+    """`harness.dep_policy`: key determinism and sensitivity, lexical symlink containment, eviction caps, receipt
+    totality."""
+
+    @BOUNDED
+    @given(inputs=st.fixed_dictionaries({k: KEY_VALUE for k in dep_policy.KEY_FIELDS}),
+           field=st.sampled_from(dep_policy.KEY_FIELDS), other=KEY_VALUE)
+    def test_snapshot_key_is_deterministic_and_sensitive_to_every_input(self, inputs: dict[str, Any], field: str,
+                                                                         other: Any) -> None:
+        key = dep_policy.snapshot_key(inputs)
+        self.assertEqual(key, dep_policy.snapshot_key(dict(reversed(list(inputs.items())))))
+        changed = dep_policy.snapshot_key({**inputs, field: other})
+        self.assertEqual(changed == key, json.dumps(other, sort_keys=True) == json.dumps(inputs[field], sort_keys=True))
+
+    @BOUNDED
+    @given(rel=st.lists(st.sampled_from(["a", "b", "c"]), min_size=1, max_size=4).map("/".join),
+           root=st.lists(st.sampled_from(["node_modules", "web", "x"]), min_size=1, max_size=3).map("/".join),
+           target=st.lists(LINK_PART, min_size=1, max_size=6).map("/".join))
+    def test_symlink_verdict_matches_a_lexical_model(self, rel: str, root: str, target: str) -> None:
+        import itertools
+        import posixpath
+
+        verdict = dep_policy.entry_verdict("symlink", rel, target, root)
+        names = [p for p in target.split("/") if p not in ("", ".")]
+        ups = len(list(itertools.takewhile(lambda p: p == "..", names)))
+        leading_only = ".." not in names[ups:]
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(f"{root}/{rel}"), target)) if target else ""
+        safe = (bool(target) and not target.startswith("/") and leading_only and resolved != ".."
+                and not resolved.startswith("../") and resolved.split("/")[0].lower() not in (".git", ".factonio"))
+        self.assertEqual(verdict is None, safe, (rel, root, target, resolved))
+        if verdict is not None:
+            self.assertEqual(verdict, "unsafe_symlink")
+        for kind in ("dir", "file"):
+            self.assertIsNone(dep_policy.entry_verdict(kind, rel, None, root))
+
+    @BOUNDED
+    @given(rows=st.dictionaries(st.text(alphabet="abcdef", min_size=1, max_size=3),
+                                st.tuples(st.integers(0, 100), st.integers(0, 50)), max_size=8),
+           busy=st.sets(st.text(alphabet="abcdef", min_size=1, max_size=3), max_size=4),
+           max_entries=st.integers(1, 8), max_bytes=st.integers(0, 200), now=st.integers(0, 100))
+    def test_eviction_respects_caps_lru_order_and_busy_keys(self, rows: dict[str, tuple[int, int]], busy: set[str],
+                                                           max_entries: int, max_bytes: int, now: int) -> None:
+        entries = [{"key": k, "last_used": t, "bytes": b} for k, (t, b) in rows.items()]
+        out = dep_policy.eviction_plan(entries, busy, max_entries, max_bytes, now)
+        self.assertEqual(len(out), len(set(out)))
+        self.assertTrue(set(out) <= set(rows) - busy)
+        kept = [e for e in entries if e["key"] not in out]
+        within = len(kept) <= max_entries and sum(e["bytes"] for e in kept) <= max_bytes
+        self.assertTrue(within or all(e["key"] in busy for e in kept))
+        order = sorted((e for e in entries if e["key"] not in busy), key=lambda e: (min(e["last_used"], now), e["key"]))
+        self.assertEqual(out, [e["key"] for e in order[:len(out)]])
+        if out:  # minimal: dropping the last victim would leave a cap exceeded
+            last = out[-1]
+            more = [e for e in entries if e["key"] not in out or e["key"] == last]
+            self.assertTrue(len(more) > max_entries or sum(e["bytes"] for e in more) > max_bytes)
+
+    @BOUNDED
+    @given(raw=st.one_of(st.none(), FIELD_VALUE, st.dictionaries(
+        st.sampled_from(["status", "reason", "trees", "hydrated", "sealed", "path"]),
+        st.one_of(FIELD_VALUE, st.sampled_from([*dep_policy.DEP_CACHE_STATUSES, *dep_policy.REASONS])), max_size=6)))
+    def test_receipt_is_total_fixed_key_and_idempotent(self, raw: Any) -> None:
+        out = dep_policy.normalize_dep_cache_receipt(raw)
+        self.assertEqual(sorted(out), ["hydrated", "reason", "sealed", "status", "trees"])
+        self.assertIn(out["status"], dep_policy.DEP_CACHE_STATUSES)
+        self.assertTrue(out["reason"] is None or out["reason"] in dep_policy.REASONS)
+        self.assertTrue(all(type(out[k]) is int for k in ("trees", "hydrated", "sealed")))
+        self.assertTrue(0 <= out["hydrated"] + out["sealed"] <= out["trees"] <= 8)
+        self.assertEqual(dep_policy.normalize_dep_cache_receipt(out), out)
+
+    @BOUNDED
+    @given(rel=st.lists(st.sampled_from(["a", "b", "nm"]), min_size=1, max_size=3).map("/".join),
+           dirs=st.lists(st.lists(st.sampled_from(["a", "b", "nm"]), min_size=1, max_size=2).map("/".join),
+                         max_size=3))
+    def test_prunes_agrees_with_the_discovery_filter(self, rel: str, dirs: list[str]) -> None:
+        self.assertEqual(dep_policy.prunes(rel, dirs), harness_schema.pruned_path_filter((), dirs)(rel + "/"))
 
 
 if __name__ == "__main__":

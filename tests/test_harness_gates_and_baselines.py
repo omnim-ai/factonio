@@ -1601,7 +1601,7 @@ class TestGateLoosening(unittest.TestCase):
                 "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks", "loosened_formal_hooks",
                 "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
                 "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes", "visual_baseline_changes",
-                "loosened_watched_files", "watched_file_changes", "changed_runtime", "loosened_report_hooks"})
+                "loosened_watched_files", "watched_file_changes", "changed_runtime", "loosened_report_hooks", "changed_dep_cache"})
             self.assertTrue(res["checked"] and res["loosened"])
             self.assertEqual(res["removed_required_hooks"], ["lint"])
             self.assertEqual(res["downgraded_hooks"], ["types"])

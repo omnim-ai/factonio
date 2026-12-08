@@ -21,7 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.harness import profiles as hp  # noqa: E402
 from factonio.adapters import stacks  # noqa: E402
-from factonio.foundation.ports import StackHookDefault, StackPack  # noqa: E402
+from factonio.foundation.ports import StackDepTree, StackHookDefault, StackPack  # noqa: E402
 from factonio.foundation.registries import STACK_PACK_REGISTRY, Registry  # noqa: E402
 
 BUILTIN_IDS = ("python", "js_ts", "go", "rust", "jvm", "dotnet", "ruby", "php", "elixir", "cpp", "generic")
@@ -159,11 +159,43 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
             good | {"slotted_cache_env": "GRADLE_USER_HOME"}, good | {"slotted_cache_env": ["MAVEN_HOME"]},
             good | {"slotted_cache_env": ["GRADLE_USER_HOME", "GRADLE_USER_HOME"]},
             good | {"slotted_cache_env": [["GRADLE_USER_HOME"]]},
+            {k: v for k, v in good.items() if k != "dep_cache"}, good | {"dep_cache": None},
+            good | {"dep_cache": [{"installer": ["gradle"], "dir": "build"}]},
+            good | {"dep_cache": [{"installer": ["gradle"], "dir": "build", "lockfiles": ["a"]}]},
+            good | {"dep_cache": [{"installer": ["gradle"], "dir": "build", "lockfiles": ["a"], "probes": []}]},
+            good | {"dep_cache": [{"installer": "gradle", "dir": "build", "lockfiles": ["a"], "probe": []}]},
+            good | {"dep_cache": [{"installer": ["gradle"], "dir": "deps", "lockfiles": ["a"], "probe": []}]},
+            good | {"dep_cache": [{"installer": ["gradle"], "dir": "vendor", "lockfiles": ["a"], "probe": []}]},
+            good | {"dep_cache": [{"installer": ["gradle"], "dir": "build", "lockfiles": ["a"], "probe": "java"}]},
+            good | {"dep_cache": [{"installer": ["gradle"], "dir": "build", "lockfiles": ["a"], "probe": [" "]}]},
         ]
         for doc in bad_docs:
             with self.subTest(doc=doc), self.assertRaises(ValueError):
                 stacks.stack_pack_from_document(doc, "jvm.yaml")
         self.assertEqual(stacks.stack_pack_from_document(good, "jvm.yaml"), STACK_PACK_REGISTRY.get("jvm"))
+        build = good | {"dep_cache": [{"installer": ["gradle", "x"], "dir": "build", "lockfiles": ["g.lock"],
+                                       "probe": ["java", "-version"]}]}
+        self.assertEqual(stacks.stack_pack_from_document(build, "jvm.yaml").dep_cache,
+                         (StackDepTree(("gradle", "x"), "build", ("g.lock",), ("java", "-version")),))
+
+    def test_dep_cache_defaults_exclude_pnpm_and_follow_the_parser_grammar(self) -> None:
+        packs = dict(STACK_PACK_REGISTRY.items())
+        self.assertEqual({i for i, p in packs.items() if p.dep_cache}, {"js_ts", "php"})
+        self.assertEqual({t.installer for t in packs["js_ts"].dep_cache},
+                         {("npm", "ci"), ("yarn", "install", "--frozen-lockfile"), ("yarn", "install", "--immutable"),
+                          ("bun", "install", "--frozen-lockfile")})
+        # the manifest and the toolchain version key a default tree too (a lockfile mismatch, a native-addon ABI)
+        self.assertEqual({(t.dir, t.lockfiles, t.probe) for t in packs["js_ts"].dep_cache},
+                         {("node_modules", ("package-lock.json", "package.json"), ("node", "--version")),
+                          ("node_modules", ("yarn.lock", "package.json"), ("node", "--version")),
+                          ("node_modules", ("bun.lock", "package.json"), ("bun", "--version"))})
+        php = StackDepTree(("composer", "install"), "vendor", ("composer.lock", "composer.json"),
+                           ("php", "-r", "echo PHP_VERSION;"))
+        self.assertEqual(packs["php"].dep_cache, (php,))
+        doc = stacks.parse_stack_pack_yaml((PACK_DIR / "php.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(doc["dep_cache"], [{"installer": ["composer", "install"], "dir": "vendor",
+                                             "lockfiles": ["composer.lock", "composer.json"],
+                                             "probe": ["php", "-r", "echo PHP_VERSION;"]}])
 
     def test_file_id_mismatch_and_oversized_files_fail_closed(self) -> None:
         go = (PACK_DIR / "go.yaml").read_text(encoding="utf-8")

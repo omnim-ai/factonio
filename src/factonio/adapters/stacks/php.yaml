@@ -18,3 +18,8 @@ cache_env:
 slotted_cache_env: []
 regenerable_dirs: ["vendor", "var/cache"]
 mutation_template: "vendor/bin/infection"
+dep_cache:
+  - installer: ["composer", "install"]
+    dir: "vendor"
+    lockfiles: ["composer.lock", "composer.json"]
+    probe: ["php", "-r", "echo PHP_VERSION;"]

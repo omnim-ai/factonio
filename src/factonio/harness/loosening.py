@@ -16,9 +16,11 @@ from ..foundation.git_cli import run_git_ro
 from ..foundation.vocabulary import DEPRECATED_HOOK_KINDS
 from .markdown import effective_hooks_and_phases, split_sections
 from .reports import report_loosening
+from ..foundation.validators import validate_dep_cache
 from .runtime import (
     changed_files,
     discover_harness,
+    effective_pack_dep_trees,
     facade,
     head_commit,
     is_git_repo_path,
@@ -698,7 +700,59 @@ def baseline_gates(root: Path, sha: str, *, strict: bool = False) -> Optional[di
         "setup_key": "setup_steps" if "setup_steps" in (manifest or {}) else "setup_command",
         "watched_files": str_list((manifest or {}).get("watched_files")),
         "runtime": canonical_runtime(manifest),
+        "dep_cache": canonical_dep_cache(manifest),
     }
+
+
+def canonical_dep_cache(manifest: Any) -> Any:
+    """A schema-v3 manifest's effective ``dep_cache`` trees (declared, else its Stack Packs' defaults), ``None`` when
+    disabled (absent, ``null`` or not schema v3), and its raw value when invalid (still compared)."""
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 3 or manifest.get("dep_cache") is None:
+        return None
+    raw = manifest["dep_cache"]
+    try:
+        dep = validate_dep_cache(raw) or {}
+        return dep["trees"] if "trees" in dep else effective_pack_dep_trees(manifest)
+    except ValueError:
+        return ("invalid", json.dumps(raw, sort_keys=True, default=repr))
+
+
+def _starts_with(argv: list[str], prefix: list[str]) -> bool:
+    return argv[:len(prefix)] == prefix
+
+
+def dep_tree_loosening(base: list[dict[str, Any]], tree: dict[str, Any]) -> list[str]:
+    """How the live ``tree`` weakens the committed ``base`` trees of its ``dir``: a new tree (no committed tree whose
+    installer it equals, extends or shortens), a shortened installer prefix, or a removed lockfile or probe."""
+    where = f"`dep_cache` tree `{tree['dir']}`"
+    peers = [b for b in base if b["dir"] == tree["dir"] and (_starts_with(tree["installer"], b["installer"])
+                                                            or _starts_with(b["installer"], tree["installer"]))]
+    if not peers:
+        return [f"adds {where}"]
+    out = [f"shortens the installer of {where}"] if any(len(tree["installer"]) < len(p["installer"])
+                                                         for p in peers) else []
+    for peer in peers:
+        out += [f"removes lockfile `{f}` from {where}" for f in peer["lockfiles"] if f not in tree["lockfiles"]]
+        if any(q not in tree["probes"] for q in peer["probes"]):
+            out.append(f"removes a probe from {where}")
+    return list(dict.fromkeys(out))
+
+
+def gate_dep_cache_findings(result: dict[str, Any], baseline: dict[str, Any], live_manifest: Any, short: str) -> None:
+    """A snapshot replaces a setup step's run, so newly enabling ``dep_cache``, adding a tree, removing a lockfile or
+    probe, or shortening an ``installer`` prefix is flagged; disabling it or tightening a tree is not."""
+    base, live = baseline.get("dep_cache"), canonical_dep_cache(live_manifest)
+    if live is None or base == live:
+        return
+    if isinstance(base, tuple) or isinstance(live, tuple):
+        reasons = ["edits the committed `dep_cache`"]
+    elif base is None:
+        reasons = ["enables `dep_cache`"]
+    else:
+        reasons = [r for tree in live for r in dep_tree_loosening(base, tree)]
+    if reasons:
+        result["changed_dep_cache"].append("dep_cache")
+        result["findings"].extend(f"Gate loosening: harness.json {why} (vs {short})" for why in reasons)
 
 
 def canonical_runtime(manifest: Any) -> Any:
@@ -1148,6 +1202,7 @@ def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], li
         gate_setup_command_findings(result, baseline, live["manifest"], short)
         gate_watched_files_findings(result, baseline, live["manifest"], short)
         gate_runtime_findings(result, baseline, live["manifest"], short)
+        gate_dep_cache_findings(result, baseline, live["manifest"], short)
 
 
 def collect_frozen_globs(committed_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> dict[str, list[str]]:

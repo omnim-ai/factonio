@@ -268,7 +268,7 @@ class TestRuntimeHelpers(unittest.TestCase):
         self.assertEqual(hr.execution_approval_kwargs(_v2(), steps), {"setup_command": ["x"]})
         self.assertEqual(hr.execution_approval_kwargs(_v2(), []), {})
         self.assertEqual(hr.execution_approval_kwargs(_v3(runtime={"runner": "host"}), []),
-                         {"setup_steps": None, "cache_env": None, "runtime": {"runner": "host"}})
+                         {"setup_steps": None, "cache_env": None, "runtime": {"runner": "host"}, "dep_cache": None})
 
     def test_run_setup_steps(self) -> None:
         with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as tmp, \

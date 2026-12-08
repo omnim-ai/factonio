@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from ...foundation.ports import StackHookDefault, StackPack
+from ...foundation.ports import StackDepTree, StackHookDefault, StackPack
 from ...foundation.registries import STACK_PACK_REGISTRY, validate_stack_pack
 
 STACK_PACK_DIR = Path(__file__).resolve().parent
@@ -24,9 +24,10 @@ BUILTIN_STACK_PACK_FILES: tuple[str, ...] = (
 )
 PACK_KEYS: tuple[str, ...] = (
     "id", "label", "stack_tokens", "manifests", "optional_hooks", "default_hooks", "cache_env", "slotted_cache_env",
-    "regenerable_dirs", "mutation_template",
+    "regenerable_dirs", "mutation_template", "dep_cache",
 )
 HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "category", "capability", "description", "optional")
+DEP_TREE_KEYS: tuple[str, ...] = ("installer", "dir", "lockfiles", "probe")
 MAX_PACK_BYTES = 16 * 1024
 
 YamlLoader = Callable[[str], Any]
@@ -166,7 +167,16 @@ def stack_pack_from_document(doc: Any, source: str) -> StackPack:
         slotted_cache_env=_tuple(raw["slotted_cache_env"], f"stack pack {source} slotted_cache_env"),
         regenerable_dirs=_tuple(raw["regenerable_dirs"], f"stack pack {source} regenerable_dirs"),
         mutation_template=raw["mutation_template"],
+        dep_cache=tuple(_dep_tree(t, source) for t in _tuple(raw["dep_cache"], f"stack pack {source} dep_cache")),
     ))
+
+
+def _dep_tree(raw: Any, source: str) -> StackDepTree:
+    what = f"stack pack {source} dep_cache entry"
+    tree = _exact_keys(raw, DEP_TREE_KEYS, what)
+    return StackDepTree(installer=_tuple(tree["installer"], f"{what} installer"), dir=tree["dir"],
+                        lockfiles=_tuple(tree["lockfiles"], f"{what} lockfiles"),
+                        probe=_tuple(tree["probe"], f"{what} probe"))
 
 
 def load_stack_pack(path: Path, load: YamlLoader) -> StackPack:

@@ -12,7 +12,8 @@ base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`),
 This package is the public facade over `schema` and `markdown` (pure core: constants, validation, glob
 matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `read_only_probes`,
 `loosening`, `check`, `mechanical_checks`, `mechanical_verify`, `prove`, `audit`, `approval` (owner approval of the
-auto-executed `.factonio/` commands, pinned by a SHA-256 digest) and `reports` (the opt-in host-only hook report gate). It
+auto-executed `.factonio/` commands, pinned by a SHA-256 digest), `reports` (the opt-in host-only hook report gate) and
+`dep_policy` / `dep_snapshot` (lockfile-keyed copy-on-write `dep_cache` snapshots of setup dependency trees). It
 is also the single home of every patchable seam: the
 submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
 `_ARCHITECTURE_TEMPLATE`, `_MAX_LIVE_SCAN`, `run_git`, `shutil` and `subprocess` up here at
@@ -136,6 +137,9 @@ from .reports import (
     evaluate_report as evaluate_report,
     report_loosening as report_loosening,
 )
+from .dep_snapshot import (
+    setup_with_dep_cache as setup_with_dep_cache,
+)
 from .runtime import (
     SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
     minimal_subprocess_env as minimal_subprocess_env,
@@ -250,6 +254,7 @@ __all__ = [
     "run_mechanical_verify_local",
     "run_harness_hooks",
     "run_setup_steps",
+    "setup_with_dep_cache",
     "show_harness",
     "split_sections",
     "summarize_harness_readonly",

@@ -25,3 +25,4 @@ cache_env:
 slotted_cache_env: []
 regenerable_dirs: ["target", "build", ".gradle", ".kotlin"]
 mutation_template: "mvn -B org.pitest:pitest-maven:mutationCoverage"
+dep_cache: []

@@ -2366,7 +2366,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
                                     "baseline_source": None, "visual_baseline_changes": [], "findings": [], "watched_file_changes": []}
         expected.update({key: [] for key in hs.GATE_LIST_KEYS})
         self.assertEqual(gate, expected)
-        self.assertEqual((len(hs.GATE_LIST_KEYS), hs.GATE_LIST_KEYS[-1]), (14, "loosened_report_hooks"))
+        self.assertEqual((len(hs.GATE_LIST_KEYS), hs.GATE_LIST_KEYS[-1]), (15, "changed_dep_cache"))
         self.assertIsNone(hs.unchecked_gate(None)["base_ref"])
 
     def test_constants(self) -> None:
@@ -2473,8 +2473,8 @@ class TestHarnessSchemaUnitScopeHardening(_HsBase):
 class TestHarnessSchemaSetupCommandHardening(_HsBase):
     """`harness.schema` opt-in `setup_command` / `setup_timeout` and `normalize_setup_receipt`."""
 
-    SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0}
-    PASSED = {"ran": True, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False, "duration_s": 2.5}
+    SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0, "dep_cache": {"status": "disabled", "reason": None, "trees": 0, "hydrated": 0, "sealed": 0}}
+    PASSED = {"ran": True, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False, "duration_s": 2.5, "dep_cache": {"status": "disabled", "reason": None, "trees": 0, "hydrated": 0, "sealed": 0}}
 
     def test_constants(self) -> None:
         self.assertEqual((hs.DEFAULT_SETUP_TIMEOUT, hs.MAX_SETUP_TIMEOUT), (300, 1800))
@@ -2527,7 +2527,7 @@ class TestHarnessSchemaSetupCommandHardening(_HsBase):
             self.assertEqual((out["ran"], out["status"], out["ok"]), (True, "fail", False), over)
         out = hs.normalize_setup_receipt({**self.PASSED, "exit_code": -9, "timed_out": True, "duration_s": -1})
         self.assertEqual(out, {"ran": True, "status": "fail", "ok": False, "exit_code": -9, "timed_out": True,
-                               "duration_s": 0.0})
+                               "duration_s": 0.0, "dep_cache": {"status": "disabled", "reason": None, "trees": 0, "hydrated": 0, "sealed": 0}})
         self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "exit_code": "0"})["exit_code"], None)
         self.assertEqual(hs.normalize_setup_receipt({**self.PASSED, "timed_out": 1})["timed_out"], False)
 

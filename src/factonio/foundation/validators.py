@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-from .vocabulary import contains_holdout_reference
+from .vocabulary import contains_holdout_reference, is_utf8_text
 
 
 _HOLD_DEPTH_LIMIT = 8
@@ -616,3 +616,110 @@ def validate_container_abs_path(value: Any, field: str = "workspace_folder") -> 
         raise ValueError(f"{field} must be a normalized absolute container path such as /workspaces/repo, without "
                          f"'.', '..', a trailing '/' or shell metacharacters; got {_safe_repr(value)}")
     return value
+
+
+# `dep_cache`: lockfile-keyed copy-on-write snapshots of relocatable dependency trees. Trees that embed absolute
+# paths or interpreter locations (virtualenvs, Elixir / Ruby build trees) are never cached.
+NON_RELOCATABLE_DEP_DIRS: tuple[str, ...] = (
+    ".venv", "venv", "__pypackages__", ".tox", ".nox", "_build", "deps", ".bundle", "vendor/bundle",
+)
+DEP_TREE_KEYS: frozenset[str] = frozenset({"installer", "dir", "lockfiles", "probes"})
+DEP_CACHE_KEYS: frozenset[str] = frozenset({"trees", "max_entries", "max_bytes"})
+MAX_DEP_ARGV_TOKENS = 8
+MAX_DEP_PROBES = 3
+MAX_DEP_LOCKFILES = 8
+MAX_DEP_TREES = 8
+MAX_DEP_ENTRIES = 64
+DEFAULT_DEP_ENTRIES = 6
+GIB = 1024 ** 3
+MIN_DEP_BYTES = GIB
+MAX_DEP_BYTES = 1024 * GIB
+DEFAULT_DEP_BYTES = 20 * GIB
+
+
+def validate_dep_argv(value: Any, field: str) -> list[str]:
+    """1..`MAX_DEP_ARGV_TOKENS` argv tokens, each a non-blank UTF-8 string without NUL or other control characters
+    or an Information Barrier reference (kept verbatim)."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_DEP_ARGV_TOKENS:
+        raise ValueError(f"{field} must be an argv list of 1 to {MAX_DEP_ARGV_TOKENS} strings; got {_safe_repr(value)}")
+    for idx, token in enumerate(value):
+        if not isinstance(token, str) or not token.strip() or _CONTROL_CHARS_RE.search(token) \
+                or not is_utf8_text(token) or contains_holdout_reference(token):
+            raise ValueError(f"{field}[{idx}] must be a non-blank UTF-8 string without control characters or "
+                             f"Information Barrier references; got {_safe_repr(token)}")
+    return list(value)
+
+
+def _non_relocatable(segments: list[str]) -> bool:
+    path = "/" + "/".join(segments) + "/"
+    return any(f"/{name}/" in path for name in NON_RELOCATABLE_DEP_DIRS)
+
+
+def validate_dep_dir(value: Any, field: str = "dir") -> str:
+    """A normalized relative directory (`_rel_segments`) outside `PROTECTED_REPO_DIRS` and every
+    `NON_RELOCATABLE_DEP_DIRS` tree, both compared case-folded (a case-insensitive volume reads ``.GIT`` as
+    ``.git``)."""
+    segments = _rel_segments(value)
+    if segments is not None:
+        segments = [s.lower() for s in segments]
+    if segments is None or PROTECTED_REPO_DIRS.intersection(segments):
+        raise ValueError(f"{field} must be a normalized relative directory outside .git and .factonio, without "
+                         f"'.', '..', globs, backslashes or a leading/trailing '/'; got {_safe_repr(value)}")
+    if _non_relocatable(segments):
+        raise ValueError(f"{field} {_safe_repr(value)} names a non-relocatable dependency tree "
+                         f"({', '.join(NON_RELOCATABLE_DEP_DIRS)})")
+    return str(value)
+
+
+def _dep_list(value: Any, field: str, low: int, high: int) -> list[Any]:
+    if not isinstance(value, list) or not low <= len(value) <= high:
+        raise ValueError(f"{field} must be a list of {low} to {high} entries; got {_safe_repr(value)}")
+    return value
+
+
+def validate_dep_tree(value: Any, field: str = "dep_cache.trees[]") -> dict[str, Any]:
+    """One ``{installer, dir, lockfiles, probes?}`` tree: an `validate_dep_argv` installer prefix, a
+    `validate_dep_dir` directory, 1..`MAX_DEP_LOCKFILES` distinct relative lockfile paths and at most
+    `MAX_DEP_PROBES` probe argvs (a fresh copy, ``probes`` always present)."""
+    if not isinstance(value, Mapping) or not {"installer", "dir", "lockfiles"} <= set(value) <= DEP_TREE_KEYS:
+        raise ValueError(f"{field} must be an object with installer, dir, lockfiles and optional probes")
+    lockfiles = [validate_runner_rel_path(p, f"{field}.lockfiles[]")
+                 for p in _dep_list(value["lockfiles"], f"{field}.lockfiles", 1, MAX_DEP_LOCKFILES)]
+    if len(set(lockfiles)) != len(lockfiles):
+        raise ValueError(f"{field}.lockfiles must not repeat a path")
+    probes = _dep_list(value.get("probes", []), f"{field}.probes", 0, MAX_DEP_PROBES)
+    return {"installer": validate_dep_argv(value["installer"], f"{field}.installer"),
+            "dir": validate_dep_dir(value["dir"], f"{field}.dir"), "lockfiles": lockfiles,
+            "probes": [validate_dep_argv(p, f"{field}.probes[{i}]") for i, p in enumerate(probes)]}
+
+
+def _dep_bound(value: Any, field: str, low: int, high: int) -> int:
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{field} must be an integer from {low} to {high}; got {_safe_repr(value)}")
+    return value
+
+
+def validate_dep_cache(value: Any) -> Optional[dict[str, Any]]:
+    """A schema-v3 ``dep_cache``: ``None`` (absent / ``null``: disabled), else ``{max_entries, max_bytes}`` (defaults
+    `DEFAULT_DEP_ENTRIES` / `DEFAULT_DEP_BYTES`) plus ``trees`` only when declared (omitted: the matched Stack
+    Packs' default trees; ``[]``: nothing cached) of at most `MAX_DEP_TREES` non-overlapping `validate_dep_tree`
+    entries."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or not set(value) <= DEP_CACHE_KEYS:
+        raise ValueError(f"dep_cache must be null or an object with optional {', '.join(sorted(DEP_CACHE_KEYS))}")
+    out: dict[str, Any] = {
+        "max_entries": _dep_bound(value.get("max_entries", DEFAULT_DEP_ENTRIES), "dep_cache.max_entries", 1,
+                                  MAX_DEP_ENTRIES),
+        "max_bytes": _dep_bound(value.get("max_bytes", DEFAULT_DEP_BYTES), "dep_cache.max_bytes", MIN_DEP_BYTES,
+                                MAX_DEP_BYTES),
+    }
+    if "trees" in value:
+        trees = [validate_dep_tree(t, f"dep_cache.trees[{i}]")
+                 for i, t in enumerate(_dep_list(value["trees"], "dep_cache.trees", 0, MAX_DEP_TREES))]
+        dirs = [t["dir"] for t in trees]
+        if any(a == b or a.startswith(b + "/") or b.startswith(a + "/") for i, a in enumerate(dirs)
+               for b in dirs[i + 1:]):
+            raise ValueError("dep_cache.trees must not declare overlapping dirs")
+        out["trees"] = trees
+    return out

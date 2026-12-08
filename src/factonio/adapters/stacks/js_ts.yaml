@@ -17,3 +17,20 @@ cache_env:
 slotted_cache_env: ["NPM_CONFIG_CACHE"]
 regenerable_dirs: ["node_modules", "dist", "coverage", ".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache"]
 mutation_template: "npx --no-install stryker run"
+dep_cache:
+  - installer: ["npm", "ci"]
+    dir: "node_modules"
+    lockfiles: ["package-lock.json", "package.json"]
+    probe: ["node", "--version"]
+  - installer: ["yarn", "install", "--frozen-lockfile"]
+    dir: "node_modules"
+    lockfiles: ["yarn.lock", "package.json"]
+    probe: ["node", "--version"]
+  - installer: ["yarn", "install", "--immutable"]
+    dir: "node_modules"
+    lockfiles: ["yarn.lock", "package.json"]
+    probe: ["node", "--version"]
+  - installer: ["bun", "install", "--frozen-lockfile"]
+    dir: "node_modules"
+    lockfiles: ["bun.lock", "package.json"]
+    probe: ["bun", "--version"]

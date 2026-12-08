@@ -13,10 +13,13 @@ import re
 import stat
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
-from ..foundation.registries import validate_report_config, validate_runtime_config
+from ..foundation.registries import (
+    merge_stack_pack_metadata, token_stack_ids, validate_report_config, validate_runtime_config,
+)
 from ..foundation.validators import (
     CACHE_DIR_PLACEHOLDER,
     validate_cache_env,
+    validate_dep_cache,
     validate_container_abs_path,
     validate_full_sha,
     validate_manifest_cache_env,
@@ -31,6 +34,7 @@ from ..foundation.vocabulary import (
     redact_holdout_text,
     scrub_public,
 )
+from .dep_policy import normalize_dep_cache_receipt, unpruned_trees
 
 
 HARNESS_DIR_NAME = ".factonio"
@@ -40,7 +44,8 @@ HARNESS_SCHEMA_VERSION = 3
 SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (2, 3)
 SUPPORTED_RUNTIME_RUNNERS: tuple[str, ...] = ("host", "mise", "devcontainer")
 # Top-level keys only schema v3 may declare; a v3 manifest may declare nothing outside `V3_MANIFEST_KEYS`.
-V3_ONLY_MANIFEST_KEYS = frozenset({"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs"})
+V3_ONLY_MANIFEST_KEYS = frozenset({"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs",
+                                   "dep_cache"})
 V3_MANIFEST_KEYS = frozenset({
     "schema_version", "repo", "generated_at", "base_commit", "stack", "phases", "feature_map", "hooks",
     "sensitivity_probes", "discovered_surfaces", "setup_timeout", "pure_core_globs", *V3_ONLY_MANIFEST_KEYS,
@@ -839,6 +844,7 @@ def validate_watched_files(value: Any) -> list[str]:
 V3_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "runtime": validate_runtime, "setup_steps": validate_setup_steps, "watched_files": validate_watched_files,
     "cache_env": validate_manifest_cache_env, "regenerable_dirs": validate_regenerable_dirs,
+    "dep_cache": validate_dep_cache,
 }
 
 
@@ -854,7 +860,20 @@ def _v3_key_errors(manifest: Mapping[str, Any]) -> list[str]:
             V3_FIELD_VALIDATORS[key](manifest[key])
         except ValueError as exc:
             errors.append(f"harness.json {exc}")
-    return errors
+    return errors if errors else dep_cache_tree_errors(manifest)
+
+
+def dep_cache_tree_errors(manifest: Mapping[str, Any]) -> list[str]:
+    """Errors of a valid v3 manifest's declared ``dep_cache`` trees that its effective ``regenerable_dirs`` (Stack
+    Pack defaults of its ``stack`` plus its own) does not prune below the step each installer matches."""
+    dep_cache = validate_dep_cache(manifest.get("dep_cache"))
+    if not dep_cache or "trees" not in dep_cache:
+        return []
+    regenerable = merge_stack_pack_metadata(token_stack_ids(str_list(manifest.get("stack"))), manifest)[
+        "regenerable_dirs"]
+    steps = validate_setup_steps(manifest.get("setup_steps", []))
+    return [f"harness.json dep_cache tree {rel!r} is not pruned by the effective regenerable_dirs"
+            for rel in unpruned_trees(dep_cache, steps, regenerable)]
 
 
 def version_key_errors(manifest: Mapping[str, Any]) -> list[str]:
@@ -914,10 +933,11 @@ def watched_file_matches(patterns: Iterable[Any], paths: Iterable[str]) -> list[
 def normalize_setup_receipt(raw: Any) -> dict[str, Any]:
     """The barrier-safe fixed-key ``setup`` receipt (no free-form strings). Anything but a mapping with
     ``ran: False`` that did not run reads as ``skipped``; a run passes only with ``ok: True``, ``status: "pass"``,
-    ``exit_code: 0`` and ``timed_out: False``, else it is ``fail``."""
+    ``exit_code: 0`` and ``timed_out: False``, else it is ``fail``. ``dep_cache`` is the fixed-key
+    `normalize_dep_cache_receipt` (``disabled`` when absent or skipped, so older receipts still validate)."""
     if not isinstance(raw, Mapping) or raw.get("ran", False) is False:
         return {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False,
-                "duration_s": 0.0}
+                "duration_s": 0.0, "dep_cache": normalize_dep_cache_receipt(None)}
     code = raw.get("exit_code")
     exit_code = code if type(code) is int else None
     duration = raw.get("duration_s")
@@ -925,7 +945,7 @@ def normalize_setup_receipt(raw: Any) -> dict[str, Any]:
               and raw.get("timed_out") is False)
     return {"ran": True, "status": "pass" if passed else "fail", "ok": passed, "exit_code": exit_code,
             "timed_out": raw.get("timed_out") is True,
-            "duration_s": _receipt_duration(duration)}
+            "duration_s": _receipt_duration(duration), "dep_cache": normalize_dep_cache_receipt(raw.get("dep_cache"))}
 
 
 def _receipt_duration(value: Any) -> float:
@@ -1202,7 +1222,7 @@ GATE_LIST_KEYS: tuple[str, ...] = (
     "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
     "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
     "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes", "loosened_watched_files",
-    "changed_runtime", "loosened_report_hooks",
+    "changed_runtime", "loosened_report_hooks", "changed_dep_cache",
 )
 
 

@@ -700,6 +700,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "summaries.core": frozenset(),
     "foundation.ports": frozenset(),
     "foundation.registries": frozenset(),
+    "harness.dep_policy": frozenset(),
 }
 
 
@@ -809,6 +810,38 @@ class TestPureCore(unittest.TestCase):
     def test_io_scanner_sees_lazy_and_dotted_imports(self):
         src = "import os\nfrom urllib import parse\n\ndef f():\n    import subprocess.x\n    from .sqlite3 import y\n"
         self.assertEqual(_io_imports(src), {"urllib", "subprocess"})
+
+
+# The dep cache materializes and seals snapshots through copy-on-write clones only (FICLONE / clonefile): its shell
+# writes nothing but `os.open` files (meta.json, .cow-probe) and copies no bytes.
+_BYTE_COPY_CALLS = frozenset({"os.sendfile", "os.copy_file_range", "os.splice", "io.open", "open", "builtins.open"})
+_BYTE_WRITE_METHODS = frozenset({"write_bytes", "write_text"})
+
+
+def _byte_copy_calls(source: str) -> list[str]:
+    """``<line>: <callee>`` of every ``shutil.*``, `_BYTE_COPY_CALLS`, ``Path.write_bytes`` / ``write_text`` and
+    non-``os.open`` ``open`` call in ``source`` (import aliases resolved), in line order."""
+    found = []
+    for call, name in _resolved_calls(source):
+        last = name.rsplit(".", 1)[-1]
+        if name.startswith("shutil.") or name in _BYTE_COPY_CALLS or last in _BYTE_WRITE_METHODS \
+                or (last == "open" and name != "os.open"):
+            found.append((call.lineno, f"{call.lineno}: {name}"))
+    return [text for _, text in sorted(found)]
+
+
+class TestDepCacheNoByteCopy(unittest.TestCase):
+    def test_dep_snapshot_contains_no_byte_copy_call(self):
+        self.assertEqual(_byte_copy_calls(_source("harness.dep_snapshot")), [])
+
+    def test_the_byte_copy_scanner_catches_every_form(self):
+        src = ("import shutil\nimport io\nfrom shutil import copyfile as cf\nfrom pathlib import Path\n"
+               "shutil.copytree(a, b)\ncf(a, b)\nos.sendfile(1, 2, 0, 9)\nos.copy_file_range(1, 2, 9)\n"
+               "open(p, 'wb')\nio.open(p, 'w')\nPath(p).write_bytes(b'')\n(p / 'x').write_text('')\np.open('w')\n"
+               "os.open(p, 0)\nos.write(fd, b'')\n")
+        self.assertEqual(_byte_copy_calls(src), ["5: shutil.copytree", "6: shutil.copyfile", "7: os.sendfile",
+                                                 "8: os.copy_file_range", "9: open", "10: io.open",
+                                                 "11: write_bytes", "12: write_text", "13: p.open"])
 
 
 def _instability(graph: dict[str, set[str]]) -> dict[str, tuple[int, int]]:
@@ -1034,13 +1067,13 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
-              "mutation_hardening_profiles"),
+              "mutation_hardening_profiles", "mutation_hardening_dep_cache"),
     **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
               "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env",
-              "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots"),
+              "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",

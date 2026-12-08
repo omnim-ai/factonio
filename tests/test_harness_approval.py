@@ -1151,5 +1151,108 @@ class TestWorktreeHydration(unittest.TestCase):
             self.assertEqual(resolve_approval_key(str(wt)), f"path:{wt.resolve()}")  # listed by two registered slugs
 
 
+class TestDepCacheApproval(unittest.TestCase):
+    """``dep_cache`` is part of the owner approval digest, and widening it vs the committed base is gate loosening."""
+
+    TREE = {"installer": ["npm", "ci"], "dir": "node_modules", "lockfiles": ["package-lock.json", "a.lock"],
+            "probes": [["node", "-v"]]}
+
+    def _v3(self, **fields: Any) -> dict[str, Any]:
+        return {**MANIFEST, "schema_version": 3, "setup_steps": [{"cwd": ".", "argv": ["npm", "ci"]}],
+                "regenerable_dirs": ["node_modules"], **fields}
+
+    def test_only_a_declared_dep_cache_moves_the_digest_and_is_required(self):
+        from factonio.harness import compute_harness_command_digest, extract_harness_commands
+        from factonio.harness.approval import approved_command_keys, command_key, required_commands, v3_required_entries
+
+        plain = self._v3()
+        self.assertNotIn("dep_cache", extract_harness_commands(plain))
+        self.assertEqual(compute_harness_command_digest(self._v3(dep_cache=None))[0],
+                         compute_harness_command_digest(plain)[0])
+        enabled = self._v3(dep_cache={"trees": [self.TREE]})
+        self.assertEqual(extract_harness_commands(enabled)["dep_cache"], {"trees": [self.TREE]})
+        self.assertNotIn("dep_cache", extract_harness_commands({**as_v2_manifest(enabled), "dep_cache": {}}))
+        digests = {compute_harness_command_digest(m)[0] for m in (
+            plain, self._v3(dep_cache={}), enabled, self._v3(dep_cache={"trees": [], "max_entries": 2}))}
+        self.assertEqual(len(digests), 4)
+        self.assertEqual(v3_required_entries(dep_cache={"x": 1}), [{"dep_cache": {"x": 1}}])
+        self.assertEqual(v3_required_entries(dep_cache=None), [])
+        self.assertIn({"dep_cache": {}}, required_commands(dep_cache={}))
+        self.assertIn(command_key({"dep_cache": {"trees": [self.TREE]}}),
+                      approved_command_keys(extract_harness_commands(enabled)))
+
+    def test_editing_dep_cache_needs_re_approval_before_setup_runs(self):
+        from factonio.harness import require_harness_approved
+        from factonio.harness.runtime import execution_approval_kwargs, normalize_setup_steps
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            path = repo / ".factonio" / "harness.json"
+            path.parent.mkdir()
+            manifest = self._v3(dep_cache={})
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            approve_test_repo(repo)
+            kwargs = execution_approval_kwargs(manifest, normalize_setup_steps(manifest))
+            self.assertEqual(kwargs["dep_cache"], {"declared": {}, "default_trees": []})
+            self.assertTrue(require_harness_approved(repo, **kwargs)["approved"])
+            # with `trees` omitted, a `stack` edit alone switches on a default tree: the approval no longer holds
+            node = self._v3(dep_cache={}, stack=["node"])
+            path.write_text(json.dumps(node), encoding="utf-8")
+            node_kwargs = execution_approval_kwargs(node, normalize_setup_steps(node))
+            self.assertEqual(node_kwargs["dep_cache"]["default_trees"][0]["installer"], ["npm", "ci"])
+            for live in (kwargs, node_kwargs):
+                self.assertFalse(require_harness_approved(repo, **live)["approved"])
+            path.write_text(json.dumps(self._v3(dep_cache={"trees": [self.TREE]})), encoding="utf-8")
+            verdict = require_harness_approved(repo, **kwargs)
+            self.assertFalse(verdict["approved"])
+            self.assertIn("changed since the owner approved", verdict["error"])
+
+    def _loosening(self, base: Any, live: Any) -> list[str]:
+        from factonio.harness import bootstrap_verify_harness, detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            assert bootstrap_verify_harness(str(repo), hooks=[])["written"]
+            path = repo / ".factonio" / "harness.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data.update(setup_steps=[{"cwd": ".", "argv": ["npm", "ci"]}], stack=["node"])
+            for value, commit in ((base, True), (live, False)):
+                data.pop("dep_cache", None)
+                data.update({} if value == "absent" else {"dep_cache": value})
+                path.write_text(json.dumps(data), encoding="utf-8")
+                if commit:
+                    _commit_all(repo, "base")
+            gate = detect_harness_gate_loosening(repo)
+            self.assertEqual(bool(gate["changed_dep_cache"]), bool(gate["findings"]), gate["findings"])
+            return gate["findings"]
+
+    def test_gate_loosening_flags_only_widened_dep_cache(self):
+        tree = self.TREE
+        loose = {
+            "enables `dep_cache`": ("absent", {}),
+            "enables": (None, {"trees": [tree]}),
+            "adds `dep_cache` tree `vendor`": ({"trees": [tree]}, {"trees": [tree, {**tree, "dir": "vendor",
+                                                                                    "installer": ["composer"]}]}),
+            "removes lockfile `a.lock`": ({"trees": [tree]}, {"trees": [{**tree, "lockfiles": ["package-lock.json"]}]}),
+            "removes a probe": ({"trees": [tree]}, {"trees": [{**tree, "probes": []}]}),
+            "shortens the installer": ({"trees": [tree]}, {"trees": [{**tree, "installer": ["npm"]}]}),
+            "adds `dep_cache` tree `node_modules`": ({"trees": [tree]}, {"trees": [{**tree, "installer": ["yarn"]}]}),
+            "edits the committed `dep_cache`": ({"trees": [tree]}, {"trees": "npm"}),
+        }
+        for needle, (base, live) in loose.items():
+            with self.subTest(needle=needle):
+                found = self._loosening(base, live)
+                self.assertTrue(any(needle in f and "Gate loosening" in f for f in found), found)
+        tight = [({"trees": [tree]}, "absent"), ({"trees": [tree]}, None), ({}, {}),
+                 ({"trees": [tree]}, {"trees": [{**tree, "installer": ["npm", "ci", "--ignore-scripts"],
+                                                 "lockfiles": [*tree["lockfiles"], "b.lock"]}], "max_entries": 1}),
+                 ({}, {"trees": [{**tree, "lockfiles": [*tree["lockfiles"], "package.json"],
+                                  "probes": [["node", "--version"]]}]}),
+                 ({"trees": [tree]}, {"trees": []}), ("absent", "absent")]
+        for base, live in tight:
+            with self.subTest(base=base, live=live):
+                self.assertEqual(self._loosening(base, live), [])
+
+
 if __name__ == "__main__":
     unittest.main()

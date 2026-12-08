@@ -25,3 +25,4 @@ cache_env:
 slotted_cache_env: []
 regenerable_dirs: ["_build", "deps", ".elixir_ls"]
 mutation_template: null
+dep_cache: []

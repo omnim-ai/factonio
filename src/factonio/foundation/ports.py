@@ -286,12 +286,24 @@ class StackHookDefault:
 
 
 @dataclass(frozen=True)
+class StackDepTree:
+    """One default `dep_cache` tree of a `StackPack`: the setup ``installer`` argv prefix whose step fills ``dir``
+    (relative to that step's ``cwd``), keyed by the content of its ``lockfiles`` and the first stdout line of its
+    toolchain ``probe`` argv (``()``: none), so an in-place toolchain upgrade misses."""
+
+    installer: tuple[str, ...]
+    dir: str
+    lockfiles: tuple[str, ...]
+    probe: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class StackPack:
     """Declarative metadata of one built-in stack (validated by `registries.validate_stack_pack`): detection
     tokens and manifests (``*.ext`` matches by suffix), fallback hooks (only on ``optional_hooks`` stacks), safe
     ``cache_env`` templates (frozen into a read-only mapping), the ``slotted_cache_env`` subset of its names each
-    concurrent process gets its own ``slot-<n>`` of, ``regenerable_dirs`` pruned from discovery and an optional
-    fallback ``mutation_template``."""
+    concurrent process gets its own ``slot-<n>`` of, ``regenerable_dirs`` pruned from discovery, an optional
+    fallback ``mutation_template`` and its default ``dep_cache`` trees."""
 
     id: str
     label: str
@@ -303,6 +315,7 @@ class StackPack:
     slotted_cache_env: tuple[str, ...] = ()
     regenerable_dirs: tuple[str, ...] = ()
     mutation_template: Optional[str] = None
+    dep_cache: tuple[StackDepTree, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "cache_env", MappingProxyType(dict(self.cache_env)))
