@@ -5,11 +5,11 @@ manifest_version: 2
 description: >
   Pure-Hermes software factory plugin focused on software engineering best
   practices to deliver well-designed, maintainable code automatically across
-  new and existing workspaces (GitHub, GitLab, or local Git). Runs Define,
-  optional Design, parallel Worktree Build, Mechanical Verification, and
-  isolated cross-model Verify (Code Check and Behavior Check) in a dedicated
-  headless factonio worker profile with per-phase model routing, a tick
-  Watchdog, and a Hermes Desktop UI.
+  new and existing workspaces (any GitHub, GitLab, or local Git Repository).
+  Runs Define, optional Design, parallel Worktree Build, Mechanical
+  Verification, and isolated cross-model Verify (Code Check and Behavior Check)
+  in a dedicated headless factonio worker profile with per-phase model routing,
+  a tick Watchdog, and a Hermes Desktop UI.
 author: tozes
 license: MIT
 homepage: https://github.com/omnim-ai/factonio
