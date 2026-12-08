@@ -2148,6 +2148,45 @@ KEY_VALUE = st.one_of(ANY_TEXT, st.integers(), st.lists(st.integers(), max_size=
 LINK_PART = st.sampled_from(["..", ".", "a", "b", ".git", ".factonio", ".GIT", ".Factonio", ""])
 
 
+class _UnsafeChain(Exception):
+    pass
+
+
+def _reference_resolve(physical: list[str], target: str, folded: dict[str, str], budget: list[int]) -> list[str]:
+    """Bounded POSIX-style resolution of ``target`` from the directory ``physical``: each link found expands
+    recursively from its own parent, all sharing one hop ``budget``."""
+    for comp in (p for p in target.split("/") if p not in ("", ".")):
+        if comp == "..":
+            if not physical:
+                raise _UnsafeChain
+            physical = physical[:-1]
+            continue
+        candidate = [*physical, comp]
+        if candidate[0].lower() in (".git", ".factonio"):
+            raise _UnsafeChain
+        link = folded.get("/".join(candidate).lower())
+        if link is None:
+            physical = candidate
+            continue
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise _UnsafeChain
+        physical = _reference_resolve(physical, link, folded, budget)
+    return physical
+
+
+def _reference_chain_safe(links: dict[str, str], root: str) -> bool:
+    """An independent reference for `dep_policy.symlink_chain_verdict` past the single-link checks: folded
+    collisions, escapes, protected tops and more than `MAX_SYMLINK_HOPS` expansions are unsafe."""
+    folded = {f"{root}/{rel}".lower(): target for rel, target in links.items()}
+    try:
+        for rel, target in links.items():
+            _reference_resolve(f"{root}/{rel}".split("/")[:-1], target, folded, [dep_policy.MAX_SYMLINK_HOPS])
+    except _UnsafeChain:
+        return False
+    return len(folded) == len(links)
+
+
 class TestDepPolicyProperties(unittest.TestCase):
     """`harness.dep_policy`: key determinism and sensitivity, lexical symlink containment, eviction caps, receipt
     totality."""
@@ -2223,6 +2262,32 @@ class TestDepPolicyProperties(unittest.TestCase):
                          max_size=3))
     def test_prunes_agrees_with_the_discovery_filter(self, rel: str, dirs: list[str]) -> None:
         self.assertEqual(dep_policy.prunes(rel, dirs), harness_schema.pruned_path_filter((), dirs)(rel + "/"))
+
+    @BOUNDED
+    @given(links=st.dictionaries(st.sampled_from(["a", "b", "A", "c/d", "c/e", "up", "UP"]),
+                                 st.lists(st.sampled_from(["..", ".", "a", "b", "A", "c", "d", "up", "UP", ".git",
+                                                           ".GIT", ".factonio", ".Factonio", "node_modules", "x"]),
+                                          min_size=1, max_size=5).map("/".join), max_size=6),
+           root=st.sampled_from(["node_modules", "web/node_modules"]))
+    def test_symlink_chain_verdict_agrees_with_a_reference_resolver(self, links: dict[str, str], root: str) -> None:
+        verdict = dep_policy.symlink_chain_verdict(links, root)
+        self.assertIn(verdict, (None, "unsafe_symlink"))
+        self.assertEqual(verdict, dep_policy.symlink_chain_verdict(dict(reversed(list(links.items()))), root))
+        single_ok = all(dep_policy.entry_verdict("symlink", r, t, root) is None for r, t in links.items())
+        self.assertEqual(verdict is None, single_ok and _reference_chain_safe(links, root), (links, root))
+        ups = "/".join([".."] * (root.count("/") + 2))  # from <root>/zz back to the checkout root
+        for extra in ({"zz1": "zz2", "zz2": "zz1"}, {"zz": "zz"}, {"zz/up": ups, "zz/x": "up/.GIT/config"},
+                      {"zz/up": ups, "zz/x": "UP/.factonio"}):
+            self.assertEqual(dep_policy.symlink_chain_verdict({**links, **extra}, root), "unsafe_symlink", extra)
+
+    @BOUNDED
+    @given(edges=st.lists(st.integers(-1, 8), min_size=1, max_size=8))
+    def test_acyclic_workspace_chains_are_never_rejected(self, edges: list[int]) -> None:
+        # link i points at an earlier link or (-1) out of the tree into the workspace `packages/`
+        links = {f"@s/l{i}": f"l{min(j, i - 1)}" if j >= 0 and i else f"../../packages/p{i}"
+                 for i, j in enumerate(edges)}
+        links[".bin/cli"] = f"../@s/l{len(edges) - 1}/bin.js"
+        self.assertIsNone(dep_policy.symlink_chain_verdict(links, "node_modules"), links)
 
 
 class TestDirtyStatusProperties(unittest.TestCase):

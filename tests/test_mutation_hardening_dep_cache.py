@@ -222,6 +222,28 @@ class TestEntryVerdict(unittest.TestCase):
         self.assertIsNone(dp.entry_verdict("symlink", "a", "../.gitignore", "node_modules"))
 
 
+class TestSymlinkChainVerdict(unittest.TestCase):
+    def test_chains_through_other_links(self) -> None:
+        ok = ({}, {"@scope/pkg": "../../packages/pkg", ".bin/cli": "../@scope/pkg/bin.js"},
+              {"a/b": "../..", "a/c": "b/sub"}, {"up": "..", "x": "up/.gitignore"}, {"a": "./b/", "b": "c"},
+              {"a": ".", "x": "a/a/a/pkg"}, {f"l{i}": f"l{i + 1}" for i in range(41)})
+        for links in ok:
+            self.assertIsNone(dp.symlink_chain_verdict(links, "node_modules"), links)
+        bad = ({"up": "..", "x": "up/.git"}, {"up": "..", "x": "up/.factonio/harness.json"},
+               {"UP": "..", "x": "up/.GIT"}, {"up": "..", "x": "UP/.Factonio"}, {"a/b": "../..", "a/c": "b/.factonio/h"},
+               {"a/b": "../..", "c": "a/b", "x": "c/node_modules/c/.git"}, {"a": "a"}, {"a": "b", "b": "a"},
+               {"a": "x", "A": "y"}, {"up": "..", "esc": "up/.."}, {"a": "/etc"}, {"ok": "pkg", "a": "../.git"},
+               {f"l{i}": f"l{i + 1}" for i in range(42)})
+        for links in bad:
+            self.assertEqual(dp.symlink_chain_verdict(links, "node_modules"), "unsafe_symlink", links)
+        self.assertEqual(dp.symlink_chain_verdict({"a/../b": "x"}, "node_modules"), "special_file")
+        self.assertEqual(dp.symlink_chain_verdict({}, "../x"), "special_file")
+        self.assertIsNone(dp.symlink_chain_verdict({"up": "../..", "x": "up/web/node_modules/y"}, "web/node_modules"))
+        self.assertEqual(dp.symlink_chain_verdict({"up": "../..", "x": "up/.git"}, "web/node_modules"),
+                         "unsafe_symlink")
+        self.assertEqual(dp.MAX_SYMLINK_HOPS, 40)
+
+
 class TestEvictionAndReceipt(unittest.TestCase):
     def entries(self, *rows: tuple[str, float, int]) -> list[dict]:
         return [{"key": k, "last_used": t, "bytes": b} for k, t, b in rows]
