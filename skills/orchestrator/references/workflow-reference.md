@@ -204,7 +204,7 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 
 1. When a local-only Build Card completes, call `factonio_spawn_verify(repo, workstream, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>, impl_card_id=...)` with no `change_id` (both, or a short SHA, fail closed). Barriers are unchanged; Mechanical Verification runs locally on the exact `head_sha` and the remote CI pre-gate is always `skipped`.
 2. `rigor="high"` works the same; read consensus with `factonio_evaluate_panel(panel_id=..., branch=<branch>)`.
-3. On `reject`, run bounded local Retries within `max_retries`: commit on the same local branch, report the new `head_sha`, and re-verify it.
+3. On `reject`, run bounded local Retries within `max_retries`: commit on the same local branch, report the new `head_sha`, and re-verify it. A fresh-worker Retry calls `factonio_spawn_build(..., seed_branch=<previous attempt branch>)` (never `base_branch`, which would Stack it on the rejected attempt); its new branch keeps the prior commits and still targets the original base.
 4. When local Verify passes, present a Human Handoff (Ketchup) with `pr_title`, `pr_body`, verified `head_sha`, diff stat, and Verdicts; ask `publish` or `hold`.
 5. Only after explicit user approval, call `factonio_publish_change(repo, branch, expected_head_sha=<verified head_sha>, title=<pr_title>, body=<pr_body>, base_branch=<base_branch>)`; it fails closed on HEAD drift. Never publish on silence, implied consent, or an unverified SHA.
 6. Afterwards the normal flow resumes: CI, `factonio_change_gate(repo, change_id, verified_head_sha=...)`, and the Repository's `merge_policy` (§5).

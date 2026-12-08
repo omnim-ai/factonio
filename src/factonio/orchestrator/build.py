@@ -25,7 +25,12 @@ from ..foundation.store_kanban import (
 from ..summaries import enqueue_best_effort
 from ..foundation.registries import resolve_repo_forge_id
 from ..trail import record_transition
-from ..foundation.validators import validate_default_branch, validate_pr_number, validate_workstream_slug
+from ..foundation.validators import (
+    validate_branch_field,
+    validate_default_branch,
+    validate_pr_number,
+    validate_workstream_slug,
+)
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -72,6 +77,51 @@ def stack_sections(
     )
 
 
+def branch_plan(
+    *, target_base: str, default_branch: str, stack_parent_pr: Optional[int], seed_branch: Optional[str],
+) -> tuple[bool, Optional[str]]:
+    """``(is_stacked, seed_source)``: whether the Change stacks, and which branch tip seeds its worktree branch.
+
+    ``seed_branch`` (a previous attempt's branch for a Retry continuation) only changes the seed source, never
+    ``is_stacked`` or the target base; seeding a Retry from its own target base would drop the prior commits.
+    """
+    if seed_branch is not None and seed_branch == target_base:
+        raise ValueError(f"seed_branch must differ from the target base branch {target_base!r}")
+    is_stacked = bool(stack_parent_pr is not None or target_base != default_branch)
+    if seed_branch is not None:
+        return is_stacked, seed_branch
+    return is_stacked, (target_base if target_base != default_branch else None)
+
+
+def retry_continuation_section(seed_branch: str, target_base: str) -> str:
+    """``## Retry Continuation`` section of a Build card seeded from a previous attempt's branch."""
+    return (
+        f"\n## Retry Continuation\n"
+        f"This Retry continues the previous attempt: the worktree branch starts at the tip of `{seed_branch}`. "
+        f"Keep those commits and fix on top of them. Rebase onto and diff against `{target_base}`, run "
+        f"`prove-red` against `{target_base}`, and write `pr_title` / `pr_body` for the full Change against "
+        f"`{target_base}`, never only the Retry delta.\n"
+    )
+
+
+def seed_worktree_branch(
+    repo_path: str, project_slug: str, seed_source: str, seed_branch: Optional[str],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(seed result, branch kwargs)``: pre-seed a fresh local branch at ``seed_source`` for the card's worktree.
+
+    A requested ``seed_branch`` that does not seed a new branch raises ``ValueError`` (no card is created); a
+    plain stacked spawn soft-fails to an unpinned branch.
+    """
+    from ..repos import seed_stacked_branch
+
+    kind = "retry" if seed_branch is not None else "stack"
+    candidate = f"{project_slug}/{kind}-{uuid.uuid4().hex[:8]}"
+    seed = seed_stacked_branch(repo_path, seed_source, candidate)
+    if seed_branch is not None and not seed.get("seeded"):
+        raise ValueError(f"seed_branch {seed_branch!r} could not seed a Retry branch: {seed.get('reason')}")
+    return seed, ({"branch_name": candidate} if seed.get("ok") else {})
+
+
 def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                        allow_overflow: bool, allow_closed: bool,
                        idempotency_key: Optional[str]) -> tuple[dict[str, bool], bool]:
@@ -106,6 +156,7 @@ def spawn_build_card(
     unit: Optional[str] = None,
     allow_retry_overflow: bool = False,
     allow_closed_workstream: bool = False,
+    seed_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """Create one scoped Build worktree card (never exposes holdout/).
 
@@ -123,6 +174,11 @@ def spawn_build_card(
     ``base_branch`` (default: the repo's default branch) and ``stack_parent_pr`` make it a stacked
     card: a local branch is pre-seeded at the base tip when resolvable so the dispatcher's worktree
     starts on the parent, and the body instructs the worker to open the PR with ``--base``.
+
+    ``seed_branch`` (``publish_policy: ask`` only) continues a local Retry: the worktree branch is a fresh branch at
+    the tip of that previous attempt's branch, while the target base and ``is_stacked`` stay unchanged. An unsafe,
+    unresolvable or target-base ``seed_branch``, or any other publish policy, raises ``ValueError`` before any
+    card, branch or trail row exists.
     """
     validate_workstream_slug(workstream)
     clean_unit = optional_unit(unit)
@@ -135,17 +191,25 @@ def spawn_build_card(
     explicit_repro = validate_repro_test_path(repro_test_path)
     if explicit_repro is not None:
         validate_explicit_repro_file(explicit_repro)
+    if seed_branch is not None:
+        seed_branch = validate_branch_field(seed_branch, "seed_branch")
     require_supplied_unit_stamp(clean_unit, workstream, unit_body)
 
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
+    if seed_branch is not None:
+        if resolve_publish_policy(repo=repo) != "ask":
+            raise ValueError("seed_branch is only supported for publish_policy 'ask' (local-only Retries)")
+        default_branch = str(repo.get("default_branch") or "main")
+        branch_plan(target_base=base_branch or default_branch, default_branch=default_branch,
+                    stack_parent_pr=stack_parent_pr, seed_branch=seed_branch)
     with kanban_spawn_lock(resolve_kanban_db_path(board)):
         return spawn_build_locked(
             repo, workstream, unit_title, unit_body, parents=parents, session_id=session_id, board=board,
             idempotency_key=idempotency_key, base_branch=base_branch, stack_parent_pr=stack_parent_pr,
             repro_test_path=repro_test_path, clean_unit=clean_unit, allow_overflow=allow_overflow,
-            allow_closed=allow_closed,
+            allow_closed=allow_closed, seed_branch=seed_branch,
         )
 
 
@@ -165,11 +229,10 @@ def spawn_build_locked(
     clean_unit: Optional[str],
     allow_overflow: bool,
     allow_closed: bool,
+    seed_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """`spawn_build_card` after input validation, holding `kanban_spawn_lock`."""
     from hermes_cli.kanban_db_connect import connect_closing
-
-    from ..repos import seed_stacked_branch
 
     overrides, replay = spawn_build_guards(workstream, board, repo, clean_unit, allow_overflow, allow_closed,
                                            idempotency_key)
@@ -186,7 +249,8 @@ def spawn_build_locked(
     design_barrier_note = f" and `{design_dir}`" if design_dir else ""
     default_branch = str(repo.get("default_branch") or "main")
     target_base = base_branch or default_branch
-    is_stacked = bool(stack_parent_pr is not None or target_base != default_branch)
+    is_stacked, seed_source = branch_plan(target_base=target_base, default_branch=default_branch,
+                                          stack_parent_pr=stack_parent_pr, seed_branch=seed_branch)
     repro_base = target_base if resolve_repo_forge_id(repo) == "local" else f"origin/{target_base}"
     repro_block, repro_barrier_note, repro_dir = format_impl_repro_section(workstream, repro_test_path,
                                                                            base_ref=repro_base)
@@ -197,6 +261,10 @@ def spawn_build_locked(
             full_repo=full_repo, target_base=target_base, default_branch=default_branch,
             stack_parent_pr=stack_parent_pr, publish_policy=publish_policy, forge=resolve_repo_forge_id(repo),
         )
+    seed_line, retry_section = (
+        (f"- Seed branch: `{seed_branch}`\n", retry_continuation_section(seed_branch, target_base))
+        if seed_branch is not None else ("", "")
+    )
     if publish_policy == "ask":
         local_section = "\n" + local_only_delivery_section(target_base)
     else:
@@ -213,10 +281,11 @@ def spawn_build_locked(
         f"{design_line}"
         f"- Default branch: `{repo.get('default_branch', 'main')}`\n"
         f"{stack_lines}"
+        f"{seed_line}"
         f"- Publish policy: `{publish_policy}`\n"
         f"- Max retries: `{resolve_repo_max_retries(repo) or 3}`\n\n"
         f"## Unit\n{unit_body.strip()}\n"
-        f"{stack_section}{local_section}\n"
+        f"{stack_section}{retry_section}{local_section}\n"
         f"{repro_block}"
         f"{contract_block}"
         f"## Information Barrier\n"
@@ -228,11 +297,8 @@ def spawn_build_locked(
 
     seed: Optional[dict[str, Any]] = None
     branch_kwargs: dict[str, Any] = {}
-    if is_stacked and target_base != default_branch and not replay:
-        candidate = f"{project_slug}/stack-{uuid.uuid4().hex[:8]}"
-        seed = seed_stacked_branch(repo_path, target_base, candidate)
-        if seed.get("ok"):
-            branch_kwargs["branch_name"] = candidate
+    if seed_source is not None and not replay:
+        seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch)
     branch_seeded = bool(branch_kwargs)
 
     card_title = f"[build] {unit_title.strip()}"[:120]
@@ -276,6 +342,7 @@ def spawn_build_locked(
             "base_branch": target_base,
             "is_stacked": is_stacked,
             "stack_parent_pr": stack_parent_pr,
+            "seed_branch": seed_branch,
             "branch_seeded": branch_seeded,
             "branch_name": branch_kwargs.get("branch_name"),
             "seed_reason": (seed or {}).get("reason"),
@@ -303,6 +370,7 @@ def spawn_build_locked(
         "base_branch": target_base,
         "is_stacked": is_stacked,
         "stack_parent_pr": stack_parent_pr,
+        "seed_branch": seed_branch,
         "branch_seeded": branch_seeded,
         "branch_name": branch_kwargs.get("branch_name"),
         "harness_present": bool(contract_section),

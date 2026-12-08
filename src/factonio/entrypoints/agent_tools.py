@@ -416,6 +416,7 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         idempotency_key=args.get("idempotency_key"),
         base_branch=args.get("base_branch") or None,
         stack_parent_pr=args.get("stack_parent_change_id"),
+        seed_branch=args.get("seed_branch"),
         **extra,
     )
 
@@ -425,7 +426,9 @@ _SPAWN_BUILD_TOOL = ToolSpec(
     description=(
         "Create one scoped Build Card (isolated Worktree) for one Unit in an existing Factonio Workstream, "
         "linked to the Specification (`spec.md`) without exposing `holdout/`, using the configured Build model. "
-        "Pass `base_branch` (and `stack_parent_change_id`) to Stack the Unit on a parent Change's branch."
+        "Pass `base_branch` (and `stack_parent_change_id`) to Stack the Unit on a parent Change's branch. "
+        "For a local-only (`publish_policy: ask`) Retry, pass `seed_branch=<previous attempt branch>` to continue "
+        "its commits without Stacking."
     ),
     parameters={
         "type": "object",
@@ -444,6 +447,11 @@ _SPAWN_BUILD_TOOL = ToolSpec(
                 "type": "integer",
                 "minimum": 1,
                 "description": "Parent Change number (GitHub PR / GitLab MR) this unit stacks on.",
+            },
+            "seed_branch": {
+                "type": "string",
+                "description": "Local-only Retry: seed the worktree branch at this previous attempt's branch tip "
+                "(publish_policy ask only; never changes the target base or Stacking).",
             },
             "repro_test_path": {
                 "type": "string",
