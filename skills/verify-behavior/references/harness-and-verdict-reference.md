@@ -150,6 +150,7 @@ Apply when the Acceptance Contract or Holdouts involve APIs or client data flows
 - `inconclusive`: required scenarios could not run. Do not round it up to `pass`, do not omit it from `summary`, and list every skipped or unrunnable surface, scenario, or check under `disclosed_limits` with the exact reason and the command or step that failed to run.
 - Any Verdict with a non-empty `disclosed_limits` must mention those limits in the Card `summary`.
 - `verified-unreachable`: prove with a concrete command and its observed output that a required surface or scenario cannot be reached from the user's point of view in this environment (service down, credential absent, platform unsupported, no browser), and record it as `verified-unreachable: <scenario or surface> — <command> -> <observed output>`. A `verified-unreachable` required scenario makes the Verdict `inconclusive`, never `pass`. It is outranked by `reject`: if any runnable scenario failed, the Verdict is `reject` and the `verified-unreachable` entries stay listed under `disclosed_limits`. "I did not try" is not `verified-unreachable`; run the probe first.
+- `pre-existing-scenario-mismatch`: when a prose scenario fails on head, run a baseline control before choosing `reject`: a separate scratch checkout of the unmodified base commit (the PR base, or `git merge-base <head_sha> <base ref>`), rebuilt and run with the identical command and assertion. Never use `git diff` to decide. If base fails identically, the scenario (not the Change) is wrong: record `pre-existing-scenario-mismatch: <scenario/surface> — <command> -> base: <observed>; head: <observed>` under `disclosed_limits`; the Verdict is `inconclusive`, never `pass`. It is outranked by `reject`: a scenario that fails only on head, or fails differently on head than on base, is a head regression (`reject`). Mechanical Checks / required hooks and acceptance criteria are never downgraded to `inconclusive` by this rule; their failures stay `reject`.
 
 ## Full metadata example
 
@@ -164,7 +165,8 @@ Apply when the Acceptance Contract or Holdouts involve APIs or client data flows
   "scenarios_passed": 3,
   "mechanical_verify_receipt": null,
   "disclosed_limits": [
-    "verified-unreachable: payment webhook scenario — `curl -X POST .../webhook` -> 401 (STRIPE_TEST_KEY unavailable in worker environment)."
+    "verified-unreachable: payment webhook scenario — `curl -X POST .../webhook` -> 401 (STRIPE_TEST_KEY unavailable in worker environment).",
+    "pre-existing-scenario-mismatch: clean stdout on format — `ktlint --stdin -F < Foo.kt` -> base: INFO log lines on stdout; head: INFO log lines on stdout."
   ],
   "findings": []
 }
