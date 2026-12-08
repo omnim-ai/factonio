@@ -1620,6 +1620,43 @@ class TestStripRegenerable(unittest.TestCase):
                 self.assertIn("nested .git", worktrees._strip_entry(wt, "node_modules/", False)[1] or "")
             self.assertTrue((wt / "node_modules" / "pkg" / ".git" / "HEAD").is_file())
 
+    def _assert_stale_skipped(self, paths: dict[str, Path], name: str) -> None:
+        for dry_run in (True, False):
+            res = self._strip(paths, dry_run=dry_run)
+            self.assertNotIn(name, {Path(s["path"]).name for s in res["stripped"]})
+            self.assertIn((name, "not a live linked worktree of this checkout"),
+                          [(Path(s["path"]).name, s["reason"]) for s in res["skipped"]])
+
+    def test_a_prunable_path_inside_main_is_never_stripped(self):
+        """git status in a ``.git``-less path walks up to ``main`` and would name ``main``'s ignored entries."""
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            main, sub = paths["main"], paths["main"] / "subwt"
+            _git(main, "worktree", "add", "-q", "-b", "feat-sub", str(sub), "main")
+            shutil.rmtree(sub)  # prunable: its .git file is gone
+            _write_tree(sub, {"node_modules/tracked.txt": 4})
+            _git(main, "add", "-f", "subwt/node_modules/tracked.txt")
+            _git(main, "commit", "-q", "-m", "track")
+            self._assert_stale_skipped(paths, "subwt")
+            self.assertTrue((sub / "node_modules" / "tracked.txt").is_file())
+            self.assertEqual(_git(main, "status", "--porcelain", "--", "subwt"), "")
+
+    def test_a_stale_path_replaced_by_a_standalone_repository_is_never_stripped(self):
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            shutil.rmtree(paths["idle"])
+            paths["idle"].mkdir()
+            _git(paths["idle"], "init", "-q")
+            _exclude(paths["idle"], "node_modules/")
+            _write_tree(paths["idle"], {"node_modules/pkg/index.js": 300})
+            card = paths["card"]  # a symlinked .git marker, even to the genuine gitdir file, is not trusted
+            (card / ".git").rename(card / "gitfile")
+            (card / ".git").symlink_to(card / "gitfile")
+            self._assert_stale_skipped(paths, "idle")
+            self._assert_stale_skipped(paths, "card")
+            for path in (paths["idle"], card):
+                self.assertTrue((path / "node_modules" / "pkg" / "index.js").is_file())
+
     def test_cli_rejects_combinations_and_reports_text(self):
         with isolated_hermes_home() as home:
             paths = _strip_fixture(home)

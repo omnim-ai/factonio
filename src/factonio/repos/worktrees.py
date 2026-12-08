@@ -835,7 +835,7 @@ def audit_worktrees(
 def _linked_worktree_admin_dir(wt_path: Path, main_path: Path) -> Optional[Path]:
     """Admin dir named by ``wt_path/.git`` if it lies under ``main_path``'s ``worktrees/``; else ``None``."""
     marker = wt_path / ".git"
-    if not marker.is_file():
+    if marker.is_symlink() or not marker.is_file():
         return None
     try:
         text = marker.read_text(encoding="utf-8", errors="replace").strip()
@@ -1228,21 +1228,25 @@ def _strip_repo(main_path: Path, board: tuple[Optional[Path], bool], dry_run: bo
         return
     registered = {main_path.resolve(), Path(entries[0]["path"]).resolve()}
     for raw in entries[1:]:
-        reason = _strip_skip_reason(raw, registered, board, out["kanban_errors"])
+        reason = _strip_skip_reason(raw, main_path, registered, board, out["kanban_errors"])
         if reason:
             out["skipped"].append({"path": raw["path"], "reason": reason})
         else:
             _strip_worktree(Path(raw["path"]), dry_run, out)
 
 
-def _strip_skip_reason(raw: dict[str, Any], registered: set[Path], board: tuple[Optional[Path], bool],
-                       kanban_errors: list[str]) -> Optional[str]:
+def _strip_skip_reason(raw: dict[str, Any], main_path: Path, registered: set[Path],
+                       board: tuple[Optional[Path], bool], kanban_errors: list[str]) -> Optional[str]:
     """Why a listed worktree is never stripped, else ``None``."""
     wt_path = Path(raw["path"])
     if raw.get("bare") or wt_path.is_symlink() or not wt_path.is_dir():
         return "missing, bare or not a real directory"
     if wt_path.resolve() in registered:
         return "registered checkout"
+    admin = _linked_worktree_admin_dir(wt_path, main_path)
+    if raw.get("prunable") or admin is None or not admin.is_dir():
+        # Without its own ``.git`` file git status walks up to an enclosing (or reads a standalone) repository.
+        return "not a live linked worktree of this checkout"
     if raw.get("locked"):
         return "locked (git worktree lock)"
     cards, err = _query_active_cards(board[0], required=board[1])
