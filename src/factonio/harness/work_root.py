@@ -8,8 +8,9 @@ fool it). An unusable root falls back to the system temp directory; nothing is c
 
 Mechanical Verification instead reuses one of a Repository's ``work/mv-slots/<sha256(key)[:16]>/slot-<n>/`` slots
 (`slot_run_dir`), so build tools keyed on the checkout path (Cargo fingerprints) find their earlier work; a slot is
-held by an ``flock`` on its sibling ``slot-<n>.lock`` and is emptied before use and again before that lock is
-released, always through directory descriptors re-verified (``(st_dev, st_ino)``) from ``work/`` down.
+held by an ``flock`` on its sibling ``slot-<n>.lock`` AND on the slot directory itself (so replacing the lock file
+cannot hand a live slot out twice), and is emptied before use and again before those locks are released, always
+through directory descriptors re-verified (``(st_dev, st_ino)``) from ``work/`` down.
 `sweep_stale` never looks inside ``mv-slots/``.
 """
 
@@ -38,12 +39,14 @@ Remover = Callable[[Path], bool]
 class RunDir(NamedTuple):
     """A private run directory, its held owner-lock fd (``None`` on the fallback), its ``root_kind`` (``"work"`` or
     ``"temp_fallback"``, `vocabulary.CHECKOUT_ROOT_KINDS`), whether it is a reusable `slot_run_dir` slot and that
-    slot's ``(st_dev, st_ino)`` identities of ``work/``, ``mv-slots/``, ``<key16>/`` and ``slot-<n>/``."""
+    slot's ``(st_dev, st_ino)`` identities of ``work/``, ``mv-slots/``, ``<key16>/`` and ``slot-<n>/`` plus the
+    held ``flock``ed descriptor of ``slot-<n>/`` itself."""
     path: Path
     owner_lock_fd: Optional[int]
     root_kind: str
     slot: bool = False
     idents: tuple[tuple[int, int], ...] = ()
+    slot_lock_fd: Optional[int] = None
 
 
 def work_root_path() -> Path:
@@ -175,17 +178,18 @@ _DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 Ident = tuple[int, int]
 
 
-def _owned_dir(st: os.stat_result, forbidden_bits: int, ident: Optional[Ident]) -> bool:
-    """Whether ``st`` is a real directory owned by the current uid, with none of ``forbidden_bits`` and (when given)
-    the ``(st_dev, st_ino)`` identity ``ident``."""
+def _owned_dir(st: os.stat_result, forbidden_bits: int, ident: Optional[Ident], need: int = 0) -> bool:
+    """Whether ``st`` is a real directory owned by the current uid, with none of ``forbidden_bits``, all of ``need``
+    and (when given) the ``(st_dev, st_ino)`` identity ``ident``."""
     return (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & forbidden_bits
-            and ident in (None, (st.st_dev, st.st_ino)))
+            and st.st_mode & need == need and ident in (None, (st.st_dev, st.st_ino)))
 
 
-def _open_dir_at(parent_fd: Optional[int], name: str | Path, forbidden_bits: int, ident: Optional[Ident]) -> int:
+def _open_dir_at(parent_fd: Optional[int], name: str | Path, forbidden_bits: int, ident: Optional[Ident],
+                 need: int = 0) -> int:
     """``name`` (relative to ``parent_fd``) opened ``O_DIRECTORY | O_NOFOLLOW``; `OSError` unless `_owned_dir`."""
     fd = os.open(name, _DIR_OPEN, dir_fd=parent_fd)
-    if _owned_dir(os.fstat(fd), forbidden_bits, ident):
+    if _owned_dir(os.fstat(fd), forbidden_bits, ident, need):
         return fd
     os.close(fd)
     raise PermissionError(f"unusable throwaway checkout slot component: {os.path.basename(name)}")
@@ -194,9 +198,11 @@ def _open_dir_at(parent_fd: Optional[int], name: str | Path, forbidden_bits: int
 def _open_chain(top: Path, names: tuple[str, ...], idents: tuple[Ident, ...] = (),
                 create: bool = False) -> tuple[int, tuple[Ident, ...]]:
     """``(fd, identities)`` of ``top/names...``, each component opened relative to its verified parent
-    (`_open_dir_at`: no group/other bits, ``idents[i]`` when given; created ``0700`` first with ``create``): a
-    symlinked, foreign or replaced component raises `OSError` and nothing below it is ever reached."""
-    fd = _open_dir_at(None, top, 0o077, idents[0] if idents else None)
+    (`_open_dir_at`: no group/other bits, ``idents[i]`` when given; with ``create`` (allocation) created ``0700``
+    first and required to keep owner ``rwx``): a symlinked, foreign, read-only or replaced component raises `OSError`
+    and nothing below it is ever reached. Release (no ``create``) may still traverse a read-only key directory."""
+    need = 0o700 if create else 0
+    fd = _open_dir_at(None, top, 0o077, idents[0] if idents else None, need)
     seen: list[Ident] = []
     try:
         for i, name in enumerate(names, 1):
@@ -205,7 +211,7 @@ def _open_chain(top: Path, names: tuple[str, ...], idents: tuple[Ident, ...] = (
             if create:
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(name, 0o700, dir_fd=fd)
-            child = _open_dir_at(fd, name, 0o077, idents[i] if idents else None)
+            child = _open_dir_at(fd, name, 0o077, idents[i] if idents else None, need)
             os.close(fd)
             fd = child
         st = os.fstat(fd)
@@ -257,49 +263,85 @@ def _wipe_at(dir_fd: int) -> None:
 
 def _empty_slot(key_fd: int, name: str, forbidden_bits: int, ident: Optional[Ident]) -> Optional[Ident]:
     """Identity of the real owned slot directory ``name`` of ``key_fd`` (none of ``forbidden_bits``; ``ident`` when
-    given) once restored to ``0700`` and wiped (`_wipe_at`) empty; None (fail closed) otherwise."""
+    given) once restored to ``0700``, wiped (`_wipe_at`) and found empty through a FRESH descriptor (btrfs never lists
+    entries created after a directory fd was opened); None (fail closed) otherwise."""
     try:
         ident = _owner_rwx_at(key_fd, name, forbidden_bits, ident)
         if ident is None:
             return None
         fd = _open_dir_at(key_fd, name, 0o077, ident)
-    except OSError:
-        return None
-    try:
-        _wipe_at(fd)
-        return None if os.listdir(fd) else ident
+        try:
+            _wipe_at(fd)
+        finally:
+            os.close(fd)
+        check = _open_dir_at(key_fd, name, 0o077, ident)
+        try:
+            return None if os.listdir(check) else ident
+        finally:
+            os.close(check)
     except (OSError, RecursionError):
         return None
-    finally:
-        os.close(fd)
 
 
-def _held_slot(key_fd: int, key_dir: Path, n: int, ancestors: tuple[Ident, ...]) -> Optional[RunDir]:
-    """Slot ``n`` of ``key_dir`` (open as ``key_fd``) with its owned private regular ``slot-<n>.lock`` ``flock``ed by
-    us and its directory (created ``0700`` when absent; no group/other bits) wiped empty, else None (nothing held)."""
+def _lock_slot_dir(key_fd: int, name: str) -> tuple[int, Ident]:
+    """``(fd, identity)`` of the real owned slot directory ``name`` (no group/other bits) with a non-blocking
+    exclusive ``flock`` held on that fd; `OSError` (fd closed) when busy or unusable. Owner access is restored first
+    only for an unreadable (crashed ``0o000``-``0o300``) slot, which no live run leaves behind."""
     import fcntl
 
     try:
-        fd = os.open(f"slot-{n}{LOCK_SUFFIX}", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
-                     dir_fd=key_fd)
-    except OSError:
-        return None
+        fd = _open_dir_at(key_fd, name, 0o077, None)
+    except PermissionError:
+        ident = _owner_rwx_at(key_fd, name, 0o077, None)
+        if ident is None:
+            raise
+        fd = _open_dir_at(key_fd, name, 0o077, ident)
     try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # busy: a live run holds this slot directory
         st = os.fstat(fd)
-        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # busy: a live run holds this slot
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(f"slot-{n}", 0o700, dir_fd=key_fd)
-            ident = _empty_slot(key_fd, f"slot-{n}", 0o077, None)
-            if ident is not None:
-                return RunDir(key_dir / f"slot-{n}", fd, "work", slot=True, idents=(*ancestors, ident))
-    except OSError:
-        pass
     except BaseException:
         os.close(fd)
         raise
-    os.close(fd)
-    return None
+    return fd, (st.st_dev, st.st_ino)
+
+
+def _close_fds(*fds: Optional[int]) -> None:
+    for fd in fds:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _held_slot(key_fd: int, key_dir: Path, n: int, ancestors: tuple[Ident, ...]) -> Optional[RunDir]:
+    """Slot ``n`` of ``key_dir`` (open as ``key_fd``) with its owned private regular ``slot-<n>.lock`` and then its
+    directory (created ``0700`` when absent; no group/other bits; `_lock_slot_dir`) ``flock``ed by us, and only then
+    wiped empty; else None with nothing held or wiped."""
+    import fcntl
+
+    name = f"slot-{n}"
+    try:
+        lock_fd = os.open(name + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                          dir_fd=key_fd)
+    except OSError:
+        return None
+    held: list[Optional[int]] = [lock_fd]
+    try:
+        st = os.fstat(lock_fd)
+        if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077):
+            return None
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # busy: a live run holds this slot
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, 0o700, dir_fd=key_fd)
+        dir_fd, ident = _lock_slot_dir(key_fd, name)
+        held.append(dir_fd)
+        if _empty_slot(key_fd, name, 0o077, ident) is None:
+            return None
+        held = []
+        return RunDir(key_dir / name, lock_fd, "work", slot=True, idents=(*ancestors, ident), slot_lock_fd=dir_fd)
+    except OSError:
+        return None
+    finally:
+        _close_fds(*held)
 
 
 def _acquire_slot(work: Path, names: tuple[str, str], slots: int) -> Optional[RunDir]:
@@ -349,14 +391,13 @@ def _release_slot(run: RunDir) -> bool:
 def release_run_dir(run: RunDir, remove: Remover) -> bool:
     """Remove (``remove``) ``run``'s directory, then unlink and release its owner lock; the lock is kept (so the next
     sweep retries) when the directory could not be removed. True only when the directory is gone. A slot instead
-    keeps its directory and lock file: every child is removed BEFORE the lock is released; True only when empty."""
+    keeps its directory and lock file: every child is removed BEFORE both its locks are released; True only when
+    empty."""
     if run.slot:
         try:
             return _release_slot(run)
         finally:
-            if run.owner_lock_fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(run.owner_lock_fd)
+            _close_fds(run.slot_lock_fd, run.owner_lock_fd)
     removed = remove(run.path)
     if run.owner_lock_fd is not None:
         lock_path = f"{run.path}{LOCK_SUFFIX}"

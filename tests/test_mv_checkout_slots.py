@@ -7,6 +7,8 @@ import json
 import os
 import shutil
 import stat
+import subprocess
+import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -26,6 +28,23 @@ _SLOT_RUN = ("import json, os, sys; wt = os.getcwd(); slot = os.path.dirname(wt)
              "os.chmod(slot, 0o755); sys.exit(4 if os.path.exists(out + '.fail') else 0)")
 
 
+def _fd_snapshot() -> dict[str, str]:
+    """``{fd: target}`` of every live descriptor (`os.readlink`); vanished entries (the enumeration fd) are skipped."""
+    out: dict[str, str] = {}
+    if os.path.isdir("/proc/self/fd"):
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                out[fd] = os.readlink(f"/proc/self/fd/{fd}")
+            except OSError:
+                continue
+    return out
+
+
+_DIR_FLOCK_PROBE = ("import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)\n"
+                    "try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); print('free')\n"
+                    "except BlockingIOError: print('busy')")
+
+
 class TestMvCheckoutSlots(_CloneCase):
     """Mechanical Verification reuses a `flock`-held `work/mv-slots/<key16>/slot-<n>/` slot, emptied before checkout
     and before its lock is released; unusable slot components are never written through."""
@@ -40,12 +59,22 @@ class TestMvCheckoutSlots(_CloneCase):
         self.victim = self.home / "victim"
         self.victim.mkdir()
         (self.victim / "keep.txt").write_text("keep", encoding="utf-8")
-        self.fds = set(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else set()
+        self.fds = _fd_snapshot()
 
     def _assert_no_fd_leak(self) -> None:
         if self.fds:
-            held = {os.path.realpath(f"/proc/self/fd/{fd}") for fd in set(os.listdir("/proc/self/fd")) - self.fds}
-            self.assertEqual({p for p in held if not p.startswith("/proc/")}, set(), "no leaked fd")
+            now = _fd_snapshot()
+            self.assertEqual({fd: t for fd, t in now.items() if self.fds.get(fd) != t}, {}, "no leaked fd")
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc/self/fd")
+    def test_the_fd_leak_check_catches_a_leaked_directory_fd(self):
+        fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)  # typically reuses the enumeration fd's number
+        try:
+            with self.assertRaises(AssertionError):
+                self._assert_no_fd_leak()
+        finally:
+            os.close(fd)
+        self._assert_no_fd_leak()
 
     def _slot(self) -> Any:
         return self.wr.slot_run_dir("mv", "repo:demo", self.remove)
@@ -235,8 +264,9 @@ class TestMvCheckoutSlots(_CloneCase):
                 (slot / "wt" / "deep").chmod(mode)
                 (slot / "wt").chmod(mode)
                 slot.chmod(mode)
-                assert crashed.owner_lock_fd is not None
+                assert crashed.owner_lock_fd is not None and crashed.slot_lock_fd is not None
                 os.close(crashed.owner_lock_fd)  # the owner died without releasing its slot
+                os.close(crashed.slot_lock_fd)
                 run = self._slot()
                 try:
                     self.assertEqual((run.path, list(run.path.iterdir()), stat.S_IMODE(slot.lstat().st_mode)),
@@ -284,6 +314,75 @@ class TestMvCheckoutSlots(_CloneCase):
             self.assertEqual(sorted(p.name for p in self.key_dir.iterdir()), before)
         finally:
             self.assertTrue(self.wr.release_run_dir(run, self.remove))
+        self._assert_no_fd_leak()
+
+    def _dir_flock_from_another_process(self, path: Path) -> str:
+        return subprocess.run([PY, "-c", _DIR_FLOCK_PROBE, str(path)], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def test_a_replaced_slot_lock_file_never_hands_out_a_live_slot_twice(self):
+        first = self._slot()
+        self.assertEqual(self._dir_flock_from_another_process(first.path), "busy", "slot dir flock held")
+        (first.path / "a.txt").write_text("a", encoding="utf-8")
+        (self.key_dir / "slot-0.lock").unlink()  # a hook removes the held slot's lock file
+        second = self._slot()
+        try:
+            self.assertEqual(second.path.name, "slot-1")
+            self.assertTrue((first.path / "a.txt").exists(), "the first run's checkout survives the second acquire")
+            (second.path / "b.txt").write_text("b", encoding="utf-8")
+        finally:
+            self.assertTrue(self.wr.release_run_dir(first, self.remove))
+        self.assertEqual(self._dir_flock_from_another_process(first.path), "free")
+        self.assertEqual([p.name for p in second.path.iterdir()], ["b.txt"], "release touches only its own slot")
+        self.assertTrue(self.wr.release_run_dir(second, self.remove))
+        again = self._slot()
+        self.assertEqual(again.path.name, "slot-0")
+        self.assertTrue(self.wr.release_run_dir(again, self.remove))
+        self._assert_no_fd_leak()
+
+    def _wipe_then_write(self, path: Path) -> Any:
+        """`_wipe_at` that lets a concurrent writer create ``path`` right after the top-level wipe."""
+        real, calls = self.wr._wipe_at, []
+
+        def wipe(fd: int) -> None:
+            top = not calls
+            calls.append(fd)
+            real(fd)
+            if top:
+                path.write_text("late", encoding="utf-8")
+        return mock.patch.object(self.wr, "_wipe_at", side_effect=wipe)
+
+    def test_an_entry_created_during_the_wipe_fails_closed(self):
+        run = self._slot()
+        (run.path / "wt").mkdir()
+        with self._wipe_then_write(run.path / "late.txt"):
+            self.assertFalse(self.wr.release_run_dir(run, self.remove))
+        self.assertEqual([p.name for p in run.path.iterdir()], ["late.txt"])
+        with self._wipe_then_write(run.path / "late2.txt"):
+            nxt = self._slot()
+        try:
+            self.assertEqual(nxt.path.name, "slot-1", "a slot written during its wipe is skipped")
+            self.assertEqual(list(nxt.path.iterdir()), [])
+        finally:
+            self.assertTrue(self.wr.release_run_dir(nxt, self.remove))
+        self._assert_no_fd_leak()
+
+    @_no_root
+    def test_a_read_only_key_dir_is_not_allocated_but_a_held_slot_still_releases(self):
+        self.addCleanup(lambda: self.key_dir.exists() and self.key_dir.chmod(0o700))
+        held = self._slot()
+        self.assertTrue(self.wr.release_run_dir(self._slot(), self.remove))  # slot-1 and its lock file exist
+        (held.path / "wt").mkdir()
+        self.key_dir.chmod(0o500)
+        other = self._slot()
+        try:
+            self.assertEqual((other.slot, other.root_kind, other.path.parent), (False, "work", self.work))
+        finally:
+            self.assertTrue(self.wr.release_run_dir(other, self.remove))
+        self.assertTrue(self.wr.release_run_dir(held, self.remove))
+        self.assertEqual(list(held.path.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.key_dir.iterdir()), ["slot-0", "slot-0.lock", "slot-1",
+                                                                          "slot-1.lock"])
         self._assert_no_fd_leak()
 
     def test_sweep_never_touches_mv_slots(self):
