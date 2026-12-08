@@ -55,6 +55,7 @@ Ask independent questions in one `clarify` call, recommended choice first:
 4. `cache_env`: tool caches redirected to `{cache_dir}/<name>`.
 5. `regenerable_dirs`: build output to ignore (`dist`, `target`, `node_modules`).
 6. `runtime.runner`: `host` (default); `mise` or `devcontainer` only if the Repository already uses it (a host-side `initializeCommand` is blocked).
+7. Storage: `dep_cache` opt-in and each dry-run `storage_advisories` code (reference §5).
 
 Drop commands that deploy, publish or need secrets; they never become hooks.
 
@@ -76,7 +77,7 @@ hermes factonio harness approve <repo>
 hermes factonio harness check <repo> --run-doctor --run-hooks --json
 ```
 
-- Triage each failing hook (reference): fix `setup_steps` / `cache_env` for environment gaps, re-read the source for a wrong command, and mark a hook optional only when the owner confirms via `clarify` that the default branch already fails it.
+- Triage each failing hook with reference §4; mark a hook optional only when the owner confirms via `clarify` that the default branch already fails it.
 - Any edit to executable fields invalidates approval; the owner re-runs `approve`.
 - Done when `check` is `ok` with every required hook passing and `hermes factonio harness audit <repo> --json` is clean. Report adopted hooks with sources, gaps, and owner commands still pending.
 

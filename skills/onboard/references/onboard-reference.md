@@ -90,6 +90,7 @@ Batch independent questions into one call; put the recommended choice first.
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
+| Hook runs the wrong command | misread task runner or CI step | re-read the source `file:line` and copy it verbatim |
 | Command not found / wrong tool version | environment gap | add a `setup_steps` entry or pin via the Repository's environment manager |
 | Writes outside the checkout or a dirty worktree | tool cache or build output | add `cache_env` or `regenerable_dirs` |
 | Same failure on the default branch in CI | real Repository failure | ask the owner via `clarify`; optional with a recorded reason, or fix upstream first |
@@ -104,3 +105,16 @@ While inspecting lint/format configs, check that their excludes cover `.worktree
 Probe diff-scoped hooks (those reading `FACTONIO_BASE_REF`) with `hermes factonio harness check <repo> --base HEAD~1 --run-hooks --json`: the default `HEAD..HEAD` range runs zero tests and hides host-environment quirks until the first real Change.
 
 After every fix to an executable field, the owner re-runs `hermes factonio harness approve <repo>` before the next `check`.
+
+## 5. Storage Advisories and `dep_cache`
+
+`factonio_bootstrap_verify(action="init", dry_run=true)` returns `storage_advisories`; `hermes factonio harness check <repo> --json` adds the machine-level ones under `storage.advisories`. They are advice, never errors. Ask the owner about each via `clarify`:
+
+| Code | Ask |
+| --- | --- |
+| `large_npm_repo_consider_pnpm_or_bun` | switch to pnpm/bun (only if the maintainers want it), or opt in to `dep_cache` for the `npm ci` tree |
+| `playwright_browsers_cache_opt_in` | declare `"PLAYWRIGHT_BROWSERS_PATH": "{cache_dir}/ms-playwright"` only when a setup step runs `playwright install`; otherwise hooks rely on the ambient browser install |
+| `cross_fs_checkout_cache`, `work_root_fallback` | move the checkout or `HERMES_HOME` onto one filesystem, or fix `plugin-data/factonio/work/` ownership (`0700`, not a symlink) |
+| `cow_unavailable` | `dep_cache` would always be bypassed (ext4, tmpfs, overlayfs); leave it off unless the host moves to btrfs, XFS `reflink=1` or APFS |
+
+`dep_cache` is opt-in and part of the owner approval: `{"trees"?: [...], "max_entries"?: 1-64, "max_bytes"?: bytes}`; omit `trees` for the Stack Pack defaults (`npm ci`, frozen yarn/bun -> `node_modules`; `composer install` -> `vendor`; never pnpm or `.venv`).
