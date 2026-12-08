@@ -1082,7 +1082,7 @@ class TestWorktreeHydration(unittest.TestCase):
             self.assertFalse((repo / "setup-env.json").exists())
 
     def test_env_and_setup_fail_closed_off_the_registered_worktree_list_or_approval(self):
-        from factonio.harness import approve_harness
+        from factonio.harness import HarnessApprovalError, approve_harness
 
         run = harness_cli()
         with isolated_hermes_home() as home:
@@ -1101,8 +1101,16 @@ class TestWorktreeHydration(unittest.TestCase):
             drifted = json.loads(path.read_text(encoding="utf-8"))
             drifted["setup_steps"][0]["argv"].append("--drift")
             path.write_text(json.dumps(drifted), encoding="utf-8")
-            approve_harness(str(wt))  # a path:<worktree> approval is never consulted for a linked Worktree
             store = _store_path(home).read_bytes()
+            for kw in ({}, {"revoke": True}):
+                with self.subTest(kw=kw), self.assertRaises(ValueError) as ctx:
+                    approve_harness(str(wt), **kw)
+                self.assertEqual(str(ctx.exception), f"{wt.resolve()} is a Worktree of registered Repository acme-svc; "
+                                 "approve the Repository instead: hermes factonio harness approve acme-svc")
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_1"}), \
+                    self.assertRaisesRegex(HarnessApprovalError, "owner-only"):
+                approve_harness(str(wt))  # the owner-only refusal still wins first
+            self.assertEqual(_store_path(home).read_bytes(), store)
             for action in ("env", "setup"):
                 code, _, err = run("harness", action, str(wt))
                 self.assertEqual(code, 1)
@@ -1110,6 +1118,37 @@ class TestWorktreeHydration(unittest.TestCase):
                 self.assertIn("`hermes factonio harness approve acme-svc`", err)
             self.assertEqual(_store_path(home).read_bytes(), store)  # neither action writes an approval
             self.assertFalse((wt / "setup-env.json").exists())
+
+    def test_only_a_listed_worktree_root_resolves_to_the_registered_approval_key(self):
+        from factonio.harness import require_harness_approved, resolve_approval_key
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            repo, wt = _worktree_harness(home)
+            (wt / "sub").mkdir()
+            spoofs = {home / "spoof-main": repo / ".git", home / "spoof-wt": repo / ".git" / "worktrees" / "wt"}
+            for spoof, gitdir in spoofs.items():
+                spoof.mkdir()
+                _write(spoof, ".git", f"gitdir: {gitdir}\n")
+            clone = home / "clone"
+            _git(home, "clone", "-q", str(repo), str(clone))
+            self.assertEqual({p: resolve_approval_key(p) for p in (str(repo), str(wt), f"{wt}/")},
+                             dict.fromkeys((str(repo), str(wt), f"{wt}/"), "repo:acme-svc"))
+            for target in (wt / "sub", *spoofs, clone, home, home / "missing"):
+                with self.subTest(target=target.name):
+                    self.assertEqual(resolve_approval_key(str(target)), f"path:{target.resolve()}")
+            approve_test_repo(repo)
+            verdict = require_harness_approved(wt, hooks=[{"name": "arch", "command": "true"}])
+            self.assertEqual((verdict["approved"], verdict["approval_key"]), (True, "repo:acme-svc"), verdict)
+            _write(wt, ".factonio/harness.json", (wt / ".factonio" / "harness.json").read_text(encoding="utf-8")
+                   .replace('"command": "true"', '"command": "true --drift"'))
+            verdict = require_harness_approved(wt, hooks=[{"name": "arch", "command": "true --drift"}])
+            self.assertFalse(verdict["approved"])  # the Worktree's live `.factonio/` is still digest-checked
+            self.assertIn("key repo:acme-svc", verdict["error"])
+            _git(repo, "worktree", "add", "-q", "--detach", str(home / "wt2"))
+            add_repo("acme/other", local_path=str(home / "wt2"), clone=False, inspect_remote=False)
+            self.assertEqual(resolve_approval_key(str(home / "wt2")), "repo:acme-other")
+            self.assertEqual(resolve_approval_key(str(wt)), f"path:{wt.resolve()}")  # listed by two registered slugs
 
 
 if __name__ == "__main__":
