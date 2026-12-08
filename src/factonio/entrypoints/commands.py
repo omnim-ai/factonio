@@ -231,12 +231,17 @@ def _print_audit(res: dict[str, Any]) -> None:
     print(f"\n{s['count']} worktrees, {total} total; {counts}")
     print(f"Note: {SIZE_NOTE}; '>=' marks a lower bound (measurement capped per worktree).")
     if s["by_bucket"].get("safe"):
-        print(f"Reclaimable with --prune-safe: {s['safe_human']}")
+        print(f"Reclaimable with --prune-safe: {_bound(s.get('safe_exact', True))}{s['safe_human']}")
+
+
+def _bound(exact: Any) -> str:
+    """``>=`` before a size that is only a lower bound (its measurement was capped or incomplete)."""
+    return "" if exact else ">="
 
 
 def _print_prune(res: dict[str, Any]) -> None:
     for item in res["removed"]:
-        print(f"Removed {item['path']} ({item['size_human']}, {item['method']})")
+        print(f"Removed {item['path']} ({_bound(item['size_exact'])}{item['size_human']}, {item['method']})")
         dropped = item.get("dropped_scratch") or []
         if dropped:
             print(f"        dropped untracked scratch: {', '.join(dropped)}")
@@ -244,7 +249,8 @@ def _print_prune(res: dict[str, Any]) -> None:
         print(f"Held    {item['path']} [{item['bucket']}: {item['hold_reason']}]")
     for item in res["errors"]:
         print(f"Error   {item['path']}: {item['error']}")
-    print(f"\nReclaimed {res['reclaimed_human']} from {len(res['removed'])} worktree(s); held {len(res['held'])}.")
+    print(f"\nReclaimed {_bound(res['reclaimed_exact'])}{res['reclaimed_human']} from {len(res['removed'])} "
+          f"worktree(s); held {len(res['held'])}.")
 
 
 def _print_visual_baseline_changes(res: dict[str, Any]) -> None:
@@ -1915,7 +1921,7 @@ def _handle_cache(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 
 def _size_label(item: dict[str, Any]) -> str:
-    return ("" if item.get("exact", True) else ">=") + str(item["human"])
+    return _bound(item.get("exact", True)) + str(item["human"])
 
 
 def _print_cache_status(res: dict[str, Any]) -> None:
@@ -1948,7 +1954,8 @@ def _print_cache_prune(res: dict[str, Any]) -> None:
         print(f"{'Busy':<12} {item['kind']} {item['repo'] or '-'} {item['name']} (kept)")
     for item in res["errors"]:
         print(f"{'Error':<12} {item['kind']} {item['repo'] or '-'} {item['name']}: {item['error']}")
-    print(f"\n{'Reclaimable' if res['dry_run'] else 'Reclaimed'}: {res['reclaimed_human']} (logical bytes)")
+    print(f"\n{'Reclaimable' if res['dry_run'] else 'Reclaimed'}: {_bound(res['reclaimed_exact'])}"
+          f"{res['reclaimed_human']} (logical bytes)")
 
 
 _TRAIL_PHASE_HELP = (

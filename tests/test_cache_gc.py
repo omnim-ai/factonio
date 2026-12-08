@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -320,6 +320,39 @@ class TestCachePrune(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertEqual({e["error"] for e in res["errors"]}, {"Permission denied"})
             self.assertTrue(lay.orphan.is_dir())
+
+
+    def test_a_leftover_that_cannot_be_unlinked_still_removes_the_renamed_entry(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            real_unlink = os.unlink
+
+            def unlink(path: Any, *args: Any, **kw: Any) -> None:
+                if str(path).endswith(".used"):
+                    raise PermissionError(13, "Permission denied")
+                real_unlink(path, *args, **kw)
+
+            with mock.patch.object(cache_gc.os, "unlink", side_effect=unlink):
+                res = self._prune("deps")
+            self.assertEqual([r["name"] for r in res["removed"]], [KEY])
+            (error,) = res["errors"]
+            self.assertRegex(error["error"], rf"^renamed to \.trash-[0-9a-f]{{16}}; {KEY}\.used could not be removed")
+            self.assertFalse(os.path.lexists(lay.deps / KEY))
+            self.assertEqual([n for n in os.listdir(lay.deps) if n.startswith(".trash-")], [])  # removed by finish
+
+    def test_a_capped_measurement_makes_the_reclaimed_total_a_lower_bound(self) -> None:
+        from factonio.repos.worktrees import SizeReport
+
+        with isolated_hermes_home() as home:
+            _Layout(home)
+            res = self._prune("orphans", dry_run=True)
+            self.assertTrue(res["reclaimed_exact"])
+            with mock.patch.object(cache_gc, "logical_size", return_value=SizeReport(2048, 0, False)):
+                res = self._prune("orphans", dry_run=True)
+                code, out, _ = _cli()("cache", "prune", "--orphans", "--dry-run")
+            self.assertFalse(res["reclaimed_exact"])
+            self.assertEqual(code, 0)
+            self.assertIn("Reclaimable: >=4.0 KiB", out)
 
 
 class TestCacheCli(unittest.TestCase):

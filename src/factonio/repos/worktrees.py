@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import errno
 import fnmatch
@@ -17,7 +18,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, BinaryIO, Callable, Generator, Iterator, Mapping, NamedTuple, Optional, Sequence
 
 from ..config.config import get_repo, list_repos
 from ..foundation.git_cli import clean_git_env, git_err, parse_status_z, run_git, run_git_ro
@@ -89,9 +90,7 @@ class _SizeWalk:
     def add(self, entry: os.DirEntry[str], rel: str, regen: int, stack: list[tuple[str, str, int]]) -> bool:
         """Count ``entry`` (queueing a directory); False once the budget is spent. The totals become lower bounds
         (``exact`` false) then and when ``entry`` cannot be ``lstat``ed."""
-        self.entries += 1
-        if self.entries > self.max_entries or self.clock() > self.deadline:
-            self.exact, self.spent = False, True
+        if self.out_of_budget(1):
             return False
         try:
             st = entry.stat(follow_symlinks=False)
@@ -104,6 +103,13 @@ class _SizeWalk:
         elif st.st_nlink <= 1 or self._first_link(st):
             self.totals[regen] += st.st_size
         return True
+
+    def out_of_budget(self, entries: int = 0) -> bool:
+        """Count ``entries`` more; whether the entry or time budget is spent (``exact`` false from then on)."""
+        self.entries += entries
+        if self.entries > self.max_entries or self.clock() > self.deadline:
+            self.exact, self.spent = False, True
+        return self.spent
 
     def _first_link(self, st: os.stat_result) -> bool:
         ident = (st.st_dev, st.st_ino)
@@ -121,7 +127,7 @@ def logical_size(path: Path, is_regenerable: Callable[[str], bool] = lambda rel:
     directory or entry is skipped and makes the report inexact."""
     walk = _SizeWalk(is_regenerable, max_entries, max_seconds, clock)
     stack: list[tuple[str, str, int]] = [(str(path), "", 0)]
-    while stack and not walk.spent:
+    while stack and not walk.out_of_budget():
         current, rel, regen = stack.pop()
         try:
             with os.scandir(current) as it:
@@ -802,6 +808,7 @@ def audit_worktrees(
             "total_human": human_size(total),
             "safe_bytes": safe_bytes,
             "safe_human": human_size(safe_bytes),
+            "safe_exact": all(wt["size_exact"] for wt in worktrees if wt["bucket"] == "safe"),
             "regenerable_bytes": sum(int(wt["regenerable_bytes"]) for wt in worktrees),
             "size_exact": all(wt["size_exact"] for wt in worktrees),
             "size_basis": "logical",
@@ -1013,7 +1020,8 @@ def _prune_single_candidate(
     if method is not None:
         removed.append({
             "path": wt["path"], "branch": wt["branch"], "size_bytes": wt["size_bytes"],
-            "size_human": wt["size_human"], "method": method, "dropped_scratch": dropped_scratch,
+            "size_human": wt["size_human"], "size_exact": wt["size_exact"], "method": method,
+            "dropped_scratch": dropped_scratch,
         })
     return True
 
@@ -1103,6 +1111,7 @@ def prune_safe_worktrees(
         "kanban_errors": kanban_errors,
         "reclaimed_bytes": reclaimed,
         "reclaimed_human": human_size(reclaimed),
+        "reclaimed_exact": all(r["size_exact"] for r in removed),
         "audit": audit["summary"],
     }
 
@@ -1274,7 +1283,7 @@ def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[
     try:
         with _parent_dir_fd(wt_path, parts) as fd:
             ident = _leaf_ident(fd, parts[-1], is_dir)
-            size = _pinned_size(fd, parts[-1], ident[:2], wt_path.joinpath(*parts)) if is_dir else ident[2]
+            size = _inspected_size(fd, parts[-1], ident[:2]) if is_dir else ident[2]
         if not dry_run:
             _remove_unchanged(wt_path, parts, is_dir, ident[:2])
     except OSError as exc:
@@ -1284,6 +1293,7 @@ def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[
 
 _O_PATH = getattr(os, "O_PATH", 0)
 _PIN_FLAGS = _O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC if _O_PATH else _SUBDIR_FLAGS
+_NESTED_GIT = ".git"
 
 
 def _pin_dir(parent_fd: int, name: str, ident: tuple[int, int], flags: int) -> int:
@@ -1297,21 +1307,13 @@ def _pin_dir(parent_fd: int, name: str, ident: tuple[int, int], flags: int) -> i
     return fd
 
 
-def _pinned_size(parent_fd: int, name: str, ident: tuple[int, int], path: Path) -> int:
-    """Logical bytes below the verified directory ``name`` of ``parent_fd``, walked through its pinned descriptor
-    (``/proc/self/fd``) so a symlink swapped onto an ancestor cannot redirect the walk."""
-    if not _O_PATH:  # shortcut: no O_PATH (macOS/BSD) walks ``path`` after the identity check; pin it if that matters
-        return logical_size(path).local
-    fd = _pin_dir(parent_fd, name, ident, _PIN_FLAGS)
-    try:
-        return logical_size(Path(f"/proc/self/fd/{fd}")).local
-    finally:
-        os.close(fd)
+def _keep_mode(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
+    """The `_tree_at` ``prepare`` of a read-only walk."""
 
 
-def _push_writable(stack: list[tuple[int, Iterator[str]]], parent_fd: int, name: str, ident: tuple[int, int]) -> None:
-    """``chmod u+rwx`` the directory ``name`` of ``parent_fd`` once it is ``ident`` (`_pin_dir`), then push its open
-    descriptor and entry names onto ``stack``."""
+def _owner_rwx(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
+    """``chmod u+rwx`` the directory ``name`` of ``parent_fd`` once it is ``ident`` (`_pin_dir`; ``O_PATH`` where
+    available, so an unreadable directory can be changed too)."""
     pin = _pin_dir(parent_fd, name, ident, _PIN_FLAGS)
     try:
         mode = stat.S_IMODE(os.fstat(pin).st_mode)
@@ -1319,39 +1321,63 @@ def _push_writable(stack: list[tuple[int, Iterator[str]]], parent_fd: int, name:
             os.chmod(f"/proc/self/fd/{pin}" if _O_PATH else pin, mode | 0o700)
     finally:
         os.close(pin)
-    fd = _pin_dir(parent_fd, name, ident, _SUBDIR_FLAGS)
-    stack.append((fd, iter(os.listdir(fd))))
 
 
-def _writable_tree_at(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
-    """``chmod u+rwx`` the real directory ``name`` of ``parent_fd`` (only while it is ``ident``) and every real
-    directory below it, each reached ``O_NOFOLLOW`` relative to its verified parent descriptor: nothing outside it is
-    ever changed and a symlink is never followed. At most one descriptor per depth level is open."""
+def _tree_at(parent_fd: int, name: str, ident: tuple[int, int],
+             prepare: Callable[[int, str, tuple[int, int]], None]) -> Generator[os.stat_result, None, None]:
+    """The ``lstat`` of every entry below the real directory ``name`` of ``parent_fd`` (only while it is ``ident``),
+    depth-first, each directory ``prepare``d and then opened ``O_NOFOLLOW`` relative to its verified parent (one
+    descriptor per depth level; a symlink is never followed). `OSError` on any entry it cannot read or verify, and
+    on a nested ``.git`` (a repository Git reports inside an ignored directory as that one directory)."""
     stack: list[tuple[int, Iterator[str]]] = []
+
+    def push(dir_fd: int, child: str, child_ident: tuple[int, int]) -> None:
+        prepare(dir_fd, child, child_ident)
+        fd = _pin_dir(dir_fd, child, child_ident, _SUBDIR_FLAGS)
+        stack.append((fd, iter(os.listdir(fd))))
+
     try:
-        _push_writable(stack, parent_fd, name, ident)
+        push(parent_fd, name, ident)
         while stack:
             fd, names = stack[-1]
             child = next(names, None)
             if child is None:
                 os.close(stack.pop()[0])
                 continue
+            if child == _NESTED_GIT:
+                raise OSError(errno.EEXIST, "it holds a nested .git repository")
             st = os.lstat(child, dir_fd=fd)
+            yield st
             if stat.S_ISDIR(st.st_mode):
-                _push_writable(stack, fd, child, (st.st_dev, st.st_ino))
+                push(fd, child, (st.st_dev, st.st_ino))
     finally:
         for fd, _ in stack:
             os.close(fd)
 
 
+def _inspected_size(parent_fd: int, name: str, ident: tuple[int, int]) -> int:
+    """Exact logical bytes below the verified directory ``name`` of ``parent_fd`` (an inode with several links
+    counts once), read entirely through `_tree_at`: `OSError` when any of it cannot be read or it holds a nested
+    ``.git``, so such an entry is never stripped."""
+    total, seen = 0, set()
+    with contextlib.closing(_tree_at(parent_fd, name, ident, _keep_mode)) as entries:
+        for st in entries:
+            if stat.S_ISDIR(st.st_mode) or (st.st_nlink > 1 and (st.st_dev, st.st_ino) in seen):
+                continue
+            seen.add((st.st_dev, st.st_ino))
+            total += st.st_size
+    return total
+
+
 def _remove_unchanged(wt_path: Path, parts: Sequence[str], is_dir: bool, ident: tuple[int, int]) -> None:
     """Remove ``parts`` below ``wt_path`` once its ancestors are reached ``O_NOFOLLOW`` and it is still ``ident``;
-    a directory is made writable through those pinned descriptors first (`_writable_tree_at`)."""
+    a directory is made writable through those pinned descriptors first (`_tree_at`)."""
     with _parent_dir_fd(wt_path, parts) as fd:
         if _leaf_ident(fd, parts[-1], is_dir)[:2] != ident:
             raise OSError(errno.ESTALE, "it changed since it was scanned")
         if is_dir:
-            _writable_tree_at(fd, parts[-1], ident)
+            with contextlib.closing(_tree_at(fd, parts[-1], ident, _owner_rwx)) as entries:
+                collections.deque(entries, maxlen=0)  # every directory made writable, none holding a .git
             shutil.rmtree(parts[-1], dir_fd=fd)
         else:
             os.unlink(parts[-1], dir_fd=fd)

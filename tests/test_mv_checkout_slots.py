@@ -385,6 +385,24 @@ class TestMvCheckoutSlots(_CloneCase):
                                                                           "slot-1.lock"])
         self._assert_no_fd_leak()
 
+    def test_a_key_dir_pruned_before_its_slot_lock_is_never_used(self):
+        real, trash = self.wr._open_chain, self.work / ".trash-pruned"
+
+        def pruned_meanwhile(*args: Any, **kw: Any) -> Any:  # `cache prune` renames the key dir after it opened
+            out = real(*args, **kw)
+            if kw.get("create") and not trash.exists():
+                self.key_dir.rename(trash)
+            return out
+
+        with mock.patch.object(self.wr, "_open_chain", side_effect=pruned_meanwhile):
+            run = self._slot()
+        try:
+            self.assertEqual((run.slot, run.path.parent), (False, self.work))
+            self.assertEqual([n for n in os.listdir(trash) if not n.endswith(".lock")], [])
+        finally:
+            self.assertTrue(self.wr.release_run_dir(run, self.remove))
+        self._assert_no_fd_leak()
+
     def test_sweep_never_touches_mv_slots(self):
         run = self._slot()
         self.assertTrue(self.wr.release_run_dir(run, self.remove))

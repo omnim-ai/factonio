@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -1281,9 +1282,14 @@ class TestLogicalSizeAudit(unittest.TestCase):
             self.assertEqual((full.local, full.exact), (50, True))
             capped = logical_size(home / "top", max_entries=2)
             self.assertEqual((capped.local, capped.exact), (20, False))
-            ticks = iter([0.0, 0.0, 5.0])
+            ticks = iter([0.0, 0.0, 0.0, 5.0])  # start, top directory, f0, f1
             timed = logical_size(home / "top", max_seconds=3.0, clock=lambda: next(ticks))
             self.assertEqual((timed.local, timed.exact), (10, False))
+            for name in ("a", "b", "c"):
+                (home / "empty" / name).mkdir(parents=True)
+            late = itertools.chain([0.0] * 5, itertools.repeat(5.0))  # start, top, a, b, c: then past the deadline
+            self.assertEqual(logical_size(home / "empty", max_seconds=3.0, clock=lambda: next(late)),
+                             (0, 0, False), "the deadline also stops a walk of empty directories")
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
     def test_an_unreadable_directory_or_entry_makes_the_size_a_lower_bound(self):
@@ -1359,6 +1365,20 @@ class TestLogicalSizeAudit(unittest.TestCase):
                 code, out, _ = _cli()("worktrees", str(paths["main"]))
             self.assertIn(">=3.0 KiB", out)
             self.assertIn("logical", out)
+            from factonio.entrypoints import commands
+
+            removed = {"path": "/wt", "size_human": "1.0 KiB", "method": "git", "size_exact": False}
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                commands._print_prune({"removed": [removed, {**removed, "size_exact": True}], "held": [],
+                                       "errors": [], "reclaimed_human": "2.0 KiB", "reclaimed_exact": False})
+                commands._print_audit({"repos": [], "summary": {
+                    "count": 1, "by_bucket": {"safe": 1}, "total_human": "1.0 KiB", "size_exact": False,
+                    "safe_human": "1.0 KiB", "safe_exact": False}})
+            self.assertEqual([line for line in printed.getvalue().splitlines() if "1.0 KiB" in line or "2.0" in line], [
+                "Removed /wt (>=1.0 KiB, git)", "Removed /wt (1.0 KiB, git)",
+                "Reclaimed >=2.0 KiB from 2 worktree(s); held 0.", "1 worktrees, >=1.0 KiB total; safe=1",
+                "Reclaimable with --prune-safe: >=1.0 KiB"])
             self.assertIn("hardlinks may share physical extents", out)
 
 
@@ -1496,7 +1516,7 @@ class TestStripRegenerable(unittest.TestCase):
         self.assertTrue((wt / "node_modules" / "f").is_file())
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
-    def test_read_only_and_unreadable_directories_are_stripped_without_touching_symlink_targets(self):
+    def test_read_only_trees_are_stripped_unreadable_ones_kept_and_symlink_targets_untouched(self):
         from factonio.repos import worktrees
 
         with isolated_hermes_home() as home:
@@ -1508,12 +1528,38 @@ class TestStripRegenerable(unittest.TestCase):
             try:
                 for rel, mode in (("ro/deep", 0o500), ("ro", 0o500), ("none", 0o000)):
                     (wt / "node_modules" / rel).chmod(mode)
-                self.assertEqual(worktrees._strip_entry(wt, "node_modules/", False)[1], None)
+                for dry_run in (True, False):  # an unreadable directory cannot be inspected: kept
+                    self.assertIn("Permission denied", worktrees._strip_entry(wt, "node_modules/", dry_run)[1] or "")
+                self.assertTrue((wt / "node_modules" / "ro" / "deep" / "x.js").is_file())
+                (wt / "node_modules" / "none").chmod(0o700)
+                self.assertEqual(worktrees._strip_entry(wt, "node_modules/", False), (300 + 5 + 6 + len(str(outside)),
+                                                                                       None))
                 self.assertFalse((wt / "node_modules").exists())
                 self.assertEqual(stat.S_IMODE(os.lstat(outside).st_mode), 0o500)
                 self.assertTrue((outside / "keep.txt").is_file())
             finally:
                 outside.chmod(0o700)
+
+    def test_an_ignored_directory_holding_a_nested_repository_is_never_stripped(self):
+        from factonio import repos
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            _git(wt / "node_modules" / "pkg", "init", "-q")
+            (wt / "__pycache__" / "sub").mkdir()
+            (wt / "__pycache__" / "sub" / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+            for dry_run in (True, False):
+                res = repos.strip_regenerable_worktrees(str(paths["main"]), dry_run=dry_run)
+                errors = {(Path(e["path"]).name, e["entry"]): e["error"] for e in res["errors"]}
+                self.assertEqual(errors, {("idle", "node_modules/"): "refused: it holds a nested .git repository",
+                                          ("idle", "__pycache__/"): "refused: it holds a nested .git repository"})
+            self.assertTrue((wt / "node_modules" / "pkg" / ".git" / "HEAD").is_file())
+            self.assertTrue((wt / "__pycache__" / "sub" / ".git").is_file())
+            with mock.patch.object(worktrees, "_inspected_size", return_value=1):  # created after the inspection
+                self.assertIn("nested .git", worktrees._strip_entry(wt, "node_modules/", False)[1] or "")
+            self.assertTrue((wt / "node_modules" / "pkg" / ".git" / "HEAD").is_file())
 
     def test_cli_rejects_combinations_and_reports_text(self):
         with isolated_hermes_home() as home:

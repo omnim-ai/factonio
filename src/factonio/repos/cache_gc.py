@@ -316,24 +316,31 @@ class _Prune:
             if not all(_hold(stack, lock, create=not self.dry_run) for lock in cand.locks):
                 self.busy.append(item)
                 return
-            if not self.dry_run:
-                try:
-                    self.trash.append((item, self._rename(cand, base)))
-                except OSError as exc:
-                    self.errors.append({**item, "error": exc.strerror or type(exc).__name__})
-                    return
+            if not self.dry_run and not self._move(item, cand, base):
+                return
         self.removed.append(item)
 
-    @staticmethod
-    def _rename(cand: Candidate, base: Path) -> Path:
+    def _move(self, item: dict[str, Any], cand: Candidate, base: Path) -> bool:
+        """Rename ``cand`` into ``base/.trash-<random>`` (then queued for removal) and unlink its leftovers; False
+        (an error recorded) when the rename failed and it stays. A leftover that cannot go is an error too."""
         aside = base / f"{_TRASH}{secrets.token_hex(8)}"
-        if _is_dir(cand.path):  # moving a directory to a new parent needs its own write bit (a 0500 container)
-            fchmod_nofollow(cand.path, "", 0o700, directory=True, add=True)
-        os.rename(cand.path, aside)
+        try:
+            if _is_dir(cand.path):  # moving a directory to a new parent needs its own write bit (a 0500 container)
+                fchmod_nofollow(cand.path, "", 0o700, directory=True, add=True)
+            os.rename(cand.path, aside)
+        except OSError as exc:
+            self.errors.append({**item, "error": exc.strerror or type(exc).__name__})
+            return False
+        self.trash.append((item, aside))
         for leftover in cand.leftovers:
-            with contextlib.suppress(FileNotFoundError):
+            try:
                 os.unlink(leftover)
-        return aside
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                self.errors.append({**item, "error": f"renamed to {aside.name}; {leftover.name} could not be "
+                                                    f"removed: {exc.strerror or type(exc).__name__}"})
+        return True
 
     def finish(self) -> None:
         for item, aside in self.trash:
@@ -368,4 +375,4 @@ def prune_caches(repo_spec: Optional[str], selectors: Iterable[str], *, dry_run:
     reclaimed = sum(int(item["bytes"]) for item in job.removed)
     return {"ok": not job.errors, "dry_run": dry_run, "selectors": chosen, "removed": job.removed, "busy": job.busy,
             "errors": job.errors, "reclaimed_bytes": reclaimed, "reclaimed_human": human_size(reclaimed),
-            "size_basis": "logical"}
+            "reclaimed_exact": all(item["exact"] for item in job.removed), "size_basis": "logical"}
