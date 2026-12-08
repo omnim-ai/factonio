@@ -25,11 +25,11 @@ Read from the Card body:
 ## Core Principles
 
 - **Data shape first (model the domain):** decide core types, records, and state transitions before naming functions or files.
-- **Boundary discipline:** each Unit owns its state behind a narrow, explicit interface (signature, schema, wire format); validate at the boundary, trust inside it.
+- **Boundary discipline:** each Unit owns its state behind a narrow, explicit interface; validate at the boundary, trust inside it.
 - **Smallest change, deletion bias:** removing or reusing code beats a parallel path; new abstractions need a second concrete caller.
-- **Build the Lever:** plan a small tool, test, or Harness hook for any manual step (probe, check, fixture) that will recur.
+- **Build the Lever:** plan a small tool, test, or Harness hook for any manual step that will recur.
 - **Idempotency:** every Unit is safe to re-run after a crash or Retry; say how in the approach.
-- **Minimize Reader Load:** write `spec.md` for a zero-context reader: short sections, concrete paths.
+- **Minimize Reader Load:** `spec.md` for a zero-context reader: short sections, concrete paths.
 - **"No is an acceptable answer":** if the request is unsafe, already solved, contradicted by the codebase, or not worth its cost, say so with evidence and an alternative (block with `needs_input`).
 
 ## Procedure
@@ -44,7 +44,7 @@ Read from the Card body:
 
 ### 1b. Architect Before Locking the Approach
 
-Before the Technical approach, sketch **2 candidate shapes** (types, state, boundaries). Pick one; record the rejected shape and why it lost in one line.
+Before the Technical approach, sketch **2 candidate shapes** (types, state, boundaries). Pick one; record the rejected shape and why in one line.
 
 **API & client work:** when a Workstream adds or modifies an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, load [references/api-and-client-design.md](references/api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add `### API & Client Contract` to `spec.md`, and pair it with observable `acceptance.md` checks and prose edge-case Holdouts.
 
@@ -52,7 +52,7 @@ Before the Technical approach, sketch **2 candidate shapes** (types, state, boun
 
 - **`refactor`:** list the characterization tests pinning every touched public surface; make "pin behavior first" the blocking first DAG Unit when coverage is missing. Pinned tests must not change; acceptance criteria state zero unintended behavioral drift.
 - **`perf`:** answer all 7 pre-optimization questions in `spec.md` and put the exact before/after benchmark command under Verification commands; every Unit follows the 7 measurement mantras.
-- **`investigate` (read-only):** write only the report at the Card's path (`investigation.md`): no `spec.md`, Task DAG, or Holdouts. Never edit, commit, or push source files, create branches, or open pull requests; probe in a scratch directory. No speculative fixes: recommend a follow-up Workstream and complete with `report_path` and `root_cause`.
+- **`investigate` (read-only):** write only the report at the Card's path (`investigation.md`): no `spec.md`, Task DAG, or Holdouts. Never edit, commit, or push source files, create branches, or open pull requests. No speculative fixes: recommend a follow-up Workstream and complete with `report_path` and `root_cause`.
 
 ### 1d. Core vs. Shell and Verification Rung (non-trivial Units)
 
@@ -85,9 +85,9 @@ When the Card lists an `acceptance.md` path, write it next to `spec.md`. Behavio
 
 - `## Goals and acceptance criteria` (copied from `spec.md`, observable outcomes only)
 - `## Non-goals`
-- `## Verification commands` (public build/run/test commands and runnable contracts)
+- `## Verification commands` (public build/run/test commands)
 
-Zero Technical approach, internal names, Task DAG, or `holdout/` content. On divergence, `spec.md` wins. Scope test criteria to affected packages / test filters plus the Repository's Harness hooks, never a full-workspace failure-set comparison against base.
+Zero Technical approach, internal names, Task DAG, or `holdout/` content. Scope test criteria to affected packages / test filters plus the Repository's Harness hooks, never a full-workspace failure-set comparison against base.
 
 ### 3. Author Hidden Holdout Checks
 
@@ -95,13 +95,14 @@ Write 2 to 5 prose `.md` scenarios under `holdout/`, each with **Setup**, **Acti
 
 - **Prose only, never executable:** never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh` scripts under `holdout/`; nothing there is ever executed. Executable `mode: bug` proof lives in `repro/`.
 - **Strictly public-surface observable:** exercisable through public CLI / HTTP / UI entrypoints with exact commands, payloads and output; never require reading source, AST inspection, `git diff`, or grepping code (Behavior Check would return `inconclusive`).
-- **Read-only scenarios:** never ask Behavior Check to create, edit or append source or test files, nor call private / unexported / test-only helpers; for internal modules with no external entrypoint, drive existing test binaries or filters under varied env, flags, `--test-threads`, permissions or isolated fixtures.
+- **Read-only scenarios:** never ask Behavior Check to create, edit or append source or test files, nor call private / unexported / test-only helpers; with no external entrypoint, drive existing test binaries or filters (env, flags, `--test-threads`, permissions, isolated fixtures).
+- **Worker-reachable surfaces only:** never require owner-only, worker-refused commands (`harness approve`, `cache prune`, `countersign`); assert their worker-context refusal guard and worker-reachable/read-only surfaces, leaving owner-side runs to Mechanical Verification / CI owner-context CLI tests and Code Check.
 - **Baseline-check assumed CLI contracts:** before a scenario relies on an unchanged/incidental CLI flag, stdout vs stderr, log noise, or default formatting, run it on an unmodified base checkout when runnable; expect what base does. Behavior the Change intentionally modifies comes from the Acceptance Contract.
 - **Per-Unit scoping for multi-PR DAGs:** with >1 Unit, put each Unit's scenarios in `holdout/<unit-slug>/` (= `units[].slug`); that Unit's Behavior Check reads only them.
 
 ### 3b. Verification Gap Analysis (Escaped Regressions)
 
-When the Card says `Escaped from: <card>` with a `## Verification Gap Analysis (required)` section, `spec.md` MUST contain a `## Verification Gap Analysis` section before the Task DAG that analyzes **both** independent Verify lanes, Code Check and Behavior Check, using the Verdict and `hermes factonio trail --card <card> --markdown`:
+When the Card says `Escaped from: <card>` with a `## Verification Gap Analysis (required)` section, `spec.md` MUST contain a `## Verification Gap Analysis` section before the Task DAG that analyzes **both** independent Verify lanes using the Verdict and `hermes factonio trail --card <card> --markdown`:
 
 1. **Why Code Check missed the bug:** the code-level check, edge case, or blast-radius invariant that missed it.
 2. **Why Behavior Check missed the bug:** the observable behavior, criterion, or scenario gap that missed it.
@@ -113,9 +114,9 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`).
 
 ### 4. Complete the Card
 
-Call `kanban_complete` with a 2-sentence `summary` and `metadata` (example in reference): `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only, no names; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Set `"has_ui": true` when UI is added or visibly altered. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios") so they are never scrubbed to `[redacted]`.
+Call `kanban_complete` with a 2-sentence `summary` and `metadata`: `{"phase": "define", "spec_path", "acceptance_path" (when written), "has_ui", "holdout_count", "planned_units", "units": [{"slug", "title", "depends_on"}], "run_hint"}` (counts only, no names; `planned_units`: integer `>= 1` matching `spec.md` Units; omit or `0` for `investigate`), plus `"repro_test_path"`, `"repro_command"`, `"repro_base_exit_code"` for `mode: bug`. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios") so they are never scrubbed to `[redacted]`.
 
 ## Error Handling
 
-- **Unreproducible bug:** record commands tried, output, and hypotheses in `spec.md`, then block with `needs_input` asking for repro steps or logs.
+- **Unreproducible bug:** record commands, output and hypotheses in `spec.md`; block with `needs_input` for repro steps or logs.
 - **Repository has no test Harness:** document how Behavior Check can verify under Verification commands.

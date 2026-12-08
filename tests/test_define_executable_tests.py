@@ -606,6 +606,30 @@ class TestSkillContracts(unittest.TestCase):
                        "- Non-compliant: run `cargo test --workspace` on base and on the PR"):
             self.assertIn(needle, scoped)
 
+    def test_owner_only_surfaces_are_scoped_to_their_worker_refusal(self):
+        define = self._section(self._read("skills/define/SKILL.md"), "### 3. Author Hidden Holdout Checks")
+        rule = define.split("**Worker-reachable surfaces only:**", 1)[1].split("\n", 1)[0]
+        for needle in ("`harness approve`", "`cache prune`", "`countersign`", "worker-context refusal guard",
+                       "worker-reachable/read-only surfaces", "Mechanical Verification / CI owner-context CLI tests",
+                       "Code Check"):
+            self.assertIn(needle, rule)
+        ref = self._read("skills/define/references/spec-and-modes-reference.md")
+        rule = ref.split("- Worker-reachable surfaces only:", 1)[1].split("\n- ", 1)[0]
+        for needle in ("required execution precondition", "can only end `inconclusive`", "zero mutations",
+                       "fails instead of skipping in CI", "- Compliant: run `HERMES_KANBAN_TASK=t_probe",
+                       "- Non-compliant:"):
+            self.assertIn(needle, rule)
+        verdict = self._section(self._read("skills/verify-behavior/SKILL.md"), "### 3. Record Verdict")
+        rule = verdict.split("**Owner-only surfaces:**", 1)[1].split("\n", 1)[0]
+        for needle in ("never bypass an owner-only guard", "worker-context refusal",
+                       "passes, not `verified-unreachable`", "stays `verified-unreachable` (`inconclusive`)"):
+            self.assertIn(needle, rule)
+        ref = self._read("skills/verify-behavior/references/harness-and-verdict-reference.md")
+        rule = ref.split("- Owner-only surfaces:", 1)[1].split("\n", 1)[0]
+        for needle in ("Never bypass such a guard", "zero mutations", "is a passing check, not `verified-unreachable`",
+                       "the Verdict is `inconclusive` (outranked by `reject`); never fabricate its result"):
+            self.assertIn(needle, rule)
+
     def test_behavior_reference_pre_existing_scenario_mismatch_rule(self):
         ref = self._read("skills/verify-behavior/references/harness-and-verdict-reference.md")
         rule = ref.split("- `pre-existing-scenario-mismatch`:", 1)[1].split("\n", 1)[0]
