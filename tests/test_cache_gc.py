@@ -365,6 +365,60 @@ class TestCachePrune(unittest.TestCase):
             self.assertEqual(sorted(r["name"] for r in self._prune("deps")["removed"]), sorted([KEY, tool]))
             self.assertFalse((lay.deps / tool).exists())
 
+    def test_a_root_recreated_while_a_prune_waits_on_its_old_lock_is_kept(self) -> None:
+        """Prune B opens an orphan root's ``.inuse.lock``; prune A removes that root; a `cache_root_scope` recreates
+        it and holds the new lock shared; B's lock on the deleted inode must not let it remove the live root."""
+        approval, env = "path:/independent-checkout", {"UV_CACHE_DIR": "{cache_dir}/uv"}
+        with isolated_hermes_home() as home, contextlib.ExitStack() as live:
+            with hr.cache_root_scope(home, env, approval) as (path, _):
+                root = Path(path)
+            _write(root / "uv" / "old", 5)
+            old_lock = os.lstat(root / hr.INUSE_LOCK).st_ino
+            real_flock, fired = fcntl.flock, []
+
+            def interleave(fd: int, op: int) -> None:
+                if os.fstat(fd).st_ino == old_lock and not fired:
+                    fired.append(fd)
+                    with mock.patch.object(fcntl, "flock", real_flock):
+                        self.assertEqual([r["name"] for r in self._prune("orphans")["removed"]], [root.name])
+                        self.assertEqual(live.enter_context(hr.cache_root_scope(home, env, approval)), (str(root), []))
+                    _write(root / "uv" / "live", 5)
+                real_flock(fd, op)
+
+            with mock.patch.object(fcntl, "flock", interleave):
+                res = self._prune("orphans")
+            self.assertEqual(([b["name"] for b in res["busy"]], res["removed"]), ([root.name], []))
+            self.assertTrue((root / "uv" / "live").is_file())
+
+    def test_an_entry_replaced_while_its_locks_are_taken_is_kept(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            real_hold_all = cache_gc._hold_all
+
+            def hold_all(stack: contextlib.ExitStack, cand: cache_gc.Candidate, create: bool) -> bool:
+                if cand.name == "mv-123-stale" and create:
+                    cand.path.rename(lay.work / "moved")
+                    _write(cand.path / "new", 5)
+                return real_hold_all(stack, cand, create)
+
+            with mock.patch.object(cache_gc, "_hold_all", hold_all):
+                res = self._prune("work")
+            self.assertIn("mv-123-stale", [b["name"] for b in res["busy"]])
+            self.assertTrue((lay.work / "mv-123-stale" / "new").is_file())
+            slot = _mkdir(lay.slots / ORPHAN / "slot-0")  # the free key just went with the rest of work/
+            real_flock = fcntl.flock
+
+            def swap_slot_dir(fd: int, op: int) -> None:
+                if os.fstat(fd).st_ino == os.lstat(slot).st_ino:  # a run replaces slot-0/ before the lock lands
+                    slot.rename(lay.slots / ORPHAN / "old")
+                    _mkdir(slot)
+                real_flock(fd, op)
+
+            with mock.patch.object(fcntl, "flock", swap_slot_dir):
+                res = self._prune("work")
+            self.assertIn(f"mv-slots/{ORPHAN}", [b["name"] for b in res["busy"]])
+            self.assertTrue(slot.is_dir())
+
     def test_a_refused_area_is_an_error_and_left_untouched(self) -> None:
         with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
             lay = _Layout(home)

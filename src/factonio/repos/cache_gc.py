@@ -102,10 +102,30 @@ def area(name: str) -> tuple[Path, Optional[str]]:
                   "writable or open to group/other; refusing it")
 
 
+def _inode(path: Path) -> Optional[tuple[int, int]]:
+    """``(st_dev, st_ino)`` of ``path`` itself (``lstat``, never followed), None when it cannot be read."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def _flock_at(fd: int, path: Path) -> bool:
+    """Whether a non-blocking exclusive ``flock`` on ``fd`` succeeded while ``fd`` is still the inode at ``path``:
+    a lock file or directory unlinked or replaced since it was opened protects nothing that now lives there."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    st = os.fstat(fd)
+    return _inode(path) == (st.st_dev, st.st_ino)
+
+
 def _hold(stack: contextlib.ExitStack, path: Path, create: bool) -> bool:
-    """Whether this call now holds (until ``stack`` closes) a non-blocking exclusive ``flock`` on ``path`` (opened
-    ``O_NOFOLLOW``, created ``0600`` when ``create``). A lock file that does not exist (``create`` false) has no
-    holder; one held by another process or that cannot be opened is busy (fail closed)."""
+    """Whether this call now holds (until ``stack`` closes) a non-blocking exclusive ``flock`` (`_flock_at`) on
+    ``path`` (opened ``O_NOFOLLOW``, created ``0600`` when ``create``). A lock file that does not exist (``create``
+    false) has no holder; one held by another process, replaced or that cannot be opened is busy (fail closed)."""
     try:
         fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_CREAT if create else 0), 0o600)
     except FileNotFoundError:
@@ -113,11 +133,7 @@ def _hold(stack: contextlib.ExitStack, path: Path, create: bool) -> bool:
     except OSError:
         return False
     stack.callback(os.close, fd)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
-    return True
+    return _flock_at(fd, path)
 
 
 def _hold_dir(stack: contextlib.ExitStack, path: Path) -> bool:
@@ -130,11 +146,7 @@ def _hold_dir(stack: contextlib.ExitStack, path: Path) -> bool:
     except OSError:
         return False
     stack.callback(os.close, fd)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
-    return True
+    return _flock_at(fd, path)
 
 
 def _hold_all(stack: contextlib.ExitStack, cand: Candidate, create: bool) -> bool:
@@ -349,13 +361,14 @@ class _Prune:
 
     def take(self, cand: Candidate, base: Path) -> None:
         """Rename ``cand`` into ``base/.trash-<random>`` once every one of its locks is held exclusively (else it is
-        ``busy`` and kept), unlinking its leftovers while still holding them; a dry run only reports it. A
-        ``.trash-<random>`` this run staged itself (``--deps`` then ``--orphans``) is skipped, never counted twice."""
-        if any(cand.path == aside for _, aside in self.trash):
+        ``busy`` and kept, as is one replaced meanwhile; one already gone is skipped), unlinking its leftovers while
+        still holding them; a dry run only reports it. A ``.trash-<random>`` this run staged itself (``--deps`` then ``--orphans``) is skipped, never counted twice."""
+        inode = _inode(cand.path)
+        if inode is None or any(cand.path == aside for _, aside in self.trash):
             return
         item: dict[str, Any] = {"kind": cand.kind, "repo": cand.repo, "name": cand.name, **_measured(cand.path)}
         with contextlib.ExitStack() as stack:  # held only around the rename: a waiting `cache_root_scope` blocks
-            if not _hold_all(stack, cand, create=not self.dry_run):
+            if not _hold_all(stack, cand, create=not self.dry_run) or _inode(cand.path) != inode:
                 self.busy.append(item)
                 return
             if not self.dry_run and not self._move(item, cand, base):
