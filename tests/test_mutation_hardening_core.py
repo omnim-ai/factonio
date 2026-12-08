@@ -318,6 +318,19 @@ class TestFormalVerificationGlobHardening(unittest.TestCase):
         self.assertEqual(fv.high_risk_categories("src/auth_api.py"), ["auth_security", "public_api"])
         self.assertEqual(fv.high_risk_categories("lib/core.py"), [])
         self.assertEqual(fv.high_risk_categories("web/package.json"), ["dependencies_workflows"])
+        # Each path is matched by exactly one `public_api` exclude, so every dropped pattern flips it back.
+        cases = {"tests/api/x.go": [], "test/api/x.go": [], "web/__tests__/api/x.go": [], "app/src/it/api/x.go": [],
+                 "app/src/jvmTest/api/x.go": [], "app/src/testFixtures/api/x.go": [], "api/x_test.go": [],
+                 "api/test_x.py": [], "api/x_test.py": [], "api/x.test.ts": [], "api/x.test.tsx": ["ui_visual"],
+                 "api/x.test.js": [], "api/x.spec.ts": [], "api/x.spec.js": [],
+                 "api/x.go": ["public_api"], "app/src/main/api/x.go": ["public_api"], "api/x.spec.yaml": ["public_api"],
+                 "api/x.spec.tsx": ["public_api", "ui_visual"], "api/xtest.py": ["public_api"]}
+        for path, cats in cases.items():
+            self.assertEqual(fv.high_risk_categories(path), cats, path)
+            excluded = [p for p in fv.HIGH_RISK_EXCLUDES["public_api"] if fv.glob_match(path, p)]
+            self.assertEqual(len(excluded), 0 if "public_api" in cats else 1, path)
+        res = _fv_fast(changed_files=["pkg/api/handler_test.go", "api/test_routes.py"], pure_core_globs=["**"])
+        self.assertEqual((res["high_risk_files"], res["diff_mode"]), ([], "fast_path"))
 
 
 class TestFormalVerificationFastPathHardening(unittest.TestCase):

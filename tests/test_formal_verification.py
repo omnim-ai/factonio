@@ -792,6 +792,23 @@ class TestEarnedFastPath(unittest.TestCase):
             self.assertEqual((res["diff_mode"], res["high_risk_files"]), ("full", [{"file": path, "categories": ["dependencies_workflows"]}]), path)
         for path in ("src/main/kotlin/Build.kt", "docs/gradle.md"):
             self.assertEqual(fv.high_risk_categories(path), [], path)
+        api_tests = ["ktlint-rule-engine-core/src/test/kotlin/com/pinterest/ktlint/rule/engine/api/ASTNodeExtensionTest.kt",
+                     "app/src/androidTest/java/x/api/FooTest.kt", "app/src/jvmTest/kotlin/api/A.kt",
+                     "app/src/it/java/api/AIT.java", "web/src/api/__tests__/a.ts", "pkg/api/handler_test.go",
+                     "api/test_routes.py", "web/api/client.test.ts"]
+        for path in api_tests:
+            self.assertEqual(fv.high_risk_categories(path), [], path)
+        res = fv.evaluate_verification_fast_path(**_eligible(changed_files=api_tests, pure_core_globs=["**"]))
+        self.assertEqual(res["high_risk_files"], [])
+        api_prod = ["svc/api/items.py", "src/main/kotlin/com/x/api/Api.kt", "pkg/api/handler.go", "commands.py",
+                    "src/factonio/entrypoints/agent_tools.py", "dashboard/plugin_api.py", "app/cli.py",
+                    "docs/api/spec/openapi.yaml", "app/api/openapi.spec.yaml", "src/testing/api/x.py", "contest/api/x.py"]
+        for path in api_prod:
+            self.assertEqual(fv.high_risk_categories(path), ["public_api"], path)
+        self.assertEqual(fv.high_risk_categories("src/desktop/api/host.ts"), ["public_api", "ui_visual"])
+        self.assertEqual(fv.high_risk_categories("tests/test_auth.py"), ["auth_security"])
+        self.assertEqual(fv.high_risk_categories("app/src/test/kotlin/db/schema_test.kt"), ["db_schema"])
+        self.assertEqual(fv.high_risk_categories("app/src/test/kotlin/api/auth_test.kt"), ["auth_security"])
         self.assertTrue(fv.glob_match("a/b/c.py", "**/*.py"))
         self.assertTrue(fv.glob_match("c.py", "**/*.py"))
         self.assertFalse(fv.glob_match("a/c.py", "*.py"))
