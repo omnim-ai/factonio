@@ -159,7 +159,7 @@ INLINE_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 SLUG_DROP_RE = re.compile(r"[^\w\- ]")
 # CommonMark code span (an exact-length N-backtick run up to the next exact-length N run; an escaped backtick
 # cannot open one) or backslash-escaped ASCII punctuation; one left-to-right pass keeps backslashes in code literal.
-INLINE_TOKEN_RE = re.compile(r"(?<!(?<!\\)`)(`+)(?!`)(.+?)(?<!`)\1(?!`)|\\([!-/:-@\[-`{-~])")
+INLINE_TOKEN_RE = re.compile(r"(?<!(?<!\\)\x60)(\x60+)(?!\x60)(.+?)(?<!\x60)\1(?!\x60)|\\([!-/:-@\[-\x60{-~])")
 UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<!\w)(_+)(?=\S)(.+?)(?<=\S)\1(?!\w)")
 PLACEHOLDER_RE = re.compile("\ue000(\\d+)\ue001")  # private-use, non-word delimiters, stripped from input first
 

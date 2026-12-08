@@ -198,17 +198,19 @@ def local_only_delivery_section(base_branch: str) -> str:
 
 
 # Stands in for the worker's worktree branch (unknown until Hermes creates the card); '+' never occurs in a
-# repository path, and the shell-quoted token is swapped for a `git branch --show-current` substitution.
-_CURRENT_BRANCH_TOKEN = "factonio+worktree+branch"
+# repository path, and the shell-quoted placeholder is swapped for a `git branch --show-current` substitution.
+_CURRENT_BRANCH_PLACEHOLDER = "factonio+branch"
 
 
 def forge_publication_section(repo: Mapping[str, Any], base_branch: str) -> str:
     """Build-card section for ``publish_policy: auto``: the forge's exact create command
     (`ForgeAdapter.card_snippets`: ``gh pr create`` / ``glab mr create``, host-pinned); ``""`` when it has none."""
-    snippets = repo_forge(repo).card_snippets(repo_identity(repo), branch=_CURRENT_BRANCH_TOKEN, base_branch=base_branch)
+    snippets = repo_forge(repo).card_snippets(
+        repo_identity(repo), branch=_CURRENT_BRANCH_PLACEHOLDER, base_branch=base_branch
+    )
     if not snippets.create_change:
         return ""
-    create = snippets.create_change.replace(_CURRENT_BRANCH_TOKEN, '"$(git branch --show-current)"')
+    create = snippets.create_change.replace(_CURRENT_BRANCH_PLACEHOLDER, '"$(git branch --show-current)"')
     return (
         f"## Change Publication (forge: `{resolve_repo_forge_id(repo)}`)\n"
         f"Push this worktree branch (`git push -u origin HEAD`), then open the Change against `{base_branch}` with "

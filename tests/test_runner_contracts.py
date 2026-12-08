@@ -129,13 +129,13 @@ class TestMiseRunner(unittest.TestCase):
         with fake_toolchain(("mise",)) as (repo, fakes):
             write_repo_file(repo, "tools/mise.toml", "[tools]\n")
             with _session("mise", repo, raw) as session:
-                shell = session.run("echo $0 '; rm -rf /'", cwd=repo, timeout=30)
+                shell = session.run("echo $0 '; touch /pwned'", cwd=repo, timeout=30)
                 argv = session.run(["printf", "%s|", "a b", "$HOME"], cwd=repo, timeout=30)
             calls = fakes.calls("mise")
-        self.assertEqual(calls[0]["argv"], ["exec", "python@3.12", "node@22", "--", "sh", "-c", "echo $0 '; rm -rf /'"])
+        self.assertEqual(calls[0]["argv"], ["exec", "python@3.12", "node@22", "--", "sh", "-c", "echo $0 '; touch /pwned'"])
         self.assertEqual(calls[1]["argv"], ["exec", "python@3.12", "node@22", "--", "printf", "%s|", "a b", "$HOME"])
         self.assertEqual(argv.stdout, "a b|$HOME|")
-        self.assertEqual(shell.stdout, "sh ; rm -rf /\n")
+        self.assertEqual(shell.stdout, "sh ; touch /pwned\n")
         self.assertEqual({c["env"]["MISE_CONFIG_FILE"] for c in calls}, {str(repo / "tools/mise.toml")})
 
     def test_without_config_file_no_mise_config_is_injected(self) -> None:

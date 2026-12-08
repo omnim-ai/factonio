@@ -1482,20 +1482,20 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       }},
       {{
         badge: 'STEP 3 / 8',
-        caption: 'Phase 2 · Parallel Implementation runs in isolated git worktrees and opens PR #42',
+        caption: 'Phase 2 · Parallel Build runs in isolated git worktrees and opens PR #42',
         pill: {{ dot: 'fc-dot-green', text: 'Factonio 2 run · 0 attn' }},
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>Design approved · attached design/DESIGN.md</div>
-            <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_implement × 2 (parallel git worktrees)</div>
+            <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_build × 2 (parallel git worktrees)</div>
             <div>Two scoped units are building concurrently from <code>spec.md</code> and <code>design/</code> — zero access to <code>holdout/</code>.</div>
           </div></div>`,
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(900), started_at: T(895), completed_at: T(710), elapsed_seconds: 185, active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(700), started_at: T(695), completed_at: T(450), elapsed_seconds: 245, active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'running', parents: ['t_def42'], pr: PR, title: '[implement] Token-bucket middleware & Retry-After headers', created_at: T(440), started_at: T(435), elapsed_seconds: 290, active_duration_seconds: 245 }}),
-          c({{ id: 't_imp42b', phase: 'build', status: 'running', parents: ['t_des42'], title: '[implement] Live quota badge component & unit tests', created_at: T(440), started_at: T(432), elapsed_seconds: 280, active_duration_seconds: 198 }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'running', parents: ['t_def42'], pr: PR, title: '[build] Token-bucket middleware & Retry-After headers', created_at: T(440), started_at: T(435), elapsed_seconds: 290, active_duration_seconds: 245 }}),
+          c({{ id: 't_imp42b', phase: 'build', status: 'running', parents: ['t_des42'], title: '[build] Live quota badge component & unit tests', created_at: T(440), started_at: T(432), elapsed_seconds: 280, active_duration_seconds: 198 }}),
         ],
       }},
       {{
@@ -1507,14 +1507,14 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>PR #42 opened · unit tests green (head 9c4e1a2)</div>
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_verify · cross-model openai/gpt-5</div>
-            <div><strong>Information Barrier active:</strong><br/>• <code>verify-diff</code> inspects <code>spec.md</code> + <code>git diff</code> (blind to <code>holdout/</code>)<br/>• <code>verify-blackbox</code> runs the live server + <code>holdout/</code> (blind to <code>git diff</code>)</div>
+            <div><strong>Information Barrier active:</strong><br/>• <code>verify-code</code> inspects <code>spec.md</code> + <code>git diff</code> (blind to <code>holdout/</code>)<br/>• <code>verify-behavior</code> runs the live server + <code>holdout/</code> (blind to <code>git diff</code>)</div>
           </div></div>`,
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1400), started_at: T(1395), completed_at: T(1210), active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1200), started_at: T(1195), completed_at: T(950), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(940), started_at: T(935), completed_at: T(300), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-code', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 against spec.md', created_at: T(290), started_at: T(285), active_duration_seconds: 84 }}),
-          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Run holdout/ suite against live build', created_at: T(290), started_at: T(285), active_duration_seconds: 102 }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[build] Token-bucket middleware & UI quota badge', created_at: T(940), started_at: T(935), completed_at: T(300), active_duration_seconds: 512 }}),
+          c({{ id: 't_vd42', phase: 'verify-code', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:code] Review PR #42 against spec.md', created_at: T(290), started_at: T(285), active_duration_seconds: 84 }}),
+          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:behavior] Run holdout/ suite against live build', created_at: T(290), started_at: T(285), active_duration_seconds: 102 }}),
         ],
       }},
       {{
@@ -1525,36 +1525,36 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
-            <div class="hd-tool-chip"><span class="dot"></span>verify-diff · PASS (PR #42)</div>
-            <div class="hd-tool-chip"><span class="dot err"></span>verify-blackbox · REJECT (observable failure on concurrent burst)</div>
+            <div class="hd-tool-chip"><span class="dot"></span>verify-code · PASS (PR #42)</div>
+            <div class="hd-tool-chip"><span class="dot err"></span>verify-behavior · REJECT (observable failure on concurrent burst)</div>
             <div>Behavior Check caught a race condition under simultaneous requests: two burst calls both received <code>200 OK</code> when only 1 token remained, and <code>Retry-After</code> was <code>0</code>.</div>
-            <div style="color:var(--ui-text-secondary);">Dispatching bounded Fix Round 1 (reporting observable symptom only — never leaking <code>holdout/</code>).</div>
+            <div style="color:var(--ui-text-secondary);">Dispatching bounded Retry 1 (reporting observable symptom only — never leaking <code>holdout/</code>).</div>
           </div></div>`,
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1700), active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1500), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1200), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 against spec.md', created_at: T(600), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Run holdout/ suite against live build', created_at: T(600), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[build] Token-bucket middleware & UI quota badge', created_at: T(1200), active_duration_seconds: 512 }}),
+          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:code] Review PR #42 against spec.md', created_at: T(600), active_duration_seconds: 128 }}),
+          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:behavior] Run holdout/ suite against live build', created_at: T(600), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
         ],
       }},
       {{
         badge: 'STEP 6 / 8',
-        caption: 'Bounded Fix Round 1 fixes the atomic token debit on PR #42 and pushes a new HEAD',
+        caption: 'Bounded Retry 1 fixes the atomic token debit on PR #42 and pushes a new HEAD',
         pill: {{ dot: 'fc-dot-green', text: 'Factonio 1 run · 0 attn' }},
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
-            <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_implement · Fix Round 1 / 3 · PR #42</div>
+            <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_build · Retry 1 / 3 · PR #42</div>
             <div>Worker is patching token consumption with an atomic lock + regression test for concurrent burst requests and clamping <code>Retry-After &gt;= 1</code>.</div>
           </div></div>`,
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1900), active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1700), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1400), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 (round 1)', created_at: T(800), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 1)', created_at: T(800), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
-          c({{ id: 't_imp42fix', phase: 'build', status: 'running', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Retry 1: atomic debit & Retry-After clamp', created_at: T(300), started_at: T(295), active_duration_seconds: 145 }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[build] Token-bucket middleware & UI quota badge', created_at: T(1400), active_duration_seconds: 512 }}),
+          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:code] Review PR #42 (round 1)', created_at: T(800), active_duration_seconds: 128 }}),
+          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:behavior] Holdout acceptance (round 1)', created_at: T(800), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
+          c({{ id: 't_imp42fix', phase: 'build', status: 'running', runs: 2, parents: ['t_vb42'], pr: PR, title: '[build] Retry 1: atomic debit & Retry-After clamp', created_at: T(300), started_at: T(295), active_duration_seconds: 145 }}),
         ],
       }},
       {{
@@ -1564,7 +1564,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
-            <div class="hd-tool-chip"><span class="dot"></span>verify-diff PASS + verify-blackbox PASS (round 2 · head f8b30d9)</div>
+            <div class="hd-tool-chip"><span class="dot"></span>verify-code PASS + verify-behavior PASS (round 2 · head f8b30d9)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_change_gate → ready_to_merge: true (CI green, exact HEAD match)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_land_change → squash-merged acme/payments-api#42</div>
             <div><strong>Shipped!</strong> PR #42 passed CI, independent Code Check, and hidden Behavior Check on commit <code>f8b30d9</code> and was squash-merged to <code>main</code>.</div>
@@ -1572,12 +1572,12 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(2400), active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(2200), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1900), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 (round 1)', created_at: T(1300), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 1)', created_at: T(1300), active_duration_seconds: 214 }}),
-          c({{ id: 't_imp42fix', phase: 'build', status: 'done', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Retry 1: atomic debit & Retry-After clamp', created_at: T(800), active_duration_seconds: 192, summary: 'Serialized bucket debit + added concurrency test.' }}),
-          c({{ id: 't_vd42r2', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify-diff] Re-check PR #42 (head f8b30d9)', created_at: T(400), active_duration_seconds: 94, summary: 'Clean minimal diff; lock scope and headers match spec.md.' }}),
-          c({{ id: 't_vb42r2', phase: 'verify-behavior', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 2)', created_at: T(400), started_at: T(392), completed_at: T(206), elapsed_seconds: 186, active_duration_seconds: 186, summary: 'All 4 holdout checks pass, including 32-way concurrent burst.' }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[build] Token-bucket middleware & UI quota badge', created_at: T(1900), active_duration_seconds: 512 }}),
+          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:code] Review PR #42 (round 1)', created_at: T(1300), active_duration_seconds: 128 }}),
+          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:behavior] Holdout acceptance (round 1)', created_at: T(1300), active_duration_seconds: 214 }}),
+          c({{ id: 't_imp42fix', phase: 'build', status: 'done', runs: 2, parents: ['t_vb42'], pr: PR, title: '[build] Retry 1: atomic debit & Retry-After clamp', created_at: T(800), active_duration_seconds: 192, summary: 'Serialized bucket debit + added concurrency test.' }}),
+          c({{ id: 't_vd42r2', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify:code] Re-check PR #42 (head f8b30d9)', created_at: T(400), active_duration_seconds: 94, summary: 'Clean minimal diff; lock scope and headers match spec.md.' }}),
+          c({{ id: 't_vb42r2', phase: 'verify-behavior', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify:behavior] Holdout acceptance (round 2)', created_at: T(400), started_at: T(392), completed_at: T(206), elapsed_seconds: 186, active_duration_seconds: 186, summary: 'All 4 holdout checks pass, including 32-way concurrent burst.' }}),
         ],
       }},
       {{
@@ -1589,7 +1589,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
-            <div class="hd-tool-chip"><span class="dot"></span>verify-diff PASS + verify-blackbox PASS (round 2 · head f8b30d9)</div>
+            <div class="hd-tool-chip"><span class="dot"></span>verify-code PASS + verify-behavior PASS (round 2 · head f8b30d9)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_change_gate → ready_to_merge: true (CI green, exact HEAD match)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_land_change → squash-merged acme/payments-api#42</div>
             <div><strong>Shipped!</strong> Click any card in the Factonio sidebar to inspect its full phase history, verification verdict, active duration, and direct PR link.</div>
@@ -1624,9 +1624,12 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
 
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
 
+    const badgeOverride = new URLSearchParams(location.search).get('badge');
+
     function renderChatAndPill(step) {{
       const chat = document.getElementById('chat-area');
-      chat.innerHTML = step.chat + `<div class="hd-step-banner"><span>${{step.caption}}</span><span class="hd-step-badge">${{step.badge}}</span></div>`;
+      const badge = badgeOverride || step.badge;
+      chat.innerHTML = step.chat + `<div class="hd-step-banner"><span>${{step.caption}}</span><span class="hd-step-badge">${{badge}}</span></div>`;
       const pill = document.getElementById('pill-mount');
       pill.innerHTML = `<button type="button" class="fc-pill"><span class="fc-dot ${{step.pill.dot}}"></span><span>${{step.pill.text}}</span></button>`;
     }}
@@ -2221,6 +2224,29 @@ def _start_capture_server() -> tuple[socketserver.TCPServer, str]:
     return httpd, f"http://127.0.0.1:{port}"
 
 
+# Marketplace gallery stills exported alongside demo-workflow.gif (Hermes catalog caps screenshots at 6).
+WORKFLOW_STILLS: tuple[tuple[int, str, str], ...] = (
+    (1, "workflow-1-define-design.png", "STEP 1 / 6"),
+    (2, "workflow-2-parallel-build.png", "STEP 2 / 6"),
+    (3, "workflow-3-isolated-verify.png", "STEP 3 / 6"),
+    (4, "workflow-4-behavior-catch.png", "STEP 4 / 6"),
+    (5, "workflow-5-bounded-retry.png", "STEP 5 / 6"),
+    (7, "workflow-6-merged-drawer.png", "STEP 6 / 6"),
+)
+
+
+def _capture_workflow_stills(chrome: str, base: str, out_dir: Path, size: tuple[int, int]) -> None:
+    """Render the 6 Marketplace workflow stills with STEP 1..6 / 6 badges into `out_dir`."""
+    from urllib.parse import urlencode
+
+    width, height = size
+    for step_idx, filename, badge in WORKFLOW_STILLS:
+        dest = out_dir / filename
+        query = urlencode({"step": step_idx, "badge": badge})
+        capture_url(chrome, f"{base}/__harness/workflow-demo.html?{query}", dest, width, height, scale=2)
+        print(f"Wrote {dest} ({dest.stat().st_size} bytes)")
+
+
 def _capture_gifs(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> None:
     demos: tuple[tuple[str, str, tuple[int, int], list[float], tuple[int, ...]], ...] = (
         ("workflow", "workflow-demo.html", (960, 760), [2.2, 2.0, 2.0, 2.2, 3.0, 2.0, 2.5, 3.2], (0, 4, 7)),
@@ -2233,6 +2259,8 @@ def _capture_gifs(chrome: str, base: str, out_dir: Path, targets: list[str], qa_
                 chrome, base, tmp_path, out_dir, qa_dir,
                 name=name, page=page, size=size, durations=durations, keyframes=keyframes,
             )
+            if name == "workflow":
+                _capture_workflow_stills(chrome, base, out_dir, size)
 
 
 def capture_all(out_dir: Path) -> None:
