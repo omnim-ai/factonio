@@ -7,7 +7,7 @@ import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
 import {
   Hooks, byAttr, env, expand, expandDisclosures, find, findAll, fire, get, hasCls, isCardNode, keydown, makeEvent, mountArea, mountPage,
-  mountPane, must, normText, patchHost, registerPlugin, revealCard, text, tick,
+  mountPane, must, normText, patchHost, registerPlugin, revealCard, selectStage, text, tick,
 } from './harness'
 import { formatDecisionCountMeta } from '../pure/decisions'
 import { hasCustomModelSource, panelMemberVendorPill, resolvePageTab, statusPillSummary } from '../pure/formatters'
@@ -793,7 +793,8 @@ describe('tri-state inconclusive verdicts', () => {
     const counts = { running: 0, blocked: 0, triage: 0, ready: 0, done: 3, todo: 0, review: 0, rejected: 0, inconclusive: 1, attention: 1, total: 3 }
     env.queryData = { cards: ok({ cards, counts }) }
     const m = mountPane({ focused: 'sess_demo' })
-    let tree = expandDisclosures(m, m.render(), { cards: true })
+    // Nothing auto-opens: click the Behavior stage open to show the inconclusive card.
+    let tree = selectStage(m, expandDisclosures(m, m.render(), { cards: true }), 0, 'behavior')
     const sections = findAll(tree, n => n.type === 'section')
     expect(sections).toHaveLength(1)
     expect(findAll(must(sections[0]).node, isCardNode).map(h => h.node.props['data-id'])).toContain('t_tri_b')

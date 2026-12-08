@@ -1,4 +1,4 @@
-// Sidebar Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
+// Sidebar Signal Spine (DESIGN.md sidebar addendum): stage tones, Git icon
 // kind / tone, retry chip, lane glyphs, the shared framing strip and panel-quote dedup.
 import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamMode, WorkstreamPanel, WorkstreamSummary, WorkstreamsSummaryCounts, WorkstreamsSummaryPayload, WorkstreamUnits } from '../types/domain'
 import { arrayOr, barrierStr, canonicalField, canonicalWorkstreamRow, fieldOf, isPlainRecord, needsCanonicalWorkstream } from './barrier'
@@ -58,27 +58,6 @@ export const stageOfPhase = (phase: unknown): UnitStage | null => own(PHASE_STAG
 export const cardsOfStage = (cards: readonly Card[], stage: UnitStage): Card[] => cards.filter(c => stageOfPhase(c?.phase) === stage)
 
 export const isUnitStage = (v: unknown): v is UnitStage => typeof v === 'string' && (UNIT_STAGES as readonly string[]).includes(v)
-
-// The stage whose detail strip opens by itself: the first current-round card that needs the user,
-// then blocked Mechanical Verification, then a blocked or unreachable Merge Gate, then a branch ready to publish.
-// Running and passing units stay calm.
-export function defaultUnitStage(urgentPhases: unknown, checksStatus: unknown, publishReady: unknown, gateUrgent: unknown = false): UnitStage | '' {
-  for (const phase of arrayOr(urgentPhases)) {
-    const stage = stageOfPhase(phase)
-    if (stage) return stage
-  }
-  if (checksStatus === 'fail') return 'checks'
-  return publishReady === true || gateUrgent === true ? 'gate' : ''
-}
-
-const URGENT_FLOW = new Set(['attention', 'needs_input'])
-
-/** Phases whose spine node is rejected / blocked or waits for the user, in spine order. */
-export function flowUrgentPhases(flow: Pick<UnitFlow, 'impl' | 'diff' | 'bb'> | null | undefined): string[] {
-  if (!flow) return []
-  const nodes: Array<[string, unknown]> = [['build', flow.impl], ['verify-code', flow.diff], ['verify-behavior', flow.bb]]
-  return nodes.filter(([, state]) => typeof state === 'string' && URGENT_FLOW.has(state)).map(([phase]) => phase)
-}
 
 /** Semantic Git glyph: merged PR, open PR, or a local / pre-PR branch. */
 export type GitKind = 'merge' | 'pr' | 'branch'

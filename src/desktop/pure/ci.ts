@@ -348,6 +348,3 @@ function snapshotMeta(snap: ChangeGateSnapshot | null) {
 
 /** Whether a workstream meta predates `change_gates` (an older backend): only then may a receipt stand in. */
 export const isLegacyGateMeta = (meta: unknown): boolean => !(isPlainRecord(meta) && Object.hasOwn(meta, 'change_gates'))
-
-/** The Merge Gate drives the Unit: blocked or unreachable gates auto-open the gate stage. */
-export const isGateUrgent = (g: UnitMergeGate | null | undefined): boolean => !!g && (g.unreachable || g.tone === 'bad')

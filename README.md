@@ -49,7 +49,7 @@ A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio sidebar tab beside Files showing delivery Units on a signal spine, a needs-input card and a Ready to publish Unit](docs/images/sidebar.png) | ![Settings Plugins Factonio page showing the Verification Panel status, Phase Models and Agent settings](docs/images/settings.png) |
+| ![Factonio sidebar tab beside Files showing delivery Units on a signal spine, a Unit waiting on a reply, and folded blocked and rejected Units with one-line attention summaries](docs/images/sidebar.png) | ![Settings Plugins Factonio page showing the Verification Panel status, Phase Models and Agent settings](docs/images/settings.png) |
 
 ## Quick start
 
