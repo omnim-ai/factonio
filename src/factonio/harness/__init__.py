@@ -103,6 +103,7 @@ from .check import (
 )
 from .mechanical_checks import (
     MECHANICAL_CHECKS_MAX_ENTRIES as MECHANICAL_CHECKS_MAX_ENTRIES,
+    remove_temp_dir as remove_temp_dir,
     resolve_holdout_scope as resolve_holdout_scope,
     run_mechanical_checks as run_mechanical_checks,
 )
@@ -141,6 +142,11 @@ from .dep_snapshot import (
     setup_with_dep_cache as setup_with_dep_cache,
 )
 from .runtime import (
+    CACHE_SLOTS as CACHE_SLOTS,
+    INUSE_LOCK as INUSE_LOCK,
+    cache_root_path as cache_root_path,
+    effective_stack_metadata as effective_stack_metadata,
+    fchmod_nofollow as fchmod_nofollow,
     SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
     minimal_subprocess_env as minimal_subprocess_env,
     run_git as run_git,
@@ -192,6 +198,12 @@ _visual_hook_loosening = _loosening.visual_hook_loosening
 _walk_files = _runtime.walk_files
 
 __all__ = [
+    "CACHE_SLOTS",
+    "INUSE_LOCK",
+    "cache_root_path",
+    "effective_stack_metadata",
+    "fchmod_nofollow",
+    "remove_temp_dir",
     "CODE_HEALTH_META_KEYS",
     "DEFAULT_HOOK_TIMEOUT",
     "DEFAULT_SETUP_TIMEOUT",

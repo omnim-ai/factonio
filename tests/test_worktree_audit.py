@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
+import itertools
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -1203,6 +1206,645 @@ class TestWorktreesCli(unittest.TestCase):
 
             code, out, _ = run()
             self.assertIn("worktrees", out)
+
+
+def _strip_fixture(home: Path) -> dict[str, Path]:
+    """Registered-style main checkout plus ``idle``, ``locked`` and ``card`` linked worktrees, each holding a
+    regenerable ``node_modules/`` and ``__pycache__/``, non-regenerable ignored ``.env`` data, an untracked file, a
+    tracked edit and an ignored ``build`` symlink to outside data."""
+    main = home / "repo"
+    main.mkdir()
+    _git(main, "init", "-q", "-b", "main")
+    _commit(main, "README.md", "hello")
+    _exclude(main, "node_modules/", "__pycache__/", ".env", "build")
+    outside = home / "outside"
+    _write_tree(outside, {"keep.txt": 7})
+    paths = {"main": main, "outside": outside}
+    for name in ("idle", "locked", "card"):
+        path = home / "wt" / name
+        _git(main, "worktree", "add", "-q", "-b", f"feat-{name}", str(path), "main")
+        paths[name] = path
+    _git(main, "worktree", "lock", str(paths["locked"]))
+    for path in (main, paths["idle"], paths["locked"], paths["card"]):
+        _write_tree(path, {"node_modules/pkg/index.js": 300, "__pycache__/m.pyc": 200, ".env": 5, "notes.txt": 3})
+        (path / "README.md").write_text("edited", encoding="utf-8")
+        (path / "build").symlink_to(outside, target_is_directory=True)
+    return paths
+
+
+@contextlib.contextmanager
+def _before_removal(swap: Callable[[], None]) -> Iterator[None]:
+    """Run ``swap`` between `_strip_entry`'s scan and its `_remove_unchanged` (a racing writer)."""
+    from factonio.repos import worktrees
+
+    real = worktrees._remove_unchanged
+
+    def racing(*args: Any) -> None:
+        swap()
+        real(*args)
+
+    with mock.patch.object(worktrees, "_remove_unchanged", side_effect=racing):
+        yield
+
+
+def _write_tree(root: Path, files: dict[str, int]) -> None:
+    for rel, size in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(b"x" * size)
+
+
+class TestLogicalSizeAudit(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, GIT_ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_local_and_regenerable_bytes_never_follow_symlinks_and_count_a_hardlinked_inode_once(self):
+        from factonio.repos.worktrees import SizeReport, _dir_size_bytes
+
+        with isolated_hermes_home() as home:
+            top, outside = home / "top", home / "outside"
+            _write_tree(top, {"a.txt": 100, "node_modules/x/y.js": 200, "gen-out/z": 400, "src/gen-out/w": 30})
+            _write_tree(outside, {"big": 10_000})
+            os.link(top / "a.txt", top / "a-link.txt")
+            os.link(top / "node_modules/x/y.js", top / "node_modules/x/y-link.js")
+            (top / "ext").symlink_to(outside, target_is_directory=True)
+            link = os.lstat(top / "ext").st_size
+            self.assertEqual(_dir_size_bytes(top), SizeReport(100 + link + 400 + 30, 200, True))
+            self.assertEqual(_dir_size_bytes(top, ["gen-out"]), SizeReport(100 + link, 200 + 400 + 30, True))
+            self.assertEqual(_dir_size_bytes(top, ["src/gen-out"]), SizeReport(100 + link + 400, 200 + 30, True))
+            self.assertEqual(_dir_size_bytes(top / "ext"), SizeReport(0, 0, False), "a symlinked root is never walked")
+
+    def test_only_a_full_head_sha_reaches_the_manifest_lookup(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            _write_tree(home / "wt", {"a": 1})
+            with mock.patch.object(worktrees, "_manifest_regenerable_dirs", return_value=[]) as lookup:
+                for head in ("HEAD", "--output=/x", "a" * 39, None):
+                    self.assertTrue(worktrees._size_fields(home / "wt", home, head)["size_exact"])
+                lookup.assert_not_called()
+                worktrees._size_fields(home / "wt", home, "A" * 40)
+                lookup.assert_called_once_with(home, "a" * 40)
+
+    def test_entry_and_time_caps_return_lower_bounds(self):
+        from factonio.repos.worktrees import logical_size
+
+        with isolated_hermes_home() as home:
+            _write_tree(home / "top", {f"f{i}": 10 for i in range(5)})
+            full = logical_size(home / "top")
+            self.assertEqual((full.local, full.exact), (50, True))
+            capped = logical_size(home / "top", max_entries=2)
+            self.assertEqual((capped.local, capped.exact), (20, False))
+            ticks = iter([0.0, 0.0, 0.0, 5.0])  # start, top directory, f0, f1
+            timed = logical_size(home / "top", max_seconds=3.0, clock=lambda: next(ticks))
+            self.assertEqual((timed.local, timed.exact), (10, False))
+            for name in ("a", "b", "c"):
+                (home / "empty" / name).mkdir(parents=True)
+            late = itertools.chain([0.0] * 5, itertools.repeat(5.0))  # start, top, a, b, c: then past the deadline
+            self.assertEqual(logical_size(home / "empty", max_seconds=3.0, clock=lambda: next(late)),
+                             (0, 0, False), "the deadline also stops a walk of empty directories")
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
+    def test_an_unreadable_directory_or_entry_makes_the_size_a_lower_bound(self):
+        from factonio import repos
+        from factonio.repos import worktrees
+        from factonio.repos.worktrees import logical_size
+
+        with isolated_hermes_home() as home:
+            _write_tree(home / "top", {"a.txt": 100, "locked/b": 50})
+            (home / "top" / "locked").chmod(0o000)
+            try:
+                self.assertEqual(logical_size(home / "top"), worktrees.SizeReport(100, 0, False))
+            finally:
+                (home / "top" / "locked").chmod(0o700)
+            self.assertEqual(logical_size(home / "top"), worktrees.SizeReport(150, 0, True))
+
+            real_scandir = os.scandir
+
+            class _Unstatable:
+                def __init__(self, entry: os.DirEntry[str]) -> None:
+                    self.name, self.path, self._entry = entry.name, entry.path, entry
+
+                def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                    if self.name == "a.txt":
+                        raise PermissionError(13, "denied")
+                    return self._entry.stat(follow_symlinks=follow_symlinks)
+
+            @contextlib.contextmanager
+            def scandir(path: str) -> Iterator[list[_Unstatable]]:
+                with real_scandir(path) as it:
+                    yield [_Unstatable(e) for e in it]
+
+            with mock.patch.object(worktrees.os, "scandir", scandir):
+                self.assertEqual(logical_size(home / "top"), worktrees.SizeReport(50, 0, False))
+
+            paths = _strip_fixture(home)
+            hidden = paths["idle"] / "node_modules" / "pkg"
+            hidden.chmod(0o000)
+            try:
+                res = repos.audit_worktrees(str(paths["main"]), check_pr=False)
+                code, out, _ = _cli()("worktrees", str(paths["main"]))
+            finally:
+                hidden.chmod(0o700)
+            idle = next(w for w in res["worktrees"] if w["path"] == str(paths["idle"]))
+            self.assertEqual((idle["size_exact"], res["summary"]["size_exact"]), (False, False))
+            self.assertEqual(code, 0)
+            self.assertIn(">=", out)
+
+    def test_audit_json_and_text_report_logical_sizes(self):
+        from factonio import repos
+        from factonio.repos import worktrees
+        from factonio.repos.worktrees import SizeReport
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            (paths["main"] / ".factonio").mkdir()
+            (paths["main"] / ".factonio" / "harness.json").write_text(
+                json.dumps({"schema_version": 3, "regenerable_dirs": ["notes-out"]}), encoding="utf-8")
+            _git(paths["main"], "add", "-A", ".factonio")
+            _git(paths["main"], "commit", "-qm", "harness")
+            _git(paths["idle"], "merge", "-q", "--ff-only", "main")
+            _write_tree(paths["idle"], {"notes-out/n": 70})
+            res = repos.audit_worktrees(str(paths["main"]), check_pr=False)
+            idle = next(w for w in res["worktrees"] if w["path"] == str(paths["idle"]))
+            self.assertEqual(idle["regenerable_bytes"], 300 + 200 + 70)
+            self.assertEqual(idle["size_bytes"], idle["local_bytes"] + idle["regenerable_bytes"])
+            self.assertEqual((idle["size_exact"], idle["size_basis"]), (True, "logical"))
+            self.assertGreater(idle["local_bytes"], 0)
+            self.assertEqual(res["summary"]["size_basis"], "logical")
+            self.assertTrue(res["summary"]["size_exact"])
+
+            with mock.patch.object(worktrees, "_dir_size_bytes", return_value=SizeReport(2048, 1024, False)):
+                code, out, _ = _cli()("worktrees", str(paths["main"]))
+            self.assertIn(">=3.0 KiB", out)
+            self.assertIn("logical", out)
+            from factonio.entrypoints import commands
+
+            removed = {"path": "/wt", "size_human": "1.0 KiB", "method": "git", "size_exact": False}
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                commands._print_prune({"removed": [removed, {**removed, "size_exact": True}], "held": [],
+                                       "errors": [], "reclaimed_human": "2.0 KiB", "reclaimed_exact": False})
+                commands._print_audit({"repos": [], "summary": {
+                    "count": 1, "by_bucket": {"safe": 1}, "total_human": "1.0 KiB", "size_exact": False,
+                    "safe_human": "1.0 KiB", "safe_exact": False}})
+            self.assertEqual([line for line in printed.getvalue().splitlines() if "1.0 KiB" in line or "2.0" in line], [
+                "Removed /wt (>=1.0 KiB, git)", "Removed /wt (1.0 KiB, git)",
+                "Reclaimed >=2.0 KiB from 2 worktree(s); held 0.", "1 worktrees, >=1.0 KiB total; safe=1",
+                "Reclaimable with --prune-safe: >=1.0 KiB"])
+            self.assertIn("hardlinks may share physical extents", out)
+
+
+class TestStripRegenerable(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, GIT_ENV)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _strip(self, paths: dict[str, Path], **kw: Any) -> dict[str, Any]:
+        from factonio import repos
+
+        return repos.strip_regenerable_worktrees(str(paths["main"]), **kw)
+
+    def _seed_card(self, home: Path, workspace: Path) -> None:
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing(db_path=home / "kanban.db") as conn:
+            conn.execute("INSERT INTO tasks (id, title, assignee, status, workspace_path, created_at)"
+                         " VALUES ('t_live', 't', 'factonio', 'running', ?, 0)", (str(workspace),))
+            conn.commit()
+
+    def _untouched(self, path: Path, regenerable: bool = True) -> None:
+        for rel in (".env", "notes.txt", "build/keep.txt", *(("node_modules/pkg/index.js", "__pycache__/m.pyc")
+                                                            if regenerable else ())):
+            self.assertTrue((path / rel).exists(), path / rel)
+        self.assertEqual((path / "README.md").read_text(encoding="utf-8"), "edited")
+        self.assertTrue((path / "build").is_symlink())
+
+    def test_dry_run_then_strip_only_idle_linked_worktrees(self):
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            self._seed_card(home, paths["card"])
+            dry = self._strip(paths, dry_run=True)
+            self.assertTrue(dry["ok"], dry)
+            self.assertEqual(sorted((Path(s["path"]).name, s["entry"], s["bytes"]) for s in dry["stripped"]),
+                             [("idle", "__pycache__/", 200), ("idle", "node_modules/", 300)])
+            self.assertEqual(sorted((Path(s["path"]).name, s["reason"]) for s in dry["skipped"]),
+                             [("card", "active card t_live"), ("locked", "locked (git worktree lock)")])
+            self.assertEqual(dry["reclaimed_bytes"], 500)
+            self._untouched(paths["idle"])
+
+            res = self._strip(paths)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["reclaimed_bytes"], 500)
+            self.assertFalse((paths["idle"] / "node_modules").exists())
+            self.assertFalse((paths["idle"] / "__pycache__").exists())
+            self._untouched(paths["idle"], regenerable=False)
+            for name in ("main", "locked", "card"):
+                self._untouched(paths[name])
+            self.assertTrue((paths["outside"] / "keep.txt").is_file())
+
+    def test_unsafe_rmtree_and_an_unreadable_board_fail_closed(self):
+        import shutil as shutil_mod
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            with mock.patch.object(shutil_mod.rmtree, "avoids_symlink_attacks", False):
+                with self.assertRaisesRegex(ValueError, "symlink attacks"):
+                    self._strip(paths)
+            (home / "kanban.db").mkdir()  # a board that cannot be read
+            res = self._strip(paths, kanban_db_path=home / "kanban.db")
+            self.assertFalse(res["ok"])
+            self.assertIn("idle", {Path(s["path"]).name for s in res["skipped"]})
+            self._untouched(paths["idle"])
+
+    def test_a_symlink_on_the_path_or_a_swapped_target_is_refused(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            (wt / "real").mkdir()
+            _write_tree(wt / "real", {"node_modules/q.js": 9})
+            (wt / "via").symlink_to(wt / "real", target_is_directory=True)
+            size, error = worktrees._strip_entry(wt, "via/node_modules/", False)
+            self.assertEqual(size, 0)
+            self.assertIn("refused", error or "")
+            self.assertTrue((wt / "real" / "node_modules" / "q.js").is_file())
+
+            def swap() -> None:  # the directory is replaced between the scan and the removal
+                (wt / "node_modules").rename(wt / "moved")
+                (wt / "node_modules").mkdir()
+                (wt / "node_modules" / "new.js").write_text("new", encoding="utf-8")
+
+            with _before_removal(swap):
+                size, error = worktrees._strip_entry(wt, "node_modules/", False)
+            self.assertEqual(size, 0)
+            self.assertIn("changed since it was scanned", error or "")
+            self.assertTrue((wt / "node_modules" / "new.js").is_file())
+            os.mkfifo(wt / "__pycache__" / "p.pyc")
+            self.assertIn("refused", worktrees._strip_entry(wt, "__pycache__/p.pyc", False)[1] or "")
+            self.assertEqual(worktrees._strip_entry(wt, "__pycache__/m.pyc", False), (200, None))
+            self.assertFalse((wt / "__pycache__" / "m.pyc").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
+    def test_a_swapped_ancestor_or_leaf_never_has_its_permissions_changed(self):
+        with isolated_hermes_home() as home:
+            wt = _strip_fixture(home)["idle"]
+            _write_tree(wt / "pkg", {"node_modules/a.js": 4})
+            victim = home / "victim"
+            _write_tree(victim, {"node_modules/sub/f": 1, "inner/f": 1})
+            read_only = [victim / "node_modules" / "sub", victim / "node_modules", victim / "inner", victim]
+            for path in read_only:
+                path.chmod(0o500)
+            try:
+                self._race_ancestor_and_leaf(wt, victim)
+            finally:
+                for path in [*reversed(read_only), wt / "node_modules"]:
+                    with contextlib.suppress(FileNotFoundError):
+                        path.chmod(0o700)
+
+    def _race_ancestor_and_leaf(self, wt: Path, victim: Path) -> None:
+        from factonio.repos import worktrees
+
+        def swap_ancestor() -> None:  # Probe 1A: pkg/ becomes a symlink to a read-only outside tree
+            (wt / "pkg").rename(wt / "pkg-moved")
+            (wt / "pkg").symlink_to(victim, target_is_directory=True)
+
+        def swap_leaf() -> None:  # Probe 1B: node_modules/ is replaced by a read-only victim directory
+            (wt / "node_modules").rename(wt / "nm-moved")
+            for path in (victim, victim / "inner"):
+                path.chmod(0o700)
+            (victim / "inner").rename(wt / "node_modules")
+            for path in (victim, wt / "node_modules"):
+                path.chmod(0o500)
+
+        for rel, swap, error in (("pkg/node_modules/", swap_ancestor, "refused"),
+                                 ("node_modules/", swap_leaf, "changed since it was scanned")):
+            with _before_removal(swap):
+                self.assertIn(error, worktrees._strip_entry(wt, rel, False)[1] or "")
+        for path in (victim, victim / "node_modules", victim / "node_modules" / "sub", wt / "node_modules"):
+            self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o500, path)
+        self.assertTrue((victim / "node_modules" / "sub" / "f").is_file())
+        self.assertTrue((wt / "node_modules" / "f").is_file())
+
+    def test_a_target_replaced_while_its_descendants_are_prepared_is_refused_and_kept(self):
+        from factonio import repos
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            self._seed_card(home, paths["card"])  # only `idle` is stripped
+            wt = paths["idle"]
+            real = worktrees._owner_rwx
+
+            def swap_during_walk(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
+                real(parent_fd, name, ident)
+                if name == "pkg":  # a child of node_modules/: the root is replaced by a tree holding tracked data
+                    (wt / "node_modules").rename(wt / "nm-moved")
+                    _write_tree(wt / "node_modules", {"keep/tracked.js": 11})
+                    _git(wt, "add", "-f", "node_modules/keep/tracked.js")
+
+            with mock.patch.object(worktrees, "_owner_rwx", side_effect=swap_during_walk):
+                res = repos.strip_regenerable_worktrees(str(paths["main"]))
+            self.assertFalse(res["ok"], res)
+            self.assertEqual([(Path(e["path"]).name, e["entry"], e["error"]) for e in res["errors"]],
+                             [("idle", "node_modules/", "refused: it changed since it was scanned")])
+            self.assertNotIn("node_modules/", {s["entry"] for s in res["stripped"]})
+            self.assertEqual((wt / "node_modules" / "keep" / "tracked.js").read_bytes(), b"x" * 11)
+            self.assertEqual(_git(wt, "ls-files", "node_modules").split(), ["node_modules/keep/tracked.js"])
+            self.assertTrue((wt / "nm-moved" / "pkg" / "index.js").is_file())
+
+    def test_a_failed_listing_leaves_no_descriptor_open(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            _write_tree(home / "top", {"a/b/c": 1})
+            st = os.lstat(home / "top" / "a")
+            parent = os.open(home / "top", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                before = len(os.listdir("/dev/fd"))
+                real_listdir = os.listdir
+                calls = iter([real_listdir, mock.Mock(side_effect=OSError(errno.EMFILE, "too many"))])
+                with mock.patch.object(worktrees.os, "listdir", side_effect=lambda fd: next(calls)(fd)):
+                    with self.assertRaises(OSError):
+                        worktrees._inspected_size(parent, "a", (st.st_dev, st.st_ino))
+                self.assertEqual(len(os.listdir("/dev/fd")), before)
+            finally:
+                os.close(parent)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
+    def test_read_only_trees_are_stripped_unreadable_ones_kept_and_symlink_targets_untouched(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt, outside = paths["idle"], paths["outside"]
+            _write_tree(wt / "node_modules", {"ro/deep/x.js": 5, "none/y.js": 6})
+            (wt / "node_modules" / "ro" / "out").symlink_to(outside, target_is_directory=True)
+            outside.chmod(0o500)
+            try:
+                for rel, mode in (("ro/deep", 0o500), ("ro", 0o500), ("none", 0o000)):
+                    (wt / "node_modules" / rel).chmod(mode)
+                for dry_run in (True, False):  # an unreadable directory cannot be inspected: kept
+                    self.assertIn("Permission denied", worktrees._strip_entry(wt, "node_modules/", dry_run)[1] or "")
+                self.assertTrue((wt / "node_modules" / "ro" / "deep" / "x.js").is_file())
+                (wt / "node_modules" / "none").chmod(0o700)
+                self.assertEqual(worktrees._strip_entry(wt, "node_modules/", False), (300 + 5 + 6 + len(str(outside)),
+                                                                                       None))
+                self.assertFalse((wt / "node_modules").exists())
+                self.assertEqual(stat.S_IMODE(os.lstat(outside).st_mode), 0o500)
+                self.assertTrue((outside / "keep.txt").is_file())
+            finally:
+                outside.chmod(0o700)
+
+    def test_an_ignored_directory_holding_a_nested_repository_is_never_stripped(self):
+        from factonio import repos
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            _git(wt / "node_modules" / "pkg", "init", "-q")
+            (wt / "__pycache__" / "sub").mkdir()
+            (wt / "__pycache__" / "sub" / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+            for dry_run in (True, False):
+                res = repos.strip_regenerable_worktrees(str(paths["main"]), dry_run=dry_run)
+                errors = {(Path(e["path"]).name, e["entry"]): e["error"] for e in res["errors"]}
+                self.assertEqual(errors, {("idle", "node_modules/"): "refused: it holds a nested .git repository",
+                                          ("idle", "__pycache__/"): "refused: it holds a nested .git repository"})
+            self.assertTrue((wt / "node_modules" / "pkg" / ".git" / "HEAD").is_file())
+            self.assertTrue((wt / "__pycache__" / "sub" / ".git").is_file())
+            with mock.patch.object(worktrees, "_inspected_size", return_value=1):  # created after the inspection
+                self.assertIn("nested .git", worktrees._strip_entry(wt, "node_modules/", False)[1] or "")
+            self.assertTrue((wt / "node_modules" / "pkg" / ".git" / "HEAD").is_file())
+
+    def _assert_stale_skipped(self, paths: dict[str, Path], name: str) -> None:
+        for dry_run in (True, False):
+            res = self._strip(paths, dry_run=dry_run)
+            self.assertNotIn(name, {Path(s["path"]).name for s in res["stripped"]})
+            self.assertIn((name, "not a live linked worktree of this checkout"),
+                          [(Path(s["path"]).name, s["reason"]) for s in res["skipped"]])
+
+    def test_a_prunable_path_inside_main_is_never_stripped(self):
+        """git status in a ``.git``-less path walks up to ``main`` and would name ``main``'s ignored entries."""
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            main, sub = paths["main"], paths["main"] / "subwt"
+            _git(main, "worktree", "add", "-q", "-b", "feat-sub", str(sub), "main")
+            shutil.rmtree(sub)  # prunable: its .git file is gone
+            _write_tree(sub, {"node_modules/tracked.txt": 4})
+            _git(main, "add", "-f", "subwt/node_modules/tracked.txt")
+            _git(main, "commit", "-q", "-m", "track")
+            self._assert_stale_skipped(paths, "subwt")
+            self.assertTrue((sub / "node_modules" / "tracked.txt").is_file())
+            self.assertEqual(_git(main, "status", "--porcelain", "--", "subwt"), "")
+
+    def test_a_stale_path_replaced_by_a_standalone_repository_is_never_stripped(self):
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            shutil.rmtree(paths["idle"])
+            paths["idle"].mkdir()
+            _git(paths["idle"], "init", "-q")
+            _exclude(paths["idle"], "node_modules/")
+            _write_tree(paths["idle"], {"node_modules/pkg/index.js": 300})
+            card = paths["card"]  # a symlinked .git marker, even to the genuine gitdir file, is not trusted
+            (card / ".git").rename(card / "gitfile")
+            (card / ".git").symlink_to(card / "gitfile")
+            self._assert_stale_skipped(paths, "idle")
+            self._assert_stale_skipped(paths, "card")
+            for path in (paths["idle"], card):
+                self.assertTrue((path / "node_modules" / "pkg" / "index.js").is_file())
+
+    def test_a_cr_in_an_ignored_name_never_aliases_a_tracked_lf_name(self):
+        """``git status -z`` read in text mode turns ``foo\\r.pyc`` into the tracked ``foo\\n.pyc``."""
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            _exclude(paths["main"], "*.pyc")
+            tracked = {"foo\n.pyc": 4, "dir\n/node_modules/tracked.txt": 5}
+            _write_tree(wt, {**tracked, "foo\r.pyc": 6, "dir\r/node_modules/junk.js": 7})
+            _git(wt, "add", "-f", "--", *tracked)
+            _git(wt, "commit", "-q", "-m", "track lf names")
+            for dry_run in (True, False):
+                res = self._strip(paths, dry_run=dry_run)
+                self.assertTrue(res["ok"], res)
+                entries = {s["entry"] for s in res["stripped"] if s["path"] == str(wt)}
+                self.assertLessEqual({"foo\r.pyc", "dir\r/node_modules/"}, entries)
+                self.assertFalse(entries & {"foo\n.pyc", "dir\n/node_modules/"})
+                for rel in tracked:
+                    self.assertTrue((wt / rel).is_file(), rel)
+            self.assertFalse((wt / "foo\r.pyc").exists())
+            self.assertFalse((wt / "dir\r" / "node_modules").exists())
+            self.assertEqual(_git(wt, "status", "--porcelain", "--", "foo\n.pyc", "dir\n"), "")
+
+    def test_a_git_status_timeout_fails_closed_and_never_aborts_the_strip(self):
+        from factonio import repos
+
+        real_run = subprocess.run
+
+        def slow_status(argv: list[str], **kw: Any) -> Any:
+            if "status" in argv and kw.get("cwd") == str(paths["idle"]):
+                raise subprocess.TimeoutExpired(argv, 30)
+            return real_run(argv, **kw)
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            with mock.patch.object(subprocess, "run", side_effect=slow_status):
+                self.assertEqual(repos._dirty_inventory(paths["idle"])["dirty"], "wip:?")
+                res = self._strip(paths)
+            self.assertIn(("idle", "git status failed"), [(Path(s["path"]).name, s["reason"]) for s in res["skipped"]])
+            self.assertIn("card", {Path(s["path"]).name for s in res["stripped"]})
+            self._untouched(paths["idle"])
+
+    def test_an_ignored_directory_holding_a_bare_repository_is_never_stripped(self):
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            _git(wt, "init", "-q", "--bare", str(wt / "node_modules" / "history.git"))
+            for dry_run in (True, False):
+                res = self._strip(paths, dry_run=dry_run)
+                errors = {e["entry"]: e["error"] for e in res["errors"] if e["path"] == str(wt)}
+                self.assertEqual(errors, {"node_modules/": "refused: it holds a nested bare Git repository"})
+            self.assertTrue((wt / "node_modules" / "history.git" / "HEAD").is_file())
+            self.assertTrue((wt / "node_modules" / "pkg" / "index.js").is_file())
+
+    def test_an_entry_or_descendant_on_another_filesystem_is_never_stripped(self):
+        from factonio.repos import worktrees
+
+        real_lstat = os.lstat
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            _write_tree(wt, {"node_modules/mnt/data.bin": 8})
+            for mounted in ("mnt", "node_modules"):
+
+                def lstat(path: Any, *args: Any, _mounted: str = mounted, **kw: Any) -> os.stat_result:
+                    st = real_lstat(path, *args, **kw)
+                    if path != _mounted:
+                        return st
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1, st.st_nlink, st.st_uid, st.st_gid,
+                                           st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+
+                with self.subTest(mounted=mounted), mock.patch.object(worktrees.os, "lstat", side_effect=lstat):
+                    for dry_run in (True, False):
+                        self.assertEqual(worktrees._strip_entry(wt, "node_modules/", dry_run),
+                                         (0, "refused: it crosses a filesystem mount boundary"))
+                    self.assertTrue((wt / "node_modules" / "mnt" / "data.bin").is_file())
+                    self.assertTrue((wt / "node_modules" / "pkg" / "index.js").is_file())
+
+    def test_an_entry_below_a_mounted_ancestor_directory_is_never_stripped(self):
+        from factonio.repos import worktrees
+
+        real_lstat, real_fstat = os.lstat, os.fstat
+        with isolated_hermes_home() as home:
+            wt = _strip_fixture(home)["idle"]
+            _write_tree(wt / "mnt", {"node_modules/pkg.js": 4, "a.pyc": 3})
+            mounted = {real_lstat(p).st_ino for p in (wt / "mnt", *(wt / "mnt").rglob("*"))}
+
+            def shifted(st: os.stat_result) -> os.stat_result:  # `mnt/` and all below it on another device
+                if st.st_ino not in mounted:
+                    return st
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1, st.st_nlink, st.st_uid, st.st_gid,
+                                       st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+
+            with mock.patch.object(worktrees.os, "lstat", side_effect=lambda *a, **kw: shifted(real_lstat(*a, **kw))), \
+                    mock.patch.object(worktrees.os, "fstat", side_effect=lambda fd: shifted(real_fstat(fd))):
+                for rel in ("mnt/node_modules/", "mnt/a.pyc"):
+                    for dry_run in (True, False):
+                        self.assertEqual(worktrees._strip_entry(wt, rel, dry_run),
+                                         (0, "refused: it crosses a filesystem mount boundary"), (rel, dry_run))
+            self.assertTrue((wt / "mnt" / "node_modules" / "pkg.js").is_file())
+            self.assertTrue((wt / "mnt" / "a.pyc").is_file())
+
+    def test_a_failure_once_deletion_began_is_reported_as_possibly_partial(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            wt = _strip_fixture(home)["idle"]
+            real_rmdir = os.rmdir
+
+            def busy_rmdir(path: Any, *args: Any, **kw: Any) -> None:
+                if path == "node_modules":
+                    raise OSError(errno.EBUSY, "Device or resource busy")
+                real_rmdir(path, *args, **kw)
+
+            with mock.patch.object(worktrees.os, "rmdir", side_effect=busy_rmdir):
+                self.assertEqual(worktrees._strip_entry(wt, "node_modules/", False),
+                                 (0, "removal failed, entry may be partly deleted: Device or resource busy"))
+            self.assertEqual(os.listdir(wt / "node_modules"), [])
+
+    def _strip_locking(self, paths: dict[str, Path], lock_self: bool) -> tuple[dict[str, Any], Path]:
+        """Strip while ``git worktree lock`` hits the first worktree inventoried (``lock_self``, once it still holds
+        ``node_modules/``) or the other idle one."""
+        from factonio import repos
+
+        pair = {str(paths["idle"]): paths["card"], str(paths["card"]): paths["idle"]}
+        real = repos._dirty_inventory
+        locked: list[Path] = []
+
+        def lock_then_inventory(wt: Path) -> dict[str, Any]:
+            if not locked and (not lock_self or (wt / "node_modules").exists()):
+                locked.append(wt if lock_self else pair[str(wt)])
+                _git(paths["main"], "worktree", "lock", str(locked[0]))
+            return real(wt)
+
+        with mock.patch.object(repos, "_dirty_inventory", side_effect=lock_then_inventory):
+            return self._strip(paths), locked[0]
+
+    def test_a_worktree_locked_during_the_run_is_never_stripped(self):
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            for lock_self in (False, True):
+                with self.subTest(lock_self=lock_self):
+                    res, locked = self._strip_locking(paths, lock_self)
+                    self.assertIn((locked.name, "locked (git worktree lock)"),
+                                  [(Path(s["path"]).name, s["reason"]) for s in res["skipped"]])
+                    self.assertNotIn(str(locked), {s["path"] for s in res["stripped"]})
+                    self._untouched(locked)
+                    _git(paths["main"], "worktree", "unlock", str(locked))
+
+    def test_a_worktree_that_cannot_be_inspected_is_skipped_and_the_run_goes_on(self):
+        from factonio.repos import worktrees
+
+        real = worktrees._linked_worktree_admin_dir
+
+        def unreadable(wt: Path, main: Path) -> Any:
+            if wt.name == "idle":
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real(wt, main)
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            with mock.patch.object(worktrees, "_linked_worktree_admin_dir", side_effect=unreadable):
+                res = self._strip(paths)
+            self.assertIn(("idle", "could not be inspected (Permission denied)"),
+                          [(Path(s["path"]).name, s["reason"]) for s in res["skipped"]])
+            self.assertIn("card", {Path(s["path"]).name for s in res["stripped"]})
+            self._untouched(paths["idle"])
+            with mock.patch.object(worktrees, "_linked_worktree_admin_dir", side_effect=AssertionError("inspected")):
+                self.assertEqual(worktrees._strip_target({"path": str(paths["locked"]), "locked": True}, paths["main"],
+                                                         set(), (None, False), []), (None, "locked (git worktree lock)"))
+
+    def test_cli_rejects_combinations_and_reports_text(self):
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            run = _cli()
+            code, out, _ = run("--json", "worktrees", str(paths["main"]), "--strip-regenerable", "--prune-safe")
+            self.assertEqual(code, 1)
+            self.assertIn("cannot be combined", json.loads(out)["error"])
+            code, _, err = run("worktrees", str(paths["main"]), "--prune-safe", "--dry-run")
+            self.assertEqual(code, 1)
+            self.assertIn("--dry-run only applies", err)
+            code, out, _ = run("worktrees", str(paths["main"]), "--strip-regenerable", "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertIn("Would strip", out)
+            self.assertTrue((paths["idle"] / "node_modules").is_dir())
+            code, out, _ = run("--json", "worktrees", str(paths["main"]), "--strip-regenerable")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["reclaimed_bytes"], 1000)
+            self.assertFalse((paths["idle"] / "node_modules").exists())
 
 
 class TestReleaseDecision(unittest.TestCase):

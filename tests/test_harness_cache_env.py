@@ -791,3 +791,68 @@ class TestCacheEnvNullOptOutInContainer(unittest.TestCase):
         self.assertTrue(chk["ok"], chk["errors"])
         self.assertEqual(seen, sorted(["setup::/image/keep", "hook::/image/keep", "probe::/image/keep",
                                        "probe::/image/keep", "override:/override"]))
+
+
+class TestCacheRootInUseLock(unittest.TestCase):
+    """`cache_root_scope` holds a shared `flock` on the persistent root's `.inuse.lock` (what `cache prune` must take
+    exclusively) until it exits, and falls back to a throwaway root when the root was pruned meanwhile."""
+
+    ENV = {"X": "{cache_dir}/x"}
+
+    def _try_ex(self, lock: Path) -> bool:
+        fd = os.open(lock, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+
+    def test_the_persistent_root_is_held_shared_for_the_whole_scope(self) -> None:
+        with isolated_hermes_home() as home:
+            lock = hr.cache_root_path(home, "repo:acme") / hr.INUSE_LOCK
+            with hr.cache_root_scope(home, self.ENV, "repo:acme") as (root, warnings), \
+                    hr.cache_root_scope(home, self.ENV, "repo:acme") as (again, _):
+                self.assertEqual((root, again, warnings), (str(lock.parent), str(lock.parent), []))
+                self.assertEqual(stat.S_IMODE(os.lstat(lock).st_mode), 0o600)
+                self.assertFalse(self._try_ex(lock))
+            self.assertTrue(self._try_ex(lock))
+
+    def test_a_dep_store_without_cache_env_is_held_too(self) -> None:
+        with isolated_hermes_home() as home:
+            lock = hr.cache_root_path(home, "repo:acme") / hr.INUSE_LOCK
+            with hr.cache_root_scope(home, {}, "repo:acme") as scope:
+                self.assertEqual(scope, (None, []))
+            with hr.cache_root_scope(home, {}, "repo:acme", dep_store=True) as scope:
+                self.assertEqual(scope, (str(lock.parent), []))
+                self.assertFalse(self._try_ex(lock))
+            self.assertTrue(self._try_ex(lock))
+            lock.unlink()
+            lock.symlink_to(home / "elsewhere")
+            with hr.cache_root_scope(home, {}, "repo:acme", dep_store=True) as (path, warnings):
+                self.assertEqual(warnings, [])  # a throwaway root: dep_cache_request reports store_unusable
+                self.assertNotEqual(path, str(lock.parent))
+            self.assertFalse(os.path.exists(path))
+
+    def test_a_root_pruned_or_a_symlinked_lock_falls_back_to_a_throwaway_root(self) -> None:
+        with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
+            root = hr.cache_root_path(home, "repo:acme")
+            real_flock = fcntl.flock
+
+            def prune_meanwhile(fd: int, op: int) -> None:  # cache prune renamed the root away and a new one appeared
+                os.rename(root, root.parent / ".trash-x")
+                os.mkdir(root, 0o700)
+                (root / hr.INUSE_LOCK).touch()
+                real_flock(fd, op)
+
+            with mock.patch.object(hr.fcntl, "flock", side_effect=prune_meanwhile):
+                with hr.cache_root_scope(home, self.ENV, "repo:acme") as (path, warnings):
+                    self.assertEqual(warnings, [hr.CACHE_ROOT_WARNING])
+                    self.assertNotEqual(path, str(root))
+            self.assertFalse(os.path.exists(path))
+            (root / hr.INUSE_LOCK).unlink()
+            (root / hr.INUSE_LOCK).symlink_to(Path(outside) / "target")
+            with hr.cache_root_scope(home, self.ENV, "repo:acme") as (path, warnings):
+                self.assertEqual(warnings, [hr.CACHE_ROOT_WARNING])
+            self.assertEqual(os.listdir(outside), [])

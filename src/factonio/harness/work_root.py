@@ -330,6 +330,8 @@ def _held_slot(key_fd: int, key_dir: Path, n: int, ancestors: tuple[Ident, ...])
         if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077):
             return None
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # busy: a live run holds this slot
+        if not _same_file(key_fd, str(key_dir)):  # `cache prune` renamed the key directory away before this lock
+            return None
         with contextlib.suppress(FileExistsError):
             os.mkdir(name, 0o700, dir_fd=key_fd)
         dir_fd, ident = _lock_slot_dir(key_fd, name)
