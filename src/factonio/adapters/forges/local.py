@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from ...foundation.git_cli import run_git, run_git_ro
+from ...foundation.git_cli import dirty_status_entries, run_git, run_git_ro
 from ...foundation.ports import (
     ChangeId,
     ChangeState,
@@ -362,7 +362,7 @@ class LocalForgeAdapter:
             raise ForgeError(f"cannot land {branch!r} onto itself")
         _current_branch(cwd)
         status = require_ok(_ro(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd), "git status")
-        if status:
+        if dirty_status_entries(status):
             raise ForgeError("the checkout has uncommitted changes")
         head, base_sha = _branch_sha(cwd, branch), _branch_sha(cwd, base)
         if head != sha:

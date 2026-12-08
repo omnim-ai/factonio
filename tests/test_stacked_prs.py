@@ -430,6 +430,42 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
                 spawn_build_card("acme/sample", "acme-sample-t1", "Unit", "Body", seed_branch="feat/child")
             self.assertEqual(_side_effects(fx.local), before)
 
+    def test_spawn_excludes_managed_worktrees_before_creating_the_card_and_replay_skips_it(self):
+        from factonio import repos
+        from factonio.foundation import store_kanban
+        from factonio.orchestrator import build, spawn_build_card
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register(fx.local)
+            exclude = fx.local / ".git" / "info" / "exclude"
+            order: list[str] = []
+            real_ensure, real_create = repos.ensure_worktrees_excluded, store_kanban.create_workstream_task
+
+            def ensure(path: str) -> dict[str, Any]:
+                order.append(f"ensure:{path}")
+                return real_ensure(path)
+
+            def create(*args: Any, **kw: Any) -> str:
+                order.append("create")
+                return real_create(*args, **kw)
+
+            with mock.patch("factonio.repos.ensure_worktrees_excluded", ensure), \
+                    mock.patch.object(build, "create_workstream_task", create):
+                first = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A", "Do A", idempotency_key="k-a")
+                replay = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A", "Do A", idempotency_key="k-a")
+            self.assertEqual(order[:2], [f"ensure:{fx.local}", "create"])
+            self.assertEqual(order.count(f"ensure:{fx.local}"), 1)
+            self.assertEqual((first["worktrees_excluded"], replay["task_id"], replay["worktrees_excluded"]),
+                             (True, first["task_id"], False))
+            self.assertTrue(exclude.read_text(encoding="utf-8").endswith("/.worktrees/\n"))
+            self.assertFalse((fx.local / ".gitignore").exists())
+            rows = [r for r in _trail_rows("spawn_build") if r["card_id"] == first["task_id"]]
+            self.assertEqual(sorted(r["evidence"]["worktrees_excluded"] for r in rows), [False, True])
+            again = spawn_build_card("acme/sample", "acme-sample-t1", "Unit B", "Do B")
+            self.assertEqual(again["worktrees_excluded"], True)
+            self.assertEqual(exclude.read_text(encoding="utf-8").count("/.worktrees/"), 1)
+
     def test_stacked_spawn_without_resolvable_base_does_not_pin_branch(self):
         from factonio.orchestrator import spawn_build_card
         from factonio.repos import add_repo
@@ -439,7 +475,9 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             (local / ".git").mkdir(parents=True)
             add_repo("acme/fake", local_path=str(local), clone=False, inspect_remote=False)
             res = spawn_build_card("acme/fake", "acme-fake-t", "Unit", "Body", base_branch="feat/x")
-            self.assertEqual((res["is_stacked"], res["branch_seeded"], res["branch_name"]), (True, False, None))
+            self.assertEqual((res["is_stacked"], res["branch_seeded"], res["branch_name"], res["worktrees_excluded"]),
+                             (True, False, None, False))
+            self.assertFalse((local / ".git" / "info").exists())
             for bad in ({"stack_parent_pr": 0}, {"stack_parent_pr": True}, {"base_branch": "a..b"}):
                 with self.assertRaises(ValueError):
                     spawn_build_card("acme/fake", "acme-fake-t", "Unit", "Body", **bad)

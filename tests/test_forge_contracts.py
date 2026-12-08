@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1173,6 +1174,55 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertIsNone(self.local.retarget_change(self.repo, "feat/x", "main"))
         with self.assertRaises(ValueError):
             self.local.retarget_change(self.repo, "feat/x", "-x")
+
+
+    def test_untracked_managed_worktrees_never_block_landing(self) -> None:
+        _git(self.cwd, "worktree", "add", "-q", "-b", "card/t_abc", str(self.cwd / ".worktrees" / "t_abc"), "main")
+        (self.cwd / ".worktrees" / "t_abc" / "wip.txt").write_text("card work\n", encoding="utf-8")
+        (self.cwd / ".worktrees" / "stray.txt").write_text("stray\n", encoding="utf-8")
+        res = self._land("merge", delete_branch=True)
+        self.assertEqual((res.ok, res.merged, res.error), (True, True, None))
+        self.assertEqual((_git(self.cwd, "rev-parse", "main"), _git(self.cwd, "show", "main:a.txt")),
+                         (res.landed_sha, "a2"))
+        self.assertEqual(_git(self.cwd, "status", "--porcelain"), "?? .worktrees/")
+        self.assertEqual((self.cwd / ".worktrees" / "t_abc" / "wip.txt").read_text(encoding="utf-8"), "card work\n")
+        self.assertIn(str(self.cwd / ".worktrees" / "t_abc"), _git(self.cwd, "worktree", "list"))
+
+    def test_only_untracked_top_level_worktrees_are_tolerated(self) -> None:
+        for rel, stage in ((".worktreesx", False), (".worktrees-old/f", False), ("sub/.worktrees/f", False),
+                           (".worktrees/f", True)):
+            with self.subTest(rel=rel, stage=stage):
+                (self.cwd / ".worktrees" / "t_abc").mkdir(parents=True, exist_ok=True)
+                (self.cwd / ".worktrees" / "t_abc" / "x").write_text("x\n", encoding="utf-8")
+                path = self.cwd / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("operator work\n", encoding="utf-8")
+                if stage:
+                    _git(self.cwd, "add", "--", rel)
+                res = self._land("merge")
+                self.assertEqual((res.ok, res.merged, res.landed_sha), (False, False, None))
+                self.assertIn("the checkout has uncommitted changes", res.error)
+                self.assertEqual((_git(self.cwd, "rev-parse", "main"), _git(self.cwd, "rev-parse", "feat/x")),
+                                 (self.base, self.head))
+                self.assertEqual(path.read_text(encoding="utf-8"), "operator work\n")
+                if stage:
+                    _git(self.cwd, "rm", "-q", "--cached", "--", rel)
+                path.unlink()
+                if "/" in rel and not rel.startswith(".worktrees/"):
+                    shutil.rmtree(self.cwd / rel.split("/")[0])
+        self.assertEqual(self._land("merge").ok, True)
+
+    def test_incoming_worktrees_path_still_collides_with_untracked_files(self) -> None:
+        _git(self.cwd, "switch", "-q", "feat/x")
+        self.head = _commit(self.cwd, {".worktrees/keep.txt": "verified\n"}, "track a .worktrees file")
+        _git(self.cwd, "switch", "-q", "main")
+        (self.cwd / ".worktrees").mkdir()
+        (self.cwd / ".worktrees" / "keep.txt").write_text("operator untracked\n", encoding="utf-8")
+        res = self._land("merge")
+        self.assertEqual((res.ok, res.merged), (False, False))
+        self.assertIn("would overwrite the untracked or ignored path '.worktrees/keep.txt'", res.error)
+        self.assertEqual(_git(self.cwd, "rev-parse", "main"), self.base)
+        self.assertEqual((self.cwd / ".worktrees" / "keep.txt").read_text(encoding="utf-8"), "operator untracked\n")
 
 
 if __name__ == "__main__":

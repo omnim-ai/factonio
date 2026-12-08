@@ -12,7 +12,14 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-from ..foundation.git_cli import clean_git_env, git_err, run_gh, run_git
+from ..foundation.git_cli import (
+    MANAGED_WORKTREES_DIR,
+    clean_git_env,
+    dirty_status_entries,
+    git_err,
+    run_gh,
+    run_git,
+)
 from ..foundation.validators import (
     DEFAULT_GITHUB_HOST,
     DEFAULT_GITLAB_HOST,
@@ -122,10 +129,10 @@ def is_configured_remote(cwd: Path, remote: str) -> bool:
 
 
 def _sync_checked_out_branch(repo_path: Path, branch: str) -> tuple[bool, str]:
-    status = _facade._run_git(["status", "--porcelain"], cwd=repo_path)
+    status = _facade._run_git(["status", "--porcelain=v1", "-z"], cwd=repo_path)
     if status.returncode != 0:
         return False, "skipped: " + git_err(status, "status")
-    if status.stdout.strip():
+    if dirty_status_entries(status.stdout):
         return False, f"skipped: working tree on '{branch}' is dirty"
     fetch = _facade._run_git(["fetch", "--", "origin", branch], cwd=repo_path, timeout=120)
     if fetch.returncode != 0:
@@ -167,6 +174,45 @@ def sync_local_default_branch(repo_path: Path, branch: str) -> tuple[bool, str]:
         return _sync_via_refspec(repo_path, branch, current)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         return False, f"skipped: {exc}"
+
+
+def _worktrees_ignored(repo_path: Path) -> bool:
+    """True iff git ignores the managed ``.worktrees/`` dir; `RuntimeError` when git cannot answer."""
+    probe = _facade._run_git(["check-ignore", "-q", "--no-index", "--", f"{MANAGED_WORKTREES_DIR}/"], cwd=repo_path)
+    if probe.returncode not in (0, 1):
+        raise RuntimeError(git_err(probe, "check-ignore"))
+    return probe.returncode == 0
+
+
+def ensure_worktrees_excluded(repo_path: str | Path) -> dict[str, Any]:
+    """Idempotently make git ignore the managed top-level ``.worktrees/`` via the shared ``info/exclude``.
+
+    Already ignored (by any source): no write. Otherwise appends ``/.worktrees/`` to
+    ``<git-common-dir>/info/exclude`` (never ``.gitignore``) and re-probes. Never raises: git, OS and timeout
+    failures return ``{"ok": False, "excluded": False, "reason": ...}``."""
+    out: dict[str, Any] = {"ok": False, "changed": False, "excluded": False, "exclude_path": None}
+    try:
+        cwd = Path(repo_path).expanduser()
+        common = _facade._run_git(["rev-parse", "--git-common-dir"], cwd=cwd)
+        if common.returncode != 0 or not common.stdout.strip():
+            return {**out, "reason": git_err(common, "rev-parse --git-common-dir")}
+        common_dir = Path(common.stdout.strip("\r\n"))
+        exclude = (common_dir if common_dir.is_absolute() else cwd / common_dir).resolve() / "info" / "exclude"
+        out["exclude_path"] = str(exclude)
+        if _worktrees_ignored(cwd):
+            return {**out, "ok": True, "excluded": True, "reason": f"{MANAGED_WORKTREES_DIR}/ already ignored"}
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude.read_bytes() if exclude.exists() else b""
+        lead = b"\n" if existing and not existing.endswith(b"\n") else b""
+        with exclude.open("ab") as fh:
+            fh.write(lead + f"/{MANAGED_WORKTREES_DIR}/\n".encode())
+        out["changed"] = True
+        excluded = _worktrees_ignored(cwd)
+        reason = "appended" if excluded else "appended, but git still does not ignore it"
+        return {**out, "ok": True, "excluded": excluded,
+                "reason": f"{reason} /{MANAGED_WORKTREES_DIR}/ to {exclude}"}
+    except (RuntimeError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        return {**out, "reason": str(exc)}
 
 
 def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str] = None) -> Optional[str]:
