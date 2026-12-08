@@ -2242,5 +2242,37 @@ class TestDirtyStatusProperties(unittest.TestCase):
         self.assertEqual(git_cli.dirty_status_entries("".join(f"{c} {p}\0" for c, p in dirty)), dirty)
 
 
+STORAGE_FACT = st.one_of(st.none(), st.booleans(), st.integers(-5, 5000), st.text(max_size=12),
+                         st.sampled_from(["supported", "unsupported", "cross_device", "unknown"]),
+                         st.lists(st.integers(), max_size=2))
+STORAGE_FACT_NAMES = ["checkout_fs_matches_cache", "work_root_fs_matches_cache", "work_root_unusable", "cow_clone",
+                      "js_lockfile_packages", "js_lockfile_over_cap", "npm_install", "playwright",
+                      "playwright_cache_configured", "unrelated"]
+
+
+class TestStorageAdvisoryProperties(unittest.TestCase):
+    """`profiles.storage_advisories`: total, deterministic, canonical-order and duplicate-free over any facts; the
+    static subset is a filter of it; `memory_backed_mount` is total over arbitrary mountinfo text."""
+
+    @BOUNDED
+    @given(facts=st.one_of(st.dictionaries(st.sampled_from(STORAGE_FACT_NAMES), STORAGE_FACT), STORAGE_FACT))
+    def test_advisories_are_total_deterministic_and_canonical(self, facts: Any) -> None:
+        codes = harness_profiles.storage_advisories(facts)
+        self.assertEqual(codes, harness_profiles.storage_advisories(facts))
+        self.assertEqual(codes, [c for c in harness_profiles.STORAGE_ADVISORY_CODES if c in codes])
+        static = harness_profiles.static_storage_advisories(facts)
+        self.assertEqual(static, [c for c in codes if c in harness_profiles.STATIC_STORAGE_ADVISORIES])
+        if isinstance(facts, dict):
+            reordered = dict(reversed(list(facts.items())))
+            self.assertEqual(harness_profiles.storage_advisories(reordered), codes)
+            self.assertEqual("cross_fs_checkout_cache" in codes, facts.get("checkout_fs_matches_cache") is False)
+
+    @BOUNDED
+    @given(text=st.text(alphabet=st.sampled_from(list("0123456789 -/\\atmpfsr\n")), max_size=200),
+           path=st.sampled_from(["/", "/tmp", "/tmp/x", "/a b", "/var/tmp"]))
+    def test_memory_backed_mount_is_total(self, text: str, path: str) -> None:
+        self.assertIn(harness_profiles.memory_backed_mount(text, path), (None, True, False))
+
+
 if __name__ == "__main__":
     unittest.main()

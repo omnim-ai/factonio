@@ -1387,3 +1387,72 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
                 self.assertEqual(hp.detect_stack_profiles([], {name}), [profile])
         vet = hp.detect_capabilities({"go.work"}, manifests={}, stack_profiles=["go"], which=_which_none)
         self.assertEqual([e["paths"] for e in vet["typecheckers"]], [["go.work"]])
+
+
+class TestStorageAdvisoryHardening(unittest.TestCase):
+    """`storage_advisories` / `memory_backed_mount` boundaries (behavior lives in `test_storage_diagnostics.py`)."""
+
+    def test_each_fact_flips_exactly_its_own_code(self) -> None:
+        self.assertEqual(hp.storage_advisories({}), [])
+        self.assertEqual(hp.storage_advisories(None), [])
+        self.assertEqual(hp.storage_advisories({"checkout_fs_matches_cache": False}), ["cross_fs_checkout_cache"])
+        self.assertEqual(hp.storage_advisories({"checkout_fs_matches_cache": None}), [])
+        self.assertEqual(hp.storage_advisories({"work_root_fs_matches_cache": False}), ["work_root_fallback"])
+        self.assertEqual(hp.storage_advisories({"work_root_fs_matches_cache": None, "work_root_unusable": True}),
+                         ["work_root_fallback"])
+        self.assertEqual(hp.storage_advisories({"work_root_fs_matches_cache": True, "work_root_unusable": False}), [])
+        for verdict, codes in (("unsupported", ["cow_unavailable"]), ("cross_device", ["cow_unavailable"]),
+                               ("supported", []), ("unknown", [])):
+            self.assertEqual(hp.storage_advisories({"cow_clone": verdict}), codes, verdict)
+
+    def test_large_npm_needs_size_and_an_npm_install(self) -> None:
+        for facts, codes in (
+            ({"js_lockfile_packages": 1000, "npm_install": True}, ["large_npm_repo_consider_pnpm_or_bun"]),
+            ({"js_lockfile_packages": 999, "npm_install": True}, []),
+            ({"js_lockfile_packages": 5000, "npm_install": False}, []),
+            ({"js_lockfile_packages": True, "npm_install": True}, []),
+            ({"js_lockfile_packages": None, "js_lockfile_over_cap": True, "npm_install": True},
+             ["large_npm_repo_consider_pnpm_or_bun"]),
+            ({"js_lockfile_packages": 10, "js_lockfile_over_cap": False, "npm_install": True}, []),
+            ({"js_lockfile_over_cap": True, "npm_install": 1}, []),
+        ):
+            self.assertEqual(hp.storage_advisories(facts), codes, facts)
+
+    def test_playwright_needs_use_and_no_opt_in(self) -> None:
+        self.assertEqual(hp.storage_advisories({"playwright": True}), ["playwright_browsers_cache_opt_in"])
+        self.assertEqual(hp.storage_advisories({"playwright": True, "playwright_cache_configured": True}), [])
+        self.assertEqual(hp.storage_advisories({"playwright": 1}), [])
+        self.assertEqual(hp.storage_advisories({"playwright_cache_configured": False}), [])
+
+    def test_codes_keep_their_canonical_order_and_static_is_a_filter(self) -> None:
+        every = {"checkout_fs_matches_cache": False, "work_root_fs_matches_cache": False, "cow_clone": "unsupported",
+                 "js_lockfile_packages": 2000, "npm_install": True, "playwright": True}
+        self.assertEqual(hp.storage_advisories(every), list(hp.STORAGE_ADVISORY_CODES))
+        self.assertEqual(hp.static_storage_advisories(every),
+                         ["large_npm_repo_consider_pnpm_or_bun", "playwright_browsers_cache_opt_in"])
+        self.assertEqual(hp.static_storage_advisories({"checkout_fs_matches_cache": False}), [])
+
+    def test_npm_playwright_and_lockfile_detectors(self) -> None:
+        self.assertTrue(hp.runs_npm_install(["npm ci"]))
+        self.assertTrue(hp.runs_npm_install(["cd web && npm install --no-audit"]))
+        self.assertFalse(hp.runs_npm_install(["pnpm install", "npm run build", "npm cit"]))
+        self.assertTrue(hp.uses_playwright({"dependencies": {"playwright": "1"}}, []))
+        self.assertTrue(hp.uses_playwright({}, ["npx playwright install chromium"]))
+        self.assertFalse(hp.uses_playwright({"devDependencies": {"playwright-core": "1"}}, ["playwright test"]))
+        self.assertEqual(hp.lockfile_package_count({"packages": {"": {}, "node_modules/a": {}}}), 2)
+        self.assertIsNone(hp.lockfile_package_count({"packages": []}))
+        self.assertIsNone(hp.lockfile_package_count([]))
+
+    def test_mountinfo_boundaries(self) -> None:
+        five = "1 2 3 4 /tmp - tmpfs t rw\n"
+        self.assertIs(hp.memory_backed_mount(five, "/tmp/a"), True)
+        self.assertIsNone(hp.memory_backed_mount("1 2 3 /tmp - tmpfs t rw\n", "/tmp"))
+        self.assertIsNone(hp.memory_backed_mount("1 2 3 4 /tmp tmpfs t rw\n", "/tmp"))
+        self.assertIsNone(hp.memory_backed_mount("1 2 3 4 /tmp - \n", "/tmp"))
+        root = "1 0 0:1 / / rw - btrfs d rw\n"
+        self.assertIs(hp.memory_backed_mount(root + five, "/tmp"), True)
+        self.assertIs(hp.memory_backed_mount(five + root, "/tmp"), True)  # longer wins regardless of order
+        self.assertIs(hp.memory_backed_mount(root + five, "/tmpx"), False)
+        self.assertIs(hp.memory_backed_mount(five + "9 1 0:9 / /tmp rw - ext4 d rw\n", "/tmp"), False)
+        self.assertIs(hp.memory_backed_mount("1 0 0:1 / / rw - ramfs d rw\n", "/x"), True)
+        self.assertIsNone(hp.memory_backed_mount(five, "/var"))

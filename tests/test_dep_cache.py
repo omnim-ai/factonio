@@ -59,11 +59,11 @@ def _fake_ficlone(src_fd: int, dst_fd: int) -> None:
 
 
 def cow_supported(directory: str) -> bool:
-    """Whether the platform's production clone primitive (`dep_snapshot.probe_cow`: Linux ``FICLONE``, macOS
+    """Whether the platform's production clone primitive (`dep_snapshot.probe_store_cow`: Linux ``FICLONE``, macOS
     ``clonefile``) works in ``directory``."""
     try:
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
-            ds.probe_cow(Path(tmp), Path(tmp) / "clone")
+            ds.probe_store_cow(Path(tmp), Path(tmp) / "clone")
         return True
     except (OSError, ds.DepCacheError):
         return False
@@ -491,14 +491,14 @@ class TestFailClosedBypass(unittest.TestCase):
         self.assertFalse(unusable(lambda p, d: p.chmod(0o755)))  # what other Factonio writers create
 
     def _race_cold_probes(self, store: str, threads: int = 8) -> list[BaseException]:
-        """Every exception the ``threads`` concurrent cold `probe_cow` workers raised (each must also finish)."""
+        """Every exception the ``threads`` concurrent cold `probe_store_cow` workers raised (each must also finish)."""
         gate = threading.Barrier(threads)
         errors: list[BaseException] = []
 
         def probe(n: int) -> None:
             try:
                 gate.wait(30)
-                ds.probe_cow(Path(store), Path(store) / f"scratch-{n}")
+                ds.probe_store_cow(Path(store), Path(store) / f"scratch-{n}")
             except BaseException as exc:  # any worker failure fails the test, not only DepCacheError
                 errors.append(exc)
 
@@ -519,7 +519,7 @@ class TestFailClosedBypass(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, fake_cow():
             Path(tmp, ".cow-probe").write_bytes(b"short")
             with self.assertRaises(ds.DepCacheError) as ctx:
-                ds.probe_cow(Path(tmp), Path(tmp) / "scratch")
+                ds.probe_store_cow(Path(tmp), Path(tmp) / "scratch")
             self.assertEqual(ctx.exception.reason, "cow_failed")
 
     def test_a_disabled_dep_cache_reports_disabled(self) -> None:

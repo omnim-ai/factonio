@@ -16,11 +16,13 @@ from .profiles import (
     ARCHITECTURE_TEST,
     python_source_paths,
     scaffold_hooks_for_profile,
+    static_storage_advisories,
 )
 from ..foundation.ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
 from ..foundation.registries import FORMAL_BACKEND_REGISTRY, validate_formal_config
 from .approval import enforce_harness_approval, require_harness_approved, resolve_approval_key
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
+from .storage import storage_commands, storage_repo_facts
 from .loosening import committed_text
 from .markdown import render_verify_md, update_verify_md_schema_line
 from .mechanical_verify import (
@@ -583,6 +585,8 @@ def bootstrap_verify_harness(
         "manifest": manifest,
         "profile": {k: v for k, v in profile.items() if k != "source_files"},
         "proof": unproven(),
+        "storage_advisories": static_storage_advisories(
+            storage_repo_facts(repo_path, storage_commands(manifest), profile["effective_cache_env"])),
     }
     if dry_run:
         return bootstrap_dry_run(result, repo_path, manifest, planned, prove)

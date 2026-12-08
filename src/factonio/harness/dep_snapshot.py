@@ -28,7 +28,7 @@ import stat
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence, Union
 
 from ..foundation.validators import validate_dep_cache
 from .dep_policy import (
@@ -253,7 +253,7 @@ def _published_probe(store: Path) -> Path:
     return src
 
 
-def probe_cow(store: Path, scratch: Path) -> None:
+def probe_store_cow(store: Path, scratch: Path) -> None:
     """Clone the store's `_published_probe` to ``scratch`` (on the checkout's filesystem, removed at once):
     `DepCacheError` (`os_reason`) when copy-on-write does not work between the two."""
     try:
@@ -268,6 +268,50 @@ def probe_cow(store: Path, scratch: Path) -> None:
     finally:
         with contextlib.suppress(OSError):
             os.unlink(scratch)
+
+
+CowProbe = Literal["supported", "unsupported", "cross_device", "unknown"]
+_COW_PROBE_VERDICTS: dict[str, CowProbe] = {"cross_device": "cross_device", "cow_unsupported": "unsupported"}
+
+
+def _private_owned_dir(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+
+
+def probe_cow(work_root: Path, cache_root: Path) -> CowProbe:
+    """Whether a copy-on-write clone works from ``cache_root`` (``{cache_dir}``) to ``work_root`` (``<P>/work``): one
+    `PROBE_BYTES` file created in ``cache_root`` and cloned to ``work_root``, both opened as verified directory
+    descriptors and both probe files removed whatever happens. Either root absent, a symlink, foreign or with
+    group/other bits: ``unknown`` with nothing written. A failed clone maps through `os_reason`; no CoW on this
+    platform is ``unsupported``."""
+    if not (_private_owned_dir(work_root) and _private_owned_dir(cache_root)):
+        return "unknown"
+    name = f".factonio-cow-probe-{secrets.token_hex(8)}"
+    try:
+        with _open_dir(cache_root) as src_dir, _open_dir(work_root) as dst_dir:
+            try:
+                fd = os.open(name, _CREATE_FLAGS, 0o600, dir_fd=src_dir)
+                try:
+                    os.write(fd, bytes(PROBE_BYTES))
+                finally:
+                    os.close(fd)
+                if _cow_platform() == "darwin":
+                    clonefile(str(cache_root / name), str(work_root / name))
+                else:
+                    _clone_regular_at(src_dir, dst_dir, name, os.lstat(name, dir_fd=src_dir))
+                return "supported"
+            finally:
+                for dir_fd in (src_dir, dst_dir):
+                    with contextlib.suppress(OSError):
+                        os.unlink(name, dir_fd=dir_fd)
+    except DepCacheError:
+        return "unsupported"
+    except OSError as exc:
+        return _COW_PROBE_VERDICTS.get(os_reason(exc), "unknown")
 
 
 # --- verification of a staged snapshot ------------------------------------------------------------------------------
@@ -610,7 +654,7 @@ class DepCacheRun:
         if not self.probed:
             self.probed = True
             try:
-                probe_cow(self.store, target.parent / f".{target.name}.factonio-probe-{secrets.token_hex(8)}")
+                probe_store_cow(self.store, target.parent / f".{target.name}.factonio-probe-{secrets.token_hex(8)}")
             except DepCacheError as exc:
                 self.probe = exc.reason
         if self.probe is not None:
