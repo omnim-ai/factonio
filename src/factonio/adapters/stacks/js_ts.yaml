@@ -20,13 +20,17 @@ mutation_template: "npx --no-install stryker run"
 dep_cache:
   - installer: ["npm", "ci"]
     dir: "node_modules"
-    lockfiles: ["package-lock.json"]
+    lockfiles: ["package-lock.json", "package.json"]
+    probe: ["node", "--version"]
   - installer: ["yarn", "install", "--frozen-lockfile"]
     dir: "node_modules"
-    lockfiles: ["yarn.lock"]
+    lockfiles: ["yarn.lock", "package.json"]
+    probe: ["node", "--version"]
   - installer: ["yarn", "install", "--immutable"]
     dir: "node_modules"
-    lockfiles: ["yarn.lock"]
+    lockfiles: ["yarn.lock", "package.json"]
+    probe: ["node", "--version"]
   - installer: ["bun", "install", "--frozen-lockfile"]
     dir: "node_modules"
-    lockfiles: ["bun.lock"]
+    lockfiles: ["bun.lock", "package.json"]
+    probe: ["bun", "--version"]

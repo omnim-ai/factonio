@@ -33,7 +33,7 @@ def tree(installer: tuple[str, ...] | list[str] = ("npm", "ci"), d: str = "node_
 class TestValidateDepCache(unittest.TestCase):
     def test_argv_bounds_and_tokens(self) -> None:
         self.assertEqual(v.validate_dep_argv(["a"] * 8, "f"), ["a"] * 8)
-        for bad in ([], ["a"] * 9, "npm ci", [""], [" "], ["a\x00"], [1], ["\ud800"]):
+        for bad in ([], ["a"] * 9, "npm ci", [""], [" "], ["a\x00"], [1], ["\ud800"], ["cat", "holdout/s.txt"]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 v.validate_dep_argv(bad, "f")
 
@@ -44,7 +44,9 @@ class TestValidateDepCache(unittest.TestCase):
                     v.validate_dep_dir(d)
         for ok in ("vendor", "bundle", "node_modules", "app/vendor", "deps2", "my_build", "vendor/bundler"):
             self.assertEqual(v.validate_dep_dir(ok), ok)
-        for bad in ("", ".git", "a/.factonio", "../x", "/abs", "a//b", "a/", 7):
+        # case-folded: a case-insensitive volume (APFS) reads `.GIT` as `.git` and `.VENV` as `.venv`
+        for bad in ("", ".git", "a/.factonio", "../x", "/abs", "a//b", "a/", 7, ".GIT", "a/.Factonio", ".VENV",
+                    "App/Vendor/Bundle"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 v.validate_dep_dir(bad)
 
@@ -91,7 +93,9 @@ class TestStackPackDepTrees(unittest.TestCase):
         npm = StackDepTree(("npm", "ci"), "node_modules", ("package-lock.json",))
         bad = [[npm, npm], [StackDepTree(("npm", "ci"), "dist2", ("a",))], [tree()],
                [StackDepTree(["npm"], "node_modules", ("a",))], [StackDepTree(("npm",), "node_modules", ["a"])],
-               [StackDepTree(("npm",), "node_modules", ())]]
+               [StackDepTree(("npm",), "node_modules", ())],
+               [StackDepTree(("npm",), "node_modules", ("a",), ["node"])],
+               [StackDepTree(("npm",), "node_modules", ("a",), (" ",))]]
         for trees in bad:
             with self.subTest(trees=trees), self.assertRaises(ValueError):
                 validate_stack_pack(dataclasses.replace(js, dep_cache=tuple(trees)))
@@ -104,13 +108,16 @@ class TestStackPackDepTrees(unittest.TestCase):
                          [("npm", "ci"), ("yarn", "install", "--frozen-lockfile"), ("yarn", "install", "--immutable"),
                           ("bun", "install", "--frozen-lockfile")])
         self.assertEqual(STACK_PACK_REGISTRY.get("php").dep_cache,
-                         (StackDepTree(("composer", "install"), "vendor", ("composer.lock",)),))
+                         (StackDepTree(("composer", "install"), "vendor", ("composer.lock", "composer.json"),
+                                       ("php", "--version")),))
         others = {pid for pid, p in STACK_PACK_REGISTRY.items() if p.dep_cache}
         self.assertEqual(others, {"js_ts", "php"})
         merged = pack_dep_trees(["php", "js_ts", "php"])
         self.assertEqual([t["installer"][0] for t in merged], ["composer", "npm", "yarn", "yarn", "bun"])
         self.assertEqual(merged[0], {"installer": ["composer", "install"], "dir": "vendor",
-                                     "lockfiles": ["composer.lock"], "probes": []})
+                                     "lockfiles": ["composer.lock", "composer.json"], "probes": [["php", "--version"]]})
+        self.assertEqual(pack_dep_trees(["generic"]), [])
+        self.assertEqual([t["probes"] for t in pack_dep_trees(["js_ts"])][-1], [["bun", "--version"]])
         self.assertEqual(token_stack_ids(["node", "php"]), ["js_ts", "php"])
         self.assertEqual(token_stack_ids([]), ["generic"])
         self.assertEqual(token_stack_ids(["generic"]), ["generic"])
@@ -201,7 +208,8 @@ class TestEntryVerdict(unittest.TestCase):
             self.assertIsNone(dp.entry_verdict("symlink", rel, target, "node_modules"), (target, rel))
         bad = (("/etc", "a"), ("", "a"), (None, "a"), ("a\x00", "a"), ("../../../x", "a/b"), ("../..", "a"),
                ("../../.git/config", "a/b"), ("../../.factonio", "a/b"), ("pkg/../../x", "a"), ("x/../y", "a"),
-               ("../.git", "a"), (3, "a"))
+               ("../.git", "a"), (3, "a"), ("../../.GIT/config", "a/b"), ("../../.Factonio/harness.json", "a/b"),
+               ("../.Git", "a"))
         for target, rel in bad:
             self.assertEqual(dp.entry_verdict("symlink", rel, target, "node_modules"), "unsafe_symlink",
                              (target, rel))

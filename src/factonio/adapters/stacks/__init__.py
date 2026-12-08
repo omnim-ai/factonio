@@ -27,7 +27,7 @@ PACK_KEYS: tuple[str, ...] = (
     "regenerable_dirs", "mutation_template", "dep_cache",
 )
 HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "category", "capability", "description", "optional")
-DEP_TREE_KEYS: tuple[str, ...] = ("installer", "dir", "lockfiles")
+DEP_TREE_KEYS: tuple[str, ...] = ("installer", "dir", "lockfiles", "probe")
 MAX_PACK_BYTES = 16 * 1024
 
 YamlLoader = Callable[[str], Any]
@@ -175,7 +175,8 @@ def _dep_tree(raw: Any, source: str) -> StackDepTree:
     what = f"stack pack {source} dep_cache entry"
     tree = _exact_keys(raw, DEP_TREE_KEYS, what)
     return StackDepTree(installer=_tuple(tree["installer"], f"{what} installer"), dir=tree["dir"],
-                        lockfiles=_tuple(tree["lockfiles"], f"{what} lockfiles"))
+                        lockfiles=_tuple(tree["lockfiles"], f"{what} lockfiles"),
+                        probe=_tuple(tree["probe"], f"{what} probe"))
 
 
 def load_stack_pack(path: Path, load: YamlLoader) -> StackPack:

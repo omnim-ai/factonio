@@ -288,11 +288,13 @@ class StackHookDefault:
 @dataclass(frozen=True)
 class StackDepTree:
     """One default `dep_cache` tree of a `StackPack`: the setup ``installer`` argv prefix whose step fills ``dir``
-    (relative to that step's ``cwd``), keyed by the content of its ``lockfiles``."""
+    (relative to that step's ``cwd``), keyed by the content of its ``lockfiles`` and the first stdout line of its
+    toolchain ``probe`` argv (``()``: none), so an in-place toolchain upgrade misses."""
 
     installer: tuple[str, ...]
     dir: str
     lockfiles: tuple[str, ...]
+    probe: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -162,18 +162,23 @@ def validate_stack_pack(pack: Any) -> StackPack:
     return pack
 
 
+def _pack_probes(tree: StackDepTree) -> list[list[str]]:
+    return [list(tree.probe)] if tree.probe else []
+
+
 def _validate_pack_dep_trees(pack: StackPack) -> None:
-    """Every default ``dep_cache`` tree is a `StackDepTree` that `validate_dep_tree` accepts as is (no probes),
-    with a distinct installer and a ``dir`` the pack's own ``regenerable_dirs`` names."""
+    """Every default ``dep_cache`` tree is a `StackDepTree` that `validate_dep_tree` accepts as is (its ``probe``,
+    when not empty, as the one probe), with a distinct installer and a ``dir`` the pack's own ``regenerable_dirs``
+    names."""
     trees = pack.dep_cache
     what = f"stack pack {pack.id!r} dep_cache"
     _require(isinstance(trees, tuple) and all(isinstance(t, StackDepTree) for t in trees),
              f"{what} must be a tuple of StackDepTree records")
     for tree in trees:
-        _require(isinstance(tree.installer, tuple) and isinstance(tree.lockfiles, tuple),
-                 f"{what} installer and lockfiles must be tuples")
-        validate_dep_tree({"installer": list(tree.installer), "dir": tree.dir, "lockfiles": list(tree.lockfiles)},
-                          what)
+        _require(isinstance(tree.installer, tuple) and isinstance(tree.lockfiles, tuple)
+                 and isinstance(tree.probe, tuple), f"{what} installer, lockfiles and probe must be tuples")
+        validate_dep_tree({"installer": list(tree.installer), "dir": tree.dir, "lockfiles": list(tree.lockfiles),
+                           "probes": _pack_probes(tree)}, what)
         _require(tree.dir in pack.regenerable_dirs, f"{what} dir {tree.dir!r} must be one of its regenerable_dirs")
     _require(len({t.installer for t in trees}) == len(trees), f"{what} repeats an installer")
 
@@ -194,7 +199,7 @@ def pack_dep_trees(stack_ids: Iterable[str]) -> list[dict[str, Any]]:
     for pack in (STACK_PACK_REGISTRY.get(s) for s in dict.fromkeys(stack_ids)):
         for tree in pack.dep_cache:
             out.setdefault(tree.installer, {"installer": list(tree.installer), "dir": tree.dir,
-                                            "lockfiles": list(tree.lockfiles), "probes": []})
+                                            "lockfiles": list(tree.lockfiles), "probes": _pack_probes(tree)})
     return list(out.values())
 
 

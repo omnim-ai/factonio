@@ -1193,8 +1193,15 @@ class TestDepCacheApproval(unittest.TestCase):
             path.write_text(json.dumps(manifest), encoding="utf-8")
             approve_test_repo(repo)
             kwargs = execution_approval_kwargs(manifest, normalize_setup_steps(manifest))
-            self.assertEqual(kwargs["dep_cache"], {})
+            self.assertEqual(kwargs["dep_cache"], {"declared": {}, "default_trees": []})
             self.assertTrue(require_harness_approved(repo, **kwargs)["approved"])
+            # with `trees` omitted, a `stack` edit alone switches on a default tree: the approval no longer holds
+            node = self._v3(dep_cache={}, stack=["node"])
+            path.write_text(json.dumps(node), encoding="utf-8")
+            node_kwargs = execution_approval_kwargs(node, normalize_setup_steps(node))
+            self.assertEqual(node_kwargs["dep_cache"]["default_trees"][0]["installer"], ["npm", "ci"])
+            for live in (kwargs, node_kwargs):
+                self.assertFalse(require_harness_approved(repo, **live)["approved"])
             path.write_text(json.dumps(self._v3(dep_cache={"trees": [self.TREE]})), encoding="utf-8")
             verdict = require_harness_approved(repo, **kwargs)
             self.assertFalse(verdict["approved"])
@@ -1239,7 +1246,9 @@ class TestDepCacheApproval(unittest.TestCase):
         tight = [({"trees": [tree]}, "absent"), ({"trees": [tree]}, None), ({}, {}),
                  ({"trees": [tree]}, {"trees": [{**tree, "installer": ["npm", "ci", "--ignore-scripts"],
                                                  "lockfiles": [*tree["lockfiles"], "b.lock"]}], "max_entries": 1}),
-                 ({}, {"trees": [{**tree, "probes": []}]}), ({"trees": [tree]}, {"trees": []}), ("absent", "absent")]
+                 ({}, {"trees": [{**tree, "lockfiles": [*tree["lockfiles"], "package.json"],
+                                  "probes": [["node", "--version"]]}]}),
+                 ({"trees": [tree]}, {"trees": []}), ("absent", "absent")]
         for base, live in tight:
             with self.subTest(base=base, live=live):
                 self.assertEqual(self._loosening(base, live), [])

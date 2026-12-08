@@ -638,13 +638,15 @@ DEFAULT_DEP_BYTES = 20 * GIB
 
 
 def validate_dep_argv(value: Any, field: str) -> list[str]:
-    """1..`MAX_DEP_ARGV_TOKENS` argv tokens, each a non-blank UTF-8 string without NUL bytes (kept verbatim)."""
+    """1..`MAX_DEP_ARGV_TOKENS` argv tokens, each a non-blank UTF-8 string without NUL bytes or an Information
+    Barrier reference (kept verbatim)."""
     if not isinstance(value, list) or not 1 <= len(value) <= MAX_DEP_ARGV_TOKENS:
         raise ValueError(f"{field} must be an argv list of 1 to {MAX_DEP_ARGV_TOKENS} strings; got {_safe_repr(value)}")
     for idx, token in enumerate(value):
-        if not isinstance(token, str) or not token.strip() or "\x00" in token or not is_utf8_text(token):
-            raise ValueError(f"{field}[{idx}] must be a non-blank UTF-8 string without NUL bytes; "
-                             f"got {_safe_repr(token)}")
+        if not isinstance(token, str) or not token.strip() or "\x00" in token or not is_utf8_text(token) \
+                or contains_holdout_reference(token):
+            raise ValueError(f"{field}[{idx}] must be a non-blank UTF-8 string without NUL bytes or Information "
+                             f"Barrier references; got {_safe_repr(token)}")
     return list(value)
 
 
@@ -655,8 +657,11 @@ def _non_relocatable(segments: list[str]) -> bool:
 
 def validate_dep_dir(value: Any, field: str = "dir") -> str:
     """A normalized relative directory (`_rel_segments`) outside `PROTECTED_REPO_DIRS` and every
-    `NON_RELOCATABLE_DEP_DIRS` tree."""
+    `NON_RELOCATABLE_DEP_DIRS` tree, both compared case-folded (a case-insensitive volume reads ``.GIT`` as
+    ``.git``)."""
     segments = _rel_segments(value)
+    if segments is not None:
+        segments = [s.lower() for s in segments]
     if segments is None or PROTECTED_REPO_DIRS.intersection(segments):
         raise ValueError(f"{field} must be a normalized relative directory outside .git and .factonio, without "
                          f"'.', '..', globs, backslashes or a leading/trailing '/'; got {_safe_repr(value)}")

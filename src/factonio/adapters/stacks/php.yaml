@@ -21,4 +21,5 @@ mutation_template: "vendor/bin/infection"
 dep_cache:
   - installer: ["composer", "install"]
     dir: "vendor"
-    lockfiles: ["composer.lock"]
+    lockfiles: ["composer.lock", "composer.json"]
+    probe: ["php", "--version"]

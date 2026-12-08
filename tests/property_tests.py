@@ -2144,7 +2144,7 @@ class TestReportGateProperties(unittest.TestCase):
 
 dep_policy = _load("harness.dep_policy")
 KEY_VALUE = st.one_of(ANY_TEXT, st.integers(), st.lists(st.integers(), max_size=3))
-LINK_PART = st.sampled_from(["..", ".", "a", "b", ".git", ".factonio", ""])
+LINK_PART = st.sampled_from(["..", ".", "a", "b", ".git", ".factonio", ".GIT", ".Factonio", ""])
 
 
 class TestDepPolicyProperties(unittest.TestCase):
@@ -2175,7 +2175,7 @@ class TestDepPolicyProperties(unittest.TestCase):
         leading_only = ".." not in names[ups:]
         resolved = posixpath.normpath(posixpath.join(posixpath.dirname(f"{root}/{rel}"), target)) if target else ""
         safe = (bool(target) and not target.startswith("/") and leading_only and resolved != ".."
-                and not resolved.startswith("../") and resolved.split("/")[0] not in (".git", ".factonio"))
+                and not resolved.startswith("../") and resolved.split("/")[0].lower() not in (".git", ".factonio"))
         self.assertEqual(verdict is None, safe, (rel, root, target, resolved))
         if verdict is not None:
             self.assertEqual(verdict, "unsafe_symlink")

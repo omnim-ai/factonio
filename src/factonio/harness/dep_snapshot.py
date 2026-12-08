@@ -8,7 +8,8 @@ partial directory is removed, the step runs as usual and the receipt names a fix
 
 Store layout (``deps/`` is ``0700``): ``.store.lock`` (shared by hit / seal, exclusive by eviction), ``<key>.lock``
 (shared while hydrating, exclusive while sealing), ``<key>/`` (a ``0500`` container of ``meta.json`` ``0400`` and
-``tree/``), ``<key>.used`` (its mtime is the last use), ``.tmp-<random>/`` staging and ``.cow-probe`` (4 KiB).
+``tree/``), ``<key>.used`` (its mtime is the last use), ``.tmp-<random>/`` staging and ``.cow-probe`` (4 KiB, published
+through a hard link of a ``.cow-probe.<random>`` file).
 """
 
 from __future__ import annotations
@@ -42,10 +43,14 @@ PROBE_MAX_OUTPUT = 128
 META_MAX_BYTES = 64 * 1024
 MAX_TREE_DEPTH = 256
 SCAN_CHUNK = 1 << 20
+# shortcut: an outside-tree inventory past this many entries refuses the seal (`step_side_effects`); raise it when
+# repositories with larger ignored trees beside a cached one need seals.
+MAX_INVENTORY_ENTRIES = 250_000
 _UNSUPPORTED = frozenset({errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP), errno.ENOSYS, errno.ENOTTY,
                           errno.EINVAL})
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+# O_NONBLOCK: opening a FIFO never waits for a writer (callers reject it by fstat); regular-file reads are unchanged
+_READ_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
 _CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 META_KEYS = frozenset({"schema", "key", "tree", "file_count", "dir_count", "symlink_count", "logical_bytes",
                        "created_at"})
@@ -220,17 +225,35 @@ def clone_tree(src: Path, dst: Path, tree_rel: str, max_bytes: Optional[int], re
     return tally
 
 
-def probe_cow(store: Path, scratch: Path) -> None:
-    """Clone the store's 4 KiB ``.cow-probe`` file to ``scratch`` (on the checkout's filesystem, removed at once):
-    `DepCacheError` (`os_reason`) when copy-on-write does not work between the two."""
+def _published_probe(store: Path) -> Path:
+    """The store's ``.cow-probe`` of `PROBE_BYTES` zero bytes: written to a unique ``.cow-probe.<random>`` file and
+    hard-linked into place, so concurrent cold-store runs never race on a partial probe (a losing link is dropped);
+    `OSError` unless it then is a regular file of that size."""
     src = store / ".cow-probe"
-    try:
-        if not os.path.lexists(src):
-            fd = os.open(src, _CREATE_FLAGS, 0o600)
+    if not os.path.lexists(src):
+        tmp = store / f".cow-probe.{secrets.token_hex(8)}"
+        fd = os.open(tmp, _CREATE_FLAGS, 0o600)
+        try:
             try:
                 os.write(fd, bytes(PROBE_BYTES))
             finally:
                 os.close(fd)
+            with contextlib.suppress(FileExistsError):
+                os.link(tmp, src)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+    st = os.lstat(src)
+    if not stat.S_ISREG(st.st_mode) or st.st_size != PROBE_BYTES:
+        raise OSError(errno.EIO, "the dep_cache store's .cow-probe is not a 4 KiB regular file")
+    return src
+
+
+def probe_cow(store: Path, scratch: Path) -> None:
+    """Clone the store's `_published_probe` to ``scratch`` (on the checkout's filesystem, removed at once):
+    `DepCacheError` (`os_reason`) when copy-on-write does not work between the two."""
+    try:
+        src = _published_probe(store)
         if _cow_platform() == "darwin":
             clonefile(str(src), str(scratch))
         else:
@@ -295,22 +318,31 @@ def scan_baked(dir_fd: int, needles: Sequence[bytes], fold: bool, depth: int = 0
 
 # --- the store ------------------------------------------------------------------------------------------------------
 
+def _owned_dir(path: Path, forbidden: int) -> None:
+    """Create ``path`` ``0700`` unless it exists; `OSError` unless it then (``lstat``, never followed) is a real
+    directory owned by the current uid, with none of the ``forbidden`` mode bits, that the user can write and enter.
+    Never changes its permissions."""
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & forbidden \
+            or not os.access(path, os.W_OK | os.X_OK):
+        raise PermissionError(errno.EPERM, "unusable dep_cache store component")
+
+
 def store_dir(deps: Path) -> Path:
-    """``deps`` (``{cache_dir}/deps``) once it, ``{cache_dir}`` and ``caches/`` are real directories owned by the
-    current uid (created ``0700``) without group/other write bits and ``deps/`` has no group/other bits at all;
+    """``deps`` (``<P>/caches/<id>/deps``) once ``<P>`` (``plugin-data/factonio``) has no group/other write bits and
+    ``caches/``, ``{cache_dir}`` and ``deps/`` have no group/other bits at all, each a writable real directory owned
+    by the current uid (created ``0700``, each checked before anything is created in it, like the work root);
     `DepCacheError` ``store_unusable`` otherwise, before anything is written below an unusable component."""
     root = deps.parent
     try:
-        os.makedirs(root.parent.parent, mode=0o700, exist_ok=True)
-        for part, forbidden in ((root.parent, 0o022), (root, 0o022), (root / "deps", 0o077)):
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(part, 0o700)
-            st = os.lstat(part)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & forbidden:
-                raise PermissionError(errno.EPERM, "unusable dep_cache store component")
+        os.makedirs(root.parent.parent.parent, mode=0o700, exist_ok=True)
+        for part, forbidden in ((root.parent.parent, 0o022), (root.parent, 0o077), (root, 0o077), (deps, 0o077)):
+            _owned_dir(part, forbidden)
     except OSError as exc:
         raise DepCacheError("store_unusable") from exc
-    return root / "deps"
+    return deps
 
 
 @contextlib.contextmanager
@@ -337,7 +369,7 @@ def read_meta(container: Path, key: str, tree_rel: Optional[str]) -> dict[str, A
     try:
         fd = os.open(container / "meta.json", _READ_FLAGS)
         try:
-            raw = os.read(fd, META_MAX_BYTES + 1)
+            raw = os.read(fd, META_MAX_BYTES + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
         finally:
             os.close(fd)
         meta = json.loads(raw) if len(raw) <= META_MAX_BYTES else None
@@ -411,8 +443,8 @@ def evict(store: Path, sealed: str, caps: Mapping[str, int], remove: Remover) ->
 
 def _lockfile_digest(cwd: Path, rel: str) -> str:
     """SHA-256 of the regular file ``rel`` below ``cwd``, reached by exact-case names (`os.listdir` of each parent,
-    so case-insensitive volumes behave like Linux) through real directories only; `DepCacheError`
-    ``lockfile_missing`` otherwise."""
+    so case-insensitive volumes behave like Linux) through real directories only, opened non-blocking (a FIFO never
+    stalls setup); `DepCacheError` ``lockfile_missing`` otherwise."""
     parts = rel.split("/")
     try:
         fd = os.open(cwd, _DIR_FLAGS)
@@ -452,16 +484,81 @@ def probe_line(result: Mapping[str, Any]) -> str:
     return out.split("\n")[0]
 
 
-def _status(git: Callable[..., Any], root: Path, rel: str) -> Optional[frozenset[str]]:
-    """The ``git status --porcelain=v1 -z --ignored=matching --untracked-files=all`` records outside the tree
-    ``rel``, ``None`` when git fails."""
+Signature = tuple[Any, ...]
+
+
+def _signature(st: os.stat_result, target: Optional[str]) -> Signature:
+    """What a change to one outside-tree entry alters: a directory's kind and mode (a child added or removed shows as
+    its own entry), else its kind, mode, size, inode, mtime and ctime (no ``utime`` restores a ctime) and link
+    target."""
+    kind = _kind(st.st_mode)
+    if kind == "dir":
+        return kind, st.st_mode
+    return kind, st.st_mode, st.st_size, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, target
+
+
+def _inside(path: str, rel: str) -> bool:
+    return path == rel or path.startswith(rel + "/")
+
+
+def _inventory_walk(dir_fd: int, prefix: str, rel: str, out: dict[str, Signature], depth: int) -> None:
+    """lstat-only walk adding every entry below ``dir_fd`` (checkout path ``prefix``) outside ``rel`` to ``out``."""
+    if depth > MAX_TREE_DEPTH:
+        raise OSError(errno.ELOOP, "outside-tree inventory too deep")
+    for name, st in _entries(dir_fd):
+        path = f"{prefix}/{name}"
+        if _inside(path, rel):
+            continue
+        out[path] = _signature(st, os.readlink(name, dir_fd=dir_fd) if stat.S_ISLNK(st.st_mode) else None)
+        if len(out) > MAX_INVENTORY_ENTRIES:
+            raise OSError(errno.EFBIG, "outside-tree inventory too large")
+        if stat.S_ISDIR(st.st_mode):
+            with _open_dir(name, dir_fd) as sub:
+                _inventory_walk(sub, path, rel, out, depth + 1)
+
+
+def _status_records(stdout: str) -> list[str]:
+    """The ``git status --porcelain=v1 -z`` records, a rename / copy joined with its origin path; `ValueError` on
+    truncated or malformed output."""
+    parts = stdout.split("\0")
+    if parts[-1]:
+        raise ValueError("truncated git status output")
+    records: list[str] = []
+    items = iter(parts[:-1])
+    for record in items:
+        if len(record) < 4 or record[2] != " ":
+            raise ValueError("malformed git status record")
+        records.append(f"{record}\0{next(items)}" if {"R", "C"} & set(record[:2]) else record)
+    return records
+
+
+def outside_inventory(git: Callable[..., Any], root: Path, rel: str) -> Optional[dict[str, Signature]]:
+    """Every ``git status --porcelain=v1 -z --ignored=matching --untracked-files=all`` record outside the tree
+    ``rel`` with the `_signature` of its path (``("absent",)`` once deleted), plus every entry below a collapsed
+    ignored (or nested-repository) directory record: an installer writing beneath an existing ignored directory
+    or rewriting an existing untracked / ignored / modified file changes it. ``None`` when it cannot be established
+    (git fails, unreadable entries, more than `MAX_INVENTORY_ENTRIES`)."""
     proc = git(root, ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"], timeout=120)
-    if proc.returncode != 0:
+    out: dict[str, Signature] = {}
+    try:
+        if proc.returncode != 0:
+            return None
+        for record in _status_records(proc.stdout):
+            path = record[3:].split("\0")[0].rstrip("/")
+            if _inside(path, rel):
+                continue
+            try:
+                st = os.lstat(root / path)
+            except FileNotFoundError:
+                out[record] = ("absent",)
+                continue
+            out[record] = _signature(st, os.readlink(root / path) if stat.S_ISLNK(st.st_mode) else None)
+            if stat.S_ISDIR(st.st_mode):
+                with _open_dir(root / path) as top:
+                    _inventory_walk(top, path, rel, out, 0)
+    except (OSError, ValueError, StopIteration):
         return None
-    records = proc.stdout.split("\0")
-    if records[-1]:
-        return None
-    return frozenset(r for r in records[:-1] if r[3:] != rel and not r[3:].startswith(rel + "/"))
+    return out
 
 
 def _tracked(git: Callable[..., Any], root: Path, rel: str) -> bool:
@@ -485,11 +582,18 @@ class DepCacheRun:
         started, timeout = self.req.budget
         return timeout - (time.monotonic() - started)
 
+    def probe_timeout(self) -> float:
+        """A probe's timeout: `PROBE_TIMEOUT_S` capped by the setup budget; `DepCacheError` ``probe_failed`` once
+        that budget is spent (nothing runs)."""
+        left = min(PROBE_TIMEOUT_S, self.remaining())
+        if left <= 0:
+            raise DepCacheError("probe_failed")
+        return left
+
     def key(self, plan: Plan) -> str:
         cwd = self.req.root / plan.cwd
         lockfiles = sorted([rel, _lockfile_digest(cwd, rel)] for rel in plan.lockfiles)
-        probes = [[list(argv), probe_line(self.req.run_command(list(argv), cwd,
-                                                               max(0.0, min(PROBE_TIMEOUT_S, self.remaining()))))]
+        probes = [[list(argv), probe_line(self.req.run_command(list(argv), cwd, self.probe_timeout()))]
                   for argv in plan.probes]
         return snapshot_key({
             "approval_key": self.req.approval_key, "runner": self.req.runner,
@@ -550,17 +654,18 @@ class DepCacheRun:
             return (*run_step(plan.step), ("fallback", exc.reason))
         if hit:
             return dict(_SKIPPED_STEP), None, ("hit", None)
-        before = _status(self.req.git, self.req.root, plan.rel)
+        before = outside_inventory(self.req.git, self.req.root, plan.rel)
         res, error = run_step(plan.step)
         if error is not None or res.get("ok") is not True:
             return res, error, ("miss_not_cacheable", None)
-        if before is None or _status(self.req.git, self.req.root, plan.rel) != before:
+        if before is None or outside_inventory(self.req.git, self.req.root, plan.rel) != before:
             return res, error, ("miss_not_cacheable", "step_side_effects")
         return res, error, self.seal(plan, target, key)
 
     def hydrate(self, plan: Plan, target: Path, key: str) -> bool:
         """Materialize a sealed entry at ``target`` (False: no entry); `DepCacheError` after removing any partial
-        tree, dropping an ``entry_corrupt`` entry."""
+        tree, dropping an ``entry_corrupt`` entry, and ``cow_failed`` when the setup budget ran out before the
+        clone could be published (the fallback step then reports the spent budget)."""
         entry = self.store / key
         if not os.path.lexists(entry):
             return False
@@ -574,6 +679,8 @@ class DepCacheRun:
                         raise DepCacheError("entry_corrupt")
                     if os.path.lexists(target):
                         raise DepCacheError("target_exists")
+                    if self.remaining() <= 0:
+                        raise DepCacheError("cow_failed")
                     os.rename(staging, target)
                 except BaseException:
                     self.req.remove(staging)
@@ -657,6 +764,8 @@ def setup_with_dep_cache(req: Any, run_step: Callable[[int], StepResult]) -> tup
     if not isinstance(plans, list) or not plans or config is None:
         return _run_all(req.steps, run_step), normalize_dep_cache_receipt(None)
     try:
+        if req.store is None:  # this run's cache root fell back to a throwaway directory
+            raise DepCacheError("store_unusable")
         cache = DepCacheRun(req, plans, store_dir(req.store), config)
     except DepCacheError as exc:
         return _run_all(req.steps, run_step), bypass_receipt(exc.reason, count)

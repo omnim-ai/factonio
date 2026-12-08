@@ -812,6 +812,38 @@ class TestPureCore(unittest.TestCase):
         self.assertEqual(_io_imports(src), {"urllib", "subprocess"})
 
 
+# The dep cache materializes and seals snapshots through copy-on-write clones only (FICLONE / clonefile): its shell
+# writes nothing but `os.open` files (meta.json, .cow-probe) and copies no bytes.
+_BYTE_COPY_CALLS = frozenset({"os.sendfile", "os.copy_file_range", "os.splice", "io.open", "open", "builtins.open"})
+_BYTE_WRITE_METHODS = frozenset({"write_bytes", "write_text"})
+
+
+def _byte_copy_calls(source: str) -> list[str]:
+    """``<line>: <callee>`` of every ``shutil.*``, `_BYTE_COPY_CALLS`, ``Path.write_bytes`` / ``write_text`` and
+    non-``os.open`` ``open`` call in ``source`` (import aliases resolved), in line order."""
+    found = []
+    for call, name in _resolved_calls(source):
+        last = name.rsplit(".", 1)[-1]
+        if name.startswith("shutil.") or name in _BYTE_COPY_CALLS or last in _BYTE_WRITE_METHODS \
+                or (last == "open" and name != "os.open"):
+            found.append((call.lineno, f"{call.lineno}: {name}"))
+    return [text for _, text in sorted(found)]
+
+
+class TestDepCacheNoByteCopy(unittest.TestCase):
+    def test_dep_snapshot_contains_no_byte_copy_call(self):
+        self.assertEqual(_byte_copy_calls(_source("harness.dep_snapshot")), [])
+
+    def test_the_byte_copy_scanner_catches_every_form(self):
+        src = ("import shutil\nimport io\nfrom shutil import copyfile as cf\nfrom pathlib import Path\n"
+               "shutil.copytree(a, b)\ncf(a, b)\nos.sendfile(1, 2, 0, 9)\nos.copy_file_range(1, 2, 9)\n"
+               "open(p, 'wb')\nio.open(p, 'w')\nPath(p).write_bytes(b'')\n(p / 'x').write_text('')\np.open('w')\n"
+               "os.open(p, 0)\nos.write(fd, b'')\n")
+        self.assertEqual(_byte_copy_calls(src), ["5: shutil.copytree", "6: shutil.copyfile", "7: os.sendfile",
+                                                 "8: os.copy_file_range", "9: open", "10: io.open",
+                                                 "11: write_bytes", "12: write_text", "13: p.open"])
+
+
 def _instability(graph: dict[str, set[str]]) -> dict[str, tuple[int, int]]:
     """``{module: (Ce, Ca + Ce)}`` so ``I = Ce / (Ca + Ce)`` compares without float rounding."""
     afferent = {m: 0 for m in graph}

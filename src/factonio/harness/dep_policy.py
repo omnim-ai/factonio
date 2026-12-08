@@ -171,7 +171,8 @@ def entry_verdict(kind: str, rel: str, link_target: Optional[str], checkout_rel_
         return "unsafe_symlink"
     parent = posixpath.dirname(f"{checkout_rel_root}/{rel}")
     resolved = posixpath.normpath(posixpath.join(parent, target))
-    if resolved == ".." or resolved.startswith("../") or resolved.split("/")[0] in _PROTECTED_TOP:
+    # case-folded: on a case-insensitive volume (APFS) `.GIT` is `.git`
+    if resolved == ".." or resolved.startswith("../") or resolved.split("/")[0].lower() in _PROTECTED_TOP:
         return "unsafe_symlink"
     return None
 

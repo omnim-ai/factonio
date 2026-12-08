@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from ..config.config import PLUGIN_ID, get_repo, get_root_hermes_home_path, in_worker_context, list_repos
 from ..foundation.git_cli import GIT_LOCATION_ENV_VARS, clean_git_env, run_git_ro
-from ..foundation.registries import validate_report_config
+from ..foundation.registries import pack_dep_trees, token_stack_ids, validate_report_config
 from .markdown import effective_hooks_and_phases, split_sections
 
 APPROVAL_SCHEMA_VERSION = 1
@@ -104,6 +104,18 @@ def declares_v3_execution(manifest: Any) -> bool:
     return (type(version) is int and version == 3) or any(key in manifest for key in V3_COMMAND_SOURCES)
 
 
+def dep_cache_identity(manifest: Any) -> Any:
+    """The approval identity of a manifest's raw ``dep_cache``: ``None`` when absent or ``null``; with ``trees``
+    omitted, ``{"declared": raw, "default_trees": ...}`` naming the Stack Pack default trees its ``stack`` tokens
+    select, so editing ``stack`` alone cannot switch a cached installer on without re-approval; else the raw value."""
+    raw = manifest.get("dep_cache") if isinstance(manifest, dict) else None
+    if not isinstance(raw, dict) or "trees" in raw:
+        return raw
+    stack = manifest.get("stack") if isinstance(manifest, dict) else None
+    tokens = [t for t in stack if isinstance(t, str)] if isinstance(stack, list) else []
+    return {"declared": raw, "default_trees": pack_dep_trees(token_stack_ids(tokens))}
+
+
 def hook_report_entry(hook: dict[str, Any]) -> dict[str, Any]:
     """The approval identity ``{"hook": name, "command": command, "report": ...}`` of a hook declaring ``report``:
     its (stripped) command and canonical config (`registries.validate_report_config`, defaults filled), or
@@ -128,7 +140,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     ``command``, every ``mutation_proof.command``, every sensitivity probe ``command`` / ``negative_command`` pair
     and every ``read_only: true`` feature command; a v3 manifest (`declares_v3_execution`) adds its raw
     ``setup_steps``, ``cache_env`` and ``runtime`` (``None`` when absent; v3 validation accepts only their
-    canonical form, so raw is normalized) plus its raw ``dep_cache`` (only when declared and not ``null``, so a
+    canonical form, so raw is normalized) plus its `dep_cache_identity` (only when declared and not ``null``, so a
     ``dep_cache``-free digest is unchanged), so editing any of them invalidates the approval; when any hook declares a
     ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
     unchanged). Hooks and Doctor follow the same per-field harness.json /
@@ -142,7 +154,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     probes = data.get("sensitivity_probes")
     v3 = {key: data.get(key) for key in V3_COMMAND_SOURCES} if declares_v3_execution(raw) else {}
     reports = hook_report_entries(hooks)
-    dep_cache = data.get("dep_cache") if declares_v3_execution(raw) else None
+    dep_cache = dep_cache_identity(data) if declares_v3_execution(raw) else None
     return {
         "setup_command": data.get("setup_command"),
         "doctor": list(phases.get("doctor") or []),

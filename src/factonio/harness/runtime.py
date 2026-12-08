@@ -49,6 +49,7 @@ from ..foundation.registries import (
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from .approval import (
     HarnessApprovalError,
+    dep_cache_identity,
     enforce_harness_approval,
     find_worktree_owner,
     require_harness_approved,
@@ -1504,11 +1505,11 @@ def is_real_dir_under(base: Path, rel: str) -> bool:
 def execution_approval_kwargs(manifest: Any, steps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The `require_harness_approved` keywords covering setup and its environment: a v2 ``setup_command`` argv, or
     for schema v3 the ``setup_steps`` plus the ``cache_env`` / ``runtime`` every setup step and hook runs under and
-    the raw ``dep_cache`` that decides which steps are served from a snapshot."""
+    the `dep_cache_identity` that decides which steps are served from a snapshot."""
     if not is_v3_manifest(manifest):
         return {"setup_command": steps[0]["argv"]} if steps else {}
     return {"setup_steps": [dict(s) for s in steps] or None, "cache_env": manifest.get("cache_env"),
-            "runtime": active_runtime(manifest), "dep_cache": manifest.get("dep_cache")}
+            "runtime": active_runtime(manifest), "dep_cache": dep_cache_identity(manifest)}
 
 
 def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float, env: dict[str, str],
@@ -1646,7 +1647,7 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
                     return _setup_step(root, idx, steps[idx], remaining, env, runner_session, opt_outs)
 
                 request = dep_cache_request(Path(root), steps, manifest, (runner_session, env, opt_outs),
-                                            frozenset(cache_vars),
+                                            (cache_root, frozenset(cache_vars)),
                                             cache_approval_key(Path(root), approval[0], approval[1]),
                                             (started, timeout))
                 failed, out["dep_cache"] = facade().setup_with_dep_cache(request, run_step)
@@ -1666,7 +1667,8 @@ class DepCacheRequest(NamedTuple):
     """The facts `dep_snapshot.setup_with_dep_cache` needs for one setup, gathered here so the copy-on-write shell
     never imports this module: the checkout ``root`` and its ``steps``; the raw ``dep_cache``, its Stack Packs'
     default ``pack_trees`` and the effective ``regenerable_dirs`` (``dep_cache`` is ``None`` when off or not schema
-    v3); the ``runner`` id and raw ``runtime``; the ``store`` (``{cache_dir}/deps``); the ``approval_key``; the step
+    v3); the ``runner`` id and raw ``runtime``; the ``store`` (``{cache_dir}/deps``, ``None`` when this run's cache
+    root fell back to a throwaway directory: ``store_unusable``); the ``approval_key``; the step
     ``env`` and its per-run ``cache_names``; the ``(started, timeout)`` wall ``budget``; ``run_command(argv, cwd,
     timeout)`` for probes in the step's session and environment; whether that session is a ``container``; the
     read-only ``git(root, args, timeout=)`` probe; ``is_real_dir(root, rel)``; and the symlink-safe
@@ -1679,7 +1681,7 @@ class DepCacheRequest(NamedTuple):
     regenerable_dirs: list[str]
     runner: str
     runtime: Any
-    store: Path
+    store: Optional[Path]
     approval_key: str
     env: dict[str, str]
     cache_names: frozenset[str]
@@ -1692,10 +1694,16 @@ class DepCacheRequest(NamedTuple):
 
 
 def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: Any,
-                      run: tuple[Optional[EnvSession], dict[str, str], Collection[str]], cache_names: frozenset[str],
-                      approval_key: str, budget: tuple[float, int | float]) -> DepCacheRequest:
-    """The `DepCacheRequest` of one setup run in ``run`` (``(session, step env, opt_outs)``)."""
+                      run: tuple[Optional[EnvSession], dict[str, str], Collection[str]],
+                      cache: tuple[Optional[str], frozenset[str]], approval_key: str,
+                      budget: tuple[float, int | float]) -> DepCacheRequest:
+    """The `DepCacheRequest` of one setup run in ``run`` (``(session, step env, opt_outs)``) under ``cache``
+    (``(the run's `cache_root_scope` root, its per-run cache names)``): no store unless that root is the persistent
+    `cache_root_path` of ``approval_key`` (or the run resolves no ``cache_env``)."""
     session, env, opt_outs = run
+    cache_root, cache_names = cache
+    persistent = cache_root_path(get_root_hermes_home_path(), approval_key)
+    store = persistent / "deps" if cache_root is None or Path(cache_root) == persistent else None
     on = is_v3_manifest(manifest) and manifest.get("dep_cache") is not None
     try:
         regenerable = list(effective_stack_metadata(manifest)["regenerable_dirs"]) if on else []
@@ -1708,8 +1716,8 @@ def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: 
 
     return DepCacheRequest(
         root, steps, manifest["dep_cache"] if on else None, effective_pack_dep_trees(manifest) if on else [],
-        regenerable, runner, active_runtime(manifest), cache_root_path(get_root_hermes_home_path(), approval_key) / "deps",
-        approval_key, env, cache_names, budget, run_command, is_container_session(session) or runner == CONTAINER_RUNNER,
+        regenerable, runner, active_runtime(manifest), store, approval_key, env, cache_names, budget, run_command,
+        is_container_session(session) or runner == CONTAINER_RUNNER,
         facade()._git_ro, is_real_dir_under, facade()._remove_temp_dir)
 
 

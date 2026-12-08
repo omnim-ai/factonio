@@ -9,7 +9,6 @@ Real-CoW cases run on a reflink filesystem (btrfs / XFS / APFS): they skip with 
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import errno
 import fcntl
@@ -19,6 +18,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any, Iterator
@@ -56,15 +56,19 @@ def _fake_ficlone(src_fd: int, dst_fd: int) -> None:
 
 
 def cow_supported(directory: str) -> bool:
+    """Whether the platform's production clone primitive (`dep_snapshot.probe_cow`: Linux ``FICLONE``, macOS
+    ``clonefile``) works in ``directory``."""
     try:
         with tempfile.TemporaryDirectory(dir=directory) as tmp:
-            src, dst = Path(tmp) / "a", Path(tmp) / "b"
-            src.write_bytes(b"x" * 4096)
-            with open(src, "rb") as s, open(dst, "wb") as d:
-                fcntl.ioctl(d.fileno(), ds.FICLONE, s.fileno())
-        return sys.platform.startswith("linux")
-    except OSError:
+            ds.probe_cow(Path(tmp), Path(tmp) / "clone")
+        return True
+    except (OSError, ds.DepCacheError):
         return False
+
+
+def clone_primitive() -> str:
+    """The name of the `dep_snapshot` clone function this platform dispatches to (what a fault injection patches)."""
+    return "clonefile" if ds._cow_platform() == "darwin" else "_ficlone"
 
 
 class DepRepo:
@@ -175,20 +179,57 @@ class TestRealCopyOnWrite(unittest.TestCase):
             dep = DepRepo(home)
             dep.setup()
             dep.reset()
-            real = ds._ficlone
+            name = clone_primitive()
+            real = getattr(ds, name)
             calls: list[int] = []
 
-            def flaky(src: int, dst: int) -> None:
+            def flaky(*args: Any) -> Any:
                 calls.append(1)
                 if len(calls) > 1:  # the pre-probe passes, the hydration clone fails
                     raise OSError(errno.EXDEV, "cross-device")
-                real(src, dst)
+                return real(*args)
 
-            with mock.patch.object(ds, "_ficlone", flaky):
+            with mock.patch.object(ds, name, flaky):
                 res = dep.setup()
             self.assertEqual((receipt(res), dep.runs()), (("fallback", "cross_device", 0, 0), 2))
             self.assertEqual(dep.leftovers(), [])
             self.assertEqual(len(dep.entries()), 1)
+
+    def _seals_nothing_and_keeps_outputs(self, arrange: Any, extra: str, check: Any) -> None:
+        """A step whose ``extra`` side effect (after ``arrange``) lands outside the tree is never sealed, so a
+        repeat run still produces it."""
+        with isolated_hermes_home() as home:
+            dep = DepRepo(home, extra=extra)
+            arrange(dep)
+            for run in (1, 2):
+                res = dep.setup()
+                self.assertTrue(res["ok"], res)
+                self.assertEqual((receipt(res), dep.runs()), (("miss_not_cacheable", "step_side_effects", 0, 0), run))
+                self.assertTrue(check(dep), run)
+                self.assertEqual(dep.entries(), [])
+                dep.reset()
+
+    def test_a_write_inside_an_existing_ignored_directory_refuses_the_seal(self) -> None:
+        def arrange(dep: DepRepo) -> None:
+            (dep.repo / ".gitignore").write_text("node_modules/\nbuild/\n", encoding="utf-8")
+            _commit_all(dep.repo, "ignore build")
+            (dep.repo / "build").mkdir()
+            (dep.repo / "build" / "keep").write_text("k", encoding="utf-8")
+
+        self._seals_nothing_and_keeps_outputs(
+            arrange, "os.makedirs('build/gen', exist_ok=True); open('build/gen/out.txt', 'w').write('x')",
+            lambda dep: (dep.repo / "build/gen/out.txt").is_file())
+
+    def test_a_content_edit_of_an_existing_outside_file_refuses_the_seal(self) -> None:
+        def arrange(dep: DepRepo) -> None:
+            (dep.repo / "generated.txt").write_text("old", encoding="utf-8")
+
+        def check(dep: DepRepo) -> bool:
+            done = (dep.repo / "generated.txt").read_text(encoding="utf-8") == "new"
+            (dep.repo / "generated.txt").write_text("old", encoding="utf-8")  # an earlier step's output again
+            return done
+
+        self._seals_nothing_and_keeps_outputs(arrange, "open('generated.txt', 'w').write('new')", check)
 
 
 class TestFailClosedBypass(unittest.TestCase):
@@ -198,7 +239,8 @@ class TestFailClosedBypass(unittest.TestCase):
         for code, reason in cases:
             with self.subTest(code=code), isolated_hermes_home() as home:
                 dep = DepRepo(home)
-                with mock.patch.object(ds, "_ficlone", side_effect=OSError(code, os.strerror(code))):
+                with mock.patch.object(ds, "_ficlone", side_effect=OSError(code, os.strerror(code))), \
+                        mock.patch.object(ds, "_cow_platform", return_value="linux"):
                     res = dep.setup()
                 self.assertTrue(res["ok"], res)
                 self.assertEqual((receipt(res), dep.runs()), (("bypassed", reason, 0, 0), 1))
@@ -255,17 +297,52 @@ class TestFailClosedBypass(unittest.TestCase):
                                "lockfiles": ["deps.lock"], "probes": [[sys.executable, "-c", code]]}]}
 
         with isolated_hermes_home() as home, fake_cow():
-            dep = DepRepo(home, tree("print('node 20')"))
-            self.assertEqual(receipt(dep.setup())[0], "miss_sealed")
-            dep.reset()
-            dep.write({"dep_cache": tree("print('node 22')")})
-            self.assertEqual(receipt(dep.setup())[0], "miss_sealed")
-            self.assertEqual(len(dep.entries()), 2)
+            version = "print(open('version.txt').read())"  # one fixed argv: only its stdout changes
+            dep = DepRepo(home, tree(version))
+            for text, want in (("node 20", "miss_sealed"), ("node 22", "miss_sealed"), ("node 20", "hit")):
+                with self.subTest(version=text):
+                    (dep.repo / "version.txt").write_text(text, encoding="utf-8")
+                    self.assertEqual(receipt(dep.setup())[0], want)
+                    dep.reset()
+            self.assertEqual((len(dep.entries()), dep.runs()), (2, 2))
             for code in ("import sys; sys.exit(3)", "print('x' * 200)", "print('\\x07bell')"):
                 with self.subTest(code=code):
-                    dep.reset()
                     dep.write({"dep_cache": tree(code)})
                     self.assertEqual(receipt(dep.setup())[:2], ("bypassed", "probe_failed"))
+                    dep.reset()
+
+    def test_a_fifo_lockfile_bypasses_without_blocking(self) -> None:
+        tree = {"installer": [sys.executable, "install.py"], "dir": "node_modules", "lockfiles": ["deps.lock", "x.lock"]}
+        with isolated_hermes_home() as home, fake_cow():
+            dep = DepRepo(home, {"trees": [tree]})
+            os.mkfifo(dep.repo / "x.lock")
+            done: list[dict[str, Any]] = []
+            worker = threading.Thread(target=lambda: done.append(dep.setup()), daemon=True)
+            worker.start()
+            worker.join(60)
+            self.assertFalse(worker.is_alive(), "opening a FIFO lockfile blocked setup")
+            self.assertEqual((receipt(done[0])[:2], dep.runs()), (("bypassed", "lockfile_missing"), 1))
+
+    def test_a_spent_budget_never_runs_a_probe_or_publishes_a_hit(self) -> None:
+        req = mock.Mock(budget=(0.0, 0))
+        with self.assertRaises(ds.DepCacheError) as ctx:
+            ds.DepCacheRun(req, [], Path("/nonexistent"), {}).probe_timeout()
+        self.assertEqual(ctx.exception.reason, "probe_failed")
+        with isolated_hermes_home() as home, fake_cow():
+            dep = DepRepo(home)
+            dep.setup()
+            dep.reset()
+            cloned: list[int] = []
+            real = ds.DepCacheRun.clone_entry
+
+            def clone_then_spend(run: Any, *args: Any) -> Any:
+                cloned.append(1)
+                return real(run, *args)
+
+            with mock.patch.object(ds.DepCacheRun, "clone_entry", clone_then_spend), \
+                    mock.patch.object(ds.DepCacheRun, "remaining", lambda run: 0 if cloned else 60):
+                res = dep.setup()
+            self.assertEqual((receipt(res)[:2], dep.runs(), dep.leftovers()), (("fallback", "cow_failed"), 2, []))
 
     def test_an_installer_matching_two_steps_is_ambiguous(self) -> None:
         with isolated_hermes_home() as home:
@@ -278,7 +355,7 @@ class TestFailClosedBypass(unittest.TestCase):
     def test_an_unusable_store_bypasses(self) -> None:
         with isolated_hermes_home() as home, fake_cow():
             dep = DepRepo(home)
-            dep.store.mkdir(parents=True, mode=0o700)
+            ds.store_dir(dep.store)
             dep.store.chmod(0o755)
             self.assertEqual(receipt(dep.setup())[:2], ("bypassed", "store_unusable"))
             dep.store.chmod(0o700)
@@ -286,6 +363,96 @@ class TestFailClosedBypass(unittest.TestCase):
             dep.store.symlink_to(home)
             dep.reset()
             self.assertEqual(receipt(dep.setup())[:2], ("bypassed", "store_unusable"))
+            self.assertEqual(dep.runs(), 2)
+
+    def test_a_throwaway_cache_root_bypasses_instead_of_using_the_persistent_store(self) -> None:
+        for spoil in ("symlinked_cache_entry", "read_only_cache_dir"):
+            with self.subTest(spoil=spoil), isolated_hermes_home() as home, fake_cow():
+                dep = DepRepo(home, cache_env={"MY_CACHE_DIR": "{cache_dir}/m"})
+                self.assertEqual(receipt(dep.setup())[0], "miss_sealed")
+                dep.reset()
+                cache_dir = dep.store.parent
+                if spoil == "symlinked_cache_entry":
+                    (cache_dir / "m").rmdir()
+                    os.symlink(home, cache_dir / "m")
+                else:
+                    cache_dir.chmod(0o500)
+                try:
+                    res = dep.setup()
+                finally:
+                    cache_dir.chmod(0o700)
+                self.assertEqual(res["warnings"], [hr.CACHE_ROOT_WARNING])
+                self.assertEqual((receipt(res)[:2], dep.runs()), (("bypassed", "store_unusable"), 2))
+
+    def test_the_store_chain_is_validated_from_the_plugin_data_root(self) -> None:
+        def layout(tmp: str) -> tuple[Path, Path]:
+            plugin = Path(tmp, "plugin-data", "factonio")
+            return plugin, plugin / "caches" / "0123456789abcdef" / "deps"
+
+        def unusable(spoil: Any) -> bool:
+            with tempfile.TemporaryDirectory() as tmp:
+                plugin, deps = layout(tmp)
+                ds.store_dir(deps)
+                spoil(plugin, deps)
+                try:
+                    ds.store_dir(deps)
+                except ds.DepCacheError as exc:
+                    return exc.reason == "store_unusable"
+                finally:
+                    for part in (plugin, deps.parent.parent, deps.parent):
+                        if part.is_dir() and not part.is_symlink():
+                            part.chmod(0o700)
+                return False
+
+        def symlinked_plugin(plugin: Path, deps: Path) -> None:
+            real = plugin.with_name("real")
+            plugin.rename(real)
+            plugin.symlink_to(real)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin, deps = layout(tmp)
+            self.assertEqual(ds.store_dir(deps), deps)
+            self.assertEqual([stat.S_IMODE(os.lstat(p).st_mode) for p in (deps.parent.parent, deps.parent, deps)],
+                             [0o700] * 3)
+        spoils = {"symlinked <P>": symlinked_plugin, "world-writable <P>": lambda p, d: p.chmod(0o777),
+                  "group-readable caches/": lambda p, d: d.parent.parent.chmod(0o750),
+                  "read-only {cache_dir}": lambda p, d: d.parent.chmod(0o500),
+                  "group-readable deps/": lambda p, d: d.chmod(0o750)}
+        for name, spoil in spoils.items():
+            with self.subTest(spoil=name):
+                self.assertTrue(unusable(spoil))
+        self.assertFalse(unusable(lambda p, d: p.chmod(0o755)))  # what other Factonio writers create
+
+    @staticmethod
+    def _race_cold_probes(store: str, threads: int = 8) -> list[ds.DepCacheError]:
+        gate = threading.Barrier(threads)
+        errors: list[ds.DepCacheError] = []
+
+        def probe(n: int) -> None:
+            gate.wait()
+            try:
+                ds.probe_cow(Path(store), Path(store) / f"scratch-{n}")
+            except ds.DepCacheError as exc:
+                errors.append(exc)
+
+        workers = [threading.Thread(target=probe, args=(n,)) for n in range(threads)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(30)
+        return errors
+
+    def test_concurrent_cold_store_probes_never_race(self) -> None:
+        for _ in range(5):
+            with tempfile.TemporaryDirectory() as tmp, fake_cow():
+                self.assertEqual(self._race_cold_probes(tmp), [])
+                self.assertEqual(sorted(os.listdir(tmp)), [".cow-probe"])
+                self.assertEqual(os.lstat(Path(tmp, ".cow-probe")).st_size, ds.PROBE_BYTES)
+        with tempfile.TemporaryDirectory() as tmp, fake_cow():
+            Path(tmp, ".cow-probe").write_bytes(b"short")
+            with self.assertRaises(ds.DepCacheError) as ctx:
+                ds.probe_cow(Path(tmp), Path(tmp) / "scratch")
+            self.assertEqual(ctx.exception.reason, "cow_failed")
 
     def test_a_disabled_dep_cache_reports_disabled(self) -> None:
         with isolated_hermes_home() as home:
@@ -423,30 +590,6 @@ class TestMacOSClonefile(unittest.TestCase):
                 ds.clone_tree(src, dst, "node_modules", None, hr.facade()._remove_temp_dir)
             self.assertEqual(ctx.exception.reason, "unsafe_symlink")
             self.assertFalse(os.path.lexists(dst))
-
-
-class TestNoByteCopy(unittest.TestCase):
-    BANNED = {"shutil.copy", "shutil.copy2", "shutil.copyfile", "shutil.copyfileobj", "shutil.copytree",
-              "os.sendfile", "os.copy_file_range", "os.splice"}
-
-    def test_the_dep_cache_shell_contains_no_byte_copy_call(self) -> None:
-        tree = ast.parse(Path(ds.__file__).read_text(encoding="utf-8"))
-        names = {f"{n.value.id}.{n.attr}" for n in ast.walk(tree)
-                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
-        self.assertEqual(names & self.BANNED, set())
-        imported = {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
-        self.assertEqual(imported & {"copy", "copy2", "copyfile", "copyfileobj", "copytree", "sendfile",
-                                     "copy_file_range"}, set())
-        self.assertNotIn("shutil", {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names})
-        opens = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                 and n.func.id == "open"]
-        self.assertEqual(opens, [], "write files only through os.open (meta.json, .cow-probe)")
-
-    def test_the_scanner_catches_a_byte_copy(self) -> None:
-        tree = ast.parse("import shutil\nshutil.copyfile(a, b)\nos.sendfile(1, 2, 0, 9)\n")
-        names = {f"{n.value.id}.{n.attr}" for n in ast.walk(tree)
-                 if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)}
-        self.assertEqual(names & self.BANNED, {"shutil.copyfile", "os.sendfile"})
 
 
 class TestReceiptSurfaces(unittest.TestCase):
