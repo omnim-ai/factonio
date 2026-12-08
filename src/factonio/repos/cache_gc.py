@@ -310,7 +310,10 @@ class _Prune:
 
     def take(self, cand: Candidate, base: Path) -> None:
         """Rename ``cand`` into ``base/.trash-<random>`` once every one of its locks is held exclusively (else it is
-        ``busy`` and kept), unlinking its leftovers while still holding them; a dry run only reports it."""
+        ``busy`` and kept), unlinking its leftovers while still holding them; a dry run only reports it. A
+        ``.trash-<random>`` this run staged itself (``--deps`` then ``--orphans``) is skipped, never counted twice."""
+        if any(cand.path == aside for _, aside in self.trash):
+            return
         item: dict[str, Any] = {"kind": cand.kind, "repo": cand.repo, "name": cand.name, **_measured(cand.path)}
         with contextlib.ExitStack() as stack:  # held only around the rename: a waiting `cache_root_scope` blocks
             if not all(_hold(stack, lock, create=not self.dry_run) for lock in cand.locks):

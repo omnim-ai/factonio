@@ -1370,17 +1370,53 @@ def _inspected_size(parent_fd: int, name: str, ident: tuple[int, int]) -> int:
 
 
 def _remove_unchanged(wt_path: Path, parts: Sequence[str], is_dir: bool, ident: tuple[int, int]) -> None:
-    """Remove ``parts`` below ``wt_path`` once its ancestors are reached ``O_NOFOLLOW`` and it is still ``ident``;
-    a directory is made writable through those pinned descriptors first (`_tree_at`)."""
+    """Remove ``parts`` below ``wt_path`` once its ancestors are reached ``O_NOFOLLOW`` and it is still ``ident``
+    (a directory through `_remove_tree`)."""
     with _parent_dir_fd(wt_path, parts) as fd:
         if _leaf_ident(fd, parts[-1], is_dir)[:2] != ident:
             raise OSError(errno.ESTALE, "it changed since it was scanned")
         if is_dir:
-            with contextlib.closing(_tree_at(fd, parts[-1], ident, _owner_rwx)) as entries:
-                collections.deque(entries, maxlen=0)  # every directory made writable, none holding a .git
-            shutil.rmtree(parts[-1], dir_fd=fd)
+            _remove_tree(fd, parts[-1], ident)
         else:
             os.unlink(parts[-1], dir_fd=fd)
+
+
+def _listing(parent_fd: int, name: str, ident: tuple[int, int]) -> tuple[int, Iterator[str]]:
+    """The `_pin_dir` descriptor of ``name`` (``ident``) and its entry names; nothing left open on `OSError`."""
+    fd = _pin_dir(parent_fd, name, ident, _SUBDIR_FLAGS)
+    try:
+        return fd, iter(os.listdir(fd))
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def _remove_tree(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
+    """Delete the directory ``name`` of ``parent_fd`` (``ident``) once `_tree_at` made all of it writable. Every
+    entry is unlinked relative to a descriptor pinned to its verified directory, never by re-resolving a path, and
+    each directory is re-checked right before its own ``rmdir``: one swapped in meanwhile is refused (``ESTALE``) and
+    never touched."""
+    with contextlib.closing(_tree_at(parent_fd, name, ident, _owner_rwx)) as entries:
+        collections.deque(entries, maxlen=0)  # every directory made writable, none holding a .git
+    stack = [(parent_fd, name, ident, *_listing(parent_fd, name, ident))]
+    try:
+        while stack:
+            up, own, own_ident, fd, names = stack[-1]
+            child = next(names, None)
+            if child is None:
+                os.close(stack.pop()[3])
+                if _leaf_ident(up, own, True)[:2] != own_ident:
+                    raise OSError(errno.ESTALE, "it changed since it was scanned")
+                os.rmdir(own, dir_fd=up)
+                continue
+            st = os.lstat(child, dir_fd=fd)
+            if stat.S_ISDIR(st.st_mode):
+                stack.append((fd, child, (st.st_dev, st.st_ino), *_listing(fd, child, (st.st_dev, st.st_ino))))
+            else:
+                os.unlink(child, dir_fd=fd)
+    finally:
+        for entry in stack:
+            os.close(entry[3])
 
 
 # --- Local-forge landing: release the landed branch's managed Build worktree, then delete the branch ---------------

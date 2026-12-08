@@ -1515,6 +1515,33 @@ class TestStripRegenerable(unittest.TestCase):
         self.assertTrue((victim / "node_modules" / "sub" / "f").is_file())
         self.assertTrue((wt / "node_modules" / "f").is_file())
 
+    def test_a_target_replaced_while_its_descendants_are_prepared_is_refused_and_kept(self):
+        from factonio import repos
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            self._seed_card(home, paths["card"])  # only `idle` is stripped
+            wt = paths["idle"]
+            real = worktrees._owner_rwx
+
+            def swap_during_walk(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
+                real(parent_fd, name, ident)
+                if name == "pkg":  # a child of node_modules/: the root is replaced by a tree holding tracked data
+                    (wt / "node_modules").rename(wt / "nm-moved")
+                    _write_tree(wt / "node_modules", {"keep/tracked.js": 11})
+                    _git(wt, "add", "-f", "node_modules/keep/tracked.js")
+
+            with mock.patch.object(worktrees, "_owner_rwx", side_effect=swap_during_walk):
+                res = repos.strip_regenerable_worktrees(str(paths["main"]))
+            self.assertFalse(res["ok"], res)
+            self.assertEqual([(Path(e["path"]).name, e["entry"], e["error"]) for e in res["errors"]],
+                             [("idle", "node_modules/", "refused: it changed since it was scanned")])
+            self.assertNotIn("node_modules/", {s["entry"] for s in res["stripped"]})
+            self.assertEqual((wt / "node_modules" / "keep" / "tracked.js").read_bytes(), b"x" * 11)
+            self.assertEqual(_git(wt, "ls-files", "node_modules").split(), ["node_modules/keep/tracked.js"])
+            self.assertTrue((wt / "nm-moved" / "pkg" / "index.js").is_file())
+
     @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
     def test_read_only_trees_are_stripped_unreadable_ones_kept_and_symlink_targets_untouched(self):
         from factonio.repos import worktrees

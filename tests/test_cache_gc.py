@@ -250,6 +250,22 @@ class TestCachePrune(unittest.TestCase):
             self.assertEqual(sorted(n for n in os.listdir(lay.caches)), sorted([lay.root.name]))
             self.assertGreaterEqual(res["reclaimed_bytes"], 300 + 1000 + 2000 + 10 + 50)
 
+    def test_a_real_prune_reports_exactly_what_its_dry_run_reported(self) -> None:
+        for selectors in (("deps", "orphans"), cache_gc.SELECTORS):
+            with self.subTest(selectors=selectors), isolated_hermes_home() as home:
+                _Layout(home)
+                dry = self._prune(*selectors, dry_run=True)
+                real = self._prune(*selectors)
+                self.assertTrue(real["ok"], real)
+
+                def items(res: dict) -> list[tuple]:
+                    return sorted((r["kind"], r["repo"], r["name"], r["bytes"]) for r in res["removed"])
+
+                self.assertEqual(items(real), items(dry))
+                self.assertEqual(real["reclaimed_bytes"], dry["reclaimed_bytes"])
+                self.assertEqual([r["name"] for r in real["removed"] if r["name"].startswith(".trash-")],
+                                 [".trash-dead"])  # never a .trash-<random> this run staged itself
+
     def test_held_locks_keep_entries_busy(self) -> None:
         with isolated_hermes_home() as home:
             lay = _Layout(home)
