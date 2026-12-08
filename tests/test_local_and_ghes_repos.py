@@ -284,7 +284,17 @@ class TestManagedWorktreesExclusion(unittest.TestCase):
         _commit(self.repo, {".gitignore": "!/.worktrees/\n"}, "unignore worktrees")
         res = ensure_worktrees_excluded(self.repo)
         self.assertEqual((res["ok"], res["changed"], res["excluded"]), (True, True, False))
+        written = self.exclude.read_bytes()
+        self.assertTrue(written.endswith(b"\n/.worktrees/\n"))
+        again = ensure_worktrees_excluded(self.repo)
+        self.assertEqual((again["ok"], again["changed"], again["excluded"]), (True, False, False))
+        self.assertEqual(self.exclude.read_bytes(), written)
         self.assertEqual((self.repo / ".gitignore").read_text(encoding="utf-8"), "!/.worktrees/\n")
+        self.exclude.write_bytes(b"/.worktrees/x\r\n /.worktrees/\r\n")
+        self.assertEqual(ensure_worktrees_excluded(self.repo)["changed"], True)
+        self.exclude.write_bytes(b"/.worktrees/\r\n")
+        self.assertEqual(ensure_worktrees_excluded(self.repo)["changed"], False)
+        self.assertEqual(self.exclude.read_bytes(), b"/.worktrees/\r\n")
 
     def test_linked_worktree_writes_the_shared_common_dir(self) -> None:
         from factonio.repos import ensure_worktrees_excluded
@@ -346,6 +356,35 @@ class TestManagedWorktreesExclusion(unittest.TestCase):
         self.assertEqual((synced, note), (True, "fast-forwarded checked-out 'main' to origin/main"))
         self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), tip)
         self.assertEqual((self.repo / ".worktrees" / "t_abc" / "x").read_text(encoding="utf-8"), "x\n")
+
+    def test_default_branch_sync_never_overwrites_an_ignored_managed_file(self) -> None:
+        from factonio.repos import ensure_worktrees_excluded
+        from factonio.repos.git_ops import sync_local_default_branch
+
+        origin = self.root / "origin.git"
+        _git(self.root, "init", "-q", "--bare", "-b", "main", str(origin))
+        _git(self.repo, "remote", "add", "origin", str(origin))
+        _git(self.repo, "push", "-q", "origin", "main")
+        self.assertTrue(ensure_worktrees_excluded(self.repo)["excluded"])
+        clone = self.root / "clone"
+        _git(self.root, "clone", "-q", str(origin), str(clone))
+        safe = _commit(clone, {"new.txt": "n\n"}, "advance")
+        _git(clone, "push", "-q", "origin", "main")
+        local = self.repo / ".worktrees" / "keep.txt"
+        local.parent.mkdir()
+        local.write_text("mine\n", encoding="utf-8")
+        (self.repo / ".worktrees" / "t_abc").mkdir()
+        (self.repo / ".worktrees" / "t_abc" / "x").write_text("x\n", encoding="utf-8")
+        self.assertEqual(sync_local_default_branch(self.repo, "main"),
+                         (True, "fast-forwarded checked-out 'main' to origin/main"))
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), safe)
+        _commit(clone, {".worktrees/keep.txt": "theirs\n"}, "track a colliding managed file")
+        _git(clone, "push", "-q", "origin", "main")
+        synced, note = sync_local_default_branch(self.repo, "main")
+        self.assertFalse(synced)
+        self.assertTrue(note.startswith("skipped: "), note)
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), safe)
+        self.assertEqual(local.read_text(encoding="utf-8"), "mine\n")
 
 
 class TestLocalPublishPolicy(unittest.TestCase):

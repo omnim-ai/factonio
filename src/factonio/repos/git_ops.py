@@ -137,7 +137,9 @@ def _sync_checked_out_branch(repo_path: Path, branch: str) -> tuple[bool, str]:
     fetch = _facade._run_git(["fetch", "--", "origin", branch], cwd=repo_path, timeout=120)
     if fetch.returncode != 0:
         return False, "skipped: " + git_err(fetch, "fetch")
-    ff = _facade._run_git(["merge", "--ff-only", "--end-of-options", f"origin/{branch}"], cwd=repo_path, timeout=60)
+    # Ignored .worktrees/ files are hidden from status; never let the fast-forward clobber a colliding one.
+    ff = _facade._run_git(["merge", "--ff-only", "--no-overwrite-ignore", "--end-of-options", f"origin/{branch}"],
+                          cwd=repo_path, timeout=60)
     if ff.returncode != 0:
         return False, "skipped: " + git_err(ff, "merge --ff-only")
     return True, f"fast-forwarded checked-out '{branch}' to origin/{branch}"
@@ -187,9 +189,10 @@ def _worktrees_ignored(repo_path: Path) -> bool:
 def ensure_worktrees_excluded(repo_path: str | Path) -> dict[str, Any]:
     """Idempotently make git ignore the managed top-level ``.worktrees/`` via the shared ``info/exclude``.
 
-    Already ignored (by any source): no write. Otherwise appends ``/.worktrees/`` to
-    ``<git-common-dir>/info/exclude`` (never ``.gitignore``) and re-probes. Never raises: git, OS and timeout
-    failures return ``{"ok": False, "excluded": False, "reason": ...}``."""
+    Already ignored (by any source) or the exact line already present: no write. Otherwise appends
+    ``/.worktrees/`` to ``<git-common-dir>/info/exclude`` (never ``.gitignore``) and re-probes, so a winning
+    ``.gitignore`` negation reports ``excluded: False``. Never raises: git, OS and timeout failures return
+    ``{"ok": False, "excluded": False, "reason": ...}``."""
     out: dict[str, Any] = {"ok": False, "changed": False, "excluded": False, "exclude_path": None}
     try:
         cwd = Path(repo_path).expanduser()
@@ -201,16 +204,20 @@ def ensure_worktrees_excluded(repo_path: str | Path) -> dict[str, Any]:
         out["exclude_path"] = str(exclude)
         if _worktrees_ignored(cwd):
             return {**out, "ok": True, "excluded": True, "reason": f"{MANAGED_WORKTREES_DIR}/ already ignored"}
-        exclude.parent.mkdir(parents=True, exist_ok=True)
+        line = f"/{MANAGED_WORKTREES_DIR}/".encode()
         existing = exclude.read_bytes() if exclude.exists() else b""
-        lead = b"\n" if existing and not existing.endswith(b"\n") else b""
-        with exclude.open("ab") as fh:
-            fh.write(lead + f"/{MANAGED_WORKTREES_DIR}/\n".encode())
-        out["changed"] = True
+        if line in (raw.rstrip(b"\r") for raw in existing.split(b"\n")):
+            verb = "found"
+        else:
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            lead = b"\n" if existing and not existing.endswith(b"\n") else b""
+            with exclude.open("ab") as fh:
+                fh.write(lead + line + b"\n")
+            out["changed"], verb = True, "appended"
         excluded = _worktrees_ignored(cwd)
-        reason = "appended" if excluded else "appended, but git still does not ignore it"
+        reason = f"{verb} /{MANAGED_WORKTREES_DIR}/ in {exclude}"
         return {**out, "ok": True, "excluded": excluded,
-                "reason": f"{reason} /{MANAGED_WORKTREES_DIR}/ to {exclude}"}
+                "reason": reason if excluded else f"{reason}, but git still does not ignore it"}
     except (RuntimeError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         return {**out, "reason": str(exc)}
 
