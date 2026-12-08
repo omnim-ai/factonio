@@ -158,7 +158,7 @@ def _leading_parent_refs_only(target: str) -> bool:
 
 def _clean_rel(rel: Any) -> bool:
     return isinstance(rel, str) and bool(rel) and "\x00" not in rel and posixpath.normpath(rel) == rel \
-        and not rel.startswith(("/", "../")) and rel != ".."
+        and not rel.startswith(("/", "../")) and rel not in (".", "..")
 
 
 def entry_verdict(kind: str, rel: str, link_target: Optional[str], checkout_rel_root: str) -> Optional[str]:
@@ -186,23 +186,25 @@ def _segments(path: str) -> list[str]:
     return [p for p in path.split("/") if p not in ("", ".")]
 
 
-def _link_index(links: Mapping[str, str], checkout_rel_root: str) -> Optional[dict[str, list[str]]]:
-    """Each link's target segments keyed by its case-folded checkout-relative path; ``None`` when two links fold to
-    the same path (a case-insensitive volume would hold only one of them)."""
+def _link_index(links: Mapping[str, str], checkout_rel_root: str, fold: bool) -> Optional[dict[str, list[str]]]:
+    """Each link's target segments keyed by its checkout-relative path (case-folded when ``fold``); ``None`` when two
+    links fold to the same path (a case-insensitive volume would hold only one of them)."""
     index: dict[str, list[str]] = {}
     for rel, target in links.items():
-        key = f"{checkout_rel_root}/{rel}".lower()
+        key = f"{checkout_rel_root}/{rel}"
+        key = key.lower() if fold else key
         if key in index:
             return None
         index[key] = _segments(target)
     return index
 
 
-def _chain_unsafe(stack: list[str], queue: deque[str], index: Mapping[str, list[str]]) -> bool:
-    """Resolve ``queue`` component by component from the checkout-relative directory ``stack``, expanding every
-    prefix that names a link in ``index``: whether it climbs above the checkout, enters ``.git`` / ``.factonio``
-    or needs more than `MAX_SYMLINK_HOPS` expansions (a loop)."""
-    hops = 0
+def _chain_unsafe(stack: list[str], queue: deque[str], index: Mapping[str, list[str]], fold: bool) -> bool:
+    """Resolve ``queue`` (a starting link's already expanded target, its first hop) component by component from the
+    checkout-relative directory ``stack``, expanding every prefix that names a link in ``index`` (looked up
+    case-folded when ``fold``): whether it climbs above the checkout, enters ``.git`` / ``.factonio`` or needs more
+    than `MAX_SYMLINK_HOPS` links in all (a loop; Linux ``ELOOP``)."""
+    hops = 1
     while queue:
         part = queue.popleft()
         if part == "..":
@@ -213,7 +215,8 @@ def _chain_unsafe(stack: list[str], queue: deque[str], index: Mapping[str, list[
         stack.append(part)
         if stack[0].lower() in _PROTECTED_TOP:
             return True
-        expansion = index.get("/".join(stack).lower())
+        key = "/".join(stack)
+        expansion = index.get(key.lower() if fold else key)
         if expansion is not None:
             hops += 1
             if hops > MAX_SYMLINK_HOPS:
@@ -226,8 +229,9 @@ def _chain_unsafe(stack: list[str], queue: deque[str], index: Mapping[str, list[
 def symlink_chain_verdict(links: Mapping[str, str], checkout_rel_root: str) -> Optional[str]:
     """Why the snapshot symlinks ``links`` (tree-relative path -> target, the tree at ``checkout_rel_root``) are
     unsafe together, else ``None``: the first `entry_verdict` of any one link, else ``unsafe_symlink`` when two links
-    collide case-insensitively or any link's chain through the others (case-folded, for APFS parity) escapes the
-    checkout, reaches ``.git`` / ``.factonio`` or loops. Links outside the tree are not known here, so not followed.
+    collide case-insensitively or any link's chain through the others escapes the checkout, reaches ``.git`` /
+    ``.factonio`` or loops, resolved both exact-case (Linux) and case-folded (APFS). Links outside the tree are not
+    known here, so not followed.
     """
     if not _clean_rel(checkout_rel_root):
         return "special_file"
@@ -235,13 +239,14 @@ def symlink_chain_verdict(links: Mapping[str, str], checkout_rel_root: str) -> O
         reason = entry_verdict("symlink", rel, target, checkout_rel_root)
         if reason is not None:
             return reason
-    index = _link_index(links, checkout_rel_root)
-    if index is None:
-        return "unsafe_symlink"
-    for rel, target in links.items():
-        start = _segments(posixpath.dirname(f"{checkout_rel_root}/{rel}"))
-        if _chain_unsafe(start, deque(_segments(target)), index):
+    for fold in (False, True):
+        index = _link_index(links, checkout_rel_root, fold)
+        if index is None:
             return "unsafe_symlink"
+        for rel, target in links.items():
+            start = _segments(posixpath.dirname(f"{checkout_rel_root}/{rel}"))
+            if _chain_unsafe(start, deque(_segments(target)), index, fold):
+                return "unsafe_symlink"
     return None
 
 

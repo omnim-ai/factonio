@@ -2152,9 +2152,10 @@ class _UnsafeChain(Exception):
     pass
 
 
-def _reference_resolve(physical: list[str], target: str, folded: dict[str, str], budget: list[int]) -> list[str]:
-    """Bounded POSIX-style resolution of ``target`` from the directory ``physical``: each link found expands
-    recursively from its own parent, all sharing one hop ``budget``."""
+def _reference_resolve(physical: list[str], target: str, links: dict[str, str], fold: bool,
+                       budget: list[int]) -> list[str]:
+    """Bounded POSIX-style resolution of ``target`` from the directory ``physical``: each link found in ``links``
+    (keys case-folded when ``fold``) expands recursively from its own parent, all sharing one hop ``budget``."""
     for comp in (p for p in target.split("/") if p not in ("", ".")):
         if comp == "..":
             if not physical:
@@ -2164,24 +2165,29 @@ def _reference_resolve(physical: list[str], target: str, folded: dict[str, str],
         candidate = [*physical, comp]
         if candidate[0].lower() in (".git", ".factonio"):
             raise _UnsafeChain
-        link = folded.get("/".join(candidate).lower())
+        key = "/".join(candidate)
+        link = links.get(key.lower() if fold else key)
         if link is None:
             physical = candidate
             continue
         budget[0] -= 1
         if budget[0] < 0:
             raise _UnsafeChain
-        physical = _reference_resolve(physical, link, folded, budget)
+        physical = _reference_resolve(physical, link, links, fold, budget)
     return physical
 
 
 def _reference_chain_safe(links: dict[str, str], root: str) -> bool:
     """An independent reference for `dep_policy.symlink_chain_verdict` past the single-link checks: folded
-    collisions, escapes, protected tops and more than `MAX_SYMLINK_HOPS` expansions are unsafe."""
-    folded = {f"{root}/{rel}".lower(): target for rel, target in links.items()}
+    collisions, and escapes, protected tops or more than `MAX_SYMLINK_HOPS` links (the starting one included) in
+    an exact-case or a case-folded resolution, are unsafe."""
+    exact = {f"{root}/{rel}": target for rel, target in links.items()}
+    folded = {k.lower(): v for k, v in exact.items()}
     try:
         for rel, target in links.items():
-            _reference_resolve(f"{root}/{rel}".split("/")[:-1], target, folded, [dep_policy.MAX_SYMLINK_HOPS])
+            for table, fold in ((exact, False), (folded, True)):
+                _reference_resolve(f"{root}/{rel}".split("/")[:-1], target, table, fold,
+                                   [dep_policy.MAX_SYMLINK_HOPS - 1])
     except _UnsafeChain:
         return False
     return len(folded) == len(links)
@@ -2277,7 +2283,8 @@ class TestDepPolicyProperties(unittest.TestCase):
         self.assertEqual(verdict is None, single_ok and _reference_chain_safe(links, root), (links, root))
         ups = "/".join([".."] * (root.count("/") + 2))  # from <root>/zz back to the checkout root
         for extra in ({"zz1": "zz2", "zz2": "zz1"}, {"zz": "zz"}, {"zz/up": ups, "zz/x": "up/.GIT/config"},
-                      {"zz/up": ups, "zz/x": "UP/.factonio"}):
+                      {"zz/up": ups, "zz/x": "UP/.factonio"},
+                      {"zz/q": "safe", "zz/Q/x": f"../{ups}", "zz/y": "Q/x/.git"}):
             self.assertEqual(dep_policy.symlink_chain_verdict({**links, **extra}, root), "unsafe_symlink", extra)
 
     @BOUNDED

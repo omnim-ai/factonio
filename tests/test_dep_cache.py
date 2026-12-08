@@ -559,8 +559,10 @@ class TestSealVerifier(unittest.TestCase):
             "three_hops": {"a/b": "../..", "c": "a/b", "x": "c/node_modules/c/.git"},
             "self_loop": {"a": "a"},
             "cycle": {"a": "b", "b": "a"},
-            "too_many_hops": {f"l{i}": f"l{i + 1}" for i in range(42)},
+            "too_many_hops": {f"l{i}": f"l{i + 1}" for i in range(41)},
         }
+        if sys.platform != "darwin":  # a real `UP` directory beside an `up` link needs a case-sensitive volume
+            chains["exact_case"] = {"UP/x": "../..", "up": "safe", "danger": "UP/x/.git"}
         for name, links in chains.items():
             extra = "".join(f"os.makedirs(os.path.dirname('node_modules/{rel}'), exist_ok=True)\n"
                             f"os.symlink({target!r}, 'node_modules/{rel}')\n" for rel, target in links.items())
