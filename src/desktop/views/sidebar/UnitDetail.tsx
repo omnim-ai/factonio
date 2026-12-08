@@ -66,8 +66,6 @@ export interface DetailArgs {
   refresh?: GateRefreshUi | null
   /** The owner countersign target of the Unit's open failing set (`countersignRequest`), else null. */
   csRequest?: CountersignRequest | null
-  /** Pins an auto-opened stage so its drawer stays open while the Unit settles. */
-  pin?: ((stage: UnitStage) => void) | undefined
 }
 
 /** The single-flight `[↻ Refresh]` of a live Merge Gate (`unavailable`: an older gateway without the route). */
@@ -206,9 +204,8 @@ const COUNTERSIGNABLE: ReadonlySet<string> = new Set(['attention', 'needs_input'
 function countersignBlock(a: DetailArgs, stage: 'code' | 'behavior', state: string) {
   const req = a.csRequest ?? null
   const row = state === 'countersigned' ? a.unit.countersign : null
-  const pin = a.pin
   return [
-    COUNTERSIGNABLE.has(state) ? <CountersignAction key="cs" ctx={a.ui.ctx} request={req} changeRef={unitChangeRef(a.unit)} covers={req ? countersignCovers(req, a.unit.cards) : []} onEngage={pin ? () => pin(stage) : undefined} /> : null,
+    COUNTERSIGNABLE.has(state) ? <CountersignAction key="cs" ctx={a.ui.ctx} request={req} changeRef={unitChangeRef(a.unit)} covers={req ? countersignCovers(req, a.unit.cards) : []} /> : null,
     row ? <CountersignRecord key="cs-rec" row={row} merged={!!a.unit.merged} /> : null
   ]
 }

@@ -7335,7 +7335,6 @@ function snapshotMeta(snap) {
   return { truncated: recordOr(snap.ci).checks_truncated === true, unreachable: snap.ok !== true, checkedAt: isoOrNull(snap.checked_at), lastOkAt: isoOrNull(snap.last_ok_at), snapshot: true };
 }
 var isLegacyGateMeta = (meta) => !(isPlainRecord(meta) && Object.hasOwn(meta, "change_gates"));
-var isGateUrgent = (g) => !!g && (g.unreachable || g.tone === "bad");
 
 // src/desktop/pure/countersign.ts
 var COUNTERSIGN_DECISION = "countersign_rejection";
@@ -11533,23 +11532,6 @@ var PHASE_STAGE = { build: "build", "verify-code": "code", "verify-behavior": "b
 var stageOfPhase = (phase) => own2(PHASE_STAGE, normalizeWirePhase(phase)) ?? null;
 var cardsOfStage = (cards, stage) => cards.filter((c) => stageOfPhase(c?.phase) === stage);
 var isUnitStage = (v) => typeof v === "string" && UNIT_STAGES.includes(v);
-function defaultUnitStage(urgentPhases, checksStatus, publishReady, gateUrgent = false) {
-  for (const phase of arrayOr(urgentPhases)) {
-    const stage = stageOfPhase(phase);
-    if (stage)
-      return stage;
-  }
-  if (checksStatus === "fail")
-    return "checks";
-  return publishReady === true || gateUrgent === true ? "gate" : "";
-}
-var URGENT_FLOW = new Set(["attention", "needs_input"]);
-function flowUrgentPhases(flow) {
-  if (!flow)
-    return [];
-  const nodes = [["build", flow.impl], ["verify-code", flow.diff], ["verify-behavior", flow.bb]];
-  return nodes.filter(([, state]) => typeof state === "string" && URGENT_FLOW.has(state)).map(([phase]) => phase);
-}
 function unitGitKind(unit) {
   if (unit?.merged === true)
     return "merge";
@@ -14574,7 +14556,7 @@ function shownTarget(busy, sent, current, outcome) {
   return current ?? (outcome && !outcome.ok && sent?.key === outcome.key ? sent : null);
 }
 var recordedFor = (outcome, current) => outcome?.ok && (!current || current.key === outcome.key) ? outcome.success : null;
-function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
+function CountersignAction({ ctx, request, changeRef, covers }) {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
   const [why, setWhy] = useState("");
@@ -14615,10 +14597,7 @@ function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
     setAction({ status: "idle" });
   };
   const setAck = (on) => setAckKey(on ? shown.key : null);
-  const body = open ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, shown), setWhy, setAck, send, cancel }) : triggerBar(() => {
-    onEngage?.();
-    setOpen(true);
-  });
+  const body = open ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, shown), setWhy, setAck, send, cancel }) : triggerBar(() => setOpen(true));
   return /* @__PURE__ */ jsx38("div", {
     className: "fc-sb-cs",
     "data-state": open ? "confirm" : "idle",
@@ -15224,14 +15203,12 @@ var COUNTERSIGNABLE = new Set(["attention", "needs_input", "countersigned"]);
 function countersignBlock(a, stage, state) {
   const req = a.csRequest ?? null;
   const row = state === "countersigned" ? a.unit.countersign : null;
-  const pin = a.pin;
   return [
     COUNTERSIGNABLE.has(state) ? /* @__PURE__ */ jsx41(CountersignAction, {
       ctx: a.ui.ctx,
       request: req,
       changeRef: unitChangeRef(a.unit),
-      covers: req ? countersignCovers2(req, a.unit.cards) : [],
-      onEngage: pin ? () => pin(stage) : undefined
+      covers: req ? countersignCovers2(req, a.unit.cards) : []
     }, "cs") : null,
     row ? /* @__PURE__ */ jsx41(CountersignRecord, {
       row,
@@ -16008,14 +15985,7 @@ function latestTimer(cards, stage) {
   const of = cardsOfStage(cards, stage);
   return cardPrimaryTimer(of[of.length - 1]);
 }
-function selectedStage(choice, unit, current, wsCards, gate) {
-  if (choice !== undefined)
-    return isUnitStage(choice) ? choice : "";
-  if (unit.merged)
-    return "";
-  const urgent = current.filter((c) => needsInput(c) || isAttention(c, wsCards)).map((c) => c.phase);
-  return defaultUnitStage([...urgent, ...flowUrgentPhases(unit.flow)], unit.checks ? localChecksView(unit.checks).status : null, unit.publishReady, isGateUrgent(gate));
-}
+var selectedStage = (choice) => isUnitStage(choice) ? choice : "";
 async function postRefresh(ui, slug, gate) {
   try {
     const res = await ui.ctx.rest(refreshGatePath(slug, gate.changeId), { method: "POST", body: gate.head ? { expected_head_sha: gate.head } : {} });
@@ -16057,12 +16027,6 @@ function useGateRefresh(ui, unit) {
   };
   return { gate, refresh: { ...state, onRefresh: () => void onRefresh() } };
 }
-function pinGateOnRefresh(p, r) {
-  return r && p.stage === undefined ? { ...r, onRefresh: () => {
-    p.onStage("gate");
-    r.onRefresh();
-  } } : r;
-}
 function unitBody(p, bodyId, live) {
   const { unit, ui } = p;
   const current = unit.rounds[unit.rounds.length - 1];
@@ -16070,12 +16034,12 @@ function unitBody(p, bodyId, live) {
   const currentIds = new Set(currentCards.map((c) => c.id));
   const hist = unit.cards.filter((c) => !currentIds.has(c.id));
   const panel = currentRoundPanel(p.panel, currentIds);
-  const sel = selectedStage(p.stage, unit, currentCards, ui.wsCards, live.gate);
+  const sel = selectedStage(p.stage);
   const detailId = `${bodyId}-detail`;
   const pick = (s) => p.onStage(sel === s ? "" : s);
   const roundOf = new Map(unit.rounds.flatMap((r) => r.cards.map((c) => [c.id, r.index])));
   const durations = { build: latestTimer(currentCards, "build"), code: latestTimer(currentCards, "code"), behavior: latestTimer(currentCards, "behavior") };
-  const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist, gate: live.gate, refresh: pinGateOnRefresh(p, live.refresh), csRequest: countersignRequest(unit, p.activePanels, ui.workstream), pin: p.stage === undefined ? (s) => p.onStage(s) : undefined };
+  const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist, gate: live.gate, refresh: live.refresh, csRequest: countersignRequest(unit, p.activePanels, ui.workstream) };
   const detail = sel ? /* @__PURE__ */ jsx43(UnitDetail, {
     id: detailId,
     stage: sel,

@@ -345,7 +345,7 @@ function mountPanelCase(name: string, rows: (T: string, k: string) => unknown[])
   const m = mount([...unitWs(prT, 'pr'), ...unitWs(locT, 'local')], [...rows(prT, 'pr'), ...rows(locT, 'local')])
   const initial = readWs(m.render())
   const opened = readWs(openWs(m, m.render()))
-  return { initial, opened, panels: panelsOf(m, m.render()) }
+  return { m, initial, opened, panels: panelsOf(m, m.render()) }
 }
 
 describe('panel consensus on the rendered unit', () => {
@@ -396,8 +396,12 @@ describe('panel consensus on the rendered unit', () => {
     expect([loc.state, loc.badge, loc.badgeTone, loc.git, loc.expanded]).toEqual(['human', 'Ready to publish', 'warn', ['branch', 'warn'], 'true'])
     expect(String(loc.flow)).toContain('Code Check Passed')
     expect(String(loc.flow)).toContain('Publish change Ready')
-    // The Publish change stage opens its detail strip by itself.
-    expect(loc.stage).toBe('gate')
+    // Nothing auto-opens: the Publish change detail strip opens only on an explicit stage click.
+    expect(loc.stage).toBeNull()
+    const tree = r.m.render()
+    const locSec = must(sectionsOf(tree).find(s => s.workstream === 'acme-api-local-pass'))
+    const selected = readWs(selectStage(r.m, tree, String(unitsOf(locSec.node)[0]?.key), 'gate'))
+    expect(must(selected.find(ws => ws.workstream === 'acme-api-local-pass')?.unit).stage).toBe('gate')
   })
 
   describe('successive same-phase panels: only the newest (governing) panel counts', () => {
@@ -435,11 +439,11 @@ describe('panel consensus on the rendered unit', () => {
     })
 
     test('the governing panel still fails closed', () => {
-      const cases: [string, (T: string) => unknown[], string, string, string | null][] = [
-        ['reject-pending', T => [succRec(T, 'old', 'reject')], 'Pending', 'muted', null],
-        ['reject-reject', T => [succRec(T, 'old', 'reject'), succRec(T, 'new', 'reject')], 'Rejected', 'bad', 'code'],
+      const cases: [string, (T: string) => unknown[], string, string][] = [
+        ['reject-pending', T => [succRec(T, 'old', 'reject')], 'Pending', 'muted'],
+        ['reject-reject', T => [succRec(T, 'old', 'reject'), succRec(T, 'new', 'reject')], 'Rejected', 'bad'],
       ]
-      for (const [name, rows, badge, tone, stage] of cases) {
+      for (const [name, rows, badge, tone] of cases) {
         const r = run(name, rows)
         const ws = must(r.initial)
         const u = must(ws.unit)
@@ -447,9 +451,9 @@ describe('panel consensus on the rendered unit', () => {
         expect(ws.wsExpanded).toBe('true')
         expect([name, u.badge, u.expanded, must(u.git)[1]]).toEqual([name, badge, 'true', tone])
         expect(u.state).not.toBe('done')
-        // A rejected Code Check opens its own detail strip; a pending one stays calm.
-        expect([name, u.stage]).toEqual([name, stage])
-        // The strip shows the governing panel only.
+        // Neither a rejected nor a pending Code Check opens its detail strip by itself.
+        expect([name, u.stage]).toEqual([name, null])
+        // Once the Code stage is clicked open (`panelsOf`), the strip shows the governing panel only.
         expect(must(r.panel).panelIds).toEqual([r.newId])
       }
     })

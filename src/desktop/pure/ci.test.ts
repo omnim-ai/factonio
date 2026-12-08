@@ -3,7 +3,7 @@ import fc from 'fast-check'
 import type { Card, ChangeGateSnapshot, GateCell, GateCheckRow, Unit, UnitChecks, UnitMergeGate } from '../types/domain'
 import {
   WITHHELD_CHECK, deriveBranchCell, deriveCiCell, deriveGatePill, derivePreVerifyHold, deriveReviewsCell, formatFreshness, fullSha, gateAttentionFallback,
-  isGateUrgent, isLegacyGateMeta, isSnapshotOutdated, latestBuildAt, pickSnapshot, refreshFailure, refreshGatePath, resolveUnitMergeGate, sanitizeCheckName,
+  isLegacyGateMeta, isSnapshotOutdated, latestBuildAt, pickSnapshot, refreshFailure, refreshGatePath, resolveUnitMergeGate, sanitizeCheckName,
   shouldApplyRefreshResponse, sortGateChecks, unitChangeRef, unitHeadSha
 } from './ci'
 import type { GateUnitInput } from './ci'
@@ -255,7 +255,7 @@ describe('formatFreshness', () => {
   })
 })
 
-describe('gateAttentionFallback / isGateUrgent / isLegacyGateMeta', () => {
+describe('gateAttentionFallback / isLegacyGateMeta', () => {
   test('CI failed names the first two required failures; an unreachable forge names the forge', () => {
     const failing = must(gate([snap({ ci: { checks: [{ name: 'opt', status: 'fail', optional: true }, { name: 'unit tests (py3.12)', status: 'fail' }, { name: 'desktop-mutation', status: 'fail' }, { name: 'third', status: 'fail' }] } })]))
     expect(gateAttentionFallback(failing)).toBe('Merge Gate · CI failed: unit tests (py3.12), desktop-mutation')
@@ -263,7 +263,6 @@ describe('gateAttentionFallback / isGateUrgent / isLegacyGateMeta', () => {
     expect(gateAttentionFallback(must(gate([snap({ ok: false, forge: 'gitlab' })])))).toBe("Merge Gate · Couldn't reach GitLab")
     expect(gateAttentionFallback(must(gate()))).toBeNull()
     expect(gateAttentionFallback(null)).toBeNull()
-    expect([isGateUrgent(failing), isGateUrgent(must(gate([snap({ ok: false })]))), isGateUrgent(must(gate())), isGateUrgent(null)]).toEqual([true, true, false, false])
   })
   test('only a meta without the change_gates key predates the snapshot store', () => {
     expect([isLegacyGateMeta({}), isLegacyGateMeta(null), isLegacyGateMeta([]), isLegacyGateMeta({ change_gates: null }), isLegacyGateMeta({ change_gates: [] })]).toEqual([true, true, true, false, false])

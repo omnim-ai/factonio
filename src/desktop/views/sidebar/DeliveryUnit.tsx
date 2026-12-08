@@ -1,19 +1,19 @@
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { GitIcon, Icon } from '../../components/Icons'
-import { arrayOr, domToken, needsInput } from '../../pure/barrier'
+import { arrayOr, domToken } from '../../pure/barrier'
 import { cardPrimaryTimer } from '../../pure/cardTimers'
 import type { CardTimerTarget } from '../../pure/cardTimers'
-import { isGateUrgent, isLegacyGateMeta, refreshFailure, refreshGatePath, resolveUnitMergeGate, shouldApplyRefreshResponse, unitChangeRef } from '../../pure/ci'
+import { isLegacyGateMeta, refreshFailure, refreshGatePath, resolveUnitMergeGate, shouldApplyRefreshResponse, unitChangeRef } from '../../pure/ci'
 import type { RefreshPin } from '../../pure/ci'
-import { canonicalRepoKey, localChecksView } from '../../pure/checks'
+import { canonicalRepoKey } from '../../pure/checks'
 import { countersignRequest } from '../../pure/countersignRequest'
 import { restErrorParts } from '../../pure/repos'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
-import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
+import { cardsOfStage, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
 import type { UnitStage } from '../../pure/sidebar'
 import { collapsedUnitAttentionSubtitle, unitAttentionFallbacks, unitDisplayTitle, unitGateSummary, unitPanelAttentionSummaries } from '../../pure/summaries'
 import type { AttentionSubtitle } from '../../pure/summaries'
-import { isAttention, unitAria, withUnitGate } from '../../pure/workstreams'
+import { unitAria, withUnitGate } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card, RefreshGateResponse, UnitMergeGate } from '../../types/domain'
 import { AttentionSubtitleLine } from './InitiativeHeader'
@@ -71,15 +71,8 @@ function latestTimer(cards: readonly Card[], stage: UnitStage): CardTimerTarget 
   return cardPrimaryTimer(of[of.length - 1])
 }
 
-// An explicit choice (including '' for closed) wins; otherwise the stage that needs the user (a card
-// asking for input or rejected, or a rejected / blocked spine node such as a panel reject) opens.
-// A merged unit is settled: nothing auto-opens, though every stage stays inspectable on click.
-function selectedStage(choice: string | undefined, unit: UnitModel, current: readonly Card[], wsCards: Card[], gate: UnitMergeGate | null): UnitStage | '' {
-  if (choice !== undefined) return isUnitStage(choice) ? choice : ''
-  if (unit.merged) return ''
-  const urgent = current.filter((c: Card) => needsInput(c) || isAttention(c, wsCards)).map((c: Card) => c.phase)
-  return defaultUnitStage([...urgent, ...flowUrgentPhases(unit.flow)], unit.checks ? localChecksView(unit.checks).status : null, unit.publishReady, isGateUrgent(gate))
-}
+// Only an explicit stage click opens a detail: red / yellow states signal on the spine, never by auto-opening.
+const selectedStage = (choice: string | undefined): UnitStage | '' => isUnitStage(choice) ? choice : ''
 
 type RefreshState = Pick<GateRefreshUi, 'busy' | 'error'>
 
@@ -154,11 +147,6 @@ export interface DeliveryUnitProps {
   onStage: (stage: UnitStage | '') => void
 }
 
-// A Refresh from an auto-opened gate detail pins the selection, so the detail never closes as the gate turns calm.
-function pinGateOnRefresh(p: DeliveryUnitProps, r: GateRefreshUi | null): GateRefreshUi | null {
-  return r && p.stage === undefined ? { ...r, onRefresh: () => { p.onStage('gate'); r.onRefresh() } } : r
-}
-
 function unitBody(p: DeliveryUnitProps, bodyId: string, live: GateRefresh) {
   const { unit, ui } = p
   const current = unit.rounds[unit.rounds.length - 1]
@@ -166,12 +154,12 @@ function unitBody(p: DeliveryUnitProps, bodyId: string, live: GateRefresh) {
   const currentIds = new Set(currentCards.map((c: Card) => c.id))
   const hist = unit.cards.filter((c: Card) => !currentIds.has(c.id))
   const panel = currentRoundPanel(p.panel, currentIds)
-  const sel = selectedStage(p.stage, unit, currentCards, ui.wsCards, live.gate)
+  const sel = selectedStage(p.stage)
   const detailId = `${bodyId}-detail`
   const pick = (s: UnitStage) => p.onStage(sel === s ? '' : s)
   const roundOf = new Map<string, number>(unit.rounds.flatMap((r: UnitRound) => r.cards.map((c: Card): [string, number] => [c.id, r.index])))
   const durations = { build: latestTimer(currentCards, 'build'), code: latestTimer(currentCards, 'code'), behavior: latestTimer(currentCards, 'behavior') }
-  const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist, gate: live.gate, refresh: pinGateOnRefresh(p, live.refresh), csRequest: countersignRequest(unit, p.activePanels, ui.workstream), pin: p.stage === undefined ? (s: UnitStage) => p.onStage(s) : undefined }
+  const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist, gate: live.gate, refresh: live.refresh, csRequest: countersignRequest(unit, p.activePanels, ui.workstream) }
   // The detail popover renders inline on the spine, directly beneath its selected stage.
   const detail = sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null
   return <div key="body" className="fc-sb-unit-body" id={bodyId}>

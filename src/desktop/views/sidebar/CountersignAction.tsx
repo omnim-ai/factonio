@@ -101,8 +101,6 @@ export interface CountersignActionProps {
   request: CountersignRequest | null
   changeRef: string
   covers: readonly string[]
-  /** Called when the owner opens the form, so the drawer stays open while the Unit settles. */
-  onEngage?: (() => void) | undefined
 }
 
 /** The target the form shows and posts, keyed by its canonical identity (`countersignTargetKey`). */
@@ -137,7 +135,7 @@ const recordedFor = (outcome: Outcome | null, current: Target | null) => (outcom
  *  another head, failing set or panel unchecks the acknowledgment and posts under a fresh key (the rationale draft is
  *  kept); an in-flight submission keeps showing the exact target it sent. Success binds to its target too, and a failed
  *  attempt stays replayable (same key) after a refresh shows the Unit countersigned, until Cancel or a successful replay. */
-export function CountersignAction({ ctx, request, changeRef, covers, onEngage }: CountersignActionProps) {
+export function CountersignAction({ ctx, request, changeRef, covers }: CountersignActionProps) {
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
   const [why, setWhy] = useState('')
@@ -168,7 +166,7 @@ export function CountersignAction({ ctx, request, changeRef, covers, onEngage }:
   const setAck = (on: boolean) => setAckKey(on ? shown.key : null)
   const body = open
     ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, shown), setWhy, setAck, send, cancel })
-    : triggerBar(() => { onEngage?.(); setOpen(true) })
+    : triggerBar(() => setOpen(true))
   return <div className="fc-sb-cs" data-state={open ? 'confirm' : 'idle'} onClick={stopClick}>{body}</div>
 }
 

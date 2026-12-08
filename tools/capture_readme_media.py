@@ -1521,6 +1521,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         badge: 'STEP 5 / 8',
         caption: 'Information Barrier in action: Code Check PASSES, while Behavior Check catches a burst-concurrency bug!',
         pill: {{ dot: 'fc-dot-red', text: 'Factonio 0 run · 1 attn' }},
+        selectStage: 'behavior',
         chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
@@ -1647,6 +1648,12 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
           await new Promise(r => setTimeout(r, 50));
           for (const btn of document.querySelectorAll('[data-action="toggle-unit"][aria-expanded="false"]')) btn.click();
           await new Promise(r => setTimeout(r, 50));
+        }}
+        if (step.selectStage) {{
+          // Stage details never open by themselves: click the stage this frame narrates, as the owner would.
+          const btn = document.querySelector(`.fc-vf [data-action="select-stage"][data-stage="${{step.selectStage}}"]`);
+          if (btn && btn.getAttribute('aria-pressed') !== 'true') btn.click();
+          await new Promise(r => setTimeout(r, 40));
         }}
         if (step.openCardId) {{
           // A card lives in one spine stage's detail strip (or round history): select stages until it shows.

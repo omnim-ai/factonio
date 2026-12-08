@@ -639,7 +639,7 @@ const U42 = 'pr:tozes/factonio#42'
 const U44 = 'pr:tozes/factonio#44'
 const populated = (opts: MountOptions = {}): { m: Mounted; tree: unknown } => {
   const m = mountCards(cardsOk(CARDS), { focused: 'sess_9c41e2', ...opts })
-  return { m, tree: m.render() }
+  return { m, tree: selectStage(m, m.render(), U44, 'build') }
 }
 const metaUnit = (tree: unknown) => must(unitsOf(section(tree, META))[0], 'meta unit')
 
@@ -661,7 +661,7 @@ describe('workstreams and delivery units', () => {
     expect(u44.git).toEqual(['pr', 'warn'])
     // The fix-round card joins PR #44 through its parent link; Code / Behavior reset to pending.
     expect(u44.flow).toBe('Pipeline: Build Needs reply; Mechanical Verification Queued; Code Check Queued; Behavior Check Queued; Merge Gate Waiting; Retry 1')
-    // The stage that needs the user opens its detail strip by itself.
+    // Nothing auto-opens: `populated` clicks PR #44's Build stage (its needs-input card) open.
     expect([u44.stage, u44.cards]).toEqual(['build', ['t_4ab36a14']])
     const u42 = must(s1.units[0])
     expect([u42.key, u42.state, u42.git]).toEqual([U42, 'running', ['pr', 'run']])
@@ -1011,11 +1011,13 @@ function bodyItem(n: HostNode): string {
 const bodyItemsOf = (node: HostNode): string[] =>
   findAll(node, n => n.type === 'article' || BODY_ITEMS.includes(String(n.props['className'] ?? '').split(' ')[0] ?? '')).map(h => bodyItem(h.node))
 const wsBody = (tree: unknown, workstream: string): HostNode => get(section(tree, workstream), byCls('fc-sb-ws-body'))
+// Nothing auto-opens: the owner clicks the publish-ready local unit's Publish change (gate) stage open.
+const openPub = (m: Mounted, tree: unknown) => selectStage(m, tree, String(unitsOf(section(tree, PUBT))[0]?.key), 'gate')
 
 describe('control-plane strips in the pane', () => {
   test('a completed human-turn workstream spotlights only the actionable card', () => {
     const m = mountControlPlane()
-    let tree = m.render()
+    let tree = openPub(m, m.render())
     const sec = section(tree, PUBT)
     expect([prop(sec, 'data-state'), prop(sec, 'data-human'), prop(get(sec, byAttr('data-action', 'toggle-ws')), 'aria-expanded')]).toEqual(['completed', 'true', 'true'])
     // Ready to publish: the warm amber human-action tone on both the badge and the branch icon.
@@ -1055,7 +1057,7 @@ describe('control-plane strips in the pane', () => {
   const mountPublished = (trail: unknown[], wsMeta: Record<string, unknown> = {}) => {
     env.queryData = { cards: ok({ cards: CP_CARDS, counts: {}, arenas: ARENAS, workstreams: { [PUBT]: wsMeta } }), trail: ok({ decisions: [CONSENSUS, ...trail], summary: {} }) }
     const m = mountPane({ focused: 'sess_demo' })
-    return expandDisclosures(m, m.render(), { cards: true })
+    return expandDisclosures(m, openPub(m, m.render()), { cards: true })
   }
   const publishCtas = (tree: unknown) => findAll(section(tree, PUBT), byAttr('data-action', 'publish-change')).length
   const pubBadge = (tree: unknown) => normText(get(section(tree, PUBT), hasClass('fc-sb-badge')))
@@ -1083,7 +1085,7 @@ describe('control-plane strips in the pane', () => {
       'workstream-trail': (o: UseQueryOptions<unknown>) => (o.enabled ? ok({ decisions: [CONSENSUS, ...trailRows] }) : { data: undefined, isLoading: true, isError: false }),
     }
     const m = mountPane({ storage: makeStorage({}), focused: 'sess_demo' })
-    return { m, tree: expandDisclosures(m, m.render()) }
+    return { m, tree: openPub(m, expandDisclosures(m, m.render())) }
   }
   const wsTrailPolls = () => env.queries.filter(q => q.key[1] === 'workstream-trail' && q.key[2] === PUBT).map(q => [q.enabled, q.interval])
   const openTrailStrip = (m: Mounted, tree: unknown) => {
@@ -1154,7 +1156,7 @@ describe('control-plane strips in the pane', () => {
   test('the Publish modal copies the full verified SHA and its CTA follows the draft checkbox', async () => {
     const os = makeOs()
     const m = mountControlPlane(os)
-    let tree = expandDisclosures(m, m.render(), { cards: true })
+    let tree = expandDisclosures(m, openPub(m, m.render()), { cards: true })
     fire(find(art(tree, 't_pimpl'), byAttr('data-action', 'publish-change')))
     tree = m.render()
     const modal = () => get(tree, hasClass('fc-m'), 'publish modal')

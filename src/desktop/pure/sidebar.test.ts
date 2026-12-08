@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import {
-  UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, framingStrip, retryChip,
+  UNIT_STAGES, checksTone, gateTone, hotAttention, isUnitStage, laneMarks, framingStrip, retryChip,
   SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
   standardVerifyMark, verifyCellMarks, workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
   COLLAPSED_STATUS_LABELS, collapsedFramingNote, completionDuration, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
@@ -93,31 +93,6 @@ describe('stages', () => {
     expect(UNIT_STAGES).toEqual(['build', 'checks', 'code', 'behavior', 'gate', 'history'])
     for (const s of UNIT_STAGES) expect(isUnitStage(s)).toBe(true)
     for (const s of ['', 'retry', 'Build', null, 1, undefined]) expect(isUnitStage(s)).toBe(false)
-  })
-  test('flowUrgentPhases lists rejected / blocked / needs-input spine nodes in spine order', () => {
-    expect(flowUrgentPhases({ impl: 'needs_input', diff: 'attention', bb: 'attention' })).toEqual(['build', 'verify-code', 'verify-behavior'])
-    expect(flowUrgentPhases({ impl: 'done', diff: 'attention', bb: 'running' })).toEqual(['verify-code'])
-    expect(flowUrgentPhases({ impl: 'done', diff: 'needs_input', bb: 'done' })).toEqual(['verify-code'])
-    expect(flowUrgentPhases({ impl: 'done', diff: 'done', bb: 'attention' })).toEqual(['verify-behavior'])
-    expect(flowUrgentPhases({ impl: 'running', diff: 'pending', bb: 'held' })).toEqual([])
-    expect(flowUrgentPhases(null)).toEqual([])
-    expect(flowUrgentPhases(undefined)).toEqual([])
-  })
-
-  test('defaultUnitStage priority: urgent phases, failed checks, publish', () => {
-    expect(defaultUnitStage(['verify-blackbox', 'verify-diff'], 'fail', true)).toBe('behavior')
-    expect(defaultUnitStage(['define', 'implement'], 'fail', true)).toBe('build')
-    expect(defaultUnitStage(['define'], 'fail', true)).toBe('checks')
-    expect(defaultUnitStage([], 'pending', true)).toBe('gate')
-    expect(defaultUnitStage(null, 'pass', 'yes')).toBe('')
-    expect(defaultUnitStage([], null, false)).toBe('')
-  })
-  test('a blocked or unreachable Merge Gate opens the gate only when no earlier stage is urgent', () => {
-    expect(defaultUnitStage(['implement'], 'fail', false, true)).toBe('build')
-    expect(defaultUnitStage([], 'fail', false, true)).toBe('checks')
-    expect(defaultUnitStage([], 'pass', false, true)).toBe('gate')
-    expect(defaultUnitStage([], 'pass', false, 'yes')).toBe('')
-    expect(defaultUnitStage([], 'pass', false, false)).toBe('')
   })
 })
 

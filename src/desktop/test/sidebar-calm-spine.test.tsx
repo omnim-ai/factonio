@@ -21,12 +21,12 @@ const gate = (o: Record<string, unknown>) => ({
   counts: counts(), blackbox_mode: null, ...o,
 })
 
-function mountWith(kind: string, cards: unknown[], gates: unknown[] = [], meta: Record<string, unknown> = {}): Mounted {
+function mountWith(kind: string, cards: unknown[], gates: unknown[] = [], meta: Record<string, unknown> = {}, decisions: unknown[] = [], rest?: (path: string) => unknown): Mounted {
   env.queryData = {
     cards: { data: { cards, workstreams: { [T]: { kind, max_retries: 3, merged_prs: [], mechanical_verifications: gates, ...meta } } }, isLoading: false, isError: false },
-    trail: { data: { decisions: [] }, isLoading: false, isError: false },
+    trail: { data: { decisions }, isLoading: false, isError: false },
   }
-  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
+  return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo', ...(rest ? { rest } : {}) })
 }
 
 const SPINE = ['fc-vf-stage', 'fc-sb-detail']
@@ -94,9 +94,10 @@ describe('blocked and pending Mechanical Verification', () => {
     gate({ pr_number: 88, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }),
     gate({ pr_number: 86, status: 'fail', mechanical_checks: 'pass', formal_spec: 'pass', ci_gate: { policy: 'auto', status: 'skipped' }, head_sha: 'holdout/s3.md' }),
   ]
+  // Nothing auto-opens: each test opens the blocked unit's Mechanical Verification detail explicitly.
   const open = () => {
     const m = mountWith('feature', cards, gates)
-    return { m, tree: expandDisclosures(m, m.render()) }
+    return { m, tree: selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#85', 'checks') }
   }
 
   test('blocked checks open inline beneath their stage as a local 2-check-group grid with a title-case pill', () => {
@@ -196,10 +197,13 @@ describe('live Merge Gate card', () => {
   const failing = snap(91, { ci: checksOf(['lint', 'pass'], ['unit tests (py3.12)', 'fail'], ['docs', 'skipped'], ['pages:preview', 'queued', { optional: true }], ['desktop-mutation', 'fail'], ['/home/me/.hermes/x', 'pass']) })
   const unreachable = snap(92, { forge: 'gitlab', change_ref: '!92', url: prOf(92, 'gitlab').url, ok: false, error_kind: 'unreachable', head_sha: null, ci: { checks: [] }, last_ok_at: '2027-03-01T00:00:00Z' })
   const poll = (gates: unknown[]) => ({ data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], change_gates: gates } } }, isLoading: false, isError: false })
+  // Nothing auto-opens: `mount` clicks both PR units' Merge Gate stage open, as the owner would.
   const mount = (rest?: (path: string, o?: unknown) => unknown, gates: unknown[] = [failing, unreachable]) => {
     env.queryData = { cards: poll(gates), trail: { data: { decisions: [] }, isLoading: false, isError: false } }
     const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo', ...(rest ? { rest } : {}) })
-    return { m, tree: expandDisclosures(m, m.render()) }
+    let tree = expandDisclosures(m, m.render())
+    for (const key of ['pr:acme/api#91', 'pr:acme/api#92']) tree = selectStage(m, tree, key, 'gate')
+    return { m, tree }
   }
   const cells = (unit: HostNode) => findAll(get(unit, hasCls('fc-vf-gate')), byCls('fc-vf-ck')).map(h => [h.node.props['data-check'], h.node.props['data-state'], normText(h.node)])
   const footer = (unit: HostNode) => get(get(unit, n => spineKind(n) === 'fc-sb-detail' && n.props['data-stage'] === 'gate'), byCls('fc-sb-detail-f'))
@@ -213,7 +217,7 @@ describe('live Merge Gate card', () => {
     for (let i = 0; i < 5; i++) await Promise.resolve()
   }
 
-  test('a failing CI blocks the gate: the urgent gate opens with sorted, barrier-safe, read-only check rows', () => {
+  test('a failing CI blocks the gate: the opened gate shows sorted, barrier-safe, read-only check rows', () => {
     const { tree } = mount()
     const u = unitByKey(tree, 'pr:acme/api#91')
     expect(normText(get(u, byCls('fc-sb-badge')))).toBe('Blocked')
@@ -420,6 +424,95 @@ describe('live Merge Gate card', () => {
     const fresh = get(footer(f), byCls('fc-sb-detail-fresh'))
     expect([fresh.props['data-tone'], ...shownLabel(fresh)]).toEqual(['warn', expect.stringMatching(/^Last checked /)])
     expect(must(refreshBtn(f)).node.props['disabled']).toBe(false)
+  })
+})
+
+describe('no stage detail opens by itself on red / yellow', () => {
+  const H = 'c'.repeat(40)
+  const KEY = 'pr:acme/api#5'
+  const onPr = { pr: { ...pr(5), head_sha: H }, change: { forge: 'github', change_id: 5, url: pr(5).url } }
+  const onLocal = { local_target: { repo: 'acme/api', branch: 'feat/ready', base_branch: 'main', head_sha: H } }
+  const impl = (o: Record<string, unknown> = {}) => c({ id: 'i', phase: 'implement', title: '[implement] u', ...onPr, at: 1, ...o })
+  const lane = (id: string, phase: string, o: Record<string, unknown>, at = 2) => c({ id, phase, title: `[${phase}] ${id}`, ...onPr, parents: ['i'], at, ...o })
+  const passed = [lane('d', 'verify-diff', { verdict: 'pass' }), lane('b', 'verify-blackbox', { verdict: 'pass' }, 3)]
+  const panel = (verdict: string, o: Record<string, unknown> = {}) => [lane('pa', 'verify-diff', { verdict, panel_id: 'vp_x', panel_vendor: 'anthropic', ...o }), lane('pb', 'verify-diff', { verdict, panel_id: 'vp_x', panel_vendor: 'openai', ...o }, 3)]
+  const consensus = (result: string) => ({ id: `pc-${result}`, workstream: T, decision: 'verify_panel_consensus', phase: 'verify', result, why: 'Panel', ts: TS, evidence: { panel_id: 'vp_x', lanes: ['pa', 'pb'] } })
+  const ci = (o: Record<string, unknown> = {}) => ({
+    repo: 'acme/api', repo_slug: 'acme-api', forge: 'github', change_id: 5, change_ref: '#5', url: pr(5).url, state: 'open', head_sha: H, ok: true, has_required_checks: true,
+    reviews: { approved: true, unresolved_threads: 0 }, branch: { mergeable: true, behind: false }, ready_to_merge: false, checked_at: TS, last_ok_at: TS, ci: { checks: [{ name: 'unit', status: 'fail', optional: false }] }, ...o,
+  })
+  const unreachable = ci({ ok: false, error_kind: 'unreachable', head_sha: null, ci: { checks: [] } })
+  // [state, expected red / yellow tone, cards, workstream meta, trail decisions]
+  const ROWS: [string, string, unknown[], Record<string, unknown>, unknown[]][] = [
+    ['blocked Build', 'bad', [impl({ status: 'blocked', block_kind: 'error', block_reason: 'boom' })], {}, []],
+    ['needs_input Build card', 'warn', [impl({ status: 'blocked', block_kind: 'needs_input', block_reason: 'Which key?' })], {}, []],
+    ['attention (blocked) Code Check card', 'bad', [impl(), lane('d', 'verify-diff', { status: 'blocked', block_kind: 'error' })], {}, []],
+    ['rejected Code Check', 'bad', [impl(), lane('d', 'verify-diff', { verdict: 'reject' })], {}, []],
+    ['rejected Behavior Check', 'bad', [impl(), lane('b', 'verify-blackbox', { verdict: 'reject' })], {}, []],
+    ['inconclusive Behavior Check (needs_input spine node)', 'warn', [impl(), lane('b', 'verify-blackbox', { verdict: 'inconclusive' })], {}, []],
+    ['panel reject on the Code spine node', 'bad', [impl(), ...panel('reject')], {}, [consensus('reject')]],
+    ['blocked Mechanical Verification', 'bad', [impl()], { mechanical_verifications: [gate({ pr_number: 5, status: 'fail', mechanical_checks: 'fail' })] }, []],
+    ['Merge Gate CI failed', 'bad', [impl(), ...passed], { change_gates: [ci()] }, []],
+    ['Merge Gate unreachable', 'warn', [impl(), ...passed], { change_gates: [unreachable] }, []],
+    ['local branch ready to publish', 'warn', [impl({ pr: null, change: null, ...onLocal }), ...panel('pass', { pr: null, change: null, ...onLocal })], {}, [consensus('pass')]],
+  ]
+  const tonesOf = (u: HostNode) => findAll(u, n => hasCls('fc-vf-stage')(n) || hasCls('fc-sb-badge')(n)).map(h => h.node.props['data-tone'])
+  const pressed = (u: HostNode) => findAll(u, byAttr('data-action', 'select-stage')).map(h => h.node.props['aria-pressed'])
+  const detailOf = (tree: unknown) => findAll(tree, byCls('fc-sb-detail')).map(h => h.node.props['data-stage'])
+
+  test('first mount: every red and yellow unit signals on its spine with zero open details and no pressed stage', () => {
+    for (const [name, tone, cards, meta, decisions] of ROWS) {
+      const m = mountWith('feature', cards, [], meta, decisions)
+      for (const tree of [m.render(), m.render()]) {
+        const units = findAll(tree, byCls('fc-sb-unit'))
+        expect([name, units.length]).toEqual([name, 1])
+        const u = must(units[0]).node
+        const stages = pressed(u)
+        expect([name, u.props['data-open'], tonesOf(u).includes(tone), stages.length >= 5]).toEqual([name, 'true', true, true])
+        expect([name, detailOf(tree), stages.filter(x => x !== 'false')]).toEqual([name, [], []])
+      }
+    }
+  })
+
+  const stageBtn = (tree: unknown, stage: string) => must(find(unitByKey(tree, KEY), n => n.props['data-action'] === 'select-stage' && n.props['data-stage'] === stage))
+  const click = (m: Mounted, hit: ReturnType<typeof find>) => {
+    fire(hit)
+    return m.render()
+  }
+  const state = (tree: unknown) => [detailOf(tree), pressed(unitByKey(tree, KEY)).filter(x => x === 'true').length]
+  const toggleUnit = (tree: unknown) => find(unitByKey(tree, KEY), byAttr('data-action', 'toggle-unit'))
+  const fold = (m: Mounted, tree: unknown) => click(m, toggleUnit(click(m, toggleUnit(tree))))
+
+  test('a click opens exactly that stage; another switches; re-click or Close collapses; the choice survives fold and re-render', () => {
+    const m = mountWith('feature', [impl(), lane('d', 'verify-diff', { verdict: 'reject' }), lane('b', 'verify-blackbox', { verdict: 'reject' }, 3)])
+    let tree = click(m, stageBtn(m.render(), 'code'))
+    expect([state(tree), stageBtn(tree, 'code').node.props['aria-pressed']]).toEqual([[['code'], 1], 'true'])
+    tree = click(m, stageBtn(tree, 'behavior'))
+    expect(state(tree)).toEqual([['behavior'], 1])
+    expect(state(fold(m, tree))).toEqual([['behavior'], 1])
+    tree = click(m, stageBtn(m.render(), 'behavior'))
+    expect(state(tree)).toEqual([[], 0])
+    expect([state(fold(m, tree)), state(m.render())]).toEqual([[[], 0], [[], 0]])
+    tree = click(m, stageBtn(m.render(), 'gate'))
+    expect(state(tree)).toEqual([['gate'], 1])
+    tree = click(m, find(unitByKey(tree, KEY), byAttr('data-action', 'close-detail')))
+    expect([state(tree), state(fold(m, tree))]).toEqual([[[], 0], [[], 0]])
+  })
+
+  test('a Merge Gate closed after a manual Refresh never re-opens when the Refresh lands', async () => {
+    let resolve: (v: unknown) => void = () => undefined
+    const later = ci({ checked_at: '2027-03-01T00:20:00Z', ci: { checks: [{ name: 'unit', status: 'fail', optional: false }, { name: 'lint', status: 'fail', optional: false }] } })
+    const m = mountWith('feature', [impl(), ...passed], [], { change_gates: [ci()] }, [], path => (path.endsWith('/refresh-gate') ? new Promise(r => { resolve = r }) : { cards: [] }))
+    let tree = click(m, stageBtn(m.render(), 'gate'))
+    tree = click(m, find(unitByKey(tree, KEY), byAttr('data-action', 'refresh-gate')))
+    tree = click(m, stageBtn(tree, 'gate'))
+    expect(state(tree)).toEqual([[], 0])
+    resolve({ ok: true, snapshot: later })
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    const after = m.render()
+    expect(m.posts().filter(r => r.path.endsWith('/refresh-gate')).length).toBe(1)
+    expect([state(after), get(unitByKey(after, KEY), hasCls('fc-vf-gate')).props['data-tone'], state(fold(m, after))]).toEqual([[[], 0], 'bad', [[], 0]])
+    expect(state(click(m, stageBtn(after, 'gate')))).toEqual([['gate'], 1])
   })
 })
 
