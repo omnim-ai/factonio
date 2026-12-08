@@ -51,7 +51,9 @@ from ..harness import (
     show_harness,
     verify_formal_trace,
 )
+from ..repos.cache_gc import SELECTORS as CACHE_SELECTORS, cache_status, prune_caches
 from ..repos.issues import triage_repo_issues
+from ..repos.worktrees import SIZE_NOTE, human_size
 from ..metrics import RANGE_SECONDS, capture_metrics_snapshot, compute_metrics, default_kanban_db_path
 from ..orchestrator import (
     WORKSTREAM_MODES,
@@ -78,6 +80,7 @@ from ..repos import (
     owner_only_fields_error,
     prune_safe_worktrees,
     publish_pr,
+    strip_regenerable_worktrees,
     remove_repo,
     restack_pr,
     restack_stack,
@@ -216,14 +219,17 @@ def _print_audit(res: dict[str, Any]) -> None:
         for wt in repo["worktrees"]:
             age = "?" if wt.get("age_days") is None else f"{wt['age_days']}d"
             card = wt.get("active_card") or "-"
+            size = ("" if wt.get("size_exact", True) else ">=") + wt["size_human"]
             print(
-                f"  {wt['bucket']:<16} {wt['size_human']:>10} {age:>7}  {wt.get('branch') or '(detached)'}"
+                f"  {wt['bucket']:<16} {size:>12} {age:>7}  {wt.get('branch') or '(detached)'}"
                 f"  merged={wt['merged']} dirty={wt['dirty']} remote={wt['remote']} pr={wt['pr']} card={card}"
             )
             print(f"    {wt['path']}" + (f"  [{wt['hold_reason']}]" if wt.get("hold_reason") else ""))
     s = res["summary"]
     counts = " ".join(f"{k}={v}" for k, v in s["by_bucket"].items())
-    print(f"\n{s['count']} worktrees, {s['total_human']} total; {counts}")
+    total = ("" if s.get("size_exact", True) else ">=") + s["total_human"]
+    print(f"\n{s['count']} worktrees, {total} total; {counts}")
+    print(f"Note: {SIZE_NOTE}; '>=' marks a lower bound (measurement capped per worktree).")
     if s["by_bucket"].get("safe"):
         print(f"Reclaimable with --prune-safe: {s['safe_human']}")
 
@@ -1811,7 +1817,7 @@ def _handle_archive(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_worktrees(sub: Any) -> Any:
     p = sub.add_parser(
         "worktrees",
-        help="Audit git worktrees into safety buckets (read-only unless --prune-safe).",
+        help="Audit git worktrees into safety buckets (read-only unless --prune-safe or --strip-regenerable).",
     )
     p.add_argument("repo", nargs="?", default=None, help="Repository slug, 'owner/repo', or local path (default: all registered).")
     p.add_argument("--base", default=None, help="Base ref for merged detection (default: origin/<default_branch>).")
@@ -1820,22 +1826,129 @@ def _parser_worktrees(sub: Any) -> Any:
         action="store_true",
         help="Remove ONLY worktrees in the 'safe' bucket; held/review worktrees are never touched.",
     )
+    p.add_argument(
+        "--strip-regenerable",
+        action="store_true",
+        help="Remove only regenerable ignored entries (node_modules/, __pycache__/, ...) from linked worktrees that "
+        "are not the registered checkout, not locked and not owned by an active Kanban card.",
+    )
+    p.add_argument("--dry-run", action="store_true", help="--strip-regenerable: list what would be removed.")
     return p
 
 
+def _worktrees_mode(args: Any) -> str:
+    """``audit`` / ``prune`` / ``strip``; `ValueError` for a combination that could surprise (fail closed)."""
+    prune, strip = bool(getattr(args, "prune_safe", False)), bool(getattr(args, "strip_regenerable", False))
+    if prune and strip:
+        raise ValueError("--strip-regenerable cannot be combined with --prune-safe")
+    if getattr(args, "dry_run", False) and not strip:
+        raise ValueError("--dry-run only applies to --strip-regenerable")
+    return "strip" if strip else ("prune" if prune else "audit")
+
+
 def _handle_worktrees(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    prune = bool(getattr(args, "prune_safe", False))
     try:
-        res = (prune_safe_worktrees if prune else audit_worktrees)(args.repo, base_ref=args.base)
+        mode = _worktrees_mode(args)
+        if mode == "strip":
+            res = strip_regenerable_worktrees(args.repo, dry_run=bool(args.dry_run))
+        else:
+            res = (prune_safe_worktrees if mode == "prune" else audit_worktrees)(args.repo, base_ref=args.base)
     except (RepoNotFoundError, ValueError) as exc:
         _emit_error_and_exit(exc, as_json)
     if as_json:
         _emit_json(res)
-    elif prune:
-        _print_prune(res)
     else:
-        _print_audit(res)
+        {"strip": _print_strip, "prune": _print_prune, "audit": _print_audit}[mode](res)
     _exit_unless(res.get("ok"))
+
+
+def _print_strip(res: dict[str, Any]) -> None:
+    verb = "Would strip" if res["dry_run"] else "Stripped"
+    for item in res["stripped"]:
+        print(f"{verb:<11} {item['path']}: {item['entry']} ({human_size(item['bytes'])})")
+    for item in res["skipped"]:
+        print(f"Skipped     {item['path']} [{item['reason']}]")
+    for item in res["errors"]:
+        print(f"Error       {item['path']}: {item.get('entry') or ''} {item['error']}")
+    for err in res["kanban_errors"]:
+        print(f"Kanban      {err}")
+    print(f"\n{'Reclaimable' if res['dry_run'] else 'Reclaimed'}: {res['reclaimed_human']} ({SIZE_NOTE})")
+
+
+def _parser_cache(sub: Any) -> Any:
+    p = sub.add_parser(
+        "cache",
+        help="Report (status, read-only) or prune (owner only) the persistent Repository caches and throwaway "
+        "checkouts below plugin-data/factonio/.",
+    )
+    p.add_argument("action", choices=["status", "prune"], help="Cache action.")
+    p.add_argument("repo", nargs="?", default=None,
+                   help="Registered Repository slug or 'owner/repo' (default: every registered Repository).")
+    p.add_argument("--deps", action="store_true", help="prune: the Repositories' dependency snapshots (deps/).")
+    p.add_argument("--orphans", action="store_true",
+                   help="prune: cache roots of no registered Repository and leftover .trash-* entries (global).")
+    p.add_argument("--work", action="store_true",
+                   help="prune: stale throwaway checkouts and mv-slots of no registered Repository (global).")
+    p.add_argument("--tool-caches", action="store_true",
+                   help="prune: the Repositories' cache_env tool cache directories.")
+    p.add_argument("--dry-run", action="store_true", help="prune: report what would be removed; change nothing.")
+    return p
+
+
+def _handle_cache(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    selectors = [s for s in CACHE_SELECTORS if getattr(args, s, False)]
+    if args.action == "prune" and not selectors:
+        message = "cache prune needs at least one of --deps, --orphans, --work, --tool-caches"
+        print(json.dumps({"ok": False, "error": message}) if as_json else f"Error: {message}",
+              file=sys.stdout if as_json else sys.stderr)
+        sys.exit(2)
+    try:
+        res = cache_status(args.repo) if args.action == "status" else \
+            prune_caches(args.repo, selectors, dry_run=bool(args.dry_run))
+    except (RepoNotFoundError, ValueError) as exc:
+        _emit_error_and_exit(exc, as_json)
+    if as_json:
+        _emit_json(res)
+    else:
+        (_print_cache_status if args.action == "status" else _print_cache_prune)(res)
+    _exit_unless(res.get("ok"))
+
+
+def _size_label(item: dict[str, Any]) -> str:
+    return ("" if item.get("exact", True) else ">=") + str(item["human"])
+
+
+def _print_cache_status(res: dict[str, Any]) -> None:
+    for name in ("caches", "work"):
+        area = res[name]
+        print(f"{name}/: " + ("usable" if area["usable"] else f"REFUSED ({area['error']})"))
+    for repo in res["repos"]:
+        root = repo["cache_root"]
+        state = "in use" if root["in_use"] else ("usable" if root["usable"] else ("unusable" if root["exists"]
+                                                                                  else "absent"))
+        print(f"{repo['slug']}: cache root {root['id']} ({state})")
+        for env in repo["cache_env"]:
+            print(f"  {env['name']:<20} {_size_label(env):>12}  {', '.join(env['keys']) or '-'}")
+        deps = repo["deps"]
+        print(f"  deps: {deps['count']} snapshot(s), {deps['human']}, last used {deps['last_used'] or '-'}")
+        slots = repo["busy_slots"]
+        print(f"  busy slots: cache {slots['cache'] or '-'}, mv {slots['mv'] or '-'}")
+    for item in res["caches"]["orphans"]:
+        print(f"orphan cache root {item['name']} {_size_label(item)}" + (" [busy]" if item["busy"] else ""))
+    for item in res["work"]["stale"]:
+        print(f"stale work/{item['name']} {_size_label(item)}")
+    print(f"Note: {res['note']}")
+
+
+def _print_cache_prune(res: dict[str, Any]) -> None:
+    verb = "Would remove" if res["dry_run"] else "Removed"
+    for item in res["removed"]:
+        print(f"{verb:<12} {item['kind']} {item['repo'] or '-'} {item['name']} ({_size_label(item)})")
+    for item in res["busy"]:
+        print(f"{'Busy':<12} {item['kind']} {item['repo'] or '-'} {item['name']} (kept)")
+    for item in res["errors"]:
+        print(f"{'Error':<12} {item['kind']} {item['repo'] or '-'} {item['name']}: {item['error']}")
+    print(f"\n{'Reclaimable' if res['dry_run'] else 'Reclaimed'}: {res['reclaimed_human']} (logical bytes)")
 
 
 _TRAIL_PHASE_HELP = (
@@ -2246,6 +2359,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("close-change", _parser_close_change, _handle_close_change),
     CommandSpec("archive", _parser_archive, _handle_archive),
     CommandSpec("worktrees", _parser_worktrees, _handle_worktrees),
+    CommandSpec("cache", _parser_cache, _handle_cache),
     CommandSpec("trail", _parser_trail, _handle_trail, json_help="Output the {decisions, summary, filters} JSON contract."),
     CommandSpec("metrics", _parser_metrics, _handle_metrics),
     CommandSpec("harness", _parser_harness, _handle_harness),
@@ -2261,7 +2375,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|change-gate|publish-change"
-    "|land-change|countersign|close-change|archive|restack-change|worktrees"
+    "|land-change|countersign|close-change|archive|restack-change|worktrees|cache"
     "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
 )
 
@@ -2291,7 +2405,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, change-gate, publish-change, land-change, countersign, close-change, archive, restack-change, worktrees, "
+            "(init, add, update, models, start, status, verify, panel, change-gate, publish-change, land-change, countersign, close-change, archive, restack-change, worktrees, cache, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, doctor)."

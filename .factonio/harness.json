@@ -651,6 +651,7 @@
       "add",
       "archive",
       "arena",
+      "cache",
       "change-gate",
       "close-change",
       "countersign",

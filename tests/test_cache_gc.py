@@ -1,0 +1,318 @@
+"""`repos.cache_gc` and `hermes factonio cache status|prune`: read-only status and owner-only, lock-safe pruning of the
+persistent caches (`<P>/caches/`) and throwaway checkouts (`<P>/work/`)."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Iterator
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _make_repo
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.harness import runtime as hr  # noqa: E402
+from factonio.harness.dep_policy import SCHEMA_TAG  # noqa: E402
+from factonio.repos import cache_gc  # noqa: E402
+
+KEY = "a" * 64
+ORPHAN = "0123456789abcdef"
+
+
+def _mkdir(path: Path, mode: int = 0o700) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(mode)
+    return path
+
+
+def _write(path: Path, size: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * size)
+
+
+def _tree(top: Path) -> dict[str, tuple[int, int]]:
+    """Every path below ``top`` (never followed) with its mode and size: a write anywhere changes it."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(top):
+        for name in [*dirnames, *filenames]:
+            st = os.lstat(os.path.join(dirpath, name))
+            out[os.path.relpath(os.path.join(dirpath, name), top)] = (st.st_mode, st.st_size)
+    return out
+
+
+@contextlib.contextmanager
+def _held(path: Path, mode: int = fcntl.LOCK_EX) -> Iterator[None]:
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+class _Layout:
+    """A registered Repository plus a populated ``<P>`` with tool caches, one sealed dep snapshot, an orphan cache
+    root, a leftover ``.trash-*``, a stale and a live run directory and two ``mv-slots`` keys."""
+
+    def __init__(self, home: Path) -> None:
+        from factonio import repos
+
+        repo = _make_repo(home)
+        repos.add_repo("acme/api", local_path=str(repo), clone=False, inspect_remote=False)
+        self.slug = next(iter(repos.list_repos()))
+        self.plugin = home / "plugin-data" / "factonio"
+        self.caches = _mkdir(self.plugin / "caches")
+        self.root = _mkdir(hr.cache_root_path(home, f"repo:{self.slug}"))
+        _write(self.root / "npm" / "pkg.tgz", 1000)
+        self.deps = _mkdir(self.root / "deps")
+        entry = _mkdir(self.deps / KEY)
+        _write(entry / "tree" / "node_modules" / "x.js", 300)
+        meta = {"schema": SCHEMA_TAG, "key": KEY, "tree": "node_modules", "file_count": 1, "dir_count": 1,
+                "symlink_count": 0, "logical_bytes": 300, "created_at": 1}
+        (entry / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        entry.chmod(0o500)
+        (self.deps / f"{KEY}.used").touch()
+        self.orphan = _mkdir(self.caches / ORPHAN)
+        _write(self.orphan / "cargo" / "big", 2000)
+        _write(self.caches / ".trash-dead" / "junk", 10)
+        self.work = _mkdir(self.plugin / "work")
+        _write(self.work / "mv-123-stale" / "checkout" / "f", 50)
+        (self.work / "mv-123-stale.lock").touch()
+        _write(self.work / "prove-456-live" / "f", 50)
+        (self.work / "prove-456-live.lock").touch()
+        self.slots = _mkdir(self.work / "mv-slots")
+        _mkdir(self.slots / self.root.name / "slot-0")
+        (self.slots / self.root.name / "slot-0.lock").touch()
+        _mkdir(self.slots / ORPHAN / "slot-0")
+
+
+def _cli():
+    from tests.test_worktree_audit import _cli as worktree_cli
+
+    return worktree_cli()
+
+
+class TestCacheStatus(unittest.TestCase):
+    def test_status_reports_every_area_and_is_strictly_read_only(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            with _held(lay.work / "prove-456-live.lock"), _held(lay.root / "slot-2.lock"), \
+                    _held(lay.slots / lay.root.name / "slot-0.lock"), _held(lay.root / hr.INUSE_LOCK, fcntl.LOCK_SH):
+                before = _tree(lay.plugin)
+                res = cache_gc.cache_status()
+                self.assertEqual(_tree(lay.plugin), before)
+            self.assertTrue(res["ok"])
+            (repo,) = res["repos"]
+            self.assertEqual(repo["slug"], lay.slug)
+            self.assertEqual(repo["cache_root"], {"id": lay.root.name, "exists": True, "usable": True, "in_use": True})
+            self.assertEqual([(e["name"], e["bytes"], e["exact"]) for e in repo["cache_env"]], [("npm", 1000, True)])
+            self.assertEqual((repo["deps"]["count"], repo["deps"]["bytes"]), (1, 300))
+            self.assertRegex(repo["deps"]["last_used"], r"^\d{4}-\d\d-\d\dT")
+            self.assertEqual(repo["busy_slots"], {"cache": [2], "mv": [0]})
+            self.assertEqual([(o["name"], o["bytes"], o["busy"]) for o in res["caches"]["orphans"]],
+                             [(ORPHAN, 2000, False), (".trash-dead", 10, False)])
+            self.assertEqual(sorted(s["name"] for s in res["work"]["stale"]),
+                             ["mv-123-stale", f"mv-slots/{ORPHAN}"])
+            self.assertEqual(res["size_basis"], "logical")
+            self.assertFalse((lay.root / "slot-0.lock").exists())  # probes create no lock file
+
+            res = cache_gc.cache_status()  # nothing held any more
+            self.assertEqual(res["repos"][0]["busy_slots"], {"cache": [], "mv": []})
+            self.assertFalse(res["repos"][0]["cache_root"]["in_use"])
+            self.assertIn("prove-456-live", [s["name"] for s in res["work"]["stale"]])
+
+    def test_an_absent_root_and_an_unregistered_repo(self) -> None:
+        from factonio.repos import RepoNotFoundError
+
+        with isolated_hermes_home() as home:
+            _make_repo(home)
+            from factonio import repos
+
+            repos.add_repo("acme/api", local_path=str(home / "svc"), clone=False, inspect_remote=False)
+            res = cache_gc.cache_status()
+            self.assertTrue(res["ok"])
+            root = res["repos"][0]
+            self.assertEqual((root["cache_root"]["exists"], root["cache_root"]["usable"]), (False, False))
+            self.assertEqual((root["cache_env"], root["deps"]["count"], root["deps"]["last_used"]), ([], 0, None))
+            with self.assertRaises(RepoNotFoundError):
+                cache_gc.cache_status("nope/missing")
+
+    def test_cache_env_dirs_name_the_effective_cache_env_keys(self) -> None:
+        with mock.patch.object(cache_gc, "discover_harness", return_value={"manifest": {}}), \
+                mock.patch.object(cache_gc, "effective_stack_metadata",
+                                  return_value={"cache_env": {"NPM_CONFIG_CACHE": "{cache_dir}/npm",
+                                                              "X": "{cache_dir}/npm/x", "UV": "{cache_dir}/uv"}}):
+            self.assertEqual(cache_gc._cache_env_dirs({"path": "/r"}), {"npm": ["NPM_CONFIG_CACHE", "X"], "uv": ["UV"]})
+        with mock.patch.object(cache_gc, "discover_harness", side_effect=OSError):
+            self.assertEqual(cache_gc._cache_env_dirs({"path": "/r"}), {})
+
+    def test_a_symlinked_or_writable_caches_or_work_area_is_refused_and_never_read(self) -> None:
+        with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
+            lay = _Layout(home)
+            _write(Path(outside) / ORPHAN / "f", 5)
+            lay.caches.rename(home / "caches-real")
+            lay.caches.symlink_to(outside, target_is_directory=True)
+            lay.work.chmod(0o770)
+            res = cache_gc.cache_status()
+            self.assertFalse(res["ok"])
+            self.assertEqual((res["caches"]["usable"], res["work"]["usable"]), (False, False))
+            self.assertIn("symlink", res["caches"]["error"])
+            self.assertEqual((res["caches"]["orphans"], res["work"]["stale"]), ([], []))
+            self.assertEqual(res["repos"][0]["cache_root"], {"id": lay.root.name, "exists": False, "usable": False,
+                                                             "in_use": False})
+            with mock.patch.object(cache_gc.os, "getuid", return_value=os.getuid() + 1):
+                self.assertEqual(cache_gc.area("work")[1] is not None, True)
+
+
+class TestCachePrune(unittest.TestCase):
+    def _prune(self, *selectors: str, dry_run: bool = False) -> dict:
+        return cache_gc.prune_caches(None, selectors, dry_run=dry_run)
+
+    def test_owner_only_selector_required_and_unsafe_rmtree_refused(self) -> None:
+        with isolated_hermes_home():
+            with mock.patch.object(cache_gc, "in_worker_context", return_value=True):
+                with self.assertRaisesRegex(ValueError, "owner-only"):
+                    self._prune("deps")
+            with self.assertRaisesRegex(ValueError, "selector"):
+                self._prune()
+            with mock.patch.object(cache_gc.shutil.rmtree, "avoids_symlink_attacks", False):
+                with self.assertRaisesRegex(ValueError, "symlink attacks"):
+                    self._prune("work")
+
+    def test_dry_run_reports_everything_and_changes_nothing(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            before = _tree(lay.plugin)
+            res = self._prune(*cache_gc.SELECTORS, dry_run=True)
+            self.assertEqual(_tree(lay.plugin), before)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(sorted((r["kind"], r["name"]) for r in res["removed"]), sorted([
+                ("deps", KEY), ("orphans", ORPHAN), ("orphans", ".trash-dead"), ("tool_caches", "npm"),
+                ("work", "mv-123-stale"), ("work", "prove-456-live"), ("work", f"mv-slots/{ORPHAN}")]))
+            self.assertGreaterEqual(res["reclaimed_bytes"], 300 + 1000 + 2000 + 10 + 50 + 50)
+            self.assertTrue(res["dry_run"])
+
+    def test_prune_removes_only_unlocked_entries_through_same_fs_trash(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            trashed: list[Path] = []
+            real_remove = cache_gc.remove_temp_dir
+
+            def remove(path: Path) -> bool:
+                trashed.append(path)
+                return real_remove(path)
+
+            with _held(lay.work / "prove-456-live.lock"), mock.patch.object(cache_gc, "remove_temp_dir", remove):
+                res = self._prune(*cache_gc.SELECTORS)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual([(b["kind"], b["name"]) for b in res["busy"]], [("work", "prove-456-live")])
+            self.assertTrue((lay.work / "prove-456-live" / "f").is_file())
+            for gone in (lay.deps / KEY, lay.deps / f"{KEY}.used", lay.deps / f"{KEY}.lock", lay.root / "npm",
+                         lay.orphan, lay.caches / ".trash-dead", lay.work / "mv-123-stale",
+                         lay.work / "mv-123-stale.lock", lay.slots / ORPHAN):
+                self.assertFalse(os.path.lexists(gone), gone)
+            self.assertTrue((lay.slots / lay.root.name / "slot-0").is_dir())  # a registered Repository's slots stay
+            self.assertTrue(lay.deps.is_dir())
+            self.assertTrue(trashed)
+            for path in trashed:
+                self.assertTrue(path.name.startswith(".trash-"), path)
+                self.assertIn(path.parent, (lay.caches, lay.work))
+                self.assertFalse(os.path.lexists(path))
+            self.assertEqual(sorted(n for n in os.listdir(lay.caches)), sorted([lay.root.name]))
+            self.assertGreaterEqual(res["reclaimed_bytes"], 300 + 1000 + 2000 + 10 + 50)
+
+    def test_held_locks_keep_entries_busy(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            with _held(lay.deps / ".store.lock", fcntl.LOCK_SH), _held(lay.root / hr.INUSE_LOCK, fcntl.LOCK_SH), \
+                    _held(lay.orphan / hr.INUSE_LOCK, fcntl.LOCK_SH), _held(lay.slots / ORPHAN / "slot-3.lock"):
+                res = self._prune("deps", "tool_caches", "orphans", "work")
+            self.assertEqual(sorted((b["kind"], b["name"]) for b in res["busy"]), sorted([
+                ("deps", KEY), ("tool_caches", "npm"), ("orphans", ORPHAN), ("work", f"mv-slots/{ORPHAN}")]))
+            for kept in (lay.deps / KEY / "meta.json", lay.root / "npm" / "pkg.tgz", lay.orphan / "cargo" / "big",
+                         lay.slots / ORPHAN / "slot-0"):
+                self.assertTrue(os.path.lexists(kept), kept)
+            with _held(lay.deps / f"{KEY}.lock", fcntl.LOCK_SH):
+                res = self._prune("deps")
+            self.assertEqual([b["name"] for b in res["busy"]], [KEY])
+            self.assertTrue((lay.deps / KEY).is_dir())
+
+    def test_a_scoped_cache_root_in_use_is_kept_by_tool_cache_prune(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            with hr.cache_root_scope(home, {"N": "{cache_dir}/npm"}, f"repo:{lay.slug}") as (root, warnings):
+                self.assertEqual((root, warnings), (str(lay.root), []))
+                res = self._prune("tool_caches")
+                self.assertEqual([b["name"] for b in res["busy"]], ["npm"])
+            self.assertEqual([r["name"] for r in self._prune("tool_caches")["removed"]], ["npm"])
+
+    def test_a_refused_area_is_an_error_and_left_untouched(self) -> None:
+        with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
+            lay = _Layout(home)
+            _write(Path(outside) / "mv-1-x" / "f", 5)
+            lay.work.rename(home / "work-real")
+            lay.work.symlink_to(outside, target_is_directory=True)
+            res = self._prune("work", "orphans")
+            self.assertFalse(res["ok"])
+            self.assertEqual([(e["kind"], e["name"]) for e in res["errors"]], [("work", "work")])
+            self.assertTrue((Path(outside) / "mv-1-x" / "f").is_file())
+            self.assertFalse(lay.orphan.exists())  # the usable caches/ area was still pruned
+
+    def test_a_rename_failure_is_reported_and_the_entry_kept(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            with mock.patch.object(cache_gc.os, "rename", side_effect=PermissionError(13, "Permission denied")):
+                res = self._prune("orphans")
+            self.assertFalse(res["ok"])
+            self.assertEqual({e["error"] for e in res["errors"]}, {"Permission denied"})
+            self.assertTrue(lay.orphan.is_dir())
+
+
+class TestCacheCli(unittest.TestCase):
+    def test_status_prune_exit_codes(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            run = _cli()
+            code, out, _ = run("cache", "status", "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["repos"][0]["slug"], lay.slug)
+            code, out, _ = run("cache", "status")
+            self.assertEqual(code, 0)
+            self.assertIn("cache root", out)
+            self.assertIn("logical", out)
+
+            code, out, err = run("cache", "prune")
+            self.assertEqual(code, 2)
+            self.assertIn("--deps", err)
+            code, out, _ = run("cache", "prune", "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (2, False))
+
+            with mock.patch.object(cache_gc, "in_worker_context", return_value=True):
+                code, out, _ = run("cache", "prune", "--deps", "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertIn("owner-only", json.loads(out)["error"])
+            self.assertTrue((lay.deps / KEY).is_dir())
+
+            code, out, _ = run("cache", "prune", "--orphans", "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertIn("Would remove", out)
+            self.assertTrue(lay.orphan.is_dir())
+            code, out, _ = run("cache", "prune", lay.slug, "--tool-caches", "--orphans")
+            self.assertEqual(code, 0)
+            self.assertIn("Removed", out)
+            self.assertFalse(lay.orphan.exists())
+            code, _, _ = run("cache", "status", "nope/missing")
+            self.assertEqual(code, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1453,6 +1453,29 @@ def cache_approval_key(root: Path, approval_key: Optional[str], approval: Option
     return approval_key or (held if isinstance(held, str) and held else resolve_approval_key(root))
 
 
+INUSE_LOCK = ".inuse.lock"
+
+
+def hold_inuse_lock(root: str) -> Optional[int]:
+    """A descriptor holding a shared ``flock`` on ``root``'s `INUSE_LOCK` (created ``0600``, ``O_NOFOLLOW``, waiting
+    while `cache_gc` prunes) once it is still the regular file named there, else ``None``: the root was pruned (renamed
+    away) meanwhile or the lock is unusable."""
+    lock = os.path.join(root, INUSE_LOCK)
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        held, named = os.fstat(fd), os.lstat(lock)
+        if stat.S_ISREG(held.st_mode) and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino):
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
 @contextlib.contextmanager
 def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approval_key: Optional[str] = None,
                      approval: Optional[Mapping[str, Any]] = None, shared: Optional[str] = None, *,
@@ -1460,15 +1483,20 @@ def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approva
     """``(cache root, warnings)`` shared by everything one call runs: ``(shared, [])`` when the caller already holds
     its invocation's root (setup, hooks and read-only probes of one check share ONE root, fallback included),
     ``(None, [])`` without ``cache_env``, else `persistent_cache_root` of `cache_approval_key` (validated against
-    every ``cache_env`` path and ``slotted`` slot before any consumer runs), whose throwaway fallback is removed when
-    the scope exits."""
+    every ``cache_env`` path and ``slotted`` slot before any consumer runs) held in use (`hold_inuse_lock`, so
+    ``cache prune`` keeps it) until the scope exits, or a throwaway fallback removed when the scope exits."""
     if shared is not None or not cache_env:
         yield shared, []
         return
     path, warning = persistent_cache_root(cache_approval_key(root, approval_key, approval), cache_env, slotted)
+    inuse = None if warning is not None else hold_inuse_lock(path)
+    if warning is None and inuse is None:
+        path, warning = tempfile.mkdtemp(prefix="factonio-cache-"), CACHE_ROOT_WARNING
     try:
         yield path, [] if warning is None else [warning]
     finally:
+        if inuse is not None:
+            os.close(inuse)
         if warning is not None:
             facade().shutil.rmtree(path, ignore_errors=True)
 

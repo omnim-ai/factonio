@@ -86,7 +86,7 @@ from .registry import (
     update_repo,
 )
 from .restack import inspect_pr_patch_id, restack_pr, restack_stack
-from .worktrees import audit_worktrees, prune_safe_worktrees
+from .worktrees import audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
 
 __all__ = [
     "COUNTERSIGN_OWNER_ONLY_ERROR",
@@ -126,6 +126,7 @@ __all__ = [
     "restack_pr",
     "restack_stack",
     "seed_stacked_branch",
+    "strip_regenerable_worktrees",
     "update_repo",
     "verify_patch_continuity",
     # Re-exports of the former ``repos.py`` imports, kept for ``from factonio.repos import ...`` callers.
