@@ -1,5 +1,6 @@
 """Pure ``dep_cache`` policy (zero I/O): which setup steps fill a cacheable dependency tree, the snapshot key, the
-verdict on one snapshot entry, the least-recently-used eviction plan and the fixed-key setup receipt field.
+verdict on one snapshot entry and on its symlink chains, the least-recently-used eviction plan and the fixed-key
+setup receipt field.
 
 The copy-on-write shell (`dep_snapshot`) gathers the facts (step argv, lockfile digests, probe output, entry kinds
 and link targets, store entries) and only acts on the decisions made here.
@@ -10,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Collection, Mapping, Optional, Sequence, Union
 
@@ -32,6 +34,8 @@ KEY_FIELDS: tuple[str, ...] = (
 )
 ENTRY_KINDS: tuple[str, ...] = ("dir", "file", "symlink", "special")
 _PROTECTED_TOP = frozenset({".git", ".factonio"})
+# Linux's MAXSYMLINKS: a chain needing more expansions is a loop (ELOOP).
+MAX_SYMLINK_HOPS = 40
 
 
 @dataclass(frozen=True)
@@ -154,7 +158,7 @@ def _leading_parent_refs_only(target: str) -> bool:
 
 def _clean_rel(rel: Any) -> bool:
     return isinstance(rel, str) and bool(rel) and "\x00" not in rel and posixpath.normpath(rel) == rel \
-        and not rel.startswith(("/", "../")) and rel != ".."
+        and not rel.startswith(("/", "../")) and rel not in (".", "..")
 
 
 def entry_verdict(kind: str, rel: str, link_target: Optional[str], checkout_rel_root: str) -> Optional[str]:
@@ -175,6 +179,74 @@ def entry_verdict(kind: str, rel: str, link_target: Optional[str], checkout_rel_
     # case-folded: on a case-insensitive volume (APFS) `.GIT` is `.git`
     if resolved == ".." or resolved.startswith("../") or resolved.split("/")[0].lower() in _PROTECTED_TOP:
         return "unsafe_symlink"
+    return None
+
+
+def _segments(path: str) -> list[str]:
+    return [p for p in path.split("/") if p not in ("", ".")]
+
+
+def _link_index(links: Mapping[str, str], checkout_rel_root: str, fold: bool) -> Optional[dict[str, list[str]]]:
+    """Each link's target segments keyed by its checkout-relative path (case-folded when ``fold``); ``None`` when two
+    links fold to the same path (a case-insensitive volume would hold only one of them)."""
+    index: dict[str, list[str]] = {}
+    for rel, target in links.items():
+        key = f"{checkout_rel_root}/{rel}"
+        key = key.lower() if fold else key
+        if key in index:
+            return None
+        index[key] = _segments(target)
+    return index
+
+
+def _chain_unsafe(stack: list[str], queue: deque[str], index: Mapping[str, list[str]], fold: bool) -> bool:
+    """Resolve ``queue`` (a starting link's already expanded target, its first hop) component by component from the
+    checkout-relative directory ``stack``, expanding every prefix that names a link in ``index`` (looked up
+    case-folded when ``fold``): whether it climbs above the checkout, enters ``.git`` / ``.factonio`` or needs more
+    than `MAX_SYMLINK_HOPS` links in all (a loop; Linux ``ELOOP``)."""
+    hops = 1
+    while queue:
+        part = queue.popleft()
+        if part == "..":
+            if not stack:
+                return True
+            stack.pop()
+            continue
+        stack.append(part)
+        if stack[0].lower() in _PROTECTED_TOP:
+            return True
+        key = "/".join(stack)
+        expansion = index.get(key.lower() if fold else key)
+        if expansion is not None:
+            hops += 1
+            if hops > MAX_SYMLINK_HOPS:
+                return True
+            stack.pop()
+            queue.extendleft(reversed(expansion))
+    return False
+
+
+def symlink_chain_verdict(links: Mapping[str, str], checkout_rel_root: str) -> Optional[str]:
+    """Why the snapshot symlinks ``links`` (tree-relative path -> target, the tree at ``checkout_rel_root``) are
+    unsafe together, else ``None``: the first `entry_verdict` of any one link, else ``unsafe_symlink`` when two links
+    collide case-insensitively or any link's chain through the others escapes the checkout, reaches ``.git`` /
+    ``.factonio`` or loops, resolved both exact-case (Linux) and case-folded (APFS). Links outside the tree are not
+    known here, so not followed.
+    """
+    if not _clean_rel(checkout_rel_root):
+        return "special_file"
+    for rel, target in links.items():
+        reason = entry_verdict("symlink", rel, target, checkout_rel_root)
+        if reason is not None:
+            return reason
+    for fold in (False, True):
+        index = _link_index(links, checkout_rel_root, fold)
+        if index is None:
+            return "unsafe_symlink"
+        for rel, target in links.items():
+            start = _segments(posixpath.dirname(f"{checkout_rel_root}/{rel}"))
+            if _chain_unsafe(start, deque(_segments(target)), index, fold):
+                return "unsafe_symlink"
     return None
 
 

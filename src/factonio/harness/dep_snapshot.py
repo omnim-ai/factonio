@@ -33,7 +33,7 @@ from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence
 from ..foundation.validators import validate_dep_cache
 from .dep_policy import (
     SCHEMA_TAG, Bypass, Plan, bypass_receipt, digest, effective_trees, entry_verdict, env_digest, eviction_plan,
-    normalize_dep_cache_receipt, snapshot_key, summarize_outcomes,
+    normalize_dep_cache_receipt, snapshot_key, summarize_outcomes, symlink_chain_verdict,
 )
 
 FICLONE = getattr(fcntl, "FICLONE", 0x40049409)
@@ -133,12 +133,14 @@ def _kind(mode: int) -> str:
 
 
 class Tally:
-    """Counts of one verified tree walk; every entry passes `dep_policy.entry_verdict` (`DepCacheError` otherwise)
-    and the logical bytes stay within ``max_bytes`` (``size_cap``)."""
+    """Counts of one verified tree walk; every entry passes `dep_policy.entry_verdict`, the links together pass
+    `dep_policy.symlink_chain_verdict` (`verify_chains`; `DepCacheError` otherwise) and the logical bytes stay within
+    ``max_bytes`` (``size_cap``)."""
 
     def __init__(self, tree_rel: str, max_bytes: Optional[int]) -> None:
         self.tree_rel, self.max_bytes = tree_rel, max_bytes
         self.files = self.dirs = self.symlinks = self.bytes = 0
+        self.links: dict[str, str] = {}
 
     def check(self, kind: str, rel: str, target: Optional[str], size: int) -> None:
         reason = entry_verdict(kind, rel, target, self.tree_rel)
@@ -148,11 +150,17 @@ class Tally:
             self.dirs += 1
         elif kind == "symlink":
             self.symlinks += 1
+            self.links[rel] = str(target)
         else:
             self.files += 1
             self.bytes += size
             if self.max_bytes is not None and self.bytes > self.max_bytes:
                 raise DepCacheError("size_cap")
+
+    def verify_chains(self) -> None:
+        reason = symlink_chain_verdict(self.links, self.tree_rel)
+        if reason is not None:
+            raise DepCacheError(reason)
 
     def counts(self) -> dict[str, int]:
         return {"file_count": self.files, "dir_count": self.dirs, "symlink_count": self.symlinks,
@@ -207,8 +215,8 @@ def verify_walk(dir_fd: int, rel: str, tally: Tally, depth: int = 0) -> None:
 
 def clone_tree(src: Path, dst: Path, tree_rel: str, max_bytes: Optional[int], remove: Remover) -> Tally:
     """Materialize the real directory ``src`` as the new directory ``dst`` through true copy-on-write only
-    (`_cow_platform`), verifying every entry (`Tally`); ``dst`` is removed (``remove``) on any failure, which is
-    re-raised."""
+    (`_cow_platform`), verifying every entry and then every symlink chain (`Tally`); ``dst`` is removed
+    (``remove``) on any failure, which is re-raised."""
     tally = Tally(tree_rel, max_bytes)
     try:
         if _cow_platform() == "darwin":
@@ -222,6 +230,7 @@ def clone_tree(src: Path, dst: Path, tree_rel: str, max_bytes: Optional[int], re
                 with _open_dir(dst) as top_dst:
                     _clone_dir_linux(top_src, top_dst, "", tally, 0)
                     os.fchmod(top_dst, mode)
+        tally.verify_chains()
     except BaseException:
         if os.path.lexists(dst):
             remove(dst)

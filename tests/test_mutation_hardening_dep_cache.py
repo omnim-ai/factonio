@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import sys
 import unittest
+from collections import deque
 
 from tests._env import PLUGIN_ROOT
 
@@ -200,9 +201,10 @@ class TestEntryVerdict(unittest.TestCase):
         self.assertIsNone(dp.entry_verdict("file", "a/b", None, "node_modules"))
         for kind in ("special", "fifo", ""):
             self.assertEqual(dp.entry_verdict(kind, "a", None, "node_modules"), "special_file")
-        for rel in ("", "/a", "../a", "..", "a/../b", "a//b", "a\x00", "./a", 3):
+        for rel in ("", "/a", "../a", "..", ".", "a/../b", "a//b", "a\x00", "./a", 3):
             self.assertEqual(dp.entry_verdict("file", rel, None, "node_modules"), "special_file", rel)
         self.assertEqual(dp.entry_verdict("file", "a", None, "../x"), "special_file")
+        self.assertEqual(dp.entry_verdict("symlink", "a", "b", "."), "special_file")
 
     def test_symlink_targets(self) -> None:
         ok = (("../pkg/index.js", ".bin/tool"), ("pkg", "a"), ("../..", "a/b"), ("..", "a"), ("../../web", "a/b"),
@@ -220,6 +222,37 @@ class TestEntryVerdict(unittest.TestCase):
         self.assertEqual(dp.entry_verdict("symlink", "a", "../../../x", "web/node_modules"), "unsafe_symlink")
         self.assertEqual(dp.entry_verdict("symlink", "a", "../.git2/../.git", "node_modules"), "unsafe_symlink")
         self.assertIsNone(dp.entry_verdict("symlink", "a", "../.gitignore", "node_modules"))
+
+
+class TestSymlinkChainVerdict(unittest.TestCase):
+    def test_chains_through_other_links(self) -> None:
+        ok = ({}, {"@scope/pkg": "../../packages/pkg", ".bin/cli": "../@scope/pkg/bin.js"},
+              {"a/b": "../..", "a/c": "b/sub"}, {"up": "..", "x": "up/.gitignore"}, {"a": "./b/", "b": "c"},
+              {"a": ".", "x": "a/a/a/pkg"}, {f"l{i}": f"l{i + 1}" for i in range(40)},
+              {"UP/x": "../pkg", "up": "safe", "y": "UP/x/z"})
+        for links in ok:
+            self.assertIsNone(dp.symlink_chain_verdict(links, "node_modules"), links)
+        bad = ({"up": "..", "x": "up/.git"}, {"up": "..", "x": "up/.factonio/harness.json"},
+               {"UP": "..", "x": "up/.GIT"}, {"up": "..", "x": "UP/.Factonio"}, {"a/b": "../..", "a/c": "b/.factonio/h"},
+               {"a/b": "../..", "c": "a/b", "x": "c/node_modules/c/.git"}, {"a": "a"}, {"a": "b", "b": "a"},
+               {"a": "x", "A": "y"}, {"up": "..", "esc": "up/.."}, {"a": "/etc"}, {"ok": "pkg", "a": "../.git"},
+               {f"l{i}": f"l{i + 1}" for i in range(41)}, {"up": "safe", "UP/x": "../..", "danger": "UP/x/.git"})
+        for links in bad:
+            self.assertEqual(dp.symlink_chain_verdict(links, "node_modules"), "unsafe_symlink", links)
+        self.assertEqual(dp.symlink_chain_verdict({"a/../b": "x"}, "node_modules"), "special_file")
+        self.assertEqual(dp.symlink_chain_verdict({}, "../x"), "special_file")
+        self.assertIsNone(dp.symlink_chain_verdict({"up": "../..", "x": "up/web/node_modules/y"}, "web/node_modules"))
+        self.assertEqual(dp.symlink_chain_verdict({"up": "../..", "x": "up/.git"}, "web/node_modules"),
+                         "unsafe_symlink")
+        self.assertEqual(dp.MAX_SYMLINK_HOPS, 40)
+        # every validated link keeps its own `..` run inside the checkout; the resolver still refuses to climb out
+        self.assertTrue(dp._chain_unsafe([], deque([".."]), {}, False))
+        self.assertFalse(dp._chain_unsafe(["a"], deque([".."]), {}, True))
+
+    def test_a_dot_root_or_link_fails_closed(self) -> None:
+        for links in ({"a": "a"}, {"a": "b", "b": "a"}, {"up": ".", "x": "up/.git"}, {"a": "pkg"}):
+            self.assertEqual(dp.symlink_chain_verdict(links, "."), "special_file", links)
+        self.assertEqual(dp.symlink_chain_verdict({".": "pkg"}, "node_modules"), "special_file")
 
 
 class TestEvictionAndReceipt(unittest.TestCase):

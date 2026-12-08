@@ -550,6 +550,39 @@ class TestSealVerifier(unittest.TestCase):
             with self.subTest(target=target):
                 self._refused(f"os.symlink({target!r}, 'node_modules/bad')", "unsafe_symlink")
 
+    def test_symlink_chains_that_escape_reach_protected_dirs_or_loop_refuse_the_seal(self) -> None:
+        chains = {
+            "git": {"up": "..", "x": "up/.git"},
+            "factonio": {"up": "..", "x": "up/.factonio/harness.json"},
+            "case_folded": {"UP": "..", "x": "up/.GIT"},
+            "escape": {"up": "..", "esc": "up/.."},
+            "three_hops": {"a/b": "../..", "c": "a/b", "x": "c/node_modules/c/.git"},
+            "self_loop": {"a": "a"},
+            "cycle": {"a": "b", "b": "a"},
+            "too_many_hops": {f"l{i}": f"l{i + 1}" for i in range(41)},
+        }
+        if sys.platform != "darwin":  # a real `UP` directory beside an `up` link needs a case-sensitive volume
+            chains["exact_case"] = {"UP/x": "../..", "up": "safe", "danger": "UP/x/.git"}
+        for name, links in chains.items():
+            extra = "".join(f"os.makedirs(os.path.dirname('node_modules/{rel}'), exist_ok=True)\n"
+                            f"os.symlink({target!r}, 'node_modules/{rel}')\n" for rel, target in links.items())
+            with self.subTest(chain=name):
+                self._refused(extra, "unsafe_symlink")
+
+    def test_a_workspace_symlink_chain_seals_and_hydrates(self) -> None:
+        extra = ("os.makedirs('node_modules/@scope', exist_ok=True)\n"
+                 "os.symlink('../../packages/pkg', 'node_modules/@scope/pkg')\n"
+                 "os.symlink('../@scope/pkg/bin.js', 'node_modules/.bin/cli')\n")
+        with isolated_hermes_home() as home, fake_cow():
+            dep = DepRepo(home, extra=extra)
+            self.assertEqual(receipt(dep.setup()), ("miss_sealed", None, 0, 1))
+            dep.reset()
+            res = dep.setup()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((receipt(res), dep.runs()), (("hit", None, 1, 0), 1))
+            self.assertEqual(os.readlink(dep.repo / "node_modules/.bin/cli"), "../@scope/pkg/bin.js")
+            self.assertEqual(os.readlink(dep.repo / "node_modules/@scope/pkg"), "../../packages/pkg")
+
     def test_special_files_refuse_the_seal(self) -> None:
         self._refused("os.mkfifo('node_modules/pipe')", "special_file")
 
@@ -739,6 +772,25 @@ class TestStoreLocksAndEviction(unittest.TestCase):
                 self.assertTrue(res["ok"], res)
                 self.assertEqual((receipt(res), dep.runs()), (("fallback", "entry_corrupt", 0, 0), 2))
                 self.assertEqual((dep.entries(), dep.leftovers()), ([], []))
+
+    def test_a_cached_symlink_chain_into_git_is_never_hydrated(self) -> None:
+        with isolated_hermes_home() as home, fake_cow():
+            dep = DepRepo(home)
+            dep.setup()
+            dep.reset()
+            (key,) = dep.entries()
+            entry = dep.store / key
+            entry.chmod(0o700)
+            os.symlink("..", entry / "tree/up")
+            os.symlink("up/.git", entry / "tree/x")
+            meta = json.loads((entry / "meta.json").read_text())  # counts still match: only the chain is unsafe
+            (entry / "meta.json").chmod(0o600)
+            (entry / "meta.json").write_text(json.dumps({**meta, "symlink_count": meta["symlink_count"] + 2}))
+            res = dep.setup()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((receipt(res), dep.runs()), (("fallback", "entry_corrupt", 0, 0), 2))
+            self.assertEqual((dep.entries(), dep.leftovers()), ([], []))
+            self.assertFalse(os.path.lexists(dep.repo / "node_modules/x"))
 
 
 class TestMacOSClonefile(unittest.TestCase):
