@@ -49,7 +49,7 @@ from .common import (
 )
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .guards import guard_closed_workstream, guard_unit_retry_budget
-from .verify_cards import validate_local_branch
+from .verify_cards import ref_check_cwd, validate_local_branch
 
 
 def stack_sections(
@@ -120,7 +120,7 @@ def validate_seed_branch(
     """
     if resolve_publish_policy(repo=repo) != "ask":
         raise ValueError("seed_branch is only supported for publish_policy 'ask' (local-only Retries)")
-    name = validate_local_branch(seed_branch, "seed_branch", Path(str(repo["path"])))
+    name = validate_local_branch(seed_branch, "seed_branch", ref_check_cwd(repo))
     default_branch = str(repo.get("default_branch") or "main")
     branch_plan(target_base=base_branch or default_branch, default_branch=default_branch,
                 stack_parent_pr=stack_parent_pr, seed_branch=name)

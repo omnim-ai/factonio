@@ -298,6 +298,16 @@ def validate_local_branch(value: Any, field: str, cwd: Path) -> str:
     return name
 
 
+def ref_check_cwd(repo: Mapping[str, Any]) -> Path:
+    """Where `validate_local_branch` runs ``git check-ref-format`` for ``repo``: its ``~``-expanded checkout, or the
+    temp dir when that is unset or missing (ref-format checks need no repository; a missing ``cwd`` would crash)."""
+    import tempfile
+
+    raw_path = str(repo.get("path") or "")
+    repo_dir = Path(raw_path).expanduser()
+    return repo_dir if raw_path and repo_dir.is_dir() else Path(tempfile.gettempdir())
+
+
 def resolve_verify_target(
     repo: dict[str, Any],
     pr_number: Any,
@@ -306,8 +316,6 @@ def resolve_verify_target(
     head_sha: Any,
 ) -> tuple[Optional[int], Optional[dict[str, str]]]:
     """Validate the PR-XOR-local-branch verification target; raises ``ValueError`` (fail closed)."""
-    import tempfile
-
     if pr_number is not None and branch is not None:
         raise ValueError("Pass either pr_number (PR target) or branch + head_sha (local target), not both.")
     if pr_number is None and branch is None:
@@ -322,8 +330,7 @@ def resolve_verify_target(
             raise ValueError("base_branch applies only to a local branch target; the PR defines its own base.")
         return validate_pr_number(pr_number), None
 
-    repo_dir = Path(str(repo.get("path") or "")).expanduser()
-    cwd = repo_dir if str(repo.get("path") or "") and repo_dir.is_dir() else Path(tempfile.gettempdir())
+    cwd = ref_check_cwd(repo)
     clean_branch = validate_local_branch(branch, "branch", cwd)
     sha = validate_full_sha(head_sha, "head_sha")
     if base_branch is not None:

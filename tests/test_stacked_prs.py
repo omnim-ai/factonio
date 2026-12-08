@@ -373,6 +373,27 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertIn("run `prove-red` against `main`,", task.body)
             self.assertNotIn("origin/main", task.body.split("## Retry Continuation", 1)[1].split("\n## ", 1)[0])
 
+    def test_seeded_retry_resolves_tilde_repo_path_and_fails_closed_on_missing_checkout(self):
+        from factonio.orchestrator import spawn_build_card
+        from tests._repo_fixtures import _set_repo_field
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register_ask(fx.local)
+            # isolated_hermes_home sets HOME to the parent of the yielded `.hermes` dir.
+            _set_repo_field("acme-sample", path="~/" + fx.local.relative_to(home.parent).as_posix())
+            res = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A retry", "Fix A", seed_branch="feat/child")
+            self.assertEqual((res["ok"], res["branch_seeded"]), (True, True))
+            self.assertEqual(_git(fx.local, "rev-parse", f"refs/heads/{res['branch_name']}"), fx.child_sha)
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register_ask(home / "dev" / "missing")
+            before = _side_effects(fx.local)
+            with self.assertRaisesRegex(ValueError, "could not seed a Retry branch: not a git repository"):
+                spawn_build_card("acme/sample", "acme-sample-t1", "Unit", "Body", seed_branch="feat/child")
+            self.assertEqual(_side_effects(fx.local), before)
+
     def test_seed_branch_fails_closed_without_any_side_effect(self):
         from factonio.orchestrator import spawn_build_card
 
