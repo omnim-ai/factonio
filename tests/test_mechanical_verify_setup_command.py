@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -521,6 +523,20 @@ def _private_parent(home: Path) -> Path:
     return parent
 
 
+def _leftovers(work: Path) -> list[str]:
+    """Everything below ``work`` except the reusable ``mv-slots/<key16>/`` slot lock files and EMPTY slot dirs."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(work):
+        rel = Path(dirpath).relative_to(work).parts
+        for name in dirnames + filenames:
+            kept = (rel == () and name == "mv-slots") or (len(rel) == 1 and rel[0] == "mv-slots") or (
+                len(rel) == 2 and rel[0] == "mv-slots" and re.fullmatch(r"slot-[0-7](\.lock)?", name)
+                and not (name in dirnames and os.listdir(os.path.join(dirpath, name))))
+            if not kept:
+                out.append("/".join((*rel, name)))
+    return sorted(out)
+
+
 class _CloneCase(unittest.TestCase):
     def setUp(self) -> None:
         self._home_cm = isolated_hermes_home()
@@ -550,7 +566,7 @@ class _CloneCase(unittest.TestCase):
         self.assertEqual(_git_state(owner), git_before, "zero writes to the registered checkout's .git/")
         self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")))
         self.assertEqual(list(self.tmp.iterdir()), [], "no leftover temp clone directory")
-        self.assertEqual(sorted(self.work.iterdir()), [], "no leftover run directory or owner lock")
+        self.assertEqual(_leftovers(self.work), [], "no leftover run directory, owner lock or slot content")
         self.assertEqual(res["checkout_root"], "work")
         self.assertNotIn("prunable", _worktrees(repo))
         public = json.dumps([res["public_errors"], res["gate_loosening"]["findings"], res["formal_spec"]["errors"]])
@@ -835,7 +851,8 @@ class TestSameFsWorkRoot(_CloneCase):
         repo, head = _setup_repo(self.home / label, setup_command=[PY, "-c", _RUN_FACTS, str(marker)])
         return repo, head, marker
 
-    def test_mv_checkout_lives_in_a_private_run_dir_on_the_cache_filesystem(self):
+    def test_mv_checkout_lives_in_a_reusable_slot_on_the_cache_filesystem(self):
+        from factonio.harness import resolve_approval_key
         from factonio.harness.work_root import WORK_ROOT_WARNING
 
         repo, head, marker = self._facts_repo("same-fs")
@@ -843,8 +860,10 @@ class TestSameFsWorkRoot(_CloneCase):
         self._assert_pass(res)
         facts = json.loads(marker.read_text(encoding="utf-8"))
         run = Path(facts["wt"]).parent
-        self.assertEqual(run.parent, Path(os.path.realpath(self.work)))
-        self.assertTrue(run.name.startswith(f"mv-{os.getpid()}-"), run.name)
+        key16 = hashlib.sha256(resolve_approval_key(str(repo)).encode()).hexdigest()[:16]
+        self.assertEqual(run, Path(os.path.realpath(self.work)) / "mv-slots" / key16 / "slot-0")
+        for part in (run.parent.parent, run.parent):
+            self.assertEqual(stat.S_IMODE(part.lstat().st_mode), 0o700, part)
         self.assertEqual((facts["mode"], stat.S_IMODE(self.work.lstat().st_mode)), (0o700, 0o700))
         self.assertEqual(facts["dev"], os.stat(self.home / "plugin-data" / "factonio").st_dev)
         self.assertEqual(self.work.lstat().st_uid, os.getuid())
@@ -1046,7 +1065,8 @@ class TestSameFsWorkRoot(_CloneCase):
         with mock.patch.object(mv, "_run_in_worktree", side_effect=RuntimeError("boom")), \
                 self.assertRaises(RuntimeError):
             mv.run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
-        self.assertEqual(sorted(self.work.iterdir()), [])
+        self.assertEqual(_leftovers(self.work), [])
+        self.assertEqual([p.name for p in self.work.iterdir()], ["mv-slots"], "the emptied slot is reused")
 
     def test_every_work_root_spelling_is_scrubbed(self):
         from factonio.harness import mechanical_verify as mv
@@ -1060,7 +1080,7 @@ class TestSameFsWorkRoot(_CloneCase):
                                return_value=Path("/private/var/h/plugin-data/factonio/work")):
             self.assertIn("/var/h/plugin-data/factonio/work", work_root.work_root_spellings())
         work = str(self.work)
-        paths = mv._worktree_paths(self.work / "mv-1-x", self.work / "mv-1-x" / "wt")
+        paths = mv._worktree_paths(work_root.RunDir(self.work / "mv-1-x", None, "work"), self.work / "mv-1-x" / "wt")
         result = {"public_errors": [f"see {work}/mv-9-other.lock", f"in {os.path.realpath(work)}"],
                   "gate_loosening": {"findings": [f"{work}/y"]}, "formal_spec": {"errors": [work]},
                   "git_advisories": {k: [] for k in mv._ADVISORY_LISTS}}
@@ -1071,7 +1091,8 @@ class TestSameFsWorkRoot(_CloneCase):
 
     def test_setup_output_naming_the_work_root_is_scrubbed(self):
         repo, head = _setup_repo(self.home / "leak", setup_command=_py(
-            "import os, sys; print(os.path.dirname(os.path.dirname(os.getcwd())), file=sys.stderr); sys.exit(4)"))
+            "import os, sys; print(os.path.realpath(os.path.join(os.getcwd(), *['..'] * 4)), file=sys.stderr); "
+            "sys.exit(4)"))
         res = self._phase(repo, head)
         self.assertTrue(res["public_errors"][0].endswith("(first output line: [worktree])"), res["public_errors"])
 

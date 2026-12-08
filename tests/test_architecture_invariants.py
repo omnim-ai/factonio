@@ -1040,7 +1040,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
               "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env",
-              "harness_read_only_probes", "harness_exclusive_hooks"),
+              "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",

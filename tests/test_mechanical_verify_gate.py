@@ -1367,9 +1367,10 @@ class TestRunMechanicalVerifyLocal(unittest.TestCase):
             scratch = home / "mechanical-verify-tmp"
             scratch.mkdir()
             with mock.patch.object(tempfile, "tempdir", str(scratch)):
-                with mock.patch("factonio.harness.shutil.rmtree") as rmtree:
+                # the reusable slot is wiped relative to its directory fd: its first rmdir fails the teardown
+                with mock.patch("factonio.harness.work_root.os.rmdir", side_effect=PermissionError) as rmdir:
                     res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
-                self.assertEqual(rmtree.call_count, 1)
+                self.assertEqual(rmdir.call_count, 1)
                 mechanical_checks = res["mechanical_checks"]
                 self.assertEqual((mechanical_checks["status"], mechanical_checks["ok"]), ("fail", False))
                 self.assertEqual(res["public_errors"], ["Mechanical Verification worktree cleanup failed."])
