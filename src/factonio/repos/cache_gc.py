@@ -272,8 +272,16 @@ def _deps_status(deps: Path, usable: bool) -> dict[str, Any]:
             "last_used": _iso(max((float(e["last_used"]) for e in entries), default=None))}
 
 
-def _busy_slots(base: Path, count: int, usable: bool) -> list[int]:
-    return [n for n in range(count) if is_busy([base / f"slot-{n}.lock"])] if usable and _safe_dir(base) else []
+def _slot_busy(base: Path, n: int, dir_locks: bool) -> bool:
+    """Whether slot ``n`` of ``base`` is held: its ``slot-<n>.lock`` or (``dir_locks``, an ``mv-slots`` key) its
+    ``slot-<n>/`` directory (probed without creating either)."""
+    with contextlib.ExitStack() as stack:
+        return not (_hold(stack, base / f"slot-{n}.lock", create=False)
+                    and (not dir_locks or _hold_dir(stack, base / f"slot-{n}")))
+
+
+def _busy_slots(base: Path, count: int, usable: bool, dir_locks: bool = False) -> list[int]:
+    return [n for n in range(count) if _slot_busy(base, n, dir_locks)] if usable and _safe_dir(base) else []
 
 
 def _repo_status(slug: str, entry: dict[str, Any], root_id: str, caches: Optional[Path],
@@ -292,7 +300,8 @@ def _repo_status(slug: str, entry: dict[str, Any], root_id: str, caches: Optiona
                       for name in (_names(root) if usable else []) if name != "deps" and _is_dir(root / name)],
         "deps": _deps_status(root / "deps", usable),
         "busy_slots": {"cache": _busy_slots(root, CACHE_SLOTS, usable),
-                       "mv": _busy_slots(slots / root_id, SLOT_COUNT, work is not None and _safe_dir(slots))},
+                       "mv": _busy_slots(slots / root_id, SLOT_COUNT, work is not None and _safe_dir(slots),
+                                         dir_locks=True)},
     }
 
 

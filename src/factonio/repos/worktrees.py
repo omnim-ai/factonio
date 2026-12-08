@@ -359,6 +359,14 @@ def _summarize_dirty_state(tracked: list[str], ignored_data: list[str], scratch:
     return "clean", ""
 
 
+def _status_z(path: Path) -> Optional[str]:
+    """``git status -z`` (ignored and every untracked file) of ``path`` read as bytes and decoded losslessly
+    (`os.fsdecode`, so a CR in a name is never turned into a LF), or ``None`` when git failed or timed out."""
+    proc = run_git_ro(["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"], cwd=path,
+                      text=False, capture_errors=True, env=clean_git_env())
+    return os.fsdecode(proc.stdout) if proc.returncode == 0 else None
+
+
 def dirty_inventory(wt_path: Path) -> dict[str, Any]:
     """Classify a worktree's local state, including ignored files.
 
@@ -366,16 +374,13 @@ def dirty_inventory(wt_path: Path) -> dict[str, Any]:
     ``scratch:N`` counts untracked (non-ignored) files when nothing protected exists; ``regenerable`` lists every
     (uncapped) ignored entry the regenerable classifier accepts, none below a symlink.
     """
-    proc = _facade._run_git_ro(
-        ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"], cwd=wt_path
-    )
-    if proc.returncode != 0:
+    status = _status_z(wt_path)
+    if status is None:
         # Unknown state must never look prunable.
         return {"dirty": "wip:?", "tracked": [], "ignored_data": [], "scratch": [], "regenerable": [],
                 "hold_reason": "git status failed"}
     regenerable: list[str] = []
-    tracked, ignored_data, scratch, nested_repos = _classify_status_entries(wt_path, proc.stdout,
-                                                                            regenerable=regenerable)
+    tracked, ignored_data, scratch, nested_repos = _classify_status_entries(wt_path, status, regenerable=regenerable)
     dirty, reason = _summarize_dirty_state(tracked, ignored_data, scratch)
     return {
         "regenerable": regenerable,
@@ -1228,27 +1233,56 @@ def _strip_repo(main_path: Path, board: tuple[Optional[Path], bool], dry_run: bo
         return
     registered = {main_path.resolve(), Path(entries[0]["path"]).resolve()}
     for raw in entries[1:]:
-        reason = _strip_skip_reason(raw, main_path, registered, board, out["kanban_errors"])
-        if reason:
+        lock, reason = _strip_target(raw, main_path, registered, board, out["kanban_errors"])
+        if lock is None:
             out["skipped"].append({"path": raw["path"], "reason": reason})
         else:
-            _strip_worktree(Path(raw["path"]), dry_run, out)
+            _strip_worktree(Path(raw["path"]), lock, dry_run, out)
 
 
-def _strip_skip_reason(raw: dict[str, Any], main_path: Path, registered: set[Path],
+_STRIP_LOCKED = "locked (git worktree lock)"
+
+
+def _strip_target(raw: dict[str, Any], main_path: Path, registered: set[Path],
+                  board: tuple[Optional[Path], bool], kanban_errors: list[str]) -> tuple[Optional[Path], str]:
+    """``(its git worktree lock file, "")`` for a listed worktree to strip, else ``(None, <why it never is>)``; one
+    whose inspection fails is refused, never aborting the run."""
+    if raw.get("locked"):
+        return None, _STRIP_LOCKED
+    try:
+        admin = _linked_worktree_admin_dir(Path(raw["path"]), main_path)
+        reason = _strip_skip_reason(raw, admin, registered, board, kanban_errors)
+    except OSError as exc:
+        return None, f"could not be inspected ({exc.strerror or type(exc).__name__})"
+    if reason or admin is None:
+        return None, reason or ""
+    return admin / "locked", ""
+
+
+def _lock_held(lock: Path) -> bool:
+    """Whether the ``git worktree lock`` file ``lock`` exists (fail closed: one that cannot be checked counts)."""
+    try:
+        os.lstat(lock)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def _strip_skip_reason(raw: dict[str, Any], admin: Optional[Path], registered: set[Path],
                        board: tuple[Optional[Path], bool], kanban_errors: list[str]) -> Optional[str]:
-    """Why a listed worktree is never stripped, else ``None``."""
+    """Why a listed worktree (its `_linked_worktree_admin_dir` ``admin``) is never stripped, else ``None``."""
     wt_path = Path(raw["path"])
     if raw.get("bare") or wt_path.is_symlink() or not wt_path.is_dir():
         return "missing, bare or not a real directory"
     if wt_path.resolve() in registered:
         return "registered checkout"
-    admin = _linked_worktree_admin_dir(wt_path, main_path)
     if raw.get("prunable") or admin is None or not admin.is_dir():
         # Without its own ``.git`` file git status walks up to an enclosing (or reads a standalone) repository.
         return "not a live linked worktree of this checkout"
-    if raw.get("locked"):
-        return "locked (git worktree lock)"
+    if _lock_held(admin / "locked"):  # taken since the listing
+        return _STRIP_LOCKED
     cards, err = _query_active_cards(board[0], required=board[1])
     if err:
         kanban_errors.extend([err] if err not in kanban_errors else [])
@@ -1257,12 +1291,16 @@ def _strip_skip_reason(raw: dict[str, Any], main_path: Path, registered: set[Pat
     return f"active card {card.get('id')}" if card else None
 
 
-def _strip_worktree(wt_path: Path, dry_run: bool, out: dict[str, Any]) -> None:
+def _strip_worktree(wt_path: Path, lock: Path, dry_run: bool, out: dict[str, Any]) -> None:
+    """Strip every regenerable entry of ``wt_path``; stop as soon as its ``git worktree lock`` file ``lock`` exists."""
     inventory = _facade._dirty_inventory(wt_path)
     if inventory.get("dirty") == "wip:?":
         out["skipped"].append({"path": str(wt_path), "reason": "git status failed"})
         return
     for rel in inventory.get("regenerable") or []:
+        if _lock_held(lock):
+            out["skipped"].append({"path": str(wt_path), "reason": _STRIP_LOCKED})
+            return
         size, error = _strip_entry(wt_path, rel, dry_run)
         if error:
             out["errors"].append({"path": str(wt_path), "entry": rel, "error": error})
@@ -1287,11 +1325,28 @@ def _parent_dir_fd(wt_path: Path, parts: Sequence[str]) -> Iterator[int]:
 
 def _leaf_ident(dir_fd: int, name: str, is_dir: bool) -> tuple[int, int, int]:
     """``(st_dev, st_ino, st_size)`` of ``name`` (never followed); `OSError` unless a real directory (``is_dir``) or a
-    regular file."""
+    regular file on the filesystem of ``dir_fd``."""
     st = os.lstat(name, dir_fd=dir_fd)
     if not (stat.S_ISDIR if is_dir else stat.S_ISREG)(st.st_mode):
         raise OSError(errno.EPERM, "not a real directory or regular file")
+    _same_device(st, os.fstat(dir_fd).st_dev)
     return st.st_dev, st.st_ino, st.st_size
+
+
+def _same_device(st: os.stat_result, dev: int) -> None:
+    """`OSError` (``EXDEV``) unless ``st`` lies on the filesystem ``dev``: a strip never crosses into a mount."""
+    if st.st_dev != dev:
+        raise OSError(errno.EXDEV, "it crosses a filesystem mount boundary")
+
+
+def _holds_bare_repo(dir_fd: int) -> bool:
+    """Whether the directory ``dir_fd`` is a bare Git repository: a regular ``HEAD`` beside real ``objects/`` and
+    ``refs/`` directories (none followed)."""
+    try:
+        return all(kind(os.lstat(entry, dir_fd=dir_fd).st_mode)
+                   for entry, kind in (("HEAD", stat.S_ISREG), ("objects", stat.S_ISDIR), ("refs", stat.S_ISDIR)))
+    except FileNotFoundError:
+        return False
 
 
 def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[str]]:
@@ -1347,13 +1402,16 @@ def _tree_at(parent_fd: int, name: str, ident: tuple[int, int],
              prepare: Callable[[int, str, tuple[int, int]], None]) -> Generator[os.stat_result, None, None]:
     """The ``lstat`` of every entry below the real directory ``name`` of ``parent_fd`` (only while it is ``ident``),
     depth-first, each directory ``prepare``d and then opened ``O_NOFOLLOW`` relative to its verified parent (one
-    descriptor per depth level; a symlink is never followed). `OSError` on any entry it cannot read or verify, and
-    on a nested ``.git`` (a repository Git reports inside an ignored directory as that one directory)."""
+    descriptor per depth level; a symlink is never followed). `OSError` on any entry it cannot read or verify, on
+    one on another filesystem, and on a nested ``.git`` or bare repository (Git reports a repository inside an
+    ignored directory as that one directory)."""
     stack: list[tuple[int, Iterator[str]]] = []
 
     def push(dir_fd: int, child: str, child_ident: tuple[int, int]) -> None:
         prepare(dir_fd, child, child_ident)
         stack.append(_listing(dir_fd, child, child_ident))
+        if _holds_bare_repo(stack[-1][0]):
+            raise OSError(errno.EEXIST, "it holds a nested bare Git repository")
 
     try:
         push(parent_fd, name, ident)
@@ -1366,6 +1424,7 @@ def _tree_at(parent_fd: int, name: str, ident: tuple[int, int],
             if child == _NESTED_GIT:
                 raise OSError(errno.EEXIST, "it holds a nested .git repository")
             st = os.lstat(child, dir_fd=fd)
+            _same_device(st, ident[0])
             yield st
             if stat.S_ISDIR(st.st_mode):
                 push(fd, child, (st.st_dev, st.st_ino))
@@ -1429,6 +1488,7 @@ def _remove_tree(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
                 os.rmdir(own, dir_fd=up)
                 continue
             st = os.lstat(child, dir_fd=fd)
+            _same_device(st, ident[0])
             if stat.S_ISDIR(st.st_mode):
                 stack.append((fd, child, (st.st_dev, st.st_ino), *_listing(fd, child, (st.st_dev, st.st_ino))))
             else:
@@ -1699,12 +1759,10 @@ def _release_state(path: Path, sha: str, checkout: Path) -> tuple[str, Optional[
     only local data is ignored files outside regenerable paths (it may be detached, never removed), or ``("held",
     <reason>)``. Judged on the full ``git status`` list (never a capped one) in this order: status failure, tracked,
     untracked, nested repository, hidden index entry, raw drift, then ignored."""
-    proc = _facade._run_git_ro(
-        ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"], cwd=path
-    )
-    if proc.returncode != 0:
+    status = _status_z(path)
+    if status is None:
         return "held", _STATUS_FAILED
-    tracked, ignored, untracked, nested = _classify_status_entries(path, proc.stdout, deep=True)
+    tracked, ignored, untracked, nested = _classify_status_entries(path, status, deep=True)
     reason = _status_hold(path, tracked, untracked, nested) or _hidden_hold(path)
     if reason:
         return "held", reason

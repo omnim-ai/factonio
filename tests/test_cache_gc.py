@@ -130,6 +130,21 @@ class TestCacheStatus(unittest.TestCase):
             self.assertFalse(res["repos"][0]["cache_root"]["in_use"])
             self.assertIn("prove-456-live", [s["name"] for s in res["work"]["stale"]])
 
+    def test_a_flocked_mv_slot_directory_is_a_busy_mv_slot(self) -> None:
+        with isolated_hermes_home() as home:
+            lay = _Layout(home)
+            key = lay.slots / lay.root.name
+            (key / "slot-0.lock").unlink()
+            slot_dir = os.open(key / "slot-0", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(slot_dir, fcntl.LOCK_EX)
+                busy = cache_gc.cache_status()["repos"][0]["busy_slots"]
+            finally:
+                os.close(slot_dir)
+            self.assertEqual(busy, {"cache": [], "mv": [0]})
+            self.assertFalse((key / "slot-0.lock").exists())
+            self.assertEqual(cache_gc.cache_status()["repos"][0]["busy_slots"], {"cache": [], "mv": []})
+
     def test_an_absent_root_and_an_unregistered_repo(self) -> None:
         from factonio.repos import RepoNotFoundError
 

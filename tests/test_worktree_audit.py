@@ -1657,6 +1657,135 @@ class TestStripRegenerable(unittest.TestCase):
             for path in (paths["idle"], card):
                 self.assertTrue((path / "node_modules" / "pkg" / "index.js").is_file())
 
+    def test_a_cr_in_an_ignored_name_never_aliases_a_tracked_lf_name(self):
+        """``git status -z`` read in text mode turns ``foo\\r.pyc`` into the tracked ``foo\\n.pyc``."""
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            _exclude(paths["main"], "*.pyc")
+            tracked = {"foo\n.pyc": 4, "dir\n/node_modules/tracked.txt": 5}
+            _write_tree(wt, {**tracked, "foo\r.pyc": 6, "dir\r/node_modules/junk.js": 7})
+            _git(wt, "add", "-f", "--", *tracked)
+            _git(wt, "commit", "-q", "-m", "track lf names")
+            for dry_run in (True, False):
+                res = self._strip(paths, dry_run=dry_run)
+                self.assertTrue(res["ok"], res)
+                entries = {s["entry"] for s in res["stripped"] if s["path"] == str(wt)}
+                self.assertLessEqual({"foo\r.pyc", "dir\r/node_modules/"}, entries)
+                self.assertFalse(entries & {"foo\n.pyc", "dir\n/node_modules/"})
+                for rel in tracked:
+                    self.assertTrue((wt / rel).is_file(), rel)
+            self.assertFalse((wt / "foo\r.pyc").exists())
+            self.assertFalse((wt / "dir\r" / "node_modules").exists())
+            self.assertEqual(_git(wt, "status", "--porcelain", "--", "foo\n.pyc", "dir\n"), "")
+
+    def test_a_git_status_timeout_fails_closed_and_never_aborts_the_strip(self):
+        from factonio import repos
+
+        real_run = subprocess.run
+
+        def slow_status(argv: list[str], **kw: Any) -> Any:
+            if "status" in argv and kw.get("cwd") == str(paths["idle"]):
+                raise subprocess.TimeoutExpired(argv, 30)
+            return real_run(argv, **kw)
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            with mock.patch.object(subprocess, "run", side_effect=slow_status):
+                self.assertEqual(repos._dirty_inventory(paths["idle"])["dirty"], "wip:?")
+                res = self._strip(paths)
+            self.assertIn(("idle", "git status failed"), [(Path(s["path"]).name, s["reason"]) for s in res["skipped"]])
+            self.assertIn("card", {Path(s["path"]).name for s in res["stripped"]})
+            self._untouched(paths["idle"])
+
+    def test_an_ignored_directory_holding_a_bare_repository_is_never_stripped(self):
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            _git(wt, "init", "-q", "--bare", str(wt / "node_modules" / "history.git"))
+            for dry_run in (True, False):
+                res = self._strip(paths, dry_run=dry_run)
+                errors = {e["entry"]: e["error"] for e in res["errors"] if e["path"] == str(wt)}
+                self.assertEqual(errors, {"node_modules/": "refused: it holds a nested bare Git repository"})
+            self.assertTrue((wt / "node_modules" / "history.git" / "HEAD").is_file())
+            self.assertTrue((wt / "node_modules" / "pkg" / "index.js").is_file())
+
+    def test_an_entry_or_descendant_on_another_filesystem_is_never_stripped(self):
+        from factonio.repos import worktrees
+
+        real_lstat = os.lstat
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            wt = paths["idle"]
+            _write_tree(wt, {"node_modules/mnt/data.bin": 8})
+            for mounted in ("mnt", "node_modules"):
+
+                def lstat(path: Any, *args: Any, _mounted: str = mounted, **kw: Any) -> os.stat_result:
+                    st = real_lstat(path, *args, **kw)
+                    if path != _mounted:
+                        return st
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 1, st.st_nlink, st.st_uid, st.st_gid,
+                                           st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+
+                with self.subTest(mounted=mounted), mock.patch.object(worktrees.os, "lstat", side_effect=lstat):
+                    for dry_run in (True, False):
+                        self.assertEqual(worktrees._strip_entry(wt, "node_modules/", dry_run),
+                                         (0, "refused: it crosses a filesystem mount boundary"))
+                    self.assertTrue((wt / "node_modules" / "mnt" / "data.bin").is_file())
+                    self.assertTrue((wt / "node_modules" / "pkg" / "index.js").is_file())
+
+    def _strip_locking(self, paths: dict[str, Path], lock_self: bool) -> tuple[dict[str, Any], Path]:
+        """Strip while ``git worktree lock`` hits the first worktree inventoried (``lock_self``, once it still holds
+        ``node_modules/``) or the other idle one."""
+        from factonio import repos
+
+        pair = {str(paths["idle"]): paths["card"], str(paths["card"]): paths["idle"]}
+        real = repos._dirty_inventory
+        locked: list[Path] = []
+
+        def lock_then_inventory(wt: Path) -> dict[str, Any]:
+            if not locked and (not lock_self or (wt / "node_modules").exists()):
+                locked.append(wt if lock_self else pair[str(wt)])
+                _git(paths["main"], "worktree", "lock", str(locked[0]))
+            return real(wt)
+
+        with mock.patch.object(repos, "_dirty_inventory", side_effect=lock_then_inventory):
+            return self._strip(paths), locked[0]
+
+    def test_a_worktree_locked_during_the_run_is_never_stripped(self):
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            for lock_self in (False, True):
+                with self.subTest(lock_self=lock_self):
+                    res, locked = self._strip_locking(paths, lock_self)
+                    self.assertIn((locked.name, "locked (git worktree lock)"),
+                                  [(Path(s["path"]).name, s["reason"]) for s in res["skipped"]])
+                    self.assertNotIn(str(locked), {s["path"] for s in res["stripped"]})
+                    self._untouched(locked)
+                    _git(paths["main"], "worktree", "unlock", str(locked))
+
+    def test_a_worktree_that_cannot_be_inspected_is_skipped_and_the_run_goes_on(self):
+        from factonio.repos import worktrees
+
+        real = worktrees._linked_worktree_admin_dir
+
+        def unreadable(wt: Path, main: Path) -> Any:
+            if wt.name == "idle":
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real(wt, main)
+
+        with isolated_hermes_home() as home:
+            paths = _strip_fixture(home)
+            with mock.patch.object(worktrees, "_linked_worktree_admin_dir", side_effect=unreadable):
+                res = self._strip(paths)
+            self.assertIn(("idle", "could not be inspected (Permission denied)"),
+                          [(Path(s["path"]).name, s["reason"]) for s in res["skipped"]])
+            self.assertIn("card", {Path(s["path"]).name for s in res["stripped"]})
+            self._untouched(paths["idle"])
+            with mock.patch.object(worktrees, "_linked_worktree_admin_dir", side_effect=AssertionError("inspected")):
+                self.assertEqual(worktrees._strip_target({"path": str(paths["locked"]), "locked": True}, paths["main"],
+                                                         set(), (None, False), []), (None, "locked (git worktree lock)"))
+
     def test_cli_rejects_combinations_and_reports_text(self):
         with isolated_hermes_home() as home:
             paths = _strip_fixture(home)

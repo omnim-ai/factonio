@@ -844,7 +844,7 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 self.assertEqual((outside / "data.txt").read_text(encoding="utf-8"), "only copy\n")
 
     def test_release_state_precedence_and_status_failure(self):
-        from factonio import repos
+        from factonio.repos import worktrees
         from factonio.repos.worktrees import _release_state
 
         with isolated_hermes_home() as home:
@@ -856,13 +856,13 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
             (path / "scratch.txt").unlink()
             self.assertEqual(_release_state(path, sha, repo), ("held", "has index entries hidden from git status "
                                                                        "(assume-unchanged or skip-worktree)"))
-            real = repos._run_git_ro
+            real = worktrees.run_git_ro
 
             def failing_status(args: list[str], **kw: Any) -> Any:
                 proc = real(args, **kw)
-                return proc if args[0] != "status" else type(proc)(proc.args, 128, "", "fatal")
+                return proc if args[0] != "status" else type(proc)(proc.args, 128, b"", b"fatal")
 
-            with mock.patch.object(repos, "_run_git_ro", side_effect=failing_status):
+            with mock.patch.object(worktrees, "run_git_ro", side_effect=failing_status):
                 self.assertEqual(_release_state(path, sha, repo), ("held", "could not be inspected (git status failed)"))
 
     def test_head_moving_before_the_detach_is_refused_by_compare_and_swap(self):
