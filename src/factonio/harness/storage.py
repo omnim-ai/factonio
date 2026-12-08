@@ -103,9 +103,13 @@ def storage_repo_facts(root: Path, commands: list[str], cache_env: Any) -> dict[
 def _readonly_temp_dir() -> Optional[str]:
     """Realpath of `tempfile`'s cached temp directory, else of the first ``TMPDIR`` / ``TEMP`` / ``TMP`` /
     `TEMP_DIRS` entry that is a writable, searchable directory per ``access`` (None when none is). Never calls
-    ``tempfile.gettempdir()``: on a cold cache it creates a probe file in ``$TMPDIR``, possibly the checkout."""
+    ``tempfile.gettempdir()``: on a cold cache it creates a probe file in ``$TMPDIR``, possibly the checkout. A
+    ``bytes`` / path-like cached value is ``os.fsdecode``d (None when it is no path at all)."""
     cached = tempfile.tempdir
-    names = [cached] if cached else [*(os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")), *TEMP_DIRS]
+    try:
+        names = [os.fsdecode(cached)] if cached else [*(os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP")), *TEMP_DIRS]
+    except TypeError:
+        return None
     for name in names:
         if name and os.path.isdir(name) and os.access(name, os.W_OK | os.X_OK):
             return os.path.realpath(name)

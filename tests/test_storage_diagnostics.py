@@ -128,6 +128,11 @@ class TestMountinfo(unittest.TestCase):
                     self.assertEqual(hd._readonly_temp_dir(), os.path.realpath(good))
                 with mock.patch.object(hd.tempfile, "tempdir", str(plain)):
                     self.assertIsNone(hd._readonly_temp_dir())
+                for cached in (os.fsencode(link), link):  # stdlib accepts bytes / path-like; the result is str
+                    with mock.patch.object(hd.tempfile, "tempdir", cached):
+                        self.assertEqual(hd._readonly_temp_dir(), os.path.realpath(good))
+                with mock.patch.object(hd.tempfile, "tempdir", 3):
+                    self.assertIsNone(hd._readonly_temp_dir())
 
 
 class TestProbeCow(unittest.TestCase):
@@ -364,6 +369,13 @@ class TestHarnessCheckStorage(unittest.TestCase):
                 tempfile.tempdir = cached
             self.assertEqual((writes, resolved), ([], None))
             self.assertIn(storage["temp_is_memory_backed"], (True, False, None))
+
+    def test_a_bytes_cached_temp_dir_never_breaks_the_check(self) -> None:
+        with _npm_repo() as (_home, repo):
+            with mock.patch.object(tempfile, "tempdir", os.fsencode(tempfile.gettempdir())):
+                res = check_harness(str(repo))
+            self.assertEqual((res["ok"], res["valid"]), (True, True))
+            self.assertIn(res["storage"]["temp_is_memory_backed"], (True, False, None))
 
     def _assert_no_probe_through(self, repo: Path, targets: tuple[Path, ...]) -> None:
         """``check_harness`` reports ``cow_clone`` ``unknown`` with no ``O_CREAT`` anywhere (no probe at all), the
