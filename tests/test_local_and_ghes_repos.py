@@ -8,8 +8,11 @@ flow, and GHES ``host`` persistence and propagation across `gh` calls.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -219,6 +222,169 @@ class TestGitOpsHelpers(unittest.TestCase):
         self.assertEqual(gh_call_kwargs(None, timeout=60), {"timeout": 60})
         self.assertEqual(gh_call_kwargs(GHE, timeout=60), {"timeout": 60, "host": GHE})
         self.assertEqual(gh_call_kwargs(None), {})
+
+
+class TestManagedWorktreesExclusion(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="factonio-wt-exclude-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "empty.gitconfig").write_text("", encoding="utf-8")
+        env = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(self.root / "empty.gitconfig")})
+        for ctx in (_git_env(), env):
+            ctx.__enter__()
+            self.addCleanup(ctx.__exit__, None, None, None)
+        self.repo = _local_git(self.root, branch="main")
+        self.exclude = self.repo / ".git" / "info" / "exclude"
+
+    def _status(self) -> str:
+        return _git(self.repo, "status", "--porcelain=v1", "--untracked-files=all")
+
+    def test_appends_once_to_info_exclude_and_never_touches_gitignore(self) -> None:
+        from factonio.repos import ensure_worktrees_excluded
+
+        self.exclude.write_bytes(b"*.log")
+        (self.repo / ".worktrees" / "t_abc").mkdir(parents=True)
+        (self.repo / ".worktrees" / "t_abc" / "x.py").write_text("x\n", encoding="utf-8")
+        self.assertEqual(self._status(), "?? .worktrees/t_abc/x.py")
+        first = ensure_worktrees_excluded(self.repo)
+        self.assertEqual((first["ok"], first["changed"], first["excluded"], first["exclude_path"]),
+                         (True, True, True, str(self.exclude.resolve())))
+        self.assertEqual(self.exclude.read_bytes(), b"*.log\n/.worktrees/\n")
+        self.assertEqual(self._status(), "")
+        for _ in range(2):
+            again = ensure_worktrees_excluded(str(self.repo))
+            self.assertEqual((again["ok"], again["changed"], again["excluded"]), (True, False, True))
+        self.assertEqual(self.exclude.read_bytes(), b"*.log\n/.worktrees/\n")
+        self.assertFalse((self.repo / ".gitignore").exists())
+
+    def test_missing_info_dir_and_newline_terminated_file(self) -> None:
+        from factonio.repos import ensure_worktrees_excluded
+
+        shutil.rmtree(self.exclude.parent)
+        self.assertEqual(ensure_worktrees_excluded(self.repo)["changed"], True)
+        self.assertEqual(self.exclude.read_bytes(), b"/.worktrees/\n")
+        other = _local_git(self.root, name="other", branch="main")
+        (other / ".git" / "info" / "exclude").write_bytes(b"# keep\n")
+        self.assertEqual(ensure_worktrees_excluded(other)["excluded"], True)
+        self.assertEqual((other / ".git" / "info" / "exclude").read_bytes(), b"# keep\n/.worktrees/\n")
+
+    def test_already_ignored_by_tracked_gitignore_writes_nothing(self) -> None:
+        from factonio.repos import ensure_worktrees_excluded
+
+        _commit(self.repo, {".gitignore": ".worktrees/\n"}, "ignore worktrees")
+        before = (self.exclude.read_bytes(), (self.repo / ".gitignore").read_bytes())
+        res = ensure_worktrees_excluded(self.repo)
+        self.assertEqual((res["ok"], res["changed"], res["excluded"]), (True, False, True))
+        self.assertEqual((self.exclude.read_bytes(), (self.repo / ".gitignore").read_bytes()), before)
+
+    def test_a_negating_gitignore_wins_and_is_reported_not_excluded(self) -> None:
+        from factonio.repos import ensure_worktrees_excluded
+
+        _commit(self.repo, {".gitignore": "!/.worktrees/\n"}, "unignore worktrees")
+        res = ensure_worktrees_excluded(self.repo)
+        self.assertEqual((res["ok"], res["changed"], res["excluded"]), (True, True, False))
+        written = self.exclude.read_bytes()
+        self.assertTrue(written.endswith(b"\n/.worktrees/\n"))
+        again = ensure_worktrees_excluded(self.repo)
+        self.assertEqual((again["ok"], again["changed"], again["excluded"]), (True, False, False))
+        self.assertEqual(self.exclude.read_bytes(), written)
+        self.assertEqual((self.repo / ".gitignore").read_text(encoding="utf-8"), "!/.worktrees/\n")
+        self.exclude.write_bytes(b"/.worktrees/x\r\n /.worktrees/\r\n")
+        self.assertEqual(ensure_worktrees_excluded(self.repo)["changed"], True)
+        self.exclude.write_bytes(b"/.worktrees/\r\n")
+        self.assertEqual(ensure_worktrees_excluded(self.repo)["changed"], False)
+        self.assertEqual(self.exclude.read_bytes(), b"/.worktrees/\r\n")
+
+    def test_linked_worktree_writes_the_shared_common_dir(self) -> None:
+        from factonio.repos import ensure_worktrees_excluded
+
+        linked = self.root / "linked"
+        _git(self.repo, "worktree", "add", "-q", "-b", "side", str(linked))
+        res = ensure_worktrees_excluded(linked)
+        self.assertEqual((res["ok"], res["changed"], res["excluded"], res["exclude_path"]),
+                         (True, True, True, str(self.exclude.resolve())))
+        self.assertTrue(self.exclude.read_bytes().endswith(b"/.worktrees/\n"))
+        self.assertFalse((linked / ".gitignore").exists())
+        self.assertEqual(ensure_worktrees_excluded(self.repo)["changed"], False)
+
+    def test_failures_return_not_ok_and_never_raise(self) -> None:
+        from factonio.repos import ensure_worktrees_excluded
+
+        plain = self.root / "plain"
+        plain.mkdir()
+        for path in (plain, self.root / "missing", "bad\0path"):
+            with self.subTest(path=path):
+                res = ensure_worktrees_excluded(path)
+                self.assertEqual((res["ok"], res["changed"], res["excluded"]), (False, False, False))
+                self.assertTrue(res["reason"])
+        self.assertEqual(list(plain.iterdir()), [])
+        self.exclude.unlink()
+        self.exclude.mkdir()
+        res = ensure_worktrees_excluded(self.repo)
+        self.assertEqual((res["ok"], res["changed"], res["excluded"], res["exclude_path"]),
+                         (False, False, False, str(self.exclude.resolve())))
+        self.exclude.rmdir()
+        with mock.patch("factonio.repos._run_git", side_effect=subprocess.TimeoutExpired(["git"], 30)):
+            res = ensure_worktrees_excluded(self.repo)
+        self.assertEqual((res["ok"], res["changed"], res["excluded"]), (False, False, False))
+        self.assertIn("timed out", res["reason"])
+        self.assertFalse(self.exclude.exists())
+
+    def test_default_branch_sync_tolerates_only_untracked_worktrees(self) -> None:
+        from factonio.repos.git_ops import sync_local_default_branch
+
+        origin = self.root / "origin.git"
+        _git(self.root, "init", "-q", "--bare", "-b", "main", str(origin))
+        _git(self.repo, "remote", "add", "origin", str(origin))
+        _git(self.repo, "push", "-q", "origin", "main")
+        clone = self.root / "clone"
+        _git(self.root, "clone", "-q", str(origin), str(clone))
+        tip = _commit(clone, {"new.txt": "n\n"}, "advance")
+        _git(clone, "push", "-q", "origin", "main")
+        (self.repo / ".worktrees" / "t_abc").mkdir(parents=True)
+        (self.repo / ".worktrees" / "t_abc" / "x").write_text("x\n", encoding="utf-8")
+        for rel in (".worktreesx", "sub/.worktrees/f"):
+            with self.subTest(rel=rel):
+                (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / rel).write_text("x\n", encoding="utf-8")
+                self.assertEqual(sync_local_default_branch(self.repo, "main"),
+                                 (False, "skipped: working tree on 'main' is dirty"))
+                (self.repo / rel).unlink()
+        shutil.rmtree(self.repo / "sub")
+        synced, note = sync_local_default_branch(self.repo, "main")
+        self.assertEqual((synced, note), (True, "fast-forwarded checked-out 'main' to origin/main"))
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), tip)
+        self.assertEqual((self.repo / ".worktrees" / "t_abc" / "x").read_text(encoding="utf-8"), "x\n")
+
+    def test_default_branch_sync_never_overwrites_an_ignored_managed_file(self) -> None:
+        from factonio.repos import ensure_worktrees_excluded
+        from factonio.repos.git_ops import sync_local_default_branch
+
+        origin = self.root / "origin.git"
+        _git(self.root, "init", "-q", "--bare", "-b", "main", str(origin))
+        _git(self.repo, "remote", "add", "origin", str(origin))
+        _git(self.repo, "push", "-q", "origin", "main")
+        self.assertTrue(ensure_worktrees_excluded(self.repo)["excluded"])
+        clone = self.root / "clone"
+        _git(self.root, "clone", "-q", str(origin), str(clone))
+        safe = _commit(clone, {"new.txt": "n\n"}, "advance")
+        _git(clone, "push", "-q", "origin", "main")
+        local = self.repo / ".worktrees" / "keep.txt"
+        local.parent.mkdir()
+        local.write_text("mine\n", encoding="utf-8")
+        (self.repo / ".worktrees" / "t_abc").mkdir()
+        (self.repo / ".worktrees" / "t_abc" / "x").write_text("x\n", encoding="utf-8")
+        self.assertEqual(sync_local_default_branch(self.repo, "main"),
+                         (True, "fast-forwarded checked-out 'main' to origin/main"))
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), safe)
+        _commit(clone, {".worktrees/keep.txt": "theirs\n"}, "track a colliding managed file")
+        _git(clone, "push", "-q", "origin", "main")
+        synced, note = sync_local_default_branch(self.repo, "main")
+        self.assertFalse(synced)
+        self.assertTrue(note.startswith("skipped: "), note)
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD"), safe)
+        self.assertEqual(local.read_text(encoding="utf-8"), "mine\n")
 
 
 class TestLocalPublishPolicy(unittest.TestCase):

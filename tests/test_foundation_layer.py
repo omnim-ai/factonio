@@ -419,6 +419,31 @@ class TestGitCli(unittest.TestCase):
         text = "R  new.txt\0old.txt\0 M a b.py\0?? x\0!! build/\0"
         self.assertEqual(git_cli.parse_status_z(text), [("R ", "new.txt"), (" M", "a b.py"), ("??", "x"), ("!!", "build/")])
 
+    def test_dirty_status_entries_tolerates_only_untracked_top_level_worktrees(self):
+        from factonio.foundation.git_cli import MANAGED_WORKTREES_DIR, dirty_status_entries
+
+        self.assertEqual(MANAGED_WORKTREES_DIR, ".worktrees")
+        clean = ("", "?? .worktrees/\0", "?? .worktrees\0", "?? .worktrees/t_abc/\0", "?? .worktrees/t_a/b c.py\0",
+                 "?? .worktrees/\0?? .worktrees/t_b/x\0")
+        for status in clean:
+            with self.subTest(status=status):
+                self.assertEqual(dirty_status_entries(status), [])
+        dirty = {
+            "?? .worktreesx\0": [("??", ".worktreesx")],
+            "?? .worktrees-old/\0": [("??", ".worktrees-old/")],
+            "?? sub/.worktrees/x\0": [("??", "sub/.worktrees/x")],
+            "?? ./.worktrees/x\0": [("??", "./.worktrees/x")],
+            "?? .Worktrees/x\0": [("??", ".Worktrees/x")],
+            "A  .worktrees/x\0": [("A ", ".worktrees/x")],
+            " M .worktrees/x\0": [(" M", ".worktrees/x")],
+            "!! .worktrees/\0": [("!!", ".worktrees/")],
+            "R  .worktrees/new\0old\0": [("R ", ".worktrees/new")],
+            "?? .worktrees/t\0 M a.py\0?? b\0": [(" M", "a.py"), ("??", "b")],
+        }
+        for status, expected in dirty.items():
+            with self.subTest(status=status):
+                self.assertEqual(dirty_status_entries(status), expected)
+
     def test_git_err_formats_detail(self):
         from factonio.foundation.git_cli import git_err
 

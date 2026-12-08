@@ -320,3 +320,18 @@ def parse_status_z(text: str) -> list[tuple[str, str]]:
         if "R" in code or "C" in code:
             i += 1  # the next record is the rename/copy source path
     return out
+
+
+MANAGED_WORKTREES_DIR = ".worktrees"
+
+
+def dirty_status_entries(status_z: str) -> list[tuple[str, str]]:
+    """`parse_status_z` minus only untracked (``??``) records in the top-level managed ``.worktrees/`` directory.
+
+    Paths are matched exactly (never normalized): ``.worktreesx``, ``sub/.worktrees/x`` and every staged or
+    modified record, even under ``.worktrees/``, stay dirty."""
+    prefix = MANAGED_WORKTREES_DIR + "/"
+    return [
+        (code, path) for code, path in parse_status_z(status_z)
+        if not (code == "??" and (path in (MANAGED_WORKTREES_DIR, prefix) or path.startswith(prefix)))
+    ]

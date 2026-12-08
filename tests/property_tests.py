@@ -72,6 +72,7 @@ for _runner in (_runners.HostEnvRunner(), _runners.MiseEnvRunner(), _runners.Dev
     registries.ENV_RUNNER_REGISTRY.register_once(_runner.id, _runner)
 _load("adapters.reports").register_builtin_report_parsers()
 ports = _load("foundation.ports")
+git_cli = _load("foundation.git_cli")
 template = _load_template()
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
@@ -2222,6 +2223,23 @@ class TestDepPolicyProperties(unittest.TestCase):
                          max_size=3))
     def test_prunes_agrees_with_the_discovery_filter(self, rel: str, dirs: list[str]) -> None:
         self.assertEqual(dep_policy.prunes(rel, dirs), harness_schema.pruned_path_filter((), dirs)(rel + "/"))
+
+
+class TestDirtyStatusProperties(unittest.TestCase):
+    @BOUNDED
+    @given(records=st.lists(st.tuples(
+        st.sampled_from(["??", " M", "M ", "A ", "!!", "D ", "UU"]),
+        st.one_of(st.sampled_from([".worktrees", ".worktrees/", ".worktreesx", ".worktrees-old/", "sub/.worktrees/x",
+                                   "./.worktrees/x", "/.worktrees/x", ".Worktrees/x"]),
+                  REL_PATH.map(lambda p: ".worktrees/" + p), REL_PATH)), max_size=8))
+    def test_only_untracked_top_level_worktrees_records_are_tolerated(self, records: list[tuple[str, str]]) -> None:
+        status = "".join(f"{code} {path}\0" for code, path in records)
+        dirty = git_cli.dirty_status_entries(status)
+        managed = [r for r in records if r[0] == "??" and (r[1] in (".worktrees", ".worktrees/")
+                                                            or r[1].startswith(".worktrees/"))]
+        self.assertEqual(dirty, [r for r in records if r not in managed])
+        self.assertTrue(all(code != "??" for code, path in dirty if path.startswith(".worktrees/")))
+        self.assertEqual(git_cli.dirty_status_entries("".join(f"{c} {p}\0" for c, p in dirty)), dirty)
 
 
 if __name__ == "__main__":

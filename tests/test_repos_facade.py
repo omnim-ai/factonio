@@ -31,7 +31,7 @@ PUBLIC = {
     "inspect_github_repo", "add_repo", "update_repo", "remove_repo", "inspect_pr_gate", "inspect_stack_gate",
     "compute_patch_id", "verify_patch_continuity", "assess_trunk_drift", "merge_pr", "publish_pr",
     "inspect_change_gate", "land_change",
-    "seed_stacked_branch", "inspect_pr_patch_id", "restack_pr", "restack_stack", "audit_worktrees",
+    "seed_stacked_branch", "ensure_worktrees_excluded", "inspect_pr_patch_id", "restack_pr", "restack_stack", "audit_worktrees",
     "prune_safe_worktrees", "close_pr", "archive_workstream", "refresh_change_gate", "kick_gate_refresh_if_due",
     "COUNTERSIGN_OWNER_ONLY_ERROR", "CountersignConflictError", "CountersignForgeError", "CountersignOwnerOnlyError",
     "CountersignUnavailableError", "countersign_change", "revoke_countersign",

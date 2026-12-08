@@ -255,6 +255,8 @@ def spawn_build_locked(
     """`spawn_build_card` after input validation, holding `kanban_spawn_lock`."""
     from hermes_cli.kanban_db_connect import connect_closing
 
+    from ..repos import ensure_worktrees_excluded
+
     overrides, replay = spawn_build_guards(workstream, board, repo, clean_unit, allow_overflow, allow_closed,
                                            idempotency_key)
     slug = str(repo["slug"])
@@ -321,6 +323,7 @@ def spawn_build_locked(
     if seed_source is not None and not replay:
         seed, branch_kwargs = seed_worktree_branch(repo_path, project_slug, seed_source, seed_branch)
     branch_seeded = bool(branch_kwargs)
+    worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
 
     card_title = f"[build] {unit_title.strip()}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
@@ -369,6 +372,7 @@ def spawn_build_locked(
             "seed_reason": (seed or {}).get("reason"),
             "harness_present": bool(contract_section),
             "repro_linked": bool(repro_block),
+            "worktrees_excluded": worktrees_excluded,
             **unit_field(clean_unit),
             **overrides,
         },
@@ -398,5 +402,6 @@ def spawn_build_locked(
         "harness_path": harness_path,
         "repro_linked": bool(repro_block),
         "repro_dir": repro_dir,
+        "worktrees_excluded": worktrees_excluded,
         **unit_field(clean_unit),
     }

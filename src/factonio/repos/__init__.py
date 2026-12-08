@@ -59,6 +59,7 @@ from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
 from .git_ops import (
     assess_trunk_drift,
     compute_patch_id,
+    ensure_worktrees_excluded,
     seed_stacked_branch,
     verify_patch_continuity,
 )
@@ -106,6 +107,7 @@ __all__ = [
     "audit_worktrees",
     "close_pr",
     "compute_patch_id",
+    "ensure_worktrees_excluded",
     "inspect_change_gate",
     "inspect_github_repo",
     "inspect_pr_gate",
