@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import itertools
 import json
@@ -1272,6 +1273,19 @@ class TestLogicalSizeAudit(unittest.TestCase):
             self.assertEqual(_dir_size_bytes(top), SizeReport(100 + link + 400 + 30, 200, True))
             self.assertEqual(_dir_size_bytes(top, ["gen-out"]), SizeReport(100 + link, 200 + 400 + 30, True))
             self.assertEqual(_dir_size_bytes(top, ["src/gen-out"]), SizeReport(100 + link + 400, 200 + 30, True))
+            self.assertEqual(_dir_size_bytes(top / "ext"), SizeReport(0, 0, False), "a symlinked root is never walked")
+
+    def test_only_a_full_head_sha_reaches_the_manifest_lookup(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            _write_tree(home / "wt", {"a": 1})
+            with mock.patch.object(worktrees, "_manifest_regenerable_dirs", return_value=[]) as lookup:
+                for head in ("HEAD", "--output=/x", "a" * 39, None):
+                    self.assertTrue(worktrees._size_fields(home / "wt", home, head)["size_exact"])
+                lookup.assert_not_called()
+                worktrees._size_fields(home / "wt", home, "A" * 40)
+                lookup.assert_called_once_with(home, "a" * 40)
 
     def test_entry_and_time_caps_return_lower_bounds(self):
         from factonio.repos.worktrees import logical_size
@@ -1541,6 +1555,24 @@ class TestStripRegenerable(unittest.TestCase):
             self.assertEqual((wt / "node_modules" / "keep" / "tracked.js").read_bytes(), b"x" * 11)
             self.assertEqual(_git(wt, "ls-files", "node_modules").split(), ["node_modules/keep/tracked.js"])
             self.assertTrue((wt / "nm-moved" / "pkg" / "index.js").is_file())
+
+    def test_a_failed_listing_leaves_no_descriptor_open(self):
+        from factonio.repos import worktrees
+
+        with isolated_hermes_home() as home:
+            _write_tree(home / "top", {"a/b/c": 1})
+            st = os.lstat(home / "top" / "a")
+            parent = os.open(home / "top", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                before = len(os.listdir("/dev/fd"))
+                real_listdir = os.listdir
+                calls = iter([real_listdir, mock.Mock(side_effect=OSError(errno.EMFILE, "too many"))])
+                with mock.patch.object(worktrees.os, "listdir", side_effect=lambda fd: next(calls)(fd)):
+                    with self.assertRaises(OSError):
+                        worktrees._inspected_size(parent, "a", (st.st_dev, st.st_ino))
+                self.assertEqual(len(os.listdir("/dev/fd")), before)
+            finally:
+                os.close(parent)
 
     @unittest.skipIf(os.geteuid() == 0, "root ignores permission bits")
     def test_read_only_trees_are_stripped_unreadable_ones_kept_and_symlink_targets_untouched(self):

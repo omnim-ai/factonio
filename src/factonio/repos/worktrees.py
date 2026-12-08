@@ -126,7 +126,8 @@ def logical_size(path: Path, is_regenerable: Callable[[str], bool] = lambda rel:
     below it) counts as regenerable. Stops after ``max_entries`` entries or ``max_seconds`` of ``clock``; an unreadable
     directory or entry is skipped and makes the report inexact."""
     walk = _SizeWalk(is_regenerable, max_entries, max_seconds, clock)
-    stack: list[tuple[str, str, int]] = [(str(path), "", 0)]
+    walk.exact = _is_real_dir(path)  # a symlinked root is never walked
+    stack: list[tuple[str, str, int]] = [(str(path), "", 0)] if walk.exact else []
     while stack and not walk.out_of_budget():
         current, rel, regen = stack.pop()
         try:
@@ -139,6 +140,13 @@ def logical_size(path: Path, is_regenerable: Callable[[str], bool] = lambda rel:
     return SizeReport(walk.totals[0], walk.totals[1], walk.exact)
 
 
+def _is_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _dir_size_bytes(path: Path, regenerable: Sequence[str] = ()) -> SizeReport:
     """`logical_size` of a worktree: a directory is regenerable when `_match_regenerable_ignored` accepts its name or
     the Repository's effective ``regenerable_dirs`` (`pruned_path_filter`) cover it."""
@@ -149,12 +157,20 @@ def _dir_size_bytes(path: Path, regenerable: Sequence[str] = ()) -> SizeReport:
 def _size_fields(wt_path: Optional[Path], main_path: Path, head_sha: Optional[str]) -> dict[str, Any]:
     """The audit's logical size columns of ``wt_path`` (``None``: a missing worktree, zero bytes), classified with the
     ``regenerable_dirs`` of its committed manifest at ``head_sha``."""
-    report = SizeReport(0, 0, True)
+    report, sha = SizeReport(0, 0, True), _full_sha(head_sha)
     if wt_path is not None:
-        report = _dir_size_bytes(wt_path, _manifest_regenerable_dirs(main_path, head_sha) if head_sha else [])
+        report = _dir_size_bytes(wt_path, _manifest_regenerable_dirs(main_path, sha) if sha else [])
     total = report.local + report.regenerable
     return {"size_bytes": total, "size_human": human_size(total), "local_bytes": report.local,
             "regenerable_bytes": report.regenerable, "size_exact": report.exact, "size_basis": "logical"}
+
+
+def _full_sha(value: Optional[str]) -> Optional[str]:
+    """``value`` as a full commit id (`validate_full_sha`), else None: only one reaches ``git show`` as a revision."""
+    try:
+        return validate_full_sha(value, "head_sha")
+    except ValueError:
+        return None
 
 
 def _apply_porcelain_line(current: dict[str, Any], key: str, value: str) -> None:
@@ -1333,8 +1349,7 @@ def _tree_at(parent_fd: int, name: str, ident: tuple[int, int],
 
     def push(dir_fd: int, child: str, child_ident: tuple[int, int]) -> None:
         prepare(dir_fd, child, child_ident)
-        fd = _pin_dir(dir_fd, child, child_ident, _SUBDIR_FLAGS)
-        stack.append((fd, iter(os.listdir(fd))))
+        stack.append(_listing(dir_fd, child, child_ident))
 
     try:
         push(parent_fd, name, ident)

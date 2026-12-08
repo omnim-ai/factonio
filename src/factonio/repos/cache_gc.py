@@ -59,6 +59,7 @@ class Candidate(NamedTuple):
     path: Path
     locks: tuple[Path, ...] = ()
     leftovers: tuple[Path, ...] = ()
+    dir_locks: tuple[Path, ...] = ()
 
 
 def plugin_data_dir() -> Path:
@@ -117,6 +118,28 @@ def _hold(stack: contextlib.ExitStack, path: Path, create: bool) -> bool:
     except OSError:
         return False
     return True
+
+
+def _hold_dir(stack: contextlib.ExitStack, path: Path) -> bool:
+    """`_hold` for a directory a holder ``flock``s itself (an ``mv-slots`` ``slot-<n>/``): opened ``O_DIRECTORY |
+    O_NOFOLLOW`` and never created; an absent one has no holder, one that cannot be opened is busy."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    stack.callback(os.close, fd)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _hold_all(stack: contextlib.ExitStack, cand: Candidate, create: bool) -> bool:
+    """Whether every lock file and locked directory of ``cand`` is now held (until ``stack`` closes)."""
+    return all(_hold(stack, lock, create) for lock in cand.locks) and all(_hold_dir(stack, d) for d in cand.dir_locks)
 
 
 def is_busy(locks: Iterable[Path]) -> bool:
@@ -200,7 +223,8 @@ def _work(work: Path, repos: list[tuple[str, str]], known: set[str]) -> list[Can
             for name in _names(work) if _RUN_DIR.fullmatch(name) and _is_dir(work / name)]
     slots = work / MV_SLOTS
     keyed = [Candidate("work", None, f"{MV_SLOTS}/{name}", slots / name,
-                       tuple(slots / name / f"slot-{n}.lock" for n in range(SLOT_COUNT)))
+                       tuple(slots / name / f"slot-{n}.lock" for n in range(SLOT_COUNT)),
+                       dir_locks=tuple(slots / name / f"slot-{n}" for n in range(SLOT_COUNT)))
              for name in (_names(slots) if _safe_dir(slots) else [])
              if _ROOT_ID.fullmatch(name) and name not in known and _is_dir(slots / name)]
     return runs + keyed + _trash(work, "work")
@@ -292,8 +316,13 @@ def cache_status(repo_spec: Optional[str] = None) -> dict[str, Any]:
     }
 
 
+def _busy(cand: Candidate) -> bool:
+    with contextlib.ExitStack() as stack:
+        return not _hold_all(stack, cand, create=False)
+
+
 def _flagged(candidates: list[Candidate]) -> list[dict[str, Any]]:
-    return [{"name": c.name, "busy": is_busy(c.locks), **_measured(c.path)} for c in candidates]
+    return [{"name": c.name, "busy": _busy(c), **_measured(c.path)} for c in candidates]
 
 
 # --- prune ----------------------------------------------------------------------------------------------------------
@@ -316,7 +345,7 @@ class _Prune:
             return
         item: dict[str, Any] = {"kind": cand.kind, "repo": cand.repo, "name": cand.name, **_measured(cand.path)}
         with contextlib.ExitStack() as stack:  # held only around the rename: a waiting `cache_root_scope` blocks
-            if not all(_hold(stack, lock, create=not self.dry_run) for lock in cand.locks):
+            if not _hold_all(stack, cand, create=not self.dry_run):
                 self.busy.append(item)
                 return
             if not self.dry_run and not self._move(item, cand, base):
@@ -359,7 +388,8 @@ def prune_caches(repo_spec: Optional[str], selectors: Iterable[str], *, dry_run:
     go and creates, renames or removes nothing. A refused ``caches/`` or ``work/`` is an error, untouched."""
     if in_worker_context():
         raise ValueError(OWNER_ONLY_ERROR)
-    chosen = [s for s in SELECTORS if s in set(selectors)]
+    wanted = set(selectors)
+    chosen = [s for s in SELECTORS if s in wanted]
     if not chosen:
         raise ValueError(f"cache prune needs at least one selector: {', '.join(SELECTORS)}")
     if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):

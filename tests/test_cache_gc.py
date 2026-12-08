@@ -204,6 +204,7 @@ class TestCachePrune(unittest.TestCase):
                     self._prune("deps")
             with self.assertRaisesRegex(ValueError, "selector"):
                 self._prune()
+            self.assertEqual(cache_gc.prune_caches(None, iter(("work",)), dry_run=True)["selectors"], ["work"])
             with mock.patch.object(cache_gc.shutil.rmtree, "avoids_symlink_attacks", False):
                 with self.assertRaisesRegex(ValueError, "symlink attacks"):
                     self._prune("work")
@@ -281,6 +282,16 @@ class TestCachePrune(unittest.TestCase):
                 res = self._prune("deps")
             self.assertEqual([b["name"] for b in res["busy"]], [KEY])
             self.assertTrue((lay.deps / KEY).is_dir())
+            slot_dir = os.open(lay.slots / ORPHAN / "slot-0", os.O_RDONLY | os.O_DIRECTORY)
+            try:  # a run holding the slot directory itself (its slot-<n>.lock unlinked meanwhile)
+                fcntl.flock(slot_dir, fcntl.LOCK_EX)
+                stale = cache_gc.cache_status()["work"]["stale"]
+                res = self._prune("work")
+            finally:
+                os.close(slot_dir)
+            self.assertNotIn(f"mv-slots/{ORPHAN}", [s["name"] for s in stale])
+            self.assertIn(("work", f"mv-slots/{ORPHAN}"), [(b["kind"], b["name"]) for b in res["busy"]])
+            self.assertTrue((lay.slots / ORPHAN / "slot-0").is_dir())
 
     def test_an_active_dep_store_or_cache_slot_keeps_its_root_busy(self) -> None:
         with isolated_hermes_home() as home:
