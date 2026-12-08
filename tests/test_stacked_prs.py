@@ -149,6 +149,22 @@ def _register(local: Path) -> None:
     add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, publish_policy="auto")
 
 
+def _register_ask(local: Path) -> None:
+    from factonio.repos import add_repo
+
+    add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False, publish_policy="ask")
+
+
+def _side_effects(repo: Path) -> tuple[int, str, int]:
+    """``(card count, local refs/heads/*, spawn_build trail rows)`` for zero-side-effect assertions."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        cards = len(kb.list_tasks(conn))
+    return cards, _git(repo, "for-each-ref", "--format=%(refname)", "refs/heads/"), len(_trail_rows("spawn_build"))
+
+
 def _worktree_count(repo: Path) -> int:
     return sum(1 for line in _git(repo, "worktree", "list", "--porcelain").splitlines() if line.startswith("worktree "))
 
@@ -262,6 +278,157 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
                 ("feat/parent", True, 5, True),
             )
             self.assertEqual(rows[plain["task_id"]]["evidence"]["is_stacked"], False)
+            self.assertEqual((plain["seed_branch"], stacked["seed_branch"], ev["seed_branch"]), (None, None, None))
+            self.assertNotIn("Retry Continuation", plain_task.body + stacked_task.body)
+            self.assertNotIn("Seed branch", plain_task.body + stacked_task.body)
+
+    def test_branch_plan_keeps_stacking_and_only_changes_the_seed_source(self):
+        from factonio.orchestrator.build import branch_plan
+
+        def plan(target: str, parent: Optional[int] = None, seed: Optional[str] = None):
+            return branch_plan(target_base=target, default_branch="main", stack_parent_pr=parent, seed_branch=seed)
+
+        self.assertEqual(plan("main"), (False, None))
+        self.assertEqual(plan("main", 5), (True, None))
+        self.assertEqual(plan("feat/p"), (True, "feat/p"))
+        self.assertEqual(plan("main", seed="feat/a"), (False, "feat/a"))
+        self.assertEqual(plan("feat/p", 5, "feat/a"), (True, "feat/a"))
+        for target in ("main", "feat/p"):
+            with self.assertRaisesRegex(ValueError, "seed_branch must differ"):
+                plan(target, seed=target)
+
+    def test_seeded_plain_retry_continues_previous_attempt_without_stacking(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register_ask(fx.local)
+            before = _checkout_state(fx.local)
+            res = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A retry", "Fix A", seed_branch="feat/child")
+            self.assertEqual(
+                (res["base_branch"], res["is_stacked"], res["stack_parent_pr"], res["branch_seeded"], res["seed_branch"]),
+                ("main", False, None, True, "feat/child"),
+            )
+            branch = res["branch_name"]
+            self.assertRegex(branch, r"^[a-z0-9-]+/retry-[0-9a-f]{8}$")
+            self.assertEqual(_git(fx.local, "rev-parse", f"refs/heads/{branch}"), fx.child_sha)
+            self.assertEqual(_checkout_state(fx.local), before)
+            with connect_closing() as conn:
+                task = kb.get_task(conn, res["task_id"])
+            assert task and task.body
+            self.assertEqual(task.branch_name, branch)
+            self.assertIn("- Seed branch: `feat/child`\n", task.body)
+            self.assertNotIn("Target base branch", task.body)
+            self.assertNotIn("## Stacked Change", task.body)
+            retry_at = task.body.index("## Retry Continuation")
+            self.assertLess(task.body.index("## Unit\nFix A"), retry_at)
+            self.assertLess(retry_at, task.body.index("## Local-Only Delivery"))
+            self.assertIn("full Change against `main`, never only the Retry delta", task.body)
+            self.assertIn("run `prove-red` against `origin/main`,", task.body)
+            self.assertIn("`base_branch` (`main`)", task.body)
+            ev = {r["card_id"]: r for r in _trail_rows("spawn_build")}[res["task_id"]]["evidence"]
+            self.assertEqual((ev["seed_branch"], ev["is_stacked"], ev["base_branch"], ev["branch_name"]),
+                             ("feat/child", False, "main", branch))
+
+    def test_seeded_stacked_retry_seeds_from_seed_branch_not_parent_tip(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register_ask(fx.local)
+            res = spawn_build_card("acme/sample", "acme-sample-t1", "Unit B retry", "Fix B", base_branch="feat/parent",
+                                   stack_parent_pr=5, seed_branch="feat/child")
+            self.assertEqual((res["base_branch"], res["is_stacked"], res["branch_seeded"], res["seed_branch"]),
+                             ("feat/parent", True, True, "feat/child"))
+            self.assertRegex(res["branch_name"], r"/retry-[0-9a-f]{8}$")
+            self.assertEqual(_git(fx.local, "rev-parse", f"refs/heads/{res['branch_name']}"), fx.child_sha)
+            with connect_closing() as conn:
+                task = kb.get_task(conn, res["task_id"])
+            assert task and task.body
+            self.assertIn("- Target base branch: `feat/parent`", task.body)
+            self.assertLess(task.body.index("## Stacked Change"), task.body.index("## Retry Continuation"))
+            self.assertLess(task.body.index("## Retry Continuation"), task.body.index("## Local-Only Delivery"))
+            self.assertIn("full Change against `feat/parent`", task.body)
+            self.assertIn("run `prove-red` against `origin/feat/parent`,", task.body)
+            self.assertIn("`base_branch` (`feat/parent`)", task.body)
+
+    def test_seeded_retry_on_local_forge_proves_red_against_the_local_base(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from factonio.orchestrator import spawn_build_card
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            add_repo("local/sample", local_path=str(fx.local))
+            res = spawn_build_card("local/sample", "local-sample-t1", "Unit A retry", "Fix A", seed_branch="feat/child")
+            self.assertEqual(_git(fx.local, "rev-parse", f"refs/heads/{res['branch_name']}"), fx.child_sha)
+            with connect_closing() as conn:
+                task = kb.get_task(conn, res["task_id"])
+            assert task and task.body
+            self.assertIn("run `prove-red` against `main`,", task.body)
+            self.assertNotIn("origin/main", task.body.split("## Retry Continuation", 1)[1].split("\n## ", 1)[0])
+
+    def test_seeded_retry_resolves_tilde_repo_path_and_fails_closed_on_missing_checkout(self):
+        from factonio.orchestrator import spawn_build_card
+        from tests._repo_fixtures import _set_repo_field
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register_ask(fx.local)
+            # isolated_hermes_home sets HOME to the parent of the yielded `.hermes` dir.
+            _set_repo_field("acme-sample", path="~/" + fx.local.relative_to(home.parent).as_posix())
+            res = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A retry", "Fix A", seed_branch="feat/child")
+            self.assertEqual((res["ok"], res["branch_seeded"]), (True, True))
+            self.assertEqual(_git(fx.local, "rev-parse", f"refs/heads/{res['branch_name']}"), fx.child_sha)
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register_ask(home / "dev" / "missing")
+            before = _side_effects(fx.local)
+            with self.assertRaisesRegex(ValueError, "could not seed a Retry branch: not a git repository"):
+                spawn_build_card("acme/sample", "acme-sample-t1", "Unit", "Body", seed_branch="feat/child")
+            self.assertEqual(_side_effects(fx.local), before)
+
+    def test_seed_branch_fails_closed_without_any_side_effect(self):
+        from factonio.orchestrator import spawn_build_card
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register_ask(fx.local)
+            before = _side_effects(fx.local)
+            cases: list[tuple[dict[str, Any], str]] = [
+                ({"seed_branch": bad}, "seed_branch") for bad in ("", "-evil", "a..b", "x:y", "a b", 7, "a`b")
+            ] + [
+                # Revision expressions resolve past the target-base guard or drop the previous tip.
+                ({"seed_branch": rev}, "seed_branch .* is not a valid branch name")
+                for rev in ("main^0", "feat/child~1", "main@{0}", "feat/child^{commit}", "HEAD", "@")
+            ] + [
+                ({"seed_branch": "feat/parent^0", "base_branch": "feat/parent"}, "not a valid branch name"),
+                ({"seed_branch": "holdout/payment-decline.md"}, "must not reference an Information Barrier"),
+                ({"seed_branch": "feat/HOLDOUT-x"}, "must not reference an Information Barrier"),
+            ] + [
+                ({"seed_branch": "main"}, "must differ"),
+                ({"seed_branch": "feat/parent", "base_branch": "feat/parent"}, "must differ"),
+                ({"seed_branch": "feat/nope"}, "not found"),
+                ({"seed_branch": "feat/nope", "base_branch": "feat/parent", "stack_parent_pr": 5}, "not found"),
+            ]
+            for kwargs, message in cases:
+                with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, message):
+                    spawn_build_card("acme/sample", "acme-sample-t1", "Unit", "Body", **kwargs)
+            self.assertEqual(_side_effects(fx.local), before)
+
+        with isolated_hermes_home() as home, _git_env():
+            fx = StackFixture(home)
+            _register(fx.local)
+            before = _side_effects(fx.local)
+            with self.assertRaisesRegex(ValueError, "publish_policy 'ask'"):
+                spawn_build_card("acme/sample", "acme-sample-t1", "Unit", "Body", seed_branch="feat/child")
+            self.assertEqual(_side_effects(fx.local), before)
 
     def test_stacked_spawn_without_resolvable_base_does_not_pin_branch(self):
         from factonio.orchestrator import spawn_build_card
@@ -644,6 +811,7 @@ class TestRestackCliAndTools(unittest.TestCase):
         props = ctx.tools["factonio_spawn_build"]["schema"]["parameters"]["properties"]
         self.assertIn("base_branch", props)
         self.assertEqual(props["stack_parent_change_id"]["type"], "integer")
+        self.assertEqual(props["seed_branch"]["type"], "string")
         rs_props = ctx.tools["factonio_restack_change"]["schema"]["parameters"]["properties"]
         self.assertTrue({"change_id", "parent_change_id", "from_branch", "new_base", "old_base_sha", "dry_run"} <= set(rs_props))
 
@@ -656,10 +824,19 @@ class TestRestackCliAndTools(unittest.TestCase):
         self.assertEqual((one.call_args.kwargs["dry_run"], one.call_args.kwargs["workstream"]), (True, "t1"))
         self.assertEqual(many.call_args.kwargs["parent_pr"], 5)
 
+        spawn = ctx.tools["factonio_spawn_build"]["handler"]
+        base_args = {"repo": "acme/sample", "workstream": "t", "title": "x", "body": "y"}
+        with mock.patch("factonio.entrypoints.agent_tools.spawn_build_card", return_value={"ok": True}) as card:
+            spawn({**base_args, "seed_branch": " raw "})
+            self.assertEqual(card.call_args.kwargs["seed_branch"], " raw ")
+            spawn(base_args)
+            self.assertIsNone(card.call_args.kwargs["seed_branch"])
+
         with isolated_hermes_home() as home, _git_env():
             fx = StackFixture(home)
             _register(fx.local)
-            spawn = ctx.tools["factonio_spawn_build"]["handler"]
+            refused = json.loads(spawn({**base_args, "seed_branch": "feat/child"}))
+            self.assertFalse(refused["ok"])
             bad = json.loads(spawn({"repo": "acme/sample", "workstream": "t", "title": "x", "body": "y", "stack_parent_change_id": -1}))
             self.assertFalse(bad["ok"])
             good = json.loads(spawn({
