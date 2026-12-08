@@ -3,7 +3,8 @@
 `harness check` reports `storage_diagnostics` as ``storage`` and `harness init` the `profiles.static_storage_advisories`
 of `storage_repo_facts` as ``storage_advisories``. Nothing here ever writes to the Repository checkout (``stat`` and
 ``O_NOFOLLOW`` reads only); the copy-on-write probe (`dep_snapshot.probe_cow`) writes and removes one small file each,
-only below the Factonio-owned ``<P>/work/`` and ``{cache_dir}``. No result ever feeds ``ok``, ``errors`` or
+only below the Factonio-owned ``<P>/work/`` and ``{cache_dir}``, reached component by component from ``<P>`` through
+verified ``O_NOFOLLOW`` directory descriptors. No result ever feeds ``ok``, ``errors`` or
 ``warnings``.
 """
 
@@ -100,14 +101,15 @@ def storage_repo_facts(root: Path, commands: list[str], cache_env: Any) -> dict[
 
 def temp_is_memory_backed(mountinfo: Path = MOUNTINFO) -> Optional[bool]:
     """Whether the system temp directory (its realpath) is on ``tmpfs`` / ``ramfs`` per ``mountinfo``
-    (`memory_backed_mount`); ``None`` off Linux or when unreadable."""
+    (`memory_backed_mount`); ``None`` off Linux, when unreadable or with no usable temp directory."""
     if not sys.platform.startswith("linux"):
         return None
     try:
         text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
+        temp = os.path.realpath(tempfile.gettempdir())
     except OSError:
         return None
-    return memory_backed_mount(text, os.path.realpath(tempfile.gettempdir()))
+    return memory_backed_mount(text, temp)
 
 
 def _same_device(a: Optional[int], b: Optional[int]) -> Optional[bool]:
@@ -125,16 +127,18 @@ def storage_diagnostics(root: Path, manifest: Any, cache_dir: Path, cache_env: A
     """`harness check`'s ``storage``: whether the checkout and the throwaway checkout root ``<P>/work`` share the
     filesystem of the Repository's ``cache_dir`` (an absent directory counts as the existing owned parent it would be
     created on; an unusable one is ``None``), a memory-backed temp directory, `probe_cow` and the `storage_repo_facts`
-    of ``manifest`` under its effective ``cache_env``, plus the `storage_advisories` they warrant."""
+    of ``manifest`` under its effective ``cache_env``, plus the `storage_advisories` they warrant. Either chain
+    unusable: ``cow_clone`` is ``unknown`` and nothing is probed; otherwise the probe walks both from ``<P>``."""
     chain = ((cache_dir.parent.parent, 0o022), (cache_dir.parent, 0o077), (cache_dir, 0o077))
-    cache_dev = owned_dir_device(chain)[1]
+    cache_unusable, cache_dev = owned_dir_device(chain)
     work_unusable, work_dev = work_root_device()
+    work = work_root_path()
     facts = {
         "checkout_fs_matches_cache": _same_device(checkout_device(root), cache_dev),
         "work_root_fs_matches_cache": _same_device(work_dev, cache_dev),
         "work_root_unusable": work_unusable,
         "temp_is_memory_backed": temp_is_memory_backed(),
-        "cow_clone": probe_cow(work_root_path(), cache_dir),
+        "cow_clone": "unknown" if work_unusable or cache_unusable else probe_cow(work, cache_dir, work.parent),
         **storage_repo_facts(root, storage_commands(manifest), cache_env),
     }
     return {**{key: facts[key] for key in STORAGE_FACT_KEYS}, "advisories": storage_advisories(facts)}

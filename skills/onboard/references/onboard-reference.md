@@ -115,6 +115,6 @@ After every fix to an executable field, the owner re-runs `hermes factonio harne
 | `large_npm_repo_consider_pnpm_or_bun` | switch to pnpm/bun (only if the maintainers want it), or opt in to `dep_cache` for the `npm ci` tree |
 | `playwright_browsers_cache_opt_in` | declare `"PLAYWRIGHT_BROWSERS_PATH": "{cache_dir}/ms-playwright"` only when a setup step runs `playwright install`; otherwise hooks rely on the ambient browser install |
 | `cross_fs_checkout_cache`, `work_root_fallback` | move the checkout or `HERMES_HOME` onto one filesystem, or fix `plugin-data/factonio/work/` ownership (`0700`, not a symlink) |
-| `cow_unavailable` | `dep_cache` would always be bypassed (ext4, tmpfs, overlayfs); leave it off unless the host moves to btrfs, XFS `reflink=1` or APFS |
+| `cow_unavailable` | no CoW between `work/` and the cache (ext4, tmpfs, overlayfs, or another filesystem); `dep_cache` is bypassed wherever a checkout shares that limit (`harness setup` probes each Worktree), so leave it off unless both sit on btrfs, XFS `reflink=1` or APFS |
 
 `dep_cache` is opt-in and part of the owner approval: `{"trees"?: [...], "max_entries"?: 1-64, "max_bytes"?: bytes}`; omit `trees` for the Stack Pack defaults (`npm ci`, frozen yarn/bun -> `node_modules`; `composer install` -> `vendor`; never pnpm or `.venv`).

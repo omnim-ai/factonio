@@ -96,6 +96,9 @@ class TestMountinfo(unittest.TestCase):
                     mock.patch.object(hd.sys, "platform", "linux"):
                 self.assertIs(hd.temp_is_memory_backed(info), True)
                 self.assertIsNone(hd.temp_is_memory_backed(Path(tmp, "missing")))
+            with mock.patch.object(hd.tempfile, "gettempdir", side_effect=FileNotFoundError("no usable temp dir")), \
+                    mock.patch.object(hd.sys, "platform", "linux"):
+                self.assertIsNone(hd.temp_is_memory_backed(info))
             with mock.patch.object(hd.sys, "platform", "darwin"):
                 self.assertIsNone(hd.temp_is_memory_backed(info))
 
@@ -145,6 +148,32 @@ class TestProbeCow(unittest.TestCase):
                     self.assertEqual(ds.probe_cow(work, bad), "unknown")
             self.assertEqual((os.listdir(work), os.listdir(cache), os.listdir(target), os.listdir(shared)),
                              ([], [], [], []))
+
+    def test_an_anchored_probe_never_traverses_an_unsafe_ancestor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            anchor = Path(tmp, "P")
+            anchor.mkdir(mode=0o700)
+            work, caches, target = anchor / "work", anchor / "caches", Path(tmp, "target")
+            for d in (work, target, target / "id"):
+                d.mkdir(mode=0o700)
+            caches.symlink_to(target)  # the leaf `caches/id` itself is a private real directory
+            with mock.patch.object(ds, _clone_fn()) as clone:
+                for root, base in ((caches / "id", anchor), (Path(tmp, "elsewhere"), anchor),
+                                   (anchor / ".." / "target" / "id", anchor), (anchor, anchor)):
+                    with self.subTest(root=str(root)):
+                        self.assertEqual(ds.probe_cow(work, root, base), "unknown")
+                caches.unlink()
+                caches.mkdir(mode=0o700)
+                (caches / "id").mkdir(mode=0o700)
+                for d, mode in ((anchor, 0o777), (caches, 0o750)):
+                    d.chmod(mode)
+                    with self.subTest(loose=d.name):
+                        self.assertEqual(ds.probe_cow(work, caches / "id", anchor), "unknown")
+                    d.chmod(0o700)
+                anchor.chmod(0o755)  # <P> only refuses group/other write
+                self.assertEqual(ds.probe_cow(work, caches / "id", anchor), "supported")
+            self.assertEqual(clone.call_count, 1)
+            self.assertEqual((os.listdir(work), os.listdir(caches / "id"), os.listdir(target / "id")), ([], [], []))
 
 
 class TestLockfileFacts(unittest.TestCase):
@@ -283,6 +312,58 @@ class TestHarnessCheckStorage(unittest.TestCase):
             roots = (os.path.realpath(work), os.path.realpath(cache))
             self.assertTrue(all(os.path.dirname(os.path.realpath(p)) in roots for p in seen), seen)
             self.assertIs(storage["work_root_fs_matches_cache"], True)
+
+    def _assert_no_probe_through(self, repo: Path, targets: tuple[Path, ...]) -> None:
+        """``check_harness`` reports ``cow_clone`` ``unknown`` with no ``O_CREAT`` anywhere (no probe at all), the
+        checkout and every directory below ``targets`` unchanged."""
+        created: list[Any] = []
+        real_open = os.open
+
+        def spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if flags & os.O_CREAT:
+                created.append(path)
+            return real_open(path, flags, *args, **kwargs)
+
+        before = [_tree(repo), *(_tree(t) for t in targets)]
+        with mock.patch.object(ds.os, "open", spy_open), mock.patch.object(ds, _clone_fn()) as clone:
+            storage = check_harness(str(repo))["storage"]
+        self.assertEqual(storage["cow_clone"], "unknown")
+        self.assertEqual((created, clone.call_count), ([], 0))
+        self.assertEqual([_tree(repo), *(_tree(t) for t in targets)], before)
+
+    def _private_roots(self, repo: Path) -> tuple[Path, Path]:
+        """``(<P>, {cache_dir})`` with ``<P>``, ``work/``, ``caches/`` and ``{cache_dir}`` all real ``0700``."""
+        work = wr.work_root_path()
+        cache = cache_root_path(get_root_hermes_home_path(), resolve_approval_key(str(repo)))
+        for d in (work.parent, work, cache.parent, cache):
+            d.mkdir(parents=True, exist_ok=True)
+            d.chmod(0o700)
+        return work.parent, cache
+
+    def test_a_symlinked_plugin_data_root_is_never_probed_through(self) -> None:
+        with _npm_repo() as (home, repo):
+            plugin, _cache = self._private_roots(repo)
+            external = home / "external"
+            plugin.rename(external)
+            plugin.symlink_to(external)  # work/ and caches/<id>/ stay private real directories behind it
+            self._assert_no_probe_through(repo, (external,))
+
+    def test_a_symlinked_caches_dir_into_the_checkout_is_never_probed_through(self) -> None:
+        with _npm_repo() as (_home, repo):
+            _plugin, cache = self._private_roots(repo)
+            inside = repo / "probe-target"
+            inside.mkdir(mode=0o700)
+            cache.rename(inside / cache.name)
+            cache.parent.rmdir()
+            cache.parent.symlink_to(inside)
+            self._assert_no_probe_through(repo, (inside,))
+
+    def test_world_writable_plugin_data_or_caches_dirs_are_never_probed_through(self) -> None:
+        for loose in ("plugin", "caches"):
+            with self.subTest(loose=loose), _npm_repo() as (_home, repo):
+                plugin, cache = self._private_roots(repo)
+                (plugin if loose == "plugin" else cache.parent).chmod(0o777)
+                self._assert_no_probe_through(repo, (plugin,))
 
     def test_an_unusable_work_root_is_a_fallback_advisory_and_never_written_through(self) -> None:
         with _npm_repo() as (home, repo):
