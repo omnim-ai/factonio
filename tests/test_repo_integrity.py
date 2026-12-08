@@ -141,7 +141,7 @@ class TestCheckDashboardManifest(_TmpRepo):
 
         dashboard = json.loads((PLUGIN_ROOT / "dashboard" / "manifest.json").read_text(encoding="utf-8"))
         plugin = integrity.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-        self.assertEqual((plugin["version"], dashboard["version"]), ("0.4.1", "0.4.1"))
+        self.assertEqual((plugin["version"], dashboard["version"]), ("0.5.0", "0.5.0"))
 
 
 class TestCheckSkillFile(_TmpRepo):

@@ -680,10 +680,11 @@ class TestWorkstreamSlugAndShellQuoting(unittest.TestCase):
         _, plain = stack_sections(full_repo=REPO, target_base="release/0.4.x", default_branch="main",
                                   stack_parent_pr=7, publish_policy="auto")
         self.assertIn("`git fetch origin release/0.4.x`", plain)
-        _, odd = stack_sections(full_repo=REPO, target_base="feat;rm -rf $HOME", default_branch="main",
+        hostile = "feat;touch $HOME/pwned"
+        _, odd = stack_sections(full_repo=REPO, target_base=hostile, default_branch="main",
                                 stack_parent_pr=None, publish_policy="auto")
-        for snippet in ("git fetch origin 'feat;rm -rf $HOME'", "'origin/feat;rm -rf $HOME...HEAD'",
-                        "gh pr create --base 'feat;rm -rf $HOME'"):
+        for snippet in (f"git fetch origin '{hostile}'", f"'origin/{hostile}...HEAD'",
+                        f"gh pr create --base '{hostile}'"):
             self.assertIn(snippet, odd)
 
 
