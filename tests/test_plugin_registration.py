@@ -611,13 +611,13 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`gate_loosening`",
             "**`verified-unreachable` reporting rule:**",
             '`verdict: "inconclusive"`, never `pass`',
-            "outranked by `reject`",
+            "outranked by `reject`", "`pre-existing-scenario-mismatch: <scenario/surface> — <command> -> base: <observed>; head: <observed>`",
         ), "verify-blackbox skill")
-        rule = text.split("**`verified-unreachable` reporting rule:**", 1)[1].split("\n", 1)[0]
-        self.assertIn("`disclosed_limits`", rule)
-        # The user-POV step precedes scenario execution, and the rule sits in the verdict section.
+        verdict = text.split("### 3. Record Verdict", 1)[1].split("\n## ", 1)[0]  # both inconclusive rules live here
+        for label in ("**`verified-unreachable` reporting rule:**", "**`pre-existing-scenario-mismatch` reporting rule:**"):
+            rule = verdict.split(label, 1)[1].split("\n", 1)[0]
+            self._assert_all_in(rule, ("`disclosed_limits`", "inconclusive", "never `pass`", "outranked by `reject`"), label)
         self.assertLess(text.index("**Drive from the user's point of view.**"), text.index("Drive every holdout scenario"))
-        self.assertLess(text.index("### 3. Record Verdict"), text.index("**`verified-unreachable` reporting rule:**"))
 
     def test_harness_audit_blueprint_live_pass_rubric(self):
         import factonio
@@ -710,6 +710,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ), "onboard runtime ref")
         self._assert_all_in(ref, ("hermes factonio harness check <repo> --base HEAD~1 --run-hooks --json",
                                   "`HEAD..HEAD`", "`FACTONIO_BASE_REF`", '`"KEY": null`'), "onboard probe/triage ref")
+        row = next(r for r in ref.split("## 4. Failing Hook Triage", 1)[1].splitlines() if "`.worktrees/**`" in r and r[0] == "|")
+        self._assert_all_in(row, ("Detekt", "ESLint", "Ruff", "`.claude/worktrees**`", "exclude globs", "explicit file lists", "`force-exclude`"), "onboard triage row")
         local_slug_error = "a local-only repository is named 'local/<name>' with a letter or digit in <name>; got"
         self._assert_all_in(self._read("docs/configuration.md"), (
             f"`{local_slug_error} '<slug>'`", "`HUSKY=0`", "`env HUSKY=1 ...`", '`"KEY": null`',
