@@ -1,5 +1,6 @@
 """Pure ``dep_cache`` policy (zero I/O): which setup steps fill a cacheable dependency tree, the snapshot key, the
-verdict on one snapshot entry, the least-recently-used eviction plan and the fixed-key setup receipt field.
+verdict on one snapshot entry and on its symlink chains, the least-recently-used eviction plan and the fixed-key
+setup receipt field.
 
 The copy-on-write shell (`dep_snapshot`) gathers the facts (step argv, lockfile digests, probe output, entry kinds
 and link targets, store entries) and only acts on the decisions made here.
