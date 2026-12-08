@@ -437,9 +437,21 @@ def _slug_for_path(path: Path) -> Optional[str]:
     return None
 
 
+def _linked_worktree_slug(path: Path) -> Optional[str]:
+    """The slug of the one registered Repository listing ``path`` itself as a Worktree (`find_worktree_owner`; a
+    subdirectory never matches), else None."""
+    if not path.is_dir():
+        return None
+    try:
+        entry, root = find_worktree_owner(path)
+    except ValueError:
+        return None
+    return str(entry["slug"]) if str(root) == str(path) else None
+
+
 def resolve_approval_key(repo_spec_or_path: Any) -> str:
-    """``repo:<slug>`` for a registered Repository (slug, ``owner/repo`` or its canonical checkout path), else
-    ``path:<resolved path>``."""
+    """``repo:<slug>`` for a registered Repository (slug, ``owner/repo``, its canonical checkout path or one of its
+    listed linked Worktree roots), else ``path:<resolved path>``."""
     spec = str(repo_spec_or_path or "").strip()
     if not spec:
         raise ValueError("repo is required (registered slug, 'owner/repo', or a local path)")
@@ -447,7 +459,7 @@ def resolve_approval_key(repo_spec_or_path: Any) -> str:
     if entry is not None:
         return f"repo:{entry['slug']}"
     path = _resolved(Path(spec))
-    slug = _slug_for_path(path)
+    slug = _slug_for_path(path) or _linked_worktree_slug(path)
     return f"repo:{slug}" if slug else f"path:{path}"
 
 
@@ -589,6 +601,15 @@ def _store_approval(approval_key: str, record: Optional[dict[str, Any]]) -> Opti
     return previous.get("digest") if isinstance(previous, dict) else None
 
 
+def _refuse_linked_worktree(repo_spec: Any, path: Path, key: str) -> None:
+    """`ValueError` when ``repo_spec`` names a linked Worktree rather than its registered Repository: approving
+    (or revoking) one would rewrite the Repository's approval from a Worktree's live `.factonio/`."""
+    kind, _, slug = key.partition(":")
+    if kind == "repo" and _registered(str(repo_spec).strip()) is None and _slug_for_path(path) is None:
+        raise ValueError(f"{path} is a Worktree of registered Repository {slug}; approve the Repository instead: "
+                         f"hermes factonio harness approve {slug}")
+
+
 def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
                     expected_digest: Optional[str] = None, actor: str = "cli") -> dict[str, Any]:
     """Owner-only: approve the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
@@ -597,6 +618,7 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
     approved, else nothing is written (``refused``)."""
     _validate_approve_args(actor, revoke, ref, expected_digest)
     path, key, label = _resolve_target(repo_spec)
+    _refuse_linked_worktree(repo_spec, path, key)
     base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor}
     if revoke:
         previous = _store_approval(key, None)
