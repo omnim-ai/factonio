@@ -151,6 +151,8 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
           # Coverage data stays outside the checkout so the harness's read-only probes see a clean tree.
           COV_DIR: ${{ runner.temp }}/factonio-coverage
+          # tests/test_owner_cli_e2e.py fails instead of skipping its owner-context CLI flows.
+          FACTONIO_REQUIRE_OWNER_CLI_TESTS: "1"
         run: |
           mkdir -p "$COV_DIR"
           py="${{ github.workspace }}/hermes-agent/.venv/bin/python"

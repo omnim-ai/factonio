@@ -30,22 +30,21 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 ### 1. Prepare an Isolated Checkout of the PR
 
 1. Confirm live state and `head_sha` with `factonio_change_gate(repo, change_id)`.
-2. In your scratch workspace, full clone (no `--depth`): `gh repo clone <owner/repo> app`, then `cd app && gh pr checkout <pr_number>`. If it fails: `git fetch origin pull/<pr_number>/head && git checkout --detach FETCH_HEAD` (or `git fetch --unshallow`). GitLab: `glab repo clone`, `glab mr checkout <iid>`. Verify `git rev-parse HEAD` matches the PR's `head_sha`. With `.gitmodules`, run `git submodule update --init --recursive`; with `filter=lfs` in `.gitattributes`, run `git lfs pull` (no `git-lfs` and required pointer files remain: `inconclusive`).
-   **Local unpublished branch mode (`publish_policy: ask`):** a Card titled `[verify:behavior] <owner/repo>@<branch>` gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_change_gate` and `gh pr checkout`/`glab mr checkout`; build a scratch checkout of the exact commit (no network, never the Build worker's Worktree):
+2. In your scratch workspace, full clone (no `--depth`): `gh repo clone <owner/repo> app`, then `cd app && gh pr checkout <pr_number>`. If it fails: `git fetch origin pull/<pr_number>/head && git checkout --detach FETCH_HEAD` (or `git fetch --unshallow`). GitLab: `glab repo clone`, `glab mr checkout <iid>`. Verify `git rev-parse HEAD` matches the PR's `head_sha`. With `.gitmodules`, run `git submodule update --init --recursive`; with `filter=lfs` in `.gitattributes`, run `git lfs pull`.
+   **Local unpublished branch mode (`publish_policy: ask`):** a `[verify:behavior] <owner/repo>@<branch>` Card gives `repo_path`, `branch`, `head_sha`; skip `factonio_change_gate` and PR checkout (reference):
    ```bash
    git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>
-   git rev-parse HEAD
    ```
-   Verify `git rev-parse HEAD` equals the Card's `head_sha` (missing commit or mismatch is `inconclusive`, never `pass`), then run the `.factonio/` Harness as usual; never run `git diff`, `git log -p`, or read source in the clone; never push, open a PR, or call `factonio_publish_change`. Report `branch` and `head_sha` (with `pr_number: null`).
+   Verify `git rev-parse HEAD` equals the Card's `head_sha` (else `inconclusive`), then run the `.factonio/` Harness as usual; never run `git diff`, `git log -p`, or read source in the clone; never push, open a PR, or call `factonio_publish_change`. Report `branch` and `head_sha` (with `pr_number: null`).
 3. **Pin an isolated Hermes home only when verifying Hermes Agent or a Hermes plugin**. On other Repositories skip it and use the target Repository's own temp directory, test DB, or env vars.
    ```bash
-   export HERMES_HOME="$(mktemp -d)"   # separate line: later exports need the NEW home
+   export HERMES_HOME="$(mktemp -d)"   # own line: later exports need the NEW home
    export HERMES_KANBAN_DB="$HERMES_HOME/kanban.db"
    export HERMES_KANBAN_WORKSPACES_ROOT="$HERMES_HOME/kanban/workspaces"
    mkdir -p "$HERMES_HOME/plugins" && ln -s "$PWD" "$HERMES_HOME/plugins/factonio"   # only when probing Factonio itself
    printf 'plugins:\n  enabled: [factonio]\n' > "$HERMES_HOME/config.yaml"
    ```
-   Never run `hermes factonio init --force-link` against a real profile; remove the temporary home at cleanup.
+   Remove the temporary home at cleanup; never `init --force-link` a real profile.
 
 ### 2. Run Acceptance and Holdout Scenarios
 
@@ -57,12 +56,12 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
    - **Live Harness pass:** (already proven under a pinned receipt) run `hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json` and `hermes factonio harness audit . --json`: a gate that cannot run is a Harness gap (`inconclusive`); `gate_loosening` findings are findings, never the bar to `pass`.
    - Frozen `visual_diff` baselines are never regenerated or loosened (mismatch is `reject`); a stale required `formal_spec` or dead `covers` glob is `reject`, an unresolved `sync_commit` or unrunnable formal spec `inconclusive`; a read-only probe side effect is `reject`.
 4. **Drive from the user's point of view.** No probes that lie:
-   - **Fresh state:** clean checkout, isolated state; no reused state or cached build.
+   - **Fresh state:** clean checkout, isolated state, no cached build.
    - **Real entrypoints only:** documented CLI, HTTP API, or UI; no internals.
    - **Observe, don't assume:** confirm exit codes, response bodies, files on disk, and rendered UI.
    - **API and client flows (conditional):** for API or client data flows, run `## API and Client Behavioral Probes` (`skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`).
-   - **Common gotchas:** inherited env vars (proxies; `HERMES_HOME` on Hermes Repositories), stale `PATH`, missing `--json`, wrong directory.
-5. **Prose Holdouts only:** Holdouts are prose `.md` scenarios you drive through public entrypoints; never execute a file from `holdout/` (list a stray script under `disclosed_limits`). Report only the observable behavioral failure, never scenario text or file names. For `rigor: high` lanes (and acceptance commands with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
+   - **Common gotchas:** inherited env vars (`HERMES_HOME` on Hermes Repositories), stale `PATH`, missing `--json`, wrong directory.
+5. **Prose Holdouts only:** Holdouts are prose `.md` scenarios you drive through public entrypoints; never execute a file from `holdout/`. Report only the observable behavioral failure, never scenario text or file names. For `rigor: high` lanes (and acceptance commands with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
 6. Drive every holdout scenario and acceptance check, capturing exact commands, exit codes and output; compare UI to approved `design/` previews.
 7. **Mechanical Checks / Exploratory Checks split (`## Behavior Check Execution`):** Mechanical Checks (Repository Harness Drive/hooks and acceptance commands) always run, in Mechanical Verification when a receipt is pinned. `Exploratory Checks ...: skipped` (zero Holdouts) lets them be skipped (say so under `disclosed_limits`); `required` (or no section) means run every scenario. A Mechanical Checks failure is a `reject` either way.
 8. Stop servers you started.
@@ -78,13 +77,14 @@ Exactly one Verdict:
 | `inconclusive` | Required scenarios/surfaces could not run, or only a `pre-existing-scenario-mismatch` failed. | Blocks auto-merge. |
 
 - A skipped **required** scenario is never `pass`. Describe failures as **inputs, observed behavior, and expected behavior**.
-- `inconclusive` must never silently pass: always mention it and any non-empty `disclosed_limits` in `summary`; list **every** skipped or unrunnable surface under `disclosed_limits` with the exact reason and command.
+- `inconclusive` must never silently pass: always mention it and any non-empty `disclosed_limits` in `summary`; list **every** skipped or unrunnable surface under `disclosed_limits`.
 - **`verified-unreachable` reporting rule:** a required surface proven unreachable goes in `disclosed_limits` as `verified-unreachable: <scenario or surface> — <command> -> <observed output>` and makes the Verdict `verdict: "inconclusive"`, never `pass`. It is outranked by `reject`. "I did not try" is not `verified-unreachable`.
+- **Owner-only surfaces:** never bypass an owner-only guard (`harness approve`, `cache prune`, `countersign`); verify its worker-context refusal and every worker-reachable/read-only surface. A refusal the contract asks for (owner-side runs covered by Mechanical Verification / CI tests) passes, not `verified-unreachable`; a scenario requiring the owner-only run stays `verified-unreachable` (`inconclusive`).
 - **`pre-existing-scenario-mismatch` reporting rule:** only an incidental, out-of-scope precondition or CLI-format assumption failing identically on head and base (reference): `disclosed_limits` gets `pre-existing-scenario-mismatch: <scenario/surface> — <command> -> base: <observed>; head: <observed>`; Verdict `inconclusive`, never `pass`; outranked by `reject`. Target bug/feature/edge-case failures stay `reject` even if base fails identically.
 
 ## Output Format
 
-Complete with `kanban_complete`, a concise `summary`, and `metadata` with `phase: "verify-behavior"`, `verdict` (one of `pass`, `reject`, or `inconclusive`), `repo`, `pr_number`, `head_sha`, `scenarios_run`, `scenarios_passed`, `mechanical_verify_receipt`, `disclosed_limits`, and `findings` (JSON example in reference). Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios") so they are never scrubbed to `[redacted]`.
+Complete with `kanban_complete`, a concise `summary`, and `metadata` with `phase: "verify-behavior"`, `verdict` (one of `pass`, `reject`, or `inconclusive`), `repo`, `pr_number`, `head_sha`, `scenarios_run`, `scenarios_passed`, `mechanical_verify_receipt`, `disclosed_limits`, and `findings`. Keep `summary` and follow-up card titles barrier-clean ("hidden verification scenarios" / "prose verification scenarios") so they are never scrubbed to `[redacted]`.
 
 ## Error Handling
 
