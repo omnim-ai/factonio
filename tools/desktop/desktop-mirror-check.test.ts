@@ -84,6 +84,9 @@ const NOT_DISPLAY_GATES = [
   "x.add('Ready'); has('Ready');",
 ];
 
+const LINE_TERMINATORS = ["\n", "\r\n", "\r", "\u2028", "\u2029"] as const;
+const SEP_GATE_LINE = "if (badge === \"Ready\") act(); // client mirror";
+
 describe("scanSource", () => {
   test("mirror-marker matches announced client-side mirrors, case-insensitively", () => {
     for (const line of MIRROR_MARKERS) expect(rulesOf(line)).toEqual(["mirror-marker"]);
@@ -109,6 +112,16 @@ describe("scanSource", () => {
     expect(scanSource(parens).map(h => [h.line, h.text])).toEqual([[1, "const S = new Set([\"Ready\", ("], [2, "\"Rejected\""]]);
     const cast = "const ok = b === (\n  'Ready' as const\n);\nconst n = x!.has((\n  'Rejected' satisfies string\n)!);\n";
     expect(scanSource(cast).map(h => h.line)).toEqual([2, 5]);
+  });
+  test("hits use TypeScript's line numbering for every line terminator", () => {
+    for (const sep of LINE_TERMINATORS) {
+      for (const tail of ["", "\n"]) {
+        const text = `const before = 1;${sep}const other = 2;${sep}${SEP_GATE_LINE}${tail}`;
+        expect(scanSource(text).map(h => [h.rule, h.line, h.text])).toEqual([
+          ["mirror-marker", 3, SEP_GATE_LINE], ["display-string-gate", 3, SEP_GATE_LINE],
+        ]);
+      }
+    }
   });
   test("display-string-gate unwraps as const / parenthesized Set arrays", () => {
     for (const line of [
@@ -372,6 +385,21 @@ describe("main (temp fixture trees)", () => {
         "  error display-string-gate: src/desktop/views/Eligibility.ts:2 \"Rejected\" (2 hits > baseline 1)",
       ].join("\n"));
     });
+  });
+  test("a badge after CR, CRLF, LF, U+2028 or U+2029 line breaks fails on line 3", () => {
+    for (const sep of LINE_TERMINATORS) {
+      for (const tail of ["", "\n"]) {
+        fixture(root => {
+          write(root, "src/desktop/views/Eligibility.ts", `const before = 1;${sep}const other = 2;${sep}${SEP_GATE_LINE}${tail}`);
+          const r = run(root);
+          expect(r.code).toBe(1);
+          expect(r.err.split("\n").sort()).toEqual([
+            `  error display-string-gate: src/desktop/views/Eligibility.ts:3 ${SEP_GATE_LINE} (not in baseline)`,
+            `  error mirror-marker: src/desktop/views/Eligibility.ts:3 ${SEP_GATE_LINE} (not in baseline)`,
+          ]);
+        });
+      }
+    }
   });
   test("a sort_keys=True JSON baseline edit reports the exact stale entry or budget", () => {
     const base = { schema_version: 1, max_pure_loc: 2, violations: { "src/desktop/pure/a.ts": { "mirror-marker": 1 } } };

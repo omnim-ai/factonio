@@ -92,9 +92,7 @@ function gatingOperands(node: ts.Node): readonly ts.Node[] {
 }
 
 /** 1-based lines holding a badge literal in a gating position, from the TypeScript AST. */
-function displayGateLines(text: string, file: string): Set<number> {
-  const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+function displayGateLines(source: ts.SourceFile): Set<number> {
   const lines = new Set<number>();
   const visit = (node: ts.Node): void => {
     for (const operand of gatingOperands(node)) {
@@ -107,13 +105,23 @@ function displayGateLines(text: string, file: string): Set<number> {
   return lines;
 }
 
+const LINE_TERMINATOR_RE = /(?:\r\n|[\r\n\u2028\u2029])$/;
+
+/** Source lines split at TypeScript's own line starts (LF, CRLF, CR, U+2028, U+2029), terminators stripped. */
+function sourceLines(source: ts.SourceFile): string[] {
+  const starts = source.getLineStarts();
+  const text = source.text;
+  return starts.map((start, i) => text.slice(start, starts[i + 1] ?? text.length).replace(LINE_TERMINATOR_RE, ""));
+}
+
 /** Every rule hit in one source text (`file` picks TS vs TSX parsing); a line counts at most once per rule. */
 export function scanSource(text: string, file = "source.ts"): Hit[] {
-  const gateLines = displayGateLines(text, file);
+  const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+  const gateLines = displayGateLines(source);
   const hits: Hit[] = [];
-  let line = 0;
-  for (const raw of text.split("\n")) {
-    line += 1;
+  for (const [i, raw] of sourceLines(source).entries()) {
+    const line = i + 1;
     if (MIRROR_MARKER_RE.test(raw)) hits.push({ rule: "mirror-marker", line, text: raw.trim() });
     if (gateLines.has(line)) hits.push({ rule: "display-string-gate", line, text: raw.trim() });
   }
