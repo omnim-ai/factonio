@@ -67,6 +67,19 @@ class TestJunitMutationHardening(unittest.TestCase):
                                     ReportFinding("error", "error", "D.d")))
         self.assertEqual(count, 2)
 
+    def test_finding_cap_keeps_the_earliest_start_tags(self) -> None:
+        self.assertEqual([f.message for f in parse(
+            "<testsuite><testcase name='o'><failure/><testcase name='i'><error/></testcase></testcase></testsuite>")[1]],
+            ["o", "i"])
+        for extra in (19, 20, 21):
+            with self.subTest(extra=extra):
+                inner = "".join(f"<testcase name='i{i}'><error/></testcase>" for i in range(extra))
+                _, findings, count = parse(f"<testsuite><testcase name='o'><failure/>{inner}</testcase></testsuite>")
+                self.assertEqual([f.message for f in findings], ["o", *(f"i{i}" for i in range(min(extra, 19)))])
+                self.assertEqual(count, extra + 1)
+        flat = "".join(f"<testcase name='f{i}'><failure/></testcase>" for i in range(21))
+        self.assertEqual([f.message for f in parse(f"<testsuite>{flat}</testsuite>")[1]], [f"f{i}" for i in range(20)])
+
     def test_byte_cap_and_type(self) -> None:
         body = b"<testsuite/>"
         self.assertEqual(PARSER.parse(body + b" " * (PARSER.max_bytes - len(body))).metrics["tests"], 0)

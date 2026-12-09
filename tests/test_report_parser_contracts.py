@@ -638,6 +638,14 @@ class TestJunitParserMetrics(unittest.TestCase):
         nameless = _parse("junit", b"<testsuite><testcase classname='C'><failure/></testcase></testsuite>")
         self.assertEqual(nameless.findings, (ReportFinding("failure", "error", "C"),))
 
+    def test_nested_testcase_findings_keep_start_tag_order_under_the_cap(self) -> None:
+        nested = junit(f"<testcase name='outer'><failure/>{case('inner', 'error')}</testcase>")
+        self.assertEqual([f.message for f in _parse("junit", nested).findings], ["outer", "inner"])
+        inners = "".join(case(f"inner{i}", "error") for i in range(20))
+        summary = _parse("junit", junit(f"<testcase name='outer'><failure/>{inners}</testcase>"))
+        self.assertEqual([f.message for f in summary.findings], ["outer", *(f"inner{i}" for i in range(19))])
+        self.assertEqual(summary.finding_count, 21)
+
     def test_dtds_and_entities_are_rejected_before_any_expansion_or_fetch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             secret = Path(tmp, "secret.txt")

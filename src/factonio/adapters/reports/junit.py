@@ -5,11 +5,12 @@ external entity reference, so no entity is ever expanded or fetched (no XXE, no 
 
 from __future__ import annotations
 
+import heapq
 import re
 from typing import Any, NoReturn, Optional
 from xml.parsers import expat
 
-from ...foundation.ports import ReportParseError, ReportSummary, ReportThreshold
+from ...foundation.ports import MAX_REPORT_FINDINGS, ReportParseError, ReportSummary, ReportThreshold
 from .common import MAX_REPORT_BYTES, Findings
 
 ROOTS: tuple[str, ...] = ("testsuites", "testsuite")
@@ -32,10 +33,10 @@ def _line(value: Optional[str]) -> Optional[int]:
 
 
 class _Testcase:
-    __slots__ = ("attrs", "line", "messages")
+    __slots__ = ("attrs", "index", "line", "messages")
 
-    def __init__(self, attrs: dict[str, str]) -> None:
-        self.attrs, self.line = attrs, _line(attrs.get("line"))
+    def __init__(self, index: int, attrs: dict[str, str]) -> None:
+        self.index, self.attrs, self.line = index, attrs, _line(attrs.get("line"))
         self.messages: dict[str, Optional[str]] = {}
 
     def outcome(self) -> str:
@@ -48,12 +49,15 @@ class _Testcase:
 
 
 class _Collector:
-    """expat element handlers: a stack of open elements (a `_Testcase` or ``None``), never a tree."""
+    """expat element handlers: a stack of open elements (a `_Testcase` or ``None``), never a tree. A testcase's
+    outcome is known only at its end tag, so findings are kept in a bounded max-heap on start-tag index: the
+    `MAX_REPORT_FINDINGS` earliest in document order survive even when testcases nest."""
 
     def __init__(self) -> None:
         self.stack: list[Optional[_Testcase]] = []
         self.counts = dict.fromkeys(("passed", *OUTCOMES), 0)
-        self.findings = Findings()
+        self.started = self.finding_count = 0
+        self.earliest: list[tuple[int, str, _Testcase]] = []  # (-index, outcome, case)
 
     def start(self, name: str, attrs: dict[str, str]) -> None:
         if not self.stack and name not in ROOTS:
@@ -61,7 +65,11 @@ class _Collector:
         parent = self.stack[-1] if self.stack else None
         if parent is not None and name in OUTCOMES:
             parent.messages.setdefault(name, attrs.get("message"))
-        self.stack.append(_Testcase(attrs) if name == "testcase" else None)
+        if name == "testcase":
+            self.started += 1
+            self.stack.append(_Testcase(self.started, attrs))
+        else:
+            self.stack.append(None)
 
     def end(self, _name: str) -> None:
         case = self.stack.pop()
@@ -70,7 +78,17 @@ class _Collector:
         outcome = case.outcome()
         self.counts[outcome] += 1
         if outcome in OUTCOMES[:2]:
-            self.findings.add(outcome, "error", case.label(outcome), case.attrs.get("file"), case.line)
+            self.finding_count += 1
+            heapq.heappush(self.earliest, (-case.index, outcome, case))
+            if len(self.earliest) > MAX_REPORT_FINDINGS:
+                heapq.heappop(self.earliest)
+
+    def findings(self) -> Findings:
+        findings = Findings()
+        for _, outcome, case in sorted(self.earliest, reverse=True):
+            findings.add(outcome, "error", case.label(outcome), case.attrs.get("file"), case.line)
+        findings.count = self.finding_count
+        return findings
 
 
 def _collect(data: bytes) -> _Collector:
@@ -114,4 +132,4 @@ class JunitReportParser:
             "tests": sum(counts.values()), "passed": counts["passed"], "failures": counts["failure"],
             "errors": counts["error"], "skipped": counts["skipped"],
         }
-        return collector.findings.summary(self.id, metrics)
+        return collector.findings().summary(self.id, metrics)
