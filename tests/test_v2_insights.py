@@ -14,12 +14,14 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests.test_watchdog_metrics_api import (
     _api,
     _kanban_conn,
     _seed_kanban_db,
+    _seed_tri_state_db,
     _seed_unit_cards,
     _unit_body,
     _write_registry,
@@ -46,6 +48,11 @@ TILE_KEYS = ["code_check_pass_rate", "behavior_check_pass_rate", "escape_rate", 
 BARRIER = "hold" + "out"
 DAY_END = 20_797 * DAY_MS  # 2026-12-10 00:00 UTC
 NOW_MS = DAY_END - 11 * 3_600_000  # 2026-12-09 13:00 UTC
+
+
+def _pinned_clock() -> Any:
+    """Pin ``time.time`` to `NOW_MS` (midday UTC) so seeds an hour back share today's bucket at any wall-clock time."""
+    return mock.patch("time.time", return_value=NOW_MS / 1000)
 
 
 def _fact(kind: str, days_ago: float, ws: Optional[str] = "ws-a", value: float = 1.0) -> Fact:
@@ -134,6 +141,34 @@ class TestCardFacts(unittest.TestCase):
         self.assertEqual(sorted(f.value for f in by_kind["phase:build"]), [30.0, 60.0, 90.0])
         self.assertNotIn("phase:define", by_kind)  # only done cards have a duration (the archived one does not)
 
+    def test_not_done_verify_cards_keep_their_verdict(self):
+        """``blocked`` + inconclusive and ``ready`` + changes requested count like `metrics.kpi`, dated by the
+        last run's end, else the card's creation."""
+        tasks = [self._task("blk", "[verify:diff] x", "factonio:verify-diff", status="blocked", created=10.0,
+                            completed=None),
+                 self._task("rdy", "[verify:code] y", "factonio:verify-code", status="ready", created=20.0,
+                            completed=None),
+                 self._task("bare", "[verify:behavior] z", "factonio:verify-behavior", status="ready", created=30.0,
+                            completed=None)]
+        runs = {"blk": [{"outcome": "inconclusive", "metadata": "{}", "ended_at": 70.0}],
+                "rdy": [{"outcome": "changes_requested", "metadata": "{}", "ended_at": None}],
+                "bare": [{"outcome": "changes_requested", "metadata": "{}", "ended_at": 80.0}]}
+        verdicts = sorted(f for f in insights.card_facts(tasks, runs) if f.kind in ("code", "behavior"))
+        self.assertEqual(verdicts, [Fact("behavior", 80_000, "ws-a", 0.0), Fact("code", 20_000, "ws-a", 0.0),
+                                    Fact("code", 70_000, "ws-a", 0.0)])
+
+    def test_a_cancelled_card_that_never_ran_does_not_date_its_unit(self):
+        stamped = _unit_body("u1")
+        tasks = [self._task("gone", "[build] a", "factonio:build", status="cancelled", created=10.0, body=stamped),
+                 self._task("ran", "[build] a again", "factonio:build", created=500.0, body=stamped),
+                 self._task("ran-c", "[build] cancelled after a run", "factonio:build", status="cancelled",
+                            created=300.0, ws="ws-b", body=stamped),
+                 self._task("ran-b", "[build] b", "factonio:build", created=400.0, ws="ws-b", body=stamped)]
+        run = {"started_at": 600.0, "ended_at": 630.0, "outcome": "completed", "metadata": "{}"}
+        units = sorted(f for f in insights.card_facts(tasks, {"ran": [run], "ran-c": [run], "ran-b": [run]})
+                       if f.kind == "unit")
+        self.assertEqual(units, [Fact("unit", 300_000, "ws-b", 2.0), Fact("unit", 500_000, "ws-a", 1.0)])
+
     def test_bad_timestamps_never_date_a_fact(self):
         for bad in (None, True, "5", float("nan"), float("inf")):
             task = self._task("c", "[verify:code] x", "factonio:verify-code", created=bad, completed=bad)
@@ -155,8 +190,8 @@ class TestFoldTiles(unittest.TestCase):
         self.assertEqual(_tile(payload, "behavior_check_pass_rate")["value"], 1.0)
         self.assertEqual(_tile(payload, "behavior_check_pass_rate")["previous"], None)
         self.assertEqual(_tile(payload, "behavior_check_pass_rate")["delta"], None)
-        escape = _tile(payload, "escape_rate")  # verified = max(code passes, behavior passes) per bucket
-        self.assertEqual((escape["numerator"], escape["denominator"], escape["value"]), (1, 2, 0.5))
+        escape = _tile(payload, "escape_rate")  # verified = max(window code passes, window behavior passes)
+        self.assertEqual((escape["numerator"], escape["denominator"], escape["value"]), (1, 1, 1.0))
         retries = _tile(payload, "avg_retries")
         self.assertEqual((retries["numerator"], retries["denominator"], retries["value"]), (2, 2, 1.0))
         self.assertEqual((retries["previous"], retries["delta"]), (0.0, 1.0))
@@ -164,6 +199,29 @@ class TestFoldTiles(unittest.TestCase):
         self.assertEqual((workstreams["value"], workstreams["previous"], workstreams["delta"]), (2.0, 1.0, 1.0))
         self.assertEqual(len(payload["buckets"]), 7)
         self.assertEqual(payload["generated_ms"], NOW_MS)
+
+    def test_escape_rate_uses_window_verified_totals_across_midnight(self):
+        """A Code Check pass before midnight and a Behavior Check pass after it verify one change, as in `kpi`."""
+        midnight = DAY_END - DAY_MS
+        facts = [Fact("code", midnight - 60_000, "ws-a", 1.0), Fact("behavior", midnight + 60_000, "ws-a", 1.0),
+                 Fact("escape", midnight + 120_000, "ws-a", 1.0)]
+        payload = insights.project(facts, range_key="7d", repo=None, now_ms=NOW_MS)
+        self.assertEqual([b["escapes"]["verified"] for b in payload["buckets"][-2:]], [1, 1])
+        escape = _tile(payload, "escape_rate")
+        self.assertEqual((escape["numerator"], escape["denominator"], escape["value"]), (1, 1, 1.0))
+
+    def test_escape_rate_does_not_depend_on_all_bucket_width(self):
+        """An unrelated old card widens the ``all`` buckets (merging the two days) without changing the tile."""
+        midnight = DAY_END - DAY_MS
+        facts = [Fact("first", midnight - 60_000, "ws-a", 0.0), Fact("code", midnight - 60_000, "ws-a", 1.0),
+                 Fact("behavior", midnight + 60_000, "ws-a", 1.0), Fact("escape", midnight + 120_000, "ws-a", 1.0)]
+        old = Fact("first", NOW_MS - 400 * DAY_MS, "ws-old", 0.0)
+        narrow = insights.project(facts, range_key="all", repo=None, now_ms=NOW_MS)
+        wide = insights.project([*facts, old], range_key="all", repo=None, now_ms=NOW_MS)
+        self.assertEqual({b["end_ms"] - b["start_ms"] for b in narrow["buckets"]}, {DAY_MS})
+        self.assertGreater(wide["buckets"][0]["end_ms"] - wide["buckets"][0]["start_ms"], DAY_MS)
+        self.assertEqual(_tile(narrow, "escape_rate"), _tile(wide, "escape_rate"))
+        self.assertEqual(_tile(wide, "escape_rate")["value"], 1.0)
 
     def test_empty_series_is_null_rates_zero_count_and_all_has_no_previous(self):
         payload = insights.project([], range_key="all", repo=None, now_ms=NOW_MS)
@@ -216,16 +274,18 @@ def _check_agreement(case: unittest.TestCase, facts: list[Fact], range_key: str,
     case.assertTrue(all(a[1] == b[0] for a, b in zip(spans, spans[1:], strict=False)))
     case.assertEqual(len(spans), {"7d": 7, "30d": 30}.get(range_key, len(spans)))
     case.assertLessEqual(len(spans), 60)
-    terms = {
-        "code_check_pass_rate": lambda b: (b["code_check"]["pass"], b["code_check"]["total"]),
-        "behavior_check_pass_rate": lambda b: (b["behavior_check"]["pass"], b["behavior_check"]["total"]),
-        "escape_rate": lambda b: (b["escapes"]["escaped"], b["escapes"]["verified"]),
-        "avg_retries": lambda b: (b["retries"]["retries"], b["retries"]["units"]),
-        "workstreams_count": lambda b: (b["workstreams_started"], 0),
+    def total(section: str, field: str) -> int:
+        return sum(b[section][field] for b in buckets)
+
+    expected = {
+        "code_check_pass_rate": (total("code_check", "pass"), total("code_check", "total")),
+        "behavior_check_pass_rate": (total("behavior_check", "pass"), total("behavior_check", "total")),
+        "escape_rate": (total("escapes", "escaped"), max(total("code_check", "pass"), total("behavior_check", "pass"))),
+        "avg_retries": (total("retries", "retries"), total("retries", "units")),
+        "workstreams_count": (sum(b["workstreams_started"] for b in buckets), 1),
     }
     for tile in payload["tiles"]:
-        num = sum(terms[tile["key"]](b)[0] for b in buckets)
-        den = 1 if tile["key"] == "workstreams_count" else sum(terms[tile["key"]](b)[1] for b in buckets)
+        num, den = expected[tile["key"]]
         case.assertEqual((tile["numerator"], tile["denominator"]), (num, den))
         case.assertEqual(tile["value"], num / den if den else None)
         if tile["value"] is not None and tile["previous"] is not None:
@@ -312,7 +372,7 @@ class TestInsightsRoute(unittest.TestCase):
     def test_shape_defaults_and_kpi_agreement(self):
         from factonio import metrics
 
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home() as home, _pinned_clock():
             now = time.time()
             _seed_kanban_db(home / "kanban.db", now)
             _seed_unit_cards(home / "kanban.db", [
@@ -341,7 +401,7 @@ class TestInsightsRoute(unittest.TestCase):
                 self.assertEqual((payload["range"], len(payload["buckets"])), (key, count))
 
     def test_verdicts_follow_completion_into_the_window(self):
-        with isolated_hermes_home() as home:
+        with isolated_hermes_home() as home, _pinned_clock():
             now = time.time()
             _seed_verify(home / "kanban.db", [
                 ("c-in", "code", "ws", "done", now - 3600, {"verdict": "pass"}),
@@ -353,6 +413,30 @@ class TestInsightsRoute(unittest.TestCase):
             self.assertEqual(week["buckets"][-1]["behavior_check"], {"pass": 0, "total": 1})
             code = _tile(week, "code_check_pass_rate")
             self.assertEqual((code["value"], code["previous"], code["delta"]), (1.0, 0.0, 1.0))
+
+    def test_not_done_verify_verdicts_match_kpi(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home, _pinned_clock():
+            _seed_tri_state_db(home / "kanban.db", time.time())
+            data = self._get("?range=7d").json()
+            kpi = metrics.compute_metrics(home / "kanban.db", range_key="7d")["verification"]
+            for key, phase in (("code_check_pass_rate", "code"), ("behavior_check_pass_rate", "behavior")):
+                tile, counts = _tile(data, key), kpi[phase]
+                with self.subTest(phase=phase):
+                    self.assertEqual((tile["numerator"], tile["denominator"]),
+                                     (counts["pass"], counts["pass"] + counts["reject"] + counts["inconclusive"]))
+            self.assertEqual(_tile(data, "code_check_pass_rate")["denominator"], 3)  # the blocked card counts
+
+    def test_cancelled_unrun_card_does_not_push_a_unit_out_of_the_window(self):
+        with isolated_hermes_home() as home, _pinned_clock():
+            now = time.time()
+            _seed_unit_cards(home / "kanban.db", [
+                {"id": "gone", "unit": "u", "status": "cancelled", "created": now - 20 * 86400},
+                {"id": "ran", "unit": "u", "created": now - 86400, "runs": [{}]},
+            ], now)
+            retries = _tile(self._get("?range=7d").json(), "avg_retries")
+            self.assertEqual((retries["numerator"], retries["denominator"], retries["value"]), (0, 1, 0.0))
 
     def test_repo_filter_uses_the_resolved_workstream_repo(self):
         with isolated_hermes_home() as home:
@@ -396,6 +480,28 @@ class TestInsightsRoute(unittest.TestCase):
             res = self._get()
             self._assert_error(res, 503, "store_unavailable")
             self.assertNotIn(str(home), res.text)
+
+    def test_trail_missing_required_columns_is_503(self):
+        """A `trail.db` whose ``decisions`` table passes watermark reads but lacks ``decision`` / ``repo_slug``."""
+        import sqlite3
+
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
+            _seed_unit_cards(home / "kanban.db", [{"id": "a1", "workstream": "ws-one", "runs": [{}]}], time.time())
+            path = trail.trail_db_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(path) as conn:
+                conn.execute("CREATE TABLE decisions (id TEXT, ts TEXT)")
+                conn.execute("INSERT INTO decisions VALUES ('d1', '2026-12-09')")
+            conn.close()
+            for query in ("?repo=acme-api", ""):
+                with self.subTest(query=query):
+                    memo.clear()
+                    res = self._get(query)
+                    self._assert_error(res, 503, "store_unavailable")
+                    self.assertNotIn(str(home), res.text)
 
     def test_read_only_barrier_free_and_advertised(self):
         with isolated_hermes_home() as home:

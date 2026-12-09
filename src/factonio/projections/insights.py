@@ -16,15 +16,15 @@ import statistics
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from .. import trail
 from ..config.config import list_repos
 from ..foundation.store_kanban import read_snapshot
 from ..foundation.vocabulary import VERIFY_PHASES, WORKER_PROFILE
 from ..metrics.cards import resolve_workstream_repo
 from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
+from ..trail.decisions import workstream_repos_on_conn
 from ..verification.panel import card_targets, card_verdict, classify_phase, parse_unit_slug
 from . import memo
-from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_kanban, read_watermark
+from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_kanban, open_trail, read_watermark
 
 RANGES: tuple[str, ...] = ("7d", "30d", "all")
 DEFAULT_RANGE = "30d"
@@ -68,7 +68,8 @@ def _workstream(task: Mapping[str, Any]) -> Optional[str]:
 
 
 def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[Fact]:
-    """One ``unit`` fact per executed Build Unit (`kpi.unit_executions`), dated by its earliest Build card."""
+    """One ``unit`` fact per executed Build Unit (`kpi.unit_executions`), dated by its earliest counted Build card
+    (a cancelled card that never ran is not counted, as in `verification.panel.summarize_unit_retries`)."""
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for task in builds:
         slug = parse_unit_slug(task.get("body"))
@@ -76,7 +77,9 @@ def _unit_facts(builds: Sequence[dict[str, Any]], runs_by_task: Mapping[str, lis
         groups.setdefault(key, []).append(task)
     out = []
     for group in groups.values():
-        dated = [ms for ms in (_ms(t.get("created_at")) for t in group) if ms is not None]
+        dated = [ms for ms in (_ms(t.get("created_at")) for t in group
+                               if str(t.get("status") or "").lower() != "cancelled" or runs_by_task.get(t["id"]))
+                 if ms is not None]
         for executions in unit_executions(group, runs_by_task) if dated else []:
             out.append(Fact("unit", min(dated), _workstream(group[0]), float(executions)))
     return out
@@ -89,10 +92,13 @@ def _card_fact(task: dict[str, Any], runs: list[dict[str, Any]]) -> list[Fact]:
     out = []
     if created is not None and str(task.get("title") or "").lower().startswith("[escape]"):
         out.append(Fact("escape", created, ws, 1.0))
-    if phase in VERIFY_PHASES and completed is not None:
+    # A not-yet-done Verify card can already carry a verdict (blocked -> inconclusive, changes requested -> reject).
+    verdict_at = next((ms for ms in (completed, _ms(runs[-1].get("ended_at")) if runs else None, created)
+                       if ms is not None), None)
+    if phase in VERIFY_PHASES and verdict_at is not None:
         key = verdict_key(card_verdict(phase, status, runs))
         if key is not None:
-            out.append(Fact("code" if phase == "verify-code" else "behavior", completed, ws, float(key == "pass")))
+            out.append(Fact("code" if phase == "verify-code" else "behavior", verdict_at, ws, float(key == "pass")))
     at = completed if completed is not None else created
     if phase in _PHASE_KEYS and status == "done" and at is not None:
         seconds = phase_active_seconds(task, runs)
@@ -174,8 +180,8 @@ def _index(edges: Sequence[tuple[int, int]], ts_ms: int) -> Optional[int]:
 
 
 def fold_buckets(facts: Iterable[Fact], edges: Sequence[tuple[int, int]]) -> list[dict[str, Any]]:
-    """The bucket series over ``edges``; each bucket's escape denominator is the `kpi` rule's ``verified`` =
-    ``max(Code Check passes, Behavior Check passes)`` of that bucket."""
+    """The bucket series over ``edges``; each bucket's ``escapes.verified`` is the `kpi` rule
+    ``max(Code Check passes, Behavior Check passes)`` of that bucket alone (the tile re-applies it to window sums)."""
     buckets = [_empty_bucket(start, end) for start, end in edges]
     for fact in facts:
         i = _index(edges, fact.ts_ms)
@@ -186,31 +192,44 @@ def fold_buckets(facts: Iterable[Fact], edges: Sequence[tuple[int, int]]) -> lis
     return buckets
 
 
-TileTerm = Callable[[Mapping[str, Any]], int]
-# (key, label, per-bucket numerator, per-bucket denominator); a ``None`` denominator marks a count tile (``1``).
+TileTerm = Callable[[Sequence[Mapping[str, Any]]], int]
+
+
+def _sum(section: str, field: Optional[str] = None) -> TileTerm:
+    """The window total of one additive bucket field (``bucket[section][field]``, or ``bucket[section]``)."""
+    return lambda buckets: sum(b[section] if field is None else b[section][field] for b in buckets)
+
+
+def _verified(buckets: Sequence[Mapping[str, Any]]) -> int:
+    """The `kpi` escape denominator over the whole window: ``max(total Code Check passes, total Behavior Check
+    passes)``, so the tile does not depend on bucket width."""
+    return max(_sum("code_check", "pass")(buckets), _sum("behavior_check", "pass")(buckets))
+
+
+# (key, label, window numerator, window denominator) folded from additive bucket fields; a ``None`` denominator
+# marks a count tile (``1``).
 TILES: tuple[tuple[str, str, TileTerm, Optional[TileTerm]], ...] = (
-    ("code_check_pass_rate", "Code Check pass rate", lambda b: b["code_check"]["pass"],
-     lambda b: b["code_check"]["total"]),
-    ("behavior_check_pass_rate", "Behavior Check pass rate", lambda b: b["behavior_check"]["pass"],
-     lambda b: b["behavior_check"]["total"]),
-    ("escape_rate", "Escape rate", lambda b: b["escapes"]["escaped"], lambda b: b["escapes"]["verified"]),
-    ("avg_retries", "Avg retries per unit", lambda b: b["retries"]["retries"], lambda b: b["retries"]["units"]),
-    ("workstreams_count", "Workstreams started", lambda b: b["workstreams_started"], None),
+    ("code_check_pass_rate", "Code Check pass rate", _sum("code_check", "pass"), _sum("code_check", "total")),
+    ("behavior_check_pass_rate", "Behavior Check pass rate", _sum("behavior_check", "pass"),
+     _sum("behavior_check", "total")),
+    ("escape_rate", "Escape rate", _sum("escapes", "escaped"), _verified),
+    ("avg_retries", "Avg retries per unit", _sum("retries", "retries"), _sum("retries", "units")),
+    ("workstreams_count", "Workstreams started", _sum("workstreams_started"), None),
 )
 
 
 def _ratio(buckets: Sequence[Mapping[str, Any]], num: TileTerm,
            den: Optional[TileTerm]) -> tuple[int, int, Optional[float]]:
-    """``(numerator, denominator, numerator / denominator or None when it is 0)`` summed over ``buckets``."""
-    numerator = sum(num(b) for b in buckets)
-    denominator = 1 if den is None else sum(den(b) for b in buckets)
+    """``(numerator, denominator, numerator / denominator or None when it is 0)`` over ``buckets``."""
+    numerator = num(buckets)
+    denominator = 1 if den is None else den(buckets)
     return numerator, denominator, (numerator / denominator if denominator else None)
 
 
 def fold_tiles(buckets: Sequence[Mapping[str, Any]],
                previous: Optional[Sequence[Mapping[str, Any]]]) -> list[dict[str, Any]]:
-    """Every tile from ``buckets`` alone: ``value = sum(numerators) / sum(denominators)`` (``None`` when the
-    denominator is 0), ``previous`` the same over the preceding window's buckets (``None`` without one) and
+    """Every tile from ``buckets`` alone: ``value = numerator / denominator`` over the window totals (``None`` when
+    the denominator is 0), ``previous`` the same over the preceding window's buckets (``None`` without one) and
     ``delta = value - previous``."""
     tiles = []
     for key, label, num, den in TILES:
@@ -250,17 +269,25 @@ def project(facts: Sequence[Fact], *, range_key: str, repo: Optional[str], now_m
 # --- thin shell -----------------------------------------------------------------------------------------------
 
 
-def _workstream_repos(tasks: Sequence[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]],
-                      repos: Mapping[str, Any]) -> dict[str, Optional[str]]:
-    """``{workstream: owner/repo or None}`` via `metrics.cards.resolve_workstream_repo` (newest card first)."""
+def _cards_by_workstream(tasks: Sequence[dict[str, Any]],
+                         runs_by_task: Mapping[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    """``{workstream: cards newest first, each with its ``pr`` / ``local_target``}``."""
     by_ws: dict[str, list[dict[str, Any]]] = {}
     for task in reversed(tasks):
         ws = _workstream(task)
         if ws is not None:
             pr, local = card_targets(task, runs_by_task.get(task["id"], []))
             by_ws.setdefault(ws, []).append({**task, "pr": pr, "local_target": local})
-    newest = trail.workstream_repos_from_trail(sorted(by_ws), fail_closed=True)
-    return {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
+    return by_ws
+
+
+def _trail_repos(workstreams: Iterable[str]) -> dict[str, str]:
+    """Each workstream's newest ``start_workstream`` repo slug, read strictly: an absent `trail.db` (or one without a
+    ``decisions`` table) is ``{}``, any read error on an existing one propagates."""
+    with open_trail() as conn:
+        if conn is None or not has_table(conn, "decisions"):
+            return {}
+        return workstream_repos_on_conn(conn, workstreams, fail_closed=True)
 
 
 def _read_snapshot() -> tuple[list[Fact], dict[str, Optional[str]], dict[str, Any]]:
@@ -277,7 +304,13 @@ def _read_snapshot() -> tuple[list[Fact], dict[str, Optional[str]], dict[str, An
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     if not isinstance(repos, dict):
         raise StoreUnavailableError(STORE_UNAVAILABLE)
-    return card_facts(tasks, runs), _workstream_repos(tasks, runs, repos), repos
+    by_ws = _cards_by_workstream(tasks, runs)
+    try:
+        newest = _trail_repos(sorted(by_ws))
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    workstream_repos = {ws: resolve_workstream_repo(ws, cards, newest.get(ws), repos) for ws, cards in by_ws.items()}
+    return card_facts(tasks, runs), workstream_repos, repos
 
 
 def load_snapshot() -> tuple[list[Fact], dict[str, Optional[str]], dict[str, Any]]:
