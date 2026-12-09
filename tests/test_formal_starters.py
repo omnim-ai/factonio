@@ -54,7 +54,19 @@ def _toolchain(*argv: str) -> bool:
 
 HAS_NODE = _toolchain("node", "--version")
 HAS_GO = _toolchain("go", "version")
-HAS_RUSTC = _toolchain("rustc", "--version")
+
+
+def _rust_bin() -> str:
+    """The resolved toolchain's bin dir: a rustup shim needs HOME, which isolated_hermes_home() swaps out."""
+    if not _toolchain("rustc", "--version"):
+        return ""
+    proc = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, timeout=60, check=False)
+    bin_dir = Path(proc.stdout.strip()) / "bin"
+    return str(bin_dir) if proc.returncode == 0 and (bin_dir / "rustc").is_file() else ""
+
+
+RUST_BIN = _rust_bin()
+HAS_RUSTC = bool(RUST_BIN)
 HAS_NPX = shutil.which("npx") is not None
 AVAILABLE = {"python": True, "js_ts": HAS_NODE, "go": HAS_GO, "rust": HAS_RUSTC}
 
@@ -408,7 +420,8 @@ class TestNativeEmitters(unittest.TestCase):
 
     def _run(self, argv: list[str], cwd: Path, **env: str) -> subprocess.CompletedProcess[str]:
         proc = subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, timeout=300, check=False,
-                              env={**os.environ, "GOFLAGS": "", **env})
+                              env={**os.environ, "PATH": os.pathsep.join(filter(None, (RUST_BIN, os.environ.get("PATH", "")))),
+                                   "GOFLAGS": "", **env})
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return proc
 

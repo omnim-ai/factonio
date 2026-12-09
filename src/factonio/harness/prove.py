@@ -1052,7 +1052,7 @@ def _starter_blockers(root: Path, files: list[dict[str, str]]) -> tuple[list[str
 
 def _write_new(path: Path, content: str, created_files: list[Path]) -> None:
     """Create ``path`` exclusively (a path that appeared since the check is never clobbered) and record it."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     created_files.append(path)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(content)
