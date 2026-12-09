@@ -55,6 +55,13 @@ describe("GATES.arch", () => {
   });
 });
 
+describe("GATES.test", () => {
+  test("stages the committed baseline as a required input for the canonical-baseline test", () => {
+    expect(GATES["test"]?.inputs).toContain(".factonio/frontend_mirror_baseline.json");
+    expect(GATES["test"]?.optionalInputs).toBeUndefined();
+  });
+});
+
 describe("copyInputs", () => {
   const withDirs = (body: (root: string, stage: string) => void): void => {
     const root = mkdtempSync(join(tmpdir(), "desktop-gate-copy-root-"));

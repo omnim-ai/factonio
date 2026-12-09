@@ -59,7 +59,8 @@ export const GATES: Readonly<Record<string, Gate>> = {
   },
   test: {
     commands: [{ bin: "bun", args: ["test", "src/desktop/pure", "src/desktop/test", "tools/desktop"] }],
-    inputs: ["package.json", "tsconfig.json", "src/desktop", "tools/desktop"],
+    // The baseline is required here: desktop-mirror-check.test.ts asserts the committed file is canonical.
+    inputs: ["package.json", "tsconfig.json", "src/desktop", "tools/desktop", ".factonio/frontend_mirror_baseline.json"],
   },
   health: {
     commands: [{
