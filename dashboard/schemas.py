@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, mod
 __all__ = [
     "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "ActionV2", "V2ErrorDetail", "V2Error",
     "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyResponse", "ChangeEvent", "EventsResponse",
+    "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse", "VerifyPanelMemberV2",
+    "VerifyPanelV2", "WatchdogPolicyV2", "DoctorCheckV2", "DoctorSummaryV2", "PolicyResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -238,3 +240,184 @@ class EventsResponse(BaseModel):
         if self.reset and self.events:
             raise ValueError("a reset response carries no events")
         return self
+
+
+# --- /v2 repositories and policy ---------------------------------------------------------------------------------
+
+PolicySource = Literal["repo", "global", "default", "invalid"]
+
+
+class PolicyFieldV2(BaseModel):
+    """One inheritable setting: the stored ``value`` at this level, the ``inherited`` one, the ``effective`` one and
+    where it comes from (precedence repo > global > default; ``invalid`` fails closed, ``ask`` for approval policies)."""
+
+    model_config = _WIRE
+
+    value: str | int | None
+    inherited: str | int | None
+    effective: str | int | None
+    source: PolicySource
+
+
+class ModelFieldV2(BaseModel):
+    """One phase model: ``{value, inherited, effective, source}`` plus its vendor family and short model id."""
+
+    model_config = _WIRE
+
+    value: Optional[str]
+    inherited: Optional[str]
+    effective: Optional[str]
+    source: PolicySource
+    vendor: Optional[str]
+    model_short: Optional[str]
+
+
+class PolicyDefaultsV2(BaseModel):
+    """Every inheritable repository setting at the global level."""
+
+    model_config = _WIRE
+
+    merge_policy: PolicyFieldV2
+    merge_method: PolicyFieldV2
+    publish_policy: PolicyFieldV2
+    max_retries: PolicyFieldV2
+    gate_verify_on_ci: PolicyFieldV2
+    overlap_rebase_policy: PolicyFieldV2
+    default_rigor: PolicyFieldV2
+    design_provider: PolicyFieldV2
+    design_approval: PolicyFieldV2
+
+    @model_validator(mode="after")
+    def _never_auto_by_fallback(self) -> "PolicyDefaultsV2":
+        _check_ask_fallback(self)
+        return self
+
+
+def _check_ask_fallback(policy: Any) -> None:
+    for name in ("merge_policy", "publish_policy", "design_approval"):
+        field = getattr(policy, name)
+        if field.effective not in ("ask", "auto") or (field.source == "invalid" and field.effective != "ask"):
+            raise ValueError(f"{name} must resolve to ask or auto, and to ask when invalid")
+
+
+class RepoHarnessV2(BaseModel):
+    """`GET /v2/repos/{slug}/harness`: the live `.factonio/` command digest vs the owner-approved one (read-only)."""
+
+    model_config = _WIRE
+
+    present: bool
+    approved: bool
+    reason: Optional[str]
+    live_digest: Optional[str]
+    approved_digest: Optional[str]
+    approved_at: Optional[str]
+    approved_by: Optional[str]
+    commands: list[str]
+    added_commands: list[str]
+    removed_commands: list[str]
+    actions: list[ActionV2]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "RepoHarnessV2":
+        if self.approved and (self.reason is not None or self.live_digest is None
+                              or self.live_digest != self.approved_digest):
+            raise ValueError("an approved harness has no reason and its live digest equals the approved digest")
+        if not self.approved and not self.reason:
+            raise ValueError("an unapproved harness carries its reason")
+        return self
+
+
+class RepoV2(BaseModel):
+    """`GET /v2/repos/{slug}`: one registered repository (never its checkout path)."""
+
+    model_config = _WIRE
+
+    slug: str
+    repo: Optional[str]
+    forge: Optional[str]
+    host: Optional[str]
+    url: Optional[str]
+    default_branch: Optional[str]
+    has_required_checks: bool
+    merge_policy: PolicyFieldV2
+    merge_method: PolicyFieldV2
+    publish_policy: PolicyFieldV2
+    max_retries: PolicyFieldV2
+    gate_verify_on_ci: PolicyFieldV2
+    overlap_rebase_policy: PolicyFieldV2
+    default_rigor: PolicyFieldV2
+    design_provider: PolicyFieldV2
+    design_approval: PolicyFieldV2
+    models: dict[str, ModelFieldV2]
+    harness: RepoHarnessV2
+
+    @model_validator(mode="after")
+    def _never_auto_by_fallback(self) -> "RepoV2":
+        _check_ask_fallback(self)
+        return self
+
+
+class ReposResponse(BaseModel):
+    """`GET /v2/repos`: every registered repository plus the global defaults they inherit."""
+
+    model_config = _WIRE
+
+    repos: list[RepoV2]
+    defaults: PolicyDefaultsV2
+
+
+class VerifyPanelMemberV2(BaseModel):
+    model_config = _WIRE
+
+    label: str
+    vendor: Optional[str]
+    model_short: Optional[str]
+
+
+class VerifyPanelV2(BaseModel):
+    model_config = _WIRE
+
+    source: PolicySource
+    valid: bool
+    warning: Optional[str]
+    advisories: list[str]
+    members: list[VerifyPanelMemberV2]
+
+
+class WatchdogPolicyV2(BaseModel):
+    model_config = _WIRE
+
+    interval_minutes: int
+    stale_heartbeat_minutes: int
+    initial_progress_minutes: int
+
+
+class DoctorCheckV2(BaseModel):
+    model_config = _WIRE
+
+    name: str
+    ok: bool
+
+
+class DoctorSummaryV2(BaseModel):
+    """Path-free Doctor summary: no ``detail`` text."""
+
+    model_config = _WIRE
+
+    ok: bool
+    failing: list[str]
+    warnings_count: int
+    checks: list[DoctorCheckV2]
+
+
+class PolicyResponse(BaseModel):
+    """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog and Doctor."""
+
+    model_config = _WIRE
+
+    defaults: PolicyDefaultsV2
+    phase_models: dict[str, ModelFieldV2]
+    verify_panel: VerifyPanelV2
+    precedence: list[str]
+    watchdog: WatchdogPolicyV2
+    doctor: DoctorSummaryV2

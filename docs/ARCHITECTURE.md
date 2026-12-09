@@ -149,6 +149,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   key of `events.py` (`GET /v2/events`, ETag / `304` / long-poll) and of the bounded in-process `memo.py`.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
+- `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`: pure Repository > global > default inheritance with an explicit
+  `source` per setting (approval policies fail closed to `ask`), harness trust from direct `.factonio/` and approval
+  store reads, and a Doctor summary that spawns nothing; a corrupt `config.yaml` / `repos.json` is a `503`.
 - `/v2` GETs never write, spawn or start a background refresh / drain: `TestV2ReadModelsHaveNoSideEffects` in
   [tests/test_architecture_invariants.py](../tests/test_architecture_invariants.py) enforces it on the AST.
 

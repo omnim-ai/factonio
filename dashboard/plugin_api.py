@@ -120,6 +120,7 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
+_projection_repos = importlib.import_module(f"{_PKG_NAME}.projections.repos")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
 _registries = importlib.import_module(f"{_PKG_NAME}.foundation.registries")
@@ -275,6 +276,8 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "workstream_report": ("GET", "/workstreams/{workstream}/report"),
     "v2_events": ("GET", "/v2/events"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
+    "v2_policy": ("GET", "/v2/policy"),
+    "v2_repos": ("GET", "/v2/repos"),
 }
 
 
@@ -1481,3 +1484,47 @@ def v2_events(request: Request):
         return Response(status_code=304, headers=headers)
     body = _v2_public(_schemas.EventsResponse, {"cursor": cursor, "reset": reset, "events": events})
     return JSONResponse(body, headers=headers)
+
+
+def _v2_store(load: Callable[[], Any]) -> Any:
+    """``load()``, or a ``503 store_unavailable`` (path-free) when a store it reads is unreadable or corrupt."""
+    try:
+        return load()
+    except _projection_watermark.StoreUnavailableError as exc:
+        raise _v2_error(503, "store_unavailable", str(exc)) from None
+
+
+@router.get("/v2/repos")
+def v2_repos(request: Request):
+    """Registered repositories (policy fields with their inheritance source, phase models, harness trust) plus the
+    global defaults; ``503`` when `config.yaml` or `repos.json` is corrupt (never an empty registry)."""
+    _v2_query(request, ())
+    return _v2_public(_schemas.ReposResponse, _v2_store(_projection_repos.load_repos))
+
+
+def _v2_repo(request: Request, slug: str) -> dict[str, Any]:
+    _v2_query(request, ())
+    repo = _projection_repos.find_repo(_v2_store(_projection_repos.load_repos), slug)
+    if repo is None:
+        raise _v2_error(404, "not_found", "Repository is not registered.")
+    return repo
+
+
+@router.get("/v2/repos/{slug}")
+def v2_repo(slug: str, request: Request):
+    """One registered repository (same shape as a `GET /v2/repos` item); ``404`` when not registered."""
+    return _v2_public(_schemas.RepoV2, _v2_repo(request, slug))
+
+
+@router.get("/v2/repos/{slug}/harness")
+def v2_repo_harness(slug: str, request: Request):
+    """Read-only harness trust of one repository: live vs approved digest, command diff, approve / revoke actions."""
+    return _v2_public(_schemas.RepoHarnessV2, _v2_repo(request, slug)["harness"])
+
+
+@router.get("/v2/policy")
+def v2_policy(request: Request):
+    """Global defaults, phase models, Verification Panel, precedence, watchdog and a spawn-free Doctor summary
+    (memoized 60 s); ``503`` when `config.yaml` or `repos.json` is corrupt."""
+    _v2_query(request, ())
+    return _v2_public(_schemas.PolicyResponse, _v2_store(lambda: _projection_repos.load_policy(_PLUGIN_ROOT)))

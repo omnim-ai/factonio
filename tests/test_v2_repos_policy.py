@@ -1,0 +1,549 @@
+"""`/v2` repositories, harness trust and effective policy: repo > global > default inheritance with an explicit
+``source`` (parity with the `config` resolvers), harness snapshot and actions, the 60 s spawn-free Doctor summary,
+fail-closed `503` / `404` / `422`, and path-free, barrier-scrubbed, write-free responses."""
+
+from __future__ import annotations
+
+import contextlib
+import itertools
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Any, Callable, Iterator
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests.test_harness_approval import _harness_repo, _register
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.config import config  # noqa: E402
+from factonio.projections import memo  # noqa: E402
+from factonio.projections import repos as proj  # noqa: E402
+
+API = "/api/plugins/factonio"
+SLUG = "acme-svc"
+ABSENT = object()
+
+
+def _client() -> Any:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from dashboard import plugin_api
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix=API)
+    return TestClient(app)
+
+
+def _write_settings(home: Path, settings: dict[str, Any]) -> None:
+    doc = {"plugins": {"entries": {"factonio": {"settings": settings}}}}
+    (home / "config.yaml").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def _write_registry(entries: dict[str, Any]) -> None:
+    path = config.repos_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entries), encoding="utf-8")
+
+
+def _registry() -> dict[str, Any]:
+    return json.loads(config.repos_store_path().read_text(encoding="utf-8"))
+
+
+def _patch_entry(**fields: Any) -> None:
+    entries = _registry()
+    entries[SLUG].update(fields)
+    _write_registry(entries)
+
+
+@contextlib.contextmanager
+def _home(*, harness: bool = True) -> Iterator[tuple[Path, Any, Path]]:
+    """An isolated home with `acme/svc` registered at a checkout whose harness drops markers (never run here)."""
+    with isolated_hermes_home() as home:
+        memo.clear()
+        proj.clear_doctor_memo()
+        repo = _harness_repo(home, home / "marks") if harness else home / "svc"
+        if not harness:
+            repo.mkdir()
+        _register(repo)
+        yield home, _client(), repo
+    memo.clear()
+    proj.clear_doctor_memo()
+
+
+def _snapshot(home: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*"))
+            if p.is_file() and ".git" not in p.relative_to(home).parts}
+
+
+# --- pure inheritance: parity with the `config` resolvers ---------------------------------------------------------
+
+VALUES = (ABSENT, "ask", "auto", " AUTO ", "squash", "rebase", "always", "never", "strict", "conflicts_only",
+          "standard", "high", "inherit", "hermes", "claude-design", "off", "", "bogus", None, 0, 3, True)
+
+
+def _config_effective(name: str, entry: dict[str, Any]) -> Any:
+    resolvers: dict[str, Callable[[], Any]] = {
+        "merge_policy": lambda: config.resolve_merge_policy(repo=entry),
+        "merge_method": lambda: config.resolve_merge_method(repo=entry),
+        "publish_policy": lambda: config.resolve_publish_policy(repo=entry),
+        "max_retries": lambda: config.resolve_repo_max_retries(entry),
+        "gate_verify_on_ci": lambda: config.resolve_gate_verify_on_ci(repo=entry),
+        "overlap_rebase_policy": lambda: config.resolve_overlap_rebase_policy(repo=entry),
+        "default_rigor": lambda: config.resolve_rigor(repo_slug="acme"),
+        "design_provider": lambda: config.resolve_design_provider(repo_slug="acme")["effective"],
+        "design_approval": lambda: config.resolve_design_provider(repo_slug="acme")["approval"],
+    }
+    try:
+        return resolvers[name]()
+    except ValueError:
+        return ABSENT
+
+
+class TestPolicyInheritance(unittest.TestCase):
+    def test_effective_value_matches_the_config_resolvers_for_every_level_combination(self):
+        with isolated_hermes_home() as home:
+            for spec in proj.POLICY_SPECS:
+                for repo_raw, global_raw in itertools.product(VALUES, VALUES):
+                    entry = {"repo": "acme/svc", **({spec.repo_keys[0]: repo_raw} if repo_raw is not ABSENT else {})}
+                    settings = {spec.global_keys[0]: global_raw} if global_raw is not ABSENT else {}
+                    _write_settings(home, settings)
+                    _write_registry({"acme": entry})
+                    field = proj.resolve_policy(spec, entry, settings)
+                    expected = _config_effective(spec.name, entry)
+                    with self.subTest(field=spec.name, repo=repo_raw, glob=global_raw):
+                        if expected is ABSENT:  # the config resolver refuses: invalid, fail closed
+                            self.assertEqual((field["source"], field["effective"]), ("invalid", spec.when_invalid))
+                        else:
+                            self.assertEqual(field["effective"], expected)
+                        if field["source"] == "invalid":
+                            self.assertEqual(field["effective"], spec.when_invalid)
+
+    def test_source_names_the_level_that_decided(self):
+        spec = dict(zip(proj.POLICY_FIELDS, proj.POLICY_SPECS, strict=True))["merge_method"]
+        cases = [
+            ({"merge_method": "rebase"}, {"default_merge_method": "merge"}, ("rebase", "merge", "rebase", "repo")),
+            ({}, {"default_merge_method": "merge"}, (None, "merge", "merge", "global")),
+            ({}, {}, (None, "squash", "squash", "default")),
+            ({"merge_method": "zip"}, {}, ("zip", "squash", None, "invalid")),
+            ({}, {"default_merge_method": "zip"}, (None, None, None, "invalid")),
+            ({"merge_method": None}, {}, (None, "squash", None, "invalid")),
+        ]
+        for entry, settings, expected in cases:
+            with self.subTest(entry=entry, settings=settings):
+                field = proj.resolve_policy(spec, entry, settings)
+                self.assertEqual((field["value"], field["inherited"], field["effective"], field["source"]), expected)
+
+    def test_legacy_design_provider_auto_resolves_to_hermes(self):
+        spec = proj.POLICY_SPECS[proj.POLICY_FIELDS.index("design_provider")]
+        glob = proj.resolve_global(spec, {"design_provider": "auto"})
+        self.assertEqual((glob["value"], glob["effective"], glob["source"]), ("auto", "hermes", "global"))
+        repo = proj.resolve_policy(spec, {}, {"design_provider": "auto"})
+        self.assertEqual((repo["inherited"], repo["effective"], repo["source"]), ("hermes", "hermes", "global"))
+        own = proj.resolve_policy(spec, {"design_provider": "Auto"}, {})
+        self.assertEqual((own["value"], own["effective"], own["source"]), ("Auto", "hermes", "repo"))
+
+    def test_approval_policies_never_resolve_to_auto_by_fallback(self):
+        for name in ("merge_policy", "publish_policy", "design_approval"):
+            spec = proj.POLICY_SPECS[proj.POLICY_FIELDS.index(name)]
+            key, gkey = spec.repo_keys[0], spec.global_keys[0]
+            for bad in (None, "", "bogus", 1, True, ["auto"], {"auto": True}):
+                with self.subTest(name=name, bad=bad):
+                    # A falsy design_approval inherits (`config.resolve_design_provider`); every other bad value is invalid.
+                    over_auto = [] if name == "design_approval" and not bad else [({key: bad}, {gkey: "auto"})]
+                    for entry, settings in (*over_auto, ({}, {gkey: bad}), ({key: bad}, {})):
+                        field = proj.resolve_policy(spec, entry, settings)
+                        self.assertEqual(field["effective"], "ask", (entry, settings, field))
+            self.assertEqual(proj.resolve_policy(spec, {}, {})["effective"], "ask")
+        publish = proj.POLICY_SPECS[proj.POLICY_FIELDS.index("publish_policy")]
+        local = proj.resolve_policy(publish, {"repo": "local/svc", "publish_policy": "auto"}, {})
+        self.assertEqual((local["effective"], local["source"]), ("ask", "repo"))
+
+    def test_inherit_tokens_and_legacy_keys_inherit_like_the_resolvers(self):
+        specs = dict(zip(proj.POLICY_FIELDS, proj.POLICY_SPECS, strict=True))
+        rigor = proj.resolve_policy(specs["default_rigor"], {"default_rigor": "inherit"}, {"default_rigor": "high"})
+        self.assertEqual((rigor["value"], rigor["effective"], rigor["source"]), ("inherit", "high", "global"))
+        retries = proj.resolve_policy(specs["max_retries"], {"max_fix_rounds": 5}, {"default_max_fix_rounds": 2})
+        self.assertEqual((retries["value"], retries["inherited"], retries["effective"]), (5, 2, 5))
+        shadowed = proj.resolve_policy(specs["max_retries"], {"max_retries": 0, "max_fix_rounds": 5}, {})
+        self.assertEqual((shadowed["value"], shadowed["effective"], shadowed["source"]), (0, None, "invalid"))
+        odd = proj.resolve_policy(specs["max_retries"], {"max_retries": [1]}, {})
+        self.assertEqual((odd["value"], odd["source"]), (None, "invalid"))
+        with self.assertRaises(ValueError):
+            proj.policy_field("x", "x", "x", "elsewhere")
+
+    def test_ask_fallback_is_a_schema_invariant(self):
+        from pydantic import ValidationError
+
+        from dashboard import plugin_api
+
+        defaults = proj.resolve_defaults({})
+        plugin_api._schemas.PolicyDefaultsV2.model_validate(defaults)
+        for name, field in (("merge_policy", {"value": "x", "inherited": "ask", "effective": "auto", "source": "invalid"}),
+                            ("design_approval", {**defaults["design_approval"], "effective": None})):
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                plugin_api._schemas.PolicyDefaultsV2.model_validate({**defaults, name: field})
+
+
+class TestPureViews(unittest.TestCase):
+    def test_model_fields_carry_source_vendor_and_short_id(self):
+        repo = {"source": "repo:acme.models.build", "provider": "openrouter", "model": "openai/gpt-5"}
+        field = proj.model_field(repo, "anthropic/claude-opus", "repo")
+        self.assertEqual(field, {"value": "openai/gpt-5", "inherited": "anthropic/claude-opus",
+                                 "effective": "openai/gpt-5", "source": "repo", "vendor": "openai",
+                                 "model_short": "gpt-5"})
+        aux_info = {"source": "auxiliary.factonio_verify", "provider": "google", "model": "gemini-2.5"}
+        aux = proj.model_field(aux_info, "", "global")
+        self.assertEqual((aux["source"], aux["value"], aux["inherited"], aux["vendor"]),
+                         ("global", "gemini-2.5", None, "google"))
+        inherited = proj.repo_models({"verify": aux_info}, {"verify": aux_info})["verify"]
+        self.assertEqual((inherited["value"], inherited["inherited"], inherited["effective"], inherited["source"]),
+                         (None, "gemini-2.5", "gemini-2.5", "global"))
+        off = proj.model_field({"source": "off", "provider": None, "model": None}, None, "repo")
+        self.assertEqual(off, {"value": None, "inherited": None, "effective": None, "source": "default",
+                               "vendor": None, "model_short": None})
+        models = proj.phase_models({"summary": {"source": "off"}, "build": {"source": "profile:factonio",
+                                                                           "model": "m"}}, "m")
+        self.assertEqual((models["summary"]["inherited"], models["build"]["inherited"]), (None, "m"))
+
+    def test_watchdog_minutes_are_integers_with_documented_defaults(self):
+        self.assertEqual(proj.watchdog_view({}), {"interval_minutes": 5, "stale_heartbeat_minutes": 20,
+                                                  "initial_progress_minutes": 10})
+        self.assertEqual(proj.watchdog_view({"watchdog_interval_minutes": "7", "stale_heartbeat_minutes": 30.9,
+                                             "initial_progress_minutes": 0}),
+                         {"interval_minutes": 7, "stale_heartbeat_minutes": 30, "initial_progress_minutes": 0})
+        self.assertEqual(proj.watchdog_view({"watchdog_interval_minutes": True, "stale_heartbeat_minutes": -3,
+                                             "initial_progress_minutes": "x"}),
+                         {"interval_minutes": 5, "stale_heartbeat_minutes": 20, "initial_progress_minutes": 10})
+        self.assertEqual(proj.watchdog_view({"initial_progress_minutes": -4})["initial_progress_minutes"], 0)
+        self.assertEqual(proj.watchdog_view({"watchdog_interval_minutes": float("inf")})["interval_minutes"], 5)
+
+    def test_doctor_view_drops_detail_text(self):
+        report = {"ok": True, "warnings": ["w /home/u/x"], "plugin_dir": "/home/u/p",
+                  "checks": [{"name": "git", "ok": True, "detail": "/usr/bin/git"},
+                             {"name": "worker_profile", "ok": False, "detail": "/home/u/.hermes/profiles"}, "junk"]}
+        self.assertEqual(proj.doctor_view(report), {
+            "ok": False, "failing": ["worker_profile"], "warnings_count": 1,
+            "checks": [{"name": "git", "ok": True}, {"name": "worker_profile", "ok": False}]})
+
+    def test_host_paths_are_redacted_from_display_text(self):
+        aliases = ("/srv/checkout/", "/data/h")
+        self.assertEqual(proj.redact_host_paths("make -C /srv/checkout/app --cache=/data/h/c ~/x /usr/bin/true ok",
+                                                aliases),
+                         "make -C <path>/app --cache=<path>/c <path> <path> ok")
+        self.assertEqual(proj.redact_host_paths('run "/home/u/a" x=/tmp/b .hermes/y'), "run <path> <path> <path>")
+        self.assertEqual(proj.redact_host_paths("a file:///home/u/x u=FILE:/etc/p git+ssh:///Users/u/r file:~/r "
+                                                "https://example.com/home/page file: s3://b/home/k"),
+                         "a <path> <path> <path> <path> https://example.com/home/page file: s3://b/home/k")
+        self.assertEqual(proj.public_tree({"a": ["/home/u", 3, {"b": "file:///srv/x"}], "actions": [{"e": "/v2/x"}]},
+                                          ()),
+                         {"a": ["<path>", 3, {"b": "<path>"}], "actions": [{"e": "/v2/x"}]})
+        self.assertEqual(proj.command_text(["pytest", "-k", "a b"]), "pytest -k 'a b'")
+        self.assertEqual(proj.command_text({"runtime": {"runner": "host"}}), '{"runtime":{"runner":"host"}}')
+
+    def test_harness_view_states(self):
+        missing = proj.harness_view(SLUG, proj.HarnessFacts(checkout=False), worker=False)
+        self.assertEqual((missing["present"], missing["approved"], missing["live_digest"], missing["actions"]),
+                         (False, False, None, []))
+        self.assertIn("checkout is missing", missing["reason"])
+        unreadable = proj.harness_view(SLUG, proj.HarnessFacts(checkout=True, unreadable=True), worker=False)
+        self.assertEqual((unreadable["approved"], unreadable["actions"]), (False, []))
+        absent = proj.harness_view(SLUG, proj.HarnessFacts(checkout=True), worker=False)
+        self.assertIn("no .factonio/ harness", absent["reason"])
+        self.assertEqual(proj.harness_actions("a/b", live_digest="f" * 64, approved=False, approved_digest=None,
+                                              worker=False), [])
+
+
+# --- routes ------------------------------------------------------------------------------------------------------
+
+
+class TestReposRoutes(unittest.TestCase):
+    def test_repos_list_detail_and_harness_agree_and_never_serve_paths(self):
+        with _home() as (home, client, repo):
+            listing = client.get(f"{API}/v2/repos")
+            self.assertEqual(listing.status_code, 200, listing.text)
+            body = listing.json()
+            self.assertEqual([r["slug"] for r in body["repos"]], [SLUG])
+            detail = client.get(f"{API}/v2/repos/{SLUG}").json()
+            self.assertEqual(detail, body["repos"][0])
+            self.assertEqual(client.get(f"{API}/v2/repos/{SLUG.upper()}").json(), detail)
+            self.assertEqual(client.get(f"{API}/v2/repos/{SLUG}/harness").json(), detail["harness"])
+            self.assertEqual(set(body["defaults"]), set(proj.POLICY_FIELDS))
+            for name in proj.POLICY_FIELDS:
+                self.assertEqual(set(detail[name]), {"value", "inherited", "effective", "source"})
+            self.assertEqual(set(detail["models"]), set(config.PHASES))
+            text = json.dumps(body)
+            for leak in (str(home), str(repo), os.path.realpath(repo), "/home/", "~/", '"path"', "repo_path",
+                         "approval_key", "workspace_path", "report_path"):
+                self.assertNotIn(leak, text)
+
+    def test_policy_overrides_flow_into_effective_and_inherited(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"default_merge_method": "rebase", "default_max_retries": 5,
+                                   "default_merge_policy": "auto"})
+            _patch_entry(merge_method="merge", publish_policy="bogus", models={"build": "openai/gpt-5"})
+            repo = client.get(f"{API}/v2/repos/{SLUG}").json()
+            self.assertEqual(repo["merge_method"], {"value": "merge", "inherited": "rebase", "effective": "merge",
+                                                    "source": "repo"})
+            self.assertEqual(repo["publish_policy"], {"value": "bogus", "inherited": "ask", "effective": "ask",
+                                                      "source": "invalid"})
+            self.assertEqual(repo["merge_policy"]["source"], "repo")  # `add_repo` stores merge_policy explicitly
+            build = repo["models"]["build"]
+            self.assertEqual((build["source"], build["value"], build["vendor"], build["model_short"]),
+                             ("repo", "openai/gpt-5", "openai", "gpt-5"))
+            defaults = client.get(f"{API}/v2/repos").json()["defaults"]
+            self.assertEqual(defaults["max_retries"], {"value": 5, "inherited": 3, "effective": 5, "source": "global"})
+            self.assertEqual(defaults["merge_policy"]["effective"], "auto")
+
+    def test_harness_snapshot_actions_and_command_diff(self):
+        with _home() as (home, client, repo):
+            harness = client.get(f"{API}/v2/repos/{SLUG}/harness").json()
+            self.assertEqual((harness["present"], harness["approved"], harness["approved_digest"]), (True, False, None))
+            self.assertEqual(harness["added_commands"], harness["commands"])
+            self.assertTrue(harness["commands"] and all("<path>" in c for c in harness["commands"] if "touch" in c))
+            [approve] = harness["actions"]
+            self.assertEqual((approve["kind"], approve["enabled"], approve["pins"]),
+                             ("approve_harness", True, {"expected_digest": harness["live_digest"]}))
+            res = client.post(API + approve["endpoint"], json={**approve["pins"], "confirmed": True})
+            self.assertEqual(res.status_code, 200, res.text)
+
+            approved = client.get(f"{API}/v2/repos/{SLUG}/harness").json()
+            self.assertEqual((approved["approved"], approved["reason"], approved["approved_by"]), (True, None, "human"))
+            self.assertEqual((approved["approved_digest"], approved["added_commands"], approved["removed_commands"]),
+                             (harness["live_digest"], [], []))
+            self.assertEqual([a["kind"] for a in approved["actions"]], ["revoke_harness"])
+
+            manifest_path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["hooks"][0]["command"] = "make arch-v2"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            drifted = client.get(f"{API}/v2/repos/{SLUG}/harness").json()
+            self.assertFalse(drifted["approved"])
+            self.assertIn("changed since the owner approved", drifted["reason"])
+            self.assertEqual(drifted["added_commands"], ["make arch-v2"])
+            self.assertEqual(len(drifted["removed_commands"]), 1)
+            self.assertIn("touch <path>", drifted["removed_commands"][0])
+            self.assertEqual([a["kind"] for a in drifted["actions"]], ["approve_harness", "revoke_harness"])
+            self.assertEqual(client.get(f"{API}/v2/repos").json()["repos"][0]["harness"], drifted)
+
+    def test_harness_actions_are_disabled_in_a_worker_context(self):
+        with _home() as (_, client, _), mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_x"}):
+            [approve] = client.get(f"{API}/v2/repos/{SLUG}/harness").json()["actions"]
+            self.assertFalse(approve["enabled"])
+            self.assertIn("owner-only", approve["disabled_reason"])
+
+    def test_missing_checkout_and_absent_harness(self):
+        with _home(harness=False) as (_, client, repo):
+            absent = client.get(f"{API}/v2/repos/{SLUG}/harness").json()
+            self.assertEqual((absent["present"], absent["approved"], absent["live_digest"], absent["actions"]),
+                             (False, False, None, []))
+            repo.rmdir()
+            missing = client.get(f"{API}/v2/repos/{SLUG}/harness").json()
+            self.assertIn("checkout is missing", missing["reason"])
+
+    def test_unknown_slug_is_404_and_unknown_query_is_422(self):
+        with _home() as (_, client, _):
+            for path in ("/v2/repos/nope", "/v2/repos/nope/harness", "/v2/repos/acme..svc"):
+                res = client.get(API + path)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (404, "not_found"), path)
+            for path in ("/v2/repos?x=1", f"/v2/repos/{SLUG}?q=1", "/v2/policy?scope=global"):
+                res = client.get(API + path)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"), path)
+            self.assertEqual(client.get(f"{API}/v2/repos?profile=x").status_code, 200)
+
+    def test_corrupt_registry_or_config_is_503_never_an_empty_200(self):
+        for corrupt in ("registry", "config", "registry-array", "record"):
+            with self.subTest(corrupt=corrupt), _home() as (home, client, _):
+                if corrupt == "config":
+                    (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
+                elif corrupt == "record":  # one non-mapping record is never silently dropped
+                    _write_registry({**_registry(), "zz-svc": ["corrupt-record"]})
+                else:
+                    config.repos_store_path().write_text("{not json" if corrupt == "registry" else "[]",
+                                                         encoding="utf-8")
+                for path in ("/v2/repos", f"/v2/repos/{SLUG}", f"/v2/repos/{SLUG}/harness", "/v2/policy"):
+                    res = client.get(API + path)
+                    self.assertEqual(res.status_code, 503, (path, res.text))
+                    self.assertEqual(res.json()["detail"]["code"], "store_unavailable")
+                    self.assertNotIn(str(home), res.text)
+                    self.assertNotIn("/home/", res.text)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_unstatable_store_is_503_but_an_unreadable_pr_gates_dir_is_not_read(self):
+        from factonio.trail.gate_snapshots import gate_snapshots_dir
+
+        with _home() as (home, client, _):
+            gates, profile = gate_snapshots_dir(), home / "profiles" / config.WORKER_PROFILE
+            gates.mkdir(parents=True, exist_ok=True)
+            profile.mkdir(parents=True, exist_ok=True)
+            (profile / "config.yaml").write_text("{}\n", encoding="utf-8")
+            paths = ("/v2/repos", f"/v2/repos/{SLUG}", f"/v2/repos/{SLUG}/harness", "/v2/policy")
+            for locked, status in ((gates, 200), (profile, 503)):
+                os.chmod(locked, 0)
+                try:
+                    for path in paths:
+                        res = client.get(API + path)
+                        self.assertEqual(res.status_code, status, (locked.name, path, res.text))
+                        self.assertNotIn(str(home), res.text)
+                finally:
+                    os.chmod(locked, 0o700)
+            self.assertEqual(res.json()["detail"]["code"], "store_unavailable")
+
+    def test_registry_and_harness_edits_invalidate_the_memo(self):
+        with _home() as (_, client, repo):
+            calls = []
+            real = proj._compute_repos
+            with mock.patch.object(proj, "_compute_repos", side_effect=lambda *a: calls.append(1) or real(*a)):
+                first = client.get(f"{API}/v2/repos").json()
+                self.assertEqual(client.get(f"{API}/v2/repos").json(), first)
+                self.assertEqual(len(calls), 1)
+                _patch_entry(merge_method="rebase")
+                self.assertEqual(client.get(f"{API}/v2/repos").json()["repos"][0]["merge_method"]["effective"],
+                                 "rebase")
+                (repo / ".factonio" / "verify.md").write_text("# changed\n", encoding="utf-8")
+                client.get(f"{API}/v2/repos")
+                self.assertEqual(len(calls), 3)
+
+
+class TestPolicyRoute(unittest.TestCase):
+    def test_policy_shape(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"default_publish_policy": "nope", "watchdog_interval_minutes": 3,
+                                   "verify_panel": ["anthropic/claude-opus", "openai/gpt-5"]})
+            res = client.get(f"{API}/v2/policy")
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            self.assertEqual(set(body), {"defaults", "phase_models", "verify_panel", "precedence", "watchdog",
+                                         "doctor"})
+            self.assertEqual(body["precedence"], ["repo", "global", "default"])
+            self.assertEqual(body["defaults"]["publish_policy"], {"value": "nope", "inherited": "ask",
+                                                                  "effective": "ask", "source": "invalid"})
+            self.assertEqual(body["defaults"], client.get(f"{API}/v2/repos").json()["defaults"])
+            self.assertEqual(body["watchdog"]["interval_minutes"], 3)
+            panel = body["verify_panel"]
+            self.assertEqual((panel["source"], panel["valid"], [m["vendor"] for m in panel["members"]]),
+                             ("global", True, ["anthropic", "openai"]))
+            self.assertEqual(set(body["phase_models"]), set(config.PHASES))
+            doctor = body["doctor"]
+            self.assertEqual(set(doctor), {"ok", "failing", "warnings_count", "checks"})
+            self.assertTrue(all(set(c) == {"name", "ok"} for c in doctor["checks"]))
+            self.assertEqual(doctor["failing"], [c["name"] for c in doctor["checks"] if not c["ok"]])
+            self.assertNotIn(str(home), res.text)
+            self.assertNotIn(str(PLUGIN_ROOT), res.text)
+
+    def test_doctor_summary_is_memoized_for_60_seconds(self):
+        report = {"ok": True, "checks": [{"name": "git", "ok": True, "detail": "/usr/bin/git"}], "warnings": []}
+        clock = [100.0]
+        with mock.patch.object(proj, "run_doctor", return_value=report) as run:
+            proj.clear_doctor_memo()
+            for t in (100.0, 130.0, 159.9):
+                clock[0] = t
+                proj.doctor_summary(PLUGIN_ROOT, now=lambda: clock[0])
+            self.assertEqual(run.call_count, 1)
+            run.assert_called_with(PLUGIN_ROOT, probe_commands=False)
+            clock[0] = 160.0
+            proj.doctor_summary(PLUGIN_ROOT, now=lambda: clock[0])
+            self.assertEqual(run.call_count, 2)
+            proj.clear_doctor_memo()
+        with _home() as (_, client, _), mock.patch.object(proj, "run_doctor", return_value=report) as run:
+            client.get(f"{API}/v2/policy")
+            client.get(f"{API}/v2/policy")
+            self.assertEqual(run.call_count, 1)
+        with mock.patch.object(proj, "run_doctor", side_effect=ValueError("bad design_provider /home/u")):
+            proj.clear_doctor_memo()
+            self.assertEqual(proj.doctor_summary(PLUGIN_ROOT), {
+                "ok": False, "failing": ["doctor"], "warnings_count": 0, "checks": [{"name": "doctor", "ok": False}]})
+            proj.clear_doctor_memo()
+
+    def test_doctor_memo_is_keyed_by_hermes_home_and_plugin_dir(self):
+        report = {"ok": True, "checks": [], "warnings": []}
+        proj.clear_doctor_memo()
+        with mock.patch.object(proj, "run_doctor", return_value=report) as run:
+            for _ in range(2):
+                with isolated_hermes_home():  # a new HERMES_HOME within 60 s, memo not cleared
+                    proj.doctor_summary(PLUGIN_ROOT, now=lambda: 100.0)
+            self.assertEqual(run.call_count, 2)
+            for i in range(proj.DOCTOR_MEMO_MAX + 3):
+                proj.doctor_summary(PLUGIN_ROOT / str(i), now=lambda: 100.0)
+            self.assertEqual(len(proj._DOCTOR), proj.DOCTOR_MEMO_MAX)
+            proj.doctor_summary(PLUGIN_ROOT / str(proj.DOCTOR_MEMO_MAX + 2), now=lambda: 100.0)
+            self.assertEqual(run.call_count, proj.DOCTOR_MEMO_MAX + 5)
+        proj.clear_doctor_memo()
+
+    def test_v2_gets_spawn_nothing_and_write_nothing(self):
+        spawned: list[Any] = []
+
+        def refuse(*args: Any, **kwargs: Any) -> Any:  # recorded: callers such as the Doctor swallow the error
+            spawned.append(args[:1])
+            raise AssertionError(f"spawned {args[:1]}")
+
+        with _home() as (home, client, _):
+            client.get(f"{API}/v2/repos")  # warm any lazily created state before the snapshot
+            before = _snapshot(home)
+            memo.clear()
+            proj.clear_doctor_memo()
+            with mock.patch.object(subprocess, "Popen", side_effect=refuse), \
+                    mock.patch.object(os, "posix_spawn", side_effect=refuse), \
+                    mock.patch.object(os, "fork", side_effect=refuse):
+                for path in ("/v2/repos", f"/v2/repos/{SLUG}", f"/v2/repos/{SLUG}/harness", "/v2/policy"):
+                    self.assertEqual(client.get(API + path).status_code, 200, path)
+            self.assertEqual(spawned, [])
+            self.assertEqual(_snapshot(home), before)
+            self.assertFalse((home / "marks").exists() and any((home / "marks").iterdir()))
+
+    def test_host_paths_in_any_field_are_redacted_on_every_route(self):
+        with _home() as (home, client, repo):
+            manifest_path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["hooks"][0]["command"] = "pytest --rootdir=file:///home/u/r file:~/x"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            store = config.repos_store_path().parent / "harness_approvals.json"
+            store.write_text(json.dumps({"approvals": {f"repo:{SLUG}": {
+                "digest": "0" * 64, "commands": {"hooks": ["make /Users/u/x"]}, "approved_at": "~/when",
+                "actor": "/home/u/actor"}}}), encoding="utf-8")
+            _patch_entry(repo="/home/u/r", host="~/h", default_branch=f"{home}/b", models={"build": "/home/u/m"})
+            doc = {"auxiliary": {"factonio_verify": {"provider": "openrouter", "model": f"file://{home}/aux"}},
+                   "plugins": {"entries": {"factonio": {"settings": {"verify_panel": ["/home/u/panel"]}}}}}
+            (home / "config.yaml").write_text(json.dumps(doc), encoding="utf-8")
+            responses = [client.get(API + p) for p in
+                         ("/v2/repos", f"/v2/repos/{SLUG}", f"/v2/repos/{SLUG}/harness", "/v2/policy")]
+            for res in responses:
+                self.assertEqual(res.status_code, 200, res.text)
+                for leak in (str(home), str(repo), "/home/", "/Users/", "~/", "file:"):
+                    self.assertNotIn(leak, res.text)
+            detail, harness, policy = (r.json() for r in responses[1:])
+            self.assertEqual((detail["repo"], detail["host"], detail["default_branch"]), ("<path>", "<path>", "<path>/b"))
+            self.assertEqual((detail["models"]["build"]["value"], detail["models"]["verify"]["inherited"]),
+                             ("<path>", "<path>"))
+            self.assertEqual(policy["phase_models"]["verify"]["value"], "<path>")
+            self.assertEqual((harness["approved_by"], harness["approved_at"]), ("<path>", "<path>"))
+            self.assertIn("pytest <path> <path>", harness["commands"])
+            self.assertEqual(harness["removed_commands"], ["make <path>"])
+
+    def test_barrier_term_and_host_paths_are_scrubbed_everywhere(self):
+        with _home() as (home, client, repo):
+            manifest_path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["hooks"][0]["command"] = f"pytest {repo}/tests/holdout_cases --cache {home}/x"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            _patch_entry(merge_method=f"{home}/evil", default_rigor="Holdout-ish", url=f"file://{repo}")
+            _write_settings(home, {"default_merge_method": "/home/u/m", "design_provider": "holdout"})
+            texts = [client.get(API + p).text for p in
+                     ("/v2/repos", f"/v2/repos/{SLUG}", f"/v2/repos/{SLUG}/harness", "/v2/policy")]
+            for text in texts:
+                self.assertNotIn("holdout", text.lower())
+                for leak in (str(home), str(repo), "/home/", "file://"):
+                    self.assertNotIn(leak, text)
+            repo_view = json.loads(texts[1])
+            self.assertEqual(repo_view["merge_method"]["source"], "invalid")
+            self.assertEqual(repo_view["url"], None)
+
+
+if __name__ == "__main__":
+    unittest.main()

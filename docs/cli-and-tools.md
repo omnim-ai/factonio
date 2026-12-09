@@ -105,6 +105,10 @@ The Dashboard API is mounted at `/api/plugins/factonio/` (`dashboard/plugin_api.
 | `POST /api/plugins/factonio/arenas/evaluate` | Read-only Arena progress (never spawns a judge) |
 | `GET /api/plugins/factonio/v2/meta/taxonomy` | Additive `/v2` read model (capability `v2_meta_taxonomy`): canonical decision types with their legacy aliases, result tones, categories, stages, Workstream statuses and inbox kinds |
 | `GET /api/plugins/factonio/v2/events` | Additive `/v2` change feed (capability `v2_events`): `{cursor, reset, events[]}` after `?since=<cursor>`, `wait=0..25` long-poll, `ETag` / `If-None-Match` -> `304`; `/v2` errors are `{"detail": {"code", "message"}}` |
+| `GET /api/plugins/factonio/v2/repos` | Additive `/v2` read model (capability `v2_repos`): every registered Repository with each policy setting as `{value, inherited, effective, source}` (`repo`, `global`, `default` or `invalid`), per-phase models and harness trust, plus the global `defaults`; no checkout path; `503` on a corrupt `config.yaml` / `repos.json` |
+| `GET /api/plugins/factonio/v2/repos/{slug}` | One Repository in the `GET /v2/repos` item shape; `404` when not registered |
+| `GET /api/plugins/factonio/v2/repos/{slug}/harness` | Read-only harness trust: live vs approved command digest, command diff, `approve_harness` / `revoke_harness` actions |
+| `GET /api/plugins/factonio/v2/policy` | Additive `/v2` read model (capability `v2_policy`): global defaults, phase models, Verification Panel, precedence, watchdog minutes and a path-free Doctor summary that runs no command (memoized 60 s) |
 
 ### Decision Trail and metrics history
 

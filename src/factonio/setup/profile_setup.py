@@ -302,10 +302,13 @@ def init_factonio_profile(
     }
 
 
-def _cmd_check(name: str, args: list[str]) -> dict[str, Any]:
+def _cmd_check(name: str, args: list[str], *, probe: bool = True) -> dict[str, Any]:
+    """Run ``name args`` (``probe``) or only look ``name`` up on PATH (``probe=False``: nothing is spawned)."""
     exe = shutil.which(name)
     if not exe:
         return {"name": name, "ok": False, "detail": f"{name} not found on PATH"}
+    if not probe:
+        return {"name": name, "ok": True, "detail": "found on PATH (not run)"}
     try:
         proc = run_command([exe, *args], timeout=15)
         ok = proc.returncode == 0
@@ -391,18 +394,21 @@ def doctor_forge_plan(forges: set[str]) -> tuple[str, ...]:
     return tuple(f for f in FORGE_IDS if f in wanted and f != "local")
 
 
-def _forge_doctor_checks() -> list[dict[str, Any]]:
+def _forge_doctor_checks(*, probe: bool = True) -> list[dict[str, Any]]:
     """Doctor rows from each needed forge's `ForgeAdapter.doctor_checks` (``gh`` / ``gh_auth``, ``glab`` /
-    ``glab-auth``); a check whose tool binary is missing is reported as skipped instead of run."""
+    ``glab-auth``); a check whose tool binary is missing is reported as skipped instead of run. Without ``probe``
+    only the ``--version`` checks remain, as PATH lookups (an auth check needs the tool to run, so it is omitted)."""
     rows: list[dict[str, Any]] = []
     for forge in doctor_forge_plan(registered_forge_ids()):
         missing: set[str] = set()
         for check in FORGE_REGISTRY.get(forge).doctor_checks():
             name = check.name.replace("-", "_")
+            if not probe and tuple(check.args) != ("--version",):
+                continue
             if check.tool in missing:
                 rows.append({"name": name, "ok": False, "detail": f"skipped ({check.tool} missing)"})
                 continue
-            row = {**_cmd_check(check.tool, list(check.args)), "name": name}
+            row = {**_cmd_check(check.tool, list(check.args), probe=probe), "name": name}
             if not row["ok"] and check.hint:
                 row["hint"] = check.hint
             if not row["ok"] and tuple(check.args) == ("--version",):
@@ -411,15 +417,16 @@ def _forge_doctor_checks() -> list[dict[str, Any]]:
     return rows
 
 
-def run_doctor(plugin_dir: Path) -> dict[str, Any]:
-    """Run clean-room readiness checks for Factonio."""
+def run_doctor(plugin_dir: Path, *, probe_commands: bool = True) -> dict[str, Any]:
+    """Run clean-room readiness checks for Factonio; ``probe_commands=False`` spawns no process (tools are only looked
+    up on PATH and forge auth checks are omitted), for read-only callers such as `GET /v2/policy`."""
     from hermes_cli.profiles import get_profile_dir, profile_exists
 
     checks: list[dict[str, Any]] = []
     warnings: list[str] = []
 
-    checks.append(_cmd_check("git", ["--version"]))
-    checks.extend(_forge_doctor_checks())
+    checks.append(_cmd_check("git", ["--version"], probe=probe_commands))
+    checks.extend(_forge_doctor_checks(probe=probe_commands))
 
     has_profile = profile_exists(WORKER_PROFILE)
     profile_dir = get_profile_dir(WORKER_PROFILE)

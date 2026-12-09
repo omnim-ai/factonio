@@ -669,6 +669,11 @@ def _profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str
     return "", ""
 
 
+def profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str]:
+    """``(provider, model)`` a phase falls back to without a repo or auxiliary override (``""`` when unset)."""
+    return _profile_default_model(profile_name)
+
+
 def _normalize_aux_pair(cfg: Mapping[str, Any]) -> tuple[str, str]:
     provider = str(cfg.get("provider") or "").strip()
     model = str(cfg.get("model") or "").strip()
