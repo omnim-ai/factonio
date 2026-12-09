@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -8,7 +8,9 @@ import {
   type LineRange,
   MIN_KILL_RATE,
   type MutationSummary,
+  GATES,
   changedPureTargets,
+  copyInputs,
   exactRelocations,
   formatMutateTargets,
   main,
@@ -36,6 +38,66 @@ describe("constants", () => {
   test("full-mode specs and the kill-rate floor are pinned", () => {
     expect(MIN_KILL_RATE).toBe(80);
     expect([...ALL_MUTATE_SPECS]).toEqual(["src/desktop/pure/*.ts", "!src/desktop/pure/*.test.ts"]);
+  });
+});
+
+describe("GATES.arch", () => {
+  test("the No-Mirror check runs last, after depcruise and the SDK import check", () => {
+    const arch = GATES["arch"];
+    expect(arch?.commands.map(c => [c.bin, ...c.args].join(" "))).toEqual([
+      "depcruise --config .dependency-cruiser.cjs src/desktop",
+      "bun tools/desktop/desktop-sdk-imports.ts",
+      "bun tools/desktop/desktop-mirror-check.ts",
+    ]);
+    expect(arch?.inputs).toContain("tools/desktop/desktop-mirror-check.ts");
+    expect(arch?.inputs).not.toContain(".factonio/frontend_mirror_baseline.json");
+    expect(arch?.optionalInputs).toEqual([".factonio/frontend_mirror_baseline.json"]);
+  });
+});
+
+describe("GATES.test", () => {
+  test("stages the committed baseline as a required input for the canonical-baseline test", () => {
+    expect(GATES["test"]?.inputs).toContain(".factonio/frontend_mirror_baseline.json");
+    expect(GATES["test"]?.optionalInputs).toBeUndefined();
+  });
+});
+
+describe("copyInputs", () => {
+  const withDirs = (body: (root: string, stage: string) => void): void => {
+    const root = mkdtempSync(join(tmpdir(), "desktop-gate-copy-root-"));
+    const stage = mkdtempSync(join(tmpdir(), "desktop-gate-copy-stage-"));
+    try {
+      mkdirSync(join(root, "src", "desktop"), { recursive: true });
+      writeFileSync(join(root, "src", "desktop", "a.ts"), "a\n");
+      writeFileSync(join(root, "package.json"), "{}\n");
+      body(root, stage);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(stage, { recursive: true, force: true });
+    }
+  };
+  test("copies required inputs and an optional input that exists", () => {
+    withDirs((root, stage) => {
+      mkdirSync(join(root, ".factonio"));
+      writeFileSync(join(root, ".factonio", "b.json"), "{\"b\": 1}\n");
+      copyInputs(root, stage, ["package.json", "src/desktop"], [".factonio/b.json"]);
+      expect(readFileSync(join(stage, "src", "desktop", "a.ts"), "utf8")).toBe("a\n");
+      expect(readFileSync(join(stage, "package.json"), "utf8")).toBe("{}\n");
+      expect(readFileSync(join(stage, ".factonio", "b.json"), "utf8")).toBe("{\"b\": 1}\n");
+    });
+  });
+  test("a missing optional input is skipped without throwing", () => {
+    withDirs((root, stage) => {
+      copyInputs(root, stage, ["package.json"], [".factonio/b.json"]);
+      expect(existsSync(join(stage, "package.json"))).toBe(true);
+      expect(existsSync(join(stage, ".factonio"))).toBe(false);
+    });
+  });
+  test("a missing required input throws before anything is copied", () => {
+    withDirs((root, stage) => {
+      expect(() => copyInputs(root, stage, ["package.json", "nope.json"])).toThrow("missing gate input: nope.json");
+      expect(existsSync(join(stage, "package.json"))).toBe(false);
+    });
   });
 });
 

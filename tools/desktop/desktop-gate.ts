@@ -28,6 +28,8 @@ interface Gate {
   readonly commands: readonly Command[];
   /** Repo-relative files and directories the tool reads. */
   readonly inputs: readonly string[];
+  /** Repo-relative inputs copied into a staging copy only when present (the tool fails closed on absence). */
+  readonly optionalInputs?: readonly string[];
   /** Always run in a staging copy (the tool writes scratch files into its cwd). */
   readonly stage?: boolean;
 }
@@ -46,12 +48,19 @@ export const GATES: Readonly<Record<string, Gate>> = {
       { bin: "depcruise", args: ["--config", ".dependency-cruiser.cjs", "src/desktop"] },
       // @hermes/plugin-sdk type-only vs runtime imports, which depcruise cannot resolve.
       { bin: "bun", args: ["tools/desktop/desktop-sdk-imports.ts"] },
+      // Last, so the earlier tools' exit codes win: No-Mirror Static Check + pure LOC ratchet.
+      { bin: "bun", args: ["tools/desktop/desktop-mirror-check.ts"] },
     ],
-    inputs: [".dependency-cruiser.cjs", "package.json", "tsconfig.json", "src/desktop", "tools/desktop/desktop-sdk-imports.ts"],
+    inputs: [
+      ".dependency-cruiser.cjs", "package.json", "tsconfig.json", "src/desktop",
+      "tools/desktop/desktop-sdk-imports.ts", "tools/desktop/desktop-mirror-check.ts",
+    ],
+    optionalInputs: [".factonio/frontend_mirror_baseline.json"],
   },
   test: {
     commands: [{ bin: "bun", args: ["test", "src/desktop/pure", "src/desktop/test", "tools/desktop"] }],
-    inputs: ["package.json", "tsconfig.json", "src/desktop", "tools/desktop"],
+    // The baseline is required here: desktop-mirror-check.test.ts asserts the committed file is canonical.
+    inputs: ["package.json", "tsconfig.json", "src/desktop", "tools/desktop", ".factonio/frontend_mirror_baseline.json"],
   },
   health: {
     commands: [{
@@ -108,15 +117,21 @@ function binPath(modules: string, bin: string): string {
   return bin === "bun" ? process.execPath : join(modules, ".bin", bin);
 }
 
-/** Run `body` in a fresh temp dir holding copies of `inputs` and a `node_modules` link; always removed. */
-function withStage<T>(inputs: readonly string[], modules: string, body: (stage: string) => T): T {
+/** Copy every `inputs` entry (missing ones throw) and each existing `optional` entry from `root` into `stage`. */
+export function copyInputs(root: string, stage: string, inputs: readonly string[], optional: readonly string[] = []): void {
+  for (const rel of inputs) {
+    if (!existsSync(join(root, rel))) throw new Error(`missing gate input: ${rel}`);
+  }
+  for (const rel of [...inputs, ...optional.filter(o => existsSync(join(root, o)))]) {
+    cpSync(join(root, rel), join(stage, rel), { recursive: true });
+  }
+}
+
+/** Run `body` in a fresh temp dir holding copies of the inputs and a `node_modules` link; always removed. */
+function withStage<T>(inputs: readonly string[], modules: string, body: (stage: string) => T, optional: readonly string[] = []): T {
   const stage = mkdtempSync(join(tmpdir(), "factonio-desktop-gate-"));
   try {
-    for (const rel of inputs) {
-      const src = join(ROOT, rel);
-      if (!existsSync(src)) throw new Error(`missing gate input: ${rel}`);
-      cpSync(src, join(stage, rel), { recursive: true });
-    }
+    copyInputs(ROOT, stage, inputs, optional);
     symlinkSync(modules, join(stage, "node_modules"), "dir");
     return body(stage);
   } finally {
@@ -133,7 +148,7 @@ function runGate(gate: Gate): number {
   const local = localNodeModules();
   if (local !== undefined && gate.stage !== true) return runAll(gate.commands, local, ROOT);
   const modules = local ?? cachedNodeModules();
-  return withStage(gate.inputs, modules, stage => runAll(gate.commands, modules, stage));
+  return withStage(gate.inputs, modules, stage => runAll(gate.commands, modules, stage), gate.optionalInputs);
 }
 
 // Differential mutation gate ------------------------------------------------------------------
