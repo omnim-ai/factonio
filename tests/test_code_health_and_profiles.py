@@ -10,6 +10,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import types
 import unittest
@@ -25,6 +26,8 @@ setUpModule = start_approval_stub
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.harness import profiles as hp  # noqa: E402
 
 CATEGORIES = {"typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
               "formal_verifiers", "mutation_tools", "linters", "test_runners"}
@@ -69,6 +72,12 @@ def _new_repo(root: Path, files: dict[str, str], name: str = "repo") -> Path:
     return repo
 
 
+JS_HOOKS = ("lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js", "property-tests-js")
+# The JS/TS starters of a repository with adopted dependency-cruiser rules and no root known-violations baseline.
+JS_ADOPTED_DEPCRUISE_STARTERS = ("crap_check.py", "oxlint-complexity.json", "oxlintrc.json")
+TEMPLATES = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
+OXLINT = next((str(p) for p in (PLUGIN_ROOT / "node_modules" / ".bin" / "oxlint",) if p.is_file()),
+              shutil.which("oxlint"))
 JS_FILES = {
     "package.json": json.dumps({"name": "web", "scripts": {"test": "node --test"},
                                 "devDependencies": {"fast-check": "^3", "dependency-cruiser": "^16", "typescript": "^5"}}),
@@ -293,7 +302,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         # Doctor probes real toolchains (`cargo --version`, `go version`); only the scaffolded hooks matter here.
         no_doctor = mock.patch.object(harness, "_run_doctor", return_value={"ok": True, "ran": 0, "results": []})
 
-        cases = {"js_ts": (JS_FILES, {"architecture-js", "property-tests-js", "code-health", "mutation"}),
+        cases = {"js_ts": (JS_FILES, {*JS_HOOKS, "mutation"}),
                  "go": (GO_FILES, {"go-vet", "architecture-go", "property-tests-go", "code-health", "mutation"}),
                  "rust": (RUST_FILES, {"architecture-rust", "property-tests-rust", "code-health", "mutation"}),
                  "generic": ({"README.md": "# r\n"}, {"architecture", "property-tests", "code-health", "mutation"})}
@@ -306,7 +315,10 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 hooks = _hooks(res)
                 self.assertEqual(set(hooks), names, stack)
                 self.assertTrue(all(h["optional"] for h in hooks.values()), stack)
-                self.assertEqual(res["scaffolded_files"], [])
+                starters = JS_ADOPTED_DEPCRUISE_STARTERS if stack == "js_ts" else ()
+                self.assertEqual(res["scaffolded_files"], [f".factonio/{n}" for n in starters])
+                for name in starters:  # byte-identical to the shipped template
+                    self.assertEqual((repo / ".factonio" / name).read_bytes(), (TEMPLATES / name).read_bytes())
                 written = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
                 self.assertEqual((res["manifest"].get("toolkit"), written.get("toolkit")),
                                  ({stack: INIT_TOOLKITS[stack]} if stack in INIT_TOOLKITS else None,) * 2)
@@ -361,6 +373,84 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
             _commit_all(repo, "harness")
             self.assertEqual(check_harness(str(repo))["errors"], [])
+
+    def test_js_starters_are_written_only_without_adopted_configs_and_never_clobbered(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        fresh = {"package.json": json.dumps({"name": "web"}), "src/index.ts": "export const x = 1;\n"}
+        adopted = {**fresh, ".oxlintrc.json": "{}\n", ".dependency-cruiser.cjs": "module.exports = {};\n",
+                   ".dependency-cruiser-known-violations.json": "[]\n", "bun.lock": "{}\n",
+                   "tsconfig.json": "{}\n"}
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, fresh, name="fresh")
+            dry = bootstrap_verify_harness(str(repo), dry_run=True)
+            self.assertFalse((repo / ".factonio").exists())
+            self.assertEqual(dry["scaffolded_files"], sorted(f".factonio/{n}" for n in hp.JS_STARTERS))
+            res = bootstrap_verify_harness(str(repo))
+            self.assertTrue(res["written"], res.get("error"))
+            for name in hp.JS_STARTERS:
+                self.assertEqual((repo / ".factonio" / name).read_bytes(), (TEMPLATES / name).read_bytes(), name)
+            hooks = _hooks(res)
+            self.assertEqual([n for n in hooks if n in JS_HOOKS], list(JS_HOOKS))
+            self.assertNotIn("code-health", hooks)
+            self.assertIn("vitest run", hooks["tests-js"]["command"])
+            self.assertEqual(hooks["architecture-js"]["command"], "npx --no-install depcruise --config "
+                             ".factonio/dependency-cruiser.cjs --ignore-known "
+                             ".factonio/dependency-cruiser-known-violations.json --output-type err src && python3 "
+                             ".factonio/baseline_ratchet.py .factonio/dependency-cruiser-known-violations.json")
+            _commit_all(repo, "harness")
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+
+            other = _new_repo(home, adopted, name="adopted")
+            before = {rel: (other / rel).read_bytes() for rel in adopted}
+            res = bootstrap_verify_harness(str(other))
+            self.assertTrue(res["written"], res.get("error"))
+            self.assertEqual(res["scaffolded_files"], [".factonio/baseline_ratchet.py", ".factonio/crap_check.py",
+                                                       ".factonio/oxlint-complexity.json"])
+            self.assertEqual({rel: (other / rel).read_bytes() for rel in adopted}, before)
+            hooks = _hooks(res)
+            self.assertNotIn("-c .factonio/oxlintrc.json", hooks["lint-js"]["command"])
+            self.assertTrue(hooks["tests-js"]["command"].startswith("mkdir -p build/factonio && bun test --coverage"))
+            self.assertEqual(hooks["typecheck-js"]["command"], "npx --no-install tsrs --noEmit")
+            self.assertEqual(res["manifest"]["toolkit"]["js_ts"]["adopted"],
+                             ["dependency-cruiser", "oxlint", "tsc"])
+            self.assertIn("tsrs", res["manifest"]["toolkit"]["js_ts"]["recommended"])
+            self.assertTrue(hooks["architecture-js"]["command"].endswith(
+                "--ignore-known .dependency-cruiser-known-violations.json src && python3 "
+                ".factonio/baseline_ratchet.py .dependency-cruiser-known-violations.json"))
+
+            clobber = _new_repo(home, fresh, name="clobber")
+            (clobber / ".factonio").mkdir()
+            (clobber / ".factonio" / "oxlintrc.json").write_text("mine\n", encoding="utf-8")
+            res = bootstrap_verify_harness(str(clobber))
+            self.assertFalse(res["ok"])
+            self.assertIn(f"Harness already exists ({clobber / '.factonio' / 'oxlintrc.json'}); pass force=True",
+                          res["error"])
+            self.assertEqual(sorted(p.name for p in (clobber / ".factonio").iterdir()), ["oxlintrc.json"])
+            self.assertEqual((clobber / ".factonio" / "oxlintrc.json").read_text(encoding="utf-8"), "mine\n")
+            (clobber / ".factonio" / "oxlintrc.json").unlink()
+            (clobber / ".factonio" / "crap_check.py").symlink_to(home / "outside.py")
+            with self.assertRaisesRegex(ValueError, "crap_check.py must be a regular file, not a symlink"):
+                bootstrap_verify_harness(str(clobber), force=True)
+            self.assertFalse((home / "outside.py").exists())
+            self.assertEqual(sorted(p.name for p in (clobber / ".factonio").iterdir()), ["crap_check.py"])
+
+    @unittest.skipUnless(OXLINT, "needs a live oxlint (repo devDependency or PATH)")
+    def test_live_oxlint_accepts_the_js_starter_configs(self):
+        with isolated_hermes_home() as home:
+            src = home / "src"
+            src.mkdir()
+            (src / "a.ts").write_text("export function f(x: number): number {\n  if (x > 1) { return 1; }\n"
+                                      "  return x;\n}\n", encoding="utf-8")
+            for name, rule in (("oxlintrc.json", None), ("oxlint-complexity.json", "eslint(complexity)")):
+                with self.subTest(name=name):
+                    proc = subprocess.run([str(OXLINT), "-c", str(TEMPLATES / name), "-f", "sarif", "src"], cwd=home,
+                                          capture_output=True, text=True, timeout=120, check=False)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    results = json.loads(proc.stdout)["runs"][0]["results"]
+                    self.assertEqual([r["ruleId"] for r in results], [rule] if rule else [])
+                    if rule:
+                        self.assertIn("function `f` has a complexity of 2", results[0]["message"]["text"])
 
     def test_init_emits_toolkit_for_a_manifest_only_top4_match(self):
         from factonio.foundation.registries import STACK_PACK_REGISTRY
@@ -675,7 +765,8 @@ class TestInitRunsNoRepoCommands(unittest.TestCase):
                     self.assertTrue(res["ok"], (stack, kw, res.get("error")))
                     self.assertEqual(self._ran(run), [], (stack, kw))
                     self.assertTrue(all(h["optional"] for h in _hooks(res).values()), (stack, kw))
-                    self.assertEqual(res["scaffolded_files"], [], (stack, kw))
+                    starters = JS_ADOPTED_DEPCRUISE_STARTERS if stack == "js_ts" else ()
+                    self.assertEqual(res["scaffolded_files"], [f".factonio/{n}" for n in starters], (stack, kw))
                     self.assertNotIn("deferred_legacy_hooks", res)
                     after = {rel: v for rel, v in _tree(repo).items() if not rel.startswith(".factonio")}
                     self.assertEqual(after, before, (stack, kw))

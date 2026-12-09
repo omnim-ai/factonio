@@ -22,7 +22,7 @@ if str(ROOT / "src") not in sys.path:
 from factonio.harness import profiles as hp
 from factonio.harness import markdown as hm
 from factonio.harness import schema as hs
-from tests.test_mutation_hardening_core import _empty_caps, _which_none
+from tests.test_mutation_hardening_core import _JS_TEXTS, _empty_caps, _which_none
 
 
 class TestHarnessProfilesStackOrderHardening(unittest.TestCase):
@@ -1375,16 +1375,99 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
         self.assertIsNone(hp.detect_python_setup_command(set()))
         self.assertIsNone(hp.detect_python_setup_command({"setup.py", "requirements.txt", "uv.lock.bak"}))
 
+    def test_js_hooks(self) -> None:
+        dc = {"name": "dependency-cruiser", "configured": True, "installed": True, "paths": [".dependency-cruiser.cjs"]}
+        fc = {"name": "fast-check", "configured": True, "installed": True}
+        profile = {"capabilities": {"architecture_linters": [dc], "property_frameworks": [fc]},
+                   "commands": {"test": ["npm test"]}}
+        (*_, arch, prop), planned = hp._js_hooks(profile, {hp.KNOWN_VIOLATIONS, "src/a.js"}, _JS_TEXTS)
+        self.assertEqual(arch["command"], "npx --no-install depcruise --config .dependency-cruiser.cjs "
+                         "--ignore-known .dependency-cruiser-known-violations.json src && python3 "
+                         ".factonio/baseline_ratchet.py .dependency-cruiser-known-violations.json")
+        self.assertEqual(sorted(planned), [".factonio/baseline_ratchet.py", ".factonio/crap_check.py",
+                                           ".factonio/oxlint-complexity.json", ".factonio/oxlintrc.json"])
+        self.assertTrue(arch["description"].endswith("on this repository."))
+        self.assertTrue(prop["description"].endswith("on this repository."))
+        (*_, arch2, prop2), planned2 = hp._js_hooks({}, {"lib/a.js", "x/src/b.js"}, _JS_TEXTS)
+        self.assertEqual(arch2["command"], "npx --no-install depcruise --config .factonio/dependency-cruiser.cjs "
+                         "--ignore-known .factonio/dependency-cruiser-known-violations.json --output-type err . && "
+                         "python3 .factonio/baseline_ratchet.py .factonio/dependency-cruiser-known-violations.json")
+        self.assertEqual(planned2, {f".factonio/{n}": f"<{n}>" for n in hp.JS_STARTERS})
+        self.assertEqual(arch2["description"], "dependency-cruiser rules (ratcheted by the known-violations baseline).")
+        self.assertEqual(prop2["description"], "fast-check properties run by the package test script.")
+        no_rules = {"capabilities": {"architecture_linters": [dict(dc, paths=[])], "property_frameworks": [fc]},
+                    "commands": {"test": ["npm run test"]}}
+        (*_, arch3, prop3), _ = hp._js_hooks(no_rules, set(), _JS_TEXTS)
+        self.assertIn("--config .factonio/dependency-cruiser.cjs", arch3["command"])
+        self.assertFalse(arch3["description"].endswith("on this repository."))
+        self.assertFalse(prop3["description"].endswith("on this repository."))
+        # Adopted rules without a root known-violations file: today's command, no ratchet and no ratchet starter.
+        (*_, arch4, _p), planned4 = hp._js_hooks(profile, {"src/a.js"}, _JS_TEXTS)
+        self.assertEqual(arch4["command"], "npx --no-install depcruise --config .dependency-cruiser.cjs src")
+        self.assertNotIn(".factonio/baseline_ratchet.py", planned4)
+        with self.assertRaisesRegex(ValueError, "templates/oxlintrc.json is required"):
+            hp._js_hooks({}, set(), {})
+
+    def test_js_starter_hooks_adopt_oxlint_and_pick_the_test_runner(self) -> None:
+        def js(caps: dict[str, Any], setup: tuple[str, ...] = ()) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+            profile = {"capabilities": caps, "commands": {"setup": list(setup)}}
+            hooks, planned = hp._js_hooks(profile, {"src/a.ts"}, _JS_TEXTS)
+            return {h["name"]: h for h in hooks}, planned
+
+        out, mkdir = "build/factonio", "mkdir -p build/factonio && "
+        vitest = (f"{mkdir}npx --no-install vitest run --coverage.enabled --coverage.reporter=lcov "
+                  f"--coverage.reportsDirectory={out}/coverage --reporter=default --reporter=junit "
+                  f"--outputFile.junit={out}/junit.xml")
+        bun = (f"{mkdir}bun test --coverage --coverage-reporter=lcov --coverage-dir={out}/coverage "
+               f"--reporter=junit --reporter-outfile={out}/junit.xml")
+        fresh, planned = js({})
+        self.assertEqual(list(fresh), ["lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js",
+                                       "property-tests-js"])
+        self.assertTrue(all(h["optional"] for h in fresh.values()))
+        self.assertEqual(fresh["lint-js"]["command"], f"{mkdir}npx --no-install oxlint -c .factonio/oxlintrc.json "
+                         f"--type-aware --type-check -f sarif > {out}/oxlint.sarif")
+        self.assertEqual(fresh["lint-js"]["report"], {"parser": "sarif", "path": f"{out}/oxlint.sarif"})
+        self.assertEqual(fresh["typecheck-js"]["command"], "npx --no-install tsrs --noEmit")
+        self.assertNotIn("report", fresh["typecheck-js"])
+        self.assertEqual(fresh["tests-js"]["command"], vitest)
+        self.assertIs(fresh["tests-js"]["exclusive"], True)
+        self.assertEqual(fresh["tests-js"]["report"], {"parser": "lcov", "path": f"{out}/coverage/lcov.info"})
+        self.assertEqual(fresh["code-health-js"]["command"], f"{mkdir}npx --no-install oxlint -c "
+                         f".factonio/oxlint-complexity.json -f sarif > {out}/complexity-js.sarif && python3 "
+                         f".factonio/crap_check.py --complexity {out}/complexity-js.sarif --lcov "
+                         f"{out}/coverage/lcov.info --out {out}/code-health-js.json")
+        self.assertEqual({k: fresh["code-health-js"].get(k) for k in ("max_crap", "changed_only", "report")},
+                         {"max_crap": 10, "changed_only": True,
+                          "report": {"parser": "code_health", "path": f"{out}/code-health-js.json"}})
+        self.assertNotIn("max_clone_percent", fresh["code-health-js"])
+        self.assertIn(".factonio/oxlintrc.json", planned)
+        ox = {"name": "oxlint", "configured": True, "installed": True}
+        adopted, planned = js({"linters": [ox], "typecheckers": [{"name": "tsc", "configured": True}]})
+        self.assertEqual(adopted["lint-js"]["command"], f"{mkdir}npx --no-install oxlint --type-aware --type-check "
+                         f"-f sarif > {out}/oxlint.sarif")
+        self.assertTrue(adopted["lint-js"]["description"].endswith("on this repository."))
+        self.assertEqual(adopted["typecheck-js"]["command"], "npx --no-install tsrs --noEmit")
+        self.assertNotIn(".factonio/oxlintrc.json", planned)
+        self.assertIn(".factonio/oxlint-complexity.json", planned)
+        self.assertIn(".factonio/crap_check.py", planned)
+        bun_test = {"name": "bun-test", "configured": True, "installed": True}
+        for caps, setup, cmd in (({}, ("bun install --frozen-lockfile",), bun), ({"test_runners": [bun_test]}, (), bun),
+                                 ({}, ("uv sync", "bun install"), bun), ({}, ("npm ci",), vitest),
+                                 ({}, ("pnpm install",), vitest), ({"test_runners": [dict(bun_test, configured=False)]},
+                                                                   ("yarn install", "bun install"), vitest)):
+            with self.subTest(caps=caps, setup=setup):
+                self.assertEqual(js(caps, setup)[0]["tests-js"]["command"], cmd)
+
     def test_js_hooks_use_detected_test_command(self) -> None:
         caps = {"property_frameworks": [{"name": "fast-check", "configured": True, "installed": True}]}
         for tests, cmd, ready in ((["cargo test", "pnpm test"], "pnpm test", True), (["yarn test"], "yarn test", True),
                                   (["bun test", "npm test"], "bun test", True), (["npm test"], "npm test", True),
                                   (["make test"], "npm test", False), ([], "npm test", False)):
             with self.subTest(tests=tests):
-                prop = hp._js_hooks({"capabilities": caps, "commands": {"test": tests}}, set())[1]
+                prop = hp._js_hooks({"capabilities": caps, "commands": {"test": tests}}, set(), _JS_TEXTS)[0][-1]
                 self.assertEqual(prop["command"], cmd)
                 self.assertEqual(prop["description"].endswith("on this repository."), ready)
-        self.assertEqual(hp._js_hooks({}, set())[1]["command"], "npm test")
+        self.assertEqual(hp._js_hooks({}, set(), _JS_TEXTS)[0][-1]["command"], "npm test")
 
     def test_stack_profile_manifests(self) -> None:
         for name, profile in (("Pipfile", "python"), ("pnpm-workspace.yaml", "js_ts"), ("go.work", "go")):

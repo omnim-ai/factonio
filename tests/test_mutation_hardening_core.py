@@ -445,6 +445,9 @@ class TestFormalVerificationFastPathHardening(unittest.TestCase):
                              ("fast_path", reasons, bool(reasons)), holdouts)
 
 
+_JS_TEXTS = {name: f"<{name}>" for name in hp.JS_STARTERS}
+
+
 def _which_all(binary: str) -> Optional[str]:
     return "/usr/bin/" + binary
 
@@ -877,26 +880,6 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         hooks_unready, _ = hp._python_hooks({}, files, {}, None)
         self.assertIn("discover", hooks_unready[1]["command"])
 
-    def test_js_hooks(self) -> None:
-        dc = {"name": "dependency-cruiser", "configured": True, "installed": True, "paths": [".dependency-cruiser.cjs"]}
-        fc = {"name": "fast-check", "configured": True, "installed": True}
-        profile = {"capabilities": {"architecture_linters": [dc], "property_frameworks": [fc]},
-                   "commands": {"test": ["npm test"]}}
-        arch, prop = hp._js_hooks(profile, {hp.KNOWN_VIOLATIONS, "src/a.js"})
-        self.assertEqual(arch["command"], "npx --no-install depcruise --config .dependency-cruiser.cjs "
-                         "--ignore-known .dependency-cruiser-known-violations.json src")
-        self.assertTrue(arch["description"].endswith("on this repository."))
-        self.assertTrue(prop["description"].endswith("on this repository."))
-        arch2, prop2 = hp._js_hooks({}, {"lib/a.js", "x/src/b.js"})
-        self.assertEqual(arch2["command"], "npx --no-install depcruise --config .dependency-cruiser.js .")
-        self.assertEqual(arch2["description"], "dependency-cruiser rules (ratcheted by the known-violations baseline).")
-        self.assertEqual(prop2["description"], "fast-check properties run by the package test script.")
-        no_rules = {"capabilities": {"architecture_linters": [dict(dc, paths=[])], "property_frameworks": [fc]},
-                    "commands": {"test": ["npm run test"]}}
-        arch3, prop3 = hp._js_hooks(no_rules, set())
-        self.assertFalse(arch3["description"].endswith("on this repository."))
-        self.assertFalse(prop3["description"].endswith("on this repository."))
-
     def test_go_hooks(self) -> None:
         def prof(*ready: str) -> dict[str, Any]:
             entries = [{"name": n, "configured": True, "installed": True} for n in ready]
@@ -932,24 +915,26 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         self.assertEqual([h["optional"] for h in hooks], [True, True, True, True])
         self.assertEqual(hooks, hp._generic_hooks() + [hp._code_health_hook(), hp._mutation_hook({}, set())])
         profile = {"stack_profiles": ["python", "js_ts", "go", "rust"]}
-        hooks2, planned2 = hp.scaffold_hooks_for_profile(profile, files=[hp.ARCHITECTURE_TEST])
-        self.assertEqual(planned2, {})
+        hooks2, planned2 = hp.scaffold_hooks_for_profile(profile, files=[hp.ARCHITECTURE_TEST], starter_texts=_JS_TEXTS)
+        self.assertEqual(planned2, {f".factonio/{n}": f"<{n}>" for n in hp.JS_STARTERS})
         self.assertEqual([h["name"] for h in hooks2], [
-            "architecture", "property-tests", "architecture-js", "property-tests-js", "go-vet", "architecture-go",
-            "property-tests-go", "architecture-rust", "property-tests-rust", "code-health", "mutation"])
+            "architecture", "property-tests", "lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js",
+            "property-tests-js", "go-vet", "architecture-go", "property-tests-go", "architecture-rust",
+            "property-tests-rust", "mutation"])
         self.assertEqual(hooks2[-1]["command"], "mutmut run")
 
     def test_scaffold_single_stacks(self) -> None:
         cases = [
-            (["js_ts"], ["architecture-js", "property-tests-js"]),
+            (["js_ts"], ["lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js", "property-tests-js"]),
             (["go"], ["go-vet", "architecture-go", "property-tests-go"]),
             (["rust"], ["architecture-rust", "property-tests-rust"]),
             (["generic"], ["architecture", "property-tests"]),
         ]
         for stacks, names in cases:
             with self.subTest(stacks=stacks):
-                hooks, _ = hp.scaffold_hooks_for_profile({"stack_profiles": stacks})
-                self.assertEqual([h["name"] for h in hooks], names + ["code-health", "mutation"])
+                hooks, _ = hp.scaffold_hooks_for_profile({"stack_profiles": stacks}, starter_texts=_JS_TEXTS)
+                generic = [] if "code-health-js" in names else ["code-health"]
+                self.assertEqual([h["name"] for h in hooks], names + generic + ["mutation"])
 
     def test_scaffold_python_sources_passthrough(self) -> None:
         _, planned = hp.scaffold_hooks_for_profile({"stack_profiles": ["python"]}, files=(),

@@ -8,19 +8,19 @@ optional_hooks: false
 toolkit:
   - tool: "oxlint"
     kind: "static_check"
-    hook: null
+    hook: "lint-js"
   - tool: "tsrs"
     kind: "static_check"
-    hook: null
+    hook: "typecheck-js"
   - tool: "vitest"
     kind: "custom"
-    hook: null
+    hook: "tests-js"
   - tool: "bun-test"
     kind: "custom"
     hook: null
   - tool: "oxlint"
     kind: "code_health"
-    hook: null
+    hook: "code-health-js"
   - tool: "dependency-cruiser"
     kind: "architecture"
     hook: "architecture-js"

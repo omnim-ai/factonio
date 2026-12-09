@@ -1585,7 +1585,8 @@ def toolkit_metadata(profile: Mapping[str, Any]) -> dict[str, dict[str, list[str
 
 # Starter templates (`harness/templates/<name>`) each Top-4 stack builder may plan as `.factonio/<name>`.
 PYTHON_STARTERS: tuple[str, ...] = ()
-JS_STARTERS: tuple[str, ...] = ()
+JS_STARTERS: tuple[str, ...] = ("crap_check.py", "baseline_ratchet.py", "oxlintrc.json", "oxlint-complexity.json",
+                                 "dependency-cruiser.cjs", "dependency-cruiser-known-violations.json")
 GO_STARTERS: tuple[str, ...] = ()
 RUST_STARTERS: tuple[str, ...] = ()
 STACK_STARTERS: dict[str, tuple[str, ...]] = {
@@ -1715,22 +1716,72 @@ def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[
     return [arch, prop], planned
 
 
-def _js_hooks(profile: Mapping[str, Any], files: set[str]) -> list[dict[str, Any]]:
+def _uses_bun(profile: Mapping[str, Any]) -> bool:
+    """The repository's Node manager is ``bun`` (its detected setup command) or ``bun test`` is configured."""
+    setup = (profile.get("commands") or {}).get("setup") or []
+    manager = next((c.split()[0] for c in setup if c.split() and c.split()[0] in NODE_MANAGERS), None)
+    return manager == "bun" or bool(_caps(profile, "test_runners", "bun-test").get("configured"))
+
+
+def _js_hooks(profile: Mapping[str, Any], files: set[str],
+              starter_texts: Mapping[str, str]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    planned: dict[str, str] = {}
+    out = "build/factonio"
+    mkdir = f"mkdir -p {out} && "
+    oxlint = _caps(profile, "linters", "oxlint")
+    lint_config = "" if oxlint.get("configured") else f" -c {_plan_starter(planned, starter_texts, 'oxlintrc.json')}"
+    lint = _native("lint-js", "static_check",
+                   f"{mkdir}npx --no-install oxlint{lint_config} --type-aware --type-check -f sarif > {out}/oxlint.sarif",
+                   _ready(oxlint), "oxlint lint and type-aware diagnostics as SARIF.")
+    tsrs = _caps(profile, "typecheckers", "tsrs")
+    typecheck = _native("typecheck-js", "static_check", "npx --no-install tsrs --noEmit", _ready(tsrs),
+                        "TypeScript type check with tsrs.")
+    if _uses_bun(profile):
+        runner = _caps(profile, "test_runners", "bun-test")
+        test_cmd = (f"bun test --coverage --coverage-reporter=lcov --coverage-dir={out}/coverage "
+                    f"--reporter=junit --reporter-outfile={out}/junit.xml")
+    else:
+        runner = _caps(profile, "test_runners", "vitest")
+        test_cmd = (f"npx --no-install vitest run --coverage.enabled --coverage.reporter=lcov "
+                    f"--coverage.reportsDirectory={out}/coverage --reporter=default --reporter=junit "
+                    f"--outputFile.junit={out}/junit.xml")
+    tests_js = _native("tests-js", "custom", mkdir + test_cmd, _ready(runner),
+                       "Tests with lcov coverage and a JUnit report (feeds code-health-js).") | {"exclusive": True}
+    complexity = _plan_starter(planned, starter_texts, "oxlint-complexity.json")
+    crap = _plan_starter(planned, starter_texts, "crap_check.py")
+    health = _native("code-health-js", "code_health",
+                     f"{mkdir}npx --no-install oxlint -c {complexity} -f sarif > {out}/complexity-js.sarif && "
+                     f"python3 {crap} --complexity {out}/complexity-js.sarif --lcov {out}/coverage/lcov.info "
+                     f"--out {out}/code-health-js.json",
+                     _ready(oxlint), "Changed-function CRAP from oxlint complexity and tests-js lcov coverage.") | {
+        "max_crap": CODE_HEALTH_DEFAULTS["max_crap"], "changed_only": True}
+    for hook, report in ((lint, _starter_report("sarif", f"{out}/oxlint.sarif", "static_check")),
+                         (tests_js, _starter_report("lcov", f"{out}/coverage/lcov.info", "custom")),
+                         (health, _starter_report("code_health", f"{out}/code-health-js.json", "code_health"))):
+        if report:
+            hook["report"] = report
     cruiser = _caps(profile, "architecture_linters", "dependency-cruiser")
-    config = (cruiser.get("paths") or [".dependency-cruiser.js"])[0]
-    # `--ignore-known` takes an optional file operand: name it so the target directory is never consumed as one.
-    known = f" --ignore-known {KNOWN_VIOLATIONS}" if KNOWN_VIOLATIONS in files else ""
     target = "src" if any(f.startswith("src/") for f in files) else "."
     # Declaring the dependency is not enough: the rules file must exist for depcruise to have anything to check.
-    has_rules = bool(cruiser.get("paths"))
-    arch = _native("architecture-js", "architecture", f"npx --no-install depcruise --config {config}{known} {target}",
-                   _ready(cruiser) and has_rules, "dependency-cruiser rules (ratcheted by the known-violations baseline).")
+    if cruiser.get("paths"):
+        # `--ignore-known` takes an optional file operand: name it so the target directory is never consumed as one.
+        known = f" --ignore-known {KNOWN_VIOLATIONS}" if KNOWN_VIOLATIONS in files else ""
+        arch_cmd = f"npx --no-install depcruise --config {cruiser['paths'][0]}{known} {target}"
+        baseline = KNOWN_VIOLATIONS if known else None
+    else:
+        config = _plan_starter(planned, starter_texts, "dependency-cruiser.cjs")
+        baseline = _plan_starter(planned, starter_texts, "dependency-cruiser-known-violations.json")
+        arch_cmd = f"npx --no-install depcruise --config {config} --ignore-known {baseline} --output-type err {target}"
+    if baseline:
+        arch_cmd += f" && python3 {_plan_starter(planned, starter_texts, 'baseline_ratchet.py')} {baseline}"
+    arch = _native("architecture-js", "architecture", arch_cmd, _ready(cruiser) and bool(cruiser.get("paths")),
+                   "dependency-cruiser rules (ratcheted by the known-violations baseline).")
     fast_check = _caps(profile, "property_frameworks", "fast-check")
     tests = (profile.get("commands") or {}).get("test") or []
-    test_cmd = next((c for c in tests if c in NODE_TEST_COMMANDS), None)
-    prop = _native("property-tests-js", "property_test", test_cmd or "npm test", _ready(fast_check) and bool(test_cmd),
-                   "fast-check properties run by the package test script.")
-    return [arch, prop]
+    test_script = next((c for c in tests if c in NODE_TEST_COMMANDS), None)
+    prop = _native("property-tests-js", "property_test", test_script or "npm test",
+                   _ready(fast_check) and bool(test_script), "fast-check properties run by the package test script.")
+    return [lint, typecheck, tests_js, health, arch, prop], planned
 
 
 def _go_hooks(profile: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1819,7 +1870,9 @@ def scaffold_hooks_for_profile(
         py_hooks, planned = _python_hooks(profile, file_set, python_sources or {}, template_text)
         hooks += py_hooks
     if "js_ts" in stacks:
-        hooks += _js_hooks(profile, file_set)
+        js_hooks, js_planned = _js_hooks(profile, file_set, starter_texts)
+        hooks += js_hooks
+        planned = {**planned, **js_planned}
     if "go" in stacks:
         hooks += _go_hooks(profile)
     if "rust" in stacks:
