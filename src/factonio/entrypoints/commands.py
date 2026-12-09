@@ -420,6 +420,8 @@ def _print_harness_audit(res: dict[str, Any]) -> None:
     for item in res.get("unresolved_sync_commits") or []:
         print(f"  unresolved_sync_commits: {item['name']}: {item['sync_commit']}")
     _print_visual_baseline_changes(res)
+    for gap in (res.get("stateful_core") or {}).get("gaps") or []:
+        print(f"  stateful_core_gaps: {gap['path']} ({gap['stack']}): " + ", ".join(s["signal"] for s in gap["signals"]))
     classification = (res.get("drift_classification") or {}).get("classification")
     if classification and classification != "clean":
         print(f"  classification: {classification}")

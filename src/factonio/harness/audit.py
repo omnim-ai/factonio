@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from .detect import detect_repo_profile
 from .loosening import (
     audit_formal_invariants,
+    audit_stateful_core,
     detect_harness_gate_loosening,
     frozen_baseline_changes,
     merge_baseline_changes,
@@ -241,6 +242,9 @@ def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, A
     result["drift_classification"] = classification
     if classification["classification"] != "clean":
         recs.append(f"Drift classification `{classification['classification']}`: {classification['recommended_action']}")
+    manifest = info["manifest"] if not info["manifest_error"] else None
+    result["stateful_core"] = audit_stateful_core(root, info["hooks"], manifest, gate)
+    recs.extend(stateful_core_recommendation(result["stateful_core"]))
     return result
 
 
@@ -268,6 +272,8 @@ def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional
         visual_baseline_changes=list(gate.get("visual_baseline_changes") or []),
     )
     result["drift_classification"] = classify_harness_drift(result)
+    result["stateful_core"] = audit_stateful_core(root, [], None, gate)
+    recs.extend(stateful_core_recommendation(result["stateful_core"]))
     return result
 
 
@@ -425,6 +431,18 @@ def gap_waiver_recommendation(gate: dict[str, Any]) -> list[str]:
     return [f"Gap waiver(s) {', '.join(f'`{label}`' for label in labels)} were added or widened in harness.json: "
             "loosening a gate through a gap waiver needs explicit spec authorization and a `factonio_log_decision` "
             "countersign; removing the waiver restores the gate."]
+
+
+def stateful_core_recommendation(block: Mapping[str, Any]) -> list[str]:
+    """The advisory recommendation for the ``gaps`` of a `stateful_core` block (none when it has none)."""
+    gaps = [g["path"] for g in block.get("gaps") or []]
+    if not gaps:
+        return []
+    more = f" (+{len(gaps) - 5} more)" if len(gaps) > 5 else ""
+    return [f"Advisory (non-blocking): {len(gaps)} likely stateful-core file(s) have no formal_spec coverage: "
+            f"{', '.join(gaps[:5])}{more}. Scaffold a model with `hermes factonio harness formal-starter <repo> "
+            "--stack <stack>` and declare a `formal_spec` hook whose `covers` matches them, or record an "
+            "owner-approved `formal_spec` gap waiver."]
 
 
 FROZEN_BASELINE_RECOMMENDATION = (

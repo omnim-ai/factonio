@@ -58,6 +58,7 @@ render = _load("trail.render")
 harness = _load("harness")
 harness_schema = _load("harness.schema")
 harness_loosening = _load("harness.loosening")
+harness_stateful = _load("harness.stateful_core")
 harness_profiles = _load("harness.profiles")
 harness_detect = _load("harness.detect")
 _load("adapters.stacks").register_builtin_stack_packs()  # the synthetic package never runs `__init__` registration
@@ -510,6 +511,63 @@ class TestHarnessProperties(unittest.TestCase):
         self.assertEqual(baseline_ratchet.ratchet_additions(base, [*kept, added]), 1)
         if base:
             self.assertEqual(baseline_ratchet.ratchet_additions(base, [*base, base[0]]), 1)
+
+
+STATEFUL_LINES = st.sampled_from([
+    "class JobState(Enum):", "TRANSITIONS = {}", "def transition(s):", "export enum RunStatus { A }",
+    "const nextState = (s) => s;", "type ConnPhase int", "var stepTransitions = map[int]int{}", "func SetState() {}",
+    "pub enum TaskStage { A }", "static TRANSITIONS: u8 = 0;", "fn apply_event() {}", "x = 1", "# MARKER_TEXT", "",
+])
+STATEFUL_PATH = st.builds(
+    lambda d, n, e: f"{d}/{n}.{e}", st.sampled_from(["src", "fsm", "pkg/raft", "lib/clock", "tests", "app"]),
+    st.sampled_from(["job", "order_lock", "ledger", "util", "StateMachine", "test_x", "blockchain"]),
+    st.sampled_from(["py", "ts", "mjs", "go", "rs", "tsx", "md"]),
+)
+STATEFUL_TEXTS = st.dictionaries(STATEFUL_PATH, st.lists(STATEFUL_LINES, max_size=6).map("\n".join), max_size=8)
+
+
+class TestStatefulCoreProperties(unittest.TestCase):
+    """`stateful_core_report`: deterministic, permutation-invariant, a partition of the flagged files."""
+
+    @staticmethod
+    def _report(texts: dict[str, str], **kw: Any) -> dict[str, Any]:
+        args: dict[str, Any] = {"formal_hooks": [], "waivers": [], "unhonored": [], "scanned": len(texts),
+                                "truncated": False}
+        return harness_stateful.stateful_core_report(texts, **{**args, **kw})
+
+    @BOUNDED
+    @given(texts=STATEFUL_TEXTS, data=st.data())
+    def test_report_partitions_flagged_files_deterministically(self, texts: dict[str, str], data: Any) -> None:
+        sc = harness_stateful
+        hooks = [("m", data.draw(st.lists(st.sampled_from(["src/**", "pkg/**", "*/job.*"]), min_size=1, max_size=2)))]
+        waivers = data.draw(st.lists(st.fixed_dictionaries(
+            {"gap": st.sampled_from(["formal_spec", "mutation"])},
+            optional={"stack": st.sampled_from(["python", "go", "js_ts", "rust"]), "paths": st.just(["fsm/**"])},
+        ), max_size=2))
+        report = self._report(texts, formal_hooks=hooks, waivers=waivers)
+        shuffled = dict(data.draw(st.permutations(list(texts.items()))))
+        self.assertEqual(json.dumps(self._report(shuffled, formal_hooks=hooks, waivers=waivers)), json.dumps(report))
+        flagged = {p for p, t in texts.items() if (stack := sc.stateful_stack(p))
+                   and sc.stateful_flagged(sc.stateful_signals(p, stack, t))}
+        buckets = [[e["path"] for e in report[k]] for k in ("gaps", "covered", "waived")]
+        for paths in buckets:
+            self.assertEqual(paths, sorted(paths))
+        self.assertEqual(sorted(p for paths in buckets for p in paths), sorted(flagged))
+        self.assertNotIn("MARKER_TEXT", json.dumps(report))
+        self.assertEqual((report["schema_version"], report["severity"], report["blocking"]), (1, "advisory", False))
+        everything = self._report(texts, formal_hooks=[("all", ["**"])], waivers=waivers)
+        self.assertEqual((everything["gaps"], everything["waived"]), ([], []))
+        self.assertEqual(sorted(e["path"] for e in everything["covered"]), sorted(flagged))
+
+    @BOUNDED
+    @given(path=st.text(max_size=40), text=st.text(max_size=200))
+    def test_eligibility_and_signals_never_raise(self, path: str, text: str) -> None:
+        stack = harness_stateful.stateful_stack(path)
+        self.assertIn(stack, (None, "python", "js_ts", "go", "rust"))
+        for kind in ("python", "js_ts", "go", "rust"):
+            signals = harness_stateful.stateful_signals(path, kind, text)
+            order = [harness_stateful.SIGNAL_ORDER.index(s["signal"]) for s in signals]
+            self.assertEqual(order, sorted(set(order)))
 
 
 DEAD_CANDIDATES = st.lists(st.fixed_dictionaries({"feature": SEGMENT, "glob": REL_PATH}), max_size=8)

@@ -950,6 +950,11 @@ def _validate_gap_waiver(raw: Any, idx: int, stack_ids: Collection[str]) -> dict
     return waiver
 
 
+def gap_waiver_label(waiver: Mapping[str, Any]) -> str:
+    """``<gap>`` for an all-stacks waiver, ``<gap>@<stack>`` for a stack-scoped one."""
+    return f"{waiver['gap']}@{waiver['stack']}" if waiver.get("stack") is not None else str(waiver["gap"])
+
+
 def validate_gap_waivers(value: Any, stack_ids: Collection[str]) -> list[dict[str, Any]]:
     """The schema-v4 ``gap_waivers``: 1..`MAX_GAP_WAIVERS` ``{gap, reason, stack?, paths?}`` objects with unique
     (``gap``, ``stack``) identities, where an all-stacks waiver (no ``stack``) excludes any stack-scoped waiver of the
