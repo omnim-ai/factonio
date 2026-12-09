@@ -27,6 +27,7 @@ from factonio.harness import markdown as hm
 from factonio.harness import schema as hs
 from factonio.summaries import core as sc
 from factonio.trail import render as tr
+from tests.test_harness_schema_v4_core import TestSchemaV4 as TestSchemaV4
 
 
 FV_CFG: dict[str, Any] = {

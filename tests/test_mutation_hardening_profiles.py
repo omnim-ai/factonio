@@ -23,7 +23,6 @@ from factonio.harness import profiles as hp
 from factonio.harness import markdown as hm
 from factonio.harness import schema as hs
 from tests.test_mutation_hardening_core import _empty_caps, _which_none
-from tests.test_harness_schema_v4 import TestSchemaV4 as TestSchemaV4
 
 
 class TestHarnessProfilesStackOrderHardening(unittest.TestCase):
