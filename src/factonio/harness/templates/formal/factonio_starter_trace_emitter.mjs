@@ -56,10 +56,16 @@ function valueJson(value, label) {
   if (!Array.isArray(value)) return scalarJson(value, label);
   const kinds = new Set();
   const items = [];
-  for (let idx = 0; idx < value.length; idx += 1) {
-    if (!Object.hasOwn(value, idx)) throw new Error(`${label}[${idx}]: sparse array holes are not allowed`);
-    kinds.add(typeof value[idx]);
-    items.push(scalarJson(value[idx], `${label}[${idx}]`));
+  const length = value.length;
+  for (let idx = 0; idx < length; idx += 1) {
+    const desc = Reflect.getOwnPropertyDescriptor(value, String(idx));
+    if (!desc) throw new Error(`${label}[${idx}]: sparse array holes are not allowed`);
+    if (!desc.enumerable || !("value" in desc)) {
+      throw new Error(`${label}[${idx}]: only enumerable data elements are allowed`);
+    }
+    const item = desc.value;
+    kinds.add(typeof item);
+    items.push(scalarJson(item, `${label}[${idx}]`));
   }
   if (kinds.size > 1) throw new Error(`${label}: list items must share one type`);
   return `[${items.join(",")}]`;

@@ -334,6 +334,12 @@ for (const hidden of [
 ]) bad.push(["t", "start", hidden], ["t", "start", {}, hidden]);
 for (const [i, c] of bad.entries()) assert.throws(() => e.emit(...c), Error, `case ${i}`);
 assert.throws(() => e.emit("t", "start", { v: Array(2) }), /sparse array holes/);
+let reads = 0;
+const flip = Object.defineProperty([0, 1], "0", { get: () => (reads++ ? "x" : 0), enumerable: true });
+assert.throws(() => e.emit("t", "start", { v: flip }), /only enumerable data elements/);
+assert.throws(() => e.emit("t", "start", {}, { v: flip }), /only enumerable data elements/);
+assert.throws(() => e.emit("t", "start", { v: Object.defineProperty([1], "0", { value: 1, enumerable: false }) }));
+assert.equal(reads, 0);
 assert.throws(() => e.emit("t", "start", new Map([["phase", "running"]])), /must be a plain object/);
 let bare = "";
 new TraceEmitter({ write(chunk) { bare += chunk; } }).emit("z", "init", Object.assign(Object.create(null), { n: 1 }));
