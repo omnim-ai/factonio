@@ -757,6 +757,18 @@ class TestHarnessCheckWarmCache(unittest.TestCase):
                         self.assertEqual((storage["dep_cache_plan"], storage["cargo_target_dir"]), (None, None))
                         self.assertFalse(set(storage["advisories"]) & NEW_CODES, storage["advisories"])
 
+    def test_an_invalid_manifest_keeps_the_legacy_cache_env_for_existing_codes(self) -> None:
+        with _npm_repo() as (_home, repo):
+            _rewrite(repo, lambda m: m.update(unexpected_key=True,
+                                              cache_env={"PLAYWRIGHT_BROWSERS_PATH": "{cache_dir}/ms-playwright"}), {})
+            res = check_harness(str(repo))
+            storage = res["storage"]
+            self.assertFalse(res["valid"])
+            self.assertNotIn("playwright_browsers_cache_opt_in", storage["advisories"])
+            self.assertIn("large_npm_repo_consider_pnpm_or_bun", storage["advisories"])
+            self.assertEqual((storage["dep_cache_plan"], storage["cargo_target_dir"]), (None, None))
+            self.assertFalse(set(storage["advisories"]) & NEW_CODES, storage["advisories"])
+
     def test_init_dry_run_never_reports_a_warm_cache_code(self) -> None:
         with isolated_hermes_home() as home:
             repo = home / "crate"

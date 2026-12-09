@@ -262,19 +262,19 @@ def warm_cache_facts(root: Path, manifest: Any, effective: Optional[Mapping[str,
     }
 
 
-def storage_diagnostics(root: Path, manifest: Any, cache_dir: Path,
+def storage_diagnostics(root: Path, manifest: Any, cache_dir: Path, cache_env: Mapping[str, Any],
                         effective: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     """`harness check`'s ``storage``: whether the checkout and the throwaway checkout root ``<P>/work`` share the
     filesystem of the Repository's ``cache_dir`` (an absent directory counts as the existing owned parent it would be
     created on; an unusable one is ``None``), a memory-backed temp directory, `probe_cow`, the `storage_repo_facts`
-    of ``manifest`` under its ``effective`` ``{cache_env, slotted_cache_env, regenerable_dirs, pack_trees}``
-    (``None`` when invalid) and its `warm_cache_facts`, plus the `storage_advisories` they warrant. Either chain
-    unusable: ``cow_clone`` is ``unknown`` and nothing is probed; otherwise the probe walks both from ``<P>``."""
+    of ``manifest`` under its legacy effective ``cache_env`` and the `warm_cache_facts` under its ``effective``
+    ``{cache_env, slotted_cache_env, regenerable_dirs, pack_trees}`` (``None`` when invalid), plus the
+    `storage_advisories` they warrant. Either chain unusable: ``cow_clone`` is ``unknown`` and nothing is probed;
+    otherwise the probe walks both from ``<P>``."""
     chain = ((cache_dir.parent.parent, 0o022), (cache_dir.parent, 0o077), (cache_dir, 0o077))
     cache_unusable, cache_dev = owned_dir_device(chain)
     work_unusable, work_dev = work_root_device()
     work = work_root_path()
-    cache_env = effective["cache_env"] if effective is not None else {}
     facts = {
         "checkout_fs_matches_cache": _same_device(checkout_device(root), cache_dev),
         "work_root_fs_matches_cache": _same_device(work_dev, cache_dev),
