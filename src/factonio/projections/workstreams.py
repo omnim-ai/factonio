@@ -954,12 +954,13 @@ class ScopeRead(NamedTuple):
     views: list[WorkstreamView]
     running_count: int  # `metrics.scope_running_count`: workstream-less running cards included
     loose_replies: list[dict[str, Any]]  # `loose_replies` of the scope's workstream-less cards (none with ``only``)
+    flagged: list[dict[str, Any]]  # every open `trail --audit` row (`ledger.flagged_on`), the views' audits included
 
 
 def load_scope(session_id: Optional[str] = None, only: Optional[str] = None) -> ScopeRead:
     """`project_view` pairs of every in-scope workstream with a live card (all, or chat ``session_id``'s; just
-    ``only`` when given), memoized per workstream, plus the scope's running card count and the reply facts of its
-    workstream-less needs-input cards (`loose_replies`, unmemoized), all from one read.
+    ``only`` when given), memoized per workstream, plus the scope's running card count, the reply facts of its
+    workstream-less needs-input cards (`loose_replies`, unmemoized) and every open audit row, all from one read.
     `StoreUnavailableError` (never an empty or partial result) when `kanban.db`, `trail.db` or `repos.json` is
     unreadable, including any ``sqlite3.Error`` mid-read.
 
@@ -1005,7 +1006,8 @@ def _load_once(session_id: Optional[str], only: Optional[str]) -> ScopeRead:
             maxima = workstream_maxima(kconn, names, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
             versions = {n: format_version(*maxima[n]) for n in names}
             live = metrics.read_live_check_progress(names)
-            audits = audit_by_workstream(ledger.flagged_on(tconn, registry))
+            flagged = ledger.flagged_on(tconn, registry)
+            audits = audit_by_workstream(flagged)
             keys = {n: (("v2_workstream", n), (versions[n], kanban_anchor(kconn, maxima[n][0]),
                                                trail_anchor(tconn, maxima[n][1] or 0), extra,
                                                json.dumps(live.get(n, []), sort_keys=True),
@@ -1024,4 +1026,4 @@ def _load_once(session_id: Optional[str], only: Optional[str]) -> ScopeRead:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     for name in batch:
         cached[name] = memo.get_or_compute(*keys[name], partial(batch.__getitem__, name))
-    return ScopeRead([cached[n] for n in names if n in cached], running, loose)
+    return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged)

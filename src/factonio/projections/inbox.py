@@ -4,7 +4,7 @@ Pure core (zero I/O): `workstream_items` turns one memoized `workstreams.project
 publish / land / review / audit items (exactly what `workstreams.project_view` counts, so a workstream's
 ``needs_you_count`` equals its needs-you items), `reply_items` also serves the workstream-less needs-input cards
 (`workstreams.loose_replies`), `harness_items` reads the `repos.load_repos` harness snapshot,
-`audit_items` the `ledger.load_flagged` rows, and `build_inbox` scopes, orders and summarizes them. Thin shell:
+`audit_items` the `ledger.flagged_on` rows, and `build_inbox` scopes, orders and summarizes them. Thin shell:
 `load_inbox` composes those read-only loaders; nothing is written, spawned or kicked.
 """
 
@@ -24,7 +24,7 @@ KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
 KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
 QUERY_PARAMS: tuple[str, ...] = ("scope", "session_id")
 PREVIEW_MAX = 5
-AUDIT_LINK = "/v2/trail?preset=flagged"
+AUDIT_LINK = f"/v2/trail?preset={ledger.FLAGGED_PRESET}"
 LOOSE_LINK = "/cards"  # shortcut: a workstream-less card has no /v2 detail; link a /v2 card view once one exists
 AUDIT_FALLBACK_PHASE = "retro"  # a flagged row without a recordable phase is corrected as a retrospective
 _PIN_MAX_CHARS = 200
@@ -228,12 +228,11 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
 
 def load_inbox(session_id: Optional[str] = None) -> dict[str, Any]:
     """The global (``session_id`` ``None``) or chat-session inbox from one `workstreams.load_scope` read (memoized
-    views with their audit findings, running count, workstream-less replies), the harness snapshot and the flagged
-    trail rows outside those views. `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`,
-    `trail.db`, `config.yaml` or `repos.json` is unreadable or corrupt."""
+    views with their audit findings, running count, workstream-less replies and every audit finding, all from one
+    `trail.db` snapshot) and the harness snapshot. `watermark.StoreUnavailableError` (never an empty body) when
+    `kanban.db`, `trail.db`, `config.yaml` or `repos.json` is unreadable or corrupt."""
     read = workstreams.load_scope(session_id)
     registry = repos.read_registry()
     payload = repos.load_repos()
-    flagged = ledger.load_flagged(registry)
-    return build_inbox("global" if session_id is None else "session", read.views, payload, flagged,
+    return build_inbox("global" if session_id is None else "session", read.views, payload, read.flagged,
                        read.running_count, workstreams.host_roots(registry), read.loose_replies)

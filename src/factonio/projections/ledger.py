@@ -28,29 +28,21 @@ from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
 from ..trail.store import COLUMNS, read_trail_snapshot, row_to_dict
 from .. import trail
 from . import memo, taxonomy
-from .watermark import (
-    STORE_UNAVAILABLE,
-    StoreChangedError,
-    StoreUnavailableError,
-    has_table,
-    open_trail,
-    trail_anchor,
-    trail_max_rowid,
-)
+from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 1024
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 MAX_TEXT_CHARS = 200
-PRESETS: tuple[str, ...] = ("all", "mine", "human", "merges", "overrides", "flagged")
+FLAGGED_PRESET = "flagged"  # the rows with an open `trail --audit` finding (`flagged_on`)
+PRESETS: tuple[str, ...] = ("all", "mine", "human", "merges", "overrides", FLAGGED_PRESET)
 REPO_SCOPES: tuple[str, ...] = ("all", "registered", "other")
 QUERY_PARAMS: tuple[str, ...] = ("limit", "before", "preset", "since", "until", "repo", "repo_scope", "workstream", "q")
 DECISION_KINDS: tuple[str, ...] = ("note", "correction", "override")
 # Legacy rows written before `evidence.decision_kind` existed that still belong to the `overrides` preset.
 LEGACY_OVERRIDE_CODES = frozenset({"accept_risk", "countersign_rejection", "escaped_regression"})
 PATH_REDACTED = "[path]"
-READ_ATTEMPTS = 3  # an idle `trail.db` changed under an immutable read is re-read, then fails closed
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -265,7 +257,7 @@ _PRESET_TESTS: dict[str, Callable[[Mapping[str, Any]], bool]] = {
     "mine": lambda item: item["actor_kind"] == "human",
     "human": lambda item: item["category"] == "human",
     "merges": lambda item: item["canonical_code"] == "land_change",
-    "flagged": lambda item: bool(item["flagged"]),
+    FLAGGED_PRESET: lambda item: bool(item["flagged"]),
     "overrides": lambda item: _is_override(item["kind"], item["code"]),
 }
 
@@ -446,27 +438,6 @@ def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapp
                     "is_override": is_override_row(row["decision"], row["evidence"]),
                     "is_reserved": str(row["decision"] or "").strip().lower() in trail.RESERVED_SYSTEM_DECISIONS})
     return sorted(out, key=lambda i: (i["ts"], i["id"]))
-
-
-def load_flagged(registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """`flagged_on` over one `trail.db` read snapshot (re-read when an idle store changed under it, up to
-    `READ_ATTEMPTS` times). An absent store is ``[]``; an unreadable one is `StoreUnavailableError`."""
-    for _ in range(READ_ATTEMPTS):
-        try:
-            return _read_flagged(registered)
-        except StoreChangedError:
-            continue
-    raise StoreUnavailableError(STORE_UNAVAILABLE)
-
-
-def _read_flagged(registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
-    try:
-        with open_trail() as conn, read_trail_snapshot(conn):
-            return flagged_on(conn, registered)
-    except StoreChangedError:
-        raise
-    except (sqlite3.Error, OSError) as exc:
-        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
 _ORDER = " ORDER BY ts DESC, id DESC"

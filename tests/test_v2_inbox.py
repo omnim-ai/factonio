@@ -416,6 +416,31 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertEqual((count, items), (0, 0))
             self.assertNotEqual(status, "needs_you")
 
+    def test_one_response_reads_every_audit_finding_from_one_trail_snapshot(self):
+        from factonio import trail
+        from factonio.projections import inbox, workstreams
+
+        with _home() as home:
+            _insert(home, "ws-in", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
+                                     "offset": 0}])
+            row = trail.log_decision("approve_design", workstream="ws-in", phase="design", why="", evidence={})
+            real = workstreams.load_scope
+
+            def then_write(*args: Any, **kwargs: Any) -> Any:
+                read = real(*args, **kwargs)  # a writer commits right after the projection's read
+                trail.log_decision("approve_design", workstream="ws-in", phase="design", why="Approved in #7",
+                                   evidence={"decision_kind": "correction", "change_id": 7}, supersedes_id=row["id"])
+                trail.log_decision("approve_design", workstream="ws-out", phase="design", why="", evidence={})
+                return read
+
+            _, client = fx._client()
+            with mock.patch.object(inbox.workstreams, "load_scope", side_effect=then_write):
+                body = self._get(client).json()
+            after = self._get(client).json()
+            found = [[i["workstream"] for i in b["items"] if i["kind"] == "audit_finding"] for b in (body, after)]
+            self.assertEqual(found, [["ws-in"], ["ws-out"]])
+            self.assertEqual(body["summary"]["need_you_count"], 1)
+
     def test_running_count_includes_workstream_less_running_cards(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
@@ -542,28 +567,6 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertIn("approve_harness", after)
             session = _kinds(self._get(client, scope="session", session_id="sess_other").json()["items"])
             self.assertEqual(session, {})
-
-    def test_a_trail_changed_under_every_read_fails_closed_and_once_is_re_read(self):
-        from factonio import trail
-        from factonio.projections import ledger, watermark
-
-        with _home():
-            trail.log_decision("approve_design", workstream="ws-in", phase="design", why="", evidence={})
-            real = ledger.open_trail
-            with mock.patch.object(ledger, "open_trail", side_effect=watermark.StoreChangedError("changed")):
-                with self.assertRaises(watermark.StoreUnavailableError):
-                    ledger.load_flagged({})
-            calls: list[int] = []
-
-            def flaky() -> Any:
-                calls.append(1)
-                if len(calls) == 1:
-                    raise watermark.StoreChangedError("changed")
-                return real()
-
-            with mock.patch.object(ledger, "open_trail", side_effect=flaky):
-                [row] = ledger.load_flagged({})
-            self.assertEqual((len(calls), row["flag_kinds"], row["is_reserved"]), (2, ["missing_evidence"], False))
 
     def test_gets_write_nothing_spawn_nothing_and_leave_no_sidecar(self):
         with _home() as home:
