@@ -18,6 +18,11 @@ use std::io::{self, Write};
 const MAX_SAFE_INT: i64 = (1 << 53) - 1;
 const MAX_LINE_BYTES: usize = 65536;
 const MAX_RECORDS: usize = 2000;
+const QUINT_RESERVED: [&str; 39] = [
+    "module", "import", "export", "from", "as", "const", "var", "val", "def", "pure", "action", "run", "temporal", "nondet",
+    "assume", "type", "if", "else", "and", "or", "not", "all", "any", "implies", "iff", "true", "false",
+    "match", "Set", "List", "Map", "Bool", "Int", "Nat", "Rec", "Tup", "str", "int", "bool",
+];
 
 /// A trace value: floats, null and objects are unrepresentable; nested lists are rejected at emit time.
 #[derive(Clone, Debug)]
@@ -36,6 +41,7 @@ fn is_ident(text: &str) -> bool {
         && bytes.len() <= 64
         && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
         && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && !QUINT_RESERVED.contains(&text)
 }
 
 fn is_trace_id(text: &str) -> bool {

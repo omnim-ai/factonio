@@ -16,9 +16,19 @@ import { pathToFileURL } from "node:url";
 
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const TRACE_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$/;
+const QUINT_RESERVED = new Set([
+  "module", "import", "export", "from", "as", "const", "var", "val", "def", "pure", "action", "run", "temporal", "nondet",
+  "assume", "type", "if", "else", "and", "or", "not", "all", "any", "implies", "iff", "true", "false",
+  "match", "Set", "List", "Map", "Bool", "Int", "Nat", "Rec", "Tup", "str", "int", "bool",
+]);
 const MAX_SAFE_INT = Number.MAX_SAFE_INTEGER;
 const MAX_LINE_BYTES = 65536;
 const MAX_RECORDS = 2000;
+
+/** @param {unknown} value @returns {boolean} an ASCII identifier that is no Quint reserved word */
+function isIdent(value) {
+  return typeof value === "string" && IDENT_RE.test(value) && !QUINT_RESERVED.has(value);
+}
 
 /** @param {unknown} value @param {string} label @returns {string} the canonical JSON of one scalar */
 function scalarJson(value, label) {
@@ -57,12 +67,13 @@ function valueJson(value, label) {
 
 /** @param {unknown} fields @param {string} label @returns {string[]} sorted `"key":value` members */
 function fieldMembers(fields, label) {
-  if (fields === null || typeof fields !== "object" || Array.isArray(fields)) {
+  const proto = fields === null || typeof fields !== "object" ? undefined : Object.getPrototypeOf(fields);
+  if (proto !== Object.prototype && proto !== null) {
     throw new Error(`${label} must be a plain object`);
   }
   const record = /** @type {Record<string, unknown>} */ (fields);
   return Object.keys(record).sort().map((key) => {
-    if (!IDENT_RE.test(key)) throw new Error(`${label}: key ${JSON.stringify(key)} is not an identifier`);
+    if (!isIdent(key)) throw new Error(`${label}: key ${JSON.stringify(key)} is not an identifier`);
     return `"${key}":${valueJson(record[key], `${label}.${key}`)}`;
   });
 }
@@ -86,7 +97,7 @@ export class TraceEmitter {
     if (typeof traceId !== "string" || !TRACE_ID_RE.test(traceId)) {
       throw new Error(`trace_id ${JSON.stringify(traceId)} is not allowed`);
     }
-    if (typeof event !== "string" || !IDENT_RE.test(event)) {
+    if (!isIdent(event)) {
       throw new Error(`event ${JSON.stringify(event)} is not an identifier`);
     }
     const seq = (this.seqs.get(traceId) ?? 0) + 1;

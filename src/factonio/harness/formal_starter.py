@@ -7,6 +7,7 @@ non-clobbering filesystem shell is `prove.scaffold_formal_starter`; nothing here
 from __future__ import annotations
 
 import re
+import shlex
 from typing import Any, Mapping
 
 from ..verification.formal import is_identifier
@@ -50,7 +51,7 @@ def formal_starter_next_steps(repo_path: str, stack: str, name: str) -> list[str
         f"From the repository root run the demo emitter: {formal_starter_run_command(stack, name)} > {demo}",
         "Model-check: npx --yes @informalsystems/quint@0.35.0 run --backend typescript --max-samples 500 "
         f"--max-steps 8 --seed 42 --invariant safety_inv {STARTER_DIR}/{name}.qnt",
-        f"Replay the trace: hermes factonio harness verify-trace {repo_path} --config "
+        f"Replay the trace: hermes factonio harness verify-trace {shlex.quote(repo_path)} --config "
         f"{STARTER_DIR}/{name}_trace.json --trace {demo}",
         "Adapt the model and trace config to your boundary events, call TraceEmitter from your code, then ask the "
         "owner to declare a formal_spec hook (covers, sync_commit, trace_config) in .factonio/harness.json.",

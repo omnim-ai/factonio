@@ -1050,32 +1050,55 @@ def _starter_blockers(root: Path, files: list[dict[str, str]]) -> tuple[list[str
     return existing, "would overwrite existing path(s)" if existing else ""
 
 
-def _write_new(path: Path, content: str, created_files: list[Path]) -> None:
-    """Create ``path`` exclusively (a path that appeared since the check is never clobbered) and record it."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    created_files.append(path)
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_child_dir(parent_fd: int, name: str, created_dirs: list[tuple[int, str]]) -> int:
+    """Open (creating when missing) directory ``name`` under ``parent_fd``; a symlink or non-directory raises."""
+    try:
+        os.mkdir(name, dir_fd=parent_fd)
+        created_dirs.append((parent_fd, name))
+    except FileExistsError:
+        pass
+    return os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+
+
+def _write_new(dir_fd: int, name: str, content: str, created_files: list[str]) -> None:
+    """Create ``name`` under ``dir_fd`` exclusively (a path that appeared since the check is never clobbered)."""
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    created_files.append(name)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(content)
 
 
+def _rollback_starter(dir_fds: list[int], created_dirs: list[tuple[int, str]], created_files: list[str]) -> None:
+    for name in reversed(created_files):  # non-empty only once the formal dir fd (dir_fds[-1]) is open
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=dir_fds[-1])
+    for parent_fd, name in reversed(created_dirs):
+        with contextlib.suppress(OSError):  # not empty: something else wrote into it meanwhile; keep it
+            os.rmdir(name, dir_fd=parent_fd)
+
+
 def _write_starter_kit(root: Path, files: list[dict[str, str]]) -> None:
-    """Create missing dirs and every file exclusively; on any failure remove what this call created."""
-    created_dirs: list[Path] = []
-    created_files: list[Path] = []
+    """Create missing dirs and every file exclusively, all relative to directory fds opened without following
+    symlinks (a ``.factonio`` / ``.factonio/formal`` swapped for a symlink raises ``OSError``); on any failure remove
+    what this call created."""
+    dir_fds: list[int] = []
+    created_dirs: list[tuple[int, str]] = []
+    created_files: list[str] = []
     try:
-        for rel in (".factonio", STARTER_DIR):
-            if not os.path.lexists(root / rel):
-                os.mkdir(root / rel)
-                created_dirs.append(root / rel)
+        dir_fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        for name in STARTER_DIR.split("/"):
+            dir_fds.append(_open_child_dir(dir_fds[-1], name, created_dirs))
         for f in files:
-            _write_new(root / f["path"], f["content"], created_files)
+            _write_new(dir_fds[-1], f["path"].rpartition("/")[2], f["content"], created_files)
     except BaseException:
-        for path in reversed(created_files):
-            path.unlink(missing_ok=True)
-        for directory in reversed(created_dirs):
-            with contextlib.suppress(OSError):  # not empty: something else wrote into it meanwhile; keep it
-                directory.rmdir()
+        _rollback_starter(dir_fds, created_dirs, created_files)
         raise
+    finally:
+        for fd in dir_fds:
+            os.close(fd)
 
 
 def scaffold_formal_starter(repo_spec: str, *, stack: str, name: str = DEFAULT_STARTER_NAME,
@@ -1084,8 +1107,9 @@ def scaffold_formal_starter(repo_spec: str, *, stack: str, name: str = DEFAULT_S
 
     ``ValueError`` on an unknown stack, an invalid name or repo. Never overwrites: any existing target path (a
     dangling symlink included) or a symlinked / non-directory ``.factonio`` / ``.factonio/formal`` is ``ok: False,
-    refused: True`` with the blocking repo-relative paths in ``existing`` and nothing written. Never edits
-    ``harness.json``.
+    refused: True`` with the blocking repo-relative paths in ``existing`` and nothing written. An ``OSError`` while
+    writing (e.g. a directory swapped for a symlink after the check) removes what was created and propagates. Never
+    edits ``harness.json``.
     """
     target = resolve_repo(repo_spec)
     root: Path = target["path"]

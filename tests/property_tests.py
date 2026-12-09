@@ -959,7 +959,7 @@ class TestFormalStarterEmitterProperties(unittest.TestCase):
         lines = out.getvalue().splitlines()
         for line in lines:
             self.assertEqual(line, json.dumps(json.loads(line), sort_keys=True, separators=(",", ":")))
-            self.assertNotIn('"ts":', line)
+            self.assertNotIn("ts", json.loads(line))
         self.assertTrue(out.getvalue().endswith("\n"))
         parsed = formal.parse_and_validate_trace(out.getvalue())
         self.assertEqual(parsed["record_count"], len(expected))

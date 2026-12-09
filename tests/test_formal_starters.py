@@ -141,6 +141,11 @@ class TestRenderFormalStarter(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing formal starter template factonio_starter_trace_emitter.go"):
             fs.render_formal_starter("go", "job", templates)
 
+    def test_next_steps_shell_quote_the_repo_path(self) -> None:
+        steps = fs.formal_starter_next_steps("/tmp/my repo", "python", "job")
+        self.assertIn("verify-trace '/tmp/my repo' --config .factonio/formal/job_trace.json", steps[2])
+        self.assertIn("verify-trace /tmp/repo --config", fs.formal_starter_next_steps("/tmp/repo", "go", "job")[2])
+
     def test_run_commands(self) -> None:
         self.assertEqual([fs.formal_starter_run_command(s, "job") for s in fs.FORMAL_STARTER_STACKS], [
             "python3 .factonio/formal/job_trace_emitter.py", "node .factonio/formal/job_trace_emitter.mjs",
@@ -217,18 +222,39 @@ class TestScaffoldFormalStarter(unittest.TestCase):
         real = prove._write_new
         calls = []
 
-        def flaky(path: Path, content: str, created: list[Path]) -> None:
-            calls.append(path)
+        def flaky(dir_fd: int, name: str, content: str, created: list[str]) -> None:
+            calls.append(name)
             if len(calls) == 3:
-                created.append(path)
-                path.write_text("partial", encoding="utf-8")
+                real(dir_fd, name, "partial", created)
                 raise OSError("disk full")
-            real(path, content, created)
+            real(dir_fd, name, content, created)
 
         before = _tree(self.repo)
         with mock.patch.object(prove, "_write_new", flaky), self.assertRaisesRegex(OSError, "disk full"):
             prove.scaffold_formal_starter(str(self.repo), stack="python", name="job")
         self.assertEqual((len(calls), _tree(self.repo)), (3, before))
+
+    def test_a_dir_swapped_for_a_symlink_after_the_check_never_writes_outside_nor_succeeds(self) -> None:
+        outside = self.home / "outside"
+        outside.mkdir()
+        real = prove._starter_blockers
+        for rel in (".factonio", ".factonio/formal"):
+            with self.subTest(rel=rel):
+                shutil.rmtree(self.repo / ".factonio", ignore_errors=True)
+                with contextlib.suppress(FileNotFoundError):
+                    (self.repo / ".factonio").unlink()
+                (self.repo / ".factonio" / "formal").mkdir(parents=True)
+
+                def swap(root: Path, files: list[dict[str, str]], rel: str = rel) -> tuple[list[str], str]:
+                    verdict = real(root, files)
+                    shutil.rmtree(root / rel)
+                    (root / rel).symlink_to(outside, target_is_directory=True)
+                    return verdict
+
+                with mock.patch.object(prove, "_starter_blockers", swap), self.assertRaises(OSError):
+                    prove.scaffold_formal_starter(str(self.repo), stack="python", name="job")
+                self.assertEqual(list(outside.iterdir()), [])
+                self.assertTrue((self.repo / rel).is_symlink())
 
 
 class TestPythonEmitterFailsClosed(unittest.TestCase):
@@ -250,6 +276,7 @@ class TestPythonEmitterFailsClosed(unittest.TestCase):
             ("t", "start", {"v": [1, "a"]}), ("t", "start", {"v": [True, 1]}), ("t", "start", {"v": [[1]]}),
             ("t", "start", {"v": 2**53}), ("t", "start", {"v": -(2**53)}), ("t", "start", {"v": "a" * 70000}),
             ("t", "start", [("n", 1)]), ("t", "start", {}, [("ok", True)]),
+            ("t", "type", {}), ("t", "start", {"type": 1}), ("t", "start", {}, {"type": 1}),
         ]
         for case in bad:
             with self.subTest(case=repr(case)[:80]), self.assertRaises(ValueError):
@@ -297,9 +324,16 @@ const bad = [
   ["t", "start", { v: 2 ** 53 }], ["t", "start", { v: -(2 ** 53) }], ["t", "start", { v: "a".repeat(70000) }],
   ["t", "start", null], ["t", "start", [1]], [7, "init", {}], ["t", 7, {}],
   ["t", "start", { v: Array(2) }], ["t", "start", { v: [1, , 2] }], ["t", "start", {}, { v: [true, , true] }],
+  ["t", "type", {}], ["t", "start", { type: 1 }], ["t", "start", {}, { type: 1 }],
+  ["t", "start", new Map([["phase", "running"]])], ["t", "start", {}, new Map([["ok", true]])],
+  ["t", "start", new Set()], ["t", "start", new Date()],
 ];
 for (const [i, c] of bad.entries()) assert.throws(() => e.emit(...c), Error, `case ${i}`);
 assert.throws(() => e.emit("t", "start", { v: Array(2) }), /sparse array holes/);
+assert.throws(() => e.emit("t", "start", new Map([["phase", "running"]])), /must be a plain object/);
+let bare = "";
+new TraceEmitter({ write(chunk) { bare += chunk; } }).emit("z", "init", Object.assign(Object.create(null), { n: 1 }));
+assert.equal(bare, '{"event":"init","seq":1,"state":{"n":1},"trace_id":"z"}\n');
 assert.equal(e.records, 1);
 e.emit("t", "start", { n: 1 });
 assert.equal(out, %(two)s);
@@ -341,6 +375,7 @@ func TestFailClosed(t *testing.T) {
 		{"t", "start", v([]any{[]any{1}}), nil}, {"t", "start", v(int64(1) << 53), nil},
 		{"t", "start", v(-(int64(1) << 53)), nil}, {"t", "start", v(strings.Repeat("a", 70000)), nil},
 		{"t", "start", v(float32(1)), nil}, {"t", "start", v(uint64(1)), nil},
+		{"t", "type", nil, nil}, {"t", "start", map[string]any{"type": 1}, nil}, {"t", "start", nil, map[string]any{"type": 1}},
 	}
 	for _, b := range bad {
 		if err := e.Emit(b.tid, b.ev, b.state, b.args); err == nil {
@@ -396,6 +431,8 @@ mod fail_closed {
                 ("t", "start", v(Value::Int(-(1 << 53))), none.clone()),
                 ("t", "start", v(s(&"a".repeat(70000))), none.clone()),
                 ("t", "start", vec![("n", Value::Int(1)), ("n", Value::Int(2))], none.clone()),
+                ("t", "type", none.clone(), none.clone()), ("t", "start", vec![("type", Value::Int(1))], none.clone()),
+                ("t", "start", none.clone(), vec![("type", Value::Int(1))]),
             ];
             for (tid, ev, st, ar) in &bad {
                 assert!(e.emit(tid, ev, st, ar).is_err(), "accepted {tid} {ev}");

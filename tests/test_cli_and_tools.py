@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -773,6 +774,23 @@ class TestHarnessFormalStarterCli(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue(out.startswith("WROTE: "), out)
             self.assertIn('run emitter: rustc --edition 2021 -o "${TMPDIR:-/tmp}/other_trace_emitter"', out)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unwritable_formal_dir_is_a_json_error_with_nothing_written(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            formal = repo / ".factonio" / "formal"
+            formal.mkdir(parents=True)
+            formal.chmod(0o500)
+            try:
+                code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "go", "--name", "job", "--json")
+            finally:
+                formal.chmod(0o700)
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"]), (1, False))
+            self.assertIn("could not write the kit (nothing kept)", payload["error"])
+            self.assertEqual(list(formal.iterdir()), [])
 
 
 def _git_status(repo: Path) -> list[str]:

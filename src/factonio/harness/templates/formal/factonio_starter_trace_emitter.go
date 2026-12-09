@@ -23,8 +23,16 @@ import (
 )
 
 var (
-	identRE   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
-	traceIDRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$`)
+	identRE       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+	traceIDRE     = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}$`)
+	quintReserved = map[string]bool{
+		"module": true, "import": true, "export": true, "from": true, "as": true, "const": true, "var": true,
+		"val": true, "def": true, "pure": true, "action": true, "run": true, "temporal": true, "nondet": true,
+		"assume": true, "type": true, "if": true, "else": true, "and": true, "or": true, "not": true,
+		"all": true, "any": true, "implies": true, "iff": true, "true": true, "false": true, "match": true,
+		"Set": true, "List": true, "Map": true, "Bool": true, "Int": true, "Nat": true, "Rec": true,
+		"Tup": true, "str": true, "int": true, "bool": true,
+	}
 )
 
 const (
@@ -32,6 +40,9 @@ const (
 	maxLineBytes = 65536
 	maxRecords   = 2000
 )
+
+// isIdent reports an ASCII identifier of <= 64 chars that is no Quint reserved word.
+func isIdent(text string) bool { return identRE.MatchString(text) && !quintReserved[text] }
 
 // scalarJSON returns the canonical JSON of a bool, an integer within +/-(2^53-1) or a printable-ASCII string
 // without '"' or '\', plus its kind.
@@ -114,7 +125,7 @@ func fieldMembers(fields map[string]any, label string) ([]string, error) {
 	sort.Strings(keys)
 	members := make([]string, len(keys))
 	for i, key := range keys {
-		if !identRE.MatchString(key) {
+		if !isIdent(key) {
 			return nil, fmt.Errorf("%s: key %q is not an identifier", label, key)
 		}
 		text, err := valueJSON(fields[key], label+"."+key)
@@ -146,7 +157,7 @@ func (e *TraceEmitter) Emit(traceID, event string, state, args map[string]any) e
 	if !traceIDRE.MatchString(traceID) {
 		return fmt.Errorf("trace_id %q is not allowed", traceID)
 	}
-	if !identRE.MatchString(event) {
+	if !isIdent(event) {
 		return fmt.Errorf("event %q is not an identifier", event)
 	}
 	seq := e.seqs[traceID] + 1

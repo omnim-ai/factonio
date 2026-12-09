@@ -21,9 +21,19 @@ from typing import Any, Optional, TextIO
 
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 TRACE_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,127}")
+QUINT_RESERVED = frozenset({
+    "module", "import", "export", "from", "as", "const", "var", "val", "def", "pure", "action", "run", "temporal", "nondet",
+    "assume", "type", "if", "else", "and", "or", "not", "all", "any", "implies", "iff", "true", "false",
+    "match", "Set", "List", "Map", "Bool", "Int", "Nat", "Rec", "Tup", "str", "int", "bool",
+})
 MAX_SAFE_INT = 2**53 - 1
 MAX_LINE_BYTES = 65536
 MAX_RECORDS = 2000
+
+
+def _is_ident(value: Any) -> bool:
+    """An ASCII identifier of <= 64 chars that is no Quint reserved word (what `verify-trace` accepts)."""
+    return isinstance(value, str) and bool(IDENT_RE.fullmatch(value)) and value not in QUINT_RESERVED
 
 
 def _scalar_kind(value: Any, label: str) -> str:
@@ -54,7 +64,7 @@ def _check_fields(fields: Any, label: str) -> dict[str, Any]:
     if not isinstance(fields, dict):
         raise ValueError(f"{label} must be a dict")
     for key, value in fields.items():
-        if not isinstance(key, str) or not IDENT_RE.fullmatch(key):
+        if not _is_ident(key):
             raise ValueError(f"{label}: key {key!r} is not an identifier")
         _check_value(value, f"{label}.{key}")
     return dict(fields)
@@ -74,7 +84,7 @@ class TraceEmitter:
             raise ValueError(f"more than {MAX_RECORDS} records")
         if not isinstance(trace_id, str) or not TRACE_ID_RE.fullmatch(trace_id):
             raise ValueError(f"trace_id {trace_id!r} is not allowed")
-        if not isinstance(event, str) or not IDENT_RE.fullmatch(event):
+        if not _is_ident(event):
             raise ValueError(f"event {event!r} is not an identifier")
         record: dict[str, Any] = {"event": event, "seq": self._seqs.get(trace_id, 0) + 1,
                                   "state": _check_fields(state, "state"), "trace_id": trace_id}

@@ -2217,8 +2217,12 @@ def _run_harness_formal_starter(args: Any) -> dict[str, Any]:
     if not getattr(args, "stack", None):
         raise ValueError("harness formal-starter requires --stack python|js_ts|go|rust")
     name = getattr(args, "name", None)
-    return scaffold_formal_starter(args.repo, stack=args.stack, name=DEFAULT_STARTER_NAME if name is None else name,
-                                   dry_run=bool(getattr(args, "dry_run", False)))
+    try:
+        return scaffold_formal_starter(args.repo, stack=args.stack,
+                                       name=DEFAULT_STARTER_NAME if name is None else name,
+                                       dry_run=bool(getattr(args, "dry_run", False)))
+    except OSError as exc:  # the partial kit is already rolled back
+        raise ValueError(f"harness formal-starter could not write the kit (nothing kept): {exc}") from exc
 
 
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
