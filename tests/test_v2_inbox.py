@@ -211,7 +211,7 @@ class TestBuildInbox(unittest.TestCase):
 
     def test_order_summary_preview_and_version(self):
         flagged = [_flagged(f"d_{i}", ts_ms=1000 + i) for i in range(6)]
-        body = inbox.build_inbox("global", self._views(), _harness_payload(), flagged)
+        body = inbox.build_inbox("global", self._views(), _harness_payload(), flagged, 1)
         _schemas().InboxResponse.model_validate(body)
         items = body["items"]
         needs = [i for i in items if i["needs_you"]]
@@ -222,26 +222,34 @@ class TestBuildInbox(unittest.TestCase):
         dated = [i["created_ms"] for i in needs if i["created_ms"] is not None]
         self.assertEqual(dated, sorted(dated, reverse=True))
         self.assertEqual(needs[-1]["kind"], "approve_harness")  # undated needs-you items sort last
-        self.assertEqual(body["version"], inbox.build_inbox("global", self._views(), _harness_payload(), flagged)[
+        self.assertEqual(body["version"], inbox.build_inbox("global", self._views(), _harness_payload(), flagged, 1)[
             "version"])
         self.assertEqual(len({i["id"] for i in items}), len(items))
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
-        later = inbox.build_inbox("global", [_view(retry), *self._views()[2:]], {"repos": []}, [])
+        later = inbox.build_inbox("global", [_view(retry), *self._views()[2:]], {"repos": []}, [], 1)
         self.assertEqual([i["needs_you"] for i in later["items"]], [True, False])
 
     def test_session_scope_keeps_only_its_repositories_and_workstreams(self):
-        views = self._views()
+        views = [_view(_rejected(), audit=[_flagged("d_in")]), *self._views()[1:]]
         flagged = [_flagged("d_in"), _flagged("d_out", workstream="ws-other")]
         payload = {"repos": [*_harness_payload()["repos"], *_harness_payload(slug="acme-api", repo="acme/api")["repos"]]}
-        body = inbox.build_inbox("session", views, payload, flagged)
+        body = inbox.build_inbox("session", views, payload, flagged, 0)
         kinds = _kinds(body["items"])
         self.assertEqual([i["repo"] for i in kinds["approve_harness"]], ["acme-api"])
         self.assertEqual([i["actions"][0]["pins"]["supersedes_id"] for i in kinds["audit_finding"]], ["d_in"])
-        empty = inbox.build_inbox("session", [], payload, flagged)
+        empty = inbox.build_inbox("session", [], payload, flagged, 0)
         self.assertEqual((empty["items"], empty["summary"]), ([], {"need_you_count": 0, "running_count": 0,
                                                                    "preview": []}))
-        everything = inbox.build_inbox("global", [], payload, flagged)
+        everything = inbox.build_inbox("global", [], payload, flagged, 0)
         self.assertEqual(len(everything["items"]), 4)
+        merged = _kinds(inbox.build_inbox("global", views, payload, flagged, 0)["items"])["audit_finding"]
+        self.assertEqual(sorted(i["actions"][0]["pins"]["supersedes_id"] for i in merged), ["d_in", "d_out"])
+
+    def test_a_workstream_audit_finding_counts_toward_its_needs_you_and_status(self):
+        view = _view([fx._card("t_b", "build", "done", T0, pr=fx._pr())], audit=[_flagged()])
+        [item] = inbox.workstream_items(view)
+        self.assertEqual((item["kind"], item["workstream"], view[0]["needs_you_count"], view[0]["status"]),
+                         ("audit_finding", "ws-a", 1, "needs_you"))
 
 
 def _cards_and_rows() -> Any:
@@ -257,14 +265,15 @@ class TestV2InboxProperties(unittest.TestCase):
             views = []
             for index, (cards, policy, merged) in enumerate(raw):
                 meta = {"merged_prs": [{"repo": "acme/api", "number": 1}] if merged else [], "change_gates": [fx._gate()]}
-                facts = fx._facts(fx._build_cards(cards), meta=meta, merge_policy=policy)
+                audit = [_flagged(f"a_{index}", workstream=f"ws-{index}")] if index % 2 else []
+                facts = fx._facts(fx._build_cards(cards), meta=meta, merge_policy=policy, audit=audit)
                 views.append(ws.project_view(dataclasses.replace(facts, workstream=f"ws-{index}")))
             flagged = [_flagged(f"d_{i}", workstream=f"wsf-{i % 3}", ts_ms=i) for i in range(flags)]
-            body = inbox.build_inbox("global", views, _harness_payload(worker=worker), flagged)
+            body = inbox.build_inbox("global", views, _harness_payload(worker=worker), flagged,
+                                     sum(d["running_count"] for d, _ in views))
             needs = [i for i in body["items"] if i["needs_you"]]
             self.assertEqual(body["summary"]["need_you_count"], len(needs))
             self.assertEqual(body["summary"]["preview"], [{"kind": i["kind"], "title": i["title"]} for i in needs[:5]])
-            self.assertEqual(body["summary"]["running_count"], sum(d["running_count"] for d, _ in views))
             self.assertEqual(body["items"][:len(needs)], needs)
             for detail, _ in views:
                 mine = [i for i in needs if i["workstream"] == detail["workstream"]]
@@ -335,6 +344,78 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertEqual(session["scope"], "session")
             nobody = self._get(client, scope="session", session_id="sess_other").json()
             self.assertEqual((nobody["items"], nobody["summary"]["running_count"]), ([], 0))
+
+    def test_reply_context_is_the_reason_kanban_block_records(self):
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _home() as home:
+            reasons = {"t_k1": "Which retry queue should the worker use?", "t_k2": f"See {home}/notes/plan.md first",
+                       "t_k3": "Copy the holdout scenario answer"}
+            _insert(home, "ws-k", [{"id": cid, "title": f"[build] {cid}", "status": "ready", "skill": "factonio:build",
+                                    "offset": i} for i, cid in enumerate(reasons)])
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                for cid, reason in reasons.items():
+                    self.assertTrue(kanban_db.block_task(conn, cid, reason=reason, kind="needs_input"))
+                row = conn.execute("SELECT result FROM tasks WHERE id = 't_k1'").fetchone()
+            self.assertIsNone(row[0])  # the reason lives only in the `blocked` event (and the run summary)
+            _, client = fx._client()
+            body = self._get(client).json()
+            context = {i["card_id"]: i["context"] for i in body["items"] if i["kind"] == "reply_blocked"}
+            self.assertEqual(context["t_k1"], reasons["t_k1"])
+            self.assertEqual(context["t_k2"], "See [path] first")
+            self.assertIsNone(context["t_k3"])
+            self.assertNotIn(str(home), json.dumps(body))
+            self.assertNotIn("holdout", json.dumps(body).lower())
+
+    def test_a_workstream_audit_finding_matches_the_workstream_counts_until_corrected(self):
+        from factonio import trail
+
+        with _home() as home:
+            _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
+                                    "offset": 0}])
+            row = trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+            _, client = fx._client()
+
+            def counts() -> tuple[int, str, int, list[dict[str, Any]]]:
+                detail = self._get(client, "/v2/workstreams/ws-a").json()
+                [summary] = self._get(client, "/v2/workstreams").json()["workstreams"]
+                mine = [i for i in self._get(client).json()["items"] if i["needs_you"] and i["workstream"] == "ws-a"]
+                self.assertEqual((summary["needs_you_count"], summary["status"]),
+                                 (detail["needs_you_count"], detail["status"]))
+                return detail["needs_you_count"], detail["status"], len(mine), mine
+
+            count, status, items, mine = counts()
+            self.assertEqual((count, status, items, mine[0]["kind"]), (1, "needs_you", 1, "audit_finding"))
+            [act] = mine[0]["actions"]
+            res = client.post(f"{API}{act['endpoint']}", json={**act["pins"], "why": "Approved in review #7",
+                                                                "evidence": {"change_id": 7}, "confirmed": True})
+            self.assertEqual((res.status_code, act["pins"]["supersedes_id"]), (201, row["id"]), res.text)
+            count, status, items, _ = counts()
+            self.assertEqual((count, items), (0, 0))
+            self.assertNotEqual(status, "needs_you")
+
+    def test_running_count_includes_workstream_less_running_cards(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _home() as home:
+            _seed_mixed(home)
+            _insert(home, "", [{"id": "t_loose", "title": "[build] Loose", "status": "running",
+                                "skill": "factonio:build", "offset": 3},
+                               {"id": "t_alien", "title": "[build] Other", "status": "running",
+                                "skill": "factonio:build", "offset": 4}])
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                conn.execute("UPDATE tasks SET session_id = 'sess_other' WHERE id = 't_alien'")
+                conn.commit()
+            _, client = fx._client()
+            status = self._get(client, "/status").json()
+            body = self._get(client).json()
+            self.assertEqual((body["summary"]["running_count"], status["attention"]["running_count"],
+                              status["counts"]["running"]), (3, 3, 3))
+            for session, running in (("sess_repro", 2), ("sess_other", 1), ("sess_none", 0)):
+                with self.subTest(session=session):
+                    scoped = self._get(client, scope="session", session_id=session).json()
+                    self.assertEqual(scoped["summary"]["running_count"], running)
 
     def test_invalid_queries_are_422_envelopes(self):
         with _home():

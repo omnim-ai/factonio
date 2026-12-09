@@ -20,7 +20,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
 from ..config import config
@@ -31,7 +31,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import HOLDOUT_REDACTED, is_host_path_value
+from ..foundation.vocabulary import HOLDOUT_REDACTED, is_host_path_value, scrub_public
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
     can_publish,
@@ -55,13 +55,13 @@ from ..metrics.workstream_summary import (
     workstream_projection,
 )
 from ..repos.forge import change_url, repo_forge_id
-from ..trail.store import read_trail_snapshot
-from . import actions, memo, taxonomy
+from . import actions, ledger, memo, taxonomy
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
     StoreUnavailableError,
     format_version,
+    has_table,
     kanban_anchor,
     open_kanban,
     open_trail,
@@ -184,6 +184,8 @@ class WorkstreamFacts:
     version: str = "k0"
     repo_policies: Mapping[str, Policy] = field(default_factory=dict)  # lowercase unit repo -> its `Policy`
     host_roots: tuple[str, ...] = ()  # absolute host prefixes no served text may contain
+    block_reasons: Mapping[str, Any] = field(default_factory=dict)  # card id -> latest `blocked` event reason
+    audit: Sequence[Mapping[str, Any]] = ()  # this workstream's open `trail --audit` rows (`ledger.flagged_on`)
 
 
 def _stage(stage: str, label: str, status: str, started: Optional[int] = None,
@@ -530,10 +532,10 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
 
 
 def workstream_status(summary: Mapping[str, Any], units: Sequence[Mapping[str, Any]], needs: Mapping[str, int]) -> str:
-    """5-state status, highest first: ``needs_you`` (reply, publish, land-ready, design awaiting) > ``attention``
-    (unresolved reject / block / inconclusive or a held unit) > ``in_progress`` (a running card or live check) >
-    ``waiting`` (CI wait, queued, planned units not spawned, defined-only) > ``done``."""
-    if any(needs[k] for k in ("reply_blocked", "approve_design", "publish_change", "land_change")):
+    """5-state status, highest first: ``needs_you`` (reply, publish, land-ready, design awaiting, audit finding) >
+    ``attention`` (unresolved reject / block / inconclusive or a held unit) > ``in_progress`` (a running card or live
+    check) > ``waiting`` (CI wait, queued, planned units not spawned, defined-only) > ``done``."""
+    if any(needs.get(k) for k in ("reply_blocked", "approve_design", "publish_change", "land_change", "audit_finding")):
         return "needs_you"
     if summary["state"] == "attention":
         return "attention"
@@ -574,11 +576,19 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -
     }
 
 
+def block_reason(card: Card, reasons: Mapping[str, Any], roots: Sequence[str] = ()) -> Optional[str]:
+    """The served block reason of a card: its latest `blocked` event reason (what `kanban block --reason` records),
+    else the card's own reason field; barrier-scrubbed (`scrub_public`, then dropped) with host paths redacted."""
+    raw = reasons.get(str(card.get("id")))
+    raw = raw if isinstance(raw, str) and raw.strip() else card.get("block_reason")
+    return served_text(ledger.redactor(roots)(scrub_public(raw)), roots=roots) if isinstance(raw, str) else None
+
+
 def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], trail_rows: Any
                     ) -> dict[str, list[dict[str, Any]]]:
     """What the inbox reads beyond the detail, oldest first: the needs-input cards outside landed units (``reply``,
-    with their block reason) and the designs awaiting the owner (``designs``), exactly the cards `needs_you_counts`
-    counts."""
+    with their `block_reason`), the designs awaiting the owner (``designs``) and the open audit rows (``audit``),
+    exactly what `project_view` counts."""
     roots = facts.host_roots
     settled = {id(c) for u in unit_rows if u["merged"] for c in u["cards"]}
     owner = {id(c): u["key"] for u in unit_rows for c in u["cards"]}
@@ -589,9 +599,10 @@ def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any
                 "unit_key": _unit_key(owner.get(id(card)), roots)}
 
     ordered = sorted(facts.cards, key=chrono_key)
-    return {"reply": [{**view(c), "reason": served_text(c.get("block_reason"), roots=roots)}
+    return {"reply": [{**view(c), "reason": block_reason(c, facts.block_reasons, roots)}
                       for c in ordered if needs_input(c) and id(c) not in settled],
-            "designs": [view(c) for c in ordered if design_awaiting(c, facts.cards, trail_rows)]}
+            "designs": [view(c) for c in ordered if design_awaiting(c, facts.cards, trail_rows)],
+            "audit": [dict(row) for row in facts.audit]}
 
 
 def _unit_key(key: Any, roots: Sequence[str]) -> Optional[str]:
@@ -614,7 +625,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
                                                    arenas=facts.arenas)
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
         u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels)} for u in units]
-    needs = needs_you_counts(unit_rows, facts.cards, rows)
+    needs = {**needs_you_counts(unit_rows, facts.cards, rows), "audit_finding": len(facts.audit)}
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
     detail = {
@@ -842,8 +853,39 @@ def host_roots(registry: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(roots))
 
 
+def _block_reasons(conn: sqlite3.Connection, cards: Sequence[Card]) -> dict[str, Any]:
+    """``{card id: reason}`` of the latest ``blocked`` / ``block_loop_detected`` event of every blocked or triaged
+    card: where `kanban block --reason` records the reason (``tasks.result`` stays empty)."""
+    ids = sorted({str(c.get("id")) for c in cards if c.get("status") in ("blocked", "triage")})
+    if not ids or not has_table(conn, "task_events"):
+        return {}
+    rows = chunked_in_query(conn, "SELECT task_id, payload FROM task_events WHERE id IN (SELECT MAX(id) FROM "
+                            "task_events WHERE kind IN ('blocked', 'block_loop_detected') AND task_id IN "
+                            "({placeholders}) GROUP BY task_id)", ids)
+    out = {}
+    for row in rows:
+        try:
+            payload = json.loads(row[1]) if isinstance(row[1], (str, bytes)) else None
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict):
+            out[str(row[0])] = payload.get("reason")
+    return out
+
+
+def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+    """The `ledger.flagged_on` rows grouped by their valid workstream slug (rows without one are global-only)."""
+    out: dict[str, list[Mapping[str, Any]]] = {}
+    for row in flagged:
+        name = row.get("workstream")
+        for slug in _slugs([name] if isinstance(name, str) else []):
+            out.setdefault(slug, []).append(row)
+    return out
+
+
 def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
-           runs: Mapping[str, list[tuple[Any, Any]]], version: str, roots: tuple[str, ...]) -> Optional[WorkstreamFacts]:
+           runs: Mapping[str, list[tuple[Any, Any]]], version: str, roots: tuple[str, ...],
+           reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]]) -> Optional[WorkstreamFacts]:
     cards = [c for c in result.get("cards") or () if isinstance(c, dict) and c.get("workstream") == ws]
     if not cards:
         return None
@@ -853,20 +895,23 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
     arenas = [a for a in result.get("arenas") or () if isinstance(a, Mapping) and a.get("workstream") == ws]
     return WorkstreamFacts(ws, cards, meta, arenas, whys.get(ws), timers, policy, method, slug,
                            _changes(cards, registry), version,
-                           {repo.lower(): _policy(registry, repo) for repo in _card_repos(cards)}, roots)
+                           {repo.lower(): _policy(registry, repo) for repo in _card_repos(cards)}, roots, reasons,
+                           audit)
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
-                   live: Mapping[str, list[dict[str, Any]]]) -> dict[str, WorkstreamView]:
-    """Project ``names`` over the request's open stores (each already inside its read snapshot) and its one live
-    Mechanical Verification progress read ``live``."""
+                   live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]]
+                   ) -> dict[str, WorkstreamView]:
+    """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
+    Mechanical Verification progress read ``live`` and its open audit rows ``audits``."""
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
                                   live_checks=live)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
+    reasons = _block_reasons(kconn, [c for c in result.get("cards") or () if isinstance(c, dict)])
     out = {}
     for ws in names:
-        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots)
+        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()))
         if facts is not None:
             out[ws] = project_view(facts)
     return out
@@ -885,18 +930,30 @@ def load_workstreams(session_id: Optional[str] = None, only: Optional[str] = Non
 
 
 def load_views(session_id: Optional[str] = None, only: Optional[str] = None) -> list[WorkstreamView]:
-    """`project_view` pairs of every in-scope workstream with a live card (all, or chat ``session_id``'s; just
-    ``only`` when given), memoized per workstream. `StoreUnavailableError` (never an empty or partial result) when
-    `kanban.db`, `trail.db` or `repos.json` is unreadable, including any ``sqlite3.Error`` mid-read.
+    """`project_view` pairs of every in-scope workstream (`load_scope`)."""
+    return load_scope(session_id, only).views
 
-    Every store read (watermark, scope, versions, runs, cards, governing trail) goes through one `kanban.db` and one
-    `trail.db` connection inside one read snapshot each, so a concurrent writer never mixes revisions and a memo
-    entry always holds the state its key versions. The key: the workstream's ``k``/``t`` version, the exact rows
-    anchoring it, both stores' file identities and resolved paths (a same-path recreation reusing low ids misses),
-    the policy / gate / repos / summaries fingerprints, the host roots and the workstream's active live Mechanical
-    Verification progress (read once per request, already filtered for a dead writer or a stale snapshot, and the same
-    read the projection uses), so a live run's start, update, clear or expiry re-keys it at once; never the global
-    maxima, so an unrelated workstream's change keeps this one cached.
+
+class ScopeRead(NamedTuple):
+    views: list[WorkstreamView]
+    running_count: int  # `metrics.scope_running_count`: workstream-less running cards included
+
+
+def load_scope(session_id: Optional[str] = None, only: Optional[str] = None) -> ScopeRead:
+    """`project_view` pairs of every in-scope workstream with a live card (all, or chat ``session_id``'s; just
+    ``only`` when given), memoized per workstream, plus the scope's running card count, all from one read.
+    `StoreUnavailableError` (never an empty or partial result) when `kanban.db`, `trail.db` or `repos.json` is
+    unreadable, including any ``sqlite3.Error`` mid-read.
+
+    Every store read (watermark, scope, versions, runs, cards, governing trail, audit) goes through one `kanban.db`
+    and one `trail.db` connection inside one read snapshot each, so a concurrent writer never mixes revisions and a
+    memo entry always holds the state its key versions. The key: the workstream's ``k``/``t`` version, the exact
+    rows anchoring it, both stores' file identities and resolved paths (a same-path recreation reusing low ids
+    misses), the policy / gate / repos / summaries fingerprints, the host roots, the workstream's open audit rows (a
+    correction anywhere in the trail that closes one re-keys it) and the workstream's active live Mechanical
+    Verification progress (read once per request, already filtered for a dead writer or a stale snapshot, and the
+    same read the projection uses), so a live run's start, update, clear or expiry re-keys it at once; never the
+    global maxima, so an unrelated workstream's change keeps this one cached.
 
     An idle store is read ``immutable=1`` (no sidecar file is left behind); when a writer changed it before the reads
     finished (`StoreChangedError`) the whole read is discarded and redone, up to `READ_ATTEMPTS` times.
@@ -914,11 +971,11 @@ def load_views(session_id: Optional[str] = None, only: Optional[str] = None) -> 
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def _load_once(session_id: Optional[str], only: Optional[str]) -> list[WorkstreamView]:
+def _load_once(session_id: Optional[str], only: Optional[str]) -> ScopeRead:
     paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
     try:
         identities = store_identities()
-        with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
+        with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
             mark = watermark_on(kconn, tconn, identities)
             registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
             roots = host_roots(registry)
@@ -930,17 +987,21 @@ def _load_once(session_id: Optional[str], only: Optional[str]) -> list[Workstrea
             maxima = workstream_maxima(kconn, names, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
             versions = {n: format_version(*maxima[n]) for n in names}
             live = metrics.read_live_check_progress(names)
+            audits = audit_by_workstream(ledger.flagged_on(tconn, registry))
             keys = {n: (("v2_workstream", n), (versions[n], kanban_anchor(kconn, maxima[n][0]),
                                                trail_anchor(tconn, maxima[n][1] or 0), extra,
-                                               json.dumps(live.get(n, []), sort_keys=True))) for n in names}
+                                               json.dumps(live.get(n, []), sort_keys=True),
+                                               json.dumps(audits.get(n, []), sort_keys=True, default=str)))
+                    for n in names}
             cached = {n: hit[1] for n in names if (hit := memo.peek(*keys[n]))[0]}
             misses = [n for n in names if n not in cached]
-            batch = _project_batch(misses, registry, versions, roots, kconn, tconn, live) \
+            batch = _project_batch(misses, registry, versions, roots, kconn, tconn, live, audits) \
                 if misses and kconn is not None else {}
+            running = metrics.scope_running_count(kconn, session_id) if kconn is not None else 0
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     for name in batch:
         cached[name] = memo.get_or_compute(*keys[name], partial(batch.__getitem__, name))
-    return [cached[n] for n in names if n in cached]
+    return ScopeRead([cached[n] for n in names if n in cached], running)

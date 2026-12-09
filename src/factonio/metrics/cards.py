@@ -992,6 +992,16 @@ def scope_workstream_ids(conn: sqlite3.Connection, session_id: Optional[str], as
     return sorted(str(r[0]) for r in rows if str(r[0] or "").strip())
 
 
+def scope_running_count(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE) -> int:
+    """Live ``running`` cards of ``assignee``: every one (``session_id`` ``None``, workstream-less included, exactly
+    the `status_counts` ``running``) or the `thread_cards` session scope of ``session_id`` (its stamped and
+    subscribed cards and every card of its workstreams). ``sqlite3.Error`` propagates (callers fail closed)."""
+    where, params = ["assignee = ?", "status = 'running'"], [assignee]
+    if session_id is not None:
+        _session_scope(conn, session_id, assignee, where, params)
+    return int(conn.execute(f"SELECT COUNT(*) FROM tasks WHERE {' AND '.join(where)}", params).fetchone()[0])
+
+
 def _session_scope(
     conn: sqlite3.Connection, session_id: str, assignee: str, where: list[str], params: list[Any]
 ) -> list[str]:

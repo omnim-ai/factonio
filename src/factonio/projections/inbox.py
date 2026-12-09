@@ -1,10 +1,10 @@
 """`GET /v2/inbox` and the `GET /status` ``attention`` summary: the single-source attention read model.
 
 Pure core (zero I/O): `workstream_items` turns one memoized `workstreams.project_view` pair into its reply / design /
-publish / land / review items (the exact cards and actions `workstreams.needs_you_counts` counts, so a workstream's
+publish / land / review / audit items (exactly what `workstreams.project_view` counts, so a workstream's
 ``needs_you_count`` equals its needs-you items), `harness_items` reads the `repos.load_repos` harness snapshot,
 `audit_items` the `ledger.load_flagged` rows, and `build_inbox` scopes, orders and summarizes them. Thin shell:
-`load_inbox` composes those three read-only loaders; nothing is written, spawned or kicked.
+`load_inbox` composes those read-only loaders; nothing is written, spawned or kicked.
 """
 
 from __future__ import annotations
@@ -94,7 +94,8 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
 
 def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[Item]:
     """Every inbox item of one workstream: replies to needs-input cards (``actions: []``, the block reason as
-    context), designs awaiting approval (with their approve / revision actions) and the unit items."""
+    context), designs awaiting approval (with their approve / revision actions), the unit items and its open audit
+    findings."""
     detail, facts = view
     name = detail["workstream"]
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
@@ -109,7 +110,7 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
                              roots=roots, **base))
     for unit in detail["units"]:
         out += unit_items(unit, detail, base, roots)
-    return out
+    return out + audit_items(facts["audit"], lambda _row: True, roots)
 
 
 def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]], bool],
@@ -193,19 +194,20 @@ def _lower(value: Any) -> str:
 
 
 def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapping[str, Any],
-                flagged: Iterable[Mapping[str, Any]], roots: Sequence[str] = ()) -> dict[str, Any]:
-    """The `GET /v2/inbox` body over in-scope ``views``; in ``session`` scope harness and audit items are kept only
-    for the session's repositories / workstreams. ``running_count`` sums the in-scope workstreams' live running
-    cards, and ``version`` digests the whole body."""
+                flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = ()) -> dict[str, Any]:
+    """The `GET /v2/inbox` body over in-scope ``views`` (which carry their own workstreams' audit findings); in
+    ``session`` scope harness items are kept only for the session's repositories and no other ``flagged`` row is,
+    in ``global`` scope every ``flagged`` row outside the views is. ``running_count`` is the scope's live running
+    card count (`metrics.scope_running_count`), and ``version`` digests the whole body."""
     names = {d["workstream"] for d, _ in views}
     repo_names = {_lower(d["repo"]) for d, _ in views} - {""}
     session = scope == "session"
     items = [i for view in views for i in workstream_items(view, roots)]
     items += harness_items(repos_payload, lambda r: not session or bool({_lower(r.get("slug")), _lower(r.get("repo"))}
                                                                        & repo_names), roots)
-    items += audit_items(flagged, lambda row: not session or row.get("workstream") in names, roots)
+    items += audit_items(flagged, lambda row: not session and _slug(row.get("workstream")) not in names, roots)
     ordered = order_items(items)
-    summary = summarize(ordered, sum(int(d["running_count"]) for d, _ in views))
+    summary = summarize(ordered, running_count)
     digest = hashlib.sha256(json.dumps([summary, ordered], sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {"scope": scope, "summary": summary, "items": ordered, "version": f"i{digest}"}
 
@@ -214,12 +216,13 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
 
 
 def load_inbox(session_id: Optional[str] = None) -> dict[str, Any]:
-    """The global (``session_id`` ``None``) or chat-session inbox from the memoized workstream views, the harness
-    snapshot and the flagged trail rows. `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`,
-    `trail.db`, `config.yaml` or `repos.json` is unreadable or corrupt."""
-    views = workstreams.load_views(session_id)
+    """The global (``session_id`` ``None``) or chat-session inbox from one `workstreams.load_scope` read (memoized
+    views with their audit findings, running count), the harness snapshot and the flagged trail rows outside those
+    views. `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
+    `repos.json` is unreadable or corrupt."""
+    read = workstreams.load_scope(session_id)
     registry = repos.read_registry()
     payload = repos.load_repos()
     flagged = ledger.load_flagged(registry)
-    return build_inbox("global" if session_id is None else "session", views, payload, flagged,
-                       workstreams.host_roots(registry))
+    return build_inbox("global" if session_id is None else "session", read.views, payload, flagged,
+                       read.running_count, workstreams.host_roots(registry))

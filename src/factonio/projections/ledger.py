@@ -25,7 +25,7 @@ from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
-from ..trail.store import read_trail_snapshot, row_to_dict
+from ..trail.store import COLUMNS, read_trail_snapshot, row_to_dict
 from .. import trail
 from . import memo, taxonomy
 from .watermark import (
@@ -423,7 +423,17 @@ def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: 
         yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
 
 
-def _flagged_on(conn: sqlite3.Connection, registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapping[str, Any]]
+               ) -> list[dict[str, Any]]:
+    """Every row with a current `trail --audit` finding (oldest first) as a public ledger item plus its raw
+    ``phase``, ``is_override`` (`is_override_row`) and ``is_reserved`` (a `trail.RESERVED_SYSTEM_DECISIONS` code),
+    read over the caller's lent `trail.db` connection inside its read snapshot (an absent store or table is ``[]``;
+    any ``sqlite3.Error`` propagates)."""
+    if conn is None or not has_table(conn, "decisions"):
+        return []
+    present = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)")}
+    if not {c for c in COLUMNS if c != "workstream"} | {trail.workstream_column(conn, "decisions")} <= present:
+        raise sqlite3.DatabaseError("trail.db decisions lacks a column the audit reads")
     flags = _audit_flags(conn)
     if not flags:
         return []
@@ -439,10 +449,8 @@ def _flagged_on(conn: sqlite3.Connection, registered: Mapping[str, Mapping[str, 
 
 
 def load_flagged(registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Every row with a current `trail --audit` finding (oldest first) as a public ledger item plus its raw
-    ``phase``, ``is_override`` (`is_override_row`) and ``is_reserved`` (a `trail.RESERVED_SYSTEM_DECISIONS` code),
-    from one `trail.db` read snapshot (re-read when an idle store changed under it, up to `READ_ATTEMPTS` times).
-    An absent store is ``[]``; an unreadable one is `StoreUnavailableError`."""
+    """`flagged_on` over one `trail.db` read snapshot (re-read when an idle store changed under it, up to
+    `READ_ATTEMPTS` times). An absent store is ``[]``; an unreadable one is `StoreUnavailableError`."""
     for _ in range(READ_ATTEMPTS):
         try:
             return _read_flagged(registered)
@@ -453,11 +461,8 @@ def load_flagged(registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, 
 
 def _read_flagged(registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
     try:
-        with open_trail() as conn:
-            if conn is None or not has_table(conn, "decisions"):
-                return []
-            with read_trail_snapshot(conn):
-                return _flagged_on(conn, registered)
+        with open_trail() as conn, read_trail_snapshot(conn):
+            return flagged_on(conn, registered)
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:
