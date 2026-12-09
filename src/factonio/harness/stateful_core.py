@@ -72,9 +72,10 @@ _JS_METHOD = re.compile(
     rf"(?P<name>{_JS_ID})[ \t]*(?:<[^>\n]*>)?[ \t]*\([^)\n]*\)[ \t]*(?::[^{{\n]*)?\{{", re.M
 )
 _GO_TYPE = re.compile(
-    r"^[ \t]*type[ \t]+(?P<name>[A-Za-z_]\w*)[ \t]+(?:u?int(?:8|16|32|64)?|uintptr|byte|rune|string)[ \t]*(?:$|//)",
+    r"^[ \t]*type[ \t]+(?P<name>[A-Za-z_]\w*)[ \t]+(?:u?int(?:8|16|32|64)?|uintptr|byte|rune|string)[ \t]*(?:$|//|/\*|;)",
     re.M,
 )
+_NEWLINE = re.compile(r"\r\n?")
 _GO_MAP = re.compile(r"^[ \t]*(?:var[ \t]+)?(?P<name>[A-Za-z_]\w*)[ \t]*:?=[ \t]*map\[", re.M)
 _GO_FUNC = re.compile(r"^func[ \t]*(?:\([^)\n]*\)[ \t]*)?(?P<name>[A-Za-z_]\w*)[ \t]*[(\[]", re.M)
 _RS_VIS = r"(?:pub(?:\([^)\n]*\))?[ \t]+)?"
@@ -185,6 +186,7 @@ def stateful_signals(path: str, stack: str, text: str) -> list[dict[str, Any]]:
     rules = _RULES.get(stack)
     if rules is None:
         return []
+    text = _NEWLINE.sub("\n", text)  # CRLF / CR files keep the LF line numbers and `$` anchors
     signals: list[dict[str, Any]] = []
     if has_path_token(path):
         signals.append({"signal": "path_token", "line": None})

@@ -130,6 +130,30 @@ class TestStatefulSignals(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual([s["signal"] for s in sc.stateful_signals("x/a", stack, text)], [kind])
 
+    def test_crlf_cr_and_go_terminators_keep_signals_and_lines(self) -> None:
+        for path, stack, text in (("src/job_fsm.py", "python", PY_FSM), ("src/order.ts", "js_ts", TS_FSM),
+                                  ("pkg/conn.go", "go", GO_FSM), ("src/task.rs", "rust", RS_FSM)):
+            expected = sc.stateful_signals(path, stack, text)
+            for newline in ("\r\n", "\r"):
+                with self.subTest(stack=stack, newline=newline):
+                    self.assertEqual(sc.stateful_signals(path, stack, text.replace("\n", newline)), expected)
+        go_lf = "package job\n\ntype JobState int\n\nfunc NextState(s JobState) JobState { return s }\n"
+        expected = [{"signal": "state_type", "line": 3}, {"signal": "transition_fn", "line": 5}]
+        variants = {"lf": go_lf, "crlf": go_lf.replace("\n", "\r\n"),
+                    "semicolon": go_lf.replace("int\n", "int;\n"), "semicolon_crlf": go_lf.replace("int\n", "int;\r\n"),
+                    "block_comment": go_lf.replace("int\n", "int /* kinds */\n"),
+                    "line_comment": go_lf.replace("int\n", "int\t// kinds\n")}
+        for name, text in variants.items():
+            with self.subTest(variant=name):
+                self.assertEqual(sc.stateful_signals("pkg/job.go", "go", text), expected)
+                self.assertEqual([g["path"] for g in _report({"pkg/job.go": text})["gaps"]], ["pkg/job.go"])
+        for decl in ("type JobState intHelper", "type JobState int8x;", "type JobState stringer\r"):
+            with self.subTest(decl=decl):
+                text = go_lf.replace("type JobState int", decl)
+                self.assertEqual([s["signal"] for s in sc.stateful_signals("pkg/job.go", "go", text)],
+                                 ["transition_fn"])
+                self.assertEqual(_report({"pkg/job.go": text})["gaps"], [])
+
     def test_non_matches(self) -> None:
         cases = (
             ("python", "class JobState(Base):\nclass Color(Enum):\nx == TRANSITIONS\n"
