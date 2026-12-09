@@ -307,7 +307,8 @@
       "id": "dashboard-api",
       "surface": "HTTP API",
       "paths": [
-        "dashboard/**"
+        "dashboard/**",
+        "src/factonio/projections/**"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v"
@@ -633,6 +634,8 @@
       "GET /trail",
       "GET /trail/audit",
       "GET /trail/{decision_id}",
+      "GET /v2/events",
+      "GET /v2/meta/taxonomy",
       "GET /workstreams",
       "GET /workstreams/{workstream}/report",
       "PATCH /repos/{slug}",
