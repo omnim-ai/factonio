@@ -532,6 +532,20 @@ class TestStackPackToolkit(unittest.TestCase):
                 with self.subTest(pack=pack_id, tool=entry.tool):
                     self.assertIn((pack_id, entry.tool), specs)
 
+    def test_path_only_vitest_is_installed_but_never_adopted(self) -> None:
+        def detect(which: Any, local: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+            return hp.detect_capabilities(set(), manifests={}, stack_profiles=["js_ts"], which=which,
+                                          local_installs=local)["test_runners"]
+
+        on_path = detect(lambda b: f"/usr/bin/{b}" if b == "vitest" else None)
+        self.assertEqual([(e["name"], e["configured"], e["installed"]) for e in on_path], [("vitest", False, True)])
+        self.assertEqual([(e["name"], e["installed"]) for e in detect(lambda _b: None, ("node_modules/.bin/vitest",))],
+                         [("vitest", True)])
+        self.assertEqual(detect(lambda _b: None), [])
+        meta = hp.toolkit_metadata({"stack_profiles": ["js_ts"], "capabilities": {"test_runners": on_path}})
+        self.assertNotIn("adopted", meta["js_ts"])
+        self.assertIn("vitest", meta["js_ts"]["recommended"])
+
     def test_scaffolded_hooks_equal_the_non_null_toolkit_hooks(self) -> None:
         from factonio.harness.schema import validate_hooks
 

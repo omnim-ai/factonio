@@ -201,7 +201,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    ("pytest.ini", "conftest.py", "tests/conftest.py"), ("pytest",), _has_key("pyproject", "tool", "pytest")),
     CapabilitySpec("test_runners", "coverage-py", "python", "coverage", patterns=(".coveragerc",),
                    deps=("coverage", "pytest-cov"), probe=_has_key("pyproject", "tool", "coverage")),
-    CapabilitySpec("test_runners", "vitest", "js_ts",
+    CapabilitySpec("test_runners", "vitest", "js_ts", "vitest",
                    patterns=("vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs"),
                    deps=("vitest",), installs=_node_installs("vitest", "vitest")),
     CapabilitySpec("test_runners", "bun-test", "js_ts", "bun", patterns=("bunfig.toml",),
