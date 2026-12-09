@@ -154,6 +154,24 @@ class TestStatefulSignals(unittest.TestCase):
                                  ["transition_fn"])
                 self.assertEqual(_report({"pkg/job.go": text})["gaps"], [])
 
+    def test_js_arrow_needs_arrow_or_function_syntax(self) -> None:
+        for text in ("const nextState = (s: JobState): JobState => s;\n", "const nextState = async (s) => s;\n",
+                     "const nextState = s => s;\n", "let nextState = async s => s;\n", "var nextState = async(s) => s;\n",
+                     "const nextState = function (s) { return s; };\n", "const nextState = async function* (s) {};\n",
+                     "export const nextState = <T,>(s: T): Promise<T> => s;\n",
+                     "const nextState = (s = init(), e) => s;\n", "const nextState = (\n  s: JobState,\n) => s;\n"):
+            with self.subTest(text=text):
+                self.assertEqual(sc.stateful_signals("x/a.ts", "js_ts", text), [{"signal": "transition_fn", "line": 1}])
+        for text in ('const nextState: JobState = ("done");\n', 'const nextState = ("idle");\n',
+                     "const nextState = (initial);\n", "const nextState = (a) ? b : c;\n", "const nextState = (s) + 1;\n",
+                     "const nextState = computeNext(s);\n", "const nextState = async(s);\n", "const nextState = s;\n",
+                     "const nextState = functions.pick(s);\n", "  nextState(s);\n", "nextState(s) || {};\n"):
+            with self.subTest(text=text):
+                self.assertEqual(sc.stateful_signals("x/a.ts", "js_ts", text), [])
+                job = 'type JobState = "idle" | "done";\n' + text
+                self.assertEqual([s["signal"] for s in sc.stateful_signals("src/job.ts", "js_ts", job)], ["state_type"])
+                self.assertEqual(_report({"src/job.ts": job})["gaps"], [])
+
     def test_non_matches(self) -> None:
         cases = (
             ("python", "class JobState(Base):\nclass Color(Enum):\nx == TRANSITIONS\n"

@@ -63,9 +63,11 @@ _JS_ASSIGN = re.compile(rf"^[ \t]*{_JS_EXPORT}(?:const|let|var)[ \t]+(?P<name>{_
 _JS_FUNCTION = re.compile(
     rf"^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:async[ \t]+)?function[ \t]*\*?[ \t]*(?P<name>{_JS_ID})", re.M
 )
+# An arrow needs `=>` after its parameter list (one nesting level, may span lines): `= (x)` alone is a value.
+_JS_PARAMS = r"\((?:[^()]|\([^()]*\))*\)"
 _JS_ARROW = re.compile(
-    rf"^[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]+(?P<name>{_JS_ID})[ \t]*(?::[^=\n]*)?=[ \t]*"
-    rf"(?:async[ \t]*)?(?:function\b|\(|{_JS_ID}[ \t]*=>)", re.M
+    rf"^[ \t]*(?:export[ \t]+)?(?:const|let|var)[ \t]+(?P<name>{_JS_ID})[ \t]*(?::[^=\n]*)?=[ \t]*(?:async\b[ \t]*)?"
+    rf"(?:function\b|{_JS_ID}[ \t]*=>|(?:<[^>\n]*>[ \t]*)?{_JS_PARAMS}[ \t]*(?::[^=\n]*)?=>)", re.M
 )
 _JS_METHOD = re.compile(
     r"^[ \t]*(?:(?:public|private|protected|static|async|override|readonly|get|set)[ \t]+)*"
