@@ -1735,17 +1735,18 @@ def _python_starter_hooks(profile: Mapping[str, Any], planned: dict[str, str],
                    "ruff lint (SARIF).")
     typecheck = _native("typecheck-python", "static_check", "uvx mypy" if mypy.get("configured") else "uvx mypy .",
                         _ready(mypy), "mypy type check.")
-    tests = _native("tests-python", "custom", f"{mkdir}python3 -m coverage run -m pytest --junitxml={out}/junit.xml "
-                    f"&& python3 -m coverage json -o {out}/coverage.json", _ready(pytest),
+    tests = _native("tests-python", "custom", f"{mkdir}rm -f {out}/coverage-python.json && python3 -m coverage run -m "
+                    f"pytest --junitxml={out}/junit.xml && python3 -m coverage json -o {out}/coverage.json && "
+                    f"cp {out}/coverage.json {out}/coverage-python.json", _ready(pytest),
                     "pytest under coverage.py (JUnit XML + coverage JSON).") | {"exclusive": True}
     if health.get("configured"):
         command = f"python3 tools/code_health_check.py --no-dry --json > {out}/code-health-python.json"
     else:
         crap = _plan_starter(planned, starter_texts, "crap_check.py")
         command = (f"uvx ruff check --select C901 --config 'lint.mccabe.max-complexity=0' --output-format sarif "
-                   f"--output-file {out}/complexity-python.sarif --exit-zero . && python3 {crap} --complexity "
-                   f"{out}/complexity-python.sarif --coverage-json {out}/coverage.json "
-                   f"--out {out}/code-health-python.json")
+                   f"--output-file {out}/complexity-python.sarif --exit-zero . && test -f {out}/coverage-python.json "
+                   f"&& python3 {crap} --complexity {out}/complexity-python.sarif --coverage-json "
+                   f"{out}/coverage-python.json --out {out}/code-health-python.json")
     code_health = _native("code-health-python", "code_health", mkdir + command, _ready(health),
                           "Changed-function CRAP (complexity x coverage) check.") | {"max_crap": 10,
                                                                                      "changed_only": True}
@@ -1786,14 +1787,16 @@ def _js_hooks(profile: Mapping[str, Any], files: set[str],
         test_cmd = (f"npx --no-install vitest run --coverage.enabled --coverage.reporter=lcov "
                     f"--coverage.reportsDirectory={out}/coverage --reporter=default --reporter=junit "
                     f"--outputFile.junit={out}/junit.xml")
-    tests_js = _native("tests-js", "custom", mkdir + test_cmd, _ready(runner),
+    tests_js = _native("tests-js", "custom",
+                       f"{mkdir}rm -f {out}/coverage-js.info && {test_cmd} && cp {out}/coverage/lcov.info "
+                       f"{out}/coverage-js.info", _ready(runner),
                        "Tests with lcov coverage and a JUnit report (feeds code-health-js).") | {"exclusive": True}
     complexity = _plan_starter(planned, starter_texts, "oxlint-complexity.json")
     crap = _plan_starter(planned, starter_texts, "crap_check.py")
     health = _native("code-health-js", "code_health",
                      f"{mkdir}npx --no-install oxlint -c {complexity} -f sarif > {out}/complexity-js.sarif && "
-                     f"python3 {crap} --complexity {out}/complexity-js.sarif --lcov {out}/coverage/lcov.info "
-                     f"--out {out}/code-health-js.json",
+                     f"test -f {out}/coverage-js.info && python3 {crap} --complexity {out}/complexity-js.sarif "
+                     f"--lcov {out}/coverage-js.info --out {out}/code-health-js.json",
                      _ready(oxlint), "Changed-function CRAP from oxlint complexity and tests-js lcov coverage.") | {
         "max_crap": CODE_HEALTH_DEFAULTS["max_crap"], "changed_only": True}
     for hook, report in ((lint, _starter_report("sarif", f"{out}/oxlint.sarif", "static_check")),

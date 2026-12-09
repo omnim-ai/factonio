@@ -1545,11 +1545,12 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
             return {h["name"]: h for h in hooks}, planned
 
         out, mkdir = "build/factonio", "mkdir -p build/factonio && "
-        vitest = (f"{mkdir}npx --no-install vitest run --coverage.enabled --coverage.reporter=lcov "
+        clear, copy = f"{mkdir}rm -f {out}/coverage-js.info && ", f" && cp {out}/coverage/lcov.info {out}/coverage-js.info"
+        vitest = (f"{clear}npx --no-install vitest run --coverage.enabled --coverage.reporter=lcov "
                   f"--coverage.reportsDirectory={out}/coverage --reporter=default --reporter=junit "
-                  f"--outputFile.junit={out}/junit.xml")
-        bun = (f"{mkdir}bun test --coverage --coverage-reporter=lcov --coverage-dir={out}/coverage "
-               f"--reporter=junit --reporter-outfile={out}/junit.xml")
+                  f"--outputFile.junit={out}/junit.xml{copy}")
+        bun = (f"{clear}bun test --coverage --coverage-reporter=lcov --coverage-dir={out}/coverage "
+               f"--reporter=junit --reporter-outfile={out}/junit.xml{copy}")
         fresh, planned = js({})
         self.assertEqual(list(fresh), ["lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js",
                                        "property-tests-js"])
@@ -1563,9 +1564,9 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
         self.assertIs(fresh["tests-js"]["exclusive"], True)
         self.assertEqual(fresh["tests-js"]["report"], {"parser": "lcov", "path": f"{out}/coverage/lcov.info"})
         self.assertEqual(fresh["code-health-js"]["command"], f"{mkdir}npx --no-install oxlint -c "
-                         f".factonio/oxlint-complexity.json -f sarif > {out}/complexity-js.sarif && python3 "
-                         f".factonio/crap_check.py --complexity {out}/complexity-js.sarif --lcov "
-                         f"{out}/coverage/lcov.info --out {out}/code-health-js.json")
+                         f".factonio/oxlint-complexity.json -f sarif > {out}/complexity-js.sarif && test -f "
+                         f"{out}/coverage-js.info && python3 .factonio/crap_check.py --complexity "
+                         f"{out}/complexity-js.sarif --lcov {out}/coverage-js.info --out {out}/code-health-js.json")
         self.assertEqual({k: fresh["code-health-js"].get(k) for k in ("max_crap", "changed_only", "report")},
                          {"max_crap": 10, "changed_only": True,
                           "report": {"parser": "code_health", "path": f"{out}/code-health-js.json"}})
