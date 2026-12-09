@@ -529,15 +529,47 @@ class ReportFinding:
             raise ValueError("report finding line must be null or a positive integer")
 
 
+def _is_line_set(value: Any) -> bool:
+    return type(value) is frozenset and all(type(line) is int and line > 0 for line in value)
+
+
+@dataclass(frozen=True)
+class FileLineCoverage:
+    """One file's instrumented lines: ``covered`` were hit at least once, ``missed`` never; disjoint sets of positive
+    line numbers."""
+
+    covered: frozenset[int]
+    missed: frozenset[int]
+
+    def __post_init__(self) -> None:
+        if not (_is_line_set(self.covered) and _is_line_set(self.missed)):
+            raise ValueError("file line coverage covered and missed must be frozensets of positive integers")
+        if self.covered & self.missed:
+            raise ValueError("file line coverage covered and missed must be disjoint")
+
+
+def _frozen_line_coverage(values: Any) -> Optional[Mapping[str, FileLineCoverage]]:
+    """``None``, or ``values`` as a read-only ``{non-empty NUL-free str: FileLineCoverage}`` mapping."""
+    if values is None:
+        return None
+    ok = isinstance(values, Mapping) and all(
+        isinstance(k, str) and k and "\0" not in k and isinstance(v, FileLineCoverage) for k, v in values.items())
+    if not ok:
+        raise ValueError("report line_coverage must map non-empty NUL-free paths to FileLineCoverage")
+    return MappingProxyType(dict(values))
+
+
 @dataclass(frozen=True)
 class ReportSummary:
     """A parsed report: read-only ``metrics`` (``None`` when undefined, e.g. a score over zero mutants), at most
-    `MAX_REPORT_FINDINGS` ``findings`` and ``finding_count``, the true number of actionable items."""
+    `MAX_REPORT_FINDINGS` ``findings`` and ``finding_count``, the true number of actionable items; a coverage parser
+    also sets the read-only per-file ``line_coverage`` (``None`` for every other parser)."""
 
     parser: str
     metrics: Mapping[str, Optional[float]] = field(hash=False)  # MappingProxyType is unhashable
     findings: tuple[ReportFinding, ...]
     finding_count: int
+    line_coverage: Optional[Mapping[str, FileLineCoverage]] = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         _require_text(self.parser, "report parser")
@@ -547,6 +579,7 @@ class ReportSummary:
             raise ValueError(f"a report summary holds at most {MAX_REPORT_FINDINGS} findings")
         if type(self.finding_count) is not int or self.finding_count < len(self.findings):
             raise ValueError("report finding_count must be an integer of at least the number of findings")
+        object.__setattr__(self, "line_coverage", _frozen_line_coverage(self.line_coverage))
 
 
 @dataclass(frozen=True)

@@ -1,12 +1,14 @@
-"""Shared zero-I/O helpers of the built-in Report Parsers: capped strict JSON decoding, fail-closed field access and
-barrier-scrubbed, single-line, length-capped findings."""
+"""Shared zero-I/O helpers of the built-in Report Parsers: capped strict JSON / UTF-8 decoding, fail-closed field access,
+barrier-scrubbed, single-line, length-capped findings and recomputed line-coverage summaries."""
 
 from __future__ import annotations
 
 import json
 from typing import Any, Optional
 
-from ...foundation.ports import MAX_REPORT_FINDINGS, ReportFinding, ReportParseError, ReportSummary, is_finite_number
+from ...foundation.ports import (
+    MAX_REPORT_FINDINGS, FileLineCoverage, ReportFinding, ReportParseError, ReportSummary, is_finite_number,
+)
 from ...foundation.validators import single_line
 from ...foundation.vocabulary import scrub_public
 
@@ -38,6 +40,40 @@ def decode_report(data: Any, max_bytes: int, what: str) -> dict[str, Any]:
     except (ValueError, RecursionError) as exc:  # JSONDecodeError, UnicodeDecodeError, int digit limit, nesting
         raise ReportParseError(f"{what} report is not valid JSON: {type(exc).__name__}") from None
     return require(doc, dict, f"{what} report")
+
+
+def decode_text(data: Any, max_bytes: int, what: str) -> str:
+    """``data`` (bytes, at most ``max_bytes``) strictly decoded as NUL-free UTF-8, else `ReportParseError`."""
+    if not isinstance(data, bytes):
+        raise ReportParseError(f"{what} report must be bytes")
+    if len(data) > max_bytes:
+        raise ReportParseError(f"{what} report exceeds {max_bytes} bytes")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ReportParseError(f"{what} report is not valid UTF-8") from None
+    if "\0" in text:
+        raise ReportParseError(f"{what} report must not contain NUL")
+    return text
+
+
+def source_path(value: Any, what: str) -> str:
+    """A coverage record's source file path: a non-blank, NUL-free string, else `ReportParseError`."""
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ReportParseError(f"{what} must be a non-empty path without NUL")
+    return value
+
+
+def line_coverage_summary(parser: str, files: dict[str, FileLineCoverage]) -> ReportSummary:
+    """A coverage `ReportSummary` with ``files`` as its ``line_coverage`` and the metrics recomputed from it:
+    ``line_coverage`` is ``100 * covered / instrumented`` lines, ``None`` when no line is instrumented."""
+    covered = sum(len(lines.covered) for lines in files.values())
+    instrumented = covered + sum(len(lines.missed) for lines in files.values())
+    metrics: dict[str, Optional[float]] = {
+        "file_count": len(files), "line_count": instrumented, "covered_line_count": covered,
+        "line_coverage": None if instrumented == 0 else 100.0 * covered / instrumented,
+    }
+    return ReportSummary(parser, metrics, (), 0, files)
 
 
 def require(value: Any, kind: type, what: str) -> Any:
