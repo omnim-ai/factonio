@@ -1406,7 +1406,7 @@ GATE_LIST_KEYS: tuple[str, ...] = (
     "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
     "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
     "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes", "loosened_watched_files",
-    "changed_runtime", "loosened_report_hooks", "changed_dep_cache",
+    "changed_runtime", "loosened_report_hooks", "changed_dep_cache", "loosened_gap_waivers",
 )
 
 

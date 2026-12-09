@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, TypeGuard
 
 from ..foundation.git_cli import run_git_ro
+from ..foundation.registries import token_stack_ids
 from ..foundation.vocabulary import DEPRECATED_HOOK_KINDS, is_v3_plus_manifest
 from .markdown import effective_hooks_and_phases, split_sections
 from .reports import report_loosening
@@ -45,6 +46,7 @@ from .schema import (
     formal_spec_hooks,
     frozen_baseline_globs,
     glob_matches,
+    is_str_list,
     normalize_setup_steps,
     positive_int,
     safe_ref,
@@ -55,6 +57,7 @@ from .schema import (
     valid_percent,
     valid_positive_number,
     validate_formal_spec_meta,
+    validate_gap_waivers,
     validate_ref,
     validate_runtime,
     watched_file_matches,
@@ -701,6 +704,7 @@ def baseline_gates(root: Path, sha: str, *, strict: bool = False) -> Optional[di
         "watched_files": str_list((manifest or {}).get("watched_files")),
         "runtime": canonical_runtime(manifest),
         "dep_cache": canonical_dep_cache(manifest),
+        "gap_waivers": canonical_gap_waivers(manifest),
     }
 
 
@@ -753,6 +757,61 @@ def gate_dep_cache_findings(result: dict[str, Any], baseline: dict[str, Any], li
     if reasons:
         result["changed_dep_cache"].append("dep_cache")
         result["findings"].extend(f"Gate loosening: harness.json {why} (vs {short})" for why in reasons)
+
+
+def canonical_gap_waivers(manifest: Any) -> Any:
+    """A manifest's ``gap_waivers`` as ``{gap, stack?, paths?}`` entries sorted by (``gap``, ``stack``) identity
+    (``reason`` dropped: owner approval covers it), ``[]`` when absent, and ``("invalid", json)`` when the value is not
+    a valid waiver list for the manifest's effective Stack Packs or a present ``stack`` (``null`` included) is malformed
+    (read from any schema version), so an unknown ``stack`` is never echoed as a waiver label."""
+    if not isinstance(manifest, dict) or "gap_waivers" not in manifest:
+        return []
+    raw = manifest["gap_waivers"]
+    stack = manifest.get("stack")
+    try:
+        if "stack" in manifest and not is_str_list(stack):
+            raise ValueError("stack is malformed")
+        waivers = validate_gap_waivers(raw, token_stack_ids(str_list(stack)))
+    except ValueError:
+        return ("invalid", json.dumps(raw, sort_keys=True, default=repr))
+    entries = [{k: w[k] for k in ("gap", "stack", "paths") if k in w} for w in waivers]
+    return sorted(entries, key=lambda w: (w["gap"], w.get("stack") or ""))
+
+
+def gap_waiver_label(waiver: Mapping[str, Any]) -> str:
+    """``<gap>`` for an all-stacks waiver, ``<gap>@<stack>`` for a stack-scoped one."""
+    return f"{waiver['gap']}@{waiver['stack']}" if waiver.get("stack") is not None else str(waiver["gap"])
+
+
+def gap_waiver_loosening(base: Any, live: Any) -> list[tuple[str, str]]:
+    """``(label, reason)`` for every way the canonical ``live`` waivers (`canonical_gap_waivers`) loosen the committed
+    ``base`` ones. Each live waiver is compared with its covering base waiver (same (``gap``, ``stack``), else the
+    all-stacks one of its ``gap``): none is an add; dropped or extra ``paths`` globs vs a covering ``paths`` is a widen
+    (a base waiver without ``paths`` covers every path). Removing waivers or globs, narrowing to a stack and ``reason``
+    edits are free; an invalid list on either side is an edit unless ``live`` waives nothing. Never echoes ``reason``
+    or ``paths``."""
+    if base == live or live == []:
+        return []
+    if isinstance(base, tuple) or isinstance(live, tuple):
+        return [("gap_waivers", "edits the committed gap_waivers")]
+    committed = {(w["gap"], w.get("stack")): w for w in base}
+    out: list[tuple[str, str]] = []
+    for waiver in live:
+        label = gap_waiver_label(waiver)
+        cover = committed.get((waiver["gap"], waiver.get("stack"))) or committed.get((waiver["gap"], None))
+        if cover is None:
+            out.append((label, f"adds gap waiver '{label}'"))
+        elif "paths" in cover and ("paths" not in waiver or not set(waiver["paths"]) <= set(cover["paths"])):
+            out.append((label, f"widens the paths of gap waiver '{label}'"))
+    return out
+
+
+def gate_gap_waiver_findings(result: dict[str, Any], baseline: dict[str, Any], live_manifest: Any, short: str) -> None:
+    """A gap waiver exempts a gate, so adding one or widening its ``paths`` is flagged (`gap_waiver_loosening`)."""
+    for label, why in gap_waiver_loosening(baseline.get("gap_waivers", []), canonical_gap_waivers(live_manifest)):
+        if label not in result["loosened_gap_waivers"]:
+            result["loosened_gap_waivers"].append(label)
+        result["findings"].append(f"Gate loosening: harness.json {why} (vs {short})")
 
 
 def canonical_runtime(manifest: Any) -> Any:
@@ -1126,7 +1185,7 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     or removed, newly added `code_health` / `mutation` threshold overrides, committed `formal_spec` `bounds` /
     `mutation_proof` edits (a literal `covers` path renamed in ``base_ref..HEAD`` is kept, only when ``base_ref``
     is given), any edited committed hook command, a committed hook `report` removed, re-pointed or with a
-    weakened effective threshold, an added / edited / removed `setup_command`, removed
+    weakened effective threshold, an added / edited / removed `setup_command`, an added or widened gap waiver, removed
     or edited committed `sensitivity_probes`, an unreadable or corrupt live harness, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
     `.factonio/` with the harness committed at ``base_ref``. A committed schema v1 base (`invariant` hooks) is
@@ -1203,6 +1262,7 @@ def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], li
         gate_watched_files_findings(result, baseline, live["manifest"], short)
         gate_runtime_findings(result, baseline, live["manifest"], short)
         gate_dep_cache_findings(result, baseline, live["manifest"], short)
+        gate_gap_waiver_findings(result, baseline, live["manifest"], short)
 
 
 def collect_frozen_globs(committed_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> dict[str, list[str]]:

@@ -57,6 +57,7 @@ vocabulary = _load("foundation.vocabulary")
 render = _load("trail.render")
 harness = _load("harness")
 harness_schema = _load("harness.schema")
+harness_loosening = _load("harness.loosening")
 harness_profiles = _load("harness.profiles")
 harness_detect = _load("harness.detect")
 _load("adapters.stacks").register_builtin_stack_packs()  # the synthetic package never runs `__init__` registration
@@ -84,6 +85,25 @@ SAFE_TEXT = st.text(alphabet=st.characters(blacklist_categories=("Cs", "Cc", "Cf
                     max_size=40)
 LINE_BREAKING_TEXT = st.lists(st.sampled_from(["a", " ", "\r", "\n", "\r\n", "|"]), max_size=12).map("".join)
 HOLDOUT_SPELLINGS = st.sampled_from(["holdout/s1.md", "HOLDOUT", "ho\x1b[31mldout/x", "h\u200bo\u200bldout", "ｈｏｌｄｏｕｔ"])
+GAP_WAIVER_STACKS = ("python", "go", "rust")
+_WAIVER_PATHS = st.one_of(st.none(), st.lists(st.sampled_from(["src/**", "lib/*.py", "a/b/**", "docs/**"]), min_size=1,
+                                              max_size=4, unique=True))
+
+
+@st.composite
+def _gap_waivers(draw: Any) -> list[dict[str, Any]]:
+    """A valid `gap_waivers` list: per drawn gap, one all-stacks waiver or 1-3 stack-scoped ones."""
+    out: list[dict[str, Any]] = []
+    for gap in draw(st.lists(st.sampled_from(vocabulary.GAP_IDS), min_size=1, max_size=4, unique=True)):
+        stacks = draw(st.one_of(st.just([None]), st.lists(st.sampled_from(GAP_WAIVER_STACKS), min_size=1, unique=True)))
+        for stack in stacks:
+            paths = draw(_WAIVER_PATHS)
+            out.append({"gap": gap, "reason": "why", **({"stack": stack} if stack else {}),
+                        **({"paths": paths} if paths else {})})
+    return out
+
+
+GAP_WAIVERS = _gap_waivers()
 
 
 class TestValidatorsProperties(unittest.TestCase):
@@ -440,6 +460,34 @@ class TestHarnessProperties(unittest.TestCase):
         self.assertEqual((out["setup_steps"], out["runtime"]), ([{"cwd": ".", "argv": argv}], {"runner": "host"}))
         self.assertEqual(harness_schema.migrate_manifest(out), out)
         self.assertEqual(harness_schema.validate_manifest(out), [])
+
+    @BOUNDED
+    @given(waivers=GAP_WAIVERS, data=st.data())
+    def test_gap_waiver_loosening_is_monotone(self, waivers: list[dict[str, Any]], data: Any) -> None:
+        canon = harness_loosening.canonical_gap_waivers
+        loosening = harness_loosening.gap_waiver_loosening
+        base = canon({"stack": list(GAP_WAIVER_STACKS), "gap_waivers": waivers})
+        self.assertIsInstance(base, list)
+        self.assertEqual(loosening(base, base), [])
+        tightened = []
+        for waiver in waivers:
+            if not data.draw(st.booleans()):
+                continue  # removed
+            out = {**waiver, "reason": data.draw(st.sampled_from(["r", "edited reason"]))}
+            if "paths" in out:
+                out["paths"] = data.draw(st.lists(st.sampled_from(out["paths"]), min_size=1, unique=True))
+            if "stack" not in out and data.draw(st.booleans()):
+                out["stack"] = data.draw(st.sampled_from(GAP_WAIVER_STACKS))  # narrow all-stacks -> one stack
+            tightened.append(out)
+        self.assertEqual(loosening(base, canon({"stack": list(GAP_WAIVER_STACKS), "gap_waivers": tightened}) if tightened else []), [])
+        covered = {(w["gap"], w.get("stack")) for w in waivers}
+        gap = data.draw(st.sampled_from(vocabulary.GAP_IDS))
+        stack = data.draw(st.sampled_from([None, *GAP_WAIVER_STACKS]))
+        if (gap, stack) in covered or (gap, None) in covered:
+            return
+        label = f"{gap}@{stack}" if stack else gap
+        live = [*base, {"gap": gap, **({"stack": stack} if stack else {})}]
+        self.assertIn((label, f"adds gap waiver '{label}'"), loosening(base, live))
 
 
 DEAD_CANDIDATES = st.lists(st.fixed_dictionaries({"feature": SEGMENT, "glob": REL_PATH}), max_size=8)

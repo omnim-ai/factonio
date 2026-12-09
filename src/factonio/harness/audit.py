@@ -218,6 +218,7 @@ def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, A
     if gate["loosened"]:
         result["warnings"].extend(gate["findings"])
         recs.append(GATE_LOOSENING_RECOMMENDATION)
+    recs.extend(gap_waiver_recommendation(gate))
     if is_git:
         frozen = {str(h.get("name")): frozen_baseline_globs(h) for h in info["hooks"] if frozen_baseline_globs(h)}
         result["visual_baseline_changes"] = merge_baseline_changes(
@@ -258,6 +259,7 @@ def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional
     if gate["loosened"]:
         result["warnings"].extend(gate["findings"])
         recs.append(GATE_LOOSENING_RECOMMENDATION)
+    recs.extend(gap_waiver_recommendation(gate))
     result.update(
         drifted=True,
         severity="missing",
@@ -408,6 +410,21 @@ GATE_LOOSENING_RECOMMENDATION = (
     "Restore the removed or downgraded required gates in .factonio/ (hooks and Doctor commands); loosening a "
     "gate needs explicit spec authorization and a `factonio_log_decision` countersign."
 )
+
+
+def gap_waiver_recommendation(gate: dict[str, Any]) -> list[str]:
+    """The recommendation for the added or widened gap waivers of ``gate`` (none when it has none)."""
+    labels = str_list(gate.get("loosened_gap_waivers"))
+    if not labels:
+        return []
+    if labels == ["gap_waivers"]:
+        return ["`gap_waivers` in harness.json was edited vs an invalid or non-canonical committed (or live) gap waiver "
+                "list: loosening a gate through a gap waiver needs explicit spec authorization and a "
+                "`factonio_log_decision` countersign; restoring the committed list or removing `gap_waivers` restores "
+                "the gate."]
+    return [f"Gap waiver(s) {', '.join(f'`{label}`' for label in labels)} were added or widened in harness.json: "
+            "loosening a gate through a gap waiver needs explicit spec authorization and a `factonio_log_decision` "
+            "countersign; removing the waiver restores the gate."]
 
 
 FROZEN_BASELINE_RECOMMENDATION = (
