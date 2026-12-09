@@ -4,6 +4,7 @@
 - `desktop/plugin.js` is generated from `src/desktop/**`: edit `src/desktop/**` and run `bun run build:desktop`.
 - Do not edit `.factonio/harness.json` or `.factonio/verify.md` on routine changes.
 - Architecture: read `docs/ARCHITECTURE.md` (C4 L1/L2) first; run `python3 tools/generate_arch_map.py [--focus <component> | --json]` before planning or making cross-module/layer changes (never commit `--out` files; `architecture-map*` paths are gitignored).
+- One Domain Core: `src/factonio/` and the `dashboard/` projections own all domain logic, policy and validation; `src/desktop/pure/` holds presentation helpers only. Never mirror backend Python logic in TypeScript; add a server projection instead.
 
 ## Checks
 

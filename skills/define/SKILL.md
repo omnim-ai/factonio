@@ -6,7 +6,7 @@ license: MIT
 
 # Factonio Define Phase
 
-Produce a codebase-grounded Specification, a parallel Unit DAG, and Holdouts before Build starts.
+Produce a codebase-grounded Specification, a parallel Unit DAG, and Holdouts.
 
 ## When to Use
 
@@ -16,7 +16,7 @@ Produce a codebase-grounded Specification, a parallel Unit DAG, and Holdouts bef
 
 ## Inputs
 
-Read from the Card body:
+From the Card body:
 - Target Repository path and `owner/repo`
 - Mode
 - Output paths for `spec.md`, `acceptance.md` (when listed), and the hidden `holdout/` directory
@@ -25,10 +25,10 @@ Read from the Card body:
 ## Core Principles
 
 - **Data shape first (model the domain):** decide core types, records, and state transitions before naming functions or files.
-- **Boundary discipline:** each Unit owns its state behind a narrow, explicit interface; validate at the boundary, trust inside it.
+- **Boundary discipline:** each Unit owns its state behind a narrow interface; validate at the boundary, trust inside it.
 - **Smallest change, deletion bias:** removing or reusing code beats a parallel path; new abstractions need a second concrete caller.
 - **Build the Lever:** plan a small tool, test, or Harness hook for any manual step that will recur.
-- **Idempotency:** every Unit is safe to re-run after a crash or Retry; say how in the approach.
+- **Idempotency:** every Unit is safe to re-run after a crash or Retry.
 - **Minimize Reader Load:** `spec.md` for a zero-context reader: short sections, concrete paths.
 - **"No is an acceptable answer":** if the request is unsafe, already solved, contradicted by the codebase, or not worth its cost, say so with evidence and an alternative (block with `needs_input`).
 
@@ -44,7 +44,7 @@ Read from the Card body:
 
 ### 1b. Architect Before Locking the Approach
 
-Before the Technical approach, sketch **2 candidate shapes** (types, state, boundaries). Pick one; record the rejected shape and why in one line.
+Before the Technical approach, sketch **2 candidate shapes** (types, state, boundaries). Pick one; record the rejected shape and why.
 
 **API & client work:** when a Workstream adds or modifies an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, load [references/api-and-client-design.md](references/api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add `### API & Client Contract` to `spec.md`, and pair it with observable `acceptance.md` checks and prose edge-case Holdouts.
 
@@ -56,10 +56,8 @@ Before the Technical approach, sketch **2 candidate shapes** (types, state, boun
 
 ### 1d. Core vs. Shell and Verification Rung (non-trivial Units)
 
-Both sections go in `spec.md`:
-
-- **Core vs. Shell (Humble Object):** name the pure decision core (no I/O, deterministic) and the thin I/O shell that only gathers inputs, calls the core and renders. **Deep-module guardrail:** reject ceremonial single-implementation interfaces, pass-through wrappers and micro-function splitting.
-- **Verification Rung:** assign each invariant to the highest rung that can enforce it: `DB/Schema constraint -> Types -> Architecture -> Code Health -> Use-Case Property Test -> Formal Spec`, naming the hook or test; prose review is the fallback, not the plan.
+- **Core vs. Shell (Humble Object):** name the **single** backend pure decision core (no I/O, deterministic) and the thin I/O shell that only gathers inputs, calls the core and renders; frontend helper dirs (e.g. `src/desktop/pure/`) hold presentation formatting only, never a second domain core. **Deep-module guardrail:** reject ceremonial single-implementation interfaces, pass-through wrappers and micro-function splitting.
+- **Verification Rung:** assign each invariant to the highest rung that can enforce it: `DB/Schema constraint -> Types -> Architecture -> Code Health -> Use-Case Property Test -> Formal Spec`, naming the hook or test; prose review is the fallback.
 - **Executable checks over agent prose:** never plan new agent-facing prose (`AGENTS.md`, rules, skills, architecture markdown) restating code, types, or file layouts or covering a mechanically enforceable invariant; assign enforceable rules to executable rungs (types, lints, AST/architecture checks, tests, or `.factonio/` hooks) and delete superseded prose.
 
 ### 2. Write `spec.md`
