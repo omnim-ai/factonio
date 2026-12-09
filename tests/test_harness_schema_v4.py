@@ -10,6 +10,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
@@ -145,7 +146,7 @@ class TestSchemaV4Harness(unittest.TestCase):
             repo = _harnessed_repo(home)
             data = _load(repo)
             self.assertIn("python", data["stack"])
-            base = {k: v for k, v in data.items() if k != "stack"}
+            base = {k: v for k, v in data.items() if k != "stack" and k not in hs.V4_ONLY_MANIFEST_KEYS}
             for (key, value), prior in itertools.product(generic.items(), (["github-actions"], [], "omitted")):
                 with self.subTest(key=key, prior=prior):
                     _save(repo, {**base, key: value, **({} if prior == "omitted" else {"stack": prior})})
@@ -179,6 +180,17 @@ class TestSchemaV4Harness(unittest.TestCase):
                                     r"is not an effective Stack Pack id"):
                     bootstrap_verify_harness(str(repo), force=True, dry_run=dry_run)
                 self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
+
+    def test_force_refuses_an_invalid_assembled_manifest_without_writing(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, prove
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            files = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+            with mock.patch.object(prove, "validate_manifest", return_value=["bad a", "bad b"]), \
+                    self.assertRaisesRegex(ValueError, r"^Refusing to write an invalid harness.json: bad a; bad b$"):
+                bootstrap_verify_harness(str(repo), force=True)
+            self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
 
     def test_force_refuses_an_explicit_malformed_prior_stack_beside_v4_fields(self) -> None:
         from factonio.harness import bootstrap_verify_harness
@@ -223,7 +235,7 @@ class TestSchemaV4Harness(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            data = _load(repo)
+            data = {k: v for k, v in _load(repo).items() if k not in hs.V4_ONLY_MANIFEST_KEYS}
             for stack in (None, 123, ["python", 1]):
                 with self.subTest(stack=stack):
                     _save(repo, {**data, "stack": stack})
@@ -296,7 +308,7 @@ class TestMigrateToV4(unittest.TestCase):
 
     def _v3_repo(self, home: Path) -> Path:
         repo = _harnessed_repo(home)
-        _save(repo, {**_load(repo), "schema_version": 3})
+        _save(repo, {**{k: v for k, v in _load(repo).items() if k not in hs.V4_ONLY_MANIFEST_KEYS}, "schema_version": 3})
         md = repo / ".factonio" / "verify.md"
         md.write_text(md.read_text(encoding="utf-8").replace("(schema_version 4)", "(schema_version 3)"),
                       encoding="utf-8")
@@ -588,7 +600,7 @@ class TestGapWaiverGateLoosening(unittest.TestCase):
         for committed, ok in (({"stack": None}, False), ({}, True)):
             with self.subTest(committed=committed), isolated_hermes_home() as home:
                 repo = _harnessed_repo(home)
-                manifest = {k: v for k, v in _load(repo).items() if k != "stack"}
+                manifest = {k: v for k, v in _load(repo).items() if k != "stack" and k not in hs.V4_ONLY_MANIFEST_KEYS}
                 _save(repo, {**manifest, **committed, "gap_waivers": [MUT_GENERIC]})
                 base = _commit_all(repo, "generic waiver")
                 _save(repo, {**manifest, "stack": [], "gap_waivers": [{**MUT_GENERIC, "reason": "edited"}]})

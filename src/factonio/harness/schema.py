@@ -18,6 +18,7 @@ from ..foundation.registries import (
 )
 from ..foundation.validators import (
     CACHE_DIR_PLACEHOLDER,
+    TOOLKIT_TOOL_RE as TOOLKIT_TOOL_RE,
     validate_cache_env,
     validate_dep_cache,
     validate_container_abs_path,
@@ -872,7 +873,6 @@ def validate_watched_files(value: Any) -> list[str]:
 
 
 TOOLKIT_LIST_KEYS: tuple[str, ...] = ("adopted", "recommended")
-TOOLKIT_TOOL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", re.ASCII)
 
 
 def _toolkit_tools(value: Any, label: str) -> list[str]:

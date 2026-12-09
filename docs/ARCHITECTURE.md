@@ -128,8 +128,10 @@ runs `java` with `$FACTONIO_TLA2TOOLS_JAR`, rejecting a replay whose distinct-st
 The declarative Stack Packs ([adapters/stacks/](../src/factonio/adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
 fallback, validated by `registries.validate_stack_pack` and registered once into `registries.STACK_PACK_REGISTRY`
-as immutable `ports.StackPack` records. [harness/profiles.py](../src/factonio/harness/profiles.py) derives stack profiles, fallback
-hooks, mutation templates, `cache_env`, `slotted_cache_env` and `regenerable_dirs` from that registry with zero I/O,
+as immutable `ports.StackPack` records. Each pack's `toolkit` is a tuple of `ports.StackToolkitEntry` (capability
+`tool` matching `validators.TOOLKIT_TOOL_RE`, non-reserved hook `kind`, optional starter `hook`) that
+`validate_stack_pack` checks for repeated hooks and (tool, kind) pairs. [harness/profiles.py](../src/factonio/harness/profiles.py) derives stack profiles, fallback
+hooks, mutation templates, `cache_env`, `slotted_cache_env`, `regenerable_dirs` and the schema-v4 manifest `toolkit` from that registry with zero I/O,
 reaching Foundation through `registries` alone so it stays at one efferent component under the Stable Dependencies
 check. Each pack declares which of its own `cache_env` names are `slotted_cache_env` (`validate_stack_pack` enforces
 the subset); `harness/runtime.py` gives setup and every hook the lowest free `flock`ed `slot-<n>` (of `CACHE_SLOTS`)
@@ -174,10 +176,10 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | --- | --- | --- |
 | [platform_support.py](../src/factonio/foundation/platform_support.py) | Supported-OS policy and the unsupported-platform message (`posix_support_error`) | Restate the supported-OS policy or message elsewhere |
 | [vocabulary.py](../src/factonio/foundation/vocabulary.py) | Canonical Phase, policy, Verdict and Workstream vocabularies and barrier text helpers | Redefine a vocabulary elsewhere |
-| [validators.py](../src/factonio/foundation/validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths and `mise` tool specs) | Coerce invalid input in an adapter |
+| [validators.py](../src/factonio/foundation/validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths, `mise` tool specs and `TOOLKIT_TOOL_RE` toolkit tool ids) | Coerce invalid input in an adapter |
 | [git_cli.py](../src/factonio/foundation/git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
-| [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` / `EnvRunnerConfig` / `ReportConfig` / `ReportSummary` / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
+| [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` (with its `StackToolkitEntry` toolkit) / `EnvRunnerConfig` / `ReportConfig` / `ReportSummary` / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
 | `registries.validate_report_config` / `validate_formal_config` | Turning a hook `report` object or a formal trace config into its immutable, registry-validated config | Validate report or formal configs anywhere else |
 
 ## Component Map (On-Demand C4 Level 3)

@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from .profiles import (
     CI_VERIFY_RE,
+    GOLANGCI_CONFIGS,
     LOCAL_INSTALL_PATHS,
     STACK_DOC_NAMES,
     detect_capabilities,
@@ -610,7 +611,7 @@ def optional_stack_capability_manifests(root: Path, file_set: set[str]) -> dict[
 
 def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, Any]) -> dict[str, Any]:
     """Pre-read manifests for `harness_profiles.detect_capabilities` (missing or malformed files read empty)."""
-    golangci = next((n for n in (".golangci.yml", ".golangci.yaml", ".golangci.toml") if n in file_set), None)
+    golangci = next((n for n in GOLANGCI_CONFIGS if n in file_set), None)
     return {
         **optional_stack_capability_manifests(root, file_set),
         "pyproject": pyproject,

@@ -456,6 +456,7 @@ class TestStackCacheDefaults(unittest.TestCase):
             data["hooks"] = [{"name": "env", "kind": "custom", "optional": False, "command": dump("hook")}]
             data["feature_map"][2].update(read_only=True, commands=[shlex.join(dump("probe"))])
             data["setup_steps"] = [{"cwd": ".", "argv": dump("setup")}]
+            data.pop("toolkit")  # the detected python toolkit no longer matches the replaced stack
             _save(repo, {**data, "stack": ["node", "rust"], "cache_env": cache_env})
             _commit_all(repo, "node + rust caches")
             approve_test_repo(repo)
@@ -655,6 +656,7 @@ class TestCacheEnvNullOptOut(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             data = _load(repo)
+            data.pop("toolkit")  # the detected python toolkit no longer matches the replaced stack
             data["feature_map"][2].update(read_only=True, commands=["true"])
             manifest = {**data, "stack": ["rust"], "cache_env": {"CARGO_TARGET_DIR": None},
                         "setup_steps": [{"cwd": ".", "argv": ["true"]}]}

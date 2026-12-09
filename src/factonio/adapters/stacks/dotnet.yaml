@@ -5,6 +5,7 @@ label: ".NET"
 stack_tokens: ["dotnet"]
 manifests: ["*.sln", "*.csproj", "*.fsproj"]
 optional_hooks: true
+toolkit: []
 default_hooks:
   - name: "format-dotnet"
     kind: "static_check"

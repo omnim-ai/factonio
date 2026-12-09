@@ -166,7 +166,9 @@ class GoVendorRepo(DepRepo):
         for name, text in files.items():
             (self.repo / name).write_text(text, encoding="utf-8")
         path = self.repo / ".factonio" / "harness.json"
-        base = {k: x for k, x in json.loads(path.read_text(encoding="utf-8")).items() if k != "regenerable_dirs"}
+        # The detected python toolkit no longer matches the replaced stack.
+        drop = {"regenerable_dirs", "toolkit"}
+        base = {k: x for k, x in json.loads(path.read_text(encoding="utf-8")).items() if k not in drop}
         path.write_text(json.dumps(base), encoding="utf-8")
         self.argv = list(steps[0])
         self.write({"stack": list(stack), "setup_steps": [{"cwd": ".", "argv": list(s)} for s in steps],

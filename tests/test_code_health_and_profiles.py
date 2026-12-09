@@ -27,7 +27,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 CATEGORIES = {"typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
-              "formal_verifiers", "mutation_tools"}
+              "formal_verifiers", "mutation_tools", "linters", "test_runners"}
 LEGACY_PROFILE_KEYS = {"repo_path", "stack", "manifests", "entrypoints", "workflows", "ci_commands", "commands",
                        "routes", "route_sources", "cli_commands", "cli_sources", "source_files", "files_scanned",
                        "truncated"}
@@ -78,6 +78,15 @@ GO_FILES = {
     "go.mod": "module example.com/svc\n\ngo 1.22\n\nrequire pgregory.net/rapid v1.1.0\n",
     ".golangci.yml": "linters:\n  enable:\n    - depguard\n", "main.go": "package main\n\nfunc main() {}\n",
     "main_test.go": "package main\n\nimport \"testing\"\n\nfunc FuzzParse(f *testing.F) {}\n",
+}
+# `harness init`'s schema-v4 `toolkit` for the fixtures below (`generic`: no Top-4 stack, no `toolkit` key).
+INIT_TOOLKITS: dict[str, Any] = {
+    "js_ts": {"adopted": ["dependency-cruiser", "fast-check", "tsc"],
+              "recommended": ["bun-test", "oxlint", "stryker", "tsrs", "vitest"]},
+    "go": {"adopted": ["depguard", "go-fuzz", "go-vet", "golangci-lint", "rapid"],
+           "recommended": ["gcov2lcov", "gocyclo", "gotestsum", "gremlins"]},
+    "rust": {"adopted": ["cargo-check", "proptest", "rust-workspace"],
+             "recommended": ["cargo-clippy", "cargo-deny", "cargo-llvm-cov", "cargo-mutants", "clippy-sarif"]},
 }
 RUST_FILES = {
     "Cargo.toml": "[workspace]\nmembers = [\"core\"]\n\n[dev-dependencies]\nproptest = \"1\"\n",
@@ -298,6 +307,81 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 self.assertEqual(set(hooks), names, stack)
                 self.assertTrue(all(h["optional"] for h in hooks.values()), stack)
                 self.assertEqual(res["scaffolded_files"], [])
+                written = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+                self.assertEqual((res["manifest"].get("toolkit"), written.get("toolkit")),
+                                 ({stack: INIT_TOOLKITS[stack]} if stack in INIT_TOOLKITS else None,) * 2)
+
+    def test_stack_starter_templates_load_only_as_small_regular_files(self):
+        from factonio.harness import bootstrap_verify_harness, prove
+        from factonio.harness import profiles as hp
+
+        with isolated_hermes_home() as home:
+            tdir = home / "templates"
+            tdir.mkdir()
+            (tdir / "ok.yml").write_text("ok: 1\n", encoding="utf-8")
+            (tdir / "max.json").write_bytes(b" " * prove.MAX_STARTER_TEMPLATE_BYTES)
+            (tdir / "big.json").write_bytes(b" " * (prove.MAX_STARTER_TEMPLATE_BYTES + 1))
+            (tdir / "link.yml").symlink_to(tdir / "ok.yml")
+            (tdir / "dir.yml").mkdir()
+            os.mkfifo(tdir / "fifo.yml")
+            with mock.patch.object(prove, "STARTER_TEMPLATE_DIR", tdir):
+                self.assertEqual(prove.read_starter_template("ok.yml"), "ok: 1\n")
+                self.assertEqual(len(prove.read_starter_template("max.json")), prove.MAX_STARTER_TEMPLATE_BYTES)
+                for name in ("big.json", "link.yml", "dir.yml", "fifo.yml", "missing.yml"):
+                    with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"^starter template {name} must "
+                                                                         "be a regular, non-symlink file"):
+                        prove.read_starter_template(name)
+                with self.assertRaisesRegex(ValueError, "starter template name"):
+                    prove.read_starter_template("../ok.yml")
+                starters = {"go": ("ok.yml",), "python": ("max.json", "ok.yml"), "rust": ("link.yml",)}
+                with mock.patch.dict(hp.STACK_STARTERS, starters):
+                    self.assertEqual(prove.starter_texts_for(["go", "python", "jvm"]),
+                                     {"ok.yml": "ok: 1\n", "max.json": " " * prove.MAX_STARTER_TEMPLATE_BYTES})
+                    self.assertEqual(prove.starter_texts_for(["jvm", "generic"]), {})
+                    repo = _new_repo(home, RUST_FILES, name="rust")
+                    with self.assertRaisesRegex(ValueError, "starter template link.yml must be a regular"):
+                        bootstrap_verify_harness(str(repo))
+                    self.assertFalse((repo / ".factonio").exists())
+                    with mock.patch.object(prove, "scaffold_hooks_for_profile",
+                                           wraps=prove.scaffold_hooks_for_profile) as core:
+                        bootstrap_verify_harness(str(_new_repo(home, GO_FILES, name="go")), dry_run=True)
+                    self.assertEqual(core.call_args.kwargs["starter_texts"], {"ok.yml": "ok: 1\n"})
+
+    def test_init_toolkit_metadata_is_shown_on_dry_run_and_passes_check(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, {**JS_FILES, "package.json": json.dumps({"devDependencies": {"typescript": "^5"}})})
+            dry = bootstrap_verify_harness(str(repo), dry_run=True)
+            self.assertFalse((repo / ".factonio").exists())
+            toolkit = {"js_ts": {"adopted": ["dependency-cruiser", "tsc"],
+                                 "recommended": ["bun-test", "fast-check", "oxlint", "stryker", "tsrs", "vitest"]}}
+            self.assertEqual(dry["manifest"]["toolkit"], toolkit)
+            self.assertEqual(json.loads(dry["harness_json_content"])["toolkit"], toolkit)
+            self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
+            _commit_all(repo, "harness")
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+
+    def test_init_emits_toolkit_for_a_manifest_only_top4_match(self):
+        from factonio.foundation.registries import STACK_PACK_REGISTRY
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        # A lone tsconfig.json configures `tsc`, so it is adopted (non-canonical) next to every canonical tool.
+        cases = {"tsconfig.json": ("js_ts", "node", ["tsc"]), "uv.lock": ("python", "python", [])}
+        with isolated_hermes_home() as home, _which(False):
+            for manifest, (stack_id, token, adopted) in cases.items():
+                with self.subTest(manifest=manifest):
+                    repo = _new_repo(home, {manifest: "{}\n", "README.md": "# x\n"}, name=stack_id)
+                    res = bootstrap_verify_harness(str(repo))
+                    self.assertTrue(res["written"])
+                    self.assertEqual(res["profile"]["stack_profiles"], [stack_id])
+                    written = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+                    self.assertIn(token, written["stack"])
+                    canonical = sorted({e.tool for e in STACK_PACK_REGISTRY.get(stack_id).toolkit})
+                    expected = {"adopted": adopted, "recommended": canonical} if adopted else {"recommended": canonical}
+                    self.assertEqual(written["toolkit"], {stack_id: expected})
+                    _commit_all(repo, "harness")
+                    self.assertEqual(check_harness(str(repo))["errors"], [])
 
     def test_stray_extension_files_never_add_python_c_or_node_gates(self):
         from factonio.harness import bootstrap_verify_harness

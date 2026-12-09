@@ -20,9 +20,12 @@ from ..foundation.registries import (
     CAPABILITY_CATEGORIES,
     HOOK_KINDS,
     QUINT_RUN_COMMAND,
+    REPORT_PARSER_REGISTRY,
     STACK_PACK_REGISTRY,
     StackPack,
     merge_stack_pack_metadata as merge_stack_pack_metadata,
+    token_stack_ids,
+    validate_report_config,
 )
 
 DEFAULT_IO_IMPORTS: frozenset[str] = frozenset({
@@ -128,6 +131,8 @@ def _declares(keys: tuple[str, ...], needle: str) -> Callable[[Mapping[str, Any]
 
 
 _JVM_BUILD = ("pom_xml", "gradle_build", "gradle_catalog")
+# golangci-lint config files, in the order `harness/detect` reads the first one for the capability probes.
+GOLANGCI_CONFIGS: tuple[str, ...] = (".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json")
 _MAVEN = "mvn -B"
 
 
@@ -184,7 +189,30 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("mutation_tools", "gremlins", "go", "gremlins", "gremlins unleash", (".gremlins.yaml", ".gremlins.yml")),
     CapabilitySpec("mutation_tools", "cargo-mutants", "rust", "cargo-mutants", "cargo mutants --in-place",
                    (".cargo/mutants.toml", "mutants.toml")),
-    # Optional-hook stacks: same 7 categories; every hook scaffolded from them stays optional.
+    CapabilitySpec("linters", "ruff", "python", "ruff", "uvx ruff check .", ("ruff.toml", ".ruff.toml"), ("ruff",),
+                   _has_key("pyproject", "tool", "ruff")),
+    CapabilitySpec("linters", "oxlint", "js_ts", "oxlint", "npx --no-install oxlint", (".oxlintrc.json",), ("oxlint",),
+                   installs=_node_installs("oxlint", "oxlint")),
+    CapabilitySpec("linters", "golangci-lint", "go", "golangci-lint", "golangci-lint run", GOLANGCI_CONFIGS),
+    CapabilitySpec("linters", "clippy-sarif", "rust", "clippy-sarif"),
+    CapabilitySpec("typecheckers", "tsrs", "js_ts", "tsrs", "npx --no-install tsrs --noEmit", deps=("tsrs",),
+                   installs=_node_installs("tsrs", "tsrs")),
+    CapabilitySpec("test_runners", "pytest", "python", "pytest", "python3 -m pytest",
+                   ("pytest.ini", "conftest.py", "tests/conftest.py"), ("pytest",), _has_key("pyproject", "tool", "pytest")),
+    CapabilitySpec("test_runners", "coverage-py", "python", "coverage", patterns=(".coveragerc",),
+                   deps=("coverage", "pytest-cov"), probe=_has_key("pyproject", "tool", "coverage")),
+    CapabilitySpec("test_runners", "vitest", "js_ts", "vitest",
+                   patterns=("vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs"),
+                   deps=("vitest",), installs=_node_installs("vitest", "vitest")),
+    CapabilitySpec("test_runners", "bun-test", "js_ts", "bun", patterns=("bunfig.toml",),
+                   probe=lambda m: "bun test" in str(_dig(m.get("package_json"), "scripts", "test") or "")),
+    CapabilitySpec("test_runners", "gotestsum", "go", "gotestsum"),
+    CapabilitySpec("test_runners", "gcov2lcov", "go", "gcov2lcov"),
+    CapabilitySpec("test_runners", "cargo-llvm-cov", "rust", "cargo-llvm-cov"),
+    CapabilitySpec("architecture_linters", "cargo-deny", "rust", "cargo-deny", "cargo deny check",
+                   ("deny.toml", ".deny.toml", ".cargo/deny.toml")),
+    CapabilitySpec("code_health_tools", "gocyclo", "go", "golangci-lint", probe=_has_text("golangci", "gocyclo")),
+    # Optional-hook stacks: same categories; every hook scaffolded from them stays optional.
     CapabilitySpec("code_health_tools", "spotbugs", "jvm", "mvn", f"{_MAVEN} spotbugs:check",
                    ("spotbugs-exclude.xml",), probe=_declares(_JVM_BUILD, "spotbugs"), gradle_task="spotbugsMain"),
     CapabilitySpec("code_health_tools", "checkstyle", "jvm", "mvn", f"{_MAVEN} checkstyle:check",
@@ -1519,8 +1547,81 @@ def python_source_paths(files: Iterable[str]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Toolkit metadata (schema-v4 `toolkit`, read by `harness init`)
+# ---------------------------------------------------------------------------
+
+
+def manifest_stack(stack: Iterable[str], stack_profiles: Iterable[str]) -> list[str]:
+    """``stack`` plus the first ``stack_tokens`` entry of each matched non-generic pack in ``stack_profiles`` that
+    ``stack`` does not select (a manifest-only match such as a lone ``tsconfig.json`` or ``uv.lock``), so the
+    written manifest's ``stack`` selects every matched pack and its ``toolkit`` validates."""
+    tokens = list(stack)
+    selected = set(token_stack_ids(tokens))
+    packs = (STACK_PACK_REGISTRY.get(s) for s in dict.fromkeys(stack_profiles) if s not in selected)
+    return tokens + [pack.stack_tokens[0] for pack in packs if pack.stack_tokens]
+
+
+def toolkit_metadata(profile: Mapping[str, Any]) -> dict[str, dict[str, list[str]]]:
+    """The schema-v4 ``toolkit`` of a detected ``profile``: for each stack in ``stack_profiles`` whose pack declares
+    a ``toolkit``, ``adopted`` = its configured capabilities (canonical or not) and ``recommended`` = its canonical
+    pack tools not adopted; empty lists and stacks are omitted."""
+    caps = [e for entries in (profile.get("capabilities") or {}).values() for e in entries]
+    out: dict[str, dict[str, list[str]]] = {}
+    for stack_id in profile.get("stack_profiles") or ():
+        pack = STACK_PACK_REGISTRY.get(stack_id)
+        if not pack.toolkit:
+            continue
+        adopted = sorted({str(e["name"]) for e in caps if e.get("stack") == stack_id and e.get("configured")})
+        recommended = sorted({t.tool for t in pack.toolkit} - set(adopted))
+        entry = {key: tools for key, tools in (("adopted", adopted), ("recommended", recommended)) if tools}
+        if entry:
+            out[stack_id] = entry
+    return dict(sorted(out.items()))
+
+
+# ---------------------------------------------------------------------------
 # Hook scaffolding
 # ---------------------------------------------------------------------------
+
+# Starter templates (`harness/templates/<name>`) each Top-4 stack builder may plan as `.factonio/<name>`.
+PYTHON_STARTERS: tuple[str, ...] = ()
+JS_STARTERS: tuple[str, ...] = ()
+GO_STARTERS: tuple[str, ...] = ()
+RUST_STARTERS: tuple[str, ...] = ()
+STACK_STARTERS: dict[str, tuple[str, ...]] = {
+    "python": PYTHON_STARTERS, "js_ts": JS_STARTERS, "go": GO_STARTERS, "rust": RUST_STARTERS,
+}
+STARTER_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_.-]*")
+RESERVED_STARTER_NAMES: frozenset[str] = frozenset({
+    "harness.json", "verify.md", "architecture_check.py", "architecture_baseline.json", "mutation_manifest.json",
+})
+
+
+def validate_starter_name(name: Any) -> str:
+    """``name`` when it is a flat `STARTER_NAME_RE` file name that is not a `RESERVED_STARTER_NAMES` harness file."""
+    if not isinstance(name, str) or not STARTER_NAME_RE.fullmatch(name) or name in RESERVED_STARTER_NAMES:
+        raise ValueError(f"starter template name {name!r} must be a flat file name matching "
+                         f"^{STARTER_NAME_RE.pattern}$ and not a reserved harness file")
+    return name
+
+
+def _plan_starter(planned: dict[str, str], starter_texts: Mapping[str, str], name: str) -> str:
+    """Plan the starter ``name`` as ``.factonio/<name>`` with its template text; a missing template fails closed."""
+    if validate_starter_name(name) not in starter_texts:
+        raise ValueError(f"src/factonio/harness/templates/{name} is required to scaffold this starter")
+    path = f".factonio/{name}"
+    planned[path] = starter_texts[name]
+    return path
+
+
+def _starter_report(parser: str, path: str, kind: str) -> Optional[dict[str, str]]:
+    """A starter hook's ``report`` object, only when ``parser`` is registered in this process; a registered parser
+    rejecting ``path`` or ``kind`` raises instead of silently dropping the report."""
+    if not REPORT_PARSER_REGISTRY.has(parser):
+        return None
+    report = {"parser": parser, "path": path}
+    validate_report_config(report, hook_kind=kind)
+    return report
 
 
 def _caps(profile: Mapping[str, Any], category: str, name: str) -> dict[str, Any]:
@@ -1698,13 +1799,18 @@ def scaffold_hooks_for_profile(
     files: Iterable[str] = (),
     python_sources: Optional[Mapping[str, str]] = None,
     template_text: Optional[str] = None,
+    starter_texts: Mapping[str, str] = {},
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """``(schema-v2 hooks, planned .factonio/ files)`` for a fresh repository's detected stacks.
 
     Only the Python `architecture` hook is required (the repo's own invariants test, or the stdlib checker
     ratcheted against a generated baseline); every external native hook and template (the `mutation` hook
     included) is ``optional``, so
-    ``init`` never runs a repo tool and ``init --prove`` never fails on a missing tool or legacy debt."""
+    ``init`` never runs a repo tool and ``init --prove`` never fails on a missing tool or legacy debt.
+    ``starter_texts`` maps `STACK_STARTERS` names to their template text; the generic jscpd ``code-health`` hook is
+    scaffolded only when no stack hook already has kind ``code_health``."""
+    for name in starter_texts:
+        validate_starter_name(name)
     file_set = set(files)
     stacks = list(profile.get("stack_profiles") or ["generic"])
     hooks: list[dict[str, Any]] = []
@@ -1719,7 +1825,9 @@ def scaffold_hooks_for_profile(
     if "rust" in stacks:
         hooks += _rust_hooks(profile)
     hooks = (hooks or _generic_hooks()) + _optional_stack_hooks(profile, stacks, file_set)
-    return hooks + [_code_health_hook(), _mutation_hook(profile, file_set)], planned
+    if not any(h["kind"] == "code_health" for h in hooks):
+        hooks.append(_code_health_hook())
+    return hooks + [_mutation_hook(profile, file_set)], planned
 
 
 # --- storage diagnostics (`harness check` `storage`, `harness init` `storage_advisories`) ---------------------------

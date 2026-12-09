@@ -5,6 +5,34 @@ label: "Python"
 stack_tokens: ["python"]
 manifests: ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "Pipfile.lock", "uv.lock", "poetry.lock"]
 optional_hooks: false
+toolkit:
+  - tool: "ruff"
+    kind: "static_check"
+    hook: null
+  - tool: "mypy"
+    kind: "static_check"
+    hook: null
+  - tool: "pytest"
+    kind: "custom"
+    hook: null
+  - tool: "coverage-py"
+    kind: "custom"
+    hook: null
+  - tool: "ruff"
+    kind: "code_health"
+    hook: null
+  - tool: "python-ast-invariants"
+    kind: "architecture"
+    hook: "architecture"
+  - tool: "import-linter"
+    kind: "architecture"
+    hook: null
+  - tool: "hypothesis"
+    kind: "property_test"
+    hook: "property-tests"
+  - tool: "mutmut"
+    kind: "mutation"
+    hook: "mutation"
 default_hooks: []
 cache_env:
   PIP_CACHE_DIR: "{cache_dir}/pip"

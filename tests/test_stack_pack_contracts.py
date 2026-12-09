@@ -23,10 +23,39 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.harness import profiles as hp  # noqa: E402
 from factonio.adapters import stacks  # noqa: E402
-from factonio.foundation.ports import StackDepTree, StackHookDefault, StackPack  # noqa: E402
+from factonio.foundation.ports import StackDepTree, StackHookDefault, StackPack, StackToolkitEntry  # noqa: E402
 from factonio.foundation.registries import STACK_PACK_REGISTRY, Registry  # noqa: E402
 
 BUILTIN_IDS = ("python", "js_ts", "go", "rust", "jvm", "dotnet", "ruby", "php", "elixir", "cpp", "generic")
+TOP4 = ("python", "js_ts", "go", "rust")
+TOOLKIT_ENTRY: dict[str, Any] = {"tool": "ruff", "kind": "static_check", "hook": "lint-x"}
+BAD_TOOLKIT_ENTRIES: list[Any] = [
+    None, "ruff", {"tool": "ruff", "kind": "static_check"}, TOOLKIT_ENTRY | {"extra": 1},
+    *(TOOLKIT_ENTRY | {"tool": t} for t in ("", "Ruff", "-ruff", ".ruff", "x" * 65, "ru ff", "ruff/x", "ruﬀ", 1, None)),
+    *(TOOLKIT_ENTRY | {"kind": k} for k in ("o11y_check", "flag_audit", "lint", "invariant", "", None)),
+    *(TOOLKIT_ENTRY | {"hook": h} for h in ("", "Lint", "1lint", "lint_x", "x" * 65, 1, False)),
+]
+# Toolkit table of the WS-3 spec: (tool, kind, hook); `None` = metadata only until its stack starter lands.
+CANONICAL_TOOLKITS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
+    "python": (("ruff", "static_check", None), ("mypy", "static_check", None), ("pytest", "custom", None),
+               ("coverage-py", "custom", None), ("ruff", "code_health", None),
+               ("python-ast-invariants", "architecture", "architecture"), ("import-linter", "architecture", None),
+               ("hypothesis", "property_test", "property-tests"), ("mutmut", "mutation", "mutation")),
+    "js_ts": (("oxlint", "static_check", None), ("tsrs", "static_check", None), ("vitest", "custom", None),
+              ("bun-test", "custom", None), ("oxlint", "code_health", None),
+              ("dependency-cruiser", "architecture", "architecture-js"),
+              ("fast-check", "property_test", "property-tests-js"), ("stryker", "mutation", "mutation")),
+    "go": (("golangci-lint", "static_check", None), ("go-vet", "static_check", "go-vet"),
+           ("depguard", "architecture", "architecture-go"), ("gocyclo", "code_health", None), ("gotestsum", "custom", None),
+           ("gcov2lcov", "custom", None), ("go-fuzz", "property_test", "property-tests-go"),
+           ("gremlins", "mutation", "mutation")),
+    "rust": (("cargo-clippy", "static_check", None), ("clippy-sarif", "static_check", None),
+             ("cargo-clippy", "code_health", None), ("cargo-llvm-cov", "custom", None),
+             ("cargo-deny", "architecture", None), ("rust-workspace", "architecture", "architecture-rust"),
+             ("proptest", "property_test", "property-tests-rust"), ("cargo-mutants", "mutation", "mutation")),
+}
+# Scaffolded hooks no Stack Pack toolkit lists: the generic jscpd fallback.
+GENERIC_HOOK_NAMES = frozenset({"code-health"})
 
 
 def _contract_case(pack_file: str) -> type[unittest.TestCase]:
@@ -170,6 +199,10 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
             good | {"dep_cache": [{"installer": ["gradle"], "dir": "vendor", "lockfiles": ["a"], "probe": []}]},
             good | {"dep_cache": [{"installer": ["gradle"], "dir": "build", "lockfiles": ["a"], "probe": "java"}]},
             good | {"dep_cache": [{"installer": ["gradle"], "dir": "build", "lockfiles": ["a"], "probe": [" "]}]},
+            {k: v for k, v in good.items() if k != "toolkit"}, good | {"toolkit": None}, good | {"toolkit": "ruff"},
+            *(good | {"toolkit": [entry]} for entry in BAD_TOOLKIT_ENTRIES),
+            good | {"toolkit": [TOOLKIT_ENTRY, TOOLKIT_ENTRY | {"tool": "mypy"}]},
+            good | {"toolkit": [TOOLKIT_ENTRY, TOOLKIT_ENTRY | {"hook": None}]},
         ]
         for doc in bad_docs:
             with self.subTest(doc=doc), self.assertRaises(ValueError):
@@ -179,6 +212,12 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
                                        "probe": ["java", "-version"]}]}
         self.assertEqual(stacks.stack_pack_from_document(build, "jvm.yaml").dep_cache,
                          (StackDepTree(("gradle", "x"), "build", ("g.lock",), ("java", "-version")),))
+        # One tool may fill two kinds, and several entries may be metadata only (`hook: null`).
+        toolkit = [TOOLKIT_ENTRY, TOOLKIT_ENTRY | {"kind": "code_health", "hook": "health-x"},
+                   {"tool": "a.b_c-9", "kind": "custom", "hook": None}, {"tool": "x" * 64, "kind": "formal_spec", "hook": None}]
+        self.assertEqual(stacks.stack_pack_from_document(good | {"toolkit": toolkit}, "jvm.yaml").toolkit, (
+            StackToolkitEntry("ruff", "static_check", "lint-x"), StackToolkitEntry("ruff", "code_health", "health-x"),
+            StackToolkitEntry("a.b_c-9", "custom", None), StackToolkitEntry("x" * 64, "formal_spec", None)))
 
     def test_dep_cache_defaults_exclude_pnpm_and_follow_the_parser_grammar(self) -> None:
         packs = dict(STACK_PACK_REGISTRY.items())
@@ -413,7 +452,7 @@ class TestFastSetupRecipes(unittest.TestCase):
                 repo = _harnessed_repo(home)
                 path = repo / ".factonio" / "harness.json"
                 base = {k: v for k, v in json.loads(path.read_text()).items()
-                        if k not in ("cache_env", "regenerable_dirs", "setup_steps", "dep_cache")}
+                        if k not in ("cache_env", "regenerable_dirs", "setup_steps", "dep_cache", "toolkit")}
                 base.update(schema_version=4, stack=[stack])
                 manifest = {**base, **fragment}
                 self.assertEqual(validate_manifest(manifest), [])
@@ -475,6 +514,60 @@ class TestStackPackRegistry(unittest.TestCase):
         self.assertEqual(dict(pack.cache_env), {"A_DIR": "{cache_dir}"})
         with self.assertRaises(TypeError):
             pack.cache_env["B"] = "y"  # type: ignore[index]
+
+
+class TestStackPackToolkit(unittest.TestCase):
+    """The pack ``toolkit`` single source: canonical entries, the scaffold contract and `profiles.toolkit_metadata`."""
+
+    def test_top4_packs_declare_the_canonical_toolkit_and_the_others_none(self) -> None:
+        for pack_id, pack in STACK_PACK_REGISTRY.items():
+            with self.subTest(pack=pack_id):
+                want = CANONICAL_TOOLKITS.get(pack_id, ())
+                self.assertEqual(pack.toolkit, tuple(StackToolkitEntry(*row) for row in want))
+
+    def test_every_toolkit_tool_is_a_capability_of_its_stack(self) -> None:
+        specs = {(s.stack, s.name) for s in hp.CAPABILITY_SPECS}
+        for pack_id, pack in STACK_PACK_REGISTRY.items():
+            for entry in pack.toolkit:
+                with self.subTest(pack=pack_id, tool=entry.tool):
+                    self.assertIn((pack_id, entry.tool), specs)
+
+    def test_path_only_vitest_is_installed_but_never_adopted(self) -> None:
+        def detect(which: Any, local: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+            return hp.detect_capabilities(set(), manifests={}, stack_profiles=["js_ts"], which=which,
+                                          local_installs=local)["test_runners"]
+
+        on_path = detect(lambda b: f"/usr/bin/{b}" if b == "vitest" else None)
+        self.assertEqual([(e["name"], e["configured"], e["installed"]) for e in on_path], [("vitest", False, True)])
+        self.assertEqual([(e["name"], e["installed"]) for e in detect(lambda _b: None, ("node_modules/.bin/vitest",))],
+                         [("vitest", True)])
+        self.assertEqual(detect(lambda _b: None), [])
+        meta = hp.toolkit_metadata({"stack_profiles": ["js_ts"], "capabilities": {"test_runners": on_path}})
+        self.assertNotIn("adopted", meta["js_ts"])
+        self.assertIn("vitest", meta["js_ts"]["recommended"])
+
+    def test_scaffolded_hooks_equal_the_non_null_toolkit_hooks(self) -> None:
+        from factonio.harness.schema import validate_hooks
+
+        for stack in TOP4:
+            with self.subTest(stack=stack):
+                hooks, planned = hp.scaffold_hooks_for_profile({"stack_profiles": [stack]}, files=[hp.ARCHITECTURE_TEST])
+                self.assertEqual({(h["name"], h["kind"]) for h in hooks if h["name"] not in GENERIC_HOOK_NAMES},
+                                 {(e.hook, e.kind) for e in STACK_PACK_REGISTRY.get(stack).toolkit if e.hook})
+                self.assertEqual(validate_hooks(hooks), hooks)
+                self.assertEqual(planned, {})
+
+    def test_generic_code_health_is_kept_only_without_a_stack_code_health_hook(self) -> None:
+        def names(stacks: list[str]) -> list[str]:
+            return [h["name"] for h in hp.scaffold_hooks_for_profile({"stack_profiles": stacks})[0]]
+
+        self.assertEqual(names(["generic"]), ["architecture", "property-tests", "code-health", "mutation"])
+        self.assertEqual(names(["go"])[-2:], ["code-health", "mutation"])
+        stack_health = hp._hook("code-health-go", "code_health", "true", False, "d")
+        with mock.patch.object(hp, "_go_hooks", return_value=[stack_health]):
+            self.assertEqual(names(["go"]), ["code-health-go", "mutation"])
+            self.assertEqual(names(["go", "jvm"]), ["code-health-go", *(h.name for h in STACK_PACK_REGISTRY.get(
+                "jvm").default_hooks), "mutation"])
 
 
 if __name__ == "__main__":

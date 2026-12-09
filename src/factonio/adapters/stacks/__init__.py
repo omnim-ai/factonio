@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from ...foundation.ports import StackDepTree, StackHookDefault, StackPack
+from ...foundation.ports import StackDepTree, StackHookDefault, StackPack, StackToolkitEntry
 from ...foundation.registries import STACK_PACK_REGISTRY, validate_stack_pack
 
 STACK_PACK_DIR = Path(__file__).resolve().parent
@@ -23,11 +23,12 @@ BUILTIN_STACK_PACK_FILES: tuple[str, ...] = (
     "elixir.yaml", "cpp.yaml", "generic.yaml",
 )
 PACK_KEYS: tuple[str, ...] = (
-    "id", "label", "stack_tokens", "manifests", "optional_hooks", "default_hooks", "cache_env", "slotted_cache_env",
-    "regenerable_dirs", "mutation_template", "dep_cache",
+    "id", "label", "stack_tokens", "manifests", "optional_hooks", "toolkit", "default_hooks", "cache_env",
+    "slotted_cache_env", "regenerable_dirs", "mutation_template", "dep_cache",
 )
 HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "category", "capability", "description", "optional")
 DEP_TREE_KEYS: tuple[str, ...] = ("installer", "dir", "lockfiles", "probe")
+TOOLKIT_KEYS: tuple[str, ...] = ("tool", "kind", "hook")
 MAX_PACK_BYTES = 16 * 1024
 
 YamlLoader = Callable[[str], Any]
@@ -168,6 +169,8 @@ def stack_pack_from_document(doc: Any, source: str) -> StackPack:
         regenerable_dirs=_tuple(raw["regenerable_dirs"], f"stack pack {source} regenerable_dirs"),
         mutation_template=raw["mutation_template"],
         dep_cache=tuple(_dep_tree(t, source) for t in _tuple(raw["dep_cache"], f"stack pack {source} dep_cache")),
+        toolkit=tuple(StackToolkitEntry(**_exact_keys(t, TOOLKIT_KEYS, f"stack pack {source} toolkit entry"))
+                      for t in _tuple(raw["toolkit"], f"stack pack {source} toolkit")),
     ))
 
 

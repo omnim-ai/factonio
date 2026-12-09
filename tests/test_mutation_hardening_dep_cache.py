@@ -1,5 +1,5 @@
 """Mutation-hardening tests for the `dep_cache` pure core: `validators.validate_dep_cache` and friends,
-`registries` Stack Pack default trees and `harness.dep_policy` (plan, key, entry verdict, eviction, receipt).
+`registries` Stack Pack default trees and toolkit entries and `harness.dep_policy` (plan, key, entry verdict, eviction, receipt).
 
 Each case pins one boundary or operator a mutant would flip; behavior-level coverage lives in `test_dep_cache.py`.
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import sys
 import unittest
+from typing import Any
 from collections import deque
 
 from tests._env import PLUGIN_ROOT
@@ -17,7 +18,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.foundation import validators as v
-from factonio.foundation.ports import StackDepTree
+from factonio.foundation.ports import StackDepTree, StackToolkitEntry
 from factonio.foundation.registries import (
     STACK_PACK_REGISTRY, pack_dep_trees, token_stack_ids, validate_stack_pack,
 )
@@ -135,6 +136,32 @@ class TestStackPackDepTrees(unittest.TestCase):
         self.assertEqual(token_stack_ids(["node", "php"]), ["js_ts", "php"])
         self.assertEqual(token_stack_ids([]), ["generic"])
         self.assertEqual(token_stack_ids(["generic"]), ["generic"])
+
+
+class TestStackPackToolkit(unittest.TestCase):
+    def test_validate_stack_pack_toolkit_fails_closed(self):
+        pack = STACK_PACK_REGISTRY.get("jvm")
+        ok = (StackToolkitEntry("ruff", "static_check", "lint-x"), StackToolkitEntry("ruff", "code_health", None), StackToolkitEntry("a.b_c-9", "formal_spec", None),
+              StackToolkitEntry("x" * 64, "custom", None), StackToolkitEntry("mypy", "static_check", None))
+        item = dataclasses.replace(pack, toolkit=ok)
+        self.assertIs(validate_stack_pack(item), item)
+        what = "^stack pack 'jvm' toolkit "
+        tools: tuple[Any, ...] = (1, None, "", "Ruff", "-x", "x" * 65, "é")
+        kinds: tuple[Any, ...] = (1, None, "lint", "o11y_check", "flag_audit", "invariant")
+        hooks: tuple[Any, ...] = (1, False, "", "Lint", "a_b")
+        cases: list[tuple[Any, str]] = [
+            (list(ok), "must be a tuple of StackToolkitEntry records$"),
+            ((ok[0], ("ruff", "custom", None)), "must be a tuple of StackToolkitEntry records$"),
+            *(((StackToolkitEntry(t, "custom", None),), r"tool must match \[a-z0-9\]") for t in tools),
+            *(((StackToolkitEntry("ruff", k, None),), "kind must be a non-reserved hook kind$")
+              for k in kinds),
+            *(((StackToolkitEntry("ruff", "custom", h),), r"hook must be null or match \[a-z\]") for h in hooks),
+            ((StackToolkitEntry("ruff", "custom", "x"), StackToolkitEntry("mypy", "static_check", "x")), "repeats a hook name$"),
+            ((StackToolkitEntry("ruff", "custom", None), StackToolkitEntry("ruff", "custom", "x")), r"repeats a \(tool, kind\) pair$"),
+        ]
+        for toolkit, message in cases:
+            with self.subTest(toolkit=toolkit), self.assertRaisesRegex(ValueError, what + message):
+                validate_stack_pack(dataclasses.replace(pack, toolkit=toolkit))
 
 
 class TestPlanAndKey(unittest.TestCase):
