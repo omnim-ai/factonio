@@ -167,6 +167,18 @@ class TestSchemaV4(unittest.TestCase):
         self.assertIn("static_check, architecture, code_health, property_test, mutation, formal_spec, visual_diff, "
                       "o11y_check, flag_audit, custom; got 'nope'", str(ctx.exception))
 
+    def test_every_hook_kind_round_trips_through_verify_md(self) -> None:
+        from factonio.harness import markdown as hm
+
+        kinds = ["static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec",
+                 "visual_diff", "o11y_check", "flag_audit", "custom"]
+        self.assertEqual(list(hs.HOOK_KINDS), kinds)
+        hooks = [{"name": f"h{i}", "kind": kind, "command": "true", "optional": i % 2 == 1}
+                 for i, kind in enumerate(kinds)]
+        self.assertEqual(hm.parse_md_hooks(hm.split_sections(hm.render_verify_md({"hooks": hooks}))["Hooks"]), hooks)
+        self.assertEqual(hm.parse_md_hooks("- **chk** (`o11y_check`, required): `true`"),
+                         [{"name": "chk", "kind": "o11y_check", "command": "true", "optional": False}])
+
     def test_stack_keeping_carried_packs_restores_only_referenced_packs(self) -> None:
         keep = hs.stack_keeping_carried_packs
         prior = ["rust", "go", "node", "go", "python", "github-actions"]

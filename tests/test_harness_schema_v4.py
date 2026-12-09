@@ -59,6 +59,33 @@ class TestSchemaV4Harness(unittest.TestCase):
             self.assertIn("harness.json hooks[2].kind 'o11y_check' requires a schema_version 4 harness.json",
                           res["errors"])
 
+    def test_verify_md_only_reserved_kinds_fail_closed_on_check_audit_and_show(self) -> None:
+        from factonio.harness import audit_harness, check_harness, render_verify_md
+
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            _manifest_path(repo).unlink()
+            for kind in ("o11y_check", "flag_audit"):
+                with self.subTest(kind=kind):
+                    hooks = [*data["hooks"], {"name": "reserved", "kind": kind, "command": "true", "optional": True}]
+                    (repo / ".factonio" / "verify.md").write_text(render_verify_md({**data, "hooks": hooks}),
+                                                                  encoding="utf-8")
+                    _commit_all(repo, f"verify.md-only {kind}")
+                    want = f"hooks[2].kind '{kind}' requires a schema_version 4 harness.json"
+                    res = check_harness(str(repo))
+                    self.assertFalse(res["ok"])
+                    self.assertTrue(any(want in e for e in res["errors"]), res["errors"])
+                    audit = audit_harness(str(repo))
+                    self.assertTrue(any(want in e for e in audit["manifest_errors"]), audit)
+                    for verb in ("check", "audit"):
+                        code, out, _ = run("harness", verb, str(repo), "--json")
+                        self.assertEqual(code, 1, (verb, out))
+                        self.assertIn(want, out, verb)
+                    code, out, _ = run("harness", "show", str(repo), "--json")
+                    self.assertEqual((code, json.loads(out)["hooks"][2]["kind"]), (0, kind))
+
     def test_init_writes_v4_and_force_keeps_toolkit_and_gap_waivers_verbatim(self) -> None:
         from factonio.harness import bootstrap_verify_harness, check_harness
 
