@@ -18,7 +18,7 @@ import {
   scannedFiles,
 } from "./desktop-mirror-check";
 
-const rulesOf = (line: string): string[] => scanSource(line).map(h => h.rule);
+const rulesOf = (line: string): string[] => scanSource(line, "source.tsx").map(h => h.rule);
 
 const MIRROR_MARKERS = [
   "// Client-side mirror of metrics.aggregate_panel_verdicts over the polled data",
@@ -54,8 +54,14 @@ const DISPLAY_GATES = [
   "const s = new  Set <Badge<string>> (\t[ 'Needs you' ]);",
   "if (OPEN.has('Rejected')) go()",
   "if (list.includes( \"Needs you\")) go()",
-  "    case 'Ready':",
-  `case "Inconclusive" :`,
+  "switch (b) { case 'Ready': x(); }",
+  `switch (b) { case "Inconclusive" : x(); }`,
+  "export const OPEN = new Set([labels[0], \"Ready\"]);",
+  "export const OPEN = new Set([\"]\", \"Ready\"]);",
+  "export const OPEN = new Set<string[]>([\"Ready\"]);",
+  "const s = new Set([/* ] */ 'Rejected']);",
+  "if (b === `Ready`) x()",
+  "if ((('Ready')) !== b) x()",
 ];
 
 const NOT_DISPLAY_GATES = [
@@ -68,6 +74,14 @@ const NOT_DISPLAY_GATES = [
   "label={'Needs you'}",
   "const s = new Set<string>(); const t = ['Ready'];",
   "const LABELS = new Map([['ready', 'Ready']]);",
+  "const labels = ['Ready'];",
+  "const v = <Badge label=\"Ready\">Ready</Badge>;",
+  "const s = new Set(labels); const t = ['Ready'];",
+  "if (badge === `${'Ready'}`) x()",
+  "// if (badge === 'Ready') x()",
+  "const msg = \"badge === 'Ready'\";",
+  "if (b < 'Ready') x()",
+  "x.add('Ready'); has('Ready');",
 ];
 
 describe("scanSource", () => {
@@ -82,6 +96,19 @@ describe("scanSource", () => {
   });
   test("display-string-gate ignores display tables, assignments and other literals", () => {
     for (const line of NOT_DISPLAY_GATES) expect(rulesOf(line)).toEqual([]);
+  });
+  test("display-string-gate finds multi-line gates on the badge literal's line, once per line", () => {
+    const text = "const OPEN = new Set([\n  // ] closes nothing\n  \"Ready\", 'Rejected',\n]);\nswitch (b) {\n  case 'Needs you':\n    break;\n}\n";
+    expect(scanSource(text).map(h => [h.rule, h.line, h.text])).toEqual([
+      ["display-string-gate", 3, "\"Ready\", 'Rejected',"],
+      ["display-string-gate", 6, "case 'Needs you':"],
+    ]);
+  });
+  test("display-string-gate parses .tsx as JSX and .ts as TypeScript", () => {
+    const jsx = "export const V = () => <b>{x === 'Ready' ? 'Ready' : null}</b>;\n";
+    expect(scanSource(jsx, "src/desktop/views/V.tsx").map(h => h.line)).toEqual([1]);
+    const cast = "const ok = <string>b === 'Ready';\n";
+    expect(scanSource(cast, "src/desktop/pure/a.ts").map(h => h.line)).toEqual([1]);
   });
   test("display-string-gate is case-sensitive", () => {
     expect(rulesOf("if (b === 'READY') x()")).toEqual([]);
@@ -295,7 +322,10 @@ describe("main (temp fixture trees)", () => {
     });
   });
   test("same-line Set badge literals with whitespace or type arguments fail; display tables pass", () => {
-    for (const line of ["export const OPEN = new Set( [\"Ready\"] );", "export const OPEN = new Set<string>([\"Ready\"]);"]) {
+    for (const line of [
+      "export const OPEN = new Set( [\"Ready\"] );", "export const OPEN = new Set<string>([\"Ready\"]);",
+      "export const OPEN = new Set([labels[0], \"Ready\"]);", "export const OPEN = new Set([\"]\", \"Ready\"]);",
+    ]) {
       fixture(root => {
         write(root, "src/desktop/views/Eligibility.ts", `${line}\n`);
         const r = run(root);
@@ -306,6 +336,14 @@ describe("main (temp fixture trees)", () => {
     fixture(root => {
       write(root, "src/desktop/views/Eligibility.ts", "export const LABELS = { ready: 'Ready' };\nexport const S = new Set<string>();\n");
       expect(run(root).code).toBe(0);
+    });
+  });
+  test("a multi-line Set badge fails on the literal's line", () => {
+    fixture(root => {
+      write(root, "src/desktop/views/Eligibility.ts", "export const OPEN = new Set([\n  \"Ready\",\n]);\n");
+      const r = run(root);
+      expect(r.code).toBe(1);
+      expect(r.err).toBe("  error display-string-gate: src/desktop/views/Eligibility.ts:2 \"Ready\", (not in baseline)");
     });
   });
   test("a sort_keys=True JSON baseline edit reports the exact stale entry or budget", () => {

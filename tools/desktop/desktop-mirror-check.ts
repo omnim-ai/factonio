@@ -1,11 +1,12 @@
 // No-Mirror half of the Desktop architecture gate (`bun run desktop:arch` runs it last).
 //
 // The backend (`src/factonio/` + `dashboard/` projections) is the only domain core; src/desktop/ is a
-// thin presentation adapter. This line-based check fails closed against a shrink-only baseline
+// thin presentation adapter. This check fails closed against a shrink-only baseline
 // (.factonio/frontend_mirror_baseline.json):
-//   - mirror-marker: comments/code announcing a client-side mirror of backend logic.
+//   - mirror-marker: comments/code announcing a client-side mirror of backend logic (line regex).
 //   - display-string-gate: a status badge display string used as a comparison operand, a
-//     `.has(` / `.includes(` argument, a `new Set([...])` member or a `case` label.
+//     `.has(` / `.includes(` argument, a `new Set([...])` member or a `case` label. Found on the
+//     TypeScript AST, so brackets, generics, comments and line breaks cannot hide a badge.
 //   - max_pure_loc: production LOC of src/desktop/pure/*.ts must equal the baseline exactly, so the
 //     budget can only shrink.
 // Live hits above an entry, unlisted hits, stale or zero entries, a LOC mismatch and a missing or
@@ -13,6 +14,7 @@
 // `json.dumps(indent=2, sort_keys=True)` still gets the exact semantic diagnostic.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import ts from "typescript";
 
 export const BASELINE_PATH = ".factonio/frontend_mirror_baseline.json";
 export const RULES = ["display-string-gate", "mirror-marker"] as const;
@@ -20,15 +22,12 @@ export type RuleId = (typeof RULES)[number];
 
 const MIRROR_MARKER_RE =
   /\bclient(?:[- ]side)?\s+mirror|\bdesktop\s+twin\b|\bmirror(?:s|ed|ing)?\s+(?:of\s+)?(?:the\s+)?(?:backend\b|`?[\w./-]+\.py\b|`[a-z_]\w*\.[a-z_][\w.]*`)|\bpython\s+parity\b|\bFraction\(str\b/i;
-// Badge literal (either quote style) as an `==`/`!=`/`===`/`!==` operand, a `.has(`/`.includes(`
-// argument, a member of a `new Set([...])` literal on the same line (horizontal whitespace and type
-// arguments allowed: `new Set<string>( [...] )`), or a `case` label.
-const DISPLAY_STRING_GATE_RE =
-  /[!=]==?\s*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")\s*[!=]==?|\.(?:has|includes)\(\s*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|\bnew[ \t]+Set[ \t]*(?:<[^()[\]]*>[ \t]*)?\([ \t]*\[[^\]]*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|\bcase\s+(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")\s*:/;
-const RULE_RES: ReadonlyArray<readonly [RuleId, RegExp]> = [
-  ["mirror-marker", MIRROR_MARKER_RE],
-  ["display-string-gate", DISPLAY_STRING_GATE_RE],
-];
+const BADGES: ReadonlySet<string> = new Set(["Rejected", "Inconclusive", "Needs you", "Ready"]);
+const EQUALITY_OPS: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken,
+]);
+const MEMBERSHIP_METHODS: ReadonlySet<string> = new Set(["has", "includes"]);
 
 const SOURCE_RE = /\.tsx?$/;
 const TEST_RE = /\.test\.tsx?$/;
@@ -53,15 +52,55 @@ export interface Failure {
   readonly detail: string;
 }
 
-/** Every rule hit in one source text; a line counts at most once per rule. */
-export function scanSource(text: string): Hit[] {
+function isBadge(node: ts.Node): boolean {
+  let n = node;
+  while (ts.isParenthesizedExpression(n)) n = n.expression;
+  return (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && BADGES.has(n.text);
+}
+
+function membershipArgs(node: ts.CallExpression): readonly ts.Node[] {
+  const callee = node.expression;
+  return ts.isPropertyAccessExpression(callee) && MEMBERSHIP_METHODS.has(callee.name.text) ? node.arguments : [];
+}
+
+function setLiteralMembers(node: ts.NewExpression): readonly ts.Node[] {
+  const first = node.arguments?.[0];
+  const isSet = ts.isIdentifier(node.expression) && node.expression.text === "Set";
+  return isSet && first !== undefined && ts.isArrayLiteralExpression(first) ? first.elements : [];
+}
+
+/** Nodes in a gating position: equality operands, has/includes args, `new Set([...])` members, case labels. */
+function gatingOperands(node: ts.Node): readonly ts.Node[] {
+  if (ts.isBinaryExpression(node)) return EQUALITY_OPS.has(node.operatorToken.kind) ? [node.left, node.right] : [];
+  if (ts.isCallExpression(node)) return membershipArgs(node);
+  if (ts.isNewExpression(node)) return setLiteralMembers(node);
+  return ts.isCaseClause(node) ? [node.expression] : [];
+}
+
+/** 1-based lines holding a badge literal in a gating position, from the TypeScript AST. */
+function displayGateLines(text: string, file: string): Set<number> {
+  const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+  const lines = new Set<number>();
+  const visit = (node: ts.Node): void => {
+    for (const operand of gatingOperands(node)) {
+      if (isBadge(operand)) lines.add(source.getLineAndCharacterOfPosition(operand.getStart(source)).line + 1);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return lines;
+}
+
+/** Every rule hit in one source text (`file` picks TS vs TSX parsing); a line counts at most once per rule. */
+export function scanSource(text: string, file = "source.ts"): Hit[] {
+  const gateLines = displayGateLines(text, file);
   const hits: Hit[] = [];
   let line = 0;
   for (const raw of text.split("\n")) {
     line += 1;
-    for (const [rule, re] of RULE_RES) {
-      if (re.test(raw)) hits.push({ rule, line, text: raw.trim() });
-    }
+    if (MIRROR_MARKER_RE.test(raw)) hits.push({ rule: "mirror-marker", line, text: raw.trim() });
+    if (gateLines.has(line)) hits.push({ rule: "display-string-gate", line, text: raw.trim() });
   }
   return hits;
 }
@@ -207,7 +246,7 @@ function check(root: string): { files: number; failures: Failure[] } {
   let loc = 0;
   for (const file of files) {
     const text = readFileSync(join(root, file), "utf8");
-    live.set(file, scanSource(text));
+    live.set(file, scanSource(text, file));
     if (isPureLocFile(file)) loc += pureLoc(text);
   }
   let baseline: Baseline;
