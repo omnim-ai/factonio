@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -243,24 +244,42 @@ class TestCrapCheck(_RepoCase):
         self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["checked"][0]["crap"], 2.0)
 
 
-_FAKE_GO_TOOLS = """import json, os, sys
+_FAKE_TOOLS = """import json, os, sys
 args = sys.argv[1:]
+tool = os.path.basename(sys.argv[0])
+if tool == "python3" and args[:2] != ["-m", "coverage"]:
+    os.execv(sys.executable, [sys.executable, *args])
 def opt(prefix):
     return next(a.split("=", 1)[1] for a in args if a.startswith(prefix))
-tool = os.path.basename(sys.argv[0])
+def lcov(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines = "".join(f"DA:{n},0\\n" for n in range(1, 21))
+    open(path, "w").write(f"TN:\\nSF:{os.getcwd()}/{SOURCE}\\n{lines}end_of_record\\n")
 if tool == "gotestsum":
     open(args[args.index("--junitfile") + 1], "w").write("<testsuites/>")
     open(opt("-coverprofile="), "w").write("mode: set\\n")
 elif tool == "gcov2lcov":
-    lines = "".join(f"DA:{n},0\\n" for n in range(1, 21))
-    open(opt("-outfile="), "w").write(f"TN:\\nSF:{os.getcwd()}/src/a.go\\n{lines}end_of_record\\n")
-else:
+    lcov(opt("-outfile="))
+elif tool == "python3" and args[2] == "json":
+    doc = {"meta": {"format": 3}, "files": {SOURCE: {"executed_lines": [], "missing_lines": list(range(1, 21))}}}
+    json.dump(doc, open(args[args.index("-o") + 1], "w"))
+elif tool == "bun":
+    lcov(opt("--coverage-dir=") + "/lcov.info")
+elif tool == "npx" and "vitest" in args:
+    lcov(opt("--coverage.reportsDirectory=") + "/lcov.info")
+elif tool == "npx":
+    json.dump(SARIF, sys.stdout)
+elif tool == "uvx":
+    json.dump(SARIF, open(args[args.index("--output-file") + 1], "w"))
+elif tool != "python3":
     json.dump(SARIF, open(opt("--output.sarif.path="), "w"))
 """
 
 
-class TestGoStarterHooksEndToEnd(_RepoCase):
-    """`tests-go` then `code-health-go` as generated, with fake gotestsum / gcov2lcov / golangci-lint binaries."""
+class TestStarterCoverageHandoffEndToEnd(_RepoCase):
+    """Each stack's tests hook then its code-health hook as generated, with fake test / coverage / complexity tools:
+    report gating deletes the registered coverage report, the stack-specific copy survives for `crap_check.py`, and
+    a missing copy fails closed instead of scoring with `coverage=null`."""
 
     def run_hook(self, hook: dict[str, Any]) -> subprocess.CompletedProcess[str]:
         env = {**os.environ, "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
@@ -269,40 +288,62 @@ class TestGoStarterHooksEndToEnd(_RepoCase):
         return subprocess.run(["sh", "-c", hook["command"]], cwd=self.repo, env=env, capture_output=True, text=True,
                               timeout=60)
 
-    def test_coverage_survives_tests_go_report_cleanup_and_its_absence_fails_closed(self) -> None:
+    def assert_handoff(self, driver: str, source: str, hooks: list[dict[str, Any]], planned: dict[str, str],
+                       stack: str, copy: str) -> None:
         bin_dir = self.tmp / "bin"
-        bin_dir.mkdir()
-        sarif = json.dumps(_sarif("golangci-lint", [_result("golangci-lint", "src/a.go", 1, 4, "Big", end=20)]))
+        bin_dir.mkdir(exist_ok=True)
+        sarif = json.dumps(_sarif(driver, [_result(driver, source, 1, 4, "Big", end=20)]))
         fake = bin_dir / "fake.py"
-        fake.write_text(f"#!{sys.executable}\nimport json\nSARIF = json.loads({sarif!r})\n{_FAKE_GO_TOOLS}",
-                        encoding="utf-8")
+        fake.write_text(f"#!{sys.executable}\nimport json\nSARIF = json.loads({sarif!r})\nSOURCE = {source!r}\n"
+                        f"{_FAKE_TOOLS}", encoding="utf-8")
         fake.chmod(0o755)
-        for tool in ("gotestsum", "gcov2lcov", "golangci-lint"):
-            (bin_dir / tool).symlink_to(fake)
-        _write(self.repo, "src/a.go", SOURCE)
-        texts = {n: (TEMPLATES / n).read_text(encoding="utf-8") for n in hp.GO_STARTERS}
-        hooks, planned = hp._go_hooks({}, texts)
+        for tool in ("gotestsum", "gcov2lcov", "golangci-lint", "python3", "uvx", "npx", "bun"):
+            if not (bin_dir / tool).exists():
+                (bin_dir / tool).symlink_to(fake)
+        _write(self.repo, source, SOURCE)
         for path, text in planned.items():
             _write(self.repo, path, text)
         by = {h["name"]: h for h in hooks}
         out = self.repo / "build" / "factonio"
-        tests_report = report_config(by["tests-go"])
+        tests_report = report_config(by[f"tests-{stack}"])
         assert tests_report is not None
         self.assertIsNone(check_preexisting_report(self.repo, tests_report))
-        proc = self.run_hook(by["tests-go"])
+        proc = self.run_hook(by[f"tests-{stack}"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((self.repo / tests_report.path).is_file())
         self.assertTrue(gate_report(self.repo, tests_report, timed_out=False)["ok"])
-        self.assertFalse((out / "lcov.info").exists())
-        self.assertTrue((out / "coverage-go.info").is_file())
-        proc = self.run_hook(by["code-health-go"])
+        self.assertFalse((self.repo / tests_report.path).exists())
+        self.assertTrue((out / copy).is_file())
+        proc = self.run_hook(by[f"code-health-{stack}"])
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        report = json.loads((out / "code-health-go.json").read_text(encoding="utf-8"))
-        self.assertEqual([(v["function"], v["coverage"], v["crap"]) for v in report["violations"]], [("Big", 0.0, 20.0)])
-        (out / "code-health-go.json").unlink()
-        (out / "coverage-go.info").unlink()
-        proc = self.run_hook(by["code-health-go"])
+        health = out / f"code-health-{stack}.json"
+        report = json.loads(health.read_text(encoding="utf-8"))
+        self.assertEqual([(v["path"], v["line"], v["coverage"], v["crap"]) for v in report["violations"]],
+                         [(source, 1, 0.0, 20.0)])
+        health.unlink()
+        (out / copy).unlink()
+        proc = self.run_hook(by[f"code-health-{stack}"])
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertFalse((out / "code-health-go.json").exists())
+        self.assertFalse(health.exists())
+
+    def test_go_coverage_survives_tests_go_report_cleanup_and_its_absence_fails_closed(self) -> None:
+        texts = {n: (TEMPLATES / n).read_text(encoding="utf-8") for n in hp.GO_STARTERS}
+        self.assert_handoff("golangci-lint", "src/a.go", *hp._go_hooks({}, texts), "go", "coverage-go.info")
+
+    def test_python_coverage_survives_tests_python_report_cleanup_and_its_absence_fails_closed(self) -> None:
+        planned: dict[str, str] = {}
+        texts = {"crap_check.py": (TEMPLATES / "crap_check.py").read_text(encoding="utf-8")}
+        hooks = hp._python_starter_hooks({}, planned, texts)
+        self.assert_handoff("ruff", "src/a.py", hooks, planned, "python", "coverage-python.json")
+
+    def test_js_coverage_survives_tests_js_report_cleanup_and_its_absence_fails_closed(self) -> None:
+        texts = {n: (TEMPLATES / n).read_text(encoding="utf-8") for n in hp.JS_STARTERS}
+        for runner, setup in (("vitest", []), ("bun", ["bun install"])):
+            with self.subTest(runner=runner):
+                hooks, planned = hp._js_hooks({"commands": {"setup": setup}}, {"src/a.ts"}, texts)
+                self.assertIn(f"{runner} ", next(h for h in hooks if h["name"] == "tests-js")["command"])
+                shutil.rmtree(self.repo / "build", ignore_errors=True)
+                self.assert_handoff("oxlint", "src/a.ts", hooks, planned, "js", "coverage-js.info")
 
 
 class TestCrapCheckPureCore(unittest.TestCase):

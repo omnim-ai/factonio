@@ -122,15 +122,17 @@ PY_STARTER_HOOKS: dict[str, dict[str, Any]] = {
                     "--output-file build/factonio/ruff.sarif .",
                     "report": {"parser": "sarif", "path": "build/factonio/ruff.sarif"}},
     "typecheck-python": {"kind": "static_check", "optional": True, "command": "uvx mypy ."},
-    "tests-python": {"kind": "custom", "optional": True, "exclusive": True, "command": _B + "python3 -m coverage run "
-                     "-m pytest --junitxml=build/factonio/junit.xml && python3 -m coverage json -o "
-                     "build/factonio/coverage.json",
+    "tests-python": {"kind": "custom", "optional": True, "exclusive": True, "command": _B + "rm -f build/factonio/coverage-python.json "
+                     "&& python3 -m coverage run -m pytest --junitxml=build/factonio/junit.xml && python3 -m coverage "
+                     "json -o build/factonio/coverage.json && cp build/factonio/coverage.json "
+                     "build/factonio/coverage-python.json",
                      "report": {"parser": "coverage_py", "path": "build/factonio/coverage.json"}},
     "code-health-python": {"kind": "code_health", "optional": True, "max_crap": 10, "changed_only": True,
                            "command": _B + "uvx ruff check --select C901 --config 'lint.mccabe.max-complexity=0' "
                            "--output-format sarif --output-file build/factonio/complexity-python.sarif --exit-zero . "
-                           "&& python3 .factonio/crap_check.py --complexity build/factonio/complexity-python.sarif "
-                           "--coverage-json build/factonio/coverage.json --out build/factonio/code-health-python.json",
+                           "&& test -f build/factonio/coverage-python.json && python3 .factonio/crap_check.py "
+                           "--complexity build/factonio/complexity-python.sarif --coverage-json "
+                           "build/factonio/coverage-python.json --out build/factonio/code-health-python.json",
                            "report": {"parser": "code_health", "path": "build/factonio/code-health-python.json"}},
 }
 
@@ -518,7 +520,8 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             self.assertEqual({rel: (other / rel).read_bytes() for rel in adopted}, before)
             hooks = _hooks(res)
             self.assertNotIn("-c .factonio/oxlintrc.json", hooks["lint-js"]["command"])
-            self.assertTrue(hooks["tests-js"]["command"].startswith("mkdir -p build/factonio && bun test --coverage"))
+            self.assertTrue(hooks["tests-js"]["command"].startswith(
+                "mkdir -p build/factonio && rm -f build/factonio/coverage-js.info && bun test --coverage"))
             self.assertEqual(hooks["typecheck-js"]["command"], "npx --no-install tsrs --noEmit")
             self.assertEqual(res["manifest"]["toolkit"]["js_ts"]["adopted"],
                              ["dependency-cruiser", "oxlint", "tsc"])
