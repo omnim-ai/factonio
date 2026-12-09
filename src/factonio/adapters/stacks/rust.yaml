@@ -8,19 +8,19 @@ optional_hooks: false
 toolkit:
   - tool: "cargo-clippy"
     kind: "static_check"
-    hook: null
+    hook: "lint-rust"
   - tool: "clippy-sarif"
     kind: "static_check"
     hook: null
   - tool: "cargo-clippy"
     kind: "code_health"
-    hook: null
+    hook: "code-health-rust"
   - tool: "cargo-llvm-cov"
     kind: "custom"
-    hook: null
+    hook: "tests-rust"
   - tool: "cargo-deny"
     kind: "architecture"
-    hook: null
+    hook: "deps-rust"
   - tool: "rust-workspace"
     kind: "architecture"
     hook: "architecture-rust"

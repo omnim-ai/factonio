@@ -50,9 +50,9 @@ CANONICAL_TOOLKITS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
            ("depguard", "architecture", "architecture-go"), ("gocyclo", "code_health", None), ("gotestsum", "custom", None),
            ("gcov2lcov", "custom", None), ("go-fuzz", "property_test", "property-tests-go"),
            ("gremlins", "mutation", "mutation")),
-    "rust": (("cargo-clippy", "static_check", None), ("clippy-sarif", "static_check", None),
-             ("cargo-clippy", "code_health", None), ("cargo-llvm-cov", "custom", None),
-             ("cargo-deny", "architecture", None), ("rust-workspace", "architecture", "architecture-rust"),
+    "rust": (("cargo-clippy", "static_check", "lint-rust"), ("clippy-sarif", "static_check", None),
+             ("cargo-clippy", "code_health", "code-health-rust"), ("cargo-llvm-cov", "custom", "tests-rust"),
+             ("cargo-deny", "architecture", "deps-rust"), ("rust-workspace", "architecture", "architecture-rust"),
              ("proptest", "property_test", "property-tests-rust"), ("cargo-mutants", "mutation", "mutation")),
 }
 # Scaffolded hooks no Stack Pack toolkit lists: the generic jscpd fallback.

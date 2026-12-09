@@ -22,7 +22,7 @@ if str(ROOT / "src") not in sys.path:
 from factonio.harness import profiles as hp
 from factonio.harness import markdown as hm
 from factonio.harness import schema as hs
-from tests.test_mutation_hardening_core import _JS_TEXTS, _empty_caps, _which_none
+from tests.test_mutation_hardening_core import _STARTER_TEXTS, _empty_caps, _which_none
 
 
 class TestHarnessProfilesStackOrderHardening(unittest.TestCase):
@@ -30,6 +30,69 @@ class TestHarnessProfilesStackOrderHardening(unittest.TestCase):
         self.assertEqual([p.id for p in hp.STACK_PROFILES],
                          ["python", "js_ts", "go", "rust", "jvm", "dotnet", "ruby", "php", "elixir", "cpp", "generic"])
         self.assertEqual(hp.detect_stack_profiles(["make"], {"README.md"}), ["generic"])
+
+
+class TestHarnessProfilesRustStarterHardening(unittest.TestCase):
+    """`_rust_hooks` (split from `tests/test_mutation_hardening_core.py`, whose LOC is ratcheted)."""
+
+    TEXTS = {"crap_check.py": "C", "clippy.toml": "K", "deny.toml": "D"}
+
+    def test_rust_hooks(self) -> None:
+        entries = [{"name": "rust-workspace", "configured": True, "installed": True},
+                   {"name": "proptest", "configured": True, "installed": False}]
+        hooks, planned = hp._rust_hooks({"capabilities": {"architecture_linters": entries,
+                                                          "property_frameworks": entries}}, self.TEXTS)
+        self.assertEqual([(h["name"], h["command"]) for h in hooks[-2:]],
+                         [("architecture-rust", "cargo check --workspace"), ("property-tests-rust", "cargo test")])
+        self.assertEqual([h["name"] for h in hooks[:4]], ["lint-rust", "tests-rust", "deps-rust", "code-health-rust"])
+        self.assertEqual([h["description"].endswith("on this repository.") for h in hooks],
+                         [False, False, False, False, True, False])
+        self.assertEqual(planned, {f".factonio/{n}": t for n, t in self.TEXTS.items()})
+        self.assertEqual(hooks[2]["command"], "cargo deny --config .factonio/deny.toml check bans licenses sources")
+        cov, out = "build/factonio/coverage-rust.info", "build/factonio"
+        self.assertEqual([hooks[i]["command"] for i in (0, 1, 3)], [
+            f"mkdir -p {out} && cargo clippy --workspace --all-targets --message-format=json -- -D warnings"
+            f" > {out}/clippy.json; status=$?; clippy-sarif < {out}/clippy.json > {out}/clippy.sarif && exit $status",
+            f"mkdir -p {out} && rm -f {cov} && cargo llvm-cov --workspace --lcov --output-path {out}/lcov.info"
+            f" && cp {out}/lcov.info {cov}",
+            f'mkdir -p {out} && CLIPPY_CONF_DIR="$PWD/.factonio" cargo clippy --workspace --all-targets'
+            f" --message-format=json -- -A clippy::all -W clippy::cognitive_complexity > {out}/complexity-rust.json"
+            f" && clippy-sarif < {out}/complexity-rust.json > {out}/complexity-rust.sarif && test -f {cov}"
+            f" && python3 .factonio/crap_check.py --complexity {out}/complexity-rust.sarif --lcov {cov}"
+            f" --out {out}/code-health-rust.json"])
+        self.assertEqual({k: v for k, v in hooks[1].items() if k in ("exclusive", "report")},
+                         {"exclusive": True, "report": {"parser": "lcov", "path": "build/factonio/lcov.info"}})
+        self.assertEqual({k: v for k, v in hooks[3].items() if k not in ("name", "kind", "command", "description")},
+                         {"optional": True, "max_crap": 10, "changed_only": True,
+                          "report": {"parser": "code_health", "path": "build/factonio/code-health-rust.json"}})
+
+    def test_rust_hooks_adopt_cargo_deny_and_note_ready_tools(self) -> None:
+        def ready(*names: str) -> list[dict[str, Any]]:
+            return [{"name": n, "configured": True, "installed": True} for n in names]
+        caps = {"typecheckers": ready("cargo-clippy"), "linters": ready("clippy-sarif"),
+                "test_runners": ready("cargo-llvm-cov"), "architecture_linters": ready("cargo-deny")}
+        texts = {"crap_check.py": "C", "clippy.toml": "K"}
+        hooks, planned = hp._rust_hooks({"capabilities": caps}, texts)
+        self.assertEqual(planned, {".factonio/crap_check.py": "C", ".factonio/clippy.toml": "K"})
+        self.assertEqual(hooks[2]["command"], "cargo deny check bans licenses sources")
+        self.assertEqual([h["description"].endswith("on this repository.") for h in hooks],
+                         [True, True, True, True, False, False])
+        self.assertTrue(all(h["optional"] for h in hooks))
+        unready = {"configured": False, "installed": True}
+        for name, category, notes in (("clippy-sarif", "linters", [False, True, True, False]),
+                                      ("cargo-clippy", "typecheckers", [False, True, True, False]),
+                                      ("cargo-llvm-cov", "test_runners", [True, False, True, False])):
+            with self.subTest(unready=name):
+                partial = {**caps, category: [{"name": name, **unready}]}
+                got = [h["description"].endswith("on this repository.") for h in hp._rust_hooks(
+                    {"capabilities": partial}, texts)[0][:4]]
+                self.assertEqual(got, notes)
+        unconfigured_deny = {**caps, "architecture_linters": [{"name": "cargo-deny", **unready}]}
+        with self.assertRaisesRegex(ValueError, "templates/deny.toml is required"):
+            hp._rust_hooks({"capabilities": unconfigured_deny}, texts)
+        for missing in texts:
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, f"templates/{missing} is required"):
+                hp._rust_hooks({"capabilities": caps}, {n: t for n, t in texts.items() if n != missing})
 
 
 class TestHarnessProfilesTier2Hardening(unittest.TestCase):
@@ -1380,7 +1443,7 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
         fc = {"name": "fast-check", "configured": True, "installed": True}
         profile = {"capabilities": {"architecture_linters": [dc], "property_frameworks": [fc]},
                    "commands": {"test": ["npm test"]}}
-        (*_, arch, prop), planned = hp._js_hooks(profile, {hp.KNOWN_VIOLATIONS, "src/a.js"}, _JS_TEXTS)
+        (*_, arch, prop), planned = hp._js_hooks(profile, {hp.KNOWN_VIOLATIONS, "src/a.js"}, _STARTER_TEXTS)
         self.assertEqual(arch["command"], "npx --no-install depcruise --config .dependency-cruiser.cjs "
                          "--ignore-known .dependency-cruiser-known-violations.json src && python3 "
                          ".factonio/baseline_ratchet.py .dependency-cruiser-known-violations.json")
@@ -1388,7 +1451,7 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
                                            ".factonio/oxlint-complexity.json", ".factonio/oxlintrc.json"])
         self.assertTrue(arch["description"].endswith("on this repository."))
         self.assertTrue(prop["description"].endswith("on this repository."))
-        (*_, arch2, prop2), planned2 = hp._js_hooks({}, {"lib/a.js", "x/src/b.js"}, _JS_TEXTS)
+        (*_, arch2, prop2), planned2 = hp._js_hooks({}, {"lib/a.js", "x/src/b.js"}, _STARTER_TEXTS)
         self.assertEqual(arch2["command"], "npx --no-install depcruise --config .factonio/dependency-cruiser.cjs "
                          "--ignore-known .factonio/dependency-cruiser-known-violations.json --output-type err . && "
                          "python3 .factonio/baseline_ratchet.py .factonio/dependency-cruiser-known-violations.json")
@@ -1397,12 +1460,12 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
         self.assertEqual(prop2["description"], "fast-check properties run by the package test script.")
         no_rules = {"capabilities": {"architecture_linters": [dict(dc, paths=[])], "property_frameworks": [fc]},
                     "commands": {"test": ["npm run test"]}}
-        (*_, arch3, prop3), _ = hp._js_hooks(no_rules, set(), _JS_TEXTS)
+        (*_, arch3, prop3), _ = hp._js_hooks(no_rules, set(), _STARTER_TEXTS)
         self.assertIn("--config .factonio/dependency-cruiser.cjs", arch3["command"])
         self.assertFalse(arch3["description"].endswith("on this repository."))
         self.assertFalse(prop3["description"].endswith("on this repository."))
         # Adopted rules without a root known-violations file: today's command, no ratchet and no ratchet starter.
-        (*_, arch4, _p), planned4 = hp._js_hooks(profile, {"src/a.js"}, _JS_TEXTS)
+        (*_, arch4, _p), planned4 = hp._js_hooks(profile, {"src/a.js"}, _STARTER_TEXTS)
         self.assertEqual(arch4["command"], "npx --no-install depcruise --config .dependency-cruiser.cjs src")
         self.assertNotIn(".factonio/baseline_ratchet.py", planned4)
         with self.assertRaisesRegex(ValueError, "templates/oxlintrc.json is required"):
@@ -1411,7 +1474,7 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
     def test_js_starter_hooks_adopt_oxlint_and_pick_the_test_runner(self) -> None:
         def js(caps: dict[str, Any], setup: tuple[str, ...] = ()) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
             profile = {"capabilities": caps, "commands": {"setup": list(setup)}}
-            hooks, planned = hp._js_hooks(profile, {"src/a.ts"}, _JS_TEXTS)
+            hooks, planned = hp._js_hooks(profile, {"src/a.ts"}, _STARTER_TEXTS)
             return {h["name"]: h for h in hooks}, planned
 
         out, mkdir = "build/factonio", "mkdir -p build/factonio && "
@@ -1464,10 +1527,10 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
                                   (["bun test", "npm test"], "bun test", True), (["npm test"], "npm test", True),
                                   (["make test"], "npm test", False), ([], "npm test", False)):
             with self.subTest(tests=tests):
-                prop = hp._js_hooks({"capabilities": caps, "commands": {"test": tests}}, set(), _JS_TEXTS)[0][-1]
+                prop = hp._js_hooks({"capabilities": caps, "commands": {"test": tests}}, set(), _STARTER_TEXTS)[0][-1]
                 self.assertEqual(prop["command"], cmd)
                 self.assertEqual(prop["description"].endswith("on this repository."), ready)
-        self.assertEqual(hp._js_hooks({}, set(), _JS_TEXTS)[0][-1]["command"], "npm test")
+        self.assertEqual(hp._js_hooks({}, set(), _STARTER_TEXTS)[0][-1]["command"], "npm test")
 
     def test_stack_profile_manifests(self) -> None:
         for name, profile in (("Pipfile", "python"), ("pnpm-workspace.yaml", "js_ts"), ("go.work", "go")):
