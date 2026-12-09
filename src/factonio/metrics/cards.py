@@ -11,6 +11,7 @@ Patchable seams (``list_repos``, ``resolve_default_max_retries``, ``get_root_her
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -665,6 +666,7 @@ def _load_thread_cards(
     ungrouped: bool,
     trail_db: Optional[Path],
     gate_targets: Optional[GateTargets] = None,
+    workstreams: Optional[Sequence[str]] = None,
 ) -> Loaded:
     """``({cards, counts}, workstreams, workstream ids, run starts, complete live cards per workstream)`` read over
     ONE `kanban.db` connection and read transaction.
@@ -675,7 +677,8 @@ def _load_thread_cards(
     # One read transaction: the card page and the workstream snapshots see one committed `kanban.db` revision.
     with closing(conn) if conn is not None else nullcontext(), read_snapshot(conn):
         result, card_modes, run_starts, scope_workstreams = _thread_card_page(
-            conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped
+            conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
+            workstreams=workstreams,
         )
         # A session-scoped query never surfaces context for a workstream outside its own cards.
         queried = {workstream} if workstream and session_id is None else set()
@@ -686,11 +689,11 @@ def _load_thread_cards(
     _promote_published(workstream_ids, trail_db, result["cards"],
                        [c for cards in complete.values() for c in cards if id(c) not in page_ids],
                        *(snap[0] for snap in snapshots.values() if snap is not None))
-    workstreams = _resolve_workstreams(
+    metas = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
         snapshots=snapshots, gate_targets=gate_targets,
     )
-    return result, workstreams, workstream_ids, run_starts, complete
+    return result, metas, workstream_ids, run_starts, complete
 
 
 def thread_cards(
@@ -703,31 +706,33 @@ def thread_cards(
     trail_db: Optional[Path] = None,
     ungrouped: bool = False,
     gate_targets: Optional[GateTargets] = None,
+    workstreams: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
     """Return Factonio Kanban cards for a chat session, one ``workstream`` (or all active cards if omitted).
 
     ``workstream`` (optionally ANDed with ``session_id``) returns that workstream's complete live card set and a
     ``session_id`` scope every card of every session workstream, unclipped unless ``limit`` is given; ``ungrouped``
-    (with ``session_id``) returns the session's workstream-less cards. The unscoped view keeps the newest ``limit``
+    (with ``session_id``) returns the session's workstream-less cards. A ``workstreams`` batch (alone) returns the
+    complete live card set of every listed workstream in one read. The unscoped view keeps the newest ``limit``
     (default 100). Additive read-only context: ``workstreams`` (every in-scope workstream, plus an explicitly queried
     ``workstream``), ``arenas`` (Dashboard-safe `/arena` summaries for the same workstreams, newest first) and the
     opt-in `summaries.db` names / attention summaries (`card_summaries`; never created or enqueued here). An optional
     ``gate_targets`` dict receives each in-scope workstream's complete `change_gate_targets` (every card, not the page).
     """
-    result, workstreams, workstream_ids, run_starts, complete = _load_thread_cards(
+    result, metas, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
-        trail_db=trail_db, gate_targets=gate_targets,
+        trail_db=trail_db, gate_targets=gate_targets, workstreams=workstreams,
     )
     for card in result["cards"]:
-        card["workstream_mode"] = (workstreams.get(str(card.get("workstream") or "")) or {}).get("mode")
-    result["workstreams"] = workstreams
+        card["workstream_mode"] = (metas.get(str(card.get("workstream") or "")) or {}).get("mode")
+    result["workstreams"] = metas
     result["counts"]["unresolved_attention"] = _unresolved_attention_count(
-        result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in workstreams.items()},
-        governing_by_workstream={t: entry.get("governing_trail") for t, entry in workstreams.items()},
+        result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in metas.items()},
+        governing_by_workstream={t: entry.get("governing_trail") for t, entry in metas.items()},
         coverage_by_workstream=complete,
     )
     result["arenas"] = _arena_summaries(workstream_ids, db_path)
-    enrich_with_summaries(result["cards"], workstreams, run_starts)
+    enrich_with_summaries(result["cards"], metas, run_starts)
     return result
 
 
@@ -939,6 +944,17 @@ def _discover_session_scope(conn: sqlite3.Connection, session_id: str, assignee:
     return sorted(workstream_ids), sorted(loose)
 
 
+def scope_workstream_ids(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE
+                         ) -> list[str]:
+    """Sorted workstreams with a live card of ``assignee``: every one (``session_id`` ``None``) or those of chat
+    ``session_id`` (`_discover_session_scope`). ``sqlite3.Error`` propagates (callers fail closed)."""
+    if session_id is not None:
+        return _discover_session_scope(conn, session_id, assignee)[0]
+    rows = conn.execute(f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE assignee = ? "
+                        "AND status != 'archived'", (assignee,)).fetchall()
+    return sorted(str(r[0]) for r in rows if str(r[0] or "").strip())
+
+
 def _session_scope(
     conn: sqlite3.Connection, session_id: str, assignee: str, where: list[str], params: list[Any]
 ) -> list[str]:
@@ -1066,8 +1082,10 @@ def _query_thread_task_rows(
     assignee: str,
     limit: Optional[int],
     ungrouped: bool = False,
+    workstreams: Optional[Sequence[str]] = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """``(newest-first card rows, session workstreams)`` scoped to ``workstream`` and / or chat ``session_id`` for ``assignee``.
+    """``(newest-first card rows, scope workstreams)`` scoped to ``workstream``, the ``workstreams`` batch and / or chat
+    ``session_id`` for ``assignee``.
 
     Archived cards (closed PRs, archived workstreams) leave every live view here, at the SQL boundary. Only the
     unscoped view is clipped by default; ``ungrouped`` needs a session and no workstream (fail closed otherwise).
@@ -1076,6 +1094,16 @@ def _query_thread_task_rows(
     params: list[Any] = [assignee]
     if ungrouped and (workstream or session_id is None):
         return [], []
+    if workstreams is not None:
+        if workstream or session_id is not None or ungrouped:
+            return [], []
+        batch = sorted(set(workstreams))
+        where.append(f"{KANBAN_WORKSTREAM_COLUMN} IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(batch))
+        rows = conn.execute(
+            f"SELECT {_task_columns(conn)} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC", params
+        ).fetchall()
+        return [dict(r) for r in rows], batch
     if workstream:
         where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
         params.append(workstream)
@@ -1144,6 +1172,7 @@ def _thread_card_page(
     assignee: str,
     limit: Optional[int],
     ungrouped: bool = False,
+    workstreams: Optional[Sequence[str]] = None,
 ) -> Page:
     """``({cards, counts}, {workstream: card-stamped mode}, {card id: latest run start}, session workstreams)`` over the
     request's connection; empty when the database is missing or unreadable (fail closed)."""
@@ -1152,7 +1181,8 @@ def _thread_card_page(
         return empty
     try:
         rows, workstream_ids = _query_thread_task_rows(
-            conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped
+            conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
+            workstreams=workstreams,
         )
         task_ids = [r["id"] for r in rows]
         runs_by_task: dict[str, list[dict[str, Any]]] = {}
