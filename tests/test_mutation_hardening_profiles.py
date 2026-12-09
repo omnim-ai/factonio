@@ -861,13 +861,15 @@ class TestHarnessProfilesGoStarterHardening(unittest.TestCase):
                 self.assertEqual(by["architecture-go"]["command"],
                                  f"{out}{arch_cfg}--enable-only depguard {base}depguard.sarif ./...")
         self.assertEqual(by["tests-go"]["command"],
-                         "mkdir -p build/factonio && gotestsum --junitfile build/factonio/junit.xml -- "
-                         "-coverprofile=build/factonio/coverage.out ./... && gcov2lcov -infile=build/factonio/coverage.out "
-                         "-outfile=build/factonio/lcov.info")
+                         "mkdir -p build/factonio && rm -f build/factonio/coverage-go.info && gotestsum --junitfile "
+                         "build/factonio/junit.xml -- -coverprofile=build/factonio/coverage.out ./... && gcov2lcov "
+                         "-infile=build/factonio/coverage.out -outfile=build/factonio/lcov.info && cp "
+                         "build/factonio/lcov.info build/factonio/coverage-go.info")
         self.assertEqual(by["code-health-go"]["command"],
                          f"{out}--config .factonio/golangci-complexity.yml --issues-exit-code=0 "
-                         "--output.sarif.path=build/factonio/complexity-go.sarif ./... && python3 .factonio/crap_check.py "
-                         "--complexity build/factonio/complexity-go.sarif --lcov build/factonio/lcov.info "
+                         "--output.sarif.path=build/factonio/complexity-go.sarif ./... && test -f build/factonio/coverage-go.info "
+                         "&& python3 .factonio/crap_check.py --complexity build/factonio/complexity-go.sarif "
+                         "--lcov build/factonio/coverage-go.info "
                          "--out build/factonio/code-health-go.json")
         reports = {n: (h["kind"], h.get("report")) for n, h in by.items() if n not in ("go-vet", "property-tests-go")}
         self.assertEqual(reports,

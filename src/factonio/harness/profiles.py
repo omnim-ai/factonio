@@ -1852,13 +1852,15 @@ def _go_hooks(profile: Mapping[str, Any],
                    f"--output.sarif.path={out}/depguard.sarif ./...",
                    lint_installed, "depguard import rules, new issues only (ratcheted against FACTONIO_BASE_REF).")
     tests = _native("tests-go", "custom",
-                    f"{mkdir}gotestsum --junitfile {out}/junit.xml -- -coverprofile={out}/coverage.out ./... && "
-                    f"gcov2lcov -infile={out}/coverage.out -outfile={out}/lcov.info",
+                    f"{mkdir}rm -f {out}/coverage-go.info && gotestsum --junitfile {out}/junit.xml -- "
+                    f"-coverprofile={out}/coverage.out ./... && gcov2lcov -infile={out}/coverage.out "
+                    f"-outfile={out}/lcov.info && cp {out}/lcov.info {out}/coverage-go.info",
                     tests_installed, "Go tests with JUnit plus lcov coverage (read by code-health-go).")
     health = _native("code-health-go", "code_health",
                      f"{mkdir}golangci-lint run --config {complexity} --issues-exit-code=0 "
-                     f"--output.sarif.path={out}/complexity-go.sarif ./... && python3 {crap} --complexity "
-                     f"{out}/complexity-go.sarif --lcov {out}/lcov.info --out {out}/code-health-go.json",
+                     f"--output.sarif.path={out}/complexity-go.sarif ./... && test -f {out}/coverage-go.info && "
+                     f"python3 {crap} --complexity {out}/complexity-go.sarif --lcov {out}/coverage-go.info "
+                     f"--out {out}/code-health-go.json",
                      lint_installed, "Changed-function CRAP from gocyclo complexity and tests-go lcov coverage.")
     for hook, parser, path in ((lint, "sarif", "golangci.sarif"), (arch, "sarif", "depguard.sarif"),
                                (tests, "lcov", "lcov.info"), (health, "code_health", "code-health-go.json")):
