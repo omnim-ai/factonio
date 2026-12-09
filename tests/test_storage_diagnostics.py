@@ -691,6 +691,7 @@ def _rewrite(repo: Path, edit: Any, files: dict[str, str]) -> None:
 
 
 def _rust(manifest: dict[str, Any]) -> None:
+    manifest.pop("toolkit", None)  # the initialized python repo's toolkit is invalid once stack is rust
     manifest.update(stack=["rust"], cache_env={}, regenerable_dirs=[],
                     setup_steps=[{"cwd": ".", "argv": ["cargo", "fetch"]}])
 
