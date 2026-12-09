@@ -37,8 +37,9 @@ BAD_TOOLKIT_ENTRIES: list[Any] = [
 ]
 # Toolkit table of the WS-3 spec: (tool, kind, hook); `None` = metadata only until its stack starter lands.
 CANONICAL_TOOLKITS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
-    "python": (("ruff", "static_check", None), ("mypy", "static_check", None), ("pytest", "custom", None),
-               ("coverage-py", "custom", None), ("ruff", "code_health", None),
+    "python": (("ruff", "static_check", "lint-python"), ("mypy", "static_check", "typecheck-python"),
+               ("pytest", "custom", "tests-python"), ("coverage-py", "custom", None),
+               ("ruff", "code_health", "code-health-python"),
                ("python-ast-invariants", "architecture", "architecture"), ("import-linter", "architecture", None),
                ("hypothesis", "property_test", "property-tests"), ("mutmut", "mutation", "mutation")),
     "js_ts": (("oxlint", "static_check", "lint-js"), ("tsrs", "static_check", "typecheck-js"),
@@ -565,9 +566,11 @@ class TestStackPackToolkit(unittest.TestCase):
 
     def test_generic_code_health_is_kept_only_without_a_stack_code_health_hook(self) -> None:
         def names(stacks: list[str]) -> list[str]:
-            return [h["name"] for h in hp.scaffold_hooks_for_profile({"stack_profiles": stacks})[0]]
+            return [h["name"] for h in hp.scaffold_hooks_for_profile(
+                {"stack_profiles": stacks}, files=[hp.ARCHITECTURE_TEST], starter_texts={"crap_check.py": "T"})[0]]
 
         self.assertEqual(names(["generic"]), ["architecture", "property-tests", "code-health", "mutation"])
+        self.assertEqual(names(["python"])[-3:], ["tests-python", "code-health-python", "mutation"])
         self.assertEqual(names(["go"])[-2:], ["code-health", "mutation"])
         stack_health = hp._hook("code-health-go", "code_health", "true", False, "d")
         with mock.patch.object(hp, "_go_hooks", return_value=[stack_health]):

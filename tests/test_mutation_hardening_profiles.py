@@ -1741,3 +1741,35 @@ class TestHarnessProfilesToolkitHardening(unittest.TestCase):
                            ("build/factonio/ruff.sarif", "mutation")):
             with self.subTest(path=path, kind=kind), self.assertRaises(ValueError):
                 hp._starter_report("sarif", path, kind)
+
+    def test_python_starter_hooks_adopt_configured_tools(self) -> None:
+        crap = {"crap_check.py": "C"}
+        with self.assertRaisesRegex(ValueError, r"^src/factonio/harness/templates/crap_check\.py is required"):
+            hp._python_hooks({}, {hp.ARCHITECTURE_TEST}, {}, None)
+
+        def entry(name: str, installed: bool = True) -> dict[str, Any]:
+            return {"name": name, "configured": True, "installed": installed}
+        ready = {"capabilities": {"linters": [entry("ruff")], "typecheckers": [entry("mypy", False)],
+                                  "test_runners": [entry("pytest")],
+                                  "code_health_tools": [entry("python-code-health")]}}
+        planned: dict[str, str] = {}
+        lint, typecheck, tests, health = hp._python_starter_hooks(ready, planned, {})
+        self.assertEqual(planned, {})
+        self.assertEqual([h["description"].endswith("on this repository.") for h in (lint, typecheck, tests, health)],
+                         [True, False, True, True])
+        self.assertEqual(typecheck["command"], "uvx mypy")
+        self.assertEqual(health["command"], "mkdir -p build/factonio && python3 tools/code_health_check.py --no-dry "
+                         "--json > build/factonio/code-health-python.json")
+        self.assertEqual((health["max_crap"], health["changed_only"], tests["exclusive"]), (10, True, True))
+        self.assertNotIn("max_clone_percent", health)
+        self.assertEqual([h.get("report", {}).get("parser") for h in (lint, typecheck, tests, health)],
+                         ["sarif", None, "coverage_py", "code_health"])
+        starter = hp._python_starter_hooks({}, planned, crap)
+        self.assertEqual(planned, {".factonio/crap_check.py": "C"})
+        self.assertEqual(starter[1]["command"], "uvx mypy .")
+        self.assertIn("python3 .factonio/crap_check.py --complexity", starter[3]["command"])
+        self.assertFalse(any(h["description"].endswith("on this repository.") for h in starter))
+        with mock.patch.object(hp.REPORT_PARSER_REGISTRY, "has", return_value=False):
+            unregistered = hp._python_starter_hooks({}, {}, crap)
+        self.assertEqual([h for h in unregistered if "report" in h], [])
+        self.assertEqual([h["command"] for h in unregistered], [h["command"] for h in starter])

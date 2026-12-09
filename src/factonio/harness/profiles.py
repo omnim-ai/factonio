@@ -1584,7 +1584,7 @@ def toolkit_metadata(profile: Mapping[str, Any]) -> dict[str, dict[str, list[str
 # ---------------------------------------------------------------------------
 
 # Starter templates (`harness/templates/<name>`) each Top-4 stack builder may plan as `.factonio/<name>`.
-PYTHON_STARTERS: tuple[str, ...] = ()
+PYTHON_STARTERS: tuple[str, ...] = ("crap_check.py",)
 JS_STARTERS: tuple[str, ...] = ("crap_check.py", "baseline_ratchet.py", "oxlintrc.json", "oxlint-complexity.json",
                                  "dependency-cruiser.cjs", "dependency-cruiser-known-violations.json")
 GO_STARTERS: tuple[str, ...] = ()
@@ -1613,6 +1613,10 @@ def _plan_starter(planned: dict[str, str], starter_texts: Mapping[str, str], nam
     path = f".factonio/{name}"
     planned[path] = starter_texts[name]
     return path
+
+
+# Starter report directory; every starter command that writes a report creates it first (`mkdir -p`).
+_REPORT_DIR = "build/factonio"
 
 
 def _starter_report(parser: str, path: str, kind: str) -> Optional[dict[str, str]]:
@@ -1689,7 +1693,8 @@ def _mutation_hook(profile: Mapping[str, Any], files: set[str]) -> dict[str, Any
 
 
 def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[str, str],
-                  template: Optional[str]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+                  template: Optional[str],
+                  starter_texts: Mapping[str, str] = {}) -> tuple[list[dict[str, Any]], dict[str, str]]:
     planned: dict[str, str] = {}
     if ARCHITECTURE_TEST in files:
         arch = _hook("architecture", "architecture", f"python3 -m unittest {ARCHITECTURE_TEST} -v", True,
@@ -1713,7 +1718,41 @@ def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[
         prop = _hook("property-tests", "property_test",
                      "uv run --with hypothesis python3 -m unittest discover -s tests -p 'test_*propert*.py'", False,
                      "Hypothesis property-test template (add tests/test_*properties*.py).")
-    return [arch, prop], planned
+    return [arch, prop, *_python_starter_hooks(profile, planned, starter_texts)], planned
+
+
+def _python_starter_hooks(profile: Mapping[str, Any], planned: dict[str, str],
+                          starter_texts: Mapping[str, str]) -> list[dict[str, Any]]:
+    """`lint-python`, `typecheck-python`, `tests-python` and `code-health-python` (tests before the CRAP check that
+    reads their coverage); the starter `code-health-python` plans `.factonio/crap_check.py`."""
+    ruff, mypy = _caps(profile, "linters", "ruff"), _caps(profile, "typecheckers", "mypy")
+    pytest, health = _caps(profile, "test_runners", "pytest"), _caps(profile, "code_health_tools", "python-code-health")
+    out, mkdir = _REPORT_DIR, f"mkdir -p {_REPORT_DIR} && "
+    lint = _native("lint-python", "static_check",
+                   f"{mkdir}uvx ruff check --output-format sarif --output-file {out}/ruff.sarif .", _ready(ruff),
+                   "ruff lint (SARIF).")
+    typecheck = _native("typecheck-python", "static_check", "uvx mypy" if mypy.get("configured") else "uvx mypy .",
+                        _ready(mypy), "mypy type check.")
+    tests = _native("tests-python", "custom", f"{mkdir}python3 -m coverage run -m pytest --junitxml={out}/junit.xml "
+                    f"&& python3 -m coverage json -o {out}/coverage.json", _ready(pytest),
+                    "pytest under coverage.py (JUnit XML + coverage JSON).") | {"exclusive": True}
+    if health.get("configured"):
+        command = f"python3 tools/code_health_check.py --no-dry --json > {out}/code-health-python.json"
+    else:
+        crap = _plan_starter(planned, starter_texts, "crap_check.py")
+        command = (f"uvx ruff check --select C901 --config 'lint.mccabe.max-complexity=0' --output-format sarif "
+                   f"--output-file {out}/complexity-python.sarif --exit-zero . && python3 {crap} --complexity "
+                   f"{out}/complexity-python.sarif --coverage-json {out}/coverage.json "
+                   f"--out {out}/code-health-python.json")
+    code_health = _native("code-health-python", "code_health", mkdir + command, _ready(health),
+                          "Changed-function CRAP (complexity x coverage) check.") | {"max_crap": 10,
+                                                                                     "changed_only": True}
+    for hook, parser, path in ((lint, "sarif", f"{out}/ruff.sarif"), (tests, "coverage_py", f"{out}/coverage.json"),
+                               (code_health, "code_health", f"{out}/code-health-python.json")):
+        report = _starter_report(parser, path, hook["kind"])
+        if report:
+            hook["report"] = report
+    return [lint, typecheck, tests, code_health]
 
 
 def _uses_bun(profile: Mapping[str, Any]) -> bool:
@@ -1867,7 +1906,7 @@ def scaffold_hooks_for_profile(
     hooks: list[dict[str, Any]] = []
     planned: dict[str, str] = {}
     if "python" in stacks:
-        py_hooks, planned = _python_hooks(profile, file_set, python_sources or {}, template_text)
+        py_hooks, planned = _python_hooks(profile, file_set, python_sources or {}, template_text, starter_texts)
         hooks += py_hooks
     if "js_ts" in stacks:
         js_hooks, js_planned = _js_hooks(profile, file_set, starter_texts)
