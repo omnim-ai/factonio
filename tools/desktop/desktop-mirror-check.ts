@@ -1,0 +1,214 @@
+// No-Mirror half of the Desktop architecture gate (`bun run desktop:arch` runs it last).
+//
+// The backend (`src/factonio/` + `dashboard/` projections) is the only domain core; src/desktop/ is a
+// thin presentation adapter. This line-based check fails closed against a shrink-only baseline
+// (.factonio/frontend_mirror_baseline.json):
+//   - mirror-marker: comments/code announcing a client-side mirror of backend logic.
+//   - display-string-gate: a status badge display string used as a comparison operand, a
+//     `.has(` / `.includes(` argument, a `new Set([...])` member or a `case` label.
+//   - max_pure_loc: production LOC of src/desktop/pure/*.ts must equal the baseline exactly, so the
+//     budget can only shrink.
+// Live hits above an entry, unlisted hits, stale or zero entries, a LOC mismatch and a missing or
+// non-canonical baseline all fail.
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+export const BASELINE_PATH = ".factonio/frontend_mirror_baseline.json";
+export const RULES = ["display-string-gate", "mirror-marker"] as const;
+export type RuleId = (typeof RULES)[number];
+
+const MIRROR_MARKER_RE =
+  /\bclient(?:[- ]side)?\s+mirror|\bdesktop\s+twin\b|\bmirror(?:s|ed|ing)?\s+(?:of\s+)?(?:the\s+)?(?:backend\b|`?[\w./-]+\.py\b|`[a-z_]\w*\.[a-z_][\w.]*`)|\bpython\s+parity\b|\bFraction\(str\b/i;
+// Badge literal (either quote style) as an `==`/`!=`/`===`/`!==` operand, a `.has(`/`.includes(`
+// argument, a member of a `new Set([...])` literal on the same line, or a `case` label.
+const DISPLAY_STRING_GATE_RE =
+  /[!=]==?\s*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")\s*[!=]==?|\.(?:has|includes)\(\s*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|\bnew Set\(\[[^\]]*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|\bcase\s+(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")\s*:/;
+const RULE_RES: ReadonlyArray<readonly [RuleId, RegExp]> = [
+  ["mirror-marker", MIRROR_MARKER_RE],
+  ["display-string-gate", DISPLAY_STRING_GATE_RE],
+];
+
+const SOURCE_RE = /\.tsx?$/;
+const TEST_RE = /\.test\.tsx?$/;
+const TEST_DIR_PREFIX = "src/desktop/test/";
+const PURE_FILE_RE = /^src\/desktop\/pure\/[^/]+\.ts$/;
+const BASELINE_KEY_RE = /^src\/desktop\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.tsx?$/;
+
+export interface Hit {
+  readonly rule: RuleId;
+  readonly line: number;
+  readonly text: string;
+}
+
+export interface Baseline {
+  readonly schema_version: 1;
+  readonly max_pure_loc: number;
+  readonly violations: Readonly<Record<string, Readonly<Partial<Record<RuleId, number>>>>>;
+}
+
+export interface Failure {
+  readonly kind: string;
+  readonly detail: string;
+}
+
+/** Every rule hit in one source text; a line counts at most once per rule. */
+export function scanSource(text: string): Hit[] {
+  const hits: Hit[] = [];
+  let line = 0;
+  for (const raw of text.split("\n")) {
+    line += 1;
+    for (const [rule, re] of RULE_RES) {
+      if (re.test(raw)) hits.push({ rule, line, text: raw.trim() });
+    }
+  }
+  return hits;
+}
+
+/** True for repo-relative paths the scan covers: src/desktop/ .ts/.tsx, never tests. */
+export function isScanned(rel: string): boolean {
+  return rel.startsWith("src/desktop/") && SOURCE_RE.test(rel) && !TEST_RE.test(rel) && !rel.startsWith(TEST_DIR_PREFIX);
+}
+
+/** True for production src/desktop/pure/*.ts files (non-recursive) counted by max_pure_loc. */
+export function isPureLocFile(rel: string): boolean {
+  return PURE_FILE_RE.test(rel) && !TEST_RE.test(rel);
+}
+
+/** `wc -l` of one text: newline count, plus 1 for a non-empty unterminated last line. */
+export function pureLoc(text: string): number {
+  let n = 0;
+  for (const ch of text) if (ch === "\n") n += 1;
+  return text !== "" && !text.endsWith("\n") ? n + 1 : n;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isRuleId(key: string): key is RuleId {
+  return (RULES as readonly string[]).includes(key);
+}
+
+function parseCounts(file: string, value: unknown): Partial<Record<RuleId, number>> {
+  if (!isRecord(value) || Object.keys(value).length === 0) throw new Error(`violations[${JSON.stringify(file)}] must be a non-empty object`);
+  const counts: Partial<Record<RuleId, number>> = {};
+  for (const [rule, count] of Object.entries(value)) {
+    if (!isRuleId(rule)) throw new Error(`violations[${JSON.stringify(file)}] has unknown rule id ${JSON.stringify(rule)}`);
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) {
+      throw new Error(`violations[${JSON.stringify(file)}][${rule}] must be a positive integer`);
+    }
+    counts[rule] = count;
+  }
+  return counts;
+}
+
+function parseViolations(value: unknown): Record<string, Partial<Record<RuleId, number>>> {
+  if (!isRecord(value)) throw new Error("violations must be an object");
+  const out: Record<string, Partial<Record<RuleId, number>>> = {};
+  for (const [file, counts] of Object.entries(value)) {
+    if (!BASELINE_KEY_RE.test(file) || !isScanned(file)) throw new Error(`violations key is not a scanned src/desktop/ path: ${JSON.stringify(file)}`);
+    out[file] = parseCounts(file, counts);
+  }
+  return out;
+}
+
+/** Canonical baseline text: fixed top-level order, sorted keys, 2-space indent, trailing newline. */
+export function formatBaseline(baseline: Baseline): string {
+  const violations: Record<string, Partial<Record<RuleId, number>>> = {};
+  for (const file of Object.keys(baseline.violations).sort()) {
+    const counts = baseline.violations[file] ?? {};
+    violations[file] = Object.fromEntries(Object.entries(counts).sort(([a], [b]) => (a < b ? -1 : 1)));
+  }
+  return `${JSON.stringify({ schema_version: baseline.schema_version, max_pure_loc: baseline.max_pure_loc, violations }, null, 2)}\n`;
+}
+
+/** Parse the baseline text; anything but the exact canonical schema throws. */
+export function parseBaseline(raw: string): Baseline {
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    throw new Error("baseline is not valid JSON");
+  }
+  if (!isRecord(data)) throw new Error("baseline must be a JSON object");
+  const keys = Object.keys(data).sort().join(",");
+  if (keys !== "max_pure_loc,schema_version,violations") throw new Error(`baseline keys must be exactly schema_version, max_pure_loc, violations (got ${keys || "none"})`);
+  if (data["schema_version"] !== 1) throw new Error("schema_version must be 1");
+  const max = data["max_pure_loc"];
+  if (typeof max !== "number" || !Number.isSafeInteger(max) || max < 0) throw new Error("max_pure_loc must be a non-negative integer");
+  const baseline: Baseline = { schema_version: 1, max_pure_loc: max, violations: parseViolations(data["violations"]) };
+  if (formatBaseline(baseline) !== raw) throw new Error("baseline is not canonical (sorted keys, 2-space indent, trailing newline)");
+  return baseline;
+}
+
+function ruleFailures(file: string, rule: RuleId, hits: readonly Hit[], allowed: number | undefined): Failure[] {
+  const live = hits.filter(h => h.rule === rule);
+  if (allowed !== undefined && live.length < allowed) {
+    return [{ kind: "stale-baseline", detail: `${file} ${rule}: baseline ${allowed} > live ${live.length}; shrink the entry` }];
+  }
+  if (live.length === 0 || live.length === allowed) return [];
+  const why = allowed === undefined ? "not in baseline" : `${live.length} hits > baseline ${allowed}`;
+  return live.map(h => ({ kind: rule, detail: `${file}:${h.line} ${h.text} (${why})` }));
+}
+
+function locFailures(live: number, max: number): Failure[] {
+  if (live > max) return [{ kind: "pure-loc-budget", detail: `live ${live} > max ${max}` }];
+  if (live < max) return [{ kind: "pure-loc-budget", detail: `stale max_pure_loc: live ${live} < max ${max}; lower the baseline` }];
+  return [];
+}
+
+/** Verdict over live hits per scanned file, the live pure LOC total and the baseline: every failure. */
+export function evaluate(live: ReadonlyMap<string, readonly Hit[]>, livePureLoc: number, baseline: Baseline): Failure[] {
+  const failures: Failure[] = [];
+  for (const [file, counts] of Object.entries(baseline.violations)) {
+    if (!live.has(file)) failures.push({ kind: "stale-baseline", detail: `${file}: not a scanned file; remove the entry` });
+    for (const [rule, count] of Object.entries(counts)) {
+      if (count < 1) failures.push({ kind: "stale-baseline", detail: `${file} ${rule}: count ${count} must be positive; remove it` });
+    }
+  }
+  for (const [file, hits] of live) {
+    const allowed = baseline.violations[file];
+    for (const rule of RULES) failures.push(...ruleFailures(file, rule, hits, allowed?.[rule]));
+  }
+  return [...failures, ...locFailures(livePureLoc, baseline.max_pure_loc)];
+}
+
+/** Repo-relative scanned files under src/desktop/, sorted. */
+export function scannedFiles(root: string): string[] {
+  const entries = readdirSync(join(root, "src/desktop"), { recursive: true, encoding: "utf8" });
+  return entries.map(rel => `src/desktop/${rel.split("\\").join("/")}`).filter(isScanned).sort();
+}
+
+function check(root: string): { files: number; failures: Failure[] } {
+  const files = scannedFiles(root);
+  if (files.length === 0) return { files: 0, failures: [{ kind: "scan", detail: "no src/desktop/ sources found" }] };
+  const live = new Map<string, Hit[]>();
+  let loc = 0;
+  for (const file of files) {
+    const text = readFileSync(join(root, file), "utf8");
+    live.set(file, scanSource(text));
+    if (isPureLocFile(file)) loc += pureLoc(text);
+  }
+  let baseline: Baseline;
+  try {
+    baseline = parseBaseline(readFileSync(join(root, BASELINE_PATH), "utf8"));
+  } catch (err) {
+    return { files: files.length, failures: [{ kind: "baseline", detail: `${BASELINE_PATH}: ${err instanceof Error ? err.message : String(err)}` }] };
+  }
+  return { files: files.length, failures: evaluate(live, loc, baseline) };
+}
+
+export function main(root: string): number {
+  let result: { files: number; failures: Failure[] };
+  try {
+    result = check(root);
+  } catch (err) {
+    result = { files: 0, failures: [{ kind: "scan", detail: err instanceof Error ? err.message : String(err) }] };
+  }
+  for (const f of result.failures) console.error(`  error ${f.kind}: ${f.detail}`);
+  const verdict = result.failures.length === 0 ? "no violations" : `${result.failures.length} failure(s)`;
+  console.log(`desktop-mirror-check: ${result.files} files checked, ${verdict}`);
+  return result.failures.length === 0 ? 0 : 1;
+}
+
+if (import.meta.main) process.exit(main(process.cwd()));

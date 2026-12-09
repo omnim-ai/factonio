@@ -1,0 +1,312 @@
+import { describe, expect, spyOn, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  BASELINE_PATH,
+  type Baseline,
+  type Hit,
+  RULES,
+  evaluate,
+  formatBaseline,
+  isPureLocFile,
+  isScanned,
+  main,
+  parseBaseline,
+  pureLoc,
+  scanSource,
+  scannedFiles,
+} from "./desktop-mirror-check";
+
+const rulesOf = (line: string): string[] => scanSource(line).map(h => h.rule);
+
+const MIRROR_MARKERS = [
+  "// Client-side mirror of metrics.aggregate_panel_verdicts over the polled data",
+  "// client mirror of `signal=attention`",
+  "// a client side mirror of the queue",
+  "// the Desktop twin of `trail/countersign.countersign_covers`",
+  "// validation mirrors the backend",
+  "// Mirrors trail.py `_routine_sql`: these results",
+  "// mirroring backend summarize_panel's lanes",
+  "// mirrored of the backend rules",
+  "// mirrors `vocabulary.has_holdout_reference`",
+  "// (Python parity on purpose)",
+  "// match the backend's `Fraction(str(x))` exactly",
+];
+
+const NOT_MIRROR_MARKERS = [
+  "// Mirrors the Hermes Desktop plugin contract (types only).",
+  "// mirror the layout of the sidebar",
+  "const mirror = true;",
+  "// mirrors `x` exactly",
+  "// a mirror image",
+];
+
+const DISPLAY_GATES = [
+  "return u.state === 'attention' && u.badge === 'Rejected' ? 'reject' : 'open'",
+  `if (badge !== "Ready") return;`,
+  "if ('Needs you' == label) x()",
+  "if (badge != 'Inconclusive') x()",
+  "const OPEN_BADGES: ReadonlySet<unknown> = new Set(['Rejected', 'Inconclusive'])",
+  "const open = new Set([other, \"Ready\"]);",
+  "if (OPEN.has('Rejected')) go()",
+  "if (list.includes( \"Needs you\")) go()",
+  "    case 'Ready':",
+  `case "Inconclusive" :`,
+];
+
+const NOT_DISPLAY_GATES = [
+  "const LABELS = { ready: 'Ready', rejected: 'Rejected' };",
+  "return { badge: 'Rejected' };",
+  "const badge = 'Needs you';",
+  "if (badge === 'rejected') x()",
+  "if (state === 'Done') x()",
+  "const f = (b: string) => b ? 'Ready' : 'Inconclusive';",
+  "label={'Needs you'}",
+];
+
+describe("scanSource", () => {
+  test("mirror-marker matches announced client-side mirrors, case-insensitively", () => {
+    for (const line of MIRROR_MARKERS) expect(rulesOf(line)).toEqual(["mirror-marker"]);
+  });
+  test("mirror-marker ignores legitimate uses of 'mirror'", () => {
+    for (const line of NOT_MIRROR_MARKERS) expect(rulesOf(line)).toEqual([]);
+  });
+  test("display-string-gate matches badges as operands, has/includes args, Set members and case labels", () => {
+    for (const line of DISPLAY_GATES) expect(rulesOf(line)).toEqual(["display-string-gate"]);
+  });
+  test("display-string-gate ignores display tables, assignments and other literals", () => {
+    for (const line of NOT_DISPLAY_GATES) expect(rulesOf(line)).toEqual([]);
+  });
+  test("display-string-gate is case-sensitive", () => {
+    expect(rulesOf("if (b === 'READY') x()")).toEqual([]);
+    expect(rulesOf("if (b === 'needs you') x()")).toEqual([]);
+  });
+  test("a line counts once per rule, with 1-based line numbers and trimmed text", () => {
+    const text = "ok\n  // client mirror; client mirror again\nif (a === 'Ready' || b === 'Rejected') x() // mirrors the backend\n";
+    expect(scanSource(text)).toEqual([
+      { rule: "mirror-marker", line: 2, text: "// client mirror; client mirror again" },
+      { rule: "mirror-marker", line: 3, text: "if (a === 'Ready' || b === 'Rejected') x() // mirrors the backend" },
+      { rule: "display-string-gate", line: 3, text: "if (a === 'Ready' || b === 'Rejected') x() // mirrors the backend" },
+    ]);
+  });
+  test("clean text has no hits", () => {
+    expect(scanSource("")).toEqual([]);
+    expect(scanSource("export const x = 1;\n")).toEqual([]);
+  });
+});
+
+describe("file selection", () => {
+  test("scans src/desktop .ts/.tsx (including .d.ts) but never tests or src/desktop/test/", () => {
+    for (const p of ["src/desktop/pure/a.ts", "src/desktop/views/x/B.tsx", "src/desktop/types/sdk.d.ts", "src/desktop/index.tsx"]) {
+      expect(isScanned(p)).toBe(true);
+    }
+    for (const p of [
+      "src/desktop/pure/a.test.ts", "src/desktop/views/B.test.tsx", "src/desktop/test/helpers.ts", "src/desktop/test/x/y.tsx",
+      "src/desktop/styles/a.css", "tools/desktop/a.ts", "xsrc/desktop/a.ts", "src/desktop/a.js",
+    ]) {
+      expect(isScanned(p)).toBe(false);
+    }
+  });
+  test("pure LOC counts only non-recursive production src/desktop/pure/*.ts", () => {
+    expect(isPureLocFile("src/desktop/pure/a.ts")).toBe(true);
+    for (const p of ["src/desktop/pure/a.test.ts", "src/desktop/pure/sub/a.ts", "src/desktop/pure/a.tsx", "src/desktop/api/a.ts"]) {
+      expect(isPureLocFile(p)).toBe(false);
+    }
+  });
+});
+
+describe("pureLoc", () => {
+  test("equals wc -l plus one for an unterminated last line", () => {
+    expect(pureLoc("")).toBe(0);
+    expect(pureLoc("\n")).toBe(1);
+    expect(pureLoc("a")).toBe(1);
+    expect(pureLoc("a\nb")).toBe(2);
+    expect(pureLoc("a\nb\n")).toBe(2);
+    expect(pureLoc("a\n\n\n")).toBe(3);
+  });
+});
+
+const BASE: Baseline = {
+  schema_version: 1,
+  max_pure_loc: 10,
+  violations: { "src/desktop/pure/a.ts": { "mirror-marker": 2 }, "src/desktop/pure/b.ts": { "display-string-gate": 1, "mirror-marker": 1 } },
+};
+const CANONICAL = formatBaseline(BASE);
+
+describe("parseBaseline", () => {
+  test("round-trips the canonical form", () => {
+    expect(parseBaseline(CANONICAL)).toEqual(BASE);
+    expect(CANONICAL.endsWith("}\n")).toBe(true);
+    expect(CANONICAL.startsWith('{\n  "schema_version": 1,\n  "max_pure_loc": 10,\n')).toBe(true);
+  });
+  test("the committed baseline is canonical", () => {
+    const root = join(dirname(import.meta.path), "..", "..");
+    const raw = readFileSync(join(root, BASELINE_PATH), "utf8");
+    expect(formatBaseline(parseBaseline(raw))).toBe(raw);
+  });
+  const bad = (data: unknown): string => `${JSON.stringify(data, null, 2)}\n`;
+  const cases: ReadonlyArray<readonly [string, string, string]> = [
+    ["invalid JSON", "{", "not valid JSON"],
+    ["empty", "", "not valid JSON"],
+    ["array", "[]\n", "JSON object"],
+    ["missing key", bad({ schema_version: 1, max_pure_loc: 1 }), "keys must be exactly"],
+    ["unknown top-level key", bad({ ...BASE, extra: 1 }), "keys must be exactly"],
+    ["schema_version 2", bad({ ...BASE, schema_version: 2 }), "schema_version"],
+    ["schema_version string", bad({ ...BASE, schema_version: "1" }), "schema_version"],
+    ["max_pure_loc bool", bad({ ...BASE, max_pure_loc: true }), "max_pure_loc"],
+    ["max_pure_loc negative", bad({ ...BASE, max_pure_loc: -1 }), "max_pure_loc"],
+    ["max_pure_loc float", bad({ ...BASE, max_pure_loc: 1.5 }), "max_pure_loc"],
+    ["max_pure_loc string", bad({ ...BASE, max_pure_loc: "10" }), "max_pure_loc"],
+    ["violations array", bad({ ...BASE, violations: [] }), "violations must be an object"],
+    ["non-desktop key", bad({ ...BASE, violations: { "tools/desktop/a.ts": { "mirror-marker": 1 } } }), "not a scanned"],
+    ["test-file key", bad({ ...BASE, violations: { "src/desktop/pure/a.test.ts": { "mirror-marker": 1 } } }), "not a scanned"],
+    ["traversal key", bad({ ...BASE, violations: { "src/desktop/../x.ts": { "mirror-marker": 1 } } }), "not a scanned"],
+    ["empty entry", bad({ ...BASE, violations: { "src/desktop/pure/a.ts": {} } }), "non-empty object"],
+    ["unknown rule", bad({ ...BASE, violations: { "src/desktop/pure/a.ts": { "mirror": 1 } } }), "unknown rule id"],
+    ["zero count", bad({ ...BASE, violations: { "src/desktop/pure/a.ts": { "mirror-marker": 0 } } }), "positive integer"],
+    ["string count", bad({ ...BASE, violations: { "src/desktop/pure/a.ts": { "mirror-marker": "1" } } }), "positive integer"],
+    ["unsorted files", CANONICAL.replace('"src/desktop/pure/a.ts": {\n      "mirror-marker": 2\n    },\n    "src/desktop/pure/b.ts": {\n      "display-string-gate": 1,\n      "mirror-marker": 1\n    }', '"src/desktop/pure/b.ts": {\n      "display-string-gate": 1,\n      "mirror-marker": 1\n    },\n    "src/desktop/pure/a.ts": {\n      "mirror-marker": 2\n    }'), "not canonical"],
+    ["no trailing newline", CANONICAL.slice(0, -1), "not canonical"],
+    ["compact", `${JSON.stringify(BASE)}\n`, "not canonical"],
+    ["duplicate key", CANONICAL.replace('"max_pure_loc": 10,', '"max_pure_loc": 11,\n  "max_pure_loc": 10,'), "not canonical"],
+  ];
+  test("fails closed on malformed or non-canonical baselines", () => {
+    for (const [, raw, message] of cases) {
+      expect(raw).not.toBe(CANONICAL);
+      expect(() => parseBaseline(raw)).toThrow(message);
+    }
+  });
+});
+
+const hit = (rule: Hit["rule"], line: number): Hit => ({ rule, line, text: `line ${line}` });
+const LIVE_OK: ReadonlyMap<string, readonly Hit[]> = new Map([
+  ["src/desktop/pure/a.ts", [hit("mirror-marker", 3), hit("mirror-marker", 9)]],
+  ["src/desktop/pure/b.ts", [hit("display-string-gate", 1), hit("mirror-marker", 2)]],
+  ["src/desktop/views/C.tsx", []],
+]);
+const kinds = (live: ReadonlyMap<string, readonly Hit[]>, loc: number, baseline: Baseline = BASE): string[] =>
+  evaluate(live, loc, baseline).map(f => `${f.kind}: ${f.detail}`);
+
+describe("evaluate", () => {
+  test("passes when live hits and pure LOC match the baseline exactly", () => {
+    expect(evaluate(LIVE_OK, 10, BASE)).toEqual([]);
+  });
+  test("(a) over-baseline hits fail and name every matching line", () => {
+    const live = new Map(LIVE_OK).set("src/desktop/pure/a.ts", [hit("mirror-marker", 3), hit("mirror-marker", 9), hit("mirror-marker", 12)]);
+    expect(kinds(live, 10)).toEqual([
+      "mirror-marker: src/desktop/pure/a.ts:3 line 3 (3 hits > baseline 2)",
+      "mirror-marker: src/desktop/pure/a.ts:9 line 9 (3 hits > baseline 2)",
+      "mirror-marker: src/desktop/pure/a.ts:12 line 12 (3 hits > baseline 2)",
+    ]);
+  });
+  test("(a) unlisted hits fail, in a listed file under another rule and in an unlisted file", () => {
+    const live = new Map(LIVE_OK)
+      .set("src/desktop/pure/a.ts", [hit("mirror-marker", 3), hit("mirror-marker", 9), hit("display-string-gate", 4)])
+      .set("src/desktop/views/C.tsx", [hit("display-string-gate", 7)]);
+    expect(kinds(live, 10)).toEqual([
+      "display-string-gate: src/desktop/pure/a.ts:4 line 4 (not in baseline)",
+      "display-string-gate: src/desktop/views/C.tsx:7 line 7 (not in baseline)",
+    ]);
+  });
+  test("(b) a baseline entry above the live count is stale", () => {
+    const live = new Map(LIVE_OK).set("src/desktop/pure/a.ts", [hit("mirror-marker", 3)]);
+    expect(kinds(live, 10)).toEqual(["stale-baseline: src/desktop/pure/a.ts mirror-marker: baseline 2 > live 1; shrink the entry"]);
+    const none = new Map(LIVE_OK).set("src/desktop/pure/a.ts", []);
+    expect(kinds(none, 10)).toEqual(["stale-baseline: src/desktop/pure/a.ts mirror-marker: baseline 2 > live 0; shrink the entry"]);
+  });
+  test("(b) a baseline entry for a missing or unscanned file is stale", () => {
+    const live = new Map(LIVE_OK);
+    live.delete("src/desktop/pure/b.ts");
+    expect(kinds(live, 10)).toEqual(["stale-baseline: src/desktop/pure/b.ts: not a scanned file; remove the entry"]);
+  });
+  test("(b) a zero count is stale even if it bypassed parsing", () => {
+    const zero: Baseline = { ...BASE, violations: { ...BASE.violations, "src/desktop/views/C.tsx": { "mirror-marker": 0 } } };
+    expect(kinds(LIVE_OK, 10, zero)).toEqual(["stale-baseline: src/desktop/views/C.tsx mirror-marker: count 0 must be positive; remove it"]);
+  });
+  test("(c) pure LOC growth and a stale (too generous) max_pure_loc both fail", () => {
+    expect(kinds(LIVE_OK, 11)).toEqual(["pure-loc-budget: live 11 > max 10"]);
+    expect(kinds(LIVE_OK, 9)).toEqual(["pure-loc-budget: stale max_pure_loc: live 9 < max 10; lower the baseline"]);
+  });
+  test("rule ids are pinned", () => {
+    expect([...RULES]).toEqual(["display-string-gate", "mirror-marker"]);
+  });
+});
+
+describe("main (temp fixture trees)", () => {
+  const write = (root: string, rel: string, text: string): void => {
+    mkdirSync(dirname(join(root, rel)), { recursive: true });
+    writeFileSync(join(root, rel), text);
+  };
+  const fixture = (body: (root: string) => void): void => {
+    const root = mkdtempSync(join(tmpdir(), "desktop-mirror-check-"));
+    try {
+      write(root, "src/desktop/pure/a.ts", "// client-side mirror of x.py\nexport const a = 1;\n");
+      write(root, "src/desktop/pure/a.test.ts", "// client mirror\nif (b === 'Ready') x()\n");
+      write(root, "src/desktop/test/helpers.ts", "// client mirror\n");
+      write(root, "src/desktop/views/V.tsx", "export const V = () => null;\n");
+      write(root, BASELINE_PATH, formatBaseline({ schema_version: 1, max_pure_loc: 2, violations: { "src/desktop/pure/a.ts": { "mirror-marker": 1 } } }));
+      body(root);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const run = (root: string): { code: number; out: string; err: string } => {
+    const log = spyOn(console, "log").mockImplementation(() => undefined);
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const code = main(root);
+      return { code, out: log.mock.calls.flat().join("\n"), err: error.mock.calls.flat().join("\n") };
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+  };
+  test("passes on a matching tree and never scans tests", () => {
+    fixture(root => {
+      expect(scannedFiles(root)).toEqual(["src/desktop/pure/a.ts", "src/desktop/views/V.tsx"]);
+      expect(run(root)).toEqual({ code: 0, out: "desktop-mirror-check: 2 files checked, no violations", err: "" });
+    });
+  });
+  test("an injected display-string gate fails naming file and rule", () => {
+    fixture(root => {
+      write(root, "src/desktop/views/V.tsx", "export const V = (b: string) => b === 'Needs you';\n");
+      const r = run(root);
+      expect(r.code).toBe(1);
+      expect(r.err).toBe("  error display-string-gate: src/desktop/views/V.tsx:1 export const V = (b: string) => b === 'Needs you'; (not in baseline)");
+      expect(r.out).toBe("desktop-mirror-check: 2 files checked, 1 failure(s)");
+    });
+  });
+  test("pure LOC growth fails", () => {
+    fixture(root => {
+      write(root, "src/desktop/pure/b.ts", "export const b = 2;\n");
+      const r = run(root);
+      expect(r.code).toBe(1);
+      expect(r.err).toBe("  error pure-loc-budget: live 3 > max 2");
+    });
+  });
+  test("a missing or malformed baseline fails closed", () => {
+    fixture(root => {
+      rmSync(join(root, BASELINE_PATH));
+      const missing = run(root);
+      expect(missing.code).toBe(1);
+      expect(missing.err).toContain(`error baseline: ${BASELINE_PATH}: ENOENT`);
+      write(root, BASELINE_PATH, "{}\n");
+      const malformed = run(root);
+      expect(malformed.code).toBe(1);
+      expect(malformed.err).toContain(`error baseline: ${BASELINE_PATH}: baseline keys must be exactly`);
+    });
+  });
+  test("no scanned sources, or no src/desktop at all, fails", () => {
+    const root = mkdtempSync(join(tmpdir(), "desktop-mirror-check-empty-"));
+    try {
+      expect(run(root).code).toBe(1);
+      write(root, "src/desktop/pure/a.test.ts", "export {};\n");
+      const r = run(root);
+      expect(r.code).toBe(1);
+      expect(r.err).toBe("  error scan: no src/desktop/ sources found");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
