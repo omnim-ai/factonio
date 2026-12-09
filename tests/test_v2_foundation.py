@@ -21,6 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.projections import actions, memo, taxonomy, watermark  # noqa: E402
+from factonio.projections import events as feed  # noqa: E402
 
 API = "/api/plugins/factonio"
 
@@ -71,6 +72,13 @@ def _decide(client: Any, workstream: str | None = "ws-a") -> None:
     assert res.status_code == 201, res.text
 
 
+def _decision_id(client: Any, workstream: str | None, **extra: Any) -> str:
+    body = {"decision": "note", "phase": "build", "why": "checkpoint", "confirmed": True, **extra}
+    res = client.post(f"{API}/trail/decisions", json={**body, **({"workstream": workstream} if workstream else {})})
+    assert res.status_code == 201, res.text
+    return str(res.json()["decision"]["id"])
+
+
 def _snapshot(home: Path) -> dict[str, bytes]:
     return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*")) if p.is_file()}
 
@@ -109,9 +117,6 @@ class TestActions(unittest.TestCase):
                 _schemas().ActionV2.model_validate(act)
                 self.assertEqual((act["enabled"], act["disabled_reason"], act["method"]), (True, None, "POST"))
                 self.assertIn(act["confirmation"], actions.CONFIRMATIONS)
-                if act["kind"] == "add_evidence":
-                    self.assertEqual(act["endpoint"], "/v2/trail/decisions")
-                    continue
                 path = act["endpoint"].replace("/repos/acme/", "/repos/{slug}/")
                 self.assertIn(("POST", path), routes)
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
@@ -127,7 +132,7 @@ class TestActions(unittest.TestCase):
         self.assertEqual(built[4]["pins"], {"decision": "approve_design", "phase": "design", "workstream": "ws-a",
                                             "card_id": "t_d"})
         self.assertEqual(built[7]["pins"], {"revoke": True})
-        self.assertEqual(built[8]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
+        self.assertEqual(built[8]["pins"], {"decision": "correction", "phase": "build", "supersedes_id": "d_9"})
 
     def test_disabled_actions_carry_a_reason_and_bad_facts_fail(self):
         for act in _all_actions(disabled_reason="Retry 2 of 4 is running"):
@@ -145,13 +150,20 @@ class TestActions(unittest.TestCase):
             with self.subTest(slug=slug), self.assertRaises(ValueError):
                 actions.approve_harness_action(slug=slug, expected_digest="f" * 64)  # type: ignore[arg-type]
 
-    def test_an_approve_design_action_posts_as_built(self):
-        act = actions.approve_design_action(workstream="ws-a")
+    def test_approve_design_and_add_evidence_actions_post_as_built(self):
         with isolated_hermes_home():
             _, client = _client()
-            res = client.post(f"{API}{act['endpoint']}", json={**act["pins"], "why": "Looks right", "confirmed": True})
-        self.assertEqual(res.status_code, 201, res.text)
-        self.assertEqual(res.json()["decision"]["decision"], "approve_design")
+
+            def post(act: dict[str, Any]) -> dict[str, Any]:
+                res = client.post(f"{API}{act['endpoint']}", json={**act["pins"], "why": "Looks right",
+                                                                     "confirmed": True})
+                self.assertEqual(res.status_code, 201, res.text)
+                return dict(res.json()["decision"])
+
+            design = post(actions.approve_design_action(workstream="ws-a"))
+            self.assertEqual(design["decision"], "approve_design")
+            fix = post(actions.add_evidence_action(supersedes_id=design["id"], phase="design", workstream="ws-a"))
+        self.assertEqual((fix["decision"], fix["supersedes_id"], fix["phase"]), ("correction", design["id"], "design"))
 
 
 class TestV2Schemas(unittest.TestCase):
@@ -327,12 +339,18 @@ class TestWatermark(unittest.TestCase):
             _event(home, "t_1", "heartbeat")
             _decide(client, "ws-b")
             with watermark.open_kanban() as kconn, watermark.open_trail() as tconn:
-                self.assertEqual(watermark.workstream_versions(kconn, ["ws-a", "ws-b", "ws-z", "ws-a"]),
+                both = {"until_k": 99, "until_t": 99}
+                self.assertEqual(watermark.workstream_versions(kconn, ["ws-a", "ws-b", "ws-z", "ws-a"], **both),
                                  {"ws-a": "k1", "ws-b": "k2", "ws-z": "k0"})
-                self.assertEqual(watermark.workstream_versions(kconn, ["ws-a", "ws-b"], trail_conn=tconn),
+                self.assertEqual(watermark.workstream_versions(kconn, ["ws-a", "ws-b"], trail_conn=tconn, **both),
                                  {"ws-a": "k1.t0", "ws-b": "k2.t1"})
-                self.assertEqual(watermark.workstream_versions(kconn, []), {})
-            self.assertEqual(watermark.workstream_versions(None, ["ws-a"]), {"ws-a": "k0"})
+                self.assertEqual(watermark.workstream_versions(kconn, [], **both), {})
+                # Ids past the returned cursor (a concurrent commit) never surface in a version.
+                self.assertEqual(watermark.workstream_versions(kconn, ["ws-a", "ws-b"], trail_conn=tconn, until_k=1,
+                                                               until_t=0), {"ws-a": "k1.t0", "ws-b": "k0.t0"})
+                self.assertEqual(watermark.workstream_versions(kconn, ["ws-b"], trail_conn=tconn, until_k=2,
+                                                               until_t=1), {"ws-b": "k2.t1"})
+            self.assertEqual(watermark.workstream_versions(None, ["ws-a"], until_k=9, until_t=9), {"ws-a": "k0"})
 
     def test_unreadable_stores_fail_closed_without_naming_paths(self):
         with isolated_hermes_home() as home:
@@ -377,6 +395,13 @@ class TestV2Routes(unittest.TestCase):
                     self.assertEqual((res.status_code, res.content, res.headers["etag"]), (304, b"", f'"{cursor}"'))
             self.assertEqual(self._get(client, "/v2/events", headers={"If-None-Match": f'"{cursor}"'}).status_code,
                              304)
+            # RFC 9110: a comma inside a quoted entity tag never splits it; `*` matches any current cursor.
+            for tag, status in ((f'"x,{cursor},y"', 200), (f'W/"x, {cursor}"', 200), (f'"x",W/"{cursor}"', 304),
+                                ("*", 304), (" * ", 304), ('"*"', 200)):
+                for params in ({}, {"since": cursor}):
+                    with self.subTest(tag=tag, params=params):
+                        res = self._get(client, "/v2/events", params=params, headers={"If-None-Match": tag})
+                        self.assertEqual(res.status_code, status, res.text)
             stale = self._get(client, "/v2/events", params={"since": cursor}, headers={"If-None-Match": '"nope"'})
             self.assertEqual((stale.status_code, stale.json()["events"]), (200, []))
 
@@ -405,6 +430,32 @@ class TestV2Routes(unittest.TestCase):
             res = self._get(client, "/v2/events", params={"since": cursor})
             self.assertEqual([(e["entity"], e["id"]) for e in res.json()["events"]], [
                 ("workstream", "*"), ("inbox", "*"), ("status", "*")])
+
+    def test_a_correction_also_changes_the_superseded_rows_workstream(self):
+        with isolated_hermes_home():
+            _, client = _client()
+            original = _decision_id(client, "ws-a")
+            cursor = self._get(client, "/v2/events").json()["cursor"]
+            _decision_id(client, None, decision="correction", supersedes_id=original)
+            res = self._get(client, "/v2/events", params={"since": cursor})
+            self.assertEqual([(e["id"], e["version"]) for e in res.json()["events"] if e["entity"] == "workstream"],
+                             [("ws-a", "k0.t2")])
+            cursor = res.json()["cursor"]
+            _decision_id(client, "ws-b", decision="correction", supersedes_id=original)
+            res = self._get(client, "/v2/events", params={"since": cursor})
+        self.assertEqual([(e["id"], e["version"]) for e in res.json()["events"] if e["entity"] == "workstream"],
+                         [("ws-a", "k0.t3"), ("ws-b", "k0.t3")])
+
+    def test_versions_never_run_past_the_returned_cursor(self):
+        with isolated_hermes_home():
+            _, client = _client()
+            since = watermark.read_watermark()
+            _decide(client, "ws-a")
+            mark = watermark.read_watermark()
+            _decide(client, "ws-a")  # committed after the watermark was captured
+            events, cursor, _ = feed.changes_since(since, mark)
+        self.assertEqual(watermark.decode_cursor(cursor), mark)
+        self.assertEqual([(e["id"], e["version"]) for e in events if e["entity"] == "workstream"], [("ws-a", "k0.t1")])
 
     def test_barrier_tainted_and_path_like_workstreams_never_leave(self):
         with isolated_hermes_home() as home:
@@ -475,9 +526,10 @@ class TestV2Routes(unittest.TestCase):
             _, client = _client()
             cursor = self._get(client, "/v2/events").json()["cursor"]
             (home / "kanban.db").write_bytes(b"\x00garbage" * 512)
-            for params in ({}, {"since": cursor}):
-                with self.subTest(params=params):
-                    res = self._get(client, "/v2/events", params=params)
+            for params, headers in (({}, {}), ({"since": cursor}, {}), ({}, {"If-None-Match": "*"}),
+                                    ({"since": cursor}, {"If-None-Match": "*"})):
+                with self.subTest(params=params, headers=headers):
+                    res = self._get(client, "/v2/events", params=params, headers=headers)
                     self.assertEqual(res.status_code, 503)
                     self.assertEqual(res.json()["detail"]["code"], "store_unavailable")
                     self.assertNotIn(str(home), res.text)

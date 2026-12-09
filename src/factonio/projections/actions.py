@@ -151,8 +151,8 @@ def add_evidence_action(*, supersedes_id: str, phase: str, workstream: Optional[
                  card_id: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
     return action(
         "add_evidence", "Add evidence",
-        "Records a correction that supersedes the flagged decision; the original row is kept.", "/v2/trail/decisions",
-        pins={"kind": "correction", "phase": phase, "supersedes_id": supersedes_id, "workstream": workstream,
+        "Records a correction that supersedes the flagged decision; the original row is kept.", "/trail/decisions",
+        pins={"decision": "correction", "phase": phase, "supersedes_id": supersedes_id, "workstream": workstream,
               "repo": repo, "card_id": card_id},
         inputs=[_why()], disabled_reason=disabled_reason,
     )

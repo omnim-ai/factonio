@@ -162,7 +162,7 @@ def classify(code: str, actor: Optional[str] = None, evidence: Optional[Mapping[
     kind = evidence.get("decision_kind") if isinstance(evidence, Mapping) else None
     if kind == OVERRIDE_KIND:
         category, importance = "human", "attention"
-    elif kind in NON_ENACTING_KINDS:
+    elif isinstance(kind, str) and kind in NON_ENACTING_KINDS:
         category, importance = "human", "key" if importance == "attention" else importance
     return Classification(canonical, label, category, importance)
 

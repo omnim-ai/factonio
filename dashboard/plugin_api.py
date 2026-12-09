@@ -1435,14 +1435,21 @@ def _events_wait(raw: Optional[str]) -> int:
     return int(raw)
 
 
-def _if_none_match(request: Request) -> set[str]:
-    """Entity tags of ``If-None-Match`` (weak or strong), unquoted."""
-    tags = set()
+# One list member: unquoted text and whole quoted strings, so a comma inside a quoted entity tag never splits it.
+_ETAG_MEMBER_RE = re.compile(r'(?:[^,"]|"[^"]*"?)+')
+
+
+def _if_none_match(request: Request) -> tuple[set[str], bool]:
+    """``(entity tags, wildcard)`` of ``If-None-Match``: tags (weak or strong) unquoted; ``wildcard`` iff a member is
+    the bare ``*`` (RFC 9110 13.1.2), never a quoted ``"*"``."""
+    tags, wildcard = set(), False
     for raw in request.headers.getlist("if-none-match"):
-        for part in raw.split(","):
-            tag = part.strip().removeprefix("W/")
+        for part in _ETAG_MEMBER_RE.findall(raw):
+            tag = part.strip()
+            wildcard |= tag == "*"
+            tag = tag.removeprefix("W/")
             tags.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
-    return tags
+    return tags, wildcard
 
 
 @router.get("/v2/events")
@@ -1457,19 +1464,20 @@ def v2_events(request: Request):
         except ValueError:
             raise _v2_error(422, "invalid_request", "since must be a cursor returned by GET /v2/events.") from None
     deadline = time.monotonic() + _events_wait(query.get("wait"))
-    tags = _if_none_match(request)
+    tags, wildcard = _if_none_match(request)
     while True:
         try:
             events, cursor, reset = _projection_events.changes_since(since)
         except _projection_watermark.StoreUnavailableError as exc:
             raise _v2_error(503, "store_unavailable", str(exc)) from None
-        changed = (bool(events) or reset) if since is not None else cursor not in tags
+        matched = wildcard or cursor in tags
+        changed = (bool(events) or reset) if since is not None else not matched
         remaining = deadline - time.monotonic()
         if changed or remaining <= 0:
             break
         time.sleep(min(_EVENTS_POLL_S, remaining))
     headers = {"ETag": f'"{cursor}"', "Cache-Control": "no-store"}
-    if not events and not reset and cursor in tags:
+    if not events and not reset and matched:
         return Response(status_code=304, headers=headers)
     body = _v2_public(_schemas.EventsResponse, {"cursor": cursor, "reset": reset, "events": events})
     return JSONResponse(body, headers=headers)

@@ -110,6 +110,12 @@ class TestTaxonomy(unittest.TestCase):
             with self.subTest(evidence=evidence):
                 self.assertEqual(taxonomy.classify("change_gate", "bot", evidence),  # type: ignore[arg-type]
                                  C("change_gate", "Change gate check", "gate", "routine"))
+        for kind in ([], {}, ["note"], 1, 0.5, True, None):
+            for code in ("note", "override_x", "correction"):
+                with self.subTest(kind=kind, code=code):  # non-string kinds read as an unknown kind, never raise
+                    self.assertEqual(taxonomy.classify(code, "human", {"decision_kind": kind}),
+                                     taxonomy.classify(code, "human", {"decision_kind": "other"}))
+        self.assertEqual(taxonomy.classify("override_x", "human", {"decision_kind": []}).importance, "attention")
 
     def test_humanize_and_results(self):
         self.assertEqual(taxonomy.humanize("dead_worker"), "Dead worker")

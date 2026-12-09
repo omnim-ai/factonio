@@ -64,7 +64,12 @@ def _trail_workstreams(conn: Optional[sqlite3.Connection], since: int, until: in
     if conn is None or not has_table(conn, "decisions"):
         return set()
     col = trail.workstream_column(conn, "decisions")
-    rows = conn.execute(f"SELECT DISTINCT {col} FROM decisions WHERE rowid > ? AND rowid <= ?", (since, until))
+    # A correction also changes the workstream of the row it supersedes (that row now reads as superseded).
+    rows = conn.execute(
+        f"SELECT {col} FROM decisions WHERE rowid > ? AND rowid <= ? UNION SELECT d.{col} FROM decisions c "
+        "JOIN decisions d ON d.id = c.supersedes_id WHERE c.rowid > ? AND c.rowid <= ?",
+        (since, until, since, until),
+    )
     return _slugs([r[0] for r in rows.fetchall()])
 
 
@@ -102,7 +107,7 @@ def changes_since(since: Optional[Watermark], current: Optional[Watermark] = Non
             if since.t < mark.t:
                 changed |= _TRAIL_ENTITIES
                 names |= _trail_workstreams(tconn, since.t, mark.t)
-            versions = workstream_versions(kconn, names, trail_conn=tconn)
+            versions = workstream_versions(kconn, names, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return fold_events(changed, versions, mark.token()), cursor, False

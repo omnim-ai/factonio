@@ -150,30 +150,32 @@ def read_watermark() -> Watermark:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def workstream_versions(conn: Optional[sqlite3.Connection], workstreams: Iterable[str], *,
-                        trail_conn: Optional[sqlite3.Connection] = None) -> dict[str, str]:
+def workstream_versions(conn: Optional[sqlite3.Connection], workstreams: Iterable[str], *, until_k: int,
+                        until_t: int, trail_conn: Optional[sqlite3.Connection] = None) -> dict[str, str]:
     """``{workstream: version}``: ``k<newest non-heartbeat task_events id of its cards>`` plus, given a `trail.db`
-    connection, ``.t<newest decisions rowid of the workstream>``; ``k0`` / ``t0`` when none."""
+    connection, ``.t<newest decisions rowid of the workstream or superseding one of its rows>``; ``k0`` / ``t0`` when
+    none. Ids above ``until_k`` / ``until_t`` (a concurrent commit past the returned cursor) are not counted."""
     names = sorted(set(workstreams))
     kmax: dict[str, int] = {}
     if conn is not None and names and has_table(conn, "task_events"):
         rows = chunked_in_query(
             conn,
             f"SELECT t.{KANBAN_WORKSTREAM_COLUMN} AS ws, MAX(e.id) AS k FROM task_events e JOIN tasks t "
-            f"ON t.id = e.task_id WHERE e.kind != 'heartbeat' AND t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
-            f"GROUP BY t.{KANBAN_WORKSTREAM_COLUMN}",
-            names,
+            f"ON t.id = e.task_id WHERE e.kind != 'heartbeat' AND e.id <= ? "
+            f"AND t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) GROUP BY t.{KANBAN_WORKSTREAM_COLUMN}",
+            names, prefix_params=(until_k,),
         )
         kmax = {str(r[0]): int(r[1]) for r in rows}
     tmax: dict[str, int] = {}
     if trail_conn is not None and names and has_table(trail_conn, "decisions"):
         col = trail.workstream_column(trail_conn, "decisions")
-        rows = chunked_in_query(
-            trail_conn,
-            f"SELECT {col} AS ws, MAX(rowid) AS t FROM decisions WHERE {col} IN ({{placeholders}}) GROUP BY {col}",
-            names,
-        )
-        tmax = {str(r[0]): int(r[1]) for r in rows}
+        own = (f"SELECT {col} AS ws, MAX(rowid) AS t FROM decisions WHERE rowid <= ? AND {col} IN ({{placeholders}}) "
+               f"GROUP BY {col}")
+        superseding = (f"SELECT d.{col} AS ws, MAX(c.rowid) AS t FROM decisions c JOIN decisions d "
+                       f"ON d.id = c.supersedes_id WHERE c.rowid <= ? AND d.{col} IN ({{placeholders}}) GROUP BY d.{col}")
+        for sql in (own, superseding):
+            for r in chunked_in_query(trail_conn, sql, names, prefix_params=(until_t,)):
+                tmax[str(r[0])] = max(tmax.get(str(r[0]), 0), int(r[1]))
     suffix = trail_conn is not None
     return {n: f"k{kmax.get(n, 0)}" + (f".t{tmax.get(n, 0)}" if suffix else "") for n in names}
 
