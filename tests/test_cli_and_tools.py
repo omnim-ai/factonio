@@ -704,6 +704,23 @@ class TestHumanCliPrinters(unittest.TestCase):
                                "--cmd", "true")
         self.assertEqual(stub.call_args.kwargs["timeout"], 120)  # hook actions keep the hook default
 
+    def test_harness_audit_prints_advisory_stateful_core_gaps_without_failing(self):
+        gap = {"path": "src/job_fsm.py", "stack": "python", "rationale": "r",
+               "signals": [{"signal": "path_token", "line": None}, {"signal": "transition_fn", "line": 4}]}
+        res = {"ok": True, "repo": "acme/svc", "severity": "clean", "drifted": False, "base_commit": "b" * 40,
+               "recommendations": ["Advisory (non-blocking): 1 likely stateful-core file(s)"],
+               "stateful_core": {"gaps": [gap], "covered": [], "waived": []}}
+        code, out, _ = self._run("audit_harness", res, "harness", "audit", "/r")
+        self.assertEqual((code, out.splitlines()), (0, [
+            "CLEAN: acme/svc harness drift (base=bbbbbbbbbbbb)",
+            "  stateful_core_gaps: src/job_fsm.py (python): path_token, transition_fn",
+            "  -> Advisory (non-blocking): 1 likely stateful-core file(s)",
+        ]))
+        for block in ({"gaps": []}, None):
+            code, out, _ = self._run("audit_harness", {**res, "recommendations": [], "stateful_core": block},
+                                     "harness", "audit", "/r")
+            self.assertEqual((code, out), (0, "CLEAN: acme/svc harness drift (base=bbbbbbbbbbbb)\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

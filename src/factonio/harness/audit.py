@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from .detect import detect_repo_profile
 from .loosening import (
     audit_formal_invariants,
+    audit_stateful_core,
     detect_harness_gate_loosening,
     frozen_baseline_changes,
     merge_baseline_changes,
@@ -135,9 +136,9 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
         "watched_file_changes": [],
     }
     if not info["present"]:
-        return audit_missing_harness(result, root, base_ref, target["repo"], info.get("manifest_error"))
+        return audit_missing_harness(result, root, base_ref, target["repo"], info)
 
-    manifest = info["manifest"] if not info["manifest_error"] else None
+    manifest = _readable_manifest(info)
     result["manifest_errors"] = _collect_manifest_errors(info, manifest)
     result["warnings"].extend(result["manifest_errors"])
     is_git = is_git_repo_path(root)
@@ -241,13 +242,21 @@ def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, A
     result["drift_classification"] = classification
     if classification["classification"] != "clean":
         recs.append(f"Drift classification `{classification['classification']}`: {classification['recommended_action']}")
+    result["stateful_core"] = audit_stateful_core(root, info["hooks"], _readable_manifest(info), gate)
+    recs.extend(stateful_core_recommendation(result["stateful_core"]))
     return result
 
 
+def _readable_manifest(info: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The discovered ``harness.json`` object, or ``None`` when it failed to load."""
+    return info["manifest"] if not info["manifest_error"] else None
+
+
 def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional[str], repo: str,
-                          manifest_error: Optional[str] = None) -> dict[str, Any]:
+                          info: dict[str, Any]) -> dict[str, Any]:
     """No readable `verify.md`; an unreadable `.factonio/` (``manifest_error``, relative and path-free) is also
-    reported as a manifest error."""
+    reported as a manifest error. A JSON-only harness's discovered hooks and manifest still drive `stateful_core`."""
+    manifest_error = info["manifest_error"]
     if manifest_error:
         result["manifest_errors"].append(manifest_error)
         result["warnings"].append(manifest_error)
@@ -268,6 +277,8 @@ def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional
         visual_baseline_changes=list(gate.get("visual_baseline_changes") or []),
     )
     result["drift_classification"] = classify_harness_drift(result)
+    result["stateful_core"] = audit_stateful_core(root, info["hooks"], _readable_manifest(info), gate)
+    recs.extend(stateful_core_recommendation(result["stateful_core"]))
     return result
 
 
@@ -425,6 +436,18 @@ def gap_waiver_recommendation(gate: dict[str, Any]) -> list[str]:
     return [f"Gap waiver(s) {', '.join(f'`{label}`' for label in labels)} were added or widened in harness.json: "
             "loosening a gate through a gap waiver needs explicit spec authorization and a `factonio_log_decision` "
             "countersign; removing the waiver restores the gate."]
+
+
+def stateful_core_recommendation(block: Mapping[str, Any]) -> list[str]:
+    """The advisory recommendation for the ``gaps`` of a `stateful_core` block (none when it has none)."""
+    gaps = [g["path"] for g in block.get("gaps") or []]
+    if not gaps:
+        return []
+    more = f" (+{len(gaps) - 5} more)" if len(gaps) > 5 else ""
+    return [f"Advisory (non-blocking): {len(gaps)} likely stateful-core file(s) have no formal_spec coverage: "
+            f"{', '.join(gaps[:5])}{more}. Scaffold a model with `hermes factonio harness formal-starter <repo> "
+            "--stack <stack>` and declare a `formal_spec` hook whose `covers` matches them, or record an "
+            "owner-approved `formal_spec` gap waiver."]
 
 
 FROZEN_BASELINE_RECOMMENDATION = (

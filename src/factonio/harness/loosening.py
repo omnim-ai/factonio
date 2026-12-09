@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import heapq
 import itertools
 import json
 import os
 import re
 import stat
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, TypeGuard
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence, TypeGuard
 
 from ..foundation.git_cli import run_git_ro
 from ..foundation.registries import token_stack_ids
@@ -22,11 +23,14 @@ from .runtime import (
     changed_files,
     discover_harness,
     effective_pack_dep_trees,
+    effective_stack_metadata,
     facade,
     head_commit,
     is_git_repo_path,
     is_real_file_under,
+    list_repo_files,
     location_free_env,
+    read_confined_file,
     resolve_commit,
     UNREADABLE_HARNESS_ERROR,
 )
@@ -36,6 +40,8 @@ from .schema import (
     GATE_LIST_KEYS,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
+    SKIP_DIRS,
+    V4_SCHEMA_VERSION,
     VERIFY_MD_NAME,
     any_match,
     concrete_prefix_match,
@@ -45,10 +51,12 @@ from .schema import (
     covered_file_mode,
     formal_spec_hooks,
     frozen_baseline_globs,
+    gap_waiver_label,
     glob_matches,
     is_str_list,
     normalize_setup_steps,
     positive_int,
+    pruned_path_filter,
     safe_ref,
     str_list,
     unchecked_gate,
@@ -61,6 +69,14 @@ from .schema import (
     validate_ref,
     validate_runtime,
     watched_file_matches,
+)
+from .stateful_core import (
+    EXCLUDED_DIRS,
+    MAX_STATEFUL_READ_BYTES,
+    MAX_STATEFUL_SCAN_FILES,
+    STATEFUL_GAP,
+    stateful_core_report,
+    stateful_stack,
 )
 
 
@@ -778,11 +794,6 @@ def canonical_gap_waivers(manifest: Any) -> Any:
     return sorted(entries, key=lambda w: (w["gap"], w.get("stack") or ""))
 
 
-def gap_waiver_label(waiver: Mapping[str, Any]) -> str:
-    """``<gap>`` for an all-stacks waiver, ``<gap>@<stack>`` for a stack-scoped one."""
-    return f"{waiver['gap']}@{waiver['stack']}" if waiver.get("stack") is not None else str(waiver["gap"])
-
-
 def gap_waiver_loosening(base: Any, live: Any) -> list[tuple[str, str]]:
     """``(label, reason)`` for every way the canonical ``live`` waivers (`canonical_gap_waivers`) loosen the committed
     ``base`` ones. Each live waiver is compared with its covering base waiver (same (``gap``, ``stack``), else the
@@ -812,6 +823,81 @@ def gate_gap_waiver_findings(result: dict[str, Any], baseline: dict[str, Any], l
         if label not in result["loosened_gap_waivers"]:
             result["loosened_gap_waivers"].append(label)
         result["findings"].append(f"Gate loosening: harness.json {why} (vs {short})")
+
+
+def _is_formal_label(label: str) -> bool:
+    return label == STATEFUL_GAP or label.startswith(f"{STATEFUL_GAP}@")
+
+
+def honored_formal_waivers(manifest: Any, gate: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(honored, unhonored)``: the live ``formal_spec`` gap waivers honored (a valid schema-v4 list, label not in
+    ``gate`` ``loosened_gap_waivers``) and the unhonored labels (``gap_waivers`` for an invalid or unattributable
+    list)."""
+    canon = canonical_gap_waivers(manifest)
+    if isinstance(canon, list) and canon and manifest.get("schema_version") != V4_SCHEMA_VERSION:
+        canon = ("invalid", "")
+    if isinstance(canon, tuple):
+        return [], ["gap_waivers"]
+    formal = [w for w in canon if w["gap"] == STATEFUL_GAP]
+    loosened = str_list(gate.get("loosened_gap_waivers"))
+    if "gap_waivers" in loosened:
+        return [], ["gap_waivers"] if formal else []
+    honored = [w for w in formal if gap_waiver_label(w) not in loosened]
+    return honored, sorted({label for label in loosened if _is_formal_label(label)})
+
+
+def _walk_stateful_eligible(root: Path, skip_dirs: frozenset[str], regenerable: Sequence[str]) -> Iterator[str]:
+    """Every eligible (`stateful_stack`) regular, non-symlink file under the real directory ``root``, never following
+    a symlink and pruning dot / excluded / ``skip_dirs`` / ``regenerable`` directories before descending."""
+    pruned = pruned_path_filter(skip_dirs, regenerable)
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        prefix = "" if rel_dir == "." else f"{rel_dir}/"
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in EXCLUDED_DIRS
+                         and not pruned(f"{prefix}{d}/"))
+        files.sort()
+        yield from (f"{prefix}{name}" for name in files
+                    if stateful_stack(f"{prefix}{name}", regenerable_dirs=regenerable)
+                    and is_real_file_under(root, f"{prefix}{name}"))
+
+
+def walk_stateful_files(
+    root: Path, skip_dirs: frozenset[str] = SKIP_DIRS, *, regenerable_dirs: Sequence[str] = (),
+) -> tuple[list[str], bool]:
+    """Non-Git fallback inventory of `audit_stateful_core`: the first `MAX_STATEFUL_SCAN_FILES` eligible regular files
+    by sorted path (filtered before the cap, so ineligible entries never consume it) and whether more exist."""
+    first = heapq.nsmallest(MAX_STATEFUL_SCAN_FILES + 1,
+                            _walk_stateful_eligible(Path(os.path.realpath(root)), skip_dirs, regenerable_dirs))
+    return first[:MAX_STATEFUL_SCAN_FILES], len(first) > MAX_STATEFUL_SCAN_FILES
+
+
+def audit_stateful_core(root: Path, hooks: Sequence[Any], manifest: Any, gate: Mapping[str, Any]) -> dict[str, Any]:
+    """Read-only `stateful_core` block of ``root``: list tracked + untracked non-ignored files (non-Git:
+    `walk_stateful_files`), keep the first
+    `MAX_STATEFUL_SCAN_FILES` eligible regular, non-symlink ones (sorted; symlinks, symlinked parents and
+    non-regular entries never count toward the cap), read at most `MAX_STATEFUL_READ_BYTES` of each (never following
+    a symlink; a per-file ``OSError`` skips it) and classify them."""
+    try:
+        regenerable = list(effective_stack_metadata(manifest)["regenerable_dirs"])
+    except ValueError:  # an invalid declaration is a manifest error the audit already reports
+        regenerable = []
+    files, listing_truncated = list_repo_files(root, SKIP_DIRS, regenerable_dirs=regenerable,
+                                               walk=walk_stateful_files)
+    real_root = Path(os.path.realpath(root))
+    regular = (p for p in sorted(files) if stateful_stack(p, regenerable_dirs=regenerable)
+               and is_real_file_under(real_root, p))
+    texts: dict[str, str] = {}
+    for rel in itertools.islice(regular, MAX_STATEFUL_SCAN_FILES):
+        try:
+            texts[rel] = read_confined_file(root, rel, MAX_STATEFUL_READ_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+    honored, unhonored = honored_formal_waivers(manifest, gate)
+    formal = [(str(h.get("name") or "").strip(), [c.strip() for c in h["covers"]]) for h in formal_spec_hooks(hooks)]
+    return stateful_core_report(
+        texts, formal_hooks=formal, waivers=honored, unhonored=unhonored, scanned=len(texts),
+        truncated=listing_truncated or next(regular, None) is not None, regenerable_dirs=regenerable,
+    )
 
 
 def canonical_runtime(manifest: Any) -> Any:

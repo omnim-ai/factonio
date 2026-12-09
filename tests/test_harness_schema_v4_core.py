@@ -155,6 +155,11 @@ class TestSchemaV4(unittest.TestCase):
                 self.assertTrue(errors[0].startswith("harness.json gap_waivers"), errors)
                 self.assertNotIn("why", errors[0].replace("whitespace", ""))
 
+    def test_gap_waiver_label(self) -> None:
+        self.assertEqual(hs.gap_waiver_label({"gap": "formal_spec"}), "formal_spec")
+        self.assertEqual(hs.gap_waiver_label({"gap": "formal_spec", "stack": None}), "formal_spec")
+        self.assertEqual(hs.gap_waiver_label({"gap": "mutation", "stack": "go", "paths": ["a"]}), "mutation@go")
+
     def test_reserved_hook_kinds_require_schema_v4(self) -> None:
         hooks = [{"name": "o", "kind": "o11y_check", "command": "true"},
                  {"name": "s", "kind": "static_check", "command": "true"},
