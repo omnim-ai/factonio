@@ -377,8 +377,13 @@ def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any
     prior = load_json(harness_json)
     # `version_key_errors` is silent on an unsupported version, so carrying its versioned keys needs a supported one.
     versioned = (V3_ONLY_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS).intersection(prior)
+    # Carried v4 fields can restore Stack Packs from the prior `stack`, so an explicit malformed one (even `null`)
+    # fails closed instead of reading as omitted.
+    bad_stack = (V4_ONLY_MANIFEST_KEYS.intersection(prior) and "stack" in prior
+                 and not is_str_list(prior["stack"]))
     errors = (setup_command_errors(prior) + version_key_errors(prior)
-              + (schema_version_errors(prior.get("schema_version")) if versioned else []))
+              + (schema_version_errors(prior.get("schema_version")) if versioned else [])
+              + (["harness.json `stack` must be a list of strings"] if bad_stack else []))
     if errors:
         raise ValueError(f"Refusing to regenerate over invalid setup fields: {'; '.join(errors)}")
     carried = {key: prior[key] for key in ("setup_timeout", *sorted(V3_ONLY_MANIFEST_KEYS), *sorted(V4_ONLY_MANIFEST_KEYS))
