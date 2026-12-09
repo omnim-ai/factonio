@@ -964,6 +964,26 @@ class TestReportAndFormalPorts(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 ReportFinding(*args)
 
+    def test_report_summary_line_coverage_is_a_trailing_optional_read_only_mapping(self):
+        import dataclasses
+        import operator
+
+        from factonio.foundation.ports import FileLineCoverage, ReportSummary
+
+        self.assertEqual([f.name for f in dataclasses.fields(ReportSummary)],
+                         ["parser", "metrics", "findings", "finding_count", "line_coverage"])
+        self.assertIsNone(ReportSummary("sarif", {}, (), 0).line_coverage)
+        lines = FileLineCoverage(frozenset({1, 3}), frozenset({2}))
+        summary = ReportSummary("lcov", {"line_coverage": 50.0}, (), 0, {"src/a.py": lines})
+        self.assertEqual(summary.line_coverage, {"src/a.py": lines})
+        self.assertEqual(summary, ReportSummary("lcov", {"line_coverage": 50.0}, (), 0, {"src/a.py": lines}))
+        self.assertNotEqual(summary, ReportSummary("lcov", {"line_coverage": 50.0}, (), 0, {"src/b.py": lines}))
+        self.assertEqual(hash(summary), hash(ReportSummary("lcov", {}, (), 0)))
+        with self.assertRaises(TypeError):
+            operator.setitem(summary.line_coverage, "x", lines)
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            FileLineCoverage(frozenset({2}), frozenset({2}))
+
     def test_report_config_is_canonical_and_immutable(self):
         from factonio.foundation.ports import ReportConfig
 

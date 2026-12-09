@@ -66,6 +66,8 @@ A schema-v3 hook may declare `report` when its command already writes a machine-
 | `mutation_v2` (Stryker schema `2`) | `mutation` | `.json` | `min_mutation_score: 80`, `max_pending_count: 0` |
 | `code_health` (`code_health_check.py --json`) | `code_health` | `.json` | `max_violation_count: 0`, `max_error_count: 0` (`max_dry_failed` unbounded; `dry` optional) |
 | `junit` (JUnit XML; no DOCTYPE / entities) | `property_test`, `custom` | `.xml` | `max_failures: 0`, `max_errors: 0`, `min_tests: 1` |
+| `lcov` (LCOV tracefile) | `code_health`, `property_test`, `custom` | `.info` / `.lcov` | `min_line_coverage` unbounded |
+| `coverage_py` (`coverage json`, format 2 / 3) | `code_health`, `property_test`, `custom` | `.json` | `min_line_coverage` unbounded |
 
 - `thresholds` keys are the parser's `max_<metric>` / `min_<metric>`; an explicit `null` unbounds one, and a bounded metric that is `null` fails closed. Unknown keys, negative / non-finite / boolean values, a score above 100 and a parser on the wrong hook kind are schema errors.
 - `path` is a Repository-relative file (no absolute path, `..`, globs, whitespace or Information Barrier directories; never under `.git/` or `.factonio/`) unique across hooks, with the parser's suffix.

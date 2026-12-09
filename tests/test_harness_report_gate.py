@@ -254,6 +254,31 @@ class TestReportHookGate(unittest.TestCase):
             self.assertEqual((res["ok"], res["results"][0]["report"]["error_code"]), (False, "invalid"))
             self.assertFalse((repo / rel).exists())
 
+    def test_coverage_reports_gate_min_line_coverage_and_a_truncated_lcov_fails_closed(self):
+        lcov = "TN:\nSF:src/a.py\nDA:1,1\nDA:2,1\nDA:3,1\nDA:4,0\nLF:4\nLH:4\nend_of_record\n"
+        cov = json.dumps({"meta": {"format": 3}, "files": {"src/a.py": {"executed_lines": [1, 2, 3],
+                                                                          "missing_lines": [4]}},
+                          "totals": {"percent_covered": 100}})
+        with isolated_hermes_home() as home:
+            repo = _v3_repo(home)
+            for parser, rel, text in (("lcov", "out/c.info", lcov), ("coverage_py", "out/c.json", cov)):
+                cases = (({}, True, None, []), ({"min_line_coverage": 75}, True, None, []),
+                         ({"min_line_coverage": 80}, False, None, ["line_coverage 75 is below min_line_coverage 80"]))
+                for thresholds, ok, code, violations in cases:
+                    with self.subTest(parser=parser, thresholds=thresholds):
+                        hook = {"name": "cov", "kind": "code_health", "command": _write_hook(rel, text),
+                                "report": {"parser": parser, "path": rel, "thresholds": thresholds}}
+                        report = self._run(repo, hook)["results"][0]["report"]
+                        self.assertEqual((report["ok"], report["error_code"], report["violations"]),
+                                         (ok, code, violations))
+                        self.assertEqual(report["metrics"]["line_coverage"], 75.0)
+                        self.assertNotIn("src/a.py", json.dumps(report))  # per-file line sets stay off the wire
+            truncated = {"name": "cov", "kind": "custom", "command": _write_hook("out/c.lcov", lcov[:-15]),
+                         "report": {"parser": "lcov", "path": "out/c.lcov"}}
+            res = self._run(repo, truncated)
+            self.assertEqual((res["ok"], res["results"][0]["report"]["error_code"]), (False, "invalid"))
+            self.assertFalse((repo / "out/c.lcov").exists())
+
     def test_mechanical_verification_receipt_records_no_report_blob(self):
         from factonio.harness.mechanical_checks import hook_evidence, optional_hook_evidence
 
@@ -375,6 +400,23 @@ class TestEvaluateReport(unittest.TestCase):
                 res = evaluate_report(config(thresholds=thresholds), summary)
                 self.assertEqual((res["ok"], sorted(res["violations"])), (not want, sorted(want)))
 
+    def test_min_line_coverage_gates_recomputed_coverage_and_fails_closed_when_undefined(self):
+        from factonio.foundation.registries import REPORT_PARSER_REGISTRY, validate_report_config
+        from factonio.harness.reports import evaluate_report
+
+        lcov = REPORT_PARSER_REGISTRY.get("lcov")
+        half = lcov.parse(b"SF:a\nDA:1,1\nDA:2,0\nLF:2\nLH:2\nend_of_record\n")
+        empty = lcov.parse(b"SF:a\nend_of_record\n")
+        cases = ((None, half, []), (50, half, []), (50.5, half, ["line_coverage 50 is below min_line_coverage 50.5"]),
+                 (None, empty, []), (0, empty, ["line_coverage is undefined (null) but min_line_coverage is 0"]))
+        for bound, summary, want in cases:
+            with self.subTest(bound=bound, summary=dict(summary.metrics)):
+                config = validate_report_config({"parser": "lcov", "path": "c.info", "thresholds": {
+                    "min_line_coverage": bound}}, hook_kind="property_test")
+                res = evaluate_report(config, summary)
+                self.assertEqual((res["ok"], res["violations"]), (not want, want))
+                self.assertEqual(res["thresholds"], {"min_line_coverage": None if bound is None else float(bound)})
+
     def test_findings_are_rescrubbed_single_lined_capped_and_counted(self):
         from factonio.harness.reports import MAX_REPORT_TEXT, evaluate_report, report_text
         from factonio.foundation.ports import ReportFinding
@@ -418,6 +460,8 @@ SARIF = {"parser": "sarif", "path": "out/lint.sarif"}
 MUTATION = {"parser": "mutation_v2", "path": "out/mutation.json"}
 HEALTH = {"parser": "code_health", "path": "out/health.json"}
 JUNIT = {"parser": "junit", "path": "out/junit.xml"}
+LCOV = {"parser": "lcov", "path": "out/cov.info"}
+COVERAGE_PY = {"parser": "coverage_py", "path": "out/cov.json"}
 
 
 def _rh(report: Any = None, *, name: str = "lint", kind: str = "static_check", **extra: Any) -> dict[str, Any]:
@@ -480,6 +524,22 @@ class TestReportGateLoosening(unittest.TestCase):
             (_rh({**JUNIT, "thresholds": {"min_tests": 50}}, **props), _rh({**JUNIT, "thresholds": {"min_tests": None}},
                                                                           **props),
              ["unbounds its committed report threshold `min_tests` (was 50)"]),
+            (_rh(LCOV, **health), _rh(**health), ["removes its committed `report`"]),
+            (_rh(LCOV, **health), _rh({**LCOV, "path": "out/cov.lcov"}, **health),
+             ["changes its committed report `path` from 'out/cov.info' to 'out/cov.lcov'"]),
+            (_rh(COVERAGE_PY, **health), _rh({**HEALTH, "path": "out/cov.json"}, **health),
+             ["changes its committed report `parser` from 'coverage_py' to 'code_health'"]),
+            (_rh({**LCOV, "thresholds": {"min_line_coverage": 90}}, **props),
+             _rh({**LCOV, "thresholds": {"min_line_coverage": 89.9}}, **props),
+             ["loosens its committed report threshold `min_line_coverage` from 90 to 89.9"]),
+            (_rh({**COVERAGE_PY, "thresholds": {"min_line_coverage": 80}}, **health), _rh(COVERAGE_PY, **health),
+             ["unbounds its committed report threshold `min_line_coverage` (was 80)"]),
+            (_rh({**COVERAGE_PY, "thresholds": {"min_line_coverage": 80}}, kind="custom"),
+             _rh({**COVERAGE_PY, "thresholds": {"min_line_coverage": None}}, kind="custom"),
+             ["unbounds its committed report threshold `min_line_coverage` (was 80)"]),
+            (_rh({**LCOV, "thresholds": {"min_line_coverage": 80}}, **health),
+             _rh({**LCOV, "thresholds": {"min_line_coverage": 101}}, **health),
+             ["replaces its committed `report` with an invalid one"]),
             (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_bogus": 0}}),
              ["replaces its committed `report` with an invalid one"]),
             (_rh(SARIF), _rh(SARIF, kind="mutation"), ["replaces its committed `report` with an invalid one"]),
@@ -510,6 +570,10 @@ class TestReportGateLoosening(unittest.TestCase):
             (_rh(JUNIT, **props), _rh({**JUNIT, "thresholds": {"max_failures": 0.0, "min_tests": 25}}, **props)),
             (_rh({**JUNIT, "thresholds": {"max_errors": 3, "min_tests": None}}, **props),
              _rh({**JUNIT, "thresholds": {"max_errors": 1, "min_tests": 0}}, **props)),
+            (_rh(**health), _rh(LCOV, **health)), (_rh(COVERAGE_PY, **props), _rh(COVERAGE_PY, **props)),
+            (_rh(LCOV, **health), _rh({**LCOV, "thresholds": {"min_line_coverage": 70}}, **health)),
+            (_rh({**COVERAGE_PY, "thresholds": {"min_line_coverage": 70}}, **props),
+             _rh({**COVERAGE_PY, "thresholds": {"min_line_coverage": 100}}, **props)),
             (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_error_count": 0, "max_warning_count": 4}})),
             (_rh({**SARIF, "thresholds": {"max_warning_count": 4}}), _rh({**SARIF, "thresholds": {
                 "max_warning_count": 1}})),

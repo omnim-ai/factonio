@@ -92,7 +92,7 @@ REPORT_CONFIG_KEYS: tuple[str, ...] = ("parser", "path", "thresholds")
 DEFAULT_FORMAL_BACKEND = "quint"
 _REPORT_SUFFIX_RE = re.compile(r"(?:\.[a-z0-9]+){1,3}")
 # Metrics on a 0..100 scale: a bound above 100 can never fail (min) or never pass (max), so it is a typo.
-_PERCENT_METRIC_RE = re.compile(r"score|percent")
+_PERCENT_METRIC_RE = re.compile(r"score|percent|(?:^|_)line_coverage$")
 
 _HOOK_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _CAPABILITY_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")

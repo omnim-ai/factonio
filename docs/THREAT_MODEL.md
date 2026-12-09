@@ -24,7 +24,7 @@ This document names what Factonio protects, where trust changes hands, which inp
 
 - **Target Repository `.factonio/` Harnesses:** hook commands, globs, baselines and formal model paths authored by anyone who can land a commit.
 - **Change diffs & review threads:** code, commit messages, PR / MR text and review comments (including review bots) that may embed prompt injection.
-- **Hook report files:** SARIF, mutation, code-health and JUnit XML reports (built-in parsers `sarif`, `mutation_v2`, `code_health` and `junit`) written by a Harness hook command and parsed on the host; `junit` rejects any DOCTYPE, entity declaration, external or undefined entity reference, so no entity is ever expanded or fetched (no XXE or billion laughs).
+- **Hook report files:** SARIF, mutation, code-health, JUnit XML and line-coverage reports (built-in parsers `sarif`, `mutation_v2`, `code_health`, `junit`, `lcov` and `coverage_py`) written by a Harness hook command and parsed on the host; `junit` rejects any DOCTYPE, entity declaration, external or undefined entity reference, so no entity is ever expanded or fetched (no XXE or billion laughs); `lcov` reads strict NUL-free UTF-8 line by line and `coverage_py` strict finite JSON, never resolving a report's file paths.
 - **Forge issues:** GitHub or GitLab issue titles, bodies and labels triaged into new **Workstreams**.
 - **Kanban & Decision Trail SQLite rows:** Card bodies, comments and metadata written by workers that may echo untrusted text.
 - **Registration input:** Repository specs, URLs, `--host` values and nested GitLab paths passed to `hermes factonio add` / `factonio_add_repo`.
