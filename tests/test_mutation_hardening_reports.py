@@ -1,18 +1,23 @@
-"""Mutation-hardening tests for the pure Report Parsers under `adapters/reports/` (`junit`, `lcov`, `coverage_py`)
-and the line-coverage port seam they share (`ports.FileLineCoverage`, `ReportSummary.line_coverage`,
-`registries._PERCENT_METRIC_RE`).
+"""Mutation-hardening tests for the pure Report Parsers under `adapters/reports/` (`junit`, `lcov`, `coverage_py`),
+the line-coverage port seam they share (`ports.FileLineCoverage`, `ReportSummary.line_coverage`,
+`registries._PERCENT_METRIC_RE`) and the report gate's changed-line coverage (`harness/reports.py`).
 
-Kept pure and fast: `tools/mutation_check.py` reruns this module once per mutant. Each case pins one boundary or
+Kept fast: `tools/mutation_check.py` reruns this module once per mutant (the gate cases share one temp git repo). Each case pins one boundary or
 operator a mutant would flip; behavior-level coverage lives in `test_report_parser_contracts.py`.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
@@ -22,8 +27,10 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.adapters.reports.coverage_py import CoveragePyReportParser
 from factonio.adapters.reports.junit import JunitReportParser
 from factonio.adapters.reports.lcov import LcovReportParser
+from factonio.foundation.git_cli import use_runner
 from factonio.foundation.ports import FileLineCoverage, ReportFinding, ReportParseError, ReportSummary
-from factonio.foundation.registries import _PERCENT_METRIC_RE
+from factonio.foundation.registries import _PERCENT_METRIC_RE, validate_report_config
+from factonio.harness import reports as hr
 
 PARSER = JunitReportParser()
 LCOV, COVERAGE_PY = LcovReportParser(), CoveragePyReportParser()
@@ -159,7 +166,8 @@ class TestLcovMutationHardening(unittest.TestCase):
                        "SF:a.py\nTN:\nDA:2,4,ck\nDA:3,0\nDA:1,0\nend_of_record\r\nSF:b.py\nend_of_record")
         self.assertEqual(lines(summary), {"a.py": ({1, 2}, {3}), "b.py": (set(), set())})
         self.assertEqual(dict(summary.metrics), {"file_count": 2, "line_count": 3, "covered_line_count": 2,
-                                                 "line_coverage": 100.0 * 2 / 3})
+                                                 "line_coverage": 100.0 * 2 / 3, "changed_line_coverage": None,
+                                                 "changed_coverable_line_count": None, "changed_covered_line_count": None})
         self.assertEqual((summary.findings, summary.finding_count), ((), 0))
         self.assertIsNone(lcov("SF:a\nend_of_record\n").metrics["line_coverage"])
         self.assertEqual(lcov("SF:a\nDA:1,0\nend_of_record\n").metrics["line_coverage"], 0.0)
@@ -208,7 +216,8 @@ class TestCoveragePyMutationHardening(unittest.TestCase):
                                                                                 "missing_lines": []}}, fmt=2)
         self.assertEqual(lines(summary), {"m.py": ({1, 2, 5}, {4}), "n.py": (set(), set())})
         self.assertEqual(dict(summary.metrics), {"file_count": 2, "line_count": 4, "covered_line_count": 3,
-                                                 "line_coverage": 75.0})
+                                                 "line_coverage": 75.0, "changed_line_coverage": None,
+                                                 "changed_coverable_line_count": None, "changed_covered_line_count": None})
 
     def test_fails_closed(self) -> None:
         ok = {"executed_lines": [1], "missing_lines": [2]}
@@ -225,6 +234,175 @@ class TestCoveragePyMutationHardening(unittest.TestCase):
         for doc in (b'{"files": {"a": {"executed_lines": [], "missing_lines": []}}}', b'{"meta": [], "files": {}}'):
             with self.subTest(doc=doc), self.assertRaisesRegex(ReportParseError, "meta"):
                 COVERAGE_PY.parse(doc)
+
+
+
+def cov(covered: set[int], missed: set[int]) -> FileLineCoverage:
+    return FileLineCoverage(frozenset(covered), frozenset(missed))
+
+
+class TestChangedLineCoreHardening(unittest.TestCase):
+    def test_report_rel_path(self) -> None:
+        roots = ("/r/", "/x")
+        cases: tuple[tuple[str, Optional[str]], ...] = (
+            ("a.py", "a.py"), ("./a.py", "a.py"), ("a//./b.py", "a/b.py"), ("a\\b.py", "a/b.py"), ("/r/a.py", "a.py"),
+            ("/x/s/a.py", "s/a.py"), ("\\x\\a.py", "a.py"), ("src/.git/x", "src/.git/x"), (".github/w", ".github/w"),
+            ("/r", None), ("/rr/a.py", None), ("/y/a.py", None), ("", None), ("a\0", None), ("..", None),
+            ("a/../b", None), (".git/c", None), (".factonio/c", None), ("./.git/c", None), (".", None), ("/", None))
+        for path, want in cases:
+            with self.subTest(path=path):
+                self.assertEqual(hr.report_rel_path(path, roots), want)
+        self.assertEqual(hr.report_rel_path("/a.py", ("/",)), "a.py")
+        self.assertEqual(hr.report_rel_path("/x/a.py", ("\\x",)), "a.py")
+
+    def test_hunk_added_lines(self) -> None:
+        diff = ("diff --git a/f b/f\n@@ -1,2 +3,2 @@ def f():\n-x\n+y\n@@ -9 +10 @@\n@@ -5,3 +12,0 @@\n"
+                "+@@ -1 +99 @@\n @@ -1 +98 @@\n@@ -0,0 +20,1 @@\n@@ -1 +30,11 @@")
+        self.assertEqual(hr.hunk_added_lines(diff), frozenset({3, 4, 10, 20, *range(30, 41)}))
+        self.assertEqual(hr.hunk_added_lines(""), frozenset())
+
+    def test_apply_changed_line_coverage(self) -> None:
+        base = ReportSummary("lcov", {"line_coverage": 50.0}, (ReportFinding("r", "error", "m"),), 3, {
+            "/r/a.py": cov({1}, {2, 3}), "./a.py": cov({2}, {4}), "b.py": cov({1}, {5, 6}), "c.py": cov({1}, {2}),
+            "/y/d.py": cov(set(), {1})})
+        out = hr.apply_changed_line_coverage(base, {"a.py": frozenset({1, 2, 3, 9}), "b.py": None, "d.py": None},
+                                             ("/r",))
+        self.assertEqual(dict(out.metrics), {"line_coverage": 50.0, "changed_coverable_line_count": 6,
+                                             "changed_covered_line_count": 3, "changed_line_coverage": 50.0})
+        self.assertEqual(out.findings, (ReportFinding("r", "error", "m"),
+                                        *(ReportFinding("uncovered_changed_line", "warning",
+                                                        "changed line is not covered", p, n)
+                                          for p, n in (("a.py", 3), ("b.py", 5), ("b.py", 6)))))
+        self.assertEqual((out.parser, out.finding_count, out.line_coverage), ("lcov", 6, base.line_coverage))
+        none = hr.apply_changed_line_coverage(base, {"c.py": frozenset({3}), "z.py": None}, ("/r",))
+        self.assertEqual({k: none.metrics[k] for k in ("changed_line_coverage", "changed_coverable_line_count",
+                                                       "changed_covered_line_count")}, {
+            "changed_line_coverage": 100.0, "changed_coverable_line_count": 0, "changed_covered_line_count": 0})
+        self.assertEqual(hr.mapped_report_paths(base, ("/r",)), frozenset({"a.py", "b.py", "c.py"}))
+        for bad in (ReportSummary("lcov", {}, (), 0), ReportSummary("lcov", {}, (), 0, {"/y/a": cov({1}, set())})):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ReportParseError, "line data|maps"):
+                hr.apply_changed_line_coverage(bad, {}, ("/r",))
+
+    def test_findings_are_sorted_and_capped_with_the_true_count(self) -> None:
+        summary = ReportSummary("lcov", {}, (), 0, {"b": cov(set(), set(range(1, 16))), "a": cov({1}, set(range(2, 16)))})
+        out = hr.apply_changed_line_coverage(summary, {"a": None, "b": None}, ())
+        self.assertEqual([(f.path, f.line) for f in out.findings],
+                         [*(("a", n) for n in range(2, 16)), *(("b", n) for n in range(1, 7))])
+        self.assertEqual((out.finding_count, out.metrics["changed_covered_line_count"]), (29, 1))
+        self.assertEqual(out.metrics["changed_line_coverage"], 100.0 / 30)
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", *args],
+                          cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class TestChangedLineShellHardening(unittest.TestCase):
+    """`changed_lines` / `gate_report` against one shared temp git repo (base commit + committed, staged, worktree
+    and untracked changes)."""
+
+    tmp: Any
+    repo: Path
+    base: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory(prefix="factonio-mh-reports-")
+        cls.repo = repo = Path(cls.tmp.name) / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        for rel, text in (("a.py", "1\n2\n3\n"), ("b c.py", "1\n"), ("README.md", "x\n"), ("gone.py", "1\n")):
+            (repo / rel).write_text(text, encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "base")
+        cls.base = _git(repo, "rev-parse", "HEAD")
+        (repo / "a.py").write_text("1\nTWO\n3\n4\n", encoding="utf-8")
+        _git(repo, "commit", "-qam", "head")
+        (repo / "b c.py").write_text("1\n2\n", encoding="utf-8")
+        (repo / "README.md").write_text("y\n", encoding="utf-8")
+        (repo / "gone.py").unlink()
+        (repo / "new.py").write_text("n\n", encoding="utf-8")
+        (repo / ".gitignore").write_text("ignored.py\nout/\n", encoding="utf-8")
+        (repo / "ignored.py").write_text("i\n", encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def test_changed_lines(self) -> None:
+        paths = {"a.py", "b c.py", "gone.py", "zz.py"}
+        want = {"a.py": frozenset({2, 4}), "b c.py": frozenset({2}), "new.py": None, ".gitignore": None}
+        with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent", "GIT_WORK_TREE": "/nonexistent"}):
+            self.assertEqual(hr.changed_lines(self.repo, self.base, paths), want)
+        self.assertEqual(hr.changed_lines(self.repo, None, paths), {
+            "b c.py": frozenset({2}), "new.py": None, ".gitignore": None})
+        self.assertEqual(hr.changed_lines(self.repo, "HEAD", ()), {"new.py": None, ".gitignore": None})
+        for bad, why in (("no-such-ref", "merge-base failed \\(exit [1-9][0-9]*\\): .*no-such-ref"),
+                         ("-p", "must not start with")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, why):
+                hr.changed_lines(self.repo, bad, paths)
+
+    def _gate(self, text: Optional[str], thresholds: dict[str, Any], base: Optional[str] = None,
+              timed_out: bool = False) -> dict[str, Any]:
+        out = self.repo / "out"
+        out.mkdir(exist_ok=True)
+        if text is not None:
+            (out / "c.info").write_text(text, encoding="utf-8")
+        config = validate_report_config({"parser": "lcov", "path": "out/c.info", "thresholds": thresholds},
+                                        hook_kind="custom")
+        try:
+            return hr.gate_report(self.repo, config, timed_out=timed_out, base_ref=base)
+        finally:
+            self.assertFalse(os.path.lexists(out / "c.info"))
+
+    def test_gate_report_fills_changed_metrics_only_when_bounded(self) -> None:
+        text = f"SF:a.py\nDA:1,0\nDA:2,1\nDA:4,0\nend_of_record\nSF:{self.repo}/new.py\nDA:1,1\nend_of_record\n"
+        res = self._gate(text, {"min_changed_line_coverage": 60}, self.base)
+        self.assertEqual((res["ok"], res["error_code"], res["errors"]), (True, None, []))
+        self.assertEqual({k: res["metrics"][k] for k in ("changed_line_coverage", "changed_coverable_line_count",
+                                                         "changed_covered_line_count")}, {
+            "changed_line_coverage": 100.0 * 2 / 3, "changed_coverable_line_count": 3, "changed_covered_line_count": 2})
+        self.assertEqual((res["finding_count"], res["findings"]), (1, [{
+            "rule": "uncovered_changed_line", "level": "warning", "message": "changed line is not covered",
+            "path": "a.py", "line": 4}]))
+        failing = self._gate(text, {"min_changed_line_coverage": 70}, self.base)
+        self.assertEqual((failing["ok"], failing["violations"]), (False, [
+            f"changed_line_coverage {100.0 * 2 / 3:.15g} is below min_changed_line_coverage 70"]))
+        head = self._gate(text, {"min_changed_line_coverage": 100})  # base None: diff vs HEAD
+        self.assertEqual((head["ok"], head["metrics"]["changed_coverable_line_count"]), (True, 1))
+        unbounded = self._gate(text, {}, "no-such-ref")
+        self.assertEqual((unbounded["ok"], unbounded["metrics"]["changed_line_coverage"]), (True, None))
+
+    def test_gate_report_failures(self) -> None:
+        bound = {"min_changed_line_coverage": 0}
+        good = "SF:a.py\nDA:1,1\nend_of_record\n"
+        cases: tuple[tuple[Optional[str], Optional[str], bool, str, str], ...] = (
+            (good, "no-such-ref", False, "diff_unavailable", "changed lines since no-such-ref: git merge-base"),
+            (good, "-x", False, "diff_unavailable", "since -x"),
+            ("SF:/elsewhere/a.py\nDA:1,1\nend_of_record\n", None, False, "invalid", "cannot gate changed lines"),
+            ("SF:a.py\nDA:1,1\n", None, False, "invalid", "not a valid lcov report"),
+            (None, None, False, "missing", "did not write"),
+            (good, None, True, "not_run", "timed out"))
+        for text, base, timed_out, code, why in cases:
+            with self.subTest(code=code, base=base):
+                res = self._gate(text, bound, base, timed_out)
+                self.assertEqual((res["ok"], res["error_code"], res["metrics"]), (False, code, {}))
+                self.assertIn(why, res["errors"][0])
+        self.assertEqual(hr.REPORT_ERROR_CODES[-1], "diff_unavailable")
+
+    def test_gate_report_byte_cap_symlinks_and_git_spawn_failures(self) -> None:
+        cap = LCOV.max_bytes
+        self.assertEqual(self._gate(" " * (cap + 1), {})["error_code"], "too_large")
+        self.assertEqual(self._gate(" " * cap, {})["error_code"], "invalid")
+        (self.repo / "out").mkdir(exist_ok=True)
+        os.symlink(self.repo / "a.py", self.repo / "out" / "c.info")
+        self.assertEqual(self._gate(None, {})["error_code"], "unreadable")
+
+        def timeout(argv: list[str], **_: Any) -> Any:
+            raise subprocess.TimeoutExpired(argv, 60)
+
+        with use_runner(timeout), self.assertRaisesRegex(RuntimeError, "merge-base failed \\(exit 128\\)"):
+            hr.changed_lines(self.repo, None, ())
 
 
 if __name__ == "__main__":

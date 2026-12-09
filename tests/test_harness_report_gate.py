@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from typing import Any
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _make_repo, _write, start_approval_stub
+from tests._harness_fixtures import _commit_all, _make_repo, _write, harness_cli, start_approval_stub
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -298,6 +299,139 @@ class TestReportHookGate(unittest.TestCase):
                              [["duration_s", "kind", "name", "ok", "timeout_s"]])
 
 
+def _lcov(*records: tuple[str, dict[int, int]]) -> str:
+    return "".join(f"SF:{path}\n" + "".join(f"DA:{n},{hits}\n" for n, hits in lines.items()) + "end_of_record\n"
+                   for path, lines in records)
+
+
+class TestChangedLineCoverageGate(unittest.TestCase):
+    """A bounded ``min_changed_line_coverage`` gates the report's lines changed since ``merge-base(base, HEAD)``."""
+
+    def _repo(self, home: Path, *, harness: bool = True) -> tuple[Path, str]:
+        repo = _v3_repo(home) if harness else _make_repo(home)
+        _write(repo, "src/a.py", "a = 1\nb = 2\nc = 3\nd = 4\n")
+        _write(repo, "README.md", "# svc\n")
+        return repo, _commit_all(repo, "base")
+
+    def _report(self, repo: Path, text: str, base: str | None, bound: float | None = 80,
+                parser: str = "lcov") -> dict[str, Any]:
+        from factonio.harness import run_harness_hooks
+
+        rel = "out/c.info" if parser == "lcov" else "out/c.json"
+        hook = {"name": "cov", "kind": "custom", "command": _write_hook(rel, text),
+                "report": {"parser": parser, "path": rel, "thresholds": {"min_changed_line_coverage": bound}}}
+        report: dict[str, Any] = run_harness_hooks(repo, hooks=[hook], base_ref=base)["results"][0]["report"]
+        self.assertFalse(os.path.lexists(repo / rel))
+        return report
+
+    @staticmethod
+    def _changed(report: dict[str, Any]) -> tuple[Any, ...]:
+        m = report["metrics"]
+        return m["changed_line_coverage"], m["changed_coverable_line_count"], m["changed_covered_line_count"]
+
+    def test_covered_uncovered_docs_only_and_untracked_changes(self):
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home)
+            _write(repo, "src/a.py", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n")
+            _commit_all(repo, "head commit")  # committed and uncommitted changes since the merge-base both count
+            _write(repo, "src/a.py", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\n")
+            unchanged_miss = {1: 1, 2: 0, 3: 1, 4: 1}
+            covered = self._report(repo, _lcov(("src/a.py", {**unchanged_miss, 5: 1, 6: 2, 7: 1})), base)
+            self.assertEqual((covered["ok"], covered["error_code"], self._changed(covered)), (True, None, (100.0, 3, 3)))
+            self.assertEqual(covered["metrics"]["line_coverage"], 100.0 * 6 / 7)
+            uncovered = self._report(repo, _lcov(("src/a.py", {**unchanged_miss, 5: 1, 6: 0, 7: 0})), base)
+            self.assertEqual((uncovered["ok"], self._changed(uncovered)), (False, (100.0 / 3, 3, 1)))
+            self.assertEqual(uncovered["violations"],
+                             [f"changed_line_coverage {100.0 / 3:.15g} is below min_changed_line_coverage 80"])
+            self.assertEqual([(f["rule"], f["level"], f["path"], f["line"]) for f in uncovered["findings"]],
+                             [("uncovered_changed_line", "warning", "src/a.py", 6),
+                              ("uncovered_changed_line", "warning", "src/a.py", 7)])
+            self.assertEqual(uncovered["finding_count"], 2)
+            absolute = self._report(repo, _lcov((f"{os.path.realpath(repo)}/src/a.py", {5: 1, 6: 1, 7: 1})), base)
+            self.assertEqual((absolute["ok"], self._changed(absolute)), (True, (100.0, 3, 3)))
+            _commit_all(repo, "more")
+            self.assertEqual(self._changed(self._report(repo, _lcov(("src/a.py", {6: 0, 7: 1})), "HEAD")),
+                             (100.0, 0, 0))  # no base: diff vs HEAD (nothing uncommitted)
+            docs = self._report(repo, _lcov(("src/a.py", {1: 0, 2: 0})), base=None)
+            self.assertEqual((docs["ok"], self._changed(docs)), (True, (100.0, 0, 0)))
+            _write(repo, "README.md", "# svc\n\nmore docs\n")
+            docs = self._report(repo, json.dumps({"meta": {"format": 3}, "files": {"src/a.py": {
+                "executed_lines": [], "missing_lines": [1, 2, 3]}}}), base=None, parser="coverage_py")
+            self.assertEqual((docs["ok"], self._changed(docs), docs["findings"]), (True, (100.0, 0, 0), []))
+            _write(repo, "src/new.py", "x = 1\ny = 2\nz = 3\n")
+            new = self._report(repo, _lcov(("src/new.py", {1: 1, 3: 0}), ("src/a.py", {1: 0})), base=None)
+            self.assertEqual((new["ok"], self._changed(new)), (False, (50.0, 2, 1)))
+            self.assertEqual([(f["path"], f["line"]) for f in new["findings"]], [("src/new.py", 3)])
+
+    def test_repo_diff_settings_cannot_change_the_gated_source_lines(self):
+        from factonio.harness.reports import changed_lines
+
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home)
+            _write(repo, "src/a.py", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
+            base = _commit_all(repo, "five lines")
+            _write(repo, "src/a.py", "a = 10\nb = 2\nc = 3\nd = 4\ne = 50\n")
+            _write(repo, ".gitattributes", "src/a.py diff=reviewprobe\n")
+            for key, value in (("diff.interHunkContext", "10"), ("diff.reviewprobe.textconv", "wc -l")):
+                subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+            self.assertEqual(changed_lines(repo, base, {"src/a.py"})["src/a.py"], frozenset({1, 5}))
+            unchanged_miss = {2: 0, 3: 0, 4: 0}
+            covered = self._report(repo, _lcov(("src/a.py", {1: 1, **unchanged_miss, 5: 1})), base)
+            self.assertEqual((covered["ok"], self._changed(covered)), (True, (100.0, 2, 2)))
+            half = self._report(repo, _lcov(("src/a.py", {1: 1, **unchanged_miss, 5: 0})), base)
+            self.assertEqual((half["ok"], self._changed(half)), (False, (50.0, 2, 1)))
+
+    def test_committed_binary_diff_attribute_cannot_vacuously_pass_changed_lines(self):
+        from factonio.harness.reports import changed_lines
+
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home)
+            _write(repo, "source.py", "value = 1\n")
+            _write(repo, ".gitattributes", "source.py -diff\n")
+            base = _commit_all(repo, "binary-attributed source")
+            _write(repo, "source.py", "value = 2\n")
+            self.assertEqual(changed_lines(repo, base, {"source.py"})["source.py"], frozenset({1}))
+            uncovered = self._report(repo, _lcov(("source.py", {1: 0})), base, bound=100)
+            self.assertEqual((uncovered["ok"], self._changed(uncovered)), (False, (0.0, 1, 0)))
+
+    def test_bad_base_is_diff_unavailable_and_unmappable_or_corrupt_reports_are_invalid(self):
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home)
+            good = _lcov(("src/a.py", {1: 1}))
+            bad_base = self._report(repo, good, "no-such-ref")
+            self.assertEqual((bad_base["ok"], bad_base["error_code"], bad_base["metrics"]),
+                             (False, "diff_unavailable", {}))
+            self.assertIn("no-such-ref", bad_base["errors"][0])
+            unbounded = self._report(repo, good, "no-such-ref", bound=None)  # no bound: no diff is ever computed
+            self.assertEqual((unbounded["ok"], self._changed(unbounded)), (True, (None, None, None)))
+            for text in (_lcov(("/elsewhere/src/a.py", {1: 1}), ("../a.py", {1: 1}), (".git/x", {1: 1})),
+                         good[:-4]):
+                with self.subTest(text=text):
+                    report = self._report(repo, text, None)
+                    self.assertEqual((report["ok"], report["error_code"]), (False, "invalid"))
+
+    def test_check_run_hooks_base_gates_changed_lines_from_the_cli(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home, harness=False)
+            hook = {"name": "cov", "kind": "custom", "command": "mkdir -p out && cp cov.fixture out/c.info",
+                    "report": {"parser": "lcov", "path": "out/c.info",
+                               "thresholds": {"min_changed_line_coverage": 75}}}
+            self.assertTrue(bootstrap_verify_harness(str(repo), hooks=[hook])["ok"])
+            base = _commit_all(repo, "coverage harness")
+            _write(repo, "src/a.py", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n")
+            run = harness_cli()
+            for hits, code, pct in (({5: 1, 6: 1}, 0, 100.0), ({5: 1, 6: 0}, 1, 50.0)):
+                with self.subTest(hits=hits):
+                    _write(repo, "cov.fixture", _lcov(("src/a.py", {1: 0, **hits})))
+                    rc, out, _ = run("harness", "check", str(repo), "--run-hooks", "--base", base, "--json")
+                    res = json.loads(out)
+                    self.assertEqual(rc, code, out)
+                    report = res["hook_results"]["results"][0]["report"]
+                    self.assertEqual(report["metrics"]["changed_line_coverage"], pct)
+
+
 class TestEvaluateReport(unittest.TestCase):
     """Pure `reports.evaluate_report` / `report_text` and the report reasons `summarize_hook_results` names."""
 
@@ -415,7 +549,8 @@ class TestEvaluateReport(unittest.TestCase):
                     "min_line_coverage": bound}}, hook_kind="property_test")
                 res = evaluate_report(config, summary)
                 self.assertEqual((res["ok"], res["violations"]), (not want, want))
-                self.assertEqual(res["thresholds"], {"min_line_coverage": None if bound is None else float(bound)})
+                self.assertEqual(res["thresholds"], {"min_changed_line_coverage": None,
+                                                     "min_line_coverage": None if bound is None else float(bound)})
 
     def test_findings_are_rescrubbed_single_lined_capped_and_counted(self):
         from factonio.harness.reports import MAX_REPORT_TEXT, evaluate_report, report_text
@@ -444,15 +579,21 @@ class TestEvaluateReport(unittest.TestCase):
             entry("c", False, None, {"ok": False, "error_code": "stale", "errors": [], "path": "c.json"}),
             entry("d", True, None, {"ok": False, "error_code": "not_run", "errors": ["timed out"]}),
             entry("e", False, 2, {"ok": False, "error_code": "invalid", "errors": ["bad"]}),
+            entry("f", False, 0, {"ok": False, "error_code": "diff_unavailable", "errors": ["no merge-base"]}),
         ])
-        self.assertEqual(res["failed_required"], ["a", "c", "e"])
+        self.assertEqual(res["failed_required"], ["a", "c", "e", "f"])
         self.assertEqual(res["warnings"], [
             "Required hook 'a' (custom) failed: report thresholds not met: v0; v1; v2 (+2 more)",
             "Optional hook 'b' (custom) failed: report missing (no file)",
             "Required hook 'c' (custom) failed: report stale (c.json)",
             "Optional hook 'd' (custom) failed: timed out; report not_run (timed out)",
             "Required hook 'e' (custom) failed: exit 2; report invalid (bad)",
+            "Required hook 'f' (custom) failed: report diff_unavailable (no merge-base)",
         ])
+        from factonio.harness.reports import REPORT_ERROR_CODES
+
+        self.assertEqual(REPORT_ERROR_CODES, ("missing", "stale", "unreadable", "too_large", "invalid", "not_run",
+                                              "diff_unavailable"))
 
 
 
@@ -540,6 +681,17 @@ class TestReportGateLoosening(unittest.TestCase):
             (_rh({**LCOV, "thresholds": {"min_line_coverage": 80}}, **health),
              _rh({**LCOV, "thresholds": {"min_line_coverage": 101}}, **health),
              ["replaces its committed `report` with an invalid one"]),
+            (_rh({**LCOV, "thresholds": {"min_changed_line_coverage": 80}}, **health),
+             _rh({**LCOV, "thresholds": {"min_changed_line_coverage": 79}}, **health),
+             ["loosens its committed report threshold `min_changed_line_coverage` from 80 to 79"]),
+            (_rh({**COVERAGE_PY, "thresholds": {"min_changed_line_coverage": 80}}, **props), _rh(COVERAGE_PY, **props),
+             ["unbounds its committed report threshold `min_changed_line_coverage` (was 80)"]),
+            (_rh({**LCOV, "thresholds": {"min_changed_line_coverage": 80, "min_line_coverage": 50}}, kind="custom"),
+             _rh({**LCOV, "thresholds": {"min_changed_line_coverage": None, "min_line_coverage": 50}}, kind="custom"),
+             ["unbounds its committed report threshold `min_changed_line_coverage` (was 80)"]),
+            (_rh({**COVERAGE_PY, "thresholds": {"min_changed_line_coverage": 80}}, **health),
+             _rh({**COVERAGE_PY, "thresholds": {"min_changed_line_coverage": 100.5}}, **health),
+             ["replaces its committed `report` with an invalid one"]),
             (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_bogus": 0}}),
              ["replaces its committed `report` with an invalid one"]),
             (_rh(SARIF), _rh(SARIF, kind="mutation"), ["replaces its committed `report` with an invalid one"]),
@@ -574,6 +726,9 @@ class TestReportGateLoosening(unittest.TestCase):
             (_rh(LCOV, **health), _rh({**LCOV, "thresholds": {"min_line_coverage": 70}}, **health)),
             (_rh({**COVERAGE_PY, "thresholds": {"min_line_coverage": 70}}, **props),
              _rh({**COVERAGE_PY, "thresholds": {"min_line_coverage": 100}}, **props)),
+            (_rh(LCOV, **health), _rh({**LCOV, "thresholds": {"min_changed_line_coverage": 0}}, **health)),
+            (_rh({**COVERAGE_PY, "thresholds": {"min_changed_line_coverage": 80}}, **props),
+             _rh({**COVERAGE_PY, "thresholds": {"min_changed_line_coverage": 95}}, **props)),
             (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_error_count": 0, "max_warning_count": 4}})),
             (_rh({**SARIF, "thresholds": {"max_warning_count": 4}}), _rh({**SARIF, "thresholds": {
                 "max_warning_count": 1}})),

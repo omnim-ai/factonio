@@ -119,9 +119,11 @@ through `git_cli.run_process_captured`; a formal trace config becomes a `ports.F
 `registries.validate_formal_config`, which defaults its `backend` key to `quint`. `adapters/formal` is the only
 adapter package allowed one non-Foundation import, `verification.formal`, on an explicit allowlist in the
 architecture test. Report parsing is opt-in per hook and host-only: the Pure Core `src/factonio/harness/reports.py` evaluates
-thresholds (`evaluate_report`) and canonical gate loosening (`report_loosening`), while its thin shell reads the report
+thresholds (`evaluate_report`), canonical gate loosening (`report_loosening`) and changed-line coverage
+(`report_rel_path`, `hunk_added_lines`, `apply_changed_line_coverage`), while its thin shell reads the report
 confined to the Repository root without following symlinks, at most the parser's 16 MiB cap, and never inside a
-runner session; owner approval digests every hook `report`. The `quint` backend is the default; `tlc` is opt-in and
+runner session, and diffs the checkout against the PR base with read-only `git` (`changed_lines`) only for a bounded
+`min_changed_line_coverage`; owner approval digests every hook `report`. The `quint` backend is the default; `tlc` is opt-in and
 runs `java` with `$FACTONIO_TLA2TOOLS_JAR`, rejecting a replay whose distinct-states count is below its record count.
 The declarative Stack Packs ([adapters/stacks/](../src/factonio/adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib

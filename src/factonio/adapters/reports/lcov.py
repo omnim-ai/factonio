@@ -75,7 +75,9 @@ class LcovReportParser:
     suffixes: tuple[str, ...] = (".info", ".lcov")
     hook_kinds: tuple[str, ...] = ("code_health", "property_test", "custom")
     max_bytes = MAX_REPORT_BYTES
-    thresholds: tuple[ReportThreshold, ...] = (ReportThreshold("min_line_coverage", "line_coverage", "min"),)
+    thresholds: tuple[ReportThreshold, ...] = (
+        ReportThreshold("min_line_coverage", "line_coverage", "min"),
+        ReportThreshold("min_changed_line_coverage", "changed_line_coverage", "min"))
 
     def parse(self, data: bytes) -> ReportSummary:
         reader = _Reader()

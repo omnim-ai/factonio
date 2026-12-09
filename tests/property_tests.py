@@ -2336,7 +2336,9 @@ class TestReportParserProperties(unittest.TestCase):
         lines = covered + sum(len(f.missed) for f in want.values())
         self.assertEqual(dict(summary.metrics), {"file_count": len(want), "line_count": lines,
                                                  "covered_line_count": covered,
-                                                 "line_coverage": None if lines == 0 else 100.0 * covered / lines})
+                                                 "line_coverage": None if lines == 0 else 100.0 * covered / lines,
+                                             "changed_line_coverage": None, "changed_coverable_line_count": None,
+                                             "changed_covered_line_count": None})
         if lines:
             self.assertTrue(0 <= summary.metrics["line_coverage"] <= 100)
 
@@ -2481,6 +2483,34 @@ class TestReportGateProperties(unittest.TestCase):
         # An unchanged report is never a finding.
         self.assertEqual(harness_reports.report_loosening([{**hook, "report": {**report, "thresholds": base}}],
                                                           [{**hook, "report": {**report, "thresholds": base}}]), [])
+
+    @BOUNDED
+    @given(files=st.dictionaries(st.sampled_from(["a.py", "./a.py", "b.py", "/repo/c.py"]),
+                                 st.dictionaries(st.integers(1, 12), st.booleans(), max_size=8), min_size=1),
+           changed=st.dictionaries(st.sampled_from(["a.py", "b.py", "c.py", "d.py"]),
+                                   st.one_of(st.none(), st.frozensets(st.integers(1, 12), max_size=8))),
+           pick=st.integers(0, 1000))
+    def test_changed_line_coverage_is_bounded_vacuously_full_and_monotone(
+            self, files: dict[str, dict[int, bool]], changed: dict[str, Any], pick: int) -> None:
+        def run(line_data: dict[str, dict[int, bool]]) -> Any:
+            cov = {path: ports.FileLineCoverage(frozenset(n for n, hit in lines.items() if hit),
+                                                frozenset(n for n, hit in lines.items() if not hit))
+                   for path, lines in line_data.items()}
+            summary = ports.ReportSummary("lcov", {}, (), 0, cov)
+            return harness_reports.apply_changed_line_coverage(summary, changed, ("/repo",))
+
+        res = run(files)
+        pct, coverable = res.metrics["changed_line_coverage"], res.metrics["changed_coverable_line_count"]
+        self.assertTrue(0.0 <= pct <= 100.0)
+        self.assertEqual(res.finding_count, coverable - res.metrics["changed_covered_line_count"])
+        if coverable == 0:
+            self.assertEqual(pct, 100.0)
+        uncovered = [(f.path, f.line) for f in res.findings]
+        if uncovered:  # covering one uncovered changed line (in every report key of its file) never lowers coverage
+            rel, line = uncovered[pick % len(uncovered)]
+            hit = {path: {n: h or (n == line and harness_reports.report_rel_path(path, ("/repo",)) == rel)
+                          for n, h in lines.items()} for path, lines in files.items()}
+            self.assertGreater(run(hit).metrics["changed_line_coverage"], pct)
 
 
 dep_policy = _load("harness.dep_policy")
