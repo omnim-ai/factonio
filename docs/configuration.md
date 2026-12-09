@@ -187,13 +187,13 @@ Silences: `setup_without_cache_env`, `dep_cache_opt_in`.
 ```json
 {
   "setup_steps": [{"cwd": ".", "argv": ["pnpm", "install", "--frozen-lockfile", "--prefer-offline"]}],
-  "cache_env": {"PNPM_STORE_DIR": "{cache_dir}/pnpm-store"}
+  "cache_env": {"PNPM_STORE_DIR": "{cache_dir}/pnpm-store", "PNPM_CONFIG_STORE_DIR": "{cache_dir}/pnpm-store"}
 }
 ```
 
 Silences: `setup_without_cache_env`.
 
-Declare no `dep_cache` for `pnpm`: it writes the store path into `node_modules/.modules.yaml` and the checkout path into `node_modules/.pnpm-workspace-state-v1.json`, so every seal would refuse (`baked_path`). It links from the shared `PNPM_STORE_DIR` instead.
+Declare no `dep_cache` for `pnpm`: it writes the store path into `node_modules/.modules.yaml` and the checkout path into `node_modules/.pnpm-workspace-state-v1.json`, so every seal would refuse (`baked_path`). It links from the shared `{cache_dir}/pnpm-store` instead: pnpm 10+ reads only `PNPM_CONFIG_STORE_DIR`, while `PNPM_STORE_DIR` keeps older pnpm and the `js_ts` Stack Pack default on the same store.
 
 #### Go
 

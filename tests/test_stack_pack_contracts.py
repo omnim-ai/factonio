@@ -435,6 +435,30 @@ class TestFastSetupRecipes(unittest.TestCase):
                 self.assertEqual(warranted - set(res["storage"]["advisories"]), set(codes))
                 self.assertFalse(set(codes) & advisories(repo, manifest))
 
+    def test_pnpm_recipe_cache_env_selects_the_shared_store(self) -> None:
+        import os
+        import shutil
+        import tempfile
+
+        from factonio.harness.runtime import resolve_cache_env
+
+        pnpm = shutil.which("pnpm")
+        if pnpm is None:
+            self.skipTest("pnpm not installed")
+        (cache_env,) = [f["cache_env"] for _, f, _, _ in fast_setup_recipes()
+                        if f["setup_steps"][0]["argv"][0] == "pnpm"]
+        ambient = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PNPM_", "NPM_CONFIG_STORE"))}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp, "cache")
+            cache_dir.mkdir()
+            env = {**ambient, **resolve_cache_env(cache_env, cache_dir)}
+            out = subprocess.run([pnpm, "store", "path"], cwd=tmp, env=env, capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            store = Path(out.stdout.strip()).resolve()
+            shared = (cache_dir / "pnpm-store").resolve()
+            self.assertTrue(store.is_relative_to(shared) and store != shared, (store, shared))
+
 
 class TestStackPackRegistry(unittest.TestCase):
     def test_stack_pack_ids_allow_underscores_but_forge_ids_do_not(self) -> None:
