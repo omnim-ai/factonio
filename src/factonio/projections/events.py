@@ -21,6 +21,7 @@ from .watermark import (
     open_kanban,
     open_trail,
     read_watermark,
+    same_lineage,
     workstream_versions,
 )
 
@@ -84,15 +85,14 @@ def changes_since(since: Optional[Watermark], current: Optional[Watermark] = Non
                   ) -> tuple[list[dict[str, Any]], str, bool]:
     """``(events, new_cursor, reset)`` from ``since`` to ``current`` (read now when omitted).
 
-    No ``since``: no events. A ``since`` ahead of the store (recreated or replaced) is a ``reset`` with no events. Reads
-    are bounded by ``current`` so a concurrent append is reported by the next call, never skipped.
+    No ``since``: no events. A ``since`` from another store lineage (`same_lineage`: a store recreated or replaced,
+    whatever its maxima) is a ``reset`` with no events. Reads are bounded by ``current`` so a concurrent append is
+    reported by the next call, never skipped.
     """
     mark = current if current is not None else read_watermark()
     cursor = encode_cursor(mark)
     if since is None:
         return [], cursor, False
-    if since.k > mark.k or since.t > mark.t:
-        return [], cursor, True
     changed: set[str] = set()
     before, after = since.fingerprints(), mark.fingerprints()
     for key, entities in _FINGERPRINT_ENTITIES.items():
@@ -100,6 +100,8 @@ def changes_since(since: Optional[Watermark], current: Optional[Watermark] = Non
             changed |= entities
     try:
         with open_kanban() as kconn, open_trail() as tconn:
+            if not same_lineage(since, mark, kconn, tconn):
+                return [], cursor, True
             names: set[str] = set()
             if since.k < mark.k:
                 changed |= _KANBAN_ENTITIES

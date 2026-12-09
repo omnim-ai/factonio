@@ -1,8 +1,13 @@
 """Read-only store watermark of the `/v2` read models and its opaque change-feed cursor codec.
 
 The watermark is the newest non-heartbeat `kanban.db` ``task_events`` id (``k``), the newest `trail.db` ``decisions``
-rowid (``t``) and ``os.stat`` fingerprints (``f``) of `pr-gates/`, `repos.json`, `harness_approvals.json` and the root
-`config.yaml`. Every store is opened ``mode=ro``; nothing is created, migrated, locked for writing or spawned.
+rowid (``t``), ``os.stat`` fingerprints (``f``) of `pr-gates/`, `repos.json`, `harness_approvals.json` and the root
+`config.yaml`, and the lineage (``l``) of both databases. Every store is opened ``mode=ro``; nothing is created,
+migrated, locked for writing or spawned.
+
+Lineage: per database, ``<store>i`` digests the file's ``(st_dev, st_ino)`` and ``<store>a`` anchors the row at the
+watermark's own maximum (the ``k`` event / ``t`` decision). Both are stable across appends, WAL writes and checkpoints;
+a same-path recreation changes the inode or, when the OS reuses the inode, no longer holds that exact row.
 """
 
 from __future__ import annotations
@@ -36,6 +41,8 @@ CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 512
 # Fingerprinted sources: `harness_approvals.json`, root `config.yaml`, `pr-gates/`, `repos.json`.
 FINGERPRINT_KEYS: tuple[str, ...] = ("a", "c", "g", "r")
+# Lineage of `kanban.db` (``k*``) and `trail.db` (``t*``): ``a`` = anchor row digest, ``i`` = file identity digest.
+LINEAGE_KEYS: tuple[str, ...] = ("ka", "ki", "ta", "ti")
 ABSENT = "0"
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _DIGEST_RE = re.compile(r"[0-9a-f]{16}")
@@ -52,13 +59,17 @@ class Watermark:
     k: int
     t: int
     f: tuple[tuple[str, str], ...]  # sorted (FINGERPRINT_KEYS, digest-or-ABSENT) pairs
+    lin: tuple[tuple[str, str], ...] = tuple((key, ABSENT) for key in LINEAGE_KEYS)  # sorted (LINEAGE_KEYS, ...) pairs
 
     def fingerprints(self) -> dict[str, str]:
         return dict(self.f)
 
+    def lineage(self) -> dict[str, str]:
+        return dict(self.lin)
+
     def token(self) -> str:
         """A compact version string that changes whenever any watermark component changes."""
-        digest = hashlib.sha256(json.dumps(self.f).encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(json.dumps([self.f, self.lin]).encode("utf-8")).hexdigest()[:12]
         return f"{self.k}.{self.t}.{digest}"
 
 
@@ -79,11 +90,18 @@ def _file_fingerprint(path: Path) -> str:
 
 def _dir_fingerprint(path: Path) -> str:
     try:
-        with os.scandir(path) as it:
-            lines = sorted(_stat_line(e.name, e.stat(follow_symlinks=False)) for e in it)
+        it = os.scandir(path)
     except (FileNotFoundError, NotADirectoryError):
         return ABSENT
-    return _digest("\n".join(lines))
+    lines = []
+    with it:
+        for entry in it:
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # a transient entry (an `atomic_write_json` temp file) renamed away mid-scan
+            lines.append(_stat_line(entry.name, st))
+    return _digest("\n".join(sorted(lines)))
 
 
 def _plugin_data_dir() -> Path:
@@ -141,13 +159,62 @@ def trail_max_rowid(conn: Optional[sqlite3.Connection]) -> int:
     return int(conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM decisions").fetchone()[0])
 
 
+def _file_identity(path: Path) -> str:
+    """Digest of ``(st_dev, st_ino)``: unchanged by writes, changed by a same-path recreation on a fresh inode."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return ABSENT
+    return _digest(f"{st.st_dev}:{st.st_ino}")
+
+
+def _row_digest(row: Optional[Iterable[Any]]) -> str:
+    return ABSENT if row is None else _digest(json.dumps(list(row), default=repr))
+
+
+def kanban_anchor(conn: Optional[sqlite3.Connection], event_id: int) -> str:
+    """Digest of the whole ``task_events`` row ``event_id`` (``ABSENT`` for ``0`` or a missing row)."""
+    if conn is None or event_id == 0 or not has_table(conn, "task_events"):
+        return ABSENT
+    return _row_digest(conn.execute("SELECT id, task_id, run_id, kind, payload, created_at FROM task_events "
+                                    "WHERE id = ?", (event_id,)).fetchone())
+
+
+def trail_anchor(conn: Optional[sqlite3.Connection], rowid: int) -> str:
+    """Digest of the ``decisions`` row ``rowid`` (``ABSENT`` for ``0`` or a missing row)."""
+    if conn is None or rowid == 0 or not has_table(conn, "decisions"):
+        return ABSENT
+    return _row_digest(conn.execute("SELECT rowid, id, ts FROM decisions WHERE rowid = ?", (rowid,)).fetchone())
+
+
 def read_watermark() -> Watermark:
     """The current watermark; `StoreUnavailableError` when any store exists but cannot be read."""
     try:
+        kident, tident = _file_identity(resolve_kanban_db_path()), _file_identity(trail.trail_db_path())
         with open_kanban() as kconn, open_trail() as tconn:
-            return Watermark(kanban_max_event_id(kconn), trail_max_rowid(tconn), read_fingerprints())
+            k, t = kanban_max_event_id(kconn), trail_max_rowid(tconn)
+            lineage = (("ka", kanban_anchor(kconn, k)), ("ki", kident), ("ta", trail_anchor(tconn, t)),
+                       ("ti", tident))
+            return Watermark(k, t, read_fingerprints(), lineage)
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+
+
+def same_lineage(since: Watermark, mark: Watermark, kconn: Optional[sqlite3.Connection],
+                 tconn: Optional[sqlite3.Connection]) -> bool:
+    """Whether ``since`` was read from the same `kanban.db` / `trail.db` lineage as ``mark`` (its stores at ``kconn`` /
+    ``tconn``). A lineage breaks when a store's maximum went backwards, its file identity changed (a store that did not
+    exist at ``since`` has no older lineage: the delta from ``0`` covers it), or the row ``since`` anchored on is
+    gone or different."""
+    before, after = since.lineage(), mark.lineage()
+    stores = ((since.k, mark.k, "k", kanban_anchor, kconn), (since.t, mark.t, "t", trail_anchor, tconn))
+    for old_max, new_max, key, anchor, conn in stores:
+        old_ident = before[f"{key}i"]
+        if old_max > new_max or (old_ident != ABSENT and old_ident != after[f"{key}i"]):
+            return False
+        if old_max > 0 and anchor(conn, old_max) != before[f"{key}a"]:
+            return False
+    return True
 
 
 def workstream_versions(conn: Optional[sqlite3.Connection], workstreams: Iterable[str], *, until_k: int,
@@ -184,8 +251,8 @@ def workstream_versions(conn: Optional[sqlite3.Connection], workstreams: Iterabl
 
 
 def encode_cursor(mark: Watermark) -> str:
-    """Base64url (unpadded) compact JSON ``{"f", "k", "t", "v"}``."""
-    body = {"f": dict(mark.f), "k": mark.k, "t": mark.t, "v": CURSOR_VERSION}
+    """Base64url (unpadded) compact JSON ``{"f", "k", "l", "t", "v"}``."""
+    body = {"f": dict(mark.f), "k": mark.k, "l": dict(mark.lin), "t": mark.t, "v": CURSOR_VERSION}
     raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
@@ -203,12 +270,12 @@ def _strict_id(value: Any) -> int:
     return value
 
 
-def _fingerprint_pairs(value: Any) -> tuple[tuple[str, str], ...]:
-    if not isinstance(value, dict) or sorted(value) != list(FINGERPRINT_KEYS):
-        raise ValueError("cursor fingerprint has the wrong keys")
+def _digest_pairs(value: Any, keys: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, dict) or sorted(value) != list(keys):
+        raise ValueError("cursor digest map has the wrong keys")
     for digest in value.values():
         if not isinstance(digest, str) or not (digest == ABSENT or _DIGEST_RE.fullmatch(digest)):
-            raise ValueError("cursor fingerprint values must be 16 hex digits or '0'")
+            raise ValueError("cursor digests must be 16 hex digits or '0'")
     return tuple(sorted(value.items()))
 
 
@@ -221,10 +288,11 @@ def decode_cursor(text: Any) -> Watermark:
         body = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
     except (binascii.Error, UnicodeDecodeError, RecursionError, ValueError):
         raise ValueError("cursor is not base64url JSON") from None
-    if not isinstance(body, dict) or sorted(body) != ["f", "k", "t", "v"] or type(body["v"]) is not int \
+    if not isinstance(body, dict) or sorted(body) != ["f", "k", "l", "t", "v"] or type(body["v"]) is not int \
             or body["v"] != CURSOR_VERSION:
         raise ValueError("cursor has the wrong shape or version")
-    mark = Watermark(_strict_id(body["k"]), _strict_id(body["t"]), _fingerprint_pairs(body["f"]))
+    mark = Watermark(_strict_id(body["k"]), _strict_id(body["t"]), _digest_pairs(body["f"], FINGERPRINT_KEYS),
+                     _digest_pairs(body["l"], LINEAGE_KEYS))
     if encode_cursor(mark) != text:
         raise ValueError("cursor is not in canonical form")
     return mark

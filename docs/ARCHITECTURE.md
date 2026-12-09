@@ -141,8 +141,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
 - `taxonomy.py` and `actions.py` are pure: the canonical decision registry (legacy codes are aliases of one canonical
   entry) and `ActionV2` builders whose endpoint, pins and inputs post unchanged to an existing mutation route.
 - `watermark.py` reads `kanban.db` / `trail.db` `mode=ro` plus `os.stat` fingerprints of `pr-gates/`, `repos.json`,
-  `harness_approvals.json` and the root `config.yaml`; its opaque base64url cursor is the stateless, restart-safe key of
-  `events.py` (`GET /v2/events`, ETag / `304` / long-poll) and of the bounded in-process `memo.py`.
+  `harness_approvals.json` and the root `config.yaml`, and binds each database's lineage (file identity plus the row at
+  the cursor's maximum) so a same-path recreation resets; its opaque base64url cursor is the stateless, restart-safe
+  key of `events.py` (`GET /v2/events`, ETag / `304` / long-poll) and of the bounded in-process `memo.py`.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
 - `/v2` GETs never write, spawn or start a background refresh / drain: `TestV2ReadModelsHaveNoSideEffects` in

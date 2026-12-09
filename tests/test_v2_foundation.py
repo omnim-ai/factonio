@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import itertools
 import json
 import sqlite3
 import sys
@@ -12,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterator
 from unittest import mock
 
@@ -214,8 +216,12 @@ class TestV2Schemas(unittest.TestCase):
 # --- watermark, cursor codec, memo ----------------------------------------------------------------------------
 
 
-def _mark(k: int = 3, t: int = 4) -> watermark.Watermark:
-    return watermark.Watermark(k, t, (("a", "0"), ("c", "1" * 16), ("g", "0"), ("r", "abcdef0123456789")))
+_FP = (("a", "0"), ("c", "1" * 16), ("g", "0"), ("r", "abcdef0123456789"))
+
+
+def _mark(k: int = 3, t: int = 4, **lineage: str) -> watermark.Watermark:
+    lin = {"ka": "2" * 16, "ki": "3" * 16, "ta": "0", "ti": "4" * 16, **lineage}
+    return watermark.Watermark(k, t, _FP, tuple(sorted(lin.items())))
 
 
 def _raw_cursor(body: Any) -> str:
@@ -230,12 +236,12 @@ class TestCursorCodec(unittest.TestCase):
         self.assertRegex(text, r"\A[A-Za-z0-9_-]+\Z")
         self.assertEqual(watermark.decode_cursor(text), mark)
         decoded = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
-        self.assertEqual(decoded, {"v": 1, "k": 3, "t": 4, "f": dict(mark.f)})
+        self.assertEqual(decoded, {"v": 1, "k": 3, "t": 4, "f": dict(mark.f), "l": dict(mark.lin)})
 
     def test_strict_decode_rejects_every_malformed_or_tampered_cursor(self):
         good = watermark.encode_cursor(_mark())
-        f = dict(_mark().f)
-        body = {"v": 1, "k": 3, "t": 4, "f": f}
+        f, lin = dict(_mark().f), dict(_mark().lin)
+        body = {"v": 1, "k": 3, "t": 4, "f": f, "l": lin}
         cases = [
             None, 7, "", "x" * 513, good + "=", good.replace("_", "/") + "+", "not base64!", good[:-2],
             good[:-1] + ("A" if good[-1] != "A" else "B"),
@@ -246,9 +252,11 @@ class TestCursorCodec(unittest.TestCase):
             _raw_cursor({**body, "k": 2**63}), _raw_cursor({**body, "f": {**f, "z": "0"}}),
             _raw_cursor({**body, "f": {k: v for k, v in f.items() if k != "a"}}),
             _raw_cursor({**body, "f": {**f, "c": "XYZ"}}), _raw_cursor({**body, "f": {**f, "c": 0}}),
-            _raw_cursor({**body, "f": []}),
+            _raw_cursor({**body, "f": []}), _raw_cursor({k: v for k, v in body.items() if k != "l"}),
+            _raw_cursor({**body, "l": f}), _raw_cursor({**body, "l": {**lin, "ka": "A" * 16}}),
+            _raw_cursor({**body, "l": {**lin, "ti": None}}), _raw_cursor({**body, "l": {**lin, "kx": "0"}}),
             base64.urlsafe_b64encode(json.dumps(body, sort_keys=True).encode()).decode().rstrip("="),
-            base64.urlsafe_b64encode(b'{"f":{},"k":1,"k":1,"t":1,"v":1}').decode().rstrip("="),
+            base64.urlsafe_b64encode(b'{"f":{},"k":1,"k":1,"l":{},"t":1,"v":1}').decode().rstrip("="),
             base64.urlsafe_b64encode(b"[" * 5000 + b"]" * 5000).decode().rstrip("=")[:512],
         ]
         for text in cases:
@@ -351,6 +359,63 @@ class TestWatermark(unittest.TestCase):
                 self.assertEqual(watermark.workstream_versions(kconn, ["ws-b"], trail_conn=tconn, until_k=2,
                                                                until_t=1), {"ws-b": "k2.t1"})
             self.assertEqual(watermark.workstream_versions(None, ["ws-a"], until_k=9, until_t=9), {"ws-a": "k0"})
+
+    def test_dir_fingerprint_skips_an_entry_renamed_away_mid_scan(self):
+        with isolated_hermes_home() as home:
+            gates = home / "pr-gates"
+            self.assertEqual(watermark._dir_fingerprint(gates), watermark.ABSENT)
+            gates.mkdir()
+            (gates / "acme__1.json").write_text("{}", encoding="utf-8")
+            (gates / "acme__2.json.tmp").write_text("{}", encoding="utf-8")
+            self.assertEqual(watermark._dir_fingerprint(gates / "acme__1.json"), watermark.ABSENT)
+            real_scandir = watermark.os.scandir
+
+            class Vanishing:
+                """`os.scandir` whose ``.tmp`` entries were renamed away between listing and ``stat``."""
+
+                def __init__(self, path: Any) -> None:
+                    self._it = real_scandir(path)
+
+                def __enter__(self) -> Any:
+                    return self
+
+                def __exit__(self, *exc: Any) -> None:
+                    self._it.close()
+
+                def __iter__(self) -> Iterator[Any]:
+                    for entry in self._it:
+                        if entry.name.endswith(".tmp"):
+                            entry = SimpleNamespace(name=entry.name,
+                                                    stat=mock.Mock(side_effect=FileNotFoundError(2, "gone")))
+                        yield entry
+
+            with mock.patch.object(watermark.os, "scandir", Vanishing):
+                racing = watermark._dir_fingerprint(gates)
+            (gates / "acme__2.json.tmp").unlink()
+            settled = watermark._dir_fingerprint(gates)
+        self.assertNotEqual(racing, watermark.ABSENT)
+        self.assertEqual(racing, settled)
+
+    def test_same_lineage_rules(self):
+        a, b = "a" * 16, "b" * 16
+        none = {"ka": "0", "ki": "0", "ta": "0", "ti": "0"}
+
+        def same(old: watermark.Watermark, new: watermark.Watermark) -> bool:
+            return watermark.same_lineage(old, new, None, None)
+
+        self.assertTrue(same(_mark(0, 0, **none), _mark(0, 0, **none)))
+        # A store created after the cursor has no older lineage: the delta from 0 covers it.
+        self.assertTrue(same(_mark(0, 0, **none), _mark(0, 0, **{**none, "ki": a, "ti": b})))
+        self.assertTrue(same(_mark(1, 1, **{**none, "ki": a, "ti": b}), _mark(1, 1, **{**none, "ki": a, "ti": b})))
+        for old, new in (({"ki": a}, {"ki": b}), ({"ti": a}, {"ti": b}), ({"ki": a}, {}), ({"ti": a}, {})):
+            with self.subTest(old=old, new=new):
+                self.assertFalse(same(_mark(0, 0, **{**none, **old}), _mark(0, 0, **{**none, **new})))
+        for (ok, ot), (nk, nt) in (((2, 0), (1, 0)), ((0, 2), (0, 1))):
+            with self.subTest(old=(ok, ot), new=(nk, nt)):
+                self.assertFalse(same(_mark(ok, ot, **none), _mark(nk, nt, **none)))
+        # The anchored row must still be there (no connection: the row reads as missing).
+        self.assertFalse(same(_mark(1, 0, **{**none, "ka": a}), _mark(1, 0, **none)))
+        self.assertFalse(same(_mark(0, 1, **{**none, "ta": a}), _mark(0, 1, **none)))
 
     def test_unreadable_stores_fail_closed_without_naming_paths(self):
         with isolated_hermes_home() as home:
@@ -520,6 +585,66 @@ class TestV2Routes(unittest.TestCase):
             current = self._get(client, "/v2/events").json()["cursor"]
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json(), {"cursor": current, "reset": True, "events": []})
+
+    def _rows(self, store: str, home: Path, client: Any, tag: str, n: int) -> None:
+        for i in range(n):
+            if store == "kanban":
+                _card(home, f"t_{tag}_{i}", f"ws-{tag}-{i}")
+            else:
+                _decide(client, f"ws-{tag}-{i}")
+
+    def test_same_path_store_recreation_resets_whatever_the_new_maxima(self):
+        for store in ("kanban", "trail"):
+            for new_rows, reused_inode in itertools.product((1, 2, 3), (False, True)):  # vs the replaced store's 2
+                inode = mock.patch.object(watermark, "_file_identity", return_value="f" * 16) if reused_inode \
+                    else contextlib.nullcontext()
+                with self.subTest(store=store, new_rows=new_rows, reused_inode=reused_inode), inode, \
+                        isolated_hermes_home() as home:
+                    _, client = _client()
+                    self._rows(store, home, client, "old", 2)
+                    old = self._get(client, "/v2/events").json()["cursor"]
+                    path = home / "kanban.db" if store == "kanban" else home / "plugin-data/factonio/trail.db"
+                    for suffix in ("", "-wal", "-shm"):
+                        Path(f"{path}{suffix}").unlink(missing_ok=True)
+                    self._rows(store, home, client, "new", new_rows)
+                    current = self._get(client, "/v2/events").json()["cursor"]
+                    self.assertNotEqual(current, old)
+                    for headers in ({}, {"If-None-Match": f'"{old}"'}, {"If-None-Match": "*"}):
+                        res = self._get(client, "/v2/events", params={"since": old}, headers=headers)
+                        self.assertEqual((res.status_code, res.headers["etag"]), (200, f'"{current}"'), headers)
+                        self.assertEqual(res.json(), {"cursor": current, "reset": True, "events": []})
+                    # The replacement store's later writes flow normally from the reset cursor.
+                    self._rows(store, home, client, "next", 1)
+                    res = self._get(client, "/v2/events", params={"since": current})
+                    body = res.json()
+                    self.assertEqual((res.status_code, body["reset"]), (200, False))
+                    self.assertEqual([e["id"] for e in body["events"] if e["entity"] == "workstream"], ["ws-next-0"])
+
+    def test_first_and_later_inserts_into_the_same_stores_never_reset(self):
+        with isolated_hermes_home() as home:
+            _, client = _client()
+            with _kanban(home):
+                pass  # an existing, empty kanban.db (k == 0); trail.db does not exist yet
+            cursor = self._get(client, "/v2/events").json()["cursor"]
+            for i in (1, 2, 3):
+                _card(home, f"t_{i}", f"ws-{i}")
+                _decide(client, f"ws-{i}")
+                res = self._get(client, "/v2/events", params={"since": cursor},
+                                headers={"If-None-Match": f'"{cursor}"'})
+                body = res.json()
+                self.assertEqual((res.status_code, body["reset"]), (200, False))
+                self.assertEqual([e["id"] for e in body["events"] if e["entity"] == "workstream"], [f"ws-{i}"])
+                cursor = body["cursor"]
+                still = self._get(client, "/v2/events", params={"since": cursor},
+                                  headers={"If-None-Match": f'"{cursor}"'})
+                self.assertEqual(still.status_code, 304)
+            # `hermes kanban gc` pruning old events (here the earliest) keeps the lineage: only the cursor's row anchors.
+            with _kanban(home) as conn:
+                conn.execute("DELETE FROM task_events WHERE id = 1")
+            _card(home, "t_4", "ws-4")
+            body = self._get(client, "/v2/events", params={"since": cursor}).json()
+            self.assertEqual((body["reset"], [e["id"] for e in body["events"] if e["entity"] == "workstream"]),
+                             (False, ["ws-4"]))
 
     def test_unreadable_store_is_503_store_unavailable(self):
         with isolated_hermes_home() as home:
