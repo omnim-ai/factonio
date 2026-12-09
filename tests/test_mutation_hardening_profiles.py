@@ -49,6 +49,17 @@ class TestHarnessProfilesRustStarterHardening(unittest.TestCase):
                          [False, False, False, False, True, False])
         self.assertEqual(planned, {f".factonio/{n}": t for n, t in self.TEXTS.items()})
         self.assertEqual(hooks[2]["command"], "cargo deny --config .factonio/deny.toml check bans licenses sources")
+        cov, out = "build/factonio/coverage-rust.info", "build/factonio"
+        self.assertEqual([hooks[i]["command"] for i in (0, 1, 3)], [
+            f"mkdir -p {out} && cargo clippy --workspace --all-targets --message-format=json -- -D warnings"
+            f" > {out}/clippy.json; status=$?; clippy-sarif < {out}/clippy.json > {out}/clippy.sarif && exit $status",
+            f"mkdir -p {out} && rm -f {cov} && cargo llvm-cov --workspace --lcov --output-path {out}/lcov.info"
+            f" && cp {out}/lcov.info {cov}",
+            f'mkdir -p {out} && CLIPPY_CONF_DIR="$PWD/.factonio" cargo clippy --workspace --all-targets'
+            f" --message-format=json -- -A clippy::all -W clippy::cognitive_complexity > {out}/complexity-rust.json"
+            f" && clippy-sarif < {out}/complexity-rust.json > {out}/complexity-rust.sarif && test -f {cov}"
+            f" && python3 .factonio/crap_check.py --complexity {out}/complexity-rust.sarif --lcov {cov}"
+            f" --out {out}/code-health-rust.json"])
         self.assertEqual({k: v for k, v in hooks[1].items() if k in ("exclusive", "report")},
                          {"exclusive": True, "report": {"parser": "lcov", "path": "build/factonio/lcov.info"}})
         self.assertEqual({k: v for k, v in hooks[3].items() if k not in ("name", "kind", "command", "description")},

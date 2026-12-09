@@ -598,13 +598,65 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             _commit_all(repo, "harness")
             self.assertEqual(check_harness(str(repo))["errors"], [])
 
-            adopted = _new_repo(home, {**RUST_FILES, "deny.toml": "[bans]\n"}, name="adopted")
-            res = bootstrap_verify_harness(str(adopted))
-            self.assertEqual(sorted(res["scaffolded_files"]), [".factonio/clippy.toml", ".factonio/crap_check.py"])
-            self.assertEqual(_hooks(res)["deps-rust"]["command"], "cargo deny check bans licenses sources")
-            self.assertFalse((adopted / ".factonio" / "deny.toml").exists())
-            self.assertEqual((adopted / "deny.toml").read_text(encoding="utf-8"), "[bans]\n")
-            self.assertIn("cargo-deny", res["manifest"]["toolkit"]["rust"]["adopted"])
+            for deny_path in ("deny.toml", ".config/deny.toml"):  # cargo-deny also discovers `.config/deny.toml`
+                with self.subTest(deny=deny_path):
+                    adopted = _new_repo(home, {**RUST_FILES, deny_path: "[bans]\n"}, name=f"adopted-{deny_path}")
+                    res = bootstrap_verify_harness(str(adopted))
+                    self.assertEqual(sorted(res["scaffolded_files"]),
+                                     [".factonio/clippy.toml", ".factonio/crap_check.py"])
+                    self.assertEqual(_hooks(res)["deps-rust"]["command"], "cargo deny check bans licenses sources")
+                    self.assertFalse((adopted / ".factonio" / "deny.toml").exists())
+                    self.assertEqual((adopted / deny_path).read_text(encoding="utf-8"), "[bans]\n")
+                    self.assertIn("cargo-deny", res["manifest"]["toolkit"]["rust"]["adopted"])
+
+    def test_rust_coverage_copy_survives_report_gating_and_fails_closed_for_crap(self):
+        """`gate_report` deletes the `tests-rust` lcov report; `code-health-rust` scores the fresh copy."""
+        from factonio.harness import bootstrap_verify_harness, reports
+
+        def run(command: str) -> int:
+            return subprocess.run(["sh", "-c", command], cwd=repo, capture_output=True, timeout=60).returncode
+
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, {**RUST_FILES, "core/src/lib.rs": "pub fn f(a: u8) -> u8 {\n    a\n}\n"})
+            hooks = _hooks(bootstrap_verify_harness(str(repo)))
+            bindir = home / "fake-rust-bin"
+            bindir.mkdir()
+            sarif = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "clippy"}}, "results": [{
+                "ruleId": "clippy::cognitive_complexity",
+                "message": {"text": "the function `f` has a cognitive complexity of (4/0)"},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": "core/src/lib.rs"},
+                                                    "region": {"startLine": 1, "endLine": 3}}}]}]}]}
+            (home / "complexity.sarif").write_text(json.dumps(sarif), encoding="utf-8")
+            scripts = {
+                "cargo": '#!/bin/sh\n[ -n "$FAKE_LLVM_COV_FAIL" ] && [ "$1" = llvm-cov ] && exit 101\n'
+                         'while [ $# -gt 0 ]; do [ "$1" = --output-path ] && out=$2; shift; done\n'
+                         '[ -n "$out" ] && printf "SF:core/src/lib.rs\\nDA:1,0\\nDA:2,0\\nDA:3,0\\nend_of_record\\n"'
+                         ' > "$out"\nexit 0\n',
+                "clippy-sarif": f"#!/bin/sh\ncat {shlex.quote(str(home / 'complexity.sarif'))}\n"}
+            for name, text in scripts.items():
+                (bindir / name).write_text(text, encoding="utf-8")
+                (bindir / name).chmod(0o755)
+            out, cov = repo / "build" / "factonio", repo / "build" / "factonio" / "coverage-rust.info"
+            env = {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}", "FACTONIO_CHANGED_ONLY": "0"}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(run(hooks["tests-rust"]["command"]), 0)
+                config = reports.report_config(hooks["tests-rust"])
+                assert config is not None
+                gated = reports.gate_report(repo, config, timed_out=False)
+                self.assertTrue(gated["ok"], gated)
+                self.assertEqual(((out / "lcov.info").exists(), cov.is_file()), (False, True))
+                self.assertEqual(run(hooks["code-health-rust"]["command"]), 1)
+                report = json.loads((out / "code-health-rust.json").read_text(encoding="utf-8"))
+                self.assertEqual([(v["function"], v["coverage"], v["crap"]) for v in report["violations"]],
+                                 [("f", 0.0, 20.0)])
+                (out / "code-health-rust.json").unlink()
+                cov.unlink()
+                self.assertNotEqual(run(hooks["code-health-rust"]["command"]), 0)  # no silent coverage=null
+                self.assertFalse((out / "code-health-rust.json").exists())
+                cov.write_text("stale\n", encoding="utf-8")
+                with mock.patch.dict(os.environ, {"FAKE_LLVM_COV_FAIL": "1"}):
+                    self.assertNotEqual(run(hooks["tests-rust"]["command"]), 0)
+                self.assertFalse(cov.exists())
 
     def test_rust_init_refuses_clobbered_or_symlinked_starters(self):
         from factonio.harness import bootstrap_verify_harness

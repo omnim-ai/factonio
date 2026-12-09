@@ -210,7 +210,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("test_runners", "gcov2lcov", "go", "gcov2lcov"),
     CapabilitySpec("test_runners", "cargo-llvm-cov", "rust", "cargo-llvm-cov"),
     CapabilitySpec("architecture_linters", "cargo-deny", "rust", "cargo-deny", "cargo deny check",
-                   ("deny.toml", ".deny.toml", ".cargo/deny.toml")),
+                   ("deny.toml", ".deny.toml", ".cargo/deny.toml", ".config/deny.toml")),
     CapabilitySpec("code_health_tools", "gocyclo", "go", "golangci-lint", probe=_has_text("golangci", "gocyclo")),
     # Optional-hook stacks: same categories; every hook scaffolded from them stays optional.
     CapabilitySpec("code_health_tools", "spotbugs", "jvm", "mvn", f"{_MAVEN} spotbugs:check",
@@ -1589,6 +1589,8 @@ JS_STARTERS: tuple[str, ...] = ("crap_check.py", "baseline_ratchet.py", "oxlintr
                                  "dependency-cruiser.cjs", "dependency-cruiser-known-violations.json")
 GO_STARTERS: tuple[str, ...] = ()
 RUST_STARTERS: tuple[str, ...] = ("crap_check.py", "clippy.toml", "deny.toml")
+# `gate_report` deletes the registered `tests-rust` lcov report; `code-health-rust` reads this fresh copy instead.
+RUST_COVERAGE = "build/factonio/coverage-rust.info"
 STACK_STARTERS: dict[str, tuple[str, ...]] = {
     "python": PYTHON_STARTERS, "js_ts": JS_STARTERS, "go": GO_STARTERS, "rust": RUST_STARTERS,
 }
@@ -1850,14 +1852,15 @@ def _rust_hooks(profile: Mapping[str, Any],
     _plan_starter(planned, starter_texts, "clippy.toml")  # read via CLIPPY_CONF_DIR by code-health-rust
     # `--config` is a top-level cargo-deny option: cargo-deny 0.22 rejects `cargo deny check --config <path>`.
     deny_config = "" if deny.get("configured") else f" --config {_plan_starter(planned, starter_texts, 'deny.toml')}"
-    lint = ("mkdir -p build/factonio && cargo clippy --all-targets --message-format=json -- -D warnings"
+    lint = ("mkdir -p build/factonio && cargo clippy --workspace --all-targets --message-format=json -- -D warnings"
             " > build/factonio/clippy.json; status=$?;"
             " clippy-sarif < build/factonio/clippy.json > build/factonio/clippy.sarif && exit $status")
-    health = ('mkdir -p build/factonio && CLIPPY_CONF_DIR="$PWD/.factonio" cargo clippy --all-targets'
+    health = ('mkdir -p build/factonio && CLIPPY_CONF_DIR="$PWD/.factonio" cargo clippy --workspace --all-targets'
               " --message-format=json -- -A clippy::all -W clippy::cognitive_complexity"
               " > build/factonio/complexity-rust.json"
               " && clippy-sarif < build/factonio/complexity-rust.json > build/factonio/complexity-rust.sarif"
-              f" && python3 {crap} --complexity build/factonio/complexity-rust.sarif --lcov build/factonio/lcov.info"
+              f" && test -f {RUST_COVERAGE} && python3 {crap} --complexity build/factonio/complexity-rust.sarif"
+              f" --lcov {RUST_COVERAGE}"
               " --out build/factonio/code-health-rust.json")
 
     def gated_report(parser: str, path: str, kind: str) -> dict[str, Any]:
@@ -1868,7 +1871,8 @@ def _rust_hooks(profile: Mapping[str, Any],
         _native("lint-rust", "static_check", lint, clippy, "clippy lints as SARIF (warnings denied).")
         | gated_report("sarif", "build/factonio/clippy.sarif", "static_check"),
         _native("tests-rust", "custom",
-                "mkdir -p build/factonio && cargo llvm-cov --workspace --lcov --output-path build/factonio/lcov.info",
+                f"mkdir -p build/factonio && rm -f {RUST_COVERAGE} && cargo llvm-cov --workspace --lcov"
+                f" --output-path build/factonio/lcov.info && cp build/factonio/lcov.info {RUST_COVERAGE}",
                 _ready(llvm_cov), "Workspace tests with cargo-llvm-cov lcov coverage.")
         | {"exclusive": True} | gated_report("lcov", "build/factonio/lcov.info", "custom"),
         _native("deps-rust", "architecture", f"cargo deny{deny_config} check bans licenses sources", _ready(deny),
