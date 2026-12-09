@@ -296,8 +296,11 @@ const bad = [
   ["t", "start", { v: [1, "a"] }], ["t", "start", { v: [true, 1] }], ["t", "start", { v: [[1]] }],
   ["t", "start", { v: 2 ** 53 }], ["t", "start", { v: -(2 ** 53) }], ["t", "start", { v: "a".repeat(70000) }],
   ["t", "start", null], ["t", "start", [1]], [7, "init", {}], ["t", 7, {}],
+  ["t", "start", { v: Array(2) }], ["t", "start", { v: [1, , 2] }], ["t", "start", {}, { v: [true, , true] }],
 ];
 for (const [i, c] of bad.entries()) assert.throws(() => e.emit(...c), Error, `case ${i}`);
+assert.throws(() => e.emit("t", "start", { v: Array(2) }), /sparse array holes/);
+assert.equal(e.records, 1);
 e.emit("t", "start", { n: 1 });
 assert.equal(out, %(two)s);
 const capped = new TraceEmitter({ write() {} });

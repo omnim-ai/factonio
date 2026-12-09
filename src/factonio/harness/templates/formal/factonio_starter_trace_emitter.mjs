@@ -44,8 +44,13 @@ function scalarJson(value, label) {
 /** @param {unknown} value @param {string} label @returns {string} */
 function valueJson(value, label) {
   if (!Array.isArray(value)) return scalarJson(value, label);
-  const kinds = new Set(value.map((item) => typeof item));
-  const items = value.map((item, idx) => scalarJson(item, `${label}[${idx}]`));
+  const kinds = new Set();
+  const items = [];
+  for (let idx = 0; idx < value.length; idx += 1) {
+    if (!Object.hasOwn(value, idx)) throw new Error(`${label}[${idx}]: sparse array holes are not allowed`);
+    kinds.add(typeof value[idx]);
+    items.push(scalarJson(value[idx], `${label}[${idx}]`));
+  }
   if (kinds.size > 1) throw new Error(`${label}: list items must share one type`);
   return `[${items.join(",")}]`;
 }
