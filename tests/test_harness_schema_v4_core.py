@@ -200,7 +200,15 @@ class TestSchemaV4(unittest.TestCase):
                                                                               "stack": "generic"}]}), ["github-actions"])
         self.assertEqual(keep(["github-actions"], ["make"], generic), ["github-actions"])
         self.assertEqual(keep(["python"], ["python", "github-actions"], generic), ["python", "github-actions"])
-        self.assertEqual(keep(["python"], [], generic), ["python"])
+        for prior_stack in ([], None, ["make", "make"]):
+            with self.subTest(prior_stack=prior_stack):
+                want = list(dict.fromkeys(prior_stack or []))
+                self.assertEqual(keep(["python"], prior_stack, generic), want)
+                self.assertEqual(keep(["python"], prior_stack, {"gap_waivers": [
+                    {"gap": "mutation", "reason": "r", "stack": "generic"}]}), want)
+        for malformed in (123, "python", "", {"make": 1}, ["make", 1], [None]):
+            with self.subTest(malformed=malformed):
+                self.assertEqual(hs.token_stack_ids(keep(["python"], malformed, generic)), ["python"])
 
     def test_stack_keeping_carried_packs_never_raises_on_malformed_carried_fields(self) -> None:
         prior = ["python", "go"]

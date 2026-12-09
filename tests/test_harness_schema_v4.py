@@ -4,6 +4,7 @@ identically at every v3+ predicate site and `harness migrate` upgrades v2/v3 -> 
 
 from __future__ import annotations
 
+import itertools
 import json
 import sys
 import unittest
@@ -137,22 +138,28 @@ class TestSchemaV4Harness(unittest.TestCase):
 
         generic = {"toolkit": {"generic": {"adopted": ["make"]}},
                    "gap_waivers": [{"gap": "mutation", "reason": "no mutation tool", "stack": "generic"}]}
+        run = harness_cli()
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             data = _load(repo)
             self.assertIn("python", data["stack"])
-            for key, value in generic.items():
-                with self.subTest(key=key):
-                    _save(repo, {**data, "stack": ["github-actions"], key: value})
-                    _commit_all(repo, f"generic {key}")
+            base = {k: v for k, v in data.items() if k != "stack"}
+            for (key, value), prior in itertools.product(generic.items(), (["github-actions"], [], "omitted")):
+                with self.subTest(key=key, prior=prior):
+                    _save(repo, {**base, key: value, **({} if prior == "omitted" else {"stack": prior})})
+                    _commit_all(repo, f"generic {key} {prior}")
                     self.assertEqual(check_harness(str(repo))["errors"], [])
+                    want = [] if prior == "omitted" else prior
                     files = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
                     dry = bootstrap_verify_harness(str(repo), force=True, dry_run=True)
-                    self.assertEqual((dry["manifest"]["stack"], dry["manifest"][key]), (["github-actions"], value))
+                    self.assertEqual((dry["manifest"]["stack"], dry["manifest"][key]), (want, value))
+                    code, out, _ = run("harness", "init", str(repo), "--force", "--dry-run", "--json")
+                    self.assertEqual((code, json.loads(out)["manifest"]["stack"]), (0, want), out)
                     self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
-                    self.assertTrue(bootstrap_verify_harness(str(repo), force=True)["written"])
+                    code, out, _ = run("harness", "init", str(repo), "--force", "--json")
+                    self.assertEqual((code, json.loads(out)["written"]), (0, True), out)
                     after = _load(repo)
-                    self.assertEqual((after["stack"], after[key]), (["github-actions"], value))
+                    self.assertEqual((after["stack"], after[key]), (want, value))
                     self.assertEqual(check_harness(str(repo))["errors"], [])
 
     def test_force_refuses_unrepresentable_carried_metadata_without_writing(self) -> None:
@@ -170,6 +177,21 @@ class TestSchemaV4Harness(unittest.TestCase):
                                     r"is not an effective Stack Pack id"):
                     bootstrap_verify_harness(str(repo), force=True, dry_run=dry_run)
                 self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
+
+    def test_force_never_coerces_a_malformed_prior_stack_beside_generic_metadata(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            for stack in (123, "python", ["make", 1]):
+                with self.subTest(stack=stack):
+                    _save(repo, {**data, "stack": stack, "toolkit": {"generic": {"adopted": ["make"]}}})
+                    files = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+                    for dry_run in (True, False):
+                        with self.assertRaisesRegex(ValueError, r"^Refusing to "):
+                            bootstrap_verify_harness(str(repo), force=True, dry_run=dry_run)
+                        self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
 
     def test_init_refuses_malformed_v4_fields_under_an_unsupported_version_as_json(self) -> None:
         run = harness_cli()

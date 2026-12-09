@@ -979,10 +979,12 @@ def stack_keeping_carried_packs(stack: list[str], prior_stack: Any, carried: Map
     """``stack`` plus each ``prior_stack`` token (prior order, deduplicated) selecting a Stack Pack that the carried
     ``toolkit`` / ``gap_waivers`` reference but ``stack`` no longer selects, so a regenerated manifest keeps them
     valid. ``generic`` is only the fallback when no concrete pack matches, so carried metadata needing it keeps the
-    whole ``prior_stack`` when that also resolves to ``generic``. Never raises on malformed ``carried`` values."""
+    whole ``prior_stack`` when that also resolves to ``generic``, including an empty or omitted (``None``) one; a
+    malformed ``prior_stack`` is never coerced. Never raises on malformed ``carried`` values."""
     missing = _carried_pack_ids(carried) - set(token_stack_ids(stack))
     prior = list(dict.fromkeys(str_list(prior_stack)))
-    if "generic" in missing and prior and token_stack_ids(prior) == ["generic"]:
+    prior_well_formed = prior_stack is None or is_str_list(prior_stack)
+    if "generic" in missing and prior_well_formed and token_stack_ids(prior) == ["generic"]:
         return prior
     return [*stack, *(token for token in prior if token not in stack and missing & set(token_stack_ids([token])))]
 
