@@ -683,6 +683,44 @@ class TestCacheEnvNullOptOut(unittest.TestCase):
         self.assertEqual(hr.without_opt_outs({"A": "1", "B": "2"}, {"B", "C"}), {"A": "1"})
 
 
+class TestCacheEnvToolchainSwitchGuard(unittest.TestCase):
+    """Compiler-wrapper / toolchain-switch names never ride in a manifest or Stack Pack ``cache_env``, even as a
+    ``null`` opt-out, while the cache-directory names stay accepted."""
+
+    BLOCKED = ("RUSTC", "RUSTDOC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+               "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+               "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+               "CC_WRAPPER", "X_LINKER", "X_RUNNER")
+    ACCEPTED = ("CARGO_TARGET_DIR", "SCCACHE_DIR", "CARGO_HOME", "GOCACHE", "GOMODCACHE", "UV_CACHE_DIR",
+                "PNPM_STORE_DIR", "BUN_INSTALL_CACHE_DIR")
+
+    def test_manifest_rejects_each_blocked_name_and_accepts_cache_dirs_and_their_opt_outs(self) -> None:
+        from factonio.harness.schema import validate_manifest
+
+        with isolated_hermes_home() as home:
+            data = _load(_harnessed_repo(home))
+        self.assertEqual(validate_manifest({**data, "cache_env": {k: "{cache_dir}/x" for k in self.ACCEPTED}}), [])
+        self.assertEqual(validate_manifest({**data, "cache_env": dict.fromkeys(self.ACCEPTED)}), [])
+        for key in self.BLOCKED:
+            for value in ("{cache_dir}/x", None):
+                with self.subTest(key=key, value=value):
+                    errors = validate_manifest({**data, "cache_env": {key: value}})
+                    self.assertTrue(any(f"'{key}' is a blocked environment variable" in e for e in errors), errors)
+
+    def test_stack_pack_rejects_each_blocked_name(self) -> None:
+        import dataclasses
+
+        from factonio.foundation.registries import STACK_PACK_REGISTRY, validate_stack_pack
+
+        rust = STACK_PACK_REGISTRY.get("rust")
+        self.assertIs(validate_stack_pack(rust), rust)
+        for key in self.BLOCKED:
+            pack = dataclasses.replace(rust, cache_env={**rust.cache_env, key: "{cache_dir}/x"})
+            with self.subTest(key=key), self.assertRaisesRegex(
+                    ValueError, f"^stack pack 'rust' cache_env key '{key}' is a blocked environment variable$"):
+                validate_stack_pack(pack)
+
+
 _CONTAINER_CLI = """#!{python}
 import json, os, re, sys
 args = sys.argv[1:]
