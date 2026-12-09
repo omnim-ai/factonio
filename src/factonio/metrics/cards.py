@@ -1002,6 +1002,25 @@ def scope_running_count(conn: sqlite3.Connection, session_id: Optional[str], ass
     return int(conn.execute(f"SELECT COUNT(*) FROM tasks WHERE {' AND '.join(where)}", params).fetchone()[0])
 
 
+def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE
+                           ) -> list[dict[str, Any]]:
+    """Thread Cards of every live ``blocked`` / ``triage`` workstream-less (NULL / blank workstream) card of
+    ``assignee``: all of them (``session_id`` ``None``) or chat ``session_id``'s stamped and subscribed ones.
+    ``sqlite3.Error`` propagates (callers fail closed)."""
+    col = KANBAN_WORKSTREAM_COLUMN
+    where = ["assignee = ?", "status IN ('blocked', 'triage')",
+             f"({col} IS NULL OR TRIM({col}, char(9, 10, 11, 12, 13, 32)) = '')"]
+    params: list[Any] = [assignee]
+    if session_id is not None:
+        _session_scope(conn, session_id, assignee, where, params)
+    rows = [dict(r) for r in conn.execute(
+        f"SELECT {_task_columns(conn)} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC", params)]
+    ids = [r["id"] for r in rows]
+    runs = load_runs_by_task(conn, ids) if ids else {}
+    cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, _card_parents(conn, ids) if ids else {})["cards"]
+    return cards
+
+
 def _session_scope(
     conn: sqlite3.Connection, session_id: str, assignee: str, where: list[str], params: list[Any]
 ) -> list[str]:

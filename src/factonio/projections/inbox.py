@@ -2,7 +2,8 @@
 
 Pure core (zero I/O): `workstream_items` turns one memoized `workstreams.project_view` pair into its reply / design /
 publish / land / review / audit items (exactly what `workstreams.project_view` counts, so a workstream's
-``needs_you_count`` equals its needs-you items), `harness_items` reads the `repos.load_repos` harness snapshot,
+``needs_you_count`` equals its needs-you items), `reply_items` also serves the workstream-less needs-input cards
+(`workstreams.loose_replies`), `harness_items` reads the `repos.load_repos` harness snapshot,
 `audit_items` the `ledger.load_flagged` rows, and `build_inbox` scopes, orders and summarizes them. Thin shell:
 `load_inbox` composes those read-only loaders; nothing is written, spawned or kicked.
 """
@@ -24,6 +25,7 @@ KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
 QUERY_PARAMS: tuple[str, ...] = ("scope", "session_id")
 PREVIEW_MAX = 5
 AUDIT_LINK = "/v2/trail?preset=flagged"
+LOOSE_LINK = "/cards"  # shortcut: a workstream-less card has no /v2 detail; link a /v2 card view once one exists
 AUDIT_FALLBACK_PHASE = "retro"  # a flagged row without a recordable phase is corrected as a retrospective
 _PIN_MAX_CHARS = 200
 SENTENCES: dict[str, str] = {
@@ -92,6 +94,14 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
     return out
 
 
+def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (), **base: Any) -> list[Item]:
+    """One ``reply_blocked`` item per `attention_facts` ``reply`` fact: ``actions: []``, the block reason as context;
+    ``base`` sets ``workstream``, ``repo`` and ``deep_link``."""
+    return [make_item("reply_blocked", (base.get("workstream"), card["card_id"]), needs_you=True,
+                      title=card["title"] or card["card_id"], context=card["reason"], unit_key=card["unit_key"],
+                      card_id=card["card_id"], created_ms=card["created_ms"], roots=roots, **base) for card in replies]
+
+
 def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[Item]:
     """Every inbox item of one workstream: replies to needs-input cards (``actions: []``, the block reason as
     context), designs awaiting approval (with their approve / revision actions), the unit items and its open audit
@@ -99,9 +109,7 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     detail, facts = view
     name = detail["workstream"]
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
-    out = [make_item("reply_blocked", (name, card["card_id"]), needs_you=True, title=card["title"] or card["card_id"],
-                     context=card["reason"], unit_key=card["unit_key"], card_id=card["card_id"],
-                     created_ms=card["created_ms"], roots=roots, **base) for card in facts["reply"]]
+    out = reply_items(facts["reply"], roots, **base)
     for card in facts["designs"]:
         acts = [a for a in detail["actions"] if a["pins"].get("card_id") == card["card_id"]]
         out.append(make_item("approve_design", (name, card["card_id"]), needs_you=True,
@@ -194,8 +202,10 @@ def _lower(value: Any) -> str:
 
 
 def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapping[str, Any],
-                flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = ()) -> dict[str, Any]:
-    """The `GET /v2/inbox` body over in-scope ``views`` (which carry their own workstreams' audit findings); in
+                flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = (),
+                loose: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """The `GET /v2/inbox` body over in-scope ``views`` (which carry their own workstreams' audit findings) and the
+    in-scope workstream-less reply facts ``loose`` (`workstreams.loose_replies`); in
     ``session`` scope harness items are kept only for the session's repositories and no other ``flagged`` row is,
     in ``global`` scope every ``flagged`` row outside the views is. ``running_count`` is the scope's live running
     card count (`metrics.scope_running_count`), and ``version`` digests the whole body."""
@@ -203,6 +213,7 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     repo_names = {_lower(d["repo"]) for d, _ in views} - {""}
     session = scope == "session"
     items = [i for view in views for i in workstream_items(view, roots)]
+    items += reply_items(loose, roots, workstream=None, repo=None, deep_link=LOOSE_LINK)
     items += harness_items(repos_payload, lambda r: not session or bool({_lower(r.get("slug")), _lower(r.get("repo"))}
                                                                        & repo_names), roots)
     items += audit_items(flagged, lambda row: not session and _slug(row.get("workstream")) not in names, roots)
@@ -217,12 +228,12 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
 
 def load_inbox(session_id: Optional[str] = None) -> dict[str, Any]:
     """The global (``session_id`` ``None``) or chat-session inbox from one `workstreams.load_scope` read (memoized
-    views with their audit findings, running count), the harness snapshot and the flagged trail rows outside those
-    views. `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
-    `repos.json` is unreadable or corrupt."""
+    views with their audit findings, running count, workstream-less replies), the harness snapshot and the flagged
+    trail rows outside those views. `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`,
+    `trail.db`, `config.yaml` or `repos.json` is unreadable or corrupt."""
     read = workstreams.load_scope(session_id)
     registry = repos.read_registry()
     payload = repos.load_repos()
     flagged = ledger.load_flagged(registry)
     return build_inbox("global" if session_id is None else "session", read.views, payload, flagged,
-                       read.running_count, workstreams.host_roots(registry))
+                       read.running_count, workstreams.host_roots(registry), read.loose_replies)

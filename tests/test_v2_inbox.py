@@ -96,6 +96,15 @@ class TestWorkstreamItems(unittest.TestCase):
         merged = _view(landed, meta={"merged_prs": [{"repo": "acme/api", "number": 7}]})
         self.assertEqual(self.assert_parity(merged), [])
 
+    def test_a_triaged_needs_input_card_is_a_reply_and_makes_the_workstream_need_you(self):
+        cards = [fx._card("t_t1", "build", "triage", T0, block_kind="needs_input", block_reason="Which owner?")]
+        view = _view(cards)
+        [item] = self.assert_parity(view)
+        self.assertEqual((item["kind"], item["context"], item["actions"], view[0]["status"]),
+                         ("reply_blocked", "Which owner?", [], "needs_you"))
+        self.assertFalse(ws.awaits_reply({**cards[0], "block_kind": "transient"}))
+        self.assertFalse(ws.awaits_reply({**cards[0], "status": "ready"}))
+
     def test_approve_design_reuses_the_workstream_design_actions(self):
         [item] = self.assert_parity(_view([fx._card("t_ds", "design", "done", T0)]))
         self.assertEqual((item["kind"], item["needs_you"], item["card_id"]), ("approve_design", True, "t_ds"))
@@ -244,6 +253,18 @@ class TestBuildInbox(unittest.TestCase):
         self.assertEqual(len(everything["items"]), 4)
         merged = _kinds(inbox.build_inbox("global", views, payload, flagged, 0)["items"])["audit_finding"]
         self.assertEqual(sorted(i["actions"][0]["pins"]["supersedes_id"] for i in merged), ["d_in", "d_out"])
+
+    def test_workstream_less_replies_have_no_workstream_or_unit(self):
+        loose = ws.loose_replies([fx._card("t_l2", "build", "triage", T0 + 9, block_kind="needs_input"),
+                                  fx._card("t_l1", "build", "blocked", T0, block_kind="needs_input",
+                                           block_reason="Pick a region"),
+                                  fx._card("t_l3", "build", "blocked", T0, block_kind="transient")], {})
+        body = inbox.build_inbox("global", [], {"repos": []}, [], 0, loose=loose)
+        _schemas().InboxResponse.model_validate(body)
+        self.assertEqual([(i["card_id"], i["workstream"], i["unit_key"], i["repo"], i["context"], i["deep_link"],
+                           i["actions"]) for i in body["items"]],
+                         [("t_l2", None, None, None, None, inbox.LOOSE_LINK, []),
+                          ("t_l1", None, None, None, "Pick a region", inbox.LOOSE_LINK, [])])
 
     def test_a_workstream_audit_finding_counts_toward_its_needs_you_and_status(self):
         view = _view([fx._card("t_b", "build", "done", T0, pr=fx._pr())], audit=[_flagged()])
@@ -416,6 +437,46 @@ class TestV2InboxRoutes(unittest.TestCase):
                 with self.subTest(session=session):
                     scoped = self._get(client, scope="session", session_id=session).json()
                     self.assertEqual(scoped["summary"]["running_count"], running)
+
+    def test_triaged_and_workstream_less_needs_input_cards_are_replies_in_their_scope(self):
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _home() as home:
+            _seed_mixed(home)
+            _insert(home, "ws-tri", [{**_blocked("t_wt", reason="Which owner?", offset=3), "status": "triage"}])
+            _insert(home, "", [{**_blocked("t_lt", reason="Which region?", offset=4), "status": "triage"},
+                               _blocked("t_alien", reason="Other chat", offset=5),
+                               {**_blocked("t_lx", offset=6), "block_kind": "transient"},
+                               {"id": "t_lb", "title": "[build] Loose", "status": "ready", "skill": "factonio:build",
+                                "offset": 7}])
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                self.assertTrue(kanban_db.block_task(conn, "t_lb", reason="Which bucket?", kind="needs_input"))
+                conn.execute("UPDATE tasks SET tenant = NULL WHERE id IN ('t_lb', 't_lt')")
+                conn.execute("UPDATE tasks SET session_id = 'sess_other' WHERE id = 't_alien'")
+                conn.commit()
+            api, client = fx._client()
+            res = self._get(client)
+            self.assertEqual(res.status_code, 200, res.text)
+            body = api._schemas.InboxResponse.model_validate(res.json()).model_dump(mode="json")
+            self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
+            replies = {i["card_id"]: i for i in body["items"] if i["kind"] == "reply_blocked"}
+            self.assertEqual(sorted(replies), ["t_alien", "t_lb", "t_lt", "t_q", "t_wt"])
+            self.assertEqual(body["summary"]["need_you_count"], 6)
+            expect = {"t_lb": "Which bucket?", "t_lt": "Which region?", "t_alien": "Other chat"}
+            for cid, context in expect.items():
+                item = replies[cid]
+                self.assertEqual((item["context"], item["actions"], item["workstream"], item["unit_key"],
+                                  item["needs_you"]), (context, [], None, None, True), cid)
+            self.assertEqual((replies["t_wt"]["context"], replies["t_wt"]["workstream"]), ("Which owner?", "ws-tri"))
+            tri = self._get(client, "/v2/workstreams/ws-tri").json()
+            self.assertEqual((tri["needs_you_count"], tri["status"]), (1, "needs_you"))
+            for session, ids in (("sess_repro", ["t_lb", "t_lt", "t_q", "t_wt"]), ("sess_other", ["t_alien"]),
+                                 ("sess_none", [])):
+                with self.subTest(session=session):
+                    scoped = self._get(client, scope="session", session_id=session).json()
+                    self.assertEqual(sorted(i["card_id"] for i in scoped["items"] if i["kind"] == "reply_blocked"),
+                                     ids)
 
     def test_invalid_queries_are_422_envelopes(self):
         with _home():

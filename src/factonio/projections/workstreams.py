@@ -42,7 +42,6 @@ from ..metrics.workstream_summary import (
     design_awaiting,
     is_superseded_verdict,
     local_target_landed,
-    needs_input,
     norm_phase,
     publish_target,
     strip_tags,
@@ -515,6 +514,12 @@ def unit_timers(cards: Sequence[Card], timers: Mapping[str, tuple[Optional[int],
             "live_anchors_ms": anchors}
 
 
+def awaits_reply(card: Card) -> bool:
+    """The `/v2` reply predicate: a ``blocked`` or ``triage`` needs-input card (`needs_input` keeps the v1
+    ``blocked``-only rule of the collapsed header)."""
+    return card.get("status") in ("blocked", "triage") and card.get("block_kind") == "needs_input"
+
+
 def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], trail_rows: Any
                      ) -> dict[str, int]:
     """Per inbox kind, this workstream's items that need the owner: replies to needs-input cards outside landed
@@ -523,7 +528,7 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
     settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
     actions_by_kind = [a for u in units for a in u["actions"] if a["enabled"]]
     return {
-        "reply_blocked": sum(1 for c in cards if needs_input(c) and id(c) not in settled),
+        "reply_blocked": sum(1 for c in cards if awaits_reply(c) and id(c) not in settled),
         "approve_design": sum(1 for c in cards if design_awaiting(c, cards, trail_rows)),
         "publish_change": sum(1 for u in units if u["state"] == "human"),
         "land_change": sum(1 for a in actions_by_kind if a["kind"] == "land_change"),
@@ -594,15 +599,26 @@ def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any
     owner = {id(c): u["key"] for u in unit_rows for c in u["cards"]}
 
     def view(card: Card) -> dict[str, Any]:
-        return {"card_id": _card_id(card.get("id")), "created_ms": _ms(card.get("created_at")),
-                "title": served_text(strip_tags(card.get("title")), TITLE_MAX_CHARS, roots),
-                "unit_key": _unit_key(owner.get(id(card)), roots)}
+        return card_fact(card, roots, _unit_key(owner.get(id(card)), roots))
 
     ordered = sorted(facts.cards, key=chrono_key)
     return {"reply": [{**view(c), "reason": block_reason(c, facts.block_reasons, roots)}
-                      for c in ordered if needs_input(c) and id(c) not in settled],
+                      for c in ordered if awaits_reply(c) and id(c) not in settled],
             "designs": [view(c) for c in ordered if design_awaiting(c, facts.cards, trail_rows)],
             "audit": [dict(row) for row in facts.audit]}
+
+
+def card_fact(card: Card, roots: Sequence[str], unit_key: Optional[str] = None) -> dict[str, Any]:
+    """``{card_id, created_ms, title, unit_key}`` of one attention card, served text scrubbed."""
+    return {"card_id": _card_id(card.get("id")), "created_ms": _ms(card.get("created_at")),
+            "title": served_text(strip_tags(card.get("title")), TITLE_MAX_CHARS, roots), "unit_key": unit_key}
+
+
+def loose_replies(cards: Sequence[Card], reasons: Mapping[str, Any], roots: Sequence[str] = ()
+                  ) -> list[dict[str, Any]]:
+    """The ``reply`` facts (`attention_facts` shape, ``unit_key`` ``None``) of workstream-less cards, oldest first."""
+    return [{**card_fact(c, roots), "reason": block_reason(c, reasons, roots)}
+            for c in sorted(cards, key=chrono_key) if awaits_reply(c)]
 
 
 def _unit_key(key: Any, roots: Sequence[str]) -> Optional[str]:
@@ -937,11 +953,13 @@ def load_views(session_id: Optional[str] = None, only: Optional[str] = None) -> 
 class ScopeRead(NamedTuple):
     views: list[WorkstreamView]
     running_count: int  # `metrics.scope_running_count`: workstream-less running cards included
+    loose_replies: list[dict[str, Any]]  # `loose_replies` of the scope's workstream-less cards (none with ``only``)
 
 
 def load_scope(session_id: Optional[str] = None, only: Optional[str] = None) -> ScopeRead:
     """`project_view` pairs of every in-scope workstream with a live card (all, or chat ``session_id``'s; just
-    ``only`` when given), memoized per workstream, plus the scope's running card count, all from one read.
+    ``only`` when given), memoized per workstream, plus the scope's running card count and the reply facts of its
+    workstream-less needs-input cards (`loose_replies`, unmemoized), all from one read.
     `StoreUnavailableError` (never an empty or partial result) when `kanban.db`, `trail.db` or `repos.json` is
     unreadable, including any ``sqlite3.Error`` mid-read.
 
@@ -998,10 +1016,12 @@ def _load_once(session_id: Optional[str], only: Optional[str]) -> ScopeRead:
             batch = _project_batch(misses, registry, versions, roots, kconn, tconn, live, audits) \
                 if misses and kconn is not None else {}
             running = metrics.scope_running_count(kconn, session_id) if kconn is not None else 0
+            held = metrics.scope_loose_held_cards(kconn, session_id) if kconn is not None and only is None else []
+            loose = loose_replies(held, _block_reasons(kconn, held), roots) if kconn is not None and held else []
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     for name in batch:
         cached[name] = memo.get_or_compute(*keys[name], partial(batch.__getitem__, name))
-    return ScopeRead([cached[n] for n in names if n in cached], running)
+    return ScopeRead([cached[n] for n in names if n in cached], running, loose)
