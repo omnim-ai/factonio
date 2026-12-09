@@ -14,7 +14,8 @@ spans are approximate by design (no AST). Coverage is covered / measured lines i
 ``executed_lines`` / ``missing_lines`` or lcov ``DA:<line>,<hits>``); a measured file with no measured line in the
 span is ``1.0``, an unmeasured file (or a missing coverage file) ``null``.
 
-CRAP = CC^2 * (1 - coverage)^3 + CC (``CC`` without coverage); a function violates when CRAP > ``--max-crap``.
+CRAP = CC^2 * (1 - coverage)^3 + CC (``CC`` without coverage); a function violates when its unrounded CRAP exceeds
+``--max-crap`` (the report rounds to 2 decimals only where that keeps the comparison).
 Scope: functions whose span touches a line changed since ``merge-base(--base, HEAD)`` plus untracked files in
 whole; ``--all`` checks every function. ``--base`` defaults to ``FACTONIO_BASE_REF`` (else ``HEAD``),
 ``--max-crap`` to ``FACTONIO_MAX_CRAP`` (else 10), and ``--all`` is on when ``FACTONIO_CHANGED_ONLY=0``.
@@ -29,6 +30,7 @@ import argparse
 import bisect
 import json
 import math
+import operator
 import os
 import re
 import subprocess
@@ -47,7 +49,10 @@ DRIVERS: Dict[str, Tuple[str, "re.Pattern[str]"]] = {
 }
 _NAME_RE = re.compile(r"`([^`]+)`")
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
-_DA_RE = re.compile(r"DA:(\d+),(-?\d+)(?:,.*)?")
+_DA_RE = re.compile(r"([1-9][0-9]*),([0-9]+)(?:,.*)?")
+# Standard lcov tags allowed (and ignored) inside an ``SF:`` .. ``end_of_record`` block besides ``DA:``.
+_LCOV_RECORD_TAGS = frozenset({"VER", "FN", "FNDA", "FNF", "FNH", "FNL", "FNA", "BRDA", "BRF", "BRH", "LF", "LH",
+                               "MCDC"})
 LineCoverage = Dict[int, bool]
 Scope = Optional[Dict[str, Optional[Set[int]]]]
 
@@ -142,21 +147,31 @@ def coverage_py_lines(doc: Any) -> Dict[str, LineCoverage]:
 
 
 def lcov_lines(text: str) -> Dict[str, LineCoverage]:
-    """``{SF path: {line: hits > 0}}`` of an lcov tracefile; `ValueError` when malformed."""
+    """``{SF path: {line: hits > 0}}`` of an lcov tracefile; `ValueError` unless it is a sequence of complete
+    ``SF:`` .. ``end_of_record`` records holding ``DA:`` and standard tags (``TN:`` and blank lines anywhere)."""
+    if "\0" in text:
+        raise ValueError("malformed lcov: NUL byte")
     out: Dict[str, LineCoverage] = {}
     current: Optional[LineCoverage] = None
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
-        if line.startswith("SF:") and line[3:]:
-            current = out.setdefault(line[3:], {})
-        elif line == "end_of_record":
+        tag, colon, value = line.partition(":")
+        match = _DA_RE.fullmatch(value) if colon and tag == "DA" else None
+        if not line or (colon and tag == "TN"):
+            continue
+        if current is None and colon and tag == "SF" and value:
+            current = out.setdefault(value, {})
+        elif current is not None and line == "end_of_record":
             current = None
-        elif line.startswith(("SF:", "DA:")):
-            match = _DA_RE.fullmatch(line)
-            if match is None or current is None:
-                raise ValueError(f"malformed lcov line {number}: {line[:100]!r}")
-            hit = int(match.group(2)) > 0
-            current[int(match.group(1))] = current.get(int(match.group(1)), False) or hit
+        elif current is not None and match is not None:
+            covered = current.get(int(match.group(1)), False) or int(match.group(2)) > 0
+            current[int(match.group(1))] = covered
+        elif current is None or not colon or tag not in _LCOV_RECORD_TAGS:
+            raise ValueError(f"malformed lcov line {number}: {line[:100]!r}")
+    if current is not None:
+        raise ValueError("malformed lcov: the last SF: record lacks end_of_record")
+    if not out:
+        raise ValueError("malformed lcov: no SF: record")
     return out
 
 
@@ -201,6 +216,12 @@ def _in_scope(path: str, span: Tuple[int, int], scope: Scope) -> bool:
     return changed is None or any(span[0] <= line <= span[1] for line in changed)
 
 
+def shown_crap(raw: float, max_crap: float) -> float:
+    """``raw`` rounded to 2 decimals for the report, unless rounding would flip ``raw > max_crap``."""
+    rounded = round(raw, 2)
+    return rounded if (rounded > max_crap) == (raw > max_crap) else raw
+
+
 def build_report(results: Sequence[Dict[str, Any]], coverage: Mapping[str, LineCoverage],
                  line_counts: Mapping[str, int], scope: Scope, base: Optional[str],
                  max_crap: float) -> Dict[str, Any]:
@@ -209,17 +230,22 @@ def build_report(results: Sequence[Dict[str, Any]], coverage: Mapping[str, LineC
     for result in results:
         by_path.setdefault(result["path"], []).append(result)
     checked: List[Dict[str, Any]] = []
+    violations: List[Dict[str, Any]] = []
     for path, items in by_path.items():
         spans = function_spans([(r["start"], r["end"]) for r in items], line_counts.get(path, 0))
         for index, span in enumerate(spans):  # `zip(..., strict=True)` needs Python 3.10
             result = items[index]
             if _in_scope(path, span, scope):
                 cov = function_coverage(span, coverage.get(path))
-                checked.append({"path": path, "function": result["function"], "line": result["start"],
-                                "complexity": result["complexity"], "coverage": None if cov is None else round(cov, 4),
-                                "crap": round(crap(result["complexity"], cov), 2)})
-    checked.sort(key=lambda e: (e["path"], e["line"], e["function"]))
-    violations = [entry for entry in checked if entry["crap"] > max_crap]
+                raw = crap(result["complexity"], cov)
+                entry = {"path": path, "function": result["function"], "line": result["start"],
+                         "complexity": result["complexity"], "coverage": None if cov is None else round(cov, 4),
+                         "crap": shown_crap(raw, max_crap)}
+                checked.append(entry)
+                if raw > max_crap:
+                    violations.append(entry)
+    checked.sort(key=operator.itemgetter("path", "line", "function"))
+    violations.sort(key=operator.itemgetter("path", "line", "function"))
     return {"base": base, "files": sorted({e["path"] for e in checked}), "checked": checked,
             "violations": violations, "exempt": [], "errors": [], "dry": {"ran": False, "ok": True, "files": 0},
             "ok": not violations}
@@ -264,9 +290,11 @@ def load_coverage(args: argparse.Namespace, roots: Sequence[str]) -> Dict[str, L
     path = Path(named)
     try:
         raw = coverage_py_lines(_read_json(path, "coverage.py JSON")) if args.coverage_json else lcov_lines(
-            path.read_text(encoding="utf-8"))
+            path.read_bytes().decode("utf-8"))
     except FileNotFoundError:
         return {}
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"malformed lcov {path}: {exc.reason} at byte {exc.start}") from None
     out: Dict[str, LineCoverage] = {}
     for name, lines in raw.items():
         rel = normalize_path(name, roots)

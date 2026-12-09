@@ -156,14 +156,31 @@ class TestCrapCheck(_RepoCase):
         code, report, _ = self.crap(sarif, "--coverage-json", str(self.tmp / "nope.json"), "--all")
         self.assertEqual((code, report["checked"][0]["coverage"], report["checked"][0]["crap"]), (1, None, 12.0))
         bad = self.tmp / "bad"
-        for flag, text in (("--coverage-json", "{not json"), ("--coverage-json", '{"files": []}'),
-                           ("--coverage-json", '{"files": {"a.py": {"executed_lines": ["1"], "missing_lines": []}}}'),
-                           ("--lcov", "DA:1,1\n"), ("--lcov", "SF:a.py\nDA:x,1\n"), ("--lcov", "SF:\n")):
+        lcov = (b"this is not an lcov tracefile\n", b"SF:src/a.py\nDA:1,1\n", b"DA:1,1\nSF:src/a.py\nend_of_record\n",
+                b"SF:src/a.py\nSF:b.py\nend_of_record\n", b"end_of_record\n", b"", b"TN:\n",
+                b"SF:src/a.py\nDA:x,1\nend_of_record\n", b"SF:src/a.py\nDA:0,1\nend_of_record\n",
+                b"SF:src/a.py\nDA:1,-1\nend_of_record\n", b"SF:src/a.py\nBOGUS:1\nend_of_record\n",
+                b"SF:src/a.py\nend_of_record\nLH:1\n", b"SF:\nend_of_record\n", b"SF:src/a.py\x00\nend_of_record\n",
+                b"SF:src/a\xff.py\nend_of_record\n")
+        for flag, text in (("--coverage-json", b"{not json"), ("--coverage-json", b'{"files": []}'),
+                           ("--coverage-json", b'{"files": {"a.py": {"executed_lines": ["1"], "missing_lines": []}}}'),
+                           *(("--lcov", text) for text in lcov)):
             with self.subTest(flag=flag, text=text):
-                bad.write_text(text, encoding="utf-8")
+                bad.write_bytes(text)
                 code, report, out = self.crap(sarif, flag, str(bad), "--all")
                 self.assertEqual((code, report), (2, None))
                 self.assertIn("crap_check: error: malformed", out)
+
+    def test_crap_just_above_max_crap_violates_although_it_rounds_to_it(self) -> None:
+        cov = self.tmp / "coverage.json"  # CC 10 at 99/100 covered lines: CRAP 10.0001, rounding to 10.0
+        cov.write_text(json.dumps({"files": {"src/a.py": {"executed_lines": list(range(1, 100)),
+                                                          "missing_lines": [100]}}}), encoding="utf-8")
+        sarif = _sarif("ruff", [_result("ruff", "src/a.py", 1, 10, "edge", end=100)])
+        code, report, out = self.crap(sarif, "--coverage-json", str(cov), "--all", "--max-crap", "10")
+        self.assertEqual((code, report["ok"], len(report["violations"])), (1, False, 1), out)
+        self.assertGreater(report["violations"][0]["crap"], 10)
+        self.assertEqual(report["checked"], report["violations"])
+        self.assertEqual(self.assert_parses(report).metrics["violation_count"], 1)
 
     def test_malformed_sarif_unknown_driver_and_unmatched_message_exit_2(self) -> None:
         unmatched = _result("ruff", "src/a.py", 1, 3)
@@ -246,11 +263,28 @@ class TestCrapCheckPureCore(unittest.TestCase):
     def test_coverage_parsers(self) -> None:
         self.assertEqual(crap_check.lcov_lines("SF:a\nDA:1,0\nDA:1,2\nDA:2,0,abc\nLF:2\nend_of_record\n"),
                          {"a": {1: True, 2: False}})
+        tools = ("TN:\r\nSF:a\r\nTN:t\nVER:1\nFN:1,f\nFNDA:1,f\nFNF:1\nFNH:1\nFNL:0,1\nFNA:0,1,f\nDA:1,1\n\n"
+                 "BRDA:1,0,0,-\nBRF:1\nBRH:0\nMCDC:1,2,t,0,0,x\nLF:1\nLH:1\nend_of_record\n\nSF:a\nDA:3,0\nend_of_record")
+        self.assertEqual(crap_check.lcov_lines(tools), {"a": {1: True, 3: False}})
+        for text in ("x\n", "SF:a\nDA:1,1\n", "DA:1,1\n", "SF:a\nSF:b\nend_of_record\n", "", "SF:a\x00\nend_of_record",
+                     "SF:a\nend_of_record\nFNF:0\n", "SF:a\nDA:1\nend_of_record\n", "SF:a\nend_of_record\nend_of_record\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "^malformed lcov"):
+                crap_check.lcov_lines(text)
         self.assertEqual(crap_check.coverage_py_lines({"files": {"a": {"executed_lines": [1],
                                                                        "missing_lines": [2]}}}),
                          {"a": {1: True, 2: False}})
         self.assertEqual(crap_check.function_coverage((1, 3), {9: False}), 1.0)
         self.assertIsNone(crap_check.function_coverage((1, 3), None))
+
+    def test_violations_compare_unrounded_crap_and_the_report_never_contradicts_them(self) -> None:
+        self.assertEqual(crap_check.shown_crap(4.125, 10), 4.12)
+        self.assertEqual(crap_check.shown_crap(10.0001, 10), 10.0001)  # rounds down onto max_crap
+        self.assertEqual(crap_check.shown_crap(9.996, 9.996), 9.996)  # rounds up past max_crap
+        self.assertEqual((crap_check.shown_crap(10.004, 10), crap_check.shown_crap(10.006, 10)), (10.004, 10.01))
+        result = {"path": "a.py", "function": "f", "line": 1, "end": 100, "start": 1, "complexity": 10}
+        report = crap_check.build_report([result], {"a.py": {n: n < 100 for n in range(1, 101)}}, {"a.py": 100},
+                                         None, None, 10.0)
+        self.assertEqual((report["ok"], [v["crap"] for v in report["violations"]]), (False, [crap_check.crap(10, 0.99)]))
 
 
 class TestBaselineRatchet(_RepoCase):
