@@ -1551,17 +1551,25 @@ def python_source_paths(files: Iterable[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def manifest_stack(stack: Iterable[str], stack_profiles: Iterable[str]) -> list[str]:
+    """``stack`` plus the first ``stack_tokens`` entry of each matched non-generic pack in ``stack_profiles`` that
+    ``stack`` does not select (a manifest-only match such as a lone ``tsconfig.json`` or ``uv.lock``), so the
+    written manifest's ``stack`` selects every matched pack and its ``toolkit`` validates."""
+    tokens = list(stack)
+    selected = set(token_stack_ids(tokens))
+    packs = (STACK_PACK_REGISTRY.get(s) for s in dict.fromkeys(stack_profiles) if s not in selected)
+    return tokens + [pack.stack_tokens[0] for pack in packs if pack.stack_tokens]
+
+
 def toolkit_metadata(profile: Mapping[str, Any]) -> dict[str, dict[str, list[str]]]:
-    """The schema-v4 ``toolkit`` of a detected ``profile``: for each matched stack whose pack declares a ``toolkit``
-    and that the profile's ``stack`` tokens select (so the manifest validates), ``adopted`` = its configured
-    capabilities (canonical or not) and ``recommended`` = its canonical pack tools not adopted; empty lists and
-    stacks are omitted."""
-    effective = token_stack_ids(profile.get("stack") or ())
+    """The schema-v4 ``toolkit`` of a detected ``profile``: for each stack in ``stack_profiles`` whose pack declares
+    a ``toolkit``, ``adopted`` = its configured capabilities (canonical or not) and ``recommended`` = its canonical
+    pack tools not adopted; empty lists and stacks are omitted."""
     caps = [e for entries in (profile.get("capabilities") or {}).values() for e in entries]
     out: dict[str, dict[str, list[str]]] = {}
     for stack_id in profile.get("stack_profiles") or ():
         pack = STACK_PACK_REGISTRY.get(stack_id)
-        if not pack.toolkit or stack_id not in effective:
+        if not pack.toolkit:
             continue
         adopted = sorted({str(e["name"]) for e in caps if e.get("stack") == stack_id and e.get("configured")})
         recommended = sorted({t.tool for t in pack.toolkit} - set(adopted))

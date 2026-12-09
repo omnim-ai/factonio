@@ -362,6 +362,27 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             _commit_all(repo, "harness")
             self.assertEqual(check_harness(str(repo))["errors"], [])
 
+    def test_init_emits_toolkit_for_a_manifest_only_top4_match(self):
+        from factonio.foundation.registries import STACK_PACK_REGISTRY
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        # A lone tsconfig.json configures `tsc`, so it is adopted (non-canonical) next to every canonical tool.
+        cases = {"tsconfig.json": ("js_ts", "node", ["tsc"]), "uv.lock": ("python", "python", [])}
+        with isolated_hermes_home() as home, _which(False):
+            for manifest, (stack_id, token, adopted) in cases.items():
+                with self.subTest(manifest=manifest):
+                    repo = _new_repo(home, {manifest: "{}\n", "README.md": "# x\n"}, name=stack_id)
+                    res = bootstrap_verify_harness(str(repo))
+                    self.assertTrue(res["written"])
+                    self.assertEqual(res["profile"]["stack_profiles"], [stack_id])
+                    written = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+                    self.assertIn(token, written["stack"])
+                    canonical = sorted({e.tool for e in STACK_PACK_REGISTRY.get(stack_id).toolkit})
+                    expected = {"adopted": adopted, "recommended": canonical} if adopted else {"recommended": canonical}
+                    self.assertEqual(written["toolkit"], {stack_id: expected})
+                    _commit_all(repo, "harness")
+                    self.assertEqual(check_harness(str(repo))["errors"], [])
+
     def test_stray_extension_files_never_add_python_c_or_node_gates(self):
         from factonio.harness import bootstrap_verify_harness
         from factonio.harness.detect import phases_for

@@ -18,6 +18,7 @@ from .profiles import (
     ARCHITECTURE_CHECK,
     ARCHITECTURE_TEST,
     STACK_STARTERS,
+    manifest_stack,
     python_source_paths,
     scaffold_hooks_for_profile,
     static_storage_advisories,
@@ -25,7 +26,7 @@ from .profiles import (
     validate_starter_name,
 )
 from ..foundation.ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
-from ..foundation.registries import FORMAL_BACKEND_REGISTRY, validate_formal_config
+from ..foundation.registries import FORMAL_BACKEND_REGISTRY, token_stack_ids, validate_formal_config
 from .approval import (
     compute_harness_command_digest, enforce_harness_approval, require_harness_approved, resolve_approval_key,
 )
@@ -383,7 +384,7 @@ def bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[st
         "repo": target["repo"],
         "generated_at": now_iso(),
         "base_commit": head_commit(repo_path) if is_git_repo_path(repo_path) else None,
-        "stack": profile["stack"],
+        "stack": manifest_stack(profile["stack"], profile["stack_profiles"]),
         "runtime": {"runner": "host"},
         "cache_env": profile["effective_cache_env"],
         "regenerable_dirs": profile["effective_regenerable_dirs"],
@@ -400,13 +401,13 @@ def bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[st
     return {**manifest, "sensitivity_probes": probes} if probes else manifest
 
 
-def toolkit_for_stack(manifest: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
-    """``manifest`` whose fresh ``toolkit`` lists only the stacks its final ``stack`` selects (a carried prior
-    ``stack`` can replace the detected one); the key is dropped when nothing is left."""
-    toolkit = toolkit_metadata({**profile, "stack": manifest["stack"]})
-    if toolkit:
-        return {**manifest, "toolkit": toolkit}
-    return {k: v for k, v in manifest.items() if k != "toolkit"}
+def toolkit_for_stack(manifest: dict[str, Any]) -> dict[str, Any]:
+    """``manifest`` whose fresh ``toolkit`` keeps only the stacks its final ``stack`` selects (carried ``generic``
+    metadata can restore a prior ``stack`` in place of the detected one); the key is dropped when nothing is left."""
+    selected = set(token_stack_ids(manifest["stack"]))
+    toolkit = {s: entry for s, entry in (manifest.get("toolkit") or {}).items() if s in selected}
+    rest = {k: v for k, v in manifest.items() if k != "toolkit"}
+    return {**rest, "toolkit": toolkit} if toolkit else rest
 
 
 def _require_valid_manifest(manifest: dict[str, Any]) -> None:
@@ -423,15 +424,14 @@ def _bootstrap_probes(sensitivity_probes: Optional[list[dict[str, Any]]], harnes
     return prior_sensitivity_probes(harness_json, existing)
 
 
-def _apply_carried_fields(manifest: dict[str, Any], carried: dict[str, Any], harness_json: Path,
-                          profile: dict[str, Any]) -> dict[str, Any]:
+def _apply_carried_fields(manifest: dict[str, Any], carried: dict[str, Any], harness_json: Path) -> dict[str, Any]:
     """``manifest`` with the ``--force`` ``carried`` fields; carried v4 fields keep the prior ``stack`` tokens
     selecting the Stack Packs they reference, and a fresh ``toolkit`` follows that final ``stack``."""
     merged = {**manifest, **carried}
     if not V4_ONLY_MANIFEST_KEYS.intersection(carried):
         return merged
     merged["stack"] = stack_keeping_carried_packs(merged["stack"], load_json(harness_json).get("stack"), carried)
-    return merged if "toolkit" in carried else toolkit_for_stack(merged, profile)
+    return merged if "toolkit" in carried else toolkit_for_stack(merged)
 
 
 def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[dict[str, Any]]:
@@ -661,7 +661,7 @@ def bootstrap_verify_harness(
         return refused(base, clobbered)
     probes = _bootstrap_probes(sensitivity_probes, harness_json, existing)
     manifest = _apply_carried_fields(bootstrap_manifest(target, repo_path, profile, hook_list, probes),
-                                     prior_setup_fields(harness_json, existing), harness_json, profile)
+                                     prior_setup_fields(harness_json, existing), harness_json)
     if hooks is None and not preserved_hooks:
         manifest["phases"] = runnable_doctor(manifest["phases"], runs)
     _require_valid_manifest(manifest)

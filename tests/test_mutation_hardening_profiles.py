@@ -1593,12 +1593,20 @@ class TestHarnessProfilesToolkitHardening(unittest.TestCase):
         everything = {"linters": [cap(e.tool, "rust") for e in hp.STACK_PACK_REGISTRY.get("rust").toolkit]}
         self.assertEqual(hp.toolkit_metadata({"stack": ["rust"], "stack_profiles": ["rust"], "capabilities": everything}),
                          {"rust": {"adopted": sorted({e.tool for e in hp.STACK_PACK_REGISTRY.get("rust").toolkit})}})
-        # Only stacks the manifest `stack` tokens select are emitted, so the written manifest always validates.
-        for stack in ([], ["make"], None, "go", [1]):
+        # Every matched stack is emitted, even one only a manifest (no `stack` token) matched.
+        for stack in ([], ["make"], None):
             with self.subTest(stack=stack):
-                self.assertEqual(hp.toolkit_metadata({**profile, "stack": stack}), {})
+                self.assertEqual(hp.toolkit_metadata({**profile, "stack": stack}), meta)
         self.assertEqual(hp.toolkit_metadata({"stack": ["jvm"], "stack_profiles": ["jvm", "generic"]}), {})
         self.assertEqual(hp.toolkit_metadata({}), {})
+
+    def test_manifest_stack_adds_one_token_per_matched_pack_the_stack_does_not_select(self) -> None:
+        self.assertEqual(hp.manifest_stack([], ["js_ts"]), ["node"])
+        self.assertEqual(hp.manifest_stack(["make"], ["python", "generic"]), ["make", "python"])
+        self.assertEqual(hp.manifest_stack(["go"], ["js_ts", "go", "js_ts", "rust"]), ["go", "node", "rust"])
+        self.assertEqual(hp.manifest_stack(["node", "go"], ["js_ts", "go"]), ["node", "go"])
+        self.assertEqual(hp.manifest_stack([], ["generic"]), [])
+        self.assertEqual(hp.manifest_stack(["jvm"], []), ["jvm"])
 
     def test_toolkit_metadata_of_every_top4_stack_validates_as_a_v4_toolkit(self) -> None:
         from factonio.harness.schema import validate_toolkit
