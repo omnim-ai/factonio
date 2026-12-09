@@ -381,6 +381,41 @@ class TestAuditStatefulCore(unittest.TestCase):
             block = hl.audit_stateful_core(root, [], None, {})
             self.assertEqual((block["scanned_files"], block["scan_truncated"]), (cap, False))
 
+    def test_non_git_fallback_filters_eligible_files_before_the_cap(self) -> None:
+        from unittest import mock
+
+        cap = hl.MAX_STATEFUL_SCAN_FILES
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(cap + 5):
+                _write(root, f"a{i:05d}.txt", "x\n")
+            _write(root, "z_fsm.py", PY_FSM)
+            block = hl.audit_stateful_core(root, [], None, {})
+            self.assertEqual((block["scanned_files"], block["scan_truncated"]), (1, False))
+            self.assertEqual([g["path"] for g in block["gaps"]], ["z_fsm.py"])
+            _git(root, "init", "-q")
+            failing = mock.Mock(returncode=128, stdout="", stderr="fatal")
+            with mock.patch.object(hl.facade(), "_git_ro", return_value=failing) as git_ro:
+                block = hl.audit_stateful_core(root, [], None, {})
+            git_ro.assert_called()
+            self.assertEqual((block["scanned_files"], block["scan_truncated"]), (1, False))
+            self.assertEqual([g["path"] for g in block["gaps"]], ["z_fsm.py"])
+
+    def test_non_git_fallback_scans_the_sorted_first_eligible_files(self) -> None:
+        cap = hl.MAX_STATEFUL_SCAN_FILES
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(cap + 1):
+                _write(root, f"m/{i % 7}/f{i:05d}.py", "x = 1\n")
+            _write(root, "tests/t_fsm.py", PY_FSM)
+            os.symlink("m", root / "link")
+            block = hl.audit_stateful_core(root, [], None, {})
+            self.assertEqual((block["scanned_files"], block["scan_truncated"]), (cap, True))
+            files, truncated = hl.walk_stateful_files(root)
+            self.assertTrue(truncated)
+            everything = sorted(f"m/{i % 7}/f{i:05d}.py" for i in range(cap + 1))
+            self.assertEqual(files, everything[:cap])
+
 
 if __name__ == "__main__":
     unittest.main()

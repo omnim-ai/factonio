@@ -226,17 +226,18 @@ def walk_files(
 
 def list_repo_files(
     repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS, *, regenerable_dirs: Sequence[str] = (),
+    walk: Callable[..., tuple[list[str], bool]] = walk_files,
 ) -> tuple[list[str], bool]:
     """Every tracked + untracked (non-ignored) existing file of a Git repository, uncapped (never truncated), outside
     ``skip_dirs`` and ``regenerable_dirs`` (`pruned_path_filter`); a non-git tree, or a failing read-only
-    ``git ls-files``, falls back to the bounded `walk_files`."""
+    ``git ls-files``, falls back to the bounded ``walk`` (default `walk_files`)."""
     if is_git_repo_path(repo_path):
         proc = facade()._git_ro(repo_path, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
         if proc.returncode == 0:
             pruned = pruned_path_filter(skip_dirs, regenerable_dirs)
             listed = {rel for rel in proc.stdout.split("\0") if rel and not pruned(rel)}
             return sorted(rel for rel in listed if path_exists(repo_path / rel)), False
-    return walk_files(repo_path, skip_dirs, regenerable_dirs=regenerable_dirs)
+    return walk(repo_path, skip_dirs, regenerable_dirs=regenerable_dirs)
 
 
 def verify_unmatched_globs_git(
