@@ -77,7 +77,40 @@ def _resolve_package_name() -> str:
     return name
 
 
+_SCHEMAS_PATH = Path(__file__).with_name("schemas.py").resolve()
+
+
+def _same_file(file: Any, target: Path) -> bool:
+    try:
+        return isinstance(file, str) and Path(file).name == target.name and Path(file).resolve() == target
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _load_schemas() -> Any:
+    """`dashboard/schemas.py` by file path: reuse a module already loaded from it, else load it once.
+
+    Path-based so it works however this API module was imported (`dashboard.plugin_api`, a file spec, or Hermes).
+    """
+    for mod in list(sys.modules.values()):
+        if mod is not None and _same_file(getattr(mod, "__file__", None), _SCHEMAS_PATH):
+            return mod
+    name = "factonio_dashboard_schemas_" + hashlib.sha256(str(_SCHEMAS_PATH).encode("utf-8")).hexdigest()[:16]
+    spec = importlib.util.spec_from_file_location(name, _SCHEMAS_PATH)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load dashboard schemas from {_SCHEMAS_PATH}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
 _PKG_NAME = _resolve_package_name()
+_schemas = _load_schemas()
 _arena = importlib.import_module(f"{_PKG_NAME}.arena.arena")
 _config = importlib.import_module(f"{_PKG_NAME}.config.config")
 _harness = importlib.import_module(f"{_PKG_NAME}.harness")
@@ -218,20 +251,43 @@ def _registered_repo(slug: str) -> Optional[dict[str, Any]]:
         raise HTTPException(status_code=503, detail=_REGISTRY_UNAVAILABLE) from exc
 
 
+# Capability manifest advertised by `GET /status`: capability -> (METHOD, route path). Clients gate features on these
+# identifiers (an open enum) instead of probing routes; append new ones, never rename one a client may use.
+_CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
+    "arena_evaluate": ("POST", "/arenas/evaluate"),
+    "countersign": ("POST", "/countersign"),
+    "harness_approve": ("POST", "/repos/{slug}/harness/approve"),
+    "harness_audit": ("POST", "/repos/{slug}/harness/audit"),
+    "land_change": ("POST", "/land-change"),
+    "metrics_history": ("GET", "/metrics/history"),
+    "panel_evaluate": ("POST", "/panels/evaluate"),
+    "publish_change": ("POST", "/publish-change"),
+    "record_decision": ("POST", "/trail/decisions"),
+    "refresh_gate": ("POST", "/changes/{slug}/{change_id}/refresh-gate"),
+    "repo_settings": ("PATCH", "/repos/{slug}"),
+    "trail_audit": ("GET", "/trail/audit"),
+    "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
+    "workstream_report": ("GET", "/workstreams/{workstream}/report"),
+}
+
+
 @router.get("/status")
 def status(profile: Optional[str] = Query(None)):
-    """High-level status pill and readiness summary."""
+    """High-level status pill and readiness summary, validated through `schemas.StatusResponse`."""
     repos = _registered_repos()
     counts = _metrics.status_counts(_kanban_db(), repos=repos)
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
-    return {
+    payload = {
         "ok": True,
         "repos_count": len(repos),
         "counts": counts,
         "models": models,
         "cross_model_warning": warning,
+        "api_version": _schemas.API_VERSION,
+        "capabilities": sorted(_CAPABILITY_ROUTES),
     }
+    return _schemas.StatusResponse.model_validate(payload).model_dump(mode="json")
 
 
 def _safe_effective(

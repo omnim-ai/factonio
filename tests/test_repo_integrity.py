@@ -1,5 +1,5 @@
-"""In-process tests for tools/check_repo_integrity.py manifest, skill-frontmatter, ARCHITECTURE.md and entrypoint
-checks, and for tools/generate_arch_map.py on temp fixture repositories."""
+"""In-process tests for tools/check_repo_integrity.py manifest, skill-frontmatter, ARCHITECTURE.md, entrypoint and
+generated-API-type checks, and for tools/generate_arch_map.py and tools/generate_api_types.py on temp fixtures."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT / "tools"))
 try:
     import check_repo_integrity as integrity
+    import generate_api_types as apitypes
     import generate_arch_map as archmap
 finally:
     sys.path.pop(0)
@@ -417,6 +418,115 @@ class TestMain(unittest.TestCase):
         self.assertIn("ERROR: Missing skill file: skills/onboard/SKILL.md\n", err)
         self.assertIn("ERROR: Missing template: src/factonio/harness/templates/python_architecture_invariants.py\n", err)
         self.assertIn("ERROR: Missing docs/ARCHITECTURE.md\n", err)
+
+
+API_TYPES_FILES = (apitypes.SCHEMAS_REL, apitypes.GENERATOR_REL, apitypes.OUTPUT_REL)
+
+
+class TestGeneratedApiTypes(_TmpRepo):
+    """`generate_api_types.py` (needs Pydantic: these tests fail, never skip, without it) and the stdlib-only
+    `check_generated_api_types` digest freshness check."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for rel in API_TYPES_FILES:
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_bytes((PLUGIN_ROOT / rel).read_bytes())
+        self.out = self.root / apitypes.OUTPUT_REL
+
+    def run_check(self) -> list[str]:
+        errors: list[str] = []
+        integrity.check_generated_api_types(errors)
+        return errors
+
+    def run_gen(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = apitypes.main(list(argv), self.root)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_check_passes_on_the_repository(self) -> None:
+        proc = subprocess.run([sys.executable, str(PLUGIN_ROOT / apitypes.GENERATOR_REL), "--check"],
+                              cwd=PLUGIN_ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stdout)
+
+    def test_render_is_deterministic_and_matches_the_committed_file(self) -> None:
+        first, second = apitypes.generate(PLUGIN_ROOT), apitypes.generate(PLUGIN_ROOT)
+        self.assertEqual(first, second)
+        self.assertEqual(first.encode("utf-8"), (PLUGIN_ROOT / apitypes.OUTPUT_REL).read_bytes())
+        self.assertTrue(first.startswith(apitypes.HEADER) and first.endswith("export const API_VERSION = 1\n"))
+        self.assertNotIn("\r", first)
+
+    def test_type_mapping_and_unsupported_annotations_fail_closed(self) -> None:
+        from typing import Any, Literal, Optional
+
+        class Model:
+            pass
+
+        models = {Model: "Model"}
+        cases = {str: "string", int: "number", float: "number", bool: "boolean", type(None): "null", Any: "unknown",
+                 Optional[int]: "number | null", (int | float | None): "number | null", list[Model]: "Model[]",
+                 list[str | None]: "(string | null)[]", dict[str, list[bool]]: "Record<string, boolean[]>",
+                 Literal["a", 1, True, None]: '"a" | 1 | true | null'}
+        for annotation, expected in cases.items():
+            with self.subTest(annotation=annotation):
+                self.assertEqual(apitypes.ts_type(annotation, models), expected)
+        for bad in (set[int], tuple[int, str], dict[int, str], bytes, object, list, Literal[1.5], "str"):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                apitypes.ts_type(bad, models)
+        with self.assertRaises(TypeError):
+            apitypes.render_body([], True)
+
+    def test_write_then_check_and_drift_exits_one_without_writing(self) -> None:
+        self.out.unlink()
+        self.assertEqual(self.run_gen("--check")[0], 1)
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.run_gen()[0], 0)
+        self.assertEqual(self.out.read_bytes(), (PLUGIN_ROOT / apitypes.OUTPUT_REL).read_bytes())
+        self.assertEqual(self.run_gen("--check")[0], 0)
+        self.out.write_bytes(self.out.read_bytes() + b"// edit\n")
+        drifted = self.out.read_bytes()
+        code, _out, err = self.run_gen("--check")
+        self.assertEqual(code, 1)
+        self.assertIn("run python3 tools/generate_api_types.py", err)
+        self.assertEqual(self.out.read_bytes(), drifted)
+
+    def test_bad_args_or_missing_pydantic_exit_two_without_writing(self) -> None:
+        self.out.unlink()
+        for argv in (("--write",), ("--check", "--check"), ("x",)):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_gen(*argv)[0], 2)
+        with mock.patch.dict(sys.modules, {"pydantic": None}):
+            for argv in ((), ("--check",)):
+                code, _out, err = self.run_gen(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn("Pydantic is required", err)
+        self.assertFalse(self.out.exists())
+
+    def test_digest_check_passes_on_fresh_copy(self) -> None:
+        self.assertEqual(self.run_check(), [])
+
+    def test_digest_check_fails_on_missing_hand_edited_or_stale_file(self) -> None:
+        original = self.out.read_bytes()
+        mutations = {
+            "cannot read": lambda: self.out.unlink(),
+            "body-sha256": lambda: self.out.write_bytes(original.replace(b"ok: boolean", b"ok: string")),
+            "inputs-sha256": lambda: (self.root / apitypes.SCHEMAS_REL).write_text(
+                (PLUGIN_ROOT / apitypes.SCHEMAS_REL).read_text(encoding="utf-8") + "# changed\n", encoding="utf-8"),
+            "malformed generated header": lambda: self.out.write_bytes(original.replace(b"inputs-sha256: ", b"inputs-sha256:")),
+        }
+        for reason, mutate in mutations.items():
+            with self.subTest(reason=reason):
+                mutate()
+                errors = self.run_check()
+                self.assertEqual(len(errors), 1, errors)
+                self.assertTrue(errors[0].startswith(f"{apitypes.OUTPUT_REL} is stale ("), errors)
+                self.assertIn(reason, errors[0])
+                self.assertIn("run python3 tools/generate_api_types.py", errors[0])
+                self.out.write_bytes(original)
+                (self.root / apitypes.SCHEMAS_REL).write_bytes((PLUGIN_ROOT / apitypes.SCHEMAS_REL).read_bytes())
+        (self.root / apitypes.GENERATOR_REL).unlink()
+        self.assertIn("cannot read", self.run_check()[0])
 
 
 ARCH_SPEC = '''LAYER_ORDER: tuple[str, ...] = ("Base", "Store", "Core", "Ops", "Edge")
