@@ -446,7 +446,7 @@ class TestFormalVerificationFastPathHardening(unittest.TestCase):
                              ("fast_path", reasons, bool(reasons)), holdouts)
 
 
-_JS_TEXTS = {name: f"<{name}>" for name in hp.JS_STARTERS}
+_STARTER_TEXTS = {name: f"<{name}>" for names in hp.STACK_STARTERS.values() for name in names}
 
 
 def _which_all(binary: str) -> Optional[str]:
@@ -899,14 +899,6 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
                 self.assertEqual(hooks[2]["command"], prop_cmd)
                 self.assertEqual([h["description"].endswith("on this repository.") for h in hooks], notes)
 
-    def test_rust_hooks(self) -> None:
-        entries = [{"name": "rust-workspace", "configured": True, "installed": True},
-                   {"name": "proptest", "configured": True, "installed": False}]
-        hooks = hp._rust_hooks({"capabilities": {"architecture_linters": entries, "property_frameworks": entries}})
-        self.assertEqual([(h["name"], h["command"]) for h in hooks],
-                         [("architecture-rust", "cargo check --workspace"), ("property-tests-rust", "cargo test")])
-        self.assertEqual([h["description"].endswith("on this repository.") for h in hooks], [True, False])
-
     def test_scaffold_generic_and_all(self) -> None:
         hooks, planned = hp.scaffold_hooks_for_profile({})
         self.assertEqual(planned, {})
@@ -916,25 +908,28 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         self.assertEqual([h["optional"] for h in hooks], [True, True, True, True])
         self.assertEqual(hooks, hp._generic_hooks() + [hp._code_health_hook(), hp._mutation_hook({}, set())])
         profile = {"stack_profiles": ["python", "js_ts", "go", "rust"]}
-        hooks2, planned2 = hp.scaffold_hooks_for_profile(profile, files=[hp.ARCHITECTURE_TEST], starter_texts=_JS_TEXTS)
-        self.assertEqual(planned2, {f".factonio/{n}": f"<{n}>" for n in hp.JS_STARTERS})
+        hooks2, planned2 = hp.scaffold_hooks_for_profile(profile, files=[hp.ARCHITECTURE_TEST],
+                                                         starter_texts=_STARTER_TEXTS)
+        self.assertEqual(planned2, {f".factonio/{n}": f"<{n}>" for n in hp.JS_STARTERS + hp.RUST_STARTERS})
         self.assertEqual([h["name"] for h in hooks2], [
             "architecture", "property-tests", "lint-python", "typecheck-python", "tests-python", "code-health-python",
             "lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js", "property-tests-js", "go-vet",
-            "architecture-go", "property-tests-go", "architecture-rust", "property-tests-rust", "mutation"])
+            "architecture-go", "property-tests-go", "lint-rust", "tests-rust", "deps-rust", "code-health-rust",
+            "architecture-rust", "property-tests-rust", "mutation"])
         self.assertEqual(hooks2[-1]["command"], "mutmut run")
 
     def test_scaffold_single_stacks(self) -> None:
         cases = [
             (["js_ts"], ["lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js", "property-tests-js"]),
             (["go"], ["go-vet", "architecture-go", "property-tests-go"]),
-            (["rust"], ["architecture-rust", "property-tests-rust"]),
+            (["rust"], ["lint-rust", "tests-rust", "deps-rust", "code-health-rust", "architecture-rust",
+                        "property-tests-rust"]),
             (["generic"], ["architecture", "property-tests"]),
         ]
         for stacks, names in cases:
             with self.subTest(stacks=stacks):
-                hooks, _ = hp.scaffold_hooks_for_profile({"stack_profiles": stacks}, starter_texts=_JS_TEXTS)
-                generic = [] if "code-health-js" in names else ["code-health"]
+                hooks, _ = hp.scaffold_hooks_for_profile({"stack_profiles": stacks}, starter_texts=_STARTER_TEXTS)
+                generic = [] if any(n.startswith("code-health-") for n in names) else ["code-health"]
                 self.assertEqual([h["name"] for h in hooks], names + generic + ["mutation"])
 
     def test_scaffold_python_sources_passthrough(self) -> None:

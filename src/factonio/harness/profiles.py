@@ -1588,7 +1588,7 @@ PYTHON_STARTERS: tuple[str, ...] = ("crap_check.py",)
 JS_STARTERS: tuple[str, ...] = ("crap_check.py", "baseline_ratchet.py", "oxlintrc.json", "oxlint-complexity.json",
                                  "dependency-cruiser.cjs", "dependency-cruiser-known-violations.json")
 GO_STARTERS: tuple[str, ...] = ()
-RUST_STARTERS: tuple[str, ...] = ()
+RUST_STARTERS: tuple[str, ...] = ("crap_check.py", "clippy.toml", "deny.toml")
 STACK_STARTERS: dict[str, tuple[str, ...]] = {
     "python": PYTHON_STARTERS, "js_ts": JS_STARTERS, "go": GO_STARTERS, "rust": RUST_STARTERS,
 }
@@ -1838,14 +1838,50 @@ def _go_hooks(profile: Mapping[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _rust_hooks(profile: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _rust_hooks(profile: Mapping[str, Any],
+                starter_texts: Mapping[str, str]) -> tuple[list[dict[str, Any]], dict[str, str]]:
     workspace = _caps(profile, "architecture_linters", "rust-workspace")
     proptest = _caps(profile, "property_frameworks", "proptest")
-    return [
+    clippy = _ready(_caps(profile, "typecheckers", "cargo-clippy")) and _ready(_caps(profile, "linters", "clippy-sarif"))
+    llvm_cov = _caps(profile, "test_runners", "cargo-llvm-cov")
+    deny = _caps(profile, "architecture_linters", "cargo-deny")
+    planned: dict[str, str] = {}
+    crap = _plan_starter(planned, starter_texts, "crap_check.py")
+    _plan_starter(planned, starter_texts, "clippy.toml")  # read via CLIPPY_CONF_DIR by code-health-rust
+    # `--config` is a top-level cargo-deny option: cargo-deny 0.22 rejects `cargo deny check --config <path>`.
+    deny_config = "" if deny.get("configured") else f" --config {_plan_starter(planned, starter_texts, 'deny.toml')}"
+    lint = ("mkdir -p build/factonio && cargo clippy --all-targets --message-format=json -- -D warnings"
+            " > build/factonio/clippy.json; status=$?;"
+            " clippy-sarif < build/factonio/clippy.json > build/factonio/clippy.sarif && exit $status")
+    health = ('mkdir -p build/factonio && CLIPPY_CONF_DIR="$PWD/.factonio" cargo clippy --all-targets'
+              " --message-format=json -- -A clippy::all -W clippy::cognitive_complexity"
+              " > build/factonio/complexity-rust.json"
+              " && clippy-sarif < build/factonio/complexity-rust.json > build/factonio/complexity-rust.sarif"
+              f" && python3 {crap} --complexity build/factonio/complexity-rust.sarif --lcov build/factonio/lcov.info"
+              " --out build/factonio/code-health-rust.json")
+
+    def gated_report(parser: str, path: str, kind: str) -> dict[str, Any]:
+        report = _starter_report(parser, path, kind)
+        return {"report": report} if report else {}
+
+    hooks = [
+        _native("lint-rust", "static_check", lint, clippy, "clippy lints as SARIF (warnings denied).")
+        | gated_report("sarif", "build/factonio/clippy.sarif", "static_check"),
+        _native("tests-rust", "custom",
+                "mkdir -p build/factonio && cargo llvm-cov --workspace --lcov --output-path build/factonio/lcov.info",
+                _ready(llvm_cov), "Workspace tests with cargo-llvm-cov lcov coverage.")
+        | {"exclusive": True} | gated_report("lcov", "build/factonio/lcov.info", "custom"),
+        _native("deps-rust", "architecture", f"cargo deny{deny_config} check bans licenses sources", _ready(deny),
+                "cargo-deny bans, licenses and sources (crate-boundary wrappers in deny.toml)."),
+        _native("code-health-rust", "code_health", health, clippy and _ready(llvm_cov),
+                "CRAP of changed functions: clippy cognitive complexity joined with tests-rust lcov coverage.")
+        | {"max_crap": 10, "changed_only": True} | gated_report("code_health", "build/factonio/code-health-rust.json",
+                                                         "code_health"),
         _native("architecture-rust", "architecture", "cargo check --workspace", _ready(workspace),
                 "Cargo workspace crate boundaries compile."),
         _native("property-tests-rust", "property_test", "cargo test", _ready(proptest), "proptest properties."),
     ]
+    return hooks, planned
 
 
 def _generic_hooks() -> list[dict[str, Any]]:
@@ -1915,7 +1951,9 @@ def scaffold_hooks_for_profile(
     if "go" in stacks:
         hooks += _go_hooks(profile)
     if "rust" in stacks:
-        hooks += _rust_hooks(profile)
+        rust_hooks, rust_planned = _rust_hooks(profile, starter_texts)
+        hooks += rust_hooks
+        planned = {**planned, **rust_planned}
     hooks = (hooks or _generic_hooks()) + _optional_stack_hooks(profile, stacks, file_set)
     if not any(h["kind"] == "code_health" for h in hooks):
         hooks.append(_code_health_hook())

@@ -410,7 +410,7 @@ class TestMutationCapabilitiesAndScaffolding(unittest.TestCase):
         self.assertFalse(caps["mutation_tools"][0]["installed"])
 
     def test_scaffolded_mutation_hook_is_always_optional(self):
-        from factonio.harness.profiles import JS_STARTERS, MUTATION_DEFAULTS, scaffold_hooks_for_profile
+        from factonio.harness.profiles import MUTATION_DEFAULTS, STACK_STARTERS, scaffold_hooks_for_profile
 
         self.assertEqual(MUTATION_DEFAULTS, {"min_kill_rate": 80, "max_mutants": 50, "changed_only": True})
         ready = {"configured": True, "installed": True}
@@ -427,7 +427,7 @@ class TestMutationCapabilitiesAndScaffolding(unittest.TestCase):
         for stacks, tools, files, command, has_manifest in cases:
             profile = {"stack_profiles": stacks, "capabilities": {"mutation_tools": tools}, "commands": {"test": []}}
             hooks, _ = scaffold_hooks_for_profile(profile, files=files, template_text="# t\n",
-                                                  starter_texts={n: "" for n in JS_STARTERS})
+                                                  starter_texts={n: "" for s in stacks for n in STACK_STARTERS.get(s, ())})
             hook = hooks[-1]
             self.assertEqual((hook["name"], hook["kind"], hook["optional"]), ("mutation", "mutation", True), stacks)
             if command:

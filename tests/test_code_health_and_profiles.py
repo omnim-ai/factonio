@@ -101,6 +101,8 @@ RUST_FILES = {
     "Cargo.toml": "[workspace]\nmembers = [\"core\"]\n\n[dev-dependencies]\nproptest = \"1\"\n",
     "core/src/lib.rs": "pub fn f() {}\n",
 }
+RUST_STARTERS = ("clippy.toml", "crap_check.py", "deny.toml")
+RUST_STARTER_PATHS = [f".factonio/{n}" for n in RUST_STARTERS]
 LEGACY_PY = {
     "pyproject.toml": "[project]\nname = \"legacy\"\n",
     "pkg/__init__.py": "", "pkg/a.py": "from . import b\n", "pkg/b.py": "from . import a\n",
@@ -339,7 +341,8 @@ class TestScaffoldedBootstrap(unittest.TestCase):
 
         cases = {"js_ts": (JS_FILES, {*JS_HOOKS, "mutation"}),
                  "go": (GO_FILES, {"go-vet", "architecture-go", "property-tests-go", "code-health", "mutation"}),
-                 "rust": (RUST_FILES, {"architecture-rust", "property-tests-rust", "code-health", "mutation"}),
+                 "rust": (RUST_FILES, {"lint-rust", "tests-rust", "deps-rust", "code-health-rust", "architecture-rust",
+                                       "property-tests-rust", "mutation"}),
                  "generic": ({"README.md": "# r\n"}, {"architecture", "property-tests", "code-health", "mutation"})}
         with isolated_hermes_home() as home:
             for stack, (files, names) in cases.items():
@@ -350,7 +353,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 hooks = _hooks(res)
                 self.assertEqual(set(hooks), names, stack)
                 self.assertTrue(all(h["optional"] for h in hooks.values()), stack)
-                starters = JS_ADOPTED_DEPCRUISE_STARTERS if stack == "js_ts" else ()
+                starters = {"js_ts": JS_ADOPTED_DEPCRUISE_STARTERS, "rust": RUST_STARTERS}.get(stack, ())
                 self.assertEqual(res["scaffolded_files"], [f".factonio/{n}" for n in starters])
                 for name in starters:  # byte-identical to the shipped template
                     self.assertEqual((repo / ".factonio" / name).read_bytes(), (TEMPLATES / name).read_bytes())
@@ -568,6 +571,76 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                     self.assertEqual(written["toolkit"], {stack_id: expected})
                     _commit_all(repo, "harness")
                     self.assertEqual(check_harness(str(repo))["errors"], [])
+
+    def test_rust_init_writes_flat_byte_identical_starters_and_adopts_deny_toml(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        templates = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, RUST_FILES, name="fresh")
+            dry = bootstrap_verify_harness(str(repo), dry_run=True)
+            self.assertFalse((repo / ".factonio").exists())
+            self.assertEqual(sorted(dry["scaffolded_files"]), RUST_STARTER_PATHS)
+            res = bootstrap_verify_harness(str(repo))
+            self.assertTrue(res["written"])
+            for rel in RUST_STARTER_PATHS:
+                self.assertEqual((repo / rel).read_bytes(), (templates / Path(rel).name).read_bytes(), rel)
+            hooks = _hooks(res)
+            self.assertEqual(hooks["deps-rust"]["command"],
+                             "cargo deny --config .factonio/deny.toml check bans licenses sources")
+            self.assertEqual({n: hooks[n].get("report", {}).get("parser") for n in hooks if n.endswith("-rust")},
+                             {"lint-rust": "sarif", "tests-rust": "lcov", "deps-rust": None,
+                              "code-health-rust": "code_health", "architecture-rust": None,
+                              "property-tests-rust": None})
+            self.assertEqual((hooks["code-health-rust"]["max_crap"], hooks["code-health-rust"]["changed_only"],
+                              "max_clone_percent" in hooks["code-health-rust"], hooks["tests-rust"]["exclusive"]),
+                             (10, True, False, True))
+            _commit_all(repo, "harness")
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+
+            adopted = _new_repo(home, {**RUST_FILES, "deny.toml": "[bans]\n"}, name="adopted")
+            res = bootstrap_verify_harness(str(adopted))
+            self.assertEqual(sorted(res["scaffolded_files"]), [".factonio/clippy.toml", ".factonio/crap_check.py"])
+            self.assertEqual(_hooks(res)["deps-rust"]["command"], "cargo deny check bans licenses sources")
+            self.assertFalse((adopted / ".factonio" / "deny.toml").exists())
+            self.assertEqual((adopted / "deny.toml").read_text(encoding="utf-8"), "[bans]\n")
+            self.assertIn("cargo-deny", res["manifest"]["toolkit"]["rust"]["adopted"])
+
+    def test_rust_init_refuses_clobbered_or_symlinked_starters(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, RUST_FILES, name="clobber")
+            (repo / ".factonio").mkdir()
+            (repo / ".factonio" / "deny.toml").write_text("mine\n", encoding="utf-8")
+            res = bootstrap_verify_harness(str(repo))
+            self.assertEqual((res["ok"], res["refused"], res["written"]), (False, True, False))
+            self.assertEqual(res["error"], f"Harness already exists ({repo / '.factonio' / 'deny.toml'}); "
+                                          "pass force=True (--force) to overwrite.")
+            self.assertEqual(sorted(p.name for p in (repo / ".factonio").iterdir()), ["deny.toml"])
+            self.assertEqual((repo / ".factonio" / "deny.toml").read_text(encoding="utf-8"), "mine\n")
+            self.assertTrue(bootstrap_verify_harness(str(repo), force=True)["written"])
+            self.assertNotEqual((repo / ".factonio" / "deny.toml").read_text(encoding="utf-8"), "mine\n")
+
+            target = home / "outside.toml"
+            target.write_text("x\n", encoding="utf-8")
+            linked = _new_repo(home, RUST_FILES, name="linked")
+            (linked / ".factonio").mkdir()
+            os.symlink(target, linked / ".factonio" / "clippy.toml")
+            for force in (False, True):
+                with self.subTest(force=force), self.assertRaisesRegex(
+                        ValueError, "clippy.toml must be a regular file, not a symlink or directory"):
+                    bootstrap_verify_harness(str(linked), force=force)
+            self.assertEqual(target.read_text(encoding="utf-8"), "x\n")
+            self.assertEqual([p.name for p in (linked / ".factonio").iterdir()], ["clippy.toml"])
+
+            outside = home / "outside_dir"
+            outside.mkdir()
+            dir_link = _new_repo(home, RUST_FILES, name="dirlink")
+            os.symlink(outside, dir_link / ".factonio")
+            with self.assertRaises(ValueError):
+                bootstrap_verify_harness(str(dir_link), force=True)
+            self.assertEqual(list(outside.iterdir()), [])
 
     def test_stray_extension_files_never_add_python_c_or_node_gates(self):
         from factonio.harness import bootstrap_verify_harness
@@ -861,7 +934,7 @@ class TestInitRunsNoRepoCommands(unittest.TestCase):
                     self.assertTrue(res["ok"], (stack, kw, res.get("error")))
                     self.assertEqual(self._ran(run), [], (stack, kw))
                     self.assertTrue(all(h["optional"] for h in _hooks(res).values()), (stack, kw))
-                    starters = JS_ADOPTED_DEPCRUISE_STARTERS if stack == "js_ts" else ()
+                    starters = {"js_ts": JS_ADOPTED_DEPCRUISE_STARTERS, "rust": RUST_STARTERS}.get(stack, ())
                     self.assertEqual(res["scaffolded_files"], [f".factonio/{n}" for n in starters], (stack, kw))
                     self.assertNotIn("deferred_legacy_hooks", res)
                     after = {rel: v for rel, v in _tree(repo).items() if not rel.startswith(".factonio")}
