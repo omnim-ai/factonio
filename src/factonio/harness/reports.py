@@ -2,8 +2,9 @@
 meets every effective threshold.
 
 Pure core: `evaluate_report` (thresholds against parsed metrics), `canonical_report` and `report_loosening` (a
-committed report config weakened by the live one). Thin host-only shell: `check_preexisting_report` before the hook
-command and `gate_report` after it. Both walk the report path from the real Repository root one component at a
+committed report config weakened by the live one), and the changed-line coverage core (`report_rel_path`,
+`hunk_added_lines`, `apply_changed_line_coverage`). Thin host-only shell: `check_preexisting_report` before the hook
+command, `gate_report` after it and `changed_lines`, the git diff a bounded ``min_changed_line_coverage`` needs. Both walk the report path from the real Repository root one component at a
 time with ``O_NOFOLLOW`` (never following a symlink anywhere below the root), read at most the parser's byte cap and
 remove only the regular file or symlink entry the hook created (never a symlink's target or a directory), so
 re-running is idempotent. They never run inside a runner session.
@@ -13,15 +14,22 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import stat
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Collection, Iterable, Mapping, Optional, Union
 
-from ..foundation.ports import MAX_REPORT_FINDINGS, ReportConfig, ReportFinding, ReportSummary, ReportThreshold
-from ..foundation.registries import REPORT_PARSER_REGISTRY, validate_report_config
-from ..foundation.vocabulary import scrub_public
+from ..foundation.git_cli import clean_git_env, run_git_ro
+from ..foundation.ports import (
+    MAX_REPORT_FINDINGS, FileLineCoverage, ReportConfig, ReportFinding, ReportParseError, ReportSummary,
+    ReportThreshold,
+)
+# `scrub_public` comes through `registries` (its documented re-export) so this module keeps the Stable Dependencies
+# balance with `runtime` after adding `git_cli` for `changed_lines`.
+from ..foundation.registries import REPORT_PARSER_REGISTRY, scrub_public, validate_report_config
 
-REPORT_ERROR_CODES: tuple[str, ...] = ("missing", "stale", "unreadable", "too_large", "invalid", "not_run")
+REPORT_ERROR_CODES: tuple[str, ...] = (
+    "missing", "stale", "unreadable", "too_large", "invalid", "not_run", "diff_unavailable")
 MAX_REPORT_TEXT = 240
 _ELLIPSIS = "\u2026"
 
@@ -182,6 +190,80 @@ def report_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> li
     return out
 
 
+_UNMAPPED_TOP = frozenset({".git", ".factonio"})
+_HUNK = re.compile(r"^@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@", re.MULTILINE)
+UNCOVERED_CHANGED_LINE = "uncovered_changed_line"
+
+
+def report_rel_path(path: str, roots: tuple[str, ...]) -> Optional[str]:
+    """The normalized Repository-relative POSIX path of a coverage report's file ``path``, else ``None``: ``\\`` is a
+    separator and ``.`` / empty components drop; an absolute path must lie below one of ``roots`` (the checkout as
+    given and realpath'd). An empty or NUL path, any ``..`` component and anything under ``.git/`` / ``.factonio/``
+    never map."""
+    if not path or "\0" in path:
+        return None
+    text = path.replace("\\", "/")
+    if text.startswith("/"):
+        text = next((text[len(r):] for r in (root.replace("\\", "/").rstrip("/") + "/" for root in roots)
+                     if text.startswith(r)), "")
+    parts = [part for part in text.split("/") if part not in ("", ".")]
+    if not parts or ".." in parts or parts[0] in _UNMAPPED_TOP:
+        return None
+    return "/".join(parts)
+
+
+def hunk_added_lines(diff_text: str) -> frozenset[int]:
+    """New-side line numbers of every ``@@ -a,b +c,d @@`` hunk of a ``git diff -U0`` (``d`` defaults to 1; a
+    deletion-only ``d == 0`` hunk adds none)."""
+    return frozenset(line for start, count in _HUNK.findall(diff_text)
+                     for line in range(int(start), int(start) + int(count or "1")))
+
+
+def _mapped_line_coverage(summary: ReportSummary, roots: tuple[str, ...]) -> dict[str, FileLineCoverage]:
+    """``summary``'s per-file line data keyed by `report_rel_path` (unmappable keys dropped; keys mapping to one path
+    merge, a line being covered when any of them hits it); `ReportParseError` without line data or a mapped key."""
+    if summary.line_coverage is None:
+        raise ReportParseError(f"the {summary.parser} report has no per-file line data")
+    merged: dict[str, tuple[frozenset[int], frozenset[int]]] = {}
+    for key, lines in summary.line_coverage.items():
+        rel = report_rel_path(key, roots)
+        if rel is not None:
+            covered, missed = merged.get(rel, (frozenset(), frozenset()))
+            merged[rel] = covered | lines.covered, missed | lines.missed
+    if not merged:
+        raise ReportParseError("no report file maps to a path inside the Repository (emit relative paths)")
+    return {rel: FileLineCoverage(covered, missed - covered) for rel, (covered, missed) in merged.items()}
+
+
+def mapped_report_paths(summary: ReportSummary, roots: tuple[str, ...]) -> frozenset[str]:
+    """The Repository-relative paths ``summary``'s line data maps to (`ReportParseError` when none does)."""
+    return frozenset(_mapped_line_coverage(summary, roots))
+
+
+def apply_changed_line_coverage(summary: ReportSummary, changed: Mapping[str, Optional[frozenset[int]]],
+                                roots: tuple[str, ...]) -> ReportSummary:
+    """``summary`` with ``changed_coverable_line_count`` (changed lines the report instruments),
+    ``changed_covered_line_count`` (those it hits) and ``changed_line_coverage`` (``100 * covered / coverable``,
+    ``100`` when nothing coverable changed) filled in, plus one ``uncovered_changed_line`` warning per missed changed
+    line (sorted by path then line, capped; ``finding_count`` stays true). ``changed`` maps Repository-relative paths
+    to their changed lines (``None``: the whole file, e.g. untracked); a file absent from it changed nothing.
+    `ReportParseError` when ``summary`` has no line data or none of it maps into the Repository."""
+    covered_count, uncovered = 0, list[tuple[str, int]]()
+    for rel, lines in sorted(_mapped_line_coverage(summary, roots).items()):
+        if rel in changed:
+            scope = changed[rel]
+            covered_count += len(lines.covered if scope is None else lines.covered & scope)
+            uncovered += [(rel, line) for line in sorted(lines.missed if scope is None else lines.missed & scope)]
+    coverable = covered_count + len(uncovered)
+    findings = summary.findings + tuple(ReportFinding(UNCOVERED_CHANGED_LINE, "warning", "changed line is not covered",
+                                                      rel, line) for rel, line in uncovered)
+    metrics = {**summary.metrics, "changed_coverable_line_count": coverable,
+               "changed_covered_line_count": covered_count,
+               "changed_line_coverage": 100.0 if coverable == 0 else 100.0 * covered_count / coverable}
+    return ReportSummary(summary.parser, metrics, findings[:MAX_REPORT_FINDINGS],
+                         summary.finding_count + len(uncovered), summary.line_coverage)
+
+
 def report_failure(config: ReportConfig, error_code: str, error: str) -> dict[str, Any]:
     """The ``ok: false`` report result of a report that could not be evaluated (``error_code`` in
     `REPORT_ERROR_CODES`)."""
@@ -263,7 +345,53 @@ def _remove_created_report(root: Path, rel: str) -> None:
             os.close(fd)
 
 
-def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool) -> dict[str, Any]:
+def _git_text(root: Path, *args: str) -> str:
+    """Stdout of a read-only ``git`` call in ``root`` (location overrides dropped); `RuntimeError` when it fails or
+    times out."""
+    proc = run_git_ro(list(args), cwd=root, timeout=60, text=False, capture_errors=True, env=clean_git_env())
+    if proc.returncode != 0:
+        detail = bytes(proc.stderr or b"").decode("utf-8", "replace").strip()[-200:]
+        raise RuntimeError(f"git {args[0]} failed (exit {proc.returncode}): {detail}")
+    return bytes(proc.stdout).decode("utf-8", "surrogateescape")
+
+
+def changed_lines(root: Path, base_ref: Optional[str], paths: Collection[str]) -> dict[str, Optional[frozenset[int]]]:
+    """The working-tree lines changed since ``merge-base(base_ref or HEAD, HEAD)`` of each tracked file in ``paths``
+    that was added or modified (``-U0``, no renames), plus every untracked file as ``None`` (wholly changed). Names
+    travel NUL-delimited and each file is diffed with a literal pathspec; any git failure raises `RuntimeError`."""
+    base = base_ref or "HEAD"
+    if base.startswith("-"):
+        raise RuntimeError(f"base ref must not start with '-': {base!r}")
+    merge_base = _git_text(root, "merge-base", base, "HEAD").strip()
+    names = _git_text(root, "diff", "--name-only", "--relative", "-z", "--diff-filter=ACMR", "--no-renames",
+                      merge_base, "--").split("\0")
+    out: dict[str, Optional[frozenset[int]]] = {
+        rel: hunk_added_lines(_git_text(root, "--literal-pathspecs", "diff", "-U0", "--no-renames", "--no-color",
+                                        "--no-ext-diff", merge_base, "--", rel))
+        for rel in names if rel in paths}
+    untracked = _git_text(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
+    return {**out, **{rel: None for rel in untracked if rel}}
+
+
+def _with_changed_lines(root: Path, config: ReportConfig, summary: ReportSummary,
+                        base_ref: Optional[str]) -> Union[ReportSummary, dict[str, Any]]:
+    """``summary`` as is when ``config`` leaves ``min_changed_line_coverage`` unbounded (no diff is computed), else
+    with its changed-line metrics (`apply_changed_line_coverage`) or the ``invalid`` / ``diff_unavailable`` failure."""
+    if config.thresholds.get("min_changed_line_coverage") is None:
+        return summary
+    roots = (str(root), os.path.realpath(root))
+    try:
+        changed = changed_lines(root, base_ref, mapped_report_paths(summary, roots))
+        return apply_changed_line_coverage(summary, changed, roots)
+    except ReportParseError as exc:
+        return report_failure(config, "invalid", report_text(f"{config.path} cannot gate changed lines: {exc}"))
+    except (OSError, RuntimeError) as exc:
+        return report_failure(config, "diff_unavailable", report_text(
+            f"cannot compute the changed lines since {base_ref or 'HEAD'}: {exc}"))
+
+
+def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool,
+                             base_ref: Optional[str] = None) -> dict[str, Any]:
     if timed_out:
         return report_failure(config, "not_run", "the hook command timed out, so its report was not parsed")
     parser = REPORT_PARSER_REGISTRY.get(config.parser)
@@ -283,19 +411,24 @@ def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool) 
                                                              f"{exc}"))
     if not isinstance(summary, ReportSummary):
         return report_failure(config, "invalid", f"the {config.parser} parser returned no report summary")
-    evaluation = evaluate_report(config, summary)
+    gated = _with_changed_lines(root, config, summary, base_ref)
+    if not isinstance(gated, ReportSummary):
+        return gated
+    evaluation = evaluate_report(config, gated)
     return {"parser": config.parser, "path": config.path, "ok": evaluation.pop("ok"), "error_code": None,
             "metrics": evaluation["metrics"], "thresholds": evaluation["thresholds"],
             "violations": evaluation["violations"], "errors": [], "finding_count": evaluation["finding_count"],
             "findings": evaluation["findings"]}
 
 
-def gate_report(root: Path, config: ReportConfig, *, timed_out: bool) -> dict[str, Any]:
+def gate_report(root: Path, config: ReportConfig, *, timed_out: bool, base_ref: Optional[str] = None) -> dict[str, Any]:
     """After the hook command ran (on the host checkout, never inside a runner session): the report result of the
     file the hook created at ``config.path`` (``not_run`` when the command ``timed_out``; ``missing`` /
-    ``unreadable`` / ``too_large`` / ``invalid`` when it cannot be evaluated), then that entry is removed when it is a
-    regular file or a symlink (never following it). `check_preexisting_report` must have found nothing there before the command ran."""
+    ``unreadable`` / ``too_large`` / ``invalid`` when it cannot be evaluated; ``diff_unavailable`` when a bounded
+    ``min_changed_line_coverage`` cannot diff against ``base_ref``, default ``HEAD``), then that entry is removed when
+    it is a regular file or a symlink (never following it). `check_preexisting_report` must have found nothing there
+    before the command ran."""
     try:
-        return _evaluate_created_report(Path(root), config, timed_out)
+        return _evaluate_created_report(Path(root), config, timed_out, base_ref)
     finally:
         _remove_created_report(Path(root), config.path)

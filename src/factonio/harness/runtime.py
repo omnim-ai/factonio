@@ -1855,7 +1855,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                         opt_outs) if blocked is None else {
         "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
     report = blocked if blocked is not None or config is None else gate_report(
-        root, config, timed_out=res["timed_out"] is True)
+        root, config, timed_out=res["timed_out"] is True, base_ref=base_ref)
     duration = round(time.monotonic() - started, 3)
     entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
              "timeout_s": hook_timeout, "duration_s": duration}

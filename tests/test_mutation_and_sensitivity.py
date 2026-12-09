@@ -57,12 +57,14 @@ FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80
 # index 0), the 5 tests.test_mutation_hardening targets, then the zero-I/O ones (tests.test_mutation_hardening_core,
 # plus tests.test_mutation_hardening_profiles for the polyglot targets) with the report parsers
 # (tests.test_mutation_hardening_reports) spread among them where the evenly spaced 60-mutant `--all` sample reaches
-# their few mutants, and dep_policy (tests.test_mutation_hardening_dep_cache).
+# their few mutants, dep_policy (tests.test_mutation_hardening_dep_cache) and the report gate's changed-line core
+# (tests.test_mutation_hardening_reports).
 PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "projections/taxonomy.py", "foundation/ports.py", "foundation/registries.py", "foundation/validators.py",
     "foundation/vocabulary.py", "verification/panel.py", "verification/formal.py", "adapters/reports/junit.py",
     "harness/profiles.py", "trail/render.py", "adapters/reports/lcov.py", "harness/schema.py",
-    "adapters/reports/coverage_py.py", "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py")]
+    "adapters/reports/coverage_py.py", "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py",
+    "harness/reports.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
 _DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
@@ -1009,7 +1011,7 @@ class TestMutationManifestWiring(unittest.TestCase):
         polyglot = {"src/factonio/harness/profiles.py", "src/factonio/harness/schema.py"}
         dep, reports = ["tests.test_mutation_hardening_dep_cache"], ["tests.test_mutation_hardening_reports"]
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
-                         {p: dep if p.endswith("dep_policy.py") else reports if "/adapters/reports/" in p else
+                         {p: dep if p.endswith("dep_policy.py") else reports if "/reports" in p else
                           ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS

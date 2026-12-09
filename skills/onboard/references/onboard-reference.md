@@ -66,12 +66,12 @@ A schema-v3 hook may declare `report` when its command already writes a machine-
 | `mutation_v2` (Stryker schema `2`) | `mutation` | `.json` | `min_mutation_score: 80`, `max_pending_count: 0` |
 | `code_health` (`code_health_check.py --json`) | `code_health` | `.json` | `max_violation_count: 0`, `max_error_count: 0` (`max_dry_failed` unbounded; `dry` optional) |
 | `junit` (JUnit XML; no DOCTYPE / entities) | `property_test`, `custom` | `.xml` | `max_failures: 0`, `max_errors: 0`, `min_tests: 1` |
-| `lcov` (LCOV tracefile) | `code_health`, `property_test`, `custom` | `.info` / `.lcov` | `min_line_coverage` unbounded |
-| `coverage_py` (`coverage json`, format 2 / 3) | `code_health`, `property_test`, `custom` | `.json` | `min_line_coverage` unbounded |
+| `lcov` (LCOV tracefile) | `code_health`, `property_test`, `custom` | `.info` / `.lcov` | `min_line_coverage`, `min_changed_line_coverage` unbounded |
+| `coverage_py` (`coverage json`, format 2 / 3) | `code_health`, `property_test`, `custom` | `.json` | `min_line_coverage`, `min_changed_line_coverage` unbounded |
 
 - `thresholds` keys are the parser's `max_<metric>` / `min_<metric>`; an explicit `null` unbounds one, and a bounded metric that is `null` fails closed. Unknown keys, negative / non-finite / boolean values, a score above 100 and a parser on the wrong hook kind are schema errors.
 - `path` is a Repository-relative file (no absolute path, `..`, globs, whitespace or Information Barrier directories; never under `.git/` or `.factonio/`) unique across hooks, with the parser's suffix.
-- Parsing runs on the host only, never inside a `mise` / `devcontainer` session: a report already present before the hook starts fails it as `stale` without running the command; the file is read without following symlinks, capped at 16 MiB, then removed. Parse / execution failures are `ok: false` with `error_code` `missing`, `stale`, `unreadable`, `too_large`, `invalid` or `not_run`; a valid report that breaches a threshold is `ok: false` with `error_code: null` and lists each breach in `violations`.
+- Parsing runs on the host only, never inside a `mise` / `devcontainer` session: a report already present before the hook starts fails it as `stale` without running the command; the file is read without following symlinks, capped at 16 MiB, then removed. Parse / execution failures are `ok: false` with `error_code` `missing`, `stale`, `unreadable`, `too_large`, `invalid`, `not_run` or `diff_unavailable` (bounded `min_changed_line_coverage` could not diff against the base); a valid report that breaches a threshold is `ok: false` with `error_code: null` and lists each breach in `violations`.
 - Adding, changing or removing any `report` changes the approval digest: the owner re-runs `hermes factonio harness approve <repo>` before Doctor or hooks run again.
 - Against the committed Harness, a removed `report`, a changed `parser` or `path`, or any weakened effective threshold (a `max_*` raised or unbounded, a `min_*` lowered or unbounded) is gate loosening; adding a report or tightening a threshold is not.
 

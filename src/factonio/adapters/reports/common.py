@@ -66,12 +66,15 @@ def source_path(value: Any, what: str) -> str:
 
 def line_coverage_summary(parser: str, files: dict[str, FileLineCoverage]) -> ReportSummary:
     """A coverage `ReportSummary` with ``files`` as its ``line_coverage`` and the metrics recomputed from it:
-    ``line_coverage`` is ``100 * covered / instrumented`` lines, ``None`` when no line is instrumented."""
+    ``line_coverage`` is ``100 * covered / instrumented`` lines, ``None`` when no line is instrumented. The
+    ``changed_*`` metrics stay ``None``: only the host gate (`harness.reports.apply_changed_line_coverage`) knows
+    the diff."""
     covered = sum(len(lines.covered) for lines in files.values())
     instrumented = covered + sum(len(lines.missed) for lines in files.values())
     metrics: dict[str, Optional[float]] = {
         "file_count": len(files), "line_count": instrumented, "covered_line_count": covered,
         "line_coverage": None if instrumented == 0 else 100.0 * covered / instrumented,
+        "changed_line_coverage": None, "changed_coverable_line_count": None, "changed_covered_line_count": None,
     }
     return ReportSummary(parser, metrics, (), 0, files)
 

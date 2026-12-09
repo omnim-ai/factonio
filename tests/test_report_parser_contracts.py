@@ -691,7 +691,9 @@ COVERAGE_PY_SAMPLE = (
     b'"excluded_lines": []}}, "classes": {}}}, "totals": {"covered_lines": 4, "num_statements": 5, '
     b'"percent_covered": 80.0, "percent_covered_display": "80", "missing_lines": 1, "excluded_lines": 0}}')
 LCOV_SAMPLE = b"SF:m.py\nDA:1,1\nDA:2,1\nDA:3,1\nDA:4,0\nDA:6,1\nLF:5\nLH:4\nFN:1,4,f\nFNDA:1,f\nFNF:1\nFNH:1\nend_of_record"
-SAMPLE_METRICS = {"file_count": 1, "line_count": 5, "covered_line_count": 4, "line_coverage": 80.0}
+# The host gate fills the changed-line metrics (`harness.reports.apply_changed_line_coverage`); parsers emit null.
+CHANGED_NONE = {"changed_line_coverage": None, "changed_coverable_line_count": None, "changed_covered_line_count": None}
+SAMPLE_METRICS = {"file_count": 1, "line_count": 5, "covered_line_count": 4, "line_coverage": 80.0, **CHANGED_NONE}
 
 
 def lcov(*records: str, prefix: str = "TN:\n") -> bytes:
@@ -733,24 +735,24 @@ class TestLcovParserMetrics(unittest.TestCase):
         self.assertEqual(_line_sets("lcov", LCOV_SAMPLE), {"m.py": ({1, 2, 3, 6}, {4})})
         lying = lcov("a\nDA:1,0\nDA:2,0\nLF:100\nLH:100")
         self.assertEqual(_metrics("lcov", lying), {"file_count": 1, "line_count": 2, "covered_line_count": 0,
-                                                   "line_coverage": 0.0})
+                                                   "line_coverage": 0.0, **CHANGED_NONE})
 
     def test_duplicate_records_merge_and_any_hit_covers_a_line(self) -> None:
         data = lcov("a.py\nDA:1,0\nDA:2,0\nDA:3,5", "b.py\nDA:1,0", "a.py\nDA:1,2\nDA:2,0\nDA:4,0", "a.py\nDA:4,0")
         self.assertEqual(_line_sets("lcov", data), {"a.py": ({1, 3}, {2, 4}), "b.py": (set(), {1})})
         self.assertEqual(_metrics("lcov", data), {"file_count": 2, "line_count": 5, "covered_line_count": 2,
-                                                  "line_coverage": 40.0})
+                                                  "line_coverage": 40.0, **CHANGED_NONE})
 
     def test_hit_counts_are_unbounded_decimal_integers(self) -> None:
         data = lcov("a\nDA:1,1000000000000000000\nDA:2,18446744073709551615\nDA:3,0000000000000000001\n"
                     "DA:4,0000000000000000000")
         self.assertEqual(_line_sets("lcov", data), {"a": ({1, 2, 3}, {4})})
         self.assertEqual(_metrics("lcov", data), {"file_count": 1, "line_count": 4, "covered_line_count": 3,
-                                                  "line_coverage": 75.0})
+                                                  "line_coverage": 75.0, **CHANGED_NONE})
 
     def test_nothing_instrumented_is_an_undefined_coverage(self) -> None:
         self.assertEqual(_metrics("lcov", lcov("a.py\nFNF:0", "b.py")), {
-            "file_count": 2, "line_count": 0, "covered_line_count": 0, "line_coverage": None})
+            "file_count": 2, "line_count": 0, "covered_line_count": 0, "line_coverage": None, **CHANGED_NONE})
 
     def test_each_malformed_shape_names_its_rule(self) -> None:
         cases = {"outside an SF block": b"TN:\nDA:1,1\n", "nested": b"SF:a\nSF:b\nend_of_record\n",
@@ -792,7 +794,7 @@ class TestCoveragePyParserMetrics(unittest.TestCase):
         lying = coverage_py({"a.py": {"executed_lines": [1], "missing_lines": [2, 3], "excluded_lines": [4],
                                       "summary": {"percent_covered": 100}}}, totals={"percent_covered": 100})
         self.assertEqual(_metrics("coverage_py", lying), {"file_count": 1, "line_count": 3, "covered_line_count": 1,
-                                                          "line_coverage": 100.0 / 3})
+                                                          "line_coverage": 100.0 / 3, **CHANGED_NONE})
 
     def test_files_sum_and_nothing_instrumented_is_undefined(self) -> None:
         data = coverage_py({"a.py": {"executed_lines": [3, 1, 1], "missing_lines": [2]},
@@ -801,7 +803,7 @@ class TestCoveragePyParserMetrics(unittest.TestCase):
         self.assertEqual(_metrics("coverage_py", data)["line_coverage"], 50.0)
         empty = coverage_py({"a.py": {"executed_lines": [], "missing_lines": []}})
         self.assertEqual(_metrics("coverage_py", empty), {"file_count": 1, "line_count": 0, "covered_line_count": 0,
-                                                          "line_coverage": None})
+                                                          "line_coverage": None, **CHANGED_NONE})
 
     def test_a_line_both_executed_and_missing_fails_closed(self) -> None:
         with self.assertRaisesRegex(ReportParseError, "both executed and missing"):
@@ -812,19 +814,20 @@ class TestLineCoverageThresholds(unittest.TestCase):
     def test_min_line_coverage_is_a_percentage_capped_at_100(self) -> None:
         for pid, suffix in (("lcov", ".info"), ("lcov", ".lcov"), ("coverage_py", ".json")):
             raw = {"parser": pid, "path": f"out/c{suffix}"}
-            for bound in (0, 80, 99.5, 100):
-                with self.subTest(pid=pid, bound=bound):
-                    config = validate_report_config({**raw, "thresholds": {"min_line_coverage": bound}},
-                                                    hook_kind="code_health")
-                    self.assertEqual(config.thresholds["min_line_coverage"], float(bound))
-            for bound in (100.01, 101, -1, True, "80", float("nan")):
-                with self.subTest(pid=pid, bound=bound), self.assertRaises(ValueError):
-                    validate_report_config({**raw, "thresholds": {"min_line_coverage": bound}}, hook_kind="custom")
+            for key in ("min_line_coverage", "min_changed_line_coverage"):
+                for bound in (0, 80, 99.5, 100):
+                    with self.subTest(pid=pid, key=key, bound=bound):
+                        config = validate_report_config({**raw, "thresholds": {key: bound}}, hook_kind="code_health")
+                        self.assertEqual(config.thresholds[key], float(bound))
+                for bound in (100.01, 101, -1, True, "80", float("nan")):
+                    with self.subTest(pid=pid, key=key, bound=bound), self.assertRaises(ValueError):
+                        validate_report_config({**raw, "thresholds": {key: bound}}, hook_kind="custom")
             for kind in ("static_check", "mutation", "architecture"):
                 with self.subTest(pid=pid, kind=kind), self.assertRaisesRegex(ValueError, "supports only code_health"):
                     validate_report_config(raw, hook_kind=kind)
-        for bad in ({"max_line_coverage": 1}, {"min_changed_line_coverage": 1}, {"min_line_count": 1}):
-            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "keys among min_line_coverage$"):
+        for bad in ({"max_line_coverage": 1}, {"max_changed_line_coverage": 1}, {"min_line_count": 1}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                    ValueError, "keys among min_line_coverage, min_changed_line_coverage$"):
                 validate_report_config({"parser": "lcov", "path": "c.info", "thresholds": bad}, hook_kind="custom")
 
     def test_non_percentage_counts_stay_uncapped(self) -> None:
@@ -856,8 +859,10 @@ class TestBuiltinReportParsers(unittest.TestCase):
                                                            "max_dry_failed": None, "max_worst_crap": None}),
             "junit": ((".xml",), ("property_test", "custom"), {"max_failures": 0.0, "max_errors": 0.0,
                                                                "min_tests": 1.0}),
-            "lcov": ((".info", ".lcov"), ("code_health", "property_test", "custom"), {"min_line_coverage": None}),
-            "coverage_py": ((".json",), ("code_health", "property_test", "custom"), {"min_line_coverage": None}),
+            "lcov": ((".info", ".lcov"), ("code_health", "property_test", "custom"),
+                     {"min_line_coverage": None, "min_changed_line_coverage": None}),
+            "coverage_py": ((".json",), ("code_health", "property_test", "custom"),
+                            {"min_line_coverage": None, "min_changed_line_coverage": None}),
         }
         for pid, (suffixes, kinds, thresholds) in expected.items():
             parser = registries.REPORT_PARSER_REGISTRY.get(pid)
