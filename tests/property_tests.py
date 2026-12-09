@@ -2067,6 +2067,12 @@ SARIF_RULES = [{"id": "A", "defaultConfiguration": {"level": "error"}}, {"id": "
 MUTANT_STATUS = st.sampled_from(["Killed", "Survived", "Timeout", "NoCoverage", "CompileError", "RuntimeError",
                                  "Ignored", "Pending"])
 CRAP = st.floats(min_value=0, max_value=1e6, allow_nan=False, allow_infinity=False)
+JUNIT_CHILDREN = st.lists(st.sampled_from(["error", "failure", "skipped", "system-out"]), max_size=3)
+JUNIT_FRAGMENTS = st.lists(st.sampled_from([
+    "<testsuites>", "</testsuites>", "<testsuite>", "</testsuite>", "<testcase name='a'>", "</testcase>",
+    "<testcase line='0'/>", "<failure/>", "<error message='&amp;'/>", "&e;", "<!DOCTYPE t>",
+    '<!ENTITY e "x">', '<?xml version="1.0" encoding="utf-16"?>', "\x00", "\udcff", "<testcase/>",
+]), max_size=12).map(lambda parts: "".join(parts).encode("utf-8", "surrogateescape"))
 
 
 def _report_parser(parser_id: str) -> Any:
@@ -2128,7 +2134,30 @@ class TestReportParserProperties(unittest.TestCase):
         self.assertEqual(metric, None if dry is None else int(dry[0] and not dry[1]))
 
     @BOUNDED
-    @given(data=st.one_of(st.binary(max_size=200), JSON_VALUES.map(lambda v: json.dumps(v).encode()),
+    @given(suites=st.lists(st.tuples(st.integers(0, 3), st.lists(JUNIT_CHILDREN, max_size=8)), max_size=4),
+           claimed=st.integers(0, 10**6))
+    def test_junit_counts_round_trip_from_generated_testcases(self, suites: list[tuple[int, list[list[str]]]],
+                                                             claimed: int) -> None:
+        def outcome(children: list[str]) -> str:
+            return next((tag for tag in ("error", "failure", "skipped") if tag in children), "passed")
+
+        xml = "".join("<testsuite>" * (depth + 1) + "".join(
+            f"<testcase classname='c' name='t{i}'>{''.join(f'<{c}/>' for c in children)}</testcase>"
+            for i, children in enumerate(cases)) + "</testsuite>" * (depth + 1) for depth, cases in suites)
+        doc = f"<testsuites tests='{claimed}' failures='{claimed}'>{xml}</testsuites>".encode()
+        summary = _report_parser("junit").parse(doc)
+        outcomes = [outcome(children) for _, cases in suites for children in cases]
+        m = summary.metrics
+        self.assertEqual((m["tests"], m["passed"], m["failures"], m["errors"], m["skipped"]),
+                         (len(outcomes), outcomes.count("passed"), outcomes.count("failure"),
+                          outcomes.count("error"), outcomes.count("skipped")))
+        self.assertEqual(m["tests"], m["passed"] + m["failures"] + m["errors"] + m["skipped"])
+        self.assertEqual(summary.finding_count, m["failures"] + m["errors"])
+        self.assertEqual([f.rule for f in summary.findings],
+                         [o for o in outcomes if o in ("error", "failure")][:ports.MAX_REPORT_FINDINGS])
+
+    @BOUNDED
+    @given(data=st.one_of(st.binary(max_size=200), JSON_VALUES.map(lambda v: json.dumps(v).encode()), JUNIT_FRAGMENTS,
                           st.sampled_from([b'{"version": "2.1.0", "runs": [{"results": [{"level": NaN}]}]}',
                                            b'{"schemaVersion": "2", "files": {}, "x": 1e999}'])))
     def test_any_bytes_parse_or_raise_only_report_parse_error(self, data: bytes) -> None:

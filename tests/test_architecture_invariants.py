@@ -721,6 +721,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "foundation.ports": frozenset(),
     "foundation.registries": frozenset(),
     "harness.dep_policy": frozenset(),
+    "adapters.reports.junit": frozenset(),
 }
 
 
@@ -1094,7 +1095,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
-              "mutation_hardening_profiles", "mutation_hardening_dep_cache"),
+              "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports"),
     **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",

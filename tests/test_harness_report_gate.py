@@ -235,6 +235,25 @@ class TestReportHookGate(unittest.TestCase):
                 self.assertNotIn("holdout", json.dumps(finding).lower())
                 self.assertNotIn("\n", finding["message"])
 
+    def test_junit_report_gates_a_property_test_hook_and_a_dtd_fails_closed(self):
+        with isolated_hermes_home() as home:
+            repo = _v3_repo(home)
+            rel = "out/junit.xml"
+            hook = {"name": "props", "kind": "property_test", "report": {"parser": "junit", "path": rel}}
+            cases = (("<testcase name='a'/><testcase name='b'><skipped/></testcase>", True, None, []),
+                     ("<testcase classname='m' name='a'><failure message='no'/></testcase>", False, None,
+                      ["failures 1 exceeds max_failures 0"]),
+                     ("", False, None, ["tests 0 is below min_tests 1"]))
+            for body, ok, code, violations in cases:
+                with self.subTest(body=body):
+                    xml = f'<testsuites failures="0" tests="9"><testsuite>{body}</testsuite></testsuites>'
+                    report = self._run(repo, {**hook, "command": _write_hook(rel, xml)})["results"][0]["report"]
+                    self.assertEqual((report["ok"], report["error_code"], report["violations"]), (ok, code, violations))
+            dtd = '<!DOCTYPE testsuite [<!ENTITY e SYSTEM "file:///etc/passwd">]><testsuite>&e;</testsuite>'
+            res = self._run(repo, {**hook, "command": _write_hook(rel, dtd)})
+            self.assertEqual((res["ok"], res["results"][0]["report"]["error_code"]), (False, "invalid"))
+            self.assertFalse((repo / rel).exists())
+
     def test_mechanical_verification_receipt_records_no_report_blob(self):
         from factonio.harness.mechanical_checks import hook_evidence, optional_hook_evidence
 
@@ -327,6 +346,35 @@ class TestEvaluateReport(unittest.TestCase):
         minimal = validate_report_config({"parser": "code_health", "path": "r.json"}, hook_kind="code_health")
         self.assertIsNone(minimal.thresholds["max_dry_failed"])
 
+    def test_junit_thresholds_validate_and_gate_recomputed_counts(self):
+        from factonio.foundation.registries import REPORT_PARSER_REGISTRY, validate_report_config
+        from factonio.harness.reports import evaluate_report
+
+        def config(kind: str = "property_test", **raw: Any) -> Any:
+            return validate_report_config({"parser": "junit", "path": "out/j.xml", **raw}, hook_kind=kind)
+
+        self.assertEqual(dict(config("custom").thresholds), {"max_failures": 0.0, "max_errors": 0.0, "min_tests": 1.0})
+        bad = ({"path": "out/j.json"}, {"path": "out/j.XML"}, {"thresholds": {"max_failures": -1}},
+               {"thresholds": {"max_errors": True}}, {"thresholds": {"min_tests": float("inf")}},
+               {"thresholds": {"max_skipped": 0}}, {"thresholds": {"max_tests": 1}})
+        for raw in bad:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                config(**raw)
+        for kind in ("static_check", "mutation", "code_health", "architecture"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "supports only property_test, custom"):
+                config(kind)
+        xml = (b"<testsuite tests='0' failures='0' errors='0'><testcase name='a'><failure/></testcase>"
+               b"<testcase name='b'><error/></testcase><testcase name='c'><error/></testcase></testsuite>")
+        summary = REPORT_PARSER_REGISTRY.get("junit").parse(xml)
+        cases = (({}, ["failures 1 exceeds max_failures 0", "errors 2 exceeds max_errors 0"]),
+                 ({"max_failures": 1, "max_errors": 2}, []),
+                 ({"max_failures": None, "max_errors": None, "min_tests": 4}, ["tests 3 is below min_tests 4"]),
+                 ({"max_failures": None, "max_errors": None, "min_tests": 3}, []))
+        for thresholds, want in cases:
+            with self.subTest(thresholds=thresholds):
+                res = evaluate_report(config(thresholds=thresholds), summary)
+                self.assertEqual((res["ok"], sorted(res["violations"])), (not want, sorted(want)))
+
     def test_findings_are_rescrubbed_single_lined_capped_and_counted(self):
         from factonio.harness.reports import MAX_REPORT_TEXT, evaluate_report, report_text
         from factonio.foundation.ports import ReportFinding
@@ -369,6 +417,7 @@ class TestEvaluateReport(unittest.TestCase):
 SARIF = {"parser": "sarif", "path": "out/lint.sarif"}
 MUTATION = {"parser": "mutation_v2", "path": "out/mutation.json"}
 HEALTH = {"parser": "code_health", "path": "out/health.json"}
+JUNIT = {"parser": "junit", "path": "out/junit.xml"}
 
 
 def _rh(report: Any = None, *, name: str = "lint", kind: str = "static_check", **extra: Any) -> dict[str, Any]:
@@ -388,6 +437,7 @@ class TestReportGateLoosening(unittest.TestCase):
 
     def test_weakening_a_committed_report_is_a_finding(self):
         mut, health = dict(kind="mutation", name="mut"), dict(kind="code_health", name="health")
+        props = dict(kind="property_test", name="props")
         cases = [
             (_rh(SARIF), _rh(), ["removes its committed `report`"]),
             (_rh(SARIF), _rh({**SARIF, "parser": "sarif", "path": "out/b.sarif"}),
@@ -415,6 +465,21 @@ class TestReportGateLoosening(unittest.TestCase):
             (_rh({**HEALTH, "thresholds": {"max_dry_failed": 0}}, **health),
              _rh({**HEALTH, "thresholds": {"max_dry_failed": 1}}, **health),
              ["loosens its committed report threshold `max_dry_failed` from 0 to 1"]),
+            (_rh(JUNIT, **props), _rh(**props), ["removes its committed `report`"]),
+            (_rh(JUNIT, **props), _rh({**JUNIT, "path": "out/other.xml"}, **props),
+             ["changes its committed report `path` from 'out/junit.xml' to 'out/other.xml'"]),
+            (_rh(JUNIT, kind="custom"), _rh({**SARIF, "path": "out/junit.sarif"}, kind="custom"),
+             ["changes its committed report `parser` from 'junit' to 'sarif'",
+              "changes its committed report `path` from 'out/junit.xml' to 'out/junit.sarif'"]),
+            (_rh(JUNIT, **props), _rh({**JUNIT, "thresholds": {"max_failures": 2, "max_errors": None}}, **props),
+             ["unbounds its committed report threshold `max_errors` (was 0)",
+              "loosens its committed report threshold `max_failures` from 0 to 2"]),
+            (_rh(JUNIT, **props), _rh({**JUNIT, "thresholds": {"max_errors": 1, "min_tests": 0}}, **props),
+             ["loosens its committed report threshold `max_errors` from 0 to 1",
+              "loosens its committed report threshold `min_tests` from 1 to 0"]),
+            (_rh({**JUNIT, "thresholds": {"min_tests": 50}}, **props), _rh({**JUNIT, "thresholds": {"min_tests": None}},
+                                                                          **props),
+             ["unbounds its committed report threshold `min_tests` (was 50)"]),
             (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_bogus": 0}}),
              ["replaces its committed `report` with an invalid one"]),
             (_rh(SARIF), _rh(SARIF, kind="mutation"), ["replaces its committed `report` with an invalid one"]),
@@ -432,6 +497,7 @@ class TestReportGateLoosening(unittest.TestCase):
 
     def test_adding_tightening_or_keeping_a_report_is_no_finding(self):
         mut, health = dict(kind="mutation", name="mut"), dict(kind="code_health", name="health")
+        props = dict(kind="property_test", name="props")
         cases = [
             (_rh(HEALTH, **health), _rh(HEALTH, **health)),
             (_rh(HEALTH, **health), _rh({**HEALTH, "thresholds": {"max_dry_failed": None}}, **health)),
@@ -440,6 +506,10 @@ class TestReportGateLoosening(unittest.TestCase):
              _rh({**HEALTH, "thresholds": {"max_dry_failed": 0.0}}, **health)),
             (_rh(), _rh(SARIF)),
             (_rh(SARIF), _rh(SARIF)),
+            (_rh(**props), _rh(JUNIT, **props)), (_rh(JUNIT, **props), _rh(JUNIT, **props)),
+            (_rh(JUNIT, **props), _rh({**JUNIT, "thresholds": {"max_failures": 0.0, "min_tests": 25}}, **props)),
+            (_rh({**JUNIT, "thresholds": {"max_errors": 3, "min_tests": None}}, **props),
+             _rh({**JUNIT, "thresholds": {"max_errors": 1, "min_tests": 0}}, **props)),
             (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_error_count": 0, "max_warning_count": 4}})),
             (_rh({**SARIF, "thresholds": {"max_warning_count": 4}}), _rh({**SARIF, "thresholds": {
                 "max_warning_count": 1}})),
