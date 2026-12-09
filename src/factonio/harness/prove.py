@@ -23,7 +23,7 @@ from .profiles import (
     scaffold_hooks_for_profile,
     static_storage_advisories,
     toolkit_metadata,
-    validate_starter_name,
+    validate_starter_name as validate_starter_template_name,
 )
 from ..foundation.ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
 from ..foundation.registries import FORMAL_BACKEND_REGISTRY, token_stack_ids, validate_formal_config
@@ -298,7 +298,7 @@ MAX_STARTER_TEMPLATE_BYTES = 64 * 1024
 def read_starter_template(name: str) -> str:
     """The UTF-8 text of the shipped starter template ``name``: a regular, non-symlink file of at most
     `MAX_STARTER_TEMPLATE_BYTES` under `STARTER_TEMPLATE_DIR`; ``ValueError`` otherwise."""
-    path = STARTER_TEMPLATE_DIR / validate_starter_name(name)
+    path = STARTER_TEMPLATE_DIR / validate_starter_template_name(name)
     error = f"starter template {name} must be a regular, non-symlink file of at most {MAX_STARTER_TEMPLATE_BYTES} bytes"
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
