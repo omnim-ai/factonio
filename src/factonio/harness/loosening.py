@@ -762,14 +762,14 @@ def gate_dep_cache_findings(result: dict[str, Any], baseline: dict[str, Any], li
 def canonical_gap_waivers(manifest: Any) -> Any:
     """A manifest's ``gap_waivers`` as ``{gap, stack?, paths?}`` entries sorted by (``gap``, ``stack``) identity
     (``reason`` dropped: owner approval covers it), ``[]`` when absent, and ``("invalid", json)`` when the value is not
-    a valid waiver list for the manifest's effective Stack Packs or its ``stack`` is malformed (read from any schema
-    version), so an unknown ``stack`` is never echoed as a waiver label."""
+    a valid waiver list for the manifest's effective Stack Packs or a present ``stack`` (``null`` included) is malformed
+    (read from any schema version), so an unknown ``stack`` is never echoed as a waiver label."""
     if not isinstance(manifest, dict) or "gap_waivers" not in manifest:
         return []
     raw = manifest["gap_waivers"]
     stack = manifest.get("stack")
     try:
-        if stack is not None and not is_str_list(stack):
+        if "stack" in manifest and not is_str_list(stack):
             raise ValueError("stack is malformed")
         waivers = validate_gap_waivers(raw, token_stack_ids(str_list(stack)))
     except ValueError:
