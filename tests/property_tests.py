@@ -43,9 +43,9 @@ def _load(name: str) -> types.ModuleType:
     return importlib.import_module(f"{_PKG}.{name}")
 
 
-def _load_template() -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location("_architecture_template", ROOT / "src" / "factonio" / "harness" / "templates" /
-                                                  "python_architecture_invariants.py")
+def _load_template(name: str = "python_architecture_invariants") -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(f"_template_{name}", ROOT / "src" / "factonio" / "harness" / "templates" /
+                                                  f"{name}.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -75,6 +75,8 @@ _load("adapters.reports").register_builtin_report_parsers()
 ports = _load("foundation.ports")
 git_cli = _load("foundation.git_cli")
 template = _load_template()
+crap_check = _load_template("crap_check")
+baseline_ratchet = _load_template("baseline_ratchet")
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
 NAME = st.text(alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", min_size=1, max_size=20)
@@ -488,6 +490,26 @@ class TestHarnessProperties(unittest.TestCase):
         label = f"{gap}@{stack}" if stack else gap
         live = [*base, {"gap": gap, **({"stack": stack} if stack else {})}]
         self.assertIn((label, f"adds gap waiver '{label}'"), loosening(base, live))
+
+    @BOUNDED
+    @given(cc=st.integers(1, 500), low=st.floats(0, 1), high=st.floats(0, 1))
+    def test_crap_is_cc_when_covered_or_unknown_and_never_grows_with_coverage(self, cc: int, low: float,
+                                                                              high: float) -> None:
+        low, high = sorted((low, high))
+        self.assertEqual((crap_check.crap(cc, 1.0), crap_check.crap(cc, None)), (cc, cc))
+        self.assertGreaterEqual(crap_check.crap(cc, low), crap_check.crap(cc, high))
+        self.assertGreaterEqual(crap_check.crap(cc, high), cc)
+
+    @BOUNDED
+    @given(base=st.lists(JSON_VALUES, max_size=6), data=st.data())
+    def test_baseline_ratchet_is_shrink_only(self, base: list[Any], data: Any) -> None:
+        kept = [entry for entry in base if data.draw(st.booleans())]
+        self.assertEqual(baseline_ratchet.ratchet_additions(base, data.draw(st.permutations(kept))), 0)
+        seen = {baseline_ratchet.canonical(entry) for entry in base}
+        added = data.draw(JSON_VALUES.filter(lambda e: baseline_ratchet.canonical(e) not in seen))
+        self.assertEqual(baseline_ratchet.ratchet_additions(base, [*kept, added]), 1)
+        if base:
+            self.assertEqual(baseline_ratchet.ratchet_additions(base, [*base, base[0]]), 1)
 
 
 DEAD_CANDIDATES = st.lists(st.fixed_dictionaries({"feature": SEGMENT, "glob": REL_PATH}), max_size=8)

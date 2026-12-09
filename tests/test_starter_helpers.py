@@ -1,0 +1,319 @@
+"""Standalone starter helpers shipped as templates: `crap_check.py` (SARIF complexity + coverage CRAP into a
+`code_health` report) and `baseline_ratchet.py` (shrink-only JSON-array baseline), over real temp git repos."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT
+from tests._harness_fixtures import _commit_all, _git, _write
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.adapters.reports.code_health import CodeHealthReportParser
+
+TEMPLATES = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
+ENV_KEYS = ("FACTONIO_BASE_REF", "FACTONIO_MAX_CRAP", "FACTONIO_CHANGED_ONLY")
+
+
+def _load(name: str) -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(f"_starter_{name}", TEMPLATES / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+crap_check = _load("crap_check")
+ratchet = _load("baseline_ratchet")
+
+MESSAGES = {
+    "ruff": ("C901", "`{name}` is too complex ({cc} > 0)"),
+    "oxlint": ("eslint(complexity)", "eslint(complexity): Function has a complexity of {cc}. Maximum allowed is 0."),
+    "golangci-lint": ("gocyclo", "cyclomatic complexity {cc} of func `{name}` is high (> 0)"),
+    "clippy": ("clippy::cognitive_complexity", "the function has a cognitive complexity of ({cc}/0)"),
+}
+
+
+def _result(driver: str, uri: str, start: int, cc: int, name: str = "f", end: Optional[int] = None) -> dict[str, Any]:
+    rule, message = MESSAGES[driver]
+    region: dict[str, Any] = {"startLine": start, **({} if end is None else {"endLine": end})}
+    return {"ruleId": rule, "message": {"text": message.format(name=name, cc=cc)},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}, "region": region}}]}
+
+
+def _sarif(driver: str, results: list[dict[str, Any]], version: str = "2.1.0") -> dict[str, Any]:
+    return {"version": version, "runs": [{"tool": {"driver": {"name": driver}}, "results": results}]}
+
+
+SOURCE = "".join(f"line {n}\n" for n in range(1, 21))  # 20 lines
+
+
+@contextlib.contextmanager
+def _env(**values: str) -> Iterator[None]:
+    with mock.patch.dict(os.environ, values):
+        for key in ENV_KEYS:
+            if key not in values:
+                os.environ.pop(key, None)
+        yield
+
+
+class _RepoCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="factonio-starter-")
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name).resolve()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q")
+        _write(self.repo, "src/a.py", SOURCE)
+        _write(self.repo, "README.md", "x\n")
+        _commit_all(self.repo, "base")
+
+
+class TestCrapCheck(_RepoCase):
+    def crap(self, sarif: Any, *extra: str, env: Optional[dict[str, str]] = None) -> tuple[int, Any, str]:
+        sarif_path, out = self.tmp / "c.sarif", self.tmp / "report.json"
+        sarif_path.write_text(sarif if isinstance(sarif, str) else json.dumps(sarif), encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with _env(**(env or {})), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = crap_check.main(["--complexity", str(sarif_path), "--out", str(out), "--root", str(self.repo),
+                                    *extra])
+        report = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+        if report is not None:
+            out.unlink()
+        return code, report, stdout.getvalue() + stderr.getvalue()
+
+    def assert_parses(self, report: dict[str, Any]) -> Any:
+        summary = CodeHealthReportParser().parse(json.dumps(report).encode())
+        self.assertEqual(summary.metrics["checked_count"], len(report["checked"]))
+        self.assertEqual(summary.metrics["violation_count"], len(report["violations"]))
+        self.assertEqual((summary.metrics["error_count"], summary.metrics["dry_failed"]), (0, 0))
+        return summary
+
+    def test_every_driver_reports_its_complexity_and_function_name(self) -> None:
+        names = {"ruff": "alpha", "oxlint": "line 1", "golangci-lint": "alpha", "clippy": "line 1"}
+        for driver, name in names.items():
+            with self.subTest(driver=driver):
+                other = {**_result(driver, "src/a.py", 2, 99), "ruleId": "E501"}
+                code, report, out = self.crap(_sarif(driver, [_result(driver, "src/a.py", 1, 4, "alpha"), other]),
+                                              "--all")
+                self.assertEqual(code, 0, out)
+                self.assertEqual(report["checked"], [{"path": "src/a.py", "function": name, "line": 1,
+                                                      "complexity": 4, "coverage": None, "crap": 4.0}])
+                self.assertEqual({k: report[k] for k in ("base", "files", "exempt", "errors", "dry", "ok")},
+                                 {"base": None, "files": ["src/a.py"], "exempt": [], "errors": [],
+                                  "dry": {"ran": False, "ok": True, "files": 0}, "ok": True})
+                self.assertEqual(self.assert_parses(report).metrics["worst_crap"], 4.0)
+                self.assertIn("1 function(s) in 1 file(s) checked, 0 violation(s)", out)
+
+    def test_coverage_py_json_weights_crap_by_span_coverage(self) -> None:
+        cov = self.tmp / "coverage.json"
+        cov.write_text(json.dumps({"files": {
+            "src/a.py": {"executed_lines": [2, 3, 12], "missing_lines": [4, 5, 14]},
+            str(self.tmp / "elsewhere.py"): {"executed_lines": [1], "missing_lines": []},
+        }}), encoding="utf-8")
+        sarif = _sarif("ruff", [_result("ruff", "src/a.py", 1, 4, "half", end=6),
+                                _result("ruff", f"file://{self.repo}/src/a.py", 10, 3, "tail"),
+                                _result("ruff", "src/a.py", 7, 2, "unmeasured_span"),
+                                _result("ruff", "README.md", 1, 5, "unmeasured_file")])
+        code, report, out = self.crap(sarif, "--coverage-json", str(cov), "--all", "--max-crap", "5")
+        self.assertEqual(code, 1, out)
+        rows = {e["function"]: (e["line"], e["coverage"], e["crap"]) for e in report["checked"]}
+        # half: lines 1-6 -> 2/4; unmeasured_span: 7..9 -> 1.0; tail: 10..EOF (20) -> 1/2; README unmeasured.
+        self.assertEqual(rows, {"half": (1, 0.5, 6.0), "unmeasured_span": (7, 1.0, 2.0), "tail": (10, 0.5, 4.12),
+                                "unmeasured_file": (1, None, 5.0)})
+        self.assertEqual([v["function"] for v in report["violations"]], ["half"])
+        self.assertFalse(report["ok"])
+        self.assertEqual(self.assert_parses(report).findings[0].path, "src/a.py")
+
+    def test_lcov_coverage_and_paths_outside_the_root_are_ignored(self) -> None:
+        lcov = self.tmp / "lcov.info"
+        lcov.write_text(f"TN:\nSF:{self.repo}/src/a.py\nDA:1,3\nDA:2,0\nDA:2,1\nDA:3,0\nend_of_record\n"
+                        f"SF:{self.tmp}/outside.py\nDA:1,0\nend_of_record\n", encoding="utf-8")
+        sarif = _sarif("golangci-lint", [_result("golangci-lint", "src/a.py", 1, 2, "g", end=4),
+                                         _result("golangci-lint", "../outside.py", 1, 50, "outside")])
+        code, report, out = self.crap(sarif, "--lcov", str(lcov), "--all")
+        self.assertEqual(code, 0, out)
+        self.assertEqual([(e["function"], e["coverage"]) for e in report["checked"]], [("g", 0.6667)])
+        self.assert_parses(report)
+
+    def test_missing_coverage_is_null_but_malformed_coverage_exits_2(self) -> None:
+        sarif = _sarif("ruff", [_result("ruff", "src/a.py", 1, 12, "big")])
+        code, report, _ = self.crap(sarif, "--coverage-json", str(self.tmp / "nope.json"), "--all")
+        self.assertEqual((code, report["checked"][0]["coverage"], report["checked"][0]["crap"]), (1, None, 12.0))
+        bad = self.tmp / "bad"
+        for flag, text in (("--coverage-json", "{not json"), ("--coverage-json", '{"files": []}'),
+                           ("--coverage-json", '{"files": {"a.py": {"executed_lines": ["1"], "missing_lines": []}}}'),
+                           ("--lcov", "DA:1,1\n"), ("--lcov", "SF:a.py\nDA:x,1\n"), ("--lcov", "SF:\n")):
+            with self.subTest(flag=flag, text=text):
+                bad.write_text(text, encoding="utf-8")
+                code, report, out = self.crap(sarif, flag, str(bad), "--all")
+                self.assertEqual((code, report), (2, None))
+                self.assertIn("crap_check: error: malformed", out)
+
+    def test_malformed_sarif_unknown_driver_and_unmatched_message_exit_2(self) -> None:
+        unmatched = _result("ruff", "src/a.py", 1, 3)
+        unmatched["message"]["text"] = "too complex"
+        cases = {
+            "not json": "{",
+            "version": _sarif("ruff", [], version="2.0.0"),
+            "unknown driver": _sarif("eslint", []),
+            "unmatched": _sarif("ruff", [unmatched]),
+            "no locations": _sarif("ruff", [{**_result("ruff", "a.py", 1, 3), "locations": []}]),
+            "bool line": _sarif("ruff", [_result("ruff", "a.py", True, 3)]),
+            "runs": {"version": "2.1.0", "runs": {}},
+        }
+        for label, sarif in cases.items():
+            with self.subTest(label):
+                code, report, out = self.crap(sarif, "--all")
+                self.assertEqual((code, report), (2, None), out)
+
+    def test_changed_only_scope_covers_touched_spans_and_untracked_files(self) -> None:
+        _git(self.repo, "checkout", "-q", "-b", "feature")
+        _write(self.repo, "src/a.py", SOURCE.replace("line 12\n", "line twelve\n"))
+        _commit_all(self.repo, "touch line 12")
+        _write(self.repo, "src/new.py", "def n():\n    pass\n")
+        sarif = _sarif("ruff", [_result("ruff", "src/a.py", 1, 3, "head", end=5),
+                                _result("ruff", "src/a.py", 10, 3, "touched"),
+                                _result("ruff", "src/new.py", 1, 3, "new")])
+        expected = {"touched", "new"}
+        for extra, env in ((["--base", "main"], {}), ([], {"FACTONIO_BASE_REF": "main"})):
+            with self.subTest(extra=extra):
+                code, report, _ = self.crap(sarif, *extra, env=env)
+                self.assertEqual((code, report["base"]), (0, "main"))
+                self.assertEqual({e["function"] for e in report["checked"]}, expected)
+                self.assertEqual(report["files"], ["src/a.py", "src/new.py"])
+        code, report, _ = self.crap(sarif)  # base HEAD: only the untracked file
+        self.assertEqual(({e["function"] for e in report["checked"]}, report["base"]), ({"new"}, "HEAD"))
+        code, report, _ = self.crap(sarif, env={"FACTONIO_CHANGED_ONLY": "0"})
+        self.assertEqual((len(report["checked"]), report["base"]), (3, None))
+        code, report, out = self.crap(sarif, "--base", "no-such-ref")
+        self.assertEqual((code, report), (2, None))
+        self.assertIn("git merge-base", out)
+
+    def test_max_crap_defaults_from_env_and_rejects_non_finite(self) -> None:
+        sarif = _sarif("clippy", [_result("clippy", "src/a.py", 1, 11)])
+        self.assertEqual(self.crap(sarif, "--all")[0], 1)
+        self.assertEqual(self.crap(sarif, "--all", env={"FACTONIO_MAX_CRAP": "11"})[0], 0)
+        for bad in ("nan", "inf", "-1", "x"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as raised:
+                self.crap(sarif, "--all", "--max-crap", bad)
+            self.assertEqual(raised.exception.code, 2)
+
+    def test_script_runs_standalone_as_a_cli(self) -> None:
+        sarif, out = self.tmp / "s.sarif", self.tmp / "o.json"
+        sarif.write_text(json.dumps(_sarif("ruff", [_result("ruff", "src/a.py", 1, 2)])), encoding="utf-8")
+        proc = subprocess.run([sys.executable, "-I", "-S", str(TEMPLATES / "crap_check.py"), "--complexity",
+                               str(sarif), "--out", str(out), "--all"], cwd=self.repo, capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["checked"][0]["crap"], 2.0)
+
+
+class TestCrapCheckPureCore(unittest.TestCase):
+    def test_function_spans_use_end_line_else_next_start_else_eof(self) -> None:
+        self.assertEqual(crap_check.function_spans([(5, 9), (1, 1), (5, None), (12, 12)], 30),
+                         [(5, 9), (1, 4), (5, 11), (12, 30)])
+        self.assertEqual(crap_check.function_spans([(40, None)], 10), [(40, 40)])
+
+    def test_hunk_lines_keep_deletion_neighbours(self) -> None:
+        diff = "@@ -1 +1 @@\n-a\n+b\n@@ -5,2 +5,0 @@\n@@ -9,0 +8,3 @@\n"
+        self.assertEqual(crap_check.hunk_lines(diff), {1, 5, 6, 8, 9, 10})
+
+    def test_path_normalization_is_root_relative_posix(self) -> None:
+        roots = ["/r/repo", "/real/repo"]
+        self.assertEqual(crap_check.normalize_path("./src/../a.py", roots), "a.py")
+        self.assertEqual(crap_check.normalize_path("/real/repo/b/c.py", roots), "b/c.py")
+        self.assertIsNone(crap_check.normalize_path("/r/repo", roots))
+        self.assertIsNone(crap_check.normalize_path("../x.py", roots))
+        self.assertEqual(crap_check.sarif_uri_path("file:///r/repo/a%20b.py"), "/r/repo/a b.py")
+        self.assertEqual(crap_check.sarif_uri_path("src/a%2Bb.py"), "src/a+b.py")
+
+    def test_coverage_parsers(self) -> None:
+        self.assertEqual(crap_check.lcov_lines("SF:a\nDA:1,0\nDA:1,2\nDA:2,0,abc\nLF:2\nend_of_record\n"),
+                         {"a": {1: True, 2: False}})
+        self.assertEqual(crap_check.coverage_py_lines({"files": {"a": {"executed_lines": [1],
+                                                                       "missing_lines": [2]}}}),
+                         {"a": {1: True, 2: False}})
+        self.assertEqual(crap_check.function_coverage((1, 3), {9: False}), 1.0)
+        self.assertIsNone(crap_check.function_coverage((1, 3), None))
+
+
+class TestBaselineRatchet(_RepoCase):
+    BASE = [{"from": "a", "to": "b"}, {"from": "a", "to": "b"}, {"rule": "no-circular"}]
+
+    def setUp(self) -> None:
+        super().setUp()
+        _write(self.repo, ".factonio/known.json", json.dumps(self.BASE))
+        _commit_all(self.repo, "baseline")
+
+    def ratchet(self, live: Any, rel: str = ".factonio/known.json", *extra: str) -> tuple[int, str]:
+        if live is not None:
+            _write(self.repo, rel, live if isinstance(live, str) else json.dumps(live))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with _env(), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = ratchet.main([rel, "--root", str(self.repo), *extra])
+        return code, stdout.getvalue() + stderr.getvalue()
+
+    def test_equal_and_shrink_pass_add_and_duplicate_increase_fail(self) -> None:
+        reordered = [{"rule": "no-circular"}, {"to": "b", "from": "a"}, {"from": "a", "to": "b"}]
+        cases = ((reordered, 0, "ok (3 entries)"), (self.BASE[1:], 0, "ok"), ([], 0, "ok"),
+                 ([*self.BASE, {"rule": "new"}], 1, "1 added entry"),
+                 ([*self.BASE, self.BASE[0], self.BASE[2]], 1, "2 added entries"))
+        for live, code, message in cases:
+            with self.subTest(live=live):
+                result = self.ratchet(live)
+                self.assertEqual(result[0], code, result[1])
+                self.assertIn(message, result[1])
+
+    def test_new_baseline_passes_and_base_ref_comes_from_env(self) -> None:
+        self.assertEqual(self.ratchet([{"x": 1}], ".factonio/fresh.json")[0], 0)
+        _git(self.repo, "checkout", "-q", "-b", "feature")
+        _write(self.repo, ".factonio/known.json", json.dumps([*self.BASE, {"rule": "grown"}]))
+        _commit_all(self.repo, "grow")
+        self.assertEqual(self.ratchet(None)[0], 0)  # vs HEAD: already committed
+        self.assertEqual(self.ratchet(None, ".factonio/known.json", "--base", "main")[0], 1)
+        stdout = io.StringIO()
+        with _env(FACTONIO_BASE_REF="main"), contextlib.redirect_stdout(stdout):
+            self.assertEqual(ratchet.main([".factonio/known.json", "--root", str(self.repo)]), 1)
+
+    def test_non_array_unreadable_symlink_and_outside_root_exit_2(self) -> None:
+        (self.tmp / "outside.json").write_text("[]", encoding="utf-8")
+        (self.repo / ".factonio" / "link.json").symlink_to(self.repo / ".factonio" / "known.json")
+        cases = (({"a": 1}, ".factonio/known.json"), ("[NaN]", ".factonio/known.json"),
+                 ("[", ".factonio/known.json"), (None, ".factonio/link.json"), (None, "../outside.json"),
+                 (None, ".factonio/missing.json"), (None, ".factonio"))
+        for live, rel in cases:
+            with self.subTest(rel=rel, live=live):
+                code, out = self.ratchet(live, rel)
+                self.assertEqual(code, 2, out)
+                self.assertIn("baseline_ratchet: error:", out)
+
+    def test_non_array_at_base_and_bad_base_ref_exit_2(self) -> None:
+        self.assertEqual(self.ratchet(None, ".factonio/known.json", "--base=-x")[0], 2)
+        self.assertEqual(self.ratchet(None, ".factonio/known.json", "--base", "nope")[0], 2)
+        _write(self.repo, ".factonio/known.json", "{}")
+        _commit_all(self.repo, "object")
+        self.assertEqual(self.ratchet([])[0], 2)
+
+    def test_ratchet_additions_counts_multiset_growth(self) -> None:
+        self.assertEqual(ratchet.ratchet_additions([1, 1, {"a": [1]}], [{"a": [1]}, 1, 1, 1, 2]), 2)
+        self.assertEqual(ratchet.ratchet_additions([{"b": 1, "a": 2}], [{"a": 2, "b": 1}]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
