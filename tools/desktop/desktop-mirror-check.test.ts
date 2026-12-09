@@ -49,6 +49,9 @@ const DISPLAY_GATES = [
   "if (badge != 'Inconclusive') x()",
   "const OPEN_BADGES: ReadonlySet<unknown> = new Set(['Rejected', 'Inconclusive'])",
   "const open = new Set([other, \"Ready\"]);",
+  "export const OPEN = new Set( [\"Ready\"] );",
+  "export const OPEN = new Set<string>([\"Ready\"]);",
+  "const s = new  Set <Badge<string>> (\t[ 'Needs you' ]);",
   "if (OPEN.has('Rejected')) go()",
   "if (list.includes( \"Needs you\")) go()",
   "    case 'Ready':",
@@ -63,6 +66,8 @@ const NOT_DISPLAY_GATES = [
   "if (state === 'Done') x()",
   "const f = (b: string) => b ? 'Ready' : 'Inconclusive';",
   "label={'Needs you'}",
+  "const s = new Set<string>(); const t = ['Ready'];",
+  "const LABELS = new Map([['ready', 'Ready']]);",
 ];
 
 describe("scanSource", () => {
@@ -138,12 +143,16 @@ describe("parseBaseline", () => {
   test("round-trips the canonical form", () => {
     expect(parseBaseline(CANONICAL)).toEqual(BASE);
     expect(CANONICAL.endsWith("}\n")).toBe(true);
-    expect(CANONICAL.startsWith('{\n  "schema_version": 1,\n  "max_pure_loc": 10,\n')).toBe(true);
+    expect(CANONICAL.startsWith('{\n  "max_pure_loc": 10,\n  "schema_version": 1,\n  "violations": {\n')).toBe(true);
   });
-  test("the committed baseline is canonical", () => {
+  test("accepts any key order and whitespace of a schema-valid baseline", () => {
+    for (const raw of [sortedJson(BASE), JSON.stringify(BASE), `${JSON.stringify(BASE, null, 4)}\n`]) expect(parseBaseline(raw)).toEqual(BASE);
+  });
+  test("the committed baseline is formatted as json.dumps(indent=2, sort_keys=True)", () => {
     const root = join(dirname(import.meta.path), "..", "..");
     const raw = readFileSync(join(root, BASELINE_PATH), "utf8");
     expect(formatBaseline(parseBaseline(raw))).toBe(raw);
+    expect(sortedJson(JSON.parse(raw))).toBe(raw);
   });
   const bad = (data: unknown): string => `${JSON.stringify(data, null, 2)}\n`;
   const cases: ReadonlyArray<readonly [string, string, string]> = [
@@ -166,10 +175,9 @@ describe("parseBaseline", () => {
     ["unknown rule", bad({ ...BASE, violations: { "src/desktop/pure/a.ts": { "mirror": 1 } } }), "unknown rule id"],
     ["zero count", bad({ ...BASE, violations: { "src/desktop/pure/a.ts": { "mirror-marker": 0 } } }), "positive integer"],
     ["string count", bad({ ...BASE, violations: { "src/desktop/pure/a.ts": { "mirror-marker": "1" } } }), "positive integer"],
-    ["unsorted files", CANONICAL.replace('"src/desktop/pure/a.ts": {\n      "mirror-marker": 2\n    },\n    "src/desktop/pure/b.ts": {\n      "display-string-gate": 1,\n      "mirror-marker": 1\n    }', '"src/desktop/pure/b.ts": {\n      "display-string-gate": 1,\n      "mirror-marker": 1\n    },\n    "src/desktop/pure/a.ts": {\n      "mirror-marker": 2\n    }'), "not canonical"],
-    ["no trailing newline", CANONICAL.slice(0, -1), "not canonical"],
-    ["compact", `${JSON.stringify(BASE)}\n`, "not canonical"],
-    ["duplicate key", CANONICAL.replace('"max_pure_loc": 10,', '"max_pure_loc": 11,\n  "max_pure_loc": 10,'), "not canonical"],
+    ["duplicate top-level key", CANONICAL.replace('"max_pure_loc": 10,', '"max_pure_loc": 11,\n  "max_pure_loc": 10,'), 'duplicate key "max_pure_loc"'],
+    ["duplicate file key", CANONICAL.replace('"violations": {\n', '"violations": {\n    "src/desktop/pure/b.ts": {"mirror-marker": 9},\n'), 'duplicate key "src/desktop/pure/b.ts"'],
+    ["duplicate escaped rule key", CANONICAL.replace('"mirror-marker": 2', '"mirror-marker": 2, "mirror-marke\\u0072": 3'), 'duplicate key "mirror-marker"'],
   ];
   test("fails closed on malformed or non-canonical baselines", () => {
     for (const [, raw, message] of cases) {
@@ -178,6 +186,15 @@ describe("parseBaseline", () => {
     }
   });
 });
+
+/** Python's `json.dumps(data, indent=2, sort_keys=True) + "\n"`, independent of formatBaseline. */
+function sortedJson(data: unknown): string {
+  const sortKeys = (v: unknown): unknown =>
+    v !== null && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, x]) => [k, sortKeys(x)]))
+      : v;
+  return `${JSON.stringify(sortKeys(data), null, 2)}\n`;
+}
 
 const hit = (rule: Hit["rule"], line: number): Hit => ({ rule, line, text: `line ${line}` });
 const LIVE_OK: ReadonlyMap<string, readonly Hit[]> = new Map([
@@ -276,6 +293,38 @@ describe("main (temp fixture trees)", () => {
       expect(r.err).toBe("  error display-string-gate: src/desktop/views/V.tsx:1 export const V = (b: string) => b === 'Needs you'; (not in baseline)");
       expect(r.out).toBe("desktop-mirror-check: 2 files checked, 1 failure(s)");
     });
+  });
+  test("same-line Set badge literals with whitespace or type arguments fail; display tables pass", () => {
+    for (const line of ["export const OPEN = new Set( [\"Ready\"] );", "export const OPEN = new Set<string>([\"Ready\"]);"]) {
+      fixture(root => {
+        write(root, "src/desktop/views/Eligibility.ts", `${line}\n`);
+        const r = run(root);
+        expect(r.code).toBe(1);
+        expect(r.err).toBe(`  error display-string-gate: src/desktop/views/Eligibility.ts:1 ${line} (not in baseline)`);
+      });
+    }
+    fixture(root => {
+      write(root, "src/desktop/views/Eligibility.ts", "export const LABELS = { ready: 'Ready' };\nexport const S = new Set<string>();\n");
+      expect(run(root).code).toBe(0);
+    });
+  });
+  test("a sort_keys=True JSON baseline edit reports the exact stale entry or budget", () => {
+    const base = { schema_version: 1, max_pure_loc: 2, violations: { "src/desktop/pure/a.ts": { "mirror-marker": 1 } } };
+    const edits: ReadonlyArray<readonly [object, string]> = [
+      [{ ...base, violations: { "src/desktop/pure/a.ts": { "mirror-marker": 2 } } }, "  error stale-baseline: src/desktop/pure/a.ts mirror-marker: baseline 2 > live 1; shrink the entry"],
+      [{ ...base, violations: { ...base.violations, "src/desktop/pure/gone.ts": { "mirror-marker": 1 } } }, "  error stale-baseline: src/desktop/pure/gone.ts: not a scanned file; remove the entry"],
+      [{ ...base, max_pure_loc: 3 }, "  error pure-loc-budget: stale max_pure_loc: live 2 < max 3; lower the baseline"],
+    ];
+    for (const [edited, diagnostic] of edits) {
+      for (const raw of [sortedJson(edited), `${JSON.stringify(edited, null, 2)}\n`]) {
+        fixture(root => {
+          write(root, BASELINE_PATH, raw);
+          const r = run(root);
+          expect(r.code).toBe(1);
+          expect(r.err).toBe(diagnostic);
+        });
+      }
+    }
   });
   test("pure LOC growth fails", () => {
     fixture(root => {

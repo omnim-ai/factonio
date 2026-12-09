@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
   "max_pure_loc": 7427,
+  "schema_version": 1,
   "violations": {
     "src/desktop/pure/barrier.ts": {
       "mirror-marker": 1

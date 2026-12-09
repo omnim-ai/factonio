@@ -9,7 +9,8 @@
 //   - max_pure_loc: production LOC of src/desktop/pure/*.ts must equal the baseline exactly, so the
 //     budget can only shrink.
 // Live hits above an entry, unlisted hits, stale or zero entries, a LOC mismatch and a missing or
-// non-canonical baseline all fail.
+// schema-invalid baseline all fail. Key order and whitespace are free, so a hand edit re-serialized with
+// `json.dumps(indent=2, sort_keys=True)` still gets the exact semantic diagnostic.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -20,9 +21,10 @@ export type RuleId = (typeof RULES)[number];
 const MIRROR_MARKER_RE =
   /\bclient(?:[- ]side)?\s+mirror|\bdesktop\s+twin\b|\bmirror(?:s|ed|ing)?\s+(?:of\s+)?(?:the\s+)?(?:backend\b|`?[\w./-]+\.py\b|`[a-z_]\w*\.[a-z_][\w.]*`)|\bpython\s+parity\b|\bFraction\(str\b/i;
 // Badge literal (either quote style) as an `==`/`!=`/`===`/`!==` operand, a `.has(`/`.includes(`
-// argument, a member of a `new Set([...])` literal on the same line, or a `case` label.
+// argument, a member of a `new Set([...])` literal on the same line (horizontal whitespace and type
+// arguments allowed: `new Set<string>( [...] )`), or a `case` label.
 const DISPLAY_STRING_GATE_RE =
-  /[!=]==?\s*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")\s*[!=]==?|\.(?:has|includes)\(\s*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|\bnew Set\(\[[^\]]*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|\bcase\s+(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")\s*:/;
+  /[!=]==?\s*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")\s*[!=]==?|\.(?:has|includes)\(\s*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|\bnew[ \t]+Set[ \t]*(?:<[^()[\]]*>[ \t]*)?\([ \t]*\[[^\]]*(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")|\bcase\s+(?:'(?:Rejected|Inconclusive|Needs you|Ready)'|"(?:Rejected|Inconclusive|Needs you|Ready)")\s*:/;
 const RULE_RES: ReadonlyArray<readonly [RuleId, RegExp]> = [
   ["mirror-marker", MIRROR_MARKER_RE],
   ["display-string-gate", DISPLAY_STRING_GATE_RE],
@@ -112,17 +114,36 @@ function parseViolations(value: unknown): Record<string, Partial<Record<RuleId, 
   return out;
 }
 
-/** Canonical baseline text: fixed top-level order, sorted keys, 2-space indent, trailing newline. */
+/** Baseline text as `json.dumps(baseline, indent=2, sort_keys=True) + "\n"`: sorted keys at every level. */
 export function formatBaseline(baseline: Baseline): string {
   const violations: Record<string, Partial<Record<RuleId, number>>> = {};
   for (const file of Object.keys(baseline.violations).sort()) {
     const counts = baseline.violations[file] ?? {};
     violations[file] = Object.fromEntries(Object.entries(counts).sort(([a], [b]) => (a < b ? -1 : 1)));
   }
-  return `${JSON.stringify({ schema_version: baseline.schema_version, max_pure_loc: baseline.max_pure_loc, violations }, null, 2)}\n`;
+  return `${JSON.stringify({ max_pure_loc: baseline.max_pure_loc, schema_version: baseline.schema_version, violations }, null, 2)}\n`;
 }
 
-/** Parse the baseline text; anything but the exact canonical schema throws. */
+const JSON_TOKEN_RE = /"(?:[^"\\]|\\.)*"|[{}[\]:]/g;
+
+/** First key repeated within one object of syntactically valid JSON text, if any (JSON.parse keeps the last). */
+function duplicateKey(raw: string): string | undefined {
+  const tokens = raw.match(JSON_TOKEN_RE) ?? [];
+  const stack: Array<Set<string>> = [];
+  for (const [i, tok] of tokens.entries()) {
+    if (tok === "{" || tok === "[") stack.push(new Set());
+    else if (tok === "}" || tok === "]") stack.pop();
+    else if (tokens[i + 1] === ":") {
+      const keys = stack.at(-1) ?? new Set();
+      const key = JSON.parse(tok) as string;
+      if (keys.has(key)) return key;
+      keys.add(key);
+    }
+  }
+  return undefined;
+}
+
+/** Parse the baseline text; malformed JSON, duplicate keys or anything but the exact schema throws. */
 export function parseBaseline(raw: string): Baseline {
   let data: unknown;
   try {
@@ -131,14 +152,14 @@ export function parseBaseline(raw: string): Baseline {
     throw new Error("baseline is not valid JSON");
   }
   if (!isRecord(data)) throw new Error("baseline must be a JSON object");
+  const dup = duplicateKey(raw);
+  if (dup !== undefined) throw new Error(`baseline has duplicate key ${JSON.stringify(dup)}`);
   const keys = Object.keys(data).sort().join(",");
   if (keys !== "max_pure_loc,schema_version,violations") throw new Error(`baseline keys must be exactly schema_version, max_pure_loc, violations (got ${keys || "none"})`);
   if (data["schema_version"] !== 1) throw new Error("schema_version must be 1");
   const max = data["max_pure_loc"];
   if (typeof max !== "number" || !Number.isSafeInteger(max) || max < 0) throw new Error("max_pure_loc must be a non-negative integer");
-  const baseline: Baseline = { schema_version: 1, max_pure_loc: max, violations: parseViolations(data["violations"]) };
-  if (formatBaseline(baseline) !== raw) throw new Error("baseline is not canonical (sorted keys, 2-space indent, trailing newline)");
-  return baseline;
+  return { schema_version: 1, max_pure_loc: max, violations: parseViolations(data["violations"]) };
 }
 
 function ruleFailures(file: string, rule: RuleId, hits: readonly Hit[], allowed: number | undefined): Failure[] {
