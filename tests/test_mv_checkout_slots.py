@@ -81,7 +81,7 @@ class TestMvCheckoutSlots(_CloneCase):
 
     def test_sequential_runs_reuse_slot_0_and_nothing_survives_pass_or_fail(self):
         marker = self.home / "slot.jsonl"
-        repo, head = _setup_repo(self.home / "seq", setup_command=[PY, "-c", _SLOT_RUN, str(marker), str(self.victim)])
+        repo, head = _setup_repo(self.home / "seq", setup=[PY, "-c", _SLOT_RUN, str(marker), str(self.victim)])
         statuses = []
         for fail in (False, True, False):
             Path(f"{marker}.fail").unlink(missing_ok=True)
@@ -279,7 +279,7 @@ class TestMvCheckoutSlots(_CloneCase):
     def test_a_run_that_clears_the_slot_owner_bits_is_still_wiped(self):
         for mode in self._wedging_cases():
             with self.subTest(mode=oct(mode)):
-                repo, head = _setup_repo(self.home / f"wedge-{mode:o}", setup_command=_py(
+                repo, head = _setup_repo(self.home / f"wedge-{mode:o}", setup=_py(
                     "import os; os.mkdir('../junk'); os.mkdir('../junk/d'); os.chmod('../junk/d', 0o000); "
                     f"os.chmod(os.path.dirname(os.getcwd()), {mode})"))
                 res = self._phase(repo, head)

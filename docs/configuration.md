@@ -98,7 +98,7 @@ A schema v4 `.factonio/harness.json` (`harness init` writes v4; a v3 manifest st
 
 `harness init --force` keeps `toolkit` and `gap_waivers` verbatim, plus each prior `stack` token that selects a Stack Pack they reference but auto-detection no longer finds; it refuses (writing nothing, `--dry-run` included) when the regenerated manifest would not validate.
 
-`hermes factonio harness migrate <repo>` converts a schema v2 or v3 Harness to schema v4, keeping every key verbatim (`--dry-run --json` prints the full migrated manifest without writing, plus `from_schema_version`, `already_current` and an `approval_reminder` that is `null` when the approval digest is unchanged, as for v3 -> v4). `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands; Doctor, hooks, read-only probes and Mechanical Verification refuse to run until the live digest matches, so re-approve after any Harness edit.
+Live Harnesses are schema v3 or v4: a live schema v2 manifest fails closed (`schema_version 2 is retired`) in `harness check`, `audit`, `show` and Mechanical Verification before anything runs, so run `hermes factonio harness migrate <repo>`, which converts a schema v2 or v3 Harness to schema v4, keeping every key verbatim (`--dry-run --json` prints the full migrated manifest without writing, plus `from_schema_version`, `already_current` and an `approval_reminder` that is `null` when the approval digest is unchanged, as for v3 -> v4). `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands; Doctor, hooks, read-only probes and Mechanical Verification refuse to run until the live digest matches, so re-approve after any Harness edit.
 
 ### Stack Packs
 

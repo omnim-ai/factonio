@@ -1856,10 +1856,12 @@ class TestReportSchema(unittest.TestCase):
         self.assertEqual(hs.validate_hooks([mutation])[0]["report"]["thresholds"]["min_mutation_score"], 100.0)
 
     def test_report_is_schema_v3_only(self) -> None:
-        errors = hs.validate_manifest(_v2(hooks=[{"name": "plain", "kind": "custom", "command": "x"}, _report_hook()]))
+        errors = hs.validate_manifest(_v2(hooks=[{"name": "plain", "kind": "custom", "command": "x"}, _report_hook()]),
+                                      allow_legacy_v2=True)
         self.assertEqual(errors, [f"harness.json hooks[1].report requires a schema_version 3 harness.json "
                                   f"({hs.MIGRATE_HINT})"])
-        self.assertEqual(hs.validate_manifest(_v2(hooks=[{"name": "plain", "kind": "custom", "command": "x"}])), [])
+        self.assertEqual(hs.validate_manifest(_v2(hooks=[{"name": "plain", "kind": "custom", "command": "x"}]),
+                                              allow_legacy_v2=True), [])
         with self.assertRaises(ValueError):
             hs.migrate_manifest(_v2(hooks=[_report_hook()]))
         for manifest in (None, {}, {"schema_version": 2}, {"schema_version": "3"}, {"schema_version": True}):
@@ -1870,10 +1872,10 @@ class TestReportSchema(unittest.TestCase):
 
     def test_json_string_hooks_declaring_report_are_schema_v3_only(self) -> None:
         plain = {"name": "plain", "kind": "custom", "command": "x"}
-        errors = hs.validate_manifest(_v2(hooks=json.dumps([plain, _report_hook()])))
+        errors = hs.validate_manifest(_v2(hooks=json.dumps([plain, _report_hook()])), allow_legacy_v2=True)
         self.assertEqual(errors, [f"harness.json hooks[1].report requires a schema_version 3 harness.json "
                                   f"({hs.MIGRATE_HINT})"])
-        self.assertEqual(hs.validate_manifest(_v2(hooks=json.dumps([plain]))), [])
+        self.assertEqual(hs.validate_manifest(_v2(hooks=json.dumps([plain])), allow_legacy_v2=True), [])
         self.assertEqual(hs.validate_manifest(_v3(hooks=json.dumps([plain, _report_hook()]))), [])
         self.assertEqual(hs.hook_report_version_errors(None, "{not json"), [])
         self.assertEqual(hs.hook_report_version_errors(None, json.dumps({"report": {}})), [])
@@ -1959,10 +1961,12 @@ class TestReportSchema(unittest.TestCase):
                     self.assertTrue(got[0].startswith("verify.md hooks[0].report requires a schema_version 3"))
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
-            _write(repo, ".factonio/harness.json", json.dumps(_v2()))
             _write(repo, ".factonio/verify.md", "## Hooks\n- **lint** (`static_check`): `true` [report: "
                                                 '`{"parser":"sarif","path":"a.sarif"}`]\n')
             with self.assertRaisesRegex(ValueError, "requires a schema_version 3"):
+                hr.selected_hooks(repo, None, None)
+            _write(repo, ".factonio/harness.json", json.dumps(_v2()))
+            with self.assertRaisesRegex(ValueError, "schema_version 2 is retired"):
                 hr.selected_hooks(repo, None, None)
 
 class TestEmptySetupSteps(unittest.TestCase):

@@ -1,6 +1,6 @@
 """Harness schema v4 end to end: reserved hook kinds run as command hooks, `init` writes v4, v3 and v4 behave
-identically at every v3+ predicate site and `harness migrate` upgrades v2/v3 -> v4 (the pure in-memory rules live in
-`tests/test_harness_schema_v4_core.py`)."""
+identically at every v3+ predicate site, a live v2 harness fails closed and `harness migrate` upgrades v2/v3 -> v4
+(the pure in-memory rules live in `tests/test_harness_schema_v4_core.py`)."""
 
 from __future__ import annotations
 
@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, approve_test_repo, harness_cli
-from tests.test_harness_schema_v4_core import TOOLKIT, WAIVERS, _report_hook, _v3
+from tests._harness_fixtures import (
+    _commit_all, _git, _harnessed_repo, _make_repo, approve_test_repo, as_v2_manifest, harness_cli,
+)
+from tests.test_harness_schema_v4_core import TOOLKIT, V2_RETIRED, WAIVERS, _report_hook, _v3
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -349,6 +351,83 @@ class TestMigrateToV4(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn("cannot migrate an invalid harness.json", json.loads(out)["error"])
                     self.assertEqual(_manifest_path(repo).read_bytes(), before)
+
+
+class TestSchemaV2Retired(unittest.TestCase):
+    """A live schema v2 manifest fails closed on every surface before anything runs, while `harness migrate` still
+    upgrades it and a committed v2 base still compares cleanly against its v4 migration."""
+
+    def _v2_repo(self, home: Path) -> tuple[Path, Path, str]:
+        """``(repo, marker dir, v2 commit)``: a committed live v2 harness whose setup, Doctor and hook drop markers."""
+        from factonio.harness import bootstrap_verify_harness
+
+        marks = home / "marks"
+        marks.mkdir()
+        repo = _make_repo(home)
+        bootstrap_verify_harness(str(repo), hooks=[
+            {"name": "arch", "kind": "architecture", "command": f"touch {marks / 'hook'}"}])
+        path = repo / ".factonio" / "harness.json"
+        manifest = as_v2_manifest(json.loads(path.read_text(encoding="utf-8")),
+                                  setup_command=[sys.executable, "-c", f"open({str(marks / 'setup')!r}, 'w')"])
+        manifest["phases"]["doctor"] = [f"touch {marks / 'doctor'}"]
+        path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return repo, marks, _commit_all(repo, "live v2 harness")
+
+    def test_live_v2_fails_closed_on_every_surface_before_anything_runs(self):
+        from factonio import harness
+
+        with isolated_hermes_home() as home:
+            repo, marks, _ = self._v2_repo(home)
+            self.assertEqual(harness.discover_harness(repo)["schema_error"], V2_RETIRED)
+            chk = harness.check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
+            self.assertEqual((chk["valid"], chk["ok"], chk["doctor"], chk["hook_results"]), (False, False, None, None))
+            self.assertIn(V2_RETIRED, chk["errors"])
+            self.assertIn(V2_RETIRED, harness.audit_harness(str(repo))["manifest_errors"])
+            for verb in ("check", "audit"):
+                code, out, _ = harness_cli()("harness", verb, str(repo), "--json")
+                self.assertEqual(code, 1, (verb, out))
+                self.assertIn(V2_RETIRED, out, verb)
+            code, out, _ = harness_cli()("harness", "show", str(repo), "--json")
+            self.assertEqual((code, json.loads(out)["schema_error"]), (0, V2_RETIRED))
+            code, out, _ = harness_cli()("harness", "run-mechanical-checks", str(repo), "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"]), (1, False), payload)
+            self.assertIn(V2_RETIRED, out)
+            with self.assertRaisesRegex(ValueError, "schema_version 2 is retired"):
+                harness.run_harness_hooks(repo)
+            with self.assertRaisesRegex(ValueError, "Refusing to regenerate over a deprecated harness: harness.json "
+                                                    "schema_version 2 is retired"):
+                harness.bootstrap_verify_harness(str(repo), force=True)
+            self.assertTrue(harness.summarize_harness_readonly(repo)["has_manifest_error"])
+            self.assertEqual(sorted(p.name for p in marks.iterdir()), [], "no setup, Doctor or hook ran")
+
+    def test_migrate_still_upgrades_v2_and_the_committed_v2_base_compares_clean(self):
+        from factonio.harness import check_harness, detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo, _, base = self._v2_repo(home)
+            before = (repo / ".factonio" / "harness.json").read_bytes()
+            code, out, _ = harness_cli()("harness", "migrate", str(repo), "--dry-run", "--json")
+            dry = json.loads(out)
+            self.assertEqual((code, dry["from_schema_version"], dry["schema_version"], dry["written"],
+                              dry["converted_setup_command"]), (0, 2, 4, False, True))
+            self.assertIsInstance(dry["approval_reminder"], str)
+            self.assertEqual((repo / ".factonio" / "harness.json").read_bytes(), before)
+            self.assertNotIn("setup_command", dry["manifest"])
+            path = repo / ".factonio" / "harness.json"
+            path.write_text(json.dumps(dry["manifest"], indent=2), encoding="utf-8")
+            gate = detect_harness_gate_loosening(repo, base)
+            self.assertEqual((gate["checked"], gate["loosened"], gate["findings"]), (True, False, []))
+            chk = check_harness(str(repo), base_ref=base)
+            self.assertTrue(chk["valid"], chk["errors"])
+            for label, mutate in (("removed", lambda m: m["hooks"].pop(0)),
+                                  ("downgraded", lambda m: m["hooks"][0].update(optional=True)),
+                                  ("setup dropped", lambda m: m.pop("setup_steps"))):
+                with self.subTest(label=label):
+                    changed = json.loads(json.dumps(dry["manifest"]))
+                    mutate(changed)
+                    path.write_text(json.dumps(changed, indent=2), encoding="utf-8")
+                    self.assertTrue(detect_harness_gate_loosening(repo, base)["loosened"], label)
 
 
 if __name__ == "__main__":
