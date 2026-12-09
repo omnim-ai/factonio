@@ -1255,5 +1255,107 @@ class TestDepCacheApproval(unittest.TestCase):
                 self.assertEqual(self._loosening(base, live), [])
 
 
+class TestGapWaiverApproval(unittest.TestCase):
+    """A declared ``gap_waivers`` is part of the owner approval digest (any edit, ``reason`` included, needs
+    re-approval); a manifest without it keeps its exact digest, and ``toolkit`` is never digested."""
+
+    WAIVERS: list[dict[str, Any]] = [
+        {"gap": "mutation", "reason": "no mutation tool for the core yet", "stack": "python", "paths": ["src/core/**"]},
+        {"gap": "formal_spec", "reason": "no stateful core"},
+    ]
+
+    def _v4(self, **fields: Any) -> dict[str, Any]:
+        base = {k: v for k, v in MANIFEST.items() if k != "setup_command"}
+        return {**base, "schema_version": 4, "phases": {**MANIFEST["phases"], "evidence": ["logs"]}, "stack": ["python"],
+                "setup_steps": [{"cwd": ".", "argv": ["uv", "sync"]}], **fields}
+
+    def test_absent_waivers_keep_the_digest_and_v3_to_v4_migration_keeps_it(self):
+        from factonio.harness import compute_harness_command_digest, extract_harness_commands
+        from factonio.harness.schema import migrate_manifest
+
+        v3 = {**self._v4(), "schema_version": 3}
+        self.assertNotIn("gap_waivers", extract_harness_commands(self._v4()))
+        self.assertEqual(compute_harness_command_digest(self._v4())[0], compute_harness_command_digest(v3)[0])
+        self.assertEqual(compute_harness_command_digest(migrate_manifest(v3))[0], compute_harness_command_digest(v3)[0])
+        self.assertEqual(compute_harness_command_digest(MANIFEST)[0],
+                         compute_harness_command_digest({**MANIFEST, "toolkit": {"python": {"adopted": ["ruff"]}}})[0])
+
+    def test_adding_editing_or_removing_a_waiver_moves_the_digest(self):
+        from factonio.harness import compute_harness_command_digest, extract_harness_commands
+        from factonio.harness.approval import approved_command_keys
+
+        declared = self._v4(gap_waivers=self.WAIVERS)
+        self.assertEqual(extract_harness_commands(declared)["gap_waivers"], self.WAIVERS)
+        digest = compute_harness_command_digest(declared)[0]
+        self.assertNotEqual(digest, compute_harness_command_digest(self._v4())[0])  # removing every waiver
+        edits = [
+            lambda w: w.append({"gap": "code_health", "reason": "r"}),
+            lambda w: w.pop(),
+            lambda w: w[0].update(reason="no mutation tool for the core yet."),
+            lambda w: w[0].update(gap="code_health"),
+            lambda w: w[0].pop("stack"),
+            lambda w: w[0].pop("paths"),
+            lambda w: w[0]["paths"].append("src/**"),
+            lambda w: w[1].update(stack="python"),
+            lambda w: w.reverse(),
+        ]
+        for idx, edit in enumerate(edits):
+            waivers = copy.deepcopy(self.WAIVERS)
+            edit(waivers)
+            with self.subTest(idx=idx):
+                self.assertNotEqual(compute_harness_command_digest(self._v4(gap_waivers=waivers))[0], digest)
+        for raw in (None, [], "mutation"):  # invalid values are digested raw (never mistaken for absent)
+            with self.subTest(raw=raw):
+                self.assertNotEqual(compute_harness_command_digest(self._v4(gap_waivers=raw))[0],
+                                    compute_harness_command_digest(self._v4())[0])
+        toolkit = self._v4(gap_waivers=self.WAIVERS, toolkit={"python": {"adopted": ["mypy"]}})
+        self.assertEqual(compute_harness_command_digest(toolkit)[0], digest)
+        commands = extract_harness_commands(declared)
+        self.assertEqual(approved_command_keys(commands),
+                         approved_command_keys({k: v for k, v in commands.items() if k != "gap_waivers"}))
+
+    def test_cli_check_refuses_every_waiver_edit_until_re_approved(self):
+        """Owner context (no worker env): `harness approve`, then any waiver edit makes `check --run-doctor
+        --run-hooks` refuse before running anything; re-approving runs again."""
+        run = harness_cli()
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ):
+            for key in ("HERMES_KANBAN_TASK", "HERMES_PROFILE"):
+                os.environ.pop(key, None)
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 4)
+            waiver = {"gap": "mutation", "reason": "no mutation tool yet", "paths": ["svc/**", "api/**"]}
+            path.write_text(json.dumps({**manifest, "gap_waivers": [waiver]}), encoding="utf-8")
+            approved_sha = _commit_all(repo, "waiver")
+            code, out, _ = run("harness", "approve", str(repo), "--json")
+            self.assertEqual((code, json.loads(out)["commands"]["gap_waivers"]), (0, [waiver]), out)
+            code, out, _ = run("harness", "check", str(repo), "--run-doctor", "--run-hooks", "--json")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(_markers(marks), ["doctor", "hook"])
+            for marker in marks.iterdir():
+                marker.unlink()
+            for label, waivers in (("reason", [{**waiver, "reason": "still no mutation tool"}]),
+                                   ("narrowed paths", [{**waiver, "paths": ["svc/**"]}]),
+                                   ("added", [waiver, {"gap": "formal_spec", "reason": "r"}]), ("removed", None)):
+                data = {**manifest, **({"gap_waivers": waivers} if waivers is not None else {})}
+                path.write_text(json.dumps(data), encoding="utf-8")
+                _commit_all(repo, label)  # committed: no gate loosening vs HEAD, so only the approval gate refuses
+                with self.subTest(edit=label):
+                    code, out, _ = run("harness", "check", str(repo), "--run-doctor", "--run-hooks", "--json")
+                    payload = json.loads(out)
+                    self.assertEqual((code, payload["hook_results"], payload["gate_loosening"]["loosened"]),
+                                     (1, None, False))
+                    self.assertTrue(any("not approved" in e for e in payload["errors"]), payload["errors"])
+                    self.assertEqual(_markers(marks), [])
+                _git(repo, "reset", "-q", "--hard", approved_sha)
+            path.write_text(json.dumps({**manifest, "gap_waivers": [{**waiver, "reason": "edited"}]}), encoding="utf-8")
+            self.assertEqual(run("harness", "approve", str(repo))[0], 0)
+            code, out, _ = run("harness", "check", str(repo), "--run-doctor", "--run-hooks", "--json")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(_markers(marks), ["doctor", "hook"])
+
+
 if __name__ == "__main__":
     unittest.main()

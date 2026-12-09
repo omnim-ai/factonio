@@ -1,6 +1,6 @@
 """Harness schema v4 end to end: reserved hook kinds run as command hooks, `init` writes v4, v3 and v4 behave
-identically at every v3+ predicate site, a live v2 harness fails closed and `harness migrate` upgrades v2/v3 -> v4
-(the pure in-memory rules live in `tests/test_harness_schema_v4_core.py`)."""
+identically at every v3+ predicate site, a live v2 harness fails closed, `harness migrate` upgrades v2/v3 -> v4 and an
+added or widened gap waiver is gate loosening (the pure in-memory rules live in `tests/test_harness_schema_v4_core.py`)."""
 
 from __future__ import annotations
 
@@ -428,6 +428,143 @@ class TestSchemaV2Retired(unittest.TestCase):
                     mutate(changed)
                     path.write_text(json.dumps(changed, indent=2), encoding="utf-8")
                     self.assertTrue(detect_harness_gate_loosening(repo, base)["loosened"], label)
+
+
+SECRET_REASON = "SECRET-REASON-TEXT"
+MUT_PY = {"gap": "mutation", "reason": SECRET_REASON, "stack": "python", "paths": ["src/secret-glob/**", "lib/**"]}
+FORMAL_ALL = {"gap": "formal_spec", "reason": SECRET_REASON}
+
+
+class TestGapWaiverGateLoosening(unittest.TestCase):
+    """`gap_waiver_loosening`: adding or widening a waiver vs its covering committed waiver is gate loosening;
+    removing or narrowing one, or editing only `reason`, is not; findings never echo `reason` or `paths`."""
+
+    @staticmethod
+    def _findings(base: Any, live: Any) -> list[tuple[str, str]]:
+        from factonio.harness.loosening import canonical_gap_waivers, gap_waiver_loosening
+
+        def canon(value: Any) -> Any:
+            return canonical_gap_waivers({} if value == "absent" else {"gap_waivers": value})
+
+        return gap_waiver_loosening(canon(base), canon(live))
+
+    def test_adds_retargets_and_widenings_are_loosening(self):
+        all_stacks = {k: v for k, v in MUT_PY.items() if k != "stack"}
+        cases = {
+            "add to none": ("absent", [FORMAL_ALL], [("formal_spec", "adds gap waiver 'formal_spec'")]),
+            "add": ([FORMAL_ALL], [FORMAL_ALL, MUT_PY], [("mutation@python", "adds gap waiver 'mutation@python'")]),
+            "retarget gap": ([MUT_PY], [{**MUT_PY, "gap": "code_health"}],
+                             [("code_health@python", "adds gap waiver 'code_health@python'")]),
+            "retarget stack": ([MUT_PY], [{**MUT_PY, "stack": "go"}], [("mutation@go", "adds gap waiver 'mutation@go'")]),
+            "drop stack": ([MUT_PY], [{k: v for k, v in MUT_PY.items() if k != "stack"}],
+                           [("mutation", "adds gap waiver 'mutation'")]),
+            "widen glob": ([MUT_PY], [{**MUT_PY, "paths": [*MUT_PY["paths"], "src/**"]}],
+                           [("mutation@python", "widens the paths of gap waiver 'mutation@python'")]),
+            "remove paths": ([MUT_PY], [{k: v for k, v in MUT_PY.items() if k != "paths"}],
+                             [("mutation@python", "widens the paths of gap waiver 'mutation@python'")]),
+            "invalid live": ([MUT_PY], [{**MUT_PY, "gap": "custom"}], [("gap_waivers", "edits the committed gap_waivers")]),
+            "invalid base": ("not-a-list", [MUT_PY], [("gap_waivers", "edits the committed gap_waivers")]),
+            "null live": ("absent", None, [("gap_waivers", "edits the committed gap_waivers")]),
+            "narrow to stack, widen": ([all_stacks], [{**MUT_PY, "paths": ["other/**"]}],
+                                       [("mutation@python", "widens the paths of gap waiver 'mutation@python'")]),
+        }
+        for label, (base, live, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self._findings(base, live), expected)
+
+    def test_removals_narrowings_and_reason_edits_are_not_loosening(self):
+        all_stacks = {k: v for k, v in MUT_PY.items() if k != "stack"}
+        cases = {
+            "unchanged": ([MUT_PY, FORMAL_ALL], [FORMAL_ALL, MUT_PY]),
+            "remove waiver": ([MUT_PY, FORMAL_ALL], [FORMAL_ALL]),
+            "remove all": ([MUT_PY], "absent"),
+            "remove an invalid list": ("not-a-list", "absent"),
+            "narrow paths": ([MUT_PY], [{**MUT_PY, "paths": ["lib/**"]}]),
+            "add paths to an all-paths waiver": ([FORMAL_ALL], [{**FORMAL_ALL, "paths": ["x/**"]}]),
+            "narrow all-stacks to stack": ([all_stacks], [MUT_PY]),
+            "narrow all-stacks to stack and paths": ([all_stacks], [{**MUT_PY, "paths": ["lib/**"]}]),
+            "all-paths all-stacks to stack": ([FORMAL_ALL], [{**FORMAL_ALL, "stack": "python", "paths": ["a/**"]}]),
+            "reason only": ([MUT_PY], [{**MUT_PY, "reason": "another reason"}]),
+            "same invalid": ("not-a-list", "not-a-list"),
+        }
+        for label, (base, live) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(self._findings(base, live), [])
+
+    def test_canonical_gap_waivers(self):
+        from factonio.harness.loosening import canonical_gap_waivers
+
+        self.assertEqual(canonical_gap_waivers(None), [])
+        self.assertEqual(canonical_gap_waivers({"schema_version": 3}), [])
+        self.assertEqual(canonical_gap_waivers({"gap_waivers": [MUT_PY, FORMAL_ALL]}),
+                         [{"gap": "formal_spec"}, {"gap": "mutation", "stack": "python", "paths": MUT_PY["paths"]}])
+        for bad in (None, [], "x", [None], [{"gap": "mutation"}], [{**MUT_PY, "stack": None}], [MUT_PY, MUT_PY],
+                    [FORMAL_ALL, {**FORMAL_ALL, "stack": "python"}], [{**MUT_PY, "paths": [".factonio/**"]}]):
+            with self.subTest(bad=bad):
+                canon = canonical_gap_waivers({"gap_waivers": bad})
+                self.assertIsInstance(canon, tuple)
+                self.assertEqual(canon[0], "invalid")
+
+    @staticmethod
+    def _repo(home: Path, waivers: Any) -> tuple[Path, str]:
+        repo = _harnessed_repo(home)
+        _save(repo, {**_load(repo), "stack": ["python"], "gap_waivers": waivers})
+        return repo, _commit_all(repo, "waivers")
+
+    def test_check_audit_and_mechanical_checks_block_an_added_or_widened_waiver(self):
+        from factonio.harness import audit_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home, [MUT_PY])
+            self.assertTrue(check_harness(str(repo))["ok"])
+            run = harness_cli()
+            _save(repo, {**_load(repo), "gap_waivers": [{**MUT_PY, "paths": [*MUT_PY["paths"], "src/**"]}, FORMAL_ALL]})
+            short = base[:12]
+            expected = [f"Gate loosening: harness.json widens the paths of gap waiver 'mutation@python' (vs {short})",
+                        f"Gate loosening: harness.json adds gap waiver 'formal_spec' (vs {short})"]
+            chk = check_harness(str(repo))
+            gate = chk["gate_loosening"]
+            self.assertEqual((chk["ok"], gate["loosened"], gate["loosened_gap_waivers"]),
+                             (False, True, ["formal_spec", "mutation@python"]))
+            self.assertEqual(sorted(gate["findings"]), sorted(expected))
+            audit = audit_harness(str(repo))
+            self.assertEqual(audit["gate_loosening"]["loosened_gap_waivers"], ["formal_spec", "mutation@python"])
+            recs = [r for r in audit["recommendations"] if "gap waiver" in r]
+            self.assertEqual(len(recs), 1, audit["recommendations"])
+            for needle in ("`formal_spec`, `mutation@python`", "factonio_log_decision", "spec authorization",
+                           "removing the waiver restores the gate"):
+                self.assertIn(needle, recs[0])
+
+            code, out, _ = run("harness", "check", str(repo))
+            self.assertEqual(code, 1)
+            for line in expected:
+                self.assertIn(f"Error: {line}", out)
+            code, out, _ = run("harness", "audit", str(repo), "--base", "HEAD")
+            self.assertEqual(code, 1)
+            for line in expected:
+                self.assertIn(f"Warning: {line}", out)
+            self.assertIn("factonio_log_decision", out)
+            _commit_all(repo, "loosen waivers")
+            approve_test_repo(repo)
+            code, out, _ = run("harness", "run-mechanical-checks", str(repo), "--base", base, "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"]), (1, False))
+            for line in expected:
+                self.assertIn(line, payload["errors"])
+            surfaced = [*chk["errors"], *audit["warnings"], *audit["recommendations"], *payload["errors"]]
+            for secret in (SECRET_REASON, "secret-glob"):
+                self.assertFalse([line for line in surfaced if secret in line], secret)
+
+    def test_a_tightened_waiver_list_is_clean_and_absent_waivers_add_no_recommendation(self):
+        from factonio.harness import audit_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home, [MUT_PY, FORMAL_ALL])
+            _save(repo, {**_load(repo), "gap_waivers": [{**MUT_PY, "paths": ["lib/**"], "reason": "narrowed"}]})
+            chk = check_harness(str(repo))
+            self.assertEqual((chk["ok"], chk["gate_loosening"]["loosened_gap_waivers"]), (True, []), chk["errors"])
+            audit = audit_harness(str(repo))
+            self.assertFalse(any("gap waiver" in r for r in audit["recommendations"]), audit["recommendations"])
 
 
 if __name__ == "__main__":

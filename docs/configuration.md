@@ -116,6 +116,17 @@ The `runtime` runner is `host` by default. `mise` (`config_file`, `tools`) and `
 
 **Host-only boundaries:** a `mise` or `devcontainer` runtime only runs deterministic Harness commands (`setup_steps`, Doctor, hooks, read-only probes, `prove-red`). Git probes, gate-loosening detection, owner approval, hidden scenario isolation and every LLM worker session stay on the host. A `devcontainer.json` declaring the host-side `initializeCommand` is refused before anything spawns, session containers are removed afterwards, and any `runtime` edit invalidates owner approval.
 
+### Gap waivers
+
+A declared `gap_waivers` list is part of the owner approval digest: adding, editing (any field, `reason` included) or removing a waiver means `harness check --run-doctor --run-hooks` refuses to run until `hermes factonio harness approve <repo>` is re-run. A manifest without `gap_waivers` keeps its digest.
+
+Relative to the base commit, `harness check` (`Error:`), `harness audit` (`Warning:`) and Mechanical Verification block gate loosening, listing the waiver labels (`<gap>` or `<gap>@<stack>`) in `gate_loosening.loosened_gap_waivers`. Each live waiver is compared with its covering committed waiver: the same (`gap`, `stack`), else the all-stacks waiver of that `gap`.
+
+- **Loosening:** a waiver with no covering committed waiver (a new one, or a re-targeted `gap` / `stack`, including a dropped `stack`) is `adds gap waiver '<label>'`; removing `paths` or adding a glob not in the covering waiver's `paths` is `widens the paths of gap waiver '<label>'` (a committed waiver without `paths` covers every path); an invalid waiver list on either side is `edits the committed gap_waivers`. Findings never echo `reason` or `paths`.
+- **Not loosening:** removing a waiver, removing a glob while keeping at least one, narrowing an all-stacks waiver to one stack without widening its paths, and editing only `reason`.
+
+Adding or widening a waiver needs explicit spec authorization and a `factonio_log_decision` countersign; removing the waiver restores the gate.
+
 ### Report Parsers
 
 A schema-v3 hook may declare `report` (`parser`: `sarif`, `mutation_v2` or `code_health`; a Repository-relative `path`; `thresholds`), and then passes only when its command passes **and** the parsed report meets every threshold. Parsing always runs on the host, never inside a runner session: the parsers are zero-I/O, the report path is confined to the checkout (no `..`, absolute paths, `.git/` or `.factonio/`), opened without following any symlink, capped at 16 MiB, and a malformed, oversized or non-finite report fails closed (`ReportParseError`, `ok: false`). Every `report` is part of the owner approval digest (re-run `hermes factonio harness approve <repo>` after editing one), and a removed report, a changed parser or path, or a weakened threshold is flagged as gate loosening.

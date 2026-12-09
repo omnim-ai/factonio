@@ -143,7 +143,8 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     canonical form, so raw is normalized) plus its `dep_cache_identity` (only when declared and not ``null``, so a
     ``dep_cache``-free digest is unchanged), so editing any of them invalidates the approval; when any hook declares a
     ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
-    unchanged). Hooks and Doctor follow the same per-field harness.json /
+    unchanged); a declared ``gap_waivers`` adds its raw value (absent otherwise), so adding, editing or removing a
+    waiver needs re-approval. Hooks and Doctor follow the same per-field harness.json /
     verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
     ``base_commit``, ``generated_at``, ``paths``, ``scenarios``, ``bounds``, ``discovered_surfaces``, Launch / Drive /
     Evidence / Cleanup prose, ...) is never part of the result."""
@@ -167,6 +168,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
         **v3,
         **({"dep_cache": dep_cache} if dep_cache is not None else {}),
         **({"hook_reports": reports} if reports else {}),
+        **({"gap_waivers": data["gap_waivers"]} if "gap_waivers" in data else {}),
     }
 
 
