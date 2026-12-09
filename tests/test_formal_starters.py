@@ -328,6 +328,10 @@ const bad = [
   ["t", "start", new Map([["phase", "running"]])], ["t", "start", {}, new Map([["ok", true]])],
   ["t", "start", new Set()], ["t", "start", new Date()],
 ];
+for (const hidden of [
+  Object.defineProperty({}, "bad-key", { value: 1 }), Object.defineProperty({}, "valid", { value: 1 }),
+  { [Symbol("invalid")]: 1 }, Object.defineProperty({}, "valid", { get: () => 1, enumerable: true }),
+]) bad.push(["t", "start", hidden], ["t", "start", {}, hidden]);
 for (const [i, c] of bad.entries()) assert.throws(() => e.emit(...c), Error, `case ${i}`);
 assert.throws(() => e.emit("t", "start", { v: Array(2) }), /sparse array holes/);
 assert.throws(() => e.emit("t", "start", new Map([["phase", "running"]])), /must be a plain object/);

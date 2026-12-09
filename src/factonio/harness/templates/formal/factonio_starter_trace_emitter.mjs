@@ -71,11 +71,18 @@ function fieldMembers(fields, label) {
   if (proto !== Object.prototype && proto !== null) {
     throw new Error(`${label} must be a plain object`);
   }
-  const record = /** @type {Record<string, unknown>} */ (fields);
-  return Object.keys(record).sort().map((key) => {
+  const record = /** @type {object} */ (fields);
+  const values = new Map();
+  for (const key of Reflect.ownKeys(record)) {
+    if (typeof key !== "string") throw new Error(`${label}: symbol keys are not allowed`);
     if (!isIdent(key)) throw new Error(`${label}: key ${JSON.stringify(key)} is not an identifier`);
-    return `"${key}":${valueJson(record[key], `${label}.${key}`)}`;
-  });
+    const desc = Reflect.getOwnPropertyDescriptor(record, key);
+    if (!desc || !desc.enumerable || !("value" in desc)) {
+      throw new Error(`${label}.${key}: only enumerable data properties are allowed`);
+    }
+    values.set(key, desc.value);
+  }
+  return [...values.keys()].sort().map((key) => `"${key}":${valueJson(values.get(key), `${label}.${key}`)}`);
 }
 
 /** Writes schema-v1 trace records; `seq` counts from 1 per `trace_id`, whose first event must be `init`. */
