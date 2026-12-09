@@ -245,11 +245,45 @@ def sites_in_scope(sites: Iterable[Site], scope: Optional[set[int]]) -> list[Sit
     return [s for s in sites if scope is None or s.line in scope]
 
 
+def _evenly_spaced(items: list[Any], count: int) -> list[Any]:
+    return [items[(i * len(items)) // count] for i in range(count)]
+
+
+def _target_groups(items: list[Any]) -> Optional[list[list[int]]]:
+    """Item indices grouped by ``item["target"]["path"]`` in first-seen order; ``None`` for non-plan items."""
+    groups: dict[str, list[int]] = {}
+    for index, item in enumerate(items):
+        target = item.get("target") if isinstance(item, dict) else None
+        path = target.get("path") if isinstance(target, dict) else None
+        if not isinstance(path, str):
+            return None
+        groups.setdefault(path, []).append(index)
+    return list(groups.values())
+
+
+def _group_quotas(sizes: list[int], budget: int) -> list[int]:
+    """One slot per group plus the rest split by largest remainder on ``size - 1`` (needs ``budget < sum(sizes)``)."""
+    spare, weight = budget - len(sizes), sum(sizes) - len(sizes)
+    quotas = [1 + (spare * (size - 1)) // weight for size in sizes]
+    by_remainder = sorted(range(len(sizes)), key=lambda g: (-((spare * (sizes[g] - 1)) % weight), g))
+    for g in by_remainder[:budget - sum(quotas)]:
+        quotas[g] += 1
+    return quotas
+
+
 def select_mutants(items: list[Any], max_mutants: int) -> list[Any]:
-    """At most ``max_mutants`` items: all of them, or an evenly spaced deterministic sample."""
+    """At most ``max_mutants`` items: all of them, or an evenly spaced deterministic sample. Mutation-plan
+    items are stratified by target path so a small target is never stepped over by a huge one."""
     if len(items) <= max_mutants:
         return list(items)
-    return [items[(i * len(items)) // max_mutants] for i in range(max_mutants)]
+    groups = _target_groups(items)
+    if groups is None:
+        return _evenly_spaced(items, max_mutants)
+    if len(groups) >= max_mutants:
+        return [items[group[0]] for group in _evenly_spaced(groups, max_mutants)]
+    quotas = _group_quotas([len(group) for group in groups], max_mutants)
+    chosen = sorted(i for group, quota in zip(groups, quotas, strict=True) for i in _evenly_spaced(group, quota))
+    return [items[i] for i in chosen]
 
 
 def hunk_lines(diff: str) -> set[int]:

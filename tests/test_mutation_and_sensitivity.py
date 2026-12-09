@@ -14,6 +14,7 @@ import subprocess
 import sys
 import types
 import unittest
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator
 from unittest import mock
@@ -733,6 +734,27 @@ class TestMutationCheckCore(unittest.TestCase):
         self.assertEqual(len(mutation_check.sites_in_scope(sites, None)), 4)
         self.assertEqual(mutation_check.select_mutants(list(range(5)), 10), [0, 1, 2, 3, 4])
         self.assertEqual(mutation_check.select_mutants(list(range(10)), 4), [0, 2, 5, 7])
+        self.assertEqual(mutation_check.select_mutants([{"n": i} for i in range(10)], 4),
+                         [{"n": 0}, {"n": 2}, {"n": 5}, {"n": 7}])
+
+    def test_select_mutants_stratifies_plan_items_by_target_path(self):
+        def plan(path, count):
+            return [{"target": {"path": path}, "n": n} for n in range(count)]
+
+        items = plan("huge.py", 3000) + plan("tiny.py", 2) + plan("huge.py", 2000) + plan("mid.py", 7)
+        position = {id(m): i for i, m in enumerate(items)}
+        selected = mutation_check.select_mutants(items, 60)
+        self.assertEqual(selected, mutation_check.select_mutants(items, 60))
+        self.assertEqual(len(selected), 60)
+        order = [position[id(m)] for m in selected]
+        self.assertEqual(order, sorted(set(order)))
+        self.assertEqual(Counter(m["target"]["path"] for m in selected), {"huge.py": 58, "tiny.py": 1, "mid.py": 1})
+        self.assertEqual(order[0], 0)
+        self.assertEqual(mutation_check.select_mutants(plan("a.py", 3) + plan("b.py", 9), 4),
+                         plan("a.py", 1) + [plan("b.py", 9)[i] for i in (0, 3, 6)])
+        many = [m for i in range(10) for m in plan(f"t{i}.py", 2)]
+        self.assertEqual([m["target"]["path"] for m in mutation_check.select_mutants(many, 4)],
+                         ["t0.py", "t2.py", "t5.py", "t7.py"])
         self.assertEqual(mutation_check.hunk_lines("@@ -1,0 +2,3 @@\n+a\n@@ -9 +12 @@\n"), {2, 3, 4, 12})
         self.assertEqual(mutation_check.hunk_lines("@@ -12 +11,0 @@\n-z\n"), {11, 12})
         self.assertEqual(mutation_check.hunk_lines("@@ -1 +0,0 @@\n-z\n"), {1})
