@@ -496,6 +496,37 @@ class TestV2Routes(unittest.TestCase):
             self.assertEqual([(e["entity"], e["id"]) for e in res.json()["events"]], [
                 ("workstream", "*"), ("inbox", "*"), ("status", "*")])
 
+    def test_an_effective_policy_change_invalidates_every_workstream(self):
+        policy = [("workstream", "*"), ("repos", "*"), ("policy", "*"), ("inbox", "*"), ("insights", "*"),
+                  ("status", "*")]
+        with isolated_hermes_home() as home:
+            api, client = _client()
+            cfg = api._config
+
+            def set_global(value: str) -> None:
+                (home / "config.yaml").write_text(
+                    f"plugins:\n  entries:\n    factonio:\n      settings:\n        default_merge_policy: {value}\n",
+                    encoding="utf-8")
+
+            def set_repo(value: str) -> None:
+                cfg.save_repos_store({"acme-sample": {"slug": "acme-sample", "full_name": "acme/sample",
+                                                      "merge_policy": value}})
+
+            set_global("ask")
+            set_repo("ask")
+            cursor = self._get(client, "/v2/events").json()["cursor"]
+            for source, change, effective in (
+                    ("config.yaml", lambda: set_global("auto"), cfg.resolve_default_merge_policy),
+                    ("repos.json", lambda: set_repo("auto"), lambda: cfg.resolve_merge_policy(repo_slug="acme-sample"))):
+                with self.subTest(source=source):
+                    self.assertEqual(effective(), "ask")
+                    change()
+                    self.assertEqual(effective(), "auto")
+                    body = self._get(client, "/v2/events", params={"since": cursor}).json()
+                    self.assertEqual(([(e["entity"], e["id"]) for e in body["events"]], body["reset"]),
+                                     (policy, False))
+                    cursor = body["cursor"]
+
     def test_a_correction_also_changes_the_superseded_rows_workstream(self):
         with isolated_hermes_home():
             _, client = _client()

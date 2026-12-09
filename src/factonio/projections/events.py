@@ -31,11 +31,13 @@ ALL = "*"
 # Global entities invalidated by each source (workstream ids are added separately).
 _KANBAN_ENTITIES = frozenset({"inbox", "insights", "status"})
 _TRAIL_ENTITIES = frozenset({"trail", "inbox", "insights", "status"})
+# Effective policy (config.yaml, repos.json) drives workstream land readiness and `actions[]`, so it invalidates every
+# workstream; harness approvals only feed repo-level `approve_harness` items, never a workstream projection.
 _FINGERPRINT_ENTITIES: dict[str, frozenset[str]] = {
     "a": frozenset({"repos", "inbox", "status"}),  # harness approvals
-    "c": frozenset({"repos", "policy", "inbox", "insights", "status"}),  # root config.yaml
+    "c": frozenset({"workstream", "repos", "policy", "inbox", "insights", "status"}),  # root config.yaml
     "g": frozenset({"workstream", "inbox", "status"}),  # stored Merge Gate snapshots
-    "r": frozenset({"repos", "policy", "inbox", "insights", "status"}),  # repos.json
+    "r": frozenset({"workstream", "repos", "policy", "inbox", "insights", "status"}),  # repos.json
 }
 
 
