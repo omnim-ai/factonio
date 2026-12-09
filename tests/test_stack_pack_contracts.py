@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import json
+import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT
@@ -323,6 +325,139 @@ class TestRegistryDerivedHarnessProfiles(unittest.TestCase):
         v2 = {**v3, "schema_version": 2}
         self.assertEqual(hr.effective_stack_metadata(v2), {"cache_env": {}, "slotted_cache_env": [],
                                                            "regenerable_dirs": []})
+
+
+RECIPE_STACKS = {"Python": "python", "JS/TS": "node", "Go": "go", "Rust": "rust"}
+RECIPE_REPO_FILES = {"python": {"uv.lock": ""}, "node": {"package.json": "{}\n"},
+                     "go": {"go.mod": "module svc\n", ".gitignore": "vendor/\n"},
+                     "rust": {"Cargo.toml": "[package]\nname = \"svc\"\n"}}
+VIRTUALENV_DIRS = frozenset({".venv", "venv", "__pypackages__"})
+_FENCE_RE = re.compile(r"^```(\w+)\n(.*?)^```$", re.M | re.S)
+_SILENCES_RE = re.compile(r"^Silences: (`[a-z_]+`(?:, `[a-z_]+`)*)\.$", re.M)
+
+
+def fast_setup_recipes() -> list[tuple[str, dict[str, Any], Optional[str], list[str]]]:
+    """``(stack token, json fragment, .cargo/config.toml text or None, silenced codes)`` of every ```json block under
+    `docs/configuration.md` ``### Fast setup recipes``, keyed by its ``#### <Stack> (...)`` heading; each json block
+    is followed by exactly one ``Silences:`` line, and a ```toml block is the Rust ``.cargo/config.toml``."""
+    text = (PLUGIN_ROOT / "docs" / "configuration.md").read_text(encoding="utf-8")
+    section = re.split(r"^#{2,3} ", text.split("\n### Fast setup recipes\n", 1)[1], maxsplit=1, flags=re.M)[0]
+    recipes = []
+    for chunk in section.split("\n#### ")[1:]:
+        heading, body = chunk.split("\n", 1)
+        stack = RECIPE_STACKS[heading.split(" (")[0]]
+        fences = _FENCE_RE.findall(body)
+        tomls = [code for lang, code in fences if lang == "toml"]
+        assert len(tomls) <= 1 and (not tomls or stack == "rust"), heading
+        fragments = [json.loads(code) for lang, code in fences if lang == "json"]
+        silences = [re.findall(r"`([a-z_]+)`", m) for m in _SILENCES_RE.findall(body)]
+        assert len(fences) == len(fragments) + len(tomls) and len(fragments) == len(silences), heading
+        recipes += [(stack, f, tomls[0] if tomls else None, s) for f, s in zip(fragments, silences, strict=True)]
+    return recipes
+
+
+class TestFastSetupRecipes(unittest.TestCase):
+    """Each `docs/configuration.md` fast setup recipe, merged into a minimal schema-v4 manifest of its stack, validates
+    and is warm-only; its ``Silences:`` line is exactly the warm-cache advisories the recipe clears versus the same
+    setup steps (``--link-mode`` dropped) under the Stack Pack defaults or an empty ``cache_env``."""
+
+    def test_recipes_cover_the_top_four_stacks_with_known_codes(self) -> None:
+        recipes = fast_setup_recipes()
+        self.assertEqual({r[0] for r in recipes}, set(RECIPE_STACKS.values()))
+        self.assertEqual(len(recipes), 5)  # JS/TS: bun and pnpm
+        for stack, _, _, codes in recipes:
+            self.assertTrue(codes, stack)
+            self.assertLessEqual(set(codes), set(hp.STORAGE_ADVISORY_CODES), stack)
+            self.assertEqual(len(codes), len(set(codes)), stack)
+
+    def test_recipes_declare_only_cache_dir_paths_and_no_virtualenv_or_pnpm_tree(self) -> None:
+        from factonio.foundation.validators import validate_cache_env_key
+        from factonio.harness.dep_policy import effective_trees
+        from factonio.harness.runtime import effective_pack_dep_trees, effective_stack_metadata
+        from factonio.harness.schema import normalize_setup_steps, validate_dep_cache
+
+        for stack, fragment, _, _ in fast_setup_recipes():
+            with self.subTest(stack=stack, fragment=fragment):
+                manifest = {"schema_version": 4, "stack": [stack], **fragment}
+                for key, value in fragment.get("cache_env", {}).items():
+                    self.assertEqual(validate_cache_env_key(key), key)
+                    self.assertTrue(isinstance(value, str) and value.startswith("{cache_dir}/"), value)
+                steps = normalize_setup_steps(manifest)
+                meta = effective_stack_metadata(manifest)
+                config = validate_dep_cache(fragment.get("dep_cache"))
+                plans = effective_trees(config, effective_pack_dep_trees(manifest), steps, meta["regenerable_dirs"])
+                if not isinstance(plans, list):
+                    self.fail(f"{stack} recipe plans ambiguously: {plans}")
+                self.assertEqual(bool(plans), config is not None)
+                for plan in plans:
+                    self.assertNotEqual(steps[plan.step]["argv"][0], "pnpm")
+                    self.assertFalse(VIRTUALENV_DIRS & {s.lower() for s in plan.rel.split("/")}, plan.rel)
+                declared = [t["dir"] for t in (fragment.get("dep_cache") or {}).get("trees", [])]
+                self.assertFalse(VIRTUALENV_DIRS & {s.lower() for d in declared for s in d.split("/")})
+
+    def test_each_recipe_validates_in_harness_check_and_silences_exactly_its_codes(self) -> None:
+        from factonio.harness import check_harness
+        from factonio.harness import storage as hd
+        from factonio.harness.runtime import effective_pack_dep_trees, effective_stack_metadata
+        from factonio.harness.schema import validate_manifest
+        from tests._env import isolated_hermes_home
+        from tests._harness_fixtures import _commit_all, _harnessed_repo
+
+        def advisories(repo: Path, manifest: dict[str, Any]) -> set[str]:
+            effective = {**effective_stack_metadata(manifest), "pack_trees": effective_pack_dep_trees(manifest)}
+            return set(hp.storage_advisories({**hd.warm_cache_facts(repo, manifest, effective),
+                                              "cow_clone": "supported"}))
+
+        for stack, fragment, cargo_config, codes in fast_setup_recipes():
+            with self.subTest(stack=stack, fragment=fragment), isolated_hermes_home() as home:
+                repo = _harnessed_repo(home)
+                path = repo / ".factonio" / "harness.json"
+                base = {k: v for k, v in json.loads(path.read_text()).items()
+                        if k not in ("cache_env", "regenerable_dirs", "setup_steps", "dep_cache")}
+                base.update(schema_version=4, stack=[stack])
+                manifest = {**base, **fragment}
+                self.assertEqual(validate_manifest(manifest), [])
+                for rel, content in RECIPE_REPO_FILES[stack].items():
+                    (repo / rel).write_text(content)
+                naive = {**base, "setup_steps": [
+                    {**s, "argv": [t for t in s["argv"] if not t.startswith("--link-mode")]}
+                    for s in fragment["setup_steps"]]}
+                emptied = {**naive, "cache_env": dict.fromkeys(effective_stack_metadata(naive)["cache_env"])}
+                warranted = advisories(repo, naive) | advisories(repo, emptied)
+                if cargo_config is not None:
+                    (repo / ".cargo").mkdir()
+                    (repo / ".cargo" / "config.toml").write_text(cargo_config)
+                path.write_text(json.dumps(manifest, indent=2) + "\n")
+                _commit_all(repo, "recipe")
+                with mock.patch.object(hd, "probe_cow", return_value="supported"):
+                    res = check_harness(str(repo))
+                self.assertEqual((res["ok"], res["valid"], res["errors"]), (True, True, []))
+                self.assertEqual(warranted - set(res["storage"]["advisories"]), set(codes))
+                self.assertFalse(set(codes) & advisories(repo, manifest))
+
+    def test_pnpm_recipe_cache_env_selects_the_shared_store(self) -> None:
+        import os
+        import shutil
+        import tempfile
+
+        from factonio.harness.runtime import resolve_cache_env
+
+        pnpm = shutil.which("pnpm")
+        if pnpm is None:
+            self.skipTest("pnpm not installed")
+        (cache_env,) = [f["cache_env"] for _, f, _, _ in fast_setup_recipes()
+                        if f["setup_steps"][0]["argv"][0] == "pnpm"]
+        ambient = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PNPM_", "NPM_CONFIG_"))}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp, "cache")
+            cache_dir.mkdir()
+            env = {**ambient, **resolve_cache_env(cache_env, cache_dir)}
+            out = subprocess.run([pnpm, "store", "path"], cwd=tmp, env=env, capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            store = Path(out.stdout.strip()).resolve()
+            shared = (cache_dir / "pnpm-store").resolve()
+            self.assertTrue(store.is_relative_to(shared) and store != shared, (store, shared))
 
 
 class TestStackPackRegistry(unittest.TestCase):
