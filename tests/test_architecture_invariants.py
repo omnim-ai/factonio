@@ -372,6 +372,17 @@ class TestSingleSources(unittest.TestCase):
         self.assertEqual(offenders, [], "git/gh/glab argv must be built by git_cli")
         self.assertTrue(raw_argv.search('run(["glab", "api"])'))
 
+    def test_schema_version_is_never_compared_to_an_integer_literal(self):
+        # A hard-coded `schema_version == 3` silently drops every v3 gate for v4: "has v3 features" decisions go
+        # through `vocabulary.is_v3_plus_manifest`, the single source of `V3_PLUS_SCHEMA_VERSIONS`.
+        literal = re.compile(r"""(?:schema_version["']?\)?\]?|\bversion)\s*[!=]=\s*\d""")
+        offenders = [m for m in MODULES if m != "foundation.vocabulary" and literal.search(_source(m))]
+        self.assertEqual(offenders, [], "compare schema_version via vocabulary.is_v3_plus_manifest")
+        for text in ('manifest.get("schema_version") == 3', 'm["schema_version"] != 3', "version == 3",
+                     "schema_version==4"):
+            self.assertTrue(literal.search(text), text)
+        self.assertFalse(literal.search("version == V4_SCHEMA_VERSION"))
+
     def test_hermes_tenant_contract_confined_to_store_kanban(self):
         # Hermes still spells a card's Workstream `tenant` (`HERMES_TENANT`, `create_task(..., tenant=...)`);
         # `store_kanban.py` is the only module that translates it.
@@ -1074,7 +1085,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
               "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env",
               "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache",
-              "storage_diagnostics"),
+              "storage_diagnostics", "harness_schema_v4"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",

@@ -20,7 +20,9 @@ from .profiles import (
 )
 from ..foundation.ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
 from ..foundation.registries import FORMAL_BACKEND_REGISTRY, validate_formal_config
-from .approval import enforce_harness_approval, require_harness_approved, resolve_approval_key
+from .approval import (
+    compute_harness_command_digest, enforce_harness_approval, require_harness_approved, resolve_approval_key,
+)
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .storage import storage_commands, storage_repo_facts
 from .loosening import committed_text
@@ -75,11 +77,12 @@ from .schema import (
     HARNESS_JSON_NAME,
     HARNESS_SCHEMA_VERSION,
     V3_ONLY_MANIFEST_KEYS,
+    V4_ONLY_MANIFEST_KEYS,
     VERIFY_MD_NAME,
     as_dict,
     fmt_cmd,
     is_str_list,
-    migrate_manifest_v2_to_v3,
+    migrate_manifest,
     normalize_setup_receipt,
     normalize_setup_steps,
     schema_deprecation_error,
@@ -366,15 +369,16 @@ def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[di
 
 def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any]:
     """The committed harness's opt-in setup (a v2 ``setup_command`` carried forward as v3 ``setup_steps``),
-    ``setup_timeout`` and other schema-v3 fields (kept on ``--force``); an invalid value fails closed instead of
-    being silently dropped."""
+    ``setup_timeout``, other schema-v3 fields and the schema-v4 ``toolkit`` / ``gap_waivers`` (kept verbatim on
+    ``--force``); an invalid value fails closed instead of being silently dropped."""
     if not existing or not harness_json.is_file():
         return {}
     prior = load_json(harness_json)
     errors = setup_command_errors(prior) + version_key_errors(prior)
     if errors:
         raise ValueError(f"Refusing to regenerate over invalid setup fields: {'; '.join(errors)}")
-    carried = {key: prior[key] for key in ("setup_timeout", *sorted(V3_ONLY_MANIFEST_KEYS)) if key in prior}
+    carried = {key: prior[key] for key in ("setup_timeout", *sorted(V3_ONLY_MANIFEST_KEYS), *sorted(V4_ONLY_MANIFEST_KEYS))
+               if key in prior}
     steps = normalize_setup_steps(prior)
     return {**carried, **({"setup_steps": steps} if steps else {})}
 
@@ -1038,8 +1042,8 @@ def record_sensitivity_receipts(repo_path: Path, probes: list[dict[str, Any]],
 
 
 def migrate_approval_reminder(repo: str) -> str:
-    return (f"Run `hermes factonio harness approve {repo}` as the owner: the schema-v3 command digest differs from "
-            "the approved v2 one, so every Doctor command, hook and setup step stays blocked until it is re-approved.")
+    return (f"Run `hermes factonio harness approve {repo}` as the owner: the migrated command digest differs from "
+            "the approved one, so every Doctor command, hook and setup step stays blocked until it is re-approved.")
 
 
 def _migration_source(target: dict[str, Any]) -> tuple[Path, Path, dict[str, Any], Optional[bytes]]:
@@ -1077,8 +1081,9 @@ def _record_migration(target: dict[str, Any], result: dict[str, Any], workstream
         row = record_transition(
             "harness_migrate", workstream=workstream or "", repo_slug=target["slug"] or target["repo"],
             phase="harness", card_id=card_id or "",
-            why=f"Migrated {HARNESS_DIR_NAME}/harness.json from schema_version 2 to 3",
-            evidence={"from_schema_version": 2, "schema_version": 3,
+            why=(f"Migrated {HARNESS_DIR_NAME}/harness.json from schema_version {result['from_schema_version']} to "
+                 f"{HARNESS_SCHEMA_VERSION}"),
+            evidence={"from_schema_version": result["from_schema_version"], "schema_version": HARNESS_SCHEMA_VERSION,
                       "converted_setup_command": result["converted_setup_command"],
                       "verify_md_updated": result["verify_md_updated"], "hooks": result["hooks"]},
             result="migrated",
@@ -1088,27 +1093,30 @@ def _record_migration(target: dict[str, Any], result: dict[str, Any], workstream
 
 def migrate_harness(repo_spec: str, *, dry_run: bool = False, workstream: Optional[str] = None,
                     card_id: Optional[str] = None) -> dict[str, Any]:
-    """Idempotently upgrade a valid schema-v2 `.factonio/harness.json` to schema v3 (`migrate_manifest_v2_to_v3`:
-    every hook, baseline, formal spec and sensitivity probe kept, ``setup_command`` converted to one root
-    ``setup_steps`` entry) and set only the generated ``(schema_version N)`` header line of `verify.md` (hand-edited
-    prose is kept byte-for-byte). An already-v3 manifest writes nothing (``already_v3``); ``dry_run`` returns the
-    migrated manifest without writing. A write records ``harness_migrate`` in ``trail.db``; the owner must then
-    re-approve (``approval_reminder``). ``ValueError`` on an invalid or unreadable harness."""
+    """Idempotently upgrade a valid schema v2 or v3 `.factonio/harness.json` to schema v4 (`migrate_manifest`: every
+    key and value kept verbatim, a v2 ``setup_command`` converted to one root ``setup_steps`` entry) and set only the
+    generated ``(schema_version N)`` header line of `verify.md` (hand-edited prose is kept byte-for-byte). An
+    already-v4 manifest writes nothing (``already_current``); ``dry_run`` returns the migrated manifest without
+    writing. A write records ``harness_migrate`` in ``trail.db``. ``approval_reminder`` tells the owner to
+    re-approve only when the owner approval digest changes (``None`` when it is equal, e.g. v3 -> v4).
+    ``ValueError`` on an invalid or unreadable harness."""
     target = resolve_repo(repo_spec)
     harness_json, verify_md, manifest, md = _migration_source(target)
     version = manifest.get("schema_version")
     base = {"ok": True, "repo": target["repo"], "repo_path": str(target["path"]), "harness_json": str(harness_json),
             "verify_md": str(verify_md), "dry_run": bool(dry_run), "from_schema_version": version,
-            "schema_version": 3, "written": False}
-    migrated = migrate_manifest_v2_to_v3(manifest)
-    if type(version) is int and version == 3:
-        return {**base, "already_v3": True, "changed": False, "manifest": migrated, "approval_reminder": None}
+            "schema_version": HARNESS_SCHEMA_VERSION, "written": False}
+    migrated = migrate_manifest(manifest)
+    if migrated == manifest:
+        return {**base, "already_current": True, "changed": False, "manifest": migrated, "approval_reminder": None}
     md_text = md.decode("utf-8") if md is not None else None
-    new_md = update_verify_md_schema_line(md_text, 3) if md_text is not None else None
-    result = {**base, "already_v3": False, "changed": True, "manifest": migrated,
+    new_md = update_verify_md_schema_line(md_text, HARNESS_SCHEMA_VERSION) if md_text is not None else None
+    digest_changed = (compute_harness_command_digest(manifest, md_text)[0]
+                      != compute_harness_command_digest(migrated, new_md)[0])
+    result = {**base, "already_current": False, "changed": True, "manifest": migrated,
               "converted_setup_command": "setup_command" in manifest, "verify_md_updated": new_md != md_text,
               "hooks": [h.get("name") for h in migrated.get("hooks") or [] if isinstance(h, dict)],
-              "approval_reminder": migrate_approval_reminder(target["repo"])}
+              "approval_reminder": migrate_approval_reminder(target["repo"]) if digest_changed else None}
     if dry_run:
         return result
     _write_migration((harness_json, verify_md), json.dumps(migrated, indent=2) + "\n",

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, TypeGuard
 
 from ..foundation.git_cli import run_git_ro
-from ..foundation.vocabulary import DEPRECATED_HOOK_KINDS
+from ..foundation.vocabulary import DEPRECATED_HOOK_KINDS, is_v3_plus_manifest
 from .markdown import effective_hooks_and_phases, split_sections
 from .reports import report_loosening
 from ..foundation.validators import validate_dep_cache
@@ -705,9 +705,9 @@ def baseline_gates(root: Path, sha: str, *, strict: bool = False) -> Optional[di
 
 
 def canonical_dep_cache(manifest: Any) -> Any:
-    """A schema-v3 manifest's effective ``dep_cache`` trees (declared, else its Stack Packs' defaults), ``None`` when
-    disabled (absent, ``null`` or not schema v3), and its raw value when invalid (still compared)."""
-    if not isinstance(manifest, dict) or manifest.get("schema_version") != 3 or manifest.get("dep_cache") is None:
+    """A schema-v3+ manifest's effective ``dep_cache`` trees (declared, else its Stack Packs' defaults), ``None`` when
+    disabled (absent, ``null`` or not schema v3+), and its raw value when invalid (still compared)."""
+    if not isinstance(manifest, dict) or not is_v3_plus_manifest(manifest) or manifest.get("dep_cache") is None:
         return None
     raw = manifest["dep_cache"]
     try:

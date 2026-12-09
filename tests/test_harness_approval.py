@@ -324,7 +324,7 @@ class TestReportApproval(unittest.TestCase):
         repo = _harness_repo(home, marks)
         path = repo / ".factonio" / "harness.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
-        self.assertEqual(manifest["schema_version"], 3)
+        self.assertEqual(manifest["schema_version"], 4)
 
         def write() -> None:
             hooks = json.dumps(manifest["hooks"]) if as_string else manifest["hooks"]
@@ -598,13 +598,13 @@ class TestEnforcement(unittest.TestCase):
 
     def test_v3_runtime_edits_revoke_approval_at_every_entrypoint(self):
         from factonio import harness
-        from factonio.harness.schema import migrate_manifest_v2_to_v3
+        from factonio.harness.schema import migrate_manifest
 
         with isolated_hermes_home() as home:
             marks = home / "m"
             repo = _harness_repo(home, marks)
             path = repo / ".factonio" / "harness.json"
-            v3 = migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8")))
+            v3 = migrate_manifest(json.loads(path.read_text(encoding="utf-8")))
             path.write_text(json.dumps({**v3, "runtime": {"runner": "mise", "tools": ["python@3.12"]}}), encoding="utf-8")
             _commit_all(repo, "mise runtime")  # an uncommitted runtime edit is a loosened gate: no session opens
             approve_test_repo(repo)
@@ -622,14 +622,14 @@ class TestEnforcement(unittest.TestCase):
 
     def test_v3_cache_env_null_unsets_the_pack_default_and_every_null_edit_needs_re_approval(self):
         from factonio import harness
-        from factonio.harness.schema import migrate_manifest_v2_to_v3
+        from factonio.harness.schema import migrate_manifest
 
         with isolated_hermes_home() as home:
             marks = home / "m"
             repo = _harness_repo(home, marks)
             path = repo / ".factonio" / "harness.json"
             dump = f"import json, os; json.dump(dict(os.environ), open({str(marks / 'env.json')!r}, 'w'))"
-            v3 = migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8")))
+            v3 = migrate_manifest(json.loads(path.read_text(encoding="utf-8")))
             v3["hooks"][0]["command"] = shlex.join([sys.executable, "-c", dump])
             base = {**v3, "stack": ["rust"]}
             path.write_text(json.dumps(base), encoding="utf-8")
@@ -658,13 +658,13 @@ class TestEnforcement(unittest.TestCase):
     def test_held_approval_verdicts_still_require_the_active_runtime(self):
         """`_recheck` of a verdict a caller already holds covers the live ``runtime`` at every direct entrypoint."""
         from factonio import harness
-        from factonio.harness.schema import migrate_manifest_v2_to_v3
+        from factonio.harness.schema import migrate_manifest
 
         with isolated_hermes_home() as home:
             marks = home / "m"
             repo = _harness_repo(home, marks)
             path = repo / ".factonio" / "harness.json"
-            v3 = {**migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8"))), "runtime": {"runner": "host"}}
+            v3 = {**migrate_manifest(json.loads(path.read_text(encoding="utf-8"))), "runtime": {"runner": "host"}}
             path.write_text(json.dumps(v3), encoding="utf-8")
             approve_test_repo(repo)
             held = harness.require_harness_approved(repo)
@@ -687,14 +687,14 @@ class TestEnforcement(unittest.TestCase):
         adding a ``null`` opt-out, changing a value, or removing the key, before anything runs."""
         from factonio import harness
         from factonio.adapters.runners.host import HostEnvSession
-        from factonio.harness.schema import migrate_manifest_v2_to_v3
+        from factonio.harness.schema import migrate_manifest
 
         with isolated_hermes_home() as home:
             marks = home / "m"
             repo = _harness_repo(home, marks)
             path = repo / ".factonio" / "harness.json"
             steps = [{"cwd": ".", "argv": ["touch", str(marks / "setup")]}]
-            v3 = {**migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8"))), "stack": ["rust"],
+            v3 = {**migrate_manifest(json.loads(path.read_text(encoding="utf-8"))), "stack": ["rust"],
                   "setup_steps": steps}
             calls = (lambda held: harness.run_harness_hooks(repo, approval=held),
                      lambda held: harness.run_read_only_probes(repo, approval=held))
@@ -724,7 +724,7 @@ class TestEnforcement(unittest.TestCase):
         afterwards neither unsets the approved cache redirect in setup / hooks / probes nor runs anything."""
         from factonio.harness import check as check_mod
         from factonio.harness import check_harness
-        from factonio.harness.schema import migrate_manifest_v2_to_v3
+        from factonio.harness.schema import migrate_manifest
 
         with isolated_hermes_home() as home:
             marks = home / "m"
@@ -732,7 +732,7 @@ class TestEnforcement(unittest.TestCase):
             path = repo / ".factonio" / "harness.json"
             dump = (f"import json, os, sys; open({str(marks / 'env.jsonl')!r}, 'a').write("
                     "json.dumps([sys.argv[1], os.environ.get('CARGO_TARGET_DIR')]) + '\\n')")
-            v3 = migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8")))
+            v3 = migrate_manifest(json.loads(path.read_text(encoding="utf-8")))
             v3["hooks"][0]["command"] = shlex.join([sys.executable, "-c", dump, "hook"])
             v3["feature_map"][-1]["commands"] = [shlex.join([sys.executable, "-c", dump, "probe"])]
             approved = {**v3, "stack": ["rust"], "setup_steps": [{"cwd": ".", "argv": [sys.executable, "-c", dump,
@@ -1009,12 +1009,12 @@ def _worktree_harness(home: Path) -> tuple[Path, Path]:
     """``(registered checkout, linked Worktree)``: a registered `acme/svc` with a v3 `node` harness
     (``TURBO_CACHE_DIR`` opted out) whose one setup step drops ``setup-env.json`` (its environment) in the checkout."""
     from factonio.harness import bootstrap_verify_harness
-    from factonio.harness.schema import migrate_manifest_v2_to_v3
+    from factonio.harness.schema import migrate_manifest
 
     repo = _make_repo(home)
     bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture", "command": "true"}])
     path = repo / ".factonio" / "harness.json"
-    manifest = migrate_manifest_v2_to_v3(as_v2_manifest(json.loads(path.read_text(encoding="utf-8"))))
+    manifest = migrate_manifest(as_v2_manifest(json.loads(path.read_text(encoding="utf-8"))))
     dump = "import json, os; json.dump(dict(os.environ), open('setup-env.json', 'w'))"
     manifest.update(stack=["node"], cache_env={"TURBO_CACHE_DIR": None},
                     setup_steps=[{"cwd": ".", "argv": [sys.executable, "-c", dump]}])

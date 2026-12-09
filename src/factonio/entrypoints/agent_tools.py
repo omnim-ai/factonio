@@ -1476,9 +1476,9 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
     name="factonio_bootstrap_verify",
     description=(
         "Manage a Repository's git-tracked Harness under `.factonio/` (`verify.md` "
-        "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2 or v3; live "
-        "schema v1 / `invariant` hooks fail closed with a migration error; action=migrate upgrades v2 to v3, owner-only "
-        "unless dry_run). action=init auto-detects "
+        "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2, v3 or v4; "
+        "live schema v1 / `invariant` hooks fail closed with a migration error; action=migrate upgrades v2/v3 to v4, "
+        "owner-only unless dry_run). action=init auto-detects "
         "stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run previews; prove runs Doctor, "
         "required hooks, every formal_spec mutation_proof and an evidence-survival probe and fails closed with "
         "rollback, and is refused with model-supplied hooks or sensitivity_probes); check validates it (optionally running Doctor commands, hooks and run_read_only_probes read-only feature "

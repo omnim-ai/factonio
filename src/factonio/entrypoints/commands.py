@@ -430,11 +430,12 @@ def _print_harness_audit(res: dict[str, Any]) -> None:
 
 
 def _print_harness_migrate(res: dict[str, Any]) -> None:
-    if res.get("already_v3"):
-        print(f"OK: {res['repo']} harness is already schema_version 3 (nothing written)")
+    if res.get("already_current"):
+        print(f"OK: {res['repo']} harness is already schema_version {res.get('schema_version')} (nothing written)")
         return
     verb = "WOULD MIGRATE" if res.get("dry_run") else "MIGRATED"
-    print(f"{verb}: {res['repo']} harness schema_version {res.get('from_schema_version')} -> 3")
+    print(f"{verb}: {res['repo']} harness schema_version {res.get('from_schema_version')} -> "
+          f"{res.get('schema_version')}")
     if res.get("converted_setup_command"):
         print("  setup_command -> setup_steps")
     if res.get("verify_md_updated"):
@@ -2077,7 +2078,7 @@ def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
-        "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2 to v3, print (env) or run (setup) "
+        "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
         "the owner-approved cache environment and setup of a Worktree, or (owner only) approve the exact "
         "auto-executed command digest of a Repository's .factonio/ harness.",
     )

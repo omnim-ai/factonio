@@ -151,7 +151,7 @@ class TestExclusiveHookSchema(unittest.TestCase):
                 self.assertEqual(hs.validate_manifest(_v2(hooks=json.dumps(hooks))),
                                  [f"harness.json hooks[1].exclusive {hint}"])
                 with self.assertRaises(ValueError):
-                    hs.migrate_manifest_v2_to_v3(_v2(hooks=hooks))
+                    hs.migrate_manifest(_v2(hooks=hooks))
         both = {**_report_hook(), "exclusive": True}
         self.assertEqual(hs.hook_report_version_errors(None, [both]),
                          [f"hooks[0].report {hint}", f"hooks[0].exclusive {hint}"])

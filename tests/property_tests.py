@@ -339,6 +339,27 @@ PROBE = st.fixed_dictionaries(
 )
 
 
+MANIFEST_FIELDS = st.fixed_dictionaries({}, optional={
+    "repo": NAME, "stack": st.lists(st.sampled_from(["python", "node", "go"]), max_size=2, unique=True),
+    "hooks": st.lists(st.fixed_dictionaries({"name": NAME, "kind": st.sampled_from(["static_check", "architecture"]),
+                                             "command": NAME}), max_size=3, unique_by=lambda h: h["name"]),
+    "setup_timeout": st.integers(1, 1800), "pure_core_globs": st.lists(REL_PATH, max_size=3),
+    "discovered_surfaces": st.fixed_dictionaries({"routes": st.lists(NAME, max_size=2)}),
+    "base_commit": st.none(),
+})
+V3_ONLY_FIELDS: dict[str, Any] = {"watched_files": ["Makefile"], "runtime": {"runner": "host"},
+                                  "setup_steps": [{"cwd": ".", "argv": ["make"]}]}
+
+
+def _shuffled(fields: dict[str, Any], rnd: Any, *, schema_version: int) -> dict[str, Any]:
+    """A valid manifest of ``fields`` plus the required keys, in a random key order."""
+    full = {"schema_version": schema_version, "phases": {k: ["true"] for k in harness_schema.PHASE_KEYS},
+            "feature_map": [{"id": "a", "paths": ["x"]}], **fields}
+    keys = list(full)
+    rnd.shuffle(keys)
+    return {k: full[k] for k in keys}
+
+
 class TestHarnessProperties(unittest.TestCase):
     @BOUNDED
     @given(path=REL_PATH, top=SEGMENT)
@@ -395,6 +416,30 @@ class TestHarnessProperties(unittest.TestCase):
         if valid:
             with self.assertRaises(ValueError):
                 harness.validate_sensitivity_probes([*valid, valid[0]])
+
+    @BOUNDED
+    @given(fields=MANIFEST_FIELDS, order=st.randoms(use_true_random=False))
+    def test_migrating_a_v3_manifest_only_bumps_schema_version(self, fields: dict[str, Any], order: Any) -> None:
+        manifest = _shuffled({**fields, **V3_ONLY_FIELDS}, order, schema_version=3)
+        self.assertEqual(harness_schema.validate_manifest(manifest), [])
+        out = harness_schema.migrate_manifest(manifest)
+        self.assertEqual(list(out.items()), list({**manifest, "schema_version": 4}.items()))
+        self.assertEqual(harness_schema.migrate_manifest(out), out)
+        self.assertEqual(harness_schema.validate_manifest(out), [])
+
+    @BOUNDED
+    @given(fields=MANIFEST_FIELDS, argv=st.lists(NAME, min_size=1, max_size=3), order=st.randoms(use_true_random=False))
+    def test_migrating_a_v2_manifest_keeps_every_other_key_verbatim(self, fields: dict[str, Any], argv: list[str],
+                                                                    order: Any) -> None:
+        manifest = _shuffled({**fields, "setup_command": argv}, order, schema_version=2)
+        out = harness_schema.migrate_manifest(manifest)
+        kept = [k for k in out if k not in ("setup_steps", "runtime")]
+        self.assertEqual(kept, [k for k in manifest if k != "setup_command"])
+        self.assertEqual({k: out[k] for k in kept}, {**{k: v for k, v in manifest.items() if k != "setup_command"},
+                                                     "schema_version": 4})
+        self.assertEqual((out["setup_steps"], out["runtime"]), ([{"cwd": ".", "argv": argv}], {"runner": "host"}))
+        self.assertEqual(harness_schema.migrate_manifest(out), out)
+        self.assertEqual(harness_schema.validate_manifest(out), [])
 
 
 DEAD_CANDIDATES = st.lists(st.fixed_dictionaries({"feature": SEGMENT, "glob": REL_PATH}), max_size=8)

@@ -379,7 +379,7 @@ class TestBootstrap(unittest.TestCase):
             self.assertLess(md.index("## Evidence"), md.index("## Cleanup"))
             self.assertIn("**integrity** (`static_check`, required): `true`", md)
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["schema_version"], 3)
+            self.assertEqual(manifest["schema_version"], 4)
             self.assertEqual(manifest["base_commit"], head)
             self.assertEqual(set(manifest["phases"]), {"launch", "doctor", "drive", "evidence", "cleanup"})
             self.assertEqual(manifest["discovered_surfaces"]["routes"], ["GET /items", "POST /items/{item_id}"])
@@ -484,7 +484,7 @@ class TestDiscoverCheckHooks(unittest.TestCase):
             md_path.write_text(md_path.read_text(encoding="utf-8").replace("## Cleanup", "## Teardown"), encoding="utf-8")
             hj = repo / ".factonio" / "harness.json"
             manifest = json.loads(hj.read_text(encoding="utf-8"))
-            manifest["schema_version"] = 4
+            manifest["schema_version"] = 5
             manifest["feature_map"].append({"id": "ghost", "paths": ["ghost/**"]})
             hj.write_text(json.dumps(manifest), encoding="utf-8")
             chk = check_harness(str(repo))
@@ -1963,7 +1963,7 @@ PUBLIC = (
     "run_harness_hooks", "run_mechanical_verify_local", "show_harness", "split_sections", "summarize_harness_readonly",
     "summarize_hook_results", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
-    "validate_setup_command", "validate_setup_timeout", "SUPPORTED_HARNESS_SCHEMA_VERSIONS", "SUPPORTED_RUNTIME_RUNNERS", "V3_MANIFEST_KEYS", "V3_ONLY_MANIFEST_KEYS", "migrate_harness", "migrate_manifest_v2_to_v3", "normalize_setup_steps", "resolve_cache_env", "run_setup_steps", "setup_with_dep_cache", "storage_diagnostics", "validate_runtime", "validate_setup_steps", "validate_watched_files", "watched_file_matches", "canonical_report", "evaluate_report", "report_loosening", "harness_env", "harness_setup", "CACHE_SLOTS", "INUSE_LOCK", "cache_root_path", "effective_stack_metadata", "fchmod_nofollow", "remove_temp_dir",
+    "validate_setup_command", "validate_setup_timeout", "SUPPORTED_HARNESS_SCHEMA_VERSIONS", "SUPPORTED_RUNTIME_RUNNERS", "V3_MANIFEST_KEYS", "V3_ONLY_MANIFEST_KEYS", "migrate_harness", "migrate_manifest", "normalize_setup_steps", "resolve_cache_env", "run_setup_steps", "setup_with_dep_cache", "storage_diagnostics", "validate_runtime", "validate_setup_steps", "validate_watched_files", "watched_file_matches", "canonical_report", "evaluate_report", "report_loosening", "harness_env", "harness_setup", "CACHE_SLOTS", "INUSE_LOCK", "cache_root_path", "effective_stack_metadata", "fchmod_nofollow", "remove_temp_dir",
 )
 
 

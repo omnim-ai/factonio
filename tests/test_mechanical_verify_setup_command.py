@@ -1634,8 +1634,8 @@ class TestInitForce(unittest.TestCase):
             res = bootstrap_verify_harness(str(repo), force=True)
             self.assertTrue(res["written"])
             data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
-            step = [{"cwd": ".", "argv": argv}]  # regenerated as schema v3: the v2 setup_command is carried as one step
-            self.assertEqual((data["schema_version"], data["setup_steps"], data["setup_timeout"]), (3, step, 42.5))
+            step = [{"cwd": ".", "argv": argv}]  # regenerated as schema v4: the v2 setup_command is carried as one step
+            self.assertEqual((data["schema_version"], data["setup_steps"], data["setup_timeout"]), (4, step, 42.5))
             self.assertNotIn("setup_command", data)
             dry = bootstrap_verify_harness(str(repo), force=True, dry_run=True)
             self.assertEqual(dry["manifest"]["setup_steps"], step)

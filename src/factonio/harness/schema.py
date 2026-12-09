@@ -11,7 +11,7 @@ import os
 import posixpath
 import re
 import stat
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
+from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Sequence, TypeGuard
 
 from ..foundation.registries import (
     merge_stack_pack_metadata, token_stack_ids, validate_report_config, validate_runtime_config,
@@ -28,9 +28,12 @@ from ..foundation.validators import (
 )
 from ..foundation.vocabulary import (
     DEPRECATED_HOOK_KINDS,
+    GAP_IDS,
     HOLDOUT_REDACTED,
     HOOK_KINDS as HOOK_KINDS,
+    RESERVED_HOOK_KINDS,
     is_utf8_text,
+    is_v3_plus_manifest as is_v3_plus_manifest,
     redact_holdout_text,
     scrub_public,
 )
@@ -40,8 +43,8 @@ from .dep_policy import normalize_dep_cache_receipt, unpruned_trees
 HARNESS_DIR_NAME = ".factonio"
 VERIFY_MD_NAME = "verify.md"
 HARNESS_JSON_NAME = "harness.json"
-HARNESS_SCHEMA_VERSION = 3
-SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (2, 3)
+HARNESS_SCHEMA_VERSION = 4
+SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (2, 3, 4)
 SUPPORTED_RUNTIME_RUNNERS: tuple[str, ...] = ("host", "mise", "devcontainer")
 # Top-level keys only schema v3 may declare; a v3 manifest may declare nothing outside `V3_MANIFEST_KEYS`.
 V3_ONLY_MANIFEST_KEYS = frozenset({"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs",
@@ -50,7 +53,12 @@ V3_MANIFEST_KEYS = frozenset({
     "schema_version", "repo", "generated_at", "base_commit", "stack", "phases", "feature_map", "hooks",
     "sensitivity_probes", "discovered_surfaces", "setup_timeout", "pure_core_globs", *V3_ONLY_MANIFEST_KEYS,
 })
+# Top-level keys only schema v4 may declare; a v4 manifest may declare nothing outside `V4_MANIFEST_KEYS`.
+V4_SCHEMA_VERSION = 4
+V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers"})
+V4_MANIFEST_KEYS = V3_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS
 MIGRATE_HINT = "run `hermes factonio harness migrate <repo>`"
+LEGACY_V1_SCHEMA_VERSION = 1
 # Live schema v1 manifests and `invariant` hooks fail closed (decision d_878d99b03add); only committed base
 # manifests read by gate-loosening comparison may still be v1.
 SCHEMA_MIGRATION_HINT = (
@@ -426,14 +434,25 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
 
 
 def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
-    """One error per `V3_ONLY_HOOK_KEYS` key a hook of ``hooks`` declares unless ``manifest`` is a schema-v3
-    harness.json (a v2, unsupported or absent manifest never runs a report gate nor schedules an exclusive hook)."""
+    """One error per `V3_ONLY_HOOK_KEYS` key a hook of ``hooks`` declares unless ``manifest`` is a schema-v3+
+    harness.json (a v2, unsupported or absent manifest never runs a report gate nor schedules an exclusive hook),
+    then the `reserved_kind_version_errors`."""
+    report_errors = [] if is_v3_plus_manifest(manifest) else [
+        f"{label}[{idx}].{key} requires a schema_version 3 harness.json ({MIGRATE_HINT})"
+        for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict)
+        for key in V3_ONLY_HOOK_KEYS if key in hook]
+    return report_errors + reserved_kind_version_errors(manifest, hooks, label)
+
+
+def reserved_kind_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
+    """One error per hook of ``hooks`` whose ``kind`` is a `RESERVED_HOOK_KINDS` kind unless ``manifest`` is a
+    schema-v4 harness.json (a v2/v3, unsupported or absent manifest, i.e. a verify.md-only Harness, never runs one)."""
     version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
-    if type(version) is int and version == 3:
+    if type(version) is int and version == V4_SCHEMA_VERSION:
         return []
-    return [f"{label}[{idx}].{key} requires a schema_version 3 harness.json ({MIGRATE_HINT})"
-            for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict)
-            for key in V3_ONLY_HOOK_KEYS if key in hook]
+    return [f"{label}[{idx}].kind {hook['kind']!r} requires a schema_version 4 harness.json"
+            for idx, hook in enumerate(parse_hooks_list(hooks))
+            if isinstance(hook, dict) and isinstance(hook.get("kind"), str) and hook["kind"] in RESERVED_HOOK_KINDS]
 
 
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
@@ -829,16 +848,121 @@ def validate_runtime(value: Any) -> dict[str, Any]:
     return validate_runtime_config(value).to_dict()
 
 
+def protected_top_dir_globs(globs: Iterable[str]) -> list[str]:
+    """The ``globs`` whose first path segment is ``.git`` or ``.factonio`` (guarded by gate loosening, so never a
+    watched file nor a waived path)."""
+    return [g for g in globs if g.split("/")[0] in _PROTECTED_TOP_DIRS]
+
+
 def validate_watched_files(value: Any) -> list[str]:
     """1..`MAX_WATCHED_FILES` normalized repo-relative path / glob patterns outside ``.git`` and ``.factonio``."""
     globs = repo_glob_list(value, "watched_files")
     if len(globs) > MAX_WATCHED_FILES:
         raise ValueError(f"watched_files must declare at most {MAX_WATCHED_FILES} patterns")
-    protected = [g for g in globs if g.split("/")[0] in _PROTECTED_TOP_DIRS]
+    protected = protected_top_dir_globs(globs)
     if protected:
         raise ValueError(f"watched_files must not name .git or {HARNESS_DIR_NAME} (gate loosening already guards "
                          f"them); got {protected!r}")
     return globs
+
+
+TOOLKIT_LIST_KEYS: tuple[str, ...] = ("adopted", "recommended")
+TOOLKIT_TOOL_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}", re.ASCII)
+
+
+def _toolkit_tools(value: Any, label: str) -> list[str]:
+    if (not isinstance(value, list) or not value
+            or not all(isinstance(t, str) and TOOLKIT_TOOL_RE.fullmatch(t) for t in value)):
+        raise ValueError(f"{label} must be a non-empty list of tool ids matching ^[a-z0-9][a-z0-9_.-]{{0,63}}$; "
+                         f"got {value!r}")
+    if value != sorted(set(value)):
+        raise ValueError(f"{label} must be strictly ascending (sorted, no duplicates); got {value!r}")
+    return list(value)
+
+
+def validate_toolkit(value: Any, stack_ids: Collection[str]) -> dict[str, dict[str, list[str]]]:
+    """The schema-v4 ``toolkit`` (non-gating metadata): a non-empty object keyed by effective Stack Pack ids
+    (``stack_ids``), each ``{adopted?, recommended?}`` (at least one) of non-empty, strictly ascending tool-id lists,
+    with no tool both adopted and recommended for one stack; ``ValueError`` (``toolkit ...``) otherwise."""
+    if not isinstance(value, dict) or not value:
+        raise ValueError(f"toolkit must be a non-empty object keyed by Stack Pack id; got {value!r}")
+    out: dict[str, dict[str, list[str]]] = {}
+    for stack, entry in value.items():
+        label = f"toolkit[{stack!r}]"
+        if not isinstance(stack, str) or stack not in stack_ids:
+            raise ValueError(f"{label} is not an effective Stack Pack id of `stack` (one of {sorted(stack_ids)!r})")
+        if not isinstance(entry, dict) or not entry or not set(entry) <= set(TOOLKIT_LIST_KEYS):
+            raise ValueError(f"{label} must be an object with only `adopted` and/or `recommended` (at least one); "
+                             f"got {entry!r}")
+        lists = {key: _toolkit_tools(entry[key], f"{label}.{key}") for key in TOOLKIT_LIST_KEYS if key in entry}
+        both = sorted(set(lists.get("adopted", ())) & set(lists.get("recommended", ())))
+        if both:
+            raise ValueError(f"{label} lists tool(s) {both!r} as both adopted and recommended")
+        out[stack] = lists
+    return out
+
+
+MAX_GAP_WAIVERS = 64
+MAX_GAP_WAIVER_PATHS = 32
+MAX_GAP_WAIVER_REASON_CHARS = 500
+GAP_WAIVER_KEYS: tuple[str, ...] = ("gap", "reason", "stack", "paths")
+
+
+def _gap_waiver_reason(value: Any, label: str) -> str:
+    if (not is_utf8_text(value) or not 1 <= len(value) <= MAX_GAP_WAIVER_REASON_CHARS or value != value.strip()
+            or not value.isprintable()):
+        raise ValueError(f"{label}.reason must be 1 to {MAX_GAP_WAIVER_REASON_CHARS} printable characters without "
+                         "leading/trailing whitespace or control/format characters")
+    return value
+
+
+def _gap_waiver_paths(value: Any, label: str) -> list[str]:
+    if isinstance(value, list) and len(value) > MAX_GAP_WAIVER_PATHS:
+        raise ValueError(f"{label}.paths must declare at most {MAX_GAP_WAIVER_PATHS} globs")
+    globs = repo_glob_list(value, f"{label}.paths")
+    if globs != value or len(set(globs)) != len(globs):
+        raise ValueError(f"{label}.paths must be unique globs without leading/trailing whitespace; got {value!r}")
+    protected = protected_top_dir_globs(globs)
+    if protected:
+        raise ValueError(f"{label}.paths must not name .git or {HARNESS_DIR_NAME}; got {protected!r}")
+    return globs
+
+
+def _validate_gap_waiver(raw: Any, idx: int, stack_ids: Collection[str]) -> dict[str, Any]:
+    label = f"gap_waivers[{idx}]"
+    if not isinstance(raw, dict) or not {"gap", "reason"} <= set(raw) or not set(raw) <= set(GAP_WAIVER_KEYS):
+        raise ValueError(f"{label} must be an object with `gap` and `reason` and optional `stack` / `paths` only")
+    if not isinstance(raw["gap"], str) or raw["gap"] not in GAP_IDS:
+        raise ValueError(f"{label}.gap must be one of {', '.join(GAP_IDS)}")
+    waiver: dict[str, Any] = {"gap": raw["gap"], "reason": _gap_waiver_reason(raw["reason"], label)}
+    if "stack" in raw:
+        if not isinstance(raw["stack"], str) or raw["stack"] not in stack_ids:
+            raise ValueError(f"{label}.stack must be an effective Stack Pack id of `stack` "
+                             f"(one of {sorted(stack_ids)!r})")
+        waiver["stack"] = raw["stack"]
+    if "paths" in raw:
+        waiver["paths"] = _gap_waiver_paths(raw["paths"], label)
+    return waiver
+
+
+def validate_gap_waivers(value: Any, stack_ids: Collection[str]) -> list[dict[str, Any]]:
+    """The schema-v4 ``gap_waivers``: 1..`MAX_GAP_WAIVERS` ``{gap, reason, stack?, paths?}`` objects with unique
+    (``gap``, ``stack``) identities, where an all-stacks waiver (no ``stack``) excludes any stack-scoped waiver of the
+    same ``gap``; ``ValueError`` (``gap_waivers ...``) otherwise. Errors never echo ``reason`` text."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_GAP_WAIVERS:
+        raise ValueError(f"gap_waivers must be a list of 1 to {MAX_GAP_WAIVERS} waiver objects")
+    waivers = [_validate_gap_waiver(raw, idx, stack_ids) for idx, raw in enumerate(value)]
+    seen: set[tuple[str, Optional[str]]] = set()
+    for idx, waiver in enumerate(waivers):
+        identity = (waiver["gap"], waiver.get("stack"))
+        if identity in seen:
+            raise ValueError(f"gap_waivers[{idx}] duplicates the (gap, stack) identity {identity!r}")
+        seen.add(identity)
+    for gap in sorted({gap for gap, stack in seen if stack is None}):
+        if any(g == gap and stack is not None for g, stack in seen):
+            raise ValueError(f"gap_waivers has an all-stacks waiver for {gap!r}, which excludes stack-scoped "
+                             f"waivers of the same gap")
+    return waivers
 
 
 V3_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
@@ -848,18 +972,36 @@ V3_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
 }
 
 
-def _v3_key_errors(manifest: Mapping[str, Any]) -> list[str]:
+V4_FIELD_VALIDATORS: dict[str, Callable[[Any, Collection[str]], Any]] = {
+    "toolkit": validate_toolkit, "gap_waivers": validate_gap_waivers,
+}
+
+
+def _v3_plus_key_errors(manifest: Mapping[str, Any], version: int) -> list[str]:
+    """Key errors of a schema v3 or v4 manifest against its version's allowlist (`V3_MANIFEST_KEYS` /
+    `V4_MANIFEST_KEYS`); a v3 manifest declaring a `V4_ONLY_MANIFEST_KEYS` key is told to migrate."""
     errors: list[str] = []
+    v4 = version == V4_SCHEMA_VERSION
     if "setup_command" in manifest:
-        errors.append("harness.json `setup_command` is not allowed in schema_version 3; declare `setup_steps`")
-    unknown = sorted(str(k) for k in manifest if k not in V3_MANIFEST_KEYS and k != "setup_command")
+        errors.append(f"harness.json `setup_command` is not allowed in schema_version {version}; declare `setup_steps`")
+    allowed = V4_MANIFEST_KEYS if v4 else V3_MANIFEST_KEYS
+    v4_keys = [] if v4 else sorted(V4_ONLY_MANIFEST_KEYS.intersection(manifest))
+    errors += [f"harness.json `{key}` requires schema_version 4 ({MIGRATE_HINT})" for key in v4_keys]
+    unknown = sorted(str(k) for k in manifest if k not in allowed and k != "setup_command" and k not in v4_keys)
     if unknown:
-        errors.append(f"harness.json has unknown top-level key(s) {unknown!r} for schema_version 3")
+        errors.append(f"harness.json has unknown top-level key(s) {unknown!r} for schema_version {version}")
     for key in sorted(V3_ONLY_MANIFEST_KEYS.intersection(manifest)):
         try:
             V3_FIELD_VALIDATORS[key](manifest[key])
         except ValueError as exc:
             errors.append(f"harness.json {exc}")
+    if v4:
+        stack_ids = token_stack_ids(str_list(manifest.get("stack")))
+        for key in sorted(V4_ONLY_MANIFEST_KEYS.intersection(manifest)):
+            try:
+                V4_FIELD_VALIDATORS[key](manifest[key], stack_ids)
+            except ValueError as exc:
+                errors.append(f"harness.json {exc}")
     return errors if errors else dep_cache_tree_errors(manifest)
 
 
@@ -877,17 +1019,21 @@ def dep_cache_tree_errors(manifest: Mapping[str, Any]) -> list[str]:
 
 
 def version_key_errors(manifest: Mapping[str, Any]) -> list[str]:
-    """Schema-version-dependent key errors: a v2 manifest may declare no `V3_ONLY_MANIFEST_KEYS`; a v3 manifest no
-    ``setup_command`` nor any key outside `V3_MANIFEST_KEYS`, and its v3 fields must validate (an explicit ``null``
-    fails). ``[]`` for an unsupported ``schema_version`` (`schema_version_errors` reports it)."""
+    """Schema-version-dependent key errors: a v2 manifest may declare no `V3_ONLY_MANIFEST_KEYS` /
+    `V4_ONLY_MANIFEST_KEYS`; a v3 / v4 manifest no ``setup_command`` nor any key outside `V3_MANIFEST_KEYS` /
+    `V4_MANIFEST_KEYS`, and its fields must validate (an explicit ``null`` fails); a hook may declare a v3-only key or
+    a reserved kind only in the schema version that allows it (`hook_report_version_errors`). ``[]`` for an
+    unsupported ``schema_version`` (`schema_version_errors` reports it)."""
     version = manifest.get("schema_version")
     if type(version) is not int or version not in SUPPORTED_HARNESS_SCHEMA_VERSIONS:
         return []
-    if version == 3:
-        return _v3_key_errors(manifest)
+    hook_errors = [f"harness.json {err}" for err in hook_report_version_errors(manifest, manifest.get("hooks"))]
+    if is_v3_plus_manifest(manifest):
+        return _v3_plus_key_errors(manifest, version) + hook_errors
     return [f"harness.json `{key}` requires schema_version 3 ({MIGRATE_HINT})"
             for key in sorted(V3_ONLY_MANIFEST_KEYS.intersection(manifest))] + [
-        f"harness.json {err}" for err in hook_report_version_errors(manifest, manifest.get("hooks"))]
+        f"harness.json `{key}` requires schema_version 4 ({MIGRATE_HINT})"
+        for key in sorted(V4_ONLY_MANIFEST_KEYS.intersection(manifest))] + hook_errors
 
 
 def normalize_setup_steps(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -900,26 +1046,26 @@ def normalize_setup_steps(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
-def migrate_manifest_v2_to_v3(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    """A valid schema-v2 manifest as schema v3 (a deep copy, key order kept): ``setup_command`` becomes one root
-    ``setup_steps`` entry, the implicit host runner becomes an explicit ``runtime: {"runner": "host"}``, and every
-    hook, baseline, formal spec and sensitivity probe is kept verbatim. A valid v3
-    manifest is returned unchanged (a copy); an invalid manifest, or a v2 key that v3 does not allow, raises
-    ``ValueError`` (nothing is ever dropped silently)."""
+def migrate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """A valid schema v2, v3 or v4 manifest as schema v4 (a deep copy, every key and value kept verbatim, in order):
+    only ``schema_version`` becomes 4 and, for v2, ``setup_command`` becomes one root ``setup_steps`` entry and the
+    implicit host runner an explicit ``runtime: {"runner": "host"}`` when absent. An invalid or v1 manifest, or a key
+    v4 does not allow, raises ``ValueError`` (nothing is ever dropped silently)."""
     errors = validate_manifest(dict(manifest))
     if errors:
         raise ValueError("cannot migrate an invalid harness.json: " + "; ".join(errors))
-    unknown = sorted(str(k) for k in manifest if k not in V3_MANIFEST_KEYS and k != "setup_command")
+    unknown = sorted(str(k) for k in manifest if k not in V4_MANIFEST_KEYS and k != "setup_command")
     if unknown:
-        raise ValueError(f"cannot migrate harness.json: schema_version 3 does not allow top-level key(s) {unknown!r}")
+        raise ValueError(f"cannot migrate harness.json: schema_version 4 does not allow top-level key(s) {unknown!r}")
+    legacy = not is_v3_plus_manifest(manifest)
     out: dict[str, Any] = {}
     for key, value in manifest.items():
         if key == "setup_command":
             out["setup_steps"] = [{"cwd": ".", "argv": copy.deepcopy(value)}]
         else:
             out[key] = copy.deepcopy(value)
-    if out["schema_version"] == 2:
-        out["schema_version"] = 3
+    out["schema_version"] = V4_SCHEMA_VERSION
+    if legacy and "runtime" not in out:
         out["runtime"] = {"runner": "host"}
     return out
 
@@ -1085,7 +1231,7 @@ def schema_deprecation_error(manifest: Any, hooks: Any = None) -> Optional[str]:
     manifest's own), else None."""
     if isinstance(manifest, dict):
         version = manifest.get("schema_version")
-        if type(version) is int and version == 1:
+        if type(version) is int and version == LEGACY_V1_SCHEMA_VERSION:
             return f"harness.json schema_version 1 is deprecated: {SCHEMA_MIGRATION_HINT}"
     kinds = deprecated_kinds(hooks if hooks is not None else as_dict(manifest).get("hooks"))
     if kinds:
@@ -1093,11 +1239,12 @@ def schema_deprecation_error(manifest: Any, hooks: Any = None) -> Optional[str]:
     return None
 
 
-_SUPPORTED_VERSIONS_TEXT = " or ".join(str(v) for v in SUPPORTED_HARNESS_SCHEMA_VERSIONS)
+_SUPPORTED_VERSIONS_TEXT = (", ".join(str(v) for v in SUPPORTED_HARNESS_SCHEMA_VERSIONS[:-1])
+                            + f" or {SUPPORTED_HARNESS_SCHEMA_VERSIONS[-1]}")
 
 
 def schema_version_errors(version: Any) -> list[str]:
-    if type(version) is int and version == 1:
+    if type(version) is int and version == LEGACY_V1_SCHEMA_VERSION:
         return [f"harness.json schema_version 1 is deprecated (schema_version must be {_SUPPORTED_VERSIONS_TEXT}): "
                 f"{SCHEMA_MIGRATION_HINT}"]
     if type(version) is not int or version not in SUPPORTED_HARNESS_SCHEMA_VERSIONS:

@@ -51,8 +51,26 @@ MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "det
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")
 HOOK_KINDS: tuple[str, ...] = (
-    "static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec", "visual_diff", "custom",
+    "static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec", "visual_diff",
+    "o11y_check", "flag_audit", "custom",
 )
+# Phase 2 hook kinds only a schema-v4 harness.json may declare (ordinary command hooks, no kind-specific keys).
+RESERVED_HOOK_KINDS: frozenset[str] = frozenset({"o11y_check", "flag_audit"})
+# Verification gaps a schema-v4 `gap_waivers` entry may waive: every hook kind except `custom`.
+GAP_IDS: tuple[str, ...] = tuple(k for k in HOOK_KINDS if k != "custom")
+# Harness schema versions carrying every schema-v3 feature (setup_steps, runtime, cache_env, dep_cache, report hooks).
+V3_PLUS_SCHEMA_VERSIONS: tuple[int, ...] = (3, 4)
+
+
+def is_v3_plus_manifest(manifest: Any) -> bool:
+    """Whether ``manifest`` is a mapping whose ``schema_version`` is an ``int`` (never a ``bool``) in
+    `V3_PLUS_SCHEMA_VERSIONS`: the single "has schema-v3 features" predicate."""
+    if not isinstance(manifest, Mapping):
+        return False
+    version = manifest.get("schema_version")
+    return type(version) is int and version in V3_PLUS_SCHEMA_VERSIONS
+
+
 # Verification capability categories `harness_profiles` detects and a `ports.StackHookDefault` names.
 CAPABILITY_CATEGORIES: tuple[str, ...] = (
     "typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
