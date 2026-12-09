@@ -37,17 +37,24 @@ from ..foundation.vocabulary import (
     is_host_path_value,
 )
 from ..harness import approval
+from ..harness.approval import APPROVALS_FILE
 from ..setup.profile_setup import run_doctor
 from . import memo
 from .actions import approve_harness_action, revoke_harness_action
-from .watermark import StoreUnavailableError, read_fingerprints
+from .watermark import StoreUnavailableError
 
 PRECEDENCE: tuple[str, ...] = ("repo", "global", "default")
 SOURCES: tuple[str, ...] = (*PRECEDENCE, "invalid")
 DOCTOR_TTL_S = 60.0
+DOCTOR_MEMO_MAX = 8
 REDACTED_PATH = "<path>"
 SETTINGS_UNAVAILABLE = "config.yaml or the repository registry (repos.json) is unreadable or corrupt"
 _TOKEN_RE = re.compile(r"\S+")
+# A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``file:///home/...``).
+_URI_HOST_PATH_RE = re.compile(
+    r"(?:^|[^\w+.-])(?:file:/|[A-Za-z][\w+.-]*:/*(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/))",
+    re.IGNORECASE,
+)
 
 Value = Optional[str | int]
 
@@ -78,6 +85,12 @@ def _rigor(value: Any) -> Optional[str]:
     if value is None or (isinstance(value, str) and value.strip().lower() in ("", "inherit", "default")):
         return None
     return _choice(RIGOR_LEVELS)(value)
+
+
+def _design_provider(value: Any) -> str:
+    """Legacy ``auto`` resolves to ``hermes`` (`config._resolve_design_effective`)."""
+    parsed = _choice((*DESIGN_PROVIDERS, *LEGACY_DESIGN_PROVIDERS))(value)
+    return "hermes" if parsed in LEGACY_DESIGN_PROVIDERS else parsed
 
 
 def _falsy_inherits(parse: Callable[[Any], str]) -> Callable[[Any], Optional[str]]:
@@ -111,7 +124,7 @@ POLICY_SPECS: tuple[PolicySpec, ...] = (
                _choice(OVERLAP_REBASE_POLICIES)),
     PolicySpec("default_rigor", ("default_rigor",), ("default_rigor",), "standard", _rigor),
     PolicySpec("design_provider", ("design_provider",), ("design_provider",), "hermes",
-               _falsy_inherits(_choice((*DESIGN_PROVIDERS, *LEGACY_DESIGN_PROVIDERS)))),
+               _falsy_inherits(_design_provider)),
     PolicySpec("design_approval", ("design_approval",), ("design_approval",), "ask",
                _falsy_inherits(_choice(DESIGN_APPROVAL_POLICIES)), "ask"),
 )
@@ -180,13 +193,14 @@ def _model_source(source: Any) -> str:
     return "repo" if text.startswith("repo:") else "global" if text.startswith("auxiliary.") else "default"
 
 
-def model_field(info: Mapping[str, Any], inherited: Optional[str]) -> dict[str, Any]:
-    """``{value, inherited, effective, source, vendor, model_short}`` of one resolved phase model."""
+def model_field(info: Mapping[str, Any], inherited: Optional[str], own_source: str) -> dict[str, Any]:
+    """``{value, inherited, effective, source, vendor, model_short}`` of one resolved phase model; ``value`` is the
+    override stored at ``own_source`` (the level being viewed), ``None`` when inherited from another level."""
     model = info.get("model") if isinstance(info.get("model"), str) and info.get("model") else None
     provider = info.get("provider") if isinstance(info.get("provider"), str) else None
     source = _model_source(info.get("source"))
     return {
-        "value": model if source != "default" else None, "inherited": inherited or None, "effective": model,
+        "value": model if source == own_source else None, "inherited": inherited or None, "effective": model,
         "source": source, "vendor": config.infer_model_vendor(provider, model) if model else None,
         "model_short": model.rsplit("/", 1)[-1] if model else None,
     }
@@ -195,13 +209,13 @@ def model_field(info: Mapping[str, Any], inherited: Optional[str]) -> dict[str, 
 def repo_models(models: Mapping[str, Mapping[str, Any]], global_models: Mapping[str, Mapping[str, Any]]
                 ) -> dict[str, dict[str, Any]]:
     """Per phase: a ``repo:`` override over the phase's global model (``inherited``)."""
-    return {phase: model_field(info, global_models.get(phase, {}).get("model")) for phase, info in models.items()}
+    return {phase: model_field(info, global_models.get(phase, {}).get("model"), "repo") for phase, info in models.items()}
 
 
 def phase_models(models: Mapping[str, Mapping[str, Any]], profile_model: str) -> dict[str, dict[str, Any]]:
     """Per phase at the global level: an ``auxiliary.`` slot over the worker-profile default (opt-in phases have no
     default)."""
-    return {phase: model_field(info, None if phase in OPT_IN_PHASES else profile_model)
+    return {phase: model_field(info, None if phase in OPT_IN_PHASES else profile_model, "global")
             for phase, info in models.items()}
 
 
@@ -210,11 +224,28 @@ def phase_models(models: Mapping[str, Mapping[str, Any]], profile_model: str) ->
 
 def redact_host_paths(text: str, aliases: Iterable[str] = ()) -> str:
     """``text`` with every alias (a Hermes home or checkout location) and every whitespace token that
-    `vocabulary.is_host_path_value` flags replaced by `REDACTED_PATH`."""
+    `vocabulary.is_host_path_value` flags or that embeds a host-path URI (``file:///home/u``) replaced by
+    `REDACTED_PATH`."""
     for alias in sorted({a.rstrip("/") for a in aliases if isinstance(a, str)}, key=len, reverse=True):
         if len(alias) > 1:
             text = text.replace(alias, REDACTED_PATH)
-    return _TOKEN_RE.sub(lambda m: REDACTED_PATH if is_host_path_value(m.group(0)) else m.group(0), text)
+    return _TOKEN_RE.sub(lambda m: REDACTED_PATH if _is_host_path_token(m.group(0)) else m.group(0), text)
+
+
+def _is_host_path_token(token: str) -> bool:
+    return is_host_path_value(token) or _URI_HOST_PATH_RE.search(token) is not None
+
+
+def public_tree(value: Any, aliases: Iterable[str]) -> Any:
+    """``value`` with `redact_host_paths` applied to every string at any depth (keys and shape preserved), except
+    `actions` descriptors, whose ``/v2/...`` endpoints are built from a validated slug (`actions.py`)."""
+    if isinstance(value, str):
+        return redact_host_paths(value, aliases)
+    if isinstance(value, Mapping):
+        return {k: v if k == "actions" else public_tree(v, aliases) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [public_tree(v, aliases) for v in value]
+    return value
 
 
 def _public(value: Any, aliases: Iterable[str]) -> Any:
@@ -401,7 +432,9 @@ def _read_inputs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         registry = config.list_repos()
     except (OSError, ValueError):
         raise StoreUnavailableError(SETTINGS_UNAVAILABLE) from None
-    return settings, {str(slug): dict(info) for slug, info in sorted(registry.items()) if isinstance(info, dict)}
+    if not all(isinstance(info, dict) for info in registry.values()):  # a corrupt record, never silently dropped
+        raise StoreUnavailableError(SETTINGS_UNAVAILABLE)
+    return settings, {str(slug): dict(info) for slug, info in sorted(registry.items())}
 
 
 def _stat_token(path: Path) -> tuple[int, int, int] | None:
@@ -409,6 +442,18 @@ def _stat_token(path: Path) -> tuple[int, int, int] | None:
         st = os.stat(path)
     except OSError:
         return None
+    return st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _store_token(path: Path) -> tuple[int, int, int] | None:
+    """`_stat_token` of a store every view reads: missing is ``None``; any other ``OSError`` is a path-free
+    `StoreUnavailableError`."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        raise StoreUnavailableError(SETTINGS_UNAVAILABLE) from None
     return st.st_ino, st.st_size, st.st_mtime_ns
 
 
@@ -426,16 +471,24 @@ def _aliases(entry: Mapping[str, Any]) -> tuple[str, ...]:
     return (*_home_aliases(), *((str(root), os.path.realpath(root)) if root is not None else ()))
 
 
+def _all_aliases(registry: Mapping[str, Mapping[str, Any]]) -> set[str]:
+    return {*_home_aliases(), *(a for entry in registry.values() for a in _aliases(entry))}
+
+
 def _version(registry: Mapping[str, Mapping[str, Any]]) -> tuple[Any, ...]:
-    """Everything the views read, by ``os.stat`` only: plugin-data / config fingerprints, the worker profile's
-    config, each checkout's `.factonio/` files, and whether this process is a worker (action eligibility)."""
-    profile_cfg = config.get_root_hermes_home_path() / "profiles" / config.WORKER_PROFILE / "config.yaml"
+    """Everything the views read, by ``os.stat`` only: `config.yaml`, `repos.json`, the approval store, the worker
+    profile's config, each checkout's `.factonio/` files, and whether this process is a worker (action eligibility).
+    An unstat-able store is `StoreUnavailableError`; an unreadable checkout is reported by its harness view."""
+    home = config.get_root_hermes_home_path()
+    registry_path = config.repos_store_path()
+    stores = (home / "config.yaml", registry_path, registry_path.parent / APPROVALS_FILE,
+              home / "profiles" / config.WORKER_PROFILE / "config.yaml")
     checkouts = []
     for slug, entry in registry.items():
         root = _checkout(entry)
         files = () if root is None else (root, root / ".factonio" / "harness.json", root / ".factonio" / "verify.md")
         checkouts.append((slug, root is not None, tuple(_stat_token(p) for p in files)))
-    return read_fingerprints(), _stat_token(profile_cfg), tuple(checkouts), config.in_worker_context()
+    return tuple(_store_token(p) for p in stores), tuple(checkouts), config.in_worker_context()
 
 
 def read_harness_facts(slug: str, entry: Mapping[str, Any]) -> HarnessFacts:
@@ -469,7 +522,7 @@ def _compute_repos(settings: dict[str, Any], registry: dict[str, dict[str, Any]]
         harness = harness_view(slug, read_harness_facts(slug, entry), worker=worker, aliases=aliases)
         repos.append(repo_view(slug, entry, settings, models=repo_models(_models(slug), global_models),
                                harness=harness, aliases=aliases))
-    return {"repos": repos, "defaults": _public_defaults(settings)}
+    return public_tree({"repos": repos, "defaults": _public_defaults(settings)}, _all_aliases(registry))
 
 
 def _public_defaults(settings: Mapping[str, Any]) -> dict[str, Any]:
@@ -492,14 +545,16 @@ def find_repo(payload: Mapping[str, Any], slug: str) -> Optional[dict[str, Any]]
 
 
 _DOCTOR_LOCK = threading.Lock()
-_DOCTOR: dict[str, tuple[float, dict[str, Any]]] = {}
+_DOCTOR: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 
 def doctor_summary(plugin_dir: Path, *, now: Callable[[], float] = time.monotonic) -> dict[str, Any]:
-    """`doctor_view` of a spawn-free `run_doctor` (PATH lookups only), memoized for `DOCTOR_TTL_S` seconds."""
+    """`doctor_view` of a spawn-free `run_doctor` (PATH lookups only), memoized for `DOCTOR_TTL_S` seconds per
+    ``(Hermes home, plugin_dir)`` (at most `DOCTOR_MEMO_MAX` entries, oldest evicted first)."""
+    key = (str(config.get_root_hermes_home_path()), str(plugin_dir))
     started = now()
     with _DOCTOR_LOCK:
-        hit = _DOCTOR.get("summary")
+        hit = _DOCTOR.get(key)
         if hit is not None and 0 <= started - hit[0] < DOCTOR_TTL_S:
             return hit[1]
     try:
@@ -508,7 +563,10 @@ def doctor_summary(plugin_dir: Path, *, now: Callable[[], float] = time.monotoni
         report = {"ok": False, "checks": [{"name": "doctor", "ok": False}], "warnings": []}
     value = doctor_view(report)
     with _DOCTOR_LOCK:
-        _DOCTOR["summary"] = (started, value)
+        _DOCTOR.pop(key, None)
+        _DOCTOR[key] = (started, value)
+        while len(_DOCTOR) > DOCTOR_MEMO_MAX:
+            del _DOCTOR[next(iter(_DOCTOR))]
     return value
 
 
@@ -537,4 +595,4 @@ def load_policy(plugin_dir: Path) -> dict[str, Any]:
     settings, registry = _read_inputs()
     version = _version(registry)
     policy = memo.get_or_compute(("v2.policy",), version, lambda: _compute_policy(settings))
-    return {**policy, "doctor": doctor_summary(plugin_dir)}
+    return public_tree({**policy, "doctor": doctor_summary(plugin_dir)}, _all_aliases(registry))
