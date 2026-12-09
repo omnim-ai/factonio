@@ -337,7 +337,7 @@ def check_retired_change_names(errors: list[str]) -> None:
                               "(factonio_change_gate, land-change, publish_change, ...)")
 
 
-EXPECTED_TEMPLATES = ("python_architecture_invariants.py",)
+EXPECTED_TEMPLATES = ("python_architecture_invariants.py", "crap_check.py", "baseline_ratchet.py")
 TEMPLATES_DIR = "src/factonio/harness/templates"
 
 

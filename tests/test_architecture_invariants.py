@@ -368,9 +368,18 @@ class TestSingleSources(unittest.TestCase):
 
     def test_single_git_gh_and_glab_subprocess_seam(self):
         raw_argv = re.compile(r"""\[\s*["'](?:git|gh|glab)["']\s*,""")
-        offenders = [m for m in MODULES if m != "foundation.git_cli" and raw_argv.search(_source(m))]
+        # `harness/templates/*.py` are standalone stdlib scripts copied into other repositories (no `git_cli`
+        # there), so they spawn git themselves; the compensating guard below keeps them free of `factonio`.
+        offenders = [m for m in MODULES if m != "foundation.git_cli" and not m.startswith("harness.templates.")
+                     and raw_argv.search(_source(m))]
         self.assertEqual(offenders, [], "git/gh/glab argv must be built by git_cli")
+        templates = sorted(m for m in MODULES if m.startswith("harness.templates."))
+        self.assertIn("harness.templates.crap_check", templates)
+        importing = {m: _factonio_imports(_source(m)) for m in templates}
+        self.assertEqual(importing, dict.fromkeys(templates, []), "harness templates must not import factonio")
         self.assertTrue(raw_argv.search('run(["glab", "api"])'))
+        self.assertEqual(_factonio_imports("import os\nimport factonio.x\nfrom . import y\nfrom factonio import z\n"
+                                           "from os import path\n"), [2, 3, 4])
 
     def test_schema_version_is_never_compared_to_an_integer_literal(self):
         # A hard-coded `schema_version == 3` silently drops every v3 gate for v4: "has v3 features" decisions go
@@ -724,6 +733,13 @@ def _all_imports(source: str) -> set[str]:
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             found.add(node.module.split(".")[0])
     return found
+
+
+def _factonio_imports(source: str) -> list[int]:
+    """Lines importing ``factonio`` absolutely or anything relatively (a relative import reaches the package)."""
+    return sorted(node.lineno for node in ast.walk(ast.parse(source))
+                  if isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").split(".")[0] == "factonio")
+                  or isinstance(node, ast.Import) and any(a.name.split(".")[0] == "factonio" for a in node.names))
 
 
 def _io_imports(source: str) -> set[str]:
@@ -1085,7 +1101,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
               "runner_contracts", "report_parser_contracts", "harness_report_gate", "harness_cache_env",
               "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache",
-              "storage_diagnostics", "harness_schema_v4", "harness_schema_v4_core"),
+              "storage_diagnostics", "harness_schema_v4", "harness_schema_v4_core", "starter_helpers"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
