@@ -1,5 +1,5 @@
 // Desktop architecture gate (`bun run desktop:arch`): an acyclic, strictly downward layered
-// src/desktop/ graph with an I/O-, React-, DOM- and SDK-free pure core.
+// src/desktop/ graph whose pure/ layer holds I/O-, React-, DOM- and SDK-free presentation helpers.
 //
 //   index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 //

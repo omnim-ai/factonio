@@ -18,7 +18,7 @@ Audit a Change diff against the Specification before merge.
 ## Information Barrier
 
 - Read `spec.md` (if linked), a linked `runs/<workstream>/repro/` regression test (`bug` mode), the Change metadata, and its diff (the Card's `gh pr diff` / `glab mr diff`).
-- Never search for, open, or read any `holdout/` directory. Holdouts belong to Behavior Check alone.
+- Never search for, open, or read any `holdout/` directory.
 - **Panel lanes:** a Card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` Verification Panel. Review alone: never read, wait for, or echo other lanes; lanes aggregate fail-closed, so your dissenting `reject` alone blocks the merge.
 
 ## Deterministic Rungs First
@@ -27,7 +27,7 @@ The Repository's `.factonio/` hooks (`static_check`, `architecture`, `code_healt
 
 ### Mechanical Verification Receipt: No Duplicate Deterministic Work
 
-When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha` you confirmed in item 1, zero-LLM Mechanical Verification already proved that commit: **DO NOT re-run** the full unit test suite, `ruff`, `mypy`, `compileall`, or the `code_health`, `mutation`, `property_test` and `formal_spec` hooks. Run only **targeted reproduction commands** for a newly suspected defect or counterexample. A receipt for another SHA, or none, proves nothing: review normally. Report `mechanical_verify_receipt` (`d_<id>` or `null`).
+When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha` (item 1), zero-LLM Mechanical Verification already proved that commit: **DO NOT re-run** the full unit test suite, `ruff`, `mypy`, `compileall`, or the `code_health`, `mutation`, `property_test` and `formal_spec` hooks. Run only **targeted reproduction commands** for a newly suspected defect or counterexample. A receipt for another SHA, or none, proves nothing: review normally. Report `mechanical_verify_receipt` (`d_<id>` or `null`).
 
 ## Earned Fast Path (`## Verification Mode`)
 
@@ -46,8 +46,8 @@ A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_
 
 **Brownfield/external Repositories:** judge the diff by the target Repository's own `AGENTS.md`, contributing guides, and idioms; apply items 12-13 (DB-level constraints, Pure Core vs Thin Shell), git `-z` plumbing, and `.factonio/` hooks (only if `.factonio/` exists) where relevant to the diff and stack, never rejecting idiomatic Rails, Django, React, Go, or Rust code for Factonio-internal conventions.
 
-1. **Exact HEAD check:** `factonio_change_gate(repo, change_id)`: confirm the live `head_sha` matches the Card's expected SHA (local branch: the `rev-parse` check above).
-2. **Specification fidelity:** every requirement and non-goal in `spec.md` vs the diff; flag gaps and unrequested scope creep.
+1. **Exact HEAD check:** `factonio_change_gate(repo, change_id)`: confirm the live `head_sha` matches the Card's expected SHA (local branch: `rev-parse` above).
+2. **Specification fidelity:** every requirement and non-goal in `spec.md` vs the diff; flag gaps and scope creep.
 3. **Correctness and edge cases:** boundary values, error paths, concurrency races, resource cleanup, backwards compatibility.
 4. **Security and hygiene:** secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, bypassed validation.
 5. **Test substance:** tests verify real behavior (not mocked tautologies) and cover happy and failure paths; flag gratuitous per-PR test files when an owning domain suite exists, duplicated fixtures, or cross-layer pure-core re-testing.
@@ -62,15 +62,15 @@ A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_
 11. **Mode-specific checks (from the Card's `Mode:`):**
    - **`bug`:** when `spec.md` has `## Failing Regression Test`, verify the PR commits the define-authored `repro/` test with its assertions intact (not deleted, skipped, or weakened beyond import/path boilerplate) and that it fails on the base commit (`hermes factonio harness prove-red` or a verified trace); otherwise `reject`.
    - **`refactor`:** prove zero unintended behavioral drift: pinned contract/characterization tests are unchanged and pass on base and PR; any changed output, error, side effect, schema, or wire format blocks unless `spec.md` authorizes it.
-   - **`perf`:** rerun the before/after benchmark on identical inputs (base vs PR) with warmup and repeated runs; report median plus variance. Reject unproven speedups and any correctness regression.
+   - **`perf`:** rerun the before/after benchmark on identical inputs with warmup and repeated runs; report median plus variance. Reject unproven speedups and any correctness regression.
 12. **DB/Schema invariants:** for changed schemas or persisted models, uniqueness, state transitions and tenancy belong in the database (`UNIQUE`, `CHECK`, foreign keys, RLS), not app code concurrent writers can bypass.
-13. **No shadow policy in adapters:** I/O shells (CLI, HTTP routes, UI, jobs) must call the pure core; flag rules re-derived in an adapter.
+13. **No shadow policy in adapters:** I/O shells (CLI, HTTP routes, UI, jobs) must call the pure core; flag rules re-derived in an adapter. Any new client-side mirror of backend domain logic, validation, eligibility, or aggregation, or any mutation gated on a display string, is a blocking `reject`.
 14. **Gate & ratchet integrity:** no ratchet baseline, coverage/CRAP threshold (`max_crap` / `max_clone_percent`), property assertion, model bound or `mutation_proof` was silently loosened; baselines only shrink (no regenerated baseline absorbing new violations) unless `spec.md` authorizes growth (same countersign rule as item 10).
 15. **API and client contracts (conditional):** API routes, wire projections, or client data fetchers get `## API and Client Contract Audit` (`skill_view(name="factonio:verify-code", file_path="references/review-reference.md")`).
 
 ## Run-Proven Findings
 
-- Every **blocking** finding must be run-proven: include an executable repro or test command and its observed output (exit code, assertion, stderr). If it cannot run, give the exact trace instead (input -> `file:line` -> `file:line` -> wrong result).
+- Every **blocking** finding must be run-proven: include an executable repro or test command and its observed output (exit code, assertion, stderr). If it cannot run, give the exact trace instead.
 - Drop speculative findings and style nits.
 - **`dropped` transparency:** every hypothesis you investigated and cleared goes in `metadata.dropped` as `{"hypothesis": "...", "cleared_because": "..."}`.
 
@@ -86,7 +86,7 @@ A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_
 
 ## Output Format
 
-Complete with `kanban_complete`: a short `summary` and this `metadata` (full example: reference):
+Complete with `kanban_complete`: a short `summary` and this `metadata`:
 
 ```json
 {

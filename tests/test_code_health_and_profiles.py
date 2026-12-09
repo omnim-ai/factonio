@@ -1267,6 +1267,29 @@ class TestVerificationSkillContracts(unittest.TestCase):
                        "Gate & ratchet integrity", "Gate-Integrity Audit", "MUST KILL", "Certainty Ladder", "dropped"):
             self.assertIn(needle, text)
 
+    def test_one_domain_core_guidance_rejects_client_side_mirrors(self):
+        for rel, needles in (
+            ("skills/define/references/api-and-client-design.md", (
+                "**One Domain Core (zero client-side mirroring):**", "**Never gate mutations on display strings:**",
+                "**Rollout skew is transport-only, never domain mirroring:**", "`capabilities[]`",
+                "- Thin client boundary: ")),
+            ("skills/define/SKILL.md", ("name the **single** backend pure decision core",
+                                        "never a second domain core")),
+            ("skills/build/SKILL.md", ("never port or mirror backend domain rules into frontend/UI code",
+                                       "derived state and action eligibility come from the API")),
+            ("skills/verify-code/SKILL.md", ("13. **No shadow policy in adapters:**",
+                                             "any mutation gated on a display string, is a blocking `reject`")),
+            ("skills/verify-code/references/review-reference.md", (
+                "**Zero client-side domain mirroring:**", "mutation gated on a display string (badge label), is a "
+                "blocking `reject`")),
+            ("AGENTS.md", ("- One Domain Core: ",)),
+            ("docs/ARCHITECTURE.md", ("Thin Presentation Adapter", "Pure Presentation Helpers")),
+        ):
+            with self.subTest(rel=rel):
+                text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+                for needle in needles:
+                    self.assertIn(needle, text)
+
     def test_verify_blackbox_never_executes_holdouts_and_reports_only_behavior(self):
         text = self._skill("verify-behavior")
         for needle in ("**Prose Holdouts only:**", "never execute a file from `holdout/`",

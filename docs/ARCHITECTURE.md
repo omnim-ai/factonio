@@ -62,7 +62,7 @@ flowchart TB
 | --- | --- | --- |
 | Plugin Runtime ([src/factonio/__init__.py](../src/factonio/__init__.py) behind the thin root [__init__.py](../__init__.py) shim, [agent_tools.py](../src/factonio/entrypoints/agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog and summary drain; `pre_tool_call` approval gate for publish and merge; on a non-POSIX host it skips the heavy imports and registers only an explanatory CLI that exits 1 |
 | Dashboard FastAPI router ([dashboard/plugin_api.py](../dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh |
-| Desktop UI ([src/desktop/index.tsx](../src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Zero-build bundle on public `@hermes/plugin-sdk` surfaces; narrows untrusted JSON, never renders HTML |
+| Desktop UI ([src/desktop/index.tsx](../src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Thin Presentation Adapter over `dashboard/plugin_api.py` projections: zero-build bundle on public `@hermes/plugin-sdk` surfaces; narrows untrusted JSON, never renders HTML, never mirrors domain logic |
 | Owner CLI ([commands.py](../src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change`, `land-change` and `countersign` |
 | Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check and Formal Check, and source and diffs from Behavior Check |
 
@@ -139,6 +139,8 @@ unlocked throwaway scratch directory when every slot is busy or unlockable, so n
 index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 ```
 
+- `src/desktop/` is a Thin Presentation Adapter over [dashboard/plugin_api.py](../dashboard/plugin_api.py) projections;
+  `pure/` holds Pure Presentation Helpers (formatting, geometry, Markdown, ephemeral UI state), never mirrored domain logic.
 - Strictly downward and acyclic, enforced by [.dependency-cruiser.cjs](../.dependency-cruiser.cjs) (`bun run desktop:arch`).
 - `pure/` is I/O-, React-, DOM- and SDK-free; host externals (`react`, `@hermes/plugin-sdk`) enter as runtime
   values only through `api/`, enforced on the AST by [tools/desktop/desktop-sdk-imports.ts](../tools/desktop/desktop-sdk-imports.ts).

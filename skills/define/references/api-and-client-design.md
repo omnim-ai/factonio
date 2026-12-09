@@ -22,6 +22,8 @@ Load with `skill_view(name="factonio:define", file_path="references/api-and-clie
 - Shape reads around what the client renders (backend-for-frontend): never force a client to reconstruct aggregate parent state (lists, counts, badges, status) by fetching and folding a flat child collection.
 - Split a lightweight parent-grain **summary** endpoint (counts, status, timestamps; zero raw nested child dumps) from a lazy per-entity **detail** endpoint loaded on expand or focus.
 - Summary aggregates must agree with what the matching detail endpoint returns for the same snapshot.
+- **One Domain Core (zero client-side mirroring):** domain rules (state transitions, policy and eligibility checks, verdict and panel aggregation, slug and vendor normalization, validation, Information Barrier filtering) live only in the backend core. Clients render server-computed projections (`state`, typed enums, `actions[]` with `enabled`/`disabled_reason`/`pins`); they never re-derive aggregate state from raw child lists or port backend helpers into frontend code.
+- **Never gate mutations on display strings:** action eligibility and confirmation payloads come from typed server descriptors, never from matching human-readable badge labels.
 
 ## 3. Pagination grain and no silent truncation
 
@@ -44,6 +46,7 @@ Load with `skill_view(name="factonio:define", file_path="references/api-and-clie
 - Guard mutations with single-flight, idempotent locks that survive background refreshes and late detail arrival; a refresh must not re-enable a pending action.
 - Cancel stale in-flight fetches (`AbortController` or a request epoch) so an older response never overwrites a newer one.
 - Handle all four screen states: `loading`, `error`, `empty`, and `content`. A refresh error over cached content is non-destructive: keep the content and surface the error.
+- **Rollout skew is transport-only, never domain mirroring:** advertise features through a server capability list (`capabilities[]`) or additive optional fields. When a newer UI talks to an older backend that lacks a capability, degrade gracefully (hide or disable the feature with a clear notice); never rebuild backend domain logic in the client.
 - When UI and backend deploy independently, design backward-compatible rollout fallback: for example, fall back per poll to the older endpoint on `404`/`405`, but never mask `5xx` or network errors as "endpoint missing".
 
 ## `### API & Client Contract` template for `spec.md`
@@ -56,5 +59,6 @@ Load with `skill_view(name="factonio:define", file_path="references/api-and-clie
 - Consistency: <one connection + one read snapshot for paired projections>; <chunked IN batching>; <no recent-N windows over governing rows>
 - Evolution: <additive fields only | versioning>; <idempotency key on non-idempotent writes>
 - Client: <poll summaries at N s>; <lazy detail on expand>; <dedup + AbortController/epoch>; <single-flight mutations>; <loading/error/empty/content>
+- Thin client boundary: <server-projected state / enums / actions[]>; zero backend-logic mirrors in frontend code; <capability flag for rollout skew>
 - Rollout skew: <old UI + new backend and new UI + old backend behavior>; <404/405 fallback; 5xx/network surfaced>
 ```

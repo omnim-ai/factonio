@@ -6,7 +6,7 @@ license: MIT
 
 # Factonio Build Phase
 
-Deliver one scoped, tested Change for independent Verify.
+Deliver one scoped, tested Change for Verify.
 
 ## When to Use
 
@@ -17,7 +17,7 @@ Deliver one scoped, tested Change for independent Verify.
 ## Information Barrier
 
 - Read only Repository files, linked `spec.md`, approved `design/` artifacts (`DESIGN.md`, previews, tokens: binding UI), a linked `runs/<workstream>/repro/` regression test, and Card findings.
-- Never search for, open, or reference any `holdout/` directory or other Holdouts.
+- Never search for, open, or reference any `holdout/` directory.
 
 ## Procedure
 
@@ -42,9 +42,9 @@ Working rules: **Idempotency** (check before creating anything); **Minimize Read
 
 ### 2. Build and Verify Locally
 
-Write failing tests first; run targeted, then full test/build/lint suites.
+Write failing tests first; run targeted, then full suites.
 
-**Smallest-complete-change ladder** (first rung that fully works): (1) skip if unnecessary, (2) reuse a Repository helper/component/pattern, (3) stdlib/platform feature unless the Repository has its own, (4) installed dependency, (5) one readable line, (6) minimum working code.
+**Smallest-complete-change ladder** (first rung that works): (1) skip if unnecessary, (2) reuse a Repository helper/component/pattern, (3) stdlib/platform feature unless the Repository has its own, (4) installed dependency, (5) one readable line, (6) minimum working code.
 
 **Minimal diff & root-cause discipline:** no unrequested abstractions, wrappers, options, config, or speculative boilerplate; deletion beats addition; for bug fixes, grep callers first and fix the root cause once in shared code; moved/merged code keeps error handling and validation.
 
@@ -54,7 +54,7 @@ Write failing tests first; run targeted, then full test/build/lint suites.
 
 ### 2a. Pre-PR Verification Contract
 
-- **Pure Core vs Thin Shell:** decisions (validation, policy, state transitions) live in the pure core; adapters (CLI, HTTP, UI, DB, filesystem) only gather inputs, call the core, and render. No shadow policy in adapters.
+- **Pure Core vs Thin Shell:** decisions (validation, policy, state transitions) live in the pure core; adapters (CLI, HTTP, UI, DB, filesystem) only gather inputs, call the core, and render. No shadow policy in adapters; never port or mirror backend domain rules into frontend/UI code: derived state and action eligibility come from the API.
 - **DB/Schema invariants:** constraints, types, or one canonical validator; idempotent migrations.
 - **Gate & ratchet integrity:** never loosen baselines, thresholds, budgets, ratchets, lint rules, or `.factonio/` hooks to turn a check green; fix the code or get explicit Specification authorization.
 - **`MUST KILL` surprise comments:** replace `IMPORTANT` / `do not remove` comments with a structural guard (type, assertion, or test), then delete them.
@@ -77,8 +77,8 @@ Reread `git diff origin/<default_branch>...HEAD` and clean it:
 - **Strip comment bloat:** delete narration, debugging history, and dead-workaround comments; keep non-obvious *why*.
 - **Explicit `shortcut:` comments:** any deliberate shortcut with a known limit carries `shortcut: <the limit>, <when to upgrade>`.
 - **No unjustified suppressions:** remove `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped tests, and widened `except`/`catch` unless each has a one-line justification.
-- **Behavioral tests:** assert observable behavior, not that a helper was called.
-- **Small verifiable commits:** each builds, passes tests, and does one thing; separate moves/renames from behavior.
+- **Behavioral tests:** assert observable behavior, not helper calls.
+- **Small verifiable commits:** each builds, passes tests, does one thing; separate moves/renames from behavior.
 - **Test placement & minimalism:** extend the owning domain suite, reuse shared fixtures, no per-PR test file unless adding a new subsystem or required by `spec.md`/`repro/`; test each rule once at its lowest layer (pure core, not thin shells).
 - **Mutation-hardening tests:** with a `mutation` hook, put mutant-killing tests in a dedicated test file (e.g. `tests/test_mutation_hardening.py`).
 
@@ -100,7 +100,7 @@ Skip for `publish_policy: ask` (§2d).
 
 1. Commit intended files; `git push -u origin HEAD`.
 2. If no Change exists, `gh pr create --repo <owner/repo> --base <base> --title "<title>" --body-file <briefing.md>` (GitLab: Card's `glab mr create`); on a Retry push to the same branch, comment what changed.
-3. Capture its number, URL, and `head_sha` once via `factonio_change_gate(repo, change_id)`.
+3. Capture its number, URL, and `head_sha` via `factonio_change_gate(repo, change_id)`.
 4. **Never sleep-poll pending CI:** complete once pushed. On a CI-fix Retry, read `gh run view <id> --log-failed` (GitLab: `glab ci trace`), fix, push, complete.
 
 #### PR Briefing Template (<=40 lines)
@@ -128,7 +128,7 @@ Keep the PR body **at most 40 lines**.
 Bucket every unresolved thread and reply:
 
 - **`fix`:** a real, reproducible defect or Specification gap: fix, push, reply with the SHA.
-- **`dismiss`:** wrong, out of scope, or contrary to Repository conventions: reply with one-line evidence and resolve.
+- **`dismiss`:** wrong, out of scope, or against Repository conventions: reply with one-line evidence and resolve.
 - **`escalate`:** product/policy or out-of-scope: do not act; record in `metadata.escalations`.
 
 **Ask-by-default risk boundary:** never auto-dismiss a finding touching security, privacy, auth, billing, data-retention, migration, schema, idempotency, or concurrency; `fix` it with a reproducing test or `escalate`.
@@ -156,4 +156,4 @@ Call `kanban_complete` with a concise `summary` (what was skipped/unchecked; rev
 
 - **Merge conflicts:** rebase on `origin/<default_branch>`, re-run tests, push `--force-with-lease`.
 - **Missing secrets/services:** never fabricate output; `kanban_block(kind="needs_input", ...)` with the exact blocker.
-- **Exceeded Retries** or **same gate fails twice:** run §3c, then block with `needs_input` if still failing.
+- **Exceeded Retries** or **same gate fails twice:** run §3c.
