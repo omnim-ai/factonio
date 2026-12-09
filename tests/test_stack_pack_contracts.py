@@ -180,7 +180,12 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
 
     def test_dep_cache_defaults_exclude_pnpm_and_follow_the_parser_grammar(self) -> None:
         packs = dict(STACK_PACK_REGISTRY.items())
-        self.assertEqual({i for i, p in packs.items() if p.dep_cache}, {"js_ts", "php"})
+        self.assertEqual({i for i, p in packs.items() if p.dep_cache}, {"go", "js_ts", "php"})
+        self.assertFalse(any(t.installer[0] == "pnpm" for t in packs["js_ts"].dep_cache))
+        # no pack caches a virtualenv or `uv` tree: `.venv` embeds the interpreter and checkout paths
+        self.assertEqual(packs["python"].dep_cache, ())
+        self.assertFalse(any(t.installer[0] == "uv" or "venv" in t.dir.lower() or t.dir == "__pypackages__"
+                             for p in packs.values() for t in p.dep_cache))
         self.assertEqual({t.installer for t in packs["js_ts"].dep_cache},
                          {("npm", "ci"), ("yarn", "install", "--frozen-lockfile"), ("yarn", "install", "--immutable"),
                           ("bun", "install", "--frozen-lockfile")})
@@ -196,6 +201,9 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
         self.assertEqual(doc["dep_cache"], [{"installer": ["composer", "install"], "dir": "vendor",
                                              "lockfiles": ["composer.lock", "composer.json"],
                                              "probe": ["php", "-r", "echo PHP_VERSION;"]}])
+        self.assertEqual(packs["go"].regenerable_dirs, ("vendor",))
+        self.assertEqual(packs["go"].dep_cache, (StackDepTree(("go", "mod", "vendor"), "vendor", ("go.sum", "go.mod"),
+                                                              ("go", "env", "GOVERSION")),))
 
     def test_file_id_mismatch_and_oversized_files_fail_closed(self) -> None:
         go = (PACK_DIR / "go.yaml").read_text(encoding="utf-8")

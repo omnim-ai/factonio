@@ -399,7 +399,7 @@ class TestInitEmitsV3Fields(unittest.TestCase):
             self.assertEqual(data["cache_env"], res["profile"]["effective_cache_env"])
             self.assertIn("GOCACHE", data["cache_env"])
             self.assertEqual(list(data)[4:8], ["stack", "runtime", "cache_env", "regenerable_dirs"])
-            self.assertEqual(data["regenerable_dirs"], [])
+            self.assertEqual(data["regenerable_dirs"], ["vendor"])
             self.assertEqual(data["discovered_surfaces"]["cli_commands"], ["tool"])
             self.assertTrue(check_harness(str(repo))["valid"])
 

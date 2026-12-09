@@ -1906,10 +1906,10 @@ class TestStackPackRegistryHardening(unittest.TestCase):
 
         go = merge_stack_pack_metadata(["go"], {})
         self.assertEqual(go, {"cache_env": {"GOCACHE": "{cache_dir}/go-build", "GOMODCACHE": "{cache_dir}/go-mod"},
-                              "slotted_cache_env": [], "regenerable_dirs": []})
+                              "slotted_cache_env": [], "regenerable_dirs": ["vendor"]})
         both = merge_stack_pack_metadata(["go"], {"cache_env": {"GOCACHE": "{cache_dir}/g"}, "regenerable_dirs": ["z", "a"]})
         self.assertEqual(both, {"cache_env": {"GOCACHE": "{cache_dir}/g", "GOMODCACHE": "{cache_dir}/go-mod"},
-                                "slotted_cache_env": [], "regenerable_dirs": ["a", "z"]})
+                                "slotted_cache_env": [], "regenerable_dirs": ["a", "vendor", "z"]})
         for bad in ({"cache_env": None}, {"regenerable_dirs": None}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 merge_stack_pack_metadata(["go"], bad)

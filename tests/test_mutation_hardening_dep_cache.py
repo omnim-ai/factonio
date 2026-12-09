@@ -113,13 +113,24 @@ class TestStackPackDepTrees(unittest.TestCase):
         self.assertEqual(STACK_PACK_REGISTRY.get("php").dep_cache,
                          (StackDepTree(("composer", "install"), "vendor", ("composer.lock", "composer.json"),
                                        ("php", "-r", "echo PHP_VERSION;")),))
+        self.assertEqual(STACK_PACK_REGISTRY.get("go").dep_cache,
+                         (StackDepTree(("go", "mod", "vendor"), "vendor", ("go.sum", "go.mod"),
+                                       ("go", "env", "GOVERSION")),))
+        self.assertEqual(STACK_PACK_REGISTRY.get("go").regenerable_dirs, ("vendor",))
         others = {pid for pid, p in STACK_PACK_REGISTRY.items() if p.dep_cache}
-        self.assertEqual(others, {"js_ts", "php"})
+        self.assertEqual(others, {"go", "js_ts", "php"})
+        # no pack caches a virtualenv or a `uv` / `pnpm` tree (both embed absolute checkout or store paths)
+        every = [t for _, p in STACK_PACK_REGISTRY.items() for t in p.dep_cache]
+        self.assertEqual([t for t in every if t.installer[0] in ("uv", "pnpm", "pip", "poetry", "pdm")], [])
+        for t in every:
+            self.assertEqual(v.validate_dep_dir(t.dir), t.dir)
         merged = pack_dep_trees(["php", "js_ts", "php"])
         self.assertEqual([t["installer"][0] for t in merged], ["composer", "npm", "yarn", "yarn", "bun"])
         self.assertEqual(merged[0], {"installer": ["composer", "install"], "dir": "vendor",
                                      "lockfiles": ["composer.lock", "composer.json"], "probes": [["php", "-r", "echo PHP_VERSION;"]]})
         self.assertEqual(pack_dep_trees(["generic"]), [])
+        self.assertEqual([(t["installer"], t["dir"]) for t in pack_dep_trees(["go", "php"])],
+                         [(["go", "mod", "vendor"], "vendor"), (["composer", "install"], "vendor")])
         self.assertEqual([t["probes"] for t in pack_dep_trees(["js_ts"])][-1], [["bun", "--version"]])
         self.assertEqual(token_stack_ids(["node", "php"]), ["js_ts", "php"])
         self.assertEqual(token_stack_ids([]), ["generic"])
@@ -171,6 +182,15 @@ class TestPlanAndKey(unittest.TestCase):
         out = dp.effective_trees(sibling, [], [{"cwd": ".", "argv": ["yarn"]}, {"cwd": ".", "argv": ["npm"]}],
                                  ["node_modules", "node_modules2"])
         self.assertEqual([p.step for p in out], [0, 1])
+
+    def test_go_and_php_vendor_defaults_plan_alone_but_overlap_together(self) -> None:
+        packs = pack_dep_trees(["go", "php"])
+        go, composer = {"cwd": ".", "argv": ["go", "mod", "vendor"]}, {"cwd": ".", "argv": ["composer", "install"]}
+        self.assertEqual(dp.effective_trees({}, packs, [go], ["vendor"]),
+                         [dp.Plan(0, ".", "vendor", "vendor", ("go.sum", "go.mod"), (("go", "env", "GOVERSION"),))])
+        self.assertEqual(dp.effective_trees({}, packs, [go, composer], ["vendor"]), dp.Bypass("ambiguous_step"))
+        self.assertEqual(dp.effective_trees({}, packs, [composer, go], ["vendor"]), dp.Bypass("ambiguous_step"))
+        self.assertEqual(dp.effective_trees({}, packs, [go], []), [])  # never cached unless `vendor` is pruned
 
     def test_snapshot_key_and_env_digest(self) -> None:
         base = {k: k for k in dp.KEY_FIELDS}
@@ -336,6 +356,17 @@ class TestManifestTreeErrors(unittest.TestCase):
                          ["harness.json dep_cache tree 'web/libs' is not pruned by the effective regenerable_dirs"])
         self.assertEqual(dep_cache_tree_errors(self.manifest(dep_cache={"trees": [tree(d="vendor")]},
                                                              stack=["php"])), [])
+
+    def test_go_vendor_tree_needs_no_manifest_regenerable_dirs_but_virtualenvs_stay_refused(self) -> None:
+        go = {"schema_version": 3, "stack": ["go"], "setup_steps": [{"cwd": ".", "argv": ["go", "mod", "vendor"]}]}
+        vendor = {"installer": ["go", "mod", "vendor"], "dir": "vendor", "lockfiles": ["go.sum", "go.mod"]}
+        self.assertEqual(dep_cache_tree_errors({**go, "dep_cache": {"trees": [vendor]}}), [])
+        self.assertEqual(dep_cache_tree_errors({**go, "stack": [], "dep_cache": {"trees": [vendor]}}),
+                         ["harness.json dep_cache tree 'vendor' is not pruned by the effective regenerable_dirs"])
+        for d in (".venv", ".VENV", "venv", "sub/.venv", "__pypackages__"):
+            with self.subTest(d=d):
+                errors = validate_manifest({**go, "dep_cache": {"trees": [{**vendor, "dir": d}]}})
+                self.assertTrue(any("names a non-relocatable dependency tree" in e for e in errors), errors)
 
     def test_validation_reports_shape_errors_before_tree_errors(self) -> None:
         base = {"schema_version": 3, "phases": {k: [] for k in ("launch", "doctor", "drive", "evidence", "cleanup")},
