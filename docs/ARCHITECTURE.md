@@ -110,7 +110,8 @@ renders the matching wrapper instructions into Build and Behavior Check Cards fo
 Parsers ([adapters/reports/](../src/factonio/adapters/reports/__init__.py)) and Formal Backends
 ([adapters/formal/](../src/factonio/adapters/formal/__init__.py)) are registered the same way into
 `registries.REPORT_PARSER_REGISTRY` and `registries.FORMAL_BACKEND_REGISTRY` behind the `ports.ReportParser` and
-`ports.FormalBackend` protocols; the built-in parsers are `sarif`, `mutation_v2`, `code_health` and `junit`. A parser is pure and zero-I/O (bytes in, an immutable `ports.ReportSummary` out,
+`ports.FormalBackend` protocols; the built-in parsers are `sarif`, `mutation_v2`, `code_health`, `junit`, `lcov` and `coverage_py`. A parser is pure and zero-I/O (bytes in, an immutable `ports.ReportSummary` out, whose
+read-only `line_coverage` maps each file to its `ports.FileLineCoverage` covered / missed line sets for the coverage parsers,
 `ports.ReportParseError` on any malformed, oversized or non-finite input); a hook `report` object becomes an
 immutable `ports.ReportConfig` with every published threshold default filled in only through
 `registries.validate_report_config`. A backend stages its files in a throwaway temp dir and spawns argv lists only
@@ -155,7 +156,7 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | [validators.py](../src/factonio/foundation/validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths and `mise` tool specs) | Coerce invalid input in an adapter |
 | [git_cli.py](../src/factonio/foundation/git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
-| [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` / `EnvRunnerConfig` / `ReportConfig` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
+| [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` / `EnvRunnerConfig` / `ReportConfig` / `ReportSummary` / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
 | `registries.validate_report_config` / `validate_formal_config` | Turning a hook `report` object or a formal trace config into its immutable, registry-validated config | Validate report or formal configs anywhere else |
 
 ## Component Map (On-Demand C4 Level 3)

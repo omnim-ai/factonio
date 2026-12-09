@@ -2073,6 +2073,21 @@ JUNIT_FRAGMENTS = st.lists(st.sampled_from([
     "<testcase line='0'/>", "<failure/>", "<error message='&amp;'/>", "&e;", "<!DOCTYPE t>",
     '<!ENTITY e "x">', '<?xml version="1.0" encoding="utf-16"?>', "\x00", "\udcff", "<testcase/>",
 ]), max_size=12).map(lambda parts: "".join(parts).encode("utf-8", "surrogateescape"))
+LCOV_FRAGMENTS = st.lists(st.sampled_from([
+    "TN:t\n", "SF:a.py\n", "SF:\n", "DA:1,1\n", "DA:0,1\n", "DA:2,-1\n", "DA:3,0,ck\n", "LF:9\n", "end_of_record\n",
+    "\n", "junk\n", "\x00", "\udcff", "\r\n", "da:1,1\n",
+]), max_size=12).map(lambda parts: "".join(parts).encode("utf-8", "surrogateescape"))
+LINE_SET = st.sets(st.integers(1, 50), max_size=12)
+# {path: ({line: hits}, ...records)}: every record of a file lists a hit count per instrumented line.
+LCOV_FILES = st.dictionaries(st.sampled_from(["a.py", "src/b.c", "C:\\x\\c.ts", "d e.go"]),
+                             st.lists(st.dictionaries(st.integers(1, 40), st.integers(0, 3), max_size=8),
+                                      min_size=1, max_size=3), min_size=1, max_size=4)
+COVERAGE_PY_FILES = st.dictionaries(st.text(min_size=1, max_size=6).filter(lambda p: p.strip() and "\0" not in p),
+                                    st.tuples(LINE_SET, LINE_SET), min_size=1, max_size=4)
+COVERAGE_PY_FUZZ = st.fixed_dictionaries({"meta": st.fixed_dictionaries({"format": st.sampled_from([2, 3, 4, True])}),
+                                          "files": st.dictionaries(st.sampled_from(["a", "", "b\0"]), st.fixed_dictionaries({
+                                              "executed_lines": st.lists(st.integers(-1, 3) | st.booleans(), max_size=3),
+                                              "missing_lines": st.lists(st.integers(-1, 3), max_size=3)}), max_size=2)})
 
 
 def _report_parser(parser_id: str) -> Any:
@@ -2157,7 +2172,44 @@ class TestReportParserProperties(unittest.TestCase):
                          [o for o in outcomes if o in ("error", "failure")][:ports.MAX_REPORT_FINDINGS])
 
     @BOUNDED
+    @given(files=LCOV_FILES, claimed=st.integers(0, 10**6))
+    def test_lcov_line_sets_round_trip_and_duplicate_records_merge(self, files: dict[str, list[dict[int, int]]],
+                                                                  claimed: int) -> None:
+        records = [(path, record) for path, recs in files.items() for record in recs]
+        text = "".join(f"TN:\nSF:{path}\n" + "".join(f"DA:{line},{hits}\n" for line, hits in record.items())
+                       + f"LF:{claimed}\nLH:{claimed}\nend_of_record\n" for path, record in records)
+        summary = _report_parser("lcov").parse(text.encode())
+        want = {}
+        for path, recs in files.items():
+            seen = {line for record in recs for line in record}
+            covered = {line for record in recs for line, hits in record.items() if hits > 0}
+            want[path] = ports.FileLineCoverage(frozenset(covered), frozenset(seen - covered))
+        self._assert_line_coverage(summary, want)
+
+    @BOUNDED
+    @given(files=COVERAGE_PY_FILES, fmt=st.sampled_from([2, 3]))
+    def test_coverage_py_line_sets_round_trip(self, files: dict[str, tuple[set[int], set[int]]], fmt: int) -> None:
+        sets = {path: (executed, missing - executed) for path, (executed, missing) in files.items()}
+        doc = {"meta": {"format": fmt}, "totals": {"percent_covered": 100}, "files": {path: {
+            "executed_lines": sorted(executed), "missing_lines": sorted(missing), "excluded_lines": [0]}
+            for path, (executed, missing) in sets.items()}}
+        summary = _report_parser("coverage_py").parse(json.dumps(doc).encode())
+        self._assert_line_coverage(summary, {path: ports.FileLineCoverage(frozenset(executed), frozenset(missing))
+                                             for path, (executed, missing) in sets.items()})
+
+    def _assert_line_coverage(self, summary: Any, want: dict[str, Any]) -> None:
+        self.assertEqual(dict(summary.line_coverage), want)
+        covered = sum(len(f.covered) for f in want.values())
+        lines = covered + sum(len(f.missed) for f in want.values())
+        self.assertEqual(dict(summary.metrics), {"file_count": len(want), "line_count": lines,
+                                                 "covered_line_count": covered,
+                                                 "line_coverage": None if lines == 0 else 100.0 * covered / lines})
+        if lines:
+            self.assertTrue(0 <= summary.metrics["line_coverage"] <= 100)
+
+    @BOUNDED
     @given(data=st.one_of(st.binary(max_size=200), JSON_VALUES.map(lambda v: json.dumps(v).encode()), JUNIT_FRAGMENTS,
+                          LCOV_FRAGMENTS, COVERAGE_PY_FUZZ.map(lambda v: json.dumps(v).encode()),
                           st.sampled_from([b'{"version": "2.1.0", "runs": [{"results": [{"level": NaN}]}]}',
                                            b'{"schemaVersion": "2", "files": {}, "x": 1e999}'])))
     def test_any_bytes_parse_or_raise_only_report_parse_error(self, data: bytes) -> None:
@@ -2167,6 +2219,8 @@ class TestReportParserProperties(unittest.TestCase):
             except ports.ReportParseError:
                 continue
             self.assertLessEqual(len(summary.findings), ports.MAX_REPORT_FINDINGS)
+            if summary.line_coverage is not None:
+                self.assertTrue(all(not (f.covered & f.missed) for f in summary.line_coverage.values()))
 
 
 tlc = _load("adapters.formal.tlc")
