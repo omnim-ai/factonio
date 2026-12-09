@@ -1,6 +1,7 @@
 """Code-health Report Parser (``code_health``) for the ``tools/code_health_check.py --json`` report: metrics are
-recomputed from ``checked`` / ``violations`` / ``exempt`` / ``errors`` / ``dry`` (the report's own ``ok`` is
-ignored); violations and errors are the actionable findings."""
+recomputed from ``checked`` / ``violations`` / ``exempt`` / ``errors`` and the optional ``dry`` (the report's own
+``ok`` is ignored); violations and errors are the actionable findings. An absent ``dry`` leaves ``dry_failed``
+undefined (``None``), and ``max_dry_failed`` is unbounded unless a config declares it."""
 
 from __future__ import annotations
 
@@ -25,9 +26,12 @@ def _function(entry: dict[str, Any]) -> tuple[FunctionKey, float]:
     return key, non_negative(entry.get("crap"), "code_health entry crap")
 
 
-def dry_failed(dry: Any) -> int:
-    """``1`` when the clone check ran (``dry.ran``) and failed (``dry.ok`` false), else ``0``."""
-    dry = require(dry, dict, "code_health dry")
+def dry_failed(doc: dict[str, Any]) -> Optional[int]:
+    """``None`` without a ``dry`` key; else ``1`` when the clone check ran (``dry.ran``) and failed (``dry.ok``
+    false), else ``0``. A present ``dry`` (even ``null``) is validated strictly."""
+    if "dry" not in doc:
+        return None
+    dry = require(doc["dry"], dict, "code_health dry")
     ran, ok = require(dry.get("ran"), bool, "code_health dry.ran"), require(dry.get("ok"), bool, "code_health dry.ok")
     return int(ran and not ok)
 
@@ -42,7 +46,7 @@ class CodeHealthReportParser:
     thresholds: tuple[ReportThreshold, ...] = (
         ReportThreshold("max_violation_count", "violation_count", "max", 0.0),
         ReportThreshold("max_error_count", "error_count", "max", 0.0),
-        ReportThreshold("max_dry_failed", "dry_failed", "max", 0.0),
+        ReportThreshold("max_dry_failed", "dry_failed", "max"),
         ReportThreshold("max_worst_crap", "worst_crap", "max"),
     )
 
@@ -64,6 +68,6 @@ class CodeHealthReportParser:
         metrics: dict[str, Optional[float]] = {
             "checked_count": len(checked), "violation_count": len(violations), "error_count": len(errors),
             "worst_crap": max((crap for key, crap in checked if key not in exempt), default=0.0),
-            "dry_failed": dry_failed(doc.get("dry")),
+            "dry_failed": dry_failed(doc),
         }
         return findings.summary(self.id, metrics)

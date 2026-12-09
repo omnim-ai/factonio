@@ -304,6 +304,29 @@ class TestEvaluateReport(unittest.TestCase):
                          ["pending_count is undefined (null) but max_pending_count is 0",
                           "mutation_score is undefined (null) but min_mutation_score is 80"])
 
+    def test_code_health_dry_is_unbounded_unless_max_dry_failed_is_declared(self):
+        from factonio.foundation.registries import REPORT_PARSER_REGISTRY, validate_report_config
+        from factonio.harness.reports import evaluate_report
+
+        base = {"checked": [], "violations": [], "exempt": [], "errors": [], "ok": True}
+        reports = {"clones": {**base, "dry": {"ran": True, "ok": False}}, "clean": {**base, "dry": {"ran": True,
+                                                                                                   "ok": True}},
+                   "no_dry": base}
+        undefined = ["dry_failed is undefined (null) but max_dry_failed is 0"]
+        cases = (({}, "clones", []), ({}, "no_dry", []), ({"max_dry_failed": None}, "clones", []),
+                 ({"max_dry_failed": 0}, "clones", ["dry_failed 1 exceeds max_dry_failed 0"]),
+                 ({"max_dry_failed": 0}, "clean", []), ({"max_dry_failed": 0}, "no_dry", undefined),
+                 ({"max_dry_failed": 1}, "clones", []))
+        for thresholds, name, want in cases:
+            with self.subTest(thresholds=thresholds, report=name):
+                config = validate_report_config({"parser": "code_health", "path": "r.json", "thresholds": thresholds},
+                                                hook_kind="code_health")
+                summary = REPORT_PARSER_REGISTRY.get("code_health").parse(json.dumps(reports[name]).encode())
+                res = evaluate_report(config, summary)
+                self.assertEqual((res["ok"], res["violations"]), (not want, want))
+        minimal = validate_report_config({"parser": "code_health", "path": "r.json"}, hook_kind="code_health")
+        self.assertIsNone(minimal.thresholds["max_dry_failed"])
+
     def test_findings_are_rescrubbed_single_lined_capped_and_counted(self):
         from factonio.harness.reports import MAX_REPORT_TEXT, evaluate_report, report_text
         from factonio.foundation.ports import ReportFinding
@@ -345,6 +368,7 @@ class TestEvaluateReport(unittest.TestCase):
 
 SARIF = {"parser": "sarif", "path": "out/lint.sarif"}
 MUTATION = {"parser": "mutation_v2", "path": "out/mutation.json"}
+HEALTH = {"parser": "code_health", "path": "out/health.json"}
 
 
 def _rh(report: Any = None, *, name: str = "lint", kind: str = "static_check", **extra: Any) -> dict[str, Any]:
@@ -363,7 +387,7 @@ class TestReportGateLoosening(unittest.TestCase):
         return [f["reason"] for f in found]
 
     def test_weakening_a_committed_report_is_a_finding(self):
-        mut = dict(kind="mutation", name="mut")
+        mut, health = dict(kind="mutation", name="mut"), dict(kind="code_health", name="health")
         cases = [
             (_rh(SARIF), _rh(), ["removes its committed `report`"]),
             (_rh(SARIF), _rh({**SARIF, "parser": "sarif", "path": "out/b.sarif"}),
@@ -386,6 +410,11 @@ class TestReportGateLoosening(unittest.TestCase):
                                                                    "max_pending_count": 3}}, **mut),
              ["loosens its committed report threshold `max_pending_count` from 0 to 3",
               "unbounds its committed report threshold `min_mutation_score` (was 80)"]),
+            (_rh({**HEALTH, "thresholds": {"max_dry_failed": 0}}, **health), _rh(HEALTH, **health),
+             ["unbounds its committed report threshold `max_dry_failed` (was 0)"]),
+            (_rh({**HEALTH, "thresholds": {"max_dry_failed": 0}}, **health),
+             _rh({**HEALTH, "thresholds": {"max_dry_failed": 1}}, **health),
+             ["loosens its committed report threshold `max_dry_failed` from 0 to 1"]),
             (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_bogus": 0}}),
              ["replaces its committed `report` with an invalid one"]),
             (_rh(SARIF), _rh(SARIF, kind="mutation"), ["replaces its committed `report` with an invalid one"]),
@@ -402,8 +431,13 @@ class TestReportGateLoosening(unittest.TestCase):
                 self.assertEqual(self._reasons(base, live), want)
 
     def test_adding_tightening_or_keeping_a_report_is_no_finding(self):
-        mut = dict(kind="mutation", name="mut")
+        mut, health = dict(kind="mutation", name="mut"), dict(kind="code_health", name="health")
         cases = [
+            (_rh(HEALTH, **health), _rh(HEALTH, **health)),
+            (_rh(HEALTH, **health), _rh({**HEALTH, "thresholds": {"max_dry_failed": None}}, **health)),
+            (_rh(HEALTH, **health), _rh({**HEALTH, "thresholds": {"max_dry_failed": 0}}, **health)),
+            (_rh({**HEALTH, "thresholds": {"max_dry_failed": 0}}, **health),
+             _rh({**HEALTH, "thresholds": {"max_dry_failed": 0.0}}, **health)),
             (_rh(), _rh(SARIF)),
             (_rh(SARIF), _rh(SARIF)),
             (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_error_count": 0, "max_warning_count": 4}})),
@@ -455,6 +489,26 @@ class TestReportGateLoosening(unittest.TestCase):
             self.assertFalse(chk["valid"])
             self.assertIsNone(chk["hook_results"])
             self.assertIn(f"Gate loosening: hook 'lint' removes its committed `report` (vs {base[:12]})", chk["errors"])
+
+    def test_check_and_audit_flag_a_removed_explicit_max_dry_failed(self):
+        from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[_rh(HEALTH, name="health", kind="code_health")])
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            manifest["hooks"][0]["report"] = {**HEALTH, "thresholds": {"max_dry_failed": 0}}
+            _rewrite_manifest(repo, **manifest)
+            base = _commit_all(repo, "explicit max_dry_failed")
+            for live, want in ((HEALTH, "unbounds its committed report threshold `max_dry_failed` (was 0)"),
+                               ({**HEALTH, "thresholds": {"max_dry_failed": 1}},
+                                "loosens its committed report threshold `max_dry_failed` from 0 to 1")):
+                manifest["hooks"][0]["report"] = live
+                _rewrite_manifest(repo, **manifest)
+                with self.subTest(live=live):
+                    for res in (check_harness(str(repo), base_ref=base), audit_harness(str(repo), base_ref=base)):
+                        self.assertEqual(res["gate_loosening"]["findings"],
+                                         [f"Gate loosening: hook 'health' {want} (vs {base[:12]})"])
 
     def test_json_string_hooks_flag_a_loosened_report_like_list_hooks(self):
         from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness

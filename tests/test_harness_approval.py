@@ -237,6 +237,23 @@ class TestReportApproval(unittest.TestCase):
                          [{"hook": "arch", "command": "make arch",
                            "report": {"invalid": {"parser": "junit", "path": "out/lint.sarif"}}}])
 
+    def test_max_dry_failed_default_moves_only_implicit_digests(self):
+        from factonio.harness import compute_harness_command_digest
+
+        def health(**report: Any) -> dict[str, Any]:
+            out = copy.deepcopy(MANIFEST)
+            out["hooks"][0] = {"name": "health", "kind": "code_health", "command": "make health",
+                               "report": {"parser": "code_health", "path": "out/health.json", **report}}
+            return out
+
+        # Both digests were 7dd8671e... while the default was 0: an explicit 0 keeps its approval, an omitted
+        # key now canonicalizes to null (one-time re-approval).
+        explicit = compute_harness_command_digest(health(thresholds={"max_dry_failed": 0}))[0]
+        self.assertEqual(explicit, "7dd8671ecf407518bf1ef9b5110f9693a98031513092ed3ab1f25c4a8542ccc0")
+        implicit = compute_harness_command_digest(health())[0]
+        self.assertNotEqual(implicit, explicit)
+        self.assertEqual(implicit, compute_harness_command_digest(health(thresholds={"max_dry_failed": None}))[0])
+
     def test_required_commands_need_each_selected_hooks_report_entry(self):
         from factonio.harness.approval import evaluate_approval_match, extract_harness_commands, required_commands
 
