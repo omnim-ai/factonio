@@ -53,15 +53,17 @@ def _mut(**meta: Any) -> dict[str, Any]:
 
 FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80, "max_mutants": 60,
         "changed_only": True}
-# Manifest order: the 5 tests.test_mutation_hardening targets, the report parser (tests.test_mutation_hardening_reports;
+# Manifest order: `projections/taxonomy.py` first (few mutation sites; an evenly spaced `--all` sample always takes
+# index 0), the 5 tests.test_mutation_hardening targets, the report parser (tests.test_mutation_hardening_reports;
 # placed where the evenly spaced 60-mutant `--all` sample reaches its few mutants), then the zero-I/O ones
 # (tests.test_mutation_hardening_core, plus tests.test_mutation_hardening_profiles for the polyglot targets) and
 # dep_policy (tests.test_mutation_hardening_dep_cache).
 PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
-    "foundation/ports.py", "foundation/registries.py", "foundation/validators.py", "foundation/vocabulary.py",
-    "verification/panel.py", "adapters/reports/junit.py", "verification/formal.py", "harness/profiles.py",
-    "trail/render.py", "harness/schema.py", "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py")]
-_HARDENING_TARGETS = PURE_CORE_TARGETS[:5]
+    "projections/taxonomy.py", "foundation/ports.py", "foundation/registries.py", "foundation/validators.py",
+    "foundation/vocabulary.py", "verification/panel.py", "adapters/reports/junit.py", "verification/formal.py",
+    "harness/profiles.py", "trail/render.py", "harness/schema.py", "harness/markdown.py", "summaries/core.py",
+    "harness/dep_policy.py")]
+_HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
 _DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
                                                      "foundation/validators.py", "harness/schema.py")}
@@ -1005,7 +1007,8 @@ class TestMutationManifestWiring(unittest.TestCase):
         polyglot = {"src/factonio/harness/profiles.py", "src/factonio/harness/schema.py"}
         dep, reports = ["tests.test_mutation_hardening_dep_cache"], ["tests.test_mutation_hardening_reports"]
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
-                         {p: dep if p.endswith("dep_policy.py") else reports if "/adapters/reports/" in p else [
+                         {p: dep if p.endswith("dep_policy.py") else reports if "/adapters/reports/" in p else
+                          ["tests.test_v2_foundation"] if p.endswith("projections/taxonomy.py") else [
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
                                                                               if p in polyglot else [])]),

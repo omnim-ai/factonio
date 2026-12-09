@@ -12,11 +12,13 @@ import re
 import sqlite3
 import stat
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _SRC_PKG_ROOT = _PLUGIN_ROOT / "src" / "factonio"
@@ -117,6 +119,9 @@ _harness = importlib.import_module(f"{_PKG_NAME}.harness")
 _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
+_projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
+_projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
+_projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
 _registries = importlib.import_module(f"{_PKG_NAME}.foundation.registries")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{_PKG_NAME}.repos.forge")
@@ -268,6 +273,8 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "trail_audit": ("GET", "/trail/audit"),
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_report": ("GET", "/workstreams/{workstream}/report"),
+    "v2_events": ("GET", "/v2/events"),
+    "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
 }
 
 
@@ -1377,3 +1384,92 @@ def evaluate_arena_route(payload: Any = Body(None), profile: Optional[str] = Que
 def doctor(profile: Optional[str] = Query(None)):
     """Environment and profile readiness report."""
     return _profile_setup.run_doctor(_PLUGIN_ROOT)
+
+
+# --- /v2 read models ------------------------------------------------------------------------------------------
+# Thin routes over `src/factonio/projections/`: parse the query by hand (so FastAPI's list-shaped 422 can never
+# leak), call one projection, validate through `schemas`, scrub. GET routes never write, spawn or kick a thread.
+
+_V2_IGNORED_PARAMS = ("profile",)
+_EVENTS_WAIT_MAX_S = 25
+_EVENTS_POLL_S = 0.5
+_WAIT_RE = re.compile(r"0|[1-9][0-9]?")
+
+
+def _v2_error(status: int, code: str, message: str) -> HTTPException:
+    """The `/v2` error envelope ``{"detail": {"code", "message"}}`` (validated through `schemas.V2Error`)."""
+    body = _schemas.V2Error.model_validate({"detail": {"code": code, "message": _scrub_public(message)}})
+    return HTTPException(status_code=status, detail=body.model_dump(mode="json")["detail"])
+
+
+def _v2_query(request: Request, allowed: tuple[str, ...]) -> dict[str, str]:
+    """The single-valued ``allowed`` query parameters; any other (or repeated) parameter is a ``422``. Raw names and
+    values are never echoed back."""
+    params = request.query_params
+    known = (*allowed, *_V2_IGNORED_PARAMS)
+    if any(key not in known for key in params.keys()):
+        raise _v2_error(422, "invalid_request", f"Unknown query parameter; allowed: {', '.join(allowed) or 'none'}.")
+    if any(len(params.getlist(key)) > 1 for key in params.keys()):
+        raise _v2_error(422, "invalid_request", "Each query parameter may be sent at most once.")
+    return {key: params[key] for key in params.keys() if key in allowed}
+
+
+def _v2_public(model: Any, payload: Any) -> dict[str, Any]:
+    """``payload`` validated through ``model``, barrier-scrubbed, then re-validated (a redaction never breaks shape)."""
+    scrubbed = _scrub_public(model.model_validate(payload).model_dump(mode="json"))
+    return dict(model.model_validate(scrubbed).model_dump(mode="json"))
+
+
+@router.get("/v2/meta/taxonomy")
+def v2_meta_taxonomy(request: Request):
+    """Canonical decision types (with legacy aliases), results, categories, stages, statuses and inbox kinds."""
+    _v2_query(request, ())
+    return _v2_public(_schemas.TaxonomyResponse, _projection_taxonomy.taxonomy_payload())
+
+
+def _events_wait(raw: Optional[str]) -> int:
+    if raw is None:
+        return 0
+    if not _WAIT_RE.fullmatch(raw) or int(raw) > _EVENTS_WAIT_MAX_S:
+        raise _v2_error(422, "invalid_request", f"wait must be an integer number of seconds 0..{_EVENTS_WAIT_MAX_S}.")
+    return int(raw)
+
+
+def _if_none_match(request: Request) -> set[str]:
+    """Entity tags of ``If-None-Match`` (weak or strong), unquoted."""
+    tags = set()
+    for raw in request.headers.getlist("if-none-match"):
+        for part in raw.split(","):
+            tag = part.strip().removeprefix("W/")
+            tags.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
+    return tags
+
+
+@router.get("/v2/events")
+def v2_events(request: Request):
+    """Change feed ``{cursor, reset, events[]}`` after ``since``; ``wait=0..25`` long-polls (watermark re-read every
+    0.5 s); ``ETag: "<cursor>"`` and ``If-None-Match`` -> ``304`` when nothing changed."""
+    query = _v2_query(request, ("since", "wait"))
+    since = None
+    if "since" in query:
+        try:
+            since = _projection_watermark.decode_cursor(query["since"])
+        except ValueError:
+            raise _v2_error(422, "invalid_request", "since must be a cursor returned by GET /v2/events.") from None
+    deadline = time.monotonic() + _events_wait(query.get("wait"))
+    tags = _if_none_match(request)
+    while True:
+        try:
+            events, cursor, reset = _projection_events.changes_since(since)
+        except _projection_watermark.StoreUnavailableError as exc:
+            raise _v2_error(503, "store_unavailable", str(exc)) from None
+        changed = (bool(events) or reset) if since is not None else cursor not in tags
+        remaining = deadline - time.monotonic()
+        if changed or remaining <= 0:
+            break
+        time.sleep(min(_EVENTS_POLL_S, remaining))
+    headers = {"ETag": f'"{cursor}"', "Cache-Control": "no-store"}
+    if not events and not reset and cursor in tags:
+        return Response(status_code=304, headers=headers)
+    body = _v2_public(_schemas.EventsResponse, {"cursor": cursor, "reset": reset, "events": events})
+    return JSONResponse(body, headers=headers)

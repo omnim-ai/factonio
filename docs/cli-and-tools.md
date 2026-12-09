@@ -103,6 +103,8 @@ The Dashboard API is mounted at `/api/plugins/factonio/` (`dashboard/plugin_api.
 | `POST /api/plugins/factonio/changes/{slug}/{change_id}/refresh-gate` | Bounded, deduplicated live Merge Gate refresh of one numbered remote Change (optional `{expected_head_sha, workstream}` body; `502` on a forge failure, `422` for a local Repository) |
 | `POST /api/plugins/factonio/panels/evaluate` | Re-aggregate a Verification Panel from read-only `kanban.db`; logs a terminal consensus once |
 | `POST /api/plugins/factonio/arenas/evaluate` | Read-only Arena progress (never spawns a judge) |
+| `GET /api/plugins/factonio/v2/meta/taxonomy` | Additive `/v2` read model (capability `v2_meta_taxonomy`): canonical decision types with their legacy aliases, result tones, categories, stages, Workstream statuses and inbox kinds |
+| `GET /api/plugins/factonio/v2/events` | Additive `/v2` change feed (capability `v2_events`): `{cursor, reset, events[]}` after `?since=<cursor>`, `wait=0..25` long-poll, `ETag` / `If-None-Match` -> `304`; `/v2` errors are `{"detail": {"code", "message"}}` |
 
 ### Decision Trail and metrics history
 
