@@ -1,0 +1,158 @@
+"""`ActionV2` builders (pure, zero I/O), one ``<kind>_action`` per kind: already-decided facts in, an action dict out.
+
+Clients render an action and POST ``{**pins, **inputs, "confirmed": true}`` to its ``endpoint`` (relative to
+``/api/plugins/factonio``); they never re-derive eligibility. ``disabled_reason`` is non-null iff ``enabled`` is false.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Optional
+
+CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
+ACTION_KINDS: tuple[str, ...] = (
+    "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
+    "approve_harness", "revoke_harness", "add_evidence",
+)
+WHY_MAX_LENGTH = 4000
+_PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+Pin = Any  # str | int | bool | list[str]; None-valued pins are dropped
+
+
+def text_input(name: str, label: str, *, multiline: bool = False, required: bool = True,
+               max_length: int = 200) -> dict[str, Any]:
+    return {"name": name, "label": label, "type": "multiline" if multiline else "text", "required": required,
+            "max_length": max_length}
+
+
+def _why() -> dict[str, Any]:
+    return text_input("why", "Why", multiline=True, max_length=WHY_MAX_LENGTH)
+
+
+def _short(sha: str) -> str:
+    return sha[:12]
+
+
+def action(kind: str, label: str, consequence_label: str, endpoint: str, *, pins: dict[str, Pin],
+           inputs: Optional[list[dict[str, Any]]] = None, confirmation: str = "confirm", method: str = "POST",
+           disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """One `ActionV2` dict: ``enabled`` is ``disabled_reason is None``; ``None`` pins are omitted so posting the pins
+    never sends an explicit ``null``. ``ValueError`` on an unknown confirmation, a blank reason or an input that
+    shadows a pin or ``confirmed``."""
+    if confirmation not in CONFIRMATIONS:
+        raise ValueError(f"confirmation must be one of {', '.join(CONFIRMATIONS)}; got {confirmation!r}")
+    if disabled_reason is not None and not disabled_reason.strip():
+        raise ValueError("disabled_reason must be a non-blank string or None")
+    clean_pins = {k: v for k, v in pins.items() if v is not None}
+    fields = list(inputs or [])
+    shadowed = sorted({f["name"] for f in fields} & {*clean_pins, "confirmed"})
+    if shadowed:
+        raise ValueError(f"inputs must not shadow pins or 'confirmed': {', '.join(shadowed)}")
+    return {
+        "kind": kind, "label": label, "consequence_label": consequence_label, "enabled": disabled_reason is None,
+        "disabled_reason": disabled_reason, "endpoint": endpoint, "method": method, "pins": clean_pins,
+        "inputs": fields, "confirmation": confirmation,
+    }
+
+
+def _path_slug(slug: str) -> str:
+    if not isinstance(slug, str) or not _PATH_SLUG_RE.fullmatch(slug) or ".." in slug:
+        raise ValueError(f"repository slug {slug!r} cannot be used as one URL path segment")
+    return slug
+
+
+def land_change_action(*, repo: str, change_id: Any, expected_head_sha: str, method: str, workstream: Optional[str] = None,
+                disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return action(
+        "land_change", "Land change",
+        f"Merges change {change_id} of {repo} at {_short(expected_head_sha)} ({method}).", "/land-change",
+        pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha, "method": method,
+              "workstream": workstream},
+        confirmation="hold_or_sha", disabled_reason=disabled_reason,
+    )
+
+
+def publish_change_action(*, repo: str, branch: str, expected_head_sha: str, title: str, base_branch: Optional[str] = None,
+                   workstream: Optional[str] = None, card_id: Optional[str] = None,
+                   disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return action(
+        "publish_change", "Publish change",
+        f"Pushes {branch} to {repo} and opens a Change at {_short(expected_head_sha)}.", "/publish-change",
+        pins={"repo": repo, "branch": branch, "expected_head_sha": expected_head_sha, "title": title,
+              "base_branch": base_branch, "workstream": workstream, "card_id": card_id},
+        confirmation="hold_or_sha", disabled_reason=disabled_reason,
+    )
+
+
+def countersign_action(*, repo: str, change_id: Any, expected_head_sha: str, verify_card_ids: list[str],
+                panel_id: Optional[str] = None, workstream: Optional[str] = None,
+                disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return action(
+        "countersign", "Countersign",
+        f"Accepts the failing verification round of change {change_id} at {_short(expected_head_sha)} so it may "
+        "land.", "/countersign",
+        pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha,
+              "verify_card_ids": list(verify_card_ids), "panel_id": panel_id, "workstream": workstream},
+        inputs=[_why()], disabled_reason=disabled_reason,
+    )
+
+
+def revoke_countersign_action(*, repo: str, change_id: Any, countersign_id: str,
+                       disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return action(
+        "revoke_countersign", "Revoke countersign",
+        f"Withdraws the countersign of change {change_id}; it can no longer land on it.", "/countersign",
+        pins={"repo": repo, "change_id": change_id, "revoke": countersign_id}, inputs=[_why()],
+        disabled_reason=disabled_reason,
+    )
+
+
+def _design_decision(kind: str, label: str, consequence: str, workstream: str, card_id: Optional[str],
+                     disabled_reason: Optional[str]) -> dict[str, Any]:
+    return action(
+        kind, label, consequence, "/trail/decisions",
+        pins={"decision": kind, "phase": "design", "workstream": workstream, "card_id": card_id},
+        inputs=[_why()], disabled_reason=disabled_reason,
+    )
+
+
+def approve_design_action(*, workstream: str, card_id: Optional[str] = None,
+                   disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return _design_decision("approve_design", "Approve design", "Records the design as approved; Build may start.",
+                            workstream, card_id, disabled_reason)
+
+
+def request_design_revision_action(*, workstream: str, card_id: Optional[str] = None,
+                            disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return _design_decision("request_design_revision", "Request revision",
+                            "Records a design revision request; the design is reworked before Build.",
+                            workstream, card_id, disabled_reason)
+
+
+def approve_harness_action(*, slug: str, expected_digest: str, disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return action(
+        "approve_harness", "Approve harness",
+        f"Approves the reviewed .factonio/ command digest {expected_digest[:12]} of {slug} for Mechanical "
+        "Verification.", f"/repos/{_path_slug(slug)}/harness/approve",
+        pins={"expected_digest": expected_digest}, confirmation="hold_or_sha", disabled_reason=disabled_reason,
+    )
+
+
+def revoke_harness_action(*, slug: str, disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return action(
+        "revoke_harness", "Revoke harness approval",
+        f"Revokes the harness approval of {slug}; Mechanical Verification stops until it is re-approved.",
+        f"/repos/{_path_slug(slug)}/harness/approve", pins={"revoke": True}, disabled_reason=disabled_reason,
+    )
+
+
+def add_evidence_action(*, supersedes_id: str, phase: str, workstream: Optional[str] = None, repo: Optional[str] = None,
+                 card_id: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    return action(
+        "add_evidence", "Add evidence",
+        "Records a correction that supersedes the flagged decision; the original row is kept.", "/trail/decisions",
+        pins={"decision": "correction", "phase": phase, "supersedes_id": supersedes_id, "workstream": workstream,
+              "repo": repo, "card_id": card_id},
+        inputs=[_why()], disabled_reason=disabled_reason,
+    )

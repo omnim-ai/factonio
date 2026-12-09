@@ -570,7 +570,7 @@ MODULE_LAYERS: dict[str, str] = {
     "foundation": "Foundation",
     **dict.fromkeys(("config", "trail", "summaries"), "Config & Storage"),
     **dict.fromkeys(("verification", "harness", "metrics", "setup", "arena", "evals"), "Pure Core"),
-    **dict.fromkeys(("repos", "orchestrator", "runtime"), "Domain Operations"),
+    **dict.fromkeys(("repos", "orchestrator", "runtime", "projections"), "Domain Operations"),
     **dict.fromkeys(("entrypoints", "adapters", "dashboard", ""), "Adapters"),
 }
 
@@ -724,6 +724,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "adapters.reports.junit": frozenset(),
     "adapters.reports.lcov": frozenset(),
     "adapters.reports.coverage_py": frozenset(),
+    "projections.taxonomy": frozenset(),
 }
 
 
@@ -840,6 +841,81 @@ class TestPureCore(unittest.TestCase):
     def test_io_scanner_sees_lazy_and_dotted_imports(self):
         src = "import os\nfrom urllib import parse\n\ndef f():\n    import subprocess.x\n    from .sqlite3 import y\n"
         self.assertEqual(_io_imports(src), {"urllib", "subprocess"})
+
+
+# `/v2` read models never write, spawn or kick: `projections/*` and every `@router.get("/v2...")` route (with the
+# dashboard helpers it reaches) neither import the background refresh / drain workers nor name a write or kick callee.
+V2_FORBIDDEN_IMPORTS = ("repos.gate_refresh", "summaries.worker")
+_V2_DENIED_NAMES = frozenset({"refresh_change_gate", "record_transition", "audit_harness", "approve_harness"})
+_V2_DENIED_PREFIXES = ("kick_", "log_decision", "enqueue")
+
+
+def _v2_denied(name: str) -> bool:
+    return name in _V2_DENIED_NAMES or name.lstrip("_").startswith(_V2_DENIED_PREFIXES)
+
+
+def _v2_denied_refs(nodes: list[ast.AST]) -> set[str]:
+    """Deny-listed names referenced (called or passed) anywhere under ``nodes``."""
+    found = set()
+    for node in (n for root in nodes for n in ast.walk(root)):
+        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
+        if name is not None and _v2_denied(name):
+            found.add(name)
+    return found
+
+
+def _v2_get_routes(tree: ast.Module) -> list[ast.FunctionDef]:
+    def is_v2_get(dec: ast.expr) -> bool:
+        return (isinstance(dec, ast.Call) and _dotted(dec.func) == "router.get" and bool(dec.args)
+                and isinstance(dec.args[0], ast.Constant) and str(dec.args[0].value).startswith("/v2"))
+    return [f for f in tree.body if isinstance(f, ast.FunctionDef) and any(is_v2_get(d) for d in f.decorator_list)]
+
+
+def _v2_route_violations(source: str) -> dict[str, set[str]]:
+    """``{route: deny-listed names}`` reached from each `/v2` GET route through same-module functions."""
+    tree = ast.parse(source)
+    local = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
+    out = {}
+    for route in _v2_get_routes(tree):
+        seen, todo = {route.name}, [route]
+        while todo:
+            fn = todo.pop()
+            for name in {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} & set(local) - seen:
+                seen.add(name)
+                todo.append(local[name])
+        out[route.name] = _v2_denied_refs([local[n] for n in seen])
+    return out
+
+
+class TestV2ReadModelsHaveNoSideEffects(unittest.TestCase):
+    def test_projections_import_no_refresh_drain_or_process_modules(self):
+        mods = [m for m in MODULES if m == "projections" or m.startswith("projections.")]
+        self.assertTrue({"projections.taxonomy", "projections.events", "projections.watermark"} <= set(mods), mods)
+        for mod in mods:
+            with self.subTest(mod=mod):
+                deps = SCANS[mod].top | SCANS[mod].lazy
+                self.assertEqual(sorted(d for d in deps if d.startswith(V2_FORBIDDEN_IMPORTS)), [])
+                self.assertNotIn("subprocess", _all_imports(_source(mod)))
+                self.assertEqual(_v2_denied_refs([ast.parse(_source(mod))]), set())
+
+    def test_v2_get_routes_reach_no_write_or_kick_helper(self):
+        violations = _v2_route_violations(_source("dashboard.plugin_api"))
+        self.assertTrue({"v2_events", "v2_meta_taxonomy"} <= set(violations), violations)
+        self.assertEqual({k: v for k, v in violations.items() if v}, {})
+
+    def test_the_v2_scanners_flag_direct_and_transitive_side_effects(self):
+        src = ('@router.get("/v2/x")\ndef a(request):\n    return _helper()\n\n'
+               'def _helper():\n    _kick_summary_drainer()\n    return _trail.log_decision_idempotent\n\n'
+               '@router.get("/v2/y")\ndef b(request):\n    return _repos.refresh_change_gate(1)\n\n'
+               '@router.get("/cards")\ndef c():\n    _kick_gate_refresh()\n\n'
+               '@router.post("/v2/z")\ndef d():\n    record_transition()\n')
+        self.assertEqual(_v2_route_violations(src), {"a": {"_kick_summary_drainer", "log_decision_idempotent"},
+                                                     "b": {"refresh_change_gate"}})
+        for name in ("kick_gate_refresh_if_due", "_kick_gate_refresh", "log_decision", "enqueue_summary",
+                     "_enqueue", "audit_harness", "approve_harness", "record_transition"):
+            self.assertTrue(_v2_denied(name), name)
+        for name in ("approve_harness_action", "kicker", "decision_log", "harness_audit", "read_watermark"):
+            self.assertFalse(_v2_denied(name), name)
 
 
 # The dep cache materializes and seals snapshots through copy-on-write clones only (FICLONE / clonefile): its shell
@@ -1091,7 +1167,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard",
-              "mechanical_verify_live_progress"),
+              "mechanical_verify_live_progress", "v2_foundation", "v2_taxonomy"),
     **_domain("desktop-ui", "desktop_plugin"),
     **_domain("eval", "eval_skills", "eval_portability"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),

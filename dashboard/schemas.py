@@ -4,11 +4,14 @@ Stdlib + Pydantic only (no `factonio`, no `fastapi`): `dashboard/plugin_api.py` 
 both load this file by path. Regenerate the TypeScript after any edit: `python3 tools/generate_api_types.py`.
 """
 
-from typing import Any, Final, Optional
+from typing import Any, Final, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, model_validator
 
-__all__ = ["API_VERSION", "StatusResponse", "ActionDescriptor"]
+__all__ = [
+    "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "ActionV2", "V2ErrorDetail", "V2Error",
+    "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyResponse", "ChangeEvent", "EventsResponse",
+]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
 API_VERSION: Final = 1
@@ -58,18 +61,180 @@ class ActionDescriptor(BaseModel):
     @field_validator("endpoint")
     @classmethod
     def _relative_endpoint(cls, value: str) -> str:
-        if not value.startswith("/") or value.startswith("//") or "\\" in value:
-            raise ValueError("endpoint must be a path starting with a single '/' (relative to /api/plugins/factonio)")
-        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F for ch in value):
-            raise ValueError("endpoint must not contain whitespace or control characters")
-        if ".." in value.split("?", 1)[0].split("/"):
-            raise ValueError("endpoint must not contain '..' path segments")
-        return value
+        return _check_endpoint(value)
 
     @model_validator(mode="after")
     def _disabled_reason_iff_disabled(self) -> "ActionDescriptor":
-        if self.enabled and self.disabled_reason is not None:
-            raise ValueError("disabled_reason must be null when enabled is true")
-        if not self.enabled:
-            _non_blank(self.disabled_reason, "disabled_reason")
+        _check_disabled_reason(self.enabled, self.disabled_reason)
+        return self
+
+
+def _check_endpoint(value: str) -> str:
+    if not value.startswith("/") or value.startswith("//") or "\\" in value:
+        raise ValueError("endpoint must be a path starting with a single '/' (relative to /api/plugins/factonio)")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("endpoint must not contain whitespace or control characters")
+    if ".." in value.split("?", 1)[0].split("/"):
+        raise ValueError("endpoint must not contain '..' path segments")
+    return value
+
+
+def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
+    if enabled and reason is not None:
+        raise ValueError("disabled_reason must be null when enabled is true")
+    if not enabled:
+        _non_blank(reason, "disabled_reason")
+
+
+# --- /v2 ---------------------------------------------------------------------------------------------------------
+
+
+class ActionInputV2(BaseModel):
+    """A value the human supplies before posting an `ActionV2` (posted under ``name`` beside the pins)."""
+
+    model_config = _WIRE
+
+    name: str
+    label: str
+    type: Literal["text", "multiline"]
+    required: bool
+    max_length: int
+
+    @field_validator("name", "label")
+    @classmethod
+    def _text(cls, value: str, info: ValidationInfo) -> str:
+        _non_blank(value, str(info.field_name))
+        return value
+
+    @field_validator("max_length")
+    @classmethod
+    def _positive(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("max_length must be positive")
+        return value
+
+
+class ActionV2(BaseModel):
+    """A server-decided `/v2` action: POST ``{**pins, **inputs, "confirmed": true}`` to ``endpoint``."""
+
+    model_config = _WIRE
+
+    kind: str  # open enum: clients ignore kinds they do not know
+    label: str
+    consequence_label: str
+    enabled: bool
+    disabled_reason: Optional[str]
+    endpoint: str  # relative to /api/plugins/factonio
+    method: Literal["POST", "PATCH"]
+    pins: dict[str, str | int | bool | list[str] | None]
+    inputs: list[ActionInputV2]
+    confirmation: Literal["none", "hold_or_sha", "confirm"]
+
+    @field_validator("kind", "label", "consequence_label")
+    @classmethod
+    def _text(cls, value: str, info: ValidationInfo) -> str:
+        _non_blank(value, str(info.field_name))
+        return value
+
+    @field_validator("endpoint")
+    @classmethod
+    def _relative_endpoint(cls, value: str) -> str:
+        return _check_endpoint(value)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "ActionV2":
+        _check_disabled_reason(self.enabled, self.disabled_reason)
+        names = [i.name for i in self.inputs]
+        if len(names) != len(set(names)) or set(names) & {*self.pins, "confirmed"} or "confirmed" in self.pins:
+            raise ValueError("input names must be unique and never shadow a pin or 'confirmed'")
+        return self
+
+
+class V2ErrorDetail(BaseModel):
+    model_config = _WIRE
+
+    code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable"]
+    message: str
+
+
+class V2Error(BaseModel):
+    """Every `/v2` error body: ``{"detail": {"code", "message"}}`` (never FastAPI's list-shaped 422)."""
+
+    model_config = _WIRE
+
+    detail: V2ErrorDetail
+
+
+class TaxonomyDecisionType(BaseModel):
+    model_config = _WIRE
+
+    code: str
+    label: str
+    category: Literal["human", "gate", "lifecycle", "verification", "audit", "system"]
+    importance: Literal["routine", "key", "attention"]
+    aliases: list[str]
+
+
+class TaxonomyResult(BaseModel):
+    model_config = _WIRE
+
+    code: str
+    label: str
+    tone: Literal["ok", "bad", "warn", "info", "muted"]
+
+
+class TaxonomyEntry(BaseModel):
+    model_config = _WIRE
+
+    code: str
+    label: str
+
+
+class TaxonomyResponse(BaseModel):
+    """`GET /v2/meta/taxonomy`: every label, category and tone clients render (never hardcoded client-side)."""
+
+    model_config = _WIRE
+
+    version: str
+    decision_types: list[TaxonomyDecisionType]
+    results: list[TaxonomyResult]
+    categories: list[TaxonomyEntry]
+    stages: list[TaxonomyEntry]
+    workstream_statuses: list[TaxonomyEntry]
+    inbox_kinds: list[TaxonomyEntry]
+
+    @model_validator(mode="after")
+    def _aliases_disjoint(self) -> "TaxonomyResponse":
+        codes = [t.code for t in self.decision_types]
+        aliases = [a for t in self.decision_types for a in t.aliases]
+        if len(set(codes)) != len(codes) or len(set(aliases)) != len(aliases) or set(codes) & set(aliases):
+            raise ValueError("decision codes and aliases must be unique and disjoint")
+        return self
+
+
+class ChangeEvent(BaseModel):
+    model_config = _WIRE
+
+    seq: int
+    entity: str  # open enum: workstream | inbox | trail | repos | policy | insights | status
+    id: str  # a workstream slug, a repo slug or "*"
+    version: str
+
+
+class EventsResponse(BaseModel):
+    """`GET /v2/events`: changes after ``since`` in strictly increasing ``seq`` order, plus the next cursor."""
+
+    model_config = _WIRE
+
+    cursor: str
+    reset: bool
+    events: list[ChangeEvent]
+
+    @model_validator(mode="after")
+    def _increasing(self) -> "EventsResponse":
+        seqs = [e.seq for e in self.events]
+        if any(b <= a for a, b in zip(seqs, seqs[1:], strict=False)):
+            raise ValueError("event seq must be strictly increasing")
+        if self.reset and self.events:
+            raise ValueError("a reset response carries no events")
         return self
