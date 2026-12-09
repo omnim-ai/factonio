@@ -799,9 +799,11 @@ class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
         self.assertEqual(planned, {})
         self.assertTrue(all(h["optional"] for h in hooks))
         self.assertEqual(hooks[-1]["command"], "vendor/bin/infection")
-        go = hp.scaffold_hooks_for_profile({"stack_profiles": ["go", "elixir"]})[0]
-        self.assertEqual([h["name"] for h in go][:5],
-                         ["go-vet", "architecture-go", "property-tests-go", "lint-elixir", "typecheck-elixir"])
+        go = hp.scaffold_hooks_for_profile({"stack_profiles": ["go", "elixir"]},
+                                           starter_texts={n: "# t\n" for n in hp.GO_STARTERS})[0]
+        self.assertEqual([h["name"] for h in go][:8], ["go-vet", "lint-go", "architecture-go", "tests-go",
+                                                       "code-health-go", "property-tests-go", "lint-elixir",
+                                                       "typecheck-elixir"])
         for stack, command in (("jvm", "mvn -B org.pitest:pitest-maven:mutationCoverage"),
                                ("dotnet", "dotnet stryker"), ("ruby", hp._placeholder("mutation"))):
             self.assertEqual(hp.scaffold_hooks_for_profile({"stack_profiles": [stack]})[0][-1]["command"], command)

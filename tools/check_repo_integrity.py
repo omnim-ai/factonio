@@ -341,6 +341,7 @@ def check_retired_change_names(errors: list[str]) -> None:
 EXPECTED_TEMPLATES = (
     "python_architecture_invariants.py", "crap_check.py", "baseline_ratchet.py", "oxlintrc.json",
     "oxlint-complexity.json", "dependency-cruiser.cjs", "dependency-cruiser-known-violations.json", "clippy.toml", "deny.toml",
+    "golangci.yml", "golangci-complexity.yml",
     *(f"formal/factonio_starter{suffix}" for suffix in (
         ".qnt", "_trace.json", "_trace_emitter.py", "_trace_emitter.mjs", "_trace_emitter.go", "_trace_emitter.rs")),
 )
