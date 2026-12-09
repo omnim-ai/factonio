@@ -5,6 +5,7 @@ label: "PHP"
 stack_tokens: ["php"]
 manifests: ["composer.json", "composer.lock"]
 optional_hooks: true
+toolkit: []
 default_hooks:
   - name: "typecheck-php"
     kind: "static_check"

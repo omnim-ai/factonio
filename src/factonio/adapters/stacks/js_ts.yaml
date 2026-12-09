@@ -5,6 +5,31 @@ label: "JavaScript / TypeScript"
 stack_tokens: ["node"]
 manifests: ["package.json", "tsconfig.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "package-lock.json"]
 optional_hooks: false
+toolkit:
+  - tool: "oxlint"
+    kind: "static_check"
+    hook: null
+  - tool: "tsrs"
+    kind: "static_check"
+    hook: null
+  - tool: "vitest"
+    kind: "custom"
+    hook: null
+  - tool: "bun-test"
+    kind: "custom"
+    hook: null
+  - tool: "oxlint"
+    kind: "code_health"
+    hook: null
+  - tool: "dependency-cruiser"
+    kind: "architecture"
+    hook: "architecture-js"
+  - tool: "fast-check"
+    kind: "property_test"
+    hook: "property-tests-js"
+  - tool: "stryker"
+    kind: "mutation"
+    hook: "mutation"
 default_hooks: []
 cache_env:
   NPM_CONFIG_CACHE: "{cache_dir}/npm"

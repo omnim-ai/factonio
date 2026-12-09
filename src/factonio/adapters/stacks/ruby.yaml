@@ -5,6 +5,7 @@ label: "Ruby"
 stack_tokens: ["ruby"]
 manifests: ["Gemfile", "Gemfile.lock", "*.gemspec"]
 optional_hooks: true
+toolkit: []
 default_hooks:
   - name: "lint-ruby"
     kind: "static_check"

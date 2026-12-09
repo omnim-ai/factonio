@@ -95,7 +95,7 @@ class TestOptionalHookStacks(unittest.TestCase):
         self.assertEqual(found[("typecheckers", "phpstan")], (True, True))  # vendor/bin/phpstan local install
         self.assertEqual(sorted(caps), sorted(["typecheckers", "db_schemas", "architecture_linters",
                                                "property_frameworks", "code_health_tools", "formal_verifiers",
-                                               "mutation_tools"]))
+                                               "mutation_tools", "linters", "test_runners"]))
 
     def test_init_scaffolds_optional_tier2_hooks_and_proves_without_toolchains(self) -> None:
         from factonio import harness

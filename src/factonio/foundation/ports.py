@@ -298,12 +298,22 @@ class StackDepTree:
 
 
 @dataclass(frozen=True)
+class StackToolkitEntry:
+    """One canonical tool of a `StackPack` ``toolkit``: a capability ``tool`` id filling a hook ``kind``, and the
+    starter ``hook`` name that scaffolds it (``None``: metadata only)."""
+
+    tool: str
+    kind: str
+    hook: Optional[str]
+
+
+@dataclass(frozen=True)
 class StackPack:
     """Declarative metadata of one built-in stack (validated by `registries.validate_stack_pack`): detection
     tokens and manifests (``*.ext`` matches by suffix), fallback hooks (only on ``optional_hooks`` stacks), safe
     ``cache_env`` templates (frozen into a read-only mapping), the ``slotted_cache_env`` subset of its names each
     concurrent process gets its own ``slot-<n>`` of, ``regenerable_dirs`` pruned from discovery, an optional
-    fallback ``mutation_template`` and its default ``dep_cache`` trees."""
+    fallback ``mutation_template``, its default ``dep_cache`` trees and its canonical ``toolkit``."""
 
     id: str
     label: str
@@ -316,6 +326,7 @@ class StackPack:
     regenerable_dirs: tuple[str, ...] = ()
     mutation_template: Optional[str] = None
     dep_cache: tuple[StackDepTree, ...] = ()
+    toolkit: tuple[StackToolkitEntry, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "cache_env", MappingProxyType(dict(self.cache_env)))

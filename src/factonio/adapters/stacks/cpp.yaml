@@ -5,6 +5,7 @@ label: "C / C++"
 stack_tokens: ["cpp"]
 manifests: ["CMakeLists.txt", "meson.build"]
 optional_hooks: true
+toolkit: []
 default_hooks:
   - name: "lint-cpp"
     kind: "static_check"

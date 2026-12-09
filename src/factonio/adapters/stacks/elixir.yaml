@@ -5,6 +5,7 @@ label: "Elixir"
 stack_tokens: ["elixir"]
 manifests: ["mix.exs", "mix.lock"]
 optional_hooks: true
+toolkit: []
 default_hooks:
   - name: "lint-elixir"
     kind: "static_check"

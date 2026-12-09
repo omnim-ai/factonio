@@ -751,6 +751,7 @@ class TestEnforcement(unittest.TestCase):
             dump = (f"import json, os, sys; open({str(marks / 'env.jsonl')!r}, 'a').write("
                     "json.dumps([sys.argv[1], os.environ.get('CARGO_TARGET_DIR')]) + '\\n')")
             v3 = migrate_manifest(json.loads(path.read_text(encoding="utf-8")))
+            v3.pop("toolkit")  # the detected python toolkit no longer matches the replaced stack
             v3["hooks"][0]["command"] = shlex.join([sys.executable, "-c", dump, "hook"])
             v3["feature_map"][-1]["commands"] = [shlex.join([sys.executable, "-c", dump, "probe"])]
             approved = {**v3, "stack": ["rust"], "setup_steps": [{"cwd": ".", "argv": [sys.executable, "-c", dump,

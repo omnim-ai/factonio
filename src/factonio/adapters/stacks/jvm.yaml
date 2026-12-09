@@ -5,6 +5,7 @@ label: "JVM (Java / Kotlin)"
 stack_tokens: ["jvm"]
 manifests: ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew"]
 optional_hooks: true
+toolkit: []
 default_hooks:
   - name: "lint-jvm"
     kind: "static_check"

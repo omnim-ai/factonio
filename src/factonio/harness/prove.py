@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import shlex
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -16,9 +17,12 @@ from .profiles import (
     ARCHITECTURE_BASELINE,
     ARCHITECTURE_CHECK,
     ARCHITECTURE_TEST,
+    STACK_STARTERS,
     python_source_paths,
     scaffold_hooks_for_profile,
     static_storage_advisories,
+    toolkit_metadata,
+    validate_starter_name,
 )
 from ..foundation.ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
 from ..foundation.registries import FORMAL_BACKEND_REGISTRY, validate_formal_config
@@ -286,6 +290,33 @@ def prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
 
 
 ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parent / "templates" / "python_architecture_invariants.py"
+STARTER_TEMPLATE_DIR = ARCHITECTURE_TEMPLATE.parent
+MAX_STARTER_TEMPLATE_BYTES = 64 * 1024
+
+
+def read_starter_template(name: str) -> str:
+    """The UTF-8 text of the shipped starter template ``name``: a regular, non-symlink file of at most
+    `MAX_STARTER_TEMPLATE_BYTES` under `STARTER_TEMPLATE_DIR`; ``ValueError`` otherwise."""
+    path = STARTER_TEMPLATE_DIR / validate_starter_name(name)
+    error = f"starter template {name} must be a regular, non-symlink file of at most {MAX_STARTER_TEMPLATE_BYTES} bytes"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError(error) from exc
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError(error)
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(MAX_STARTER_TEMPLATE_BYTES + 1)
+    if len(data) > MAX_STARTER_TEMPLATE_BYTES:
+        raise ValueError(error)
+    return data.decode("utf-8")
+
+
+def starter_texts_for(stacks: list[str]) -> dict[str, str]:
+    """Every `STACK_STARTERS` template of the matched ``stacks``, by name (`read_starter_template`)."""
+    names = dict.fromkeys(name for stack in stacks for name in STACK_STARTERS.get(stack, ()))
+    return {name: read_starter_template(name) for name in names}
 
 
 def scaffold_hooks(repo_path: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:
@@ -299,7 +330,8 @@ def scaffold_hooks(repo_path: Path, profile: dict[str, Any]) -> tuple[list[dict[
         walked = python_source_paths(walk_files(repo_path)[0])
         sources = {rel: (repo_path / rel).read_text(encoding="utf-8", errors="replace") for rel in walked}
         template = facade()._ARCHITECTURE_TEMPLATE.read_text(encoding="utf-8")
-    hooks, planned = scaffold_hooks_for_profile(profile, files=files, python_sources=sources, template_text=template)
+    hooks, planned = scaffold_hooks_for_profile(profile, files=files, python_sources=sources, template_text=template,
+                                                starter_texts=starter_texts_for(profile["stack_profiles"]))
     return validate_hooks(hooks), planned
 
 
@@ -358,6 +390,7 @@ def bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[st
         "phases": facade()._phases_for(profile),
         "feature_map": build_feature_map(profile),
         "hooks": hook_list,
+        **({"toolkit": toolkit} if (toolkit := toolkit_metadata(profile)) else {}),
         "discovered_surfaces": {
             "routes": profile["routes"],
             "cli_commands": profile["cli_commands"],
@@ -365,6 +398,15 @@ def bootstrap_manifest(target: dict[str, Any], repo_path: Path, profile: dict[st
         },
     }
     return {**manifest, "sensitivity_probes": probes} if probes else manifest
+
+
+def toolkit_for_stack(manifest: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    """``manifest`` whose fresh ``toolkit`` lists only the stacks its final ``stack`` selects (a carried prior
+    ``stack`` can replace the detected one); the key is dropped when nothing is left."""
+    toolkit = toolkit_metadata({**profile, "stack": manifest["stack"]})
+    if toolkit:
+        return {**manifest, "toolkit": toolkit}
+    return {k: v for k, v in manifest.items() if k != "toolkit"}
 
 
 def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[dict[str, Any]]:
@@ -598,6 +640,8 @@ def bootstrap_verify_harness(
     manifest = {**bootstrap_manifest(target, repo_path, profile, hook_list, probes), **carried}
     if V4_ONLY_MANIFEST_KEYS.intersection(carried):
         manifest["stack"] = stack_keeping_carried_packs(manifest["stack"], load_json(harness_json).get("stack"), carried)
+        if "toolkit" not in carried:
+            manifest = toolkit_for_stack(manifest, profile)
     if hooks is None and not preserved_hooks:
         manifest["phases"] = runnable_doctor(manifest["phases"], runs)
     invalid = validate_manifest(manifest)

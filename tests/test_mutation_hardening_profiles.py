@@ -1547,3 +1547,106 @@ class TestHarnessProfilesAdvisoryHardening(unittest.TestCase):
         self.assertIs(hp.memory_backed_mount(five + "9 1 0:9 / /tmp rw - ext4 d rw\n", "/tmp"), False)
         self.assertIs(hp.memory_backed_mount("1 0 0:1 / / rw - ramfs d rw\n", "/x"), True)
         self.assertIsNone(hp.memory_backed_mount(five, "/var"))
+
+
+_TOP4 = ("python", "js_ts", "go", "rust")
+
+
+class TestHarnessProfilesToolkitHardening(unittest.TestCase):
+    """`toolkit_metadata`, the Top-4 capability specs, the flat starter-name rule, fail-closed starter planning and
+    gated starter reports."""
+
+    def test_capabilities_top4_linters_test_runners_and_probes(self) -> None:
+        manifests = {"package_json": {"scripts": {"test": "bun test --coverage"}, "devDependencies": {"tsrs": "7"}},
+                     "pyproject": {"tool": {"ruff": {}, "pytest": {}, "coverage": {}}}, "golangci": "gocyclo:\n"}
+        files = {"deny.toml", ".golangci.json", "vitest.config.mts"}
+        out = hp.detect_capabilities(files, manifests=manifests, stack_profiles=["python", "js_ts", "go", "rust"],
+                                     which=_which_none)
+        names = {c: [(e["name"], e["configured"]) for e in v] for c, v in out.items()
+                 if c in ("linters", "test_runners") or any(e["name"] in ("tsrs", "cargo-deny", "gocyclo") for e in v)}
+        self.assertEqual(names, {
+            "typecheckers": [("tsrs", True)],
+            "architecture_linters": [("cargo-deny", True)], "code_health_tools": [("gocyclo", True)],
+            "linters": [("golangci-lint", True), ("ruff", True)],
+            "test_runners": [("bun-test", True), ("coverage-py", True), ("pytest", True), ("vitest", True)],
+        })
+        for package_json in ({"scripts": {"test": "vitest"}}, {"scripts": {}}, {}, None):
+            with self.subTest(package_json=package_json):
+                none = hp.detect_capabilities(set(), manifests={"package_json": package_json}, stack_profiles=["js_ts"],
+                                              which=_which_none)
+                self.assertEqual(none["test_runners"], [])
+
+    def test_toolkit_metadata_lists_adopted_and_recommended_tools_per_top4_stack(self) -> None:
+        def cap(name: str, stack: str, configured: bool = True) -> dict[str, Any]:
+            return {"name": name, "stack": stack, "configured": configured, "installed": False}
+
+        caps = {"typecheckers": [cap("tsc", "js_ts"), cap("go-vet", "go", False)],
+                "linters": [cap("oxlint", "js_ts"), cap("ruff", "python")], "code_health_tools": [cap("jscpd", "any")],
+                "mutation_tools": [cap("pitest", "jvm")]}
+        js = sorted({e.tool for e in hp.STACK_PACK_REGISTRY.get("js_ts").toolkit} - {"oxlint"})
+        go = sorted({e.tool for e in hp.STACK_PACK_REGISTRY.get("go").toolkit})
+        profile = {"stack": ["go", "node", "jvm"], "stack_profiles": ["js_ts", "go", "jvm"], "capabilities": caps}
+        meta = hp.toolkit_metadata(profile)
+        self.assertEqual(meta, {"go": {"recommended": go}, "js_ts": {"adopted": ["oxlint", "tsc"], "recommended": js}})
+        self.assertEqual(list(meta), ["go", "js_ts"])
+        self.assertIn("tsrs", meta["js_ts"]["recommended"])
+        everything = {"linters": [cap(e.tool, "rust") for e in hp.STACK_PACK_REGISTRY.get("rust").toolkit]}
+        self.assertEqual(hp.toolkit_metadata({"stack": ["rust"], "stack_profiles": ["rust"], "capabilities": everything}),
+                         {"rust": {"adopted": sorted({e.tool for e in hp.STACK_PACK_REGISTRY.get("rust").toolkit})}})
+        # Only stacks the manifest `stack` tokens select are emitted, so the written manifest always validates.
+        for stack in ([], ["make"], None, "go", [1]):
+            with self.subTest(stack=stack):
+                self.assertEqual(hp.toolkit_metadata({**profile, "stack": stack}), {})
+        self.assertEqual(hp.toolkit_metadata({"stack": ["jvm"], "stack_profiles": ["jvm", "generic"]}), {})
+        self.assertEqual(hp.toolkit_metadata({}), {})
+
+    def test_toolkit_metadata_of_every_top4_stack_validates_as_a_v4_toolkit(self) -> None:
+        from factonio.harness.schema import validate_toolkit
+
+        tokens = {"python": "python", "js_ts": "node", "go": "go", "rust": "rust"}
+        profile = {"stack": list(tokens.values()), "stack_profiles": list(_TOP4), "capabilities": {}}
+        meta = hp.toolkit_metadata(profile)
+        self.assertEqual(sorted(meta), sorted(_TOP4))
+        self.assertEqual(validate_toolkit(meta, _TOP4), meta)
+
+
+    def test_stack_starters_cover_the_top4_stacks_with_valid_flat_names(self) -> None:
+        self.assertEqual(hp.STACK_STARTERS, {"python": hp.PYTHON_STARTERS, "js_ts": hp.JS_STARTERS,
+                                             "go": hp.GO_STARTERS, "rust": hp.RUST_STARTERS})
+        for names in hp.STACK_STARTERS.values():
+            for name in names:
+                self.assertEqual(hp.validate_starter_name(name), name)
+
+    def test_starter_names_are_flat_and_never_a_reserved_harness_file(self) -> None:
+        for name in ("crap_check.py", "oxlintrc.json", "golangci.yml", "a", "0.x-y_z"):
+            self.assertEqual(hp.validate_starter_name(name), name)
+        bad: list[Any] = ["", ".hidden", "-x", "a/b", "../x", "A.json", "x y", "x\x00", None, 1, *hp.RESERVED_STARTER_NAMES]
+        for name in bad:
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "starter template name"):
+                hp.validate_starter_name(name)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "starter template name"):
+                hp.scaffold_hooks_for_profile({"stack_profiles": ["go"]}, starter_texts={name: "x"})
+        self.assertEqual(hp.RESERVED_STARTER_NAMES, {"harness.json", "verify.md", "architecture_check.py",
+                                                     "architecture_baseline.json", "mutation_manifest.json"})
+
+    def test_plan_starter_plans_a_flat_factonio_file_and_fails_closed_when_missing(self) -> None:
+        planned: dict[str, str] = {}
+        self.assertEqual(hp._plan_starter(planned, {"a.yml": "x: 1\n"}, "a.yml"), ".factonio/a.yml")
+        self.assertEqual(planned, {".factonio/a.yml": "x: 1\n"})
+        with self.assertRaisesRegex(ValueError, r"^src/factonio/harness/templates/b\.yml is required"):
+            hp._plan_starter(planned, {"a.yml": "x"}, "b.yml")
+        with self.assertRaisesRegex(ValueError, "starter template name"):
+            hp._plan_starter(planned, {"verify.md": "x"}, "verify.md")
+        self.assertEqual(planned, {".factonio/a.yml": "x: 1\n"})
+
+    def test_starter_report_is_declared_only_for_a_registered_parser_and_fails_loudly(self) -> None:
+        from factonio.foundation.registries import REPORT_PARSER_REGISTRY
+
+        self.assertTrue(REPORT_PARSER_REGISTRY.has("sarif"))
+        self.assertEqual(hp._starter_report("sarif", "build/factonio/ruff.sarif", "static_check"),
+                         {"parser": "sarif", "path": "build/factonio/ruff.sarif"})
+        self.assertIsNone(hp._starter_report("not-registered", "build/factonio/x.info", "custom"))
+        for path, kind in (("build/factonio/ruff.txt", "static_check"), (".factonio/x.sarif", "static_check"),
+                           ("build/factonio/ruff.sarif", "mutation")):
+            with self.subTest(path=path, kind=kind), self.assertRaises(ValueError):
+                hp._starter_report("sarif", path, kind)

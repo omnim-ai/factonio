@@ -5,6 +5,31 @@ label: "Rust"
 stack_tokens: ["rust"]
 manifests: ["Cargo.toml"]
 optional_hooks: false
+toolkit:
+  - tool: "cargo-clippy"
+    kind: "static_check"
+    hook: null
+  - tool: "clippy-sarif"
+    kind: "static_check"
+    hook: null
+  - tool: "cargo-clippy"
+    kind: "code_health"
+    hook: null
+  - tool: "cargo-llvm-cov"
+    kind: "custom"
+    hook: null
+  - tool: "cargo-deny"
+    kind: "architecture"
+    hook: null
+  - tool: "rust-workspace"
+    kind: "architecture"
+    hook: "architecture-rust"
+  - tool: "proptest"
+    kind: "property_test"
+    hook: "property-tests-rust"
+  - tool: "cargo-mutants"
+    kind: "mutation"
+    hook: "mutation"
 default_hooks: []
 cache_env:
   CARGO_TARGET_DIR: "{cache_dir}/cargo-target"

@@ -5,6 +5,31 @@ label: "Go"
 stack_tokens: ["go"]
 manifests: ["go.mod", "go.work"]
 optional_hooks: false
+toolkit:
+  - tool: "golangci-lint"
+    kind: "static_check"
+    hook: null
+  - tool: "go-vet"
+    kind: "static_check"
+    hook: "go-vet"
+  - tool: "depguard"
+    kind: "architecture"
+    hook: "architecture-go"
+  - tool: "gocyclo"
+    kind: "code_health"
+    hook: null
+  - tool: "gotestsum"
+    kind: "custom"
+    hook: null
+  - tool: "gcov2lcov"
+    kind: "custom"
+    hook: null
+  - tool: "go-fuzz"
+    kind: "property_test"
+    hook: "property-tests-go"
+  - tool: "gremlins"
+    kind: "mutation"
+    hook: "mutation"
 default_hooks: []
 cache_env:
   GOCACHE: "{cache_dir}/go-build"

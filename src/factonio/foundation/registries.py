@@ -13,15 +13,18 @@ from typing import Any, Generic, Iterable, Mapping, Optional, TypeVar
 
 from .ports import (
     EnvRunner, EnvRunnerConfig, FormalBackend, FormalBackendConfig, ForgeAdapter, ReportConfig, ReportParser,
-    ReportThreshold, StackDepTree as StackDepTree, StackHookDefault, StackPack as StackPack, is_report_bound,
+    ReportThreshold, StackDepTree as StackDepTree, StackHookDefault, StackPack as StackPack,
+    StackToolkitEntry as StackToolkitEntry, is_report_bound,
 )
 from .validators import (
-    is_local_only_entry, validate_cache_env, validate_dep_tree, validate_manifest_cache_env,
+    TOOLKIT_TOOL_RE, is_local_only_entry, validate_cache_env, validate_dep_tree, validate_manifest_cache_env,
     validate_regenerable_dirs, validate_runner_rel_path,
 )
 # `harness_profiles` (Pure Core, one consumer) reaches Foundation only through this module, so the Stable
 # Dependencies check keeps it at a single efferent component: it imports these names from here.
-from .vocabulary import CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND, scrub_public
+from .vocabulary import (
+    CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND, RESERVED_HOOK_KINDS, scrub_public,
+)
 
 T = TypeVar("T")
 
@@ -134,8 +137,8 @@ def validate_stack_pack(pack: Any) -> StackPack:
     """``pack`` unchanged when it is a well-formed `StackPack`, else ``ValueError``: a `STACK_PACK_ID_RE` id, a
     single-line label, unique token / manifest-name tuples, `default_hooks` exactly on ``optional_hooks`` stacks
     (unique names, known kinds and capability categories, always optional), a safe ``cache_env``, a
-    ``slotted_cache_env`` tuple of distinct ``cache_env`` names, valid ``regenerable_dirs`` and an optional
-    single-line ``mutation_template``."""
+    ``slotted_cache_env`` tuple of distinct ``cache_env`` names, valid ``regenerable_dirs``, an optional
+    single-line ``mutation_template``, valid ``dep_cache`` trees and a valid ``toolkit`` (`_validate_pack_toolkit`)."""
     _require(isinstance(pack, StackPack), "stack pack must be a StackPack")
     _require(isinstance(pack.id, str) and STACK_PACK_ID_RE.fullmatch(pack.id) is not None,
              f"stack pack id must match {STACK_PACK_ID_RE.pattern}")
@@ -159,7 +162,27 @@ def validate_stack_pack(pack: Any) -> StackPack:
     _require(pack.mutation_template is None or _is_line(pack.mutation_template),
              f"stack pack {pack.id!r} mutation_template must be null or a non-empty single-line string")
     _validate_pack_dep_trees(pack)
+    _validate_pack_toolkit(pack)
     return pack
+
+
+def _validate_pack_toolkit(pack: StackPack) -> None:
+    """Every ``toolkit`` entry is a `StackToolkitEntry` with a `TOOLKIT_TOOL_RE` ``tool``, a non-reserved
+    `HOOK_KINDS` ``kind`` and a ``None`` or hook-name ``hook``; no non-null ``hook`` and no (tool, kind) pair repeats."""
+    entries = pack.toolkit
+    what = f"stack pack {pack.id!r} toolkit"
+    _require(isinstance(entries, tuple) and all(isinstance(e, StackToolkitEntry) for e in entries),
+             f"{what} must be a tuple of StackToolkitEntry records")
+    for entry in entries:
+        _require(isinstance(entry.tool, str) and TOOLKIT_TOOL_RE.fullmatch(entry.tool) is not None,
+                 f"{what} tool must match {TOOLKIT_TOOL_RE.pattern}")
+        _require(isinstance(entry.kind, str) and entry.kind in HOOK_KINDS and entry.kind not in RESERVED_HOOK_KINDS,
+                 f"{what} kind must be a non-reserved hook kind")
+        _require(entry.hook is None or (isinstance(entry.hook, str) and _HOOK_NAME_RE.fullmatch(entry.hook) is not None),
+                 f"{what} hook must be null or match {_HOOK_NAME_RE.pattern}")
+    hooks = [e.hook for e in entries if e.hook is not None]
+    _require(len(set(hooks)) == len(hooks), f"{what} repeats a hook name")
+    _require(len({(e.tool, e.kind) for e in entries}) == len(entries), f"{what} repeats a (tool, kind) pair")
 
 
 def _pack_probes(tree: StackDepTree) -> list[list[str]]:

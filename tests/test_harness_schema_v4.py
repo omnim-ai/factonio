@@ -145,7 +145,7 @@ class TestSchemaV4Harness(unittest.TestCase):
             repo = _harnessed_repo(home)
             data = _load(repo)
             self.assertIn("python", data["stack"])
-            base = {k: v for k, v in data.items() if k != "stack"}
+            base = {k: v for k, v in data.items() if k != "stack" and k not in hs.V4_ONLY_MANIFEST_KEYS}
             for (key, value), prior in itertools.product(generic.items(), (["github-actions"], [], "omitted")):
                 with self.subTest(key=key, prior=prior):
                     _save(repo, {**base, key: value, **({} if prior == "omitted" else {"stack": prior})})
@@ -223,7 +223,7 @@ class TestSchemaV4Harness(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            data = _load(repo)
+            data = {k: v for k, v in _load(repo).items() if k not in hs.V4_ONLY_MANIFEST_KEYS}
             for stack in (None, 123, ["python", 1]):
                 with self.subTest(stack=stack):
                     _save(repo, {**data, "stack": stack})
@@ -296,7 +296,7 @@ class TestMigrateToV4(unittest.TestCase):
 
     def _v3_repo(self, home: Path) -> Path:
         repo = _harnessed_repo(home)
-        _save(repo, {**_load(repo), "schema_version": 3})
+        _save(repo, {**{k: v for k, v in _load(repo).items() if k not in hs.V4_ONLY_MANIFEST_KEYS}, "schema_version": 3})
         md = repo / ".factonio" / "verify.md"
         md.write_text(md.read_text(encoding="utf-8").replace("(schema_version 4)", "(schema_version 3)"),
                       encoding="utf-8")
@@ -588,7 +588,7 @@ class TestGapWaiverGateLoosening(unittest.TestCase):
         for committed, ok in (({"stack": None}, False), ({}, True)):
             with self.subTest(committed=committed), isolated_hermes_home() as home:
                 repo = _harnessed_repo(home)
-                manifest = {k: v for k, v in _load(repo).items() if k != "stack"}
+                manifest = {k: v for k, v in _load(repo).items() if k != "stack" and k not in hs.V4_ONLY_MANIFEST_KEYS}
                 _save(repo, {**manifest, **committed, "gap_waivers": [MUT_GENERIC]})
                 base = _commit_all(repo, "generic waiver")
                 _save(repo, {**manifest, "stack": [], "gap_waivers": [{**MUT_GENERIC, "reason": "edited"}]})

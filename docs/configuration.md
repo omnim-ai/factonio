@@ -110,6 +110,17 @@ The 11 declarative Stack Packs in `adapters/stacks/*.yaml` (`cpp`, `dotnet`, `el
 
 Set a default to `null` in the manifest `cache_env` to opt out of it (a `null` slotted name is dropped from the slotted set too).
 
+Each pack also declares its canonical `toolkit`: `{tool, kind, hook}` entries naming the capability that fills a hook kind and the starter hook that scaffolds it (`hook: null` is metadata only). `python`, `js_ts`, `go` and `rust` list their native tools; every other pack declares `toolkit: []`. A fresh `harness init` writes the manifest `toolkit` from it: per matched stack, `adopted` is every capability configured in the Repository (canonical or not, such as `tsc`) and `recommended` is every canonical tool not adopted; a Repository with no matched Top-4 stack gets no `toolkit` key.
+
+### Stack starter templates (Top-4)
+
+Starter hooks are always scaffolded `optional`. Their configs and helpers are written only as flat files under `.factonio/`, copied byte-for-byte from `src/factonio/harness/templates/`, and never over an existing file without `--force`. When a stack scaffolds its own `code_health` hook, the generic jscpd `code-health` hook is dropped.
+
+- **Python:** not yet shipped.
+- **JS/TS:** not yet shipped.
+- **Go:** not yet shipped.
+- **Rust:** not yet shipped.
+
 ### Env Runners
 
 The `runtime` runner is `host` by default. `mise` (`config_file`, `tools`) and `devcontainer` (`config_path`, `workspace_folder`) are opt-in, for Repositories that already use that environment; they need the `mise` or `devcontainer` CLI with `docker` / `podman`, and run commands as explicit argv through `mise exec` or a `devcontainer` session container.
