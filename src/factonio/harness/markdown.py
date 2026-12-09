@@ -25,7 +25,7 @@ from .schema import (
 H2_RE = re.compile(r"^##\s+(.+?)\s*#*\s*$", re.MULTILINE)
 FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.DOTALL)
 HOOK_LINE_RE = re.compile(
-    r"^\s*[-*]\s+\*\*(?P<name>[^*]+)\*\*\s*\(`?(?P<kind>[a-z_]+)`?(?:\s*,\s*(?P<opt>optional|required))?\)\s*:\s*`(?P<cmd>[^`]+)`",
+    r"^\s*[-*]\s+\*\*(?P<name>[^*]+)\*\*\s*\(`?(?P<kind>[a-z0-9_]+)`?(?:\s*,\s*(?P<opt>optional|required))?\)\s*:\s*`(?P<cmd>[^`]+)`",
     re.MULTILINE,
 )
 

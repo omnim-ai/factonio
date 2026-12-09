@@ -490,7 +490,7 @@ class TestGateLoosening(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, base = self._repo(home, schema_version=2, setup_command=["make", "deps"])
-            _save(repo, hs.migrate_manifest_v2_to_v3(_load(repo)))
+            _save(repo, hs.migrate_manifest(_load(repo)))
             gate = detect_harness_gate_loosening(repo, base)
             self.assertEqual((gate["loosened"], gate["changed_setup_command"], gate["findings"]), (False, [], []))
             edited = _load(repo)
@@ -508,7 +508,7 @@ class TestGateLoosening(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo, base = self._repo(home, schema_version=2)
-            _save(repo, hs.migrate_manifest_v2_to_v3(_load(repo)))
+            _save(repo, hs.migrate_manifest(_load(repo)))
             self.assertEqual(_load(repo)["runtime"], {"runner": "host"})
             gate = detect_harness_gate_loosening(repo, base)
             self.assertEqual((gate["loosened"], gate["changed_runtime"], gate["findings"]), (False, [], []))
@@ -606,7 +606,7 @@ class TestCheckAndAudit(unittest.TestCase):
             repo = self._v3_repo(home, [{"cwd": ".", "argv": _py("open('dep', 'w')")}], watched_files=["dep"])
             res = check_harness(str(repo), run_hooks=True)
             self.assertTrue(res["ok"], res["errors"])
-            self.assertEqual((res["setup"]["status"], res["schema_version"]), ("pass", 3))
+            self.assertEqual((res["setup"]["status"], res["schema_version"]), ("pass", 4))
             self.assertEqual(res["watched_file_changes"], ["dep"])
             self.assertTrue(any(w.startswith("watched_files changed vs the base") for w in res["warnings"]))
             os.unlink(repo / "dep")
@@ -735,7 +735,7 @@ class TestCheckAndAudit(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            data = hs.migrate_manifest_v2_to_v3(as_v2_manifest(_load(repo)))
+            data = hs.migrate_manifest(as_v2_manifest(_load(repo)))
             out = home / "env.txt"
             data["hooks"] = [{"name": "env", "kind": "static_check", "optional": False,
                               "command": _py(f"import os; open({str(out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])")}]
@@ -767,7 +767,7 @@ class TestMigrateHarness(unittest.TestCase):
         data = _load(repo)
         _save(repo, as_v2_manifest(data, setup_command=["make", "deps"], setup_timeout=30))
         md = repo / ".factonio" / "verify.md"
-        text = md.read_text(encoding="utf-8").replace("schema_version 3)", "schema_version 2)")
+        text = md.read_text(encoding="utf-8").replace("schema_version 4)", "schema_version 2)")
         md.write_text(text + "\nHand-written note (schema_version 2) stays.\r\n", encoding="utf-8")
         _commit_all(repo, "v2 harness")
         approve_test_repo(repo)
@@ -783,7 +783,7 @@ class TestMigrateHarness(unittest.TestCase):
             before_json, md = _manifest_path(repo).read_bytes(), repo / ".factonio" / "verify.md"
             before_md = md.read_bytes()
             dry = migrate_harness(str(repo), dry_run=True)
-            self.assertEqual((dry["written"], dry["already_v3"], dry["verify_md_updated"]), (False, False, True))
+            self.assertEqual((dry["written"], dry["already_current"], dry["verify_md_updated"]), (False, False, True))
             self.assertEqual(dry["manifest"]["setup_steps"], [{"cwd": ".", "argv": ["make", "deps"]}])
             self.assertEqual(dry["manifest"]["runtime"], {"runner": "host"})
             self.assertEqual((_manifest_path(repo).read_bytes(), md.read_bytes()), (before_json, before_md))
@@ -791,16 +791,16 @@ class TestMigrateHarness(unittest.TestCase):
             self.assertTrue(res["written"] and res["converted_setup_command"])
             self.assertIn("hermes factonio harness approve", res["approval_reminder"])
             migrated = _load(repo)
-            self.assertEqual((migrated["schema_version"], "setup_command" in migrated), (3, False))
+            self.assertEqual((migrated["schema_version"], "setup_command" in migrated), (4, False))
             self.assertEqual((migrated["runtime"], migrated["setup_timeout"]), ({"runner": "host"}, 30))
-            self.assertEqual(md.read_bytes(), before_md.replace(b"json` (schema_version 2)", b"json` (schema_version 3)"))
+            self.assertEqual(md.read_bytes(), before_md.replace(b"json` (schema_version 2)", b"json` (schema_version 4)"))
             self.assertIn(b"Hand-written note (schema_version 2) stays.\r\n", md.read_bytes())
             self.assertFalse(detect_harness_gate_loosening(repo, base)["loosened"])
             rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "harness_migrate"]
             self.assertEqual((len(rows), rows[0]["workstream"], rows[0]["card_id"]), (1, "ws-mig", "t_1"))
             after = (_manifest_path(repo).read_bytes(), md.read_bytes())
             again = migrate_harness(str(repo))
-            self.assertEqual((again["already_v3"], again["written"]), (True, False))
+            self.assertEqual((again["already_current"], again["written"]), (True, False))
             self.assertEqual((_manifest_path(repo).read_bytes(), md.read_bytes()), after)
             blocked = check_harness(str(repo), run_hooks=True)
             self.assertTrue(any("not approved by the owner" in e for e in blocked["errors"]), blocked["errors"])
@@ -819,8 +819,8 @@ class TestMigrateHarness(unittest.TestCase):
             res = migrate_harness(str(repo))
             self.assertEqual((res["written"], res["verify_md_updated"]), (True, True))
             after = md.read_bytes()
-            self.assertEqual(after, crlf.replace(b"json` (schema_version 2)\r\n", b"json` (schema_version 3)\r\n", 1))
-            self.assertIn(b"json` (schema_version 3)\r\n", after)
+            self.assertEqual(after, crlf.replace(b"json` (schema_version 2)\r\n", b"json` (schema_version 4)\r\n", 1))
+            self.assertIn(b"json` (schema_version 4)\r\n", after)
             self.assertIn(b"Hand-written note (schema_version 2) stays.\r\n", after)
             self.assertEqual(after.count(b"\n"), after.count(b"\r\n"))
 
@@ -852,7 +852,7 @@ class TestMigrateHarness(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(out)
             self.assertEqual((payload["action"], payload["written"], payload["manifest"]["schema_version"]),
-                             ("migrate", False, 3))
+                             ("migrate", False, 4))
             self.assertEqual(payload["manifest"]["runtime"], {"runner": "host"})
             ctx = _FakeCtx()
             register_tools(ctx)
@@ -875,8 +875,8 @@ class TestMigrateHarness(unittest.TestCase):
             self.assertEqual(_load(repo)["schema_version"], 2)
             code, out, _ = harness_cli()("harness", "migrate", str(repo))
             self.assertEqual(code, 0)
-            self.assertIn("MIGRATED:", out)
-            self.assertEqual((_load(repo)["schema_version"], _load(repo)["runtime"]), (3, {"runner": "host"}))
+            self.assertIn("MIGRATED: svc harness schema_version 2 -> 4", out)
+            self.assertEqual((_load(repo)["schema_version"], _load(repo)["runtime"]), (4, {"runner": "host"}))
 
 
 FLAG_IS_NEW = _py("import pathlib, sys; sys.exit(0 if pathlib.Path('flag.txt').read_text() == 'new\\n' else 1)")
@@ -924,7 +924,7 @@ class TestProveRedSetup(unittest.TestCase):
             marker = home / "setup-ran"
             repo = _harnessed_repo(home)
             v2 = {k: v for k, v in _load(repo).items() if k != "schema_version"}
-            for version in (1, 4, "2", None):
+            for version in (1, 5, "2", None):
                 with self.subTest(version=version):
                     base = {**v2, "setup_command": _py(f"open({str(marker)!r}, 'w')")}
                     _save(repo, base if version is None else {**base, "schema_version": version})
@@ -1126,7 +1126,7 @@ def _runtime_repo(home: Path, marks: Path, runtime: dict[str, Any], *, setup: bo
     command, hook and read-only probe command each drop a marker in ``marks`` (outside the checkout)."""
     marks.mkdir()
     repo = _harnessed_repo(home)
-    data = hs.migrate_manifest_v2_to_v3(as_v2_manifest(_load(repo)))
+    data = hs.migrate_manifest(as_v2_manifest(_load(repo)))
     data["phases"]["doctor"] = [f"touch {shlex.quote(str(marks / 'doctor'))}"]
     data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
                       "command": _py(f"open({str(marks / 'hook')!r}, 'w')")}]
@@ -1861,7 +1861,7 @@ class TestReportSchema(unittest.TestCase):
                                   f"({hs.MIGRATE_HINT})"])
         self.assertEqual(hs.validate_manifest(_v2(hooks=[{"name": "plain", "kind": "custom", "command": "x"}])), [])
         with self.assertRaises(ValueError):
-            hs.migrate_manifest_v2_to_v3(_v2(hooks=[_report_hook()]))
+            hs.migrate_manifest(_v2(hooks=[_report_hook()]))
         for manifest in (None, {}, {"schema_version": 2}, {"schema_version": "3"}, {"schema_version": True}):
             with self.subTest(manifest=manifest):
                 self.assertEqual(len(hs.hook_report_version_errors(manifest, [_report_hook()])), 1)
@@ -1990,3 +1990,4 @@ class TestEmptySetupSteps(unittest.TestCase):
             self.assertFalse(any("setup_steps" in e or "Setup failed" in e for e in res["errors"]))
             self.assertEqual((res["setup"]["ran"], res["setup"]["status"]), (False, "skipped"))
             self.assertTrue(marker.exists())
+

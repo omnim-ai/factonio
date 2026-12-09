@@ -1,6 +1,6 @@
 # Configuration
 
-Scope: phase models, Repository registration and per-Repository settings, the `.factonio/` Harness (schema v3, Stack Packs, Env Runners, Report Parsers), the worker profile and local storage.
+Scope: phase models, Repository registration and per-Repository settings, the `.factonio/` Harness (schema v4, Stack Packs, Env Runners, Report Parsers), the worker profile and local storage.
 
 **[← README](../README.md)** · [Pipeline](pipeline.md) · [CLI, tools and API](cli-and-tools.md) · [Compatibility](compatibility.md)
 
@@ -73,7 +73,7 @@ You can also edit settings from chat via `factonio_update_repo`, or inline on `/
 - **`generated_rebuild_command`:** the operator rebuild command for linguist-generated files (e.g. `bun run build:desktop`), run without a shell during restack; set it with `--generated-rebuild-command CMD` and remove it with `--clear-generated-rebuild-command`.
 - **`gate_verify_on_ci`** (`auto` / `always` / `never`): the remote CI pre-gate before AI Verification (see [Pipeline](pipeline.md#the-four-phases)); `inherit` clears the override.
 
-## Harness (schema v3)
+## Harness (schema v4)
 
 Onboard the Repository's verification Harness by asking your Hermes chat session to onboard `owner/repo`: the bundled `factonio:onboard` skill (`skills/onboard/`) is Adopt-First. It inspects the Repository's own task runners (`Makefile`, `justfile`, `Taskfile.yml`), CI configs (`.github/workflows/`, `.gitlab-ci.yml`) and environment managers (`mise.toml`, `.devcontainer/`), confirms `setup_steps`, required and optional hooks, `watched_files`, `cache_env`, `regenerable_dirs` and the `runtime` runner with you via `clarify`, and writes a thin schema v3 `.factonio/harness.json` + `.factonio/verify.md` that wraps those existing commands verbatim. Stack Packs (`adapters/stacks/*.yaml`) supply fallback hooks only where the Repository has none. The `runtime` runner is `host` by default; opt in to `mise` (`config_file`, `tools`) or `devcontainer` (`config_path`, `workspace_folder`) only when the Repository already uses that environment, and Build and Behavior Check Cards then carry matching wrapper instructions. Nothing runs until you approve it.
 
@@ -84,7 +84,7 @@ hermes factonio harness check owner/repo --run-doctor --run-hooks --json
 
 Then ask your Hermes chat session to build a feature or fix an issue on `owner/repo` — Factonio's Orchestrator coordinates Define, optional Design, parallel Build, isolated Verify, and the Merge Gate automatically.
 
-A schema v3 `.factonio/harness.json` declares:
+A schema v4 `.factonio/harness.json` (`harness init` writes v4; a v3 manifest stays fully supported without `toolkit` / `gap_waivers` / the reserved kinds) declares:
 
 - **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`; see below).
 - **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`). Every setup step runs with `HUSKY=0` by default so a `prepare` script cannot rewrite the checkout's `core.hooksPath`; override it with an `env HUSKY=1 ...` argv prefix.
@@ -92,9 +92,13 @@ A schema v3 `.factonio/harness.json` declares:
 - **`watched_files`:** gate-defining configs whose edits deserve review (CI workflows, lint / type / coverage configs).
 - **`regenerable_dirs`:** build output to ignore (`dist`, `target`, `node_modules`).
 - **`dep_cache`** (opt-in; absent or `null` is disabled): `{"trees"?, "max_entries"? (1-64, default 6), "max_bytes"? (1 GiB-1 TiB logical, default 20 GiB)}`. Each tree `{"installer", "dir", "lockfiles", "probes"?}` names the one setup step whose argv starts with `installer` and the dependency `dir` (relative to that step's `cwd`, pruned by `regenerable_dirs`, never `.venv`/`venv`/`__pypackages__`/`.tox`/`.nox`/`_build`/`deps`/`.bundle`/`vendor/bundle`) it builds from the listed lockfiles. Omitting `trees` uses the matched Stack Packs' defaults (`npm ci`, frozen/immutable `yarn install`, frozen `bun install` -> `node_modules`, keyed also by `package.json` and `node --version` / `bun --version`; `composer install` -> `vendor`, keyed also by `composer.json` and `php -r 'echo PHP_VERSION;'`; never `pnpm`), and the owner approval covers that selection, so editing `stack` alone needs re-approval. A setup run keys each tree by the approval key, the steps up to it, the lockfile contents, each probe's first stdout line, the runner, the platform and the step environment (each `cache_env` entry by its template, not its resolved slot path); a hit copy-on-write clones the sealed snapshot (payload modes kept, plus owner write) from `{cache_dir}/deps/` into the checkout and skips that step, a clean miss runs it and seals the result. Only true copy-on-write clones are used (Linux `FICLONE`: e.g. btrfs, XFS with reflink; macOS APFS `clonefile`); anything unproven (no reflink, another filesystem, the `devcontainer` runtime, a throwaway cache root, a tracked or existing `dir`, a step that added, removed or changed any path outside `dir` (an empty directory included) or any git ref, index entry or git metadata, a snapshot embedding the checkout path) runs the step normally and records the fixed-key `dep_cache` setup receipt (`status`, `reason`, `trees`, `hydrated`, `sealed`). Enabling it, adding a tree, removing a lockfile or probe, or shortening an `installer` is gate loosening.
-- **Hooks** (`static_check` / `architecture` / `code_health` / `property_test` / `mutation` / `formal_spec` / `visual_diff` / `custom`), each `required` or optional, with an optional `report` (see Report Parsers).
+- **Hooks** (`static_check` / `architecture` / `code_health` / `property_test` / `mutation` / `formal_spec` / `visual_diff` / `o11y_check` / `flag_audit` / `custom`), each `required` or optional, with an optional `report` (see Report Parsers). `o11y_check` and `flag_audit` are reserved Phase 2 kinds: schema v4 only (a v3 manifest or a `verify.md`-only Harness fails with `hooks[<i>].kind '<kind>' requires a schema_version 4 harness.json`), run as ordinary command hooks and take no kind-specific keys.
+- **`toolkit`** (optional, v4 only; non-gating metadata): `{<stack pack id>: {"adopted"?: [...], "recommended"?: [...]}}` keyed by the Stack Pack ids the `stack` tokens select (e.g. `python`). Each entry needs at least one non-empty, strictly ascending list of tool ids matching `^[a-z0-9][a-z0-9_.-]{0,63}$`, and no tool may be both adopted and recommended for one stack.
+- **`gap_waivers`** (optional, v4 only): 1-64 `{"gap", "reason", "stack"?, "paths"?}` entries. `gap` is any hook kind but `custom`; `reason` is 1-500 printable characters without leading/trailing whitespace; `stack` is one of the manifest's Stack Pack ids; `paths` is 1-32 unique normalized Repository-relative globs outside `.git` and `.factonio`. No two entries share a (`gap`, `stack`) pair, and an all-stacks waiver (no `stack`) excludes stack-scoped waivers of the same `gap`. Nothing consumes waivers to skip a gate yet.
 
-`hermes factonio harness migrate <repo>` converts a schema v2 Harness to schema v3 (`--dry-run --json` prints the full migrated manifest without writing). `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands; Doctor, hooks, read-only probes and Mechanical Verification refuse to run until the live digest matches, so re-approve after any Harness edit.
+`harness init --force` keeps `toolkit` and `gap_waivers` verbatim, plus each prior `stack` token that selects a Stack Pack they reference but auto-detection no longer finds; it refuses (writing nothing, `--dry-run` included) when the regenerated manifest would not validate.
+
+`hermes factonio harness migrate <repo>` converts a schema v2 or v3 Harness to schema v4, keeping every key verbatim (`--dry-run --json` prints the full migrated manifest without writing, plus `from_schema_version`, `already_current` and an `approval_reminder` that is `null` when the approval digest is unchanged, as for v3 -> v4). `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands; Doctor, hooks, read-only probes and Mechanical Verification refuse to run until the live digest matches, so re-approve after any Harness edit.
 
 ### Stack Packs
 

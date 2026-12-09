@@ -2028,10 +2028,10 @@ class TestFormalSpecHookMetadata(unittest.TestCase):
                 "- **pixels** (`visual_diff`, required): `true` [baseline_paths: `snapshots/**`; frozen_baseline: `true`]", md
             )
             self.assertIn("(`static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, "
-                          "`visual_diff`, `custom`)", md)
+                          "`visual_diff`, `o11y_check`, `flag_audit`, `custom`)", md)
             self.assertEqual([m.group("cmd") for m in _HOOK_LINE_RE.finditer(md)], ["true", "true"])
             self.assertEqual(HOOK_KINDS, ("static_check", "architecture", "code_health", "property_test", "mutation",
-                                          "formal_spec", "visual_diff", "custom"))
+                                          "formal_spec", "visual_diff", "o11y_check", "flag_audit", "custom"))
 
             res = bootstrap_verify_harness(str(repo), force=True)
             self.assertTrue(res["preserved_hooks"])

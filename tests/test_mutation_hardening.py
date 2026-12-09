@@ -27,6 +27,7 @@ from tests.test_foundation_layer import TestReportAndFormalPorts as TestReportAn
 from tests.test_formal_backend_contracts import TestValidateFormalConfig as TestValidateFormalConfig
 from tests.test_report_parser_contracts import TestValidateReportConfig as TestValidateReportConfig
 from tests.test_report_parser_contracts import TestValidateReportParser as TestValidateReportParser
+from tests.test_harness_schema_v4_core import TestVocabularyV4 as TestVocabularyV4
 
 SHA = "a" * 40
 SHA2 = "b" * 40

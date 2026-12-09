@@ -39,6 +39,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 from ..config.config import PLUGIN_ID, get_repo, get_root_hermes_home_path, in_worker_context, list_repos
 from ..foundation.git_cli import GIT_LOCATION_ENV_VARS, clean_git_env, run_git_ro
 from ..foundation.registries import pack_dep_trees, token_stack_ids, validate_report_config
+from ..foundation.vocabulary import is_v3_plus_manifest
 from .markdown import effective_hooks_and_phases, split_sections
 
 APPROVAL_SCHEMA_VERSION = 1
@@ -97,11 +98,10 @@ def _read_only_probe_commands(feature_map: Any) -> list[Any]:
 
 
 def declares_v3_execution(manifest: Any) -> bool:
-    """Whether ``manifest`` is schema v3 or declares any `V3_COMMAND_SOURCES` field."""
+    """Whether ``manifest`` is schema v3+ (`is_v3_plus_manifest`) or declares any `V3_COMMAND_SOURCES` field."""
     if not isinstance(manifest, dict):
         return False
-    version = manifest.get("schema_version")
-    return (type(version) is int and version == 3) or any(key in manifest for key in V3_COMMAND_SOURCES)
+    return is_v3_plus_manifest(manifest) or any(key in manifest for key in V3_COMMAND_SOURCES)
 
 
 def dep_cache_identity(manifest: Any) -> Any:

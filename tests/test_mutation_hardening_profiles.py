@@ -911,10 +911,11 @@ class TestHarnessSchemaReportHardening(unittest.TestCase):
         hooks = [self._hook(), self._hook("r", report={}), "junk", {"report": None}]
         want = [f"L[1].report requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})",
                 f"L[3].report requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})"]
-        for manifest in (None, [3], {}, {"schema_version": 2}, {"schema_version": 3.0}, {"schema_version": 4}):
+        for manifest in (None, [3], {}, {"schema_version": 2}, {"schema_version": 3.0}, {"schema_version": 5}):
             with self.subTest(manifest=manifest):
                 self.assertEqual(hs.hook_report_version_errors(manifest, hooks, "L"), want)
         self.assertEqual(hs.hook_report_version_errors({"schema_version": 3}, hooks, "L"), [])
+        self.assertEqual(hs.hook_report_version_errors({"schema_version": 4}, hooks, "L"), [])
         self.assertEqual(hs.hook_report_version_errors(None, {"hooks": hooks}), [])
         self.assertTrue(hs.hook_report_version_errors(None, hooks)[0].startswith("hooks[1].report"))
         v2 = {"schema_version": 2, "runtime": {"runner": "host"}, "hooks": hooks}
@@ -971,7 +972,7 @@ def _v3(**kw: Any) -> dict[str, Any]:
 
 class TestSchemaVersions(unittest.TestCase):
     def test_constants(self) -> None:
-        self.assertEqual((hs.HARNESS_SCHEMA_VERSION, hs.SUPPORTED_HARNESS_SCHEMA_VERSIONS), (3, (2, 3)))
+        self.assertEqual((hs.HARNESS_SCHEMA_VERSION, hs.SUPPORTED_HARNESS_SCHEMA_VERSIONS), (4, (2, 3, 4)))
         self.assertEqual(hs.SUPPORTED_RUNTIME_RUNNERS, ("host", "mise", "devcontainer"))
         self.assertEqual(hs.V3_ONLY_MANIFEST_KEYS,
                          {"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs", "dep_cache"})
@@ -984,7 +985,7 @@ class TestSchemaVersions(unittest.TestCase):
                    watched_files=["Makefile", "ci/**"], cache_env={"UV_CACHE_DIR": "{cache_dir}/uv"},
                    regenerable_dirs=["build"], setup_timeout=30, pure_core_globs=["core/**"])
         self.assertEqual(hs.validate_manifest(full), [])
-        for bad in (1, 4, "3", 3.0, True, None):
+        for bad in (1, 5, "3", 3.0, True, None):
             self.assertTrue(hs.validate_manifest({**full, "schema_version": bad}), bad)
             self.assertEqual(hs.version_key_errors({**full, "schema_version": bad}), [])
 
@@ -1073,6 +1074,7 @@ class TestV3FieldValidation(unittest.TestCase):
         for bad in ([".factonio/harness.json"], [".git/config"]):
             self.assert_invalid("watched_files", bad, "must not name .git or .factonio")
         self.assertRaisesRegex(ValueError, "at most 256", hs.validate_watched_files, [f"f{i}" for i in range(257)])
+        self.assertEqual(len(hs.validate_watched_files([f"f{i}" for i in range(256)])), 256)
 
     def test_cache_env_and_regenerable_dirs_use_the_foundation_validators(self) -> None:
         self.assert_invalid("cache_env", {"PATH": "{cache_dir}"}, "blocked environment variable")
@@ -1092,27 +1094,27 @@ class TestPureHelpers(unittest.TestCase):
         self.assertRaises(ValueError, hs.normalize_setup_steps, {"setup_command": "uv sync"})
         self.assertRaises(ValueError, hs.normalize_setup_steps, {"setup_steps": None})
 
-    def test_migrate_manifest_v2_to_v3(self) -> None:
+    def test_migrate_manifest(self) -> None:
         hooks = [{"name": "h", "kind": "static_check", "command": "x", "optional": False}]
         probes = [{"name": "p", "command": "a", "negative_command": "b", "exit_code": 1}]
         v2 = _v2(hooks=hooks, sensitivity_probes=probes, setup_command=["uv", "sync"], setup_timeout=9, repo="r")
-        out = hs.migrate_manifest_v2_to_v3(v2)
+        out = hs.migrate_manifest(v2)
         self.assertEqual(list(out), ["schema_version", "phases", "feature_map", "hooks", "sensitivity_probes",
                                      "setup_steps", "setup_timeout", "repo", "runtime"])
         self.assertEqual(out["runtime"], {"runner": "host"})
-        self.assertEqual(out["schema_version"], 3)
+        self.assertEqual(out["schema_version"], 4)
         self.assertEqual(out["setup_steps"], [{"cwd": ".", "argv": ["uv", "sync"]}])
         self.assertEqual((out["hooks"], out["sensitivity_probes"]), (hooks, probes))
         self.assertEqual(hs.validate_manifest(out), [])
         out["hooks"][0]["command"] = "edited"
         out["setup_steps"][0]["argv"].append("x")
         self.assertEqual((v2["hooks"][0]["command"], v2["setup_command"]), ("x", ["uv", "sync"]))
-        self.assertEqual(hs.migrate_manifest_v2_to_v3(_v2()), _v3(runtime={"runner": "host"}))
-        self.assertEqual(hs.migrate_manifest_v2_to_v3(_v3(watched_files=["a"])), _v3(watched_files=["a"]))
+        self.assertEqual(hs.migrate_manifest(_v2()), _v3(runtime={"runner": "host"}, schema_version=4))
+        self.assertEqual(hs.migrate_manifest(_v3(watched_files=["a"])), _v3(watched_files=["a"], schema_version=4))
         with self.assertRaisesRegex(ValueError, "cannot migrate an invalid harness.json: harness.json schema_version"):
-            hs.migrate_manifest_v2_to_v3({**_v2(), "schema_version": 1})
+            hs.migrate_manifest({**_v2(), "schema_version": 1})
         with self.assertRaisesRegex(ValueError, r"does not allow top-level key\(s\) \['targets'\]"):
-            hs.migrate_manifest_v2_to_v3(_v2(targets=[]))
+            hs.migrate_manifest(_v2(targets=[]))
 
     def test_watched_file_matches(self) -> None:
         paths = ["Makefile", "ci/a.yml", "ci/b/c.yml", "src/x.py"]
@@ -1132,7 +1134,7 @@ class TestPureHelpers(unittest.TestCase):
         self.assertTrue(warnings[0].endswith("f19 (+2 more)"), warnings[0])
 
     def test_verify_md_schema_line(self) -> None:
-        self.assertIn("- Schema: `.factonio/harness.json` (schema_version 3)\n", hm.render_verify_md({}))
+        self.assertIn("- Schema: `.factonio/harness.json` (schema_version 4)\n", hm.render_verify_md({}))
         self.assertIn("(schema_version 2)\n", hm.render_verify_md({"schema_version": 2}))
         text = ("# Hand\n\nprose (schema_version 2) stays\n- Schema: `.factonio/harness.json` (schema_version 2)\n"
                 "- Schema: `.factonio/harness.json` (schema_version 2)\r\nmore\n")

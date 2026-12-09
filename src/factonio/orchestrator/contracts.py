@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import repro_dir_path
+from ..foundation.vocabulary import is_v3_plus_manifest
 from ..harness import HARNESS_DIR_NAME, validate_runtime
 from ..trail import contains_holdout_reference
 from .common import facade, shell_block
@@ -140,14 +141,12 @@ def runtime_wrapper_line(runner: str, opts: Mapping[str, str]) -> str:
 
 
 def contract_runtime_lines(manifest: Any, *, strict_barrier: bool = True) -> list[str]:
-    """Pure: wrapper instructions for a schema v3 manifest's non-`host` ``runtime``.
+    """Pure: wrapper instructions for a schema v3+ manifest's non-`host` ``runtime``.
 
     ``[]`` for `host`, v2, absent or invalid runtimes, and when any validated option fails the inline token
     check (`contract_token` when ``strict_barrier``, else `safe_inline_token`): partial instructions never render.
     """
-    if not isinstance(manifest, Mapping) or type(manifest.get("schema_version")) is not int:
-        return []
-    if manifest["schema_version"] != 3 or "runtime" not in manifest:
+    if not is_v3_plus_manifest(manifest) or "runtime" not in manifest:
         return []
     try:
         runtime = validate_runtime(manifest["runtime"])

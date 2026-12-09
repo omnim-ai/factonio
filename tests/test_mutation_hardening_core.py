@@ -27,6 +27,7 @@ from factonio.harness import markdown as hm
 from factonio.harness import schema as hs
 from factonio.summaries import core as sc
 from factonio.trail import render as tr
+from tests.test_harness_schema_v4_core import TestSchemaV4 as TestSchemaV4
 
 
 FV_CFG: dict[str, Any] = {
@@ -2294,11 +2295,12 @@ class TestHarnessSchemaFeatureMapHardening(_HsBase):
         self.assertEqual(hs.schema_deprecation_error([1], inv), dep)
 
     def test_schema_version_errors(self) -> None:
-        self.assertEqual((hs.schema_version_errors(2), hs.schema_version_errors(3)), ([], []))
+        self.assertEqual((hs.schema_version_errors(2), hs.schema_version_errors(3), hs.schema_version_errors(4)),
+                         ([], [], []))
         self.assertEqual(hs.schema_version_errors(1), [
-            f"harness.json schema_version 1 is deprecated (schema_version must be 2 or 3): {hs.SCHEMA_MIGRATION_HINT}"])
-        for bad in (True, 4, "2", 2.0, None, 1.0, 0):
-            self.assertEqual(hs.schema_version_errors(bad), [f"harness.json schema_version must be 2 or 3; got {bad!r}"])
+            f"harness.json schema_version 1 is deprecated (schema_version must be 2, 3 or 4): {hs.SCHEMA_MIGRATION_HINT}"])
+        for bad in (True, 5, "2", 2.0, None, 1.0, 0):
+            self.assertEqual(hs.schema_version_errors(bad), [f"harness.json schema_version must be 2, 3 or 4; got {bad!r}"])
 
 
 class TestHarnessSchemaManifestHardening(_HsBase):
@@ -2316,7 +2318,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
 
     def test_manifest_shape_errors(self) -> None:
         self.assertEqual(hs.validate_manifest({}), [
-            "harness.json schema_version must be 2 or 3; got None",
+            "harness.json schema_version must be 2, 3 or 4; got None",
             "harness.json `phases` must be an object with launch/doctor/drive/evidence/cleanup",
             "harness.json `feature_map` must be a list; got NoneType",
         ])
@@ -2336,7 +2338,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
         bad = self.manifest(schema_version=1, base_commit=5, stack="py", hooks=[5], sensitivity_probes=5,
                             discovered_surfaces=[])
         self.assertEqual(hs.validate_manifest(bad), [
-            f"harness.json schema_version 1 is deprecated (schema_version must be 2 or 3): {hs.SCHEMA_MIGRATION_HINT}",
+            f"harness.json schema_version 1 is deprecated (schema_version must be 2, 3 or 4): {hs.SCHEMA_MIGRATION_HINT}",
             "harness.json `discovered_surfaces` must be an object",
             "harness.json `base_commit` must be a full commit SHA or null: base_commit must be a full 40- or 64-character hex commit SHA; got 5",
             "harness.json `stack` must be a list of strings",
@@ -2396,7 +2398,7 @@ if __name__ == "__main__":
 
 _KINDS = (
     "`static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, "
-    "`visual_diff`, `custom`"
+    "`visual_diff`, `o11y_check`, `flag_audit`, `custom`"
 )
 _HOOKS_INTRO = (
     f"Repo-defined checks ({_KINDS}). Required hook failures reject; optional ones are "

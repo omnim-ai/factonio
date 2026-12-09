@@ -76,6 +76,7 @@ from .schema import (
     cache_env_subpaths,
     glob_matches,
     hook_report_version_errors,
+    is_v3_plus_manifest as is_v3_plus_manifest,
     is_str_list,
     normalize_setup_receipt,
     normalize_setup_steps,
@@ -858,7 +859,7 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
     """Dashboard-safe `.factonio/` summary from direct file reads only.
 
     Runs no subprocess, git command, Doctor check or hook. A missing or non-directory path reads as
-    absent; malformed `harness.json` (invalid JSON, non-object, a schema_version other than 2 or 3, non-list
+    absent; malformed `harness.json` (invalid JSON, non-object, a schema_version other than 2, 3 or 4, non-list
     or non-object hooks, an invalid ``setup_command`` / ``setup_timeout`` or schema-v3 field, a v3-only key on v2)
     or a deprecated/unknown hook kind sets ``has_manifest_error`` instead of raising. No setup ever runs here.
     """
@@ -944,14 +945,14 @@ CONTAINER_RUNNER = "devcontainer"
 
 
 def active_runtime(manifest: Any) -> Any:
-    """The raw ``runtime`` a schema-v3 ``manifest`` declares (its owner-approval identity), else ``None``."""
-    return manifest.get("runtime") if is_v3_manifest(manifest) else None
+    """The raw ``runtime`` a schema-v3+ ``manifest`` declares (its owner-approval identity), else ``None``."""
+    return manifest.get("runtime") if is_v3_plus_manifest(manifest) else None
 
 
 def resolve_runtime_config(manifest: Any) -> EnvRunnerConfig:
     """The validated `EnvRunnerConfig` ``manifest`` runs under: ``host`` for a non-v3 manifest or an omitted
     ``runtime``, else `registries.validate_runtime_config` of the declared one (``ValueError`` when invalid)."""
-    if not is_v3_manifest(manifest) or "runtime" not in manifest:
+    if not is_v3_plus_manifest(manifest) or "runtime" not in manifest:
         return validate_runtime_config(HOST_RUNTIME)
     return validate_runtime_config(manifest["runtime"])
 
@@ -1230,32 +1231,28 @@ def hook_cache_env(env: dict[str, str], cache_dir: str) -> dict[str, str]:
     return {"PYTHONDONTWRITEBYTECODE": "1", **redirected, **env}
 
 
-def is_v3_manifest(manifest: Any) -> bool:
-    return isinstance(manifest, dict) and type(manifest.get("schema_version")) is int and manifest["schema_version"] == 3
-
-
 def effective_stack_metadata(manifest: Any) -> dict[str, Any]:
-    """``{cache_env, slotted_cache_env, regenerable_dirs}`` of a schema-v3 manifest: the defaults of the Stack Packs
+    """``{cache_env, slotted_cache_env, regenerable_dirs}`` of a schema-v3+ manifest: the defaults of the Stack Packs
     its ``stack`` tokens match, overridden / extended by its own declarations (`merge_stack_pack_metadata`); empty for
     any other manifest (v2 keeps its exact pre-v3 environment). ``ValueError`` on an invalid declaration (fail
     closed)."""
-    if not is_v3_manifest(manifest):
+    if not is_v3_plus_manifest(manifest):
         return {"cache_env": {}, "slotted_cache_env": [], "regenerable_dirs": []}
     return merge_stack_pack_metadata(detect_stack_profiles(str_list(manifest.get("stack")), set()), manifest)
 
 
 def effective_pack_dep_trees(manifest: Any) -> list[dict[str, Any]]:
-    """The default ``dep_cache`` trees of the Stack Packs a schema-v3 manifest's ``stack`` tokens match (`[]` for any
+    """The default ``dep_cache`` trees of the Stack Packs a schema-v3+ manifest's ``stack`` tokens match (`[]` for any
     other manifest)."""
-    if not is_v3_manifest(manifest):
+    if not is_v3_plus_manifest(manifest):
         return []
     return pack_dep_trees(detect_stack_profiles(str_list(manifest.get("stack")), set()))
 
 
 def effective_cache_env_opt_outs(manifest: Any) -> frozenset[str]:
-    """The ``cache_env`` names a schema-v3 manifest sets to ``null`` (`manifest_cache_env_opt_outs`); empty for any
+    """The ``cache_env`` names a schema-v3+ manifest sets to ``null`` (`manifest_cache_env_opt_outs`); empty for any
     other manifest (v2 keeps its exact pre-v3 environment)."""
-    return manifest_cache_env_opt_outs(manifest) if is_v3_manifest(manifest) else frozenset()
+    return manifest_cache_env_opt_outs(manifest) if is_v3_plus_manifest(manifest) else frozenset()
 
 
 def snapshot_cache_env(manifest: Any) -> dict[str, Any]:
@@ -1536,7 +1533,7 @@ def execution_approval_kwargs(manifest: Any, steps: Sequence[Mapping[str, Any]])
     """The `require_harness_approved` keywords covering setup and its environment: a v2 ``setup_command`` argv, or
     for schema v3 the ``setup_steps`` plus the ``cache_env`` / ``runtime`` every setup step and hook runs under and
     the `dep_cache_identity` that decides which steps are served from a snapshot."""
-    if not is_v3_manifest(manifest):
+    if not is_v3_plus_manifest(manifest):
         return {"setup_command": steps[0]["argv"]} if steps else {}
     return {"setup_steps": [dict(s) for s in steps] or None, "cache_env": manifest.get("cache_env"),
             "runtime": active_runtime(manifest), "dep_cache": dep_cache_identity(manifest)}
@@ -1665,7 +1662,7 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
     started = time.monotonic()
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
-    dep_store = is_v3_manifest(manifest) and manifest.get("dep_cache") is not None
+    dep_store = is_v3_plus_manifest(manifest) and manifest.get("dep_cache") is not None
     with cache_root_scope(Path(root), cache_env, *approval, slotted=slotted, dep_store=dep_store) as (
             cache_root, warnings), \
             tempfile.TemporaryDirectory(prefix="factonio-setup-caches-", ignore_cleanup_errors=True) as scratch:
@@ -1738,7 +1735,7 @@ def dep_cache_request(root: Path, steps: Sequence[Mapping[str, Any]], manifest: 
     cache_root, cache_templates = cache
     persistent = cache_root_path(get_root_hermes_home_path(), approval_key)
     store = persistent / "deps" if cache_root is None or Path(cache_root) == persistent else None
-    on = is_v3_manifest(manifest) and manifest.get("dep_cache") is not None
+    on = is_v3_plus_manifest(manifest) and manifest.get("dep_cache") is not None
     try:
         regenerable = list(effective_stack_metadata(manifest)["regenerable_dirs"]) if on else []
     except ValueError:  # an invalid manifest never reaches setup; nothing is cached either way

@@ -829,14 +829,14 @@ class TestMacOSClonefile(unittest.TestCase):
 
 class TestReceiptSurfaces(unittest.TestCase):
     def test_migrate_leaves_dep_cache_absent_and_null_validates_as_disabled(self) -> None:
-        from factonio.harness import migrate_manifest_v2_to_v3
+        from factonio.harness import migrate_manifest
         from factonio.harness.schema import validate_manifest
         from tests._harness_fixtures import as_v2_manifest
 
         with isolated_hermes_home() as home:
             dep = DepRepo(home)
             v3 = {k: x for k, x in dep.manifest.items() if k != "dep_cache"}
-            self.assertNotIn("dep_cache", migrate_manifest_v2_to_v3(as_v2_manifest(v3, setup_command=["make"])))
+            self.assertNotIn("dep_cache", migrate_manifest(as_v2_manifest(v3, setup_command=["make"])))
             self.assertEqual(validate_manifest({**v3, "dep_cache": None}), [])
             self.assertEqual(validate_manifest(dep.manifest), [])
             self.assertTrue(validate_manifest({**v3, "dep_cache": {"trees": [{"installer": ["x"], "dir": ".venv",

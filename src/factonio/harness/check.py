@@ -29,7 +29,7 @@ from .runtime import (
     get_root_hermes_home_path,
     invariant_files,
     is_git_repo_path,
-    is_v3_manifest,
+    is_v3_plus_manifest,
     resolve_repo,
     run_harness_hooks,
     run_setup_steps,
@@ -152,7 +152,7 @@ def check_setup_plan(info: dict[str, Any], run_setup: bool) -> list[dict[str, An
     """The schema-v3 ``setup_steps`` `check_harness` runs before Doctor, hooks and read-only probes (``[]`` without
     ``run_setup``, e.g. when Mechanical Verification already ran them; a v2 ``setup_command`` runs only there)."""
     manifest = info["manifest"]
-    return normalize_setup_steps(manifest) if run_setup and is_v3_manifest(manifest) else []
+    return normalize_setup_steps(manifest) if run_setup and is_v3_plus_manifest(manifest) else []
 
 
 SETUP_SNAPSHOT_ERROR = (f"could not snapshot the checkout (git metadata, tracked files or {HARNESS_DIR_NAME}/) "
