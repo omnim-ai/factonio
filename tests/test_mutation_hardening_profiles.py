@@ -1394,8 +1394,14 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
         self.assertEqual([e["paths"] for e in vet["typecheckers"]], [["go.work"]])
 
 
-class TestStorageAdvisoryHardening(unittest.TestCase):
-    """`storage_advisories` / `memory_backed_mount` boundaries (behavior lives in `test_storage_diagnostics.py`)."""
+_WARM: dict[str, Any] = {"setup_steps_count": 2, "dep_cache_plan": "disabled", "dep_cache_default_plan": 1,
+                         "uv_steps": 1, "uv_steps_unpinned": 1, "go_module": True, "cargo_manifest": True,
+                         "cargo_wrapper": False, "cow_clone": "supported"}
+
+
+class TestHarnessProfilesAdvisoryHardening(unittest.TestCase):
+    """`storage_advisories` / `memory_backed_mount` boundaries (behavior lives in `test_storage_diagnostics.py`). Named
+    to sort before the slow CI-parser class, so `mutation-core`'s fail-fast runs kill these mutants early."""
 
     def test_each_fact_flips_exactly_its_own_code(self) -> None:
         self.assertEqual(hp.storage_advisories({}), [])
@@ -1432,10 +1438,90 @@ class TestStorageAdvisoryHardening(unittest.TestCase):
     def test_codes_keep_their_canonical_order_and_static_is_a_filter(self) -> None:
         every = {"checkout_fs_matches_cache": False, "work_root_fs_matches_cache": False, "cow_clone": "unsupported",
                  "js_lockfile_packages": 2000, "npm_install": True, "playwright": True}
-        self.assertEqual(hp.storage_advisories(every), list(hp.STORAGE_ADVISORY_CODES))
+        self.assertEqual(hp.storage_advisories(every), list(hp.STORAGE_ADVISORY_CODES[:5]))
         self.assertEqual(hp.static_storage_advisories(every),
                          ["large_npm_repo_consider_pnpm_or_bun", "playwright_browsers_cache_opt_in"])
         self.assertEqual(hp.static_storage_advisories({"checkout_fs_matches_cache": False}), [])
+        self.assertEqual(hp.STORAGE_ADVISORY_CODES[5:], (
+            "setup_without_cache_env", "dep_cache_opt_in", "dep_cache_unmatched", "uv_cache_opt_in",
+            "uv_link_mode_clone", "go_cache_opt_in", "cargo_target_dir_opt_in", "sccache_not_wired"))
+        self.assertEqual(set(hp.STORAGE_ADVISORY_TEXT), set(hp.STORAGE_ADVISORY_CODES))
+        self.assertTrue(all(t and "\n" not in t for t in hp.STORAGE_ADVISORY_TEXT.values()))
+        warm = {**every, **_WARM, "cow_clone": "supported", "effective_cache_env_keys": []}
+        expected = [c for c in hp.STORAGE_ADVISORY_CODES
+                    if c not in ("cow_unavailable", "dep_cache_unmatched", "sccache_not_wired")]
+        self.assertEqual(hp.storage_advisories(warm), expected)
+        self.assertEqual(hp.static_storage_advisories(warm), hp.static_storage_advisories(every))
+        wired = {**_WARM, "effective_cache_env_keys": ["SCCACHE_DIR"], "dep_cache_plan": "unmatched"}
+        self.assertEqual(hp.storage_advisories(wired), [
+            "dep_cache_unmatched", "uv_cache_opt_in", "uv_link_mode_clone", "go_cache_opt_in",
+            "cargo_target_dir_opt_in", "sccache_not_wired"])
+
+    def test_each_warm_cache_trigger_and_its_negatives(self) -> None:
+        def adv(**kw: Any) -> list[str]:
+            return hp.storage_advisories(kw)
+
+        full = ["CARGO_TARGET_DIR", "GOCACHE", "GOMODCACHE", "SCCACHE_DIR", "UV_CACHE_DIR"]
+        self.assertEqual(adv(setup_steps_count=1, effective_cache_env_keys=[]), ["setup_without_cache_env"])
+        self.assertEqual(adv(setup_steps_count=0, effective_cache_env_keys=[]), [])
+        self.assertEqual(adv(setup_steps_count=1, effective_cache_env_keys=["X"]), [])
+        self.assertEqual(adv(setup_steps_count=1, effective_cache_env_keys=None), [])
+        self.assertEqual(adv(setup_steps_count=1), [])
+        self.assertEqual(adv(setup_steps_count=True, effective_cache_env_keys=[]), [])
+        self.assertEqual(adv(setup_steps_count=1, effective_cache_env_keys=[1]), [])
+        self.assertEqual(adv(setup_steps_count=1, effective_cache_env_keys=("A",)), [])
+        for cow, codes in (("supported", ["dep_cache_opt_in"]), ("unknown", ["dep_cache_opt_in"]),
+                           ("unsupported", ["cow_unavailable"]), ("cross_device", ["cow_unavailable"]), (None, [])):
+            self.assertEqual(adv(dep_cache_plan="disabled", dep_cache_default_plan=1, cow_clone=cow), codes, cow)
+        self.assertEqual(adv(dep_cache_plan="disabled", dep_cache_default_plan=0, cow_clone="supported"), [])
+        self.assertEqual(adv(dep_cache_plan="disabled", dep_cache_default_plan=True, cow_clone="supported"), [])
+        self.assertEqual(adv(dep_cache_plan="planned", dep_cache_default_plan=1, cow_clone="unknown"), [])
+        self.assertEqual(adv(dep_cache_plan="unmatched"), ["dep_cache_unmatched"])
+        self.assertEqual(adv(dep_cache_plan=None, dep_cache_default_plan=1, cow_clone="unknown"), [])
+        self.assertEqual(adv(uv_steps=1, effective_cache_env_keys=["A"]), ["uv_cache_opt_in"])
+        self.assertEqual(adv(uv_steps=1, effective_cache_env_keys=["UV_CACHE_DIR"]), [])
+        self.assertEqual(adv(uv_steps=0, effective_cache_env_keys=["A"]), [])
+        self.assertEqual(adv(uv_steps=1), [])
+        self.assertEqual(adv(uv_steps_unpinned=1, cow_clone="supported"), ["uv_link_mode_clone"])
+        self.assertEqual(adv(uv_steps_unpinned=0, cow_clone="supported"), [])
+        self.assertEqual(adv(uv_steps_unpinned=1, cow_clone="unknown"), [])
+        for keys, codes in ((["GOCACHE"], ["go_cache_opt_in"]), (["GOMODCACHE"], ["go_cache_opt_in"]),
+                            (["GOCACHE", "GOMODCACHE"], []), (None, [])):
+            self.assertEqual(adv(go_module=True, effective_cache_env_keys=keys), codes, keys)
+        self.assertEqual(adv(go_module=1, effective_cache_env_keys=[]), [])
+        self.assertEqual(adv(cargo_manifest=True, effective_cache_env_keys=["A"]), ["cargo_target_dir_opt_in"])
+        self.assertEqual(adv(cargo_manifest=True, effective_cache_env_keys=None), [])
+        self.assertEqual(adv(cargo_manifest=1, effective_cache_env_keys=["A"]), [])
+        for wrapper, codes in ((False, ["sccache_not_wired"]), (True, []), (None, []), (0, [])):
+            self.assertEqual(adv(cargo_manifest=True, effective_cache_env_keys=full, cargo_wrapper=wrapper), codes)
+        self.assertEqual(adv(cargo_manifest=False, effective_cache_env_keys=full, cargo_wrapper=False), [])
+        self.assertEqual(adv(cargo_manifest=True, effective_cache_env_keys=full[:3], cargo_wrapper=False), [])
+
+    def test_warm_cache_fact_helpers(self) -> None:
+        steps = [{"cwd": ".", "argv": ["uv", "sync", "--frozen"]},
+                 {"cwd": ".", "argv": ["uv", "pip", "install", "-r", "r.txt", "--link-mode=clone"]},
+                 {"cwd": ".", "argv": ["uv", "sync", "--link-mode", "copy"]}, {"cwd": ".", "argv": ["uv", "run", "x"]},
+                 {"cwd": ".", "argv": ["uv"]}, {"cwd": ".", "argv": ["pip", "sync"]}, {"argv": "uv sync"}, "uv"]
+        self.assertEqual(hp.uv_install_steps(steps), (3, 1))
+        self.assertEqual(hp.uv_install_steps([{"argv": ["uv", "sync", "--link-modes"]}]), (1, 1))
+        self.assertEqual(hp.uv_install_steps([]), (0, 0))
+        self.assertTrue(hp.sets_rustc_wrapper(["cargo build", "env RUSTC_WRAPPER=sccache cargo test"]))
+        self.assertTrue(hp.sets_rustc_wrapper(["RUSTC_WORKSPACE_WRAPPER=sccache cargo test"]))
+        self.assertFalse(hp.sets_rustc_wrapper(["cargo build", "echo RUSTC_WRAPPER", "sccache cargo"]))
+        self.assertFalse(hp.sets_rustc_wrapper([]))
+        for config, wired in (({"build": {"rustc-wrapper": "sccache"}}, True),
+                              ({"build": {"rustc-workspace-wrapper": "sccache"}}, True),
+                              ({"build": {"rustc-wrapper": ""}}, False), ({"build": {"rustc-wrapper": 1}}, False),
+                              ({"build": {"jobs": 4}}, False), ({"build": "x"}, False),
+                              ({"env": {"RUSTC_WRAPPER": "sccache"}}, False), (None, False), ([], False)):
+            self.assertIs(hp.cargo_config_sets_wrapper(config), wired, config)
+        self.assertEqual(hp.cargo_target_dir_mode({"CARGO_TARGET_DIR": "x"}, ["CARGO_TARGET_DIR"]), "slotted")
+        self.assertEqual(hp.cargo_target_dir_mode({"CARGO_TARGET_DIR": "x"}, []), "shared")
+        self.assertEqual(hp.cargo_target_dir_mode({"SCCACHE_DIR": "x"}, ["SCCACHE_DIR"]), "unset")
+        self.assertEqual(hp.dep_cache_plan_state(False, [object()]), "disabled")
+        self.assertEqual(hp.dep_cache_plan_state(True, [object()]), "planned")
+        self.assertEqual(hp.dep_cache_plan_state(True, []), "unmatched")
+        self.assertEqual(hp.dep_cache_plan_state(True, object()), "unmatched")
 
     def test_npm_playwright_and_lockfile_detectors(self) -> None:
         self.assertTrue(hp.runs_npm_install(["npm ci"]))

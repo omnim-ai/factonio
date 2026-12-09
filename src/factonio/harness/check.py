@@ -22,6 +22,7 @@ from .runtime import (
     cache_root_path,
     cache_root_scope,
     discover_harness,
+    effective_pack_dep_trees,
     effective_stack_metadata,
     execution_approval_kwargs,
     facade,
@@ -277,6 +278,7 @@ def check_harness(
     errors.extend(formal["errors"])
     warnings.extend(formal["warnings"])
 
+    schema_invalid = bool(manifest_errors)
     skipped = execution_blocker(manifest_errors, gate)
     if skipped and (run_doctor or run_hooks or run_read_only_probes):
         warnings.append(f"Skipped Doctor commands, hooks and read-only probes: {skipped}")
@@ -335,19 +337,27 @@ def check_harness(
         "setup": normalize_setup_receipt(ran["setup"]),
         "formal_invariants": formal,
         "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
-        "storage": check_storage(root, info["manifest"], approval_key or resolve_approval_key(repo_spec)),
+        "storage": check_storage(root, info["manifest"], approval_key or resolve_approval_key(repo_spec),
+                                 schema_invalid),
     }
 
 
-def check_storage(root: Path, manifest: Any, approval_key: str) -> dict[str, Any]:
-    """The advisory `storage.storage_diagnostics` of ``approval_key``'s ``{cache_dir}`` and the manifest's effective
-    ``cache_env`` (none when invalid): never feeds ``ok``, ``errors`` or ``warnings``."""
+def check_storage(root: Path, manifest: Any, approval_key: str, schema_invalid: bool) -> dict[str, Any]:
+    """The advisory `storage.storage_diagnostics` of ``approval_key``'s ``{cache_dir}``, the manifest's effective
+    ``cache_env`` (empty when invalid) and its effective Stack Pack metadata and default ``dep_cache`` trees (``None``
+    when ``schema_invalid`` or invalid): never feeds ``ok``, ``errors`` or ``warnings``."""
     try:
-        cache_env = effective_stack_metadata(manifest)["cache_env"]
+        effective: Optional[dict[str, Any]] = effective_stack_metadata(manifest)
     except ValueError:
-        cache_env = {}
+        effective = None
+    cache_env = effective["cache_env"] if effective is not None else {}
+    try:
+        warm = None if schema_invalid or effective is None else {**effective,
+                                                                 "pack_trees": effective_pack_dep_trees(manifest)}
+    except ValueError:
+        warm = None
     cache_dir = cache_root_path(get_root_hermes_home_path(), approval_key)
-    return facade().storage_diagnostics(root, manifest, cache_dir, cache_env)
+    return facade().storage_diagnostics(root, manifest, cache_dir, cache_env, warm)
 
 
 POST_EXECUTION_FORMAL_ERROR = "formal_spec post-execution re-check failed: repository files became unreadable"

@@ -16,27 +16,47 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Mapping, Optional
 
+from ..foundation.validators import validate_dep_cache
+from ..foundation.vocabulary import is_v3_plus_manifest
+from .dep_policy import effective_trees
 from .dep_snapshot import probe_cow
 from .profiles import (
     PLAYWRIGHT_CACHE_ENV,
+    cargo_config_sets_wrapper,
+    cargo_target_dir_mode,
+    dep_cache_plan_state,
     lockfile_package_count,
     memory_backed_mount,
     runs_npm_install,
+    sets_rustc_wrapper,
     storage_advisories,
     uses_playwright,
+    uv_install_steps,
 )
 from .schema import normalize_setup_steps
 from .work_root import owned_dir_device, work_root_device, work_root_path
 
+try:
+    import tomllib
+    _toml_loads: Optional[Callable[[str], Any]] = tomllib.loads
+except ModuleNotFoundError:  # Python < 3.11: a Cargo config is unknown
+    _toml_loads = None
+
 LOCKFILE_CAP_BYTES = 32 * 1024 * 1024
 PACKAGE_JSON_CAP_BYTES = 1024 * 1024
+CARGO_CONFIG_CAP_BYTES = 1024 * 1024
+CARGO_CONFIG_NAMES: tuple[str, ...] = ("config.toml", "config")
 _READ_CHUNK = 1 << 20
 MOUNTINFO = Path("/proc/self/mountinfo")
 TEMP_DIRS: tuple[str, ...] = ("/tmp", "/var/tmp", "/usr/tmp")
 STORAGE_FACT_KEYS: tuple[str, ...] = ("checkout_fs_matches_cache", "work_root_fs_matches_cache",
-                                      "temp_is_memory_backed", "cow_clone", "js_lockfile_packages")
+                                      "temp_is_memory_backed", "cow_clone", "js_lockfile_packages",
+                                      "dep_cache_plan", "cargo_target_dir")
+WARM_CACHE_FACT_KEYS: tuple[str, ...] = (
+    "setup_steps_count", "effective_cache_env_keys", "dep_cache_plan", "dep_cache_default_plan", "uv_steps",
+    "uv_steps_unpinned", "go_module", "cargo_manifest", "cargo_wrapper", "cargo_target_dir")
 
 
 def read_capped_nofollow(path: Path, cap: int) -> tuple[Optional[bytes], bool]:
@@ -140,12 +160,117 @@ def checkout_device(root: Path) -> Optional[int]:
         return None
 
 
-def storage_diagnostics(root: Path, manifest: Any, cache_dir: Path, cache_env: Any) -> dict[str, Any]:
+def _regular_file(path: Path) -> bool:
+    """Whether ``path`` itself (``lstat``: never a symlink) is a regular file."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _toml_or_none(raw: Optional[bytes]) -> Any:
+    if raw is None or _toml_loads is None:
+        return None
+    try:
+        return _toml_loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):  # UnicodeDecodeError and TOMLDecodeError are ValueErrors
+        return None
+
+
+def cargo_config_wrapper(root: Path) -> Optional[bool]:
+    """Whether the checkout's ``.cargo/config.toml`` or legacy ``.cargo/config`` sets a rustc wrapper
+    (`cargo_config_sets_wrapper`): ``False`` when neither exists, ``None`` (unknown) when ``.cargo`` is no real
+    directory, or an existing config is unreadable, not a regular file, above `CARGO_CONFIG_CAP_BYTES` or malformed
+    TOML and none sets one."""
+    cargo = root / ".cargo"
+    try:
+        if not stat.S_ISDIR(os.lstat(cargo).st_mode):
+            return None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    unknown = False
+    for name in CARGO_CONFIG_NAMES:
+        try:
+            os.lstat(cargo / name)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            unknown = True
+            continue
+        config = _toml_or_none(read_capped_nofollow(cargo / name, CARGO_CONFIG_CAP_BYTES)[0])
+        if config is None:
+            unknown = True
+        elif cargo_config_sets_wrapper(config):
+            return True
+    return None if unknown else False
+
+
+def _command_text(command: Any) -> str:
+    if isinstance(command, list):
+        return " ".join(c for c in command if isinstance(c, str))
+    return command if isinstance(command, str) else ""
+
+
+def manifest_commands(manifest: Mapping[str, Any], steps: list[dict[str, Any]]) -> list[str]:
+    """Every command a manifest runs: the setup ``steps`` argvs, its ``hooks`` commands and its ``phases`` commands
+    (each joined by spaces)."""
+    hooks = manifest.get("hooks")
+    phases = manifest.get("phases")
+    return [
+        *(" ".join(step["argv"]) for step in steps),
+        *(_command_text(h.get("command")) for h in (hooks if isinstance(hooks, list) else []) if isinstance(h, dict)),
+        *(_command_text(c) for cmds in (phases.values() if isinstance(phases, dict) else []) if isinstance(cmds, list)
+          for c in cmds),
+    ]
+
+
+def warm_cache_facts(root: Path, manifest: Any, effective: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """The `WARM_CACHE_FACT_KEYS` of `profiles.storage_advisories`, all ``None`` when ``manifest`` is invalid (no
+    ``effective`` metadata, invalid ``setup_steps`` or ``dep_cache``): the setup step count, the sorted effective
+    ``cache_env`` names, the ``dep_cache`` plan state and the Stack Packs' default-tree plan size, the ``uv`` steps
+    (and those without ``--link-mode``), regular root ``go.mod`` / ``Cargo.toml`` files and, with a ``Cargo.toml``,
+    whether a rustc wrapper is configured and how ``CARGO_TARGET_DIR`` is declared. Carries no path, file content
+    or command text."""
+    unknown: dict[str, Any] = dict.fromkeys(WARM_CACHE_FACT_KEYS)
+    if effective is None or not isinstance(manifest, dict):
+        return unknown
+    try:
+        steps = normalize_setup_steps(manifest)
+        config = validate_dep_cache(manifest.get("dep_cache")) if is_v3_plus_manifest(manifest) else None
+    except ValueError:
+        return unknown
+    pack_trees, regenerable = effective["pack_trees"], effective["regenerable_dirs"]
+    default_plan = effective_trees({}, pack_trees, steps, regenerable)
+    uv_steps, uv_unpinned = uv_install_steps(steps)
+    cargo = _regular_file(root / "Cargo.toml")
+    wrapper = (sets_rustc_wrapper(manifest_commands(manifest, steps)) or cargo_config_wrapper(root)) if cargo else None
+    return {
+        "setup_steps_count": len(steps),
+        "effective_cache_env_keys": sorted(effective["cache_env"]),
+        "dep_cache_plan": dep_cache_plan_state(
+            config is not None, effective_trees(config, pack_trees, steps, regenerable) if config else []),
+        "dep_cache_default_plan": len(default_plan) if isinstance(default_plan, list) else 0,
+        "uv_steps": uv_steps,
+        "uv_steps_unpinned": uv_unpinned,
+        "go_module": _regular_file(root / "go.mod"),
+        "cargo_manifest": cargo,
+        "cargo_wrapper": wrapper,
+        "cargo_target_dir": cargo_target_dir_mode(effective["cache_env"], effective["slotted_cache_env"])
+        if cargo else None,
+    }
+
+
+def storage_diagnostics(root: Path, manifest: Any, cache_dir: Path, cache_env: Mapping[str, Any],
+                        effective: Optional[Mapping[str, Any]]) -> dict[str, Any]:
     """`harness check`'s ``storage``: whether the checkout and the throwaway checkout root ``<P>/work`` share the
     filesystem of the Repository's ``cache_dir`` (an absent directory counts as the existing owned parent it would be
-    created on; an unusable one is ``None``), a memory-backed temp directory, `probe_cow` and the `storage_repo_facts`
-    of ``manifest`` under its effective ``cache_env``, plus the `storage_advisories` they warrant. Either chain
-    unusable: ``cow_clone`` is ``unknown`` and nothing is probed; otherwise the probe walks both from ``<P>``."""
+    created on; an unusable one is ``None``), a memory-backed temp directory, `probe_cow`, the `storage_repo_facts`
+    of ``manifest`` under its legacy effective ``cache_env`` and the `warm_cache_facts` under its ``effective``
+    ``{cache_env, slotted_cache_env, regenerable_dirs, pack_trees}`` (``None`` when invalid), plus the
+    `storage_advisories` they warrant. Either chain unusable: ``cow_clone`` is ``unknown`` and nothing is probed;
+    otherwise the probe walks both from ``<P>``."""
     chain = ((cache_dir.parent.parent, 0o022), (cache_dir.parent, 0o077), (cache_dir, 0o077))
     cache_unusable, cache_dev = owned_dir_device(chain)
     work_unusable, work_dev = work_root_device()
@@ -157,5 +282,6 @@ def storage_diagnostics(root: Path, manifest: Any, cache_dir: Path, cache_env: A
         "temp_is_memory_backed": temp_is_memory_backed(),
         "cow_clone": "unknown" if work_unusable or cache_unusable else probe_cow(work, cache_dir, work.parent),
         **storage_repo_facts(root, storage_commands(manifest), cache_env),
+        **warm_cache_facts(root, manifest, effective),
     }
     return {**{key: facts[key] for key in STORAGE_FACT_KEYS}, "advisories": storage_advisories(facts)}

@@ -14,7 +14,7 @@ import re
 import shlex
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Collection, Iterable, Mapping, Optional
 
 from ..foundation.registries import (
     CAPABILITY_CATEGORIES,
@@ -1726,7 +1726,8 @@ def scaffold_hooks_for_profile(
 
 STORAGE_ADVISORY_CODES: tuple[str, ...] = (
     "cross_fs_checkout_cache", "work_root_fallback", "cow_unavailable", "large_npm_repo_consider_pnpm_or_bun",
-    "playwright_browsers_cache_opt_in",
+    "playwright_browsers_cache_opt_in", "setup_without_cache_env", "dep_cache_opt_in", "dep_cache_unmatched",
+    "uv_cache_opt_in", "uv_link_mode_clone", "go_cache_opt_in", "cargo_target_dir_opt_in", "sccache_not_wired",
 )
 # The advisories decided from Repository files alone (what `harness init --dry-run` can report before any run).
 STATIC_STORAGE_ADVISORIES: frozenset[str] = frozenset({"large_npm_repo_consider_pnpm_or_bun",
@@ -1742,7 +1743,30 @@ STORAGE_ADVISORY_TEXT: dict[str, str] = {
                                            "shared store, or opt in to dep_cache",
     "playwright_browsers_cache_opt_in": "Playwright without PLAYWRIGHT_BROWSERS_PATH in cache_env; declare "
                                         "\"{cache_dir}/ms-playwright\" when a setup step runs `playwright install`",
+    "setup_without_cache_env": "setup_steps run with an empty effective cache_env; declare \"{cache_dir}/...\" "
+                               "package-manager caches (e.g. UV_CACHE_DIR, GOMODCACHE) so installs stay warm",
+    "dep_cache_opt_in": "a Stack Pack default dep_cache tree matches a setup step; add \"dep_cache\": {} to restore it "
+                        "from a copy-on-write snapshot instead of re-installing",
+    "dep_cache_unmatched": "dep_cache is on but plans no tree (no setup step matches a tree installer, two do, or "
+                           "trees overlap); fix dep_cache.trees or setup_steps",
+    "uv_cache_opt_in": "a `uv sync` / `uv pip` setup step without UV_CACHE_DIR in cache_env; declare \"{cache_dir}/uv\"",
+    "uv_link_mode_clone": "a `uv sync` / `uv pip` setup step without --link-mode on a copy-on-write filesystem; add "
+                          "--link-mode=clone to its argv",
+    "go_cache_opt_in": "a root go.mod without GOCACHE and GOMODCACHE in cache_env; keep the go Stack Pack defaults or "
+                       "declare \"{cache_dir}/go-build\" and \"{cache_dir}/go-mod\"",
+    "cargo_target_dir_opt_in": "a root Cargo.toml without CARGO_TARGET_DIR in cache_env; keep the rust Stack Pack "
+                               "default or declare \"{cache_dir}/cargo-target\"",
+    "sccache_not_wired": "SCCACHE_DIR is in cache_env but no rustc wrapper is set; set build.rustc-wrapper = "
+                         "\"sccache\" in .cargo/config.toml or prefix the argv with `env RUSTC_WRAPPER=sccache`",
 }
+UV_CACHE_ENV = "UV_CACHE_DIR"
+GO_CACHE_ENV: tuple[str, ...] = ("GOCACHE", "GOMODCACHE")
+CARGO_TARGET_ENV = "CARGO_TARGET_DIR"
+SCCACHE_ENV = "SCCACHE_DIR"
+_UV_INSTALLS: tuple[list[str], ...] = (["uv", "sync"], ["uv", "pip"])
+_RUSTC_WRAPPER_ASSIGNMENTS: tuple[str, ...] = ("RUSTC_WRAPPER=", "RUSTC_WORKSPACE_WRAPPER=")
+_CARGO_WRAPPER_KEYS: tuple[str, ...] = ("rustc-wrapper", "rustc-workspace-wrapper")
+_NO_COW: tuple[str, ...] = ("unsupported", "cross_device")
 LARGE_NPM_LOCKFILE_PACKAGES = 1000
 PLAYWRIGHT_CACHE_ENV = "PLAYWRIGHT_BROWSERS_PATH"
 MEMORY_FS_TYPES: frozenset[str] = frozenset({"tmpfs", "ramfs"})
@@ -1797,12 +1821,78 @@ def _large_npm_lockfile(facts: Mapping[str, Any]) -> bool:
     return large and facts.get("npm_install") is True
 
 
+def uv_install_steps(steps: Iterable[Any]) -> tuple[int, int]:
+    """``(uv steps, unpinned)`` of canonical ``[{cwd, argv}]`` setup ``steps``: how many argvs are ``uv sync ...`` /
+    ``uv pip ...``, and how many of those carry no ``--link-mode`` / ``--link-mode=<mode>`` token."""
+    argvs = [step.get("argv") for step in steps if isinstance(step, Mapping)]
+    uv = [a for a in argvs if isinstance(a, list) and a[:2] in _UV_INSTALLS]
+    unpinned = [a for a in uv if not any(t == "--link-mode" or str(t).startswith("--link-mode=") for t in a)]
+    return len(uv), len(unpinned)
+
+
+def sets_rustc_wrapper(commands: Iterable[str]) -> bool:
+    """Whether any command assigns ``RUSTC_WRAPPER=`` / ``RUSTC_WORKSPACE_WRAPPER=``."""
+    return any(assignment in command for command in commands for assignment in _RUSTC_WRAPPER_ASSIGNMENTS)
+
+
+def cargo_config_sets_wrapper(config: Any) -> bool:
+    """Whether a parsed Cargo ``config.toml`` sets a non-empty ``build.rustc-wrapper`` /
+    ``build.rustc-workspace-wrapper``."""
+    build = config.get("build") if isinstance(config, Mapping) else None
+    return isinstance(build, Mapping) and any(isinstance(build.get(k), str) and build.get(k) != ""
+                                              for k in _CARGO_WRAPPER_KEYS)
+
+
+def cargo_target_dir_mode(cache_env: Collection[str], slotted: Collection[str]) -> str:
+    """``slotted`` / ``shared`` / ``unset``: how the effective ``cache_env`` declares `CARGO_TARGET_ENV`."""
+    if CARGO_TARGET_ENV in slotted:
+        return "slotted"
+    return "shared" if CARGO_TARGET_ENV in cache_env else "unset"
+
+
+def dep_cache_plan_state(enabled: bool, plan: Any) -> str:
+    """``disabled`` (no ``dep_cache``), ``planned`` (its plan is a non-empty tree list) or ``unmatched`` (no tree, or a
+    `dep_policy.Bypass`)."""
+    if not enabled:
+        return "disabled"
+    return "planned" if isinstance(plan, list) and plan else "unmatched"
+
+
+def _positive(facts: Mapping[str, Any], key: str) -> bool:
+    value = facts.get(key)
+    return type(value) is int and value > 0
+
+
+def _lacks(keys: Optional[frozenset[str]], *names: str) -> bool:
+    """Whether a known effective ``cache_env`` misses any of ``names`` (unknown: never)."""
+    return keys is not None and not keys.issuperset(names)
+
+
+def _warm_cache_advisories(facts: Mapping[str, Any]) -> dict[str, bool]:
+    raw = facts.get("effective_cache_env_keys")
+    keys = frozenset(raw) if isinstance(raw, list) and all(isinstance(k, str) for k in raw) else None
+    cow = facts.get("cow_clone")
+    cargo = facts.get("cargo_manifest") is True
+    return {
+        "setup_without_cache_env": _positive(facts, "setup_steps_count") and keys == frozenset(),
+        "dep_cache_opt_in": facts.get("dep_cache_plan") == "disabled" and _positive(facts, "dep_cache_default_plan")
+        and isinstance(cow, str) and cow not in _NO_COW,
+        "dep_cache_unmatched": facts.get("dep_cache_plan") == "unmatched",
+        "uv_cache_opt_in": _positive(facts, "uv_steps") and _lacks(keys, UV_CACHE_ENV),
+        "uv_link_mode_clone": _positive(facts, "uv_steps_unpinned") and cow == "supported",
+        "go_cache_opt_in": facts.get("go_module") is True and _lacks(keys, *GO_CACHE_ENV),
+        "cargo_target_dir_opt_in": cargo and _lacks(keys, CARGO_TARGET_ENV),
+        "sccache_not_wired": cargo and keys is not None and SCCACHE_ENV in keys and facts.get("cargo_wrapper") is False,
+    }
+
+
 def storage_advisories(facts: Any) -> list[str]:
     """The `STORAGE_ADVISORY_CODES` (in that order, each at most once) the gathered storage ``facts`` warrant; any
     missing, ``None`` or ill-typed fact warrants nothing. Advisory only: never an error or warning."""
     if not isinstance(facts, Mapping):
         return []
     warranted = {
+        **_warm_cache_advisories(facts),
         "cross_fs_checkout_cache": facts.get("checkout_fs_matches_cache") is False,
         "work_root_fallback": facts.get("work_root_unusable") is True
         or facts.get("work_root_fs_matches_cache") is False,
