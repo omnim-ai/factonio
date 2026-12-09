@@ -25,7 +25,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _harnessed_repo, approve_test_repo
+from tests._harness_fixtures import _commit_all, _harnessed_repo, approve_test_repo, harness_cli
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -47,6 +47,21 @@ os.symlink("../pkg/index.js", "node_modules/.bin/tool")
 exec(open("extra.py").read())
 """
 
+
+# A fake `go` (put first on PATH) for the `go` Stack Pack default tree: `go env GOVERSION` prints one version line,
+# `go mod vendor` logs each real run to LOG and fills the gitignored vendor/ from go.mod / go.sum like Go does.
+FAKE_GO = """import os, sys
+if sys.argv[1:] == ["env", "GOVERSION"]:
+    print("go1.26.0")
+    raise SystemExit(0)
+assert sys.argv[1:] == ["mod", "vendor"], sys.argv
+open(LOG, "a").write("ran\\n")
+os.makedirs("vendor/golang.org/x/text/language", exist_ok=True)
+open("vendor/modules.txt", "w").write("# golang.org/x/text v0.14.0\\n## explicit; go 1.22\\ngolang.org/x/text/language\\n")
+open("vendor/golang.org/x/text/language/tags.go", "w").write(open("go.sum").read())
+exec(open("extra.py").read())
+"""
+GO_TREE = {"installer": ["go", "mod", "vendor"], "dir": "vendor", "lockfiles": ["go.sum", "go.mod"]}
 
 ROOT_BYPASSES_MODES = hasattr(os, "geteuid") and os.geteuid() == 0
 
@@ -77,6 +92,8 @@ def clone_primitive() -> str:
 class DepRepo:
     """A committed, owner-approved v3 harness whose one setup step is the `INSTALL` installer of ``node_modules``."""
 
+    tree = "node_modules"
+
     def __init__(self, home: Path, dep_cache: Any = None, extra: str = "", **manifest: Any) -> None:
         self.home, self.repo = home, _harnessed_repo(home)
         self.log = home / "install.log"
@@ -104,7 +121,7 @@ class DepRepo:
         return self.log.read_text().count("ran") if self.log.exists() else 0
 
     def reset(self) -> None:
-        hr.facade()._remove_temp_dir(self.repo / "node_modules")  # read-only payload dirs too
+        hr.facade()._remove_temp_dir(self.repo / self.tree)  # read-only payload dirs too
 
     @property
     def store(self) -> Path:
@@ -126,6 +143,38 @@ def receipt(res: dict[str, Any]) -> tuple[Any, ...]:
 def fake_cow() -> Iterator[None]:
     with mock.patch.object(ds, "_ficlone", _fake_ficlone), mock.patch.object(ds, "_cow_platform", return_value="linux"):
         yield
+
+
+class GoVendorRepo(DepRepo):
+    """A committed, owner-approved schema-v4 Go module whose one setup step is ``go mod vendor`` (`FAKE_GO`) and
+    whose manifest declares no ``regenerable_dirs``: only the ``go`` Stack Pack prunes the gitignored ``vendor/``."""
+
+    tree = "vendor"
+
+    def __init__(self, home: Path, dep_cache: Any = None, extra: str = "", stack: tuple[str, ...] = ("go",),
+                 steps: tuple[tuple[str, ...], ...] = (("go", "mod", "vendor"),)) -> None:
+        self.home, self.repo = home, _harnessed_repo(home)
+        self.log = home / "install.log"
+        bin_dir = home / "bin"
+        bin_dir.mkdir()
+        for name, body in (("go", FAKE_GO.replace("LOG", repr(str(self.log)))), ("composer", "")):
+            (bin_dir / name).write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+            (bin_dir / name).chmod(0o755)
+        self.path = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        files = {"go.mod": "module example.com/fx\n\ngo 1.22\n\nrequire golang.org/x/text v0.14.0\n",
+                 "go.sum": "golang.org/x/text v0.14.0 h1:abc=\n", "extra.py": extra, ".gitignore": "vendor/\n"}
+        for name, text in files.items():
+            (self.repo / name).write_text(text, encoding="utf-8")
+        path = self.repo / ".factonio" / "harness.json"
+        base = {k: x for k, x in json.loads(path.read_text(encoding="utf-8")).items() if k != "regenerable_dirs"}
+        path.write_text(json.dumps(base), encoding="utf-8")
+        self.argv = list(steps[0])
+        self.write({"stack": list(stack), "setup_steps": [{"cwd": ".", "argv": list(s)} for s in steps],
+                    "dep_cache": {} if dep_cache is None else dep_cache})
+
+    def setup(self) -> dict[str, Any]:
+        with mock.patch.dict(os.environ, {"PATH": self.path}):
+            return super().setup()
 
 
 class SealGuardScenarios:
@@ -610,6 +659,79 @@ class TestSealVerifier(unittest.TestCase):
                 self.assertFalse(ds._file_has(fd, "f", [b"/users/me/repo"], False))
             finally:
                 os.close(fd)
+
+
+class TestGoVendorTree(unittest.TestCase):
+    """The ``go`` Stack Pack's default ``go mod vendor`` -> ``vendor`` tree: it caches with no manifest
+    ``regenerable_dirs``, and every seal / hydration refusal still applies inside ``vendor/``."""
+
+    def test_the_pack_default_and_a_declared_tree_seal_then_hit_without_rerunning_go(self) -> None:
+        for dep_cache in ({}, {"trees": [GO_TREE]}):
+            with self.subTest(dep_cache=dep_cache), isolated_hermes_home() as home, fake_cow():
+                dep = GoVendorRepo(home, dep_cache)
+                self.assertNotIn("regenerable_dirs", dep.manifest)
+                self.assertEqual(hr.effective_stack_metadata(dep.manifest)["regenerable_dirs"], ["vendor"])
+                res = dep.setup()
+                self.assertTrue(res["ok"], res)
+                self.assertEqual((receipt(res), dep.runs()), (("miss_sealed", None, 0, 1), 1))
+                (key,) = dep.entries()
+                meta = json.loads((dep.store / key / "meta.json").read_text())
+                self.assertEqual((meta["tree"], meta["file_count"]), ("vendor", 2))
+                dep.reset()
+                res = dep.setup()
+                self.assertTrue(res["ok"], res)
+                self.assertEqual((receipt(res), dep.runs()), (("hit", None, 1, 0), 1))
+                self.assertIn("golang.org/x/text", (dep.repo / "vendor/modules.txt").read_text())
+                self.assertEqual(hr.facade()._git_ro(dep.repo, ["status", "--porcelain"]).stdout, "")
+                dep.reset()
+                (dep.repo / "go.sum").write_text("golang.org/x/text v0.15.0 h1:def=\n")
+                _commit_all(dep.repo, "bump")
+                self.assertEqual((receipt(dep.setup())[0], dep.runs()), ("miss_sealed", 2))
+
+    def test_a_committed_v4_go_manifest_with_a_vendor_tree_passes_harness_check(self) -> None:
+        with isolated_hermes_home() as home:
+            dep = GoVendorRepo(home, {"trees": [GO_TREE]})
+            self.assertEqual(dep.manifest["schema_version"], 4)
+            code, out, _ = harness_cli()("harness", "check", str(dep.repo), "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"]), (0, True), payload.get("errors"))
+
+    def _refused(self, extra: str, reason: str) -> None:
+        with isolated_hermes_home() as home, fake_cow():
+            dep = GoVendorRepo(home, extra=extra)
+            res = dep.setup()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((receipt(res), dep.entries()), (("miss_not_cacheable", reason, 0, 0), []))
+
+    def test_unsafe_symlinks_special_files_and_baked_paths_refuse_the_seal(self) -> None:
+        cases = {
+            "absolute": {"bad": "/etc/passwd"}, "escaping": {"bad": "../../outside"},
+            "git": {"bad": "../.git/config"}, "factonio": {"bad": "../.factonio/harness.json"},
+            "git_chain": {"up": "..", "x": "up/.git"}, "loop": {"a": "b", "b": "a"},
+        }
+        for name, links in cases.items():
+            extra = "".join(f"os.symlink({target!r}, 'vendor/{rel}')\n" for rel, target in links.items())
+            with self.subTest(symlink=name):
+                self._refused(extra, "unsafe_symlink")
+        self._refused("os.mkfifo('vendor/pipe')", "special_file")
+        self._refused("open('vendor/paths.txt', 'w').write('dir=' + os.getcwd())", "baked_path")
+
+    def test_a_tracked_vendor_tree_is_never_hydrated(self) -> None:
+        with isolated_hermes_home() as home, fake_cow():
+            dep = GoVendorRepo(home)
+            (dep.repo / ".gitignore").write_text("")
+            (dep.repo / "vendor").mkdir()
+            (dep.repo / "vendor" / "keep.txt").write_text("tracked")
+            _commit_all(dep.repo, "vendored")
+            shutil.rmtree(dep.repo / "vendor")
+            self.assertEqual((receipt(dep.setup())[:2], dep.runs()), (("bypassed", "tracked_tree"), 1))
+
+    def test_go_and_php_vendor_trees_together_are_ambiguous(self) -> None:
+        with isolated_hermes_home() as home, fake_cow():
+            dep = GoVendorRepo(home, stack=("go", "php"), steps=(("go", "mod", "vendor"), ("composer", "install")))
+            res = dep.setup()
+            self.assertTrue(res["ok"], res)
+            self.assertEqual((receipt(res), dep.runs(), dep.entries()), (("bypassed", "ambiguous_step", 0, 0), 1, []))
 
 
 class TestOutsideInventory(unittest.TestCase):
