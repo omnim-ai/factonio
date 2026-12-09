@@ -381,6 +381,19 @@ class TestChangedLineCoverageGate(unittest.TestCase):
             half = self._report(repo, _lcov(("src/a.py", {1: 1, **unchanged_miss, 5: 0})), base)
             self.assertEqual((half["ok"], self._changed(half)), (False, (50.0, 2, 1)))
 
+    def test_committed_binary_diff_attribute_cannot_vacuously_pass_changed_lines(self):
+        from factonio.harness.reports import changed_lines
+
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home)
+            _write(repo, "source.py", "value = 1\n")
+            _write(repo, ".gitattributes", "source.py -diff\n")
+            base = _commit_all(repo, "binary-attributed source")
+            _write(repo, "source.py", "value = 2\n")
+            self.assertEqual(changed_lines(repo, base, {"source.py"})["source.py"], frozenset({1}))
+            uncovered = self._report(repo, _lcov(("source.py", {1: 0})), base, bound=100)
+            self.assertEqual((uncovered["ok"], self._changed(uncovered)), (False, (0.0, 1, 0)))
+
     def test_bad_base_is_diff_unavailable_and_unmappable_or_corrupt_reports_are_invalid(self):
         with isolated_hermes_home() as home:
             repo, _ = self._repo(home)

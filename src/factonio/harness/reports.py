@@ -357,8 +357,8 @@ def _git_text(root: Path, *args: str) -> str:
 
 def changed_lines(root: Path, base_ref: Optional[str], paths: Collection[str]) -> dict[str, Optional[frozenset[int]]]:
     """The working-tree lines changed since ``merge-base(base_ref or HEAD, HEAD)`` of each tracked file in ``paths``
-    that was added or modified (``-U0``, no renames; repo diff settings that move hunks or rewrite
-    the text are overridden), plus every untracked file as ``None`` (wholly changed). Names
+    that was added or modified (``-U0``, no renames; repo diff settings and ``-diff`` attributes that move,
+    rewrite or suppress hunks are overridden), plus every untracked file as ``None`` (wholly changed). Names
     travel NUL-delimited and each file is diffed with a literal pathspec; any git failure raises `RuntimeError`."""
     base = base_ref or "HEAD"
     if base.startswith("-"):
@@ -368,7 +368,8 @@ def changed_lines(root: Path, base_ref: Optional[str], paths: Collection[str]) -
                       merge_base, "--").split("\0")
     out: dict[str, Optional[frozenset[int]]] = {
         rel: hunk_added_lines(_git_text(root, "--literal-pathspecs", "diff", "-U0", "--inter-hunk-context=0",
-                                        "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", merge_base,
+                                        "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--text",
+                                        merge_base,
                                         "--", rel))
         for rel in names if rel in paths}
     untracked = _git_text(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
