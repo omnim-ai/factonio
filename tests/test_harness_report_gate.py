@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -361,6 +362,24 @@ class TestChangedLineCoverageGate(unittest.TestCase):
             new = self._report(repo, _lcov(("src/new.py", {1: 1, 3: 0}), ("src/a.py", {1: 0})), base=None)
             self.assertEqual((new["ok"], self._changed(new)), (False, (50.0, 2, 1)))
             self.assertEqual([(f["path"], f["line"]) for f in new["findings"]], [("src/new.py", 3)])
+
+    def test_repo_diff_settings_cannot_change_the_gated_source_lines(self):
+        from factonio.harness.reports import changed_lines
+
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home)
+            _write(repo, "src/a.py", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
+            base = _commit_all(repo, "five lines")
+            _write(repo, "src/a.py", "a = 10\nb = 2\nc = 3\nd = 4\ne = 50\n")
+            _write(repo, ".gitattributes", "src/a.py diff=reviewprobe\n")
+            for key, value in (("diff.interHunkContext", "10"), ("diff.reviewprobe.textconv", "wc -l")):
+                subprocess.run(["git", "-C", str(repo), "config", key, value], check=True)
+            self.assertEqual(changed_lines(repo, base, {"src/a.py"})["src/a.py"], frozenset({1, 5}))
+            unchanged_miss = {2: 0, 3: 0, 4: 0}
+            covered = self._report(repo, _lcov(("src/a.py", {1: 1, **unchanged_miss, 5: 1})), base)
+            self.assertEqual((covered["ok"], self._changed(covered)), (True, (100.0, 2, 2)))
+            half = self._report(repo, _lcov(("src/a.py", {1: 1, **unchanged_miss, 5: 0})), base)
+            self.assertEqual((half["ok"], self._changed(half)), (False, (50.0, 2, 1)))
 
     def test_bad_base_is_diff_unavailable_and_unmappable_or_corrupt_reports_are_invalid(self):
         with isolated_hermes_home() as home:
