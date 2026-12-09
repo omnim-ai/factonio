@@ -276,7 +276,19 @@ class TestListQueryAndPaging(unittest.TestCase):
                                                                                        r["workstream"]))])
         filtered = ws.page_summaries(rows, ws.ListQuery(status="done", repo="acme/api"))
         self.assertEqual([r["workstream"] for r in filtered["workstreams"]], ["ws-9"])
-        self.assertEqual(sum(filtered["counts"].values()), 5)
+        self.assertEqual(filtered["counts"], {**dict.fromkeys(ws.STATUSES, 0), "done": 1})
+        self.assertEqual(sum(filtered["counts"].values()), filtered["total_count"])
+        for status in ws.STATUSES:  # counts cover the whole filtered set on every page, never another status
+            pages, query = [], ws.ListQuery(limit=1, status=status)
+            while True:
+                pages.append(ws.page_summaries(rows, query))
+                if not pages[-1]["has_more"]:
+                    break
+                query = ws.ListQuery(limit=1, status=status, before=ws.decode_page_cursor(pages[-1]["next_cursor"]))
+            want = {s: (sum(1 for r in rows if r["status"] == s) if s == status else 0) for s in ws.STATUSES}
+            with self.subTest(status=status):
+                self.assertEqual([p["counts"] for p in pages], [want] * len(pages))
+                self.assertEqual({p["total_count"] for p in pages}, {sum(want.values())})
 
 
 def _receipt(slug: str, hook: str, status: str = "pass", branch: Optional[str] = None) -> dict[str, Any]:
@@ -365,6 +377,20 @@ class TestFailClosedVerdictsAndCountersign(unittest.TestCase):
         rerun = [_card("t_b1", "build", "done", T0), _card("t_v1", "verify-code", "done", T0 + 1, verdict="reject"),
                  _card("t_v2", "verify-code", "done", T0 + 2, verdict="pass")]  # a re-run supersedes, a lane never
         self.assertEqual(ws.round_verdicts(rerun, rerun), {"verify-code": "pass"})
+
+    def test_each_round_keeps_its_own_verdicts_after_a_retry(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_vc1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_vb1", "verify-behavior", "done", T0 + 11, pr=_pr(), parents=["t_b1"], verdict="pass"),
+                 _card("t_b2", "build", "done", T0 + 100, pr=_pr()),
+                 _card("t_vc2", "verify-code", "done", T0 + 110, pr=_pr(), parents=["t_b2"], verdict="pass"),
+                 _card("t_vb2", "verify-behavior", "done", T0 + 111, pr=_pr(), parents=["t_b2"], verdict="pass")]
+        unit = ws.project_workstream(_facts(cards))["units"][0]
+        self.assertEqual([r["verdicts"] for r in unit["rounds"]],
+                         [{"verify-code": "reject", "verify-behavior": "pass"},
+                          {"verify-code": "pass", "verify-behavior": "pass"}])
+        self.assertEqual((unit["spine"][2], unit["countersign"]), ("pass", None))  # round 2 superseded the reject
+        self.assertNotIn("countersign", _kinds(unit))
 
     def test_panel_view_shows_the_most_severe_panel(self):
         panels = {p: {"consensus": c, "has_disagreement": False} for p, c in
@@ -555,7 +581,10 @@ class TestV2WorkstreamProperties(unittest.TestCase):
             matching = [r["workstream"] for r in rows if status is None or r["status"] == status]
             self.assertEqual(sorted(seen), sorted(matching))
             self.assertEqual(len(seen), len(set(seen)))
-            self.assertEqual(sum(page["counts"].values()), len(rows))
+            self.assertEqual(sum(page["counts"].values()), page["total_count"])
+            self.assertEqual(page["total_count"], len(matching))
+            if status is not None:
+                self.assertEqual({s for s, n in page["counts"].items() if n}, {status} if matching else set())
 
 
 # --- routes -----------------------------------------------------------------------------------------------------
@@ -669,7 +698,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(self._get(client, "/v2/workstreams", repo="zeta-web").json()["workstreams"], [])
             waiting = self._get(client, "/v2/workstreams", status="waiting").json()
             self.assertEqual([s["workstream"] for s in waiting["workstreams"]], [enrichment.OTHER])
-            self.assertEqual(waiting["counts"]["waiting"], 1)
+            self.assertEqual(waiting["counts"], {**dict.fromkeys(ws.STATUSES, 0), "waiting": 1})
+            self.assertEqual(sum(waiting["counts"].values()), waiting["total_count"])
             for params in ({"scope": "x"}, {"scope": "session"}, {"session_id": "sess_n"}, {"limit": "0"},
                            {"limit": "999"}, {"before": "garbage!"}, {"status": "running"}, {"repo": "unknown"},
                            {"tenant": "x"}):
@@ -758,37 +788,104 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
 
     def test_one_connection_and_snapshot_per_store_under_a_concurrent_writer(self):
+        for active_wal in (True, False):  # False: an idle store read immutable=1 and re-read whole after a checkpoint
+            with self.subTest(active_wal=active_wal), _home() as home:
+                self._concurrent_write_during_read(home, active_wal)
+
+    def _concurrent_write_during_read(self, home: Any, active_wal: bool) -> None:
         from factonio import trail
 
-        with _home() as home:
-            enrichment = _seed(home)
-            trail.log_decision("start_workstream", workstream=enrichment.OTHER, why="Other work plan")
-            _, client = _client()
-            path = f"/v2/workstreams/{enrichment.OTHER}"
-            before = self._get(client, path).json()
-            memo.clear()
-            real_cards, real_connect, opened = ws.metrics.thread_cards, sqlite3.connect, []
+        enrichment = _seed(home)
+        trail.log_decision("start_workstream", workstream=enrichment.OTHER, why="Other work plan")
+        _, client = _client()
+        path = f"/v2/workstreams/{enrichment.OTHER}"
+        before = self._get(client, path).json()
+        memo.clear()
+        real_cards, real_connect, opened, writes = ws.metrics.thread_cards, sqlite3.connect, [], []
 
-            def write_then_read(*args: Any, **kwargs: Any) -> Any:  # a writer commits between the version and cards
+        def write_then_read(*args: Any, **kwargs: Any) -> Any:  # a writer commits between the version and cards
+            if not writes:
+                writes.append(1)
                 with contextlib.closing(real_connect(home / "kanban.db", timeout=5)) as conn:
                     conn.execute("UPDATE tasks SET status = 'running' WHERE id = 't_other'")
                     conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_other', 'edited', 2)")
                     conn.commit()
-                return real_cards(*args, **kwargs)
+            return real_cards(*args, **kwargs)
 
-            def counting(database: Any, *args: Any, **kwargs: Any) -> Any:
-                opened.append(str(database).split("?")[0].rsplit("/", 1)[-1])
-                return real_connect(database, *args, **kwargs)
+        def counting(database: Any, *args: Any, **kwargs: Any) -> Any:
+            opened.append(str(database).split("?")[0].rsplit("/", 1)[-1])
+            return real_connect(database, *args, **kwargs)
 
+        holder = real_connect(home / "kanban.db") if active_wal else None  # keeps -wal / -shm in place
+        with contextlib.closing(holder) if holder else contextlib.nullcontext():
+            if holder is not None:
+                holder.execute("SELECT count(*) FROM tasks").fetchone()
             with mock.patch.object(ws.metrics, "thread_cards", side_effect=write_then_read), \
                     mock.patch("sqlite3.connect", side_effect=counting):
                 during = self._get(client, path).json()
-            self.assertEqual((opened.count("kanban.db"), opened.count("trail.db")), (1, 1))
-            self.assertEqual({k: during[k] for k in ("version", "status", "running_count")},
-                             {k: before[k] for k in ("version", "status", "running_count")})
-            after = self._get(client, path).json()
-            self.assertNotEqual(after["version"], before["version"])
-            self.assertEqual((after["status"], after["running_count"]), ("in_progress", 1))
+        after = self._get(client, path).json()
+        self.assertNotEqual(after["version"], before["version"])
+        self.assertEqual((after["status"], after["running_count"]), ("in_progress", 1))
+        reads = 1 if active_wal else 2  # the immutable read saw the checkpoint and was discarded
+        self.assertEqual((opened.count("kanban.db"), opened.count("trail.db")), (reads, reads))
+        keys = ("version", "status", "running_count")
+        self.assertEqual({k: during[k] for k in keys}, {k: (before if active_wal else after)[k] for k in keys})
+
+    def test_a_get_after_a_trail_post_leaves_no_new_file(self):
+        with _home() as home:
+            enrichment = _seed(home)
+            _, client = _client()
+            res = client.post(f"{API}/trail/decisions", json={"decision": "approve_design", "phase": "design",
+                                                              "why": "w", "confirmed": True})
+            self.assertEqual(res.status_code, 201, res.text)
+            before = sorted(str(p.relative_to(home)) for p in home.rglob("*"))
+            self.assertIn("plugin-data/factonio/trail.db", before)
+            for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}", "/v2/workstreams"):
+                self.assertEqual(self._get(client, route).status_code, 200)
+            self.assertEqual(sorted(str(p.relative_to(home)) for p in home.rglob("*")), before)
+
+    def test_an_immutable_read_changed_by_every_attempt_fails_closed(self):
+        from factonio.projections import watermark
+
+        with _home() as home:
+            enrichment = _seed(home)
+            _, client = _client()
+            tokens = iter(range(100))  # every stat differs: a checkpoint lands under each immutable read attempt
+            with mock.patch.object(watermark, "_file_token", side_effect=lambda _path: next(tokens)):
+                res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}")
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+            self.assertEqual(memo.size(), 0)
+
+    def test_live_mechanical_verification_start_update_expiry_and_clear_reach_a_warm_memo(self):
+        from factonio.trail import LiveCheckTracker, live_progress
+
+        with _home() as home:
+            _fixtures()[1]._insert_cards(home / "kanban.db", "ws-live", [
+                {"id": "t_b", "title": "[build] Unit", "status": "done", "skill": "factonio:build", "offset": 0,
+                 "meta": {"repo": "acme/api", "pr_number": 7, "head_sha": SHA}}])
+            _, client = _client()
+
+            def state() -> tuple[str, str]:
+                listed = self._get(client, "/v2/workstreams").json()["workstreams"][0]
+                detail = self._get(client, "/v2/workstreams/ws-live").json()
+                self.assertEqual((listed["status"], listed["units"][0]["spine"]),
+                                 (detail["status"], detail["units"][0]["spine"]))
+                return detail["status"], detail["units"][0]["spine"][1]
+
+            self.assertEqual(state(), ("waiting", "pending"))  # cold, then warm
+            self.assertEqual(state(), ("waiting", "pending"))
+            tracker = LiveCheckTracker.start(workstream="ws-live", repo="acme/api", repo_slug="acme-api",
+                                             target_mode="pr", pr_number=7, branch=None, base_branch="main",
+                                             head_sha=SHA, ci_policy="auto", ci_required=False)
+            self.assertEqual(state(), ("in_progress", "running"))
+            tracker.check_group("ci", "running")
+            self.assertEqual(state(), ("in_progress", "running"))
+            with mock.patch.object(live_progress, "is_stale_snapshot", return_value=True):  # expired / dead writer
+                self.assertEqual(state(), ("waiting", "pending"))
+            self.assertEqual(state(), ("in_progress", "running"))
+            tracker.clear()
+            self.assertEqual(state(), ("waiting", "pending"))
+            self.assertGreater(memo.size(), 0)  # never cleared: every transition re-keyed the warm entry
 
     def test_an_unreadable_trail_column_is_503_never_a_partial_200(self):
         from factonio import trail

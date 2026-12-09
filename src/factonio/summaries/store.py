@@ -28,6 +28,7 @@ except ImportError:  # non-POSIX: the in-process lock alone serializes init
     fcntl = None  # type: ignore[assignment]
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..foundation.store_kanban import sqlite_idle
 from . import core
 
 logger = logging.getLogger(__name__)
@@ -101,11 +102,17 @@ def fail_closed(default: Any) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
 
 
 def open_summaries_ro(path: Path) -> Optional[sqlite3.Connection]:
-    """``mode=ro`` connection, or ``None`` when the file is absent, not a regular file, or will not open."""
+    """``mode=ro`` connection, or ``None`` when the file is absent, not a regular file, or will not open. An idle
+    store (`sqlite_idle`) opens ``immutable=1`` so a read leaves no ``-wal`` / ``-shm`` behind.
+
+    shortcut: an immutable read racing a checkpoint may misread these best-effort names / summaries for that one
+    response (the next request re-keys on the changed file); pin a read snapshot if they ever gate a decision."""
     try:
         if not path.is_file():
             return None
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(f"{uri}&immutable=1" if sqlite_idle(path) else uri, uri=True,
+                               timeout=BUSY_TIMEOUT_MS / 1000)
     except (OSError, sqlite3.Error):
         return None
     conn.row_factory = sqlite3.Row

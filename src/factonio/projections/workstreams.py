@@ -59,6 +59,7 @@ from ..trail.store import read_trail_snapshot
 from . import actions, memo, taxonomy
 from .watermark import (
     STORE_UNAVAILABLE,
+    StoreChangedError,
     StoreUnavailableError,
     format_version,
     kanban_anchor,
@@ -82,6 +83,7 @@ STAGE_STATES: tuple[str, ...] = ("pending", "running", "pass", "fail", "warn", "
 SCOPES: tuple[str, ...] = ("global", "session")
 LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo")
 LIMIT_DEFAULT, LIMIT_MAX = 50, 200
+READ_ATTEMPTS = 3  # an idle store checkpointed under an immutable read is re-read, then fails closed (503)
 TITLE_MAX_CHARS = 200
 _TEXT_MAX_CHARS = 200
 _CURSOR_MAX_CHARS = 512
@@ -331,7 +333,8 @@ def round_verdicts(rnd: Sequence[Card], unit_cards: Sequence[Card], roots: Seque
 
 def rounds_view(cards: Sequence[Card], timers: Mapping[str, tuple[Optional[int], Optional[int]]],
                 roots: Sequence[str] = ()) -> list[dict[str, Any]]:
-    """Every round oldest first with its cards, fail-closed verdict per verify phase and integer wall duration."""
+    """Every round oldest first with its cards, fail-closed verdict per verify phase and integer wall duration; each
+    round's verdicts fold only its own cards (a same-round rerun supersedes, a later round never erases them)."""
     out = []
     for index, rnd in enumerate(unit_rounds(cards), start=1):
         started = min((m for c in rnd if (m := _ms(c.get("created_at")))), default=None)
@@ -339,7 +342,7 @@ def rounds_view(cards: Sequence[Card], timers: Mapping[str, tuple[Optional[int],
         ended = max(e for e in ends if e is not None) if ends and all(ends) else None
         out.append({"index": index, "started_ms": started, "ended_ms": ended,
                     "duration_seconds": (ended - started) // 1000 if started and ended and ended >= started else None,
-                    "verdicts": round_verdicts(rnd, cards, roots), "cards": [card_view(c, timers, roots) for c in rnd]})
+                    "verdicts": round_verdicts(rnd, rnd, roots), "cards": [card_view(c, timers, roots) for c in rnd]})
     return out
 
 
@@ -680,11 +683,11 @@ def _order_key(summary: Mapping[str, Any]) -> tuple[int, str]:
 
 
 def page_summaries(summaries_: Sequence[Mapping[str, Any]], query: ListQuery) -> dict[str, Any]:
-    """Newest first by creation time (slug ASC on ties) keyset page after ``query.before``; ``counts`` per 5-state
-    status over the scope / repo-filtered set and ``total_count`` over the fully filtered (status included) set."""
-    scoped = [s for s in summaries_ if query.repo is None or str(s["repo"] or "").lower() == query.repo]
-    counts = {status: sum(1 for s in scoped if s["status"] == status) for status in STATUSES}
-    matched = sorted((s for s in scoped if query.status is None or s["status"] == query.status), key=_order_key)
+    """Newest first by creation time (slug ASC on ties) keyset page after ``query.before``; ``total_count`` and the
+    per 5-state status ``counts`` both cover the fully filtered (scope, repo and status) set, so they always agree."""
+    matched = sorted((s for s in summaries_ if (query.repo is None or str(s["repo"] or "").lower() == query.repo)
+                      and (query.status is None or s["status"] == query.status)), key=_order_key)
+    counts = {status: sum(1 for s in matched if s["status"] == status) for status in STATUSES}
     after = [s for s in matched if query.before is None or _order_key(s) > (-query.before[0], query.before[1])]
     page = after[:query.limit]
     more = len(after) > len(page)
@@ -813,10 +816,12 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
-                   roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection]
-                   ) -> dict[str, dict[str, Any]]:
-    """Project ``names`` over the request's open stores (each already inside its read snapshot)."""
-    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn)
+                   roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
+                   live: Mapping[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    """Project ``names`` over the request's open stores (each already inside its read snapshot) and its one live
+    Mechanical Verification progress read ``live``."""
+    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
+                                  live_checks=live)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
     out = {}
     for ws in names:
@@ -842,11 +847,28 @@ def load_workstreams(session_id: Optional[str] = None, only: Optional[str] = Non
     `trail.db` connection inside one read snapshot each, so a concurrent writer never mixes revisions and a memo
     entry always holds the state its key versions. The key: the workstream's ``k``/``t`` version, the exact rows
     anchoring it, both stores' file identities and resolved paths (a same-path recreation reusing low ids misses),
-    the policy / gate / repos / summaries fingerprints and the host roots; never the global maxima, so an unrelated
-    workstream's change keeps this one cached.
+    the policy / gate / repos / summaries fingerprints, the host roots and the workstream's active live Mechanical
+    Verification progress (read once per request, already filtered for a dead writer or a stale snapshot, and the same
+    read the projection uses), so a live run's start, update, clear or expiry re-keys it at once; never the global
+    maxima, so an unrelated workstream's change keeps this one cached.
 
-    shortcut: arena manifests and live Mechanical Verification progress files are not in the memo key, so they
-    refresh with the workstream's next card / trail change; add them to the watermark if they must be live."""
+    An idle store is read ``immutable=1`` (no sidecar file is left behind); when a writer changed it before the reads
+    finished (`StoreChangedError`) the whole read is discarded and redone, up to `READ_ATTEMPTS` times.
+
+    shortcut: arena manifests are not in the memo key, so they refresh with the workstream's next card / trail
+    change; add them to the watermark if they must be live."""
+    for _ in range(READ_ATTEMPTS - 1):
+        try:
+            return _load_once(session_id, only)
+        except StoreChangedError:
+            continue
+    try:
+        return _load_once(session_id, only)
+    except StoreChangedError as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+
+
+def _load_once(session_id: Optional[str], only: Optional[str]) -> list[dict[str, Any]]:
     paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
     try:
         identities = store_identities()
@@ -861,12 +883,16 @@ def load_workstreams(session_id: Optional[str] = None, only: Optional[str] = Non
             names = [n for n in names if only is None or n == only]
             maxima = workstream_maxima(kconn, names, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
             versions = {n: format_version(*maxima[n]) for n in names}
+            live = metrics.read_live_check_progress(names)
             keys = {n: (("v2_workstream", n), (versions[n], kanban_anchor(kconn, maxima[n][0]),
-                                               trail_anchor(tconn, maxima[n][1] or 0), extra)) for n in names}
+                                               trail_anchor(tconn, maxima[n][1] or 0), extra,
+                                               json.dumps(live.get(n, []), sort_keys=True))) for n in names}
             cached = {n: hit[1] for n in names if (hit := memo.peek(*keys[n]))[0]}
             misses = [n for n in names if n not in cached]
-            batch = _project_batch(misses, registry, versions, roots, kconn, tconn) \
+            batch = _project_batch(misses, registry, versions, roots, kconn, tconn, live) \
                 if misses and kconn is not None else {}
+    except StoreChangedError:
+        raise
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     for name in batch:

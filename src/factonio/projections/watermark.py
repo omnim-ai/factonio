@@ -32,6 +32,7 @@ from ..foundation.store_kanban import (
     chunked_in_query,
     open_kanban_ro,
     resolve_kanban_db_path,
+    sqlite_idle,
 )
 from ..harness.approval import APPROVALS_FILE
 from ..trail.store import query_trail_ro, trail_db_exists
@@ -47,6 +48,10 @@ _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _MAX_ID = 2**63 - 1
 STORE_UNAVAILABLE = "a Factonio store (kanban.db, trail.db or a plugin-data file) is unreadable or corrupt"
+
+
+class StoreChangedError(sqlite3.OperationalError):
+    """An idle store read ``immutable=1`` changed before its reads finished: the result may mix revisions (retry)."""
 
 
 class StoreUnavailableError(RuntimeError):
@@ -117,27 +122,43 @@ def read_fingerprints() -> tuple[tuple[str, str], ...]:
     )
 
 
+def _file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
 @contextlib.contextmanager
-def open_kanban() -> Iterator[Optional[sqlite3.Connection]]:
-    """The active `kanban.db` opened ``mode=ro`` (``None`` when absent; ``sqlite3.Error`` when unusable)."""
-    conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+def _guarded_ro(path: Path, opener: Any) -> Iterator[Optional[sqlite3.Connection]]:
+    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the store is `sqlite_idle` so a GET leaves
+    no ``-wal`` / ``-shm`` behind. An immutable reader takes no lock, so when the file changed under it (a
+    checkpoint, a recreation) before the reads finished, `StoreChangedError` discards everything read."""
+    before = _file_token(path)
+    immutable = before is not None and sqlite_idle(path)
+    conn = opener(path, immutable)
     try:
         yield conn
     finally:
         if conn is not None:
             conn.close()
+    if immutable and conn is not None and _file_token(path) != before:
+        raise StoreChangedError(f"{path.name} changed during an immutable read")
 
 
-@contextlib.contextmanager
-def open_trail() -> Iterator[Optional[sqlite3.Connection]]:
-    """`trail.db` opened ``mode=ro`` (``None`` when absent; ``OSError`` / ``sqlite3.Error`` when unusable)."""
-    path = trail.trail_db_path()
-    conn = query_trail_ro(path) if trail_db_exists(path) else None
-    try:
-        yield conn
-    finally:
-        if conn is not None:
-            conn.close()
+def open_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+    """The active `kanban.db` opened ``mode=ro`` (`_guarded_ro`; ``None`` when absent; ``sqlite3.Error`` when
+    unusable or changed under the read)."""
+    return _guarded_ro(resolve_kanban_db_path(),
+                       lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable))
+
+
+def open_trail() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+    """`trail.db` opened ``mode=ro`` (`_guarded_ro`; ``None`` when absent; ``OSError`` / ``sqlite3.Error`` when
+    unusable or changed under the read)."""
+    return _guarded_ro(trail.trail_db_path(),
+                       lambda p, immutable: query_trail_ro(p, immutable=immutable) if trail_db_exists(p) else None)
 
 
 def has_table(conn: sqlite3.Connection, table: str) -> bool:

@@ -564,6 +564,7 @@ def _resolve_workstreams(
     snapshots: Optional[Mapping[str, WorkstreamSnapshot]] = None,
     gate_targets: Optional[GateTargets] = None,
     trail_conn: Optional[sqlite3.Connection] = None,
+    live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
 ) -> dict[str, dict[str, Any]]:
     """``{workstream: {mode, read_only, report_exists, repo, max_retries, merged_prs,
     mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail, change_gates}}``;
@@ -575,7 +576,8 @@ def _resolve_workstreams(
     public shape (`public_governing_row`; ``None``: `trail.db` unreadable).
 
     ``snapshots`` are the workstreams' full snapshots preloaded on the caller's connection; when omitted they are
-    batch-loaded over one fresh connection. A lent ``trail_conn`` serves every `trail.db` read (`_borrowed`).
+    batch-loaded over one fresh connection. A lent ``trail_conn`` serves every `trail.db` read (`_borrowed`); a lent
+    ``live_checks`` (`read_live_check_progress` of these workstreams) replaces the live progress read.
     Strictly read-only (never mkdir, never creates `kanban.db` /
     `trail.db` / `repos.json` / `config.yaml`).
     """
@@ -599,7 +601,7 @@ def _resolve_workstreams(
     )
     gates = _facade().mechanical_verify_from_trail(workstream_ids, db_path=trail_db, **lent)
     governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db, **lent)
-    live = _facade().read_live_check_progress(workstream_ids)
+    live = _facade().read_live_check_progress(workstream_ids) if live_checks is None else live_checks
     page_by_workstream: dict[Any, list[Mapping[str, Any]]] = {}
     for c in cards:
         page_by_workstream.setdefault(c.get("workstream"), []).append(c)
@@ -689,6 +691,7 @@ def _load_thread_cards(
     workstreams: Optional[Sequence[str]] = None,
     conn: Optional[sqlite3.Connection] = None,
     trail_conn: Optional[sqlite3.Connection] = None,
+    live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
 ) -> Loaded:
     """``({cards, counts}, workstreams, workstream ids, run starts, complete live cards per workstream)`` read over
     ONE `kanban.db` connection and read transaction (the caller's lent ``conn`` when given: never closed, and any
@@ -715,7 +718,7 @@ def _load_thread_cards(
                        *(snap[0] for snap in snapshots.values() if snap is not None), trail_conn=trail_conn)
     metas = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
-        snapshots=snapshots, gate_targets=gate_targets, trail_conn=trail_conn,
+        snapshots=snapshots, gate_targets=gate_targets, trail_conn=trail_conn, live_checks=live_checks,
     )
     return result, metas, workstream_ids, run_starts, complete
 
@@ -733,6 +736,7 @@ def thread_cards(
     workstreams: Optional[Sequence[str]] = None,
     conn: Optional[sqlite3.Connection] = None,
     trail_conn: Optional[sqlite3.Connection] = None,
+    live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
 ) -> dict[str, Any]:
     """Return Factonio Kanban cards for a chat session, one ``workstream`` (or all active cards if omitted).
 
@@ -746,10 +750,12 @@ def thread_cards(
     ``gate_targets`` dict receives each in-scope workstream's complete `change_gate_targets` (every card, not the page).
     A lent open ``conn`` (`kanban.db`) / ``trail_conn`` (`trail.db`), each inside the caller's read snapshot, serves
     every store read (no other connection is opened; neither is closed) and any ``sqlite3.Error`` on them propagates.
+    A lent ``live_checks`` (`read_live_check_progress`) is the live Mechanical Verification progress read.
     """
     result, metas, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
         trail_db=trail_db, gate_targets=gate_targets, workstreams=workstreams, conn=conn, trail_conn=trail_conn,
+        live_checks=live_checks,
     )
     for card in result["cards"]:
         card["workstream_mode"] = (metas.get(str(card.get("workstream") or "")) or {}).get("mode")

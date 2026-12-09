@@ -27,6 +27,14 @@ WORKSTREAM_SELECT = f"{KANBAN_WORKSTREAM_COLUMN} AS workstream"
 DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIABLE_NUMBER
 
 
+def sqlite_idle(path: Path) -> bool:
+    """Neither ``-wal`` nor ``-shm`` sits next to the resolved SQLite ``path`` (idle and fully checkpointed): only then
+    may a reader open it ``immutable=1``, which takes no lock and never creates either sidecar, so its caller must fail
+    closed when the file changes under the read."""
+    real = path.resolve()
+    return not any(os.path.lexists(f"{real}{suffix}") for suffix in ("-wal", "-shm"))
+
+
 def get_hermes_home_path() -> Path:
     """Resolve the active HERMES_HOME path via Hermes core."""
     from hermes_constants import get_hermes_home
@@ -56,12 +64,14 @@ def resolve_kanban_db_path(board: Optional[str] = None) -> Path:
         return get_root_hermes_home_path() / "kanban.db"
 
 
-def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = False) -> Optional[sqlite3.Connection]:
+def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = False,
+                   immutable: bool = False) -> Optional[sqlite3.Connection]:
     """Read-only ``sqlite3.Row`` connection, or ``None`` when the database is absent.
 
     Lenient (default): anything that is not a regular file reads as absent. ``strict=True`` treats only
     a genuinely missing path as absent and raises ``sqlite3.OperationalError`` for an unstattable path,
     a dangling symlink, a non-regular file, or an open failure, so callers can fail closed.
+    ``immutable`` adds ``immutable=1`` (see `sqlite_idle`).
     """
     path = Path(db_path)
     if strict:
@@ -80,7 +90,8 @@ def open_kanban_ro(db_path: PathLike, *, timeout: float = 3.0, strict: bool = Fa
     elif not path.is_file():
         return None
     try:
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
+        uri = f"{path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(f"{uri}&immutable=1" if immutable else uri, uri=True, timeout=timeout)
     except sqlite3.Error as exc:
         if strict:
             raise sqlite3.OperationalError(f"cannot open {path}: {exc}") from None
