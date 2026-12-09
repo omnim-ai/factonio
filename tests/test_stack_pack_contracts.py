@@ -41,8 +41,8 @@ CANONICAL_TOOLKITS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
                ("coverage-py", "custom", None), ("ruff", "code_health", None),
                ("python-ast-invariants", "architecture", "architecture"), ("import-linter", "architecture", None),
                ("hypothesis", "property_test", "property-tests"), ("mutmut", "mutation", "mutation")),
-    "js_ts": (("oxlint", "static_check", None), ("tsrs", "static_check", None), ("vitest", "custom", None),
-              ("bun-test", "custom", None), ("oxlint", "code_health", None),
+    "js_ts": (("oxlint", "static_check", "lint-js"), ("tsrs", "static_check", "typecheck-js"),
+              ("vitest", "custom", "tests-js"), ("bun-test", "custom", None), ("oxlint", "code_health", "code-health-js"),
               ("dependency-cruiser", "architecture", "architecture-js"),
               ("fast-check", "property_test", "property-tests-js"), ("stryker", "mutation", "mutation")),
     "go": (("golangci-lint", "static_check", None), ("go-vet", "static_check", "go-vet"),
@@ -547,15 +547,21 @@ class TestStackPackToolkit(unittest.TestCase):
         self.assertIn("vitest", meta["js_ts"]["recommended"])
 
     def test_scaffolded_hooks_equal_the_non_null_toolkit_hooks(self) -> None:
+        from factonio.harness.prove import starter_texts_for
         from factonio.harness.schema import validate_hooks
 
         for stack in TOP4:
             with self.subTest(stack=stack):
-                hooks, planned = hp.scaffold_hooks_for_profile({"stack_profiles": [stack]}, files=[hp.ARCHITECTURE_TEST])
+                texts = starter_texts_for([stack])
+                hooks, planned = hp.scaffold_hooks_for_profile({"stack_profiles": [stack]}, files=[hp.ARCHITECTURE_TEST],
+                                                               starter_texts=texts)
                 self.assertEqual({(h["name"], h["kind"]) for h in hooks if h["name"] not in GENERIC_HOOK_NAMES},
                                  {(e.hook, e.kind) for e in STACK_PACK_REGISTRY.get(stack).toolkit if e.hook})
-                self.assertEqual(validate_hooks(hooks), hooks)
-                self.assertEqual(planned, {})
+                # Valid as scaffolded; validation only fills each declared report's default thresholds.
+                self.assertEqual([h | {"report": {k: v for k, v in h["report"].items() if k != "thresholds"}}
+                                  if "report" in h else h for h in validate_hooks(hooks)], hooks)
+                # A fresh repository adopts no tool, so it plans every starter of its stack, byte-identical.
+                self.assertEqual(planned, {f".factonio/{name}": texts[name] for name in hp.STACK_STARTERS[stack]})
 
     def test_generic_code_health_is_kept_only_without_a_stack_code_health_hook(self) -> None:
         def names(stacks: list[str]) -> list[str]:

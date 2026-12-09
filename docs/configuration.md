@@ -117,7 +117,7 @@ Each pack also declares its canonical `toolkit`: `{tool, kind, hook}` entries na
 Starter hooks are always scaffolded `optional`. Their configs and helpers are written only as flat files under `.factonio/`, copied byte-for-byte from `src/factonio/harness/templates/`, and never over an existing file without `--force`. When a stack scaffolds its own `code_health` hook, the generic jscpd `code-health` hook is dropped.
 
 - **Python:** not yet shipped.
-- **JS/TS:** not yet shipped.
+- **JS/TS:** `lint-js` (oxlint SARIF with `--type-aware --type-check`), `typecheck-js` (`tsrs --noEmit`, also when the repository only has `tsc`), exclusive `tests-js` (vitest, or `bun test` when bun is the Node manager or `bun test` is configured; lcov plus JUnit), `code-health-js` (oxlint complexity joined with lcov by `crap_check.py`) and `architecture-js` (dependency-cruiser ratcheted by `baseline_ratchet.py`). Always written: `crap_check.py` and `oxlint-complexity.json`; `oxlintrc.json` only without an adopted oxlint; `dependency-cruiser.cjs`, `dependency-cruiser-known-violations.json` (`[]`) and `baseline_ratchet.py` only without adopted dependency-cruiser rules (adopted rules get the ratchet over a root `.dependency-cruiser-known-violations.json` when it exists).
 - **Go:** not yet shipped.
 - **Rust:** not yet shipped.
 
