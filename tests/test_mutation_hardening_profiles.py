@@ -972,15 +972,18 @@ def _v3(**kw: Any) -> dict[str, Any]:
 
 class TestSchemaVersions(unittest.TestCase):
     def test_constants(self) -> None:
-        self.assertEqual((hs.HARNESS_SCHEMA_VERSION, hs.SUPPORTED_HARNESS_SCHEMA_VERSIONS), (4, (2, 3, 4)))
+        self.assertEqual((hs.HARNESS_SCHEMA_VERSION, hs.SUPPORTED_HARNESS_SCHEMA_VERSIONS), (4, (3, 4)))
         self.assertEqual(hs.SUPPORTED_RUNTIME_RUNNERS, ("host", "mise", "devcontainer"))
         self.assertEqual(hs.V3_ONLY_MANIFEST_KEYS,
                          {"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs", "dep_cache"})
         self.assertTrue(hs.V3_ONLY_MANIFEST_KEYS < hs.V3_MANIFEST_KEYS)
         self.assertNotIn("setup_command", hs.V3_MANIFEST_KEYS)
 
-    def test_v2_and_v3_validate_while_v1_and_unknown_versions_fail_closed(self) -> None:
-        self.assertEqual(hs.validate_manifest(_v2(setup_command=["make"])), [])
+    def test_v3_validates_while_v1_retired_v2_and_unknown_versions_fail_closed(self) -> None:
+        retired = ("harness.json schema_version 2 is retired (schema_version must be 3 or 4): "
+                   "run `hermes factonio harness migrate <repo>`")
+        self.assertEqual(hs.validate_manifest(_v2(setup_command=["make"])), [retired])
+        self.assertEqual(hs.validate_manifest(_v2(setup_command=["make"]), allow_legacy_v2=True), [])
         full = _v3(runtime={"runner": "host"}, setup_steps=[{"cwd": ".", "argv": ["make", "deps"]}],
                    watched_files=["Makefile", "ci/**"], cache_env={"UV_CACHE_DIR": "{cache_dir}/uv"},
                    regenerable_dirs=["build"], setup_timeout=30, pure_core_globs=["core/**"])
@@ -993,7 +996,7 @@ class TestSchemaVersions(unittest.TestCase):
         values = {"runtime": {"runner": "host"}, "setup_steps": [{"cwd": ".", "argv": ["x"]}],
                   "watched_files": ["a"], "cache_env": {}, "regenerable_dirs": []}
         for key, value in values.items():
-            self.assertEqual(hs.validate_manifest(_v2(**{key: value})), [
+            self.assertEqual(hs.validate_manifest(_v2(**{key: value}), allow_legacy_v2=True), [
                 f"harness.json `{key}` requires schema_version 3 (run `hermes factonio harness migrate <repo>`)"])
 
     def test_setup_command_and_unknown_keys_are_rejected_on_v3(self) -> None:

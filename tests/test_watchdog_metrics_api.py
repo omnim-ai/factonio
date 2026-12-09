@@ -1412,7 +1412,7 @@ class TestHarnessSummary(unittest.TestCase):
             self.assertEqual(summarize_harness_readonly(bare), self._ABSENT)
 
             repo = home / "repo"
-            _write_harness(repo, {"schema_version": 2, "hooks": _HOOKS})
+            _write_harness(repo, {"schema_version": 3, "hooks": _HOOKS})
             self.assertEqual(summarize_harness_readonly(repo), {
                 "present": True, "mode": "full", "required_hooks": 4, "optional_hooks": 2, "invariant_hooks": 1,
                 "formal_spec_hooks": 1, "visual_diff_hooks": 3, "frozen_visual_hooks": 1, "has_manifest_error": False,
@@ -1422,23 +1422,23 @@ class TestHarnessSummary(unittest.TestCase):
                 ("non-object", ["x"], None),
                 ("schema_version", {"schema_version": 5, "hooks": []}, None),
                 ("deprecated schema v1", {"schema_version": 1, "hooks": [_HOOKS[0]]}, None),
-                ("deprecated invariant kind", {"schema_version": 2, "hooks": [
+                ("deprecated invariant kind", {"schema_version": 3, "hooks": [
                     {"name": "old", "kind": "invariant", "command": "true"}]}, None),
-                ("unknown kind", {"schema_version": 2, "hooks": [{"name": "x", "kind": "bogus", "command": "true"}]},
+                ("unknown kind", {"schema_version": 3, "hooks": [{"name": "x", "kind": "bogus", "command": "true"}]},
                  None),
                 ("bool schema", {"schema_version": True, "hooks": []}, None),
-                ("hooks not list", {"schema_version": 2, "hooks": "x"}, None),
-                ("hooks null", {"schema_version": 2, "hooks": None}, None),
-                ("hook not object", {"schema_version": 2, "hooks": [1, _HOOKS[0]]}, None),
+                ("hooks not list", {"schema_version": 3, "hooks": "x"}, None),
+                ("hooks null", {"schema_version": 3, "hooks": None}, None),
+                ("hook not object", {"schema_version": 3, "hooks": [1, _HOOKS[0]]}, None),
             ):
                 with self.subTest(label=label):
                     _write_harness(repo, manifest, raw=raw)
                     out = summarize_harness_readonly(repo)
                     self.assertTrue(out["has_manifest_error"])
                     self.assertEqual(set(out), set(self._ABSENT))
-            _write_harness(repo, {"schema_version": 2})
+            _write_harness(repo, {"schema_version": 3})
             self.assertEqual(summarize_harness_readonly(repo)["has_manifest_error"], False)
-            _write_harness(repo, {"schema_version": 2, "hooks": [_HOOKS[1]]})
+            _write_harness(repo, {"schema_version": 3, "hooks": [_HOOKS[1]]})
             out = summarize_harness_readonly(repo)
             self.assertEqual((out["required_hooks"], out["optional_hooks"], out["has_manifest_error"]), (0, 1, False))
 
@@ -1459,7 +1459,7 @@ class TestHarnessSummary(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = home / "repo"
             (repo / ".git").mkdir(parents=True)
-            _write_harness(repo, {"schema_version": 2, "hooks": _HOOKS})
+            _write_harness(repo, {"schema_version": 3, "hooks": _HOOKS})
             with mock.patch.object(subprocess, "run", boom), mock.patch.object(subprocess, "Popen", boom), \
                     mock.patch.object(subprocess, "check_output", boom):
                 self.assertTrue(summarize_harness_readonly(repo)["present"])
@@ -1485,7 +1485,7 @@ class TestHarnessSummary(unittest.TestCase):
         with isolated_hermes_home() as home:
             good = home / "dev" / "good"
             (good / ".git").mkdir(parents=True)
-            _write_harness(good, {"schema_version": 2, "hooks": _HOOKS})
+            _write_harness(good, {"schema_version": 3, "hooks": _HOOKS})
             bad = home / "dev" / "bad"
             (bad / ".git").mkdir(parents=True)
             _write_harness(bad, None, raw="{oops")
@@ -1493,7 +1493,7 @@ class TestHarnessSummary(unittest.TestCase):
             (plain / ".git").mkdir(parents=True)
             nullhooks = home / "dev" / "nullhooks"
             (nullhooks / ".git").mkdir(parents=True)
-            _write_harness(nullhooks, {"schema_version": 2, "hooks": None})
+            _write_harness(nullhooks, {"schema_version": 3, "hooks": None})
             for spec, path in (("acme/good", good), ("acme/bad", bad), ("acme/plain", plain),
                                ("acme/nullhooks", nullhooks)):
                 add_repo(spec, local_path=str(path), clone=False, inspect_remote=False)

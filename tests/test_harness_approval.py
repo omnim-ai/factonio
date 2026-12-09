@@ -61,7 +61,8 @@ def _harness_repo(home: Path, marker_dir: Path, *, name: str = "svc", setup: boo
     manifest["phases"]["doctor"] = [touch("doctor")]
     manifest["feature_map"].append({"id": "q", "paths": ["svc/**"], "commands": [touch("probe")], "read_only": True})
     if setup:
-        manifest = as_v2_manifest(manifest, setup_command=[sys.executable, "-c", f"open({str(marker_dir / 'setup')!r}, 'w').close()"])
+        manifest["setup_steps"] = [{"cwd": ".", "argv": [
+            sys.executable, "-c", f"open({str(marker_dir / 'setup')!r}, 'w').close()"]}]
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     _commit_all(repo, "harness")
     return repo

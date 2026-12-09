@@ -147,8 +147,9 @@ class TestExclusiveHookSchema(unittest.TestCase):
         for value in (True, False):
             with self.subTest(value=value):
                 hooks = [self.PLAIN, {**self.PLAIN, "name": "solo", "exclusive": value}]
-                self.assertEqual(hs.validate_manifest(_v2(hooks=hooks)), [f"harness.json hooks[1].exclusive {hint}"])
-                self.assertEqual(hs.validate_manifest(_v2(hooks=json.dumps(hooks))),
+                self.assertEqual(hs.validate_manifest(_v2(hooks=hooks), allow_legacy_v2=True),
+                                 [f"harness.json hooks[1].exclusive {hint}"])
+                self.assertEqual(hs.validate_manifest(_v2(hooks=json.dumps(hooks)), allow_legacy_v2=True),
                                  [f"harness.json hooks[1].exclusive {hint}"])
                 with self.assertRaises(ValueError):
                     hs.migrate_manifest(_v2(hooks=hooks))

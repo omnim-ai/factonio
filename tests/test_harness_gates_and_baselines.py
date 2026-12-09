@@ -1,6 +1,6 @@
 """Harness gates and baselines.
 
-Gate loosening, schema v1 -> v2 migration, fail-closed `formal_spec` drift and commit checks, read-only probes, `prove-red` /
+Gate loosening, committed schema v1 / v2 bases, fail-closed `formal_spec` drift and commit checks, read-only probes, `prove-red` /
 `mutation_proof` / `prove`, `visual_diff` byte-identical commands with declarative `max_diff`, and frozen baselines
 (blob hashes, regular files only, symlink safety). The harness core lives in `tests/test_verify_harness.py`.
 """
@@ -106,15 +106,15 @@ class TestSchemaV1FailsClosed(unittest.TestCase):
             self.assertTrue(any(e.startswith("verify.md hooks invalid:") and "deprecated" in e for e in chk["errors"]))
 
 
-class TestV1BaseToV2HeadTransition(unittest.TestCase):
-    """A committed v1 base is read cleanly by gate-loosening comparison against the live v2 harness."""
+class TestV1BaseToV4HeadTransition(unittest.TestCase):
+    """A committed v1 base is read cleanly by gate-loosening comparison against the live (migrated) v4 harness."""
 
     def _migrate(self, repo: Path) -> dict[str, Any]:
-        manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-        manifest["schema_version"] = 2
+        from factonio.harness import migrate_manifest
+        manifest = {**json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8")), "schema_version": 2}
         manifest["hooks"][0]["kind"] = "static_check"
         manifest["hooks"][1] = {"name": "model", "kind": "architecture", "command": "true", "optional": False}
-        return _rewrite_manifest(repo, **manifest)
+        return _rewrite_manifest(repo, **migrate_manifest(manifest))
 
     def test_migration_is_clean_but_dropped_or_downgraded_gates_still_fail(self):
         from factonio.harness import audit_harness, check_harness, detect_harness_gate_loosening
@@ -127,7 +127,7 @@ class TestV1BaseToV2HeadTransition(unittest.TestCase):
             self.assertEqual((gate["checked"], gate["loosened"], gate["findings"]), (True, False, []))
             chk = check_harness(str(repo), base_ref=v1, run_hooks=True)
             self.assertTrue(chk["valid"], chk["errors"])
-            _commit_all(repo, "migrate to schema v2")
+            _commit_all(repo, "migrate to schema v4")
             chk = check_harness(str(repo), base_ref=v1, run_doctor=True, run_hooks=True)
             self.assertTrue(chk["valid"], chk["errors"])
             self.assertFalse(audit_harness(str(repo), base_ref=v1)["gate_loosening"]["loosened"])

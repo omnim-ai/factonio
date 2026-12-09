@@ -22,6 +22,8 @@ from factonio.harness import schema as hs
 
 PHASES = {k: ["true"] for k in hs.PHASE_KEYS}
 SARIF_REPORT: dict[str, Any] = {"parser": "sarif", "path": "reports/lint.sarif"}
+V2_RETIRED = ("harness.json schema_version 2 is retired (schema_version must be 3 or 4): "
+              "run `hermes factonio harness migrate <repo>`")
 
 
 def _v2(**kw: Any) -> dict[str, Any]:
@@ -71,6 +73,16 @@ class TestVocabularyV4(unittest.TestCase):
 class TestSchemaV4(unittest.TestCase):
     """Pure schema v4: the `V4_MANIFEST_KEYS` allowlist, `toolkit` / `gap_waivers` rules, the reserved hook kinds and
     `migrate_manifest` (mutation-hardening target of `harness/schema.py`)."""
+
+    def test_live_v2_is_retired_but_valid_as_migration_input(self) -> None:
+        v2 = _v2(setup_command=["make"])
+        self.assertEqual(hs.validate_manifest(v2), [V2_RETIRED])
+        self.assertEqual(hs.validate_manifest(v2, allow_legacy_v2=True), [])
+        self.assertEqual(hs.validate_manifest({**v2, "runtime": {"runner": "host"}}, allow_legacy_v2=True),
+                         [f"harness.json `runtime` requires schema_version 3 ({hs.MIGRATE_HINT})"])
+        self.assertEqual(hs.migrate_manifest(v2), {**_v2(), "schema_version": 4,
+                                                   "setup_steps": [{"cwd": ".", "argv": ["make"]}],
+                                                   "runtime": {"runner": "host"}})
 
     def test_v4_allowlist_and_v3_refusal_of_v4_keys(self) -> None:
         self.assertEqual(hs.validate_manifest(_v4(toolkit=TOOLKIT, gap_waivers=WAIVERS)), [])
@@ -153,7 +165,7 @@ class TestSchemaV4(unittest.TestCase):
                 "hooks[2].kind 'flag_audit' requires a schema_version 4 harness.json"]
         for manifest in (_v3(hooks=hooks), _v2(hooks=hooks)):
             with self.subTest(version=manifest["schema_version"]):
-                self.assertEqual(hs.validate_manifest(manifest), [f"harness.json {w}" for w in want])
+                self.assertEqual(hs.validate_manifest(manifest, allow_legacy_v2=True), [f"harness.json {w}" for w in want])
         self.assertEqual(hs.hook_report_version_errors(None, hooks), want)
         self.assertEqual(hs.hook_report_version_errors({"schema_version": 4}, hooks), [])
         for key, value in (("covers", ["a"]), ("max_crap", 5), ("manifest_path", "m.json"), ("baseline_paths", ["a"]),

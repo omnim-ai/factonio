@@ -326,7 +326,7 @@ class TestMechanicalVerifyGitEdges(_CloneCase):
         self.assertNotIn(adv["hints"][0], res["public_errors"], "no failure output names the submodule")
 
     def test_failing_setup_command_appends_hints(self):
-        repo, head = self._edge_repo("setup", setup_command=_py("import sys; sys.exit(4)"))
+        repo, head = self._edge_repo("setup", setup=_py("import sys; sys.exit(4)"))
         res = self._phase(repo, head)
         self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("fail", "fail"))
         self.assertIn("exit", res["public_errors"][0])
@@ -334,13 +334,13 @@ class TestMechanicalVerifyGitEdges(_CloneCase):
 
     def test_setup_output_naming_the_submodule_appends_its_hint(self):
         code = "import sys; print('fatal: vendor/sub is empty'); sys.exit(4)"
-        repo, head = self._edge_repo("setup-sub", setup_command=_py(code))
+        repo, head = self._edge_repo("setup-sub", setup=_py(code))
         res = self._phase(repo, head)
         self.assertEqual(res["public_errors"][1:], res["git_advisories"]["hints"])
         self.assertNotIn("_raw_failure_text", res)
 
     def test_passing_setup_on_edges_stays_clean(self):
-        repo, head = self._edge_repo("setup-ok", setup_command=_py("pass"))
+        repo, head = self._edge_repo("setup-ok", setup=_py("pass"))
         res = self._phase(repo, head)
         self._assert_pass(res)
         self._assert_advisories(res)

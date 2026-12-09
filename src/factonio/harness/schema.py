@@ -44,7 +44,7 @@ HARNESS_DIR_NAME = ".factonio"
 VERIFY_MD_NAME = "verify.md"
 HARNESS_JSON_NAME = "harness.json"
 HARNESS_SCHEMA_VERSION = 4
-SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (2, 3, 4)
+SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (3, 4)
 SUPPORTED_RUNTIME_RUNNERS: tuple[str, ...] = ("host", "mise", "devcontainer")
 # Top-level keys only schema v3 may declare; a v3 manifest may declare nothing outside `V3_MANIFEST_KEYS`.
 V3_ONLY_MANIFEST_KEYS = frozenset({"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs",
@@ -59,6 +59,9 @@ V4_ONLY_MANIFEST_KEYS = frozenset({"toolkit", "gap_waivers"})
 V4_MANIFEST_KEYS = V3_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS
 MIGRATE_HINT = "run `hermes factonio harness migrate <repo>`"
 LEGACY_V1_SCHEMA_VERSION = 1
+# Live schema v2 manifests fail closed; `harness migrate` (`migrate_manifest`) still reads them as input and
+# gate-loosening comparison still reads a committed v2 base.
+LEGACY_V2_SCHEMA_VERSION = 2
 # Live schema v1 manifests and `invariant` hooks fail closed (decision d_878d99b03add); only committed base
 # manifests read by gate-loosening comparison may still be v1.
 SCHEMA_MIGRATION_HINT = (
@@ -66,6 +69,8 @@ SCHEMA_MIGRATION_HINT = (
     "kind (`formal_spec` with covers/sync_commit/bounds/mutation_proof when it models covered files, otherwise "
     "`static_check`)"
 )
+V1_MIGRATION_HINT = f"{SCHEMA_MIGRATION_HINT}, then {MIGRATE_HINT}"
+SCHEMA_V2_RETIRED_ERROR = f"harness.json schema_version 2 is retired (schema_version must be 3 or 4): {MIGRATE_HINT}"
 REQUIRED_SECTIONS: tuple[str, ...] = ("Launch", "Doctor", "Drive", "Evidence", "Cleanup")
 EXTRA_SECTIONS: tuple[str, ...] = ("Feature Map", "Hooks")
 PHASE_KEYS: tuple[str, ...] = tuple(s.lower() for s in REQUIRED_SECTIONS)
@@ -1046,10 +1051,10 @@ def version_key_errors(manifest: Mapping[str, Any]) -> list[str]:
     """Schema-version-dependent key errors: a v2 manifest may declare no `V3_ONLY_MANIFEST_KEYS` /
     `V4_ONLY_MANIFEST_KEYS`; a v3 / v4 manifest no ``setup_command`` nor any key outside `V3_MANIFEST_KEYS` /
     `V4_MANIFEST_KEYS`, and its fields must validate (an explicit ``null`` fails); a hook may declare a v3-only key or
-    a reserved kind only in the schema version that allows it (`hook_report_version_errors`). ``[]`` for an
-    unsupported ``schema_version`` (`schema_version_errors` reports it)."""
+    a reserved kind only in the schema version that allows it (`hook_report_version_errors`). ``[]`` for a
+    ``schema_version`` other than 2 (migration input), 3 or 4 (`schema_version_errors` reports it)."""
     version = manifest.get("schema_version")
-    if type(version) is not int or version not in SUPPORTED_HARNESS_SCHEMA_VERSIONS:
+    if type(version) is not int or version not in (LEGACY_V2_SCHEMA_VERSION, *SUPPORTED_HARNESS_SCHEMA_VERSIONS):
         return []
     hook_errors = [f"harness.json {err}" for err in hook_report_version_errors(manifest, manifest.get("hooks"))]
     if is_v3_plus_manifest(manifest):
@@ -1075,7 +1080,7 @@ def migrate_manifest(manifest: Mapping[str, Any]) -> dict[str, Any]:
     only ``schema_version`` becomes 4 and, for v2, ``setup_command`` becomes one root ``setup_steps`` entry and the
     implicit host runner an explicit ``runtime: {"runner": "host"}`` when absent. An invalid or v1 manifest, or a key
     v4 does not allow, raises ``ValueError`` (nothing is ever dropped silently)."""
-    errors = validate_manifest(dict(manifest))
+    errors = validate_manifest(dict(manifest), allow_legacy_v2=True)
     if errors:
         raise ValueError("cannot migrate an invalid harness.json: " + "; ".join(errors))
     unknown = sorted(str(k) for k in manifest if k not in V4_MANIFEST_KEYS and k != "setup_command")
@@ -1251,12 +1256,14 @@ def deprecated_kinds(hooks: Any) -> list[str]:
 
 
 def schema_deprecation_error(manifest: Any, hooks: Any = None) -> Optional[str]:
-    """Migration error for a live schema v1 manifest or deprecated hook kinds (``hooks`` defaults to the
-    manifest's own), else None."""
+    """Migration error for a live schema v1 or retired v2 manifest or deprecated hook kinds (``hooks`` defaults to
+    the manifest's own), else None."""
     if isinstance(manifest, dict):
         version = manifest.get("schema_version")
         if type(version) is int and version == LEGACY_V1_SCHEMA_VERSION:
-            return f"harness.json schema_version 1 is deprecated: {SCHEMA_MIGRATION_HINT}"
+            return f"harness.json schema_version 1 is deprecated: {V1_MIGRATION_HINT}"
+        if type(version) is int and version == LEGACY_V2_SCHEMA_VERSION:
+            return SCHEMA_V2_RETIRED_ERROR
     kinds = deprecated_kinds(hooks if hooks is not None else as_dict(manifest).get("hooks"))
     if kinds:
         return f"deprecated hook kind(s) {', '.join(kinds)}: {SCHEMA_MIGRATION_HINT}"
@@ -1267,17 +1274,23 @@ _SUPPORTED_VERSIONS_TEXT = (", ".join(str(v) for v in SUPPORTED_HARNESS_SCHEMA_V
                             + f" or {SUPPORTED_HARNESS_SCHEMA_VERSIONS[-1]}")
 
 
-def schema_version_errors(version: Any) -> list[str]:
+def schema_version_errors(version: Any, *, allow_legacy_v2: bool = False) -> list[str]:
+    """Errors of a ``schema_version``: live versions are `SUPPORTED_HARNESS_SCHEMA_VERSIONS`; v1 is deprecated and
+    v2 retired (``allow_legacy_v2`` accepts v2 for migration input only)."""
     if type(version) is int and version == LEGACY_V1_SCHEMA_VERSION:
         return [f"harness.json schema_version 1 is deprecated (schema_version must be {_SUPPORTED_VERSIONS_TEXT}): "
-                f"{SCHEMA_MIGRATION_HINT}"]
+                f"{V1_MIGRATION_HINT}"]
+    if type(version) is int and version == LEGACY_V2_SCHEMA_VERSION:
+        return [] if allow_legacy_v2 else [SCHEMA_V2_RETIRED_ERROR]
     if type(version) is not int or version not in SUPPORTED_HARNESS_SCHEMA_VERSIONS:
         return [f"harness.json schema_version must be {_SUPPORTED_VERSIONS_TEXT}; got {version!r}"]
     return []
 
 
-def validate_manifest(manifest: dict[str, Any]) -> list[str]:
-    errors: list[str] = schema_version_errors(manifest.get("schema_version"))
+def validate_manifest(manifest: dict[str, Any], *, allow_legacy_v2: bool = False) -> list[str]:
+    """Schema errors of a live manifest; ``allow_legacy_v2`` validates a retired v2 manifest as migration input
+    (`migrate_manifest` only)."""
+    errors: list[str] = schema_version_errors(manifest.get("schema_version"), allow_legacy_v2=allow_legacy_v2)
     phases = manifest.get("phases")
     if not isinstance(phases, dict):
         errors.append("harness.json `phases` must be an object with launch/doctor/drive/evidence/cleanup")

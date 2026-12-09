@@ -306,7 +306,7 @@ class TestHarnessGlobs(unittest.TestCase):
             hs.validate_glob_pattern(bad)
         from tests._harness_fixtures import _formal
 
-        base: dict[str, Any] = {"schema_version": 2, "hooks": []}
+        base: dict[str, Any] = {"schema_version": 3, "hooks": []}
         visual = {"name": "vd", "kind": "visual_diff", "command": "true", "baseline_paths": [bad]}
         manifests = {
             "feature_map": {**base, "feature_map": [{"id": "f", "paths": ["src/*.py", bad]}]},
