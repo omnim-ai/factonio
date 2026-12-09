@@ -22,6 +22,7 @@ from .runtime import (
     cache_root_path,
     cache_root_scope,
     discover_harness,
+    effective_pack_dep_trees,
     effective_stack_metadata,
     execution_approval_kwargs,
     facade,
@@ -341,13 +342,15 @@ def check_harness(
 
 def check_storage(root: Path, manifest: Any, approval_key: str) -> dict[str, Any]:
     """The advisory `storage.storage_diagnostics` of ``approval_key``'s ``{cache_dir}`` and the manifest's effective
-    ``cache_env`` (none when invalid): never feeds ``ok``, ``errors`` or ``warnings``."""
+    Stack Pack metadata and default ``dep_cache`` trees (``None`` when invalid): never feeds ``ok``, ``errors`` or
+    ``warnings``."""
+    effective: Optional[dict[str, Any]]
     try:
-        cache_env = effective_stack_metadata(manifest)["cache_env"]
+        effective = {**effective_stack_metadata(manifest), "pack_trees": effective_pack_dep_trees(manifest)}
     except ValueError:
-        cache_env = {}
+        effective = None
     cache_dir = cache_root_path(get_root_hermes_home_path(), approval_key)
-    return facade().storage_diagnostics(root, manifest, cache_dir, cache_env)
+    return facade().storage_diagnostics(root, manifest, cache_dir, effective)
 
 
 POST_EXECUTION_FORMAL_ERROR = "formal_spec post-execution re-check failed: repository files became unreadable"

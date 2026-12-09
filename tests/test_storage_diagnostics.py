@@ -37,7 +37,8 @@ from factonio.harness.runtime import cache_root_path
 from factonio.config.config import get_root_hermes_home_path
 
 STORAGE_KEYS = {"checkout_fs_matches_cache", "work_root_fs_matches_cache", "temp_is_memory_backed", "cow_clone",
-                "js_lockfile_packages", "advisories"}
+                "js_lockfile_packages", "dep_cache_plan", "cargo_target_dir", "advisories"}
+NEW_CODES = frozenset(hp.STORAGE_ADVISORY_CODES[5:])
 MOUNTINFO = (
     "22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/vda3 rw,subvol=/root\n"
     "35 22 0:32 / /tmp rw,nosuid shared:14 - tmpfs tmpfs rw,size=1024k\n"
@@ -484,6 +485,287 @@ class TestHarnessInitStorageAdvisories(unittest.TestCase):
             (repo / "package-lock.json").write_text(_lockfile(10))
             (repo / "package.json").write_text(json.dumps({"name": "web"}))
             self.assertEqual(bootstrap_verify_harness(str(repo), dry_run=True)["storage_advisories"], [])
+
+
+def _effective(manifest: dict[str, Any]) -> dict[str, Any]:
+    from factonio.harness.runtime import effective_pack_dep_trees, effective_stack_metadata
+
+    return {**effective_stack_metadata(manifest), "pack_trees": effective_pack_dep_trees(manifest)}
+
+
+def _v4(stack: list[str], argvs: list[list[str]], **kw: Any) -> dict[str, Any]:
+    return {"schema_version": 4, "stack": stack, "setup_steps": [{"cwd": ".", "argv": a} for a in argvs], **kw}
+
+
+class TestWarmCacheFacts(unittest.TestCase):
+    """`storage.warm_cache_facts` / `cargo_config_wrapper`: read-only, leak-free facts; unknown is ``None``."""
+
+    def test_rust_facts_and_cargo_target_dir_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _v4(["rust"], [["cargo", "fetch"]])
+            facts = hd.warm_cache_facts(root, manifest, _effective(manifest))
+            self.assertEqual((facts["cargo_manifest"], facts["cargo_wrapper"], facts["cargo_target_dir"]),
+                             (False, None, None))
+            (root / "Cargo.toml").write_text("[package]\nname = \"x\"\n")
+            facts = hd.warm_cache_facts(root, manifest, _effective(manifest))
+            self.assertEqual(facts, {
+                "setup_steps_count": 1, "effective_cache_env_keys": ["CARGO_TARGET_DIR", "SCCACHE_DIR"],
+                "dep_cache_plan": "disabled", "dep_cache_default_plan": 0, "uv_steps": 0, "uv_steps_unpinned": 0,
+                "go_module": False, "cargo_manifest": True, "cargo_wrapper": False, "cargo_target_dir": "shared"})
+            self.assertEqual(hp.storage_advisories(facts), ["sccache_not_wired"])
+            opted = {**manifest, "cache_env": {"CARGO_TARGET_DIR": None}}
+            facts = hd.warm_cache_facts(root, opted, _effective(opted))
+            self.assertEqual(facts["cargo_target_dir"], "unset")
+            self.assertEqual(hp.storage_advisories(facts), ["cargo_target_dir_opt_in", "sccache_not_wired"])
+            slotted = {**_effective(manifest), "slotted_cache_env": ["CARGO_TARGET_DIR"]}
+            self.assertEqual(hd.warm_cache_facts(root, manifest, slotted)["cargo_target_dir"], "slotted")
+            for wired in (["env", "RUSTC_WRAPPER=sccache", "cargo", "fetch"],
+                          ["env", "RUSTC_WORKSPACE_WRAPPER=sccache", "cargo", "fetch"]):
+                m = _v4(["rust"], [wired])
+                self.assertIs(hd.warm_cache_facts(root, m, _effective(m))["cargo_wrapper"], True, wired)
+            hooked = {**manifest, "hooks": [{"name": "t", "kind": "custom", "command": "RUSTC_WRAPPER=sccache cargo t"}]}
+            self.assertIs(hd.warm_cache_facts(root, hooked, _effective(hooked))["cargo_wrapper"], True)
+            argv_hook = {**manifest, "hooks": [{"name": "t", "command": ["env", "RUSTC_WRAPPER=sccache", "cargo"]}]}
+            self.assertIs(hd.warm_cache_facts(root, argv_hook, _effective(argv_hook))["cargo_wrapper"], True)
+            phased = {**manifest, "phases": {"drive": ["RUSTC_WRAPPER=sccache cargo test"]}}
+            self.assertIs(hd.warm_cache_facts(root, phased, _effective(phased))["cargo_wrapper"], True)
+
+    def test_cargo_config_wrapper_is_unknown_unless_safely_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmp)
+            self.assertIs(hd.cargo_config_wrapper(root), False)
+            cargo = root / ".cargo"
+            cargo.mkdir()
+            self.assertIs(hd.cargo_config_wrapper(root), False)
+            wired = '[build]\nrustc-wrapper = "sccache"\n'
+            for name in hd.CARGO_CONFIG_NAMES:
+                (cargo / name).write_text(wired)
+                self.assertIs(hd.cargo_config_wrapper(root), True, name)
+                (cargo / name).write_text("[build]\njobs = 4\n")
+                self.assertIs(hd.cargo_config_wrapper(root), False, name)
+                (cargo / name).unlink()
+            Path(outside, "config.toml").write_text(wired)
+            (cargo / "config.toml").symlink_to(Path(outside, "config.toml"))
+            self.assertIsNone(hd.cargo_config_wrapper(root))
+            (cargo / "config.toml").unlink()
+            (cargo / "config.toml").mkdir()
+            self.assertIsNone(hd.cargo_config_wrapper(root))
+            (cargo / "config.toml").rmdir()
+            os.mkfifo(cargo / "config.toml")
+            self.assertIsNone(hd.cargo_config_wrapper(root))  # O_NONBLOCK: never stalls
+            (cargo / "config.toml").unlink()
+            for text in ("[build\nrustc-wrapper = 1", "\udcff"):
+                (cargo / "config.toml").write_bytes(text.encode("utf-8", "surrogateescape"))
+                self.assertIsNone(hd.cargo_config_wrapper(root), text)
+            with open(cargo / "config.toml", "wb") as fh:
+                fh.write(wired.encode())
+                fh.truncate(hd.CARGO_CONFIG_CAP_BYTES + 1)
+            self.assertIsNone(hd.cargo_config_wrapper(root))
+            (cargo / "config").write_text(wired)  # one config sets it: known even beside an unknown one
+            self.assertIs(hd.cargo_config_wrapper(root), True)
+            (cargo / "config.toml").unlink()
+            (cargo / "config").unlink()
+            cargo.rmdir()
+            Path(outside, "cargo").mkdir()
+            Path(outside, "cargo", "config.toml").write_text(wired)
+            cargo.symlink_to(Path(outside, "cargo"))
+            self.assertIsNone(hd.cargo_config_wrapper(root))
+            cargo.unlink()
+            cargo.write_text("x")
+            self.assertIsNone(hd.cargo_config_wrapper(root))
+            with mock.patch.object(hd.os, "lstat", side_effect=PermissionError(errno.EACCES, "denied")):
+                self.assertIsNone(hd.cargo_config_wrapper(root))
+            with mock.patch.object(hd, "tomllib", None):
+                cargo.unlink()
+                cargo.mkdir()
+                (cargo / "config.toml").write_text(wired)
+                self.assertIsNone(hd.cargo_config_wrapper(root))
+
+    def test_an_unknown_wrapper_never_warrants_sccache_not_wired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text("")
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text("not = [toml")
+            manifest = _v4(["rust"], [["cargo", "fetch"]])
+            facts = hd.warm_cache_facts(root, manifest, _effective(manifest))
+            self.assertIsNone(facts["cargo_wrapper"])
+            self.assertEqual(hp.storage_advisories(facts), [])
+
+    def test_go_and_symlinked_or_directory_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            root = Path(tmp)
+            manifest = _v4(["go"], [["go", "mod", "download"]], cache_env={"GOMODCACHE": None})
+            Path(outside, "go.mod").write_text("module x\n")
+            Path(outside, "Cargo.toml").write_text("")
+            (root / "go.mod").symlink_to(Path(outside, "go.mod"))
+            (root / "Cargo.toml").mkdir()
+            facts = hd.warm_cache_facts(root, manifest, _effective(manifest))
+            self.assertEqual((facts["go_module"], facts["cargo_manifest"], facts["cargo_target_dir"]),
+                             (False, False, None))
+            self.assertEqual(hp.storage_advisories(facts), [])
+            (root / "go.mod").unlink()
+            (root / "go.mod").write_text("module x\n")
+            facts = hd.warm_cache_facts(root, manifest, _effective(manifest))
+            self.assertEqual(hp.storage_advisories(facts), ["go_cache_opt_in"])
+            full = _v4(["go"], [["go", "mod", "download"]])
+            self.assertEqual(hp.storage_advisories(hd.warm_cache_facts(root, full, _effective(full))), [])
+
+    def test_uv_steps_and_an_empty_cache_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            off = {k: None for k in ("PIP_CACHE_DIR", "UV_CACHE_DIR", "MYPY_CACHE_DIR", "RUFF_CACHE_DIR")}
+            manifest = _v4(["python"], [["uv", "sync", "--frozen"], ["uv", "pip", "install", "--link-mode=clone"]],
+                           cache_env=off)
+            facts = {**hd.warm_cache_facts(root, manifest, _effective(manifest)), "cow_clone": "supported"}
+            self.assertEqual((facts["uv_steps"], facts["uv_steps_unpinned"], facts["effective_cache_env_keys"]),
+                             (2, 1, []))
+            self.assertEqual(hp.storage_advisories(facts),
+                             ["setup_without_cache_env", "uv_cache_opt_in", "uv_link_mode_clone"])
+            warm = _v4(["python"], [["uv", "sync", "--frozen", "--link-mode=clone"]])
+            facts = {**hd.warm_cache_facts(root, warm, _effective(warm)), "cow_clone": "supported"}
+            self.assertEqual(hp.storage_advisories(facts), [])
+
+    def test_dep_cache_plan_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = _v4(["node"], [["npm", "ci"]])
+            cases = ((base, "disabled", ["dep_cache_opt_in"]), ({**base, "dep_cache": None}, "disabled",
+                                                                 ["dep_cache_opt_in"]),
+                     ({**base, "dep_cache": {}}, "planned", []), ({**base, "dep_cache": {"trees": []}}, "unmatched",
+                                                                  ["dep_cache_unmatched"]),
+                     ({**base, "setup_steps": [{"cwd": ".", "argv": ["npm", "ci"]}] * 2, "dep_cache": {}},
+                      "unmatched", ["dep_cache_unmatched"]),
+                     ({**base, "dep_cache": {"trees": [{"installer": ["yarn", "install"], "dir": "node_modules",
+                                                        "lockfiles": ["yarn.lock"]}]}},
+                      "unmatched", ["dep_cache_unmatched"]))
+            for i, (manifest, plan, codes) in enumerate(cases):
+                with self.subTest(case=i):
+                    facts = {**hd.warm_cache_facts(root, manifest, _effective(manifest)), "cow_clone": "unknown"}
+                    self.assertEqual(facts["dep_cache_plan"], plan)
+                    self.assertEqual(hp.storage_advisories(facts), codes)
+            facts = {**hd.warm_cache_facts(root, base, _effective(base)), "cow_clone": "unsupported"}
+            self.assertEqual(hp.storage_advisories(facts), ["cow_unavailable"])
+            unmatched = _v4(["node"], [["pnpm", "install"]])
+            self.assertEqual(hd.warm_cache_facts(root, unmatched, _effective(unmatched))["dep_cache_default_plan"], 0)
+
+    def test_an_invalid_manifest_has_only_unknown_facts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text("")
+            (root / "go.mod").write_text("module x\n")
+            good = _v4(["rust"], [["uv", "sync"]])
+            for manifest, effective in ((good, None), (None, _effective(good)),
+                                        ({**good, "setup_steps": "uv sync"}, _effective(good)),
+                                        ({**good, "dep_cache": {"bogus": 1}}, _effective(good))):
+                facts = {**hd.warm_cache_facts(root, manifest, effective), "cow_clone": "supported"}
+                self.assertEqual(set(facts) - {"cow_clone"}, set(hd.WARM_CACHE_FACT_KEYS))
+                self.assertTrue(all(v is None for k, v in facts.items() if k != "cow_clone"), facts)
+                self.assertEqual(hp.storage_advisories(facts), [])
+
+    def test_facts_never_carry_paths_contents_or_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text("secret-cargo")
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text('[build]\nrustc-wrapper = "/opt/secret/sccache"\n')
+            manifest = _v4(["rust"], [["uv", "sync", "--token=secret-arg"]])
+            facts = hd.warm_cache_facts(root, manifest, _effective(manifest))
+            text = json.dumps(facts)
+            for leak in (tmp, "secret", "sccache\"", "uv sync", "--token"):
+                self.assertNotIn(leak, text)
+            self.assertTrue(all(v is None or type(v) in (bool, int, str, list) for v in facts.values()), facts)
+
+
+def _rewrite(repo: Path, edit: Any, files: dict[str, str]) -> None:
+    """Apply ``edit`` to the committed manifest, write ``files`` and commit everything."""
+    path = repo / ".factonio" / "harness.json"
+    manifest = json.loads(path.read_text())
+    edit(manifest)
+    path.write_text(json.dumps(manifest, indent=2) + "\n")
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text)
+    _commit_all(repo, "warm")
+
+
+def _rust(manifest: dict[str, Any]) -> None:
+    manifest.update(stack=["rust"], cache_env={}, regenerable_dirs=[],
+                    setup_steps=[{"cwd": ".", "argv": ["cargo", "fetch"]}])
+
+
+class TestHarnessCheckWarmCache(unittest.TestCase):
+    def test_rust_check_reports_new_facts_and_codes_read_only_without_changing_the_verdict(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _rewrite(repo, _rust, {"Cargo.toml": "[package]\nname = \"svc\"\n"})
+            before = _tree(repo)
+            with mock.patch.object(hd, "probe_cow", return_value="supported"):
+                res = check_harness(str(repo))
+            self.assertEqual((_tree(repo), _git(repo, "status", "--porcelain", "--ignored")), (before, ""))
+            storage = res["storage"]
+            self.assertEqual(set(storage), STORAGE_KEYS)
+            self.assertEqual((storage["dep_cache_plan"], storage["cargo_target_dir"]), ("disabled", "shared"))
+            self.assertEqual([c for c in storage["advisories"] if c in NEW_CODES], ["sccache_not_wired"])
+            with mock.patch("factonio.harness.storage_diagnostics", return_value={}):
+                bare = check_harness(str(repo))
+            for key in ("ok", "valid", "errors", "warnings"):
+                self.assertEqual(res[key], bare[key], key)
+            self.assertEqual((res["ok"], res["valid"]), (True, True), res["errors"])
+            run = harness_cli()
+            with mock.patch.object(hd, "probe_cow", return_value="supported"):
+                code, out, _ = run("harness", "check", str(repo), "--json")
+                self.assertEqual(code, 0, out)
+                self.assertIn("sccache_not_wired", json.loads(out)["storage"]["advisories"])
+                code, out, _ = run("harness", "check", str(repo))
+            self.assertEqual(code, 0, out)
+            self.assertIn(f"  advisory: sccache_not_wired ({hp.STORAGE_ADVISORY_TEXT['sccache_not_wired']})",
+                          out.splitlines())
+            with mock.patch("factonio.harness.storage_diagnostics", return_value={}):
+                self.assertEqual(run("harness", "check", str(repo), "--json")[0], 0)
+            _rewrite(repo, lambda m: m.update(cache_env={"CARGO_TARGET_DIR": None}),
+                     {".cargo/config.toml": '[build]\nrustc-wrapper = "sccache"\n'})
+            storage = check_harness(str(repo))["storage"]
+            self.assertEqual(storage["cargo_target_dir"], "unset")
+            self.assertEqual([c for c in storage["advisories"] if c in NEW_CODES], ["cargo_target_dir_opt_in"])
+
+    def test_text_mode_prints_every_new_code_with_its_text(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            off = {k: None for k in ("PIP_CACHE_DIR", "UV_CACHE_DIR", "MYPY_CACHE_DIR", "RUFF_CACHE_DIR")}
+            _rewrite(repo, lambda m: m.update(stack=["python"], cache_env=off, setup_steps=[
+                {"cwd": ".", "argv": ["uv", "sync", "--frozen"]}]), {"go.mod": "module svc\n"})
+            with mock.patch.object(hd, "probe_cow", return_value="supported"):
+                code, out, _ = harness_cli()("harness", "check", str(repo))
+            self.assertEqual(code, 0, out)
+            for code_ in ("setup_without_cache_env", "uv_cache_opt_in", "uv_link_mode_clone", "go_cache_opt_in"):
+                self.assertIn(f"  advisory: {code_} ({hp.STORAGE_ADVISORY_TEXT[code_]})", out.splitlines())
+
+    def test_an_invalid_manifest_emits_no_new_code_and_null_facts(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _rewrite(repo, lambda m: (_rust(m), m.update(cache_env={"CARGO_TARGET_DIR": "/abs/path"})),
+                     {"Cargo.toml": ""})
+            res = check_harness(str(repo))
+            self.assertFalse(res["ok"])
+            storage = res["storage"]
+            self.assertEqual((storage["dep_cache_plan"], storage["cargo_target_dir"]), (None, None))
+            self.assertFalse(set(storage["advisories"]) & NEW_CODES, storage["advisories"])
+
+    def test_init_dry_run_never_reports_a_warm_cache_code(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = home / "crate"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            (repo / "Cargo.toml").write_text("[package]\nname = \"crate\"\nversion = \"0.1.0\"\n")
+            (repo / "src").mkdir()
+            (repo / "src" / "main.rs").write_text("fn main() {}\n")
+            _commit_all(repo, "crate")
+            before = _tree(repo)
+            res = bootstrap_verify_harness(str(repo), dry_run=True)
+            self.assertEqual((_tree(repo), res["storage_advisories"]), (before, []))
+            self.assertFalse(hp.STATIC_STORAGE_ADVISORIES & NEW_CODES)
 
 
 class TestStorageNeverBlocks(unittest.TestCase):
