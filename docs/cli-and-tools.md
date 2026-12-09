@@ -109,6 +109,8 @@ The Dashboard API is mounted at `/api/plugins/factonio/` (`dashboard/plugin_api.
 | `GET /api/plugins/factonio/v2/repos/{slug}` | One Repository in the `GET /v2/repos` item shape; `404` when not registered |
 | `GET /api/plugins/factonio/v2/repos/{slug}/harness` | Read-only harness trust: live vs approved command digest, command diff, `approve_harness` / `revoke_harness` actions |
 | `GET /api/plugins/factonio/v2/policy` | Additive `/v2` read model (capability `v2_policy`): global defaults, phase models, Verification Panel, precedence, watchdog minutes and a path-free Doctor summary that runs no command (memoized 60 s) |
+| `GET /api/plugins/factonio/v2/trail` | Additive keyset decision ledger (capability `v2_trail`): newest first, `limit=1..200`, `before=<next_cursor>`, `preset=mine\|human\|merges\|overrides\|flagged\|all`, `since` / `until`, `repo`, `repo_scope=registered\|other\|all`, `workstream`, `q` (codes, aliases and labels: `merge gate` finds `change_gate`); `{items, next_cursor, has_more, total_count, facets}` from one read snapshot |
+| `POST /api/plugins/factonio/v2/trail/decisions` | Human `kind: note\|correction\|override` decision (capability `v2_trail_decisions`; every kind requires `"confirmed": true`, `correction` needs `supersedes_id` and never supersedes an override, `override` is owner-only and needs an `override_*` / `accept_risk` `decision` plus evidence); the kind is stored as `evidence.decision_kind`, and notes and corrections never raise `trail --audit` findings; `Idempotency-Key` as in `POST /trail/decisions` |
 
 ### Decision Trail and metrics history
 

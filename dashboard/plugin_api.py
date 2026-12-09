@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import hashlib
 import importlib
 import importlib.util
@@ -15,9 +16,9 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -120,6 +121,7 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
+_projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
 _projection_repos = importlib.import_module(f"{_PKG_NAME}.projections.repos")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
@@ -278,6 +280,8 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
     "v2_repos": ("GET", "/v2/repos"),
+    "v2_trail": ("GET", "/v2/trail"),
+    "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
 }
 
 
@@ -1528,3 +1532,166 @@ def v2_policy(request: Request):
     (memoized 60 s); ``503`` when `config.yaml` or `repos.json` is corrupt."""
     _v2_query(request, ())
     return _v2_public(_schemas.PolicyResponse, _v2_store(lambda: _projection_repos.load_policy(_PLUGIN_ROOT)))
+
+
+def _v2_registry() -> dict[str, dict[str, Any]]:
+    """`config.list_repos`, or ``503 store_unavailable`` when ``repos.json`` is corrupt."""
+    try:
+        return _config.list_repos()
+    except ValueError:
+        raise _v2_error(503, "store_unavailable", _REGISTRY_UNAVAILABLE) from None
+
+
+@router.get("/v2/trail")
+def v2_trail(request: Request):
+    """Keyset decision ledger ``{items, next_cursor, has_more, total_count, facets}``, newest first (``ts DESC, id
+    DESC``): ``limit`` 1..200, ``before=<next_cursor>``, ``preset``, ``since`` / ``until``, ``repo``, ``repo_scope``,
+    ``workstream``, ``q``. Page, count and facets come from one `trail.db` read snapshot."""
+    params = _v2_query(request, _projection_ledger.QUERY_PARAMS)
+    try:
+        query = _projection_ledger.parse_query(params)
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    registered = _v2_registry()
+    try:
+        body = _projection_ledger.load_ledger(query, registered)
+    except _projection_watermark.StoreUnavailableError as exc:
+        raise _v2_error(503, "store_unavailable", str(exc)) from None
+    return _v2_public(_schemas.LedgerResponse, body)
+
+
+_V2_ERROR_CODES = {403: "forbidden", 404: "not_found", 409: "conflict", 422: "invalid_request", 503: "store_unavailable"}
+_V2_DECISION_FIELDS = (
+    "kind", "decision", "phase", "why", "confirmed", "workstream", "repo", "card_id", "result", "supersedes_id",
+    "evidence", "idempotency_key",
+)
+_OVERRIDE_OWNER_ONLY = "Overrides are owner-only: they cannot be recorded from a Factonio worker."
+
+
+@contextlib.contextmanager
+def _as_v2_error() -> Iterator[None]:
+    """Re-raise a shared (v1) request validator's `HTTPException` in the `/v2` error envelope."""
+    try:
+        yield
+    except HTTPException as exc:
+        if isinstance(exc.detail, dict) and "code" in exc.detail:
+            raise
+        status = exc.status_code if exc.status_code in _V2_ERROR_CODES else 422
+        raise _v2_error(status, _V2_ERROR_CODES[status], str(exc.detail)) from None
+
+
+def _v2_decision_code(body: dict[str, Any], kind: str) -> str:
+    """The stored code of ``kind``: the client's ``override_*`` / ``accept_risk`` for an override, else the kind
+    itself. A correction must carry ``supersedes_id``; a note never does."""
+    if kind != "override" and "decision" in body:
+        raise _unprocessable("decision is set by the server for a note or correction and must not be supplied.")
+    if kind == "correction" and "supersedes_id" not in body:
+        raise _unprocessable("A correction requires supersedes_id (the decision it corrects).")
+    if kind == "note" and "supersedes_id" in body:
+        raise _unprocessable("A note supersedes nothing: send kind 'correction' with supersedes_id.")
+    if kind != "override":
+        return kind
+    decision = str(_require_clean_str(body, "decision", required=True))
+    if not _projection_ledger.is_override_code(decision) or _trail.contains_holdout_reference(decision):
+        raise _unprocessable("An override decision must be 'accept_risk' or 'override_<name>' (lowercase, no barrier "
+                             "terms).")
+    return decision
+
+
+def _v2_decision_request(request: Request, body: dict[str, Any]) -> tuple[str, dict[str, Any], Optional[str]]:
+    """``(decision code, log_decision fields, idempotency key)`` of a strictly validated `POST /v2/trail/decisions`
+    body (``HTTPException`` 422 on anything else; nothing is coerced)."""
+    if "actor" in body:
+        raise _unprocessable("actor is set by the server (always 'human') and must not be supplied.")
+    if any(k not in _V2_DECISION_FIELDS for k in body):
+        raise _unprocessable(f"Unknown field; allowed: {', '.join(_V2_DECISION_FIELDS)}.")
+    kind = body.get("kind")
+    if not isinstance(kind, str) or kind not in _projection_ledger.DECISION_KINDS:
+        raise _unprocessable(f"kind must be one of {', '.join(_projection_ledger.DECISION_KINDS)}.")
+    _require_confirmed(body)
+    why = _require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
+    phase = _require_clean_str(body, "phase", required=True)
+    if phase not in _HUMAN_DECISION_PHASES:
+        raise _unprocessable(f"phase must be one of {', '.join(_HUMAN_DECISION_PHASES)}.")
+    decision = _v2_decision_code(body, kind)
+    workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
+    fields = {name: _require_clean_str(body, name) for name in ("repo", "card_id", "result", "supersedes_id")}
+    evidence = _human_decision_evidence(body)
+    if "decision_kind" in evidence:
+        raise _unprocessable("evidence.decision_kind is recorded by the server and must not be supplied.")
+    if kind == "override" and not _projection_ledger.has_evidence(_scrub_public(evidence)):
+        raise _unprocessable("An override requires non-empty evidence (after barrier scrubbing).")
+    key = _human_decision_idempotency_key(request, body)
+    return decision, {
+        "workstream": workstream, "repo_slug": fields["repo"], "phase": phase, "card_id": fields["card_id"],
+        "why": why, "evidence": {**evidence, "decision_kind": kind}, "result": fields["result"],
+        "supersedes_id": fields["supersedes_id"],
+    }, key
+
+
+def _v2_reject_override_target(supersedes_id: str) -> None:
+    """``409 conflict`` when a correction targets an override row; ``404`` when it targets no row; ``503`` when
+    `trail.db` exists but is unreadable."""
+    try:
+        is_override = _projection_ledger.load_override_target(supersedes_id)
+    except _projection_watermark.StoreUnavailableError:
+        raise _v2_error(503, "store_unavailable", "trail.db is unreadable: the decision was not recorded.") from None
+    if is_override is None:
+        raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.")
+    if is_override:
+        raise _v2_error(409, "conflict", "A correction may not supersede an override; record a new override instead.")
+
+
+def _is_json_media_type(content_type: Optional[str]) -> bool:
+    """FastAPI's JSON body rule: no ``Content-Type``, ``application/json`` or ``application/*+json``."""
+    media = (content_type or "").split(";", 1)[0].strip().lower()
+    return not media or media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
+
+
+async def _v2_json_body(request: Request) -> Any:
+    """The request body parsed inside the `/v2` error boundary: ``None`` when empty, the raw bytes when it is not
+    declared JSON (then rejected as not an object), else the JSON value; malformed JSON or invalid UTF-8 is a
+    ``422 invalid_request`` envelope (never FastAPI's list-shaped 422 or a 400)."""
+    raw = await request.body()
+    if not raw or not _is_json_media_type(request.headers.get("content-type")):
+        return raw or None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
+
+
+@router.post("/v2/trail/decisions", status_code=201)
+def v2_trail_decision(request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
+    """Append one human ``note`` / ``correction`` (superseding ``supersedes_id``) / owner-only ``override``; the kind is
+    stored as ``evidence.decision_kind``. ``Idempotency-Key`` / ``idempotency_key`` replay like `POST /trail/decisions`
+    (``200`` + ``replayed: true``; ``409`` for another request). ``201 {ok, decision: LedgerItem, replayed}``."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        body = _require_json_object(payload)
+        if body.get("kind") == "override" and _config.is_worker_profile():
+            raise _v2_error(403, "forbidden", _OVERRIDE_OWNER_ONLY)
+        decision, fields, key = _v2_decision_request(request, body)
+    registered = _v2_registry()
+    if decision == "correction":
+        _v2_reject_override_target(str(fields["supersedes_id"]))
+    try:
+        row, replayed = _trail.log_decision_idempotent(
+            decision, actor="human", reject_reserved=True, idempotency_key=key, **fields,
+        )
+    except _trail.IdempotencyConflictError:
+        raise _v2_error(409, "conflict", "idempotency_key was already used for a different decision.") from None
+    except _trail.DecisionNotFoundError:
+        raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.") from None
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    except (sqlite3.Error, OSError):
+        raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the decision was not recorded.") from None
+    try:
+        item = _projection_ledger.load_item(str(row["id"]), registered)
+    except _projection_watermark.StoreUnavailableError as exc:
+        raise _v2_error(503, "store_unavailable", str(exc)) from None
+    if item is None:
+        raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
+    response.status_code = 200 if replayed else 201
+    return _v2_public(_schemas.TrailDecisionResponseV2, {"ok": True, "decision": item, "replayed": replayed})

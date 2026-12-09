@@ -42,6 +42,9 @@ _FAIL_RESOLVING_RESULTS = frozenset({"pass", "merged", "published"})
 # not scanned. They are flagged only when evidence carries a truthy override key. A failing or pending
 # Mechanical Verification `mechanical_verify` receipt *blocked* the PR (possibly for gate_loosening), so it is one too.
 _NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_build", "spawn_verify"})
+# `evidence.decision_kind` of a `POST /v2/trail/decisions` note / correction: it records, never enacts. Honoured only
+# when the stored decision code is that same kind, so a mislabelled override row is still audited.
+_NON_ENACTING_KINDS = frozenset({"note", "correction"})
 _BASE_KEYS = ("ts", "workstream", "repo_slug", "phase", "card_id", "actor", "decision", "result")
 
 
@@ -329,10 +332,18 @@ def _gate_loosening_finding(
     )
 
 
+def is_non_enacting_kind(decision: Any, evidence: Any) -> bool:
+    """A `note` / `correction` row of `POST /v2/trail/decisions`: its ``evidence.decision_kind`` names its own code."""
+    kind = evidence.get("decision_kind") if isinstance(evidence, Mapping) else None
+    return isinstance(kind, str) and kind in _NON_ENACTING_KINDS and str(decision or "").strip().lower() == kind
+
+
 def _row_findings(raw: sqlite3.Row, resolvers: list[_Resolver]) -> list[dict[str, Any]]:
-    """Every finding for one active row, in `AUDIT_FINDING_KINDS` check order."""
+    """Every finding for one active row, in `AUDIT_FINDING_KINDS` check order (none for a non-enacting kind)."""
     row = row_to_dict(raw)
     evidence = row["evidence"]
+    if is_non_enacting_kind(row["decision"], evidence):
+        return []
     decision_l = str(row["decision"] or "").lower()
     result_l = str(row["result"] or "").strip().lower()
     family = phase_family(row["phase"])
@@ -379,6 +390,9 @@ def audit_trail_evidence(
       ``verify_panel_consensus``, failing / pending ``mechanical_verify`` receipts) are flagged only for a
       truthy override key in ``evidence``. A ``mechanical_verify`` receipt's structured ``gate_loosening``
       check object is exempt only when it reports ``loosened: False`` or the receipt failed / is pending.
+
+    A ``note`` / ``correction`` row whose ``evidence.decision_kind`` equals its decision code (`is_non_enacting_kind`)
+    yields no finding; legacy rows without that key are audited as above.
 
     Resolution rows are looked up across every phase, so ``--phase verify`` still sees a later
     ``merged`` row. Returns ``{ok, clean, inspected, active_inspected, counts, findings, filters}``.

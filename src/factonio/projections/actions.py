@@ -15,6 +15,7 @@ ACTION_KINDS: tuple[str, ...] = (
     "approve_harness", "revoke_harness", "add_evidence",
 )
 WHY_MAX_LENGTH = 4000
+OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
 _PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 Pin = Any  # str | int | bool | list[str]; None-valued pins are dropped
@@ -148,11 +149,16 @@ def revoke_harness_action(*, slug: str, disabled_reason: Optional[str] = None) -
 
 
 def add_evidence_action(*, supersedes_id: str, phase: str, workstream: Optional[str] = None, repo: Optional[str] = None,
-                 card_id: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
+                 card_id: Optional[str] = None, target_is_override: bool = False,
+                 disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """A correction of ``supersedes_id``; disabled when the target is an override (`ledger.is_override_row`), which
+    `POST /v2/trail/decisions` refuses to supersede."""
+    if target_is_override and disabled_reason is None:
+        disabled_reason = OVERRIDE_TARGET_REASON
     return action(
         "add_evidence", "Add evidence",
-        "Records a correction that supersedes the flagged decision; the original row is kept.", "/trail/decisions",
-        pins={"decision": "correction", "phase": phase, "supersedes_id": supersedes_id, "workstream": workstream,
+        "Records a correction that supersedes the flagged decision; the original row is kept.", "/v2/trail/decisions",
+        pins={"kind": "correction", "phase": phase, "supersedes_id": supersedes_id, "workstream": workstream,
               "repo": repo, "card_id": card_id},
         inputs=[_why()], disabled_reason=disabled_reason,
     )

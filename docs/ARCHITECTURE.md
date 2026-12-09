@@ -149,6 +149,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   `harness_approvals.json` and the root `config.yaml`, and binds each database's lineage (file identity plus the row at
   the cursor's maximum) so a same-path recreation resets; its opaque base64url cursor is the stateless, restart-safe
   key of `events.py` (`GET /v2/events`, ETag / `304` / long-poll) and of the bounded in-process `memo.py`.
+- `ledger.py` serves `GET /v2/trail`: a pure opaque `(ts, id)` keyset cursor, presets, taxonomy-driven search and
+  facets over one `trail.db` read snapshot (count, facets and page agree). `POST /v2/trail/decisions` records the
+  kind in `evidence.decision_kind`; `trail/audit.py` treats a matching `note` / `correction` row as non-enacting.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`: pure Repository > global > default inheritance with an explicit
