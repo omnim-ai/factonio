@@ -122,8 +122,8 @@ A declared `gap_waivers` list is part of the owner approval digest: adding, edit
 
 Relative to the base commit, `harness check` (`Error:`), `harness audit` (`Warning:`) and Mechanical Verification block gate loosening, listing the waiver labels (`<gap>` or `<gap>@<stack>`) in `gate_loosening.loosened_gap_waivers`. Each live waiver is compared with its covering committed waiver: the same (`gap`, `stack`), else the all-stacks waiver of that `gap`.
 
-- **Loosening:** a waiver with no covering committed waiver (a new one, or a re-targeted `gap` / `stack`, including a dropped `stack`) is `adds gap waiver '<label>'`; removing `paths` or adding a glob not in the covering waiver's `paths` is `widens the paths of gap waiver '<label>'` (a committed waiver without `paths` covers every path); an invalid waiver list on either side is `edits the committed gap_waivers`. Findings never echo `reason` or `paths`.
-- **Not loosening:** removing a waiver, removing a glob while keeping at least one, narrowing an all-stacks waiver to one stack without widening its paths, and editing only `reason`.
+- **Loosening:** a waiver with no covering committed waiver (a new one, or a re-targeted `gap` / `stack`, including a dropped `stack`) is `adds gap waiver '<label>'`; removing `paths` or adding a glob not in the covering waiver's `paths` is `widens the paths of gap waiver '<label>'` (a committed waiver without `paths` covers every path); a changed waiver list that is invalid on either side (including a `stack` outside the manifest's effective Stack Packs, or a malformed `stack`) is `edits the committed gap_waivers`. Findings never echo `reason`, `paths` or an invalid `stack`.
+- **Not loosening:** removing a waiver, removing a glob while keeping at least one, narrowing an all-stacks waiver to one stack without widening its paths, editing only `reason`, leaving an invalid `gap_waivers` list unchanged, and removing the live `gap_waivers` key (even when the committed list is invalid).
 
 Adding or widening a waiver needs explicit spec authorization and a `factonio_log_decision` countersign; removing the waiver restores the gate.
 

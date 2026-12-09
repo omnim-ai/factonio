@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, TypeGuard
 
 from ..foundation.git_cli import run_git_ro
+from ..foundation.registries import token_stack_ids
 from ..foundation.vocabulary import DEPRECATED_HOOK_KINDS, is_v3_plus_manifest
 from .markdown import effective_hooks_and_phases, split_sections
 from .reports import report_loosening
@@ -45,6 +46,7 @@ from .schema import (
     formal_spec_hooks,
     frozen_baseline_globs,
     glob_matches,
+    is_str_list,
     normalize_setup_steps,
     positive_int,
     safe_ref,
@@ -760,14 +762,16 @@ def gate_dep_cache_findings(result: dict[str, Any], baseline: dict[str, Any], li
 def canonical_gap_waivers(manifest: Any) -> Any:
     """A manifest's ``gap_waivers`` as ``{gap, stack?, paths?}`` entries sorted by (``gap``, ``stack``) identity
     (``reason`` dropped: owner approval covers it), ``[]`` when absent, and ``("invalid", json)`` when the value is not
-    a valid waiver list (read from any schema version; ``stack`` validity against the Stack Packs is the schema's job)."""
+    a valid waiver list for the manifest's effective Stack Packs or its ``stack`` is malformed (read from any schema
+    version), so an unknown ``stack`` is never echoed as a waiver label."""
     if not isinstance(manifest, dict) or "gap_waivers" not in manifest:
         return []
     raw = manifest["gap_waivers"]
-    stacks = {w["stack"] for w in raw if isinstance(w, dict) and isinstance(w.get("stack"), str)} \
-        if isinstance(raw, list) else set()
+    stack = manifest.get("stack")
     try:
-        waivers = validate_gap_waivers(raw, stacks)
+        if stack is not None and not is_str_list(stack):
+            raise ValueError("stack is malformed")
+        waivers = validate_gap_waivers(raw, token_stack_ids(str_list(stack)))
     except ValueError:
         return ("invalid", json.dumps(raw, sort_keys=True, default=repr))
     entries = [{k: w[k] for k in ("gap", "stack", "paths") if k in w} for w in waivers]

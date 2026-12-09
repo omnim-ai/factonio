@@ -431,6 +431,7 @@ class TestSchemaV2Retired(unittest.TestCase):
 
 
 SECRET_REASON = "SECRET-REASON-TEXT"
+STACKS = ["python", "go"]
 MUT_PY = {"gap": "mutation", "reason": SECRET_REASON, "stack": "python", "paths": ["src/secret-glob/**", "lib/**"]}
 FORMAL_ALL = {"gap": "formal_spec", "reason": SECRET_REASON}
 
@@ -444,7 +445,7 @@ class TestGapWaiverGateLoosening(unittest.TestCase):
         from factonio.harness.loosening import canonical_gap_waivers, gap_waiver_loosening
 
         def canon(value: Any) -> Any:
-            return canonical_gap_waivers({} if value == "absent" else {"gap_waivers": value})
+            return canonical_gap_waivers({} if value == "absent" else {"stack": STACKS, "gap_waivers": value})
 
         return gap_waiver_loosening(canon(base), canon(live))
 
@@ -464,6 +465,8 @@ class TestGapWaiverGateLoosening(unittest.TestCase):
                              [("mutation@python", "widens the paths of gap waiver 'mutation@python'")]),
             "invalid live": ([MUT_PY], [{**MUT_PY, "gap": "custom"}], [("gap_waivers", "edits the committed gap_waivers")]),
             "invalid base": ("not-a-list", [MUT_PY], [("gap_waivers", "edits the committed gap_waivers")]),
+            "unknown stack": ([MUT_PY], [{**MUT_PY, "stack": "untrusted-secret"}],
+                              [("gap_waivers", "edits the committed gap_waivers")]),
             "null live": ("absent", None, [("gap_waivers", "edits the committed gap_waivers")]),
             "narrow to stack, widen": ([all_stacks], [{**MUT_PY, "paths": ["other/**"]}],
                                        [("mutation@python", "widens the paths of gap waiver 'mutation@python'")]),
@@ -496,14 +499,21 @@ class TestGapWaiverGateLoosening(unittest.TestCase):
 
         self.assertEqual(canonical_gap_waivers(None), [])
         self.assertEqual(canonical_gap_waivers({"schema_version": 3}), [])
-        self.assertEqual(canonical_gap_waivers({"gap_waivers": [MUT_PY, FORMAL_ALL]}),
+        self.assertEqual(canonical_gap_waivers({"stack": STACKS, "gap_waivers": [MUT_PY, FORMAL_ALL]}),
                          [{"gap": "formal_spec"}, {"gap": "mutation", "stack": "python", "paths": MUT_PY["paths"]}])
+        self.assertEqual(canonical_gap_waivers({"gap_waivers": [FORMAL_ALL]}), [{"gap": "formal_spec"}])
         for bad in (None, [], "x", [None], [{"gap": "mutation"}], [{**MUT_PY, "stack": None}], [MUT_PY, MUT_PY],
-                    [FORMAL_ALL, {**FORMAL_ALL, "stack": "python"}], [{**MUT_PY, "paths": [".factonio/**"]}]):
+                    [FORMAL_ALL, {**FORMAL_ALL, "stack": "python"}], [{**MUT_PY, "paths": [".factonio/**"]}],
+                    [{**MUT_PY, "stack": "untrusted-secret"}], [{**MUT_PY, "stack": ""}], [{**MUT_PY, "stack": "rust"}]):
             with self.subTest(bad=bad):
-                canon = canonical_gap_waivers({"gap_waivers": bad})
+                canon = canonical_gap_waivers({"stack": STACKS, "gap_waivers": bad})
                 self.assertIsInstance(canon, tuple)
                 self.assertEqual(canon[0], "invalid")
+        # Only the manifest's effective Stack Packs count; a malformed `stack` fails closed.
+        for stack in (["go"], None, "python", ["python", 1]):
+            with self.subTest(stack=stack):
+                manifest = {"gap_waivers": [MUT_PY], **({} if stack is None else {"stack": stack})}
+                self.assertEqual(canonical_gap_waivers(manifest)[0], "invalid")
 
     @staticmethod
     def _repo(home: Path, waivers: Any) -> tuple[Path, str]:
@@ -566,6 +576,28 @@ class TestGapWaiverGateLoosening(unittest.TestCase):
             audit = audit_harness(str(repo))
             self.assertFalse(any("gap waiver" in r for r in audit["recommendations"]), audit["recommendations"])
 
+
+    def test_an_unknown_waiver_stack_is_an_edit_that_never_echoes_it(self):
+        from factonio.harness import audit_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home, [MUT_PY])
+            for stack in ("untrusted-secret", "go"):
+                with self.subTest(stack=stack):
+                    _save(repo, {**_load(repo), "gap_waivers": [{**MUT_PY, "stack": stack}]})
+                    chk = check_harness(str(repo))
+                    gate = chk["gate_loosening"]
+                    self.assertEqual((chk["ok"], gate["loosened_gap_waivers"]), (False, ["gap_waivers"]))
+                    self.assertEqual(gate["findings"],
+                                     [f"Gate loosening: harness.json edits the committed gap_waivers (vs {base[:12]})"])
+                    recs = [r for r in audit_harness(str(repo))["recommendations"] if "gap waiver" in r]
+                    self.assertEqual(len(recs), 1, recs)
+                    for needle in ("`gap_waivers` in harness.json was edited", "invalid or non-canonical",
+                                   "factonio_log_decision"):
+                        self.assertIn(needle, recs[0])
+                    self.assertNotIn("were added or widened", recs[0])
+                    if stack == "untrusted-secret":
+                        self.assertFalse([line for line in [*chk["errors"], *recs] if stack in line])
 
 if __name__ == "__main__":
     unittest.main()

@@ -466,7 +466,7 @@ class TestHarnessProperties(unittest.TestCase):
     def test_gap_waiver_loosening_is_monotone(self, waivers: list[dict[str, Any]], data: Any) -> None:
         canon = harness_loosening.canonical_gap_waivers
         loosening = harness_loosening.gap_waiver_loosening
-        base = canon({"gap_waivers": waivers})
+        base = canon({"stack": list(GAP_WAIVER_STACKS), "gap_waivers": waivers})
         self.assertIsInstance(base, list)
         self.assertEqual(loosening(base, base), [])
         tightened = []
@@ -479,7 +479,7 @@ class TestHarnessProperties(unittest.TestCase):
             if "stack" not in out and data.draw(st.booleans()):
                 out["stack"] = data.draw(st.sampled_from(GAP_WAIVER_STACKS))  # narrow all-stacks -> one stack
             tightened.append(out)
-        self.assertEqual(loosening(base, canon({"gap_waivers": tightened}) if tightened else []), [])
+        self.assertEqual(loosening(base, canon({"stack": list(GAP_WAIVER_STACKS), "gap_waivers": tightened}) if tightened else []), [])
         covered = {(w["gap"], w.get("stack")) for w in waivers}
         gap = data.draw(st.sampled_from(vocabulary.GAP_IDS))
         stack = data.draw(st.sampled_from([None, *GAP_WAIVER_STACKS]))
