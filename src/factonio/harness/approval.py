@@ -193,8 +193,13 @@ def command_key(command: Any) -> str:
 
 def approved_command_keys(commands: Any) -> frozenset[str]:
     """`command_key` of every command in an `extract_harness_commands` result (``frozenset()`` when malformed)."""
+    return frozenset(command_key(c) for c in flatten_commands(commands))
+
+
+def flatten_commands(commands: Any) -> list[Any]:
+    """Every command of an `extract_harness_commands` result, in source order (``[]`` when malformed)."""
     if not isinstance(commands, dict):
-        return frozenset()
+        return []
     flat: list[Any] = [commands.get("setup_command")] if commands.get("setup_command") is not None else []
     for key in ("doctor", "hooks", "mutation_proofs", "read_only_probe_commands"):
         flat.extend(commands.get(key) or [])
@@ -204,7 +209,7 @@ def approved_command_keys(commands: Any) -> frozenset[str]:
     flat.extend(v3_required_entries(commands.get("setup_steps"), commands.get("cache_env"), commands.get("runtime"),
                                     dep_cache=commands.get("dep_cache")))
     flat.extend(commands.get("hook_reports") or [])
-    return frozenset(command_key(c) for c in flat)
+    return flat
 
 
 def v3_required_entries(setup_steps: Any = None, cache_env: Any = None, runtime: Any = None, *,
