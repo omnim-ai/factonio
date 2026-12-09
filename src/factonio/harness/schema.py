@@ -965,6 +965,16 @@ def validate_gap_waivers(value: Any, stack_ids: Collection[str]) -> list[dict[st
     return waivers
 
 
+def stack_keeping_carried_packs(stack: list[str], prior_stack: Any, carried: Mapping[str, Any]) -> list[str]:
+    """``stack`` plus each ``prior_stack`` token (prior order, deduplicated) selecting a Stack Pack that the carried
+    ``toolkit`` / ``gap_waivers`` reference but ``stack`` no longer selects, so a regenerated manifest keeps them
+    valid. ``carried`` must hold already-validated v4 fields."""
+    needed = set(carried.get("toolkit") or {}) | {w["stack"] for w in carried.get("gap_waivers") or [] if "stack" in w}
+    missing = needed - set(token_stack_ids(stack))
+    return [*stack, *(token for token in dict.fromkeys(str_list(prior_stack))
+                      if token not in stack and missing & set(token_stack_ids([token])))]
+
+
 V3_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "runtime": validate_runtime, "setup_steps": validate_setup_steps, "watched_files": validate_watched_files,
     "cache_env": validate_manifest_cache_env, "regenerable_dirs": validate_regenerable_dirs,

@@ -181,6 +181,23 @@ class TestSchemaV4(unittest.TestCase):
                       "o11y_check, flag_audit, custom; got 'nope'", str(ctx.exception))
 
 
+    def test_stack_keeping_carried_packs_restores_only_referenced_packs(self) -> None:
+        keep = hs.stack_keeping_carried_packs
+        prior = ["rust", "go", "node", "go", "python", "github-actions"]
+        carried = {"toolkit": {"go": {"adopted": ["go-vet"]}, "python": {"adopted": ["ruff"]}},
+                   "gap_waivers": [{"gap": "mutation", "reason": "r", "stack": "js_ts"}, {"gap": "formal_spec",
+                                                                                     "reason": "r"}]}
+        self.assertEqual(keep(["python", "github-actions"], prior, carried),
+                         ["python", "github-actions", "go", "node"])
+        self.assertEqual(keep(["python"], prior, {"toolkit": {"go": {"adopted": ["x"]}}}), ["python", "go"])
+        self.assertEqual(keep(["python"], prior, {"gap_waivers": [{"gap": "mutation", "reason": "r", "stack": "rust"},
+                                                                 {"gap": "property_test", "reason": "r"}]}), ["python", "rust"])
+        self.assertEqual(keep(["go", "python"], prior, carried), ["go", "python", "node"])
+        self.assertEqual(keep(["python"], prior, {}), ["python"])
+        self.assertEqual(keep(["python"], "go", carried), ["python"])
+        self.assertEqual(keep(["python"], ["github-actions"], {"toolkit": {"generic": {"adopted": ["x"]}}}),
+                         ["python", "github-actions"])
+
     def test_migrate_manifest_keeps_everything_and_is_idempotent(self) -> None:
         v3 = _v3(stack=["python"], watched_files=["a"], runtime={"runner": "host"}, hooks=[_report_hook()],
                  sensitivity_probes=[{"name": "p", "command": "a", "negative_command": "b"}])
@@ -246,6 +263,48 @@ class TestSchemaV4Harness(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Refusing to regenerate over invalid setup fields: harness.json "
                                                     "toolkit"):
                 bootstrap_verify_harness(str(repo), force=True)
+
+    def test_force_keeps_declared_stack_packs_its_v4_fields_reference(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        toolkit = {"go": {"adopted": ["go-vet"]}, "js_ts": {"recommended": ["tsc"]}, "python": {"adopted": ["ruff"]}}
+        waivers = [{"gap": "mutation", "reason": "no mutation tool", "stack": "go"},
+                   {"gap": "property_test", "reason": "no fuzzing yet", "stack": "js_ts"}]
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            detected = data["stack"]
+            self.assertNotIn("go", detected)
+            _save(repo, {**data, "stack": [*detected, "go", "rust", "node"], "toolkit": toolkit, "gap_waivers": waivers})
+            _commit_all(repo, "explicit packs")
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+            dry = bootstrap_verify_harness(str(repo), force=True, dry_run=True)
+            self.assertEqual(dry["manifest"]["stack"], [*detected, "go", "node"])
+            self.assertEqual(json.loads(dry["harness_json_content"])["stack"], [*detected, "go", "node"])
+            res = bootstrap_verify_harness(str(repo), force=True)
+            self.assertTrue(res["written"], res)
+            after = _load(repo)
+            self.assertEqual((after["stack"], after["toolkit"], after["gap_waivers"]),
+                             ([*detected, "go", "node"], toolkit, waivers))
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+
+    def test_force_refuses_an_invalid_assembled_manifest_without_writing(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            _save(repo, {**data, "stack": ["github-actions"], "toolkit": {"generic": {"adopted": ["make"]}}})
+            _commit_all(repo, "generic pack")
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+            files = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+            for dry_run in (True, False):
+                with self.subTest(dry_run=dry_run), self.assertRaisesRegex(
+                        ValueError, r"^Refusing to write an invalid harness.json: harness.json toolkit\['generic'\] "
+                                    r"is not an effective Stack Pack id"):
+                    bootstrap_verify_harness(str(repo), force=True, dry_run=dry_run)
+                self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
+
 
 class TestV3AndV4BehaveIdentically(unittest.TestCase):
     """Every "has v3 features" site goes through `is_v3_plus_manifest`, so a v4 manifest keeps every v3 gate."""

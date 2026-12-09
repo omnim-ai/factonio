@@ -93,6 +93,7 @@ from .schema import (
     validate_ref,
     validate_repo_file_path,
     setup_command_errors,
+    stack_keeping_carried_packs,
     validate_sensitivity_probes,
     validate_timeout,
     schema_version_errors,
@@ -542,7 +543,9 @@ def bootstrap_verify_harness(
     native hooks (`npm test`, `depcruise`, `go vet`, `cargo check`, ...) are always scaffolded ``optional``, so
     a fresh init never runs them. ``dry_run`` writes nothing to the repo: with ``prove`` the planned files are
     staged in a temporary directory and the proof runs read-only against the checkout. Explicit
-    ``sensitivity_probes`` (else the prior harness's) are proven too and get receipts on success.
+    ``sensitivity_probes`` (else the prior harness's) are proven too and get receipts on success. ``force`` keeps
+    each prior ``stack`` token selecting a Stack Pack the carried ``toolkit`` / ``gap_waivers`` reference; an
+    assembled manifest failing `validate_manifest` raises ``ValueError`` before anything is written.
     """
     target = resolve_repo(repo_spec)
     repo_path: Path = target["path"]
@@ -572,10 +575,15 @@ def bootstrap_verify_harness(
         return refused(base, clobbered)
     probes = (validate_sensitivity_probes(sensitivity_probes) if sensitivity_probes is not None
               else prior_sensitivity_probes(harness_json, existing))
-    manifest = {**bootstrap_manifest(target, repo_path, profile, hook_list, probes),
-                **prior_setup_fields(harness_json, existing)}
+    carried = prior_setup_fields(harness_json, existing)
+    manifest = {**bootstrap_manifest(target, repo_path, profile, hook_list, probes), **carried}
+    if V4_ONLY_MANIFEST_KEYS.intersection(carried):
+        manifest["stack"] = stack_keeping_carried_packs(manifest["stack"], load_json(harness_json).get("stack"), carried)
     if hooks is None and not preserved_hooks:
         manifest["phases"] = runnable_doctor(manifest["phases"], runs)
+    invalid = validate_manifest(manifest)
+    if invalid:
+        raise ValueError(f"Refusing to write an invalid harness.json: {'; '.join(invalid)}")
     result = {
         **base,
         "ok": True,
