@@ -119,6 +119,7 @@ from .prove import (
     migrate_harness as migrate_harness,
     prove_probe_sensitivity as prove_probe_sensitivity,
     prove_red_before_green as prove_red_before_green,
+    scaffold_formal_starter as scaffold_formal_starter,
     verify_formal_trace as verify_formal_trace,
 )
 from .audit import (
@@ -145,6 +146,12 @@ from .reports import (
 )
 from .storage import (
     storage_diagnostics as storage_diagnostics,
+)
+from .formal_starter import (
+    DEFAULT_STARTER_NAME as DEFAULT_STARTER_NAME,
+    EMITTER_EXT as EMITTER_EXT,
+    FORMAL_STARTER_STACKS as FORMAL_STARTER_STACKS,
+    render_formal_starter as render_formal_starter,
 )
 from .dep_snapshot import (
     setup_with_dep_cache as setup_with_dep_cache,
@@ -214,6 +221,9 @@ __all__ = [
     "remove_temp_dir",
     "CODE_HEALTH_META_KEYS",
     "DEFAULT_HOOK_TIMEOUT",
+    "DEFAULT_STARTER_NAME",
+    "EMITTER_EXT",
+    "FORMAL_STARTER_STACKS",
     "DEFAULT_SETUP_TIMEOUT",
     "EXTRA_SECTIONS",
     "FORMAL_SPEC_META_KEYS",
@@ -265,6 +275,7 @@ __all__ = [
     "normalize_setup_steps",
     "prove_probe_sensitivity",
     "prove_red_before_green",
+    "render_formal_starter",
     "render_verify_md",
     "report_loosening",
     "resolve_cache_env",
@@ -275,6 +286,7 @@ __all__ = [
     "run_mechanical_verify_local",
     "run_harness_hooks",
     "run_setup_steps",
+    "scaffold_formal_starter",
     "setup_with_dep_cache",
     "show_harness",
     "split_sections",

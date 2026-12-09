@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "spec_path": ".factonio/formal/factonio_starter.qnt",
+  "module": "factonio_starter",
+  "invariants": ["safety_inv"],
+  "stutter_action": "stutter",
+  "state_vars": ["completed", "phase", "started"],
+  "event_actions": {"init": [], "start": [], "finish": ["ok"], "reset": []},
+  "max_samples": 500,
+  "max_steps": 8,
+  "seed": 42
+}

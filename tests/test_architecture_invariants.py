@@ -1170,7 +1170,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "mechanical_verify_live_progress", "v2_foundation", "v2_taxonomy"),
     **_domain("desktop-ui", "desktop_plugin"),
     **_domain("eval", "eval_skills", "eval_portability"),
-    **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),
+    **_domain("formal-verification", "formal_verification", "formal_backend_contracts", "formal_starters"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports"),
