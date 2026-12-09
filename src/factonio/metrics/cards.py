@@ -277,7 +277,7 @@ def _repo_path(value: Any) -> Optional[str]:
         return None
 
 
-def _resolve_workstream_repo(
+def resolve_workstream_repo(
     workstream: str,
     cards_for_workstream: Sequence[Mapping[str, Any]],
     trail_repo: Optional[str],
@@ -597,7 +597,7 @@ def _resolve_workstreams(
         # Fail closed before any fallback: an unreadable snapshot, `repos.json` or `trail.db` (governing ``None``).
         stores_readable = snapshot is not None and registry is not None and governing.get(workstream) is not None
         entry["repo"] = (
-            _resolve_workstream_repo(workstream, repo_cards, newest_trail_repos.get(workstream), repos)
+            resolve_workstream_repo(workstream, repo_cards, newest_trail_repos.get(workstream), repos)
             if stores_readable else None
         )
         entry["max_retries"] = _resolve_repo_max_retries(

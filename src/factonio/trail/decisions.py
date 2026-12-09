@@ -758,12 +758,25 @@ def workstream_repos_from_trail(
     wanted = _wanted_workstreams(workstreams)
     if not wanted:
         return {}
-    rows = _read_rows_ro(
-        resolve_db_path(db_path),
-        "SELECT {ws} AS workstream, repo_slug FROM decisions WHERE decision = 'start_workstream' "
-        f"AND {{ws}} IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
-        list(wanted),
-    )
+    return _newest_repo_slugs(_read_rows_ro(resolve_db_path(db_path), _start_repos_sql(wanted), wanted), fail_closed)
+
+
+def workstream_repos_on_conn(
+    conn: sqlite3.Connection, workstreams: Iterable[str], *, fail_closed: bool = False
+) -> dict[str, str]:
+    """`workstream_repos_from_trail` on an open read-only ``conn`` holding a ``decisions`` table; ``sqlite3.Error``
+    (a missing column, a corrupt page) propagates instead of reading as ``{}``, even for no ``workstreams``."""
+    wanted = _wanted_workstreams(workstreams)
+    sql = _start_repos_sql(wanted).format(ws=workstream_column(conn, "decisions"))
+    return _newest_repo_slugs(conn.execute(sql, wanted).fetchall(), fail_closed)
+
+
+def _start_repos_sql(wanted: list[str]) -> str:
+    return ("SELECT {ws} AS workstream, repo_slug FROM decisions WHERE decision = 'start_workstream' "
+            f"AND {{ws}} IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC")
+
+
+def _newest_repo_slugs(rows: Optional[Iterable[Any]], fail_closed: bool) -> dict[str, str]:
     repos: dict[str, str] = {}
     for row in rows or []:
         workstream, slug = str(row["workstream"]), str(row["repo_slug"] or "").strip()

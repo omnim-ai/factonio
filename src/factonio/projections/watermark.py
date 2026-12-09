@@ -34,7 +34,6 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..harness.approval import APPROVALS_FILE
-from ..trail.gate_snapshots import gate_snapshots_dir
 from ..trail.store import query_trail_ro, trail_db_exists
 
 CURSOR_VERSION = 1
@@ -113,7 +112,7 @@ def read_fingerprints() -> tuple[tuple[str, str], ...]:
     return (
         ("a", _file_fingerprint(_plugin_data_dir() / APPROVALS_FILE)),
         ("c", _file_fingerprint(get_root_hermes_home_path() / "config.yaml")),
-        ("g", _dir_fingerprint(gate_snapshots_dir())),
+        ("g", _dir_fingerprint(trail.gate_snapshots_dir())),
         ("r", _file_fingerprint(repos_store_path())),
     )
 

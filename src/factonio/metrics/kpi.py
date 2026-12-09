@@ -57,7 +57,7 @@ RANGE_SECONDS: dict[str, Optional[int]] = {
 }
 
 
-def _percentile(values: list[float], pct: float) -> Optional[float]:
+def percentile(values: list[float], pct: float) -> Optional[float]:
     if not values:
         return None
     s = sorted(values)
@@ -329,7 +329,7 @@ def _empty_kanban_metrics(range_key: str, workstream: Optional[str]) -> dict[str
     }
 
 
-def _metric_tasks(
+def metric_tasks(
     conn: sqlite3.Connection, *, assignee: str, workstream: Optional[str], cutoff: Optional[float]
 ) -> list[dict[str, Any]]:
     where = ["assignee = ?"]
@@ -355,7 +355,7 @@ def _metric_tasks(
     ]
 
 
-def _metric_runs(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
+def metric_runs(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
     runs_by_task: dict[str, list[dict[str, Any]]] = {}
     for r in chunked_in_query(
         conn,
@@ -367,7 +367,7 @@ def _metric_runs(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, lis
     return runs_by_task
 
 
-def _phase_active_seconds(t: dict[str, Any], runs: list[dict[str, Any]]) -> float:
+def phase_active_seconds(t: dict[str, Any], runs: list[dict[str, Any]]) -> float:
     """Active duration from runs (fallback to completed_at - created_at)."""
     active_s = 0.0
     for r in runs:
@@ -389,12 +389,12 @@ def _record_phase(
     phase_counts[phase]["count"] += 1
     if status == "done":
         phase_counts[phase]["done"] += 1
-    active_s = _phase_active_seconds(t, runs)
+    active_s = phase_active_seconds(t, runs)
     if status == "done" and active_s > 0:
         phase_durations[phase].append(active_s)
 
 
-def _verdict_key(verdict: Optional[str]) -> Optional[str]:
+def verdict_key(verdict: Optional[str]) -> Optional[str]:
     if verdict == "pass":
         return "pass"
     if verdict in REJECT_VERDICTS:
@@ -415,7 +415,7 @@ def _tally_verify_card(
     tag = parse_panel_tag(t.get("body"))
     if tag is not None:
         panel_lanes.setdefault(tag["panel_id"], []).append(panel_lane(t, runs, tag))
-    key = _verdict_key(card_verdict(phase, status, runs))
+    key = verdict_key(card_verdict(phase, status, runs))
     if key is not None:
         verdicts["code" if phase == "verify-code" else "behavior"][key] += 1
 
@@ -428,7 +428,7 @@ def _fill_phases(
             "count": phase_counts[p]["count"],
             "done": phase_counts[p]["done"],
             "median_seconds": round(statistics.median(durs), 1) if durs else None,
-            "p90_seconds": _percentile(durs, 90),
+            "p90_seconds": percentile(durs, 90),
         }
 
 
@@ -472,7 +472,7 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dic
     }
 
 
-def _unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
+def unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
     """Executions per Build Unit: a stamped ``(workstream, unit)`` group that ran or holds repeat cards (every counted
     card in it), else one Unit per unstamped Build card that ran (unstarted singletons never count)."""
     stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
@@ -534,7 +534,7 @@ def _tally_metric_tasks(
         "phase_counts": phase_counts,
         "verdicts": verdicts,
         "impl_run_counts": impl_run_counts,
-        "unit_executions": _unit_executions(impl_tasks, runs_by_task),
+        "unit_executions": unit_executions(impl_tasks, runs_by_task),
         "escape_count": escape_count,
         "panel_lanes": panel_lanes,
     }
@@ -563,11 +563,11 @@ def _compute_kanban_metrics(
 
     try:
         with closing(conn):
-            tasks = _metric_tasks(conn, assignee=assignee, workstream=workstream, cutoff=cutoff)
+            tasks = metric_tasks(conn, assignee=assignee, workstream=workstream, cutoff=cutoff)
             if not tasks:
                 return empty
 
-            runs_by_task = _metric_runs(conn, [t["id"] for t in tasks])
+            runs_by_task = metric_runs(conn, [t["id"] for t in tasks])
 
             acc = _tally_metric_tasks(tasks, runs_by_task, empty["totals"])
             phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]

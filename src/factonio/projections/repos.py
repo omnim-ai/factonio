@@ -48,6 +48,7 @@ SOURCES: tuple[str, ...] = (*PRECEDENCE, "invalid")
 DOCTOR_TTL_S = 60.0
 DOCTOR_MEMO_MAX = 8
 REDACTED_PATH = "<path>"
+REGISTRY_IDENTITY_FIELDS: tuple[str, ...] = ("repo", "path", "slug")
 SETTINGS_UNAVAILABLE = "config.yaml or the repository registry (repos.json) is unreadable or corrupt"
 _TOKEN_RE = re.compile(r"\S+")
 # A `file:` URI, or any URI whose path starts at a home / host directory (`vocabulary` misses ``file:///home/...``).
@@ -428,13 +429,24 @@ def _read_inputs() -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     settings = config.read_plugin_settings_strict()
     if settings is None:
         raise StoreUnavailableError(SETTINGS_UNAVAILABLE)
+    return settings, read_registry()
+
+
+def valid_registry_entry(entry: Any) -> bool:
+    """A registry record is a mapping whose identity fields (``repo``, ``path``, ``slug``), when present, are strings."""
+    return isinstance(entry, dict) and all(isinstance(entry[k], str) for k in REGISTRY_IDENTITY_FIELDS if k in entry)
+
+
+def read_registry() -> dict[str, dict[str, Any]]:
+    """The merged repository registry, sorted by slug, read strictly: an unreadable store or any malformed record
+    (never silently dropped) is a path-free `StoreUnavailableError`."""
     try:
         registry = config.list_repos()
     except (OSError, ValueError):
         raise StoreUnavailableError(SETTINGS_UNAVAILABLE) from None
-    if not all(isinstance(info, dict) for info in registry.values()):  # a corrupt record, never silently dropped
+    if not all(valid_registry_entry(info) for info in registry.values()):
         raise StoreUnavailableError(SETTINGS_UNAVAILABLE)
-    return settings, {str(slug): dict(info) for slug, info in sorted(registry.items())}
+    return {str(slug): dict(info) for slug, info in sorted(registry.items())}
 
 
 def _stat_token(path: Path) -> tuple[int, int, int] | None:
