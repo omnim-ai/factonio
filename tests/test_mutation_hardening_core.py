@@ -28,6 +28,7 @@ from factonio.harness import schema as hs
 from factonio.summaries import core as sc
 from factonio.trail import render as tr
 from tests.test_harness_schema_v4_core import V2_RETIRED, TestSchemaV4 as TestSchemaV4
+CRAP = {"crap_check.py": "C"}
 
 
 FV_CFG: dict[str, Any] = {
@@ -841,8 +842,8 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         })
 
     def test_python_hooks_existing_test(self) -> None:
-        hooks, planned = hp._python_hooks({}, {hp.ARCHITECTURE_TEST}, {}, None)
-        self.assertEqual(planned, {})
+        hooks, planned = hp._python_hooks({}, {hp.ARCHITECTURE_TEST}, {}, None, CRAP)
+        self.assertEqual(planned, {".factonio/crap_check.py": "C"})
         self.assertEqual(hooks[0], {"name": "architecture", "kind": "architecture",
                                     "command": "python3 -m unittest tests/test_architecture_invariants.py -v",
                                     "optional": False, "description": "Repository architecture invariants test."})
@@ -854,8 +855,8 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"^src/factonio/harness/templates/python_architecture_invariants\.py is required"):
             hp._python_hooks({}, set(), {}, None)
         sources = {"core.py": "import subprocess\n"}
-        hooks, planned = hp._python_hooks({}, set(), sources, "TEMPLATE")
-        self.assertEqual(sorted(planned), [hp.ARCHITECTURE_BASELINE, hp.ARCHITECTURE_CHECK])
+        hooks, planned = hp._python_hooks({}, set(), sources, "TEMPLATE", CRAP)
+        self.assertEqual(sorted(planned), [hp.ARCHITECTURE_BASELINE, hp.ARCHITECTURE_CHECK, ".factonio/crap_check.py"])
         self.assertEqual(planned[hp.ARCHITECTURE_CHECK], "TEMPLATE")
         baseline_text = planned[hp.ARCHITECTURE_BASELINE]
         self.assertTrue(baseline_text.endswith("}\n"))
@@ -870,14 +871,14 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
                                                            "installed": True}]}}
         files = {hp.ARCHITECTURE_TEST, "tests/property_tests.py", "tests/test_properties.py", "tests/test_x.py",
                  "tests/test_propert.txt", "src/test_properties.py", "tests/other_properties.py"}
-        hooks, _ = hp._python_hooks(ready, files, {}, None)
+        hooks, _ = hp._python_hooks(ready, files, {}, None, CRAP)
         self.assertEqual(hooks[1]["command"], "uv run --with hypothesis python3 -m unittest "
                          "tests/property_tests.py tests/test_properties.py -v")
         self.assertEqual(hooks[1]["description"], "Hypothesis property tests. Configured and installed here: "
                          "make it required once it passes on this repository.")
-        hooks_none, _ = hp._python_hooks(ready, {hp.ARCHITECTURE_TEST}, {}, None)
+        hooks_none, _ = hp._python_hooks(ready, {hp.ARCHITECTURE_TEST}, {}, None, CRAP)
         self.assertIn("discover", hooks_none[1]["command"])
-        hooks_unready, _ = hp._python_hooks({}, files, {}, None)
+        hooks_unready, _ = hp._python_hooks({}, files, {}, None, CRAP)
         self.assertIn("discover", hooks_unready[1]["command"])
 
     def test_go_hooks(self) -> None:
@@ -918,9 +919,9 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         hooks2, planned2 = hp.scaffold_hooks_for_profile(profile, files=[hp.ARCHITECTURE_TEST], starter_texts=_JS_TEXTS)
         self.assertEqual(planned2, {f".factonio/{n}": f"<{n}>" for n in hp.JS_STARTERS})
         self.assertEqual([h["name"] for h in hooks2], [
-            "architecture", "property-tests", "lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js",
-            "property-tests-js", "go-vet", "architecture-go", "property-tests-go", "architecture-rust",
-            "property-tests-rust", "mutation"])
+            "architecture", "property-tests", "lint-python", "typecheck-python", "tests-python", "code-health-python",
+            "lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js", "property-tests-js", "go-vet",
+            "architecture-go", "property-tests-go", "architecture-rust", "property-tests-rust", "mutation"])
         self.assertEqual(hooks2[-1]["command"], "mutmut run")
 
     def test_scaffold_single_stacks(self) -> None:
@@ -938,9 +939,11 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
 
     def test_scaffold_python_sources_passthrough(self) -> None:
         _, planned = hp.scaffold_hooks_for_profile({"stack_profiles": ["python"]}, files=(),
-                                                   python_sources={"a/core.py": "import ssl\n"}, template_text="T")
+                                                   python_sources={"a/core.py": "import ssl\n"}, template_text="T",
+                                                   starter_texts=CRAP)
         self.assertEqual(json.loads(planned[hp.ARCHITECTURE_BASELINE])["pure_core_io"], {"a.core": ["ssl"]})
-        _, planned2 = hp.scaffold_hooks_for_profile({"stack_profiles": ["python"]}, template_text="T")
+        _, planned2 = hp.scaffold_hooks_for_profile({"stack_profiles": ["python"]}, template_text="T",
+                                                    starter_texts=CRAP)
         self.assertEqual(json.loads(planned2[hp.ARCHITECTURE_BASELINE])["cycles"], [])
 
 

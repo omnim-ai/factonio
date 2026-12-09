@@ -8,19 +8,19 @@ optional_hooks: false
 toolkit:
   - tool: "ruff"
     kind: "static_check"
-    hook: null
+    hook: "lint-python"
   - tool: "mypy"
     kind: "static_check"
-    hook: null
+    hook: "typecheck-python"
   - tool: "pytest"
     kind: "custom"
-    hook: null
+    hook: "tests-python"
   - tool: "coverage-py"
     kind: "custom"
     hook: null
   - tool: "ruff"
     kind: "code_health"
-    hook: null
+    hook: "code-health-python"
   - tool: "python-ast-invariants"
     kind: "architecture"
     hook: "architecture"

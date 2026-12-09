@@ -109,6 +109,40 @@ LEGACY_PY = {
 }
 
 
+PY_STARTER = {"pyproject.toml": "[project]\nname = \"p\"\n", "app/core.py": "x = 1\n",
+              "tests/test_architecture_invariants.py": "import unittest\n"}
+CRAP_TEMPLATE = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates" / "crap_check.py"
+_B = "mkdir -p build/factonio && "
+PY_STARTER_HOOKS: dict[str, dict[str, Any]] = {
+    "lint-python": {"kind": "static_check", "optional": True, "command": _B + "uvx ruff check --output-format sarif "
+                    "--output-file build/factonio/ruff.sarif .",
+                    "report": {"parser": "sarif", "path": "build/factonio/ruff.sarif"}},
+    "typecheck-python": {"kind": "static_check", "optional": True, "command": "uvx mypy ."},
+    "tests-python": {"kind": "custom", "optional": True, "exclusive": True, "command": _B + "python3 -m coverage run "
+                     "-m pytest --junitxml=build/factonio/junit.xml && python3 -m coverage json -o "
+                     "build/factonio/coverage.json",
+                     "report": {"parser": "coverage_py", "path": "build/factonio/coverage.json"}},
+    "code-health-python": {"kind": "code_health", "optional": True, "max_crap": 10, "changed_only": True,
+                           "command": _B + "uvx ruff check --select C901 --config 'lint.mccabe.max-complexity=0' "
+                           "--output-format sarif --output-file build/factonio/complexity-python.sarif --exit-zero . "
+                           "&& python3 .factonio/crap_check.py --complexity build/factonio/complexity-python.sarif "
+                           "--coverage-json build/factonio/coverage.json --out build/factonio/code-health-python.json",
+                           "report": {"parser": "code_health", "path": "build/factonio/code-health-python.json"}},
+}
+
+
+def _python_starters(result: dict[str, Any]) -> tuple[bool, dict[str, dict[str, Any]]]:
+    """The Python starter hooks of an init ``result`` without descriptions or normalized report thresholds, plus the
+    hook-order facts: no jscpd ``code-health`` and ``tests-python`` before ``code-health-python``."""
+    names = [h["name"] for h in result["manifest"]["hooks"]]
+    hooks = {h["name"]: {k: v for k, v in h.items() if k not in ("name", "description")}
+             for h in result["manifest"]["hooks"] if h["name"] in PY_STARTER_HOOKS}
+    for hook in hooks.values():
+        if "report" in hook:
+            hook["report"] = {k: hook["report"][k] for k in ("parser", "path")}
+    return "code-health" not in names and names.index("tests-python") < names.index("code-health-python"), hooks
+
+
 class TestStackProfilesAndCapabilities(unittest.TestCase):
     def _profile(self, files: dict[str, str], *, found: bool = True) -> dict[str, Any]:
         from factonio.harness import detect_repo_profile
@@ -201,14 +235,15 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             res = bootstrap_verify_harness(str(repo), prove=True)
             self.assertTrue(res["ok"] and res["written"], res.get("error"))
             self.assertEqual(res["scaffolded_files"], [".factonio/architecture_baseline.json",
-                                                       ".factonio/architecture_check.py"])
+                                                       ".factonio/architecture_check.py", ".factonio/crap_check.py"])
             hooks = _hooks(res)
             self.assertEqual((hooks["architecture"]["command"], hooks["architecture"]["optional"]),
                              ("python3 .factonio/architecture_check.py", False))
             self.assertTrue(hooks["property-tests"]["optional"])
-            self.assertEqual({k: hooks["code-health"][k] for k in ("kind", "optional", "max_crap", "max_clone_percent",
-                                                                    "changed_only")},
-                             {"kind": "code_health", "optional": True, "max_crap": 10, "max_clone_percent": 5,
+            self.assertNotIn("code-health", hooks)
+            self.assertEqual({k: hooks["code-health-python"].get(k) for k in ("kind", "optional", "max_crap",
+                                                                           "max_clone_percent", "changed_only")},
+                             {"kind": "code_health", "optional": True, "max_crap": 10, "max_clone_percent": None,
                               "changed_only": True})
             baseline = json.loads((repo / ".factonio" / "architecture_baseline.json").read_text(encoding="utf-8"))
             self.assertEqual(baseline["cycles"], [["pkg.a", "pkg.b"]])
@@ -241,7 +276,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             index = _index_fingerprint(repo)
             dry = bootstrap_verify_harness(str(repo), dry_run=True)
             self.assertEqual(dry["scaffolded_files"], [".factonio/architecture_baseline.json",
-                                                       ".factonio/architecture_check.py"])
+                                                       ".factonio/architecture_check.py", ".factonio/crap_check.py"])
             self.assertFalse(dry["written"])
             proved = bootstrap_verify_harness(str(repo), dry_run=True, prove=True)
             self.assertTrue(proved["ok"] and proved["proof"]["ok"], proved.get("error"))
@@ -288,7 +323,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             res = bootstrap_verify_harness(str(repo), dry_run=True)
             self.assertEqual(_hooks(res)["architecture"]["command"],
                              "python3 -m unittest tests/test_architecture_invariants.py -v")
-            self.assertEqual(res["scaffolded_files"], [])
+            self.assertEqual(res["scaffolded_files"], [".factonio/crap_check.py"])
             other = _new_repo(home, LEGACY_PY, name="other")
             (other / ".factonio").mkdir()
             os.symlink(home / "elsewhere.py", other / ".factonio" / "architecture_check.py")
@@ -322,6 +357,67 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 written = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
                 self.assertEqual((res["manifest"].get("toolkit"), written.get("toolkit")),
                                  ({stack: INIT_TOOLKITS[stack]} if stack in INIT_TOOLKITS else None,) * 2)
+
+    def test_python_starter_hooks_write_crap_check_and_pass_check(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, PY_STARTER)
+            dry = bootstrap_verify_harness(str(repo), dry_run=True)
+            self.assertEqual(dry["scaffolded_files"], [".factonio/crap_check.py"])
+            self.assertFalse((repo / ".factonio").exists())
+            res = bootstrap_verify_harness(str(repo))
+            self.assertTrue(res["ok"] and res["written"], res.get("error"))
+            self.assertEqual(res["scaffolded_files"], [".factonio/crap_check.py"])
+            self.assertEqual((repo / ".factonio" / "crap_check.py").read_bytes(), CRAP_TEMPLATE.read_bytes())
+            self.assertEqual(_python_starters(res), (True, PY_STARTER_HOOKS))
+            _commit_all(repo, "harness")
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+
+    def test_python_adopted_code_health_and_mypy_skip_the_crap_check_starter(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        files = {**PY_STARTER, "tools/code_health_check.py": "print(1)\n", "mypy.ini": "[mypy]\n"}
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, files)
+            res = bootstrap_verify_harness(str(repo))
+            self.assertTrue(res["ok"] and res["written"], res.get("error"))
+            self.assertEqual(res["scaffolded_files"], [])
+            self.assertFalse((repo / ".factonio" / "crap_check.py").exists())
+            adopted = dict(PY_STARTER_HOOKS)
+            adopted["typecheck-python"] = {**adopted["typecheck-python"], "command": "uvx mypy"}
+            adopted["code-health-python"] = {**adopted["code-health-python"], "command": (
+                "mkdir -p build/factonio && python3 tools/code_health_check.py --no-dry --json "
+                "> build/factonio/code-health-python.json")}
+            self.assertEqual(_python_starters(res), (True, adopted))
+            _commit_all(repo, "harness")
+            self.assertEqual(check_harness(str(repo))["errors"], [])
+
+    def test_python_crap_check_starter_never_clobbers_or_follows_symlinks(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, {**PY_STARTER, ".factonio/crap_check.py": "mine\n"})
+            res = bootstrap_verify_harness(str(repo))
+            self.assertTrue(res["refused"] and not res["written"])
+            self.assertIn(str(repo / ".factonio" / "crap_check.py"), res["existing"])
+            self.assertEqual((repo / ".factonio" / "crap_check.py").read_text(encoding="utf-8"), "mine\n")
+            self.assertFalse((repo / ".factonio" / "harness.json").exists())
+            self.assertTrue(bootstrap_verify_harness(str(repo), force=True)["written"])
+            self.assertEqual((repo / ".factonio" / "crap_check.py").read_bytes(), CRAP_TEMPLATE.read_bytes())
+            linked = _new_repo(home, PY_STARTER, name="linked")
+            (linked / ".factonio").mkdir()
+            os.symlink(home / "elsewhere.py", linked / ".factonio" / "crap_check.py")
+            with self.assertRaisesRegex(ValueError, "crap_check.py must be a regular file"):
+                bootstrap_verify_harness(str(linked), force=True)
+            outside = home / "outside"
+            outside.mkdir()
+            dir_link = _new_repo(home, PY_STARTER, name="dir_link")
+            os.symlink(outside, dir_link / ".factonio")
+            with self.assertRaisesRegex(ValueError, ".factonio must be a real directory"):
+                bootstrap_verify_harness(str(dir_link), force=True)
+            self.assertFalse((home / "elsewhere.py").exists())
+            self.assertEqual(list(outside.iterdir()), [])
 
     def test_stack_starter_templates_load_only_as_small_regular_files(self):
         from factonio.harness import bootstrap_verify_harness, prove
