@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+from xml.sax.saxutils import quoteattr
 
 from tests._env import PLUGIN_ROOT
 from tests.contracts.report_contract import ReportContractTests
@@ -237,6 +238,20 @@ def health(checked: Any = (), violations: Any = (), exempt: Any = (), errors: An
     return _dump({"base": "origin/main", "files": ["core.py"], "checked": list(checked),
                   "violations": list(violations), "exempt": list(exempt), "errors": list(errors),
                   "dry": {"ran": False, "ok": True, "files": 0} if dry is None else dry, "ok": True, **extra})
+
+
+def _attrs(attrs: dict[str, Any]) -> str:
+    return "".join(f" {k}={quoteattr(str(v), {chr(10): '&#10;', chr(13): '&#13;'})}" for k, v in attrs.items())
+
+
+def case(name: str = "t", outcome: str = "", message: Any = None, **attrs: Any) -> str:
+    """A ``<testcase>``; ``outcome`` (``failure`` / ``error`` / ``skipped``) adds that child element."""
+    child = f"<{outcome}{_attrs({} if message is None else {'message': message})}/>" if outcome else ""
+    return f"<testcase{_attrs({'name': name, **attrs})}>{child}</testcase>"
+
+
+def junit(*cases: str, root: str = "testsuite", prolog: str = "") -> bytes:
+    return f'{prolog}<{root} tests="999" failures="0">{"".join(cases)}</{root}>'.encode()
 
 
 def _parse(parser_id: str, data: bytes) -> ReportSummary:
@@ -563,9 +578,103 @@ class TestCodeHealthParserMetrics(unittest.TestCase):
                                       "worst_crap": entry["crap"], "dry_failed": 0})
 
 
+XXE = ('<!DOCTYPE testsuite [<!ENTITY e SYSTEM "file:///etc/passwd">]>', "&e;")
+LAUGHS = '<!DOCTYPE testsuite [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">]>'
+
+
+class TestJunitParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "junit"
+    valid_reports = (
+        junit(), junit(case(), case("f", "failure", "boom", classname="a.B", file="a.py", line=3)),
+        junit(junit(case(), root="testsuite").decode(), root="testsuites", prolog='<?xml version="1.0"?>\n'),
+    )
+    malformed_reports = (
+        junit(prolog=XXE[0]), junit(prolog=LAUGHS), junit(prolog="<!DOCTYPE testsuite>"),
+        junit(f"<testcase name='x'>{XXE[1]}</testcase>", prolog=XXE[0]), b"<testsuite>&e;</testsuite>",
+        b'<!DOCTYPE t [<!ENTITY % p SYSTEM "http://127.0.0.1/x">%p;]><testsuite/>',
+        junit(prolog='<?xml version="1.0" encoding="factonio-nope"?>'),
+        junit(prolog='<?xml version="1.0" encoding="shift_jis"?>'), b"<testsuite>\xff</testsuite>",
+        junit(root="testsuitez"), junit(root="Testsuite"), b"<testcase/>", b"<a><testsuite/></a>",
+        b'<j:testsuite xmlns:j="urn:x"/>', b"<testsuite><testcase></testsuite>", b"<testsuite/><testsuite/>",
+        b"<testsuite>", b'<testsuite a="1" a="2"/>', b"<testsuite>\x1b</testsuite>",
+        *(junit(case(line=bad)) for bad in ("0", "-1", "+1", "1.5", " 1", "1 ", "", "x", "0x1", "\u0663", "1e3")),
+        junit(case(), case(line="0", outcome="skipped")), junit(case(line="9" * 5000)),
+    )
+
+
+class TestJunitParserMetrics(unittest.TestCase):
+    def test_counts_are_recomputed_from_testcases_at_any_depth(self) -> None:
+        inner = junit(case("a"), case("b", "skipped"), "<properties><testcase name='deep'/></properties>")
+        report = junit(inner.decode(), case("c", "failure"), case("d", "error"), root="testsuites")
+        self.assertEqual(_metrics("junit", report), {"tests": 5, "passed": 2, "failures": 1, "errors": 1,
+                                                     "skipped": 1})
+        self.assertEqual(_metrics("junit", junit()), {"tests": 0, "passed": 0, "failures": 0, "errors": 0,
+                                                      "skipped": 0})
+
+    def test_error_beats_failure_beats_skipped_and_only_direct_children_classify(self) -> None:
+        cases = ("<testcase name='ef'><failure/><error/><skipped/></testcase>",
+                 "<testcase name='fs'><skipped/><failure/><failure/></testcase>",
+                 "<testcase name='s'><system-out>x</system-out><skipped/></testcase>",
+                 "<testcase name='nested'><system-out><failure/><error/></system-out></testcase>",
+                 "<testcase name='p'><system-err/></testcase>")
+        summary = _parse("junit", junit(*cases))
+        self.assertEqual(dict(summary.metrics), {"tests": 5, "passed": 2, "failures": 1, "errors": 1, "skipped": 1})
+        self.assertEqual([(f.rule, f.message) for f in summary.findings], [("error", "ef"), ("failure", "fs")])
+
+    def test_findings_name_the_case_and_the_classifying_message_in_document_order(self) -> None:
+        cases = (case("t1", "failure", "boom", classname="pkg.Mod", file="tests/m.py", line="07"),
+                 "<testcase name='t2' classname='C'><failure message='first'/><failure message='second'/>"
+                 "<error message='err'/></testcase>",
+                 "<testcase name='t3'><error message='e'/><failure message='f'/></testcase>",
+                 case("t4", "error", classname=""), case("t5", "failure", ""), case("ok", classname="C"),
+                 "<testcase name='t6'><error message='a &amp; b &lt;&#65;&gt;'/></testcase>", case("skip", "skipped", "why"))
+        summary = _parse("junit", junit(*cases))
+        self.assertEqual(summary.findings, (
+            ReportFinding("failure", "error", "pkg.Mod.t1: boom", "tests/m.py", 7),
+            ReportFinding("error", "error", "C.t2: err"), ReportFinding("error", "error", "t3: e"),
+            ReportFinding("error", "error", "t4"), ReportFinding("failure", "error", "t5"),
+            ReportFinding("error", "error", "t6: a & b <A>")))
+        self.assertEqual(summary.finding_count, 6)
+        nameless = _parse("junit", b"<testsuite><testcase classname='C'><failure/></testcase></testsuite>")
+        self.assertEqual(nameless.findings, (ReportFinding("failure", "error", "C"),))
+
+    def test_dtds_and_entities_are_rejected_before_any_expansion_or_fetch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = Path(tmp, "secret.txt")
+            secret.write_text("factonio-secret", encoding="utf-8")
+            xxe = f'<!DOCTYPE testsuite [<!ENTITY e SYSTEM "{secret.as_uri()}">]>'
+            cases = (junit("<testcase name='&e;'><failure message='&e;'/></testcase>", prolog=xxe),
+                     junit(case(), prolog=LAUGHS), junit(prolog=f'<!DOCTYPE testsuite SYSTEM "{secret.as_uri()}">'),
+                     f'<!DOCTYPE t [<!ENTITY % p SYSTEM "{secret.as_uri()}">%p;]><testsuite/>'.encode(),
+                     junit(prolog='<!DOCTYPE testsuite [<!ELEMENT testsuite ANY>]>'))
+            for data in cases:
+                with self.subTest(data=data[:60]), self.assertRaisesRegex(ReportParseError, "DOCTYPE") as ctx:
+                    _parse("junit", data)
+                self.assertNotIn("factonio-secret", str(ctx.exception))
+        with self.assertRaisesRegex(ReportParseError, "not valid XML: ExpatError"):
+            _parse("junit", b"<testsuite><testcase name='&e;'/></testsuite>")
+
+    def test_encodings_decode_or_fail_closed(self) -> None:
+        body = junit(case("\u00e9", "failure"))
+        utf16 = '<?xml version="1.0" encoding="UTF-16"?>'.encode("utf-16") + body.decode().encode("utf-16")[2:]
+        latin = b'<?xml version="1.0" encoding="ISO-8859-1"?>' + body.decode().encode("latin-1")
+        for data in (body, utf16, latin, b"\xef\xbb\xbf" + body):
+            with self.subTest(data=data[:40]):
+                self.assertEqual(_parse("junit", data).findings[0].message, "\u00e9")
+        for data in (body.decode().encode("latin-1"), junit(prolog='<?xml version="1.0" encoding="utf-7"?>')):
+            with self.subTest(data=data[:40]), self.assertRaises(ReportParseError):
+                _parse("junit", data)
+
+    def test_line_attribute_is_a_positive_decimal(self) -> None:
+        for raw, line in (("1", 1), ("42", 42), ("0012", 12), (None, None)):
+            with self.subTest(raw=raw):
+                attrs = {} if raw is None else {"line": raw}
+                self.assertEqual(_parse("junit", junit(case(outcome="failure", **attrs))).findings[0].line, line)
+
+
 class TestBuiltinReportParsers(unittest.TestCase):
     def test_registered_in_order_with_published_metadata(self) -> None:
-        self.assertEqual(registries.REPORT_PARSER_REGISTRY.ids(), ("sarif", "mutation_v2", "code_health"))
+        self.assertEqual(registries.REPORT_PARSER_REGISTRY.ids(), ("sarif", "mutation_v2", "code_health", "junit"))
         expected = {
             "sarif": ((".sarif", ".sarif.json"), ("static_check", "architecture", "code_health", "custom",
                                                   "property_test"),
@@ -575,6 +684,8 @@ class TestBuiltinReportParsers(unittest.TestCase):
                                                         "max_survived_count": None, "max_no_coverage_count": None}),
             "code_health": ((".json",), ("code_health",), {"max_violation_count": 0.0, "max_error_count": 0.0,
                                                            "max_dry_failed": None, "max_worst_crap": None}),
+            "junit": ((".xml",), ("property_test", "custom"), {"max_failures": 0.0, "max_errors": 0.0,
+                                                               "min_tests": 1.0}),
         }
         for pid, (suffixes, kinds, thresholds) in expected.items():
             parser = registries.REPORT_PARSER_REGISTRY.get(pid)
@@ -589,6 +700,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
             "mutation_v2": mutation(*(["Survived"] * 30 + ["NoCoverage"] * 15 + ["Killed"] * 5)),
             "code_health": health(violations=[fn(f"f{i}", 11.0, i + 1) for i in range(40)],
                                   errors=[f"e{i}" for i in range(5)]),
+            "junit": junit(*(case(f"t{i}", "failure" if i % 3 else "error") for i in range(45)), case("ok")),
         }
         for pid, data in cases.items():
             with self.subTest(parser=pid):
@@ -602,11 +714,15 @@ class TestBuiltinReportParsers(unittest.TestCase):
             "mutation_v2": lambda text: _dump({"schemaVersion": "2", "files": {text: {"mutants": [
                 {"status": "Survived", "mutatorName": text}]}}}),
             "code_health": lambda text: health(violations=[fn(text, 11.0, path=text)], errors=[text]),
+            "junit": lambda text: junit(case(text, "failure", text, classname=text, file=text)),
         }
         texts = ("see holdout/s1.md", "ho\x1b[31mldout", "a\nb\rc\u2028d", "x" * 1000)
         for pid, build in cases.items():
             for text in texts:
                 with self.subTest(parser=pid, text=text[:20]):
+                    if pid == "junit" and "\x1b" in text:  # a C0 control character is not well-formed XML
+                        self.assertRaises(ReportParseError, _parse, pid, build(text))
+                        continue
                     for finding in _parse(pid, build(text)).findings:
                         for value in (finding.rule, finding.message, finding.path or ""):
                             self.assertNotIn("holdout", value.lower())

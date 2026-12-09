@@ -1900,7 +1900,7 @@ class TestReportSchema(unittest.TestCase):
         bad: list[tuple[Any, str]] = [
             (None, "must be an object"), ([], "must be an object"), ("sarif", "must be an object"),
             ({**SARIF_REPORT, "extra": 1}, "parser, path and optional thresholds"),
-            ({"parser": "junit", "path": "a.sarif"}, "report.parser must be one of"),
+            ({"parser": "nope", "path": "a.sarif"}, "report.parser must be one of"),
             ({"parser": "mutation_v2", "path": "a.json"}, "supports only mutation hooks"),
             ({**SARIF_REPORT, "thresholds": {"max_bogus": 1}}, "keys among"),
             ({**SARIF_REPORT, "thresholds": []}, "keys among"),

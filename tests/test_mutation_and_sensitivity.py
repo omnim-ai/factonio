@@ -52,12 +52,14 @@ def _mut(**meta: Any) -> dict[str, Any]:
 
 FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80, "max_mutants": 60,
         "changed_only": True}
-# Manifest order: the 3 SQLite-fixture targets (tests.test_mutation_hardening), then the 5 zero-I/O ones
-# (tests.test_mutation_hardening_core, plus tests.test_mutation_hardening_profiles for the polyglot targets).
+# Manifest order: the 5 tests.test_mutation_hardening targets, the report parser (tests.test_mutation_hardening_reports;
+# placed where the evenly spaced 60-mutant `--all` sample reaches its few mutants), then the zero-I/O ones
+# (tests.test_mutation_hardening_core, plus tests.test_mutation_hardening_profiles for the polyglot targets) and
+# dep_policy (tests.test_mutation_hardening_dep_cache).
 PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "foundation/ports.py", "foundation/registries.py", "foundation/validators.py", "foundation/vocabulary.py",
-    "verification/panel.py", "verification/formal.py", "harness/profiles.py", "trail/render.py", "harness/schema.py",
-    "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py")]
+    "verification/panel.py", "adapters/reports/junit.py", "verification/formal.py", "harness/profiles.py",
+    "trail/render.py", "harness/schema.py", "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[:5]
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
 _DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
@@ -979,9 +981,9 @@ class TestMutationManifestWiring(unittest.TestCase):
         self.assertEqual({k: mutants[k] for k in ("min_kill_rate", "max_mutants", "workers", "per_mutant_timeout_s")},
                          {"min_kill_rate": 80, "max_mutants": 60, "workers": 4, "per_mutant_timeout_s": 20})
         polyglot = {"src/factonio/harness/profiles.py", "src/factonio/harness/schema.py"}
-        dep = ["tests.test_mutation_hardening_dep_cache"]
+        dep, reports = ["tests.test_mutation_hardening_dep_cache"], ["tests.test_mutation_hardening_reports"]
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
-                         {p: dep if p.endswith("dep_policy.py") else [
+                         {p: dep if p.endswith("dep_policy.py") else reports if "/adapters/reports/" in p else [
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
                                                                               if p in polyglot else [])]),
