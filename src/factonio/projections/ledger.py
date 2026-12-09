@@ -21,13 +21,22 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ..config.config import get_root_hermes_home_path
+from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
 from ..trail.store import read_trail_snapshot, row_to_dict
 from .. import trail
 from . import memo, taxonomy
-from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
+from .watermark import (
+    STORE_UNAVAILABLE,
+    StoreChangedError,
+    StoreUnavailableError,
+    has_table,
+    open_trail,
+    trail_anchor,
+    trail_max_rowid,
+)
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 1024
@@ -41,6 +50,7 @@ DECISION_KINDS: tuple[str, ...] = ("note", "correction", "override")
 # Legacy rows written before `evidence.decision_kind` existed that still belong to the `overrides` preset.
 LEGACY_OVERRIDE_CODES = frozenset({"accept_risk", "countersign_rejection", "escaped_regression"})
 PATH_REDACTED = "[path]"
+READ_ATTEMPTS = 3  # an idle `trail.db` changed under an immutable read is re-read, then fails closed
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -411,6 +421,47 @@ def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: 
         row = row_to_dict(raw)
         item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags)
         yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
+
+
+def _flagged_on(conn: sqlite3.Connection, registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    flags = _audit_flags(conn)
+    if not flags:
+        return []
+    public, slugs = redactor(path_prefixes(registered)), frozenset(registered)
+    out = []
+    for raw in chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})", sorted(flags)):
+        row = row_to_dict(raw)
+        item = dict(public(scrub_public(build_item(row, superseded_by=[], registered=slugs, flags=flags))))
+        out.append({**item, "phase": _opt(row.get("phase")),
+                    "is_override": is_override_row(row["decision"], row["evidence"]),
+                    "is_reserved": str(row["decision"] or "").strip().lower() in trail.RESERVED_SYSTEM_DECISIONS})
+    return sorted(out, key=lambda i: (i["ts"], i["id"]))
+
+
+def load_flagged(registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Every row with a current `trail --audit` finding (oldest first) as a public ledger item plus its raw
+    ``phase``, ``is_override`` (`is_override_row`) and ``is_reserved`` (a `trail.RESERVED_SYSTEM_DECISIONS` code),
+    from one `trail.db` read snapshot (re-read when an idle store changed under it, up to `READ_ATTEMPTS` times).
+    An absent store is ``[]``; an unreadable one is `StoreUnavailableError`."""
+    for _ in range(READ_ATTEMPTS):
+        try:
+            return _read_flagged(registered)
+        except StoreChangedError:
+            continue
+    raise StoreUnavailableError(STORE_UNAVAILABLE)
+
+
+def _read_flagged(registered: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    try:
+        with open_trail() as conn:
+            if conn is None or not has_table(conn, "decisions"):
+                return []
+            with read_trail_snapshot(conn):
+                return _flagged_on(conn, registered)
+    except StoreChangedError:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
 _ORDER = " ORDER BY ts DESC, id DESC"

@@ -574,8 +574,41 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -
     }
 
 
+def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], trail_rows: Any
+                    ) -> dict[str, list[dict[str, Any]]]:
+    """What the inbox reads beyond the detail, oldest first: the needs-input cards outside landed units (``reply``,
+    with their block reason) and the designs awaiting the owner (``designs``), exactly the cards `needs_you_counts`
+    counts."""
+    roots = facts.host_roots
+    settled = {id(c) for u in unit_rows if u["merged"] for c in u["cards"]}
+    owner = {id(c): u["key"] for u in unit_rows for c in u["cards"]}
+
+    def view(card: Card) -> dict[str, Any]:
+        return {"card_id": _card_id(card.get("id")), "created_ms": _ms(card.get("created_at")),
+                "title": served_text(strip_tags(card.get("title")), TITLE_MAX_CHARS, roots),
+                "unit_key": _unit_key(owner.get(id(card)), roots)}
+
+    ordered = sorted(facts.cards, key=chrono_key)
+    return {"reply": [{**view(c), "reason": served_text(c.get("block_reason"), roots=roots)}
+                      for c in ordered if needs_input(c) and id(c) not in settled],
+            "designs": [view(c) for c in ordered if design_awaiting(c, facts.cards, trail_rows)]}
+
+
+def _unit_key(key: Any, roots: Sequence[str]) -> Optional[str]:
+    """A unit key exactly as `_unit_detail` serves it (``None`` for a card outside every unit)."""
+    return None if key is None else served_text(key, roots=roots) or "unit"
+
+
+WorkstreamView = tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]  # (detail payload, `attention_facts`)
+
+
 def project_workstream(facts: WorkstreamFacts) -> dict[str, Any]:
     """The full `GET /v2/workstreams/{workstream}` payload of one workstream (pure)."""
+    return project_view(facts)[0]
+
+
+def project_view(facts: WorkstreamFacts) -> WorkstreamView:
+    """``(detail, attention facts)`` of one workstream from one `workstream_projection` (pure)."""
     rows = facts.meta.get("governing_trail")
     summary, units, panels = workstream_projection(facts.workstream, facts.cards, facts.meta, rows,
                                                    arenas=facts.arenas)
@@ -584,7 +617,7 @@ def project_workstream(facts: WorkstreamFacts) -> dict[str, Any]:
     needs = needs_you_counts(unit_rows, facts.cards, rows)
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
-    return {
+    detail = {
         "workstream": facts.workstream,
         "title": workstream_title(facts.workstream, facts.meta.get("display_name"), facts.start_why, facts.cards,
                                   facts.host_roots),
@@ -600,6 +633,7 @@ def project_workstream(facts: WorkstreamFacts) -> dict[str, Any]:
         "arenas": [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None],
         "actions": design_actions(facts, rows),
     }
+    return detail, attention_facts(facts, unit_rows, rows)
 
 
 SUMMARY_KEYS: tuple[str, ...] = (
@@ -652,14 +686,21 @@ def decode_page_cursor(text: str) -> tuple[int, str]:
     return body["c"], validate_workstream_slug(body["w"], "before")
 
 
-def parse_list_query(params: Mapping[str, str], registry: Mapping[str, Any]) -> ListQuery:
-    """`GET /v2/workstreams` query (already restricted to `LIST_PARAMS`); ``ValueError`` names the bad parameter."""
+def parse_scope(params: Mapping[str, str]) -> tuple[str, Optional[str]]:
+    """``(scope, session_id)``: ``scope`` defaults to ``global``; ``session`` requires a non-blank ``session_id``, which
+    ``global`` never takes (``ValueError`` names the bad parameter)."""
     scope = params.get("scope", "global")
     if scope not in SCOPES:
         raise ValueError("scope must be global or session.")
     session = _clean_param(params["session_id"], "session_id") if "session_id" in params else None
     if (scope == "session") != (session is not None):
         raise ValueError("session_id is required with scope=session and not allowed with scope=global.")
+    return scope, session
+
+
+def parse_list_query(params: Mapping[str, str], registry: Mapping[str, Any]) -> ListQuery:
+    """`GET /v2/workstreams` query (already restricted to `LIST_PARAMS`); ``ValueError`` names the bad parameter."""
+    scope, session = parse_scope(params)
     limit = params.get("limit", str(LIMIT_DEFAULT))
     if not _LIMIT_RE.fullmatch(limit) or int(limit) > LIMIT_MAX:
         raise ValueError(f"limit must be an integer 1..{LIMIT_MAX}.")
@@ -817,7 +858,7 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
-                   live: Mapping[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+                   live: Mapping[str, list[dict[str, Any]]]) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot) and its one live
     Mechanical Verification progress read ``live``."""
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
@@ -827,7 +868,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     for ws in names:
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots)
         if facts is not None:
-            out[ws] = project_workstream(facts)
+            out[ws] = project_view(facts)
     return out
 
 
@@ -839,8 +880,13 @@ def _registry() -> Mapping[str, Any]:
 
 
 def load_workstreams(session_id: Optional[str] = None, only: Optional[str] = None) -> list[dict[str, Any]]:
-    """Detail payloads of every in-scope workstream with a live card (all, or chat ``session_id``'s; just ``only``
-    when given), memoized per workstream. `StoreUnavailableError` (never an empty or partial result) when
+    """Detail payloads of every in-scope workstream (`load_views`)."""
+    return [detail for detail, _ in load_views(session_id, only)]
+
+
+def load_views(session_id: Optional[str] = None, only: Optional[str] = None) -> list[WorkstreamView]:
+    """`project_view` pairs of every in-scope workstream with a live card (all, or chat ``session_id``'s; just
+    ``only`` when given), memoized per workstream. `StoreUnavailableError` (never an empty or partial result) when
     `kanban.db`, `trail.db` or `repos.json` is unreadable, including any ``sqlite3.Error`` mid-read.
 
     Every store read (watermark, scope, versions, runs, cards, governing trail) goes through one `kanban.db` and one
@@ -868,7 +914,7 @@ def load_workstreams(session_id: Optional[str] = None, only: Optional[str] = Non
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def _load_once(session_id: Optional[str], only: Optional[str]) -> list[dict[str, Any]]:
+def _load_once(session_id: Optional[str], only: Optional[str]) -> list[WorkstreamView]:
     paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
     try:
         identities = store_identities()

@@ -121,6 +121,7 @@ _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
+_projection_inbox = importlib.import_module(f"{_PKG_NAME}.projections.inbox")
 _projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
 _projection_repos = importlib.import_module(f"{_PKG_NAME}.projections.repos")
 _projection_insights = importlib.import_module(f"{_PKG_NAME}.projections.insights")
@@ -279,6 +280,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_report": ("GET", "/workstreams/{workstream}/report"),
     "v2_events": ("GET", "/v2/events"),
+    "v2_inbox": ("GET", "/v2/inbox"),
     "v2_insights": ("GET", "/v2/insights"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
@@ -304,8 +306,19 @@ def status(profile: Optional[str] = Query(None)):
         "cross_model_warning": warning,
         "api_version": _schemas.API_VERSION,
         "capabilities": sorted(_CAPABILITY_ROUTES),
+        "attention": _status_attention(),
     }
     return _schemas.StatusResponse.model_validate(payload).model_dump(mode="json")
+
+
+def _status_attention() -> Optional[dict[str, Any]]:
+    """The `GET /v2/inbox?scope=global` ``summary`` (same memoized snapshot, validated and scrubbed the same way), or
+    ``None`` while a store it reads is unreadable: ``/status`` itself stays up, and never reports a false zero."""
+    try:
+        summary = _projection_inbox.load_inbox()["summary"]
+    except _projection_watermark.StoreUnavailableError:
+        return None
+    return _v2_public(_schemas.AttentionSummaryV2, summary)
 
 
 def _safe_effective(
@@ -1729,6 +1742,18 @@ def v2_workstreams(request: Request):
     details = _v2_store(lambda: _projection_workstreams.load_workstreams(parsed.session_id))
     page = _projection_workstreams.page_summaries([_projection_workstreams.summary_of(d) for d in details], parsed)
     return _v2_public(_schemas.WorkstreamListResponse, page)
+
+
+@router.get("/v2/inbox")
+def v2_inbox(request: Request):
+    """Every attention item in scope (``scope=global|session`` + ``session_id``), needs-you first, with its summary
+    (``summary`` equals ``GET /status`` ``attention`` for the global scope); ``503`` when a store is unreadable."""
+    query = _v2_query(request, _projection_inbox.QUERY_PARAMS)
+    try:
+        _, session_id = _projection_workstreams.parse_scope(query)
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    return _v2_public(_schemas.InboxResponse, _v2_store(lambda: _projection_inbox.load_inbox(session_id)))
 
 
 @router.get("/v2/workstreams/{workstream}")
