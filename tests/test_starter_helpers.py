@@ -24,6 +24,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.adapters.reports.code_health import CodeHealthReportParser
+from factonio.harness import profiles as hp
+from factonio.harness.reports import check_preexisting_report, gate_report, report_config
 
 TEMPLATES = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
 ENV_KEYS = ("FACTONIO_BASE_REF", "FACTONIO_MAX_CRAP", "FACTONIO_CHANGED_ONLY")
@@ -239,6 +241,68 @@ class TestCrapCheck(_RepoCase):
                               text=True, timeout=60)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["checked"][0]["crap"], 2.0)
+
+
+_FAKE_GO_TOOLS = """import json, os, sys
+args = sys.argv[1:]
+def opt(prefix):
+    return next(a.split("=", 1)[1] for a in args if a.startswith(prefix))
+tool = os.path.basename(sys.argv[0])
+if tool == "gotestsum":
+    open(args[args.index("--junitfile") + 1], "w").write("<testsuites/>")
+    open(opt("-coverprofile="), "w").write("mode: set\\n")
+elif tool == "gcov2lcov":
+    lines = "".join(f"DA:{n},0\\n" for n in range(1, 21))
+    open(opt("-outfile="), "w").write(f"TN:\\nSF:{os.getcwd()}/src/a.go\\n{lines}end_of_record\\n")
+else:
+    json.dump(SARIF, open(opt("--output.sarif.path="), "w"))
+"""
+
+
+class TestGoStarterHooksEndToEnd(_RepoCase):
+    """`tests-go` then `code-health-go` as generated, with fake gotestsum / gcov2lcov / golangci-lint binaries."""
+
+    def run_hook(self, hook: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+               "FACTONIO_CHANGED_ONLY": "0", "FACTONIO_MAX_CRAP": "10"}
+        env.pop("FACTONIO_BASE_REF", None)
+        return subprocess.run(["sh", "-c", hook["command"]], cwd=self.repo, env=env, capture_output=True, text=True,
+                              timeout=60)
+
+    def test_coverage_survives_tests_go_report_cleanup_and_its_absence_fails_closed(self) -> None:
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        sarif = json.dumps(_sarif("golangci-lint", [_result("golangci-lint", "src/a.go", 1, 4, "Big", end=20)]))
+        fake = bin_dir / "fake.py"
+        fake.write_text(f"#!{sys.executable}\nimport json\nSARIF = json.loads({sarif!r})\n{_FAKE_GO_TOOLS}",
+                        encoding="utf-8")
+        fake.chmod(0o755)
+        for tool in ("gotestsum", "gcov2lcov", "golangci-lint"):
+            (bin_dir / tool).symlink_to(fake)
+        _write(self.repo, "src/a.go", SOURCE)
+        texts = {n: (TEMPLATES / n).read_text(encoding="utf-8") for n in hp.GO_STARTERS}
+        hooks, planned = hp._go_hooks({}, texts)
+        for path, text in planned.items():
+            _write(self.repo, path, text)
+        by = {h["name"]: h for h in hooks}
+        out = self.repo / "build" / "factonio"
+        tests_report = report_config(by["tests-go"])
+        assert tests_report is not None
+        self.assertIsNone(check_preexisting_report(self.repo, tests_report))
+        proc = self.run_hook(by["tests-go"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(gate_report(self.repo, tests_report, timed_out=False)["ok"])
+        self.assertFalse((out / "lcov.info").exists())
+        self.assertTrue((out / "coverage-go.info").is_file())
+        proc = self.run_hook(by["code-health-go"])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        report = json.loads((out / "code-health-go.json").read_text(encoding="utf-8"))
+        self.assertEqual([(v["function"], v["coverage"], v["crap"]) for v in report["violations"]], [("Big", 0.0, 20.0)])
+        (out / "code-health-go.json").unlink()
+        (out / "coverage-go.info").unlink()
+        proc = self.run_hook(by["code-health-go"])
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertFalse((out / "code-health-go.json").exists())
 
 
 class TestCrapCheckPureCore(unittest.TestCase):

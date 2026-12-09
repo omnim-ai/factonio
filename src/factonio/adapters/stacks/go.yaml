@@ -8,7 +8,7 @@ optional_hooks: false
 toolkit:
   - tool: "golangci-lint"
     kind: "static_check"
-    hook: null
+    hook: "lint-go"
   - tool: "go-vet"
     kind: "static_check"
     hook: "go-vet"
@@ -17,10 +17,10 @@ toolkit:
     hook: "architecture-go"
   - tool: "gocyclo"
     kind: "code_health"
-    hook: null
+    hook: "code-health-go"
   - tool: "gotestsum"
     kind: "custom"
-    hook: null
+    hook: "tests-go"
   - tool: "gcov2lcov"
     kind: "custom"
     hook: null

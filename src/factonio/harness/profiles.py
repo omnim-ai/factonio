@@ -1587,7 +1587,7 @@ def toolkit_metadata(profile: Mapping[str, Any]) -> dict[str, dict[str, list[str
 PYTHON_STARTERS: tuple[str, ...] = ("crap_check.py",)
 JS_STARTERS: tuple[str, ...] = ("crap_check.py", "baseline_ratchet.py", "oxlintrc.json", "oxlint-complexity.json",
                                  "dependency-cruiser.cjs", "dependency-cruiser-known-violations.json")
-GO_STARTERS: tuple[str, ...] = ()
+GO_STARTERS: tuple[str, ...] = ("crap_check.py", "golangci.yml", "golangci-complexity.yml")
 RUST_STARTERS: tuple[str, ...] = ("crap_check.py", "clippy.toml", "deny.toml")
 # `gate_report` deletes the registered `tests-rust` lcov report; `code-health-rust` reads this fresh copy instead.
 RUST_COVERAGE = "build/factonio/coverage-rust.info"
@@ -1825,19 +1825,56 @@ def _js_hooks(profile: Mapping[str, Any], files: set[str],
     return [lint, typecheck, tests_js, health, arch, prop], planned
 
 
-def _go_hooks(profile: Mapping[str, Any]) -> list[dict[str, Any]]:
+def _go_hooks(profile: Mapping[str, Any],
+              starter_texts: Mapping[str, str]) -> tuple[list[dict[str, Any]], dict[str, str]]:
     vet = _caps(profile, "typecheckers", "go-vet")
+    golangci = _caps(profile, "linters", "golangci-lint")
     depguard = _caps(profile, "architecture_linters", "depguard")
     fuzz = _caps(profile, "property_frameworks", "go-fuzz")
     rapid = _caps(profile, "property_frameworks", "rapid")
     go_ready = _ready(fuzz) or _ready(rapid)
+    lint_installed = bool(golangci.get("installed"))
+    tests_installed = all(_caps(profile, "test_runners", n).get("installed") for n in ("gotestsum", "gcov2lcov"))
+    planned: dict[str, str] = {}
+    mkdir, base, out = "mkdir -p build/factonio && ", '"${FACTONIO_BASE_REF:-HEAD}"', "build/factonio"
+    starter = ""
+    if not (golangci.get("configured") and depguard.get("configured")):
+        starter = f"--config {_plan_starter(planned, starter_texts, 'golangci.yml')} "
+    lint_config = "" if golangci.get("configured") else starter
+    arch_config = "" if depguard.get("configured") else starter
+    complexity = _plan_starter(planned, starter_texts, "golangci-complexity.yml")
+    crap = _plan_starter(planned, starter_texts, "crap_check.py")
+    lint = _native("lint-go", "static_check",
+                   f"{mkdir}golangci-lint run {lint_config}--new-from-rev={base} --output.sarif.path={out}/golangci.sarif"
+                   " ./...", lint_installed, "golangci-lint, new issues only (ratcheted against FACTONIO_BASE_REF).")
+    arch = _native("architecture-go", "architecture",
+                   f"{mkdir}golangci-lint run {arch_config}--enable-only depguard --new-from-rev={base} "
+                   f"--output.sarif.path={out}/depguard.sarif ./...",
+                   lint_installed, "depguard import rules, new issues only (ratcheted against FACTONIO_BASE_REF).")
+    tests = _native("tests-go", "custom",
+                    f"{mkdir}rm -f {out}/coverage-go.info && gotestsum --junitfile {out}/junit.xml -- "
+                    f"-coverprofile={out}/coverage.out ./... && gcov2lcov -infile={out}/coverage.out "
+                    f"-outfile={out}/lcov.info && cp {out}/lcov.info {out}/coverage-go.info",
+                    tests_installed, "Go tests with JUnit plus lcov coverage (read by code-health-go).")
+    health = _native("code-health-go", "code_health",
+                     f"{mkdir}golangci-lint run --config {complexity} --issues-exit-code=0 "
+                     f"--output.sarif.path={out}/complexity-go.sarif ./... && test -f {out}/coverage-go.info && "
+                     f"python3 {crap} --complexity {out}/complexity-go.sarif --lcov {out}/coverage-go.info "
+                     f"--out {out}/code-health-go.json",
+                     lint_installed, "Changed-function CRAP from gocyclo complexity and tests-go lcov coverage.")
+    for hook, parser, path in ((lint, "sarif", "golangci.sarif"), (arch, "sarif", "depguard.sarif"),
+                               (tests, "lcov", "lcov.info"), (health, "code_health", "code-health-go.json")):
+        report = _starter_report(parser, f"{out}/{path}", hook["kind"])
+        if report:
+            hook["report"] = report
+    tests["exclusive"] = True
+    health.update(max_crap=10, changed_only=True)
     return [
         _native("go-vet", "static_check", "go vet ./...", _ready(vet), "go vet over every package."),
-        _native("architecture-go", "architecture", "golangci-lint run --enable depguard --new-from-rev=HEAD",
-                _ready(depguard), "depguard import rules, new issues only (ratcheted against HEAD)."),
+        lint, arch, tests, health,
         _native("property-tests-go", "property_test", "go test -run '^Fuzz' ./..." if _ready(fuzz) else "go test ./...",
                 go_ready, "Go fuzz seed corpora / rapid properties."),
-    ]
+    ], planned
 
 
 def _rust_hooks(profile: Mapping[str, Any],
@@ -1953,7 +1990,9 @@ def scaffold_hooks_for_profile(
         hooks += js_hooks
         planned = {**planned, **js_planned}
     if "go" in stacks:
-        hooks += _go_hooks(profile)
+        go_hooks, go_planned = _go_hooks(profile, starter_texts)
+        hooks += go_hooks
+        planned = {**planned, **go_planned}
     if "rust" in stacks:
         rust_hooks, rust_planned = _rust_hooks(profile, starter_texts)
         hooks += rust_hooks
