@@ -845,16 +845,19 @@ def honored_formal_waivers(manifest: Any, gate: Mapping[str, Any]) -> tuple[list
 
 def audit_stateful_core(root: Path, hooks: Sequence[Any], manifest: Any, gate: Mapping[str, Any]) -> dict[str, Any]:
     """Read-only `stateful_core` block of ``root``: list tracked + untracked non-ignored files, keep the first
-    `MAX_STATEFUL_SCAN_FILES` eligible ones (sorted), read at most `MAX_STATEFUL_READ_BYTES` of each regular,
-    non-symlink file (never following a symlink; a per-file ``OSError`` skips it) and classify them."""
+    `MAX_STATEFUL_SCAN_FILES` eligible regular, non-symlink ones (sorted; symlinks, symlinked parents and
+    non-regular entries never count toward the cap), read at most `MAX_STATEFUL_READ_BYTES` of each (never following
+    a symlink; a per-file ``OSError`` skips it) and classify them."""
     try:
         regenerable = list(effective_stack_metadata(manifest)["regenerable_dirs"])
     except ValueError:  # an invalid declaration is a manifest error the audit already reports
         regenerable = []
     files, listing_truncated = list_repo_files(root, SKIP_DIRS, regenerable_dirs=regenerable)
-    eligible = sorted(p for p in files if stateful_stack(p, regenerable_dirs=regenerable))
+    real_root = Path(os.path.realpath(root))
+    regular = (p for p in sorted(files) if stateful_stack(p, regenerable_dirs=regenerable)
+               and is_real_file_under(real_root, p))
     texts: dict[str, str] = {}
-    for rel in eligible[:MAX_STATEFUL_SCAN_FILES]:
+    for rel in itertools.islice(regular, MAX_STATEFUL_SCAN_FILES):
         try:
             texts[rel] = read_confined_file(root, rel, MAX_STATEFUL_READ_BYTES).decode("utf-8", errors="replace")
         except OSError:
@@ -863,7 +866,7 @@ def audit_stateful_core(root: Path, hooks: Sequence[Any], manifest: Any, gate: M
     formal = [(str(h.get("name") or "").strip(), [c.strip() for c in h["covers"]]) for h in formal_spec_hooks(hooks)]
     return stateful_core_report(
         texts, formal_hooks=formal, waivers=honored, unhonored=unhonored, scanned=len(texts),
-        truncated=listing_truncated or len(eligible) > MAX_STATEFUL_SCAN_FILES, regenerable_dirs=regenerable,
+        truncated=listing_truncated or next(regular, None) is not None, regenerable_dirs=regenerable,
     )
 
 

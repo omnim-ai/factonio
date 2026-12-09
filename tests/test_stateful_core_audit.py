@@ -356,6 +356,31 @@ class TestAuditStatefulCore(unittest.TestCase):
             self.assertEqual(block["scan_truncated"], False)
             self.assertEqual(block["scanned_files"], 4 if os.geteuid() == 0 else 3)
 
+    def test_scan_cap_counts_only_regular_non_symlink_files(self) -> None:
+        cap = hl.MAX_STATEFUL_SCAN_FILES
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init", "-q")
+            _write(root, "target.txt", "x = 1\n")
+            for i in range(cap):
+                os.symlink("target.txt", root / f"a{i:05d}.py")
+            _write(root, "z_fsm.py", PY_FSM)
+            block = hl.audit_stateful_core(root, [], None, {})
+            self.assertEqual((block["scanned_files"], block["scan_truncated"]), (1, False))
+            self.assertEqual([g["path"] for g in block["gaps"]], ["z_fsm.py"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init", "-q")
+            for i in range(cap + 1):
+                _write(root, f"m{i:05d}.py", "x = 1\n")
+            block = hl.audit_stateful_core(root, [], None, {})
+            self.assertEqual((block["scanned_files"], block["scan_truncated"]), (cap, True))
+            (root / f"m{cap:05d}.py").unlink()
+            os.symlink(f"m{0:05d}.py", root / f"m{cap:05d}.py")
+            block = hl.audit_stateful_core(root, [], None, {})
+            self.assertEqual((block["scanned_files"], block["scan_truncated"]), (cap, False))
+
 
 if __name__ == "__main__":
     unittest.main()
