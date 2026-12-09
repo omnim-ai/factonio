@@ -193,8 +193,25 @@ class TestSchemaV4(unittest.TestCase):
         self.assertEqual(keep(["go", "python"], prior, carried), ["go", "python", "node"])
         self.assertEqual(keep(["python"], prior, {}), ["python"])
         self.assertEqual(keep(["python"], "go", carried), ["python"])
-        self.assertEqual(keep(["python"], ["github-actions"], {"toolkit": {"generic": {"adopted": ["x"]}}}),
-                         ["python", "github-actions"])
+        generic = {"toolkit": {"generic": {"adopted": ["x"]}}}
+        self.assertEqual(keep(["python", "github-actions"], ["github-actions", "github-actions"], generic),
+                         ["github-actions"])
+        self.assertEqual(keep(["python"], ["github-actions"], {"gap_waivers": [{"gap": "mutation", "reason": "r",
+                                                                              "stack": "generic"}]}), ["github-actions"])
+        self.assertEqual(keep(["github-actions"], ["make"], generic), ["github-actions"])
+        self.assertEqual(keep(["python"], ["python", "github-actions"], generic), ["python", "github-actions"])
+        self.assertEqual(keep(["python"], [], generic), ["python"])
+
+    def test_stack_keeping_carried_packs_never_raises_on_malformed_carried_fields(self) -> None:
+        prior = ["python", "go"]
+        for carried in ({"toolkit": 123}, {"toolkit": [["x"]]}, {"toolkit": "go"}, {"toolkit": {1: {}, ("go",): {}}},
+                        {"gap_waivers": [123]}, {"gap_waivers": [None]}, {"gap_waivers": {"stack": "go"}},
+                        {"gap_waivers": [{"gap": "mutation", "reason": "ok", "stack": ["go"]}]},
+                        {"gap_waivers": [["stack"]]}, {"toolkit": None, "gap_waivers": None}):
+            with self.subTest(carried=carried):
+                self.assertEqual(hs.stack_keeping_carried_packs(["python"], prior, carried), ["python"])
+        self.assertEqual(hs.stack_keeping_carried_packs(["python"], prior, {"toolkit": {1: {}, "go": []},
+                                                                            "gap_waivers": [None]}), ["python", "go"])
 
     def test_migrate_manifest_keeps_everything_and_is_idempotent(self) -> None:
         v3 = _v3(stack=["python"], watched_files=["a"], runtime={"runner": "host"}, hooks=[_report_hook()],

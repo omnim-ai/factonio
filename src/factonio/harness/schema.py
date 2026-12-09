@@ -965,14 +965,26 @@ def validate_gap_waivers(value: Any, stack_ids: Collection[str]) -> list[dict[st
     return waivers
 
 
+def _carried_pack_ids(carried: Mapping[str, Any]) -> set[str]:
+    """The Stack Pack ids the carried ``toolkit`` keys and stack-scoped ``gap_waivers`` name; values of any other
+    shape are skipped (`validate_manifest` rejects them afterwards)."""
+    toolkit, waivers = carried.get("toolkit"), carried.get("gap_waivers")
+    ids = {key for key in toolkit if isinstance(key, str)} if isinstance(toolkit, Mapping) else set()
+    if isinstance(waivers, list):
+        ids |= {w["stack"] for w in waivers if isinstance(w, Mapping) and isinstance(w.get("stack"), str)}
+    return ids
+
+
 def stack_keeping_carried_packs(stack: list[str], prior_stack: Any, carried: Mapping[str, Any]) -> list[str]:
     """``stack`` plus each ``prior_stack`` token (prior order, deduplicated) selecting a Stack Pack that the carried
     ``toolkit`` / ``gap_waivers`` reference but ``stack`` no longer selects, so a regenerated manifest keeps them
-    valid. ``carried`` must hold already-validated v4 fields."""
-    needed = set(carried.get("toolkit") or {}) | {w["stack"] for w in carried.get("gap_waivers") or [] if "stack" in w}
-    missing = needed - set(token_stack_ids(stack))
-    return [*stack, *(token for token in dict.fromkeys(str_list(prior_stack))
-                      if token not in stack and missing & set(token_stack_ids([token])))]
+    valid. ``generic`` is only the fallback when no concrete pack matches, so carried metadata needing it keeps the
+    whole ``prior_stack`` when that also resolves to ``generic``. Never raises on malformed ``carried`` values."""
+    missing = _carried_pack_ids(carried) - set(token_stack_ids(stack))
+    prior = list(dict.fromkeys(str_list(prior_stack)))
+    if "generic" in missing and prior and token_stack_ids(prior) == ["generic"]:
+        return prior
+    return [*stack, *(token for token in prior if token not in stack and missing & set(token_stack_ids([token])))]
 
 
 V3_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {

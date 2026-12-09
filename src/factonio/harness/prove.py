@@ -375,7 +375,10 @@ def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any
     if not existing or not harness_json.is_file():
         return {}
     prior = load_json(harness_json)
-    errors = setup_command_errors(prior) + version_key_errors(prior)
+    # `version_key_errors` is silent on an unsupported version, so carrying its versioned keys needs a supported one.
+    versioned = (V3_ONLY_MANIFEST_KEYS | V4_ONLY_MANIFEST_KEYS).intersection(prior)
+    errors = (setup_command_errors(prior) + version_key_errors(prior)
+              + (schema_version_errors(prior.get("schema_version")) if versioned else []))
     if errors:
         raise ValueError(f"Refusing to regenerate over invalid setup fields: {'; '.join(errors)}")
     carried = {key: prior[key] for key in ("setup_timeout", *sorted(V3_ONLY_MANIFEST_KEYS), *sorted(V4_ONLY_MANIFEST_KEYS))

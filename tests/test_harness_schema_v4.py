@@ -132,22 +132,69 @@ class TestSchemaV4Harness(unittest.TestCase):
                              ([*detected, "go", "node"], toolkit, waivers))
             self.assertEqual(check_harness(str(repo))["errors"], [])
 
-    def test_force_refuses_an_invalid_assembled_manifest_without_writing(self) -> None:
+    def test_force_keeps_a_generic_stack_its_v4_fields_reference(self) -> None:
         from factonio.harness import bootstrap_verify_harness, check_harness
+
+        generic = {"toolkit": {"generic": {"adopted": ["make"]}},
+                   "gap_waivers": [{"gap": "mutation", "reason": "no mutation tool", "stack": "generic"}]}
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            self.assertIn("python", data["stack"])
+            for key, value in generic.items():
+                with self.subTest(key=key):
+                    _save(repo, {**data, "stack": ["github-actions"], key: value})
+                    _commit_all(repo, f"generic {key}")
+                    self.assertEqual(check_harness(str(repo))["errors"], [])
+                    files = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+                    dry = bootstrap_verify_harness(str(repo), force=True, dry_run=True)
+                    self.assertEqual((dry["manifest"]["stack"], dry["manifest"][key]), (["github-actions"], value))
+                    self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
+                    self.assertTrue(bootstrap_verify_harness(str(repo), force=True)["written"])
+                    after = _load(repo)
+                    self.assertEqual((after["stack"], after[key]), (["github-actions"], value))
+                    self.assertEqual(check_harness(str(repo))["errors"], [])
+
+    def test_force_refuses_unrepresentable_carried_metadata_without_writing(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             data = _load(repo)
-            _save(repo, {**data, "stack": ["github-actions"], "toolkit": {"generic": {"adopted": ["make"]}}})
-            _commit_all(repo, "generic pack")
-            self.assertEqual(check_harness(str(repo))["errors"], [])
+            _save(repo, {**data, "toolkit": {"generic": {"adopted": ["make"]}}})
+            _commit_all(repo, "generic pack beside a concrete one")
             files = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
             for dry_run in (True, False):
                 with self.subTest(dry_run=dry_run), self.assertRaisesRegex(
-                        ValueError, r"^Refusing to write an invalid harness.json: harness.json toolkit\['generic'\] "
+                        ValueError, r"^Refusing to regenerate over invalid setup fields: harness.json toolkit\['generic'\] "
                                     r"is not an effective Stack Pack id"):
                     bootstrap_verify_harness(str(repo), force=True, dry_run=dry_run)
                 self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
+
+    def test_init_refuses_malformed_v4_fields_under_an_unsupported_version_as_json(self) -> None:
+        run = harness_cli()
+        bad_fields = ({"toolkit": 123}, {"toolkit": [["x"]]}, {"gap_waivers": [123]}, {"gap_waivers": [None]},
+                      {"gap_waivers": [{"gap": "mutation", "reason": "ok", "stack": ["python"]}]})
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = {k: v for k, v in _load(repo).items() if k not in hs.V3_ONLY_MANIFEST_KEYS}
+            for version in ("4", 5, None, "omitted"):
+                for bad in bad_fields:
+                    manifest = {**data, **bad, "schema_version": version}
+                    if version == "omitted":
+                        del manifest["schema_version"]
+                    _save(repo, manifest)
+                    files = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+                    for extra in (("--dry-run",), ()):
+                        with self.subTest(version=version, bad=bad, extra=extra):
+                            code, out, err = run("harness", "init", str(repo), "--force", "--json", *extra)
+                            self.assertEqual(code, 1)
+                            self.assertNotIn("Traceback", err)
+                            payload = json.loads(out)
+                            self.assertFalse(payload["ok"])
+                            self.assertRegex(payload["error"], r"^Refusing to regenerate over invalid setup fields: "
+                                                               r"harness.json schema_version must be ")
+                            self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
 
 
 class TestV3AndV4BehaveIdentically(unittest.TestCase):
