@@ -1008,7 +1008,7 @@ class TestMutationManifestWiring(unittest.TestCase):
         dep, reports = ["tests.test_mutation_hardening_dep_cache"], ["tests.test_mutation_hardening_reports"]
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
                          {p: dep if p.endswith("dep_policy.py") else reports if "/adapters/reports/" in p else
-                          ["tests.test_v2_foundation"] if p.endswith("projections/taxonomy.py") else [
+                          ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else [
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
                                                                               if p in polyglot else [])]),

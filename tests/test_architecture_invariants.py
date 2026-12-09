@@ -1165,7 +1165,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("arena", "arena"),
     **_domain("cli", "cli_and_tools", "declarative_adapters", "owner_cli_e2e"),
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard",
-              "mechanical_verify_live_progress", "v2_foundation"),
+              "mechanical_verify_live_progress", "v2_foundation", "v2_taxonomy"),
     **_domain("desktop-ui", "desktop_plugin"),
     **_domain("eval", "eval_skills", "eval_portability"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),

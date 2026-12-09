@@ -6,7 +6,7 @@
   "workers": 4,
   "per_mutant_timeout_s": 20,
   "targets": [
-    {"path": "src/factonio/projections/taxonomy.py", "tests": ["tests.test_v2_foundation"]},
+    {"path": "src/factonio/projections/taxonomy.py", "tests": ["tests.test_v2_taxonomy"]},
     {"path": "src/factonio/foundation/ports.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/foundation/registries.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
     {"path": "src/factonio/foundation/validators.py", "tests": ["tests.test_mutation_hardening", "tests.test_mutation_hardening_dep_cache"]},
