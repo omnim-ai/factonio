@@ -14,6 +14,8 @@ __all__ = [
     "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse", "VerifyPanelMemberV2",
     "VerifyPanelV2", "WatchdogPolicyV2", "DoctorCheckV2", "DoctorSummaryV2", "PolicyResponse",
     "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
+    "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile", "InsightsPhaseDuration",
+    "InsightsResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -499,3 +501,89 @@ class TrailDecisionResponseV2(BaseModel):
     ok: bool
     decision: LedgerItem
     replayed: bool
+
+
+# --- /v2 insights -----------------------------------------------------------------------------------------------
+
+_FINITE_WIRE = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class InsightsPassTally(BaseModel):
+    """Verdicts in one bucket: ``pass`` of ``total`` (pass + reject + inconclusive)."""
+
+    model_config = _WIRE
+    # `pass` is a Python keyword, so the wire field names are declared through `__annotations__` (no alias).
+    __annotations__ = {"pass": int, "total": int}
+
+
+class InsightsEscapes(BaseModel):
+    model_config = _WIRE
+
+    escaped: int
+    verified: int
+
+
+class InsightsRetries(BaseModel):
+    model_config = _WIRE
+
+    retries: int
+    units: int
+
+
+class InsightsBucket(BaseModel):
+    model_config = _WIRE
+
+    start_ms: int
+    end_ms: int
+    code_check: InsightsPassTally
+    behavior_check: InsightsPassTally
+    escapes: InsightsEscapes
+    retries: InsightsRetries
+    workstreams_started: int
+
+
+class InsightsTile(BaseModel):
+    """A KPI folded from the bucket series: ``value = numerator / denominator`` (null when it is 0)."""
+
+    model_config = _FINITE_WIRE
+
+    key: str  # open enum: code_check_pass_rate | behavior_check_pass_rate | escape_rate | avg_retries | workstreams_count
+    label: str
+    value: Optional[float]
+    previous: Optional[float]
+    delta: Optional[float]
+    numerator: int
+    denominator: int
+
+
+class InsightsPhaseDuration(BaseModel):
+    model_config = _FINITE_WIRE
+
+    phase: str
+    label: str
+    median_seconds: Optional[float]
+    p90_seconds: Optional[float]
+    count: int
+
+
+class InsightsResponse(BaseModel):
+    """`GET /v2/insights`: contiguous equal-width buckets (oldest first), tiles folded from them, phase durations."""
+
+    model_config = _WIRE
+
+    range: Literal["7d", "30d", "all"]
+    repo: Optional[str]
+    buckets: list[InsightsBucket]
+    tiles: list[InsightsTile]
+    phase_durations: list[InsightsPhaseDuration]
+    generated_ms: int
+
+    @model_validator(mode="after")
+    def _contiguous(self) -> "InsightsResponse":
+        spans = [(b.start_ms, b.end_ms) for b in self.buckets]
+        widths = {end - start for start, end in spans}
+        if not spans or len(widths) != 1 or min(widths) <= 0:
+            raise ValueError("buckets must be non-empty and of one positive width")
+        if any(b[0] != a[1] for a, b in zip(spans, spans[1:], strict=False)):
+            raise ValueError("buckets must be contiguous, oldest first")
+        return self

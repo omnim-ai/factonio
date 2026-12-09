@@ -123,6 +123,7 @@ _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _projection_events = importlib.import_module(f"{_PKG_NAME}.projections.events")
 _projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
 _projection_repos = importlib.import_module(f"{_PKG_NAME}.projections.repos")
+_projection_insights = importlib.import_module(f"{_PKG_NAME}.projections.insights")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
 _registries = importlib.import_module(f"{_PKG_NAME}.foundation.registries")
@@ -277,6 +278,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_report": ("GET", "/workstreams/{workstream}/report"),
     "v2_events": ("GET", "/v2/events"),
+    "v2_insights": ("GET", "/v2/insights"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
     "v2_repos": ("GET", "/v2/repos"),
@@ -1695,3 +1697,20 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
         raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
     response.status_code = 200 if replayed else 201
     return _v2_public(_schemas.TrailDecisionResponseV2, {"ok": True, "decision": item, "replayed": replayed})
+
+
+@router.get("/v2/insights")
+def v2_insights(request: Request):
+    """Daily bucket series, the KPI tiles folded from it and phase durations for ``range=7d|30d|all`` (default
+    ``30d``), optionally only the workstreams of one registered ``repo`` slug."""
+    query = _v2_query(request, ("range", "repo"))
+    range_key = query.get("range", _projection_insights.DEFAULT_RANGE)
+    if range_key not in _projection_insights.RANGES:
+        raise _v2_error(422, "invalid_request", f"range must be one of {', '.join(_projection_insights.RANGES)}.")
+    try:
+        payload = _projection_insights.insights(range_key, query.get("repo"), int(time.time() * 1000))
+    except _projection_insights.UnknownRepoError:
+        raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
+    except _projection_watermark.StoreUnavailableError as exc:
+        raise _v2_error(503, "store_unavailable", str(exc)) from None
+    return _v2_public(_schemas.InsightsResponse, payload)

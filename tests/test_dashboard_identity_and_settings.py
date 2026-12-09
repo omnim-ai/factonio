@@ -764,9 +764,8 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
     CAPABILITIES = ("arena_evaluate", "countersign", "harness_approve", "harness_audit", "land_change",
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
-                    "repo_settings", "trail_audit", "v2_events", "v2_meta_taxonomy", "v2_policy", "v2_repos",
-                    "v2_trail", "v2_trail_decisions",
-                    "workstream_archive", "workstream_report")
+                    "repo_settings", "trail_audit", "v2_events", "v2_insights", "v2_meta_taxonomy", "v2_policy",
+                    "v2_repos", "v2_trail", "v2_trail_decisions", "workstream_archive", "workstream_report")
 
     def _client(self):
         from fastapi import FastAPI
