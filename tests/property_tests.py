@@ -21,7 +21,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from hypothesis import configuration, given, settings
 from hypothesis import strategies as st
@@ -2095,6 +2095,15 @@ class TestReportParserProperties(unittest.TestCase):
         summary = _report_parser("code_health").parse(json.dumps(doc).encode())
         self.assertEqual(summary.metrics["worst_crap"], max((c for c, ex in craps if not ex), default=0.0))
         self.assertEqual(summary.metrics["checked_count"], len(craps))
+
+    @BOUNDED
+    @given(dry=st.one_of(st.none(), st.tuples(st.booleans(), st.booleans())))
+    def test_dry_failed_is_null_only_without_a_dry_key(self, dry: Optional[tuple[bool, bool]]) -> None:
+        doc: dict[str, Any] = {"checked": [], "violations": [], "exempt": [], "errors": [], "ok": True}
+        if dry is not None:
+            doc["dry"] = {"ran": dry[0], "ok": dry[1]}
+        metric = _report_parser("code_health").parse(json.dumps(doc).encode()).metrics["dry_failed"]
+        self.assertEqual(metric, None if dry is None else int(dry[0] and not dry[1]))
 
     @BOUNDED
     @given(data=st.one_of(st.binary(max_size=200), JSON_VALUES.map(lambda v: json.dumps(v).encode()),

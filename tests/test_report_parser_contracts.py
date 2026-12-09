@@ -495,10 +495,10 @@ class TestMutationV2ParserMetrics(unittest.TestCase):
 
 class TestCodeHealthParserContract(ReportContractTests, unittest.TestCase):
     parser_id = "code_health"
-    valid_reports = (health(), health([fn("f", 2.0), fn("g", 30.0, 9)], [fn("g", 30.0, 9)], errors=["x.py: boom"]))
+    valid_reports = (health(), health([fn("f", 2.0), fn("g", 30.0, 9)], [fn("g", 30.0, 9)], errors=["x.py: boom"]),
+                     _dump({k: v for k, v in json.loads(health()).items() if k != "dry"}))
     malformed_reports = (
         _dump({**json.loads(health()), "checked": None}),
-        _dump({k: v for k, v in json.loads(health()).items() if k != "dry"}),
         _dump({k: v for k, v in json.loads(health()).items() if k != "errors"}),
         _dump({k: v for k, v in json.loads(health()).items() if k != "exempt"}),
         _dump({k: v for k, v in json.loads(health()).items() if k != "violations"}),
@@ -532,6 +532,11 @@ class TestCodeHealthParserMetrics(unittest.TestCase):
             with self.subTest(ran=ran, ok=ok):
                 dry = {"ran": ran, "ok": ok, "files": 1, "output": "clones"}
                 self.assertEqual(_metrics("code_health", health(dry=dry, ok=True))["dry_failed"], failed)
+
+    def test_dry_failed_is_undefined_without_a_dry_key(self) -> None:
+        doc = {k: v for k, v in json.loads(health([fn("f", 1.0)])).items() if k != "dry"}
+        self.assertEqual(_metrics("code_health", _dump(doc)), {"checked_count": 1, "violation_count": 0,
+                                                              "error_count": 0, "worst_crap": 1.0, "dry_failed": None})
 
     def test_parses_the_real_tool_output(self) -> None:
         report = {"base": None, "files": ["a.py"], "checked": [fn("f", 1.0)], "violations": [], "exempt": [],
@@ -569,7 +574,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
             "mutation_v2": ((".json",), ("mutation",), {"min_mutation_score": 80.0, "max_pending_count": 0.0,
                                                         "max_survived_count": None, "max_no_coverage_count": None}),
             "code_health": ((".json",), ("code_health",), {"max_violation_count": 0.0, "max_error_count": 0.0,
-                                                           "max_dry_failed": 0.0, "max_worst_crap": None}),
+                                                           "max_dry_failed": None, "max_worst_crap": None}),
         }
         for pid, (suffixes, kinds, thresholds) in expected.items():
             parser = registries.REPORT_PARSER_REGISTRY.get(pid)
