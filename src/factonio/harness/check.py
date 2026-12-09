@@ -278,6 +278,7 @@ def check_harness(
     errors.extend(formal["errors"])
     warnings.extend(formal["warnings"])
 
+    schema_invalid = bool(manifest_errors)
     skipped = execution_blocker(manifest_errors, gate)
     if skipped and (run_doctor or run_hooks or run_read_only_probes):
         warnings.append(f"Skipped Doctor commands, hooks and read-only probes: {skipped}")
@@ -336,17 +337,19 @@ def check_harness(
         "setup": normalize_setup_receipt(ran["setup"]),
         "formal_invariants": formal,
         "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
-        "storage": check_storage(root, info["manifest"], approval_key or resolve_approval_key(repo_spec)),
+        "storage": check_storage(root, info["manifest"], approval_key or resolve_approval_key(repo_spec),
+                                 schema_invalid),
     }
 
 
-def check_storage(root: Path, manifest: Any, approval_key: str) -> dict[str, Any]:
+def check_storage(root: Path, manifest: Any, approval_key: str, schema_invalid: bool) -> dict[str, Any]:
     """The advisory `storage.storage_diagnostics` of ``approval_key``'s ``{cache_dir}`` and the manifest's effective
-    Stack Pack metadata and default ``dep_cache`` trees (``None`` when invalid): never feeds ``ok``, ``errors`` or
-    ``warnings``."""
-    effective: Optional[dict[str, Any]]
+    Stack Pack metadata and default ``dep_cache`` trees (``None`` when ``schema_invalid`` or invalid): never feeds
+    ``ok``, ``errors`` or ``warnings``."""
+    effective: Optional[dict[str, Any]] = None
     try:
-        effective = {**effective_stack_metadata(manifest), "pack_trees": effective_pack_dep_trees(manifest)}
+        if not schema_invalid:
+            effective = {**effective_stack_metadata(manifest), "pack_trees": effective_pack_dep_trees(manifest)}
     except ValueError:
         effective = None
     cache_dir = cache_root_path(get_root_hermes_home_path(), approval_key)

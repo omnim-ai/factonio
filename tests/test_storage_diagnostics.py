@@ -745,13 +745,17 @@ class TestHarnessCheckWarmCache(unittest.TestCase):
     def test_an_invalid_manifest_emits_no_new_code_and_null_facts(self) -> None:
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            _rewrite(repo, lambda m: (_rust(m), m.update(cache_env={"CARGO_TARGET_DIR": "/abs/path"})),
-                     {"Cargo.toml": ""})
-            res = check_harness(str(repo))
-            self.assertFalse(res["ok"])
-            storage = res["storage"]
-            self.assertEqual((storage["dep_cache_plan"], storage["cargo_target_dir"]), (None, None))
-            self.assertFalse(set(storage["advisories"]) & NEW_CODES, storage["advisories"])
+            invalid = ({"cache_env": {"CARGO_TARGET_DIR": "/abs/path"}}, {"unexpected_key": True})
+            for i, extra in enumerate(invalid):
+                _rewrite(repo, lambda m, extra=extra: (m.pop("unexpected_key", None), _rust(m), m.update(extra)),
+                         {"Cargo.toml": ""})
+                res = check_harness(str(repo))
+                code, out, _ = harness_cli()("harness", "check", str(repo), "--json")
+                for storage, valid in ((res["storage"], res["valid"]), (json.loads(out)["storage"], code == 0)):
+                    with self.subTest(case=i):
+                        self.assertFalse(valid)
+                        self.assertEqual((storage["dep_cache_plan"], storage["cargo_target_dir"]), (None, None))
+                        self.assertFalse(set(storage["advisories"]) & NEW_CODES, storage["advisories"])
 
     def test_init_dry_run_never_reports_a_warm_cache_code(self) -> None:
         with isolated_hermes_home() as home:
