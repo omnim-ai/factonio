@@ -126,6 +126,7 @@ _projection_repos = importlib.import_module(f"{_PKG_NAME}.projections.repos")
 _projection_insights = importlib.import_module(f"{_PKG_NAME}.projections.insights")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
+_projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
 _registries = importlib.import_module(f"{_PKG_NAME}.foundation.registries")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{_PKG_NAME}.repos.forge")
@@ -284,6 +285,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_repos": ("GET", "/v2/repos"),
     "v2_trail": ("GET", "/v2/trail"),
     "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
+    "v2_workstreams": ("GET", "/v2/workstreams"),
 }
 
 
@@ -1712,3 +1714,33 @@ def v2_insights(request: Request):
     except _projection_insights.UnknownRepoError:
         raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
     return _v2_public(_schemas.InsightsResponse, payload)
+
+
+@router.get("/v2/workstreams")
+def v2_workstreams(request: Request):
+    """Keyset page of workstream summaries (no cards, no rounds): ``scope=global|session`` (+ ``session_id``),
+    ``limit`` 1..200, ``before`` cursor, ``status`` (5-state) and ``repo`` (registered slug) filters."""
+    query = _v2_query(request, _projection_workstreams.LIST_PARAMS)
+    registry = _v2_registry()
+    try:
+        parsed = _projection_workstreams.parse_list_query(query, registry)
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    details = _v2_store(lambda: _projection_workstreams.load_workstreams(parsed.session_id))
+    page = _projection_workstreams.page_summaries([_projection_workstreams.summary_of(d) for d in details], parsed)
+    return _v2_public(_schemas.WorkstreamListResponse, page)
+
+
+@router.get("/v2/workstreams/{workstream}")
+def v2_workstream_detail(workstream: str, request: Request):
+    """One workstream's summary fields plus every unit's stage flow, checks, Merge Gate, rounds, panel, countersign
+    and `ActionV2` list, its arenas and design actions; ``404`` when it has no live card."""
+    _v2_query(request, ())
+    try:
+        _validators.validate_workstream_slug(workstream)
+    except ValueError as exc:
+        raise _v2_error(422, "invalid_request", str(exc)) from None
+    found = _v2_store(lambda: _projection_workstreams.load_workstreams(only=workstream))
+    if not found:
+        raise _v2_error(404, "not_found", "No live workstream with that name.")
+    return _v2_public(_schemas.WorkstreamDetailResponse, found[0])

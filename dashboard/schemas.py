@@ -16,6 +16,9 @@ __all__ = [
     "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile", "InsightsPhaseDuration",
     "InsightsResponse",
+    "FramingV2", "UnitSummaryV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
+    "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2",
+    "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -586,4 +589,290 @@ class InsightsResponse(BaseModel):
             raise ValueError("buckets must be non-empty and of one positive width")
         if any(b[0] != a[1] for a, b in zip(spans, spans[1:], strict=False)):
             raise ValueError("buckets must be contiguous, oldest first")
+        return self
+
+
+# --- /v2 workstreams ------------------------------------------------------------------------------------------
+
+WorkstreamStatusV2 = Literal["needs_you", "attention", "in_progress", "waiting", "done"]
+UnitStateV2 = Literal["queued", "running", "gate_wait", "attention", "needs_input", "human", "done", "countersigned",
+                      "merged"]
+StageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped"]
+ToneV2 = Literal["ok", "bad", "warn", "info", "muted"]
+_UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_gate")
+_STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
+
+
+def _non_negative(value: Optional[int], field: str) -> None:
+    if value is not None and value < 0:
+        raise ValueError(f"{field} must be a non-negative integer")
+
+
+class FramingV2(BaseModel):
+    model_config = _WIRE
+
+    define: Optional[str]
+    design: Optional[str]
+
+
+class UnitSummaryV2(BaseModel):
+    """A unit row of a workstream summary: ``spine`` is its 4 stage statuses, Build .. Merge Gate."""
+
+    model_config = _WIRE
+
+    key: str
+    title: str
+    state: UnitStateV2
+    spine: list[StageStatusV2]
+
+    @field_validator("spine")
+    @classmethod
+    def _four(cls, value: list[str]) -> list[str]:
+        if len(value) != len(_UNIT_STAGES):
+            raise ValueError("spine must hold exactly the 4 unit stages")
+        return value
+
+
+def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...]) -> None:
+    if _STATUS_TONE[status] != tone:
+        raise ValueError("tone must be the status tone")
+    for value in counts:
+        _non_negative(value, "counts and timestamps")
+
+
+class WorkstreamSummaryV2(BaseModel):
+    """`GET /v2/workstreams` item: a workstream summary (no cards, no rounds)."""
+
+    model_config = _WIRE
+
+    workstream: str
+    title: str
+    repo: Optional[str]
+    mode: Optional[str]
+    status: WorkstreamStatusV2
+    status_label: str
+    tone: ToneV2
+    framing: FramingV2
+    planned_units: Optional[int]
+    done_units: int
+    running_count: int
+    needs_you_count: int
+    latest_activity_ms: Optional[int]
+    created_ms: Optional[int]
+    version: str
+    units: list[UnitSummaryV2]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "WorkstreamSummaryV2":
+        _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
+                                                   self.needs_you_count, self.latest_activity_ms, self.created_ms))
+        _non_blank(self.title, "title")
+        return self
+
+
+class WorkstreamListResponse(BaseModel):
+    """`GET /v2/workstreams`: one keyset page, newest first by creation time."""
+
+    model_config = _WIRE
+
+    scope: Literal["global", "session"]
+    workstreams: list[WorkstreamSummaryV2]
+    next_cursor: Optional[str]
+    has_more: bool
+    total_count: int
+    counts: dict[str, int]
+
+    @model_validator(mode="after")
+    def _paged(self) -> "WorkstreamListResponse":
+        if sorted(self.counts) != sorted(_STATUS_TONE) or any(v < 0 for v in self.counts.values()):
+            raise ValueError("counts must hold one non-negative count per workstream status")
+        if self.has_more != (self.next_cursor is not None) or self.total_count < len(self.workstreams):
+            raise ValueError("next_cursor is set iff has_more, and total_count covers the page")
+        return self
+
+
+class StageV2(BaseModel):
+    model_config = _WIRE
+
+    stage: Literal["build", "mechanical_verification", "ai_verification", "merge_gate"]
+    label: str
+    status: StageStatusV2
+    started_ms: Optional[int]
+    ended_ms: Optional[int]
+
+
+class CheckV2(BaseModel):
+    model_config = _WIRE
+
+    group: str
+    name: str
+    state: StageStatusV2
+    url: Optional[str]
+    repro_command: Optional[str]
+
+
+class MergeGateCellV2(BaseModel):
+    model_config = _WIRE
+
+    key: str
+    label: str
+    state: ToneV2
+
+
+class MergeGateV2(BaseModel):
+    model_config = _WIRE
+
+    state: StageStatusV2
+    method: Optional[str]
+    head_sha: Optional[str]
+    cells: list[MergeGateCellV2]
+    snapshot_ms: Optional[int]
+    stale: bool
+
+
+class ChangeV2(BaseModel):
+    model_config = _WIRE
+
+    forge: Optional[str]
+    change_id: int | str
+    url: Optional[str]
+    head_sha: Optional[str]
+
+
+class CardV2(BaseModel):
+    """One card of a round: server-inferred ``vendor`` / ``model_short`` and integer timers (``anchor_epoch_ms``:
+    start of the open run of a running card; live seconds = ``active_seconds + (now - anchor) / 1000``)."""
+
+    model_config = _WIRE
+
+    id: str
+    phase: Optional[str]
+    title: str
+    status: str
+    verdict: Optional[str]
+    vendor: Optional[str]
+    model_short: Optional[str]
+    active_seconds: Optional[int]
+    anchor_epoch_ms: Optional[int]
+    panel_id: Optional[str]
+
+
+class RoundV2(BaseModel):
+    model_config = _WIRE
+
+    index: int
+    started_ms: Optional[int]
+    ended_ms: Optional[int]
+    duration_seconds: Optional[int]
+    verdicts: dict[str, str]
+    cards: list[CardV2]
+
+
+class PanelLaneV2(BaseModel):
+    model_config = _WIRE
+
+    card_id: str
+    phase: Optional[str]
+    status: str
+    verdict: Optional[str]
+    vendor: Optional[str]
+    model_short: Optional[str]
+
+
+class PanelV2(BaseModel):
+    model_config = _WIRE
+
+    id: str
+    consensus: str
+    has_disagreement: bool
+    dissent_lead: Optional[str]
+    lanes: list[PanelLaneV2]
+
+
+class CountersignV2(BaseModel):
+    model_config = _WIRE
+
+    id: str
+    panel_id: Optional[str]
+
+
+class UnitDetailV2(BaseModel):
+    """One delivery unit of `GET /v2/workstreams/{workstream}` (unclipped: every round and card). Timers are
+    integer seconds; ``live_anchors_ms`` holds the open-run start of every running card (parallel lanes each count),
+    so live active seconds = ``active_seconds + sum((now - a) / 1000)``; ``anchor_epoch_ms`` is the earliest."""
+
+    model_config = _WIRE
+
+    key: str
+    title: str
+    state: UnitStateV2
+    spine: list[StageStatusV2]
+    badge: str
+    tone: Optional[ToneV2]
+    change: Optional[ChangeV2]
+    stage_flow: list[StageV2]
+    checks: list[CheckV2]
+    merge_gate: Optional[MergeGateV2]
+    rounds: list[RoundV2]
+    panel: Optional[PanelV2]
+    countersign: Optional[CountersignV2]
+    actions: list[ActionV2]
+    active_seconds: int
+    wall_seconds: int
+    anchor_epoch_ms: Optional[int]
+    live_anchors_ms: list[int]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "UnitDetailV2":
+        if [s.stage for s in self.stage_flow] != list(_UNIT_STAGES) or [s.status for s in self.stage_flow] != \
+                self.spine:
+            raise ValueError("stage_flow must be the 4 unit stages in order and spine their statuses")
+        _non_negative(self.active_seconds, "active_seconds")
+        _non_negative(self.wall_seconds, "wall_seconds")
+        if self.live_anchors_ms != sorted(self.live_anchors_ms) or \
+                self.anchor_epoch_ms != (self.live_anchors_ms[0] if self.live_anchors_ms else None):
+            raise ValueError("live_anchors_ms must ascend and anchor_epoch_ms be its first entry (else null)")
+        return self
+
+
+class ArenaV2(BaseModel):
+    model_config = _WIRE
+
+    arena_id: str
+    title: Optional[str]
+    status: str
+    target: str
+    created_ms: Optional[int]
+    candidate_count: int
+
+
+class WorkstreamDetailResponse(BaseModel):
+    """`GET /v2/workstreams/{workstream}`: the list summary fields plus unit detail, arenas and design actions."""
+
+    model_config = _WIRE
+
+    workstream: str
+    title: str
+    repo: Optional[str]
+    mode: Optional[str]
+    status: WorkstreamStatusV2
+    status_label: str
+    tone: ToneV2
+    framing: FramingV2
+    planned_units: Optional[int]
+    done_units: int
+    running_count: int
+    needs_you_count: int
+    latest_activity_ms: Optional[int]
+    created_ms: Optional[int]
+    version: str
+    units: list[UnitDetailV2]
+    arenas: list[ArenaV2]
+    actions: list[ActionV2]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "WorkstreamDetailResponse":
+        _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
+                                                   self.needs_you_count, self.latest_activity_ms, self.created_ms))
+        _non_blank(self.title, "title")
         return self

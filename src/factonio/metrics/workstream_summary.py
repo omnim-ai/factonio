@@ -287,17 +287,28 @@ def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: It
 
 
 def _is_superseded_in_unit(card: Card, unit_cards: Iterable[Card]) -> bool:
-    """A strictly newer build or same-phase card of ``card``'s unit exists (panel peers never count)."""
+    """A Build of a later round than ``card`` (its linked Build, else the newest Build created no later than it, so a
+    same-second Build never supersedes whatever the id order) or a strictly newer same-phase card of ``card``'s
+    unit exists (panel peers never count)."""
+    cards = list(unit_cards)
     panel_id = card.get("panel_id")
     mine = chrono_key(card)
-    phases = ("build", norm_phase(card))
-    return any(
-        other.get("id") != card.get("id")
-        and norm_phase(other) in phases
-        and chrono_key(other) > mine
-        and not (panel_id and other.get("panel_id") == panel_id)
-        for other in unit_cards
-    )
+    phase = norm_phase(card)
+    builds = sorted((c for c in cards if norm_phase(c) == "build"), key=chrono_key)
+    round_of = {str(b.get("id")): i for i, b in enumerate(builds)}
+    linked = [round_of[str(p)] for p in card.get("parents") or () if str(p) in round_of]
+    my_round = round_of[str(card.get("id"))] if phase == "build" and str(card.get("id")) in round_of else \
+        max(linked) if linked else \
+        max((j for j, b in enumerate(builds) if _num(b.get("created_at")) <= _num(card.get("created_at"))), default=-1)
+
+    def supersedes(other: Card) -> bool:
+        if other.get("id") == card.get("id") or (panel_id and other.get("panel_id") == panel_id):
+            return False
+        if norm_phase(other) == "build" and phase != "build":
+            return round_of.get(str(other.get("id")), -1) > my_round
+        return norm_phase(other) == phase and chrono_key(other) > mine
+
+    return any(supersedes(other) for other in cards)
 
 
 def is_superseded_verdict(card: Card, unit_cards: Iterable[Card]) -> bool:
@@ -422,7 +433,7 @@ class _Scope:
 
 # --- Verification panels (desktop `computeWorkstreamPanels`) --------------------------------------------------
 
-_PANEL_SEVERITY = {"reject": 3, "inconclusive": 2, "pending": 1, "pass": 0}
+PANEL_SEVERITY = {"reject": 3, "inconclusive": 2, "pending": 1, "pass": 0}
 _SPAWN_LANE_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id",
                     "verify_blackbox_task_id", "task_id")
 
@@ -504,7 +515,7 @@ def _expected_lanes(spawn_rows: Sequence[Mapping[str, Any]], row: Optional[Mappi
 
 def _combined_consensus(live: str, recorded: Optional[str], stale: bool) -> str:
     consensus = "pending" if live == "pass" and (not recorded or stale) else live
-    return recorded if recorded and _PANEL_SEVERITY[recorded] > _PANEL_SEVERITY[consensus] else consensus
+    return recorded if recorded and PANEL_SEVERITY[recorded] > PANEL_SEVERITY[consensus] else consensus
 
 
 def _dissent_lead(buckets: Mapping[str, list[Card]]) -> Optional[str]:
@@ -530,7 +541,7 @@ def _build_panel(panel_id: str, lanes: list[Card], consensus_rows: Sequence[Mapp
     live = _live_consensus(buckets, incomplete, len(lanes), len(vendors))
     row = _panel_row(consensus_rows, panel_id)
     result = row.get("result") if row is not None else None
-    recorded = result if _is_str_in(result, _PANEL_SEVERITY) and result != "pending" else None
+    recorded = result if _is_str_in(result, PANEL_SEVERITY) and result != "pending" else None
     expected, count, recorded_ids = _expected_lanes(
         [d for d in spawn_rows if str(d["evidence"].get("panel_id") or "") == panel_id], row)
     live_ids = {str(lane.get("id")) for lane in lanes}
@@ -689,8 +700,9 @@ def _gate_status(gate: Mapping[str, Any], live: bool) -> str:
 
 
 def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]:
-    """``{status, blocked, live}`` of the Unit's Mechanical Verification, else ``None`` (no receipt, or its newest
-    Build started after the receipt: a Retry whose checks have not run yet)."""
+    """``{status, blocked, live, receipt}`` of the Unit's Mechanical Verification (``receipt``: the one repo-scoped
+    receipt it was decided from), else ``None`` (no receipt, or its newest Build started after the receipt: a Retry
+    whose checks have not run yet)."""
     gate = next((g for g in _list(gates) if isinstance(g, Mapping) and _gate_matches(g, unit)), None)
     if gate is None:
         return None
@@ -700,7 +712,7 @@ def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]
         return None
     live = gate.get("live") is True and gate.get("status") == "running"
     status = _gate_status(gate, live)
-    return {"status": status, "blocked": status in ("fail", "pending"), "live": live}
+    return {"status": status, "blocked": status in ("fail", "pending"), "live": live, "receipt": gate}
 
 
 # --- Live Merge Gate hold (desktop `ci.ts` `resolveUnitMergeGate` + `workstreams.ts` `gateStatus`) ------------
@@ -905,8 +917,9 @@ def _card_heads(card: Card) -> set[str]:
     return heads
 
 
-def _unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | str]]:
-    """``(repo, change_id)`` of a PR unit (its number) or a local unit (its branch, repo from a local target)."""
+def unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | str]]:
+    """``(repo, change_id)`` of a PR unit (its number) or a local unit (its branch, repo from a local target): the
+    Change an owner countersign of the unit pins and revokes (`POST /countersign`)."""
     kind = key.partition(":")[0]
     if kind == "pr":
         number, repo = _unit_pr(key, cards)
@@ -945,7 +958,7 @@ def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[st
                       ) -> Optional[tuple[Mapping[str, Any], list[Card]]]:
     """The newest countersign covering the unit's current failing set (`countersign_covers`) and the cards it
     covers. A covered card's full head must equal the countersign's (two distinct heads never match)."""
-    change, failing = _unit_change(key, cards), _failing_set(cards, panels)
+    change, failing = unit_change(key, cards), _failing_set(cards, panels)
     if change is None or failing is None:
         return None
     card_ids, panel, covered = failing
@@ -966,7 +979,7 @@ def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[st
 def countersign_target(key: str, cards: Sequence[Card], panels: Panels) -> Optional[dict[str, Any]]:
     """``{repo, change_id, head_sha, verify_card_ids, panel_id}`` an owner countersign of the unit's settled failing
     round must pin (`POST /countersign`), else ``None`` (no Change, no settled failing set, or not one full head)."""
-    change, failing = _unit_change(key, cards), _failing_set(cards, panels)
+    change, failing = unit_change(key, cards), _failing_set(cards, panels)
     if change is None or failing is None:
         return None
     card_ids, panel, covered = failing
@@ -1073,7 +1086,9 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
     panel_ids = _active_panel_ids(verify)
     gates = canonical_or_legacy(meta, "mechanical_verifications", "deterministic_gates")
     branch = key[len("local:"):] if kind == "local" else None
-    checks = unit_checks({"kind": kind, "number": number, "repo": repo, "branch": branch, "cards": cards}, gates)
+    # A local unit's receipt is scoped to its local target's repository, like a PR unit's to its PR's.
+    scoped = str((unit_change(key, cards) or ("",))[0]) if kind == "local" else repo
+    checks = unit_checks({"kind": kind, "number": number, "repo": scoped, "branch": branch, "cards": cards}, gates)
     countersign = next((scope.covered[i] for i in (str(c.get("id")) for c in cards) if i in scope.covered), None)
     facts = {
         "human": kind == "local" and not merged and any(
@@ -1724,5 +1739,5 @@ __all__ = [
     "card_unit_key", "chrono_key", "clip_line", "completion_durations", "compute_panels", "countersigned_card_ids", "design_awaiting", "empty_session",
     "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
     "positive_int", "public_governing_row", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
-    "unit_checks",
+    "unit_checks", "unit_change", "PANEL_SEVERITY",
 ]

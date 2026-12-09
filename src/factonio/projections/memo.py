@@ -31,6 +31,17 @@ def get_or_compute(key: Hashable, version: Hashable, fn: Callable[[], _T]) -> _T
     return value
 
 
+def peek(key: Hashable, version: Hashable) -> tuple[bool, Any]:
+    """``(True, value)`` when ``key`` is memoized at exactly ``version`` (marked most recently used), else
+    ``(False, None)``; lets a caller batch-compute only its misses before `get_or_compute` stores them."""
+    with _LOCK:
+        hit = _ENTRIES.get(key)
+        if hit is None or hit[0] != version:
+            return False, None
+        _ENTRIES.move_to_end(key)
+        return True, hit[1]
+
+
 def clear() -> None:
     with _LOCK:
         _ENTRIES.clear()

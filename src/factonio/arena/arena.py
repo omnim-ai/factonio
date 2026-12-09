@@ -1401,17 +1401,21 @@ _JUDGE_STAMP_LIKE = "%(role=`judge`%"
 
 
 def _read_arena_tasks(
-    db_path: Path, ids: list[str], arena_ids: list[str]
+    db_path: Path, ids: list[str], arena_ids: list[str], borrowed: Optional[sqlite3.Connection] = None
 ) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], Optional[str]]:
     """One ``mode=ro`` query for every candidate id and judge stamp across ``arena_ids`` (never writes).
 
-    Error strings carry no filesystem path, so they are safe for Dashboard payloads.
+    Error strings carry no filesystem path, so they are safe for Dashboard payloads. A ``borrowed`` connection is
+    queried instead of opening `kanban.db` (never closed; its ``sqlite3.Error`` propagates).
     """
     clauses = ["(status != 'archived' AND body LIKE ?)"]
     params: list[Any] = [_JUDGE_STAMP_LIKE]
     if ids:
         clauses.append(f"id IN ({','.join('?' for _ in ids)})")
         params.extend(ids)
+    sql = f"SELECT {_SUMMARY_COLS}, body FROM tasks WHERE {' OR '.join(clauses)} ORDER BY created_at, rowid"
+    if borrowed is not None:
+        return (*_partition_arena_rows(borrowed.execute(sql, params).fetchall(), ids, arena_ids), None)
     try:
         conn = open_kanban_ro(db_path)
     except sqlite3.Error:
@@ -1419,10 +1423,7 @@ def _read_arena_tasks(
     if conn is None:
         return {}, {}, "kanban.db not found"
     try:
-        rows = conn.execute(
-            f"SELECT {_SUMMARY_COLS}, body FROM tasks WHERE {' OR '.join(clauses)} ORDER BY created_at, rowid",
-            params,
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return {}, {}, "kanban.db unreadable"
     finally:
@@ -1532,13 +1533,15 @@ def _candidate_task_ids(manifests: Iterable[dict[str, Any]]) -> list[str]:
 
 
 def list_arena_summaries(
-    *, workstreams: Iterable[str], db_path: Optional[Path] = None, board: Optional[str] = None
+    *, workstreams: Iterable[str], db_path: Optional[Path] = None, board: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> list[dict[str, Any]]:
     """Dashboard-safe summaries of every arena of ``workstreams``, newest first.
 
     Strictly read-only: never creates directories, `kanban.db`, or manifests, and reads `kanban.db`
-    with a single ``mode=ro`` query. Corrupt or unreadable manifests are skipped. Summaries never
-    carry filesystem paths, holdout counts, or any string that references holdout.
+    with a single ``mode=ro`` query (over a borrowed ``conn`` when given: never closed, its ``sqlite3.Error``
+    propagates). Corrupt or unreadable manifests are skipped. Summaries never carry filesystem paths, holdout
+    counts, or any string that references holdout.
     """
     found = _discover_public_manifests(workstreams)
     if not found:
@@ -1546,7 +1549,7 @@ def list_arena_summaries(
     arena_ids = [m["arena_id"] for m in found]
     ids = _candidate_task_ids(found)
     kanban = Path(db_path) if db_path is not None else resolve_kanban_db_path(board)
-    tasks, judges, db_error = _read_arena_tasks(kanban, ids, arena_ids)
+    tasks, judges, db_error = _read_arena_tasks(kanban, ids, arena_ids, conn)
 
     summaries: list[dict[str, Any]] = []
     for manifest in found:

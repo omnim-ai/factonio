@@ -154,6 +154,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   kind in `evidence.decision_kind`; `trail/audit.py` treats a matching `note` / `correction` row as non-enacting.
 - `insights.py` (`GET /v2/insights`) dates loaded cards into facts with the `metrics.kpi` rules, buckets them per UTC
   day and folds every KPI tile from that one bucket list; its loader reads the stores once per watermark (memoized).
+- `workstreams.py` (`GET /v2/workstreams`, `GET /v2/workstreams/{workstream}`) folds the `metrics.workstream_summary`
+  unit facts into the 5-state status, titles, vendors, integer timers and unit `actions[]`; the list summary is a slice
+  of the memoized detail (keyed by each Workstream's watermark version), so list and detail always agree.
 - `/v2` routes in `dashboard/plugin_api.py` parse the raw query (errors are `{"detail": {"code", "message"}}`, never
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`: pure Repository > global > default inheritance with an explicit
