@@ -131,6 +131,8 @@ def _declares(keys: tuple[str, ...], needle: str) -> Callable[[Mapping[str, Any]
 
 
 _JVM_BUILD = ("pom_xml", "gradle_build", "gradle_catalog")
+# golangci-lint config files, in the order `harness/detect` reads the first one for the capability probes.
+GOLANGCI_CONFIGS: tuple[str, ...] = (".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json")
 _MAVEN = "mvn -B"
 
 
@@ -191,8 +193,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    _has_key("pyproject", "tool", "ruff")),
     CapabilitySpec("linters", "oxlint", "js_ts", "oxlint", "npx --no-install oxlint", (".oxlintrc.json",), ("oxlint",),
                    installs=_node_installs("oxlint", "oxlint")),
-    CapabilitySpec("linters", "golangci-lint", "go", "golangci-lint", "golangci-lint run",
-                   (".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json")),
+    CapabilitySpec("linters", "golangci-lint", "go", "golangci-lint", "golangci-lint run", GOLANGCI_CONFIGS),
     CapabilitySpec("linters", "clippy-sarif", "rust", "clippy-sarif"),
     CapabilitySpec("typecheckers", "tsrs", "js_ts", "tsrs", "npx --no-install tsrs --noEmit", deps=("tsrs",),
                    installs=_node_installs("tsrs", "tsrs")),
@@ -211,7 +212,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("architecture_linters", "cargo-deny", "rust", "cargo-deny", "cargo deny check",
                    ("deny.toml", ".deny.toml", ".cargo/deny.toml")),
     CapabilitySpec("code_health_tools", "gocyclo", "go", "golangci-lint", probe=_has_text("golangci", "gocyclo")),
-    # Optional-hook stacks: same 7 categories; every hook scaffolded from them stays optional.
+    # Optional-hook stacks: same categories; every hook scaffolded from them stays optional.
     CapabilitySpec("code_health_tools", "spotbugs", "jvm", "mvn", f"{_MAVEN} spotbugs:check",
                    ("spotbugs-exclude.xml",), probe=_declares(_JVM_BUILD, "spotbugs"), gradle_task="spotbugsMain"),
     CapabilitySpec("code_health_tools", "checkstyle", "jvm", "mvn", f"{_MAVEN} checkstyle:check",
@@ -1613,7 +1614,6 @@ def _starter_report(parser: str, path: str, kind: str) -> Optional[dict[str, str
     report = {"parser": parser, "path": path}
     validate_report_config(report, hook_kind=kind)
     return report
-
 
 
 def _caps(profile: Mapping[str, Any], category: str, name: str) -> dict[str, Any]:

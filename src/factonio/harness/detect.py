@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from .profiles import (
     CI_VERIFY_RE,
+    GOLANGCI_CONFIGS,
     LOCAL_INSTALL_PATHS,
     STACK_DOC_NAMES,
     detect_capabilities,
@@ -606,9 +607,6 @@ def optional_stack_capability_manifests(root: Path, file_set: set[str]) -> dict[
         "composer_json": load_json(root / "composer.json"),
         "mix_exs": _texts(root, named("mix.exs")),
     }
-
-
-GOLANGCI_CONFIGS: tuple[str, ...] = (".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json")
 
 
 def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, Any]) -> dict[str, Any]:
