@@ -30,7 +30,6 @@ from factonio.trail import render as tr
 from tests.test_harness_schema_v4_core import V2_RETIRED, TestSchemaV4 as TestSchemaV4
 CRAP = {"crap_check.py": "C"}
 
-
 FV_CFG: dict[str, Any] = {
     "schema_version": 1, "spec_path": ".factonio/formal/m.qnt", "module": "m", "invariants": ["inv"],
     "stutter_action": "stutter", "state_vars": ["n", "s"], "set_vars": ["s"],
@@ -884,19 +883,20 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
     def test_go_hooks(self) -> None:
         def prof(*ready: str) -> dict[str, Any]:
             entries = [{"name": n, "configured": True, "installed": True} for n in ready]
-            return {"capabilities": {"typecheckers": entries, "architecture_linters": entries,
-                                     "property_frameworks": entries}}
+            return {"capabilities": {c: entries for c in ("typecheckers", "architecture_linters", "property_frameworks",
+                                                          "linters", "test_runners")}}
+        names = ["go-vet", "lint-go", "architecture-go", "tests-go", "code-health-go", "property-tests-go"]
         cases = [
-            ((), "go test ./...", [False, False, False]),
-            (("go-fuzz",), "go test -run '^Fuzz' ./...", [False, False, True]),
-            (("rapid",), "go test ./...", [False, False, True]),
-            (("go-vet", "depguard"), "go test ./...", [True, True, False]),
+            ((), "go test ./...", [False] * 6),
+            (("go-fuzz",), "go test -run '^Fuzz' ./...", [False] * 5 + [True]),
+            (("rapid",), "go test ./...", [False] * 5 + [True]),
+            (("go-vet", "depguard"), "go test ./...", [True] + [False] * 5),
         ]
         for ready, prop_cmd, notes in cases:
             with self.subTest(ready=ready):
-                hooks = hp._go_hooks(prof(*ready))
-                self.assertEqual([h["name"] for h in hooks], ["go-vet", "architecture-go", "property-tests-go"])
-                self.assertEqual(hooks[2]["command"], prop_cmd)
+                hooks, _ = hp._go_hooks(prof(*ready), _STARTER_TEXTS)
+                self.assertEqual([h["name"] for h in hooks], names)
+                self.assertEqual(hooks[-1]["command"], prop_cmd)
                 self.assertEqual([h["description"].endswith("on this repository.") for h in hooks], notes)
 
     def test_scaffold_generic_and_all(self) -> None:
@@ -910,18 +910,19 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         profile = {"stack_profiles": ["python", "js_ts", "go", "rust"]}
         hooks2, planned2 = hp.scaffold_hooks_for_profile(profile, files=[hp.ARCHITECTURE_TEST],
                                                          starter_texts=_STARTER_TEXTS)
-        self.assertEqual(planned2, {f".factonio/{n}": f"<{n}>" for n in hp.JS_STARTERS + hp.RUST_STARTERS})
+        self.assertEqual(planned2, {f".factonio/{n}": f"<{n}>" for n in {*hp.JS_STARTERS, *hp.GO_STARTERS,
+                                                                           *hp.RUST_STARTERS}})
         self.assertEqual([h["name"] for h in hooks2], [
             "architecture", "property-tests", "lint-python", "typecheck-python", "tests-python", "code-health-python",
             "lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js", "property-tests-js", "go-vet",
-            "architecture-go", "property-tests-go", "lint-rust", "tests-rust", "deps-rust", "code-health-rust",
-            "architecture-rust", "property-tests-rust", "mutation"])
+            "lint-go", "architecture-go", "tests-go", "code-health-go", "property-tests-go", "lint-rust", "tests-rust",
+            "deps-rust", "code-health-rust", "architecture-rust", "property-tests-rust", "mutation"])
         self.assertEqual(hooks2[-1]["command"], "mutmut run")
 
     def test_scaffold_single_stacks(self) -> None:
         cases = [
             (["js_ts"], ["lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js", "property-tests-js"]),
-            (["go"], ["go-vet", "architecture-go", "property-tests-go"]),
+            (["go"], ["go-vet", "lint-go", "architecture-go", "tests-go", "code-health-go", "property-tests-go"]),
             (["rust"], ["lint-rust", "tests-rust", "deps-rust", "code-health-rust", "architecture-rust",
                         "property-tests-rust"]),
             (["generic"], ["architecture", "property-tests"]),

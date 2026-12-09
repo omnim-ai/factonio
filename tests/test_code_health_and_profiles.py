@@ -88,6 +88,8 @@ GO_FILES = {
     ".golangci.yml": "linters:\n  enable:\n    - depguard\n", "main.go": "package main\n\nfunc main() {}\n",
     "main_test.go": "package main\n\nimport \"testing\"\n\nfunc FuzzParse(f *testing.F) {}\n",
 }
+# Go starters planned when the repository's golangci config already enables depguard (`GO_FILES`, `NATIVE_REPOS`).
+GO_ADOPTED_STARTERS = [".factonio/crap_check.py", ".factonio/golangci-complexity.yml"]
 # `harness init`'s schema-v4 `toolkit` for the fixtures below (`generic`: no Top-4 stack, no `toolkit` key).
 INIT_TOOLKITS: dict[str, Any] = {
     "js_ts": {"adopted": ["dependency-cruiser", "fast-check", "tsc"],
@@ -340,7 +342,8 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         no_doctor = mock.patch.object(harness, "_run_doctor", return_value={"ok": True, "ran": 0, "results": []})
 
         cases = {"js_ts": (JS_FILES, {*JS_HOOKS, "mutation"}),
-                 "go": (GO_FILES, {"go-vet", "architecture-go", "property-tests-go", "code-health", "mutation"}),
+                 "go": (GO_FILES, {"go-vet", "lint-go", "architecture-go", "tests-go", "code-health-go",
+                                    "property-tests-go", "mutation"}),
                  "rust": (RUST_FILES, {"lint-rust", "tests-rust", "deps-rust", "code-health-rust", "architecture-rust",
                                        "property-tests-rust", "mutation"}),
                  "generic": ({"README.md": "# r\n"}, {"architecture", "property-tests", "code-health", "mutation"})}
@@ -353,10 +356,11 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 hooks = _hooks(res)
                 self.assertEqual(set(hooks), names, stack)
                 self.assertTrue(all(h["optional"] for h in hooks.values()), stack)
-                starters = {"js_ts": JS_ADOPTED_DEPCRUISE_STARTERS, "rust": RUST_STARTERS}.get(stack, ())
-                self.assertEqual(res["scaffolded_files"], [f".factonio/{n}" for n in starters])
-                for name in starters:  # byte-identical to the shipped template
-                    self.assertEqual((repo / ".factonio" / name).read_bytes(), (TEMPLATES / name).read_bytes())
+                starters = {"js_ts": [f".factonio/{n}" for n in JS_ADOPTED_DEPCRUISE_STARTERS],
+                            "go": GO_ADOPTED_STARTERS, "rust": RUST_STARTER_PATHS}.get(stack, [])
+                self.assertEqual(res["scaffolded_files"], starters)
+                for rel in starters:  # byte-identical to the shipped template
+                    self.assertEqual((repo / rel).read_bytes(), (TEMPLATES / rel.removeprefix(".factonio/")).read_bytes())
                 written = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
                 self.assertEqual((res["manifest"].get("toolkit"), written.get("toolkit")),
                                  ({stack: INIT_TOOLKITS[stack]} if stack in INIT_TOOLKITS else None,) * 2)
@@ -426,6 +430,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         from factonio.harness import bootstrap_verify_harness, prove
         from factonio.harness import profiles as hp
 
+        hp_templates = prove.STARTER_TEMPLATE_DIR
         with isolated_hermes_home() as home:
             tdir = home / "templates"
             tdir.mkdir()
@@ -453,10 +458,14 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "starter template link.yml must be a regular"):
                         bootstrap_verify_harness(str(repo))
                     self.assertFalse((repo / ".factonio").exists())
-                    with mock.patch.object(prove, "scaffold_hooks_for_profile",
-                                           wraps=prove.scaffold_hooks_for_profile) as core:
+                    go_texts = {n: (hp_templates / n).read_text(encoding="utf-8") for n in hp.GO_STARTERS}
+                    for name, text in go_texts.items():
+                        (tdir / name).write_text(text, encoding="utf-8")
+                    with mock.patch.dict(hp.STACK_STARTERS, {"go": ("ok.yml", *hp.GO_STARTERS)}), \
+                            mock.patch.object(prove, "scaffold_hooks_for_profile",
+                                              wraps=prove.scaffold_hooks_for_profile) as core:
                         bootstrap_verify_harness(str(_new_repo(home, GO_FILES, name="go")), dry_run=True)
-                    self.assertEqual(core.call_args.kwargs["starter_texts"], {"ok.yml": "ok: 1\n"})
+                    self.assertEqual(core.call_args.kwargs["starter_texts"], {"ok.yml": "ok: 1\n", **go_texts})
 
     def test_init_toolkit_metadata_is_shown_on_dry_run_and_passes_check(self):
         from factonio.harness import bootstrap_verify_harness, check_harness
@@ -703,7 +712,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         with isolated_hermes_home() as home, _which(True):
             plain = bootstrap_verify_harness(str(_new_repo(home, GO_FILES, name="plain")), dry_run=True)
             res = bootstrap_verify_harness(str(_new_repo(home, {**GO_FILES, **strays}, name="strays")), dry_run=True)
-        self.assertEqual(res["scaffolded_files"], [])
+        self.assertEqual(res["scaffolded_files"], GO_ADOPTED_STARTERS)
         self.assertEqual((res["manifest"]["stack"], res["profile"]["secondary_stacks"]),
                          (["go"], ["cpp", "python", "node"]))
         self.assertEqual(res["profile"]["stack_profiles"], ["go"])
@@ -724,7 +733,8 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             js_files = {**JS_FILES, "node_modules/fast-check/package.json": "{}"}
             js = _hooks(bootstrap_verify_harness(str(_new_repo(home, js_files, name="js")), dry_run=True))
             rust = _hooks(bootstrap_verify_harness(str(_new_repo(home, RUST_FILES, name="rs")), dry_run=True))
-        native = [go["go-vet"], go["architecture-go"], go["property-tests-go"], js["architecture-js"],
+        native = [go["go-vet"], go["lint-go"], go["architecture-go"], go["tests-go"], go["code-health-go"],
+                  go["property-tests-go"], js["architecture-js"],
                   js["property-tests-js"], rust["architecture-rust"], rust["property-tests-rust"]]
         self.assertTrue(all(h["optional"] for h in native))
         for hook in native:
@@ -732,7 +742,149 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         self.assertEqual(go["property-tests-go"]["command"], "go test -run '^Fuzz' ./...")
         self.assertEqual(js["architecture-js"]["command"],
                          "npx --no-install depcruise --config .dependency-cruiser.js src")
-        self.assertTrue(go["code-health"]["optional"])
+        self.assertNotIn("code-health", go)
+
+
+GO_STARTER_TEMPLATES = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
+STARTER_TEXTS = {n: f"# {n}\n" for n in ("crap_check.py", "golangci.yml", "golangci-complexity.yml")}
+
+
+class TestGoStarterPack(unittest.TestCase):
+    """WS-3 Go starters: flat `.factonio/` configs written only when the repository has not adopted the tool."""
+
+    def test_go_starters_follow_the_adopted_golangci_config(self):
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        main = {**GO_MOD, "main.go": "package main\n\nfunc main() {}\n"}
+        own = ".factonio/golangci.yml"
+        cases = {"fresh": (main, own, own, [own]),
+                 "golangci-no-depguard": ({**main, ".golangci.yml": "linters:\n  enable:\n    - govet\n"}, None, own,
+                                          [own]),
+                 "golangci-with-depguard": ({**main, ".golangci.yml": "linters:\n  enable:\n    - depguard\n"}, None,
+                                            None, [])}
+        with isolated_hermes_home() as home, _which(False):
+            for name, (files, lint_cfg, arch_cfg, extra) in cases.items():
+                with self.subTest(case=name):
+                    repo = _new_repo(home, files, name=name)
+                    before = _tree(repo)
+                    planned = sorted(GO_ADOPTED_STARTERS + extra)
+                    dry = bootstrap_verify_harness(str(repo), dry_run=True)
+                    self.assertEqual((dry["scaffolded_files"], os.path.lexists(repo / ".factonio")), (planned, False))
+                    res = bootstrap_verify_harness(str(repo))
+                    self.assertTrue(res["written"], res.get("error"))
+                    self.assertEqual(res["scaffolded_files"], planned)
+                    for rel in planned:
+                        self.assertEqual((repo / rel).read_bytes(),
+                                         (GO_STARTER_TEMPLATES / rel.removeprefix(".factonio/")).read_bytes(), rel)
+                    self.assertEqual({r: v for r, v in _tree(repo).items() if not r.startswith(".factonio")}, before)
+                    hooks = _hooks(res)
+                    for hook, cfg in (("lint-go", lint_cfg), ("architecture-go", arch_cfg)):
+                        self.assertEqual(f"--config {cfg} " in hooks[hook]["command"], cfg is not None, hook)
+                        self.assertEqual("--config" in hooks[hook]["command"], cfg is not None, hook)
+                    self.assertIn("--config .factonio/golangci-complexity.yml", hooks["code-health-go"]["command"])
+                    _commit_all(repo, "harness")
+                    self.assertEqual(check_harness(str(repo))["errors"], [])
+
+    def test_go_starters_refuse_clobber_and_symlinks(self):
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home, _which(False):
+            repo = _new_repo(home, {**GO_MOD, "main.go": "package main\n"})
+            (repo / ".factonio").mkdir()
+            (repo / ".factonio" / "golangci.yml").write_text("mine\n", encoding="utf-8")
+            res = bootstrap_verify_harness(str(repo))
+            mine = str(repo.resolve() / ".factonio" / "golangci.yml")
+            self.assertEqual((res["ok"], res["written"], res["existing"]), (False, False, [mine]))
+            self.assertEqual(res["error"], f"Harness already exists ({mine}); pass force=True (--force) to overwrite.")
+            self.assertEqual(sorted(p.name for p in (repo / ".factonio").iterdir()), ["golangci.yml"])
+            self.assertEqual((repo / ".factonio" / "golangci.yml").read_text(encoding="utf-8"), "mine\n")
+            (repo / ".factonio" / "golangci.yml").unlink()
+            (home / "target.yml").write_text("target\n", encoding="utf-8")
+            os.symlink(home / "target.yml", repo / ".factonio" / "golangci-complexity.yml")
+            with self.assertRaisesRegex(ValueError, "^Refusing to initialize harness: golangci-complexity.yml must be "
+                                                    "a regular file, not a symlink or directory.$"):
+                bootstrap_verify_harness(str(repo), force=True)
+            self.assertEqual((home / "target.yml").read_text(encoding="utf-8"), "target\n")
+            self.assertEqual(sorted(p.name for p in (repo / ".factonio").iterdir()), ["golangci-complexity.yml"])
+            other = _new_repo(home, {**GO_MOD, "main.go": "package main\n"}, name="linked")
+            (home / "elsewhere").mkdir()
+            os.symlink(home / "elsewhere", other / ".factonio")
+            with self.assertRaisesRegex(ValueError, "must be a real directory"):
+                bootstrap_verify_harness(str(other), force=True)
+            self.assertEqual(list((home / "elsewhere").iterdir()), [])
+
+    def test_go_starter_hook_commands_reports_and_planned_files(self) -> None:
+        from factonio.harness import profiles as hp
+
+        out = "mkdir -p build/factonio && golangci-lint run "
+        base = '--new-from-rev="${FACTONIO_BASE_REF:-HEAD}" --output.sarif.path=build/factonio/'
+        starter = ".factonio/golangci.yml"
+        always = {".factonio/golangci-complexity.yml", ".factonio/crap_check.py"}
+        cases = {(): (f"--config {starter} ", f"--config {starter} ", always | {starter}),
+                 ("golangci-lint",): ("", f"--config {starter} ", always | {starter}),
+                 ("depguard",): (f"--config {starter} ", "", always | {starter}),
+                 ("golangci-lint", "depguard"): ("", "", always)}
+        for configured, (lint_cfg, arch_cfg, files) in cases.items():
+            with self.subTest(configured=configured):
+                hooks, planned = hp._go_hooks(
+                    {"capabilities": {"linters": [{"name": "golangci-lint", "configured": "golangci-lint" in configured}],
+                                      "architecture_linters": [{"name": "depguard",
+                                                                "configured": "depguard" in configured}]}},
+                    STARTER_TEXTS)
+                by = {h["name"]: h for h in hooks}
+                self.assertEqual(planned, {p: STARTER_TEXTS[p.removeprefix(".factonio/")] for p in files})
+                self.assertEqual(by["lint-go"]["command"], f"{out}{lint_cfg}{base}golangci.sarif ./...")
+                self.assertEqual(by["architecture-go"]["command"],
+                                 f"{out}{arch_cfg}--enable-only depguard {base}depguard.sarif ./...")
+        self.assertEqual(by["tests-go"]["command"],
+                         "mkdir -p build/factonio && gotestsum --junitfile build/factonio/junit.xml -- "
+                         "-coverprofile=build/factonio/coverage.out ./... && gcov2lcov -infile=build/factonio/coverage.out "
+                         "-outfile=build/factonio/lcov.info")
+        self.assertEqual(by["code-health-go"]["command"],
+                         f"{out}--config .factonio/golangci-complexity.yml --issues-exit-code=0 "
+                         "--output.sarif.path=build/factonio/complexity-go.sarif ./... && python3 .factonio/crap_check.py "
+                         "--complexity build/factonio/complexity-go.sarif --lcov build/factonio/lcov.info "
+                         "--out build/factonio/code-health-go.json")
+        reports = {n: (h["kind"], h.get("report")) for n, h in by.items() if n not in ("go-vet", "property-tests-go")}
+        self.assertEqual(reports,
+                         {"lint-go": ("static_check", {"parser": "sarif", "path": "build/factonio/golangci.sarif"}),
+                          "architecture-go": ("architecture",
+                                              {"parser": "sarif", "path": "build/factonio/depguard.sarif"}),
+                          "tests-go": ("custom", {"parser": "lcov", "path": "build/factonio/lcov.info"}),
+                          "code-health-go": ("code_health",
+                                             {"parser": "code_health", "path": "build/factonio/code-health-go.json"})})
+        self.assertEqual((by["tests-go"]["exclusive"], by["code-health-go"]["max_crap"],
+                          by["code-health-go"]["changed_only"]), (True, 10, True))
+        self.assertNotIn("max_clone_percent", by["code-health-go"])
+        self.assertNotIn("exclusive", by["lint-go"])
+        with mock.patch.object(hp, "_starter_report", return_value=None):
+            self.assertFalse(any("report" in h for h in hp._go_hooks({}, STARTER_TEXTS)[0]))
+        for missing in ("golangci.yml", "golangci-complexity.yml", "crap_check.py"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, f"templates/{missing} is required"):
+                hp._go_hooks({}, {k: v for k, v in STARTER_TEXTS.items() if k != missing})
+
+    def test_go_promotion_notes_need_every_binary_the_hook_runs(self):
+        from factonio.harness import profiles as hp
+
+        def notes(*installed: str) -> list[bool]:
+            entries = [{"name": n, "configured": False, "installed": True} for n in installed]
+            hooks = hp._go_hooks({"capabilities": {"linters": entries, "test_runners": entries}}, STARTER_TEXTS)[0]
+            return [h["description"].endswith("on this repository.") for h in hooks]
+
+        self.assertEqual(notes(), [False] * 6)
+        self.assertEqual(notes("golangci-lint"), [False, True, True, False, True, False])
+        self.assertEqual(notes("gotestsum"), [False] * 6)
+        self.assertEqual(notes("gotestsum", "gcov2lcov"), [False, False, False, True, False, False])
+
+    @unittest.skipUnless(shutil.which("golangci-lint"), "golangci-lint not installed")
+    def test_go_starter_configs_pass_golangci_lint_config_verify(self):
+        import subprocess
+
+        for name in ("golangci.yml", "golangci-complexity.yml"):
+            with self.subTest(name=name):
+                proc = subprocess.run(["golangci-lint", "config", "verify", "-c", str(GO_STARTER_TEMPLATES / name)],
+                                      capture_output=True, text=True, timeout=120, check=False)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 JS_UNINSTALLED = {
@@ -986,8 +1138,9 @@ class TestInitRunsNoRepoCommands(unittest.TestCase):
                     self.assertTrue(res["ok"], (stack, kw, res.get("error")))
                     self.assertEqual(self._ran(run), [], (stack, kw))
                     self.assertTrue(all(h["optional"] for h in _hooks(res).values()), (stack, kw))
-                    starters = {"js_ts": JS_ADOPTED_DEPCRUISE_STARTERS, "rust": RUST_STARTERS}.get(stack, ())
-                    self.assertEqual(res["scaffolded_files"], [f".factonio/{n}" for n in starters], (stack, kw))
+                    starters = {"js_ts": [f".factonio/{n}" for n in JS_ADOPTED_DEPCRUISE_STARTERS],
+                                "go": GO_ADOPTED_STARTERS, "rust": RUST_STARTER_PATHS}.get(stack, [])
+                    self.assertEqual(res["scaffolded_files"], starters, (stack, kw))
                     self.assertNotIn("deferred_legacy_hooks", res)
                     after = {rel: v for rel, v in _tree(repo).items() if not rel.startswith(".factonio")}
                     self.assertEqual(after, before, (stack, kw))

@@ -1,0 +1,23 @@
+# Factonio Go starter config (golangci-lint v2), written as .factonio/golangci.yml by `hermes factonio harness init`.
+# Used by the lint-go and architecture-go hooks until the repository adopts its own .golangci.yml.
+version: "2"
+run:
+  # Resolve report paths and SARIF URIs from the repository root the hooks run in, not from .factonio/.
+  relative-path-mode: wd
+linters:
+  default: standard
+  enable:
+    - depguard
+    - gocyclo
+  settings:
+    gocyclo:
+      min-complexity: 15
+    depguard:
+      rules:
+        main:
+          deny:
+            - pkg: "io/ioutil"
+              desc: "deprecated since Go 1.16: use io and os"
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

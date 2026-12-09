@@ -46,8 +46,9 @@ CANONICAL_TOOLKITS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
               ("vitest", "custom", "tests-js"), ("bun-test", "custom", None), ("oxlint", "code_health", "code-health-js"),
               ("dependency-cruiser", "architecture", "architecture-js"),
               ("fast-check", "property_test", "property-tests-js"), ("stryker", "mutation", "mutation")),
-    "go": (("golangci-lint", "static_check", None), ("go-vet", "static_check", "go-vet"),
-           ("depguard", "architecture", "architecture-go"), ("gocyclo", "code_health", None), ("gotestsum", "custom", None),
+    "go": (("golangci-lint", "static_check", "lint-go"), ("go-vet", "static_check", "go-vet"),
+           ("depguard", "architecture", "architecture-go"), ("gocyclo", "code_health", "code-health-go"),
+           ("gotestsum", "custom", "tests-go"),
            ("gcov2lcov", "custom", None), ("go-fuzz", "property_test", "property-tests-go"),
            ("gremlins", "mutation", "mutation")),
     "rust": (("cargo-clippy", "static_check", "lint-rust"), ("clippy-sarif", "static_check", None),
@@ -57,6 +58,8 @@ CANONICAL_TOOLKITS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
 }
 # Scaffolded hooks no Stack Pack toolkit lists: the generic jscpd fallback.
 GENERIC_HOOK_NAMES = frozenset({"code-health"})
+# Stand-in text for every `STACK_STARTERS` template, as `prove.scaffold_hooks` passes the shipped ones.
+STARTER_TEXTS = {n: f"# {n}\n" for names in hp.STACK_STARTERS.values() for n in names}
 
 
 def _contract_case(pack_file: str) -> type[unittest.TestCase]:
@@ -567,13 +570,14 @@ class TestStackPackToolkit(unittest.TestCase):
     def test_generic_code_health_is_kept_only_without_a_stack_code_health_hook(self) -> None:
         def names(stacks: list[str]) -> list[str]:
             return [h["name"] for h in hp.scaffold_hooks_for_profile(
-                {"stack_profiles": stacks}, files=[hp.ARCHITECTURE_TEST], starter_texts={"crap_check.py": "T"})[0]]
+                {"stack_profiles": stacks}, files=[hp.ARCHITECTURE_TEST], starter_texts=STARTER_TEXTS)[0]]
 
         self.assertEqual(names(["generic"]), ["architecture", "property-tests", "code-health", "mutation"])
         self.assertEqual(names(["python"])[-3:], ["tests-python", "code-health-python", "mutation"])
-        self.assertEqual(names(["go"])[-2:], ["code-health", "mutation"])
+        self.assertEqual(names(["go"])[-3:], ["code-health-go", "property-tests-go", "mutation"])
+        self.assertNotIn("code-health", names(["go", "jvm"]))
         stack_health = hp._hook("code-health-go", "code_health", "true", False, "d")
-        with mock.patch.object(hp, "_go_hooks", return_value=[stack_health]):
+        with mock.patch.object(hp, "_go_hooks", return_value=([stack_health], {})):
             self.assertEqual(names(["go"]), ["code-health-go", "mutation"])
             self.assertEqual(names(["go", "jvm"]), ["code-health-go", *(h.name for h in STACK_PACK_REGISTRY.get(
                 "jvm").default_hooks), "mutation"])
