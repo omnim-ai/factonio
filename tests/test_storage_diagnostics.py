@@ -576,7 +576,7 @@ class TestWarmCacheFacts(unittest.TestCase):
             self.assertIsNone(hd.cargo_config_wrapper(root))
             with mock.patch.object(hd.os, "lstat", side_effect=PermissionError(errno.EACCES, "denied")):
                 self.assertIsNone(hd.cargo_config_wrapper(root))
-            with mock.patch.object(hd, "tomllib", None):
+            with mock.patch.object(hd, "_toml_loads", None):
                 cargo.unlink()
                 cargo.mkdir()
                 (cargo / "config.toml").write_text(wired)

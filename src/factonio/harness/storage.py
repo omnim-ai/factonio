@@ -16,7 +16,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..foundation.validators import validate_dep_cache
 from ..foundation.vocabulary import is_v3_plus_manifest
@@ -40,8 +40,9 @@ from .work_root import owned_dir_device, work_root_device, work_root_path
 
 try:
     import tomllib
+    _toml_loads: Optional[Callable[[str], Any]] = tomllib.loads
 except ModuleNotFoundError:  # Python < 3.11: a Cargo config is unknown
-    tomllib = None  # type: ignore[assignment]
+    _toml_loads = None
 
 LOCKFILE_CAP_BYTES = 32 * 1024 * 1024
 PACKAGE_JSON_CAP_BYTES = 1024 * 1024
@@ -168,10 +169,10 @@ def _regular_file(path: Path) -> bool:
 
 
 def _toml_or_none(raw: Optional[bytes]) -> Any:
-    if raw is None or tomllib is None:
+    if raw is None or _toml_loads is None:
         return None
     try:
-        return tomllib.loads(raw.decode("utf-8"))
+        return _toml_loads(raw.decode("utf-8"))
     except (ValueError, RecursionError):  # UnicodeDecodeError and TOMLDecodeError are ValueErrors
         return None
 
