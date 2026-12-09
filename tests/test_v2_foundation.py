@@ -143,6 +143,9 @@ class TestActions(unittest.TestCase):
             with self.subTest(kind=act["kind"]):
                 self.assertEqual((act["enabled"], act["disabled_reason"]), (False, "Retry 2 of 4 is running"))
                 _schemas().ActionV2.model_validate(act)
+        override = actions.add_evidence_action(supersedes_id="d_9", phase="merge", target_is_override=True)
+        self.assertEqual((override["enabled"], override["disabled_reason"]), (False, actions.OVERRIDE_TARGET_REASON))
+        self.assertTrue(actions.add_evidence_action(supersedes_id="d_9", phase="merge")["enabled"])
         with self.assertRaisesRegex(ValueError, "non-blank"):
             actions.revoke_harness_action(slug="acme", disabled_reason="  ")
         with self.assertRaisesRegex(ValueError, "confirmation"):
@@ -167,6 +170,10 @@ class TestActions(unittest.TestCase):
             design = post(actions.approve_design_action(workstream="ws-a"))
             self.assertEqual(design["decision"], "approve_design")
             fix = post(actions.add_evidence_action(supersedes_id=design["id"], phase="design", workstream="ws-a"))
+            from factonio import trail
+
+            stored = trail.get_decision(fix["id"])
+        self.assertEqual((stored["decision"], stored["phase"], stored["actor"]), ("correction", "design", "human"))
         self.assertEqual((fix["code"], fix["kind"], fix["supersedes_id"], fix["workstream"]),
                          ("correction", "correction", design["id"], "ws-a"))
         self.assertEqual(fix["evidence"], {"decision_kind": "correction"})

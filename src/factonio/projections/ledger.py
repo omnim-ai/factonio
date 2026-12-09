@@ -22,12 +22,12 @@ from typing import Any, Optional
 
 from ..config.config import get_root_hermes_home_path
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import scrub_host_paths
+from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
 from ..trail.store import read_trail_snapshot, row_to_dict
 from .. import trail
 from . import memo, taxonomy
-from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_max_rowid
+from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
 
 CURSOR_VERSION = 1
 CURSOR_MAX_CHARS = 1024
@@ -51,8 +51,13 @@ _OVERRIDE_CODE_RE = re.compile(r"override_[a-z0-9][a-z0-9_]{0,63}")
 _FOLD_RE = re.compile(r"[\s_-]+")
 _GENERIC_PATH_PREFIXES = ("/home/", "/Users/", "/root/", "~/")
 _PATH_TAIL = r"[^\s\"'<>`,;)]*"
+# ANSI CSI / OSC / two-byte escape sequences and every other C0 / C1 control except tab and newline.
+_TERMINAL_CONTROL_RE = re.compile(
+    r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ALIASES = {t.code: t.aliases for t in taxonomy.DECISION_TYPES}
+_PLACEHOLDER_RE = re.compile(f"{re.escape(PATH_REDACTED)}|{re.escape(HOLDOUT_REDACTED)}")
 
 
 # --- cursor codec ---------------------------------------------------------------------------------------------
@@ -71,6 +76,7 @@ def decode_cursor(text: Any) -> tuple[str, str]:
         raise ValueError("before must be a cursor returned by GET /v2/trail")
     try:
         body = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8"))
+        json.dumps(body, ensure_ascii=False).encode("utf-8")  # a lone surrogate (from a \ud800 escape) cannot bind
     except (binascii.Error, UnicodeDecodeError, RecursionError, ValueError):
         raise ValueError("before must be a cursor returned by GET /v2/trail") from None
     if not isinstance(body, dict) or sorted(body) != ["id", "ts", "v"] or type(body["v"]) is not int \
@@ -275,10 +281,14 @@ def _in_scope(item: Mapping[str, Any], query: LedgerQuery) -> bool:
 
 
 def _matches_text(item: Mapping[str, Any], q: Optional[str]) -> bool:
+    """``q`` against the public (already redacted) `search_fields`, never their redaction placeholders: a query that
+    folds to nothing or names the barrier matches no row, so search is no oracle for withheld text."""
     if q is None:
         return True
     needle = fold(q)
-    return any(needle in fold(f) for f in search_fields(item) if f)
+    if not needle or contains_holdout_reference(q):
+        return False
+    return any(needle in fold(_PLACEHOLDER_RE.sub(" ", f)) for f in search_fields(item) if f)
 
 
 def matches(item: Mapping[str, Any], query: LedgerQuery) -> bool:
@@ -288,7 +298,8 @@ def matches(item: Mapping[str, Any], query: LedgerQuery) -> bool:
 
 
 def facets(items: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
-    """Counts over the whole filtered set; rows without a repository are not counted in ``by_repo``."""
+    """Counts over the whole filtered set of public items (repositories redacted alike are summed, never
+    overwritten); rows without a repository are not counted in ``by_repo``."""
     rows = list(items)
     return {
         "by_category": dict(Counter(i["category"] for i in rows)),
@@ -298,40 +309,52 @@ def facets(items: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
     }
 
 
-def redact_host_paths(value: Any, prefixes: Iterable[str]) -> Any:
-    """``value`` with every embedded host path (a ``prefixes`` entry such as the active HERMES_HOME or a checkout,
-    or ``/home/``, ``/Users/``, ``/root/``, ``~/``) replaced by `PATH_REDACTED` in every string and key, at any depth."""
+def strip_terminal_controls(text: str) -> str:
+    """``text`` without ANSI escape sequences or terminal control characters (tab and newline are kept)."""
+    return _TERMINAL_CONTROL_RE.sub("", text)
+
+
+def redactor(prefixes: Iterable[str]) -> Callable[[Any], Any]:
+    """`redact_host_paths` bound to ``prefixes`` (idempotent)."""
     roots = sorted({p.rstrip("/") for p in prefixes if isinstance(p, str) and len(p.rstrip("/")) > 1}, key=len,
                    reverse=True)
     pattern = re.compile("(?:" + "|".join(map(re.escape, [*roots, *_GENERIC_PATH_PREFIXES])) + ")" + _PATH_TAIL)
 
     def walk(node: Any) -> Any:
         if isinstance(node, str):
-            return pattern.sub(PATH_REDACTED, node)
+            return pattern.sub(PATH_REDACTED, strip_terminal_controls(node))
         if isinstance(node, Mapping):
             return {walk(k) if isinstance(k, str) else k: walk(v) for k, v in node.items()}
         if isinstance(node, (list, tuple)):
             return [walk(v) for v in node]
         return node
 
-    return walk(value)
+    return walk
 
 
-def _before(item: Mapping[str, Any], cursor: Optional[tuple[str, str]]) -> bool:
-    return cursor is None or (item["ts"], item["id"]) < cursor
+def redact_host_paths(value: Any, prefixes: Iterable[str]) -> Any:
+    """``value`` with terminal controls stripped (`strip_terminal_controls`) and every embedded host path (a
+    ``prefixes`` entry such as the active HERMES_HOME or a checkout, or ``/home/``, ``/Users/``, ``/root/``, ``~/``)
+    replaced by `PATH_REDACTED` in every string and key, at any depth."""
+    return redactor(prefixes)(value)
 
 
-def page(ordered: Iterable[Mapping[str, Any]], query: LedgerQuery) -> tuple[list[dict[str, Any]], Optional[str], bool]:
+Keyed = tuple[tuple[str, str], dict[str, Any]]  # (stored (ts, id) keyset key, public item)
+
+
+def page(ordered: Iterable[Keyed], query: LedgerQuery) -> tuple[list[dict[str, Any]], Optional[str], bool]:
     """``(items, next_cursor, has_more)``: the first ``limit`` matching items strictly after ``query.before`` in an
-    ``(ts, id)``-descending stream (consumed lazily: one item past the page decides ``has_more``)."""
+    ``(ts, id)``-descending stream (consumed lazily: one item past the page decides ``has_more``). The cursor carries
+    the stored key, so a redacted ``ts`` / ``id`` never breaks the keyset."""
     out: list[dict[str, Any]] = []
-    for item in ordered:
-        if not _before(item, query.before) or not matches(item, query):
+    last: Optional[tuple[str, str]] = None
+    for key, item in ordered:
+        if (query.before is not None and key >= query.before) or not matches(item, query):
             continue
-        if len(out) == query.limit:
-            last = out[-1]
-            return out, encode_cursor(last["ts"], last["id"]), True
+        if last is not None and len(out) == query.limit:
+            return out, encode_cursor(*last), True
         out.append(dict(item))
+        last = key
     return out, None, False
 
 
@@ -351,7 +374,8 @@ def path_prefixes(registered: Mapping[str, Mapping[str, Any]]) -> list[str]:
 
 def _audit_flags(conn: sqlite3.Connection) -> dict[str, list[str]]:
     """``{decision_id: finding kinds}`` of the current `trail --audit`, memoized per store revision."""
-    version = (trail_max_rowid(conn), conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
+    max_rowid = trail_max_rowid(conn)
+    version = (max_rowid, conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], trail_anchor(conn, max_rowid))
 
     def compute() -> dict[str, list[str]]:
         flags: dict[str, set[str]] = {}
@@ -380,10 +404,13 @@ def _superseded_map(conn: sqlite3.Connection) -> dict[str, list[str]]:
 
 
 def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: Mapping[str, list[str]],
-           registered: frozenset[str], flags: Mapping[str, list[str]]) -> Iterable[dict[str, Any]]:
+           registered: frozenset[str], flags: Mapping[str, list[str]],
+           public: Callable[[Any], Any]) -> Iterable[Keyed]:
+    """Keyed public items (barrier-scrubbed, then `redactor`): filters, search and facets only ever see public text."""
     for raw in conn.execute(sql, params):
         row = row_to_dict(raw)
-        yield build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags)
+        item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags)
+        yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
 
 
 _ORDER = " ORDER BY ts DESC, id DESC"
@@ -407,7 +434,7 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
     """The `GET /v2/trail` body for ``query``: an absent `trail.db` (or one without a ``decisions`` table) is an empty
     ledger and is never created; `StoreUnavailableError` when it exists but cannot be read."""
     query = _resolve_repo(query, registered)
-    slugs, prefixes = frozenset(registered), path_prefixes(registered)
+    slugs, public = frozenset(registered), redactor(path_prefixes(registered))
     try:
         with open_trail() as conn:
             if conn is None or not has_table(conn, "decisions"):
@@ -415,11 +442,11 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
             with read_trail_snapshot(conn):
                 sup, flags = _superseded_map(conn), _audit_flags(conn)
 
-                def scan(where: str, params: tuple[Any, ...]) -> Iterable[dict[str, Any]]:
+                def scan(where: str, params: tuple[Any, ...]) -> Iterable[Keyed]:
                     return _items(conn, "SELECT * FROM decisions" + where + _ORDER, params, sup=sup, registered=slugs,
-                                  flags=flags)
+                                  flags=flags, public=public)
 
-                filtered = [i for i in scan("", ()) if matches(i, query)]
+                filtered = [i for _, i in scan("", ()) if matches(i, query)]
                 before = query.before
                 rows = scan(" WHERE ts < ? OR (ts = ? AND id < ?)", (before[0], before[0], before[1])) \
                     if before is not None else scan("", ())
@@ -428,7 +455,7 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     body = {"items": items, "next_cursor": next_cursor, "has_more": has_more, "total_count": len(filtered),
             "facets": facets(filtered)}
-    return dict(redact_host_paths(body, prefixes))
+    return body
 
 
 def load_item(decision_id: str, registered: Mapping[str, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
@@ -440,7 +467,22 @@ def load_item(decision_id: str, registered: Mapping[str, Mapping[str, Any]]) -> 
             with read_trail_snapshot(conn):
                 found = list(_items(conn, "SELECT * FROM decisions WHERE id = ?", (decision_id,),
                                     sup=_superseded_map(conn), registered=frozenset(registered),
-                                    flags=_audit_flags(conn)))
+                                    flags=_audit_flags(conn), public=redactor(path_prefixes(registered))))
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    return redact_host_paths(found[0], path_prefixes(registered)) if found else None
+    return found[0][1] if found else None
+
+
+def load_override_target(decision_id: str) -> Optional[bool]:
+    """Whether decision ``decision_id`` `is_override_row` (what a correction may not supersede); ``None`` when it does
+    not exist (an absent store included). `StoreUnavailableError` when `trail.db` exists but cannot be read."""
+    try:
+        with open_trail() as conn:
+            raw = conn.execute("SELECT * FROM decisions WHERE id = ?", (decision_id,)).fetchone() \
+                if conn is not None and has_table(conn, "decisions") else None
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    if raw is None:
+        return None
+    row = row_to_dict(raw)
+    return is_override_row(row["decision"], row["evidence"])

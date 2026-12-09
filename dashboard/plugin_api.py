@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Optional
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -1592,8 +1592,9 @@ def _v2_decision_code(body: dict[str, Any], kind: str) -> str:
     if kind != "override":
         return kind
     decision = str(_require_clean_str(body, "decision", required=True))
-    if not _projection_ledger.is_override_code(decision):
-        raise _unprocessable("An override decision must be 'accept_risk' or 'override_<name>' (lowercase).")
+    if not _projection_ledger.is_override_code(decision) or _trail.contains_holdout_reference(decision):
+        raise _unprocessable("An override decision must be 'accept_risk' or 'override_<name>' (lowercase, no barrier "
+                             "terms).")
     return decision
 
 
@@ -1618,8 +1619,8 @@ def _v2_decision_request(request: Request, body: dict[str, Any]) -> tuple[str, d
     evidence = _human_decision_evidence(body)
     if "decision_kind" in evidence:
         raise _unprocessable("evidence.decision_kind is recorded by the server and must not be supplied.")
-    if kind == "override" and not _projection_ledger.has_evidence(evidence):
-        raise _unprocessable("An override requires non-empty evidence.")
+    if kind == "override" and not _projection_ledger.has_evidence(_scrub_public(evidence)):
+        raise _unprocessable("An override requires non-empty evidence (after barrier scrubbing).")
     key = _human_decision_idempotency_key(request, body)
     return decision, {
         "workstream": workstream, "repo_slug": fields["repo"], "phase": phase, "card_id": fields["card_id"],
@@ -1629,19 +1630,39 @@ def _v2_decision_request(request: Request, body: dict[str, Any]) -> tuple[str, d
 
 
 def _v2_reject_override_target(supersedes_id: str) -> None:
-    """``409 conflict`` when a correction targets an override row; ``404`` when it targets no row."""
+    """``409 conflict`` when a correction targets an override row; ``404`` when it targets no row; ``503`` when
+    `trail.db` exists but is unreadable."""
     try:
-        target = _trail.get_decision(supersedes_id)
-    except (sqlite3.Error, OSError):
+        is_override = _projection_ledger.load_override_target(supersedes_id)
+    except _projection_watermark.StoreUnavailableError:
         raise _v2_error(503, "store_unavailable", "trail.db is unreadable: the decision was not recorded.") from None
-    if target is None:
+    if is_override is None:
         raise _v2_error(404, "not_found", "supersedes_id does not reference an existing decision.")
-    if _projection_ledger.is_override_row(target["decision"], target["evidence"]):
+    if is_override:
         raise _v2_error(409, "conflict", "A correction may not supersede an override; record a new override instead.")
 
 
+def _is_json_media_type(content_type: Optional[str]) -> bool:
+    """FastAPI's JSON body rule: no ``Content-Type``, ``application/json`` or ``application/*+json``."""
+    media = (content_type or "").split(";", 1)[0].strip().lower()
+    return not media or media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
+
+
+async def _v2_json_body(request: Request) -> Any:
+    """The request body parsed inside the `/v2` error boundary: ``None`` when empty, the raw bytes when it is not
+    declared JSON (then rejected as not an object), else the JSON value; malformed JSON or invalid UTF-8 is a
+    ``422 invalid_request`` envelope (never FastAPI's list-shaped 422 or a 400)."""
+    raw = await request.body()
+    if not raw or not _is_json_media_type(request.headers.get("content-type")):
+        return raw or None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise _v2_error(422, "invalid_request", "Request body must be valid UTF-8 JSON.") from None
+
+
 @router.post("/v2/trail/decisions", status_code=201)
-def v2_trail_decision(request: Request, response: Response, payload: Any = Body(None)):
+def v2_trail_decision(request: Request, response: Response, payload: Any = Depends(_v2_json_body)):
     """Append one human ``note`` / ``correction`` (superseding ``supersedes_id``) / owner-only ``override``; the kind is
     stored as ``evidence.decision_kind``. ``Idempotency-Key`` / ``idempotency_key`` replay like `POST /trail/decisions`
     (``200`` + ``replayed: true``; ``409`` for another request). ``201 {ok, decision: LedgerItem, replayed}``."""
