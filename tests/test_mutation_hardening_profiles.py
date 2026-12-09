@@ -1075,6 +1075,7 @@ class TestV3FieldValidation(unittest.TestCase):
         for bad in ([".factonio/harness.json"], [".git/config"]):
             self.assert_invalid("watched_files", bad, "must not name .git or .factonio")
         self.assertRaisesRegex(ValueError, "at most 256", hs.validate_watched_files, [f"f{i}" for i in range(257)])
+        self.assertEqual(len(hs.validate_watched_files([f"f{i}" for i in range(256)])), 256)
 
     def test_cache_env_and_regenerable_dirs_use_the_foundation_validators(self) -> None:
         self.assert_invalid("cache_env", {"PATH": "{cache_dir}"}, "blocked environment variable")
