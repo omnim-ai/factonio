@@ -324,6 +324,30 @@ class TestAuditStatefulCore(unittest.TestCase):
             self.assertEqual((waived["stateful_core"]["gaps"], waived["stateful_core"]["unhonored_waivers"]), ([], []))
             self.assertFalse(any(r.startswith("Advisory") for r in waived["recommendations"]))
 
+    def test_json_only_harness_applies_covers_waivers_and_regenerable_dirs(self) -> None:
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _write(repo, "svc/job_fsm.py", PY_FSM)
+            _write(repo, "svc/conn.go", GO_FSM)
+            _write(repo, "gen/out_fsm.py", PY_FSM)
+            sync = _commit_all(repo, "fsm")
+            data = _manifest(repo)
+            data["hooks"].append(_formal("job-model", ["svc/*.py"], sync, optional=True))
+            waiver = {"gap": "formal_spec", "reason": "generated drivers", "stack": "go"}
+            _save(repo, {**data, "stack": ["python", "go"], "regenerable_dirs": ["gen"],
+                         "gap_waivers": [waiver]})
+            (repo / ".factonio" / "verify.md").unlink()
+            _commit_all(repo, "json-only harness")
+            audit = audit_harness(str(repo), record_trail=False)
+            self.assertEqual((audit["severity"], audit["drifted"]), ("missing", True))
+            block = audit["stateful_core"]
+            self.assertEqual(block["covered"], [{"path": "svc/job_fsm.py", "stack": "python", "hooks": ["job-model"]}])
+            self.assertEqual(block["waived"], [{"path": "svc/conn.go", "stack": "go", "waiver": "formal_spec@go"}])
+            self.assertEqual((block["gaps"], block["unhonored_waivers"]), ([], []))
+            self.assertNotIn("gen/out_fsm.py", json.dumps(block))
+
     def test_missing_harness_and_non_git_tree_still_carry_the_block(self) -> None:
         from factonio.harness import audit_harness
 
