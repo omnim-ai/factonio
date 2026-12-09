@@ -13,6 +13,7 @@ __all__ = [
     "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyResponse", "ChangeEvent", "EventsResponse",
     "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse", "VerifyPanelMemberV2",
     "VerifyPanelV2", "WatchdogPolicyV2", "DoctorCheckV2", "DoctorSummaryV2", "PolicyResponse",
+    "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -421,3 +422,80 @@ class PolicyResponse(BaseModel):
     precedence: list[str]
     watchdog: WatchdogPolicyV2
     doctor: DoctorSummaryV2
+
+
+class LedgerItem(BaseModel):
+    """One `trail.db` decision as the `/v2` ledger renders it: taxonomy-classified, flagged, host paths removed."""
+
+    model_config = _WIRE
+
+    id: str
+    ts: str
+    ts_ms: Optional[int]
+    code: str
+    canonical_code: str
+    label: str
+    category: Literal["human", "gate", "lifecycle", "verification", "audit", "system"]
+    importance: Literal["routine", "key", "attention"]
+    kind: str  # open enum: note | correction | override | decision
+    result: Optional[str]
+    result_label: str
+    result_tone: Literal["ok", "bad", "warn", "info", "muted"]
+    actor: str
+    actor_kind: str  # open enum: human | system
+    workstream: Optional[str]
+    repo: Optional[str]
+    repo_registered: bool
+    card_id: Optional[str]
+    why: str
+    evidence: dict[str, Any]
+    supersedes_id: Optional[str]
+    superseded_by: list[str]
+    is_superseded: bool
+    flagged: bool
+    flag_kinds: list[str]
+
+    @model_validator(mode="after")
+    def _consistent(self) -> "LedgerItem":
+        if self.is_superseded != bool(self.superseded_by) or self.flagged != bool(self.flag_kinds):
+            raise ValueError("is_superseded / flagged must agree with superseded_by / flag_kinds")
+        return self
+
+
+class LedgerFacets(BaseModel):
+    """Counts over the whole filtered ledger (one read snapshot); rows without a repository are not in ``by_repo``."""
+
+    model_config = _WIRE
+
+    by_category: dict[str, int]
+    by_repo: dict[str, int]
+    by_result_tone: dict[str, int]
+    by_actor_kind: dict[str, int]
+
+
+class LedgerResponse(BaseModel):
+    """`GET /v2/trail`: a newest-first keyset page; follow ``next_cursor`` (as ``before``) while ``has_more``."""
+
+    model_config = _WIRE
+
+    items: list[LedgerItem]
+    next_cursor: Optional[str]
+    has_more: bool
+    total_count: int
+    facets: LedgerFacets
+
+    @model_validator(mode="after")
+    def _cursor_iff_more(self) -> "LedgerResponse":
+        if self.has_more != (self.next_cursor is not None) or self.total_count < len(self.items):
+            raise ValueError("next_cursor is set iff has_more, and total_count covers the page")
+        return self
+
+
+class TrailDecisionResponseV2(BaseModel):
+    """`POST /v2/trail/decisions`: the recorded row (``201``), or the stored row of a replayed idempotency key."""
+
+    model_config = _WIRE
+
+    ok: bool
+    decision: LedgerItem
+    replayed: bool

@@ -111,6 +111,7 @@ class TestActions(unittest.TestCase):
         routes = {(m, r.path.removeprefix(API)) for r in api.router.routes for m in getattr(r, "methods", ())}
         allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
                    "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS,
+                   "/v2/trail/decisions": api._V2_DECISION_FIELDS,
                    "/repos/acme/harness/approve": ("confirmed", "expected_digest", "revoke")}
         built = _all_actions()
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
@@ -134,7 +135,8 @@ class TestActions(unittest.TestCase):
         self.assertEqual(built[4]["pins"], {"decision": "approve_design", "phase": "design", "workstream": "ws-a",
                                             "card_id": "t_d"})
         self.assertEqual(built[7]["pins"], {"revoke": True})
-        self.assertEqual(built[8]["pins"], {"decision": "correction", "phase": "build", "supersedes_id": "d_9"})
+        self.assertEqual(built[8]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
+        self.assertEqual(built[8]["endpoint"], "/v2/trail/decisions")
 
     def test_disabled_actions_carry_a_reason_and_bad_facts_fail(self):
         for act in _all_actions(disabled_reason="Retry 2 of 4 is running"):
@@ -165,7 +167,9 @@ class TestActions(unittest.TestCase):
             design = post(actions.approve_design_action(workstream="ws-a"))
             self.assertEqual(design["decision"], "approve_design")
             fix = post(actions.add_evidence_action(supersedes_id=design["id"], phase="design", workstream="ws-a"))
-        self.assertEqual((fix["decision"], fix["supersedes_id"], fix["phase"]), ("correction", design["id"], "design"))
+        self.assertEqual((fix["code"], fix["kind"], fix["supersedes_id"], fix["workstream"]),
+                         ("correction", "correction", design["id"], "ws-a"))
+        self.assertEqual(fix["evidence"], {"decision_kind": "correction"})
 
 
 class TestV2Schemas(unittest.TestCase):

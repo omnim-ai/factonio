@@ -1,0 +1,673 @@
+"""`/v2` keyset decision ledger: `GET /v2/trail` (keyset pages, presets, search, facets, barrier), `POST
+/v2/trail/decisions` (`note` / `correction` / `override`, idempotency, strict 422 / 403 / 404 / 409 / 503) and the
+kind-aware `trail --audit` (notes and corrections never enact)."""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import json
+import random
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from typing import Any, Iterable, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import ledger  # noqa: E402
+
+try:  # optional: `uv run --no-project --with hypothesis==6.131.9` (a seeded fallback always runs)
+    from hypothesis import HealthCheck, configuration, given, settings
+    from hypothesis import strategies as st
+except ImportError:  # pragma: no cover - depends on the interpreter
+    given = None
+else:  # never write a `.hypothesis/` directory into the checkout
+    _HYPOTHESIS_HOME = tempfile.mkdtemp(prefix="factonio-hypothesis-")
+    atexit.register(shutil.rmtree, _HYPOTHESIS_HOME, True)
+    configuration.set_hypothesis_home_dir(_HYPOTHESIS_HOME)
+
+API = "/api/plugins/factonio"
+INSERT = ("INSERT INTO decisions(id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, "
+          "result, supersedes_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+BARRIER = "hold" + "out"
+
+
+def _client() -> Any:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from dashboard import plugin_api
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix=API)
+    return TestClient(app)
+
+
+def _row(row_id: str, ts: str, decision: str = "note", *, actor: str = "orchestrator", why: str = "w",
+         evidence: Optional[dict[str, Any]] = None, result: str = "", workstream: str = "", repo: str = "",
+         card: str = "", phase: str = "build", supersedes: Optional[str] = None) -> tuple[Any, ...]:
+    return (row_id, ts, workstream, repo, phase, card, actor, decision, why, json.dumps(evidence or {"x": 1}),
+            result, supersedes)
+
+
+def _insert(rows: Iterable[tuple[Any, ...]]) -> None:
+    from factonio.trail import store
+
+    with closing(store.connect()) as conn:
+        conn.executemany(INSERT, list(rows))
+        conn.commit()
+
+
+def _ts(n: int) -> str:
+    return f"2026-12-{1 + n // 1440:02d}T{n // 60 % 24:02d}:{n % 60:02d}:00.000000Z"
+
+
+def _register(slug: str, full: str, path: str) -> None:
+    from factonio.config import config as cfg
+
+    cfg.save_repos_store({slug: {"slug": slug, "repo": full, "full_name": full, "path": path}})
+
+
+def _get(client: Any, query: str = "") -> Any:
+    return client.get(f"{API}/v2/trail{query}")
+
+
+def _all_ids(client: Any, query: str = "", limit: int = 2) -> list[str]:
+    ids, cursor = [], None
+    while True:
+        sep = "&" if query else ""
+        res = _get(client, f"?{query}{sep}limit={limit}" + (f"&before={cursor}" if cursor else ""))
+        assert res.status_code == 200, res.text
+        body = res.json()
+        ids += [i["id"] for i in body["items"]]
+        if not body["has_more"]:
+            return ids
+        cursor = body["next_cursor"]
+
+
+def _assert_v2_error(case: unittest.TestCase, res: Any, status: int, code: str) -> None:
+    case.assertEqual(res.status_code, status, res.text)
+    body = res.json()
+    case.assertEqual(set(body), {"detail"})
+    case.assertEqual((set(body["detail"]), body["detail"]["code"]), ({"code", "message"}, code))
+
+
+# --- pure core --------------------------------------------------------------------------------------------------
+
+
+class TestCursorAndQuery(unittest.TestCase):
+    def test_cursor_round_trips_and_rejects_every_tampered_form(self):
+        text = ledger.encode_cursor("2026-12-01T00:00:00.000000Z", "d_1")
+        self.assertEqual(json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))),
+                         {"v": 1, "ts": "2026-12-01T00:00:00.000000Z", "id": "d_1"})
+        self.assertEqual(ledger.decode_cursor(text), ("2026-12-01T00:00:00.000000Z", "d_1"))
+
+        def enc(obj: Any, **kw: Any) -> str:
+            return base64.urlsafe_b64encode(json.dumps(obj, **kw).encode()).decode().rstrip("=")
+
+        bad = [None, 1, "", "!!", text + "=", text[:-1] + ("A" if text[-1] != "A" else "B"), "x" * 2000,
+               enc({"v": 1, "ts": "t"}), enc({"v": 2, "ts": "t", "id": "i"}), enc({"v": True, "ts": "t", "id": "i"}),
+               enc({"v": 1, "ts": 1, "id": "i"}), enc({"v": 1, "ts": "t", "id": ""}), enc([1]),
+               enc({"v": 1, "ts": "t", "id": "i", "x": 0}), enc({"ts": "t", "v": 1, "id": "i"}),
+               enc({"v": 1, "ts": "t", "id": "i"}, separators=(", ", ": ")),
+               base64.urlsafe_b64encode(b"\xff\xfe").decode().rstrip("=")]
+        for value in bad:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                ledger.decode_cursor(value)
+
+    def test_parse_query_defaults_bounds_and_dates(self):
+        self.assertEqual(ledger.parse_query({}), ledger.LedgerQuery())
+        self.assertEqual(ledger.parse_query({"limit": "1"}).limit, 1)
+        self.assertEqual(ledger.parse_query({"limit": "200"}).limit, 200)
+        day = ledger.parse_query({"since": "2026-12-05", "until": "2026-12-05"})
+        self.assertEqual((day.since_ms, day.until_ms), (1796428800000, 1796428800000 + 86_400_000 - 1))
+        at = ledger.parse_query({"since": "2026-12-05T10:00:00+01:00", "until": "2026-12-05T10:00:00.5Z"})
+        self.assertEqual((at.since_ms, at.until_ms), (1796428800000 + 9 * 3_600_000, 1796428800000 + 36_000_500))
+        naive = ledger.parse_query({"since": "2026-12-05T10:00"})
+        self.assertEqual(naive.since_ms, 1796428800000 + 10 * 3_600_000)
+        bad = [{"limit": v} for v in ("0", "201", "01", "1.0", " 5", "abc", "", "-1", "1e2")]
+        bad += [{"preset": v} for v in ("", "All", "nope")] + [{"repo_scope": "mine"}]
+        bad += [{"since": v} for v in ("yesterday", "2026-13-01", "2026-12-01T25:00", "", "1796428800")]
+        bad += [{"since": "2026-12-06", "until": "2026-12-05"}, {"since": "2026-12-05T10:00:01Z",
+                                                                 "until": "2026-12-05T10:00:00Z"}]
+        bad += [{"workstream": v} for v in ("../x", "a/b", "", " ", BARRIER)]
+        bad += [{"q": v} for v in ("", "   ", "a\x00b", "x" * 201)] + [{"repo": " "}, {"before": "nope"}, {"tenant": "x"}]
+        for params in bad:
+            with self.subTest(params=params), self.assertRaises(ValueError) as ctx:
+                ledger.parse_query(params)
+            for value in params.values():
+                if len(value) > 3:
+                    self.assertNotIn(value, str(ctx.exception))
+
+
+class TestClassification(unittest.TestCase):
+    def _item(self, code: str, actor: str = "human", evidence: Optional[dict[str, Any]] = None, **row: Any):
+        base = {"id": "d_1", "ts": "2026-12-01T00:00:00.000000Z", "decision": code, "actor": actor,
+                "evidence": evidence or {}, **row}
+        return ledger.build_item(base, superseded_by=[], registered=["acme"], flags={})
+
+    def test_kind_is_honoured_only_when_consistent_with_the_code(self):
+        self.assertEqual(ledger.decision_kind("note", {"decision_kind": "note"}), "note")
+        self.assertEqual(ledger.decision_kind("correction", {"decision_kind": "correction"}), "correction")
+        self.assertEqual(ledger.decision_kind("override_gate", {"decision_kind": "override"}), "override")
+        self.assertEqual(ledger.decision_kind("accept_risk", {"decision_kind": "override"}), "override")
+        for code, evidence in (("accept_risk", {"decision_kind": "note"}), ("note", {"decision_kind": "correction"}),
+                               ("note", {}), ("pivot", {"decision_kind": "override"}), ("note", None),
+                               ("note", {"decision_kind": ["note"]})):
+            with self.subTest(code=code, evidence=evidence):
+                self.assertEqual(ledger.decision_kind(code, evidence), "decision")
+
+    def test_importance_and_override_membership(self):
+        note = self._item("note", evidence={"decision_kind": "note"})
+        fix = self._item("correction", evidence={"decision_kind": "correction"})
+        over = self._item("override_gate", evidence={"decision_kind": "override", "proof": "x"})
+        spoof = self._item("accept_risk", evidence={"decision_kind": "note"})
+        self.assertEqual([i["importance"] for i in (note, fix, over, spoof)], ["routine", "key", "attention",
+                                                                                "attention"])
+        self.assertEqual([i["kind"] for i in (note, fix, over, spoof)], ["note", "correction", "override",
+                                                                          "decision"])
+        overrides = ledger.LedgerQuery(preset="overrides")
+        self.assertEqual([ledger.matches(i, overrides) for i in (note, fix, over, spoof)], [False, False, True, True])
+        for code in ("override_x", "countersign_rejection", "escaped_regression", "accept_risk"):
+            self.assertTrue(ledger.is_override_row(code, {}), code)
+        for code in ("note", "correction", "land_change", "approve_design"):
+            self.assertFalse(ledger.is_override_row(code, {}), code)
+
+    def test_item_shape_and_presets(self):
+        item = self._item("merge_pr", actor="cli", result="merged", repo_slug="acme", workstream="ws",
+                          evidence={"path": "/home/u/x", "n": 1})
+        self.assertEqual((item["canonical_code"], item["label"], item["category"]), ("land_change", "Change landed",
+                                                                                     "gate"))
+        self.assertEqual((item["result_label"], item["result_tone"], item["actor_kind"]), ("Merged", "ok", "human"))
+        self.assertEqual((item["repo"], item["repo_registered"], item["evidence"]), ("acme", True, {"n": 1}))
+        self.assertEqual((item["card_id"], item["supersedes_id"], item["ts_ms"]), (None, None, 1796083200000))
+        cases = {"mine": True, "human": False, "merges": True, "flagged": False, "all": True}
+        for preset, expected in cases.items():
+            self.assertEqual(ledger.matches(item, ledger.LedgerQuery(preset=preset)), expected, preset)
+        self.assertFalse(ledger.matches(self._item("note", actor="orchestrator"), ledger.LedgerQuery(preset="mine")))
+        self.assertTrue(ledger.matches(self._item("pivot"), ledger.LedgerQuery(preset="human")))
+
+    def test_search_uses_taxonomy_codes_aliases_and_labels(self):
+        gate, legacy, land = self._item("change_gate", "bot"), self._item("pr_gate", "bot"), self._item("land_change")
+        for q, expected in (("merge gate", [True, True, False]), ("Merge_Gate", [True, True, False]),
+                            ("pr gate", [True, True, False]), ("change-gate", [True, True, False]),
+                            ("merge pr", [False, False, True]), ("change landed", [False, False, True]),
+                            ("nothing here", [False, False, False])):
+            with self.subTest(q=q):
+                self.assertEqual([ledger.matches(i, ledger.LedgerQuery(q=q)) for i in (gate, legacy, land)], expected)
+
+    def test_redact_host_paths_everywhere(self):
+        value = {"why": "see /srv/co/app/x.py and /home/u/a, ~/b", "/srv/co/k": ["at /srv/co"], "n": 2}
+        out = ledger.redact_host_paths(value, ["/srv/co", "/"])
+        self.assertEqual(out, {"why": "see [path] and [path], [path]", "[path]": ["at [path]"], "n": 2})
+
+
+# --- GET /v2/trail -----------------------------------------------------------------------------------------------
+
+
+class TestLedgerApi(unittest.TestCase):
+    def test_absent_store_is_an_empty_page_and_is_never_created(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            body = _get(_client()).json()
+            self.assertEqual(body, {"items": [], "next_cursor": None, "has_more": False, "total_count": 0,
+                                    "facets": {"by_category": {}, "by_repo": {}, "by_result_tone": {},
+                                               "by_actor_kind": {}}})
+            self.assertFalse(trail.trail_db_path().exists())
+            trail.trail_db_path().parent.mkdir(parents=True)
+            trail.trail_db_path().write_bytes(b"")
+            self.assertEqual(_get(_client()).json()["total_count"], 0)
+            self.assertEqual(trail.trail_db_path().read_bytes(), b"")
+
+    def test_pages_newest_first_with_ties_counts_and_facets(self):
+        with isolated_hermes_home():
+            _insert([_row("d_a", _ts(1)), _row("d_c", _ts(2), "change_gate", result="pass", repo="acme"),
+                     _row("d_b", _ts(2), "land_change", result="merged", repo="acme"),
+                     _row("d_d", _ts(3), "pivot", actor="human", repo="other")])
+            client = _client()
+            first = _get(client, "?limit=2").json()
+            self.assertEqual([i["id"] for i in first["items"]], ["d_d", "d_c"])
+            self.assertEqual((first["has_more"], first["total_count"]), (True, 4))
+            self.assertEqual(ledger.decode_cursor(first["next_cursor"]), (_ts(2), "d_c"))
+            self.assertEqual(first["facets"], {"by_category": {"human": 2, "gate": 2},
+                                               "by_repo": {"acme": 2, "other": 1},
+                                               "by_result_tone": {"muted": 2, "ok": 2},
+                                               "by_actor_kind": {"human": 1, "system": 3}})
+            second = _get(client, f"?limit=2&before={first['next_cursor']}").json()
+            self.assertEqual(([i["id"] for i in second["items"]], second["has_more"], second["next_cursor"]),
+                             (["d_b", "d_a"], False, None))
+            self.assertEqual(_all_ids(client, limit=1), ["d_d", "d_c", "d_b", "d_a"])
+            self.assertEqual(_get(client).json()["next_cursor"], None)
+
+    def test_filters_presets_repo_scope_dates_and_search(self):
+        with isolated_hermes_home():
+            _register("acme", "acme/app", "/srv/checkouts/acme")
+            _insert([
+                _row("d_1", _ts(1), "change_gate", repo="acme", workstream="ws-a"),
+                _row("d_2", _ts(2), "pr_gate", repo="loose"),
+                _row("d_3", _ts(3), "merge_pr", actor="cli", repo="acme", result="merged"),
+                _row("d_4", _ts(4), "override_gate", actor="human", evidence={"decision_kind": "override", "pr": 1}),
+                _row("d_5", _ts(5), "note", actor="human", evidence={"decision_kind": "note"}, workstream="ws-a"),
+                _row("d_6", "2026-12-03T00:00:00.000000Z", "pivot", actor="human", why="", evidence={}),
+            ])
+            client = _client()
+            cases = {
+                "": ["d_6", "d_5", "d_4", "d_3", "d_2", "d_1"], "preset=mine": ["d_6", "d_5", "d_4", "d_3"],
+                "preset=human": ["d_6", "d_5", "d_4"], "preset=merges": ["d_3"], "preset=overrides": ["d_4"],
+                "preset=flagged": ["d_6", "d_4"], "repo=acme": ["d_3", "d_1"], "repo=acme/app": ["d_3", "d_1"],
+                "repo_scope=registered": ["d_3", "d_1"], "repo_scope=other": ["d_6", "d_5", "d_4", "d_2"],
+                "workstream=ws-a": ["d_5", "d_1"], "q=merge%20gate": ["d_2", "d_1"], "q=MERGE_PR": ["d_3"],
+                "since=2026-12-02": ["d_6"], "until=2026-12-01": ["d_5", "d_4", "d_3", "d_2", "d_1"],
+                f"since={_ts(2).replace(':', '%3A')}&until={_ts(4).replace(':', '%3A')}": ["d_4", "d_3", "d_2"],
+                "preset=human&q=gate": ["d_4"],
+            }
+            for query, expected in cases.items():
+                with self.subTest(query=query):
+                    body = _get(client, f"?{query}").json()
+                    self.assertEqual([i["id"] for i in body["items"]], expected)
+                    self.assertEqual(body["total_count"], len(expected))
+                    self.assertEqual(_all_ids(client, query, limit=1), expected)
+            flagged = {i["id"]: i["flag_kinds"] for i in _get(client).json()["items"] if i["flagged"]}
+            self.assertEqual(flagged, {"d_6": ["missing_evidence"], "d_4": ["weak_evidence"]})
+
+    def test_invalid_queries_are_v2_422s(self):
+        with isolated_hermes_home():
+            client = _client()
+            for query in ("?limit=0", "?limit=201", "?limit=true", "?before=abc", "?preset=x", "?since=2026-12-02&"
+                          "until=2026-12-01", "?q=", "?bogus=1", "?limit=1&limit=2", "?workstream=..",
+                          "?repo_scope=everything"):
+                with self.subTest(query=query):
+                    _assert_v2_error(self, _get(client, query), 422, "invalid_request")
+
+    def test_unreadable_stores_are_503(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            client = _client()
+            path = trail.trail_db_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.mkdir()
+            _assert_v2_error(self, _get(client), 503, "store_unavailable")
+            path.rmdir()
+            path.write_bytes(b"not a database" * 100)
+            _assert_v2_error(self, _get(client), 503, "store_unavailable")
+            path.unlink()
+            (home / "plugin-data" / "factonio" / "repos.json").write_text("{", encoding="utf-8")
+            _assert_v2_error(self, _get(client), 503, "store_unavailable")
+
+    def test_gets_are_read_only(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            _insert([_row("d_1", _ts(1), why="")])
+            client = _client()
+            before = trail.trail_db_path().read_bytes()
+            for query in ("", "?preset=flagged", "?q=note&limit=1", "?repo_scope=other"):
+                self.assertEqual(_get(client, query).status_code, 200)
+            self.assertEqual(trail.trail_db_path().read_bytes(), before)
+
+    def test_barrier_terms_and_host_paths_never_leave(self):
+        with isolated_hermes_home() as home:
+            checkout = "/srv/checkouts/acme"
+            _register("acme", "acme/app", checkout)
+            _insert([
+                _row("d_1", _ts(1), "pivot", actor="human", repo="acme", card=f"t_{BARRIER}",
+                     why=f"read {BARRIER}/s.md at {home}/runs/x and {checkout}/src, ~/notes and /home/u/y",
+                     evidence={f"{BARRIER}_key": 1, "file": f"{home}/x", "msg": f"see {checkout}/a", "ok": "fine"}),
+                _row("d_2", _ts(2), f"{BARRIER.upper()}_peek", actor="human", workstream="ws"),
+            ])
+            client = _client()
+            text = "\n".join(_get(client, q).text for q in ("", "?q=pivot", "?preset=human&limit=1"))
+            for needle in (BARRIER, BARRIER.upper(), str(home), "/home/", "~/", checkout):
+                self.assertNotIn(needle, text)
+            item = _get(client, "?q=pivot").json()["items"][0]
+            self.assertEqual(item["evidence"], {"ok": "fine"})
+
+
+# --- POST /v2/trail/decisions ------------------------------------------------------------------------------------
+
+
+def _post(client: Any, body: Any, **headers: str) -> Any:
+    return client.post(f"{API}/v2/trail/decisions", json=body, headers=headers)
+
+
+NOTE = {"kind": "note", "phase": "build", "why": "checkpoint", "confirmed": True}
+
+
+def _count() -> int:
+    from factonio import trail
+
+    if not trail.trail_db_path().exists():
+        return 0
+    with closing(sqlite3.connect(trail.trail_db_path())) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
+
+
+class TestDecisionsApi(unittest.TestCase):
+    def test_note_correction_and_override_are_recorded_with_their_kind(self):
+        with isolated_hermes_home():
+            client = _client()
+            note = _post(client, {**NOTE, "workstream": "ws-a", "repo": "acme", "evidence": {"skip_tests": True}})
+            self.assertEqual(note.status_code, 201, note.text)
+            body = note.json()
+            self.assertEqual((body["ok"], body["replayed"]), (True, False))
+            item = body["decision"]
+            self.assertEqual((item["code"], item["kind"], item["actor"], item["importance"], item["flagged"]),
+                             ("note", "note", "human", "routine", False))
+            self.assertEqual(item["evidence"], {"decision_kind": "note", "skip_tests": True})
+            over = _post(client, {**NOTE, "kind": "override", "decision": "override_gate", "phase": "merge",
+                                  "evidence": {"reason": "flaky CI"}})
+            self.assertEqual(over.status_code, 201, over.text)
+            self.assertEqual((over.json()["decision"]["kind"], over.json()["decision"]["importance"]),
+                             ("override", "attention"))
+            self.assertEqual(over.json()["decision"]["flag_kinds"], ["weak_evidence"])
+            fix = _post(client, {**NOTE, "kind": "correction", "supersedes_id": item["id"], "phase": "verify",
+                                 "why": "corrected"})
+            self.assertEqual(fix.status_code, 201, fix.text)
+            self.assertEqual((fix.json()["decision"]["code"], fix.json()["decision"]["importance"]),
+                             ("correction", "key"))
+            listed = {i["id"]: i for i in _get(client).json()["items"]}
+            self.assertEqual(listed[item["id"]]["superseded_by"], [fix.json()["decision"]["id"]])
+            self.assertEqual([i["kind"] for i in _get(client, "?preset=overrides").json()["items"]], ["override"])
+            _assert_v2_error(self, _post(client, {**NOTE, "kind": "correction",
+                                                  "supersedes_id": over.json()["decision"]["id"]}), 409, "conflict")
+            _assert_v2_error(self, _post(client, {**NOTE, "kind": "correction", "supersedes_id": "d_missing"}),
+                             404, "not_found")
+            self.assertEqual(_count(), 3)
+
+    def test_invalid_bodies_are_strict_422s_and_write_nothing(self):
+        with isolated_hermes_home():
+            client = _client()
+            override = {**NOTE, "kind": "override", "decision": "accept_risk", "evidence": {"proof": "x"}}
+            bad = [
+                None, [], "note", {}, {**NOTE, "kind": "Note"}, {**NOTE, "kind": True}, {**NOTE, "confirmed": "true"},
+                {**NOTE, "confirmed": 1}, {k: v for k, v in NOTE.items() if k != "confirmed"}, {**NOTE, "why": " "},
+                {**NOTE, "why": 1}, {**NOTE, "why": None}, {**NOTE, "phase": "Build"}, {**NOTE, "phase": "implement"},
+                {**NOTE, "decision": "note"}, {**NOTE, "actor": "human"}, {**NOTE, "bogus": 1},
+                {**NOTE, "workstream": "../x"}, {**NOTE, "repo": ""}, {**NOTE, "card_id": 7}, {**NOTE, "result": False},
+                {**NOTE, "evidence": []}, {**NOTE, "evidence": {"decision_kind": "override"}},
+                {**NOTE, "evidence": "x"}, {**NOTE, "evidence": {"big": "x" * 17000}},
+                {**NOTE, "supersedes_id": "d_1"}, {**NOTE, "kind": "correction"},
+                {**NOTE, "kind": "correction", "decision": "correction", "supersedes_id": "d_1"},
+                {**override, "decision": "pivot"}, {**override, "decision": "Override_x"},
+                {**override, "decision": "override_"}, {**override, "decision": " accept_risk"},
+                {k: v for k, v in override.items() if k != "decision"}, {**override, "evidence": {}},
+                {**override, "evidence": {"a": None, "b": " ", "c": [], "d": {}}}, {**NOTE, "idempotency_key": "a b"},
+                {**NOTE, "idempotency_key": 5},
+            ]
+            for body in bad:
+                with self.subTest(body=body):
+                    _assert_v2_error(self, _post(client, body), 422, "invalid_request")
+            _assert_v2_error(self, _post(client, {**NOTE, "idempotency_key": "k1"}, **{"Idempotency-Key": "k2"}), 422,
+                             "invalid_request")
+            self.assertEqual(_count(), 0)
+
+    def test_overrides_are_owner_only_but_notes_are_not(self):
+        from dashboard import plugin_api
+
+        with isolated_hermes_home(), mock.patch.object(plugin_api._config, "is_worker_profile", return_value=True):
+            client = _client()
+            res = _post(client, {**NOTE, "kind": "override", "decision": "override_gate", "evidence": {"pr": 1}})
+            _assert_v2_error(self, res, 403, "forbidden")
+            _assert_v2_error(self, _post(client, {"kind": "override"}), 403, "forbidden")
+            self.assertEqual(_post(client, NOTE).status_code, 201)
+            self.assertEqual(_count(), 1)
+
+    def test_idempotency_matches_v1(self):
+        with isolated_hermes_home():
+            client = _client()
+            first = _post(client, {**NOTE, "idempotency_key": "k-1"})
+            self.assertEqual(first.status_code, 201)
+            again = _post(client, NOTE, **{"Idempotency-Key": "k-1"})
+            self.assertEqual((again.status_code, again.json()["replayed"]), (200, True))
+            self.assertEqual(again.json()["decision"]["id"], first.json()["decision"]["id"])
+            _assert_v2_error(self, _post(client, {**NOTE, "why": "other", "idempotency_key": "k-1"}), 409, "conflict")
+            _assert_v2_error(self, _post(client, {**NOTE, "kind": "override", "decision": "accept_risk",
+                                                  "evidence": {"p": 1}, "idempotency_key": "k-1"}), 409, "conflict")
+            self.assertEqual(_count(), 1)
+
+    def test_unwritable_store_and_corrupt_registry_are_503(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            client = _client()
+            (home / "plugin-data" / "factonio").mkdir(parents=True, exist_ok=True)
+            (home / "plugin-data" / "factonio" / "repos.json").write_text("[", encoding="utf-8")
+            _assert_v2_error(self, _post(client, NOTE), 503, "store_unavailable")
+            (home / "plugin-data" / "factonio" / "repos.json").unlink()
+            trail.trail_db_path().mkdir()
+            with mock.patch.object(trail, "_RETRY_ATTEMPTS", 1):
+                _assert_v2_error(self, _post(client, NOTE), 503, "store_unavailable")
+
+    def test_appending_a_v2_decision_is_a_change_feed_event(self):
+        with isolated_hermes_home():
+            client = _client()
+            cursor = client.get(f"{API}/v2/events").json()["cursor"]
+            self.assertEqual(_post(client, {**NOTE, "workstream": "ws-a"}).status_code, 201)
+            entities = {(e["entity"], e["id"]) for e in client.get(f"{API}/v2/events?since={cursor}").json()["events"]}
+            self.assertTrue({("trail", "*"), ("workstream", "ws-a")} <= entities, entities)
+
+
+# --- kind-aware audit ---------------------------------------------------------------------------------------------
+
+
+class TestKindAwareAudit(unittest.TestCase):
+    """`trail --audit` never flags a `note` / `correction` written with its own `decision_kind`; legacy rows (and
+    rows whose kind does not match their code) are audited exactly as before."""
+
+    def _findings(self) -> dict[str, set[str]]:
+        from factonio import trail
+
+        out: dict[str, set[str]] = {}
+        for f in trail.audit_trail_evidence()["findings"]:
+            out.setdefault(f["decision_id"], set()).add(f["kind"])
+        return out
+
+    def test_notes_and_corrections_are_non_enacting(self):
+        with isolated_hermes_home():
+            _insert([
+                _row("d_x", _ts(0), "pivot", actor="human", why="", evidence={}),
+                _row("d_n", _ts(1), "note", actor="human", why="", phase="verify", result="blocked",
+                     evidence={"decision_kind": "note", "skip_tests": True}),
+                _row("d_c", _ts(2), "correction", actor="human", why="lower the threshold", phase="merge",
+                     evidence={"decision_kind": "correction"}, supersedes="d_x"),
+                _row("d_legacy", _ts(3), "note", actor="human", why="", phase="verify", evidence={}),
+                _row("d_spoof", _ts(4), "override_gate", actor="human", why="skip tests", phase="merge",
+                     evidence={"decision_kind": "note"}),
+                _row("d_case", _ts(5), "Note", actor="human", why="", evidence={"decision_kind": "Note"}),
+            ])
+            found = self._findings()
+        self.assertNotIn("d_n", found)
+        self.assertNotIn("d_c", found)
+        self.assertNotIn("d_x", found)  # superseded by the correction
+        self.assertEqual(found["d_legacy"], {"missing_evidence", "weak_evidence"})
+        self.assertEqual(found["d_spoof"], {"weak_evidence", "gate_loosening"})
+        self.assertIn("missing_evidence", found["d_case"])
+
+    def test_v2_posted_rows_produce_no_findings(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            client = _client()
+            note = _post(client, {**NOTE, "phase": "verify", "result": "blocked", "why": "skip tests here"})
+            target = _post(client, {**NOTE, "kind": "override", "decision": "override_gate", "evidence": {"p": 1}})
+            pivot = trail.log_decision("pivot", phase="verify", actor="human", why="w", evidence={})
+            fix = _post(client, {**NOTE, "kind": "correction", "supersedes_id": pivot["id"], "phase": "merge"})
+            self.assertEqual([r.status_code for r in (note, target, fix)], [201, 201, 201])
+            found = self._findings()
+        self.assertEqual(set(found), {target.json()["decision"]["id"]})
+
+
+# --- keyset reachability under concurrent appends ---------------------------------------------------------------
+
+
+def _walk_with_appends(case: unittest.TestCase, initial: list[tuple[int, str]], appends: list[list[tuple[int, str]]],
+                       limit: int, query: str = "") -> None:
+    """Page ``initial`` rows while appending ``appends[i]`` before page ``i + 1``: every initial row is visited
+    exactly once, newest first."""
+    with isolated_hermes_home():
+        _insert(_row(i, _ts(t)) for t, i in initial)
+        client = _client()
+        seen, cursor, step = [], None, 0
+        while True:
+            res = _get(client, f"?limit={limit}{query}" + (f"&before={cursor}" if cursor else ""))
+            case.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            seen += [(i["ts"], i["id"]) for i in body["items"]]
+            if step < len(appends):
+                _insert(_row(i, _ts(t)) for t, i in appends[step])
+                step += 1
+            if not body["has_more"]:
+                break
+            cursor = body["next_cursor"]
+    expected = sorted(((_ts(t), i) for t, i in initial), reverse=True)
+    case.assertEqual(len(seen), len(set(seen)))
+    case.assertEqual([s for s in seen if s in set(expected)], expected)
+
+
+class TestKeysetReachability(unittest.TestCase):
+    def test_seeded_random_walks(self):
+        rng = random.Random(20261209)
+        for trial in range(6):
+            with self.subTest(trial=trial):
+                n = rng.randint(0, 12)
+                initial = [(rng.randint(0, 5), f"d_{trial}_{k:02d}") for k in range(n)]
+                appends = [[(rng.randint(10, 20), f"d_new_{trial}_{s}_{k}") for k in range(rng.randint(0, 3))]
+                           for s in range(4)]
+                _walk_with_appends(self, initial, appends, rng.randint(1, 4))
+
+    if given is not None:
+        @settings(max_examples=25, deadline=None, suppress_health_check=list(HealthCheck))
+        @given(
+            initial=st.lists(st.tuples(st.integers(0, 6), st.from_regex(r"d_[a-f0-9]{4}", fullmatch=True)),
+                             max_size=10, unique_by=lambda r: r[1]),
+            appends=st.lists(st.lists(st.tuples(st.integers(7, 20), st.from_regex(r"n_[a-f0-9]{4}", fullmatch=True)),
+                                      max_size=3, unique_by=lambda r: r[1]), max_size=4),
+            limit=st.integers(1, 5),
+        )
+        def test_property_every_row_exactly_once_under_appends(self, initial, appends, limit):
+            ids = [i for batch in appends for _, i in batch]
+            if len(ids) == len(set(ids)):
+                _walk_with_appends(self, initial, appends, limit)
+
+
+# --- preset / search / idempotency / barrier properties -----------------------------------------------------------
+
+# code -> (canonical land_change, override row) for the generated pool; kinds come from `evidence.decision_kind`.
+CODES = {"change_gate": (False, False), "pr_gate": (False, False), "merge_pr": (True, False),
+         "land_change": (True, False), "note": (False, False), "correction": (False, False),
+         "accept_risk": (False, True), "override_gate": (False, True), "pivot": (False, False)}
+QUERIES = ("", "preset=mine", "preset=human", "preset=merges", "preset=overrides", "preset=flagged", "q=merge%20gate",
+           "q=note", "repo_scope=registered", "repo_scope=other", "preset=human&q=gate", "workstream=ws-a")
+
+
+def _generated_rows(spec: list[tuple[int, str, str, bool, str, str]]) -> list[tuple[Any, ...]]:
+    rows = []
+    for n, (t, code, actor, tagged, repo, ws) in enumerate(spec):
+        kind = {"note": "note", "correction": "correction"}.get(code, "override" if CODES[code][1] else None)
+        evidence = {"decision_kind": kind, "pr": n} if tagged and kind else {"pr": n}
+        rows.append(_row(f"d_{n:03d}", _ts(t), code, actor=actor, evidence=evidence, repo=repo, workstream=ws,
+                         phase="design"))
+    return rows
+
+
+def _check_filters(case: unittest.TestCase, spec: list[tuple[int, str, str, bool, str, str]], limit: int) -> None:
+    with isolated_hermes_home():
+        _register("acme", "acme/app", "/srv/acme")
+        if spec:
+            _insert(_generated_rows(spec))
+        client = _client()
+        everything = {i["id"]: i for i in _get(client, "?limit=200").json()["items"]}
+        for query in QUERIES:
+            full = _get(client, f"?{query}&limit=200" if query else "?limit=200").json()
+            ids = [i["id"] for i in full["items"]]
+            case.assertEqual(_all_ids(client, query, limit), ids, query)
+            case.assertEqual(full["total_count"], len(ids), query)
+            case.assertEqual(sum(full["facets"]["by_category"].values()), len(ids), query)
+            for item in full["items"]:
+                code = item["code"]
+                case.assertFalse(item["kind"] in ("note", "correction") and item["importance"] == "attention")
+                case.assertEqual(item["kind"] == "override", item["kind"] == "override" and CODES[code][1])
+                if query == "preset=merges":
+                    case.assertTrue(CODES[code][0])
+                if query == "preset=overrides":
+                    case.assertTrue(CODES[code][1] and item["kind"] in ("override", "decision"))
+                if query == "preset=mine":
+                    case.assertIn(item["actor"], ("human", "cli"))
+            if query == "preset=merges":
+                case.assertEqual(set(ids), {k for k, v in everything.items() if CODES[v["code"]][0]})
+            if query == "preset=overrides":
+                case.assertEqual(set(ids), {k for k, v in everything.items() if CODES[v["code"]][1]})
+            if query == "q=merge%20gate":
+                case.assertEqual(set(ids), {k for k, v in everything.items() if v["code"] in ("change_gate",
+                                                                                              "pr_gate")})
+
+
+SPEC_ROW = (st.tuples(st.integers(0, 30), st.sampled_from(sorted(CODES)), st.sampled_from(["human", "cli", "bot"]),
+                      st.booleans(), st.sampled_from(["", "acme", "other"]), st.sampled_from(["", "ws-a", "ws-b"]))
+            if given is not None else None)
+
+
+class TestFilterAndWriteProperties(unittest.TestCase):
+    def test_seeded_filter_walks(self):
+        rng = random.Random(7)
+        for trial in range(3):
+            spec = [(rng.randint(0, 30), rng.choice(sorted(CODES)), rng.choice(["human", "cli", "bot"]),
+                     rng.random() < 0.5, rng.choice(["", "acme", "other"]), rng.choice(["", "ws-a", "ws-b"]))
+                    for _ in range(rng.randint(0, 14))]
+            with self.subTest(trial=trial):
+                _check_filters(self, spec, rng.randint(1, 4))
+
+    if given is not None:
+        @settings(max_examples=12, deadline=None, suppress_health_check=list(HealthCheck))
+        @given(spec=st.lists(SPEC_ROW, max_size=14), limit=st.integers(1, 4))
+        def test_property_presets_search_and_pagination_agree(self, spec, limit):
+            _check_filters(self, spec, limit)
+
+        @settings(max_examples=12, deadline=None, suppress_health_check=list(HealthCheck))
+        @given(posts=st.lists(st.tuples(st.sampled_from(["k1", "k2", "k3"]), st.sampled_from(["a", "b"]),
+                                        st.booleans()), min_size=1, max_size=8))
+        def test_property_idempotency_replays_or_conflicts(self, posts):
+            with isolated_hermes_home():
+                client, first = _client(), {}
+                for key, why, in_header in posts:
+                    body = {**NOTE, "why": why, **({} if in_header else {"idempotency_key": key})}
+                    res = _post(client, body, **({"Idempotency-Key": key} if in_header else {}))
+                    if key not in first:
+                        self.assertEqual(res.status_code, 201, res.text)
+                        first[key] = (why, res.json()["decision"]["id"])
+                    elif first[key][0] == why:
+                        self.assertEqual((res.status_code, res.json()["decision"]["id"]), (200, first[key][1]))
+                    else:
+                        _assert_v2_error(self, res, 409, "conflict")
+                self.assertEqual(_count(), len(first))
+
+        @settings(max_examples=12, deadline=None, suppress_health_check=list(HealthCheck))
+        @given(prefix=st.text("abc ", max_size=5), case_fn=st.sampled_from([str.lower, str.upper, str.title]),
+               where=st.sampled_from(["why", "evidence", "card", "result"]),
+               path=st.sampled_from(["/home/u/x", "~/y", "HOME/z", "/srv/acme/src"]))
+        def test_property_barrier_and_paths_never_leave(self, prefix, case_fn, where, path):
+            with isolated_hermes_home() as home:
+                _register("acme", "acme/app", "/srv/acme")
+                text = f"{prefix}{case_fn(BARRIER)} at {path.replace('HOME', str(home))}"
+                fields = {"why": text if where == "why" else "w", "card": text if where == "card" else "",
+                          "result": text if where == "result" else "",
+                          "evidence": {"v": text, "k": [text]} if where == "evidence" else None}
+                _insert([_row("d_1", _ts(1), "pivot", actor="human", **fields)])
+                client = _client()
+                out = _get(client).text + _get(client, "?q=pivot").text
+                for needle in (BARRIER, str(home), "/home/", "~/", "/srv/acme"):
+                    self.assertNotIn(needle.lower(), out.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
