@@ -447,7 +447,7 @@ class TestFastSetupRecipes(unittest.TestCase):
             self.skipTest("pnpm not installed")
         (cache_env,) = [f["cache_env"] for _, f, _, _ in fast_setup_recipes()
                         if f["setup_steps"][0]["argv"][0] == "pnpm"]
-        ambient = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PNPM_", "NPM_CONFIG_STORE"))}
+        ambient = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PNPM_", "NPM_CONFIG_"))}
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp, "cache")
             cache_dir.mkdir()
