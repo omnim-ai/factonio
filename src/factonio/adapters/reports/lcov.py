@@ -12,16 +12,18 @@ from .common import MAX_REPORT_BYTES, decode_text, line_coverage_summary, source
 
 END_OF_RECORD = "end_of_record"
 _TAG = re.compile(r"[A-Z]+")
-# shortcut: line numbers and hit counts above 18 digits fail closed; no real tracefile comes near that.
-_COUNT = re.compile(r"[0-9]{1,18}")
+# shortcut: line numbers above 18 digits fail closed (far past any source file); widen only if a tool emits them.
+_LINE = re.compile(r"[0-9]{1,18}")
+_HITS = re.compile(r"[0-9]+")
 
 
 def _da(value: str) -> tuple[int, bool]:
-    """A ``DA:<line>,<hits>[,<checksum>]`` value as ``(line, hit)``."""
+    """A ``DA:<line>,<hits>[,<checksum>]`` value as ``(line, hit)``; hits of any length are never ``int()``-parsed."""
     parts = value.split(",")
-    if len(parts) not in (2, 3) or not all(_COUNT.fullmatch(part) for part in parts[:2]) or int(parts[0]) < 1:
+    if (len(parts) not in (2, 3) or not _LINE.fullmatch(parts[0]) or not _HITS.fullmatch(parts[1])
+            or int(parts[0]) < 1):
         raise ReportParseError("lcov DA must be <positive line>,<non-negative integer hits>[,<checksum>]")
-    return int(parts[0]), int(parts[1]) > 0
+    return int(parts[0]), parts[1].strip("0") != ""
 
 
 class _Reader:

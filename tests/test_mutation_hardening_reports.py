@@ -166,11 +166,13 @@ class TestLcovMutationHardening(unittest.TestCase):
 
     def test_da_boundaries(self) -> None:
         for value, want in (("1,0", (set(), {1})), ("1,1", ({1}, set())), ("2,0,x", (set(), {2})),
-                            ("10,2", ({10}, set()))):
+                            ("10,2", ({10}, set())), ("3,10", ({3}, set())), ("1,1000000000000000000", ({1}, set())),
+                            ("1,18446744073709551615", ({1}, set())), ("1,0000000000000000001", ({1}, set())),
+                            ("1,0000000000000000000", (set(), {1})), ("1," + "9" * 5000, ({1}, set()))):
             with self.subTest(value=value):
                 self.assertEqual(lines(lcov(f"SF:a\nDA:{value}\nend_of_record\n"))["a"], want)
         for value in ("0,1", "-1,1", "1,-1", "1", "1,2,3,4", "1,x", "a,1", "1.5,1", "1,1.0", "+1,1", "1, 1", ",1",
-                      "1" * 19 + ",1"):
+                      "1,", "1,1 ", "1,\u0661", "1" * 19 + ",1"):
             with self.subTest(value=value), self.assertRaisesRegex(ReportParseError, "DA"):
                 lcov(f"SF:a\nDA:{value}\nend_of_record\n")
 

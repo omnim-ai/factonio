@@ -714,6 +714,7 @@ class TestLcovParserContract(ReportContractTests, unittest.TestCase):
     valid_reports = (
         lcov("src/a.py\nDA:1,1\nDA:2,0\nLF:2\nLH:1"), LCOV_SAMPLE, lcov("a.c\nFN:1,f\nBRDA:1,0,0,-\nDA:1,3,abc=="),
         lcov("x", "x\nDA:4,0", prefix=""), b"\n\nTN:t\r\nSF:C:\\src\\a.c\r\nDA:1,0\r\nend_of_record\r\n",
+        lcov("a\nDA:1,18446744073709551615\nDA:2,0000000000000000001\nDA:3,0000000000000000000"),
     )
     malformed_reports = (
         b"DA:1,1\n", b"end_of_record\n", b"LF:1\n" + lcov("a"), lcov("a") + b"end_of_record\n",
@@ -739,6 +740,13 @@ class TestLcovParserMetrics(unittest.TestCase):
         self.assertEqual(_line_sets("lcov", data), {"a.py": ({1, 3}, {2, 4}), "b.py": (set(), {1})})
         self.assertEqual(_metrics("lcov", data), {"file_count": 2, "line_count": 5, "covered_line_count": 2,
                                                   "line_coverage": 40.0})
+
+    def test_hit_counts_are_unbounded_decimal_integers(self) -> None:
+        data = lcov("a\nDA:1,1000000000000000000\nDA:2,18446744073709551615\nDA:3,0000000000000000001\n"
+                    "DA:4,0000000000000000000")
+        self.assertEqual(_line_sets("lcov", data), {"a": ({1, 2, 3}, {4})})
+        self.assertEqual(_metrics("lcov", data), {"file_count": 1, "line_count": 4, "covered_line_count": 3,
+                                                  "line_coverage": 75.0})
 
     def test_nothing_instrumented_is_an_undefined_coverage(self) -> None:
         self.assertEqual(_metrics("lcov", lcov("a.py\nFNF:0", "b.py")), {
