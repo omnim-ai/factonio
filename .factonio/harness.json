@@ -640,6 +640,7 @@
       "GET /v2/repos",
       "GET /v2/repos/{slug}",
       "GET /v2/repos/{slug}/harness",
+      "GET /v2/trail",
       "GET /workstreams",
       "GET /workstreams/{workstream}/report",
       "PATCH /repos/{slug}",
@@ -652,6 +653,7 @@
       "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
       "POST /trail/decisions",
+      "POST /v2/trail/decisions",
       "POST /workstreams/{workstream}/archive"
     ],
     "cli_commands": [
