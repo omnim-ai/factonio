@@ -15,7 +15,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -245,30 +245,46 @@ def search_fields(item: Mapping[str, Any]) -> list[str]:
             item["card_id"], item["id"], item["actor"]]
 
 
+_PRESET_TESTS: dict[str, Callable[[Mapping[str, Any]], bool]] = {
+    "mine": lambda item: item["actor_kind"] == "human",
+    "human": lambda item: item["category"] == "human",
+    "merges": lambda item: item["canonical_code"] == "land_change",
+    "flagged": lambda item: bool(item["flagged"]),
+    "overrides": lambda item: _is_override(item["kind"], item["code"]),
+}
+
+
+def _in_preset(item: Mapping[str, Any], preset: str) -> bool:
+    test = _PRESET_TESTS.get(preset)
+    return test is None or test(item)
+
+
+def _in_window(stamp: Optional[int], query: LedgerQuery) -> bool:
+    """An unparseable ``ts`` passes only when neither bound is set."""
+    if query.since_ms is None and query.until_ms is None:
+        return True
+    if stamp is None:
+        return False
+    return (query.since_ms is None or stamp >= query.since_ms) and (query.until_ms is None or stamp <= query.until_ms)
+
+
+def _in_scope(item: Mapping[str, Any], query: LedgerQuery) -> bool:
+    return ((query.repo is None or item["repo"] == query.repo)
+            and (query.repo_scope == "all" or item["repo_registered"] == (query.repo_scope == "registered"))
+            and (query.workstream is None or item["workstream"] == query.workstream))
+
+
+def _matches_text(item: Mapping[str, Any], q: Optional[str]) -> bool:
+    if q is None:
+        return True
+    needle = fold(q)
+    return any(needle in fold(f) for f in search_fields(item) if f)
+
+
 def matches(item: Mapping[str, Any], query: LedgerQuery) -> bool:
     """Whether ``item`` passes every filter of ``query`` (the cursor is applied separately)."""
-    preset = query.preset
-    if preset == "mine" and item["actor_kind"] != "human" or preset == "human" and item["category"] != "human":
-        return False
-    if preset == "merges" and item["canonical_code"] != "land_change" or preset == "flagged" and not item["flagged"]:
-        return False
-    if preset == "overrides" and not _is_override(item["kind"], item["code"]):
-        return False
-    stamp = item["ts_ms"]
-    if (query.since_ms is not None or query.until_ms is not None) and stamp is None:
-        return False
-    if query.since_ms is not None and stamp < query.since_ms or query.until_ms is not None and stamp > query.until_ms:
-        return False
-    if query.repo is not None and item["repo"] != query.repo:
-        return False
-    if query.repo_scope != "all" and item["repo_registered"] != (query.repo_scope == "registered"):
-        return False
-    if query.workstream is not None and item["workstream"] != query.workstream:
-        return False
-    if query.q is not None:
-        needle = fold(query.q)
-        return any(needle in fold(f) for f in search_fields(item) if f)
-    return True
+    return (_in_preset(item, query.preset) and _in_window(item["ts_ms"], query) and _in_scope(item, query)
+            and _matches_text(item, query.q))
 
 
 def facets(items: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, int]]:

@@ -195,6 +195,17 @@ class TestClassification(unittest.TestCase):
         self.assertFalse(ledger.matches(self._item("note", actor="orchestrator"), ledger.LedgerQuery(preset="mine")))
         self.assertTrue(ledger.matches(self._item("pivot"), ledger.LedgerQuery(preset="human")))
 
+    def test_date_window_bounds_and_unparseable_timestamps(self):
+        item, undated = self._item("pivot"), self._item("pivot", ts="not a time")
+        at = item["ts_ms"]
+        self.assertIsNone(undated["ts_ms"])
+        for since, until, expected in ((None, None, [True, True]), (at, None, [True, False]),
+                                       (None, at, [True, False]), (at + 1, None, [False, False]),
+                                       (None, at - 1, [False, False]), (at, at, [True, False])):
+            with self.subTest(since=since, until=until):
+                query = ledger.LedgerQuery(since_ms=since, until_ms=until)
+                self.assertEqual([ledger.matches(i, query) for i in (item, undated)], expected)
+
     def test_search_uses_taxonomy_codes_aliases_and_labels(self):
         gate, legacy, land = self._item("change_gate", "bot"), self._item("pr_gate", "bot"), self._item("land_change")
         for q, expected in (("merge gate", [True, True, False]), ("Merge_Gate", [True, True, False]),
