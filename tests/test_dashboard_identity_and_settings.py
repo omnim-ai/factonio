@@ -757,3 +757,103 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
                 for good in ("vp_abcdef", "vp_8c9d16e48b", "vp_" + "0" * 32):
                     self.assertEqual(client.post(url, json={"panel_id": good}).status_code, 200)
             self.assertEqual([c.kwargs["panel_id"] for c in ev.call_args_list], ["vp_abcdef", "vp_8c9d16e48b", "vp_" + "0" * 32])
+
+
+class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
+    """`GET /status` api_version + capability manifest, and the `dashboard/schemas.py` wire models."""
+
+    CAPABILITIES = ("arena_evaluate", "countersign", "harness_approve", "harness_audit", "land_change",
+                    "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
+                    "repo_settings", "trail_audit", "workstream_archive", "workstream_report")
+
+    def _client(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+
+        app = FastAPI()
+        app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+        return plugin_api, TestClient(app)
+
+    def test_status_keeps_legacy_fields_and_adds_api_version_and_capabilities(self):
+        import re
+
+        with isolated_hermes_home():
+            _api, client = self._client()
+            res = client.get("/api/plugins/factonio/status")
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(set(body), {"ok", "repos_count", "counts", "models", "cross_model_warning", "api_version",
+                                     "capabilities"})
+        self.assertEqual((body["ok"], body["repos_count"], body["cross_model_warning"], body["api_version"]),
+                         (True, 0, None, 1))
+        self.assertEqual((body["counts"]["total"], body["models"]["build"]["phase"]), (0, "build"))
+        caps = body["capabilities"]
+        self.assertEqual(caps, sorted(set(caps)))
+        self.assertTrue(all(re.fullmatch(r"[a-z][a-z0-9_]*", c) for c in caps), caps)
+        self.assertEqual(tuple(caps), self.CAPABILITIES)
+
+    def test_every_capability_names_an_existing_route_with_that_method(self):
+        from dashboard import plugin_api
+
+        routes = {(m, r.path) for r in plugin_api.router.routes for m in getattr(r, "methods", ())}
+        self.assertEqual(tuple(sorted(plugin_api._CAPABILITY_ROUTES)), self.CAPABILITIES)
+        for cap, (method, path) in plugin_api._CAPABILITY_ROUTES.items():
+            with self.subTest(cap=cap):
+                self.assertIn((method, path), routes)
+
+    def test_status_payload_drift_is_a_server_error_not_a_coerced_response(self):
+        from pydantic import ValidationError
+
+        with isolated_hermes_home():
+            api, client = self._client()
+            for patch in (mock.patch.object(api._metrics, "status_counts", return_value={"total": True}),
+                          mock.patch.object(api._config, "check_cross_model_warning", return_value=7)):
+                with self.subTest(patch=patch.attribute), patch, self.assertRaises(ValidationError):
+                    client.get("/api/plugins/factonio/status")
+
+    def test_action_descriptor_validation(self):
+        from pydantic import ValidationError
+
+        from dashboard import plugin_api
+
+        action = plugin_api._schemas.ActionDescriptor
+        good = {"kind": "land_change", "label": "Land", "enabled": True, "disabled_reason": None,
+                "endpoint": "/land-change", "pins": {"head_sha": "a" * 40, "pr": 7, "draft": False, "base": None}}
+        self.assertEqual(action.model_validate(good).model_dump(mode="json"), good)
+        disabled = {**good, "kind": "some_future_kind", "enabled": False, "disabled_reason": "CI is pending"}
+        self.assertEqual(action.model_validate(disabled).kind, "some_future_kind")
+        bad = (
+            {**good, "extra": 1}, {**good, "disabled_reason": "why"}, {**good, "enabled": False},
+            {**good, "enabled": False, "disabled_reason": "  "}, {**good, "enabled": "true"}, {**good, "enabled": 1},
+            {**good, "label": " "}, {**good, "label": "a\x00b"}, {**good, "kind": ""}, {**good, "endpoint": "land-change"},
+            {**good, "endpoint": "//evil.example/x"}, {**good, "endpoint": "https://evil.example/"},
+            {**good, "endpoint": "/repos/../x"}, {**good, "endpoint": "/a b"}, {**good, "pins": {"n": 1.5}},
+            {**good, "pins": {"n": [1]}}, {k: v for k, v in good.items() if k != "disabled_reason"},
+        )
+        for payload in bad:
+            with self.subTest(payload=payload), self.assertRaises(ValidationError):
+                action.model_validate(payload)
+
+    def test_schemas_load_by_file_path_once_under_any_import_name(self):
+        import ast
+
+        from dashboard import plugin_api
+
+        schemas_path = (PLUGIN_ROOT / "dashboard" / "schemas.py").resolve()
+        first = _load_plugin_api("factonio_test_schemas_api_a")
+        second = _load_plugin_api("factonio_test_schemas_api_b")
+        self.assertIs(first._schemas, second._schemas)
+        self.assertIs(first._schemas, plugin_api._schemas)
+        self.assertEqual(Path(first._schemas.__file__).resolve(), schemas_path)
+        with _isolated_factonio_modules():  # hides every loaded copy of this checkout, schemas included
+            fresh = _load_plugin_api("factonio_test_schemas_api_fresh")
+            self.assertIsNot(fresh._schemas, first._schemas)
+            self.assertIs(sys.modules[fresh._schemas.__name__], fresh._schemas)
+            self.assertEqual(Path(fresh._schemas.__file__).resolve(), schemas_path)
+            self.assertEqual(fresh._schemas.API_VERSION, 1)
+        roots = {(n.module if isinstance(n, ast.ImportFrom) else a.name).split(".")[0]
+                 for n in ast.walk(ast.parse(schemas_path.read_text(encoding="utf-8")))
+                 if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
+        self.assertEqual(roots, {"typing", "pydantic"})
