@@ -836,6 +836,69 @@ class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
         self.assertEqual(hp._optional_stack_hooks(jvm, ["jvm"])[0]["command"], "mvn -B checkstyle:check")
 
 
+class TestHarnessProfilesGoStarterHardening(unittest.TestCase):
+    """WS-3 Go starter hooks: exact commands, gated reports, planned `.factonio/` starters and promotion notes."""
+
+    def test_go_starter_hook_commands_reports_and_planned_files(self) -> None:
+        out = "mkdir -p build/factonio && golangci-lint run "
+        base = '--new-from-rev="${FACTONIO_BASE_REF:-HEAD}" --output.sarif.path=build/factonio/'
+        starter = ".factonio/golangci.yml"
+        always = {".factonio/golangci-complexity.yml", ".factonio/crap_check.py"}
+        cases = {(): (f"--config {starter} ", f"--config {starter} ", always | {starter}),
+                 ("golangci-lint",): ("", f"--config {starter} ", always | {starter}),
+                 ("depguard",): (f"--config {starter} ", "", always | {starter}),
+                 ("golangci-lint", "depguard"): ("", "", always)}
+        for configured, (lint_cfg, arch_cfg, files) in cases.items():
+            with self.subTest(configured=configured):
+                hooks, planned = hp._go_hooks(
+                    {"capabilities": {"linters": [{"name": "golangci-lint", "configured": "golangci-lint" in configured}],
+                                      "architecture_linters": [{"name": "depguard",
+                                                                "configured": "depguard" in configured}]}},
+                    _STARTER_TEXTS)
+                by = {h["name"]: h for h in hooks}
+                self.assertEqual(planned, {p: _STARTER_TEXTS[p.removeprefix(".factonio/")] for p in files})
+                self.assertEqual(by["lint-go"]["command"], f"{out}{lint_cfg}{base}golangci.sarif ./...")
+                self.assertEqual(by["architecture-go"]["command"],
+                                 f"{out}{arch_cfg}--enable-only depguard {base}depguard.sarif ./...")
+        self.assertEqual(by["tests-go"]["command"],
+                         "mkdir -p build/factonio && gotestsum --junitfile build/factonio/junit.xml -- "
+                         "-coverprofile=build/factonio/coverage.out ./... && gcov2lcov -infile=build/factonio/coverage.out "
+                         "-outfile=build/factonio/lcov.info")
+        self.assertEqual(by["code-health-go"]["command"],
+                         f"{out}--config .factonio/golangci-complexity.yml --issues-exit-code=0 "
+                         "--output.sarif.path=build/factonio/complexity-go.sarif ./... && python3 .factonio/crap_check.py "
+                         "--complexity build/factonio/complexity-go.sarif --lcov build/factonio/lcov.info "
+                         "--out build/factonio/code-health-go.json")
+        reports = {n: (h["kind"], h.get("report")) for n, h in by.items() if n not in ("go-vet", "property-tests-go")}
+        self.assertEqual(reports,
+                         {"lint-go": ("static_check", {"parser": "sarif", "path": "build/factonio/golangci.sarif"}),
+                          "architecture-go": ("architecture",
+                                              {"parser": "sarif", "path": "build/factonio/depguard.sarif"}),
+                          "tests-go": ("custom", {"parser": "lcov", "path": "build/factonio/lcov.info"}),
+                          "code-health-go": ("code_health",
+                                             {"parser": "code_health", "path": "build/factonio/code-health-go.json"})})
+        self.assertEqual((by["tests-go"]["exclusive"], by["code-health-go"]["max_crap"],
+                          by["code-health-go"]["changed_only"]), (True, 10, True))
+        self.assertNotIn("max_clone_percent", by["code-health-go"])
+        self.assertNotIn("exclusive", by["lint-go"])
+        with mock.patch.object(hp, "_starter_report", return_value=None):
+            self.assertFalse(any("report" in h for h in hp._go_hooks({}, _STARTER_TEXTS)[0]))
+        for missing in ("golangci.yml", "golangci-complexity.yml", "crap_check.py"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, f"templates/{missing} is required"):
+                hp._go_hooks({}, {k: v for k, v in _STARTER_TEXTS.items() if k != missing})
+
+    def test_go_promotion_notes_need_every_binary_the_hook_runs(self) -> None:
+        def notes(*installed: str) -> list[bool]:
+            entries = [{"name": n, "configured": False, "installed": True} for n in installed]
+            hooks = hp._go_hooks({"capabilities": {"linters": entries, "test_runners": entries}}, _STARTER_TEXTS)[0]
+            return [h["description"].endswith("on this repository.") for h in hooks]
+
+        self.assertEqual(notes(), [False] * 6)
+        self.assertEqual(notes("golangci-lint"), [False, True, True, False, True, False])
+        self.assertEqual(notes("gotestsum"), [False] * 6)
+        self.assertEqual(notes("gotestsum", "gcov2lcov"), [False, False, False, True, False, False])
+
+
 class TestHarnessSchemaTier2LanguagesHardening(unittest.TestCase):
     def test_lang_by_ext_and_scan_exts(self) -> None:
         expected = {".java": "jvm", ".kt": "jvm", ".kts": "jvm", ".cs": "dotnet", ".fs": "dotnet", ".php": "php",
