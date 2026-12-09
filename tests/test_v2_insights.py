@@ -200,28 +200,30 @@ class TestFoldTiles(unittest.TestCase):
         self.assertEqual(len(payload["buckets"]), 7)
         self.assertEqual(payload["generated_ms"], NOW_MS)
 
-    def test_escape_rate_uses_window_verified_totals_across_midnight(self):
-        """A Code Check pass before midnight and a Behavior Check pass after it verify one change, as in `kpi`."""
-        midnight = DAY_END - DAY_MS
-        facts = [Fact("code", midnight - 60_000, "ws-a", 1.0), Fact("behavior", midnight + 60_000, "ws-a", 1.0),
-                 Fact("escape", midnight + 120_000, "ws-a", 1.0)]
-        payload = insights.project(facts, range_key="7d", repo=None, now_ms=NOW_MS)
-        self.assertEqual([b["escapes"]["verified"] for b in payload["buckets"][-2:]], [1, 1])
-        escape = _tile(payload, "escape_rate")
-        self.assertEqual((escape["numerator"], escape["denominator"], escape["value"]), (1, 1, 1.0))
-
-    def test_escape_rate_does_not_depend_on_all_bucket_width(self):
-        """An unrelated old card widens the ``all`` buckets (merging the two days) without changing the tile."""
+    def test_escape_verified_is_additive_across_midnight_and_bucket_width(self):
+        """A Code Check pass before midnight and a Behavior Check pass + escape after it: the buckets' ``verified``
+        sum to the tile denominator (``kpi``'s ``max`` of the window totals), whatever the ``all`` bucket width."""
         midnight = DAY_END - DAY_MS
         facts = [Fact("first", midnight - 60_000, "ws-a", 0.0), Fact("code", midnight - 60_000, "ws-a", 1.0),
                  Fact("behavior", midnight + 60_000, "ws-a", 1.0), Fact("escape", midnight + 120_000, "ws-a", 1.0)]
-        old = Fact("first", NOW_MS - 400 * DAY_MS, "ws-old", 0.0)
+        daily = insights.project(facts, range_key="7d", repo=None, now_ms=NOW_MS)
+        self.assertEqual([b["escapes"]["verified"] for b in daily["buckets"][-2:]], [1, 0])  # Code Check dominates
         narrow = insights.project(facts, range_key="all", repo=None, now_ms=NOW_MS)
-        wide = insights.project([*facts, old], range_key="all", repo=None, now_ms=NOW_MS)
+        wide = insights.project([*facts, Fact("first", NOW_MS - 400 * DAY_MS, "ws-old", 0.0)], range_key="all",
+                                repo=None, now_ms=NOW_MS)
         self.assertEqual({b["end_ms"] - b["start_ms"] for b in narrow["buckets"]}, {DAY_MS})
         self.assertGreater(wide["buckets"][0]["end_ms"] - wide["buckets"][0]["start_ms"], DAY_MS)
-        self.assertEqual(_tile(narrow, "escape_rate"), _tile(wide, "escape_rate"))
-        self.assertEqual(_tile(wide, "escape_rate")["value"], 1.0)
+        for payload in (daily, narrow, wide):
+            escape = _tile(payload, "escape_rate")
+            self.assertEqual(sum(b["escapes"]["verified"] for b in payload["buckets"]), 1)
+            self.assertEqual((escape["numerator"], escape["denominator"], escape["value"]), (1, 1, 1.0))
+
+    def test_escape_verified_follows_the_window_dominant_stream(self):
+        facts = [_fact("code", 0.5), _fact("behavior", 1.5), _fact("behavior", 2.5), _fact("escape", 2.5)]
+        payload = insights.project(facts, range_key="7d", repo=None, now_ms=NOW_MS)
+        self.assertEqual([b["escapes"]["verified"] for b in payload["buckets"][-4:]], [0, 1, 1, 0])
+        escape = _tile(payload, "escape_rate")
+        self.assertEqual((escape["numerator"], escape["denominator"], escape["value"]), (1, 2, 0.5))
 
     def test_empty_series_is_null_rates_zero_count_and_all_has_no_previous(self):
         payload = insights.project([], range_key="all", repo=None, now_ms=NOW_MS)
@@ -284,6 +286,7 @@ def _check_agreement(case: unittest.TestCase, facts: list[Fact], range_key: str,
         "avg_retries": (total("retries", "retries"), total("retries", "units")),
         "workstreams_count": (sum(b["workstreams_started"] for b in buckets), 1),
     }
+    case.assertEqual(total("escapes", "verified"), expected["escape_rate"][1])
     for tile in payload["tiles"]:
         num, den = expected[tile["key"]]
         case.assertEqual((tile["numerator"], tile["denominator"]), (num, den))
@@ -393,7 +396,9 @@ class TestInsightsRoute(unittest.TestCase):
             retries = _tile(data, "avg_retries")
             self.assertEqual((retries["numerator"], retries["denominator"]),
                              (kpi["rework"]["total_retries"], kpi["rework"]["units_total"]))
-            self.assertEqual(_tile(data, "escape_rate")["numerator"], kpi["escapes"]["count"])
+            escape = _tile(data, "escape_rate")
+            self.assertEqual((escape["numerator"], escape["denominator"]),
+                             (kpi["escapes"]["count"], kpi["escapes"]["verified_total"]))
             self.assertEqual(_tile(data, "workstreams_count")["value"], float(kpi["totals"]["workstreams"]))
             self.assertEqual(_tile(data, "workstreams_count")["denominator"], 1)
             for key, count in (("7d", 7), ("all", 1)):
@@ -480,6 +485,18 @@ class TestInsightsRoute(unittest.TestCase):
             res = self._get()
             self._assert_error(res, 503, "store_unavailable")
             self.assertNotIn(str(home), res.text)
+
+    def test_malformed_registry_entries_are_503_filtered_or_not(self):
+        for entry in (None, [], "oops", {"repo": 123}, {"repo": "acme/api", "path": 7}, {"slug": False}):
+            with isolated_hermes_home() as home:
+                _seed_kanban_db(home / "kanban.db", time.time())
+                _write_registry(home, {"acme-api": entry, "acme-web": {"repo": "acme/web"}}, None)
+                for query in ("", "?repo=acme-api", "?repo=acme-web"):
+                    with self.subTest(entry=entry, query=query):
+                        memo.clear()
+                        res = self._get(query)
+                        self._assert_error(res, 503, "store_unavailable")
+                        self.assertNotIn(str(home), res.text)
 
     def test_trail_missing_required_columns_is_503(self):
         """A `trail.db` whose ``decisions`` table passes watermark reads but lacks ``decision`` / ``repo_slug``."""

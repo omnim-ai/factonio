@@ -1708,9 +1708,7 @@ def v2_insights(request: Request):
     if range_key not in _projection_insights.RANGES:
         raise _v2_error(422, "invalid_request", f"range must be one of {', '.join(_projection_insights.RANGES)}.")
     try:
-        payload = _projection_insights.insights(range_key, query.get("repo"), int(time.time() * 1000))
+        payload = _v2_store(lambda: _projection_insights.insights(range_key, query.get("repo"), int(time.time() * 1000)))
     except _projection_insights.UnknownRepoError:
         raise _v2_error(422, "invalid_request", "repo must be a registered repository slug.") from None
-    except _projection_watermark.StoreUnavailableError as exc:
-        raise _v2_error(503, "store_unavailable", str(exc)) from None
     return _v2_public(_schemas.InsightsResponse, payload)

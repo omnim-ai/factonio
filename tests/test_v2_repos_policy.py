@@ -358,12 +358,14 @@ class TestReposRoutes(unittest.TestCase):
             self.assertEqual(client.get(f"{API}/v2/repos?profile=x").status_code, 200)
 
     def test_corrupt_registry_or_config_is_503_never_an_empty_200(self):
-        for corrupt in ("registry", "config", "registry-array", "record"):
+        for corrupt in ("registry", "config", "registry-array", "record", "identity"):
             with self.subTest(corrupt=corrupt), _home() as (home, client, _):
                 if corrupt == "config":
                     (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
                 elif corrupt == "record":  # one non-mapping record is never silently dropped
                     _write_registry({**_registry(), "zz-svc": ["corrupt-record"]})
+                elif corrupt == "identity":  # an identity field of the wrong type
+                    _write_registry({**_registry(), "zz-svc": {"repo": 123}})
                 else:
                     config.repos_store_path().write_text("{not json" if corrupt == "registry" else "[]",
                                                          encoding="utf-8")

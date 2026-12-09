@@ -3,7 +3,7 @@
 Pure core (zero I/O): `card_facts` turns loaded cards and runs into dated facts with the existing `metrics.kpi` rules
 (verdicts, `[escape]` cards, Unit retries, active phase durations); `bucket_edges`, `fold_buckets`, `fold_tiles`
 and `project` bucket them and fold every tile from that one bucket list, never from a second query.
-Thin shell: `load_snapshot` reads `kanban.db`, `trail.db` and `repos.json` read-only once per watermark (memoized);
+Thin shell: `load_snapshot` reads `kanban.db`, `trail.db` and the strict `repos.read_registry` read-only once per watermark (memoized);
 `insights` filters by repository and projects.
 """
 
@@ -16,7 +16,6 @@ import statistics
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NamedTuple, Optional
 
-from ..config.config import list_repos
 from ..foundation.store_kanban import read_snapshot
 from ..foundation.vocabulary import VERIFY_PHASES, WORKER_PROFILE
 from ..metrics.cards import resolve_workstream_repo
@@ -24,6 +23,7 @@ from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_se
 from ..trail.decisions import workstream_repos_on_conn
 from ..verification.panel import card_targets, card_verdict, classify_phase, parse_unit_slug
 from . import memo
+from .repos import read_registry
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_kanban, open_trail, read_watermark
 
 RANGES: tuple[str, ...] = ("7d", "30d", "all")
@@ -180,15 +180,19 @@ def _index(edges: Sequence[tuple[int, int]], ts_ms: int) -> Optional[int]:
 
 
 def fold_buckets(facts: Iterable[Fact], edges: Sequence[tuple[int, int]]) -> list[dict[str, Any]]:
-    """The bucket series over ``edges``; each bucket's ``escapes.verified`` is the `kpi` rule
-    ``max(Code Check passes, Behavior Check passes)`` of that bucket alone (the tile re-applies it to window sums)."""
+    """The bucket series over ``edges``. Each bucket's ``escapes.verified`` is its pass count of the window's
+    dominant Verify stream (Code Check unless Behavior Check has more passes over the whole window), so it stays
+    additive: its window sum is the `kpi` escape denominator ``max(Code Check passes, Behavior Check passes)``,
+    independent of bucket width."""
     buckets = [_empty_bucket(start, end) for start, end in edges]
     for fact in facts:
         i = _index(edges, fact.ts_ms)
         if i is not None:
             _add(buckets[i], fact)
+    code, behavior = (sum(b[s]["pass"] for b in buckets) for s in ("code_check", "behavior_check"))
+    stream = "code_check" if code >= behavior else "behavior_check"
     for b in buckets:
-        b["escapes"]["verified"] = max(b["code_check"]["pass"], b["behavior_check"]["pass"])
+        b["escapes"]["verified"] = b[stream]["pass"]
     return buckets
 
 
@@ -200,19 +204,13 @@ def _sum(section: str, field: Optional[str] = None) -> TileTerm:
     return lambda buckets: sum(b[section] if field is None else b[section][field] for b in buckets)
 
 
-def _verified(buckets: Sequence[Mapping[str, Any]]) -> int:
-    """The `kpi` escape denominator over the whole window: ``max(total Code Check passes, total Behavior Check
-    passes)``, so the tile does not depend on bucket width."""
-    return max(_sum("code_check", "pass")(buckets), _sum("behavior_check", "pass")(buckets))
-
-
 # (key, label, window numerator, window denominator) folded from additive bucket fields; a ``None`` denominator
 # marks a count tile (``1``).
 TILES: tuple[tuple[str, str, TileTerm, Optional[TileTerm]], ...] = (
     ("code_check_pass_rate", "Code Check pass rate", _sum("code_check", "pass"), _sum("code_check", "total")),
     ("behavior_check_pass_rate", "Behavior Check pass rate", _sum("behavior_check", "pass"),
      _sum("behavior_check", "total")),
-    ("escape_rate", "Escape rate", _sum("escapes", "escaped"), _verified),
+    ("escape_rate", "Escape rate", _sum("escapes", "escaped"), _sum("escapes", "verified")),
     ("avg_retries", "Avg retries per unit", _sum("retries", "retries"), _sum("retries", "units")),
     ("workstreams_count", "Workstreams started", _sum("workstreams_started"), None),
 )
@@ -291,8 +289,8 @@ def _trail_repos(workstreams: Iterable[str]) -> dict[str, str]:
 
 
 def _read_snapshot() -> tuple[list[Fact], dict[str, Optional[str]], dict[str, Any]]:
+    repos = read_registry()
     try:
-        repos = list_repos()
         with open_kanban() as conn:
             tasks: list[dict[str, Any]] = []
             runs: dict[str, list[dict[str, Any]]] = {}
@@ -302,8 +300,6 @@ def _read_snapshot() -> tuple[list[Fact], dict[str, Optional[str]], dict[str, An
                     runs = metric_runs(conn, [t["id"] for t in tasks]) if tasks else {}
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    if not isinstance(repos, dict):
-        raise StoreUnavailableError(STORE_UNAVAILABLE)
     by_ws = _cards_by_workstream(tasks, runs)
     try:
         newest = _trail_repos(sorted(by_ws))
@@ -328,8 +324,8 @@ def insights(range_key: str, repo_slug: Optional[str], now_ms: int) -> dict[str,
     facts, workstream_repos, registry = load_snapshot()
     if repo_slug is not None:
         entry = registry.get(repo_slug)
-        if not isinstance(entry, Mapping):
+        if entry is None:
             raise UnknownRepoError("repo must be a registered repository slug")
-        path = entry.get("repo")
-        facts = for_repo(facts, workstream_repos, path) if isinstance(path, str) and path else []
+        name = entry.get("repo")
+        facts = for_repo(facts, workstream_repos, name) if name else []
     return project(facts, range_key=range_key, repo=repo_slug, now_ms=now_ms)
