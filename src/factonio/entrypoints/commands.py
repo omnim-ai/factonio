@@ -38,6 +38,7 @@ from ..config.config import (
 from ..evals.eval_skills import add_eval_arguments, run_eval_cli
 from ..harness import (
     DEFAULT_HOOK_TIMEOUT,
+    DEFAULT_STARTER_NAME,
     STORAGE_ADVISORY_TEXT,
     approve_harness,
     audit_harness,
@@ -49,6 +50,7 @@ from ..harness import (
     prove_probe_sensitivity,
     prove_red_before_green,
     run_mechanical_checks,
+    scaffold_formal_starter,
     show_harness,
     verify_formal_trace,
 )
@@ -470,6 +472,21 @@ def _print_harness_setup(res: dict[str, Any]) -> None:
             print(f"  {stream}:\n{res[stream]}")
 
 
+def _print_harness_formal_starter(res: dict[str, Any]) -> None:
+    if res.get("refused"):
+        print(f"REFUSED: {res['repo']} formal starter: {res.get('error')} (nothing written)")
+        return
+    verb = "WOULD WRITE" if res.get("dry_run") else "WROTE"
+    print(f"{verb}: {res['repo']} {res['stack']} formal starter `{res['name']}` ({len(res['files'])} files)")
+    for item in res["files"]:
+        print(f"  {item['role']}: {item['path']}")
+    print(f"  run emitter: {res['run_emitter']}")
+    for step in res.get("next_steps") or []:
+        print(f"  next: {step}")
+    for item in res["files"] if res.get("dry_run") else []:
+        print(f"\n--- {item['path']} ---\n{item['content']}", end="")
+
+
 _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "init": _print_harness_init,
     "show": _print_harness_show,
@@ -483,6 +500,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "migrate": _print_harness_migrate,
     "env": _print_harness_env,
     "setup": _print_harness_setup,
+    "formal-starter": _print_harness_formal_starter,
 }
 
 
@@ -2085,11 +2103,13 @@ def _parser_harness(sub: Any) -> Any:
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
         "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
-        "the owner-approved cache environment and setup of a Worktree, or (owner only) approve the exact "
+        "the owner-approved cache environment and setup of a Worktree, scaffold a non-clobbering formal starter kit "
+        "(formal-starter), or (owner only) approve the exact "
         "auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                      "verify-trace", "run-mechanical-checks", "approve", "migrate", "env", "setup"],
+                                      "verify-trace", "run-mechanical-checks", "approve", "migrate", "env", "setup",
+                                      "formal-starter"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path (env / setup: the registered "
                    "checkout or one of its linked Worktrees).")
@@ -2142,6 +2162,10 @@ def _parser_harness(sub: Any) -> Any:
                    help="approve: approve the harness committed at this git ref (read with git show; the checkout "
                    "is never touched) instead of the working tree.")
     p.add_argument("--revoke", action="store_true", help="approve: clear the Repository's active approval.")
+    p.add_argument("--stack", default=None,
+                   help="formal-starter (required): python, js_ts, go or rust (the trace emitter's language).")
+    p.add_argument("--name", default=None,
+                   help="formal-starter: Quint module / file stem (default state_machine; ^[a-z][a-z0-9_]{0,47}$).")
     return p
 
 
@@ -2187,6 +2211,20 @@ def _run_harness_migrate(args: Any) -> dict[str, Any]:
                            **{k: v for k, v in _cli_trail_context().items() if k != "actor"})
 
 
+def _run_harness_formal_starter(args: Any) -> dict[str, Any]:
+    if getattr(args, "force", False):
+        raise ValueError("harness formal-starter never overwrites existing files; --force is not supported")
+    if not getattr(args, "stack", None):
+        raise ValueError("harness formal-starter requires --stack python|js_ts|go|rust")
+    name = getattr(args, "name", None)
+    try:
+        return scaffold_formal_starter(args.repo, stack=args.stack,
+                                       name=DEFAULT_STARTER_NAME if name is None else name,
+                                       dry_run=bool(getattr(args, "dry_run", False)))
+    except OSError as exc:  # the partial kit is already rolled back
+        raise ValueError(f"harness formal-starter could not write the kit (nothing kept): {exc}") from exc
+
+
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
@@ -2197,6 +2235,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "migrate": _run_harness_migrate,
     "env": lambda args: harness_env(args.repo),
     "setup": lambda args: harness_setup(args.repo, timeout=getattr(args, "timeout", None)),
+    "formal-starter": _run_harness_formal_starter,
 }
 
 

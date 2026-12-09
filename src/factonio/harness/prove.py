@@ -1,7 +1,9 @@
-"""`harness init --prove`, red-before-green, probe sensitivity and formal trace replay proofs."""
+"""`harness init --prove`, red-before-green, probe sensitivity and formal trace replay proofs, plus the
+non-clobbering `harness formal-starter` kit writer."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -24,6 +26,15 @@ from .approval import (
     compute_harness_command_digest, enforce_harness_approval, require_harness_approved, resolve_approval_key,
 )
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
+from .formal_starter import (
+    DEFAULT_STARTER_NAME,
+    STARTER_DIR,
+    formal_starter_next_steps,
+    formal_starter_run_command,
+    formal_starter_template_names,
+    render_formal_starter,
+    validate_starter_name,
+)
 from .storage import storage_commands, storage_repo_facts
 from .loosening import committed_text
 from .markdown import render_verify_md, update_verify_md_schema_line
@@ -1024,6 +1035,104 @@ def verify_formal_trace(
         why = "could not run" if result.unrunnable else "rejected the trace"
         out["errors"].append(f"{config.backend} {step.name} {why} (exit {step.exit_code})")
     return out
+
+
+FORMAL_STARTER_TEMPLATES = Path(__file__).resolve().parent / "templates" / "formal"
+
+
+def _starter_blockers(root: Path, files: list[dict[str, str]]) -> tuple[list[str], str]:
+    """Repo-relative paths that block writing the kit, and why (empty when it can be written)."""
+    for rel in (".factonio", STARTER_DIR):
+        path = root / rel
+        if os.path.islink(path) or (os.path.lexists(path) and not path.is_dir()):
+            return [rel], f"{rel} is a symlink or not a directory"
+    existing = [f["path"] for f in files if os.path.lexists(root / f["path"])]
+    return existing, "would overwrite existing path(s)" if existing else ""
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_child_dir(parent_fd: int, name: str, created_dirs: list[tuple[int, str]]) -> int:
+    """Open (creating when missing) directory ``name`` under ``parent_fd``; a symlink or non-directory raises."""
+    try:
+        os.mkdir(name, dir_fd=parent_fd)
+        created_dirs.append((parent_fd, name))
+    except FileExistsError:
+        pass
+    return os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+
+
+def _write_new(dir_fd: int, name: str, content: str, created_files: list[str]) -> None:
+    """Create ``name`` under ``dir_fd`` exclusively (a path that appeared since the check is never clobbered)."""
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+    created_files.append(name)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+
+
+def _rollback_starter(dir_fds: list[int], created_dirs: list[tuple[int, str]], created_files: list[str]) -> None:
+    for name in reversed(created_files):  # non-empty only once the formal dir fd (dir_fds[-1]) is open
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=dir_fds[-1])
+    for parent_fd, name in reversed(created_dirs):
+        with contextlib.suppress(OSError):  # not empty: something else wrote into it meanwhile; keep it
+            os.rmdir(name, dir_fd=parent_fd)
+
+
+def _write_starter_kit(root: Path, files: list[dict[str, str]]) -> None:
+    """Create missing dirs and every file exclusively, all relative to directory fds opened without following
+    symlinks (a ``.factonio`` / ``.factonio/formal`` swapped for a symlink raises ``OSError``); on any failure remove
+    what this call created."""
+    dir_fds: list[int] = []
+    created_dirs: list[tuple[int, str]] = []
+    created_files: list[str] = []
+    try:
+        dir_fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+        for name in STARTER_DIR.split("/"):
+            dir_fds.append(_open_child_dir(dir_fds[-1], name, created_dirs))
+        for f in files:
+            _write_new(dir_fds[-1], f["path"].rpartition("/")[2], f["content"], created_files)
+    except BaseException:
+        _rollback_starter(dir_fds, created_dirs, created_files)
+        raise
+    finally:
+        for fd in dir_fds:
+            os.close(fd)
+
+
+def scaffold_formal_starter(repo_spec: str, *, stack: str, name: str = DEFAULT_STARTER_NAME,
+                            dry_run: bool = False) -> dict[str, Any]:
+    """Write (or with ``dry_run`` only render) one formal starter kit under ``.factonio/formal/``, all-or-nothing.
+
+    ``ValueError`` on an unknown stack, an invalid name or repo. Never overwrites: any existing target path (a
+    dangling symlink included) or a symlinked / non-directory ``.factonio`` / ``.factonio/formal`` is ``ok: False,
+    refused: True`` with the blocking repo-relative paths in ``existing`` and nothing written. An ``OSError`` while
+    writing (e.g. a directory swapped for a symlink after the check) removes what was created and propagates. Never
+    edits ``harness.json``.
+    """
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    names = formal_starter_template_names(stack)
+    validate_starter_name(name)
+    templates = {n: (FORMAL_STARTER_TEMPLATES / n).read_text(encoding="utf-8") for n in names.values()}
+    files = render_formal_starter(stack, name, templates)
+    res: dict[str, Any] = {"ok": True, "written": False, "dry_run": bool(dry_run), "repo": target["repo"],
+                           "repo_path": str(root), "stack": stack, "name": name,
+                           "files": [{"path": f["path"], "role": f["role"]} for f in files],
+                           "run_emitter": formal_starter_run_command(stack, name),
+                           "next_steps": formal_starter_next_steps(str(root), stack, name)}
+    existing, why = _starter_blockers(root, files)
+    if existing:
+        res.update({"ok": False, "refused": True, "existing": existing,
+                    "error": f"{why}: {', '.join(existing)}"})
+        return res
+    if dry_run:
+        res["files"] = files
+        return res
+    _write_starter_kit(root, files)
+    res["written"] = True
+    return res
 
 
 def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]], *,

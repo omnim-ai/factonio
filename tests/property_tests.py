@@ -13,6 +13,7 @@ from __future__ import annotations
 import atexit
 import importlib
 import importlib.util
+import io
 import json
 import math
 import shutil
@@ -907,6 +908,80 @@ class TestFormalVerificationProperties(unittest.TestCase):
         self.assertEqual(st_["distinct_vendor_count"], len(st_["known_vendors"]))
         if st_["has_disagreement"]:
             self.assertNotEqual(st_["consensus"], "pass")
+
+
+def _load_starter_emitter() -> types.ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "_starter_emitter", ROOT / "src" / "factonio" / "harness" / "templates" / "formal" /
+        "factonio_starter_trace_emitter.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+starter_emitter = _load_starter_emitter()
+_EMIT_TEXT = st.text(alphabet=st.characters(min_codepoint=0x20, max_codepoint=0x7E, blacklist_characters='"\\'),
+                     max_size=10)
+EMIT_VALUE = st.one_of(st.booleans(), st.integers(-(2**53 - 1), 2**53 - 1), _EMIT_TEXT,
+                       st.lists(st.integers(-5, 5), max_size=3), st.lists(st.booleans(), max_size=3),
+                       st.lists(_EMIT_TEXT, max_size=3))
+EMIT_FIELDS = st.dictionaries(IDENT, EMIT_VALUE, max_size=4)
+EMIT_STEP = st.tuples(st.sampled_from(["t1", "t2.a", "t-3:x"]), st.sampled_from(["start", "finish", "x_y"]),
+                      EMIT_FIELDS, EMIT_FIELDS)
+BAD_EMIT_VALUE = st.one_of(
+    st.floats(allow_nan=True), st.none(), st.dictionaries(IDENT, st.integers(), max_size=2),
+    st.integers(min_value=2**53), st.integers(max_value=-(2**53)),
+    st.tuples(_EMIT_TEXT, st.sampled_from(['"', "\\", "\n", "\x7f", "\x00", "\u00e9"]), _EMIT_TEXT).map("".join),
+    st.tuples(st.integers(), _EMIT_TEXT).map(list), st.tuples(st.booleans(), st.integers()).map(list),
+    st.lists(st.lists(st.integers(), max_size=1), min_size=1, max_size=2),
+)
+
+
+class TestFormalStarterEmitterProperties(unittest.TestCase):
+    """The Python starter emitter writes canonical, schema-valid JSONL and fails closed on any unsupported value."""
+
+    @BOUNDED
+    @given(steps=st.lists(EMIT_STEP, min_size=1, max_size=10))
+    def test_output_is_canonical_schema_valid_and_sequenced_per_trace(self, steps: list[Any]) -> None:
+        out = io.StringIO()
+        emitter = starter_emitter.TraceEmitter(out)
+        expected: list[tuple[str, int, str, dict[str, Any]]] = []
+        seqs: dict[str, int] = {}
+        for trace_id, event, state, args in steps:
+            if trace_id not in seqs:
+                emitter.emit(trace_id, "init", state)
+                seqs[trace_id] = 1
+                expected.append((trace_id, 1, "init", {}))
+            emitter.emit(trace_id, event, state, args)
+            seqs[trace_id] += 1
+            expected.append((trace_id, seqs[trace_id], event, args))
+        lines = out.getvalue().splitlines()
+        for line in lines:
+            self.assertEqual(line, json.dumps(json.loads(line), sort_keys=True, separators=(",", ":")))
+            self.assertNotIn("ts", json.loads(line))
+        self.assertTrue(out.getvalue().endswith("\n"))
+        parsed = formal.parse_and_validate_trace(out.getvalue())
+        self.assertEqual(parsed["record_count"], len(expected))
+        records = [json.loads(line) for line in lines]
+        self.assertEqual([(r["trace_id"], r["seq"], r["event"], r.get("args", {})) for r in records], expected)
+        self.assertTrue(all(r.get("args") != {} for r in records))
+
+    @BOUNDED
+    @given(bad=BAD_EMIT_VALUE, where=st.sampled_from(["state", "args"]))
+    def test_any_unsupported_value_raises_and_writes_nothing(self, bad: Any, where: str) -> None:
+        out = io.StringIO()
+        emitter = starter_emitter.TraceEmitter(out)
+        emitter.emit("t", "init", {"n": 0})
+        before = out.getvalue()
+        with self.assertRaises(ValueError):
+            if where == "state":
+                emitter.emit("t", "start", {"v": bad})
+            else:
+                emitter.emit("t", "start", {}, {"v": bad})
+        self.assertEqual(out.getvalue(), before)
+        emitter.emit("t", "start", {"n": 1})
+        self.assertEqual(json.loads(out.getvalue().splitlines()[-1])["seq"], 2)
 
 
 SHA40 = st.text(alphabet="0123456789abcdefABCDEF", min_size=40, max_size=40)

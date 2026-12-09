@@ -11,7 +11,8 @@ Validates:
   stays inside the repository root (symlinks resolved), exists, and every `#fragment` on a `.md` target or the same
   file names a GitHub heading anchor
 - docs/ARCHITECTURE.md names every Python layer in LAYER_ORDER and points to tools/generate_arch_map.py
-- Standalone reference templates (src/factonio/harness/templates/*.py) exist and parse
+- Standalone reference templates (src/factonio/harness/templates/*.py) and every formal starter template
+  (templates/formal/: Quint model, trace config, Python / JS / Go / Rust emitters) exist; `.py` parses, `.json` loads
 - Bundled skills, docs/**/*.md and live top-level docs name no retired `*_pr` tool, CLI, route, parameter or decision
 - src/desktop/types/api.generated.ts exists and its `inputs-sha256` / `body-sha256` header digests match
   dashboard/schemas.py + tools/generate_api_types.py and its own body (stdlib only: no Pydantic needed)
@@ -337,20 +338,29 @@ def check_retired_change_names(errors: list[str]) -> None:
                               "(factonio_change_gate, land-change, publish_change, ...)")
 
 
-EXPECTED_TEMPLATES = ("python_architecture_invariants.py", "crap_check.py", "baseline_ratchet.py")
+EXPECTED_TEMPLATES = (
+    "python_architecture_invariants.py", "crap_check.py", "baseline_ratchet.py",
+    *(f"formal/factonio_starter{suffix}" for suffix in (
+        ".qnt", "_trace.json", "_trace_emitter.py", "_trace_emitter.mjs", "_trace_emitter.go", "_trace_emitter.rs")),
+)
 TEMPLATES_DIR = "src/factonio/harness/templates"
 
 
 def check_templates(errors: list[str]) -> None:
-    """`harness init` copies each template verbatim into other repositories, so it must exist and parse."""
+    """`harness init` / `harness formal-starter` copy each template into other repositories, so it must exist and
+    (`.py` / `.json`) parse."""
     for name in EXPECTED_TEMPLATES:
         path = REPO_ROOT / TEMPLATES_DIR / name
         if not path.is_file():
             errors.append(f"Missing template: {TEMPLATES_DIR}/{name}")
             continue
         try:
-            ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except SyntaxError as exc:
+            text = path.read_text(encoding="utf-8")
+            if name.endswith(".py"):
+                ast.parse(text, filename=str(path))
+            elif name.endswith(".json"):
+                json.loads(text)
+        except (SyntaxError, ValueError) as exc:
             errors.append(f"{TEMPLATES_DIR}/{name} does not parse: {exc}")
 
 

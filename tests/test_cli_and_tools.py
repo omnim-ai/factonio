@@ -6,6 +6,8 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -720,6 +722,81 @@ class TestHumanCliPrinters(unittest.TestCase):
             code, out, _ = self._run("audit_harness", {**res, "recommendations": [], "stateful_core": block},
                                      "harness", "audit", "/r")
             self.assertEqual((code, out), (0, "CLEAN: acme/svc harness drift (base=bbbbbbbbbbbb)\n"))
+
+
+class TestHarnessFormalStarterCli(unittest.TestCase):
+    """`harness formal-starter`: WROTE / WOULD WRITE / REFUSED / Error output, exit codes and zero-write refusals."""
+
+    def test_writes_once_then_refuses_and_rejects_bad_input_without_writing(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            code, out, err = run("harness", "--help")
+            self.assertIn("formal-starter", out)
+            for argv in (("--stack", "java"), ("--stack", "go", "--name", "module"), ("--stack", "go", "--name", "Job"),
+                         ("--stack", "go", "--force"), ()):
+                code, out, err = run("harness", "formal-starter", str(repo), *argv)
+                self.assertEqual((code, out), (1, ""), argv)
+                self.assertTrue(err.startswith("Error: "), err)
+                code, out, _ = run("harness", "formal-starter", str(repo), *argv, "--json")
+                self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "js_ts", "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("WOULD WRITE: "), out)
+            self.assertIn("module state_machine {", out)
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "js_ts", "--name", "job", "--dry-run",
+                               "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["action"], payload["written"], payload["dry_run"]),
+                             (0, "formal-starter", False, True))
+            self.assertEqual([f["role"] for f in payload["files"]], ["model", "trace_config", "emitter"])
+            self.assertTrue(all(f["content"] for f in payload["files"]))
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "js_ts", "--name", "job", "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"], payload["written"], payload["run_emitter"]),
+                             (0, True, True, "node .factonio/formal/job_trace_emitter.mjs"))
+            self.assertEqual(sorted(payload), sorted(["action", "ok", "written", "dry_run", "repo", "repo_path", "stack",
+                                                      "name", "files", "run_emitter", "next_steps"]))
+            self.assertEqual(_git_status(repo), [f"?? {f['path']}" for f in payload["files"]])
+            before = {f["path"]: (repo / f["path"]).read_bytes() for f in payload["files"]}
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "js_ts", "--name", "job")
+            self.assertEqual(code, 1)
+            self.assertTrue(out.startswith("REFUSED: "), out)
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "python", "--name", "job", "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"], payload["written"], payload["refused"], payload["existing"]),
+                             (1, False, False, True, [".factonio/formal/job.qnt", ".factonio/formal/job_trace.json"]))
+            self.assertEqual({p: (repo / p).read_bytes() for p in before}, before)
+            self.assertFalse((repo / ".factonio/formal/job_trace_emitter.py").exists())
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "rust", "--name", "other")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("WROTE: "), out)
+            self.assertIn('run emitter: rustc --edition 2021 -o "${TMPDIR:-/tmp}/other_trace_emitter"', out)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unwritable_formal_dir_is_a_json_error_with_nothing_written(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            formal = repo / ".factonio" / "formal"
+            formal.mkdir(parents=True)
+            formal.chmod(0o500)
+            try:
+                code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "go", "--name", "job", "--json")
+            finally:
+                formal.chmod(0o700)
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"]), (1, False))
+            self.assertIn("could not write the kit (nothing kept)", payload["error"])
+            self.assertEqual(list(formal.iterdir()), [])
+
+
+def _git_status(repo: Path) -> list[str]:
+    proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(repo),
+                          capture_output=True, text=True, check=True)
+    return proc.stdout.splitlines()
 
 
 if __name__ == "__main__":

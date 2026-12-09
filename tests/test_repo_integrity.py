@@ -390,6 +390,33 @@ class TestCheckRetiredChangeNames(_TmpRepo):
         self.assertEqual(self.run_check(), [])
 
 
+class TestCheckTemplates(_TmpRepo):
+    def run_check(self) -> list[str]:
+        errors: list[str] = []
+        integrity.check_templates(errors)
+        return errors
+
+    def test_every_formal_starter_template_is_required_and_py_json_must_parse(self) -> None:
+        for name in integrity.EXPECTED_TEMPLATES:
+            self.write(f"{integrity.TEMPLATES_DIR}/{name}", "x = 1\n" if name.endswith(".py") else "{}\n")
+        self.assertEqual(self.run_check(), [])
+        formal = f"{integrity.TEMPLATES_DIR}/formal/factonio_starter"
+        self.write(f"{formal}_trace.json", "{not json")
+        self.write(f"{formal}_trace_emitter.py", "def (:\n")
+        (self.root / f"{formal}_trace_emitter.rs").unlink()
+        (self.root / f"{formal}.qnt").unlink()
+        errors = self.run_check()
+        self.assertEqual(len(errors), 4, errors)
+        self.assertIn(f"Missing template: {formal}.qnt", errors)
+        self.assertIn(f"Missing template: {formal}_trace_emitter.rs", errors)
+        self.assertTrue(any(e.startswith(f"{formal}_trace.json does not parse:") for e in errors), errors)
+        self.assertTrue(any(e.startswith(f"{formal}_trace_emitter.py does not parse:") for e in errors), errors)
+        templates = PLUGIN_ROOT / integrity.TEMPLATES_DIR
+        on_disk = sorted(p.relative_to(templates).as_posix() for p in templates.rglob("*")
+                         if p.is_file() and "__pycache__" not in p.parts)
+        self.assertEqual(sorted(integrity.EXPECTED_TEMPLATES), on_disk)
+
+
 class TestMain(unittest.TestCase):
     def test_expected_skills_match_every_bundled_skill_dir(self) -> None:
         on_disk = sorted(p.parent.name for p in (PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
