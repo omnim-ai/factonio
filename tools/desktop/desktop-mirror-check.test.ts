@@ -104,6 +104,18 @@ describe("scanSource", () => {
       ["display-string-gate", 6, "case 'Needs you':"],
     ]);
   });
+  test("display-string-gate attributes wrapped badges to the literal's own line", () => {
+    const parens = "const S = new Set([\"Ready\", (\n  \"Rejected\"\n)]);\n";
+    expect(scanSource(parens).map(h => [h.line, h.text])).toEqual([[1, "const S = new Set([\"Ready\", ("], [2, "\"Rejected\""]]);
+    const cast = "const ok = b === (\n  'Ready' as const\n);\nconst n = x!.has((\n  'Rejected' satisfies string\n)!);\n";
+    expect(scanSource(cast).map(h => h.line)).toEqual([2, 5]);
+  });
+  test("display-string-gate unwraps as const / parenthesized Set arrays", () => {
+    for (const line of [
+      "const S = new Set([\"Ready\"] as const);", "const S = new Set(([\"Ready\"]));",
+      "const S = new Set([\"Ready\"] satisfies string[]);", "if (u.badge === (\"Ready\" as const)) x()",
+    ]) expect(rulesOf(line)).toEqual(["display-string-gate"]);
+  });
   test("display-string-gate parses .tsx as JSX and .ts as TypeScript", () => {
     const jsx = "export const V = () => <b>{x === 'Ready' ? 'Ready' : null}</b>;\n";
     expect(scanSource(jsx, "src/desktop/views/V.tsx").map(h => h.line)).toEqual([1]);
@@ -344,6 +356,21 @@ describe("main (temp fixture trees)", () => {
       const r = run(root);
       expect(r.code).toBe(1);
       expect(r.err).toBe("  error display-string-gate: src/desktop/views/Eligibility.ts:2 \"Ready\", (not in baseline)");
+    });
+  });
+  test("a parenthesized multi-line Set badge adds a literal line that exceeds a 1-hit baseline", () => {
+    fixture(root => {
+      const baseline = { "src/desktop/pure/a.ts": { "mirror-marker": 1 }, "src/desktop/views/Eligibility.ts": { "display-string-gate": 1 } } as const;
+      write(root, BASELINE_PATH, formatBaseline({ schema_version: 1, max_pure_loc: 2, violations: baseline }));
+      write(root, "src/desktop/views/Eligibility.ts", "export const OPEN = new Set([\"Ready\"]);\n");
+      expect(run(root).code).toBe(0);
+      write(root, "src/desktop/views/Eligibility.ts", "export const OPEN = new Set([\"Ready\", (\n  \"Rejected\"\n)]);\n");
+      const r = run(root);
+      expect(r.code).toBe(1);
+      expect(r.err).toBe([
+        "  error display-string-gate: src/desktop/views/Eligibility.ts:1 export const OPEN = new Set([\"Ready\", ( (2 hits > baseline 1)",
+        "  error display-string-gate: src/desktop/views/Eligibility.ts:2 \"Rejected\" (2 hits > baseline 1)",
+      ].join("\n"));
     });
   });
   test("a sort_keys=True JSON baseline edit reports the exact stale entry or budget", () => {

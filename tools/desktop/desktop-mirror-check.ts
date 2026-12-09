@@ -52,10 +52,23 @@ export interface Failure {
   readonly detail: string;
 }
 
-function isBadge(node: ts.Node): boolean {
+type Wrapper = ts.ParenthesizedExpression | ts.AsExpression | ts.SatisfiesExpression | ts.NonNullExpression;
+
+function isWrapper(node: ts.Node): node is Wrapper {
+  return ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node);
+}
+
+/** The expression under any parentheses, `as`, `satisfies` and `!` wrappers. */
+function unwrapExpr(node: ts.Node): ts.Node {
   let n = node;
-  while (ts.isParenthesizedExpression(n)) n = n.expression;
-  return (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && BADGES.has(n.text);
+  while (isWrapper(n)) n = n.expression;
+  return n;
+}
+
+/** The badge literal node under `node`'s wrappers, or null; hits are attributed to its own line. */
+function badgeLiteral(node: ts.Node): ts.Node | null {
+  const n = unwrapExpr(node);
+  return (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && BADGES.has(n.text) ? n : null;
 }
 
 function membershipArgs(node: ts.CallExpression): readonly ts.Node[] {
@@ -64,7 +77,8 @@ function membershipArgs(node: ts.CallExpression): readonly ts.Node[] {
 }
 
 function setLiteralMembers(node: ts.NewExpression): readonly ts.Node[] {
-  const first = node.arguments?.[0];
+  const arg = node.arguments?.[0];
+  const first = arg === undefined ? undefined : unwrapExpr(arg);
   const isSet = ts.isIdentifier(node.expression) && node.expression.text === "Set";
   return isSet && first !== undefined && ts.isArrayLiteralExpression(first) ? first.elements : [];
 }
@@ -84,7 +98,8 @@ function displayGateLines(text: string, file: string): Set<number> {
   const lines = new Set<number>();
   const visit = (node: ts.Node): void => {
     for (const operand of gatingOperands(node)) {
-      if (isBadge(operand)) lines.add(source.getLineAndCharacterOfPosition(operand.getStart(source)).line + 1);
+      const literal = badgeLiteral(operand);
+      if (literal !== null) lines.add(source.getLineAndCharacterOfPosition(literal.getStart(source)).line + 1);
     }
     ts.forEachChild(node, visit);
   };
