@@ -482,13 +482,16 @@ BLOCKED_CACHE_ENV_KEYS: frozenset[str] = frozenset({
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "IFS", "ENV", "BASH_ENV", "TMPDIR", "TMP", "TEMP",
     "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "JAVA_TOOL_OPTIONS",
     "RUSTFLAGS", "GOFLAGS", "CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "RUBYOPT", "RUBYLIB", "PERL5LIB",
-    "PERL5OPT", "CLASSPATH",
+    "PERL5OPT", "CLASSPATH", "RUSTC", "RUSTDOC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC",
 })
 BLOCKED_CACHE_ENV_PREFIXES: tuple[str, ...] = (
     "LD_", "DYLD_", "FACTONIO_", "HERMES_", "GIT_", "SSH_", "AWS_", "GITHUB_", "GITLAB_", "OPENAI_", "ANTHROPIC_",
     "GOOGLE_", "VERTEX_",
 )
-BLOCKED_CACHE_ENV_SUFFIXES: tuple[str, ...] = ("_OPTIONS", "_OPTS", "_FLAGS", "_TOKEN", "_SECRET", "_KEY", "_PASSWORD")
+# Compiler wrappers, linkers and runners switch the toolchain: they belong in `.cargo/config.toml` or argv.
+BLOCKED_CACHE_ENV_SUFFIXES: tuple[str, ...] = (
+    "_OPTIONS", "_OPTS", "_FLAGS", "_TOKEN", "_SECRET", "_KEY", "_PASSWORD", "_WRAPPER", "_LINKER", "_RUNNER",
+)
 _SECRET_MARKERS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
 CACHE_DIR_PLACEHOLDER = "{cache_dir}"
 MAX_CACHE_ENV_ENTRIES = 64

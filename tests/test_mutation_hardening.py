@@ -1754,11 +1754,13 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
     def test_cache_env_key_blocks_names_prefixes_suffixes_and_secret_markers(self):
         from factonio.foundation import validators as v
 
-        for ok in ("PIP_CACHE_DIR", "A", "A" * 64, "X1_"):
+        for ok in ("PIP_CACHE_DIR", "A", "A" * 64, "X1_", "CARGO_TARGET_DIR", "SCCACHE_DIR", "CARGO_HOME", "RUSTC_DIR",
+                   "RUSTDOC_DIR", "WRAPPER_DIR", "LINKER_CACHE", "XRUNNER"):
             self.assertEqual(v.validate_cache_env_key(ok), ok)
         bad = (None, 1, "", "a", "1A", "A" * 65, "A-B", "PATH", "CC", "HOME", "LD_PRELOAD", "AWS_REGION", "GIT_DIR",
                "JAVA_OPTS", "X_FLAGS", "MY_KEY", "TOKEN_FILE", "PASSWORDLESS_DIR", "MY_SECRETS_DIR", "CREDENTIALS_PATH",
-               "HOLDOUT_CACHE")
+               "HOLDOUT_CACHE", "RUSTC", "RUSTDOC", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC", "RUSTC_WRAPPER",
+               "RUSTC_WORKSPACE_WRAPPER", "X_LINKER", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER")
         for value in bad:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 v.validate_cache_env_key(value)
