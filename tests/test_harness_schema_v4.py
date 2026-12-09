@@ -10,6 +10,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
@@ -179,6 +180,17 @@ class TestSchemaV4Harness(unittest.TestCase):
                                     r"is not an effective Stack Pack id"):
                     bootstrap_verify_harness(str(repo), force=True, dry_run=dry_run)
                 self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
+
+    def test_force_refuses_an_invalid_assembled_manifest_without_writing(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, prove
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            files = {p: p.read_bytes() for p in (repo / ".factonio").iterdir()}
+            with mock.patch.object(prove, "validate_manifest", return_value=["bad a", "bad b"]), \
+                    self.assertRaisesRegex(ValueError, r"^Refusing to write an invalid harness.json: bad a; bad b$"):
+                bootstrap_verify_harness(str(repo), force=True)
+            self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
 
     def test_force_refuses_an_explicit_malformed_prior_stack_beside_v4_fields(self) -> None:
         from factonio.harness import bootstrap_verify_harness

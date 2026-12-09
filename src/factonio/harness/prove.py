@@ -409,6 +409,31 @@ def toolkit_for_stack(manifest: dict[str, Any], profile: dict[str, Any]) -> dict
     return {k: v for k, v in manifest.items() if k != "toolkit"}
 
 
+def _require_valid_manifest(manifest: dict[str, Any]) -> None:
+    invalid = validate_manifest(manifest)
+    if invalid:
+        raise ValueError(f"Refusing to write an invalid harness.json: {'; '.join(invalid)}")
+
+
+def _bootstrap_probes(sensitivity_probes: Optional[list[dict[str, Any]]], harness_json: Path,
+                      existing: list[str]) -> list[dict[str, Any]]:
+    """Explicit ``sensitivity_probes`` win; otherwise the prior harness's are kept."""
+    if sensitivity_probes is not None:
+        return validate_sensitivity_probes(sensitivity_probes)
+    return prior_sensitivity_probes(harness_json, existing)
+
+
+def _apply_carried_fields(manifest: dict[str, Any], carried: dict[str, Any], harness_json: Path,
+                          profile: dict[str, Any]) -> dict[str, Any]:
+    """``manifest`` with the ``--force`` ``carried`` fields; carried v4 fields keep the prior ``stack`` tokens
+    selecting the Stack Packs they reference, and a fresh ``toolkit`` follows that final ``stack``."""
+    merged = {**manifest, **carried}
+    if not V4_ONLY_MANIFEST_KEYS.intersection(carried):
+        return merged
+    merged["stack"] = stack_keeping_carried_packs(merged["stack"], load_json(harness_json).get("stack"), carried)
+    return merged if "toolkit" in carried else toolkit_for_stack(merged, profile)
+
+
 def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[dict[str, Any]]:
     """The committed harness's `sensitivity_probes` (kept on ``--force``); an invalid list fails closed, since
     dropping it would silently remove every probe it declares."""
@@ -634,19 +659,12 @@ def bootstrap_verify_harness(
     clobbered = [str(p) for p in planned_paths if os.path.lexists(p)]
     if clobbered and not force and not dry_run:
         return refused(base, clobbered)
-    probes = (validate_sensitivity_probes(sensitivity_probes) if sensitivity_probes is not None
-              else prior_sensitivity_probes(harness_json, existing))
-    carried = prior_setup_fields(harness_json, existing)
-    manifest = {**bootstrap_manifest(target, repo_path, profile, hook_list, probes), **carried}
-    if V4_ONLY_MANIFEST_KEYS.intersection(carried):
-        manifest["stack"] = stack_keeping_carried_packs(manifest["stack"], load_json(harness_json).get("stack"), carried)
-        if "toolkit" not in carried:
-            manifest = toolkit_for_stack(manifest, profile)
+    probes = _bootstrap_probes(sensitivity_probes, harness_json, existing)
+    manifest = _apply_carried_fields(bootstrap_manifest(target, repo_path, profile, hook_list, probes),
+                                     prior_setup_fields(harness_json, existing), harness_json, profile)
     if hooks is None and not preserved_hooks:
         manifest["phases"] = runnable_doctor(manifest["phases"], runs)
-    invalid = validate_manifest(manifest)
-    if invalid:
-        raise ValueError(f"Refusing to write an invalid harness.json: {'; '.join(invalid)}")
+    _require_valid_manifest(manifest)
     result = {
         **base,
         "ok": True,
