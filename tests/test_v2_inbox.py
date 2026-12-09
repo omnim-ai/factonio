@@ -1,0 +1,665 @@
+"""`/v2` inbox and `GET /status` ``attention``: the 7 item kinds built from the memoized workstream views, the harness
+snapshot and the flagged trail rows (`projections/inbox.py`), their order / summary / scope, and the read-only routes
+(422 / 503 envelopes, zero writes and sidecars, barrier and host-path scrubbing, `/status` parity).
+
+The Hypothesis properties run where Hypothesis is installed (`tests/property_tests.py` imports the pure one for the
+required `property-tests` hook); everything else needs only the Hermes venv."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import json
+import sys
+import threading
+import unittest
+from typing import Any, Iterator, Sequence
+from unittest import mock
+
+from tests import test_v2_workstreams as fx
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import actions, inbox, memo  # noqa: E402
+from factonio.projections import repos as proj_repos  # noqa: E402
+from factonio.projections import workstreams as ws  # noqa: E402
+
+given, settings, st = fx.given, fx.settings, fx.st  # Hypothesis (home dir already isolated) or ``None`` placeholders
+
+API = fx.API
+T0 = fx.T0
+SHA = fx.SHA
+DIGEST = "f" * 64
+
+
+def _view(cards: list[dict[str, Any]], **kw: Any) -> ws.WorkstreamView:
+    return ws.project_view(fx._facts(cards, **kw))
+
+
+def _items(cards: list[dict[str, Any]], **kw: Any) -> list[dict[str, Any]]:
+    return inbox.workstream_items(_view(cards, **kw))
+
+
+def _kinds(items: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    out: dict[str, list[dict[str, Any]]] = {}
+    for item in items:
+        out.setdefault(item["kind"], []).append(item)
+    return out
+
+
+def _rejected() -> list[dict[str, Any]]:
+    cards = fx._verified_pr_unit()
+    cards[1].update(verdict="reject")
+    return cards
+
+
+def _harness_payload(*, worker: bool = False, slug: str = "acme-svc", repo: str = "acme/svc") -> dict[str, Any]:
+    facts = proj_repos.HarnessFacts(checkout=True, present=True, digest=DIGEST, commands={})
+    return {"repos": [{"slug": slug, "repo": repo, "harness": proj_repos.harness_view(slug, facts, worker=worker)}]}
+
+
+def _flagged(row_id: str = "d_1", **kw: Any) -> dict[str, Any]:
+    row = {"id": row_id, "label": "Change landed", "flag_kinds": ["missing_evidence"], "why": "First line\nsecond",
+           "workstream": "ws-a", "repo": "acme-api", "card_id": "t_1", "ts_ms": 5_000, "phase": "merge",
+           "is_override": False}
+    return {**row, **kw}
+
+
+def _schemas() -> Any:
+    return fx._schemas()
+
+
+# --- pure core: the 7 kinds ----------------------------------------------------------------------------------------
+
+
+class TestWorkstreamItems(unittest.TestCase):
+    def assert_parity(self, view: ws.WorkstreamView) -> list[dict[str, Any]]:
+        items = inbox.workstream_items(view)
+        self.assertEqual(view[0]["needs_you_count"], sum(1 for i in items if i["needs_you"]))
+        return items
+
+    def test_reply_blocked_carries_the_block_reason_and_no_actions(self):
+        cards = [fx._card("t_b1", "build", "blocked", T0, block_kind="needs_input", pr=fx._pr(),
+                          block_reason="Which queue should retries use?")]
+        view = _view(cards)
+        [item] = self.assert_parity(view)
+        self.assertEqual((item["kind"], item["needs_you"], item["context"], item["actions"], item["card_id"]),
+                         ("reply_blocked", True, "Which queue should retries use?", [], "t_b1"))
+        self.assertEqual((item["unit_key"], item["workstream"], item["repo"], item["deep_link"]),
+                         (view[0]["units"][0]["key"], "ws-a", "acme/api", "/v2/workstreams/ws-a"))
+        self.assertEqual((item["title"], item["created_ms"]), ("t_b1", int(T0 * 1000)))
+        transient = [fx._card("t_b1", "build", "blocked", T0, block_kind="transient", pr=fx._pr())]
+        self.assertNotIn("reply_blocked", _kinds(self.assert_parity(_view(transient))))
+        landed = [*cards, fx._card("t_b0", "build", "done", T0 - 5, pr=fx._pr())]
+        merged = _view(landed, meta={"merged_prs": [{"repo": "acme/api", "number": 7}]})
+        self.assertEqual(self.assert_parity(merged), [])
+
+    def test_a_triaged_needs_input_card_is_a_reply_and_makes_the_workstream_need_you(self):
+        cards = [fx._card("t_t1", "build", "triage", T0, block_kind="needs_input", block_reason="Which owner?")]
+        view = _view(cards)
+        [item] = self.assert_parity(view)
+        self.assertEqual((item["kind"], item["context"], item["actions"], view[0]["status"]),
+                         ("reply_blocked", "Which owner?", [], "needs_you"))
+        self.assertFalse(ws.awaits_reply({**cards[0], "block_kind": "transient"}))
+        self.assertFalse(ws.awaits_reply({**cards[0], "status": "ready"}))
+
+    def test_approve_design_reuses_the_workstream_design_actions(self):
+        [item] = self.assert_parity(_view([fx._card("t_ds", "design", "done", T0)]))
+        self.assertEqual((item["kind"], item["needs_you"], item["card_id"]), ("approve_design", True, "t_ds"))
+        self.assertEqual([a["kind"] for a in item["actions"]], ["approve_design", "request_design_revision"])
+        self.assertEqual({a["pins"]["card_id"] for a in item["actions"]}, {"t_ds"})
+        row = {"id": "d_ok", "decision": "approve_design", "card_id": "t_ds", "is_superseded": False}
+        approved = _view([fx._card("t_ds", "design", "done", T0)], meta={"governing_trail": [row]})
+        self.assertEqual(self.assert_parity(approved), [])
+
+    def test_publish_change_for_a_verified_local_branch(self):
+        local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        cards = [fx._card("t_b1", "build", "done", T0, local_target=local),
+                 fx._card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="pass"),
+                 fx._card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
+                          verdict="pass")]
+        [item] = self.assert_parity(_view(cards))
+        self.assertEqual((item["kind"], item["needs_you"], item["unit_key"]), ("publish_change", True, "local:feat-x"))
+        [publish] = item["actions"]
+        self.assertEqual((publish["kind"], publish["pins"]["branch"], publish["pins"]["expected_head_sha"]),
+                         ("publish_change", "feat-x", SHA))
+
+    def test_land_change_only_when_policy_is_ask_and_the_gate_is_green(self):
+        [item] = self.assert_parity(_view(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]}))
+        self.assertEqual((item["kind"], item["needs_you"]), ("land_change", True))
+        [land] = item["actions"]
+        self.assertEqual((land["enabled"], land["pins"]), (True, {"repo": "acme-api", "change_id": 7,
+                                                                  "expected_head_sha": SHA, "method": "squash",
+                                                                  "workstream": "ws-a"}))
+        for name, kw in {"auto": {"merge_policy": "auto", "meta": {"change_gates": [fx._gate()]}},
+                         "red gate": {"meta": {"change_gates": [fx._gate(ready=False)]}},
+                         "stale gate": {"meta": {"change_gates": [fx._gate(fx.OTHER_SHA)]}},
+                         "no gate": {}}.items():
+            with self.subTest(name):
+                self.assertEqual(self.assert_parity(_view(fx._verified_pr_unit(), **kw)), [])
+
+    def test_review_rejection_needs_you_unless_a_build_retry_runs(self):
+        [item] = self.assert_parity(_view(_rejected()))
+        self.assertEqual((item["kind"], item["needs_you"], item["context"]), ("review_rejection", True, "Rejected"))
+        [sign] = item["actions"]
+        self.assertEqual((sign["kind"], sign["enabled"]), ("countersign", True))
+        retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
+        [item] = self.assert_parity(_view(retry))
+        self.assertEqual((item["kind"], item["needs_you"], item["context"]),
+                         ("review_rejection", False, "Retry 2 of 4 is running"))
+        [sign] = item["actions"]
+        self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
+        unknown_limit = _view(retry, meta={"max_retries": None})
+        self.assertEqual(inbox.workstream_items(unknown_limit)[0]["context"], "Retry 2 is running")
+
+    def test_review_rejection_carries_an_enabled_revoke_and_countersigned_units_have_none(self):
+        unit = {"key": "acme/api#7", "title": "Unit", "state": "attention", "badge": "Rejected", "rounds": [],
+                "actions": [actions.countersign_action(repo="acme/api", change_id=7, expected_head_sha=SHA,
+                                                       verify_card_ids=["t_vc"]),
+                            actions.revoke_countersign_action(repo="acme/api", change_id=7, countersign_id="d_cs")]}
+        [item] = inbox.unit_items(unit, {"workstream": "ws-a", "title": "W"}, {"workstream": "ws-a", "repo": None,
+                                                                              "deep_link": "/v2/workstreams/ws-a"})
+        self.assertEqual([(a["kind"], a["enabled"]) for a in item["actions"]],
+                         [("countersign", True), ("revoke_countersign", True)])
+        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
+               "result": "countersigned", "is_superseded": False, "actor": "human",
+               "evidence": {"repo": "acme/api", "change_id": 7, "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
+        self.assertEqual(self.assert_parity(_view(_rejected(), meta={"governing_trail": [row]})), [])
+
+    def test_ids_are_stable_path_free_and_unique_per_item(self):
+        first, again = _items(_rejected()), _items(_rejected())
+        self.assertEqual([i["id"] for i in first], [i["id"] for i in again])
+        self.assertRegex(first[0]["id"], r"^review_rejection-[0-9a-f]{16}$")
+        land = _items(fx._verified_pr_unit(), meta={"change_gates": [fx._gate()]})
+        self.assertNotEqual(land[0]["id"], first[0]["id"])
+
+
+class TestHarnessAndAuditItems(unittest.TestCase):
+    def test_approve_harness_pins_the_live_digest_and_is_disabled_for_workers(self):
+        [item] = inbox.harness_items(_harness_payload(), lambda _r: True)
+        self.assertEqual((item["kind"], item["needs_you"], item["repo"], item["deep_link"]),
+                         ("approve_harness", True, "acme-svc", "/v2/repos/acme-svc/harness"))
+        self.assertEqual(item["context"], "no owner approval is recorded")
+        [approve] = item["actions"]
+        self.assertEqual((approve["pins"], approve["enabled"]), ({"expected_digest": DIGEST}, True))
+        [worker] = inbox.harness_items(_harness_payload(worker=True), lambda _r: True)
+        self.assertTrue(worker["needs_you"])
+        self.assertEqual(worker["actions"][0]["enabled"], False)
+        self.assertIn("owner-only", worker["actions"][0]["disabled_reason"])
+        self.assertEqual(inbox.harness_items(_harness_payload(), lambda _r: False), [])
+        revoke_only = {"repos": [{"slug": "acme-svc", "harness": {
+            "actions": [actions.revoke_harness_action(slug="acme-svc")], "live_digest": DIGEST, "reason": None}}]}
+        self.assertEqual(inbox.harness_items(revoke_only, lambda _r: True), [])
+
+    def test_audit_finding_offers_a_correction_superseding_the_row(self):
+        [item] = inbox.audit_items([_flagged()], lambda _r: True)
+        self.assertEqual((item["kind"], item["needs_you"], item["title"], item["context"], item["created_ms"]),
+                         ("audit_finding", True, "Change landed (missing evidence)", "First line", 5_000))
+        [act] = item["actions"]
+        self.assertEqual((act["kind"], act["endpoint"], act["enabled"]), ("add_evidence", "/v2/trail/decisions", True))
+        self.assertEqual(act["pins"], {"kind": "correction", "phase": "merge", "supersedes_id": "d_1",
+                                       "workstream": "ws-a", "repo": "acme-api", "card_id": "t_1"})
+        [override] = inbox.audit_items([_flagged(is_override=True)], lambda _r: True)
+        self.assertEqual(override["actions"][0]["disabled_reason"], actions.OVERRIDE_TARGET_REASON)
+        [odd] = inbox.audit_items([_flagged(phase=None, workstream="a/b", repo="x" * 201, card_id=" ", why="")],
+                                  lambda _r: True)
+        self.assertEqual(odd["actions"][0]["pins"], {"kind": "correction", "phase": "retro", "supersedes_id": "d_1"})
+        self.assertIsNone(odd["context"])
+        self.assertEqual(inbox.audit_items([_flagged(phase="implement")], lambda _r: True)[0]["actions"][0]["pins"]
+                         ["phase"], "build")
+        self.assertEqual(inbox.audit_items([_flagged()], lambda _r: False), [])
+
+
+class TestBuildInbox(unittest.TestCase):
+    def _views(self) -> list[ws.WorkstreamView]:
+        running = [fx._card("t_r", "build", "running", T0 + 50, pr=fx._pr(8))]
+        return [_view(_rejected()), _view([*running, *fx._verified_pr_unit()], meta={"change_gates": [fx._gate()]}),
+                _view([fx._card("t_ds", "design", "done", T0 + 40)])]
+
+    def test_order_summary_preview_and_version(self):
+        flagged = [_flagged(f"d_{i}", ts_ms=1000 + i) for i in range(6)]
+        body = inbox.build_inbox("global", self._views(), _harness_payload(), flagged, 1)
+        _schemas().InboxResponse.model_validate(body)
+        items = body["items"]
+        needs = [i for i in items if i["needs_you"]]
+        self.assertEqual(body["summary"]["need_you_count"], len(needs))
+        self.assertEqual(body["summary"]["preview"], [{"kind": i["kind"], "title": i["title"]} for i in needs[:5]])
+        self.assertEqual(body["summary"]["running_count"], 1)
+        self.assertEqual(items, inbox.order_items(reversed(items)))
+        dated = [i["created_ms"] for i in needs if i["created_ms"] is not None]
+        self.assertEqual(dated, sorted(dated, reverse=True))
+        self.assertEqual(needs[-1]["kind"], "approve_harness")  # undated needs-you items sort last
+        self.assertEqual(body["version"], inbox.build_inbox("global", self._views(), _harness_payload(), flagged, 1)[
+            "version"])
+        self.assertEqual(len({i["id"] for i in items}), len(items))
+        retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
+        later = inbox.build_inbox("global", [_view(retry), *self._views()[2:]], {"repos": []}, [], 1)
+        self.assertEqual([i["needs_you"] for i in later["items"]], [True, False])
+
+    def test_session_scope_keeps_only_its_repositories_and_workstreams(self):
+        views = [_view(_rejected(), audit=[_flagged("d_in")]), *self._views()[1:]]
+        flagged = [_flagged("d_in"), _flagged("d_out", workstream="ws-other")]
+        payload = {"repos": [*_harness_payload()["repos"], *_harness_payload(slug="acme-api", repo="acme/api")["repos"]]}
+        body = inbox.build_inbox("session", views, payload, flagged, 0)
+        kinds = _kinds(body["items"])
+        self.assertEqual([i["repo"] for i in kinds["approve_harness"]], ["acme-api"])
+        self.assertEqual([i["actions"][0]["pins"]["supersedes_id"] for i in kinds["audit_finding"]], ["d_in"])
+        empty = inbox.build_inbox("session", [], payload, flagged, 0)
+        self.assertEqual((empty["items"], empty["summary"]), ([], {"need_you_count": 0, "running_count": 0,
+                                                                   "preview": []}))
+        everything = inbox.build_inbox("global", [], payload, flagged, 0)
+        self.assertEqual(len(everything["items"]), 4)
+        merged = _kinds(inbox.build_inbox("global", views, payload, flagged, 0)["items"])["audit_finding"]
+        self.assertEqual(sorted(i["actions"][0]["pins"]["supersedes_id"] for i in merged), ["d_in", "d_out"])
+
+    def test_workstream_less_replies_have_no_workstream_or_unit(self):
+        loose = ws.loose_replies([fx._card("t_l2", "build", "triage", T0 + 9, block_kind="needs_input"),
+                                  fx._card("t_l1", "build", "blocked", T0, block_kind="needs_input",
+                                           block_reason="Pick a region"),
+                                  fx._card("t_l3", "build", "blocked", T0, block_kind="transient")], {})
+        body = inbox.build_inbox("global", [], {"repos": []}, [], 0, loose=loose)
+        _schemas().InboxResponse.model_validate(body)
+        self.assertEqual([(i["card_id"], i["workstream"], i["unit_key"], i["repo"], i["context"], i["deep_link"],
+                           i["actions"]) for i in body["items"]],
+                         [("t_l2", None, None, None, None, inbox.LOOSE_LINK, []),
+                          ("t_l1", None, None, None, "Pick a region", inbox.LOOSE_LINK, [])])
+
+    def test_a_workstream_audit_finding_counts_toward_its_needs_you_and_status(self):
+        view = _view([fx._card("t_b", "build", "done", T0, pr=fx._pr())], audit=[_flagged()])
+        [item] = inbox.workstream_items(view)
+        self.assertEqual((item["kind"], item["workstream"], view[0]["needs_you_count"], view[0]["status"]),
+                         ("audit_finding", "ws-a", 1, "needs_you"))
+
+
+def _cards_and_rows() -> Any:
+    return st.tuples(fx._cards_strategy(), st.sampled_from(("ask", "auto")), st.booleans())
+
+
+@unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
+class TestV2InboxProperties(unittest.TestCase):
+    if given is not None:
+        @settings(max_examples=120, deadline=None, derandomize=True, database=None)
+        @given(st.lists(_cards_and_rows(), min_size=0, max_size=4), st.integers(0, 8), st.booleans())
+        def test_summary_and_workstream_parity(self, raw, flags, worker):
+            views = []
+            for index, (cards, policy, merged) in enumerate(raw):
+                meta = {"merged_prs": [{"repo": "acme/api", "number": 1}] if merged else [], "change_gates": [fx._gate()]}
+                audit = [_flagged(f"a_{index}", workstream=f"ws-{index}")] if index % 2 else []
+                facts = fx._facts(fx._build_cards(cards), meta=meta, merge_policy=policy, audit=audit)
+                views.append(ws.project_view(dataclasses.replace(facts, workstream=f"ws-{index}")))
+            flagged = [_flagged(f"d_{i}", workstream=f"wsf-{i % 3}", ts_ms=i) for i in range(flags)]
+            body = inbox.build_inbox("global", views, _harness_payload(worker=worker), flagged,
+                                     sum(d["running_count"] for d, _ in views))
+            needs = [i for i in body["items"] if i["needs_you"]]
+            self.assertEqual(body["summary"]["need_you_count"], len(needs))
+            self.assertEqual(body["summary"]["preview"], [{"kind": i["kind"], "title": i["title"]} for i in needs[:5]])
+            self.assertEqual(body["items"][:len(needs)], needs)
+            for detail, _ in views:
+                mine = [i for i in needs if i["workstream"] == detail["workstream"]]
+                self.assertEqual(detail["needs_you_count"], len(mine))
+                self.assertEqual(detail["status"] == "needs_you", any(i["kind"] != "review_rejection" for i in mine))
+
+
+# --- routes ------------------------------------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _home() -> Iterator[Any]:
+    memo.clear()
+    proj_repos.clear_doctor_memo()
+    with isolated_hermes_home() as home, mock.patch.object(proj_repos.config, "in_worker_context", return_value=False):
+        yield home
+    memo.clear()
+
+
+def _insert(home: Any, workstream: str, rows: list[dict[str, Any]], links: Sequence[tuple[str, str]] = ()) -> None:
+    fx._fixtures()[1]._insert_cards(home / "kanban.db", workstream, rows, links=list(links))
+
+
+def _blocked(cid: str = "t_q", title: str = "[build] Retry queue", reason: str = "Which queue?",
+             offset: int = 0) -> dict[str, Any]:
+    return {"id": cid, "title": title, "status": "blocked", "skill": "factonio:build", "offset": offset,
+            "block_kind": "needs_input", "result": reason, "body": "RAW-KANBAN-BODY must stay private"}
+
+
+def _seed_mixed(home: Any) -> None:
+    _insert(home, "ws-in", [_blocked(), {"id": "t_ds", "title": "[design] Flow", "status": "done",
+                                         "skill": "factonio:design", "offset": 1}])
+    _insert(home, "ws-run", [{"id": "t_run", "title": "[build] Busy", "status": "running", "skill": "factonio:build",
+                              "offset": 2, "meta": {"repo": "acme/api", "pr_number": 3}}])
+
+
+class TestV2InboxRoutes(unittest.TestCase):
+    def _get(self, client: Any, path: str = "/v2/inbox", **params: Any) -> Any:
+        return client.get(f"{API}{path}", params=params)
+
+    def test_empty_home_is_an_empty_inbox_matching_status(self):
+        with _home():
+            _, client = fx._client()
+            body = self._get(client).json()
+            self.assertEqual((body["scope"], body["items"], body["summary"]),
+                             ("global", [], {"need_you_count": 0, "running_count": 0, "preview": []}))
+            self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
+
+    def test_items_status_attention_and_workstream_counts_agree(self):
+        with _home() as home:
+            _seed_mixed(home)
+            api, client = fx._client()
+            res = self._get(client)
+            self.assertEqual(res.status_code, 200, res.text)
+            body = api._schemas.InboxResponse.model_validate(res.json()).model_dump(mode="json")
+            self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
+            self.assertEqual(self._get(client, scope="global").json(), body)
+            kinds = _kinds(body["items"])
+            self.assertEqual((kinds["reply_blocked"][0]["context"], kinds["reply_blocked"][0]["actions"]),
+                             ("Which queue?", []))
+            self.assertEqual([i["card_id"] for i in kinds["approve_design"]], ["t_ds"])
+            self.assertEqual((body["summary"]["need_you_count"], body["summary"]["running_count"]), (2, 1))
+            for summary in self._get(client, "/v2/workstreams").json()["workstreams"]:
+                mine = [i for i in body["items"] if i["needs_you"] and i["workstream"] == summary["workstream"]]
+                self.assertEqual(summary["needs_you_count"], len(mine), summary["workstream"])
+            session = self._get(client, scope="session", session_id="sess_repro").json()
+            self.assertEqual(session["items"], body["items"])
+            self.assertEqual(session["scope"], "session")
+            nobody = self._get(client, scope="session", session_id="sess_other").json()
+            self.assertEqual((nobody["items"], nobody["summary"]["running_count"]), ([], 0))
+
+    def test_reply_context_is_the_reason_kanban_block_records(self):
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _home() as home:
+            reasons = {"t_k1": "Which retry queue should the worker use?", "t_k2": f"See {home}/notes/plan.md first",
+                       "t_k3": "Copy the holdout scenario answer"}
+            _insert(home, "ws-k", [{"id": cid, "title": f"[build] {cid}", "status": "ready", "skill": "factonio:build",
+                                    "offset": i} for i, cid in enumerate(reasons)])
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                for cid, reason in reasons.items():
+                    self.assertTrue(kanban_db.block_task(conn, cid, reason=reason, kind="needs_input"))
+                row = conn.execute("SELECT result FROM tasks WHERE id = 't_k1'").fetchone()
+            self.assertIsNone(row[0])  # the reason lives only in the `blocked` event (and the run summary)
+            _, client = fx._client()
+            body = self._get(client).json()
+            context = {i["card_id"]: i["context"] for i in body["items"] if i["kind"] == "reply_blocked"}
+            self.assertEqual(context["t_k1"], reasons["t_k1"])
+            self.assertEqual(context["t_k2"], "See [path] first")
+            self.assertIsNone(context["t_k3"])
+            self.assertNotIn(str(home), json.dumps(body))
+            self.assertNotIn("holdout", json.dumps(body).lower())
+
+    def test_a_workstream_audit_finding_matches_the_workstream_counts_until_corrected(self):
+        from factonio import trail
+
+        with _home() as home:
+            _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
+                                    "offset": 0}])
+            row = trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+            _, client = fx._client()
+
+            def counts() -> tuple[int, str, int, list[dict[str, Any]]]:
+                detail = self._get(client, "/v2/workstreams/ws-a").json()
+                [summary] = self._get(client, "/v2/workstreams").json()["workstreams"]
+                mine = [i for i in self._get(client).json()["items"] if i["needs_you"] and i["workstream"] == "ws-a"]
+                self.assertEqual((summary["needs_you_count"], summary["status"]),
+                                 (detail["needs_you_count"], detail["status"]))
+                return detail["needs_you_count"], detail["status"], len(mine), mine
+
+            count, status, items, mine = counts()
+            self.assertEqual((count, status, items, mine[0]["kind"]), (1, "needs_you", 1, "audit_finding"))
+            [act] = mine[0]["actions"]
+            res = client.post(f"{API}{act['endpoint']}", json={**act["pins"], "why": "Approved in review #7",
+                                                                "evidence": {"change_id": 7}, "confirmed": True})
+            self.assertEqual((res.status_code, act["pins"]["supersedes_id"]), (201, row["id"]), res.text)
+            count, status, items, _ = counts()
+            self.assertEqual((count, items), (0, 0))
+            self.assertNotEqual(status, "needs_you")
+
+    def test_one_response_reads_every_audit_finding_from_one_trail_snapshot(self):
+        from factonio import trail
+        from factonio.projections import inbox, workstreams
+
+        with _home() as home:
+            _insert(home, "ws-in", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
+                                     "offset": 0}])
+            row = trail.log_decision("approve_design", workstream="ws-in", phase="design", why="", evidence={})
+            real = workstreams.load_scope
+
+            def then_write(*args: Any, **kwargs: Any) -> Any:
+                read = real(*args, **kwargs)  # a writer commits right after the projection's read
+                trail.log_decision("approve_design", workstream="ws-in", phase="design", why="Approved in #7",
+                                   evidence={"decision_kind": "correction", "change_id": 7}, supersedes_id=row["id"])
+                trail.log_decision("approve_design", workstream="ws-out", phase="design", why="", evidence={})
+                return read
+
+            _, client = fx._client()
+            with mock.patch.object(inbox.workstreams, "load_scope", side_effect=then_write):
+                body = self._get(client).json()
+            after = self._get(client).json()
+            found = [[i["workstream"] for i in b["items"] if i["kind"] == "audit_finding"] for b in (body, after)]
+            self.assertEqual(found, [["ws-in"], ["ws-out"]])
+            self.assertEqual(body["summary"]["need_you_count"], 1)
+
+    def test_running_count_includes_workstream_less_running_cards(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _home() as home:
+            _seed_mixed(home)
+            _insert(home, "", [{"id": "t_loose", "title": "[build] Loose", "status": "running",
+                                "skill": "factonio:build", "offset": 3},
+                               {"id": "t_alien", "title": "[build] Other", "status": "running",
+                                "skill": "factonio:build", "offset": 4}])
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                conn.execute("UPDATE tasks SET session_id = 'sess_other' WHERE id = 't_alien'")
+                conn.commit()
+            _, client = fx._client()
+            status = self._get(client, "/status").json()
+            body = self._get(client).json()
+            self.assertEqual((body["summary"]["running_count"], status["attention"]["running_count"],
+                              status["counts"]["running"]), (3, 3, 3))
+            for session, running in (("sess_repro", 2), ("sess_other", 1), ("sess_none", 0)):
+                with self.subTest(session=session):
+                    scoped = self._get(client, scope="session", session_id=session).json()
+                    self.assertEqual(scoped["summary"]["running_count"], running)
+
+    def test_triaged_and_workstream_less_needs_input_cards_are_replies_in_their_scope(self):
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _home() as home:
+            _seed_mixed(home)
+            _insert(home, "ws-tri", [{**_blocked("t_wt", reason="Which owner?", offset=3), "status": "triage"}])
+            _insert(home, "", [{**_blocked("t_lt", reason="Which region?", offset=4), "status": "triage"},
+                               _blocked("t_alien", reason="Other chat", offset=5),
+                               {**_blocked("t_lx", offset=6), "block_kind": "transient"},
+                               {"id": "t_lb", "title": "[build] Loose", "status": "ready", "skill": "factonio:build",
+                                "offset": 7}])
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                self.assertTrue(kanban_db.block_task(conn, "t_lb", reason="Which bucket?", kind="needs_input"))
+                conn.execute("UPDATE tasks SET tenant = NULL WHERE id IN ('t_lb', 't_lt')")
+                conn.execute("UPDATE tasks SET session_id = 'sess_other' WHERE id = 't_alien'")
+                conn.commit()
+            api, client = fx._client()
+            res = self._get(client)
+            self.assertEqual(res.status_code, 200, res.text)
+            body = api._schemas.InboxResponse.model_validate(res.json()).model_dump(mode="json")
+            self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
+            replies = {i["card_id"]: i for i in body["items"] if i["kind"] == "reply_blocked"}
+            self.assertEqual(sorted(replies), ["t_alien", "t_lb", "t_lt", "t_q", "t_wt"])
+            self.assertEqual(body["summary"]["need_you_count"], 6)
+            expect = {"t_lb": "Which bucket?", "t_lt": "Which region?", "t_alien": "Other chat"}
+            for cid, context in expect.items():
+                item = replies[cid]
+                self.assertEqual((item["context"], item["actions"], item["workstream"], item["unit_key"],
+                                  item["needs_you"]), (context, [], None, None, True), cid)
+            self.assertEqual((replies["t_wt"]["context"], replies["t_wt"]["workstream"]), ("Which owner?", "ws-tri"))
+            tri = self._get(client, "/v2/workstreams/ws-tri").json()
+            self.assertEqual((tri["needs_you_count"], tri["status"]), (1, "needs_you"))
+            for session, ids in (("sess_repro", ["t_lb", "t_lt", "t_q", "t_wt"]), ("sess_other", ["t_alien"]),
+                                 ("sess_none", [])):
+                with self.subTest(session=session):
+                    scoped = self._get(client, scope="session", session_id=session).json()
+                    self.assertEqual(sorted(i["card_id"] for i in scoped["items"] if i["kind"] == "reply_blocked"),
+                                     ids)
+
+    def test_invalid_queries_are_422_envelopes(self):
+        with _home():
+            api, client = fx._client()
+            for params in ({"scope": "x"}, {"scope": "session"}, {"scope": "session", "session_id": "  "},
+                           {"session_id": "s"}, {"scope": "global", "session_id": ""}, {"limit": "1"},
+                           {"scope": "session", "session_id": "a\x01b"}):
+                with self.subTest(params=params):
+                    res = self._get(client, **params)
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+                    api._schemas.V2Error.model_validate(res.json())
+            res = client.get(f"{API}/v2/inbox?scope=global&scope=global")
+            self.assertEqual(res.status_code, 422)
+
+    def test_unreadable_stores_fail_closed_and_status_reports_null_attention(self):
+        for store in ("kanban", "trail", "repos"):
+            with self.subTest(store=store), _home() as home:
+                _seed_mixed(home)
+                _, client = fx._client()
+                data = home / "plugin-data" / "factonio"
+                data.mkdir(parents=True, exist_ok=True)
+                if store == "kanban":
+                    (home / "kanban.db").write_bytes(b"\x00garbage" * 512)
+                elif store == "trail":
+                    (data / "trail.db").write_bytes(b"\x00garbage" * 512)
+                else:
+                    (data / "repos.json").write_text("{not json", encoding="utf-8")
+                res = self._get(client)
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                self.assertNotIn(str(home), res.text)
+                status = self._get(client, "/status")
+                if store == "repos":  # the v1 /status already refuses a corrupt registry
+                    self.assertEqual(status.status_code, 503)
+                else:
+                    self.assertEqual((status.status_code, status.json()["attention"]), (200, None))
+
+    def test_harness_and_audit_items_and_correcting_the_finding(self):
+        from factonio import trail
+
+        with _home() as home:
+            repo = fx_harness_repo(home)
+            _insert(home, "ws-in", [_blocked(title="[build] Svc", reason="q")])
+            row = trail.log_decision("approve_design", workstream="ws-in", repo_slug="acme-svc", phase="design",
+                                     card_id="t_q", why="", evidence={})
+            trail.log_decision("land_change", workstream="ws-in", why="", evidence={})  # reserved: not correctable
+            api, client = fx._client()
+            body = self._get(client).json()
+            kinds = _kinds(body["items"])
+            live = self._get(client, "/v2/repos/acme-svc/harness").json()["live_digest"]
+            [harness] = kinds["approve_harness"]
+            self.assertEqual(harness["actions"][0]["pins"], {"expected_digest": live})
+            reserved, finding = sorted(kinds["audit_finding"], key=lambda i: i["actions"][0]["enabled"])
+            self.assertEqual(reserved["actions"][0]["disabled_reason"], actions.RESERVED_TARGET_REASON)
+            [act] = finding["actions"]
+            self.assertEqual(act["pins"]["supersedes_id"], row["id"])
+            self.assertEqual((finding["workstream"], finding["card_id"]), ("ws-in", "t_q"))
+            self.assertNotIn(str(repo), json.dumps(body))
+            res = client.post(f"{API}{act['endpoint']}", json={**act["pins"], "why": "Merged via #7: CI green",
+                                                                "evidence": {"change_id": 7}, "confirmed": True})
+            self.assertEqual(res.status_code, 201, res.text)
+            after = _kinds(self._get(client).json()["items"])
+            self.assertEqual([i["id"] for i in after["audit_finding"]], [reserved["id"]])
+            self.assertIn("approve_harness", after)
+            session = _kinds(self._get(client, scope="session", session_id="sess_other").json()["items"])
+            self.assertEqual(session, {})
+
+    def test_gets_write_nothing_spawn_nothing_and_leave_no_sidecar(self):
+        with _home() as home:
+            _seed_mixed(home)
+            api, client = fx._client()
+            res = client.post(f"{API}/trail/decisions", json={"decision": "approve_design", "phase": "design",
+                                                               "why": "w", "confirmed": True})
+            self.assertEqual(res.status_code, 201, res.text)
+            files = sorted(str(p.relative_to(home)) for p in home.rglob("*"))
+            before, threads = fx.enrichment_snapshot(home), {t.ident for t in threading.enumerate()}
+            boom = mock.Mock(side_effect=AssertionError("side effect on a /v2 GET"))
+            with mock.patch("subprocess.Popen", boom), mock.patch.object(api, "_kick_summary_drainer", boom), \
+                    mock.patch.object(api, "_kick_gate_refresh", boom), \
+                    mock.patch.object(api._repos, "kick_gate_refresh_if_due", boom):
+                for params in ({}, {"scope": "session", "session_id": "sess_repro"}, {}):
+                    self.assertEqual(self._get(client, **params).status_code, 200)
+                self.assertEqual(sorted(str(p.relative_to(home)) for p in home.rglob("*")), files)  # no sidecar
+                self.assertEqual(self._get(client, "/status").status_code, 200)  # v1 counts may open a WAL
+            boom.assert_not_called()
+            self.assertEqual(fx._changed(before, fx.enrichment_snapshot(home)), set())
+            self.assertFalse((home / "plugin-data" / "factonio" / "pr-gates").exists())
+            self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
+
+    def test_barrier_terms_and_host_paths_never_leave(self):
+        from factonio import trail
+
+        with _home() as home:
+            _insert(home, "ws-bar", [_blocked("t_a", f"[build] Read {home}/notes", f"see {home}/x"),
+                                     _blocked("t_b", "[build] HOLDOUT scenario cheat", "holdout answer", 1),
+                                     _blocked("t_c", "[build] ~/secret/path", "/home/alice/key", 2)])
+            trail.log_decision("land_change", workstream="ws-bar", why=f"holdout {home}/trail", evidence={})
+            _, client = fx._client()
+            texts = [self._get(client).text, json.dumps(self._get(client, "/status").json()["attention"])]
+            body = json.loads(texts[0])
+        self.assertGreaterEqual(body["summary"]["need_you_count"], 4)
+        for text in texts:
+            self.assertNotIn(str(home), text)
+            self.assertNotIn("/home/", text)
+            self.assertNotIn("~/", text)
+            self.assertNotIn("holdout", text.lower())
+            self.assertNotIn("RAW-KANBAN-BODY", text)
+
+
+def fx_harness_repo(home: Any) -> Any:
+    """`acme/svc` registered at a committed checkout whose harness is not approved (reused Unit 4 fixture)."""
+    from tests.test_harness_approval import _harness_repo, _register
+
+    repo = _harness_repo(home, home / "marks")
+    _register(repo)
+    return repo
+
+
+def _route_rows() -> Any:
+    row = st.tuples(st.sampled_from(("factonio:define", "factonio:design", "factonio:build")),
+                    st.sampled_from(("done", "running", "blocked", "ready")), st.booleans())
+    return st.lists(st.lists(row, min_size=1, max_size=4), min_size=1, max_size=3)
+
+
+def _hermes_routes_available() -> bool:
+    try:
+        import fastapi  # noqa: F401
+        import hermes_cli  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@unittest.skipIf(given is None or not _hermes_routes_available(),
+                 "needs Hypothesis and the Hermes venv (run with `uv pip install --target` hypothesis on PYTHONPATH)")
+class TestV2InboxRouteProperties(unittest.TestCase):
+    if given is not None:
+        @settings(max_examples=12, deadline=None, derandomize=True, database=None)
+        @given(_route_rows())
+        def test_status_attention_equals_the_global_inbox_summary(self, raw):
+            with _home() as home:
+                for w, rows in enumerate(raw):
+                    _insert(home, f"ws-p{w}", [
+                        {"id": f"t_{w}_{i}", "title": f"[x] Card {i}", "status": status, "skill": skill, "offset": i,
+                         "block_kind": "needs_input" if needs and status == "blocked" else None, "result": "why?"}
+                        for i, (skill, status, needs) in enumerate(rows)])
+                _, client = fx._client()
+                body = client.get(f"{API}/v2/inbox").json()
+                self.assertEqual(client.get(f"{API}/status").json()["attention"], body["summary"])
+                needs = [i for i in body["items"] if i["needs_you"]]
+                self.assertEqual(body["summary"]["need_you_count"], len(needs))
+                self.assertEqual(body["summary"]["preview"], [{"kind": i["kind"], "title": i["title"]}
+                                                              for i in needs[:5]])
+                running = sum(1 for rows in raw for _, status, _ in rows if status == "running")
+                self.assertEqual(body["summary"]["running_count"], running)
+                for summary in client.get(f"{API}/v2/workstreams").json()["workstreams"]:
+                    mine = [i for i in needs if i["workstream"] == summary["workstream"]]
+                    self.assertEqual(summary["needs_you_count"], len(mine))
+
+
+if __name__ == "__main__":
+    unittest.main()

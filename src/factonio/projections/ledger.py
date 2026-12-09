@@ -21,10 +21,11 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from ..config.config import get_root_hermes_home_path
+from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
-from ..trail.store import read_trail_snapshot, row_to_dict
+from ..trail.store import COLUMNS, read_trail_snapshot, row_to_dict
 from .. import trail
 from . import memo, taxonomy
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
@@ -34,7 +35,8 @@ CURSOR_MAX_CHARS = 1024
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 MAX_TEXT_CHARS = 200
-PRESETS: tuple[str, ...] = ("all", "mine", "human", "merges", "overrides", "flagged")
+FLAGGED_PRESET = "flagged"  # the rows with an open `trail --audit` finding (`flagged_on`)
+PRESETS: tuple[str, ...] = ("all", "mine", "human", "merges", "overrides", FLAGGED_PRESET)
 REPO_SCOPES: tuple[str, ...] = ("all", "registered", "other")
 QUERY_PARAMS: tuple[str, ...] = ("limit", "before", "preset", "since", "until", "repo", "repo_scope", "workstream", "q")
 DECISION_KINDS: tuple[str, ...] = ("note", "correction", "override")
@@ -255,7 +257,7 @@ _PRESET_TESTS: dict[str, Callable[[Mapping[str, Any]], bool]] = {
     "mine": lambda item: item["actor_kind"] == "human",
     "human": lambda item: item["category"] == "human",
     "merges": lambda item: item["canonical_code"] == "land_change",
-    "flagged": lambda item: bool(item["flagged"]),
+    FLAGGED_PRESET: lambda item: bool(item["flagged"]),
     "overrides": lambda item: _is_override(item["kind"], item["code"]),
 }
 
@@ -411,6 +413,31 @@ def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: 
         row = row_to_dict(raw)
         item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags)
         yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
+
+
+def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapping[str, Any]]
+               ) -> list[dict[str, Any]]:
+    """Every row with a current `trail --audit` finding (oldest first) as a public ledger item plus its raw
+    ``phase``, ``is_override`` (`is_override_row`) and ``is_reserved`` (a `trail.RESERVED_SYSTEM_DECISIONS` code),
+    read over the caller's lent `trail.db` connection inside its read snapshot (an absent store or table is ``[]``;
+    any ``sqlite3.Error`` propagates)."""
+    if conn is None or not has_table(conn, "decisions"):
+        return []
+    present = {str(r[1]) for r in conn.execute("PRAGMA table_info(decisions)")}
+    if not {c for c in COLUMNS if c != "workstream"} | {trail.workstream_column(conn, "decisions")} <= present:
+        raise sqlite3.DatabaseError("trail.db decisions lacks a column the audit reads")
+    flags = _audit_flags(conn)
+    if not flags:
+        return []
+    public, slugs = redactor(path_prefixes(registered)), frozenset(registered)
+    out = []
+    for raw in chunked_in_query(conn, "SELECT * FROM decisions WHERE id IN ({placeholders})", sorted(flags)):
+        row = row_to_dict(raw)
+        item = dict(public(scrub_public(build_item(row, superseded_by=[], registered=slugs, flags=flags))))
+        out.append({**item, "phase": _opt(row.get("phase")),
+                    "is_override": is_override_row(row["decision"], row["evidence"]),
+                    "is_reserved": str(row["decision"] or "").strip().lower() in trail.RESERVED_SYSTEM_DECISIONS})
+    return sorted(out, key=lambda i: (i["ts"], i["id"]))
 
 
 _ORDER = " ORDER BY ts DESC, id DESC"

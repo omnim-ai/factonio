@@ -764,8 +764,8 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
     CAPABILITIES = ("arena_evaluate", "countersign", "harness_approve", "harness_audit", "land_change",
                     "metrics_history", "panel_evaluate", "publish_change", "record_decision", "refresh_gate",
-                    "repo_settings", "trail_audit", "v2_events", "v2_insights", "v2_meta_taxonomy", "v2_policy",
-                    "v2_repos", "v2_trail", "v2_trail_decisions", "v2_workstreams",
+                    "repo_settings", "trail_audit", "v2_events", "v2_inbox", "v2_insights", "v2_meta_taxonomy",
+                    "v2_policy", "v2_repos", "v2_trail", "v2_trail_decisions", "v2_workstreams",
                     "workstream_archive", "workstream_report")
 
     def _client(self):
@@ -787,7 +787,8 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         body = res.json()
         self.assertEqual(set(body), {"ok", "repos_count", "counts", "models", "cross_model_warning", "api_version",
-                                     "capabilities"})
+                                     "capabilities", "attention"})
+        self.assertEqual(body["attention"], {"need_you_count": 0, "running_count": 0, "preview": []})
         self.assertEqual((body["ok"], body["repos_count"], body["cross_model_warning"], body["api_version"]),
                          (True, 0, None, 1))
         self.assertEqual((body["counts"]["total"], body["models"]["build"]["phase"]), (0, "build"))

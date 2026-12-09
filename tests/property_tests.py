@@ -2719,6 +2719,8 @@ class TestStorageAdvisoryProperties(unittest.TestCase):
 # `/v2` workstream read model: list/detail agreement, 5-state status and keyset paging properties live beside the
 # route tests they mirror; importing the class here makes the required `property-tests` hook run them.
 from tests.test_v2_workstreams import TestV2WorkstreamProperties  # noqa: E402,F401  (collected by unittest)
+# `/v2` inbox: summary / preview / workstream needs-you parity over generated workstreams, flags and harness trust.
+from tests.test_v2_inbox import TestV2InboxProperties  # noqa: E402,F401  (collected by unittest)
 
 
 if __name__ == "__main__":

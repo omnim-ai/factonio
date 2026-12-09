@@ -78,7 +78,7 @@ The Dashboard API is mounted at `/api/plugins/factonio/` (`dashboard/plugin_api.
 
 | Route | Purpose |
 |---|---|
-| `GET /api/plugins/factonio/status` | High-level status pill and readiness summary |
+| `GET /api/plugins/factonio/status` | High-level status pill and readiness summary; additive `attention` (`{need_you_count, running_count, preview[]}`) equals `GET /v2/inbox` `summary` (`null` while a store is unreadable) |
 | `GET /api/plugins/factonio/doctor` | Environment and profile readiness report (the `hermes factonio doctor` checks) |
 | `GET /api/plugins/factonio/models` | Resolved per-Phase provider and model matrix (`?repo=` resolves one Repository's overrides; `503` when `repos.json` is corrupt) |
 | `GET /api/plugins/factonio/repos` | Registered Repositories with explicit and effective settings (each entry's `forge` and `host`) plus global defaults |
@@ -113,6 +113,7 @@ The Dashboard API is mounted at `/api/plugins/factonio/` (`dashboard/plugin_api.
 | `POST /api/plugins/factonio/v2/trail/decisions` | Human `kind: note\|correction\|override` decision (capability `v2_trail_decisions`; every kind requires `"confirmed": true`, `correction` needs `supersedes_id` and never supersedes an override, `override` is owner-only and needs an `override_*` / `accept_risk` `decision` plus evidence); the kind is stored as `evidence.decision_kind`, and notes and corrections never raise `trail --audit` findings; `Idempotency-Key` as in `POST /trail/decisions` |
 | `GET /api/plugins/factonio/v2/insights` | Additive `/v2` read model (capability `v2_insights`): `?range=7d\|30d\|all` (default `30d`) and optional registered `repo` slug; daily `buckets[]`, the five KPI `tiles[]` folded from those buckets (with the preceding window's `previous` and `delta`) and per-phase `phase_durations[]` |
 | `GET /api/plugins/factonio/v2/workstreams` | Additive `/v2` read model (capability `v2_workstreams`): keyset page of Workstream summaries (no cards or rounds), newest first, `scope=global\|session` (+ `session_id`), `limit` 1..200, `before`, `status` (5-state) and `repo` (registered slug) filters, `next_cursor` / `has_more` / `total_count` / per-status `counts` |
+| `GET /api/plugins/factonio/v2/inbox` | Additive `/v2` read model (capability `v2_inbox`): `scope=global\|session` (+ `session_id`); `{scope, summary, items[], version}` with `reply_blocked`, `approve_design`, `publish_change`, `land_change`, `review_rejection`, `approve_harness` and `audit_finding` items (needs-you first), each with its `ActionV2` actions; a `review_rejection` whose Build retry runs is not needs-you; `503` unreadable store |
 | `GET /api/plugins/factonio/v2/workstreams/{workstream}` | One Workstream's summary fields plus unclipped unit detail: stage flow, Mechanical Verification checks, Merge Gate, rounds, panel, countersign, integer timers, `ActionV2` actions; `404` unknown, `503` unreadable store |
 
 ### Decision Trail and metrics history

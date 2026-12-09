@@ -16,6 +16,7 @@ ACTION_KINDS: tuple[str, ...] = (
 )
 WHY_MAX_LENGTH = 4000
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
+RESERVED_TARGET_REASON = "A reserved system decision cannot be corrected; record a note instead."
 _PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 Pin = Any  # str | int | bool | list[str]; None-valued pins are dropped
@@ -149,12 +150,15 @@ def revoke_harness_action(*, slug: str, disabled_reason: Optional[str] = None) -
 
 
 def add_evidence_action(*, supersedes_id: str, phase: str, workstream: Optional[str] = None, repo: Optional[str] = None,
-                 card_id: Optional[str] = None, target_is_override: bool = False,
+                 card_id: Optional[str] = None, target_is_override: bool = False, target_is_reserved: bool = False,
                  disabled_reason: Optional[str] = None) -> dict[str, Any]:
-    """A correction of ``supersedes_id``; disabled when the target is an override (`ledger.is_override_row`), which
-    `POST /v2/trail/decisions` refuses to supersede."""
+    """A correction of ``supersedes_id``; disabled when the target is an override (`ledger.is_override_row`) or a
+    reserved system decision (`trail.RESERVED_SYSTEM_DECISIONS`), which `POST /v2/trail/decisions` refuses to
+    supersede."""
     if target_is_override and disabled_reason is None:
         disabled_reason = OVERRIDE_TARGET_REASON
+    if target_is_reserved and disabled_reason is None:
+        disabled_reason = RESERVED_TARGET_REASON
     return action(
         "add_evidence", "Add evidence",
         "Records a correction that supersedes the flagged decision; the original row is kept.", "/v2/trail/decisions",

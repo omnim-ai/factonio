@@ -672,7 +672,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                 {"id": "t_c", "title": "[verify:code] #152", "status": "done", "skill": "factonio:verify-code",
                  "offset": 10, "meta": {"verdict": "pass"}},
             ], links=[("t_i", "t_c")])
-            trail.log_decision("land_change", workstream="ws-pr152", repo_slug="omnim-ai/factonio",
+            trail.log_decision("land_change", workstream="ws-pr152", repo_slug="omnim-ai/factonio", why="Gate green",
                                evidence={"repo": "omnim-ai/factonio", "change_id": 152}, result="merged")
             _, client = _client()
             detail = self._get(client, "/v2/workstreams/ws-pr152").json()
@@ -796,7 +796,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         from factonio import trail
 
         enrichment = _seed(home)
-        trail.log_decision("start_workstream", workstream=enrichment.OTHER, why="Other work plan")
+        trail.log_decision("start_workstream", workstream=enrichment.OTHER, why="Other work plan",
+                           evidence={"spec": "spec.md"})  # audit-clean: no audit finding turns it needs_you
         _, client = _client()
         path = f"/v2/workstreams/{enrichment.OTHER}"
         before = self._get(client, path).json()

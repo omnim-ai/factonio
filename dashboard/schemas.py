@@ -19,6 +19,7 @@ __all__ = [
     "FramingV2", "UnitSummaryV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
     "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2",
     "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse",
+    "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2", "InboxResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -34,8 +35,39 @@ def _non_blank(value: Optional[str], field: str) -> None:
         raise ValueError(f"{field} must not contain NUL or control characters")
 
 
+InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
+                      "publish_change", "audit_finding"]
+INBOX_PREVIEW_MAX: Final = 5
+
+
+class AttentionPreviewV2(BaseModel):
+    model_config = _WIRE
+
+    kind: InboxKindV2
+    title: str
+
+
+class AttentionSummaryV2(BaseModel):
+    """What needs the owner: the needs-you item count, live running cards and the first needs-you items."""
+
+    model_config = _WIRE
+
+    need_you_count: int
+    running_count: int
+    preview: list[AttentionPreviewV2]
+
+    @model_validator(mode="after")
+    def _bounded(self) -> "AttentionSummaryV2":
+        if self.need_you_count < 0 or self.running_count < 0:
+            raise ValueError("need_you_count and running_count must be non-negative")
+        if len(self.preview) != min(self.need_you_count, INBOX_PREVIEW_MAX):
+            raise ValueError(f"preview holds the first min(need_you_count, {INBOX_PREVIEW_MAX}) needs-you items")
+        return self
+
+
 class StatusResponse(BaseModel):
-    """`GET /status`: status pill summary plus the backend's API version and capability manifest."""
+    """`GET /status`: status pill summary plus the backend's API version and capability manifest; ``attention`` is
+    the `GET /v2/inbox?scope=global` summary (``null`` while a store it reads is unreadable)."""
 
     model_config = _WIRE
 
@@ -46,6 +78,7 @@ class StatusResponse(BaseModel):
     cross_model_warning: Optional[str]
     api_version: int
     capabilities: list[str]
+    attention: Optional[AttentionSummaryV2]
 
 
 class ActionDescriptor(BaseModel):
@@ -875,4 +908,56 @@ class WorkstreamDetailResponse(BaseModel):
         _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
                                                    self.needs_you_count, self.latest_activity_ms, self.created_ms))
         _non_blank(self.title, "title")
+        return self
+
+
+class InboxItemV2(BaseModel):
+    """One `GET /v2/inbox` item: something that needs (or soon needs) the owner, with its server-decided actions."""
+
+    model_config = _WIRE
+
+    id: str
+    kind: InboxKindV2
+    needs_you: bool
+    title: str
+    sentence: str
+    context: Optional[str]
+    workstream: Optional[str]
+    unit_key: Optional[str]
+    repo: Optional[str]
+    card_id: Optional[str]
+    created_ms: Optional[int]
+    deep_link: str  # relative to /api/plugins/factonio
+    actions: list[ActionV2]
+
+    @field_validator("id", "title", "sentence")
+    @classmethod
+    def _text(cls, value: str, info: ValidationInfo) -> str:
+        _non_blank(value, str(info.field_name))
+        return value
+
+    @field_validator("deep_link")
+    @classmethod
+    def _relative_link(cls, value: str) -> str:
+        return _check_endpoint(value)
+
+
+class InboxResponse(BaseModel):
+    """`GET /v2/inbox`: every attention item in scope (needs-you first) and its summary."""
+
+    model_config = _WIRE
+
+    scope: Literal["global", "session"]
+    summary: AttentionSummaryV2
+    items: list[InboxItemV2]
+    version: str
+
+    @model_validator(mode="after")
+    def _summary_matches_items(self) -> "InboxResponse":
+        needs = [i for i in self.items if i.needs_you]
+        if self.summary.need_you_count != len(needs):
+            raise ValueError("summary.need_you_count must equal the number of needs-you items")
+        first = [(i.kind, i.title) for i in needs[:INBOX_PREVIEW_MAX]]
+        if [(p.kind, p.title) for p in self.summary.preview] != first:
+            raise ValueError("summary.preview must list the first needs-you items in order")
         return self
