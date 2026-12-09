@@ -11,6 +11,7 @@ Patchable seams (``list_repos``, ``resolve_default_max_retries``, ``get_root_her
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -350,11 +351,19 @@ def promote_published_cards(
                           "head_sha": entry["head_sha"], "published": True}
 
 
+def _borrowed(trail_conn: Optional[sqlite3.Connection]) -> dict[str, Any]:
+    """``conn=`` for a `trail` reader only when the caller lends its open `trail.db` (patched seams keep their
+    historical signature otherwise)."""
+    return {"conn": trail_conn} if trail_conn is not None else {}
+
+
 def _promote_published(
-    workstream_ids: Sequence[str], trail_db: Optional[Path], *card_groups: Iterable[dict[str, Any]]
+    workstream_ids: Sequence[str], trail_db: Optional[Path], *card_groups: Iterable[dict[str, Any]],
+    trail_conn: Optional[sqlite3.Connection] = None,
 ) -> None:
     """`promote_published_cards` over every card group against the workstreams' published Changes (read-only)."""
-    published = _facade().published_changes_from_trail(workstream_ids, db_path=trail_db) if workstream_ids else {}
+    published = _facade().published_changes_from_trail(
+        workstream_ids, db_path=trail_db, **_borrowed(trail_conn)) if workstream_ids else {}
     if published:
         for group in card_groups:
             promote_published_cards(group, published)
@@ -451,17 +460,23 @@ def _workstream_snapshot(
 
 
 def _load_snapshots(
-    conn: Optional[sqlite3.Connection], db_path: Optional[Path], workstream_ids: list[str], assignee: str
+    conn: Optional[sqlite3.Connection], db_path: Optional[Path], workstream_ids: list[str], assignee: str,
+    strict: bool = False,
 ) -> dict[str, WorkstreamSnapshot]:
-    """Every workstream's full snapshot over the request's one connection (``None`` each when it is unusable)."""
+    """Every workstream's full snapshot over the request's one connection (``None`` each when it is unusable;
+    ``strict`` raises ``sqlite3.DatabaseError`` instead)."""
     if conn is None or db_path is None or not workstream_ids:
         return {t: None for t in workstream_ids}
     if len(workstream_ids) == 1:
-        return {workstream_ids[0]: _workstream_snapshot(db_path, workstream_ids[0], assignee, conn=conn)}
-    status, tasks, runs = query_workstreams_cards(db_path, workstreams=workstream_ids, assignee=assignee, conn=conn)
-    if status != "ok":
-        return {t: None for t in workstream_ids}
-    return {t: ([_snapshot_row(r, runs.get(r["id"], [])) for r in tasks.get(t, [])], runs) for t in workstream_ids}
+        out = {workstream_ids[0]: _workstream_snapshot(db_path, workstream_ids[0], assignee, conn=conn)}
+    else:
+        status, tasks, runs = query_workstreams_cards(db_path, workstreams=workstream_ids, assignee=assignee,
+                                                      conn=conn)
+        out = {t: ([_snapshot_row(r, runs.get(r["id"], [])) for r in tasks.get(t, [])], runs)
+               if status == "ok" else None for t in workstream_ids}
+    if strict and any(snap is None for snap in out.values()):
+        raise sqlite3.DatabaseError("kanban.db workstream snapshot unreadable")
+    return out
 
 
 def _open_ro_safe(db_path: Optional[Path]) -> Optional[sqlite3.Connection]:
@@ -548,6 +563,8 @@ def _resolve_workstreams(
     assignee: str = WORKER_PROFILE,
     snapshots: Optional[Mapping[str, WorkstreamSnapshot]] = None,
     gate_targets: Optional[GateTargets] = None,
+    trail_conn: Optional[sqlite3.Connection] = None,
+    live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
 ) -> dict[str, dict[str, Any]]:
     """``{workstream: {mode, read_only, report_exists, repo, max_retries, merged_prs,
     mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail, change_gates}}``;
@@ -559,28 +576,32 @@ def _resolve_workstreams(
     public shape (`public_governing_row`; ``None``: `trail.db` unreadable).
 
     ``snapshots`` are the workstreams' full snapshots preloaded on the caller's connection; when omitted they are
-    batch-loaded over one fresh connection. Strictly read-only (never mkdir, never creates `kanban.db` /
+    batch-loaded over one fresh connection. A lent ``trail_conn`` serves every `trail.db` read (`_borrowed`); a lent
+    ``live_checks`` (`read_live_check_progress` of these workstreams) replaces the live progress read.
+    Strictly read-only (never mkdir, never creates `kanban.db` /
     `trail.db` / `repos.json` / `config.yaml`).
     """
     if snapshots is None:
         conn = _open_ro_safe(db_path) if workstream_ids else None
         with closing(conn) if conn is not None else nullcontext():
             snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
-    trail_modes = _facade().workstream_modes_from_trail(workstream_ids, db_path=trail_db)
+    lent = _borrowed(trail_conn)
+    trail_modes = _facade().workstream_modes_from_trail(workstream_ids, db_path=trail_db, **lent)
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
     registry, default_max = _registry_snapshot() if workstream_ids else ({}, None)
     repos = registry if registry is not None else {}
-    trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db)
-    newest_trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db, fail_closed=True)
+    trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db, **lent)
+    newest_trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db, fail_closed=True,
+                                                               **lent)
     # Merge correlation spans every workstream card, so closure never depends on the displayed page (`limit`).
     snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
     merged = _facade().merged_prs_from_trail(
         workstream_ids, card_prs_by_workstream=_collect_card_prs_by_workstream([*cards, *snapshot_rows]),
-        repo_aliases=_repo_aliases(repos), db_path=trail_db,
+        repo_aliases=_repo_aliases(repos), db_path=trail_db, **lent,
     )
-    gates = _facade().mechanical_verify_from_trail(workstream_ids, db_path=trail_db)
-    governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db)
-    live = _facade().read_live_check_progress(workstream_ids)
+    gates = _facade().mechanical_verify_from_trail(workstream_ids, db_path=trail_db, **lent)
+    governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db, **lent)
+    live = _facade().read_live_check_progress(workstream_ids) if live_checks is None else live_checks
     page_by_workstream: dict[Any, list[Mapping[str, Any]]] = {}
     for c in cards:
         page_by_workstream.setdefault(c.get("workstream"), []).append(c)
@@ -627,7 +648,7 @@ Loaded = tuple[dict[str, Any], dict[str, dict[str, Any]], list[str], dict[str, O
 
 def _complete_live_cards(
     conn: Optional[sqlite3.Connection], page: Sequence[dict[str, Any]], snapshots: Mapping[str, WorkstreamSnapshot],
-    assignee: str,
+    assignee: str, strict: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Every in-scope workstream's complete live Thread Cards: the page's own when it already holds every live card
     of the workstream snapshot, else one batched `_workstream_key_cards` read over the same connection (only for the
@@ -649,6 +670,8 @@ def _complete_live_cards(
         try:
             loaded: list[dict[str, Any]] = _workstream_key_cards(conn, clipped, assignee)
         except sqlite3.Error:
+            if strict:
+                raise
             loaded = []
         for workstream in clipped:
             out[workstream] = [c for c in loaded if c.get("workstream") == workstream]
@@ -665,32 +688,39 @@ def _load_thread_cards(
     ungrouped: bool,
     trail_db: Optional[Path],
     gate_targets: Optional[GateTargets] = None,
+    workstreams: Optional[Sequence[str]] = None,
+    conn: Optional[sqlite3.Connection] = None,
+    trail_conn: Optional[sqlite3.Connection] = None,
+    live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
 ) -> Loaded:
     """``({cards, counts}, workstreams, workstream ids, run starts, complete live cards per workstream)`` read over
-    ONE `kanban.db` connection and read transaction.
+    ONE `kanban.db` connection and read transaction (the caller's lent ``conn`` when given: never closed, and any
+    ``sqlite3.Error`` on it propagates instead of reading as empty).
 
     A session scope resolves ``workstreams`` for every workstream of the session, never just the displayed page.
     """
-    conn = _open_ro_safe(db_path)
+    strict = conn is not None
+    conn = conn if strict else _open_ro_safe(db_path)
     # One read transaction: the card page and the workstream snapshots see one committed `kanban.db` revision.
-    with closing(conn) if conn is not None else nullcontext(), read_snapshot(conn):
+    with closing(conn) if conn is not None and not strict else nullcontext(), read_snapshot(conn):
         result, card_modes, run_starts, scope_workstreams = _thread_card_page(
-            conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped
+            conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
+            workstreams=workstreams, strict=strict,
         )
         # A session-scoped query never surfaces context for a workstream outside its own cards.
         queried = {workstream} if workstream and session_id is None else set()
         workstream_ids = sorted({str(c["workstream"]) for c in result["cards"] if c.get("workstream")} | queried | scope_workstreams)
-        snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
-        complete = _complete_live_cards(conn, result["cards"], snapshots, assignee)
+        snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee, strict=strict)
+        complete = _complete_live_cards(conn, result["cards"], snapshots, assignee, strict=strict)
     page_ids = {id(c) for c in result["cards"]}
     _promote_published(workstream_ids, trail_db, result["cards"],
                        [c for cards in complete.values() for c in cards if id(c) not in page_ids],
-                       *(snap[0] for snap in snapshots.values() if snap is not None))
-    workstreams = _resolve_workstreams(
+                       *(snap[0] for snap in snapshots.values() if snap is not None), trail_conn=trail_conn)
+    metas = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
-        snapshots=snapshots, gate_targets=gate_targets,
+        snapshots=snapshots, gate_targets=gate_targets, trail_conn=trail_conn, live_checks=live_checks,
     )
-    return result, workstreams, workstream_ids, run_starts, complete
+    return result, metas, workstream_ids, run_starts, complete
 
 
 def thread_cards(
@@ -703,31 +733,40 @@ def thread_cards(
     trail_db: Optional[Path] = None,
     ungrouped: bool = False,
     gate_targets: Optional[GateTargets] = None,
+    workstreams: Optional[Sequence[str]] = None,
+    conn: Optional[sqlite3.Connection] = None,
+    trail_conn: Optional[sqlite3.Connection] = None,
+    live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
 ) -> dict[str, Any]:
     """Return Factonio Kanban cards for a chat session, one ``workstream`` (or all active cards if omitted).
 
     ``workstream`` (optionally ANDed with ``session_id``) returns that workstream's complete live card set and a
     ``session_id`` scope every card of every session workstream, unclipped unless ``limit`` is given; ``ungrouped``
-    (with ``session_id``) returns the session's workstream-less cards. The unscoped view keeps the newest ``limit``
+    (with ``session_id``) returns the session's workstream-less cards. A ``workstreams`` batch (alone) returns the
+    complete live card set of every listed workstream in one read. The unscoped view keeps the newest ``limit``
     (default 100). Additive read-only context: ``workstreams`` (every in-scope workstream, plus an explicitly queried
     ``workstream``), ``arenas`` (Dashboard-safe `/arena` summaries for the same workstreams, newest first) and the
     opt-in `summaries.db` names / attention summaries (`card_summaries`; never created or enqueued here). An optional
     ``gate_targets`` dict receives each in-scope workstream's complete `change_gate_targets` (every card, not the page).
+    A lent open ``conn`` (`kanban.db`) / ``trail_conn`` (`trail.db`), each inside the caller's read snapshot, serves
+    every store read (no other connection is opened; neither is closed) and any ``sqlite3.Error`` on them propagates.
+    A lent ``live_checks`` (`read_live_check_progress`) is the live Mechanical Verification progress read.
     """
-    result, workstreams, workstream_ids, run_starts, complete = _load_thread_cards(
+    result, metas, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
-        trail_db=trail_db, gate_targets=gate_targets,
+        trail_db=trail_db, gate_targets=gate_targets, workstreams=workstreams, conn=conn, trail_conn=trail_conn,
+        live_checks=live_checks,
     )
     for card in result["cards"]:
-        card["workstream_mode"] = (workstreams.get(str(card.get("workstream") or "")) or {}).get("mode")
-    result["workstreams"] = workstreams
+        card["workstream_mode"] = (metas.get(str(card.get("workstream") or "")) or {}).get("mode")
+    result["workstreams"] = metas
     result["counts"]["unresolved_attention"] = _unresolved_attention_count(
-        result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in workstreams.items()},
-        governing_by_workstream={t: entry.get("governing_trail") for t, entry in workstreams.items()},
+        result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in metas.items()},
+        governing_by_workstream={t: entry.get("governing_trail") for t, entry in metas.items()},
         coverage_by_workstream=complete,
     )
-    result["arenas"] = _arena_summaries(workstream_ids, db_path)
-    enrich_with_summaries(result["cards"], workstreams, run_starts)
+    result["arenas"] = _arena_summaries(workstream_ids, db_path, conn)
+    enrich_with_summaries(result["cards"], metas, run_starts)
     return result
 
 
@@ -903,9 +942,12 @@ def status_counts(
         return _empty_counts()
 
 
-def _arena_summaries(workstream_ids: list[str], db_path: Path) -> list[dict[str, Any]]:
+def _arena_summaries(workstream_ids: list[str], db_path: Path,
+                     conn: Optional[sqlite3.Connection] = None) -> list[dict[str, Any]]:
     if not workstream_ids:
         return []
+    if conn is not None:  # a lent connection: its sqlite3.Error propagates (the caller fails closed)
+        return _facade().list_arena_summaries(workstreams=workstream_ids, db_path=db_path, conn=conn)
     try:
         return _facade().list_arena_summaries(workstreams=workstream_ids, db_path=db_path)
     except (sqlite3.Error, OSError, ValueError):
@@ -937,6 +979,17 @@ def _discover_session_scope(conn: sqlite3.Connection, session_id: str, assignee:
     workstream_ids = {r["workstream"] for r in rows if str(r["workstream"] or "").strip()}
     loose = {r["id"] for r in rows if not str(r["workstream"] or "").strip()}
     return sorted(workstream_ids), sorted(loose)
+
+
+def scope_workstream_ids(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE
+                         ) -> list[str]:
+    """Sorted workstreams with a live card of ``assignee``: every one (``session_id`` ``None``) or those of chat
+    ``session_id`` (`_discover_session_scope`). ``sqlite3.Error`` propagates (callers fail closed)."""
+    if session_id is not None:
+        return _discover_session_scope(conn, session_id, assignee)[0]
+    rows = conn.execute(f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE assignee = ? "
+                        "AND status != 'archived'", (assignee,)).fetchall()
+    return sorted(str(r[0]) for r in rows if str(r[0] or "").strip())
 
 
 def _session_scope(
@@ -1066,8 +1119,10 @@ def _query_thread_task_rows(
     assignee: str,
     limit: Optional[int],
     ungrouped: bool = False,
+    workstreams: Optional[Sequence[str]] = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """``(newest-first card rows, session workstreams)`` scoped to ``workstream`` and / or chat ``session_id`` for ``assignee``.
+    """``(newest-first card rows, scope workstreams)`` scoped to ``workstream``, the ``workstreams`` batch and / or chat
+    ``session_id`` for ``assignee``.
 
     Archived cards (closed PRs, archived workstreams) leave every live view here, at the SQL boundary. Only the
     unscoped view is clipped by default; ``ungrouped`` needs a session and no workstream (fail closed otherwise).
@@ -1076,6 +1131,16 @@ def _query_thread_task_rows(
     params: list[Any] = [assignee]
     if ungrouped and (workstream or session_id is None):
         return [], []
+    if workstreams is not None:
+        if workstream or session_id is not None or ungrouped:
+            return [], []
+        batch = sorted(set(workstreams))
+        where.append(f"{KANBAN_WORKSTREAM_COLUMN} IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(batch))
+        rows = conn.execute(
+            f"SELECT {_task_columns(conn)} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC", params
+        ).fetchall()
+        return [dict(r) for r in rows], batch
     if workstream:
         where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
         params.append(workstream)
@@ -1144,15 +1209,18 @@ def _thread_card_page(
     assignee: str,
     limit: Optional[int],
     ungrouped: bool = False,
+    workstreams: Optional[Sequence[str]] = None,
+    strict: bool = False,
 ) -> Page:
     """``({cards, counts}, {workstream: card-stamped mode}, {card id: latest run start}, session workstreams)`` over the
-    request's connection; empty when the database is missing or unreadable (fail closed)."""
+    request's connection; empty when the database is missing or unreadable (fail closed; ``strict`` re-raises)."""
     empty: Page = ({"cards": [], "counts": _empty_counts()}, {}, {}, set())
     if conn is None:
         return empty
     try:
         rows, workstream_ids = _query_thread_task_rows(
-            conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped
+            conn, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
+            workstreams=workstreams,
         )
         task_ids = [r["id"] for r in rows]
         runs_by_task: dict[str, list[dict[str, Any]]] = {}
@@ -1164,4 +1232,6 @@ def _thread_card_page(
         built = _build_thread_cards(rows, runs_by_task, parents_by_child)
         return built, card_modes, latest_run_starts(runs_by_task), set(workstream_ids)
     except sqlite3.Error:
+        if strict:
+            raise
         return empty

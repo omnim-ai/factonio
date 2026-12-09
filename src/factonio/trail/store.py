@@ -551,16 +551,19 @@ def connect(db_path: Optional[Path] = None, *, retry: bool = True) -> sqlite3.Co
     return with_retry(lambda: seams._open(path)) if retry else seams._open(path)
 
 
-def open_trail_ro(path: Path) -> sqlite3.Connection:
-    # mode=ro: never creates trail.db, never migrates it, never takes a write lock.
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=facade()._BUSY_TIMEOUT_MS / 1000)
+def open_trail_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
+    # mode=ro: never creates trail.db, never migrates it, never takes a write lock (immutable: `sqlite_idle` callers).
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(f"{uri}&immutable=1" if immutable else uri, uri=True, timeout=facade()._BUSY_TIMEOUT_MS / 1000)
     conn.row_factory = sqlite3.Row
     return conn
 
 
-def query_trail_ro(path: Path) -> sqlite3.Connection:
-    """Read-only `trail.db` handle for every query path: never creates, migrates, or write-locks it."""
-    conn = facade()._open_trail_ro(path)
+def query_trail_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
+    """Read-only `trail.db` handle for every query path: never creates, migrates, or write-locks it
+    (``immutable=1`` only for an idle store whose caller fails closed on a change, see `store_kanban.sqlite_idle`)."""
+    seams = facade()
+    conn = seams._open_trail_ro(path, immutable=True) if immutable else seams._open_trail_ro(path)
     try:
         # Budget-aware like `open_store`: best-effort telemetry reads give up fast on a held lock.
         conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms()}")

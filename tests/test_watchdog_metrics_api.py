@@ -2629,10 +2629,10 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
         self.assertEqual(self._count([rej, tie]), 0)
         tie_lower = _ua_card("t_a", "verify-diff", verdict="pass", pr=("a/b", 1), created=10)
         self.assertEqual(self._count([rej, tie_lower]), 1)
-        # Missing / non-numeric / NaN created_at falls back to 0 instead of raising.
+        # Missing / non-numeric / NaN created_at falls back to 0 instead of raising; a same-time Build never supersedes.
         weird = _ua_card("t_z", "implement", pr=("a/b", 1), created="soon")
         missing = _ua_card("t_q", "verify-diff", verdict="reject", pr=("a/b", 1), created=None)
-        self.assertEqual(self._count([missing, weird]), 0)
+        self.assertEqual([self._count([missing, weird]), self._count([missing, {**weird, "created_at": 1}])], [1, 0])
         nan = _ua_card("t_y", "implement", pr=("a/b", 1), created=float("nan"))
         self.assertEqual(self._count([rej, nan]), 1)
 

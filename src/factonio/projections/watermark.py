@@ -32,6 +32,7 @@ from ..foundation.store_kanban import (
     chunked_in_query,
     open_kanban_ro,
     resolve_kanban_db_path,
+    sqlite_idle,
 )
 from ..harness.approval import APPROVALS_FILE
 from ..trail.store import query_trail_ro, trail_db_exists
@@ -47,6 +48,10 @@ _CURSOR_RE = re.compile(r"[A-Za-z0-9_-]+")
 _DIGEST_RE = re.compile(r"[0-9a-f]{16}")
 _MAX_ID = 2**63 - 1
 STORE_UNAVAILABLE = "a Factonio store (kanban.db, trail.db or a plugin-data file) is unreadable or corrupt"
+
+
+class StoreChangedError(sqlite3.OperationalError):
+    """An idle store read ``immutable=1`` changed before its reads finished: the result may mix revisions (retry)."""
 
 
 class StoreUnavailableError(RuntimeError):
@@ -117,27 +122,43 @@ def read_fingerprints() -> tuple[tuple[str, str], ...]:
     )
 
 
+def _file_token(path: Path) -> Optional[tuple[int, int, int, int]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
 @contextlib.contextmanager
-def open_kanban() -> Iterator[Optional[sqlite3.Connection]]:
-    """The active `kanban.db` opened ``mode=ro`` (``None`` when absent; ``sqlite3.Error`` when unusable)."""
-    conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+def _guarded_ro(path: Path, opener: Any) -> Iterator[Optional[sqlite3.Connection]]:
+    """``opener(path, immutable)``: ``mode=ro``, plus ``immutable=1`` while the store is `sqlite_idle` so a GET leaves
+    no ``-wal`` / ``-shm`` behind. An immutable reader takes no lock, so when the file changed under it (a
+    checkpoint, a recreation) before the reads finished, `StoreChangedError` discards everything read."""
+    before = _file_token(path)
+    immutable = before is not None and sqlite_idle(path)
+    conn = opener(path, immutable)
     try:
         yield conn
     finally:
         if conn is not None:
             conn.close()
+    if immutable and conn is not None and _file_token(path) != before:
+        raise StoreChangedError(f"{path.name} changed during an immutable read")
 
 
-@contextlib.contextmanager
-def open_trail() -> Iterator[Optional[sqlite3.Connection]]:
-    """`trail.db` opened ``mode=ro`` (``None`` when absent; ``OSError`` / ``sqlite3.Error`` when unusable)."""
-    path = trail.trail_db_path()
-    conn = query_trail_ro(path) if trail_db_exists(path) else None
-    try:
-        yield conn
-    finally:
-        if conn is not None:
-            conn.close()
+def open_kanban() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+    """The active `kanban.db` opened ``mode=ro`` (`_guarded_ro`; ``None`` when absent; ``sqlite3.Error`` when
+    unusable or changed under the read)."""
+    return _guarded_ro(resolve_kanban_db_path(),
+                       lambda p, immutable: open_kanban_ro(p, strict=True, immutable=immutable))
+
+
+def open_trail() -> contextlib.AbstractContextManager[Optional[sqlite3.Connection]]:
+    """`trail.db` opened ``mode=ro`` (`_guarded_ro`; ``None`` when absent; ``OSError`` / ``sqlite3.Error`` when
+    unusable or changed under the read)."""
+    return _guarded_ro(trail.trail_db_path(),
+                       lambda p, immutable: query_trail_ro(p, immutable=immutable) if trail_db_exists(p) else None)
 
 
 def has_table(conn: sqlite3.Connection, table: str) -> bool:
@@ -186,15 +207,27 @@ def trail_anchor(conn: Optional[sqlite3.Connection], rowid: int) -> str:
     return _row_digest(conn.execute("SELECT rowid, id, ts FROM decisions WHERE rowid = ?", (rowid,)).fetchone())
 
 
+def store_identities() -> tuple[str, str]:
+    """``(kanban.db, trail.db)`` file identity digests (`_file_identity`); read them before opening the stores."""
+    return _file_identity(resolve_kanban_db_path()), _file_identity(trail.trail_db_path())
+
+
+def watermark_on(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection],
+                 identities: tuple[str, str]) -> Watermark:
+    """The watermark read over the caller's open stores (inside its read snapshots, so it versions exactly what
+    the caller reads next) and their `store_identities`; ``sqlite3.Error`` / ``OSError`` propagate."""
+    k, t = kanban_max_event_id(kconn), trail_max_rowid(tconn)
+    lineage = (("ka", kanban_anchor(kconn, k)), ("ki", identities[0]), ("ta", trail_anchor(tconn, t)),
+               ("ti", identities[1]))
+    return Watermark(k, t, read_fingerprints(), lineage)
+
+
 def read_watermark() -> Watermark:
     """The current watermark; `StoreUnavailableError` when any store exists but cannot be read."""
     try:
-        kident, tident = _file_identity(resolve_kanban_db_path()), _file_identity(trail.trail_db_path())
+        identities = store_identities()
         with open_kanban() as kconn, open_trail() as tconn:
-            k, t = kanban_max_event_id(kconn), trail_max_rowid(tconn)
-            lineage = (("ka", kanban_anchor(kconn, k)), ("ki", kident), ("ta", trail_anchor(tconn, t)),
-                       ("ti", tident))
-            return Watermark(k, t, read_fingerprints(), lineage)
+            return watermark_on(kconn, tconn, identities)
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
@@ -221,6 +254,18 @@ def workstream_versions(conn: Optional[sqlite3.Connection], workstreams: Iterabl
     """``{workstream: version}``: ``k<newest non-heartbeat task_events id of its cards>`` plus, given a `trail.db`
     connection, ``.t<newest decisions rowid of the workstream or superseding one of its rows>``; ``k0`` / ``t0`` when
     none. Ids above ``until_k`` / ``until_t`` (a concurrent commit past the returned cursor) are not counted."""
+    maxima = workstream_maxima(conn, workstreams, until_k=until_k, until_t=until_t, trail_conn=trail_conn)
+    return {n: format_version(k, t) for n, (k, t) in maxima.items()}
+
+
+def format_version(k: int, t: Optional[int]) -> str:
+    return f"k{k}" + (f".t{t}" if t is not None else "")
+
+
+def workstream_maxima(conn: Optional[sqlite3.Connection], workstreams: Iterable[str], *, until_k: int,
+                      until_t: int, trail_conn: Optional[sqlite3.Connection] = None
+                      ) -> dict[str, tuple[int, Optional[int]]]:
+    """``{workstream: (k, t)}`` behind `workstream_versions` (``t`` ``None`` without a `trail.db` connection)."""
     names = sorted(set(workstreams))
     kmax: dict[str, int] = {}
     if conn is not None and names and has_table(conn, "task_events"):
@@ -242,8 +287,7 @@ def workstream_versions(conn: Optional[sqlite3.Connection], workstreams: Iterabl
         for sql in (own, superseding):
             for r in chunked_in_query(trail_conn, sql, names, prefix_params=(until_t,)):
                 tmax[str(r[0])] = max(tmax.get(str(r[0]), 0), int(r[1]))
-    suffix = trail_conn is not None
-    return {n: f"k{kmax.get(n, 0)}" + (f".t{tmax.get(n, 0)}" if suffix else "") for n in names}
+    return {n: (kmax.get(n, 0), tmax.get(n, 0) if trail_conn is not None else None) for n in names}
 
 
 # --- cursor codec ---------------------------------------------------------------------------------------------

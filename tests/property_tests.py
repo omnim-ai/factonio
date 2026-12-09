@@ -2716,5 +2716,10 @@ class TestStorageAdvisoryProperties(unittest.TestCase):
         self.assertIn(harness_profiles.memory_backed_mount(text, path), (None, True, False))
 
 
+# `/v2` workstream read model: list/detail agreement, 5-state status and keyset paging properties live beside the
+# route tests they mirror; importing the class here makes the required `property-tests` hook run them.
+from tests.test_v2_workstreams import TestV2WorkstreamProperties  # noqa: E402,F401  (collected by unittest)
+
+
 if __name__ == "__main__":
     unittest.main()

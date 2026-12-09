@@ -677,29 +677,24 @@ def _evidence_mode(ev: Mapping[str, Any]) -> Optional[str]:
     return mode if mode in WORKSTREAM_MODES else None
 
 
-def workstream_modes_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+def workstream_modes_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None,
+                                conn: Optional[sqlite3.Connection] = None) -> dict[str, dict[str, Any]]:
     """``{workstream: {mode, read_only}}`` from each workstream's newest valid ``start_workstream`` row.
 
     Strictly read-only: an absent, non-regular or unreadable `trail.db` yields ``{}`` and is never
     created or migrated. The row's evidence ``mode`` (historical rows: ``kind``) must be a known
-    Workstream Mode, else the row is skipped; a present ``mode`` never falls back to ``kind``.
+    Workstream Mode, else the row is skipped; a present ``mode`` never falls back to ``kind``. A borrowed ``conn``
+    is read as is (never closed) and its ``sqlite3.Error`` propagates.
     """
     wanted = sorted({str(t) for t in workstreams if t})
-    path = resolve_db_path(db_path)
-    if not wanted or not path.is_file():
-        return {}
+    rows = _read_rows_ro(
+        resolve_db_path(db_path),
+        "SELECT {ws} AS workstream, evidence_json FROM decisions WHERE decision = 'start_workstream' "
+        f"AND {{ws}} IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
+        wanted, conn,
+    ) if wanted else None
     modes: dict[str, dict[str, Any]] = {}
-    try:
-        with closing(facade()._open_trail_ro(path)) as conn:
-            col = workstream_column(conn, "decisions")
-            rows = conn.execute(
-                f"SELECT {col} AS workstream, evidence_json FROM decisions WHERE decision = 'start_workstream' "
-                f"AND {col} IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
-                wanted,
-            ).fetchall()
-    except (sqlite3.Error, OSError):
-        return {}
-    for row in rows:
+    for row in rows or []:
         workstream = str(row["workstream"])
         if workstream in modes:
             continue
@@ -733,10 +728,15 @@ def _wanted_workstreams(workstreams: Iterable[Any]) -> list[str]:
     return sorted({t for t in workstreams if isinstance(t, str) and t})
 
 
-def _read_rows_ro(path: Path, sql: str, params: list[Any]) -> Optional[list[sqlite3.Row]]:
+def _read_rows_ro(path: Path, sql: str, params: list[Any],
+                  conn: Optional[sqlite3.Connection] = None) -> Optional[list[sqlite3.Row]]:
     """Rows from a read-only `trail.db` (never created or migrated), or ``None`` when absent/unreadable.
 
-    ``sql`` spells the `decisions` Workstream column ``{ws}`` (`workstream_column`, so a pre-v4 store reads as is)."""
+    ``sql`` spells the `decisions` Workstream column ``{ws}`` (`workstream_column`, so a pre-v4 store reads as is).
+    A borrowed ``conn`` (the caller's open `trail.db` and read snapshot) is read instead: never closed, and its
+    ``sqlite3.Error`` propagates so the caller fails closed."""
+    if conn is not None:
+        return list(conn.execute(sql.format(ws=workstream_column(conn, "decisions")), params).fetchall())
     if not path.is_file():
         return None
     try:
@@ -747,7 +747,8 @@ def _read_rows_ro(path: Path, sql: str, params: list[Any]) -> Optional[list[sqli
 
 
 def workstream_repos_from_trail(
-    workstreams: Iterable[str], *, db_path: Optional[Path] = None, fail_closed: bool = False
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None, fail_closed: bool = False,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> dict[str, str]:
     """``{workstream: repo_slug}`` from each workstream's newest ``start_workstream`` row with a public, non-empty slug.
 
@@ -758,7 +759,8 @@ def workstream_repos_from_trail(
     wanted = _wanted_workstreams(workstreams)
     if not wanted:
         return {}
-    return _newest_repo_slugs(_read_rows_ro(resolve_db_path(db_path), _start_repos_sql(wanted), wanted), fail_closed)
+    return _newest_repo_slugs(_read_rows_ro(resolve_db_path(db_path), _start_repos_sql(wanted), wanted, conn),
+                             fail_closed)
 
 
 def workstream_repos_on_conn(
@@ -895,6 +897,7 @@ def merged_prs_from_trail(
     card_prs_by_workstream: Optional[Mapping[str, Iterable[tuple[str, int]]]] = None,
     repo_aliases: Optional[Mapping[str, str]] = None,
     db_path: Optional[Path] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """``{workstream: [{"repo", "number"}, ...]}`` from non-superseded ``land_change`` rows with ``result = 'merged'``,
     then the workstream's own landed local branches (``number`` ``None``, see `_landed_local_branch`).
@@ -906,7 +909,7 @@ def merged_prs_from_trail(
     wanted = _wanted_workstreams(workstreams)
     if not wanted:
         return {}
-    rows = _read_rows_ro(resolve_db_path(db_path), _MERGED_PRS_SQL, [])
+    rows = _read_rows_ro(resolve_db_path(db_path), _MERGED_PRS_SQL, [], conn)
     if rows is None:
         return {}
     aliases = {str(k).lower(): str(v) for k, v in (repo_aliases or {}).items()}
@@ -964,7 +967,7 @@ def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dic
 
 
 def published_changes_from_trail(
-    workstreams: Iterable[str], *, db_path: Optional[Path] = None
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
 ) -> dict[str, list[dict[str, Any]]]:
     """``{workstream: [published entry, ...]}`` (`_published_entry`) from non-superseded ``publish_change`` /
     historical ``publish_pr`` rows with ``result = 'published'``, newest first, one per ``(repo, branch, head_sha)``.
@@ -976,7 +979,7 @@ def published_changes_from_trail(
     wanted = _wanted_workstreams(workstreams)
     if not wanted:
         return {}
-    rows = _read_rows_ro(resolve_db_path(db_path), _PUBLISHED_CHANGES_SQL, [])
+    rows = _read_rows_ro(resolve_db_path(db_path), _PUBLISHED_CHANGES_SQL, [], conn)
     if rows is None:
         return {}
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
@@ -1023,7 +1026,7 @@ def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[di
 
 
 def governing_decisions_from_trail(
-    workstreams: Iterable[str], *, db_path: Optional[Path] = None
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
 ) -> dict[str, Optional[list[dict[str, Any]]]]:
     """``{workstream: rows}``: every panel, design, ``countersign_rejection`` and merged ``land_change`` decision of
     each workstream, newest first, never windowed.
@@ -1031,12 +1034,14 @@ def governing_decisions_from_trail(
     Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
     One read-only connection and read transaction for all workstreams: an absent `trail.db` yields ``[]`` per
     workstream and is never created (or migrated); an unreadable, non-regular or corrupt one yields ``None`` per
-    workstream (trail unknown).
+    workstream (trail unknown). A borrowed ``conn`` is read as is (never closed; its ``sqlite3.Error`` propagates).
     """
     wanted = _wanted_workstreams(workstreams)
     if not wanted:
         return {}
     out: dict[str, Optional[list[dict[str, Any]]]] = {t: [] for t in wanted}
+    if conn is not None:
+        return _governing_by_workstream(out, _governing_rows(conn, wanted))
     try:
         path = resolve_db_path(db_path)
         if not trail_db_exists(path):
@@ -1045,6 +1050,11 @@ def governing_decisions_from_trail(
             items = _governing_rows(conn, wanted)
     except (sqlite3.Error, OSError):
         return dict.fromkeys(wanted)
+    return _governing_by_workstream(out, items)
+
+
+def _governing_by_workstream(out: dict[str, Optional[list[dict[str, Any]]]], items: list[dict[str, Any]]
+                             ) -> dict[str, Optional[list[dict[str, Any]]]]:
     for item in items:
         rows = out.get(item["workstream"])
         if rows is not None:
@@ -1380,7 +1390,7 @@ def _public_gate(row: sqlite3.Row) -> Optional[tuple[tuple[str, Any], dict[str, 
 
 
 def mechanical_verify_from_trail(
-    workstreams: Iterable[str], *, db_path: Optional[Path] = None
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
 ) -> dict[str, list[dict[str, Any]]]:
     """``{workstream: [gate summary, ...]}``: the newest active Mechanical Verification receipt per repository and target.
 
@@ -1399,11 +1409,11 @@ def mechanical_verify_from_trail(
         path,
         _ACTIVE_DV_SQL.format(decisions=_RECEIPT_DECISIONS,
                               where=f"AND d.{{ws}} IN ({','.join('?' for _ in wanted)})"),
-        [*MECHANICAL_VERIFY_DECISIONS, *wanted],
+        [*MECHANICAL_VERIFY_DECISIONS, *wanted], conn,
     )
     if rows is None:
         return {}
-    spawns = _fast_path_spawns(path, wanted)
+    spawns = _fast_path_spawns(path, wanted, conn)
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     seen: set[_GateKey] = set()
     for row in rows:
@@ -1421,12 +1431,13 @@ def mechanical_verify_from_trail(
     return out
 
 
-def _fast_path_spawns(path: Path, workstreams: list[str]) -> dict[_GateKey, dict[str, Any]]:
+def _fast_path_spawns(path: Path, workstreams: list[str],
+                      conn: Optional[sqlite3.Connection] = None) -> dict[_GateKey, dict[str, Any]]:
     """``{(workstream, repo_key, target): newest active spawn_verify}`` (``ts``, ``blackbox_mode``, ``head_sha``, id)."""
     rows = _read_rows_ro(
         path,
         _ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.{{ws}} IN ({','.join('?' for _ in workstreams)})"),
-        ["spawn_verify", *workstreams],
+        ["spawn_verify", *workstreams], conn,
     )
     out: dict[_GateKey, dict[str, Any]] = {}
     for row in rows or []:

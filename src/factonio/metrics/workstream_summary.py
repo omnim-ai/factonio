@@ -63,7 +63,7 @@ def _low(value: Any) -> str:
     return value.strip().lower() if isinstance(value, str) else ""
 
 
-def _tone(verdict: Any) -> Optional[str]:
+def verdict_tone(verdict: Any) -> Optional[str]:
     """Desktop `verdictTone`: ``reject`` / ``pass`` / ``warn`` (inconclusive) / ``None``."""
     v = verdict.lower() if isinstance(verdict, str) else ""
     if v in REJECT_VERDICTS:
@@ -71,7 +71,7 @@ def _tone(verdict: Any) -> Optional[str]:
     return {"pass": "pass", "inconclusive": "warn"}.get(v)
 
 
-def _needs_input(card: Card) -> bool:
+def needs_input(card: Card) -> bool:
     return card.get("status") == "blocked" and card.get("block_kind") == "needs_input"
 
 
@@ -287,17 +287,28 @@ def card_unit_key(card: Card, cards_by_id: Mapping[str, Card], *, merged_prs: It
 
 
 def _is_superseded_in_unit(card: Card, unit_cards: Iterable[Card]) -> bool:
-    """A strictly newer build or same-phase card of ``card``'s unit exists (panel peers never count)."""
+    """A Build of a later round than ``card`` (its linked Build, else the newest Build created no later than it, so a
+    same-second Build never supersedes whatever the id order) or a strictly newer same-phase card of ``card``'s
+    unit exists (panel peers never count)."""
+    cards = list(unit_cards)
     panel_id = card.get("panel_id")
     mine = chrono_key(card)
-    phases = ("build", norm_phase(card))
-    return any(
-        other.get("id") != card.get("id")
-        and norm_phase(other) in phases
-        and chrono_key(other) > mine
-        and not (panel_id and other.get("panel_id") == panel_id)
-        for other in unit_cards
-    )
+    phase = norm_phase(card)
+    builds = sorted((c for c in cards if norm_phase(c) == "build"), key=chrono_key)
+    round_of = {str(b.get("id")): i for i, b in enumerate(builds)}
+    linked = [round_of[str(p)] for p in card.get("parents") or () if str(p) in round_of]
+    my_round = round_of[str(card.get("id"))] if phase == "build" and str(card.get("id")) in round_of else \
+        max(linked) if linked else \
+        max((j for j, b in enumerate(builds) if _num(b.get("created_at")) <= _num(card.get("created_at"))), default=-1)
+
+    def supersedes(other: Card) -> bool:
+        if other.get("id") == card.get("id") or (panel_id and other.get("panel_id") == panel_id):
+            return False
+        if norm_phase(other) == "build" and phase != "build":
+            return round_of.get(str(other.get("id")), -1) > my_round
+        return norm_phase(other) == phase and chrono_key(other) > mine
+
+    return any(supersedes(other) for other in cards)
 
 
 def is_superseded_verdict(card: Card, unit_cards: Iterable[Card]) -> bool:
@@ -332,7 +343,7 @@ def _unresolved_block(card: Card, unit_key: str, unit_cards: Sequence[Card]) -> 
 
 
 def _unresolved_verdict(card: Card, unit_cards: Sequence[Card], tone: str) -> bool:
-    return _tone(card.get("verdict")) == tone and not is_superseded_verdict(card, unit_cards)
+    return verdict_tone(card.get("verdict")) == tone and not is_superseded_verdict(card, unit_cards)
 
 
 def card_needs_attention(card: Card, unit_key: str, unit_cards: Sequence[Card], covered: Container[str] = ()) -> bool:
@@ -422,7 +433,7 @@ class _Scope:
 
 # --- Verification panels (desktop `computeWorkstreamPanels`) --------------------------------------------------
 
-_PANEL_SEVERITY = {"reject": 3, "inconclusive": 2, "pending": 1, "pass": 0}
+PANEL_SEVERITY = {"reject": 3, "inconclusive": 2, "pending": 1, "pass": 0}
 _SPAWN_LANE_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id",
                     "verify_blackbox_task_id", "task_id")
 
@@ -504,7 +515,7 @@ def _expected_lanes(spawn_rows: Sequence[Mapping[str, Any]], row: Optional[Mappi
 
 def _combined_consensus(live: str, recorded: Optional[str], stale: bool) -> str:
     consensus = "pending" if live == "pass" and (not recorded or stale) else live
-    return recorded if recorded and _PANEL_SEVERITY[recorded] > _PANEL_SEVERITY[consensus] else consensus
+    return recorded if recorded and PANEL_SEVERITY[recorded] > PANEL_SEVERITY[consensus] else consensus
 
 
 def _dissent_lead(buckets: Mapping[str, list[Card]]) -> Optional[str]:
@@ -530,7 +541,7 @@ def _build_panel(panel_id: str, lanes: list[Card], consensus_rows: Sequence[Mapp
     live = _live_consensus(buckets, incomplete, len(lanes), len(vendors))
     row = _panel_row(consensus_rows, panel_id)
     result = row.get("result") if row is not None else None
-    recorded = result if _is_str_in(result, _PANEL_SEVERITY) and result != "pending" else None
+    recorded = result if _is_str_in(result, PANEL_SEVERITY) and result != "pending" else None
     expected, count, recorded_ids = _expected_lanes(
         [d for d in spawn_rows if str(d["evidence"].get("panel_id") or "") == panel_id], row)
     live_ids = {str(lane.get("id")) for lane in lanes}
@@ -579,7 +590,7 @@ def _is_repo_path(repo: str) -> bool:
     return True
 
 
-def _publish_target(card: Card) -> Optional[tuple[str, str, str]]:
+def publish_target(card: Card) -> Optional[tuple[str, str, str]]:
     """``(repo, branch, head_sha)`` of an unpublished local Build target with a known repo, else ``None``."""
     target = card.get("local_target")
     if not isinstance(target, Mapping) or card.get("pr") or _is_verify(card):
@@ -600,10 +611,10 @@ def _is_local_lane(card: Card, repo: str, branch: str, sha: str) -> bool:
 
 def _standard_verified(standard: Sequence[Card]) -> bool:
     def passed(phase: str) -> bool:
-        return any(norm_phase(c) == phase and c.get("status") == "done" and _tone(c.get("verdict")) == "pass"
+        return any(norm_phase(c) == phase and c.get("status") == "done" and verdict_tone(c.get("verdict")) == "pass"
                    for c in standard)
 
-    clean = all(c.get("status") == "done" and _tone(c.get("verdict")) == "pass" for c in standard)
+    clean = all(c.get("status") == "done" and verdict_tone(c.get("verdict")) == "pass" for c in standard)
     return passed("verify-code") and passed("verify-behavior") and clean
 
 
@@ -622,14 +633,14 @@ def _newer_build_on_branch(card: Card, repo: str, branch: str, cards: Sequence[C
 def can_publish(card: Card, cards: Sequence[Card], panels: Panels) -> bool:
     """The newest local Build target of its ``(repo, branch)``, verified at exactly its head (standard lanes pass,
     or its panel passed)."""
-    target = _publish_target(card)
+    target = publish_target(card)
     if target is not None and _newer_build_on_branch(card, target[0], target[1], cards):
         return False
     lanes = [c for c in cards if target is not None and _is_local_lane(c, *target)]
     if not lanes:
         return False
     standard = [c for c in lanes if not c.get("panel_id")]
-    if any(_tone(c.get("verdict")) in ("reject", "warn") for c in standard):
+    if any(verdict_tone(c.get("verdict")) in ("reject", "warn") for c in standard):
         return False
     panel_ids = {str(c["panel_id"]) for c in lanes if c.get("panel_id")}
     if panel_ids:
@@ -689,8 +700,9 @@ def _gate_status(gate: Mapping[str, Any], live: bool) -> str:
 
 
 def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]:
-    """``{status, blocked, live}`` of the Unit's Mechanical Verification, else ``None`` (no receipt, or its newest
-    Build started after the receipt: a Retry whose checks have not run yet)."""
+    """``{status, blocked, live, receipt}`` of the Unit's Mechanical Verification (``receipt``: the one repo-scoped
+    receipt it was decided from), else ``None`` (no receipt, or its newest Build started after the receipt: a Retry
+    whose checks have not run yet)."""
     gate = next((g for g in _list(gates) if isinstance(g, Mapping) and _gate_matches(g, unit)), None)
     if gate is None:
         return None
@@ -700,7 +712,7 @@ def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]
         return None
     live = gate.get("live") is True and gate.get("status") == "running"
     status = _gate_status(gate, live)
-    return {"status": status, "blocked": status in ("fail", "pending"), "live": live}
+    return {"status": status, "blocked": status in ("fail", "pending"), "live": live, "receipt": gate}
 
 
 # --- Live Merge Gate hold (desktop `ci.ts` `resolveUnitMergeGate` + `workstreams.ts` `gateStatus`) ------------
@@ -720,7 +732,7 @@ def _iso_seconds(value: Any) -> Optional[float]:
     return ts_seconds(value) if isinstance(value, str) and _ISO_DATE_TIME.match(value) else None
 
 
-def _unit_head(cards: Sequence[Card]) -> Optional[str]:
+def unit_head(cards: Sequence[Card]) -> Optional[str]:
     """Desktop `unitHeadSha`: the newest card (by creation, later wins ties) carrying a full head SHA on its PR."""
     best: Optional[tuple[float, str]] = None
     for card in cards:
@@ -808,19 +820,30 @@ def unit_gate_hold(unit: Mapping[str, Any], snapshots: Any) -> Optional[dict[str
     """The status a live ``change_gates`` snapshot imposes on an open remote Change's Unit, else ``None``: an
     unreachable forge reads ``CI unavailable``, failing CI ``Blocked``, and CI running, waiting, unknown or not
     pinned to the Unit's current full head and Build ``Waiting on CI`` (desktop `gateStatus`)."""
-    cards, number = unit["cards"], unit["number"]
-    if unit["kind"] != "pr" or unit["merged"] or number is None or _unit_forge(cards) == "local":
+    gate = unit_gate_snapshot(unit, snapshots)
+    if gate is None or gate["snapshot"].get("state") in ("merged", "closed"):
         return None
-    head = _unit_head(cards)
-    snap = _pick_snapshot(snapshots, number, unit["repo"], head)
-    if snap is None or snap.get("state") in ("merged", "closed"):
-        return None
-    if snap.get("ok") is not True:
+    if gate["snapshot"].get("ok") is not True:
         return _status("attention", "warn", "CI unavailable")
-    ci = "outdated" if _outdated(snap, head, _build_at(cards)) else _ci_state(snap)
+    ci = "outdated" if gate["stale"] else gate["ci"]
     if ci == "fail":
         return _status("attention", "bad", "Blocked")
     return None if ci in _CI_CLEAR else _status("gate_wait", "warn", "Waiting on CI")
+
+
+def unit_gate_snapshot(unit: Mapping[str, Any], snapshots: Any) -> Optional[dict[str, Any]]:
+    """``{snapshot, head_sha, stale, ci}`` of an open remote Change Unit's newest usable stored Merge Gate snapshot
+    (the one `unit_gate_hold` reads), else ``None``: ``stale`` when it is not pinned to the Unit's current full head
+    or predates its newest Build; ``ci`` is the desktop `deriveCiCell` state."""
+    cards, number = unit["cards"], unit["number"]
+    if unit["kind"] != "pr" or unit["merged"] or number is None or _unit_forge(cards) == "local":
+        return None
+    head = unit_head(cards)
+    snap = _pick_snapshot(snapshots, number, unit["repo"], head)
+    if snap is None:
+        return None
+    return {"snapshot": snap, "head_sha": head, "stale": _outdated(snap, head, _build_at(cards)),
+            "ci": _ci_state(snap)}
 
 
 # --- One delivery unit (desktop `buildUnit`) ------------------------------------------------------------------
@@ -837,15 +860,25 @@ def _round_index(card: Card, round_of: Mapping[str, int], builds: Sequence[Card]
     return index
 
 
-def _last_round_verify(cards: Sequence[Card]) -> list[Card]:
-    """The verify cards of a unit's newest round (desktop `computeUnitRounds`)."""
+def unit_rounds(cards: Sequence[Card]) -> list[list[Card]]:
+    """A unit's rounds oldest first (desktop `computeUnitRounds`): each Build card then the verify cards linked to
+    it (else created after it), chronological; a unit without a Build is one round of all its cards."""
     ordered = sorted(cards, key=chrono_key)
     builds = [c for c in ordered if norm_phase(c) == "build"]
     if not builds:
-        return ordered
+        return [ordered] if ordered else []
     round_of = {str(c.get("id")): i for i, c in enumerate(builds)}
-    last = len(builds) - 1
-    return [c for c in ordered if norm_phase(c) != "build" and _round_index(c, round_of, builds) == last]
+    rounds: list[list[Card]] = [[b] for b in builds]
+    for card in ordered:
+        if norm_phase(card) != "build":
+            rounds[_round_index(card, round_of, builds)].append(card)
+    return rounds
+
+
+def _last_round_verify(cards: Sequence[Card]) -> list[Card]:
+    """The verify cards of a unit's newest round."""
+    rounds = unit_rounds(cards)
+    return [c for c in rounds[-1] if norm_phase(c) != "build"] if rounds else []
 
 
 def _active_panel_ids(verify_cards: Sequence[Card]) -> list[str]:
@@ -884,8 +917,9 @@ def _card_heads(card: Card) -> set[str]:
     return heads
 
 
-def _unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | str]]:
-    """``(repo, change_id)`` of a PR unit (its number) or a local unit (its branch, repo from a local target)."""
+def unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | str]]:
+    """``(repo, change_id)`` of a PR unit (its number) or a local unit (its branch, repo from a local target): the
+    Change an owner countersign of the unit pins and revokes (`POST /countersign`)."""
     kind = key.partition(":")[0]
     if kind == "pr":
         number, repo = _unit_pr(key, cards)
@@ -914,7 +948,7 @@ def _failing_set(cards: Sequence[Card], panels: Panels) -> Optional[tuple[list[s
     panel = failing_panels[0] if failing_panels else None
     lanes = [c for c in cards if panel is not None and c.get("panel_id") == panel]
     failing = [c for c in cards if not (panel is not None and c.get("panel_id") == panel)
-               and _tone(c.get("verdict")) in ("reject", "warn") and not is_superseded_verdict(c, cards)]
+               and verdict_tone(c.get("verdict")) in ("reject", "warn") and not is_superseded_verdict(c, cards)]
     if not failing and panel is None:
         return None
     return sorted(str(c.get("id")) for c in failing), panel, failing + lanes
@@ -924,7 +958,7 @@ def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[st
                       ) -> Optional[tuple[Mapping[str, Any], list[Card]]]:
     """The newest countersign covering the unit's current failing set (`countersign_covers`) and the cards it
     covers. A covered card's full head must equal the countersign's (two distinct heads never match)."""
-    change, failing = _unit_change(key, cards), _failing_set(cards, panels)
+    change, failing = unit_change(key, cards), _failing_set(cards, panels)
     if change is None or failing is None:
         return None
     card_ids, panel, covered = failing
@@ -940,6 +974,20 @@ def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[st
 
     row = _newest_row(r for r in rows if covers(r))
     return (row, covered) if row is not None else None
+
+
+def countersign_target(key: str, cards: Sequence[Card], panels: Panels) -> Optional[dict[str, Any]]:
+    """``{repo, change_id, head_sha, verify_card_ids, panel_id}`` an owner countersign of the unit's settled failing
+    round must pin (`POST /countersign`), else ``None`` (no Change, no settled failing set, or not one full head)."""
+    change, failing = unit_change(key, cards), _failing_set(cards, panels)
+    if change is None or failing is None:
+        return None
+    card_ids, panel, covered = failing
+    heads = set().union(*(_card_heads(c) for c in covered))
+    if len(heads) != 1:
+        return None
+    return {"repo": change[0], "change_id": change[1], "head_sha": heads.pop(), "verify_card_ids": card_ids,
+            "panel_id": panel}
 
 
 def countersigned_card_ids(cards: Sequence[Card], governing_rows: Optional[Sequence[Mapping[str, Any]]],
@@ -1003,7 +1051,7 @@ def _unit_status(scope: _Scope, cards: Sequence[Card], f: Mapping[str, Any]) -> 
         return _status("human", "warn", "Ready to publish")  # the Signal Spine `spineUnit` view
     if f["merged"]:
         return _status("merged", "muted", "Countersigned") if f["countersigned"] else _status("merged", "ok", "Merged")
-    if any(_needs_input(c) for c in cards):
+    if any(needs_input(c) for c in cards):
         return _status("needs_input", "warn", "Needs reply")
     return _attention_status(scope, cards) or _settled_status(cards, f)
 
@@ -1038,7 +1086,9 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
     panel_ids = _active_panel_ids(verify)
     gates = canonical_or_legacy(meta, "mechanical_verifications", "deterministic_gates")
     branch = key[len("local:"):] if kind == "local" else None
-    checks = unit_checks({"kind": kind, "number": number, "repo": repo, "branch": branch, "cards": cards}, gates)
+    # A local unit's receipt is scoped to its local target's repository, like a PR unit's to its PR's.
+    scoped = str((unit_change(key, cards) or ("",))[0]) if kind == "local" else repo
+    checks = unit_checks({"kind": kind, "number": number, "repo": scoped, "branch": branch, "cards": cards}, gates)
     countersign = next((scope.covered[i] for i in (str(c.get("id")) for c in cards) if i in scope.covered), None)
     facts = {
         "human": kind == "local" and not merged and any(
@@ -1138,7 +1188,7 @@ def initiative_state(state: str, units: Sequence[Mapping[str, Any]]) -> str:
 
 
 def _human_badge(scope: _Scope, publishable: bool, awaiting: bool) -> Optional[str]:
-    if any(_needs_input(c) and not scope.in_merged_unit(c) for c in scope.cards):
+    if any(needs_input(c) and not scope.in_merged_unit(c) for c in scope.cards):
         return "Needs reply"
     return "Ready to publish" if publishable else "Approve design" if awaiting else None
 
@@ -1244,7 +1294,7 @@ def _headline(cards: Sequence[Card], summaries: Sequence[Any], fallbacks: Sequen
     line = next((h for h in map(_attention_line, ready) if h), None)
     if line:
         return line
-    verdicts = [c for c in cards if _tone(c.get("verdict")) in ("reject", "warn")]
+    verdicts = [c for c in cards if verdict_tone(c.get("verdict")) in ("reject", "warn")]
     raw = [c.get("block_reason") for c in cards] + [c.get("last_error") for c in cards] + list(fallbacks)
     raw += [(c.get("attention_summary") or {}).get("headline") if isinstance(c.get("attention_summary"), Mapping)
             else None for c in verdicts] + [c.get("summary") for c in verdicts]
@@ -1451,11 +1501,22 @@ def _human_turn(scope: _Scope, panels: Panels, trail_rows: Optional[Sequence[Map
     return publishable, awaiting
 
 
+WorkstreamProjection = tuple[dict[str, Any], list[dict[str, Any]], Panels]
+
+
 def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[Mapping[str, Any]],
                          trail_rows: Optional[Sequence[Mapping[str, Any]]], *, repos: Iterable[str] = (),
                          arenas: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """One collapsed workstream summary from its live serialized cards, meta, trail rows (``None``: unknown) and
     the session's arena summaries (only this workstream's are read)."""
+    return workstream_projection(workstream, cards, meta, trail_rows, repos=repos, arenas=arenas)[0]
+
+
+def workstream_projection(workstream: str, cards: Sequence[Card], meta: Optional[Mapping[str, Any]],
+                          trail_rows: Optional[Sequence[Mapping[str, Any]]], *, repos: Iterable[str] = (),
+                          arenas: Iterable[Mapping[str, Any]] = ()) -> WorkstreamProjection:
+    """``(summary, units, panels)``: the `summarize_workstream` summary plus the full `build_unit` facts of every
+    unit (newest first, with their ``cards``) and the governing panels they were decided against."""
     meta = meta if isinstance(meta, Mapping) else {}
     merged_prs = _list(meta.get("merged_prs"))
     live = [c for c in cards if isinstance(c, Mapping)]
@@ -1471,7 +1532,7 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
     wall, active = completion_durations(scope.cards, trail_rows) if state == "completed" else (None, None)
     display_name = served_line(meta.get("display_name"), MAX_NAME_CHARS)
     repo = _ws_repo(workstream, meta, repos)
-    return {
+    summary: dict[str, Any] = {
         "workstream": workstream,
         "display_name": display_name,
         "fallback_name": None if display_name else workstream_fallback_name(workstream, repo, live, arenas),
@@ -1502,6 +1563,7 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
                                      "countersigned")}
                   for u in units],
     }
+    return summary, units, panels
 
 
 def order_workstreams(workstreams: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -1677,5 +1739,5 @@ __all__ = [
     "card_unit_key", "chrono_key", "clip_line", "completion_durations", "compute_panels", "countersigned_card_ids", "design_awaiting", "empty_session",
     "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
     "positive_int", "public_governing_row", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
-    "unit_checks",
+    "unit_checks", "unit_change", "PANEL_SEVERITY",
 ]

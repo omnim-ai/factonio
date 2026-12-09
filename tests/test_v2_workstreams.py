@@ -1,0 +1,957 @@
+"""`/v2` workstream read model: the pure 5-state / title / vendor / timer / action core of
+`projections/workstreams.py` and the read-only `GET /v2/workstreams` / `GET /v2/workstreams/{workstream}` routes
+(keyset paging, list/detail agreement, 404 / 422 / 503 envelopes, barrier and host-path scrubbing, memo).
+
+The Hypothesis properties run where Hypothesis is installed (`tests/property_tests.py` imports them for the required
+`property-tests` hook); everything else needs only the Hermes venv."""
+
+from __future__ import annotations
+
+import atexit
+import contextlib
+import json
+import shutil
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from typing import Any, Iterator, Optional
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import memo  # noqa: E402
+from factonio.projections import workstreams as ws  # noqa: E402
+
+try:
+    from hypothesis import configuration, given, settings
+    from hypothesis import strategies as st
+except ImportError:  # the Hermes venv has no Hypothesis; the `property-tests` hook runs these
+    given = settings = st = None  # type: ignore[assignment]  # placeholders, every use is skipped below
+else:
+    _HYPOTHESIS_HOME = tempfile.mkdtemp(prefix="factonio-hypothesis-")  # never a `.hypothesis/` in the checkout
+    atexit.register(shutil.rmtree, _HYPOTHESIS_HOME, True)
+    configuration.set_hypothesis_home_dir(_HYPOTHESIS_HOME)
+
+API = "/api/plugins/factonio"
+SHA = "a" * 40
+OTHER_SHA = "b" * 40
+T0 = 1_790_000_000.0
+
+
+def _card(cid: str, phase: str, status: str, at: float, **kw: Any) -> dict[str, Any]:
+    card = {"id": cid, "title": f"[{phase}] {cid}", "phase": phase, "status": status, "workstream": "ws-a",
+            "parents": [], "pr": None, "local_target": None, "verdict": None, "panel_id": None, "panel_vendor": None,
+            "vendor": None, "model": None, "block_kind": None, "unit": None, "created_at": at, "started_at": at,
+            "completed_at": at + 5 if status == "done" else None}
+    card.update(kw)
+    return card
+
+
+def _pr(number: int = 7, head: Optional[str] = SHA) -> dict[str, Any]:
+    return {"repo": "acme/api", "number": number, "head_sha": head}
+
+
+def _gate(head: str = SHA, *, at: str = "2027-01-01T00:00:00+00:00", ok: bool = True, ready: bool = True,
+          check: str = "pass", repo: str = "acme/api") -> dict[str, Any]:
+    return {"forge": "github", "change_id": 7, "repo": repo, "repo_slug": repo.replace("/", "-"), "ok": ok,
+            "head_sha": head,
+            "checked_at": at, "state": "open", "ready_to_merge": ready, "ci": {"checks": [{"name": "ci", "status": check}]},
+            "reviews": {"clear_confirmed": True}, "branch": {"mergeable": True}}
+
+
+def _verified_pr_unit(**verify: Any) -> list[dict[str, Any]]:
+    return [_card("t_b1", "build", "done", T0, pr=_pr()),
+            _card("t_vc", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="pass", **verify),
+            _card("t_vb", "verify-behavior", "done", T0 + 11, pr=_pr(), parents=["t_b1"], verdict="pass")]
+
+
+def _facts(cards: list[dict[str, Any]], **kw: Any) -> ws.WorkstreamFacts:
+    meta = {"merged_prs": [], "change_gates": [], "governing_trail": [], "max_retries": 3, "repo": "acme/api",
+            **kw.pop("meta", {})}
+    return ws.WorkstreamFacts("ws-a", cards, meta, **{"merge_method": "squash", "registered_repo": "acme-api", **kw})
+
+
+def _kinds(unit: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {a["kind"]: a for a in unit["actions"]}
+
+
+def _schemas() -> Any:
+    from dashboard import plugin_api
+
+    return plugin_api._schemas
+
+
+# --- pure core --------------------------------------------------------------------------------------------------
+
+
+class TestTitlesVendorsTimers(unittest.TestCase):
+    def test_title_precedence_and_whole_long_titles(self):
+        define = [_card("t_d", "define", "done", T0, title="[define] [ui] Faster webhook retries for every tenant")]
+        self.assertEqual(ws.workstream_title("ws-a", "Named by summary", "Why line\nmore", define), "Named by summary")
+        self.assertEqual(ws.workstream_title("ws-a", None, "  Start reason line  \nsecond", define), "Start reason line")
+        self.assertEqual(ws.workstream_title("ws-a", None, None, define), "Faster webhook retries for every tenant")
+        self.assertEqual(ws.workstream_title("ws-a", None, None, []), "ws-a")
+        for tainted in ("Hold-Out scenario names", "Fix /home/alice/.hermes/x", " ", 7):
+            with self.subTest(tainted=tainted):
+                self.assertEqual(ws.workstream_title("ws-a", tainted, None, define),
+                                 "Faster webhook retries for every tenant")
+        long = "x" * 230
+        self.assertEqual(ws.workstream_title("ws-a", long, None, []), "x" * 199 + "…")
+        self.assertEqual(ws.workstream_title("ws-a", "y" * 200, None, []), "y" * 200)
+
+    def test_vendor_and_model_short_are_server_derived(self):
+        card = _card("t", "build", "done", T0, vendor="anthropic", model="openrouter/anthropic/claude-opus-5")
+        self.assertEqual(ws.vendor_of(card), {"vendor": "anthropic", "model_short": "claude-opus-5"})
+        self.assertEqual(ws.vendor_of(_card("t", "build", "done", T0)), {"vendor": None, "model_short": None})
+
+    def test_run_timer_is_integer_and_anchors_only_a_running_cards_open_run(self):
+        runs = [(T0, T0 + 10.9), (T0 + 20, T0 + 25), (T0 + 30, None)]
+        self.assertEqual(ws.run_timer(runs, running=True), (15, int((T0 + 30) * 1000)))
+        self.assertEqual(ws.run_timer(runs, running=False), (15, None))
+        self.assertEqual(ws.run_timer([], running=True), (None, None))
+        self.assertEqual(ws.run_timer([(None, None), ("x", 1), (True, None)], running=True), (None, None))
+        self.assertEqual(ws.run_timer([(T0, T0 - 5)], running=False), (0, None))
+        card = _card("t_b1", "build", "running", T0, completed_at=None)
+        detail = ws.project_workstream(_facts([card], timers={"t_b1": ws.run_timer(runs, True)}))
+        unit = detail["units"][0]
+        self.assertEqual((unit["active_seconds"], unit["anchor_epoch_ms"]), (15, int((T0 + 30) * 1000)))
+        self.assertEqual(unit["rounds"][0]["cards"][0]["anchor_epoch_ms"], int((T0 + 30) * 1000))
+        self.assertEqual(detail["status"], "in_progress")
+
+
+class TestStatusAndActions(unittest.TestCase):
+    def test_land_ready_unit_needs_you_with_a_pinned_land_action(self):
+        detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]}))
+        unit = detail["units"][0]
+        self.assertEqual((detail["status"], detail["needs_you_count"], unit["state"]), ("needs_you", 1, "done"))
+        land = _kinds(unit)["land_change"]
+        self.assertEqual((land["enabled"], land["disabled_reason"], land["endpoint"]), (True, None, "/land-change"))
+        self.assertEqual(land["pins"], {"repo": "acme-api", "change_id": 7, "expected_head_sha": SHA,
+                                        "method": "squash", "workstream": "ws-a"})
+        self.assertEqual(unit["spine"], ["pass", "pending", "pass", "pass"])
+        self.assertEqual(unit["merge_gate"]["state"], "pass")
+        self.assertEqual(unit["change"], {"forge": None, "change_id": 7, "url": None, "head_sha": SHA})
+
+    def test_land_is_disabled_with_a_reason_unless_every_condition_holds(self):
+        cases = {
+            "auto policy": ({"change_gates": [_gate()]}, {"merge_policy": "auto"}, "merge_policy is auto"),
+            "no snapshot": ({}, {}, "No Merge Gate snapshot"),
+            "red gate": ({"change_gates": [_gate(ready=False)]}, {}, "not green"),
+            "other head": ({"change_gates": [_gate(OTHER_SHA)]}, {}, "not ready to land (Waiting on CI)"),
+            "failing CI": ({"change_gates": [_gate(check="fail")]}, {}, "not ready to land (Blocked)"),
+        }
+        for name, (meta, extra, reason) in cases.items():
+            with self.subTest(name):
+                detail = ws.project_workstream(_facts(_verified_pr_unit(), meta=meta, **extra))
+                land = _kinds(detail["units"][0])["land_change"]
+                self.assertFalse(land["enabled"])
+                self.assertIn(reason, land["disabled_reason"])
+                self.assertNotEqual(detail["status"], "needs_you")
+        no_method = ws.project_workstream(_facts(_verified_pr_unit(), merge_method=None))
+        self.assertNotIn("land_change", _kinds(no_method["units"][0]))
+
+    def test_rejection_countersign_and_retry_reason(self):
+        cards = _verified_pr_unit()
+        cards[1].update(verdict="reject")
+        detail = ws.project_workstream(_facts(cards))
+        unit = detail["units"][0]
+        self.assertEqual((unit["state"], unit["badge"], detail["status"], detail["needs_you_count"]),
+                         ("attention", "Rejected", "attention", 1))
+        sign = _kinds(unit)["countersign"]
+        self.assertTrue(sign["enabled"])
+        self.assertEqual(sign["pins"], {"repo": "acme/api", "change_id": 7, "expected_head_sha": SHA,
+                                        "verify_card_ids": ["t_vc"], "workstream": "ws-a"})
+        retry = [*cards, _card("t_b2", "build", "running", T0 + 30, pr=_pr(), completed_at=None)]
+        detail = ws.project_workstream(_facts(retry))
+        sign = _kinds(detail["units"][0])["countersign"]
+        self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
+        self.assertEqual((detail["status"], detail["needs_you_count"]), ("in_progress", 0))
+        self.assertEqual(ws.retry_reason(3, None), "Retry 3 is running")
+
+    def test_countersigned_unit_offers_revoke(self):
+        cards = _verified_pr_unit()
+        cards[1].update(verdict="reject")
+        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
+               "result": "countersigned", "is_superseded": False, "actor": "human",
+               "evidence": {"repo": "acme/api", "change_id": 7, "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
+        detail = ws.project_workstream(_facts(cards, meta={"governing_trail": [row]}))
+        unit = detail["units"][0]
+        self.assertEqual((unit["state"], unit["countersign"]), ("countersigned", {"id": "d_cs1", "panel_id": None}))
+        revoke = _kinds(unit)["revoke_countersign"]
+        self.assertEqual(revoke["pins"], {"repo": "acme/api", "change_id": 7, "revoke": "d_cs1"})
+
+    def test_publish_reply_design_and_merged_units(self):
+        local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        cards = [_card("t_b1", "build", "done", T0, local_target=local),
+                 _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="pass"),
+                 _card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
+                       verdict="pass")]
+        detail = ws.project_workstream(_facts(cards))
+        publish = _kinds(detail["units"][0])["publish_change"]
+        self.assertEqual((detail["status"], detail["units"][0]["state"]), ("needs_you", "human"))
+        self.assertEqual(publish["pins"], {"repo": "acme/api", "branch": "feat-x", "expected_head_sha": SHA,
+                                           "title": "t_b1", "workstream": "ws-a", "card_id": "t_b1"})
+        self.assertEqual(detail["units"][0]["change"]["forge"], "local")
+
+        blocked = [_card("t_b1", "build", "blocked", T0, block_kind="needs_input", pr=_pr())]
+        self.assertEqual(ws.project_workstream(_facts(blocked))["status"], "needs_you")
+
+        design = [_card("t_ds", "design", "done", T0)]
+        detail = ws.project_workstream(_facts(design))
+        self.assertEqual([a["kind"] for a in detail["actions"]], ["approve_design", "request_design_revision"])
+        self.assertEqual((detail["status"], detail["needs_you_count"]), ("needs_you", 1))
+
+        merged = ws.project_workstream(_facts(_verified_pr_unit(), meta={"merged_prs": [{"repo": "acme/api",
+                                                                                         "number": 7}]}))
+        unit = merged["units"][0]
+        self.assertEqual((merged["status"], unit["state"], unit["actions"], unit["spine"][-1], merged["done_units"]),
+                         ("done", "merged", [], "pass", 1))
+
+    def test_waiting_states(self):
+        self.assertEqual(ws.project_workstream(_facts([_card("t_d", "define", "done", T0)]))["status"], "waiting")
+        queued = ws.project_workstream(_facts([_card("t_b1", "build", "ready", T0, pr=_pr())]))
+        self.assertEqual(queued["status"], "waiting")
+        planned = ws.project_workstream(_facts(_verified_pr_unit(), meta={
+            "planned_units": 2, "merged_prs": [{"repo": "acme/api", "number": 7}]}))
+        self.assertEqual((planned["status"], planned["planned_units"], planned["done_units"]), ("waiting", 2, 1))
+
+    def test_actions_validate_and_post_to_routes_accepting_their_pins(self):
+        from dashboard import plugin_api as api
+
+        allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
+                   "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS}
+        rejected = _verified_pr_unit()
+        rejected[1].update(verdict="reject")
+        built = [ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]})),
+                 ws.project_workstream(_facts(rejected)),
+                 ws.project_workstream(_facts([_card("t_ds", "design", "done", T0)]))]
+        found = [a for d in built for a in [*d["actions"], *(a for u in d["units"] for a in u["actions"])]]
+        self.assertEqual({a["kind"] for a in found},
+                         {"land_change", "countersign", "approve_design", "request_design_revision"})
+        for act in found:
+            with self.subTest(kind=act["kind"]):
+                _schemas().ActionV2.model_validate(act)
+                body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
+                self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
+                self.assertEqual(act["disabled_reason"] is None, act["enabled"])
+
+
+class TestListQueryAndPaging(unittest.TestCase):
+    REGISTRY = {"acme-api": {"repo": "acme/api"}}
+
+    def test_parse_list_query_rejects_bad_values(self):
+        ok = ws.parse_list_query({"scope": "session", "session_id": "s1", "limit": "200", "status": "done",
+                                  "repo": "acme-api"}, self.REGISTRY)
+        self.assertEqual((ok.scope, ok.session_id, ok.limit, ok.status, ok.repo), ("session", "s1", 200, "done",
+                                                                                  "acme/api"))
+        self.assertEqual(ws.parse_list_query({}, self.REGISTRY), ws.ListQuery())
+        for bad in ({"scope": "all"}, {"scope": "session"}, {"scope": "session", "session_id": " "},
+                    {"session_id": "s1"}, {"scope": "session", "session_id": "a\x00b"}, {"limit": "0"},
+                    {"limit": "201"}, {"limit": "01"}, {"limit": "1.5"}, {"status": "blocked"}, {"repo": "nope"},
+                    {"before": "!!"}, {"before": ws.encode_page_cursor(5, "ws-a") + "A"},
+                    {"before": ws.encode_page_cursor(5, "../x")}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ws.parse_list_query(bad, self.REGISTRY)
+
+    def test_keyset_pages_visit_every_summary_once_newest_first(self):
+        rows = [{"workstream": f"ws-{i}", "created_ms": (i // 3) * 1000 or None, "status": ws.STATUSES[i % 5],
+                 "repo": "acme/api" if i % 2 else None} for i in range(11)]
+        seen: list[str] = []
+        query = ws.ListQuery(limit=4)
+        while True:
+            page = ws.page_summaries(rows, query)
+            seen += [r["workstream"] for r in page["workstreams"]]
+            self.assertEqual(page["total_count"], 11)
+            if not page["has_more"]:
+                self.assertIsNone(page["next_cursor"])
+                break
+            query = ws.ListQuery(limit=4, before=ws.decode_page_cursor(page["next_cursor"]))
+        self.assertEqual(seen, [r["workstream"] for r in sorted(rows, key=lambda r: (-(r["created_ms"] or 0),
+                                                                                       r["workstream"]))])
+        filtered = ws.page_summaries(rows, ws.ListQuery(status="done", repo="acme/api"))
+        self.assertEqual([r["workstream"] for r in filtered["workstreams"]], ["ws-9"])
+        self.assertEqual(filtered["counts"], {**dict.fromkeys(ws.STATUSES, 0), "done": 1})
+        self.assertEqual(sum(filtered["counts"].values()), filtered["total_count"])
+        for status in ws.STATUSES:  # counts cover the whole filtered set on every page, never another status
+            pages, query = [], ws.ListQuery(limit=1, status=status)
+            while True:
+                pages.append(ws.page_summaries(rows, query))
+                if not pages[-1]["has_more"]:
+                    break
+                query = ws.ListQuery(limit=1, status=status, before=ws.decode_page_cursor(pages[-1]["next_cursor"]))
+            want = {s: (sum(1 for r in rows if r["status"] == s) if s == status else 0) for s in ws.STATUSES}
+            with self.subTest(status=status):
+                self.assertEqual([p["counts"] for p in pages], [want] * len(pages))
+                self.assertEqual({p["total_count"] for p in pages}, {sum(want.values())})
+
+
+def _receipt(slug: str, hook: str, status: str = "pass", branch: Optional[str] = None) -> dict[str, Any]:
+    target = {"target_mode": "local", "branch": branch} if branch else {"target_mode": "pr", "pr_number": 7}
+    return {"repo_slug": slug, **target, "status": status, "head_sha": SHA, "ts": "2027-01-01T00:00:00+00:00",
+            "mechanical_checks": {"status": status, "failed_sub_checks": []}, "hooks": [{"name": hook, "status": status}]}
+
+
+def _by_key(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {u["key"]: u for u in detail["units"]}
+
+
+class TestRepoScopedUnits(unittest.TestCase):
+    ZETA = {"repo": "zeta/web", "number": 7, "head_sha": SHA}
+
+    def _two_repo_cards(self) -> list[dict[str, Any]]:
+        return [*_verified_pr_unit(),
+                _card("t_z1", "build", "done", T0 + 1, pr=self.ZETA),
+                _card("t_zc", "verify-code", "done", T0 + 12, pr=self.ZETA, parents=["t_z1"], verdict="pass"),
+                _card("t_zb", "verify-behavior", "done", T0 + 13, pr=self.ZETA, parents=["t_z1"], verdict="pass")]
+
+    def test_checks_and_stage_flow_read_the_same_repo_scoped_receipt(self):
+        receipts = [_receipt("zeta-web", "eslint", "fail"), _receipt("acme-api", "ruff")]
+        for key in ("mechanical_verifications", "deterministic_gates"):  # canonical and legacy meta keys
+            with self.subTest(key=key):
+                units = _by_key(ws.project_workstream(_facts(self._two_repo_cards(), meta={key: receipts})))
+                acme, zeta = units["pr:acme/api#7"], units["pr:zeta/web#7"]
+                self.assertEqual([(c["name"], c["state"]) for c in acme["checks"]], [("ruff", "pass")])
+                self.assertEqual([(c["name"], c["state"]) for c in zeta["checks"]], [("eslint", "fail")])
+                self.assertEqual((acme["spine"][1], zeta["spine"][1]), ("pass", "fail"))
+
+    def test_local_units_never_read_another_repos_same_name_branch(self):
+        local = {"repo": "acme/api", "branch": "feat", "head_sha": SHA, "base_branch": "main"}
+        cards = [_card("t_b1", "build", "done", T0, local_target=local)]
+        other = ws.project_workstream(_facts(cards, meta={"mechanical_verifications": [
+            _receipt("zeta-web", "eslint", "fail", branch="feat")]}))["units"][0]
+        self.assertEqual((other["checks"], other["spine"][1]), ([], "pending"))
+        own = ws.project_workstream(_facts(cards, meta={"mechanical_verifications": [
+            _receipt("zeta-web", "eslint", "fail", branch="feat"), _receipt("acme-api", "ruff", branch="feat")]}))
+        self.assertEqual([c["name"] for c in own["units"][0]["checks"]], ["ruff"])
+
+    def test_land_and_merge_gate_resolve_each_units_own_repository_policy(self):
+        gates = [_gate(), _gate(repo="zeta/web")]
+        detail = ws.project_workstream(_facts(self._two_repo_cards(), meta={"change_gates": gates},
+                                              repo_policies={"zeta/web": ("auto", "merge", "zeta-web")}))
+        units = _by_key(detail)
+        acme, zeta = (_kinds(units[k])["land_change"] for k in ("pr:acme/api#7", "pr:zeta/web#7"))
+        self.assertEqual((acme["enabled"], acme["pins"]["repo"], acme["pins"]["method"]), (True, "acme-api", "squash"))
+        self.assertEqual((zeta["enabled"], zeta["pins"]["repo"], zeta["pins"]["method"]), (False, "zeta-web", "merge"))
+        self.assertIn("merge_policy is auto", zeta["disabled_reason"])
+        self.assertEqual([units[k]["merge_gate"]["method"] for k in ("pr:acme/api#7", "pr:zeta/web#7")],
+                         ["squash", "merge"])
+        self.assertEqual((detail["status"], detail["needs_you_count"]), ("needs_you", 1))
+        unresolved = _by_key(ws.project_workstream(_facts(self._two_repo_cards(), meta={"change_gates": gates})))
+        self.assertNotIn("land_change", _kinds(unresolved["pr:zeta/web#7"]))  # another repo, no policy: no land
+
+    def test_local_branch_countersign_offers_a_branch_pinned_revoke(self):
+        local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        cards = [_card("t_b1", "build", "done", T0, local_target=local),
+                 _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="reject"),
+                 _card("t_vb", "verify-behavior", "done", T0 + 2, local_target=local, parents=["t_b1"],
+                       verdict="pass")]
+        sign = _kinds(ws.project_workstream(_facts(cards))["units"][0])["countersign"]
+        self.assertEqual((sign["enabled"], sign["pins"]["change_id"]), (True, "feat-x"))
+        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
+               "result": "countersigned", "is_superseded": False, "actor": "human",
+               "evidence": {"repo": "acme/api", "change_id": "feat-x", "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
+        unit = ws.project_workstream(_facts(cards, meta={"governing_trail": [row]}))["units"][0]
+        self.assertEqual(unit["state"], "countersigned")
+        self.assertEqual(list(_kinds(unit)), ["revoke_countersign"])
+        self.assertEqual(_kinds(unit)["revoke_countersign"]["pins"],
+                         {"repo": "acme/api", "change_id": "feat-x", "revoke": "d_cs1"})
+
+
+class TestFailClosedVerdictsAndCountersign(unittest.TestCase):
+    def test_round_verdicts_fold_parallel_lanes_fail_closed(self):
+        lanes = [("reject", "pass", "reject"), ("pass", "inconclusive", "inconclusive"), ("pass", "pass", "pass")]
+        for first, second, want in lanes:
+            with self.subTest(lanes=(first, second)):
+                cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                         _card("t_v1", "verify-code", "done", T0 + 1, pr=_pr(), parents=["t_b1"], verdict=first,
+                               panel_id="vp_1"),
+                         _card("t_v2", "verify-code", "done", T0 + 2, pr=_pr(), parents=["t_b1"], verdict=second,
+                               panel_id="vp_1")]
+                self.assertEqual(ws.rounds_view(cards, {})[0]["verdicts"], {"verify-code": want})
+        rerun = [_card("t_b1", "build", "done", T0), _card("t_v1", "verify-code", "done", T0 + 1, verdict="reject"),
+                 _card("t_v2", "verify-code", "done", T0 + 2, verdict="pass")]  # a re-run supersedes, a lane never
+        self.assertEqual(ws.round_verdicts(rerun, rerun), {"verify-code": "pass"})
+
+    def test_each_round_keeps_its_own_verdicts_after_a_retry(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_vc1", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="reject"),
+                 _card("t_vb1", "verify-behavior", "done", T0 + 11, pr=_pr(), parents=["t_b1"], verdict="pass"),
+                 _card("t_b2", "build", "done", T0 + 100, pr=_pr()),
+                 _card("t_vc2", "verify-code", "done", T0 + 110, pr=_pr(), parents=["t_b2"], verdict="pass"),
+                 _card("t_vb2", "verify-behavior", "done", T0 + 111, pr=_pr(), parents=["t_b2"], verdict="pass")]
+        unit = ws.project_workstream(_facts(cards))["units"][0]
+        self.assertEqual([r["verdicts"] for r in unit["rounds"]],
+                         [{"verify-code": "reject", "verify-behavior": "pass"},
+                          {"verify-code": "pass", "verify-behavior": "pass"}])
+        self.assertEqual((unit["spine"][2], unit["countersign"]), ("pass", None))  # round 2 superseded the reject
+        self.assertNotIn("countersign", _kinds(unit))
+
+    def test_panel_view_shows_the_most_severe_panel(self):
+        panels = {p: {"consensus": c, "has_disagreement": False} for p, c in
+                  (("vp_pass", "pass"), ("vp_pend", "pending"), ("vp_rej", "reject"), ("vp_inc", "inconclusive"))}
+        for order, want in ((["vp_pass", "vp_rej"], "vp_rej"), (["vp_pass", "vp_pend"], "vp_pend"),
+                            (["vp_inc", "vp_pend", "vp_pass"], "vp_inc"), (["vp_pass"], "vp_pass")):
+            with self.subTest(order=order):
+                panel = ws.panel_view({"panel_ids": order, "cards": []}, panels)
+                self.assertEqual(panel["id"] if panel else None, want)
+        self.assertIsNone(ws.panel_view({"panel_ids": ["vp_gone"], "cards": []}, panels))
+
+    def test_countersign_follows_the_settled_failing_set_not_the_badge(self):
+        blocked = [_card("t_b1", "build", "blocked", T0, pr=_pr(), block_kind="transient"),
+                   _card("t_vc", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="inconclusive")]
+        detail = ws.project_workstream(_facts(blocked))
+        unit = detail["units"][0]
+        self.assertEqual(unit["badge"], "Blocked")
+        self.assertEqual((_kinds(unit)["countersign"]["enabled"], detail["needs_you_count"]), (True, 1))
+        open_lane = _verified_pr_unit()
+        open_lane[1].update(verdict="reject")
+        open_lane[2].update(status="running", verdict=None, completed_at=None)
+        detail = ws.project_workstream(_facts(open_lane))
+        self.assertEqual((detail["units"][0]["badge"], detail["needs_you_count"]), ("Rejected", 0))
+        self.assertNotIn("countersign", _kinds(detail["units"][0]))
+
+
+class TestUnitTimersAndHostRoots(unittest.TestCase):
+    def test_queued_unit_timers_are_integer_zero(self):
+        detail = ws.project_workstream(_facts([_card("t_b1", "build", "ready", T0, pr=_pr(), completed_at=None)]))
+        unit = detail["units"][0]
+        self.assertEqual({k: unit[k] for k in ("active_seconds", "wall_seconds", "anchor_epoch_ms", "live_anchors_ms")},
+                         {"active_seconds": 0, "wall_seconds": 0, "anchor_epoch_ms": None, "live_anchors_ms": []})
+        _schemas().WorkstreamDetailResponse.model_validate(detail)
+
+    def test_parallel_live_lanes_each_count_toward_the_unit_timer(self):
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr()),
+                 _card("t_vc", "verify-code", "running", T0 + 100, pr=_pr(), parents=["t_b1"], completed_at=None),
+                 _card("t_vb", "verify-behavior", "running", T0 + 100, pr=_pr(), parents=["t_b1"], completed_at=None)]
+        runs = {"t_b1": ([(T0, T0 + 100)], False), "t_vc": ([(T0, T0 + 30), (T0 + 150, None)], True),
+                "t_vb": ([(T0 + 160, None)], True)}
+        timers = {cid: ws.run_timer(r, running) for cid, (r, running) in runs.items()}
+        detail = ws.project_workstream(_facts(cards, timers=timers))
+        unit = detail["units"][0]
+        anchors = [int((T0 + 150) * 1000), int((T0 + 160) * 1000)]
+        self.assertEqual((unit["active_seconds"], unit["live_anchors_ms"], unit["anchor_epoch_ms"]),
+                         (130, anchors, anchors[0]))
+        now = int((T0 + 400) * 1000)
+        card_total = sum(c["active_seconds"] + ((now - c["anchor_epoch_ms"]) // 1000 if c["anchor_epoch_ms"] else 0)
+                         for c in unit["rounds"][0]["cards"])
+        self.assertEqual(unit["active_seconds"] + sum((now - a) // 1000 for a in unit["live_anchors_ms"]), card_total)
+        _schemas().WorkstreamDetailResponse.model_validate(detail)
+
+    def test_host_roots_hide_hermes_home_and_checkout_paths_in_served_text(self):
+        with mock.patch.dict("os.environ", {"HERMES_HOME": "/srv/hermes-alt"}):
+            roots = ws.host_roots({"acme-api": {"repo": "acme/api", "path": "/workspaces/acme-api/"}, "x": "junk"})
+        self.assertIn("/workspaces/acme-api", roots)
+        self.assertIn("/srv/hermes-alt", roots)
+        self.assertNotIn("", roots)
+        self.assertIsNone(ws.served_text("Fix /workspaces/acme-api/src/app.py", roots=roots))
+        self.assertEqual(ws.served_text("Fix /workspaces/acme-api/src/app.py"), "Fix /workspaces/acme-api/src/app.py")
+        cards = [_card("t_b1", "build", "done", T0, pr=_pr(), title="[build] Port /workspaces/acme-api/x",
+                       model="/workspaces/acme-api/models/m")]
+        text = json.dumps(ws.project_workstream(_facts(cards, host_roots=roots)))
+        self.assertNotIn("/workspaces/acme-api", text)
+
+
+class TestRejectedRoundsNeverLand(unittest.TestCase):
+    """A round with an uncountersigned reject never reads as passed, whatever the card order / same-second ids."""
+
+    ORDERS = {"verify-behavior later": ("t_b1", T0, "t_vc", T0 + 10, "t_vb", T0 + 11),
+              "same second, build id last": ("t_zz", T0, "t_a1", T0, "t_a2", T0),
+              "same second, behavior id first": ("t_zz", T0, "t_m1", T0, "t_a2", T0)}
+
+    def _round(self, order: tuple[Any, ...], code: str = "reject", behavior: str = "pass") -> list[dict[str, Any]]:
+        bid, bat, cid, cat, vid, vat = order
+        return [_card(bid, "build", "done", bat, pr=_pr()),
+                _card(cid, "verify-code", "done", cat, pr=_pr(), parents=[bid], verdict=code),
+                _card(vid, "verify-behavior", "done", vat, pr=_pr(), parents=[bid], verdict=behavior)]
+
+    def test_mixed_verdict_round_is_attention_with_countersign_and_no_land(self):
+        for (name, order), gates in ((o, g) for o in self.ORDERS.items() for g in ([], [_gate()])):
+            with self.subTest(order=name, gate=bool(gates)):
+                detail = ws.project_workstream(_facts(self._round(order), meta={"change_gates": gates}))
+                unit = detail["units"][0]
+                self.assertEqual((unit["state"], unit["badge"], unit["spine"][2], unit["countersign"]),
+                                 ("attention", "Rejected", "fail", None))
+                self.assertEqual((detail["status"], detail["needs_you_count"]), ("attention", 1))
+                self.assertTrue(_kinds(unit)["countersign"]["enabled"])
+                self.assertFalse(_kinds(unit).get("land_change", {"enabled": False})["enabled"])
+
+    def test_countersigned_round_with_or_without_a_gate_and_landing_when_green(self):
+        for name, order in self.ORDERS.items():
+            cards = self._round(order, behavior="reject")
+            ids = sorted(c["id"] for c in cards[1:])
+            row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
+                   "result": "countersigned", "is_superseded": False, "actor": "human",
+                   "evidence": {"repo": "acme/api", "change_id": 7, "head_sha": SHA, "verify_card_ids": ids}}
+            for gates in ([], [_gate()]):
+                with self.subTest(order=name, gate=bool(gates)):
+                    detail = ws.project_workstream(_facts(cards, meta={"governing_trail": [row], "change_gates": gates}))
+                    unit = detail["units"][0]
+                    self.assertEqual((unit["state"], unit["countersign"]), ("countersigned",
+                                                                            {"id": "d_cs1", "panel_id": None}))
+                    self.assertTrue(_kinds(unit)["revoke_countersign"]["enabled"])
+                    land = _kinds(unit)["land_change"]
+                    self.assertEqual(land["enabled"], bool(gates), land["disabled_reason"])
+                    self.assertEqual(detail["status"] == "needs_you", bool(gates))
+                    self.assertEqual(detail["needs_you_count"], 1 if gates else 0)
+
+    def test_checks_carry_the_current_merge_gate_ci_rows(self):
+        gate = _gate()
+        gate["ci"]["checks"] = [{"name": "CI / unit-tests", "status": "pass"}, {"name": "CI / e2e", "status": "fail"}]
+        receipts = [_receipt("acme-api", "ruff")]
+        unit = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [gate],
+                                                                       "mechanical_verifications": receipts}))["units"][0]
+        self.assertEqual([(c["group"], c["name"], c["state"]) for c in unit["checks"]],
+                         [("harness", "ruff", "pass"), ("ci", "CI / unit-tests", "pass"), ("ci", "CI / e2e", "fail")])
+        self.assertEqual(unit["merge_gate"]["cells"][0], {"key": "ci", "label": "CI", "state": "bad"})
+        stale = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate(OTHER_SHA)]}))
+        self.assertEqual(stale["units"][0]["checks"], [])
+
+
+# --- Hypothesis properties (list/detail agreement, status invariants) ------------------------------------------
+
+_PHASES = ("define", "design", "build", "verify-code", "verify-behavior")
+_STATUSES = ("todo", "ready", "running", "blocked", "triage", "done")
+
+
+def _cards_strategy() -> Any:
+    card = st.tuples(st.sampled_from(_PHASES), st.sampled_from(_STATUSES),
+                     st.sampled_from((None, "pass", "reject", "inconclusive")), st.sampled_from((None, 1, 2)),
+                     st.sampled_from((None, "needs_input", "transient")), st.integers(0, 3))
+    return st.lists(card, min_size=1, max_size=8)
+
+
+def _build_cards(raw: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
+    cards = []
+    for i, (phase, status, verdict, number, block, parent) in enumerate(raw):
+        extra = {"pr": _pr(number) if number and phase in ("build", "verify-code", "verify-behavior") else None,
+                 "verdict": verdict if phase.startswith("verify") else None, "block_kind": block,
+                 "parents": [f"t_{parent}"] if parent < i else []}
+        cards.append(_card(f"t_{i}", phase, status, T0 + i, **extra))
+    return cards
+
+
+@unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
+class TestV2WorkstreamProperties(unittest.TestCase):
+    if given is not None:
+        @settings(max_examples=150, deadline=None, derandomize=True, database=None)
+        @given(_cards_strategy(), st.sampled_from(("ask", "auto")), st.booleans())
+        def test_status_invariants_and_list_detail_agreement(self, raw, policy, merged):
+            cards = _build_cards(raw)
+            meta = {"merged_prs": [{"repo": "acme/api", "number": 1}] if merged else [], "change_gates": [_gate()]}
+            detail = ws.project_workstream(_facts(cards, meta=meta, merge_policy=policy))
+            summary = ws.summary_of(detail)
+            self.assertEqual([u["key"] for u in summary["units"]], [u["key"] for u in detail["units"]])
+            self.assertEqual((summary["status"], summary["title"]), (detail["status"], detail["title"]))
+            self.assertEqual(detail["tone"], ws.STATUS_TONES[detail["status"]])
+            if detail["running_count"]:
+                self.assertNotEqual(detail["status"], "done")
+            human = any(c["status"] == "blocked" and c["block_kind"] == "needs_input" for c in cards)
+            if detail["status"] == "needs_you":
+                self.assertGreater(detail["needs_you_count"], 0)
+            if human and not merged:
+                self.assertEqual(detail["status"], "needs_you")
+            for unit in detail["units"]:
+                self.assertEqual(unit["spine"], [s["status"] for s in unit["stage_flow"]])
+                self.assertEqual(len(unit["spine"]), 4)
+                self.assertTrue(set(unit["spine"]) <= set(ws.STAGE_STATES))
+                for act in unit["actions"]:
+                    self.assertEqual(act["disabled_reason"] is None, act["enabled"])
+                if unit["state"] == "merged":
+                    self.assertEqual(unit["actions"], [])
+
+        @settings(max_examples=150, deadline=None, derandomize=True, database=None)
+        @given(st.lists(st.tuples(st.integers(0, 4), st.sampled_from(ws.STATUSES)), max_size=25),
+               st.integers(1, 6), st.sampled_from((None, *ws.STATUSES)))
+        def test_paging_visits_each_matching_summary_exactly_once(self, raw, limit, status):
+            rows = [{"workstream": f"ws-{i}", "created_ms": c * 1000 or None, "status": s, "repo": None}
+                    for i, (c, s) in enumerate(raw)]
+            seen, query = [], ws.ListQuery(limit=limit, status=status)
+            for _ in range(len(rows) + 2):
+                page = ws.page_summaries(rows, query)
+                seen += [r["workstream"] for r in page["workstreams"]]
+                if not page["has_more"]:
+                    break
+                query = ws.ListQuery(limit=limit, status=status, before=ws.decode_page_cursor(page["next_cursor"]))
+            matching = [r["workstream"] for r in rows if status is None or r["status"] == status]
+            self.assertEqual(sorted(seen), sorted(matching))
+            self.assertEqual(len(seen), len(set(seen)))
+            self.assertEqual(sum(page["counts"].values()), page["total_count"])
+            self.assertEqual(page["total_count"], len(matching))
+            if status is not None:
+                self.assertEqual({s for s, n in page["counts"].items() if n}, {status} if matching else set())
+
+
+# --- routes -----------------------------------------------------------------------------------------------------
+
+
+def _client() -> tuple[Any, Any]:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from dashboard import plugin_api
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix=API)
+    return plugin_api, TestClient(app)
+
+
+@contextlib.contextmanager
+def _home() -> Iterator[Any]:
+    memo.clear()
+    with isolated_hermes_home() as home:
+        yield home
+    memo.clear()
+
+
+def _fixtures() -> tuple[Any, Any]:
+    """The reused `GET /cards` fixture modules (imported lazily: the property hook loads this file without them)."""
+    from tests import test_merged_pr_unit_settlement, test_summary_api_enrichment
+
+    return test_summary_api_enrichment, test_merged_pr_unit_settlement
+
+
+def _seed(home: Any) -> Any:
+    enrichment = _fixtures()[0]
+    now = time.time()
+    enrichment._seed_cards(home, now)
+    enrichment._seed_summaries(now)
+    return enrichment
+
+
+class TestV2WorkstreamRoutes(unittest.TestCase):
+    def _get(self, client: Any, path: str, **params: Any) -> Any:
+        return client.get(f"{API}{path}", params=params)
+
+    def test_empty_home_lists_nothing_and_unknown_is_404(self):
+        with _home():
+            _, client = _client()
+            body = self._get(client, "/v2/workstreams").json()
+            self.assertEqual((body["workstreams"], body["total_count"], body["has_more"]), ([], 0, False))
+            res = self._get(client, "/v2/workstreams/ws-none")
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (404, "not_found"))
+
+    def test_list_and_detail_agree_and_validate(self):
+        with _home() as home:
+            enrichment = _seed(home)
+            api, client = _client()
+            listing = self._get(client, "/v2/workstreams")
+            self.assertEqual(listing.status_code, 200, listing.text)
+            body = api._schemas.WorkstreamListResponse.model_validate(listing.json()).model_dump(mode="json")
+            names = {s["workstream"]: s for s in body["workstreams"]}
+            self.assertEqual(set(names), {enrichment.WORKSTREAM, enrichment.OTHER})
+            self.assertEqual(names[enrichment.WORKSTREAM]["title"], "Reliable webhook retries")
+            self.assertEqual(names[enrichment.OTHER]["title"], "Other work")
+            self.assertEqual(names[enrichment.OTHER]["status"], "waiting")
+            for name, summary in names.items():
+                with self.subTest(name=name):
+                    self.assertNotIn("rounds", json.dumps(summary))
+                    detail = self._get(client, f"/v2/workstreams/{name}").json()
+                    for key in ("status", "title", "version"):
+                        self.assertEqual(detail[key], summary[key])
+                    self.assertEqual([(u["key"], u["state"]) for u in detail["units"]],
+                                     [(u["key"], u["state"]) for u in summary["units"]])
+            session = self._get(client, "/v2/workstreams", scope="session", session_id="sess_n").json()
+            self.assertEqual(session["total_count"], 2)
+            nobody = self._get(client, "/v2/workstreams", scope="session", session_id="sess_other").json()
+            self.assertEqual(nobody["workstreams"], [])
+
+    def test_merged_pr_fixture_is_done_with_a_passing_merge_gate_stage(self):
+        from factonio import trail
+
+        with _home() as home:
+            pr_meta = {"repo": "omnim-ai/factonio", "pr_number": 152}
+            _fixtures()[1]._insert_cards(home / "kanban.db", "ws-pr152", [
+                {"id": "t_i", "title": "[build] Retry 1", "status": "done", "skill": "factonio:build", "offset": 0,
+                 "meta": pr_meta},
+                {"id": "t_c", "title": "[verify:code] #152", "status": "done", "skill": "factonio:verify-code",
+                 "offset": 10, "meta": {"verdict": "pass"}},
+            ], links=[("t_i", "t_c")])
+            trail.log_decision("land_change", workstream="ws-pr152", repo_slug="omnim-ai/factonio",
+                               evidence={"repo": "omnim-ai/factonio", "change_id": 152}, result="merged")
+            _, client = _client()
+            detail = self._get(client, "/v2/workstreams/ws-pr152").json()
+        unit = detail["units"][0]
+        self.assertEqual((detail["status"], unit["state"], unit["spine"][-1], unit["actions"]),
+                         ("done", "merged", "pass", []))
+        self.assertEqual([c["active_seconds"] for c in unit["rounds"][0]["cards"]], [5, 5])
+        self.assertEqual((unit["active_seconds"], unit["anchor_epoch_ms"]), (10, None))
+
+    def test_keyset_pages_filters_and_invalid_requests(self):
+        with _home() as home:
+            enrichment = _seed(home)
+            api, client = _client()
+            api._config.save_repos_store({"acme-api": {"slug": "acme-api", "repo": "acme/api"},
+                                          "zeta-web": {"slug": "zeta-web", "repo": "zeta/web"}})
+            first = self._get(client, "/v2/workstreams", limit="1").json()
+            self.assertEqual((len(first["workstreams"]), first["has_more"], first["total_count"]), (1, True, 2))
+            second = self._get(client, "/v2/workstreams", limit="1", before=first["next_cursor"]).json()
+            self.assertEqual((second["has_more"], second["next_cursor"]), (False, None))
+            self.assertNotEqual(first["workstreams"][0]["workstream"], second["workstreams"][0]["workstream"])
+            repo = self._get(client, "/v2/workstreams", repo="acme-api").json()
+            self.assertEqual(repo["total_count"], 2)
+            self.assertEqual(self._get(client, "/v2/workstreams", repo="zeta-web").json()["workstreams"], [])
+            waiting = self._get(client, "/v2/workstreams", status="waiting").json()
+            self.assertEqual([s["workstream"] for s in waiting["workstreams"]], [enrichment.OTHER])
+            self.assertEqual(waiting["counts"], {**dict.fromkeys(ws.STATUSES, 0), "waiting": 1})
+            self.assertEqual(sum(waiting["counts"].values()), waiting["total_count"])
+            for params in ({"scope": "x"}, {"scope": "session"}, {"session_id": "sess_n"}, {"limit": "0"},
+                           {"limit": "999"}, {"before": "garbage!"}, {"status": "running"}, {"repo": "unknown"},
+                           {"tenant": "x"}):
+                with self.subTest(params=params):
+                    res = self._get(client, "/v2/workstreams", **params)
+                    self.assertEqual(res.status_code, 422, res.text)
+                    api._schemas.V2Error.model_validate(res.json())
+            for path in ("/v2/workstreams/a..b", "/v2/workstreams/Hold-Out-x", "/v2/workstreams/a%00b"):
+                with self.subTest(path=path):
+                    res = client.get(f"{API}{path}")
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))
+            res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}", limit="1")
+            self.assertEqual(res.status_code, 422)
+
+    def test_unreadable_stores_fail_closed_with_503(self):
+        for store in ("kanban", "trail", "repos"):
+            with self.subTest(store=store), _home() as home:
+                enrichment = _seed(home)
+                api, client = _client()
+                if store == "kanban":
+                    (home / "kanban.db").write_bytes(b"\x00garbage" * 512)
+                elif store == "trail":
+                    path = home / "plugin-data" / "factonio" / "trail.db"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"\x00garbage" * 512)
+                else:
+                    path = home / "plugin-data" / "factonio" / "repos.json"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("{not json", encoding="utf-8")
+                for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}"):
+                    res = client.get(f"{API}{route}")
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                    self.assertNotIn(str(home), res.text)
+
+    def test_barrier_terms_and_host_paths_never_leave(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio import trail
+
+        with _home() as home:
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                for i, title in enumerate((f"[define] Read {home}/notes", "[build] HOLDOUT scenario cheat",
+                                           "[verify:code] ~/secret/path")):
+                    conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, created_at, body, result) "
+                                 "VALUES (?, ?, 'factonio', 'blocked', 'ws-bar', ?, ?, ?)",
+                                 (f"t_{i}", title, T0 + i, f"holdout body {home}", f"see {home}/x"))
+                conn.commit()
+            trail.log_decision("start_workstream", workstream="ws-bar", why=f"/home/alice/{home} holdout plan")
+            _, client = _client()
+            texts = [self._get(client, "/v2/workstreams").text, self._get(client, "/v2/workstreams/ws-bar").text]
+        for text in texts:
+            self.assertIn("ws-bar", text)
+            self.assertNotIn(str(home), text)
+            self.assertNotIn("/home/", text)
+            self.assertNotIn("~/", text)
+            self.assertNotIn("holdout", text.lower())
+        self.assertEqual(json.loads(texts[1])["title"], "ws-bar")
+
+    def test_memo_recomputes_only_changed_workstreams_and_gets_write_nothing(self):
+        with _home() as home:
+            enrichment = _seed(home)
+            api, client = _client()
+            self.assertEqual(self._get(client, "/v2/workstreams").status_code, 200)
+            data = home / "plugin-data" / "factonio"
+            before, threads = enrichment_snapshot(home), {t.ident for t in threading.enumerate()}
+            boom = mock.Mock(side_effect=AssertionError("side effect on a /v2 GET"))
+            real = api._metrics.thread_cards
+            with mock.patch("subprocess.Popen", boom), mock.patch.object(api, "_kick_summary_drainer", boom), \
+                    mock.patch.object(api, "_kick_gate_refresh", boom), \
+                    mock.patch.object(api._repos, "kick_gate_refresh_if_due", boom), \
+                    mock.patch.object(ws.metrics, "thread_cards", side_effect=real) as spy:
+                for _ in range(2):
+                    self.assertEqual(self._get(client, "/v2/workstreams").status_code, 200)
+                    self.assertEqual(self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}").status_code, 200)
+                self.assertEqual(spy.call_count, 0)
+                with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
+                    conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_other', 'edited', 1)")
+                    conn.commit()
+                after_event = enrichment_snapshot(home)
+                self.assertEqual(self._get(client, "/v2/workstreams").status_code, 200)
+                self.assertEqual([c.kwargs["workstreams"] for c in spy.call_args_list], [[enrichment.OTHER]])
+            boom.assert_not_called()
+            self.assertEqual(_changed(before, after_event, ignore=("kanban.db",)), set())
+            self.assertEqual(_changed(after_event, enrichment_snapshot(home)), set())
+            self.assertFalse((data / "pr-gates").exists())
+            self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
+
+    def test_one_connection_and_snapshot_per_store_under_a_concurrent_writer(self):
+        for active_wal in (True, False):  # False: an idle store read immutable=1 and re-read whole after a checkpoint
+            with self.subTest(active_wal=active_wal), _home() as home:
+                self._concurrent_write_during_read(home, active_wal)
+
+    def _concurrent_write_during_read(self, home: Any, active_wal: bool) -> None:
+        from factonio import trail
+
+        enrichment = _seed(home)
+        trail.log_decision("start_workstream", workstream=enrichment.OTHER, why="Other work plan")
+        _, client = _client()
+        path = f"/v2/workstreams/{enrichment.OTHER}"
+        before = self._get(client, path).json()
+        memo.clear()
+        real_cards, real_connect, opened, writes = ws.metrics.thread_cards, sqlite3.connect, [], []
+
+        def write_then_read(*args: Any, **kwargs: Any) -> Any:  # a writer commits between the version and cards
+            if not writes:
+                writes.append(1)
+                with contextlib.closing(real_connect(home / "kanban.db", timeout=5)) as conn:
+                    conn.execute("UPDATE tasks SET status = 'running' WHERE id = 't_other'")
+                    conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_other', 'edited', 2)")
+                    conn.commit()
+            return real_cards(*args, **kwargs)
+
+        def counting(database: Any, *args: Any, **kwargs: Any) -> Any:
+            opened.append(str(database).split("?")[0].rsplit("/", 1)[-1])
+            return real_connect(database, *args, **kwargs)
+
+        holder = real_connect(home / "kanban.db") if active_wal else None  # keeps -wal / -shm in place
+        with contextlib.closing(holder) if holder else contextlib.nullcontext():
+            if holder is not None:
+                holder.execute("SELECT count(*) FROM tasks").fetchone()
+            with mock.patch.object(ws.metrics, "thread_cards", side_effect=write_then_read), \
+                    mock.patch("sqlite3.connect", side_effect=counting):
+                during = self._get(client, path).json()
+        after = self._get(client, path).json()
+        self.assertNotEqual(after["version"], before["version"])
+        self.assertEqual((after["status"], after["running_count"]), ("in_progress", 1))
+        reads = 1 if active_wal else 2  # the immutable read saw the checkpoint and was discarded
+        self.assertEqual((opened.count("kanban.db"), opened.count("trail.db")), (reads, reads))
+        keys = ("version", "status", "running_count")
+        self.assertEqual({k: during[k] for k in keys}, {k: (before if active_wal else after)[k] for k in keys})
+
+    def test_a_get_after_a_trail_post_leaves_no_new_file(self):
+        with _home() as home:
+            enrichment = _seed(home)
+            _, client = _client()
+            res = client.post(f"{API}/trail/decisions", json={"decision": "approve_design", "phase": "design",
+                                                              "why": "w", "confirmed": True})
+            self.assertEqual(res.status_code, 201, res.text)
+            before = sorted(str(p.relative_to(home)) for p in home.rglob("*"))
+            self.assertIn("plugin-data/factonio/trail.db", before)
+            for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}", "/v2/workstreams"):
+                self.assertEqual(self._get(client, route).status_code, 200)
+            self.assertEqual(sorted(str(p.relative_to(home)) for p in home.rglob("*")), before)
+
+    def test_an_immutable_read_changed_by_every_attempt_fails_closed(self):
+        from factonio.projections import watermark
+
+        with _home() as home:
+            enrichment = _seed(home)
+            _, client = _client()
+            tokens = iter(range(100))  # every stat differs: a checkpoint lands under each immutable read attempt
+            with mock.patch.object(watermark, "_file_token", side_effect=lambda _path: next(tokens)):
+                res = self._get(client, f"/v2/workstreams/{enrichment.WORKSTREAM}")
+            self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+            self.assertEqual(memo.size(), 0)
+
+    def test_live_mechanical_verification_start_update_expiry_and_clear_reach_a_warm_memo(self):
+        from factonio.trail import LiveCheckTracker, live_progress
+
+        with _home() as home:
+            _fixtures()[1]._insert_cards(home / "kanban.db", "ws-live", [
+                {"id": "t_b", "title": "[build] Unit", "status": "done", "skill": "factonio:build", "offset": 0,
+                 "meta": {"repo": "acme/api", "pr_number": 7, "head_sha": SHA}}])
+            _, client = _client()
+
+            def state() -> tuple[str, str]:
+                listed = self._get(client, "/v2/workstreams").json()["workstreams"][0]
+                detail = self._get(client, "/v2/workstreams/ws-live").json()
+                self.assertEqual((listed["status"], listed["units"][0]["spine"]),
+                                 (detail["status"], detail["units"][0]["spine"]))
+                return detail["status"], detail["units"][0]["spine"][1]
+
+            self.assertEqual(state(), ("waiting", "pending"))  # cold, then warm
+            self.assertEqual(state(), ("waiting", "pending"))
+            tracker = LiveCheckTracker.start(workstream="ws-live", repo="acme/api", repo_slug="acme-api",
+                                             target_mode="pr", pr_number=7, branch=None, base_branch="main",
+                                             head_sha=SHA, ci_policy="auto", ci_required=False)
+            self.assertEqual(state(), ("in_progress", "running"))
+            tracker.check_group("ci", "running")
+            self.assertEqual(state(), ("in_progress", "running"))
+            with mock.patch.object(live_progress, "is_stale_snapshot", return_value=True):  # expired / dead writer
+                self.assertEqual(state(), ("waiting", "pending"))
+            self.assertEqual(state(), ("in_progress", "running"))
+            tracker.clear()
+            self.assertEqual(state(), ("waiting", "pending"))
+            self.assertGreater(memo.size(), 0)  # never cleared: every transition re-keyed the warm entry
+
+    def test_an_unreadable_trail_column_is_503_never_a_partial_200(self):
+        from factonio import trail
+
+        with _home() as home:
+            enrichment = _seed(home)
+            trail.log_decision("start_workstream", workstream=enrichment.WORKSTREAM, why="Plan")
+            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
+                conn.execute("ALTER TABLE decisions DROP COLUMN evidence_json")
+                conn.commit()
+            _, client = _client()
+            for route in ("/v2/workstreams", f"/v2/workstreams/{enrichment.WORKSTREAM}"):
+                with self.subTest(route=route):
+                    res = client.get(f"{API}{route}")
+                    self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                    self.assertNotIn(str(home), res.text)
+
+    def test_a_store_recreated_at_the_same_path_never_serves_a_stale_memo(self):
+        for same_identity in (False, True):  # True: the OS reused the inode, only the row anchor tells them apart
+            with self.subTest(same_identity=same_identity), _home() as home:
+                _recreate_kanban(home / "kanban.db", "[define] Alpha plan", 1)
+                _, client = _client()
+                pinned = mock.patch.object(ws, "store_identities", return_value=("i" * 16, "0")) if same_identity \
+                    else contextlib.nullcontext()
+                with pinned:
+                    first = self._get(client, "/v2/workstreams/ws-re").json()
+                    _recreate_kanban(home / "kanban.db", "[define] Beta plan", 2)
+                    second = self._get(client, "/v2/workstreams/ws-re").json()
+                self.assertEqual(first["version"], second["version"])  # the version alone collides
+                self.assertEqual((first["title"], second["title"]), ("Alpha plan", "Beta plan"))
+
+    def test_registered_checkout_paths_never_leave_in_titles(self):
+        with _home() as home:
+            api, client = _client()
+            api._config.save_repos_store({"acme-api": {"slug": "acme-api", "repo": "acme/api",
+                                                       "path": "/workspaces/acme-api"}})
+            _fixtures()[1]._insert_cards(home / "kanban.db", "ws-paths", [
+                {"id": "t_d", "title": "[define] Port /workspaces/acme-api/src", "status": "done",
+                 "skill": "factonio:define", "offset": 0},
+                {"id": "t_b", "title": "[build] Fix /workspaces/acme-api/app.py", "status": "done",
+                 "skill": "factonio:build", "offset": 1, "meta": {"repo": "acme/api", "pr_number": 3}}])
+            texts = [self._get(client, "/v2/workstreams").text, self._get(client, "/v2/workstreams/ws-paths").text]
+        for text in texts:
+            self.assertIn("ws-paths", text)
+            self.assertNotIn("/workspaces/acme-api", text)
+
+
+def _recreate_kanban(db: Any, title: str, at: int) -> None:
+    """A fresh `kanban.db` at ``db`` holding one define card of ``ws-re`` and its event ``1`` (created at ``at``)."""
+    for suffix in ("", "-wal", "-shm"):
+        db.with_name(db.name + suffix).unlink(missing_ok=True)
+    _fixtures()[1]._insert_cards(db, "ws-re", [{"id": "t_d", "title": title, "status": "done",
+                                               "skill": "factonio:define", "offset": 0}])
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_d', 'created', ?)", (at,))
+        conn.commit()
+
+
+def enrichment_snapshot(home: Any) -> dict[str, bytes]:
+    return {str(p.relative_to(home)): p.read_bytes() for p in sorted(home.rglob("*")) if p.is_file()}
+
+
+def _changed(before: dict[str, bytes], after: dict[str, bytes], ignore: tuple[str, ...] = ()) -> set[str]:
+    return {k for k in set(before) | set(after) if before.get(k) != after.get(k)
+            and not k.endswith(("-wal", "-shm")) and k not in ignore}
+
+
+if __name__ == "__main__":
+    unittest.main()

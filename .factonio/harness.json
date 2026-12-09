@@ -642,6 +642,8 @@
       "GET /v2/repos/{slug}",
       "GET /v2/repos/{slug}/harness",
       "GET /v2/trail",
+      "GET /v2/workstreams",
+      "GET /v2/workstreams/{workstream}",
       "GET /workstreams",
       "GET /workstreams/{workstream}/report",
       "PATCH /repos/{slug}",

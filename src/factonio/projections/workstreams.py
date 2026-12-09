@@ -1,0 +1,900 @@
+"""`/v2` workstream read model: `GET /v2/workstreams` summaries and `GET /v2/workstreams/{workstream}` unit detail.
+
+Humble Object. The pure core (`project_workstream`, `summary_of`, `page_summaries` and their helpers) folds one
+workstream's already-loaded live cards, `GET /cards` meta, governing trail rows, run timers and registry facts into
+the detail payload; the list summary is a slice of that same detail, so list and detail agree by construction. Unit
+states, holds, panels, countersigns, receipts and publish eligibility come from `metrics.workstream_summary` (never
+re-decided here). `load_workstreams` is the thin shell: ONE `mode=ro` `kanban.db` connection and ONE `trail.db`
+connection, each inside one read snapshot, serve the watermark, scope, versions, run timers, ``start_workstream``
+titles and the batched `thread_cards` read of the workstreams whose version is not memoized yet.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import os
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
+
+from .. import metrics, summaries, trail
+from ..config import config
+from ..foundation.store_kanban import (
+    KANBAN_WORKSTREAM_COLUMN,
+    chunked_in_query,
+    read_snapshot,
+    resolve_kanban_db_path,
+)
+from ..foundation.validators import validate_workstream_slug
+from ..foundation.vocabulary import HOLDOUT_REDACTED, is_host_path_value
+from ..metrics.workstream_summary import (
+    PANEL_SEVERITY,
+    can_publish,
+    chrono_key,
+    clip_line,
+    completion_durations,
+    countersign_target,
+    design_awaiting,
+    is_superseded_verdict,
+    local_target_landed,
+    needs_input,
+    norm_phase,
+    publish_target,
+    strip_tags,
+    ts_seconds,
+    unit_gate_snapshot,
+    unit_head,
+    unit_change,
+    unit_rounds,
+    verdict_tone,
+    workstream_projection,
+)
+from ..repos.forge import change_url, repo_forge_id
+from ..trail.store import read_trail_snapshot
+from . import actions, memo, taxonomy
+from .watermark import (
+    STORE_UNAVAILABLE,
+    StoreChangedError,
+    StoreUnavailableError,
+    format_version,
+    kanban_anchor,
+    open_kanban,
+    open_trail,
+    store_identities,
+    trail_anchor,
+    watermark_on,
+    workstream_maxima,
+)
+
+Card = Mapping[str, Any]
+Policy = tuple[str, Optional[str], Optional[str]]  # (effective merge_policy, merge_method, registered repo slug)
+
+STATUSES: tuple[str, ...] = tuple(code for code, _ in taxonomy.WORKSTREAM_STATUSES)
+STATUS_LABELS: dict[str, str] = dict(taxonomy.WORKSTREAM_STATUSES)
+STATUS_TONES: dict[str, str] = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted",
+                                "done": "ok"}
+UNIT_STAGES: tuple[tuple[str, str], ...] = taxonomy.STAGES[1:]  # build .. merge_gate (Define/Design is framing)
+STAGE_STATES: tuple[str, ...] = ("pending", "running", "pass", "fail", "warn", "skipped")
+SCOPES: tuple[str, ...] = ("global", "session")
+LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo")
+LIMIT_DEFAULT, LIMIT_MAX = 50, 200
+READ_ATTEMPTS = 3  # an idle store checkpointed under an immutable read is re-read, then fails closed (503)
+TITLE_MAX_CHARS = 200
+_TEXT_MAX_CHARS = 200
+_CURSOR_MAX_CHARS = 512
+_LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
+_CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_PENDING_STATUSES = frozenset({"running", "ready", "todo"})
+# Fail-closed verdict fold of one phase in one round: reject > inconclusive > any other non-pass verdict > pass.
+_VERDICT_SEVERITY: dict[Optional[str], int] = {"reject": 3, "warn": 2, None: 1, "pass": 0}
+_CARD_STAGE = {"running": "running", "done": "pass", "blocked": "fail", "triage": "fail"}
+_CHECK_STAGE = {"pass": "pass", "fail": "fail", "pending": "pending", "skipped": "skipped", "running": "running",
+                "queued": "running"}
+_DONE_STATES = frozenset({"done", "merged", "countersigned"})
+
+
+# --- pure helpers ---------------------------------------------------------------------------------------------
+
+
+def served_text(value: Any, limit: int = _TEXT_MAX_CHARS, roots: Sequence[str] = ()) -> Optional[str]:
+    """One served line of free text (whitespace / controls folded, ellipsized above ``limit``), or ``None`` when it
+    is not a string, blank, barrier-tainted (or already redacted), names a host path or contains one of the host
+    ``roots`` (the active `HERMES_HOME`, registered checkout paths: `WorkstreamFacts.host_roots`)."""
+    if not isinstance(value, str) or is_host_path_value(value) or HOLDOUT_REDACTED in value \
+            or any(root in value for root in roots):
+        return None
+    return clip_line(value, limit)
+
+
+def _ms(seconds: Any) -> Optional[int]:
+    """Epoch seconds (a finite positive number or an ISO-8601 string) as integer epoch milliseconds."""
+    value = ts_seconds(value=seconds) if not isinstance(seconds, bool) else None
+    return int(value * 1000) if value is not None and 0 < value < 1e13 else None
+
+
+def _card_id(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and _CARD_ID_RE.fullmatch(value) else None
+
+
+def workstream_title(workstream: str, name: Any, start_why: Any, cards: Sequence[Card],
+                     roots: Sequence[str] = ()) -> str:
+    """Never a truncated slug: the ready `summaries.db` name, else the ``start_workstream`` ``why`` first line, else
+    the earliest Define card title without its ``[tag]`` prefix, else the slug (served whole up to 200 chars)."""
+    why = start_why.strip().splitlines()[0] if isinstance(start_why, str) and start_why.strip() else None
+    defines = sorted((c for c in cards if norm_phase(c) == "define"), key=chrono_key)
+    define = strip_tags(defines[0].get("title")) if defines else None
+    for candidate in (name, why, define):
+        title = served_text(candidate, TITLE_MAX_CHARS, roots)
+        if title:
+            return title
+    return workstream
+
+
+def vendor_of(card: Card, roots: Sequence[str] = ()) -> dict[str, Optional[str]]:
+    """``{vendor, model_short}``: the card's server-inferred vendor (`config.infer_model_vendor`, panel stamp first)
+    and its model id after the last ``/``."""
+    model = card.get("model")
+    short = model.strip().rsplit("/", 1)[-1] if isinstance(model, str) else None
+    return {"vendor": served_text(card.get("vendor"), 40, roots), "model_short": served_text(short, 80, roots)}
+
+
+def _epoch(value: Any) -> Optional[float]:
+    return float(value) if type(value) in (int, float) and 0 < value < 1e11 else None
+
+
+def run_timer(runs: Sequence[tuple[Any, Any]], running: bool) -> tuple[Optional[int], Optional[int]]:
+    """``(active_seconds, anchor_epoch_ms)`` of one card from its ``(started_at, ended_at)`` runs: the floored sum of
+    its closed runs (``None`` when no run started) and, for a running card, the start of its open run (clients add
+    ``now - anchor`` so a memoized value never goes stale). An open run of a card that is not running counts 0."""
+    total, seen, anchor = 0.0, False, None
+    for started, ended in runs:
+        start, end = _epoch(started), _epoch(ended)
+        if start is None:
+            continue
+        seen = True
+        if end is not None:
+            total += max(0.0, end - start)
+        elif running:
+            anchor = int(start * 1000)
+    return (int(total) if seen else None), anchor
+
+
+# --- unit detail ----------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WorkstreamFacts:
+    """Everything `project_workstream` reads, already loaded (no I/O in the core)."""
+
+    workstream: str
+    cards: list[dict[str, Any]]
+    meta: Mapping[str, Any]
+    arenas: list[Mapping[str, Any]] = field(default_factory=list)
+    start_why: Optional[str] = None
+    timers: Mapping[str, tuple[Optional[int], Optional[int]]] = field(default_factory=dict)
+    merge_policy: str = "ask"  # these 3: the `Policy` of the workstream repository (``meta["repo"]``)
+    merge_method: Optional[str] = None
+    registered_repo: Optional[str] = None  # registry slug of the workstream repository
+    changes: Mapping[tuple[str, int], Mapping[str, Any]] = field(default_factory=dict)
+    version: str = "k0"
+    repo_policies: Mapping[str, Policy] = field(default_factory=dict)  # lowercase unit repo -> its `Policy`
+    host_roots: tuple[str, ...] = ()  # absolute host prefixes no served text may contain
+
+
+def _stage(stage: str, label: str, status: str, started: Optional[int] = None,
+           ended: Optional[int] = None) -> dict[str, Any]:
+    return {"stage": stage, "label": label, "status": status, "started_ms": started, "ended_ms": ended}
+
+
+def _build_stage(cards: Sequence[Card]) -> tuple[str, Optional[int], Optional[int]]:
+    builds = [c for c in cards if norm_phase(c) == "build"]
+    if not builds:
+        return "pending", None, None
+    status = _CARD_STAGE.get(str(builds[-1].get("status")), "pending")
+    ended = _ms(builds[-1].get("completed_at")) if status == "pass" else None
+    return status, _ms(builds[0].get("created_at")), ended
+
+
+def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
+    if any(c.get("status") == "running" for c in verify):
+        return "running"
+    if unit["countersigned"]:
+        return "warn"
+    tones = {verdict_tone(c.get("verdict")) for c in verify if not is_superseded_verdict(c, unit["cards"])}
+    if unit["panel_hold"] == "reject" or "reject" in tones or any(_CARD_STAGE.get(str(c.get("status"))) == "fail"
+                                                                    for c in verify):
+        return "fail"
+    if unit["panel_hold"] == "inconclusive" or "warn" in tones:
+        return "warn"
+    done = all(c.get("status") == "done" for c in verify)
+    return "pass" if done and not unit["panel_hold"] else "pending"
+
+
+def _ai_stage(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]]) -> tuple[str, Optional[int], Optional[int]]:
+    verify = [c for c in rounds[-1] if norm_phase(c) != "build"] if rounds else []
+    if not verify:
+        return ("skipped" if unit["merged"] else "pending"), None, None
+    status = _verify_status(unit, verify)
+    ends = [_ms(c.get("completed_at")) for c in verify]
+    ended = max(e for e in ends if e is not None) if status != "running" and all(ends) else None
+    return status, min((m for c in verify if (m := _ms(c.get("created_at")))), default=None), ended
+
+
+def _gate_stage(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> str:
+    if unit["merged"]:
+        return "pass"
+    if gate is None or gate["stale"]:
+        return "pending"
+    if gate["snapshot"].get("ok") is not True:
+        return "warn"
+    if gate["ci"] == "fail":
+        return "fail"
+    if gate["ci"] in ("running", "pending"):
+        return "running"
+    return "pass" if gate_green(gate) else "pending"
+
+
+def gate_green(gate: Optional[Mapping[str, Any]]) -> bool:
+    """A stored Merge Gate snapshot pinned to the unit's current head that the forge reports ready to merge."""
+    return (gate is not None and not gate["stale"] and gate["snapshot"].get("ok") is True
+            and gate["ci"] in ("pass", "none") and gate["snapshot"].get("ready_to_merge") is True)
+
+
+def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The unit's 4 stages (`taxonomy.STAGES` after Define/Design) with a `STAGE_STATES` status each."""
+    cards = sorted(unit["cards"], key=chrono_key)
+    checks = unit["checks"]
+    mechanical = ("skipped" if unit["merged"] else "pending") if checks is None else \
+        _CHECK_STAGE.get(str(checks.get("status")), "pending")
+    (build, b_label), (mv, mv_label), (ai, ai_label), (mg, mg_label) = UNIT_STAGES
+    return [
+        _stage(build, b_label, *_build_stage(cards)),
+        _stage(mv, mv_label, mechanical),
+        _stage(ai, ai_label, *_ai_stage(unit, unit_rounds(cards))),
+        _stage(mg, mg_label, _gate_stage(unit, gate)),
+    ]
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _gate_cells(snap: Mapping[str, Any], ci: str) -> list[dict[str, str]]:
+    reviews, branch = _mapping(snap.get("reviews")), _mapping(snap.get("branch"))
+    ci_tone = {"pass": "ok", "none": "ok", "fail": "bad", "running": "info", "pending": "info"}.get(ci, "warn")
+    review_tone = "ok" if reviews.get("clear_confirmed") is True else "bad" if reviews.get("approved") is False \
+        else "warn"
+    branch_tone = "bad" if branch.get("conflicts") is True else "warn" if branch.get("behind") is True \
+        else "ok" if branch.get("mergeable") is True else "muted"
+    return [{"key": "ci", "label": "CI", "state": ci_tone}, {"key": "reviews", "label": "Reviews", "state": review_tone},
+            {"key": "branch", "label": "Branch", "state": branch_tone}]
+
+
+def merge_gate_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], method: Optional[str]
+                    ) -> Optional[dict[str, Any]]:
+    if gate is None:
+        return None
+    snap = gate["snapshot"]
+    return {"state": _gate_stage(unit, gate), "method": method, "head_sha": gate["head_sha"],
+            "cells": _gate_cells(snap, gate["ci"]), "snapshot_ms": _ms(snap.get("checked_at")),
+            "stale": gate["stale"] is True}
+
+
+def checks_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]] = None, roots: Sequence[str] = ()
+                ) -> list[dict[str, Any]]:
+    """``harness`` rows (path-free hook names and statuses) of the one repo-scoped, retry-filtered Mechanical
+    Verification receipt the unit's stage was decided from (`unit_checks` ``receipt``), then ``ci`` rows of the
+    forge checks in the unit's Merge Gate snapshot when it is pinned to the unit's current head (never a stale one)."""
+    hooks = _mapping(_mapping(unit["checks"]).get("receipt")).get("hooks") or ()
+    ci = _mapping(_mapping(gate["snapshot"]).get("ci")).get("checks") or () if gate and not gate["stale"] else ()
+    rows = []
+    for group, items in (("harness", hooks), ("ci", ci)):
+        for item in map(_mapping, items if isinstance(items, (list, tuple)) else ()):
+            name = served_text(item.get("name"), 120, roots)
+            if name:
+                rows.append({"group": group, "name": name, "url": None, "repro_command": None,
+                             "state": _CHECK_STAGE.get(str(item.get("status")), "pending")})
+    return rows
+
+
+def card_view(card: Card, timers: Mapping[str, tuple[Optional[int], Optional[int]]],
+              roots: Sequence[str] = ()) -> dict[str, Any]:
+    cid = _card_id(card.get("id")) or "unknown"
+    active, anchor = timers.get(cid, (None, None))
+    return {
+        "id": cid, "phase": served_text(norm_phase(card), 40, roots),
+        "title": served_text(strip_tags(card.get("title")), roots=roots) or cid,
+        "status": served_text(card.get("status"), 40, roots) or "unknown",
+        "verdict": served_text(card.get("verdict"), 40, roots), **vendor_of(card, roots), "active_seconds": active,
+        "anchor_epoch_ms": anchor, "panel_id": _card_id(card.get("panel_id")),
+    }
+
+
+def round_verdicts(rnd: Sequence[Card], unit_cards: Sequence[Card], roots: Sequence[str] = ()) -> dict[str, str]:
+    """``{verify phase: verdict}`` of one round, folded fail-closed per phase (`_VERDICT_SEVERITY`; the newest wins
+    a tie): a passing lane never hides a rejecting or inconclusive lane of the same phase. Superseded verdicts
+    (`is_superseded_verdict`) are left out."""
+    out: dict[str, tuple[int, str]] = {}
+    for card in sorted(rnd, key=chrono_key):
+        verdict = served_text(card.get("verdict"), 40, roots)
+        phase = str(norm_phase(card))
+        if phase == "build" or not verdict or is_superseded_verdict(card, unit_cards):
+            continue
+        severity = _VERDICT_SEVERITY[verdict_tone(verdict)]
+        if severity >= out.get(phase, (-1, ""))[0]:
+            out[phase] = (severity, verdict)
+    return {phase: verdict for phase, (_, verdict) in out.items()}
+
+
+def rounds_view(cards: Sequence[Card], timers: Mapping[str, tuple[Optional[int], Optional[int]]],
+                roots: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Every round oldest first with its cards, fail-closed verdict per verify phase and integer wall duration; each
+    round's verdicts fold only its own cards (a same-round rerun supersedes, a later round never erases them)."""
+    out = []
+    for index, rnd in enumerate(unit_rounds(cards), start=1):
+        started = min((m for c in rnd if (m := _ms(c.get("created_at")))), default=None)
+        ends = [_ms(c.get("completed_at")) if c.get("status") == "done" else None for c in rnd]
+        ended = max(e for e in ends if e is not None) if ends and all(ends) else None
+        out.append({"index": index, "started_ms": started, "ended_ms": ended,
+                    "duration_seconds": (ended - started) // 1000 if started and ended and ended >= started else None,
+                    "verdicts": round_verdicts(rnd, rnd, roots), "cards": [card_view(c, timers, roots) for c in rnd]})
+    return out
+
+
+def _panel_rank(panel: Mapping[str, Any]) -> int:
+    """`PANEL_SEVERITY` of a panel's consensus; an unknown consensus ranks as ``inconclusive`` (fail closed)."""
+    return PANEL_SEVERITY.get(str(panel.get("consensus")), PANEL_SEVERITY["inconclusive"])
+
+
+def panel_view(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]], roots: Sequence[str] = ()
+               ) -> Optional[dict[str, Any]]:
+    """The unit's most severe active panel (reject > inconclusive > pending > pass; the first listed on a tie)."""
+    known = [p for p in unit["panel_ids"] if p in panels and _card_id(p)]
+    pid = max(known, key=lambda p: _panel_rank(panels[p]), default=None)
+    if pid is None:
+        return None
+    panel = panels[pid]
+    lanes = [c for c in unit["cards"] if c.get("panel_id") == pid]
+    return {"id": pid, "consensus": str(panel["consensus"]), "has_disagreement": panel["has_disagreement"] is True,
+            "dissent_lead": served_text(panel.get("dissent_lead"), roots=roots),
+            "lanes": [{"card_id": _card_id(c.get("id")) or "unknown", "phase": served_text(norm_phase(c), 40, roots),
+                       "status": served_text(c.get("status"), 40, roots) or "unknown",
+                       "verdict": served_text(c.get("verdict"), 40, roots), **vendor_of(c, roots)} for c in lanes]}
+
+
+def change_view(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dict[str, Any]]:
+    """``{forge, change_id, url, head_sha}`` of a PR unit (forge / URL from the registry) or a local unit's branch."""
+    if unit["kind"] == "pr" and unit["number"] is not None:
+        hit = facts.changes.get((str(unit["repo"]).lower(), unit["number"])) or {}
+        return {"forge": hit.get("forge"), "change_id": unit["number"], "url": hit.get("url"),
+                "head_sha": unit_head(unit["cards"])}
+    if unit["kind"] != "local":
+        return None
+    heads = [t[2] for c in sorted(unit["cards"], key=chrono_key) if (t := publish_target(c))]
+    branch = served_text(str(unit["key"])[len("local:"):], 200, facts.host_roots)
+    return {"forge": "local", "change_id": branch, "url": None, "head_sha": heads[-1] if heads else None} \
+        if branch else None
+
+
+# --- actions --------------------------------------------------------------------------------------------------
+
+
+def land_block_reason(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], merge_policy: str
+                      ) -> Optional[str]:
+    """Why the unit cannot be landed from here, else ``None`` (verified or its failing round countersigned by the
+    owner, Merge Gate green at head, policy ``ask``)."""
+    if unit["state"] not in ("done", "countersigned"):
+        return f"The unit is not ready to land ({unit['badge']})."
+    if gate is None:
+        return "No Merge Gate snapshot at the unit's head yet."
+    if gate["stale"]:
+        return "The Merge Gate snapshot is not pinned to the unit's current head."
+    if not gate_green(gate):
+        return "The Merge Gate is not green."
+    if merge_policy != "ask":
+        return "merge_policy is auto: Factonio lands this change itself."
+    return None
+
+
+def unit_policy(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Policy:
+    """The `Policy` of the unit's own repository (`WorkstreamFacts.repo_policies`); the workstream repository's only
+    when the unit names none or that same repository; an unresolved other repository lands nothing (no method)."""
+    repo = unit.get("repo")
+    want = repo.strip().lower() if isinstance(repo, str) else ""
+    if want in facts.repo_policies:
+        return facts.repo_policies[want]
+    home = facts.meta.get("repo")
+    if not want or (isinstance(home, str) and want == home.strip().lower()):
+        return facts.merge_policy, facts.merge_method, facts.registered_repo
+    return "ask", None, None
+
+
+def _land(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: WorkstreamFacts) -> list[dict[str, Any]]:
+    head = unit_head(unit["cards"])
+    merge_policy, method, slug = unit_policy(unit, facts)
+    if unit["kind"] != "pr" or unit["number"] is None or not head or method is None:
+        return []
+    return [actions.land_change_action(
+        repo=slug or str(unit["repo"]), change_id=unit["number"], expected_head_sha=head, method=method,
+        workstream=facts.workstream, disabled_reason=land_block_reason(unit, gate, merge_policy))]
+
+
+def _publish(unit: Mapping[str, Any], cards: Sequence[Card], facts: WorkstreamFacts, panels: Any
+             ) -> list[dict[str, Any]]:
+    if unit["state"] != "human":
+        return []
+    for card in sorted(unit["cards"], key=chrono_key, reverse=True):
+        target = publish_target(card)
+        if target and can_publish(card, cards, panels) and not local_target_landed(card, unit.get("merged_prs", ())):
+            return [actions.publish_change_action(
+                repo=target[0], branch=target[1], expected_head_sha=target[2],
+                title=served_text(unit["title"], 256, facts.host_roots) or target[1], workstream=facts.workstream,
+                card_id=_card_id(card.get("id")))]
+    return []
+
+
+def retry_round(cards: Sequence[Card]) -> Optional[int]:
+    """The 1-based round index of a unit's automatic Build retry that is queued or running, else ``None``."""
+    rounds = unit_rounds(cards)
+    last = rounds[-1][0] if len(rounds) > 1 else None
+    return len(rounds) if last is not None and norm_phase(last) == "build" and last.get("status") in \
+        _PENDING_STATUSES else None
+
+
+def retry_reason(round_index: int, max_retries: Any) -> str:
+    total = f" of {1 + max_retries}" if type(max_retries) is int and max_retries >= 0 else ""
+    return f"Retry {round_index}{total} is running"
+
+
+def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
+    """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge);
+    while a Build retry is queued or running it pins the previous rounds and is disabled."""
+    if unit["countersigned"]:
+        return []
+    retry = retry_round(unit["cards"])
+    rounds = unit_rounds(unit["cards"])[:-1] if retry is not None else [unit["cards"]]
+    target = countersign_target(unit["key"], [c for rnd in rounds for c in rnd], panels)
+    if target is None:
+        return []
+    reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
+    return [actions.countersign_action(
+        repo=str(target["repo"]), change_id=target["change_id"], expected_head_sha=target["head_sha"],
+        verify_card_ids=target["verify_card_ids"], panel_id=target["panel_id"], workstream=facts.workstream,
+        disabled_reason=reason)]
+
+
+def _revoke(unit: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Revoke of the unit's countersign, pinned to the Change it covers (`unit_change`: a PR number or a branch)."""
+    cid = _card_id(unit["countersign_id"])
+    change = unit_change(str(unit["key"]), unit["cards"]) if unit["countersigned"] else None
+    if cid is None or change is None:
+        return []
+    return [actions.revoke_countersign_action(repo=str(change[0]), change_id=change[1], countersign_id=cid)]
+
+
+def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: WorkstreamFacts,
+                 panels: Any) -> list[dict[str, Any]]:
+    """The unit's `ActionV2` list: land, publish, countersign (disabled while a Build retry runs) and revoke."""
+    if unit["merged"]:
+        return []
+    return [*_land(unit, gate, facts), *_publish(unit, facts.cards, facts, panels), *_countersign(unit, facts, panels),
+            *_revoke(unit)]
+
+
+def design_actions(facts: WorkstreamFacts, trail_rows: Any) -> list[dict[str, Any]]:
+    """Approve / request revision of every design card awaiting the owner (`design_awaiting`)."""
+    out: list[dict[str, Any]] = []
+    for card in sorted(facts.cards, key=chrono_key):
+        if design_awaiting(card, facts.cards, trail_rows):
+            cid = _card_id(card.get("id"))
+            out += [actions.approve_design_action(workstream=facts.workstream, card_id=cid),
+                    actions.request_design_revision_action(workstream=facts.workstream, card_id=cid)]
+    return out
+
+
+# --- workstream status ----------------------------------------------------------------------------------------
+
+
+def unit_timers(cards: Sequence[Card], timers: Mapping[str, tuple[Optional[int], Optional[int]]]
+                ) -> dict[str, Any]:
+    """Integer ``active_seconds`` (closed runs) and ``wall_seconds`` (``0`` before any run / completion), every open
+    run start of the unit's running cards as ``live_anchors_ms`` (ascending; parallel lanes each count) and
+    ``anchor_epoch_ms`` (the earliest, else ``None``): live active time = ``active_seconds + sum(now - a)``, exactly
+    the sum of the unit's card timers."""
+    stamped = [{**c, "active_duration_seconds": timers.get(str(c.get("id")), (None, None))[0]} for c in cards]
+    wall, active = completion_durations(stamped, [])
+    anchors = sorted(a for c in cards if (a := timers.get(str(c.get("id")), (None, None))[1]) is not None)
+    return {"active_seconds": active or 0, "wall_seconds": wall or 0, "anchor_epoch_ms": anchors[0] if anchors else None,
+            "live_anchors_ms": anchors}
+
+
+def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], trail_rows: Any
+                     ) -> dict[str, int]:
+    """Per inbox kind, this workstream's items that need the owner: replies to needs-input cards outside landed
+    units, designs awaiting approval, publishable and land-ready units, and settled failing rounds the owner can
+    countersign now (an enabled ``countersign``: none while a Build retry runs or a lane is still open)."""
+    settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
+    actions_by_kind = [a for u in units for a in u["actions"] if a["enabled"]]
+    return {
+        "reply_blocked": sum(1 for c in cards if needs_input(c) and id(c) not in settled),
+        "approve_design": sum(1 for c in cards if design_awaiting(c, cards, trail_rows)),
+        "publish_change": sum(1 for u in units if u["state"] == "human"),
+        "land_change": sum(1 for a in actions_by_kind if a["kind"] == "land_change"),
+        "review_rejection": sum(1 for a in actions_by_kind if a["kind"] == "countersign"),
+    }
+
+
+def workstream_status(summary: Mapping[str, Any], units: Sequence[Mapping[str, Any]], needs: Mapping[str, int]) -> str:
+    """5-state status, highest first: ``needs_you`` (reply, publish, land-ready, design awaiting) > ``attention``
+    (unresolved reject / block / inconclusive or a held unit) > ``in_progress`` (a running card or live check) >
+    ``waiting`` (CI wait, queued, planned units not spawned, defined-only) > ``done``."""
+    if any(needs[k] for k in ("reply_blocked", "approve_design", "publish_change", "land_change")):
+        return "needs_you"
+    if summary["state"] == "attention":
+        return "attention"
+    if summary["running_count"] or summary["has_live_checks"] or any(u["state"] == "running" for u in units):
+        return "in_progress"
+    planned = summary.get("planned_units")
+    unplanned = type(planned) is int and planned > len(units)
+    if summary["closed"] or (units and summary["state"] == "completed" and not unplanned):
+        return "done"
+    return "waiting"
+
+
+def _arena_view(arena: Mapping[str, Any], roots: Sequence[str] = ()) -> Optional[dict[str, Any]]:
+    aid = _card_id(arena.get("arena_id"))
+    if aid is None:
+        return None
+    candidates = arena.get("candidates")
+    return {"arena_id": aid, "title": served_text(arena.get("title"), roots=roots),
+            "status": served_text(arena.get("status"), 40, roots) or "unknown",
+            "target": served_text(arena.get("target"), 40, roots) or "define",
+            "created_ms": _ms(arena.get("created_at")), "candidate_count": len(candidates)
+            if isinstance(candidates, list) else 0}
+
+
+def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> dict[str, Any]:
+    gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
+    flow, roots = stage_flow(unit, gate), facts.host_roots
+    key = served_text(unit["key"], roots=roots)
+    return {
+        "key": key or "unit", "title": served_text(unit["title"], TITLE_MAX_CHARS, roots) or key or "Unit",
+        "state": unit["state"], "spine": [s["status"] for s in flow], "badge": unit["badge"], "tone": unit["tone"],
+        "change": change_view(unit, facts), "stage_flow": flow, "checks": checks_view(unit, gate, roots),
+        "merge_gate": merge_gate_view(unit, gate, unit_policy(unit, facts)[1]),
+        "rounds": rounds_view(unit["cards"], facts.timers, roots), "panel": panel_view(unit, panels, roots),
+        "countersign": {"id": _card_id(unit["countersign_id"]) or "unknown", "panel_id": unit["covered_panel_id"]}
+        if unit["countersigned"] else None,
+        "actions": unit["actions"], **unit_timers(unit["cards"], facts.timers),
+    }
+
+
+def project_workstream(facts: WorkstreamFacts) -> dict[str, Any]:
+    """The full `GET /v2/workstreams/{workstream}` payload of one workstream (pure)."""
+    rows = facts.meta.get("governing_trail")
+    summary, units, panels = workstream_projection(facts.workstream, facts.cards, facts.meta, rows,
+                                                   arenas=facts.arenas)
+    unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
+        u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels)} for u in units]
+    needs = needs_you_counts(unit_rows, facts.cards, rows)
+    status = workstream_status(summary, unit_rows, needs)
+    planned = summary.get("planned_units")
+    return {
+        "workstream": facts.workstream,
+        "title": workstream_title(facts.workstream, facts.meta.get("display_name"), facts.start_why, facts.cards,
+                                  facts.host_roots),
+        "repo": served_text(summary["repo"], roots=facts.host_roots),
+        "mode": served_text(summary["mode"], 40, facts.host_roots), "status": status,
+        "status_label": STATUS_LABELS[status], "tone": STATUS_TONES[status], "framing": summary["framing"],
+        "units": [_unit_detail(u, facts, panels) for u in unit_rows],
+        "planned_units": planned if type(planned) is int and planned >= 0 else None,
+        "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
+        "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
+        "latest_activity_ms": _ms(summary["latest_activity_at"]), "created_ms": _ms(summary["created_at"]),
+        "version": facts.version,
+        "arenas": [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None],
+        "actions": design_actions(facts, rows),
+    }
+
+
+SUMMARY_KEYS: tuple[str, ...] = (
+    "workstream", "title", "repo", "mode", "status", "status_label", "tone", "framing", "planned_units", "done_units",
+    "running_count", "needs_you_count", "latest_activity_ms", "created_ms", "version",
+)
+
+
+def summary_of(detail: Mapping[str, Any]) -> dict[str, Any]:
+    """The list summary: the detail's summary fields with units cut to ``{key, title, state, spine}``."""
+    return {**{k: detail[k] for k in SUMMARY_KEYS},
+            "units": [{k: u[k] for k in ("key", "title", "state", "spine")} for u in detail["units"]]}
+
+
+# --- list query & keyset paging (pure) ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ListQuery:
+    scope: str = "global"
+    session_id: Optional[str] = None
+    limit: int = LIMIT_DEFAULT
+    before: Optional[tuple[int, str]] = None
+    status: Optional[str] = None
+    repo: Optional[str] = None  # registered repository full name (``owner/name``), lowercase
+
+
+def _clean_param(value: str, name: str) -> str:
+    if not value.strip() or len(value) > 200 or any(ord(ch) < 32 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{name} must be a non-blank string of at most 200 characters without control characters.")
+    return value
+
+
+def encode_page_cursor(created_ms: Optional[int], workstream: str) -> str:
+    raw = json.dumps({"c": created_ms or 0, "v": 1, "w": workstream}, sort_keys=True, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_page_cursor(text: str) -> tuple[int, str]:
+    """Strict inverse of `encode_page_cursor`: ``(created_ms, workstream)``; anything else raises ``ValueError``."""
+    if not 0 < len(text) <= _CURSOR_MAX_CHARS or not re.fullmatch(r"[A-Za-z0-9_-]+", text):
+        raise ValueError("before must be a cursor returned by GET /v2/workstreams.")
+    try:
+        body = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)).decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, ValueError):
+        raise ValueError("before must be a cursor returned by GET /v2/workstreams.") from None
+    if not isinstance(body, dict) or sorted(body) != ["c", "v", "w"] or body["v"] != 1 or type(body["c"]) is not int \
+            or body["c"] < 0 or not isinstance(body["w"], str) or encode_page_cursor(body["c"], body["w"]) != text:
+        raise ValueError("before must be a cursor returned by GET /v2/workstreams.")
+    return body["c"], validate_workstream_slug(body["w"], "before")
+
+
+def parse_list_query(params: Mapping[str, str], registry: Mapping[str, Any]) -> ListQuery:
+    """`GET /v2/workstreams` query (already restricted to `LIST_PARAMS`); ``ValueError`` names the bad parameter."""
+    scope = params.get("scope", "global")
+    if scope not in SCOPES:
+        raise ValueError("scope must be global or session.")
+    session = _clean_param(params["session_id"], "session_id") if "session_id" in params else None
+    if (scope == "session") != (session is not None):
+        raise ValueError("session_id is required with scope=session and not allowed with scope=global.")
+    limit = params.get("limit", str(LIMIT_DEFAULT))
+    if not _LIMIT_RE.fullmatch(limit) or int(limit) > LIMIT_MAX:
+        raise ValueError(f"limit must be an integer 1..{LIMIT_MAX}.")
+    status = params.get("status")
+    if status is not None and status not in STATUSES:
+        raise ValueError(f"status must be one of {', '.join(STATUSES)}.")
+    return ListQuery(scope, session, int(limit), decode_page_cursor(params["before"]) if "before" in params else None,
+                     status, _registered_full_name(params["repo"], registry) if "repo" in params else None)
+
+
+def _registered_full_name(slug: str, registry: Mapping[str, Any]) -> str:
+    entry = registry.get(slug)
+    full = entry.get("repo") if isinstance(entry, Mapping) else None
+    if not isinstance(full, str) or not full.strip():
+        raise ValueError("repo must be a registered repository slug.")
+    return full.strip().lower()
+
+
+def _order_key(summary: Mapping[str, Any]) -> tuple[int, str]:
+    return -(summary["created_ms"] or 0), str(summary["workstream"])
+
+
+def page_summaries(summaries_: Sequence[Mapping[str, Any]], query: ListQuery) -> dict[str, Any]:
+    """Newest first by creation time (slug ASC on ties) keyset page after ``query.before``; ``total_count`` and the
+    per 5-state status ``counts`` both cover the fully filtered (scope, repo and status) set, so they always agree."""
+    matched = sorted((s for s in summaries_ if (query.repo is None or str(s["repo"] or "").lower() == query.repo)
+                      and (query.status is None or s["status"] == query.status)), key=_order_key)
+    counts = {status: sum(1 for s in matched if s["status"] == status) for status in STATUSES}
+    after = [s for s in matched if query.before is None or _order_key(s) > (-query.before[0], query.before[1])]
+    page = after[:query.limit]
+    more = len(after) > len(page)
+    cursor = encode_page_cursor(page[-1]["created_ms"], page[-1]["workstream"]) if more else None
+    return {"scope": query.scope, "workstreams": list(page), "next_cursor": cursor, "has_more": more,
+            "total_count": len(matched), "counts": counts}
+
+
+# --- thin `mode=ro` shell -------------------------------------------------------------------------------------
+
+
+def _stat_token(path: Path) -> str:
+    """``os.stat`` token of a SQLite file and its WAL; an empty WAL (a reader just opened it) reads as absent."""
+    parts = []
+    for p in (path, Path(f"{path}-wal")):
+        try:
+            st = os.stat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            st = None
+        parts.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}" if st is not None and st.st_size else "0")
+    return "|".join(parts)
+
+
+def _slugs(names: Sequence[str]) -> list[str]:
+    out = []
+    for name in names:
+        try:
+            out.append(validate_workstream_slug(name))
+        except ValueError:
+            continue
+    return out
+
+
+def _runs(conn: sqlite3.Connection, names: Sequence[str]) -> dict[str, list[tuple[Any, Any]]]:
+    rows = chunked_in_query(conn, "SELECT r.task_id, r.started_at, r.ended_at FROM task_runs r JOIN tasks t ON "
+                            f"t.id = r.task_id WHERE t.{KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) ORDER BY r.id",
+                            list(names))
+    out: dict[str, list[tuple[Any, Any]]] = {}
+    for row in rows:
+        out.setdefault(str(row[0]), []).append((row[1], row[2]))
+    return out
+
+
+def _start_whys(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> dict[str, str]:
+    if conn is None or not names or conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = "
+                                                 "'decisions'").fetchone() is None:
+        return {}
+    col = trail.workstream_column(conn, "decisions")
+    rows = chunked_in_query(conn, f"SELECT {col}, why FROM decisions WHERE decision = 'start_workstream' AND {col} "
+                            "IN ({placeholders}) ORDER BY ts DESC, rowid DESC", list(names))
+    return {str(r[0]): r[1] for r in rows if isinstance(r[1], str)}  # newest first, so the earliest row wins
+
+
+def _registry_entry(registry: Mapping[str, Any], repo: Any) -> Optional[tuple[str, Mapping[str, Any]]]:
+    want = repo.strip().lower() if isinstance(repo, str) else ""
+    for slug, entry in registry.items():
+        if want and isinstance(entry, Mapping) and str(entry.get("repo") or "").strip().lower() == want:
+            return str(slug), entry
+    return None
+
+
+def _changes(cards: Sequence[Card], registry: Mapping[str, Any]) -> dict[tuple[str, int], dict[str, Any]]:
+    out: dict[tuple[str, int], dict[str, Any]] = {}
+    for card in cards:
+        pr = card.get("pr")
+        if not isinstance(pr, Mapping) or not isinstance(pr.get("repo"), str) or type(pr.get("number")) is not int:
+            continue
+        hit = _registry_entry(registry, pr["repo"])
+        entry = dict(hit[1], slug=hit[0]) if hit else None
+        try:
+            forge: Optional[str] = repo_forge_id(entry)
+        except ValueError:
+            forge = None
+        url = change_url(entry, pr["number"]) if entry else None
+        out[(pr["repo"].lower(), pr["number"])] = {"forge": forge, "url": url}
+    return out
+
+
+def _policy(registry: Mapping[str, Any], repo: Any) -> Policy:
+    """``(effective merge_policy, merge_method or None when invalid, registered slug)`` of one repository."""
+    hit = _registry_entry(registry, repo)
+    entry = dict(hit[1], slug=hit[0]) if hit else None
+    try:
+        method: Optional[str] = config.resolve_merge_method(repo=entry) if entry else config.resolve_merge_method()
+    except ValueError:
+        method = None
+    return config.resolve_merge_policy(repo=entry), method, hit[0] if hit else None
+
+
+def _card_repos(cards: Sequence[Card]) -> set[str]:
+    """Every repository a card's ``pr`` / ``local_target`` names (the unit repositories `unit_policy` looks up)."""
+    out = set()
+    for card in cards:
+        for target in (card.get("pr"), card.get("local_target")):
+            repo = target.get("repo") if isinstance(target, Mapping) else None
+            if isinstance(repo, str) and repo.strip():
+                out.add(repo.strip())
+    return out
+
+
+def host_roots(registry: Mapping[str, Any]) -> tuple[str, ...]:
+    """Absolute host prefixes no served text may contain: the active and root `HERMES_HOME` and every registered
+    checkout ``path``, each as given (``~`` expanded) and resolved, without a trailing separator."""
+    raw: list[Any] = [os.environ.get("HERMES_HOME"), str(config.get_root_hermes_home_path())]
+    raw += [entry.get("path") for entry in registry.values() if isinstance(entry, Mapping)]
+    roots: set[str] = set()
+    for value in raw:
+        if isinstance(value, str) and value.strip():
+            path = os.path.expanduser(value.strip())
+            roots.update(r for p in (path, os.path.realpath(path)) if len(r := p.rstrip("/\\")) > 1)
+    return tuple(sorted(roots))
+
+
+def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
+           runs: Mapping[str, list[tuple[Any, Any]]], version: str, roots: tuple[str, ...]) -> Optional[WorkstreamFacts]:
+    cards = [c for c in result.get("cards") or () if isinstance(c, dict) and c.get("workstream") == ws]
+    if not cards:
+        return None
+    meta = (result.get("workstreams") or {}).get(ws) or {}
+    policy, method, slug = _policy(registry, meta.get("repo"))
+    timers = {str(c["id"]): run_timer(runs.get(str(c["id"]), []), c.get("status") == "running") for c in cards}
+    arenas = [a for a in result.get("arenas") or () if isinstance(a, Mapping) and a.get("workstream") == ws]
+    return WorkstreamFacts(ws, cards, meta, arenas, whys.get(ws), timers, policy, method, slug,
+                           _changes(cards, registry), version,
+                           {repo.lower(): _policy(registry, repo) for repo in _card_repos(cards)}, roots)
+
+
+def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
+                   roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
+                   live: Mapping[str, list[dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    """Project ``names`` over the request's open stores (each already inside its read snapshot) and its one live
+    Mechanical Verification progress read ``live``."""
+    result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
+                                  live_checks=live)
+    whys, runs = _start_whys(tconn, names), _runs(kconn, names)
+    out = {}
+    for ws in names:
+        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots)
+        if facts is not None:
+            out[ws] = project_workstream(facts)
+    return out
+
+
+def _registry() -> Mapping[str, Any]:
+    try:
+        return config.list_repos()
+    except (ValueError, OSError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+
+
+def load_workstreams(session_id: Optional[str] = None, only: Optional[str] = None) -> list[dict[str, Any]]:
+    """Detail payloads of every in-scope workstream with a live card (all, or chat ``session_id``'s; just ``only``
+    when given), memoized per workstream. `StoreUnavailableError` (never an empty or partial result) when
+    `kanban.db`, `trail.db` or `repos.json` is unreadable, including any ``sqlite3.Error`` mid-read.
+
+    Every store read (watermark, scope, versions, runs, cards, governing trail) goes through one `kanban.db` and one
+    `trail.db` connection inside one read snapshot each, so a concurrent writer never mixes revisions and a memo
+    entry always holds the state its key versions. The key: the workstream's ``k``/``t`` version, the exact rows
+    anchoring it, both stores' file identities and resolved paths (a same-path recreation reusing low ids misses),
+    the policy / gate / repos / summaries fingerprints, the host roots and the workstream's active live Mechanical
+    Verification progress (read once per request, already filtered for a dead writer or a stale snapshot, and the same
+    read the projection uses), so a live run's start, update, clear or expiry re-keys it at once; never the global
+    maxima, so an unrelated workstream's change keeps this one cached.
+
+    An idle store is read ``immutable=1`` (no sidecar file is left behind); when a writer changed it before the reads
+    finished (`StoreChangedError`) the whole read is discarded and redone, up to `READ_ATTEMPTS` times.
+
+    shortcut: arena manifests are not in the memo key, so they refresh with the workstream's next card / trail
+    change; add them to the watermark if they must be live."""
+    for _ in range(READ_ATTEMPTS - 1):
+        try:
+            return _load_once(session_id, only)
+        except StoreChangedError:
+            continue
+    try:
+        return _load_once(session_id, only)
+    except StoreChangedError as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+
+
+def _load_once(session_id: Optional[str], only: Optional[str]) -> list[dict[str, Any]]:
+    paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
+    try:
+        identities = store_identities()
+        with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), read_trail_snapshot(tconn):
+            mark = watermark_on(kconn, tconn, identities)
+            registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
+            roots = host_roots(registry)
+            fp, lin = mark.fingerprints(), mark.lineage()
+            extra = (fp["c"], fp["g"], fp["r"], _stat_token(summaries.summaries_db_path()), lin["ki"], lin["ti"],
+                     paths, roots)
+            names = _slugs(metrics.scope_workstream_ids(kconn, session_id)) if kconn is not None else []
+            names = [n for n in names if only is None or n == only]
+            maxima = workstream_maxima(kconn, names, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
+            versions = {n: format_version(*maxima[n]) for n in names}
+            live = metrics.read_live_check_progress(names)
+            keys = {n: (("v2_workstream", n), (versions[n], kanban_anchor(kconn, maxima[n][0]),
+                                               trail_anchor(tconn, maxima[n][1] or 0), extra,
+                                               json.dumps(live.get(n, []), sort_keys=True))) for n in names}
+            cached = {n: hit[1] for n in names if (hit := memo.peek(*keys[n]))[0]}
+            misses = [n for n in names if n not in cached]
+            batch = _project_batch(misses, registry, versions, roots, kconn, tconn, live) \
+                if misses and kconn is not None else {}
+    except StoreChangedError:
+        raise
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    for name in batch:
+        cached[name] = memo.get_or_compute(*keys[name], partial(batch.__getitem__, name))
+    return [cached[n] for n in names if n in cached]
