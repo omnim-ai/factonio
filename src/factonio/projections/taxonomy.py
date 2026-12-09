@@ -33,13 +33,13 @@ class DecisionType(NamedTuple):
 
 
 DECISION_TYPES: tuple[DecisionType, ...] = (
-    DecisionType("change_gate", "Change gate check", "gate", "routine", ("pr_gate",)),
+    DecisionType("change_gate", "Merge Gate check", "gate", "routine", ("pr_gate",)),
     DecisionType("land_change", "Change landed", "gate", "key", ("merge_pr",)),
     DecisionType("publish_change", "Change published", "gate", "key", ("publish_pr",)),
     DecisionType("restack_change", "Change restacked", "gate", "routine", ("restack_pr",)),
     DecisionType("close_change", "Change closed", "gate", "key", ("close_pr",)),
     DecisionType("bootstrap_verify", "Bootstrap verify", "verification", "routine"),
-    DecisionType("mechanical_verify", "Automated checks", "verification", "key", ("deterministic_verify",)),
+    DecisionType("mechanical_verify", "Mechanical Verification", "verification", "key", ("deterministic_verify",)),
     DecisionType("verify_panel", "Verification panel", "verification", "key"),
     DecisionType("verify_panel_consensus", "Panel consensus", "verification", "key"),
     DecisionType("evaluate_arena", "Arena evaluated", "verification", "key"),

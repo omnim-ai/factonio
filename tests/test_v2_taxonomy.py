@@ -69,9 +69,14 @@ class TestTaxonomy(unittest.TestCase):
 
     def test_registered_classification_and_normalization(self):
         C = taxonomy.Classification
-        self.assertEqual(taxonomy.classify("change_gate"), C("change_gate", "Change gate check", "gate", "routine"))
-        self.assertEqual(taxonomy.classify("  PR_Gate ", "human"), C("change_gate", "Change gate check", "gate",
+        self.assertEqual(taxonomy.classify("change_gate"), C("change_gate", "Merge Gate check", "gate", "routine"))
+        self.assertEqual(taxonomy.classify("  PR_Gate ", "human"), C("change_gate", "Merge Gate check", "gate",
                                                                     "routine"))
+        # Glossary terms: a "merge gate" search finds change_gate rows by their canonical label (spec.md:121), and the
+        # mechanical_verify label matches the `mechanical_verification` stage.
+        self.assertEqual([t.code for t in taxonomy.DECISION_TYPES if "merge gate" in t.label.lower()], ["change_gate"])
+        self.assertEqual(taxonomy.classify("deterministic_verify"),
+                         C("mechanical_verify", "Mechanical Verification", "verification", "key"))
         self.assertEqual(taxonomy.classify("merge_pr"), C("land_change", "Change landed", "gate", "key"))
         self.assertEqual(taxonomy.classify("escaped_regression"),
                          C("escaped_regression", "Escaped regression", "audit", "attention"))
@@ -103,13 +108,13 @@ class TestTaxonomy(unittest.TestCase):
         self.assertEqual(taxonomy.classify("override_x", "human", {"decision_kind": "correction"}),
                          C("override_x", "Override x", "human", "key"))
         self.assertEqual(taxonomy.classify("change_gate", "bot", {"decision_kind": "correction"}),
-                         C("change_gate", "Change gate check", "human", "routine"))
+                         C("change_gate", "Merge Gate check", "human", "routine"))
         self.assertEqual(taxonomy.classify("note", "human", {"decision_kind": "note"}),
                          C("note", "Note", "human", "routine"))
         for evidence in (None, {}, {"decision_kind": "other"}, ["decision_kind"], {"kind": "override"}):
             with self.subTest(evidence=evidence):
                 self.assertEqual(taxonomy.classify("change_gate", "bot", evidence),  # type: ignore[arg-type]
-                                 C("change_gate", "Change gate check", "gate", "routine"))
+                                 C("change_gate", "Merge Gate check", "gate", "routine"))
         for kind in ([], {}, ["note"], 1, 0.5, True, None):
             for code in ("note", "override_x", "correction"):
                 with self.subTest(kind=kind, code=code):  # non-string kinds read as an unknown kind, never raise
@@ -155,7 +160,7 @@ class TestTaxonomy(unittest.TestCase):
             "land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection", "publish_change",
             "audit_finding"])
         self.assertEqual(pairs("categories"), list(taxonomy.CATEGORIES))
-        self.assertEqual(payload["decision_types"][0], {"code": "change_gate", "label": "Change gate check",
+        self.assertEqual(payload["decision_types"][0], {"code": "change_gate", "label": "Merge Gate check",
                                                         "category": "gate", "importance": "routine",
                                                         "aliases": ["pr_gate"]})
         self.assertEqual(len(payload["decision_types"]), len(taxonomy.DECISION_TYPES))
