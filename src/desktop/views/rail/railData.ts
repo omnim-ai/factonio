@@ -7,7 +7,7 @@ import { useQuery } from '../../api/runtime'
 import type { RailScope } from '../../api/host'
 import { getInbox, getWorkstream, getWorkstreams, parseV2Error, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
 import type { InboxQuery, WorkstreamsQuery } from '../../api/v2'
-import type { InboxItemV2, InboxResponse, TaxonomyResponse, UnitDetailV2, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
+import type { InboxResponse, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
 import { unitStageLabels } from '../workstreams/UnitRow'
 
 /** The rail's `Active` filter: the served statuses that still move or wait on you. */
@@ -56,20 +56,15 @@ export function useRailRead<K extends RailRead>(ctx: PluginContext, kind: K, sco
   return refused ? flat : primary
 }
 
-export const useWorkstreamDetail = (ctx: PluginContext, workstream: string) => useV2Query<WorkstreamDetailResponse>(ctx, {
+/** One workstream's detail, read only while `enabled` (a section with an open unit). */
+export const useWorkstreamDetail = (ctx: PluginContext, workstream: string, enabled: boolean) => useV2Query<WorkstreamDetailResponse>(ctx, {
   queryKey: v2Key('workstream', workstream),
   queryFn: () => getWorkstream(ctx, workstream),
+  enabled,
 })
 
-/** The inbox item of one unit row (same workstream and unit key; `null` = the workstream itself): the one that
- * needs you, else a being-handled one, if the inbox serves either. */
-export function unitItem(items: readonly InboxItemV2[], workstream: string, unitKey: string | null): InboxItemV2 | undefined {
-  const mine = items.filter(i => i.workstream === workstream && i.unit_key === unitKey)
-  return mine.find(i => i.needs_you) ?? mine[0]
-}
-
 /** Served live active seconds: `active_seconds + sum(now - anchor)` over the open runs (parallel lanes each count). */
-export function liveSeconds(unit: Pick<UnitDetailV2, 'active_seconds' | 'live_anchors_ms'>, nowMs: number): number {
+export function liveSeconds(unit: Pick<UnitSummaryV2, 'active_seconds' | 'live_anchors_ms'>, nowMs: number): number {
   let ms = 0
   for (const a of unit.live_anchors_ms) ms += Math.max(0, nowMs - a)
   return unit.active_seconds + Math.floor(ms / 1000)

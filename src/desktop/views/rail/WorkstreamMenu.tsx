@@ -60,9 +60,10 @@ function ArchiveConfirm({ archive, ws, onDone }: { archive: Archive; ws: Workstr
   </div>
 }
 
-type MenuProps = { ctx: PluginContext; ws: WorkstreamRef; inWorkstreams?: boolean }
+type MenuProps = { ctx: PluginContext; ws: WorkstreamRef & { mode?: string | null }; inWorkstreams?: boolean }
 
-/** Per-workstream overflow menu: `Open in page ↗` (unless `inWorkstreams`: already there), Archive (inline confirmation).
+/** Per-workstream overflow menu: `Open in page ↗` and, for an investigation (served `mode`), `Open report ↗` (unless
+ * `inWorkstreams`: already there), Archive (inline confirmation).
  * Keyed by workstream so an open confirmation or error never survives a switch to another workstream. */
 export const WorkstreamMenu = (p: MenuProps) => <Menu key={p.ws.workstream} {...p} />
 
@@ -91,6 +92,10 @@ function Menu({ ctx, ws, inWorkstreams = false }: MenuProps) {
     {menu === 'open' ? <div key="m" className="fc2-rws-menu" role="menu" aria-label={`Actions for ${ws.title}`}>
         {inWorkstreams ? null : <button key="o" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-open" onClick={open}>
             {'Open in page'}
+            <span key="a" className="fc2-nav-arrow" aria-hidden="true">{'\u2197'}</span>
+          </button>}
+        {inWorkstreams || ws.mode !== 'investigate' ? null : <button key="r" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-report" onClick={open}>
+            {'Open report'}
             <span key="a" className="fc2-nav-arrow" aria-hidden="true">{'\u2197'}</span>
           </button>}
         <button key="a" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-archive"

@@ -279,5 +279,6 @@ export function usePersistedSet(ctx: PluginContext, key: string, cap: number) {
       if (typeof storage?.set === 'function') storage.set(key, next)
     } catch { /* storage is best-effort */ }
   }
-  return { has: (id: string) => ids.includes(id), toggle }
+  const add = (id: string) => { if (!ids.includes(id)) toggle(id) }
+  return { has: (id: string) => ids.includes(id), toggle, add }
 }
