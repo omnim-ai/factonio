@@ -93,7 +93,9 @@ class TestSummaryModelSlot(unittest.TestCase):
         with isolated_hermes_home() as home:
             _aux_config(home, summary=False)
             self.assertEqual(resolve_phase_model("summary"),
-                             {"phase": "summary", "provider": None, "model": None, "source": "off"})
+                             {"phase": "summary", "provider": None, "model": None, "source": "off",
+                              "reasoning_effort": None, "reasoning_effort_source": "unset",
+                              "reasoning_effort_warning": None})
             self.assertEqual(resolve_phase_model("watchdog")["model"], "model-default")
             self.assertEqual(resolve_phase_model("watchdog")["source"], "profile:factonio")
             self.assertIsNone(resolve_explicit_summary_model())
@@ -161,7 +163,9 @@ class TestModelsCommand(unittest.TestCase):
             self.assertNotIn("model-default", line)
             data = json.loads(self._run("--json", "models"))
             self.assertEqual(data["models"]["summary"],
-                             {"phase": "summary", "provider": None, "model": None, "source": "off"})
+                             {"phase": "summary", "provider": None, "model": None, "source": "off",
+                              "reasoning_effort": None, "reasoning_effort_source": "unset",
+                              "reasoning_effort_warning": None})
             self.assertFalse(_db(home).exists())
 
     def test_models_phase_selector_accepts_summary(self):

@@ -32,6 +32,23 @@ hermes factonio models
 hermes factonio models --phase build
 ```
 
+### Reasoning effort
+
+Set a thinking effort with `reasoning_effort` on an `auxiliary.factonio_*` slot, on a per-Repository `models.<key>` mapping entry, or on a Verification Panel / Arena member mapping (`repos.<slug>.models.verify_panel`, `auxiliary.factonio_verify_panel`, `settings.verify_panel`, `panel_models`, `candidate_models`, `judge_model`):
+
+```yaml
+auxiliary:
+  factonio_design: {provider: auto, model: "", reasoning_effort: xhigh}   # model from the worker profile
+  factonio_verify_panel:
+    - {provider: nous, model: anthropic/claude-opus-4-6, reasoning_effort: high}
+    - nous/openai/gpt-5                                                    # string members never carry effort
+```
+
+- **Levels:** `none` (thinking off), `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`; strings are normalized with `.strip().lower()`. A missing key, `null`, `""` or whitespace means unset: the Card inherits the worker profile's `agent.reasoning_effort` (or the provider default).
+- **Precedence (independent of the model):** the first layer that sets it wins: `repos.<slug>.models.<key>` mapping entries in model-key order (Verify subphase `verify_code` / `verify_behavior` before `verify`; `build` before `implement`), then `auxiliary.factonio_<phase>` (`factonio_build` before `factonio_implement`). A Repository model override without `reasoning_effort` (including a string entry) keeps the auxiliary effort, and `models.design: {reasoning_effort: low}` overrides only the effort.
+- **Invalid values fail closed:** unknown strings and non-strings (YAML `true`/`false`, numbers, lists, mappings) stop the chain: the Phase resolves `reasoning_effort: null` with `reasoning_effort_source: invalid` and a `reasoning_effort_warning` naming the config path; `hermes factonio models` still exits `0`, marks the line ` [reasoning_effort: invalid]` and prints a `Warning:` line. A panel or Arena member with an invalid effort is excluded as malformed (advisory naming `reasoning_effort`); members never inherit a Phase effort.
+- **Output:** `hermes factonio models --json` adds `reasoning_effort`, `reasoning_effort_source` (`repo:<slug>.models.<key>`, `auxiliary.<slot>`, `unset` or `invalid`) and `reasoning_effort_warning` to each Phase and `reasoning_effort` to each `verify_panel.entries[]`; the human view appends ` [reasoning_effort: <level>]` and renders members as `<label> [<vendor>; reasoning_effort: <level>]`.
+
 ## Worker profile, root config and subprocesses
 
 `hermes factonio init` creates the dedicated headless `factonio` profile (`approvals.mode: off`), links the Factonio plugin into it so workers resolve every `factonio:*` skill, and applies the recommended root Kanban settings (`kanban.dispatch_in_gateway: true`, `kanban.auto_decompose: false`).

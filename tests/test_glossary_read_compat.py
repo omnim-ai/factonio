@@ -257,7 +257,7 @@ class TestRetryLimits(unittest.TestCase):
 
 class TestPhaseModelAndStaleCompat(unittest.TestCase):
     def test_build_alias_and_unknown_phase(self):
-        with mock.patch.object(config, "_read_aux_slot", return_value=("", "")), \
+        with mock.patch.object(config, "_read_aux_slot", return_value=("", "", None)), \
                 mock.patch.object(config, "_profile_default_model", return_value=("p", "m")):
             self.assertEqual(config.resolve_phase_model("build"), config.resolve_phase_model("implement"))
             self.assertEqual(config.resolve_phase_model(" Implement ")["phase"], "build")
@@ -269,20 +269,40 @@ class TestPhaseModelAndStaleCompat(unittest.TestCase):
                     config.resolve_phase_model("verify", subphase=bad_sub)  # type: ignore[arg-type]
 
     def test_aux_slot_order(self):
-        slots = {"factonio_build": ("pb", "mb"), "factonio_implement": ("pi", "mi"), "factonio_verify": ("", "mv")}
-        with mock.patch.object(config, "_read_aux_slot", side_effect=lambda k: slots.get(k, ("", ""))):
+        slots = {"factonio_build": ("pb", "mb", None), "factonio_implement": ("pi", "mi", None),
+                 "factonio_verify": ("", "mv", None)}
+        with mock.patch.object(config, "_read_aux_slot", side_effect=lambda k: slots.get(k, ("", "", None))):
             res = config.resolve_phase_model("implement")
             self.assertEqual((res["provider"], res["model"], res["source"]), ("pb", "mb", "auxiliary.factonio_build"))
             res = config.resolve_phase_model("verify")
             self.assertEqual((res["provider"], res["model"], res["source"]), (None, "mv", "auxiliary.factonio_verify"))
-        legacy = {"factonio_implement": ("pi", "mi")}
-        with mock.patch.object(config, "_read_aux_slot", side_effect=lambda k: legacy.get(k, ("", ""))):
+        legacy = {"factonio_implement": ("pi", "mi", None)}
+        with mock.patch.object(config, "_read_aux_slot", side_effect=lambda k: legacy.get(k, ("", "", None))):
             self.assertEqual(config.resolve_phase_model("build")["source"], "auxiliary.factonio_implement")
+
+    def test_aux_effort_build_before_legacy_implement(self):
+        both = {"factonio_build": ("", "", "High"), "factonio_implement": ("pi", "mi", "low")}
+        with mock.patch.object(config, "_read_aux_slot", side_effect=lambda k: both.get(k, ("", "", None))):
+            res = config.resolve_phase_model("implement")
+            self.assertEqual((res["model"], res["source"], res["reasoning_effort"], res["reasoning_effort_source"]),
+                             ("mi", "auxiliary.factonio_implement", "high", "auxiliary.factonio_build"))
+        legacy = {"factonio_implement": ("", "", "low")}
+        with mock.patch.object(config, "_read_aux_slot", side_effect=lambda k: legacy.get(k, ("", "", None))), \
+                mock.patch.object(config, "_profile_default_model", return_value=("", "m")):
+            res = config.resolve_phase_model("build")
+            self.assertEqual((res["reasoning_effort"], res["reasoning_effort_source"]),
+                             ("low", "auxiliary.factonio_implement"))
+        bad_build = {"factonio_build": ("", "", 7), "factonio_implement": ("", "", "low")}
+        with mock.patch.object(config, "_read_aux_slot", side_effect=lambda k: bad_build.get(k, ("", "", None))), \
+                mock.patch.object(config, "_profile_default_model", return_value=("", "m")):
+            res = config.resolve_phase_model("build")
+            self.assertEqual((res["reasoning_effort"], res["reasoning_effort_source"]), (None, "invalid"))
+            self.assertIn("auxiliary.factonio_build.reasoning_effort", res["reasoning_effort_warning"])
 
     def _repo_model(self, models: dict[str, Any], phase: str, subphase: Optional[str] = None) -> dict[str, Any]:
         repo = {"slug": "acme", "models": models}
         with mock.patch.object(config, "get_repo", return_value=repo), \
-                mock.patch.object(config, "_read_aux_slot", return_value=("", "")), \
+                mock.patch.object(config, "_read_aux_slot", return_value=("", "", None)), \
                 mock.patch.object(config, "_profile_default_model", return_value=("", "")):
             return config.resolve_phase_model(phase, repo_slug="acme", subphase=subphase)
 

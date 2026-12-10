@@ -200,9 +200,31 @@ class TestPanelValidation(unittest.TestCase):
         e = _normalize_panel_entry({"model": "gpt-5", "label": " GPT (v5)\r\n\talt\x00 "}, source="s", index=4)
         assert e is not None
         self.assertEqual(e["label"], "GPT (v5) alt")
-        for bad in (None, 7, {"provider": "openai"}, "", "  "):
+        for bad in (None, 7, {"provider": "openai"}, "", "  ", {"model": "gpt-5", "reasoning_effort": "fast"},
+                    {"model": "gpt-5", "reasoning_effort": False}, {"model": "gpt-5", "reasoning_effort": 3}):
             with self.subTest(bad=bad):
                 self.assertIsNone(_normalize_panel_entry(bad, source="s", index=0))
+        for raw, want in (({"model": "gpt-5", "reasoning_effort": " XHigh ", "label": "G"}, "xhigh"),
+                          ({"model": "gpt-5", "reasoning_effort": "  "}, None), ({"model": "gpt-5"}, None),
+                          ("openai/gpt-5", None), ("gpt-5", None)):
+            with self.subTest(raw=raw):
+                e = _normalize_panel_entry(raw, source="s", index=0)
+                assert e is not None
+                self.assertEqual(e["reasoning_effort"], want)
+                self.assertNotIn("xhigh", e["label"])
+
+    def test_invalid_effort_member_is_excluded_with_advisory(self):
+        from factonio.config.config import validate_verify_panel
+
+        res = validate_verify_panel([{"model": "anthropic/claude-opus-4-6", "reasoning_effort": "hgih"},
+                                     {"model": "openai/gpt-5", "reasoning_effort": "high"}, {"provider": "x"}])
+        self.assertFalse(res["valid"])
+        self.assertEqual([(e["label"], e["reasoning_effort"]) for e in res["entries"]], [("openai/gpt-5", "high")])
+        self.assertEqual(res["advisories"], [
+            "Ignored 1 malformed panel entry.",
+            "Ignored 1 panel entry with an invalid reasoning_effort "
+            "(accepted levels: none, minimal, low, medium, high, xhigh, max, ultra).",
+        ])
 
     def test_router_backed_same_vendor_collapses(self):
         from factonio.config.config import validate_verify_panel
