@@ -17,7 +17,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.adapters.reports import register_builtin_report_parsers
 from factonio.foundation.registries import REPORT_PARSER_REGISTRY
-from factonio.foundation.vocabulary import OTLP_EXPORT_MODES
+from factonio.foundation.vocabulary import OTLP_EXPORT_MODES, contains_holdout_reference
 from factonio.metrics import otlp as o
 
 register_builtin_report_parsers()
@@ -137,10 +137,13 @@ class TestUnixNanos(unittest.TestCase):
 
 class TestEndpoint(unittest.TestCase):
     VALID = ("http://localhost:4318", "https://collector.example.com/otlp", "http://127.0.0.1:1",
-             "http://[::1]:65535/x", "https://h/p%20q", "http://a-b.c/", "https://h:443/a/b;c=d@e")
+             "http://[::1]:65535/x", "https://h/p%20q", "http://a-b.c/", "https://h:443/a/b;c=d@e",
+             "http://[::1]:4318", "https://[2001:db8::1]/v1/traces", "http://[::ffff:1.2.3.4]")
     INVALID = ("ftp://h", "http://", "http://user:pass@h", "http://user@h/x", "http://h?x=1", "http://h/#f",
                "http://h /x", "http://h\n", "http://h/\x00", "http://h:0", "http://h:65536", "http://h:", "HTTP://h",
-               "http://-h", "http://h/%zz", "https://h/\u00e9", " http://h", "//h", "http:/h", "http://h:123456")
+               "http://-h", "http://h/%zz", "https://h/\u00e9", " http://h", "//h", "http:/h", "http://h:123456",
+               "http://[1]:4318", "http://[:::]:4318", "http://[::1::2]", "http://[]", "http://[gggg::1]",
+               "http://[::1%eth0]", "http://[1.2.3.4]", "http://[::1]:0")
 
     def test_valid_endpoints_round_trip(self):
         for value in self.VALID:
@@ -253,6 +256,17 @@ class TestSettings(unittest.TestCase):
         self.assertEqual((both.file_enabled, both.http_enabled, len(both.warnings)), (False, False, 2))
         for mode in (True, 1, ["file"], "File"):
             self.assertEqual(self._resolve(otlp_export=mode).export_source, "invalid")
+
+    def test_malformed_bracketed_hosts_fail_closed(self):
+        for endpoint in ("http://[1]:4318", "http://[:::]:4318", "http://[::1::2]", "http://[gggg::1]"):
+            with self.subTest(endpoint=endpoint):
+                s = self._resolve(otlp_export="http", otlp_endpoint=endpoint)
+                self.assertEqual((s.endpoint, s.traces_url, s.endpoint_source, s.http_enabled, s.warnings),
+                                 (None, None, "invalid", False,
+                                  ("otlp_endpoint is invalid; HTTP trace export is disabled",)))
+        s = self._resolve(otlp_export="http", otlp_endpoint="http://[::1]:4318")
+        self.assertEqual((s.traces_url, s.endpoint_source, s.http_enabled),
+                         ("http://[::1]:4318/v1/traces", "global", True))
 
     def test_http_without_endpoint_warns(self):
         for mode in ("http", "both"):
@@ -519,6 +533,18 @@ class TestExportProjection(unittest.TestCase):
         self.assertEqual(_ws(mode="bug")[0].name, "RUN factonio bug")
         with self.assertRaises(ValueError):
             o.project_workstream(o.WorkstreamFacts(""))
+
+    def test_root_repository_facts_pass_the_information_barrier(self):
+        cases = [("holdout/r", "https://h/holdout/r.git", (None, "r", None)),
+                 ("o/holdout", "https://h/o/holdout", (None, None, None)),
+                 ("o/r", "https://h/o/r.git", ("o/r", "r", "https://h/o/r"))]
+        for repo, url, expected in cases:
+            with self.subTest(repo=repo):
+                spans = _ws(repo=repo, repo_url=url)
+                root = _attrs(spans[0])
+                self.assertEqual(tuple(root.get(k) for k in ("factonio.repo", "vcs.repository.name",
+                                                             "vcs.repository.url.full")), expected)
+                self.assertFalse(contains_holdout_reference(_line(spans)))
 
 
 class TestLiveProjection(unittest.TestCase):

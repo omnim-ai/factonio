@@ -14,6 +14,7 @@ decision_id, index, name)``. Live payloads are self-contained (no ``parentSpanId
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 from dataclasses import dataclass
@@ -63,8 +64,8 @@ _ISO_Z_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _ENDPOINT_RE = re.compile(
-    rf"https?://(?:{_LABEL}(?:\.{_LABEL})*|\[[0-9A-Fa-f:.]+\])(?::([0-9]{{1,5}}))?"
-    r"((?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)*)")
+    rf"https?://(?:{_LABEL}(?:\.{_LABEL})*|\[(?P<ip6>[0-9A-Fa-f:.]+)\])(?::(?P<port>[0-9]{{1,5}}))?"
+    r"(?P<path>(?:/(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})*)*)")
 _ENDPOINT_ERROR = ("otlp_endpoint must be an http:// or https:// URL with a host, an optional port 1-65535 and a path, "
                    "and no credentials, query, fragment, whitespace or control characters")
 _HEADER_KEY_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
@@ -231,9 +232,19 @@ def _duration_ns(value: Any) -> int:
 # --- endpoint, headers, compression ---------------------------------------------------------------------------------
 
 
+def _is_ipv6(text: str) -> bool:
+    try:
+        ipaddress.IPv6Address(text)
+    except ValueError:
+        return False
+    return True
+
+
 def _endpoint_match(value: Any) -> re.Match[str]:
     match = _ENDPOINT_RE.fullmatch(value) if isinstance(value, str) and len(value) <= MAX_ENDPOINT_LEN else None
-    if match is None or not 1 <= int(match.group(1) or 1) <= 65535:
+    if match is None or not 1 <= int(match.group("port") or 1) <= 65535:
+        raise ValueError(_ENDPOINT_ERROR)
+    if match.group("ip6") is not None and not _is_ipv6(match.group("ip6")):
         raise ValueError(_ENDPOINT_ERROR)
     return match
 
@@ -247,8 +258,8 @@ def validate_otlp_endpoint(value: Any) -> str:
 def otlp_traces_url(endpoint: Any) -> str:
     """The OTLP/HTTP traces URL: ``endpoint`` + ``/v1/traces`` unless its path already ends with it (no ``//``)."""
     match = _endpoint_match(endpoint)
-    path = match.group(2).rstrip("/")
-    return endpoint[:match.start(2)] + (path if path.endswith("/v1/traces") else f"{path}/v1/traces")
+    path = match.group("path").rstrip("/")
+    return endpoint[:match.start("path")] + (path if path.endswith("/v1/traces") else f"{path}/v1/traces")
 
 
 def _percent_decode(text: str) -> Optional[str]:
@@ -598,16 +609,17 @@ def _repo_url(value: Any) -> Optional[str]:
         url = validate_otlp_endpoint(value)
     except ValueError:
         return None
-    return _GIT_SUFFIX_RE.sub("", url)
+    url = _GIT_SUFFIX_RE.sub("", url)
+    return None if contains_holdout_reference(url) else url
 
 
 def _root_attrs(facts: WorkstreamFacts, pipeline: str, mode: Optional[str], result: Optional[str]) -> Attrs:
     repo = OWNER_REPO_RE.fullmatch(facts.repo) if isinstance(facts.repo, str) else None
     return _attrs(
         ("cicd.pipeline.name", pipeline), ("cicd.pipeline.run.id", _text(facts.workstream)),
-        ("cicd.pipeline.result", result), ("vcs.repository.name", repo.group(2) if repo else None),
+        ("cicd.pipeline.result", result), ("vcs.repository.name", _text(repo.group(2)) if repo else None),
         ("vcs.repository.url.full", _repo_url(facts.repo_url)), ("factonio.workstream", _text(facts.workstream)),
-        ("factonio.mode", mode), ("factonio.repo", repo.group(0) if repo else None))
+        ("factonio.mode", mode), ("factonio.repo", _text(repo.group(0)) if repo else None))
 
 
 def _unique_cards(cards: Sequence[CardFacts], workstream: str) -> list[CardFacts]:

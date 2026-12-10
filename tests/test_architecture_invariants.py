@@ -849,7 +849,8 @@ class TestPureCore(unittest.TestCase):
         deps = set(SCANS["metrics.otlp"].top) | set(SCANS["metrics.otlp"].lazy)
         self.assertTrue(deps and all(d.startswith("foundation.") for d in deps), deps)
         self.assertLessEqual(_all_imports(_source("metrics.otlp")),
-                             {"__future__", "hashlib", "json", "re", "dataclasses", "datetime", "typing"})
+                             {"__future__", "hashlib", "ipaddress", "json", "re", "dataclasses", "datetime",
+                              "typing"})
 
     def test_io_scanner_sees_lazy_and_dotted_imports(self):
         src = "import os\nfrom urllib import parse\n\ndef f():\n    import subprocess.x\n    from .sqlite3 import y\n"

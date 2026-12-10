@@ -22,6 +22,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.parse
 from pathlib import Path
 from typing import Any, Optional
 
@@ -2450,8 +2451,11 @@ def _otlp_decision(draw: Any, workstream: str) -> Any:
 @st.composite
 def _otlp_workstream(draw: Any) -> Any:
     ws = draw(_OTLP_WS)
-    return otlp.WorkstreamFacts(ws, repo=draw(st.sampled_from(["", "o/r", "bad repo"])), mode=draw(_OTLP_TEXT),
-                                repo_url=draw(st.sampled_from([None, "https://h/o/r.git", "http://u:p@h/x"])),
+    return otlp.WorkstreamFacts(ws, repo=draw(st.sampled_from(["", "o/r", "bad repo", "holdout/r", "o/holdout",
+                                                                "o/hold_out"])),
+                                mode=draw(_OTLP_TEXT),
+                                repo_url=draw(st.sampled_from([None, "https://h/o/r.git", "http://u:p@h/x",
+                                                               "https://h/o/holdout.git", "https://holdout/o/r"])),
                                 cards=tuple(draw(st.lists(_otlp_card(ws), max_size=4))),
                                 decisions=tuple(draw(st.lists(_otlp_decision(ws), max_size=5))))
 
@@ -2499,7 +2503,7 @@ class TestOtlpEncoderProperties(unittest.TestCase):
 
     @BOUNDED
     @given(value=st.one_of(st.text(max_size=40), st.from_regex(
-        r"https?://[a-z@:]{1,8}(:[0-9]{1,6})?(/[a-z0-9%?#/ ]{0,4}){0,3}", fullmatch=True)))
+        r"https?://([a-z@:]{1,8}|\[[0-9a-g:.%]{0,10}\])(:[0-9]{1,6})?(/[a-z0-9%?#/ ]{0,4}){0,3}", fullmatch=True)))
     def test_endpoint_errors_never_echo_and_urls_stay_single_slashed(self, value: str) -> None:
         try:
             endpoint = otlp.validate_otlp_endpoint(value)
@@ -2509,6 +2513,7 @@ class TestOtlpEncoderProperties(unittest.TestCase):
         url = otlp.otlp_traces_url(endpoint)
         self.assertTrue(url.endswith("/v1/traces") and "//v1" not in url and "?" not in url and "#" not in url)
         self.assertNotIn("@", url.split("/")[2])
+        self.assertIsNotNone(urllib.parse.urlsplit(url).hostname)
 
 
 tlc = _load("adapters.formal.tlc")
