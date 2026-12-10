@@ -39,6 +39,7 @@ from ..evals.eval_skills import add_eval_arguments, run_eval_cli
 from ..harness import (
     DEFAULT_HOOK_TIMEOUT,
     DEFAULT_STARTER_NAME,
+    O11Y_STARTER_STACKS,
     STORAGE_ADVISORY_TEXT,
     approve_harness,
     audit_harness,
@@ -51,6 +52,7 @@ from ..harness import (
     prove_red_before_green,
     run_mechanical_checks,
     scaffold_formal_starter,
+    scaffold_o11y_starter,
     show_harness,
     verify_formal_trace,
 )
@@ -518,6 +520,22 @@ def _print_harness_formal_starter(res: dict[str, Any]) -> None:
         print(f"\n--- {item['path']} ---\n{item['content']}", end="")
 
 
+def _print_harness_o11y_starter(res: dict[str, Any]) -> None:
+    if res.get("refused"):
+        print(f"REFUSED: {res['repo']} o11y starter: {res.get('error')} (nothing written)")
+        return
+    verb = "WOULD WRITE" if res.get("dry_run") else "WROTE"
+    print(f"{verb}: {res['repo']} {res['stack']} o11y starter ({len(res['files'])} file)")
+    for item in res["files"]:
+        print(f"  {item['role']}: {item['path']}")
+    print(f"  run demo: {res['run_demo']}")
+    for step in res["next_steps"]:
+        print(f"  next: {step}")
+    print(f"  suggested hook: {json.dumps(res['suggested_hook'])}")
+    for item in res["files"] if res.get("dry_run") else []:
+        print(f"\n--- {item['path']} ---\n{item['content']}", end="")
+
+
 _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "init": _print_harness_init,
     "show": _print_harness_show,
@@ -532,6 +550,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "env": _print_harness_env,
     "setup": _print_harness_setup,
     "formal-starter": _print_harness_formal_starter,
+    "o11y-starter": _print_harness_o11y_starter,
 }
 
 
@@ -2135,12 +2154,12 @@ def _parser_harness(sub: Any) -> Any:
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
         "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
         "the owner-approved cache environment and setup of a Worktree, scaffold a non-clobbering formal starter kit "
-        "(formal-starter), or (owner only) approve the exact "
+        "(formal-starter) or OTLP/JSON span capture (o11y-starter), or (owner only) approve the exact "
         "auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
                                       "verify-trace", "run-mechanical-checks", "approve", "migrate", "env", "setup",
-                                      "formal-starter"],
+                                      "formal-starter", "o11y-starter"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path (env / setup: the registered "
                    "checkout or one of its linked Worktrees).")
@@ -2194,7 +2213,8 @@ def _parser_harness(sub: Any) -> Any:
                    "is never touched) instead of the working tree.")
     p.add_argument("--revoke", action="store_true", help="approve: clear the Repository's active approval.")
     p.add_argument("--stack", default=None,
-                   help="formal-starter (required): python, js_ts, go or rust (the trace emitter's language).")
+                   help="formal-starter / o11y-starter (required): python, js_ts, go or rust (the emitter's or "
+                   "capture's language).")
     p.add_argument("--name", default=None,
                    help="formal-starter: Quint module / file stem (default state_machine; ^[a-z][a-z0-9_]{0,47}$).")
     return p
@@ -2256,6 +2276,31 @@ def _run_harness_formal_starter(args: Any) -> dict[str, Any]:
         raise ValueError(f"harness formal-starter could not write the kit (nothing kept): {exc}") from exc
 
 
+def _o11y_starter_refusal(args: Any) -> Optional[str]:
+    if getattr(args, "force", False):
+        return "harness o11y-starter never overwrites existing files; --force is not supported"
+    if getattr(args, "name", None) is not None:
+        return "harness o11y-starter writes one fixed file; --name is not supported"
+    stack = getattr(args, "stack", None)
+    if stack not in O11Y_STARTER_STACKS:
+        return f"harness o11y-starter requires --stack {'|'.join(O11Y_STARTER_STACKS)}; got {stack!r}"
+    return None
+
+
+def _run_harness_o11y_starter(args: Any) -> dict[str, Any]:
+    """Unsupported or missing arguments are a ``refused`` result (``REFUSED:``, exit 1), never a write."""
+    dry_run = bool(getattr(args, "dry_run", False))
+    stack = getattr(args, "stack", None)
+    refusal = _o11y_starter_refusal(args)
+    if refusal is not None:
+        return {"ok": False, "written": False, "dry_run": dry_run, "refused": True, "repo": args.repo,
+                "stack": stack, "error": refusal}
+    try:
+        return scaffold_o11y_starter(args.repo, stack=args.stack, dry_run=dry_run)
+    except OSError as exc:  # the partial write is already rolled back
+        raise ValueError(f"harness o11y-starter could not write the capture (nothing kept): {exc}") from exc
+
+
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
@@ -2267,6 +2312,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "env": lambda args: harness_env(args.repo),
     "setup": lambda args: harness_setup(args.repo, timeout=getattr(args, "timeout", None)),
     "formal-starter": _run_harness_formal_starter,
+    "o11y-starter": _run_harness_o11y_starter,
 }
 
 

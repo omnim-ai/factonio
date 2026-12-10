@@ -245,8 +245,9 @@ class TestScaffoldFormalStarter(unittest.TestCase):
                     (self.repo / ".factonio").unlink()
                 (self.repo / ".factonio" / "formal").mkdir(parents=True)
 
-                def swap(root: Path, files: list[dict[str, str]], rel: str = rel) -> tuple[list[str], str]:
-                    verdict = real(root, files)
+                def swap(root: Path, files: list[dict[str, str]], starter_dir: str,
+                         rel: str = rel) -> tuple[list[str], str]:
+                    verdict = real(root, files, starter_dir)
                     shutil.rmtree(root / rel)
                     (root / rel).symlink_to(outside, target_is_directory=True)
                     return verdict

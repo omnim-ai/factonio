@@ -360,6 +360,29 @@ class TestActions(unittest.TestCase):
                         capabilities={"formal_verifiers": [_cap("quint", "any")]})
         self.assertEqual(_cat(quint, "formal_spec")["actions"], ["adopt", "scaffold", "waive"])
 
+    def test_o11y_check_scaffold_needs_a_starter_stack_in_an_actionable_status(self) -> None:
+        sdk = {"tracing_sdks": [_cap("opentelemetry-go", "go")]}
+        optional = [_hook("o", "o11y_check", optional=True)]
+        cases: dict[str, tuple[dict[str, Any], list[str]]] = {
+            "gap on a starter stack": ({"stacks": ["go"], "capabilities": sdk}, ["adopt", "scaffold", "waive"]),
+            "gap on one of several stacks": ({"stacks": ["jvm", "rust"], "capabilities": sdk},
+                                             ["adopt", "scaffold", "waive"]),
+            "optional_only on a starter stack": ({"stacks": ["js_ts"], "hooks": optional}, ["adopt", "scaffold", "waive"]),
+            "external signal on a starter stack": ({"stacks": ["python"], "signals": ["o11y_check"]},
+                                                   ["scaffold", "waive"]),
+            "no starter stack": ({"stacks": ["jvm", "ruby"], "capabilities": sdk}, ["adopt", "waive"]),
+            "no stacks": ({"capabilities": sdk}, ["adopt", "waive"]),
+            "gated": ({"stacks": ["go"], "hooks": [_hook("o", "o11y_check")]}, []),
+            "not_applicable": ({"stacks": ["go"]}, []),
+        }
+        for label, (kw, actions) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(_cat(_report(**kw), "o11y_check")["actions"], actions)
+        self.assertEqual(g.category_actions("o11y_check", "gap", optional=[], configured_tool=False, toolkit=[],
+                                            declared=set(), stateful_core={}, stacks=("rust",)), ["scaffold", "waive"])
+        self.assertEqual(g.category_actions("mutation", "gap", optional=[], configured_tool=False, toolkit=[],
+                                            declared=set(), stateful_core={}, stacks=("rust",)), ["waive"])
+
 
 class TestReportShape(unittest.TestCase):
     def test_top_level_keys_and_summary(self) -> None:

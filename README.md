@@ -60,7 +60,7 @@ A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) installed and configured
 - `git`, plus `gh` (GitHub) or `glab` (GitLab), authenticated; a local Repository needs only `git`
 - Optional: the `claude` CLI, only for opt-in `design_provider: claude-design`
-- Linux or macOS; Windows only via WSL2, with Hermes home and Repositories on the Linux filesystem (e.g. under `~/`), not `/mnt/c/`. Native Windows is unsupported: Factonio refuses to load there with an actionable message
+- Linux or macOS; Windows only via WSL2, with Hermes home and Repositories on the Linux filesystem (e.g. under `~/`), not `/mnt/c/`. Native Windows is unsupported
 
 ### 1. Install and enable the plugin
 
@@ -113,7 +113,7 @@ Then ask your Hermes chat session to onboard `owner/repo` and build a feature on
 | Mutation — `mutation` | `mutmut` | `stryker` | `gremlins` | `cargo-mutants` |
 | Fast Setup & CoW Caches ([recipes](docs/configuration.md#fast-setup-recipes)) | uv clone | bun CoW | Go caches | sccache |
 | Formal Trace Starters | `--stack python` | `--stack js_ts` | `--stack go` | `--stack rust` |
-| O11y Tracing — `o11y_check` | `opentelemetry-python` | `opentelemetry-js` | `opentelemetry-go` | `opentelemetry-rust` |
+| O11y Tracing — `o11y_check` | `opentelemetry-python`, `otel_traces`, `--stack python` | `opentelemetry-js`, `otel_traces`, `--stack js_ts` | `opentelemetry-go`, `otel_traces`, `--stack go` | `opentelemetry-rust`, `otel_traces`, `--stack rust` |
 | Feature Flag Signals (`flag_audit`) | `openfeature`, `launchdarkly`, `unleash`, `flagsmith`, `growthbook` | `openfeature`, `launchdarkly`, `unleash`, `flagsmith`, `growthbook` | `openfeature`, `launchdarkly`, `unleash`, `flagsmith`, `growthbook` | `openfeature`, `launchdarkly`, `unleash`, `flagsmith` |
 
 **Adopt-First fallback:** `cpp`, `dotnet`, `elixir`, `generic`, `jvm`, `php`, `ruby` adopt your checks ([Stack Packs](docs/configuration.md#stack-packs)).
@@ -153,7 +153,7 @@ hermes plugins enable factonio
 python3 tools/run_tests.py
 ```
 
-The full suite needs a Hermes Agent checkout and Node 22.15+, and every test runs in an isolated temporary `HERMES_HOME` (`tests._env.isolated_hermes_home()`), never your real `~/.hermes`. Read **[AGENTS.md](AGENTS.md)** for every check (`bun run desktop:*`; Desktop source lives in `src/desktop/`) and `python3 tools/capture_readme_media.py --capture` for README media. See **[GitHub Releases](https://github.com/omnim-ai/factonio/releases)** for release history.
+The full suite needs a Hermes Agent checkout and Node 22.15+, and every test runs in an isolated temporary `HERMES_HOME`, never your real `~/.hermes`. Read **[AGENTS.md](AGENTS.md)** for every check (`bun run desktop:*`; Desktop source lives in `src/desktop/`) and `python3 tools/capture_readme_media.py --capture` for README media. See **[GitHub Releases](https://github.com/omnim-ai/factonio/releases)** for release history.
 
 ## Acknowledgments
 

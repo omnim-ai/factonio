@@ -1948,7 +1948,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
               "audit", "approval", "reports", "work_root", "dep_policy", "dep_snapshot", "storage",
-              "stateful_core", "formal_starter", "gaps", "flags")
+              "stateful_core", "formal_starter", "gaps", "flags", "o11y_starter")
 
 
 PUBLIC = (
@@ -1964,7 +1964,7 @@ PUBLIC = (
     "run_harness_hooks", "run_mechanical_verify_local", "show_harness", "split_sections", "summarize_harness_readonly",
     "summarize_hook_results", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
-    "validate_setup_command", "validate_setup_timeout", "SUPPORTED_HARNESS_SCHEMA_VERSIONS", "SUPPORTED_RUNTIME_RUNNERS", "V3_MANIFEST_KEYS", "V3_ONLY_MANIFEST_KEYS", "migrate_harness", "migrate_manifest", "normalize_setup_steps", "resolve_cache_env", "run_setup_steps", "setup_with_dep_cache", "storage_diagnostics", "validate_runtime", "validate_setup_steps", "validate_watched_files", "watched_file_matches", "canonical_report", "evaluate_report", "report_loosening", "harness_env", "harness_setup", "CACHE_SLOTS", "INUSE_LOCK", "cache_root_path", "effective_stack_metadata", "fchmod_nofollow", "remove_temp_dir", "DEFAULT_STARTER_NAME", "EMITTER_EXT", "FORMAL_STARTER_STACKS", "render_formal_starter", "scaffold_formal_starter",
+    "validate_setup_command", "validate_setup_timeout", "SUPPORTED_HARNESS_SCHEMA_VERSIONS", "SUPPORTED_RUNTIME_RUNNERS", "V3_MANIFEST_KEYS", "V3_ONLY_MANIFEST_KEYS", "migrate_harness", "migrate_manifest", "normalize_setup_steps", "resolve_cache_env", "run_setup_steps", "setup_with_dep_cache", "storage_diagnostics", "validate_runtime", "validate_setup_steps", "validate_watched_files", "watched_file_matches", "canonical_report", "evaluate_report", "report_loosening", "harness_env", "harness_setup", "CACHE_SLOTS", "INUSE_LOCK", "cache_root_path", "effective_stack_metadata", "fchmod_nofollow", "remove_temp_dir", "DEFAULT_STARTER_NAME", "EMITTER_EXT", "FORMAL_STARTER_STACKS", "render_formal_starter", "scaffold_formal_starter", "O11Y_STARTER_STACKS", "scaffold_o11y_starter",
 )
 
 

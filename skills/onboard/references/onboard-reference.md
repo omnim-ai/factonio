@@ -133,7 +133,7 @@ After every fix to an executable field, the owner re-runs `hermes factonio harne
 | Action | `clarify` choice | Then |
 | --- | --- | --- |
 | `adopt` | Wrap the existing Repository tool | add a hook running the Repository's own command verbatim (or promote its optional hook) |
-| `scaffold` | Scaffold the Factonio default starter | add the Stack Pack starter hook, labeled as inferred; `formal_spec`: `hermes factonio harness formal-starter <repo> --stack python|js_ts|go|rust` (never overwrites files) |
+| `scaffold` | Scaffold the Factonio default starter | add the Stack Pack starter hook, labeled as inferred; `formal_spec`: `hermes factonio harness formal-starter <repo> --stack python|js_ts|go|rust`; `o11y_check`: `hermes factonio harness o11y-starter <repo> --stack python|js_ts|go|rust` (both never overwrite files) |
 | `migrate` | Migrate to the recommended Top-4 toolkit | the owner switches tooling in a normal Change first; then adopt it |
 | `waive` | Waive with a rationale | add a `gap_waivers` entry with the owner's own words as `reason` (`tests` cannot be waived) |
 
