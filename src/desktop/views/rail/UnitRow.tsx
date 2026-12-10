@@ -45,6 +45,7 @@ function featuredTally(u: UnitDetailV2, taxonomy: TaxonomyResponse | null): stri
   if (u.featured_stage === 'build') return cards.find(isBuild)?.model_short ?? null
   if (u.featured_stage === 'mechanical_verification') return checkTally('Harness', checksOf(u, 'harness'))
   if (u.featured_stage === 'merge_gate') return checkTally('CI', checksOf(u, 'ci'))
+  if (u.featured_stage !== 'ai_verification') return null
   const phases = byPhase(cards.filter(isVerify)).map(([p, cs]) => `${phaseWord(p, taxonomy?.card_phases)} ${tally(cs, c => c.verdict !== null)}`)
   return phases.length > 0 ? phases.join(' · ') : null
 }
@@ -67,7 +68,7 @@ function Line2(p: LineProps) {
   return <span className="fc2-urow-sub">
     <Spine key="s" states={p.unit.spine} labels={stageLabels(p.taxonomy)} />
     <PhaseLine key="p" {...p} />
-    {p.unit.change === null ? null : <span key="c" className="fc2-mono fc2-urow-pr">{`#${p.unit.change.change_id}`}</span>}
+    {p.unit.change ? <span key="c" className="fc2-mono fc2-urow-pr">{`#${p.unit.change.change_id}`}</span> : null}
   </span>
 }
 

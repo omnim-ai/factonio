@@ -2558,11 +2558,11 @@ function ConfirmAction({ ctx, action }) {
   });
 }
 var isHoldKey = (e) => e.key === " " || e.key === "Enter";
-function HoldAction({ ctx, action }) {
+function HoldAction({ ctx, action, holdOnly }) {
   const r = useActionRun(ctx, action);
   const [timer, setTimer] = useState(null);
   const [sha, setSha] = useState("");
-  const prefix = shaPrefix(action.pins);
+  const prefix = holdOnly ? null : shaPrefix(action.pins);
   useEffect(() => {
     if (timer === null)
       return;
@@ -2672,7 +2672,7 @@ function HoldAction({ ctx, action }) {
     ]
   });
 }
-function ActionControl({ ctx, action }) {
+function ActionControl({ ctx, action, holdOnly = false }) {
   if (!action.enabled)
     return /* @__PURE__ */ jsx12(DisabledAction, {
       action
@@ -2685,7 +2685,8 @@ function ActionControl({ ctx, action }) {
   if (action.confirmation === "hold_or_sha")
     return /* @__PURE__ */ jsx12(HoldAction, {
       ctx,
-      action
+      action,
+      holdOnly
     });
   return /* @__PURE__ */ jsx12(ConfirmAction, {
     ctx,
@@ -7903,6 +7904,8 @@ function Lanes({ cards, taxonomy, phased = false }) {
   });
 }
 function CheckList({ ctx, checks }) {
+  if (checks.length === 0)
+    return null;
   return /* @__PURE__ */ jsx40("ul", {
     className: "fc2-ck-list",
     children: checks.map((c) => /* @__PURE__ */ jsxs33("li", {
@@ -7921,7 +7924,7 @@ function CheckList({ ctx, checks }) {
         /* @__PURE__ */ jsxs33("span", {
           className: "fc2-ck-x",
           children: [
-            c.duration_seconds === null ? null : /* @__PURE__ */ jsx40("span", {
+            c.duration_seconds == null ? null : /* @__PURE__ */ jsx40("span", {
               children: fmtDur(c.duration_seconds)
             }, "d"),
             c.url ? /* @__PURE__ */ jsx40("button", {
@@ -7937,6 +7940,7 @@ function CheckList({ ctx, checks }) {
     }, `${c.group}/${c.name}`))
   });
 }
+var detailChecks = (open, live) => live ? open.slice(LIVE_MAX) : open;
 function OpenChecks({ ctx, checks }) {
   const open = notGreen(checks);
   if (open.length === 0)
@@ -7954,7 +7958,7 @@ function OpenChecks({ ctx, checks }) {
 }
 function buildChips(unit, stage) {
   const r = unit.retry;
-  if (r !== null)
+  if (r)
     return [r.max_rounds === null ? `Retry ${r.round}` : `Retry ${r.round} of ${r.max_rounds}`];
   const n = unit.rounds.length;
   if (n < 2)
@@ -8116,10 +8120,10 @@ function MechDetail({ ctx, unit, live }) {
   const open = notGreen(harness);
   const fast = unit.fast_path ? ". Fast path earned: Code Check runs in fast-path mode" : "";
   return [
-    open.length > 0 && !live ? /* @__PURE__ */ jsx40(CheckList, {
+    /* @__PURE__ */ jsx40(CheckList, {
       ctx,
-      checks: open
-    }, "l") : null,
+      checks: detailChecks(open, live)
+    }, "l"),
     ...open.filter((c) => c.repro_command).map((c) => /* @__PURE__ */ jsx40(CopyCommand, {
       ctx,
       command: c.repro_command ?? "",
@@ -8187,10 +8191,10 @@ function GateDetail({ ctx, unit, live }) {
       role: "status",
       children: "This Merge Gate snapshot is stale; a refresh is under way."
     }, "s") : null,
-    open.length > 0 && !live ? /* @__PURE__ */ jsx40(CheckList, {
+    /* @__PURE__ */ jsx40(CheckList, {
       ctx,
-      checks: open
-    }, "l") : null,
+      checks: detailChecks(open, live)
+    }, "l"),
     ci.length > 0 ? /* @__PURE__ */ jsx40(More, {
       children: `${ci.filter(isPass).length} of ${plural(ci.length, "CI check", "CI checks")} passed.`
     }, "n") : null,
@@ -8356,7 +8360,8 @@ function NeedStrip({ ctx, item, taxonomy }) {
     children: [
       inline.length > 0 ? inline.map((a) => /* @__PURE__ */ jsx40(ActionControl, {
         ctx,
-        action: a
+        action: a,
+        holdOnly: true
       }, actionId(a))) : /* @__PURE__ */ jsx40("p", {
         children: item.sentence
       }, "s"),
@@ -8548,6 +8553,8 @@ function featuredTally(u, taxonomy) {
     return checkTally("Harness", checksOf(u, "harness"));
   if (u.featured_stage === "merge_gate")
     return checkTally("CI", checksOf(u, "ci"));
+  if (u.featured_stage !== "ai_verification")
+    return null;
   const phases = byPhase(cards.filter(isVerify)).map(([p, cs]) => `${phaseWord(p, taxonomy?.card_phases)} ${tally(cs, (c) => c.verdict !== null)}`);
   return phases.length > 0 ? phases.join(" · ") : null;
 }
@@ -8582,10 +8589,10 @@ function Line2(p) {
       /* @__PURE__ */ jsx41(PhaseLine, {
         ...p
       }, "p"),
-      p.unit.change === null ? null : /* @__PURE__ */ jsx41("span", {
+      p.unit.change ? /* @__PURE__ */ jsx41("span", {
         className: "fc2-mono fc2-urow-pr",
         children: `#${p.unit.change.change_id}`
-      }, "c")
+      }, "c") : null
     ]
   });
 }

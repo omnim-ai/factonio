@@ -85,17 +85,21 @@ function Lanes({ cards, taxonomy, phased = false }: { cards: readonly CardV2[]; 
 }
 
 function CheckList({ ctx, checks }: { ctx: PluginContext; checks: readonly CheckV2[] }) {
+  if (checks.length === 0) return null
   return <ul className="fc2-ck-list">
     {checks.map(c => <li key={`${c.group}/${c.name}`} className="fc2-ck" data-state={c.state} data-name={c.name}>
       <StateGlyph key="g" state={c.state} label={`${c.name} ${stageStateWord(c.state)}`} />
       <code key="n" className="fc2-mono">{c.name}</code>
       <span key="x" className="fc2-ck-x">
-        {c.duration_seconds === null ? null : <span key="d">{fmtDur(c.duration_seconds)}</span>}
+        {c.duration_seconds == null ? null : <span key="d">{fmtDur(c.duration_seconds)}</span>}
         {c.url ? <button key="u" type="button" className="fc2-link" data-action="open-run" onClick={() => openExternalUrl(ctx, c.url ?? '')}>{'Open the run'}</button> : null}
       </span>
     </li>)}
   </ul>
 }
+
+/** The not-green checks an open detail lists: all of them, or while the live strip shows the first three, the rest. */
+const detailChecks = (open: readonly CheckV2[], live: boolean) => (live ? open.slice(LIVE_MAX) : open)
 
 /** Up to three checks that are not green, then "and N more in the Inspector"; nothing when all are green. */
 function OpenChecks({ ctx, checks }: { ctx: PluginContext; checks: readonly CheckV2[] }) {
@@ -111,7 +115,7 @@ interface StageProps { ctx: PluginContext; unit: UnitDetailV2; stage: StageV2; t
 
 function buildChips(unit: UnitDetailV2, stage: StageV2): string[] {
   const r = unit.retry
-  if (r !== null) return [r.max_rounds === null ? `Retry ${r.round}` : `Retry ${r.round} of ${r.max_rounds}`]
+  if (r) return [r.max_rounds === null ? `Retry ${r.round}` : `Retry ${r.round} of ${r.max_rounds}`]
   const n = unit.rounds.length
   if (n < 2) return []
   return [stage.status === 'running' || stage.status === 'pending' ? `Round ${n}` : plural(n, 'round', 'rounds')]
@@ -203,7 +207,7 @@ function MechDetail({ ctx, unit, live }: { ctx: PluginContext; unit: UnitDetailV
   const open = notGreen(harness)
   const fast = unit.fast_path ? '. Fast path earned: Code Check runs in fast-path mode' : ''
   return [
-    open.length > 0 && !live ? <CheckList key="l" ctx={ctx} checks={open} /> : null,
+    <CheckList key="l" ctx={ctx} checks={detailChecks(open, live)} />,
     ...open.filter(c => c.repro_command).map(c => <CopyCommand key={`r/${c.name}`} ctx={ctx} command={c.repro_command ?? ''} what="repro command" />),
     <More key="n">{`${harness.filter(isPass).length} of ${plural(harness.length, 'harness command', 'harness commands')} passed${fast}.`}</More>,
   ]
@@ -236,7 +240,7 @@ function GateDetail({ ctx, unit, live }: { ctx: PluginContext; unit: UnitDetailV
   const open = notGreen(ci)
   return [
     g.stale ? <p key="s" className="fc2-note" data-tone="warn" role="status">{'This Merge Gate snapshot is stale; a refresh is under way.'}</p> : null,
-    open.length > 0 && !live ? <CheckList key="l" ctx={ctx} checks={open} /> : null,
+    <CheckList key="l" ctx={ctx} checks={detailChecks(open, live)} />,
     ci.length > 0 ? <More key="n">{`${ci.filter(isPass).length} of ${plural(ci.length, 'CI check', 'CI checks')} passed.`}</More> : null,
     <p key="f" className="fc2-facts">
       <span key="m">{g.method ?? 'No method'}</span>
@@ -293,7 +297,8 @@ function StageRow({ open, controls, detail, rowRef, onToggle, ...p }: RowProps) 
   </li>
 }
 
-/** The unit's inbox item, small: a hold-or-SHA action runs here; an action with a form opens its Inbox row. */
+/** The unit's inbox item, small: a hold-or-SHA action runs here by hold alone (the rail has no text fields); an action
+ * with a form opens its Inbox row. */
 export function NeedStrip({ ctx, item, taxonomy }: { ctx: PluginContext; item: InboxItemV2 | undefined; taxonomy: Tax }) {
   if (item === undefined) return null
   if (!item.needs_you) {
@@ -305,7 +310,7 @@ export function NeedStrip({ ctx, item, taxonomy }: { ctx: PluginContext; item: I
   const enabled = item.actions.filter(a => a.enabled)
   const inline = enabled.filter(a => a.confirmation === 'hold_or_sha')
   return <div className="fc2-u-need" data-needs="true">
-    {inline.length > 0 ? inline.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} />) : <p key="s">{item.sentence}</p>}
+    {inline.length > 0 ? inline.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} holdOnly />) : <p key="s">{item.sentence}</p>}
     {inline.length === enabled.length && inline.length > 0 ? null
       : <NavLink key="l" href={pageHref({ tab: 'inbox', item: item.id })}>{`${kindLabel(taxonomy, item.kind)} in Inbox`}</NavLink>}
   </div>

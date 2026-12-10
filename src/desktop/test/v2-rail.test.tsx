@@ -115,10 +115,10 @@ function withWidth(width: number) {
   }
 }
 
-function mountRail(opts: { focused?: string | null; width?: number; answers?: Answers; storage?: Storage; rest?: (p: string, o?: unknown) => unknown } = {}): Mounted {
+function mountRail(opts: { focused?: string | null; width?: number; answers?: Answers; storage?: Storage; rest?: (p: string, o?: unknown) => unknown; ctx?: Rec } = {}): Mounted {
   if (opts.width !== undefined) withWidth(opts.width)
   serve(opts.answers ?? sessionAnswers())
-  return mountArea('pane', { focused: opts.focused === undefined ? S : opts.focused, storage: opts.storage ?? makeStorage(), ...(opts.rest ? { rest: opts.rest } : {}) })
+  return mountArea('pane', { focused: opts.focused === undefined ? S : opts.focused, storage: opts.storage ?? makeStorage(), ...(opts.rest ? { rest: opts.rest } : {}), ...(opts.ctx ? { ctx: opts.ctx } : {}) })
 }
 
 const sections = (tree: unknown) => findAll(tree, n => n.type === 'section' && typeof n.props['data-ws'] === 'string').map(h => h.node)
@@ -417,6 +417,8 @@ describe('session watch rail', () => {
     const land = need('pr:1')
     expect([land.props['data-needs'], get(land, byAttr('data-confirmation', 'hold_or_sha')).props['data-kind'], normText(get(land, byAttr('data-action', 'hold')))]).toEqual(['true', 'land_change', 'Land #41'])
     expect(find(land, n => n.type === 'a')).toBeNull()
+    // The rail is input-free: a hold-or-SHA action is the hold alone, never the SHA text field (that stays on the page).
+    expect([findAll(tree, n => n.type === 'input' || n.type === 'textarea').length, normText(get(land, hasCls('fc2-help')))]).toEqual([0, 'Squash-merges #41. Press and hold for 1 second.'])
     const form = need('pr:2')
     expect([find(form, byAttr('data-kind', 'countersign')), normText(form)]).toEqual([null, 's Review rejection in Inbox ↗'])
     expect(get(form, n => n.type === 'a').props['href']).toBe('/factonio?tab=inbox&item=rej%3A2')
@@ -434,6 +436,60 @@ describe('session watch rail', () => {
     // The running AI stage shows its lanes grouped by served phase, live.
     const ai = get(get(tree, byAttr('id', 'fc2-ub-alpha-pr-2')), n => n.props['data-stage'] === 'ai_verification' && n.type === 'li')
     expect(findAll(ai, hasCls('fc2-lanes-g')).map(h => normText(h.node))).toEqual([expect.stringMatching(/^Code Check gpt-6 1m \d+s$/), 'Behavior Check opus Pass 30s'])
+  })
+
+  test('an opened Mechanical Verification or Merge Gate detail lists the failing checks past the live strip\'s three, with their run links', async () => {
+    const fails = (group: string) => [1, 2, 3, 4, 5].map(n => check(group, `${group}${n}`, 'fail', { url: `https://ci.example/${group}/${n}`, duration_seconds: n }))
+    const flow = [stage('build', 'Build', 'pass', 0, 1), stage('mechanical_verification', 'Mechanical Verification', 'fail', 1, 2), stage('ai_verification', 'AI Verification', 'pass', 2, 3), stage('merge_gate', 'Merge Gate', 'fail', 3, 4)]
+    const base = DETAIL(Date.now())
+    const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, checks: [...fails('harness'), ...fails('ci')], stage_flow: flow } : u)) }
+    for (const width of [320, 600]) for (const [code, group] of [['mechanical_verification', 'harness'], ['merge_gate', 'ci']] as const) {
+      const opened: string[] = []
+      const m = mountRail({ width, answers: sessionAnswers({ 'workstream/alpha': detail }), ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
+      m.render()
+      toggle(m, 'pr:1')
+      fire(find(m.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code))
+      const tree = m.render()
+      const names = (n: unknown) => findAll(n, hasCls('fc2-ck')).map(h => h.node.props['data-name'])
+      const live = get(get(tree, n => n.type === 'li' && n.props['data-stage'] === code), hasCls('fc2-sp-live'))
+      expect([width, code, names(live), normText(live)]).toEqual([width, code, [1, 2, 3].map(n => `${group}${n}`), expect.stringContaining('and 2 more in the Inspector')])
+      const peek = get(tree, hasCls('fc2-sp-peek'))
+      expect([width, code, names(peek)]).toEqual([width, code, [`${group}4`, `${group}5`]])
+      const fifth = get(peek, n => n.props['data-name'] === `${group}5`)
+      expect(normText(fifth)).toBe(`${group}5 5s Open the run`)
+      fire(find(fifth, byAttr('data-action', 'open-run')))
+      await tick()
+      expect(opened).toEqual([`https://ci.example/${group}/5`])
+    }
+  })
+
+  test('rollout skew: an older backend without the Wave 3 fields renders every row, spine and stage detail without crashing', () => {
+    const drop = (o: Rec, keys: string[]) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)))
+    const SUMMARY = ['badge', 'tone', 'change', 'featured_stage']
+    const legacyList = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => drop({ ...w, units: w.units.map(u => drop(u, SUMMARY)) }, ['needs', 'audit_count'])) }
+    const base = DETAIL(Date.now())
+    const legacyUnit = (u: Rec) => ({
+      ...drop(u, [...SUMMARY, 'fast_path', 'retry']),
+      checks: (u['checks'] as Rec[]).map(c => drop(c, ['duration_seconds'])),
+      merge_gate: u['merge_gate'] === null ? null : { ...(u['merge_gate'] as Rec), cells: ((u['merge_gate'] as Rec)['cells'] as Rec[]).map(c => drop(c, ['value'])) },
+    })
+    const legacyDetail = { ...drop(base, ['framing_cards', 'audit_count']), units: base.units.map(u => legacyUnit(u as Rec)) }
+    const answers = sessionAnswers({ 'meta/taxonomy': drop(TAXONOMY, ['card_phases']), [`workstreams/session/${S}`]: legacyList, 'workstream/alpha': legacyDetail })
+    for (const width of [320, 600]) {
+      const m = mountRail({ width, answers })
+      expect(rows(section(m.render(), 'alpha'))).toEqual(['pr:1', 'pr:2'])
+      toggle(m, 'pr:1')
+      toggle(m, 'pr:2')
+      for (const key of ['pr:1', 'pr:2']) for (const code of ['build', 'mechanical_verification', 'ai_verification', 'merge_gate']) {
+        fire(find(get(m.render(), byAttr('id', `fc2-ub-alpha-${key.replace(':', '-')}`)), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code))
+        const text = normText(m.render())
+        expect([width, key, code, /undefined|NaN|\[object/.test(text)]).toEqual([width, key, code, false])
+      }
+      // Absent additive fields render nothing: no change number, no retry chip, the CI tally still counts served checks.
+      const tree = m.render()
+      expect(normText(get(section(tree, 'alpha'), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === 'pr:1'))).toBe('Land me Ready to land')
+      expect(normText(stageRow(tree, 'merge_gate'))).toBe('Merge Gate CI 1/3 Reviews Branch')
+    }
   })
 
   test('a running Define shows a live framing row (spinner, timer, vendor chip) and counts Arena candidates; an awaiting design links its Inbox item', () => {
