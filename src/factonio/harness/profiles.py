@@ -136,7 +136,8 @@ def _python_dependency_tables(manifests: Mapping[str, Any]) -> list[Any]:
     groups = [*(_dig(pyproject, "project", "optional-dependencies") or {}).values(),
               *(_dig(pyproject, "dependency-groups") or {}).values(),
               *(_dig(g, "dependencies") for g in (poetry_groups.values() if isinstance(poetry_groups, dict) else ()))]
-    return [_dig(pyproject, "project", "dependencies"), _dig(pyproject, "tool", "poetry", "dependencies"), *groups,
+    return [_dig(pyproject, "project", "dependencies"), _dig(pyproject, "tool", "poetry", "dependencies"),
+            _dig(pyproject, "tool", "poetry", "dev-dependencies"), *groups,
             str(manifests.get("requirements") or "").splitlines()]
 
 

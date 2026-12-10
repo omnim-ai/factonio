@@ -192,12 +192,15 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
                                 "sub/requirements-dev.txt": "opentelemetry-api\n"})
         self.assertEqual(nested["capabilities"]["tracing_sdks"], [])
 
-    def test_tracing_sdks_from_any_poetry_group_or_a_lone_root_requirements_file_open_an_o11y_gap(self):
+    def test_tracing_sdks_from_any_poetry_group_legacy_dev_dependencies_or_a_lone_root_requirements_file_open_an_o11y_gap(self):
         from factonio.harness.gaps import gap_report
 
         poetry = ("[tool.poetry]\nname = \"p\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\n\n"
                   "[tool.poetry.group.observability.dependencies]\nopentelemetry-sdk = \"^1.39.1\"\n")
+        legacy_poetry = ("[tool.poetry]\nname = \"p\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\n\n"
+                         "[tool.poetry.dev-dependencies]\nopentelemetry-sdk = \"^1.39.1\"\n")
         for files, manifests in (({"pyproject.toml": poetry}, ["pyproject.toml"]),
+                                 ({"pyproject.toml": legacy_poetry}, ["pyproject.toml"]),
                                  ({"requirements-observability.txt": "opentelemetry-sdk>=1.20\n"},
                                   ["requirements-observability.txt"])):
             with self.subTest(files=sorted(files)):
