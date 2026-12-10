@@ -23,6 +23,7 @@ KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
 KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
 QUERY_PARAMS: tuple[str, ...] = ("scope", "session_id")
 PREVIEW_MAX = 5
+NEEDS_MAX = 3  # `GET /v2/workstreams` ``needs``: a bounded preview; ``needs_you_count`` is the total
 LOOSE_LINK = "/cards"  # shortcut: a workstream-less card has no /v2 detail; link a /v2 card view once one exists
 SENTENCES: dict[str, str] = {
     "reply_blocked": "A worker is blocked and waits for your reply.",
@@ -116,6 +117,14 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
     for unit in detail["units"]:
         out += unit_items(unit, detail, base, roots)
     return out
+
+
+def workstream_needs(view: WorkstreamView, roots: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """The first `NEEDS_MAX` needs-you items of one workstream in `order_items` order as ``{item_id, kind, title,
+    unit_key}``: ``item_id`` is the ``id`` of the very same `GET /v2/inbox` item."""
+    needs = [i for i in order_items(workstream_items(view, roots)) if i["needs_you"]]
+    return [{"item_id": i["id"], "kind": i["kind"], "title": i["title"], "unit_key": i["unit_key"]}
+            for i in needs[:NEEDS_MAX]]
 
 
 def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]], bool],

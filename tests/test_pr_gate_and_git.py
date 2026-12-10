@@ -1615,30 +1615,33 @@ def _timed(name: str, conclusion: Optional[str], status: str, started: Any, comp
 class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
     def test_github_check_details_map_every_state_and_exclude_approval_gates(self):
         contexts = [
-            _timed("unit", "SUCCESS", "COMPLETED", "2026-12-01T10:00:00Z", "2026-12-01T10:01:30Z"),
+            {**_timed("unit", "SUCCESS", "COMPLETED", "2026-12-01T10:00:00Z", "2026-12-01T10:01:30Z"),
+             "detailsUrl": "https://github.com/acme/sample/actions/runs/1/job/2"},
             _timed("neutral", "NEUTRAL", "COMPLETED", None, None),
             _timed("docs", "SKIPPED", "COMPLETED", "2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z"),
             _timed("lint", "FAILURE", "COMPLETED", "2026-12-01T10:02:00Z", "2026-12-01T10:01:00Z"),
             _timed("e2e", None, "IN_PROGRESS", "2026-12-01T10:00:00Z", None),
             _check("deploy", None, "QUEUED"), _check("stale", "STALE"),
             _check("owner", "ACTION_REQUIRED"), _check("Code Review Gate", None, "PENDING"),
-            _status("legacy/ci"), _status("coverage", "PENDING"), _status("expected", "EXPECTED"),
+            {**_status("legacy/ci"), "targetUrl": "https://ci.example.com/b/3"}, _status("coverage", "PENDING"), _status("expected", "EXPECTED"),
             _status("bad", "ERROR"), _status("manual approval", "PENDING"),
         ]
         with isolated_hermes_home():
             gate = _gate(_pr(context_pages=[_page(contexts)], rollup_state="FAILURE"))
         self.assertEqual(gate["check_details"], [
-            {"name": "unit", "status": "pass", "optional": False, "duration_s": 90.0},
-            {"name": "neutral", "status": "pass", "optional": False, "duration_s": None},
-            {"name": "docs", "status": "skipped", "optional": False, "duration_s": 0.0},
-            {"name": "lint", "status": "fail", "optional": False, "duration_s": None},
-            {"name": "e2e", "status": "running", "optional": False, "duration_s": None},
-            {"name": "deploy", "status": "queued", "optional": False, "duration_s": None},
-            {"name": "stale", "status": "queued", "optional": False, "duration_s": None},
-            {"name": "legacy/ci", "status": "pass", "optional": False, "duration_s": None},
-            {"name": "coverage", "status": "running", "optional": False, "duration_s": None},
-            {"name": "expected", "status": "queued", "optional": False, "duration_s": None},
-            {"name": "bad", "status": "fail", "optional": False, "duration_s": None},
+            {"name": "unit", "status": "pass", "optional": False, "duration_s": 90.0,
+             "url": "https://github.com/acme/sample/actions/runs/1/job/2"},
+            {"name": "neutral", "status": "pass", "optional": False, "duration_s": None, "url": None},
+            {"name": "docs", "status": "skipped", "optional": False, "duration_s": 0.0, "url": None},
+            {"name": "lint", "status": "fail", "optional": False, "duration_s": None, "url": None},
+            {"name": "e2e", "status": "running", "optional": False, "duration_s": None, "url": None},
+            {"name": "deploy", "status": "queued", "optional": False, "duration_s": None, "url": None},
+            {"name": "stale", "status": "queued", "optional": False, "duration_s": None, "url": None},
+            {"name": "legacy/ci", "status": "pass", "optional": False, "duration_s": None,
+             "url": "https://ci.example.com/b/3"},
+            {"name": "coverage", "status": "running", "optional": False, "duration_s": None, "url": None},
+            {"name": "expected", "status": "queued", "optional": False, "duration_s": None, "url": None},
+            {"name": "bad", "status": "fail", "optional": False, "duration_s": None, "url": None},
         ])
         # The legacy buckets are unchanged (skipped still counts as passed there).
         self.assertEqual(gate["checks"], {"passed": ["unit", "neutral", "docs", "legacy/ci"],
@@ -1646,7 +1649,8 @@ class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
                                           "pending": ["e2e", "deploy", "stale (stale)", "coverage", "expected"]})
         self.assertEqual(gate["approval_gates"], ["owner", "Code Review Gate", "manual approval"])
         self.assertIs(gate["threads_truncated"], False)
-        self.assertIn("... on CheckRun { name status conclusion startedAt completedAt }", _PR_GATE_QUERY())
+        self.assertIn("... on CheckRun { name status conclusion startedAt completedAt detailsUrl }", _PR_GATE_QUERY())
+        self.assertIn("... on StatusContext { context state targetUrl }", _PR_GATE_QUERY())
 
     def test_every_remote_gate_persists_a_snapshot_with_its_source(self):
         from factonio.repos import inspect_pr_gate
@@ -1701,7 +1705,7 @@ class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
 
         checks = (ChangeCheck("unit", "pass", optional=False, duration_s=3.5), ChangeCheck("flaky", "skipped",
                                                                                          optional=True),
-                  ChangeCheck("e2e", "pending"), ChangeCheck("lint", "fail", url="https://x/-/jobs/1"))
+                  ChangeCheck("e2e", "pending", url="http://x/-/jobs/2"), ChangeCheck("lint", "fail", url="https://x/-/jobs/1"))
         live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha="a" * 40, head_branch="f",
                            base_branch="main", mergeable=None, approved=None, checks=checks)
         with isolated_hermes_home() as home:
@@ -1714,17 +1718,18 @@ class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
                 self.assertIsNone(read_gate_snapshot("grp-app", 3))
                 inspect_forge_gate("grp-app", get_repo("grp-app"), 3, source="land_change", **kw)
             self.assertEqual(gate["check_details"], [
-                {"name": "unit", "status": "pass", "optional": False, "duration_s": 3.5},
-                {"name": "flaky", "status": "skipped", "optional": True, "duration_s": None},
-                {"name": "e2e", "status": "queued", "optional": False, "duration_s": None},
-                {"name": "lint", "status": "fail", "optional": False, "duration_s": None},
+                {"name": "unit", "status": "pass", "optional": False, "duration_s": 3.5, "url": None},
+                {"name": "flaky", "status": "skipped", "optional": True, "duration_s": None, "url": None},
+                {"name": "e2e", "status": "queued", "optional": False, "duration_s": None, "url": "http://x/-/jobs/2"},
+                {"name": "lint", "status": "fail", "optional": False, "duration_s": None, "url": "https://x/-/jobs/1"},
             ])
             snap = read_gate_snapshot("grp-app", 3)
             self.assertEqual((snap["forge_label"], snap["change_ref"], snap["url"], snap["source"]),
                              ("GitLab", "!3", "https://gitlab.com/grp/app/-/merge_requests/3", "land_change"))
             self.assertEqual((snap["reviews"]["approved"], snap["branch"]["mergeable"], snap["ci"]["checks_skipped"]),
                              (None, None, 1))
-            self.assertNotIn("jobs/1", json.dumps(snap))
+            # Only the forge's https run link survives into the stored snapshot; the http one is dropped.
+            self.assertEqual([c["url"] for c in snap["ci"]["checks"]], [None, None, None, "https://x/-/jobs/1"])
 
     def test_forge_gate_forwards_only_the_adapters_previous_passing_ci(self):
         import dataclasses

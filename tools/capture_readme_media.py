@@ -646,7 +646,7 @@ const V2_HEAD = '9c4e1a27d3b5f6a7c8d9e0f1a2b3c4d5e6f7a8b9';
 const pf = (effective, source = 'default', value = null) => ({ value, inherited: effective, effective, source });
 const v2Action = (o) => ({ enabled: true, disabled_reason: null, method: 'POST', pins: {}, inputs: [], confirmation: 'confirm', accepts_idempotency_key: false, ...o });
 const LAND = v2Action({
-  kind: 'land_change', label: 'Land change', consequence_label: `Merges change 352 of omnim-ai/factonio at ${V2_HEAD.slice(0, 7)} (squash).`,
+  kind: 'land_change', label: 'Land #352', consequence_label: `Merges change 352 of omnim-ai/factonio at ${V2_HEAD.slice(0, 7)} (squash).`,
   endpoint: '/land-change', pins: { repo: 'omnim-ai/factonio', change_id: 352, expected_head_sha: V2_HEAD, method: 'squash', workstream: V2_WS }, confirmation: 'hold_or_sha',
 });
 
@@ -675,6 +675,8 @@ export const V2_TAXONOMY = {
   workstream_statuses: [{ code: 'needs_you', label: 'Needs you' }, { code: 'attention', label: 'Attention' }, { code: 'in_progress', label: 'In progress' }, { code: 'waiting', label: 'Waiting' }, { code: 'done', label: 'Done' }],
   inbox_kinds: [{ code: 'land_change', label: 'Land change' }, { code: 'approve_harness', label: 'Approve harness' }, { code: 'review_rejection', label: 'Review rejection' }],
   phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }, { code: 'verify', label: 'Verify' }],
+  card_phases: [['define', 'Define'], ['design', 'Design'], ['build', 'Build'], ['verify-code', 'Code Check'], ['verify-behavior', 'Behavior Check'],
+    ['verify-formal', 'Formal Check']].map(([code, label]) => ({ code, label })),
 };
 export const V2_EVENTS_FIRST = { cursor: 'c1', reset: false, events: [] };
 export const V2_REFRESH = { summaries_kicked: true, gate_refresh_kicked: false };
@@ -707,33 +709,39 @@ export const V2_INBOX = {
 };
 
 // ===== v2 fixtures: workstreams + Unit Inspector (Unit 3) =====
-const V2_UNIT = { key: 'pr:352', title: 'v2 client foundation', state: 'gate_wait', spine: ['pass', 'pass', 'pass', 'running'] };
+const V2_CHANGE = { forge: 'github', change_id: 352, url: null, head_sha: V2_HEAD };
+const V2_UNIT = { key: 'pr:352', title: 'v2 client foundation', state: 'gate_wait', spine: ['pass', 'pass', 'pass', 'running'], badge: 'Ready to land', tone: 'warn',
+  change: V2_CHANGE, featured_stage: 'merge_gate' };
 const V2_SUMMARY = {
   workstream: V2_WS, title: 'UI-v2 Wave 2: thin desktop UI', repo: V2_REPO, mode: 'feature', status: 'needs_you', status_label: 'Needs you', tone: 'warn',
   framing: { define: 'done', design: 'done' }, planned_units: 7, done_units: 1, running_count: 1, needs_you_count: 1, audit_count: 0,
   latest_activity_ms: V2_NOW - 600000, created_ms: V2_NOW - 86400000, version: 'w1',
-  units: [V2_UNIT, { key: 'pr:356', title: 'Rail, Beacon popover and ::your-turn', state: 'running', spine: ['running', 'pending', 'fail', 'pending'] }],
+  needs: [{ item_id: V2_LAND_ID, kind: 'land_change', title: 'PR #352 is ready to land', unit_key: 'pr:352' }],
+  units: [V2_UNIT, { key: 'pr:356', title: 'Rail, Beacon popover and ::your-turn', state: 'running', spine: ['running', 'pending', 'fail', 'pending'],
+    badge: 'Retry 2 of 5', tone: 'info', change: { ...V2_CHANGE, change_id: 356 }, featured_stage: 'build' }],
 };
 const V2_SUMMARY_DONE = {
   ...V2_SUMMARY, workstream: 'omnim-ai-factonio-ws6-stack-matrix', title: 'WS-6: stack support matrix', status: 'done', status_label: 'Done', tone: 'ok',
-  planned_units: 3, done_units: 3, running_count: 0, needs_you_count: 0, created_ms: V2_NOW - 172800000, version: 'w2',
-  units: [{ key: 'pr:350', title: 'README stack support matrix', state: 'merged', spine: ['pass', 'pass', 'pass', 'pass'] }],
+  planned_units: 3, done_units: 3, running_count: 0, needs_you_count: 0, created_ms: V2_NOW - 172800000, version: 'w2', needs: [],
+  units: [{ key: 'pr:350', title: 'README stack support matrix', state: 'merged', spine: ['pass', 'pass', 'pass', 'pass'], badge: 'Merged', tone: 'ok',
+    change: { ...V2_CHANGE, change_id: 350 }, featured_stage: 'merge_gate' }],
 };
 export const V2_WORKSTREAMS = {
   scope: 'global', workstreams: [V2_SUMMARY, V2_SUMMARY_DONE], next_cursor: null, has_more: false, total_count: 2,
   counts: { needs_you: 1, attention: 0, in_progress: 0, waiting: 0, done: 1 },
 };
+const { needs: _v2Needs, ...V2_SUMMARY_FIELDS } = V2_SUMMARY;
 export const V2_WORKSTREAM_DETAIL = {
-  ...V2_SUMMARY, arenas: [], actions: [], units: [{
-    ...V2_UNIT, badge: 'Ready to land', tone: 'warn', change: { forge: 'github', change_id: 352, url: null, head_sha: V2_HEAD },
+  ...V2_SUMMARY_FIELDS, arenas: [], framing_cards: [], actions: [], units: [{
+    ...V2_UNIT, fast_path: false, retry: null,
     stage_flow: [
       { stage: 'build', label: 'Build', status: 'pass', started_ms: V2_NOW - 7200000, ended_ms: V2_NOW - 5400000 },
       { stage: 'mechanical_verification', label: 'Mechanical Verification', status: 'pass', started_ms: V2_NOW - 5400000, ended_ms: V2_NOW - 4800000 },
       { stage: 'ai_verification', label: 'AI Verification', status: 'pass', started_ms: V2_NOW - 4800000, ended_ms: V2_NOW - 3600000 },
       { stage: 'merge_gate', label: 'Merge Gate', status: 'running', started_ms: V2_NOW - 3600000, ended_ms: null },
     ],
-    checks: [{ group: 'desktop', name: 'desktop-test', state: 'pass', url: null, repro_command: 'bun run desktop:test' }],
-    merge_gate: { state: 'running', method: 'squash', head_sha: V2_HEAD, cells: [{ key: 'ci', label: 'CI', state: 'ok' }, { key: 'reviews', label: 'Reviews', state: 'ok' }], snapshot_ms: V2_NOW - 60000, stale: false },
+    checks: [{ group: 'desktop', name: 'desktop-test', state: 'pass', url: null, repro_command: 'bun run desktop:test', duration_seconds: 41.2 }],
+    merge_gate: { state: 'running', method: 'squash', head_sha: V2_HEAD, cells: [{ key: 'ci', label: 'CI', state: 'ok', value: 'Passed' }, { key: 'reviews', label: 'Reviews', state: 'ok', value: 'Approved' }], snapshot_ms: V2_NOW - 60000, stale: false },
     rounds: [{ index: 1, started_ms: V2_NOW - 7200000, ended_ms: V2_NOW - 3600000, duration_seconds: 3600, verdicts: { 'verify-code': 'pass', 'verify-behavior': 'pass' }, cards: [
       { id: 't_9c9cc2a2', phase: 'build', title: '[build] v2 client foundation', status: 'done', verdict: null, vendor: 'anthropic', model_short: 'opus', active_seconds: 3400, anchor_epoch_ms: null, panel_id: null },
       { id: 't_53ba982e', phase: 'verify-code', title: '[verify:code] #352', status: 'done', verdict: 'pass', vendor: 'openai', model_short: 'gpt-5', active_seconds: 900, anchor_epoch_ms: null, panel_id: null },
@@ -870,12 +878,19 @@ export const RAIL_TAXONOMY = {
   inbox_kinds: [['land_change', 'Land change'], ['approve_design', 'Approve design'], ['approve_harness', 'Approve harness'], ['reply_blocked', 'Reply to blocked card'],
     ['review_rejection', 'Review rejection'], ['publish_change', 'Publish change'], ['audit_finding', 'Audit finding']].map(([code, label]) => ({ code, label })),
 };
-export const railUnit = (key, title, state, spine) => ({ key, title, state, spine });
+/** The served `featured_stage` rule, for fixtures only: first running, else fail, else warn, else furthest reached. */
+const railFeatured = (spine) => {
+  for (const want of ['running', 'fail', 'warn']) { const at = spine.indexOf(want); if (at >= 0) return RAIL_STAGES[at][0]; }
+  const reached = spine.map((s, i) => [s, i]).filter(([s]) => s !== 'pending' && s !== 'skipped');
+  return reached.length ? RAIL_STAGES[reached[reached.length - 1][1]][0] : 'build';
+};
+export const railUnit = (key, title, state, spine) => ({ key, title, state, spine, badge: RAIL_LABEL.in_progress, tone: 'info', change: null,
+  featured_stage: railFeatured(spine) });
 export const railWs = (workstream, title, status, units, o = {}) => ({
   workstream, title, repo: V2_REPO, mode: 'feature', status, status_label: RAIL_LABEL[status], tone: RAIL_TONE[status],
   framing: { define: 'done', design: 'done' }, planned_units: units.length, done_units: units.filter(u => u.state === 'merged').length,
   running_count: units.filter(u => u.state === 'running').length, needs_you_count: 0, audit_count: 0, latest_activity_ms: V2_NOW - 60000,
-  created_ms: V2_NOW - 86400000, version: `rw-${workstream}`, units, ...o,
+  created_ms: V2_NOW - 86400000, version: `rw-${workstream}`, needs: [], units, ...o,
 });
 /** `{scope, workstreams, counts}` with served per-status counts of the whole list. */
 export const railList = (scope, workstreams) => ({
@@ -883,9 +898,9 @@ export const railList = (scope, workstreams) => ({
   counts: Object.fromEntries(Object.keys(RAIL_LABEL).map(s => [s, workstreams.filter(w => w.status === s).length])),
 });
 /** A detail payload: each unit's 4 stages from its spine (`mins` ago per stage start), live anchors while running. */
-export function railDetail(summary, timing = {}) {
+export function railDetail({ needs: _needs, ...summary }, timing = {}) {
   return {
-    ...summary, arenas: [], actions: [],
+    ...summary, arenas: [], framing_cards: [], actions: [],
     units: summary.units.map(u => {
       const t = timing[u.key] || {};
       const starts = t.starts || [140, 110, 80, 40];
@@ -894,7 +909,7 @@ export function railDetail(summary, timing = {}) {
         stage_flow: RAIL_STAGES.map(([stage, label], i) => ({ stage, label, status: u.spine[i],
           started_ms: u.spine[i] === 'pending' ? null : V2_NOW - starts[i] * 60000,
           ended_ms: ['pending', 'running'].includes(u.spine[i]) ? null : V2_NOW - (starts[i + 1] ?? 4) * 60000 })),
-        checks: [], merge_gate: null, rounds: [], panel: null, countersign: null, actions: [], active_seconds: t.active ?? 1800, wall_seconds: t.wall ?? 2400,
+        fast_path: false, retry: null, checks: [], merge_gate: null, rounds: [], panel: null, countersign: null, actions: [], active_seconds: t.active ?? 1800, wall_seconds: t.wall ?? 2400,
         anchor_epoch_ms: anchors[0] ?? null, live_anchors_ms: anchors };
     }),
   };
@@ -918,11 +933,12 @@ export const RAIL_WORKSTREAMS = railList('session', [
     railUnit('pr:354', 'Session watch rail and Beacon popover', 'running', [P, P, 'running', 'pending']),
     railUnit('pr:355', 'Ledger and Insights', 'running', ['running', 'pending', 'pending', 'pending']),
     railUnit('branch:repos', 'Repositories and policy', 'queued', ['pending', 'pending', 'pending', 'pending']),
-  ], { needs_you_count: 1 }),
+  ], { needs_you_count: 1, needs: [{ item_id: `land_change:${V2_REPO}:352`, kind: 'land_change', title: 'PR #352 is ready to land', unit_key: 'pr:352' }] }),
   railWs(RW_CHK, 'Idempotent checkout retries', 'attention', [
     railUnit('pr:68', 'Retry declined card captures', 'attention', [P, P, 'fail', 'pending']),
     railUnit('branch:idem', 'Idempotency keys for capture retries', 'needs_input', ['warn', 'pending', 'pending', 'pending']),
-  ], { needs_you_count: 1 }),
+  ], { needs_you_count: 1, needs: [{ item_id: `reply_blocked:${V2_REPO}:idem`, kind: 'reply_blocked', title: 'Choose where idempotency keys are stored',
+    unit_key: 'branch:idem' }] }),
   railWs(RW_TRAIL, 'Trail keyset pagination', 'in_progress', [
     railUnit('pr:47', 'Keyset cursor for the trail', 'merged', [P, P, P, P]),
     railUnit('pr:49', 'Decision type registry', 'merged', [P, P, P, P]),

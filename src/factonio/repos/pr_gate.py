@@ -83,8 +83,8 @@ query($owner: String!, $name: String!, $number: Int!, $threadsCursor: String, $c
                 pageInfo { hasNextPage endCursor }
                 nodes {
                   __typename
-                  ... on CheckRun { name status conclusion startedAt completedAt }
-                  ... on StatusContext { context state }
+                  ... on CheckRun { name status conclusion startedAt completedAt detailsUrl }
+                  ... on StatusContext { context state targetUrl }
                 }
               }
             }
@@ -473,8 +473,8 @@ def _classify_contexts(
     Passing checks always land in ``passed``. Non-passing owner-approval checks (``ACTION_REQUIRED`` or an
     approval-token name) land only in ``approval_gates``. Pending review-automation checks stay in
     ``pending`` and are also listed in ``pending_review_automations``. ``details`` (when given) receives one
-    ``{name, status: pass|fail|running|queued|skipped, optional, duration_s}`` row per CI check (approval gates
-    excluded).
+    ``{name, status: pass|fail|running|queued|skipped, optional, duration_s, url}`` row per CI check (approval gates
+    excluded; ``url`` is the forge's raw ``detailsUrl`` / ``targetUrl``, filtered by the gate snapshot).
     """
     passed: list[str] = []
     failed: list[str] = []
@@ -488,7 +488,8 @@ def _classify_contexts(
         classify = _classify_status_context if _is_status_context(item) else _classify_check_run
         name, status = classify(item, buckets)
         if details is not None and status is not None:
-            details.append({"name": name, "status": status, "optional": False, "duration_s": _check_duration(item)})
+            details.append({"name": name, "status": status, "optional": False, "duration_s": _check_duration(item),
+                            "url": item.get("detailsUrl") or item.get("targetUrl") or None})
     return passed, failed, pending, approval_gates, automations
 
 
@@ -1054,7 +1055,7 @@ _FORGE_DETAIL_STATUS = {"pass": "pass", "fail": "fail", "pending": "queued", "sk
 
 def _forge_check_detail(check: ChangeCheck) -> dict[str, Any]:
     return {"name": check.name, "status": _FORGE_DETAIL_STATUS[check.status], "optional": check.optional,
-            "duration_s": check.duration_s}
+            "duration_s": check.duration_s, "url": check.url}
 
 
 def inspect_forge_gate(

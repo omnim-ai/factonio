@@ -31,7 +31,7 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import scrub_public
+from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, duration_or_none, scrub_public
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
     can_publish,
@@ -178,6 +178,9 @@ class WorkstreamFacts:
 
 def _stage(stage: str, label: str, status: str, started: Optional[int] = None,
            ended: Optional[int] = None) -> dict[str, Any]:
+    """One `StageV2`; a pair whose end precedes its start is served as both ``None`` (never a negative span)."""
+    if started is not None and ended is not None and ended < started:
+        started = ended = None
     return {"stage": stage, "label": label, "status": status, "started_ms": started, "ended_ms": ended}
 
 
@@ -235,34 +238,78 @@ def gate_green(gate: Optional[Mapping[str, Any]]) -> bool:
             and gate["ci"] in ("pass", "none") and gate["snapshot"].get("ready_to_merge") is True)
 
 
+def _receipt(unit: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The governing Mechanical Verification receipt of the unit (`unit_checks` ``receipt``), ``{}`` when none."""
+    return _mapping(_mapping(unit["checks"]).get("receipt"))
+
+
+def _mv_times(receipt: Mapping[str, Any]) -> tuple[Optional[int], Optional[int]]:
+    """``(started_ms, ended_ms)`` of a recorded receipt: its recorded time, minus its wall ``duration_s`` when that is
+    a finite number >= 0 shorter than ``ended`` in milliseconds (a huge ``1e308`` leaves ``started_ms`` ``None``);
+    a live progress entry is not a recorded receipt (both ``None``)."""
+    ended = None if receipt.get("live") is True else _ms(receipt.get("ts"))
+    duration = duration_or_none(receipt.get("duration_s"))
+    if ended is None or duration is None or duration * 1000 >= ended:
+        return None, ended
+    return ended - round(duration * 1000), ended
+
+
+def _gate_ended(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], status: str) -> Optional[int]:
+    """The Merge Gate snapshot time once the gate settled (``pass`` / ``fail``) or the unit merged, else ``None``."""
+    settled = status in ("pass", "fail") or unit["merged"]
+    return _ms(_mapping(gate["snapshot"]).get("checked_at")) if gate is not None and settled else None
+
+
 def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The unit's 4 stages (`taxonomy.STAGES` after Define/Design) with a `STAGE_STATES` status each."""
+    """The unit's 4 stages (`taxonomy.STAGES` after Define/Design) with a `STAGE_STATES` status each; Mechanical
+    Verification is timed by its receipt and the Merge Gate from the end of AI Verification to its settled snapshot."""
     cards = sorted(unit["cards"], key=chrono_key)
     checks = unit["checks"]
     mechanical = ("skipped" if unit["merged"] else "pending") if checks is None else \
         _CHECK_STAGE.get(str(checks.get("status")), "pending")
     (build, b_label), (mv, mv_label), (ai, ai_label), (mg, mg_label) = UNIT_STAGES
+    ai_status, ai_started, ai_ended = _ai_stage(unit, unit_rounds(cards))
+    gate_status = _gate_stage(unit, gate)
     return [
         _stage(build, b_label, *_build_stage(cards)),
-        _stage(mv, mv_label, mechanical),
-        _stage(ai, ai_label, *_ai_stage(unit, unit_rounds(cards))),
-        _stage(mg, mg_label, _gate_stage(unit, gate)),
+        _stage(mv, mv_label, mechanical, *_mv_times(_receipt(unit))),
+        _stage(ai, ai_label, ai_status, ai_started, ai_ended),
+        _stage(mg, mg_label, gate_status, ai_ended, _gate_ended(unit, gate, gate_status)),
     ]
+
+
+def featured_stage(flow: Sequence[Mapping[str, Any]]) -> str:
+    """The stage a unit is shown at: the first ``running`` stage, else the first ``fail``, else the first ``warn``,
+    else the furthest stage that is neither ``pending`` nor ``skipped``, else ``build``."""
+    for status in ("running", "fail", "warn"):
+        hit = next((s["stage"] for s in flow if s["status"] == status), None)
+        if hit is not None:
+            return str(hit)
+    reached = [s["stage"] for s in flow if s["status"] not in ("pending", "skipped")]
+    return str(reached[-1]) if reached else "build"
 
 
 def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _gate_cells(snap: Mapping[str, Any], ci: str) -> list[dict[str, str]]:
+_CI_CELL = {"pass": ("ok", "Passed"), "none": ("ok", "No checks"), "fail": ("bad", "Failed"),
+            "running": ("info", "Running"), "pending": ("info", "Running")}
+
+
+def _gate_cells(snap: Mapping[str, Any], ci: str) -> list[dict[str, Optional[str]]]:
+    """The CI, Reviews and Branch cells of a Merge Gate snapshot: a tone ``state`` and a ``value`` word each."""
     reviews, branch = _mapping(snap.get("reviews")), _mapping(snap.get("branch"))
-    ci_tone = {"pass": "ok", "none": "ok", "fail": "bad", "running": "info", "pending": "info"}.get(ci, "warn")
-    review_tone = "ok" if reviews.get("clear_confirmed") is True else "bad" if reviews.get("approved") is False \
-        else "warn"
-    branch_tone = "bad" if branch.get("conflicts") is True else "warn" if branch.get("behind") is True \
-        else "ok" if branch.get("mergeable") is True else "muted"
-    return [{"key": "ci", "label": "CI", "state": ci_tone}, {"key": "reviews", "label": "Reviews", "state": review_tone},
-            {"key": "branch", "label": "Branch", "state": branch_tone}]
+    ci_tone, ci_word = _CI_CELL.get(ci, ("warn", None))
+    review_tone, review_word = ("ok", "Approved") if reviews.get("clear_confirmed") is True else \
+        ("warn", "Pending") if reviews.get("review_decision") == "REVIEW_REQUIRED" else \
+        ("bad", "Changes requested") if reviews.get("approved") is False else ("warn", "Pending")
+    branch_tone, branch_word = ("bad", "Conflicts") if branch.get("conflicts") is True else \
+        ("warn", "Behind") if branch.get("behind") is True else \
+        ("ok", "Up to date") if branch.get("mergeable") is True else ("muted", None)
+    return [{"key": "ci", "label": "CI", "state": ci_tone, "value": ci_word},
+            {"key": "reviews", "label": "Reviews", "state": review_tone, "value": review_word},
+            {"key": "branch", "label": "Branch", "state": branch_tone, "value": branch_word}]
 
 
 def merge_gate_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], method: Optional[str]
@@ -275,19 +322,42 @@ def merge_gate_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], 
             "stale": gate["stale"] is True}
 
 
+_URL_MAX_CHARS = 2048
+
+
+def _https_url(value: Any, roots: Sequence[str]) -> Optional[str]:
+    """A forge-reported ``https:`` link served whole (never clipped, never another scheme), else ``None``."""
+    ok = isinstance(value, str) and value.startswith("https://") and len(value) <= _URL_MAX_CHARS
+    return value if ok and served_text(value, _URL_MAX_CHARS, roots) == value else None
+
+
+def _formal_rows(receipt: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The receipt's formal outcome as one ``Formal`` row, only when it records one."""
+    status = receipt.get("formal_spec")
+    if not isinstance(status, str) or not status:
+        return []
+    return [{"name": "Formal", "status": status,
+             "duration_s": _mapping(receipt.get("check_group_durations")).get("formal")}]
+
+
 def checks_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]] = None, roots: Sequence[str] = ()
                 ) -> list[dict[str, Any]]:
     """``harness`` rows (path-free hook names and statuses) of the one repo-scoped, retry-filtered Mechanical
-    Verification receipt the unit's stage was decided from (`unit_checks` ``receipt``), then ``ci`` rows of the
-    forge checks in the unit's Merge Gate snapshot when it is pinned to the unit's current head (never a stale one)."""
-    hooks = _mapping(_mapping(unit["checks"]).get("receipt")).get("hooks") or ()
+    Verification receipt the unit's stage was decided from (`unit_checks` ``receipt``), its ``formal`` outcome row,
+    then ``ci`` rows of the forge checks in the unit's Merge Gate snapshot when it is pinned to the unit's current
+    head (never a stale one). Each row carries its wall ``duration_seconds``; a CI row its forge ``https:`` link.
+    shortcut: ``repro_command`` stays ``None`` because neither the public receipt nor a snapshot this projection
+    reads carries hook commands; serve it once one does."""
+    receipt = _receipt(unit)
     ci = _mapping(_mapping(gate["snapshot"]).get("ci")).get("checks") or () if gate and not gate["stale"] else ()
     rows = []
-    for group, items in (("harness", hooks), ("ci", ci)):
+    for group, items in (("harness", receipt.get("hooks") or ()), ("formal", _formal_rows(receipt)), ("ci", ci)):
         for item in map(_mapping, items if isinstance(items, (list, tuple)) else ()):
             name = served_text(item.get("name"), 120, roots)
             if name:
-                rows.append({"group": group, "name": name, "url": None, "repro_command": None,
+                rows.append({"group": group, "name": name, "repro_command": None,
+                             "url": _https_url(item.get("url"), roots) if group == "ci" else None,
+                             "duration_seconds": duration_or_none(item.get("duration_s")),
                              "state": _CHECK_STAGE.get(str(item.get("status")), "pending")})
     return rows
 
@@ -436,9 +506,20 @@ def retry_round(cards: Sequence[Card]) -> Optional[int]:
         _PENDING_STATUSES else None
 
 
+def max_rounds(max_retries: Any) -> Optional[int]:
+    """``1 + max_retries`` when ``max_retries`` is an integer >= 0 (never a bool), else ``None``."""
+    return 1 + max_retries if type(max_retries) is int and max_retries >= 0 else None
+
+
 def retry_reason(round_index: int, max_retries: Any) -> str:
-    total = f" of {1 + max_retries}" if type(max_retries) is int and max_retries >= 0 else ""
-    return f"Retry {round_index}{total} is running"
+    total = max_rounds(max_retries)
+    return f"Retry {round_index}{'' if total is None else f' of {total}'} is running"
+
+
+def retry_view(cards: Sequence[Card], max_retries: Any) -> Optional[dict[str, Optional[int]]]:
+    """``{round, max_rounds}`` of the unit's queued or running Build retry (`retry_round`), else ``None``."""
+    index = retry_round(cards)
+    return None if index is None else {"round": index, "max_rounds": max_rounds(max_retries)}
 
 
 def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
@@ -576,7 +657,10 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -
     return {
         "key": key or "unit", "title": served_text(unit["title"], TITLE_MAX_CHARS, roots) or key or "Unit",
         "state": unit["state"], "spine": [s["status"] for s in flow], "badge": unit["badge"], "tone": unit["tone"],
-        "change": change_view(unit, facts), "stage_flow": flow, "checks": checks_view(unit, gate, roots),
+        "change": change_view(unit, facts), "featured_stage": featured_stage(flow),
+        "fast_path": _receipt(unit).get("blackbox_mode") == BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
+        "retry": retry_view(unit["cards"], facts.meta.get("max_retries")),
+        "stage_flow": flow, "checks": checks_view(unit, gate, roots),
         "merge_gate": merge_gate_view(unit, gate, unit_policy(unit, facts)[1]),
         "rounds": rounds_view(unit["cards"], facts.timers, roots), "panel": panel_view(unit, panels, roots),
         "countersign": {"id": _card_id(unit["countersign_id"]) or "unknown", "panel_id": unit["covered_panel_id"]}
@@ -664,9 +748,16 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "latest_activity_ms": _ms(summary["latest_activity_at"]), "created_ms": _ms(summary["created_at"]),
         "version": facts.version,
         "arenas": [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None],
-        "actions": design_actions(facts, rows),
+        "framing_cards": framing_cards(facts, unit_rows), "actions": design_actions(facts, rows),
     }
     return detail, attention_facts(facts, unit_rows, rows)
+
+
+def framing_cards(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """`card_view` of every Define / Design card outside every unit, oldest first."""
+    owned = {id(c) for u in unit_rows for c in u["cards"]}
+    return [card_view(c, facts.timers, facts.host_roots) for c in sorted(facts.cards, key=chrono_key)
+            if norm_phase(c) in ("define", "design") and id(c) not in owned]
 
 
 SUMMARY_KEYS: tuple[str, ...] = (
@@ -675,10 +766,15 @@ SUMMARY_KEYS: tuple[str, ...] = (
 )
 
 
-def summary_of(detail: Mapping[str, Any]) -> dict[str, Any]:
-    """The list summary: the detail's summary fields with units cut to ``{key, title, state, spine}``."""
-    return {**{k: detail[k] for k in SUMMARY_KEYS},
-            "units": [{k: u[k] for k in ("key", "title", "state", "spine")} for u in detail["units"]]}
+UNIT_SUMMARY_KEYS: tuple[str, ...] = ("key", "title", "state", "spine", "badge", "tone", "change", "featured_stage")
+
+
+def summary_of(detail: Mapping[str, Any], needs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The list summary: the detail's summary fields with units cut to `UNIT_SUMMARY_KEYS`, plus ``needs`` (the
+    first needs-you inbox items, `inbox.workstream_needs`, which the caller builds: this module never imports
+    `inbox`)."""
+    return {**{k: detail[k] for k in SUMMARY_KEYS}, "needs": [dict(n) for n in needs],
+            "units": [{k: u[k] for k in UNIT_SUMMARY_KEYS} for u in detail["units"]]}
 
 
 # --- list query & keyset paging (pure) ------------------------------------------------------------------------

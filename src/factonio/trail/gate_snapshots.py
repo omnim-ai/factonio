@@ -33,6 +33,7 @@ from ..foundation.vocabulary import (
     duration_or_none,
     forge_display_name,
     format_change_ref,
+    is_host_path_value,
     is_utf8_text,
     scrub_public,
 )
@@ -166,12 +167,21 @@ def _opt_count(value: Any) -> Optional[int]:
     return value
 
 
+def public_check_url(value: Any) -> Optional[str]:
+    """A forge check run link when it is a clean ``https://`` URL without whitespace or an embedded host path, else
+    ``None`` (the check row stays; only the link is dropped)."""
+    ok = (_clean_text(value) and value.startswith("https://") and len(value) > len("https://")
+          and not any(c.isspace() for c in value) and not is_host_path_value(value))
+    return value if ok else None
+
+
 def _norm_check(raw: Any) -> dict[str, Any]:
     _req(isinstance(raw, Mapping) and raw.get("status") in GATE_CHECK_STATUSES)
     duration = raw.get("duration_s")
     _req(duration is None or duration_or_none(duration) is not None)
     return {"name": public_check_name(raw.get("name")), "status": raw["status"],
-            "optional": _strict_bool(raw.get("optional", False)), "duration_s": duration_or_none(duration)}
+            "optional": _strict_bool(raw.get("optional", False)), "duration_s": duration_or_none(duration),
+            "url": public_check_url(raw.get("url"))}
 
 
 def _norm_ci(raw: Any) -> dict[str, Any]:

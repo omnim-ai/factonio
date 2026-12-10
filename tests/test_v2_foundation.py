@@ -125,6 +125,8 @@ class TestActions(unittest.TestCase):
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
                 self.assertIs(act["accepts_idempotency_key"], "idempotency_key" in allowed[act["endpoint"]])
+        for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
+            self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
                          [False, False, True, True, True, True, False, False, True])
         self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions"})

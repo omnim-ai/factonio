@@ -1774,8 +1774,10 @@ def v2_workstreams(request: Request):
         parsed = _projection_workstreams.parse_list_query(query, registry)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    details = _v2_store(lambda: _projection_workstreams.load_workstreams(parsed.session_id))
-    page = _projection_workstreams.page_summaries([_projection_workstreams.summary_of(d) for d in details], parsed)
+    views = _v2_store(lambda: _projection_workstreams.load_views(parsed.session_id))
+    roots = _projection_workstreams.host_roots(registry)
+    page = _projection_workstreams.page_summaries([_projection_workstreams.summary_of(
+        view[0], _projection_inbox.workstream_needs(view, roots)) for view in views], parsed)
     return _v2_public(_schemas.WorkstreamListResponse, page)
 
 

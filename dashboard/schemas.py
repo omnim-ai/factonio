@@ -17,9 +17,9 @@ __all__ = [
     "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile", "InsightsPhaseDuration",
     "InsightsResponse",
-    "FramingV2", "UnitSummaryV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
+    "FramingV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
     "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2",
-    "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse",
+    "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse",
     "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse",
 ]
 
@@ -256,6 +256,7 @@ class TaxonomyResponse(BaseModel):
     workstream_statuses: list[TaxonomyEntry]
     inbox_kinds: list[TaxonomyEntry]
     phases: list[TaxonomyPhase]  # exactly the phases `POST /v2/trail/decisions` accepts
+    card_phases: list[TaxonomyEntry]  # every card phase code (`define` .. `verify-formal`) and its label
 
     @model_validator(mode="after")
     def _aliases_disjoint(self) -> "TaxonomyResponse":
@@ -682,7 +683,9 @@ UnitStateV2 = Literal["queued", "running", "gate_wait", "attention", "needs_inpu
                       "merged"]
 StageStatusV2 = Literal["pending", "running", "pass", "fail", "warn", "skipped"]
 ToneV2 = Literal["ok", "bad", "warn", "info", "muted"]
+UnitStageV2 = Literal["build", "mechanical_verification", "ai_verification", "merge_gate"]
 _UNIT_STAGES = ("build", "mechanical_verification", "ai_verification", "merge_gate")
+WORKSTREAM_NEEDS_MAX: Final = 3
 _STATUS_TONE = {"needs_you": "warn", "attention": "bad", "in_progress": "info", "waiting": "muted", "done": "ok"}
 
 
@@ -698,8 +701,18 @@ class FramingV2(BaseModel):
     design: Optional[str]
 
 
+class ChangeV2(BaseModel):
+    model_config = _WIRE
+
+    forge: Optional[str]
+    change_id: int | str
+    url: Optional[str]
+    head_sha: Optional[str]
+
+
 class UnitSummaryV2(BaseModel):
-    """A unit row of a workstream summary: ``spine`` is its 4 stage statuses, Build .. Merge Gate."""
+    """A unit row of a workstream summary: ``spine`` is its 4 stage statuses, Build .. Merge Gate; ``badge`` /
+    ``tone`` / ``change`` / ``featured_stage`` are the unit detail's own."""
 
     model_config = _WIRE
 
@@ -707,6 +720,10 @@ class UnitSummaryV2(BaseModel):
     title: str
     state: UnitStateV2
     spine: list[StageStatusV2]
+    badge: str
+    tone: Optional[ToneV2]
+    change: Optional[ChangeV2]
+    featured_stage: UnitStageV2
 
     @field_validator("spine")
     @classmethod
@@ -721,6 +738,23 @@ def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...])
         raise ValueError("tone must be the status tone")
     for value in counts:
         _non_negative(value, "counts and timestamps")
+
+
+class WorkstreamNeedV2(BaseModel):
+    """One needs-you gate of a workstream summary; ``item_id`` is the ``id`` of the same `GET /v2/inbox` item."""
+
+    model_config = _WIRE
+
+    item_id: str
+    kind: InboxKindV2
+    title: str
+    unit_key: Optional[str]
+
+    @field_validator("item_id", "title")
+    @classmethod
+    def _text(cls, value: str, info: ValidationInfo) -> str:
+        _non_blank(value, str(info.field_name))
+        return value
 
 
 class WorkstreamSummaryV2(BaseModel):
@@ -744,6 +778,7 @@ class WorkstreamSummaryV2(BaseModel):
     latest_activity_ms: Optional[int]
     created_ms: Optional[int]
     version: str
+    needs: list[WorkstreamNeedV2]  # the first min(needs_you_count, 3) needs-you inbox items, in inbox order
     units: list[UnitSummaryV2]
 
     @model_validator(mode="after")
@@ -751,6 +786,8 @@ class WorkstreamSummaryV2(BaseModel):
         _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
                                                    self.needs_you_count, self.latest_activity_ms, self.created_ms))
         _non_blank(self.title, "title")
+        if len(self.needs) != min(self.needs_you_count, WORKSTREAM_NEEDS_MAX):
+            raise ValueError(f"needs holds the first min(needs_you_count, {WORKSTREAM_NEEDS_MAX}) needs-you items")
         return self
 
 
@@ -778,11 +815,17 @@ class WorkstreamListResponse(BaseModel):
 class StageV2(BaseModel):
     model_config = _WIRE
 
-    stage: Literal["build", "mechanical_verification", "ai_verification", "merge_gate"]
+    stage: UnitStageV2
     label: str
     status: StageStatusV2
     started_ms: Optional[int]
     ended_ms: Optional[int]
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "StageV2":
+        if self.started_ms is not None and self.ended_ms is not None and self.ended_ms < self.started_ms:
+            raise ValueError("ended_ms must not precede started_ms")
+        return self
 
 
 class CheckV2(BaseModel):
@@ -791,8 +834,16 @@ class CheckV2(BaseModel):
     group: str
     name: str
     state: StageStatusV2
-    url: Optional[str]
+    url: Optional[str]  # a forge-reported https: link (CI rows only)
     repro_command: Optional[str]
+    duration_seconds: Optional[float] = Field(ge=0)
+
+    @field_validator("url")
+    @classmethod
+    def _https(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None and (not value.startswith("https://") or any(ch.isspace() for ch in value)):
+            raise ValueError("url must be an https: link")
+        return value
 
 
 class MergeGateCellV2(BaseModel):
@@ -801,6 +852,7 @@ class MergeGateCellV2(BaseModel):
     key: str
     label: str
     state: ToneV2
+    value: Optional[str]  # the cell's word ("Passed", "Approved", "Up to date", ...)
 
 
 class MergeGateV2(BaseModel):
@@ -812,15 +864,6 @@ class MergeGateV2(BaseModel):
     cells: list[MergeGateCellV2]
     snapshot_ms: Optional[int]
     stale: bool
-
-
-class ChangeV2(BaseModel):
-    model_config = _WIRE
-
-    forge: Optional[str]
-    change_id: int | str
-    url: Optional[str]
-    head_sha: Optional[str]
 
 
 class CardV2(BaseModel):
@@ -880,6 +923,15 @@ class CountersignV2(BaseModel):
     panel_id: Optional[str]
 
 
+class RetryV2(BaseModel):
+    """A queued or running Build retry: its 1-based ``round`` of ``max_rounds`` (``null`` when not configured)."""
+
+    model_config = _WIRE
+
+    round: int = Field(ge=1)
+    max_rounds: Optional[int] = Field(ge=1)
+
+
 class UnitDetailV2(BaseModel):
     """One delivery unit of `GET /v2/workstreams/{workstream}` (unclipped: every round and card). Timers are
     integer seconds; ``live_anchors_ms`` holds the open-run start of every running card (parallel lanes each count),
@@ -894,6 +946,9 @@ class UnitDetailV2(BaseModel):
     badge: str
     tone: Optional[ToneV2]
     change: Optional[ChangeV2]
+    featured_stage: UnitStageV2
+    fast_path: bool  # the governing receipt earned the Mechanical Checks-only fast path (display only)
+    retry: Optional[RetryV2]
     stage_flow: list[StageV2]
     checks: list[CheckV2]
     merge_gate: Optional[MergeGateV2]
@@ -953,6 +1008,7 @@ class WorkstreamDetailResponse(BaseModel):
     version: str
     units: list[UnitDetailV2]
     arenas: list[ArenaV2]
+    framing_cards: list[CardV2]  # every Define / Design card outside every unit, oldest first
     actions: list[ActionV2]
 
     @model_validator(mode="after")
