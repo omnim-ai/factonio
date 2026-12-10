@@ -94,7 +94,16 @@ from ..repos import (
     update_repo,
 )
 from ..foundation.store_kanban import resolve_env_workstream
-from ..runtime.otlp_sinks import save_telemetry, telemetry_status, telemetry_updates
+from ..runtime.otlp_sinks import (
+    WorkstreamExport,
+    export_traces_url,
+    export_workstreams,
+    save_telemetry,
+    send_lines,
+    telemetry_status,
+    telemetry_updates,
+    write_export_file,
+)
 from ..trail import (
     RECALL_DEFAULT_LIMIT,
     audit_trail_evidence,
@@ -2132,6 +2141,12 @@ def _parser_trail(sub: Any) -> Any:
         "and --query-relevant decisions (scope with --repo; --workstream is excluded).",
     )
     p.add_argument("--query", default=None, help="recall: free-text request to match relevant decisions.")
+    p.add_argument("action", nargs="?", default=None, choices=["export-otlp"],
+                   help="export-otlp: print every matching Workstream as one OTLP/JSON trace line (read-only).")
+    p.add_argument("--out", default=None, metavar="PATH",
+                   help="export-otlp: atomically write the JSONL to PATH (its parent must exist) instead of stdout.")
+    p.add_argument("--send", action="store_true",
+                   help="export-otlp: POST each line to the configured otlp_endpoint (owner only).")
     return p
 
 
@@ -2172,7 +2187,77 @@ def _render_trail_summary_text(payload: dict[str, Any]) -> str:
     )
 
 
+# `trail` flags `export-otlp` rejects (exit 2): (argparse dest, flag).
+_NOT_EXPORT_FLAGS = (("audit", "--audit"), ("recall", "--recall"), ("query", "--query"), ("phase", "--phase"),
+                     ("card_id", "--card"), ("limit", "--limit"), ("markdown", "--markdown"))
+
+
+def _usage_error_exit(message: str, as_json: bool) -> NoReturn:
+    """A CLI usage error (argparse's exit code 2) as ``{"ok": false, "error"}`` JSON or ``Error:`` on stderr."""
+    if as_json:
+        print(json.dumps({"ok": False, "error": message}, indent=2))
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def _collect_trail_export(args: Any) -> tuple[list[WorkstreamExport], Optional[str], Optional[str]]:
+    """The exports, the ``--out`` path written and the ``--send`` URL; ``ValueError`` / ``OSError`` /
+    ``sqlite3.Error`` before anything is written or sent (no matching Workstream, corrupt store, bad ``--out``)."""
+    url = export_traces_url() if args.send else None
+    exports = export_workstreams(workstream=args.workstream or None, repo=args.repo or None)
+    if not exports:
+        raise ValueError("no matching Workstream in trail.db or kanban.db")
+    text = "".join(f"{e.line}\n" for e in exports)
+    out = write_export_file(args.out, text) if args.out is not None else None
+    return exports, out, url
+
+
+def _handle_trail_export(args: Any, as_json: bool) -> None:
+    rejected = [flag for dest, flag in _NOT_EXPORT_FLAGS if getattr(args, dest, None) not in (None, False)]
+    if rejected:
+        _usage_error_exit(f"trail export-otlp does not accept {', '.join(rejected)}", as_json)
+    if args.send:
+        _refuse_in_worker("trail export-otlp --send", as_json)
+    try:
+        exports, out, url = _collect_trail_export(args)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        _emit_error_and_exit(exc, as_json)
+    send = send_lines(url, [e.line for e in exports]) if url else None
+    res: dict[str, Any] = {
+        "ok": not (send and send["failed"]), "workstreams": [e.summary() for e in exports],
+        "spans": sum(e.spans for e in exports), "events": sum(e.events for e in exports), "out": out, "send": send,
+        "requests": None if out is not None else [e.request for e in exports],
+    }
+    if send and send["failed"]:
+        res["error"] = f"{send['failed']} of {len(exports)} OTLP request(s) failed"
+    _print_trail_export(res, exports, as_json)
+    _exit_unless(res["ok"])
+
+
+def _print_trail_export(res: dict[str, Any], exports: list[WorkstreamExport], as_json: bool) -> None:
+    if as_json:
+        _emit_json(res)
+        return
+    send = res["send"]
+    sent = f"Sent {send['sent']} of {len(exports)} request(s) to the OTLP endpoint." if send else ""
+    if res["out"] is None:
+        print("".join(f"{e.line}\n" for e in exports), end="")
+        if sent:
+            print(sent, file=sys.stderr)
+    else:
+        print(f"Exported {len(exports)} Workstream(s) ({res['spans']} spans, {res['events']} events) to "
+              f"{res['out']}. {sent}".rstrip())
+    if "error" in res:
+        print(f"Error: {res['error']}", file=sys.stderr)
+
+
 def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    if getattr(args, "action", None) == "export-otlp":
+        _handle_trail_export(args, as_json)
+        return
+    if getattr(args, "out", None) is not None or getattr(args, "send", False):
+        _usage_error_exit("--out and --send require `hermes factonio trail export-otlp`", as_json)
     if getattr(args, "recall", False):
         _handle_trail_recall(args, as_json)
         return

@@ -1,11 +1,13 @@
 """Live OTLP shells (`runtime/otlp_sinks.py`): settings read, JSONL file sink, HTTP sink against a local stub collector,
-trail / Kanban listeners, plugin wiring and the owner-only `hermes factonio telemetry` CLI."""
+trail / Kanban listeners, plugin wiring, the owner-only `hermes factonio telemetry` CLI and the read-only on-demand
+`hermes factonio trail export-otlp` (stdout / `--out` / `--send` / `--json`)."""
 
 from __future__ import annotations
 
 import argparse
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -517,6 +519,256 @@ class TestTelemetryCli(unittest.TestCase):
             self.assertFalse((home / "config.yaml").exists())
             code, out, _ = self._run("telemetry", "--json")
             self.assertEqual((code, json.loads(out)["otlp_export"]["effective"]), (0, "off"))
+
+
+def _run(*argv: str) -> tuple[int, str, str]:
+    return TestTelemetryCli._run(*argv)
+
+
+OTHER_WS = "zeta-ws"
+
+
+def _seed(home: Path) -> dict[str, str]:
+    """Two Workstreams: WS on registered `acme/svc` (a done Build Card with an MV decision and hooks, an archived
+    verify Card, a loose decision) and OTHER_WS on unregistered `other/repo`; plus a blank-Workstream decision."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    from factonio.config.config import save_repos_store
+
+    save_repos_store({"acme-svc": {"slug": "acme-svc", "repo": "acme/svc"}})
+    trail.log_decision("start_workstream", workstream=WS, repo_slug="acme-svc", evidence={"mode": "feature"},
+                       why=SECRET)
+    trail.log_decision("start_workstream", workstream=OTHER_WS, repo_slug="other/repo", why="w")
+    with connect_closing() as conn:
+        build = kb.create_task(conn, title="[build] Token bucket", body=f"- Unit: `token-bucket`\n{SECRET}",
+                               assignee="factonio", created_by="factonio", tenant=WS, skills=["factonio:build"])
+        verify = kb.create_task(conn, title="[verify:code] Token bucket", body=SECRET, assignee="factonio",
+                                created_by="factonio", tenant=WS, skills=["factonio:verify-code"])
+        kb.create_task(conn, title="[build] other", body="x", assignee="default", created_by="x", tenant=WS)
+        kb.create_task(conn, title="[build] Z", body="- Unit: `z`", assignee="factonio", created_by="factonio",
+                       tenant=OTHER_WS, skills=["factonio:build"])
+        assert kb.claim_task(conn, build) is not None
+        assert kb.complete_task(conn, build, summary=SECRET)
+        assert kb.archive_task(conn, verify)
+    trail.log_decision("spawn_build", workstream=WS, card_id=build, why=SECRET, evidence={"prompt": SECRET})
+    hooks = [{"name": "compileall", "ok": True, "duration_s": 1.0}, {"name": "ruff", "ok": False, "duration_s": 0.5}]
+    trail.log_decision("mechanical_verify", workstream=WS, phase="verify", card_id=build, result="fail",
+                       evidence={"hook_results": hooks, "duration_s": 3.0, "head_sha": SHA, "pr_number": 7,
+                                 "diff": SECRET})
+    trail.log_decision("note", workstream=WS, why=SECRET)
+    trail.log_decision("note", why="blank workstream")
+    return {"build": build, "verify": verify}
+
+
+def _tree(home: Path) -> dict[str, tuple[int, str]]:
+    """Every file under ``home`` with its size and content hash (the read-only invariant)."""
+    return {str(p.relative_to(home)): (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in sorted(home.rglob("*")) if p.is_file() and not p.name.endswith(("-shm", "-wal"))}
+
+
+class TestTrailExportOtlp(unittest.TestCase):
+    def setUp(self) -> None:
+        sinks._WARNED.clear()
+
+    def test_stdout_export_is_a_complete_deterministic_leak_free_tree(self):
+        with isolated_hermes_home() as home:
+            cards = _seed(home)
+            before = _tree(home)
+            code, out, err = _run("trail", "export-otlp")
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(_run("trail", "export-otlp")[1], out)
+            self.assertEqual(_tree(home), before)
+            self.assertFalse((home / "config.yaml").exists())
+            self.assertFalse((home / "plugin-data" / "factonio" / "traces").exists())
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2)
+        metrics = _parse(out)
+        self.assertEqual((metrics["spans"], metrics["orphan_spans"]), (8, 0))
+        for needle in (SECRET, "Token bucket", "blank workstream", "prompt", "diff"):
+            self.assertNotIn(needle, out)
+        ws_spans, other_spans = (_spans(line) for line in lines)
+        self.assertEqual({s["traceId"] for s in ws_spans}, {o.trace_id_for(WS)})
+        self.assertEqual({s["traceId"] for s in other_spans}, {o.trace_id_for(OTHER_WS)})
+        by_id = {s["spanId"]: s for s in ws_spans}
+        root, build, verify = (o.span_id_for(WS, "workstream"), o.span_id_for(WS, "card", cards["build"]),
+                               o.span_id_for(WS, "card", cards["verify"]))
+        parents = {s["name"]: s.get("parentSpanId") for s in ws_spans}
+        self.assertEqual(parents, {"RUN factonio feature": None, "build/token-bucket": root, "verify-code": root,
+                                   "mechanical_verify": build, "compileall": parents["compileall"],
+                                   "ruff": parents["ruff"]})
+        mv = next(s for s in ws_spans if s["name"] == "mechanical_verify")
+        self.assertEqual((parents["compileall"], parents["ruff"]), (mv["spanId"], mv["spanId"]))
+        mv_run = {a["key"]: a["value"] for a in mv["attributes"]}["cicd.pipeline.task.run.id"]["stringValue"]
+        self.assertEqual((len(by_id), by_id[verify]["name"], mv["spanId"]),
+                         (6, "verify-code", o.span_id_for(WS, "mv", mv_run)))
+        root_attrs = {a["key"]: a["value"] for a in by_id[root]["attributes"]}
+        self.assertEqual((root_attrs["factonio.repo"], root_attrs["vcs.repository.url.full"]),
+                         ({"stringValue": "acme/svc"}, {"stringValue": "https://github.com/acme/svc"}))
+        self.assertEqual([e["name"] for e in by_id[build]["events"]],
+                         ["factonio.decision.spawn_build", "factonio.decision.mechanical_verify"])
+        self.assertEqual([e["name"] for e in by_id[root]["events"]],
+                         ["factonio.decision.start_workstream", "factonio.decision.note"])
+        other_root = {a["key"]: a["value"] for a in other_spans[0]["attributes"]}
+        self.assertEqual(other_root["factonio.repo"], {"stringValue": "other/repo"})
+        self.assertNotIn("vcs.repository.url.full", other_root)
+
+    def test_json_envelope_workstream_and_repo_filters(self):
+        with isolated_hermes_home() as home:
+            _seed(home)
+            _write_settings(home, otlp_export="off")
+            code, out, _ = _run("trail", "export-otlp", "--workstream", WS, "--json")
+            res = json.loads(out)
+            self.assertEqual(code, 0)
+            self.assertEqual(set(res), {"ok", "workstreams", "spans", "events", "out", "send", "requests"})
+            self.assertEqual(res["workstreams"], [{"workstream": WS, "trace_id": o.trace_id_for(WS), "spans": 6,
+                                                   "events": 4}])
+            self.assertEqual((res["ok"], res["spans"], res["events"], res["out"], res["send"]),
+                             (True, 6, 4, None, None))
+            stdout = _run("trail", "export-otlp", "--workstream", WS)[1]
+            self.assertEqual(res["requests"], [json.loads(stdout)])
+            for repo, expected in (("acme/svc", [WS]), ("ACME-SVC", [WS]), ("other/repo", [OTHER_WS])):
+                code, out, _ = _run("--json", "trail", "export-otlp", "--repo", repo)
+                self.assertEqual((repo, code, [w["workstream"] for w in json.loads(out)["workstreams"]]),
+                                 (repo, 0, expected))
+            for argv in (("--repo", "acme/unknown"), ("--workstream", "missing-ws"),
+                         ("--workstream", OTHER_WS, "--repo", "acme/svc")):
+                code, out, _ = _run("trail", "export-otlp", *argv, "--json")
+                self.assertEqual((argv, code, json.loads(out)["ok"]), (argv, 1, False))
+        with isolated_hermes_home():
+            code, _, err = _run("trail", "export-otlp")
+            self.assertEqual(code, 1)
+            self.assertIn("no matching Workstream", err)
+
+    def test_out_writes_atomically_private_and_refuses_unsafe_targets(self):
+        with isolated_hermes_home() as home:
+            _seed(home)
+            stdout = _run("trail", "export-otlp")[1]
+            target = home / "exports" / "factory.jsonl"
+            target.parent.mkdir()
+            old = os.umask(0o022)
+            try:
+                code, out, _ = _run("trail", "export-otlp", "--out", str(target))
+                self.assertEqual((code, out), (0, f"Exported 2 Workstream(s) (8 spans, 5 events) to {target}.\n"))
+                self.assertEqual(target.read_text(encoding="utf-8"), stdout)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+                target.write_text("stale\n")
+                os.chmod(target, 0o600)
+                code, out, _ = _run("trail", "export-otlp", "--out", str(target), "--json")
+            finally:
+                os.umask(old)
+            res = json.loads(out)
+            self.assertEqual((code, res["out"], res["requests"]), (0, str(target), None))
+            self.assertEqual(target.read_text(encoding="utf-8"), stdout)
+            code, _, _ = _run("trail", "export-otlp", "--out", "~/home.jsonl")
+            self.assertEqual((code, (home.parent / "home.jsonl").read_text(encoding="utf-8")), (0, stdout))
+            victim = home / "victim.txt"
+            victim.write_text("keep\n")
+            (home / "link.jsonl").symlink_to(victim)
+            bad = (str(home / "link.jsonl"), str(home / "exports"), str(home / "missing" / "t.jsonl"),
+                   str(home / "exports") + "/", str(home / "ctl\n.jsonl"), str(home / "nul\x00.jsonl"),
+                   "~nonexistentuser_factonio/t.jsonl", " ")
+            for raw in bad:
+                code, out, _ = _run("trail", "export-otlp", "--out", raw, "--json")
+                self.assertEqual((raw, code, json.loads(out)["ok"]), (raw, 1, False))
+            self.assertEqual(victim.read_text(), "keep\n")
+            self.assertTrue((home / "link.jsonl").is_symlink())
+            self.assertFalse((home / "missing").exists())
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["factory.jsonl"])
+
+    def test_send_posts_each_line_with_headers_and_gzip_even_when_export_is_off(self):
+        env = _env(OTEL_EXPORTER_OTLP_TRACES_HEADERS=f"Authorization=Bearer%20{SECRET},X-Team=%E6%9D%B1%E4%BA%AC",
+                   OTEL_EXPORTER_OTLP_TRACES_COMPRESSION="gzip")
+        with isolated_hermes_home() as home, _collector() as server, env:
+            _seed(home)
+            _write_settings(home, otlp_export="off", otlp_endpoint=server.url)
+            stdout = _run("trail", "export-otlp")[1]
+            code, out, err = _run("trail", "export-otlp", "--send", "--json")
+            res = json.loads(out)
+            self.assertEqual((code, res["ok"], res["send"]), (0, True, {"sent": 2, "failed": 0}))
+            self.assertEqual([(p, gzip.decompress(b)) for p, _, b in server.requests],
+                             [("/v1/traces", line.encode()) for line in stdout.splitlines()])
+            headers = server.requests[0][1]
+            self.assertEqual((headers["content-encoding"], headers["content-type"]), ("gzip", "application/json"))
+            self.assertEqual(headers["x-team"].encode("latin-1"), "東京".encode("utf-8"))
+            self.assertEqual(headers["authorization"], f"Bearer {SECRET}")
+            self.assertNotIn(SECRET, out + err)
+            code, out, err = _run("trail", "export-otlp", "--send", "--workstream", WS)
+            self.assertEqual((code, out, err), (0, _run("trail", "export-otlp", "--workstream", WS)[1],
+                                                "Sent 1 of 1 request(s) to the OTLP endpoint.\n"))
+            self.assertFalse((home / "plugin-data" / "factonio" / "traces").exists())
+
+    def test_send_failures_and_missing_endpoint_exit_1_without_leaking(self):
+        env = _env(OTEL_EXPORTER_OTLP_HEADERS=f"Authorization={SECRET}")
+        with isolated_hermes_home() as home, env:
+            _seed(home)
+            for mode in ("redirect", "error"):
+                sinks._WARNED.clear()
+                with _collector(mode) as server:
+                    _write_settings(home, otlp_endpoint=server.url)
+                    code, out, err = _run("trail", "export-otlp", "--send", "--json")
+                    res = json.loads(out)
+                    self.assertEqual((mode, code, res["ok"], res["send"]), (mode, 1, False, {"sent": 0, "failed": 2}))
+                    self.assertEqual(res["error"], "2 of 2 OTLP request(s) failed")
+                    self.assertNotIn(SECRET, out + err)
+            with _collector() as server:
+                url = server.url
+            _write_settings(home, otlp_endpoint=url)
+            target = home / "t.jsonl"
+            code, out, err = _run("trail", "export-otlp", "--send", "--out", str(target))
+            self.assertEqual(code, 1)
+            self.assertIn("Sent 0 of 2 request(s)", out)
+            self.assertIn("2 of 2 OTLP request(s) failed", err)
+            for settings in ({}, {"otlp_endpoint": f"https://user:{SECRET}@otel.example"}):
+                with _collector() as server:
+                    _write_settings(home, otlp_export="both", **settings)
+                    code, out, _ = _run("trail", "export-otlp", "--send", "--json", "--out", str(home / "n.jsonl"))
+                    self.assertEqual((code, server.requests), (1, []))
+                self.assertIn("no valid otlp_endpoint", json.loads(out)["error"])
+                self.assertNotIn(SECRET, out)
+            self.assertFalse((home / "n.jsonl").exists())
+
+    def test_send_is_owner_only_and_refused_before_anything_is_sent(self):
+        from factonio.entrypoints import commands
+
+        with isolated_hermes_home() as home, _collector() as server, \
+                mock.patch.object(commands, "in_worker_context", return_value=True):
+            _seed(home)
+            _write_settings(home, otlp_endpoint=server.url)
+            code, out, _ = _run("trail", "export-otlp", "--send", "--json", "--out", str(home / "t.jsonl"))
+            self.assertEqual(code, 1)
+            self.assertIn("owner-only", json.loads(out)["error"])
+            self.assertEqual(server.requests, [])
+            self.assertFalse((home / "t.jsonl").exists())
+            self.assertEqual(_run("trail", "export-otlp", "--json")[0], 0)
+
+    def test_usage_errors_exit_2(self):
+        with isolated_hermes_home() as home:
+            _seed(home)
+            for argv in (("--out", str(home / "t.jsonl")), ("--send",)):
+                code, _, err = _run("trail", *argv)
+                self.assertEqual((argv, code), (argv, 2))
+                self.assertIn("require `hermes factonio trail export-otlp`", err)
+            for argv in (("--audit",), ("--recall",), ("--query", "q"), ("--phase", "build"), ("--card", "t_1"),
+                         ("--limit", "5"), ("--markdown",)):
+                code, out, _ = _run("trail", "export-otlp", *argv, "--json")
+                self.assertEqual((argv, code), (argv, 2))
+                self.assertIn(argv[0], json.loads(out)["error"])
+            self.assertFalse((home / "t.jsonl").exists())
+            self.assertEqual(_run("trail", "--json")[0], 0)
+
+    def test_corrupt_stores_fail_closed_with_no_partial_export(self):
+        for store in ("trail", "kanban"):
+            with isolated_hermes_home() as home:
+                _seed(home)
+                path = home / ("plugin-data/factonio/trail.db" if store == "trail" else "kanban.db")
+                for suffix in ("-wal", "-shm"):
+                    Path(f"{path}{suffix}").unlink(missing_ok=True)
+                path.write_bytes(b"not a sqlite database" * 100)
+                code, out, err = _run("trail", "export-otlp", "--out", str(home / "t.jsonl"))
+                self.assertEqual((store, code, out), (store, 1, ""))
+                self.assertTrue(err.startswith("Error: "))
+                self.assertFalse((home / "t.jsonl").exists())
 
 
 if __name__ == "__main__":

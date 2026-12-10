@@ -6,6 +6,8 @@ Card run into one self-contained ``ExportTraceServiceRequest`` that `emit` appen
 (`append_line`) and / or queues for the single daemon HTTP sender (`post_request`). Nothing here ever raises into a
 caller, prints to stdout, or changes a command's result: failures log one rate-limited warning on ``factonio.otlp``.
 With ``otlp_export: off`` (the default) nothing is exported and no `traces/` file or directory is created.
+`export_workstreams` is the read-only on-demand `trail export-otlp` shell (any ``otlp_export``); unlike the live sinks
+its store, ``--out`` and ``--send`` failures raise so the CLI fails closed.
 """
 
 from __future__ import annotations
@@ -14,41 +16,53 @@ import atexit
 import fcntl
 import gzip
 import http.client
+import json
 import logging
 import os
 import queue
 import re
+import sqlite3
 import stat
+import tempfile
 import threading
 import time
 import urllib.parse
-from contextlib import closing
+from contextlib import closing, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from ..config.config import get_root_hermes_home_path, read_plugin_settings_strict, save_settings
+from ..config.config import get_repo, get_root_hermes_home_path, read_plugin_settings_strict, save_settings
 from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, \
     table_columns, task_workstream
+from ..foundation.validators import OWNER_REPO_RE, is_local_only_entry
 from ..foundation.vocabulary import PLUGIN_ID, VERIFY_PHASES, WORKER_PROFILE
 from ..metrics.otlp import (
     AUTH_HEADER_ENV_VARS,
     COMPRESSION_ENV_VARS,
     DEFAULT_TRACES_RELPATH,
+    EXPORT_HTTP_TIMEOUT_S,
     LIVE_HTTP_TIMEOUT_S,
     CardFacts,
     DecisionFacts,
     OtlpSettings,
     Span,
+    WorkstreamFacts,
     encode_export_request,
     encode_line,
     live_card_run_spans,
     live_decision_spans,
     parse_otlp_headers,
+    project_workstream,
     resolve_otlp_compression,
     resolve_otlp_settings,
     settings_payload,
+    trace_id_for,
     validate_otlp_endpoint,
 )
+from ..repos.forge import repo_forge, repo_identity
+from ..trail.decisions import workstream_modes_from_trail, workstream_repos_on_conn
+from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
 from ..verification.panel import card_targets, classify_phase, explicit_verify_verdict, parse_json_dict, \
     parse_unit_slug
 from .summary_hooks import CLEAN_EXIT_KINDS
@@ -480,3 +494,170 @@ def on_otlp_worker_exited(**kwargs: Any) -> None:
     """`on_kanban_worker_exited`: one live card-run payload for a non-clean Factonio worker exit."""
     if kwargs.get("exit_kind") not in CLEAN_EXIT_KINDS:
         _guarded(kwargs, "exited")
+
+
+# --- on-demand export (`hermes factonio trail export-otlp`) ---------------------------------------------------------
+
+_DECISION_SQL = ("SELECT id, ts, {ws} AS workstream, phase, card_id, decision, result, evidence_json FROM decisions "
+                 "WHERE {where} ORDER BY ts, id")
+_OUT_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+@dataclass(frozen=True)
+class WorkstreamExport:
+    """One Workstream's complete export tree as an encoded ``ExportTraceServiceRequest`` (``line``: no newline)."""
+
+    workstream: str
+    trace_id: str
+    spans: int
+    events: int
+    request: dict[str, Any]
+    line: str
+
+    def summary(self) -> dict[str, Any]:
+        return {"workstream": self.workstream, "trace_id": self.trace_id, "spans": self.spans, "events": self.events}
+
+
+def _decision_row(row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        evidence = json.loads(row["evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        evidence = {}
+    return {**dict(row), "evidence": evidence}
+
+
+def _read_trail(workstream: Optional[str]) -> tuple[list[DecisionFacts], dict[str, str], dict[str, str]]:
+    """Every non-blank-Workstream decision (or ``workstream``'s) plus each Workstream's repo slug and mode, from one
+    read-only `trail.db` snapshot; a corrupt store raises (``sqlite3.Error`` / ``OSError``), never a partial read."""
+    path = resolve_db_path(None)
+    if not trail_db_exists(path):
+        return [], {}, {}
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        ws = workstream_column(conn, "decisions")
+        where, params = (f"{ws} = ?", [workstream]) if workstream else (f"{ws} != ''", [])
+        rows = conn.execute(_DECISION_SQL.format(ws=ws, where=where), params).fetchall()
+        facts = [f for f in (decision_facts(_decision_row(r)) for r in rows) if f.workstream]
+        names = sorted({f.workstream for f in facts})
+        repos = workstream_repos_on_conn(conn, names)
+        modes = workstream_modes_from_trail(names, conn=conn)
+    return facts, repos, {name: str(v.get("mode") or "") for name, v in modes.items()}
+
+
+def _read_kanban(workstream: Optional[str]) -> dict[str, list[CardFacts]]:
+    """``{workstream: [CardFacts]}`` for every Factonio Card (archived included) from one read-only `kanban.db`
+    snapshot; a corrupt or non-regular store raises ``sqlite3.Error``."""
+    conn = open_kanban_ro(resolve_kanban_db_path(None), strict=True)
+    if conn is None:
+        return {}
+    with closing(conn), read_trail_snapshot(conn):
+        cols = select_list(_TASK_COLUMNS, table_columns(conn, "tasks", strict=True))
+        tasks = [dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks ORDER BY id").fetchall()]
+        tasks = [t for t in tasks if t.get("assignee") in (None, WORKER_PROFILE) and task_workstream(t)
+                 and (workstream is None or task_workstream(t) == workstream)]
+        runs = load_runs_by_task(conn, [t["id"] for t in tasks])
+    cards: dict[str, list[CardFacts]] = {}
+    for task in tasks:
+        cards.setdefault(task_workstream(task), []).append(card_facts(task, runs.get(task["id"], [])))
+    return cards
+
+
+def _forge_url(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
+    if not entry or is_local_only_entry(entry):
+        return None
+    try:
+        return repo_forge(entry).repo_url(repo_identity(entry))
+    except (KeyError, ValueError):
+        return None
+
+
+def _repo_facts(slug: str) -> tuple[str, Optional[str]]:
+    """A trail repo slug's ``owner/name`` (registry entry, else the slug itself when it has that shape) and forge URL."""
+    entry = get_repo(slug) if slug else None
+    if entry:
+        return str(entry.get("repo") or ""), _forge_url(entry)
+    return (slug if OWNER_REPO_RE.fullmatch(slug) else ""), None
+
+
+def _repo_keys(repo: str) -> set[str]:
+    """Lowercase spellings ``--repo`` matches: itself plus its registry entry's slug and ``owner/name``."""
+    entry = get_repo(repo)
+    keys = {repo.strip().lower()}
+    if entry:
+        keys |= {str(entry.get("slug") or "").lower(), str(entry.get("repo") or "").lower()}
+    return keys - {""}
+
+
+def _export(facts: WorkstreamFacts) -> WorkstreamExport:
+    spans = project_workstream(facts)
+    request = encode_export_request(spans, service_version=service_version())
+    return WorkstreamExport(facts.workstream, trace_id_for(facts.workstream), len(spans),
+                            sum(len(span.events) for span in spans), request, encode_line(request))
+
+
+def export_workstreams(workstream: Optional[str] = None, repo: Optional[str] = None) -> list[WorkstreamExport]:
+    """Read-only on-demand export: one complete tree per Workstream found in `trail.db` / `kanban.db` (``workstream``
+    only, filtered by ``repo``), sorted by slug. Works whatever ``otlp_export`` is; mutates no store."""
+    decisions, repos, modes = _read_trail(workstream)
+    cards = _read_kanban(workstream)
+    by_workstream: dict[str, list[DecisionFacts]] = {}
+    for decision in decisions:
+        by_workstream.setdefault(decision.workstream, []).append(decision)
+    keys = _repo_keys(repo) if repo else None
+    exports = []
+    for name in sorted(set(by_workstream) | set(cards)):
+        slug = repos.get(name, "")
+        full, url = _repo_facts(slug)
+        if keys is not None and not ({slug.lower(), full.lower()} - {""}) & keys:
+            continue
+        exports.append(_export(WorkstreamFacts(name, full, modes.get(name, ""), url, tuple(cards.get(name, ())),
+                                               tuple(by_workstream.get(name, ())))))
+    return exports
+
+
+def export_traces_url() -> str:
+    """The configured traces URL for ``--send`` (whatever ``otlp_export`` is); ``ValueError`` when there is none."""
+    url = current_settings().traces_url
+    if not url:
+        raise ValueError("no valid otlp_endpoint is configured (set one with `hermes factonio telemetry --endpoint`)")
+    return url
+
+
+def send_lines(url: str, lines: Sequence[str]) -> dict[str, int]:
+    """POST each export line synchronously (`EXPORT_HTTP_TIMEOUT_S`, env headers, optional gzip, no redirects)."""
+    sent = sum(1 for line in lines if post_request(url, line.encode("utf-8"), timeout=EXPORT_HTTP_TIMEOUT_S))
+    return {"sent": sent, "failed": len(lines) - sent}
+
+
+def _out_path(raw: Any) -> str:
+    """``--out`` as an absolute path: a leading ``~`` expanded exactly like `_expand_otlp_file_path` (no strip); a
+    blank value, trailing ``/``, control character or unresolvable ``~user`` is refused (never echoed)."""
+    if not isinstance(raw, str) or not raw.strip() or raw.endswith("/") or _OUT_CONTROL_RE.search(raw):
+        raise ValueError("--out must be a file path (no trailing '/', NUL or control characters)")
+    path = os.path.expanduser(raw) if raw.startswith("~") else raw
+    if path.startswith("~"):
+        raise ValueError("--out names an unknown user's home directory")
+    return os.path.abspath(path)
+
+
+def write_export_file(raw: Any, text: str) -> str:
+    """Atomically replace ``--out`` with ``text`` (``0600`` temp file, fsync, ``os.replace``); the parent must exist
+    and an existing directory, symlink or other non-regular target is refused, never written through."""
+    path = _out_path(raw)
+    parent = os.path.dirname(path)
+    if not os.path.isdir(parent):
+        raise ValueError("--out parent directory does not exist")
+    with suppress(FileNotFoundError):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise ValueError("--out refuses a directory, symlink or other non-regular target")
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return path
