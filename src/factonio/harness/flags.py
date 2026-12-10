@@ -15,6 +15,11 @@ from .profiles import dependency_names
 # A flag registry (`flags.json` / `.factonio/flags.json`) larger than this is never read, hence no signal.
 MAX_FLAG_REGISTRY_BYTES = 1024 * 1024
 FLAG_REGISTRY_SCHEMA_VERSION = 1
+# The accepted registry formats: Factonio's own, the CNCF OpenFeature CLI `flag-manifest.json` and CNCF `flagd`.
+FLAG_REGISTRY_FORMATS = ("factonio", "openfeature_cli", "flagd")
+# Tuples, not sets: an unhashable JSON value (`"flagType": []`) must compare unequal, never raise `TypeError`.
+_OPENFEATURE_TYPES = ("boolean", "string", "integer", "float", "number", "object")
+_FLAGD_STATES = ("ENABLED", "DISABLED")
 
 
 class FeatureFlagSdk(NamedTuple):
@@ -116,15 +121,41 @@ def stack_dependencies(manifests: Mapping[str, Any], stack: str) -> set[str]:
     return {_PEP503_SEPARATORS_RE.sub("-", n) for n in names} if stack == "python" else names
 
 
-def is_flag_registry(text: str) -> bool:
-    """Whether ``text`` is a JSON object with the integer (never ``bool``) ``schema_version`` 1 and a ``flags``
-    list; anything else (invalid JSON, NaN/Infinity, another shape) is no registry."""
+def _is_openfeature_flag(flag: Any) -> bool:
+    return isinstance(flag, dict) and flag.get("flagType") in _OPENFEATURE_TYPES and "defaultValue" in flag
+
+
+def _is_flagd_flag(flag: Any) -> bool:
+    return (isinstance(flag, dict) and flag.get("state") in _FLAGD_STATES and isinstance(flag.get("variants"), dict)
+            and isinstance(flag.get("defaultVariant"), str))
+
+
+def flag_registry_format(text: str) -> str | None:
+    """The `FLAG_REGISTRY_FORMATS` id of the strict-JSON object ``text``: ``factonio`` (integer, never ``bool``,
+    ``schema_version`` 1 and a ``flags`` list), else ``openfeature_cli`` / ``flagd`` when ``flags`` is a non-empty
+    object whose every value is an entry of that one format; anything else (invalid JSON, NaN/Infinity, mixed
+    entries, another shape) is ``None``."""
     try:
         doc = json.loads(text, parse_constant=_reject_constant)
     except (ValueError, RecursionError):
-        return False
-    return (isinstance(doc, dict) and type(doc.get("schema_version")) is int
-            and doc["schema_version"] == FLAG_REGISTRY_SCHEMA_VERSION and isinstance(doc.get("flags"), list))
+        return None
+    if not isinstance(doc, dict):
+        return None
+    flags = doc.get("flags")
+    if (type(doc.get("schema_version")) is int and doc["schema_version"] == FLAG_REGISTRY_SCHEMA_VERSION
+            and isinstance(flags, list)):
+        return "factonio"
+    if not isinstance(flags, dict) or not flags:
+        return None
+    for name, matches in (("openfeature_cli", _is_openfeature_flag), ("flagd", _is_flagd_flag)):
+        if all(map(matches, flags.values())):
+            return name
+    return None
+
+
+def is_flag_registry(text: str) -> bool:
+    """Whether ``text`` is a flag registry in one of the `FLAG_REGISTRY_FORMATS` (`flag_registry_format`)."""
+    return flag_registry_format(text) is not None
 
 
 def _reject_constant(token: str) -> Any:
@@ -135,10 +166,10 @@ def detect_feature_flags(manifests: Mapping[str, Any], stack_profiles: Sequence[
                          registries: Mapping[str, str]) -> dict[str, Any]:
     """`profile["feature_flags"]`: the `FEATURE_FLAG_SDKS` vendors whose packages a root manifest of a detected
     ``stack_profiles`` stack declares, sorted by (``stack``, ``name``), and the sorted paths of the ``registries``
-    texts that are flag registries; ``detected`` iff either is non-empty."""
+    texts that are flag registries with their ``registry_formats``; ``detected`` iff either is non-empty."""
     deps = {stack: stack_dependencies(manifests, stack) for stack in set(stack_profiles)}
     sdks = sorted({(sdk.stack, sdk.name) for sdk in FEATURE_FLAG_SDKS
                    if sdk.stack in deps and deps[sdk.stack] & set(sdk.packages)})
-    found = sorted(path for path, text in registries.items() if is_flag_registry(text))
-    return {"detected": bool(sdks or found), "sdks": [{"name": name, "stack": stack} for stack, name in sdks],
-            "registries": found}
+    formats = {path: fmt for path, text in sorted(registries.items()) if (fmt := flag_registry_format(text))}
+    return {"detected": bool(sdks or formats), "sdks": [{"name": name, "stack": stack} for stack, name in sdks],
+            "registries": list(formats), "registry_formats": formats}
