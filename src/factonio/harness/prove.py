@@ -1110,8 +1110,7 @@ def verify_formal_trace(
 FORMAL_STARTER_TEMPLATES = Path(__file__).resolve().parent / "templates" / "formal"
 
 
-def _starter_blockers(root: Path, files: list[dict[str, str]],
-                      starter_dir: str = STARTER_DIR) -> tuple[list[str], str]:
+def _starter_blockers(root: Path, files: list[dict[str, str]], starter_dir: str) -> tuple[list[str], str]:
     """Repo-relative paths that block writing the kit into ``starter_dir``, and why (empty when it can be written)."""
     for rel in (".factonio", starter_dir):
         path = root / rel
@@ -1151,7 +1150,7 @@ def _rollback_starter(dir_fds: list[int], created_dirs: list[tuple[int, str]], c
             os.rmdir(name, dir_fd=parent_fd)
 
 
-def _write_starter_kit(root: Path, files: list[dict[str, str]], starter_dir: str = STARTER_DIR) -> None:
+def _write_starter_kit(root: Path, files: list[dict[str, str]], starter_dir: str) -> None:
     """Create missing dirs and every file exclusively in ``starter_dir``, all relative to directory fds opened
     without following symlinks (a ``.factonio`` / ``starter_dir`` swapped for a symlink raises ``OSError``); on any
     failure remove what this call created."""
@@ -1193,7 +1192,14 @@ def scaffold_formal_starter(repo_spec: str, *, stack: str, name: str = DEFAULT_S
                            "files": [{"path": f["path"], "role": f["role"]} for f in files],
                            "run_emitter": formal_starter_run_command(stack, name),
                            "next_steps": formal_starter_next_steps(str(root), stack, name)}
-    existing, why = _starter_blockers(root, files)
+    return _scaffold_starter(res, root, files, STARTER_DIR, dry_run)
+
+
+def _scaffold_starter(res: dict[str, Any], root: Path, files: list[dict[str, str]], starter_dir: str,
+                      dry_run: bool) -> dict[str, Any]:
+    """``res`` refused (nothing written) when a path blocks ``starter_dir``; else with the rendered ``files`` on
+    ``dry_run``, or after writing them all-or-nothing."""
+    existing, why = _starter_blockers(root, files, starter_dir)
     if existing:
         res.update({"ok": False, "refused": True, "existing": existing,
                     "error": f"{why}: {', '.join(existing)}"})
@@ -1201,7 +1207,7 @@ def scaffold_formal_starter(repo_spec: str, *, stack: str, name: str = DEFAULT_S
     if dry_run:
         res["files"] = files
         return res
-    _write_starter_kit(root, files)
+    _write_starter_kit(root, files, starter_dir)
     res["written"] = True
     return res
 
@@ -1227,16 +1233,7 @@ def scaffold_o11y_starter(repo_spec: str, *, stack: str, dry_run: bool = False) 
                            "run_demo": o11y_starter_run_command(stack),
                            "next_steps": o11y_starter_next_steps(str(root), stack),
                            "suggested_hook": suggested_o11y_hook(stack)}
-    existing, why = _starter_blockers(root, files, O11Y_STARTER_DIR)
-    if existing:
-        res.update({"ok": False, "refused": True, "existing": existing, "error": f"{why}: {', '.join(existing)}"})
-        return res
-    if dry_run:
-        res["files"] = files
-        return res
-    _write_starter_kit(root, files, O11Y_STARTER_DIR)
-    res["written"] = True
-    return res
+    return _scaffold_starter(res, root, files, O11Y_STARTER_DIR, dry_run)
 
 
 def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]], *,
