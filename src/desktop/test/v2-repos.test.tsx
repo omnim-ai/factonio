@@ -1,7 +1,7 @@
-// Repositories & policy on /v2 (Unit 5): repo cards with served policy sources, the read-only harness drawer
+// The Settings tab (was Repositories & policy) on /v2: repo cards with served policy sources, the read-only harness drawer
 // (zero requests on open, served approve / revoke actions, a separate Run audit), the repo policy editor
 // (minimal PATCH, dirty fields kept across a background refresh, the discard guard), Factory policy & Doctor,
-// the capability gate and the one-card Settings page. No JSX: this module loads before the harness mocks it.
+// the capability gate and Settings → Plugins → Factonio rendering the same policy section. No JSX: this module loads before the harness mocks it.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult, RestHandler } from './harness'
@@ -71,10 +71,10 @@ function answer(over: Readonly<Record<string, QueryResult>> = {}, caps: readonly
   env.queryData = { v2: (o: UseQueryOptions<unknown>) => table[String(o.queryKey[2])] ?? LOADING }
 }
 
-/** The /factonio page at `#/factonio?tab=repos<query>`; `render()` re-renders under the live route. */
+/** The /factonio page at `#/factonio?tab=settings<query>`; `render()` re-renders under the live route. */
 function mountRepos(query = '', rest?: RestHandler): Mounted & { tree: () => unknown } {
   const m = mountArea('page', rest === undefined ? {} : { rest })
-  setLocation(`#/factonio?tab=repos${query}`)
+  setLocation(`#/factonio?tab=settings${query}`)
   const render = () => { m.render(); return m.render() }
   return { ...m, render, tree: render }
 }
@@ -197,9 +197,9 @@ describe('read-only harness drawer', () => {
     tree = m.render()
     expect(drawerOf(tree)?.props['aria-label']).toBe('Harness status for acme/api')
     expect(m.rests).toEqual([])
-    expect(env.navigations).toEqual(['/factonio?tab=repos&repo=acme-api&harness=1'])
+    expect(env.navigations).toEqual(['/factonio?tab=settings&repo=acme-api&harness=1'])
     click(tree, btn(tree, 'close-harness'))
-    expect([drawerOf(m.render()), env.navigations.at(-1)]).toEqual([null, '/factonio?tab=repos'])
+    expect([drawerOf(m.render()), env.navigations.at(-1)]).toEqual([null, '/factonio?tab=settings'])
     const deep = mountRepos('&repo=grp-web&harness=1')
     expect(drawerOf(deep.tree())?.props['aria-label']).toBe('Harness status for grp/web')
     expect(deep.rests).toEqual([])
@@ -268,7 +268,7 @@ function viaTab(m: { render: () => unknown }, tab: string): unknown {
   click(tree, tabBtn(tree, tab))
   tree = m.render()
   expect([tabBtn(tree, tab).props['aria-selected'], find(tree, n => n.type === 'article' && n.props['data-slug'] === 'acme-api')]).toEqual(['true', null])
-  click(tree, tabBtn(tree, 'repos'))
+  click(tree, tabBtn(tree, 'settings'))
   return m.render()
 }
 
@@ -604,7 +604,7 @@ describe('Factory policy & Doctor (GET /v2/policy)', () => {
     const m = mountRepos()
     const tree = m.tree()
     click(tree, get(tree, n => n.type === 'button' && n.props['data-value'] === 'policy'))
-    expect(env.navigations).toEqual(['/factonio?tab=repos&section=policy'])
+    expect(env.navigations).toEqual(['/factonio?tab=settings&section=policy'])
     expect(get(m.render(), hasCls('fc2-repos-tab')).props['data-section']).toBe('policy')
     expect(findAll(mountRepos('&section=policy').tree(), n => n.type === 'select')).toEqual([])
   })
@@ -735,17 +735,29 @@ describe('Factory policy & Doctor (GET /v2/policy)', () => {
 // --- Settings → Plugins → Factonio ---------------------------------------------------------------------
 
 describe('Settings → Plugins → Factonio', () => {
-  test('one "configured in one place" card linking to Factory policy; no requests', () => {
-    env.queryData = {}
+  test('renders Factory policy & Doctor itself, with a Repositories ↗ link to the page Settings tab', () => {
+    answer()
     const m = mountArea('settings')
     const tree = m.render()
-    expect(findAll(tree, n => n.type === 'section').length).toBe(1)
-    expect(normText(get(tree, n => n.type === 'h3'))).toBe('Factonio is configured in one place')
-    const link = btn(tree, 'open-policy')
-    expect([link.type, link.props['href']]).toEqual(['a', '/factonio?tab=repos&section=policy'])
+    expect(find(tree, n => normText(n) === 'Factonio is configured in one place')).toBeNull()
+    const nav = get(tree, hasCls('fc2-repos-nav'))
+    expect(normText(get(nav, n => n.type === 'h2'))).toBe('Factory policy & Doctor')
+    const link = get(nav, n => n.type === 'a')
+    expect([normText(link), link.props['href']]).toEqual(['Repositories \u2197', '/factonio?tab=settings'])
     const r = click(tree, link)
-    expect([r.prevented, env.navigations]).toEqual([true, ['/factonio?tab=repos&section=policy']])
-    expect([m.rests, env.queries]).toEqual([[], []])
+    expect([r.prevented, env.navigations]).toEqual([true, ['/factonio?tab=settings']])
+    // The same read-only cards as the page tab, from GET /v2/policy only.
+    expect(findAll(tree, n => n.type === 'section' && hasCls('fc2-card')(n)).map(h => h.node.props['data-section']))
+      .toEqual(['fc2-pg-h', 'fc2-pm-h', 'fc2-pv-h', 'fc2-pw-h', 'fc2-pt-h', 'fc2-doctor-h'])
+    expect(normText(get(tree, hasCls('fc2-policy-lead')))).toBe('Read-only here. Precedence: Repository → Factory policy → Built-in default. Edit in Agent settings')
+    expect(new Set(env.queries.filter(q => q.key[1] === 'v2').map(q => String(q.key[2])))).toEqual(new Set(['status', 'policy']))
+    expect([m.rests, find(tree, n => n.type === 'select')]).toEqual([[], null])
+  })
+
+  test('an older backend without v2_policy shows the per-surface notice and keeps the Repositories link', () => {
+    answer({}, ['v2_repos'])
+    const tree = mountArea('settings').render()
+    expect(normText(get(tree, byAttr('data-state', 'unsupported')))).toContain('Factory policy & Doctor needs a newer Factonio backend.')
+    expect(get(get(tree, hasCls('fc2-repos-nav')), n => n.type === 'a').props['href']).toBe('/factonio?tab=settings')
   })
 })
-

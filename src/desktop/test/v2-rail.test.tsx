@@ -223,6 +223,9 @@ describe('session watch rail', () => {
     // ↗ is marked current while the Inspector shows that unit.
     setLocation('#/factonio?tab=work&ws=alpha&unit=pr%3A1')
     expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['aria-current']).toBe('page')
+    // A routed gate (`item`) is the detail then, even with the same `ws`+`unit` in the URL.
+    setLocation('#/factonio?tab=work&item=land_change-1&ws=alpha&unit=pr%3A1')
+    expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['aria-current']).toBeUndefined()
   })
 
   test('styles: the spinner turns 1.2s and stops for reduced motion or paused renderers; idle states carry the watermark', () => {

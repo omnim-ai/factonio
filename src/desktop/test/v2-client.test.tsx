@@ -429,14 +429,15 @@ describe('feed-aware queries', () => {
 // --- URL scheme -----------------------------------------------------------------------------------
 
 describe('/factonio URL scheme', () => {
-  const ALL = ['work', 'insights', 'ledger', 'repos'] as const
-  const SHIPPED = ['insights', 'ledger', 'repos'] as const
+  const ALL = ['work', 'ledger', 'insights', 'settings'] as const
+  const SHIPPED = ['ledger', 'insights', 'settings'] as const
 
   test('tabs, legacy aliases and ?workstream= resolve among the visible tabs', () => {
-    const cases: [string | null, string | null, readonly ('work' | 'insights' | 'ledger' | 'repos')[], string | null][] = [
-      ['work', null, ALL, 'work'], [null, null, ALL, 'work'], [null, null, SHIPPED, 'insights'], ['overview', null, ALL, 'insights'],
-      ['decisions', 'w', ALL, 'ledger'], [' Repositories ', null, ALL, 'repos'], [null, 'acme-i42', ALL, 'ledger'], ['workstreams', 'w', ALL, 'work'],
-      ['inbox', null, ALL, 'work'], [' Inbox ', 'w', ALL, 'work'], ['inbox', null, SHIPPED, 'insights'], ['bogus', 'w', SHIPPED, 'ledger'], [null, '  ', SHIPPED, 'insights'], [null, 'w', ['insights'], 'insights'], [null, null, [], null],
+    const cases: [string | null, string | null, readonly ('work' | 'ledger' | 'insights' | 'settings')[], string | null][] = [
+      ['work', null, ALL, 'work'], [null, null, ALL, 'work'], [null, null, SHIPPED, 'ledger'], ['overview', null, ALL, 'insights'],
+      ['decisions', 'w', ALL, 'ledger'], [' Repositories ', null, ALL, 'settings'], ['repos', 'w', ALL, 'settings'], ['Settings', null, ALL, 'settings'],
+      [null, 'acme-i42', ALL, 'ledger'], ['workstreams', 'w', ALL, 'work'],
+      ['inbox', null, ALL, 'work'], [' Inbox ', 'w', ALL, 'work'], ['inbox', null, SHIPPED, 'ledger'], ['bogus', 'w', SHIPPED, 'ledger'], [null, '  ', SHIPPED, 'ledger'], [null, 'w', ['insights'], 'insights'], [null, null, [], null],
     ]
     for (const [tab, ws, visible, want] of cases) expect([tab, ws, visible, resolveTab(tab, ws, visible)]).toEqual([tab, ws, visible, want])
   })
@@ -447,7 +448,7 @@ describe('/factonio URL scheme', () => {
       .toBe('/factonio?tab=work&ws=acme-i42&unit=unit+a%2Fb&stage=merge_gate')
     expect(pageHref({ tab: 'ledger', until: '2026-12-09', since: '2026-12-01', repo_scope: 'other', repo: 'r', q: 'gate', preset: 'human', workstream: 'w' }))
       .toBe('/factonio?tab=ledger&preset=human&q=gate&repo=r&repo_scope=other&since=2026-12-01&until=2026-12-09&workstream=w')
-    expect(pageHref({ tab: 'repos', harness: '1', repo: 'acme', section: 'list' })).toBe('/factonio?tab=repos&repo=acme&section=list&harness=1')
+    expect(pageHref({ tab: 'settings', harness: '1', repo: 'acme', section: 'list' })).toBe('/factonio?tab=settings&repo=acme&section=list&harness=1')
     env.navigations.length = 0
     navigatePage({ tab: 'insights', range: '7d', repo: 'acme' })
     expect(env.navigations).toEqual(['/factonio?tab=insights&repo=acme&range=7d'])
@@ -460,7 +461,7 @@ describe('/factonio URL scheme', () => {
       inboxItemHref(item({ kind: 'approve_harness', repo: 'acme' })), inboxItemHref(item({ kind: 'approve_harness' })),
       inboxItemHref(item({ kind: 'audit_finding', repo: 'acme' })), inboxItemHref(item({ kind: 'publish_change' })),
     ]).toEqual([
-      '/factonio?tab=work&ws=acme-i42&unit=pr%3A42', '/factonio?tab=work&ws=acme-i42', '/factonio?tab=repos&repo=acme&harness=1',
+      '/factonio?tab=work&ws=acme-i42&unit=pr%3A42', '/factonio?tab=work&ws=acme-i42', '/factonio?tab=settings&repo=acme&harness=1',
       '/factonio?tab=work&item=i1', '/factonio?tab=ledger&preset=flagged', '/factonio?tab=work&item=i1',
     ])
   })
@@ -470,7 +471,7 @@ describe('/factonio URL scheme', () => {
     expect([
       itemHref(item({})), itemHref(item({ kind: 'approve_harness', workstream: null, unit_key: null })),
       itemHref(item({ needs_you: false })), itemHref(item({ needs_you: false, kind: 'approve_harness', workstream: null, unit_key: null })),
-    ]).toEqual(['/factonio?tab=work&item=i1', '/factonio?tab=work&item=i1', '/factonio?tab=work&ws=acme-i42&unit=pr%3A42', '/factonio?tab=repos&repo=acme&harness=1'])
+    ]).toEqual(['/factonio?tab=work&item=i1', '/factonio?tab=work&item=i1', '/factonio?tab=work&ws=acme-i42&unit=pr%3A42', '/factonio?tab=settings&repo=acme&harness=1'])
   })
 
   test('ROUTE: the live search + hash, heard on hashchange and popstate until unsubscribed; subscribe emits at once', () => {

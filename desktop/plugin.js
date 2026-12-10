@@ -729,10 +729,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-head { display: flex; flex-direction: column; gap: 2px; }
 .fc2-ins-title { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
 .fc2-ins-h { margin: 0; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
-.fc2-ins-routing { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 12px 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
-.fc2-ins-routing .fc2-content, .fc2-ins-routing .fc2-state { padding: 0; text-align: left; }
-.fc2-ins-routing-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: var(--fc2-t13); }
-.fc2-ins-routing-row > span { display: inline-flex; align-items: center; gap: 6px; }
+.fc2-ins-policy { margin: 0; font-size: var(--fc2-t13); color: var(--fc2-fg-1); }
+.fc2-ins-policy .fc2-link { display: inline; min-height: 0; }
 .fc2-ins-scope { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); }
 .fc2-ins-scope > .fc2-content { display: flex; flex-direction: column; gap: 16px; }
 .fc2-ins-scope-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
@@ -753,7 +751,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-table thead th { color: var(--fc2-fg-2); font-weight: 500; }
 .fc2-ins-table tbody th { font-weight: 500; }
 .fc2-ins-table .fc2-num { text-align: right; font-variant-numeric: tabular-nums; }
-@media (forced-colors: active) { .fc2-ins-tile, .fc2-ins-routing, .fc2-ins-scope { border-color: CanvasText; } .fc2-ins-line { stroke: CanvasText; } .fc2-ins-dot { fill: CanvasText; } }
+@media (forced-colors: active) { .fc2-ins-tile, .fc2-ins-scope { border-color: CanvasText; } .fc2-ins-line { stroke: CanvasText; } .fc2-ins-dot { fill: CanvasText; } }
 
 /* == fc2:repos == */
 .fc2-repos-tab { display: flex; flex-direction: column; gap: 16px; padding-top: 12px; font-size: var(--fc2-t13); color: var(--fc2-fg-0); }
@@ -806,7 +804,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-policy > .fc2-content { display: flex; flex-direction: column; gap: 12px; }
 .fc2-policy-lead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .fc2-policy-lead .fc2-sub { flex: 1; }
-.fc2-repos-tab .fc2-card { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; }
+.fc2-repos-tab .fc2-card { display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 10px; padding: 12px 16px; }
 .fc2-repos-tab .fc2-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fc2-repos-tab .fc2-card-t { flex: 1; margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
 .fc2-repos-tab .fc2-card .fc2-pol { padding: 0; }
@@ -824,8 +822,6 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 
 /* == fc2:settings == */
 .fc2-settings { max-width: 640px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); }
-.fc2-settings-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
-.fc2-settings .fc2-card-t { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
 .fc2-settings .fc2-sub { margin: 0; font-size: var(--fc2-t13); line-height: 20px; color: var(--fc2-fg-1); }
 .fc2-settings a.fc2-btn, .fc2-repos-tab a.fc2-btn { text-decoration: none; }
 
@@ -1466,13 +1462,14 @@ function Glyph({ kind, label }) {
 }
 
 // src/desktop/api/routes.ts
-var PAGE_TABS = ["work", "insights", "ledger", "repos"];
+var PAGE_TABS = ["work", "ledger", "insights", "settings"];
 var TAB_ALIASES = {
   inbox: "work",
   workstreams: "work",
   overview: "insights",
   decisions: "ledger",
-  repositories: "repos"
+  repos: "settings",
+  repositories: "settings"
 };
 var INSPECTOR_STAGES = ["framing", "build", "mechanical_verification", "ai_verification", "merge_gate"];
 var LEDGER_PRESETS = ["mine", "human", "merges", "overrides", "flagged", "all"];
@@ -1554,7 +1551,7 @@ function inboxItemHref(item) {
   if (item.workstream)
     return inspectorHref(item.workstream, item.unit_key);
   if (item.kind === "approve_harness" && item.repo)
-    return pageHref({ tab: "repos", repo: item.repo, harness: "1" });
+    return pageHref({ tab: "settings", repo: item.repo, harness: "1" });
   if (item.kind === "audit_finding")
     return pageHref({ tab: "ledger", preset: "flagged" });
   return gateHref(item.id);
@@ -2486,69 +2483,19 @@ function useScope() {
   const apply = (next) => navigatePage({ tab: "insights", range: next.range, repo: next.repo });
   return [scope, apply];
 }
-var sourceText = (source) => source === "invalid" ? "invalid value" : `from ${source}`;
-function ModelRouting({ ctx }) {
-  const { query, paused } = useV2Query(ctx, { queryKey: v2Key("policy"), queryFn: () => getPolicy(ctx) });
-  return /* @__PURE__ */ jsxs12("section", {
-    className: "fc2-ins-routing",
-    "aria-labelledby": "fc2-ins-routing-h",
+var POLICY_HREF = pageHref({ tab: "settings", section: "policy" });
+function PolicyLink() {
+  return /* @__PURE__ */ jsxs12("p", {
+    className: "fc2-ins-policy",
     children: [
-      /* @__PURE__ */ jsx13("h3", {
-        id: "fc2-ins-routing-h",
-        className: "fc2-ins-h",
-        children: "Model routing"
-      }, "h"),
-      /* @__PURE__ */ jsx13(ScreenState, {
-        query,
-        paused,
-        children: (p) => /* @__PURE__ */ jsxs12("div", {
-          className: "fc2-ins-routing-row",
-          children: [
-            /* @__PURE__ */ jsx13("span", {
-              className: "fc2-help",
-              children: "Current configuration, not affected by the range below"
-            }, "note"),
-            /* @__PURE__ */ jsxs12("span", {
-              "data-field": "default_rigor",
-              children: [
-                "Rigor ",
-                /* @__PURE__ */ jsx13("b", {
-                  children: p.defaults.default_rigor.effective === null ? "—" : String(p.defaults.default_rigor.effective)
-                }, "v"),
-                /* @__PURE__ */ jsx13("span", {
-                  className: "fc2-help",
-                  children: ` (${sourceText(p.defaults.default_rigor.source)})`
-                }, "s")
-              ]
-            }, "rigor"),
-            /* @__PURE__ */ jsxs12("span", {
-              "data-field": "verify_panel",
-              children: [
-                "Verification Panel ",
-                p.verify_panel.valid ? /* @__PURE__ */ jsx13(Badge, {
-                  tone: "ok",
-                  children: "Valid"
-                }, "b") : /* @__PURE__ */ jsx13(Badge, {
-                  tone: "warn",
-                  children: "Not valid"
-                }, "b")
-              ]
-            }, "panel"),
-            p.verify_panel.warning ? /* @__PURE__ */ jsx13("p", {
-              className: "fc2-err",
-              role: "status",
-              children: p.verify_panel.warning
-            }, "w") : null,
-            /* @__PURE__ */ jsx13("button", {
-              type: "button",
-              className: "fc2-btn fc2-btn--sm fc2-btn--ghost",
-              "data-action": "open-policy",
-              onClick: () => navigatePage({ tab: "repos", section: "policy" }),
-              children: "Edit in Factory policy"
-            }, "go")
-          ]
-        })
-      }, "s")
+      "Model routing and the Verification Panel are set in ",
+      /* @__PURE__ */ jsx13(NavLink, {
+        href: POLICY_HREF,
+        className: "fc2-link",
+        arrow: false,
+        children: "Factory policy"
+      }, "a"),
+      "."
     ]
   });
 }
@@ -2820,9 +2767,7 @@ function InsightsSurface({ ctx, status }) {
           }, "s")
         ]
       }, "h"),
-      hasCapability(status, "v2_policy") ? /* @__PURE__ */ jsx13(ModelRouting, {
-        ctx
-      }, "r") : null,
+      hasCapability(status, "v2_policy") ? /* @__PURE__ */ jsx13(PolicyLink, {}, "r") : null,
       /* @__PURE__ */ jsxs12("section", {
         className: "fc2-ins-scope",
         "aria-labelledby": "fc2-ins-scope-h",
@@ -5995,16 +5940,16 @@ function ReposList({ ctx, drawer, onDrawer, onPolicy }) {
   });
 }
 
-// src/desktop/views/page/ReposTab.tsx
+// src/desktop/views/page/SettingsTab.tsx
 import { jsx as jsx27, jsxs as jsxs23 } from "react/jsx-runtime";
 var SECTIONS = [{ value: "list", label: "Repositories" }, { value: "policy", label: "Factory policy & Doctor" }];
-function ReposTab({ ctx }) {
+function SettingsTab({ ctx }) {
   const route = useRoute();
   const section = route.section ?? "list";
   const drawer = route.harness ? route.repo : null;
   const { status } = useStatusQuery(ctx);
-  const go = (next) => navigatePage({ tab: "repos", section: next === "policy" ? "policy" : null });
-  const openDrawer = (slug) => navigatePage(slug === null ? { tab: "repos" } : { tab: "repos", repo: slug, harness: "1" });
+  const go = (next) => navigatePage({ tab: "settings", section: next === "policy" ? "policy" : null });
+  const openDrawer = (slug) => navigatePage(slug === null ? { tab: "settings" } : { tab: "settings", repo: slug, harness: "1" });
   return /* @__PURE__ */ jsxs23("div", {
     className: "fc2-repos-tab",
     "data-section": section,
@@ -6045,7 +5990,7 @@ function ReposTab({ ctx }) {
     ]
   });
 }
-var REPOS_TAB = { id: "repos", label: "Repositories & policy", shipped: true, Panel: ReposTab };
+var SETTINGS_TAB = { id: "settings", label: "Settings", shipped: true, Panel: SettingsTab };
 
 // src/desktop/views/workstreams/data.ts
 function useTaxonomy2(ctx) {
@@ -8083,16 +8028,13 @@ var BackToWork = ({ onBack }) => /* @__PURE__ */ jsx36("button", {
   onClick: onBack,
   children: "Back to Work"
 });
-function GateDetail({ ctx, item, onBack }) {
+function GateDetail({ ctx, item }) {
   return /* @__PURE__ */ jsxs32("article", {
     className: "fc2-work-item",
     "data-needs": item.needs_you ? "true" : "false",
     "data-id": item.id,
     "data-kind": item.kind,
     children: [
-      /* @__PURE__ */ jsx36(BackToWork, {
-        onBack
-      }, "back"),
       /* @__PURE__ */ jsxs32("header", {
         children: [
           /* @__PURE__ */ jsx36("h2", {
@@ -8118,7 +8060,7 @@ function GateDetail({ ctx, item, onBack }) {
     ]
   });
 }
-function Calm({ title, help, onBack }) {
+function Calm({ title, help }) {
   return /* @__PURE__ */ jsxs32("div", {
     className: "fc2-calm",
     "data-empty": "not-found",
@@ -8128,39 +8070,39 @@ function Calm({ title, help, onBack }) {
         className: "fc2-calm-title",
         children: title
       }, "h"),
-      help ? /* @__PURE__ */ jsx36("p", {
+      /* @__PURE__ */ jsx36("p", {
         className: "fc2-help",
         children: help
-      }, "p") : null,
-      onBack ? /* @__PURE__ */ jsx36(BackToWork, {
-        onBack
-      }, "b") : null
+      }, "p")
     ]
   });
 }
 function SelectedGate({ ctx, id, onBack }) {
   const { status, inbox, paused } = useGlobalInbox(ctx);
-  return /* @__PURE__ */ jsx36(CapabilityGate, {
-    status,
-    requires: ["v2_inbox"],
-    surface: "This gate",
-    children: () => /* @__PURE__ */ jsx36(ScreenState, {
-      query: inbox,
-      paused,
-      children: (data) => {
-        const item = data.items.find((i) => i.id === id);
-        return item === undefined ? /* @__PURE__ */ jsx36(Calm, {
-          title: "That gate is closed",
-          help: "It was handled since this link was made.",
-          onBack
-        }) : /* @__PURE__ */ jsx36(GateDetail, {
-          ctx,
-          item,
-          onBack
-        });
-      }
-    })
-  });
+  return [
+    /* @__PURE__ */ jsx36(BackToWork, {
+      onBack
+    }, "back"),
+    /* @__PURE__ */ jsx36(CapabilityGate, {
+      status,
+      requires: ["v2_inbox"],
+      surface: "This gate",
+      children: () => /* @__PURE__ */ jsx36(ScreenState, {
+        query: inbox,
+        paused,
+        children: (data) => {
+          const item = data.items.find((i) => i.id === id);
+          return item === undefined ? /* @__PURE__ */ jsx36(Calm, {
+            title: "That gate is closed",
+            help: "It was handled since this link was made."
+          }) : /* @__PURE__ */ jsx36(GateDetail, {
+            ctx,
+            item
+          }, item.id);
+        }
+      })
+    }, "gate")
+  ];
 }
 function Detail({ ctx, sel, route, go, onBack }) {
   if (sel === null)
@@ -8252,7 +8194,7 @@ var WORK_TAB = { id: "work", label: "Work", shipped: true, Panel: WorkTab, Badge
 
 // src/desktop/views/page/FactonioPage.tsx
 import { jsx as jsx38, jsxs as jsxs33 } from "react/jsx-runtime";
-var TABS = [WORK_TAB, INSIGHTS_TAB, LEDGER_TAB, REPOS_TAB];
+var TABS = [WORK_TAB, LEDGER_TAB, INSIGHTS_TAB, SETTINGS_TAB];
 var VISIBLE = TABS.filter((t) => t.shipped);
 var VISIBLE_IDS = VISIBLE.map((t) => t.id);
 var KEY_STEP = {
@@ -8321,7 +8263,7 @@ function FactonioPage({ ctx }) {
             }, "t"),
             /* @__PURE__ */ jsx38("p", {
               className: "fc2-sub",
-              children: "One factory, three jobs: act, watch, audit and tune."
+              children: "Every chat and repository: act, audit, measure, tune."
             }, "s"),
             tab === null ? null : /* @__PURE__ */ jsx38(PageTabs, {
               ctx,
@@ -9429,7 +9371,7 @@ function Line2({ unit, taxonomy }) {
     ]
   });
 }
-var inInspector = (route, workstream, key) => resolveTab(route.tab, route.workstream, PAGE_TABS) === "work" && route.ws === workstream && route.unit === key;
+var inInspector = (route, workstream, key) => resolveTab(route.tab, route.workstream, PAGE_TABS) === "work" && route.item === null && route.ws === workstream && route.unit === key;
 function servedUnit(detail, key) {
   const units = detail?.units;
   return Array.isArray(units) ? units.find((u) => u.key === key) : undefined;
@@ -9957,34 +9899,35 @@ function RailPane({ ctx }) {
 
 // src/desktop/views/settings/SettingsPage.tsx
 import { jsx as jsx45, jsxs as jsxs40 } from "react/jsx-runtime";
-var POLICY_ROUTE = { tab: "repos", section: "policy" };
-function openPolicy(e) {
-  e.preventDefault();
-  navigatePage(POLICY_ROUTE);
-}
-function SettingsPage(_props) {
+function SettingsPage({ ctx }) {
+  const { status } = useStatusQuery(ctx);
   return /* @__PURE__ */ jsx45("div", {
     className: "fc2-root fc2-settings",
-    children: /* @__PURE__ */ jsxs40("section", {
-      className: "fc2-card fc2-settings-card",
-      "aria-labelledby": "fc2-settings-h",
+    children: /* @__PURE__ */ jsxs40("div", {
+      className: "fc2-repos-tab",
+      "data-section": "policy",
       children: [
-        /* @__PURE__ */ jsx45("h3", {
-          id: "fc2-settings-h",
-          className: "fc2-card-t",
-          children: "Factonio is configured in one place"
-        }, "t"),
-        /* @__PURE__ */ jsx45("p", {
-          className: "fc2-sub",
-          children: "Global defaults, phase models, the Verification Panel, watchdog timings and environment health live on the Factory policy page, beside each repository’s own policy."
-        }, "p"),
-        /* @__PURE__ */ jsx45("a", {
-          className: "fc2-btn fc2-btn--pri",
-          href: pageHref(POLICY_ROUTE),
-          "data-action": "open-policy",
-          onClick: openPolicy,
-          children: "Open Factory policy & Doctor"
-        }, "a")
+        /* @__PURE__ */ jsxs40("div", {
+          className: "fc2-repos-nav",
+          children: [
+            /* @__PURE__ */ jsx45("h2", {
+              className: "fc2-view-title",
+              children: "Factory policy & Doctor"
+            }, "t"),
+            /* @__PURE__ */ jsx45(NavLink, {
+              href: pageHref({ tab: "settings" }),
+              children: "Repositories"
+            }, "repos")
+          ]
+        }, "nav"),
+        /* @__PURE__ */ jsx45(CapabilityGate, {
+          status,
+          requires: ["v2_policy"],
+          surface: "Factory policy & Doctor",
+          children: () => /* @__PURE__ */ jsx45(PolicySection, {
+            ctx
+          })
+        }, "policy")
       ]
     })
   });

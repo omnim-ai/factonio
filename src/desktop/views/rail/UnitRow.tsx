@@ -62,9 +62,12 @@ function Line2({ unit, taxonomy }: { unit: UnitSummaryV2; taxonomy: TaxonomyResp
 
 type Route = ReturnType<typeof useRoute>
 
-/** True while the Inspector shows this unit (the `Work` tab, also through an alias or a bare `/factonio`). */
+/**
+ * True while the Inspector shows this unit (the `Work` tab, also through an alias or a bare `/factonio`); a routed
+ * `item` wins over `ws`/`unit` (the gate is the detail then), so the Inspector link is not current.
+ */
 const inInspector = (route: Route, workstream: string, key: string) =>
-  resolveTab(route.tab, route.workstream, PAGE_TABS) === 'work' && route.ws === workstream && route.unit === key
+  resolveTab(route.tab, route.workstream, PAGE_TABS) === 'work' && route.item === null && route.ws === workstream && route.unit === key
 
 /** The unit's served detail; a payload without a `units` array (outside the contract) finds none rather than throwing. */
 function servedUnit(detail: WorkstreamDetailResponse | undefined, key: string): UnitDetailV2 | undefined {

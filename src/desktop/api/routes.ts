@@ -1,16 +1,16 @@
-// The `/factonio` URL scheme (spec "URL scheme"): `?tab=work|insights|ledger|repos` plus each tab's
+// The `/factonio` URL scheme (spec "URL scheme"): `?tab=work|ledger|insights|settings` plus each tab's
 // documented parameters. Read through `useRoute` (the reactive `ROUTE` atom), written through `navigatePage`.
 import type { InboxItemV2 } from '../types/api.generated'
 import { ROUTE_PATH } from '../pure/constants'
 import { ROUTE, routeQueryParam } from './host'
 import { host, useValue } from './runtime'
 
-export const PAGE_TABS = ['work', 'insights', 'ledger', 'repos'] as const
+export const PAGE_TABS = ['work', 'ledger', 'insights', 'settings'] as const
 export type PageTab = (typeof PAGE_TABS)[number]
 
 /** Historical `?tab=` values keep opening their successor tab (every other parameter keeps its meaning). */
 export const TAB_ALIASES: Readonly<Record<string, PageTab>> = {
-  inbox: 'work', workstreams: 'work', overview: 'insights', decisions: 'ledger', repositories: 'repos',
+  inbox: 'work', workstreams: 'work', overview: 'insights', decisions: 'ledger', repos: 'settings', repositories: 'settings',
 }
 
 export const INSPECTOR_STAGES = ['framing', 'build', 'mechanical_verification', 'ai_verification', 'merge_gate'] as const
@@ -102,7 +102,7 @@ export const gateHref = (itemId: string): string => pageHref({ tab: 'work', item
  */
 export function inboxItemHref(item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo'>): string {
   if (item.workstream) return inspectorHref(item.workstream, item.unit_key)
-  if (item.kind === 'approve_harness' && item.repo) return pageHref({ tab: 'repos', repo: item.repo, harness: '1' })
+  if (item.kind === 'approve_harness' && item.repo) return pageHref({ tab: 'settings', repo: item.repo, harness: '1' })
   if (item.kind === 'audit_finding') return pageHref({ tab: 'ledger', preset: 'flagged' })
   return gateHref(item.id)
 }
