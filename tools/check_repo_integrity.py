@@ -18,6 +18,7 @@ Validates:
 - Bundled skills, docs/**/*.md and live top-level docs name no retired `*_pr` tool, CLI, route, parameter or decision
 - src/desktop/types/api.generated.ts exists and its `inputs-sha256` / `body-sha256` header digests match
   dashboard/schemas.py + tools/generate_api_types.py and its own body (stdlib only: no Pydantic needed)
+- src/desktop/styles/watermark.generated.ts equals a fresh tools/generate_watermark.py render of docs/images/logo.svg
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ import re
 import sys
 from pathlib import Path
 from urllib.parse import unquote
+
+import generate_watermark  # sibling stdlib-only tool: the script's directory is on sys.path
 
 try:
     from yaml import safe_load
@@ -399,6 +402,12 @@ def check_generated_api_types(errors: list[str]) -> None:
         errors.append(f"{GENERATED_API_TYPES} is stale ({reason}); run python3 tools/generate_api_types.py")
 
 
+def check_generated_watermark(errors: list[str]) -> None:
+    reason = generate_watermark.staleness(REPO_ROOT)
+    if reason:
+        errors.append(f"{generate_watermark.OUTPUT_REL} is {reason}; run python3 {generate_watermark.GENERATOR_REL}")
+
+
 def main() -> int:
     errors: list[str] = []
     check_plugin_manifest(errors)
@@ -410,12 +419,13 @@ def main() -> int:
     check_templates(errors)
     check_retired_change_names(errors)
     check_generated_api_types(errors)
+    check_generated_watermark(errors)
 
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print(f"OK: plugin manifest, hook parity, dashboard manifest, {len(EXPECTED_SKILLS)} skills, templates, architecture doc parity, all local documentation links, canonical change names, and generated API types verified.")
+    print(f"OK: plugin manifest, hook parity, dashboard manifest, {len(EXPECTED_SKILLS)} skills, templates, architecture doc parity, all local documentation links, canonical change names, generated API types and watermark verified.")
     return 0
 
 
