@@ -192,7 +192,7 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
         self.assertEqual(hp._GRADLE_TASKS, {"spotbugs": "spotbugsMain", "checkstyle": "checkstyleMain", "jqwik": "test",
                                             "pitest": "pitest", "detekt": "detekt", "ktlint-gradle": "ktlintCheck",
                                             "spotless": "spotlessCheck", "konsist": "test", "archunit": "test",
-                                            "kotest-property": "test"})
+                                            "kotest-property": "test", "maven-surefire": "test", "gradle-test": "test"})
         self.assertIsNone(hp.CapabilitySpec("c", "n", "s").gradle_task)
 
     def _jvm_caps(self, files: set[str], text: str, *, key: str = "gradle_build",
@@ -207,7 +207,7 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
                     "spotless": "./gradlew spotlessCheck", "konsist": "./gradlew test", "archunit": "./gradlew test",
                     "kotest-property": "./gradlew test", "pitest": "./gradlew pitest",
                     "checkstyle": "./gradlew checkstyleMain", "spotbugs": "./gradlew spotbugsMain",
-                    "jqwik": "./gradlew test", "ktlint": "ktlint"}
+                    "jqwik": "./gradlew test", "ktlint": "ktlint", "gradle-test": "./gradlew test"}
         caps = self._jvm_caps({"build.gradle.kts", "gradlew"}, text)
         self.assertEqual({n: e["command"] for n, e in caps.items()}, expected)
         self.assertTrue(all(e["configured"] for e in caps.values()))
@@ -223,7 +223,8 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
                           "spotless": "mvn -B spotless:check", "konsist": "mvn -B test", "archunit": "mvn -B test",
                           "kotest-property": "mvn -B test", "pitest": "mvn -B org.pitest:pitest-maven:mutationCoverage",
                           "checkstyle": "mvn -B checkstyle:check", "spotbugs": "mvn -B spotbugs:check",
-                          "jqwik": "mvn -B test", "ktlint": "ktlint", "ktlint-gradle": None})
+                          "jqwik": "mvn -B test", "ktlint": "ktlint", "ktlint-gradle": None,
+                          "maven-surefire": "mvn -B test", "gradle-test": "gradle test"})
         self.assertTrue(all(not e["installed"] for e in maven.values()))
         self.assertTrue(maven["ktlint-gradle"]["configured"])
         mvn = self._jvm_caps({"pom.xml", "gradlew"}, "pitest", key="pom_xml", which=lambda b: f"/bin/{b}")
@@ -239,13 +240,13 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
     def test_jvm_capabilities_from_catalog_and_config_files(self) -> None:
         catalog = 'detekt = { id = "io.gitlab.arturbosch.detekt" }\nkp = "io.kotest:kotest-property:5"\n'
         caps = self._jvm_caps({"settings.gradle.kts"}, catalog, key="gradle_catalog")
-        self.assertEqual(sorted(caps), ["detekt", "kotest-property"])
+        self.assertEqual(sorted(caps), ["detekt", "gradle-test", "kotest-property"])
         configs = self._jvm_caps({"build.gradle", "config/detekt/detekt.yml", "detekt.yml"}, "")
         self.assertEqual((sorted(configs), configs["detekt"]["paths"]),
-                         (["detekt"], ["config/detekt/detekt.yml", "detekt.yml"]))
+                         (["detekt", "gradle-test"], ["config/detekt/detekt.yml", "detekt.yml"]))
         java = self._jvm_caps({"build.gradle.kts", "gradlew"}, "plugins { java; checkstyle }\n")
-        self.assertEqual(sorted(java), ["checkstyle"])
-        self.assertEqual(self._jvm_caps({"build.gradle"}, "x"), {})
+        self.assertEqual(sorted(java), ["checkstyle", "gradle-test"])
+        self.assertEqual(sorted(self._jvm_caps({"build.gradle"}, "x")), ["gradle-test"])
 
     def test_jvm_build_probes_require_a_token_boundary(self) -> None:
         declared = ['id("checkstyle")', "apply plugin: 'checkstyle'", "plugins { java; checkstyle }",
@@ -734,8 +735,9 @@ class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
         self.assertEqual(hp._optional_stack_hooks({}, ["python", "generic"]), [])
         hooks = hp._optional_stack_hooks({}, list(hp.OPTIONAL_HOOK_STACKS))
         self.assertEqual([h["name"] for h in hooks],
-                         ["lint-jvm", "property-tests-jvm", "format-dotnet", "property-tests-dotnet", "lint-ruby",
-                          "typecheck-php", "lint-elixir", "typecheck-elixir", "lint-cpp"])
+                         ["lint-jvm", "property-tests-jvm", "tests-jvm", "format-dotnet", "property-tests-dotnet", "tests-dotnet",
+                          "lint-ruby", "tests-ruby", "typecheck-php", "tests-php", "lint-elixir", "typecheck-elixir",
+                          "tests-elixir", "lint-cpp", "tests-cpp"])
         self.assertTrue(all(h["optional"] for h in hooks))
         self.assertEqual(hooks[0]["command"], "mvn -B checkstyle:check")
         caps = {"code_health_tools": [{"name": "checkstyle", "configured": True, "installed": True, "command": "c1"},
@@ -749,7 +751,8 @@ class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
         self.assertEqual(hooks["lint-cpp"]["command"], "cppcheck --error-exitcode=1 --quiet .")
 
     def test_lint_jvm_prefers_a_configured_alternative_linter(self) -> None:
-        self.assertEqual(hp._CAPABILITY_ALTERNATIVES, {"checkstyle": ("detekt", "ktlint-gradle", "spotless")})
+        self.assertEqual(hp._CAPABILITY_ALTERNATIVES, {"checkstyle": ("detekt", "ktlint-gradle", "spotless"),
+                                                       "maven-surefire": ("gradle-test",), "rspec": ("minitest",)})
         specs = {s.name: s for s in hp.CAPABILITY_SPECS}
         for bound, alternatives in hp._CAPABILITY_ALTERNATIVES.items():
             for alt in alternatives:
@@ -795,7 +798,7 @@ class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
     def test_scaffold_tier2(self) -> None:
         hooks, planned = hp.scaffold_hooks_for_profile({"stack_profiles": ["php"]})
         self.assertEqual([h["name"] for h in hooks],
-                         ["architecture", "property-tests", "typecheck-php", "code-health", "mutation"])
+                         ["architecture", "property-tests", "typecheck-php", "tests-php", "code-health", "mutation"])
         self.assertEqual(planned, {})
         self.assertTrue(all(h["optional"] for h in hooks))
         self.assertEqual(hooks[-1]["command"], "vendor/bin/infection")

@@ -21,6 +21,13 @@ default_hooks:
     capability: "fscheck"
     description: "FsCheck properties run by dotnet test."
     optional: true
+  - name: "tests-dotnet"
+    kind: "custom"
+    command: "dotnet test"
+    category: "test_runners"
+    capability: "dotnet-test"
+    description: "dotnet test over the solution's test projects."
+    optional: true
 cache_env:
   NUGET_PACKAGES: "{cache_dir}/nuget"
 slotted_cache_env: []

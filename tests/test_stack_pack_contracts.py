@@ -161,7 +161,8 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
         self.assertEqual(jvm.regenerable_dirs, ("target", "build", ".gradle", ".kotlin"))
         self.assertEqual([(h.name, h.kind, h.category, h.capability, h.command) for h in jvm.default_hooks],
                          [("lint-jvm", "static_check", "code_health_tools", "checkstyle", "mvn -B checkstyle:check"),
-                          ("property-tests-jvm", "property_test", "property_frameworks", "jqwik", "mvn -B test")])
+                          ("property-tests-jvm", "property_test", "property_frameworks", "jqwik", "mvn -B test"),
+                          ("tests-jvm", "custom", "test_runners", "maven-surefire", "mvn -B test")])
 
     def test_cache_defaults_and_slotted_cache_env_per_pack(self) -> None:
         packs = dict(STACK_PACK_REGISTRY.items())

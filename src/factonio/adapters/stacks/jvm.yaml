@@ -21,6 +21,13 @@ default_hooks:
     capability: "jqwik"
     description: "jqwik properties run by the build's test task."
     optional: true
+  - name: "tests-jvm"
+    kind: "custom"
+    command: "mvn -B test"
+    category: "test_runners"
+    capability: "maven-surefire"
+    description: "JVM tests: Maven Surefire, else the Gradle test task."
+    optional: true
 cache_env:
   GRADLE_USER_HOME: "{cache_dir}/gradle"
 slotted_cache_env: []

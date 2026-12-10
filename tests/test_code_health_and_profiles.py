@@ -299,8 +299,9 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
         hooks, planned = hp.scaffold_hooks_for_profile({"stack_profiles": list(hp.OPTIONAL_HOOK_STACKS)})
         self.assertEqual(planned, {})
         native = [h["name"] for h in hooks if h["name"] in {s[1] for s in hp._OPTIONAL_STACK_HOOKS}]
-        self.assertEqual(native, ["lint-jvm", "property-tests-jvm", "format-dotnet", "property-tests-dotnet",
-                                  "lint-ruby", "typecheck-php", "lint-elixir", "typecheck-elixir", "lint-cpp"])
+        self.assertEqual(native, ["lint-jvm", "property-tests-jvm", "tests-jvm", "format-dotnet", "property-tests-dotnet",
+                                  "tests-dotnet", "lint-ruby", "tests-ruby", "typecheck-php", "tests-php", "lint-elixir",
+                                  "typecheck-elixir", "tests-elixir", "lint-cpp", "tests-cpp"])
         self.assertTrue(all(h["optional"] for h in hooks))
 
 

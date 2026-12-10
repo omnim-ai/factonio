@@ -90,6 +90,157 @@ class TestArchitectureLinterRowsHardening(unittest.TestCase):
         self.assertNotIn("adopted", hp.toolkit_metadata({"stack_profiles": ["rust"], "capabilities": rust})["rust"])
 
 
+# (name, stack, binary, command, patterns, deps, installs, gradle_task, probed) of every optional-stack test runner.
+TEST_RUNNER_ROWS: tuple[tuple[Any, ...], ...] = (
+    ("maven-surefire", "jvm", "mvn", "mvn -B test", ("pom.xml",), (), (), "test", False),
+    ("gradle-test", "jvm", "gradle", "gradle test",
+     ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"), (), (), "test", False),
+    ("dotnet-test", "dotnet", "dotnet", "dotnet test", (), (), (), None, True),
+    ("phpunit", "php", "phpunit", "vendor/bin/phpunit", ("phpunit.xml", "phpunit.xml.dist"), ("phpunit/phpunit",),
+     ("vendor/bin/phpunit",), None, False),
+    ("rspec", "ruby", "rspec", "bundle exec rspec", (".rspec", "spec/spec_helper.rb"), (), (), None, True),
+    ("minitest", "ruby", "rake", "bundle exec rake test", ("test/test_helper.rb",), (), (), None, True),
+    ("exunit", "elixir", "mix", "mix test", ("test/test_helper.exs",), (), (), None, False),
+    ("ctest", "cpp", "ctest", "ctest --test-dir build --output-on-failure", ("CMakeLists.txt",), (), (), None, False),
+)
+RUNNER_PROBES: tuple[tuple[str, dict[str, Any], dict[str, Any]], ...] = (
+    ("dotnet-test", {"dotnet_proj": '<PackageReference Include="Microsoft.NET.Test.Sdk" />'},
+     {"dotnet_proj": '<PackageReference Include="Microsoft.NET.Test.Sdkx" />', "gemfile": "Microsoft.NET.Test.Sdk"}),
+    ("rspec", {"gemfile": 'gem "RSpec-Rails"'}, {"gemfile": 'gem "rails"', "mix_exs": "rspec"}),
+    ("minitest", {"gemfile": 'gem "Minitest"'}, {"gemfile": 'gem "rspec"', "mix_exs": "minitest"}),
+)
+
+
+def _cap(name: str, configured: bool = True, installed: bool = False, command: Optional[str] = None) -> dict[str, Any]:
+    return {"name": name, "configured": configured, "installed": installed, "command": command or f"run-{name}"}
+
+
+def _stack_hooks(caps: dict[str, list[dict[str, Any]]], stacks: list[str],
+                 files: tuple[str, ...] = ()) -> dict[str, dict[str, Any]]:
+    return {h["name"]: h for h in hp._optional_stack_hooks({"capabilities": caps}, stacks, files)}
+
+
+class TestOptionalStackTestRunnersHardening(unittest.TestCase):
+    def test_rows_are_exact_and_probe_only_where_declared(self) -> None:
+        specs = {s.name: s for s in hp.CAPABILITY_SPECS if s.category == "test_runners"}
+        for name, stack, binary, command, patterns, deps, installs, task, probed in TEST_RUNNER_ROWS:
+            with self.subTest(tool=name):
+                spec = specs[name]
+                self.assertEqual((spec.stack, spec.binary, spec.command, spec.patterns, spec.deps, spec.installs,
+                                  spec.gradle_task, spec.probe is not None),
+                                 (stack, binary, command, patterns, deps, installs, task, probed))
+        self.assertIn("vendor/bin/phpunit", hp.LOCAL_INSTALL_PATHS)
+        for name, positive, negative in RUNNER_PROBES:
+            probe = specs[name].probe
+            assert probe is not None
+            with self.subTest(probe=name):
+                self.assertTrue(probe(positive))
+                self.assertFalse(probe(negative))
+                self.assertFalse(probe({}))
+
+    def test_detection_resolves_maven_and_gradle_runners(self) -> None:
+        def runners(files: set[str], which: Any = _which_none) -> dict[str, tuple[Any, ...]]:
+            out = hp.detect_capabilities(files, manifests={}, stack_profiles=["jvm"], which=which)["test_runners"]
+            return {e["name"]: (e["configured"], e["installed"], e["command"]) for e in out}
+
+        self.assertEqual(runners({"pom.xml"}), {"maven-surefire": (True, False, "mvn -B test")})
+        self.assertEqual(runners({"pom.xml"}, lambda b: f"/bin/{b}"),
+                         {"maven-surefire": (True, True, "mvn -B test"), "gradle-test": (False, True, "gradle test")})
+        self.assertEqual(runners({"build.gradle.kts", "gradlew"}), {"gradle-test": (True, True, "./gradlew test")})
+        self.assertEqual(runners({"settings.gradle"}), {"gradle-test": (True, False, "gradle test")})
+        self.assertEqual(runners({"svc/pom.xml"}), {})
+
+    def test_pack_test_hooks_adopt_the_configured_runner(self) -> None:
+        stacks = ["jvm", "dotnet", "php", "ruby", "elixir", "cpp"]
+        fallback = {n: (h["kind"], h["command"], h["optional"]) for n, h in _stack_hooks({}, stacks).items()
+                    if n.startswith("tests-")}
+        self.assertEqual(fallback, {
+            "tests-jvm": ("custom", "mvn -B test", True), "tests-dotnet": ("custom", "dotnet test", True),
+            "tests-php": ("custom", "vendor/bin/phpunit", True), "tests-ruby": ("custom", "bundle exec rspec", True),
+            "tests-elixir": ("custom", "mix test", True),
+            "tests-cpp": ("custom", "ctest --test-dir build --output-on-failure", True)})
+        self.assertEqual(_stack_hooks({}, ["jvm"], ("gradlew",))["tests-jvm"]["command"], "./gradlew test")
+        jvm = _stack_hooks({"test_runners": [_cap("maven-surefire", False), _cap("gradle-test")]}, ["jvm"])
+        self.assertEqual(jvm["tests-jvm"]["command"], "run-gradle-test")
+        ruby = {"test_runners": [_cap("minitest", installed=True)]}
+        tests_ruby = _stack_hooks(ruby, ["ruby"])["tests-ruby"]
+        self.assertEqual((tests_ruby["command"], tests_ruby["optional"]), ("run-minitest", True))
+        self.assertTrue(tests_ruby["description"].startswith("RSpec tests, else Minitest via rake test."))
+        self.assertIn("make it required", tests_ruby["description"])
+        both = {"test_runners": [_cap("minitest"), _cap("rspec")]}
+        self.assertEqual(_stack_hooks(both, ["ruby"])["tests-ruby"]["command"], "run-rspec")
+
+
+# (stack, hook, capability, fallback command, description) of every dedicated-CLI pack architecture hook.
+PACK_ARCH_HOOKS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("ruby", "architecture-ruby", "packwerk", "bundle exec packwerk check",
+     "Packwerk package boundaries from packwerk.yml."),
+    ("php", "architecture-php", "deptrac", "vendor/bin/deptrac analyse", "Deptrac layer rules from deptrac.yaml."),
+    ("elixir", "architecture-elixir", "boundary", "mix compile --warnings-as-errors",
+     "Boundary rules enforced by the compiler."),
+)
+EMBEDDED = ("archunit", "konsist", "netarchtest", "archunitnet", "phpat")
+
+
+class TestPackArchitectureHooksHardening(unittest.TestCase):
+    def test_pack_rows_bind_dedicated_cli_linters_only(self) -> None:
+        rows = [r for r in hp._optional_stack_hook_rows() if r[3] == "architecture_linters"]
+        self.assertEqual(rows, [(s, n, "architecture", "architecture_linters", c, cmd, d)
+                                for s, n, c, cmd, d in PACK_ARCH_HOOKS])
+        self.assertFalse({r[4] for r in hp._optional_stack_hook_rows()} & set(EMBEDDED))
+
+    def test_architecture_rows_need_a_configured_capability(self) -> None:
+        stacks = [s for s, *_ in PACK_ARCH_HOOKS]
+        for caps in ({}, {"architecture_linters": [_cap(c, configured=False, installed=True)
+                                                   for _, _, c, _, _ in PACK_ARCH_HOOKS]}):
+            with self.subTest(caps=caps):
+                self.assertFalse({n for _, n, *_ in PACK_ARCH_HOOKS} & set(_stack_hooks(caps, stacks)))
+        for stack, name, capability, _, description in PACK_ARCH_HOOKS:
+            with self.subTest(hook=name):
+                plain = _stack_hooks({"architecture_linters": [_cap(capability)]}, [stack])[name]
+                self.assertEqual(plain, {"name": name, "kind": "architecture", "command": f"run-{capability}",
+                                         "optional": True, "description": description})
+                ready = _stack_hooks({"architecture_linters": [_cap(capability, installed=True)]}, [stack])[name]
+                self.assertEqual(ready["description"], description + READY_NOTE)
+                self.assertNotIn(name, _stack_hooks({"architecture_linters": [_cap(capability)]}, ["cpp"]))
+        configured = {"code_health_tools": [_cap("deptrac")]}
+        self.assertNotIn("architecture-php", _stack_hooks(configured, ["php"]))
+
+    def test_embedded_linters_scaffold_no_hook_of_their_own(self) -> None:
+        caps = {"architecture_linters": [_cap(n, installed=True) for n in EMBEDDED]}
+        hooks, _ = hp.scaffold_hooks_for_profile({"stack_profiles": ["jvm", "dotnet", "php"], "capabilities": caps})
+        self.assertEqual([h["name"] for h in hooks if h["kind"] == "architecture"], ["architecture"])
+        self.assertFalse(any(n in h["name"] for h in hooks for n in EMBEDDED))
+
+
+GO_TEXTS = {n: "# t\n" for n in hp.GO_STARTERS}
+GO_ARCH_LINT_DESC = "go-arch-lint component rules from .go-arch-lint.yml."
+
+
+class TestGoArchLintHookHardening(unittest.TestCase):
+    def _names(self, *caps: dict[str, Any]) -> tuple[list[str], dict[str, dict[str, Any]]]:
+        hooks, _ = hp._go_hooks({"capabilities": {"architecture_linters": list(caps)}}, GO_TEXTS)
+        return [h["name"] for h in hooks], {h["name"]: h for h in hooks}
+
+    def test_only_a_configured_go_arch_lint_adds_its_own_hook(self) -> None:
+        base, base_hooks = self._names()
+        self.assertEqual(base, ["go-vet", "lint-go", "architecture-go", "tests-go", "code-health-go",
+                                "property-tests-go"])
+        self.assertEqual(self._names(_cap("go-arch-lint", configured=False, installed=True))[0], base)
+        names, hooks = self._names(_cap("go-arch-lint"))
+        self.assertEqual(names, ["go-vet", "lint-go", "architecture-go", "architecture-go-arch-lint", "tests-go",
+                                 "code-health-go", "property-tests-go"])
+        self.assertEqual(hooks["architecture-go-arch-lint"], {
+            "name": "architecture-go-arch-lint", "kind": "architecture", "command": "go-arch-lint check",
+            "optional": True, "description": GO_ARCH_LINT_DESC})
+        self.assertEqual(hooks["architecture-go"], base_hooks["architecture-go"])
+        ready = self._names(_cap("go-arch-lint", installed=True))[1]["architecture-go-arch-lint"]
+        self.assertEqual(ready["description"], GO_ARCH_LINT_DESC + READY_NOTE)
+        with_depguard = self._names(_cap("depguard"), _cap("go-arch-lint"))[1]
+        self.assertIn("--enable-only depguard", with_depguard["architecture-go"]["command"])
+        self.assertEqual(with_depguard["architecture-go-arch-lint"]["command"], "go-arch-lint check")
+
+
 class TestRustWorkspaceHintHardening(unittest.TestCase):
     TEXTS = {"crap_check.py": "C", "clippy.toml": "K", "deny.toml": "D"}
     BASE = "cargo-deny bans, licenses and sources (crate-boundary wrappers in deny.toml)."

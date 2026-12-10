@@ -29,7 +29,12 @@ PHASE_2_CATEGORIES: tuple[str, ...] = ("o11y_check", "flag_audit")
 SIGNAL_CATEGORIES: tuple[str, ...] = ("flag_audit",)
 OPT_IN_TITLES: dict[str, str] = {"o11y_check": "O11y Tracing", "flag_audit": "Feature Flags"}
 _OPT_IN_FLAGS: dict[str, str] = {"o11y_check": "--o11y-check", "flag_audit": "--flag-audit"}
-TEST_REPORT_PARSERS: tuple[str, ...] = ("junit", "lcov", "coverage_py")
+TEST_REPORT_PARSERS: tuple[str, ...] = ("junit", "lcov", "coverage_py", "cobertura", "jacoco")
+# Architecture linters that run inside another gate (ArchUnit-style test suites, the phpat PHPStan extension) ->
+# the gap category whose hooks run them.
+EMBEDDED_ARCHITECTURE_LINTERS: dict[str, str] = {
+    "archunit": "tests", "konsist": "tests", "netarchtest": "tests", "archunitnet": "tests", "phpat": "static_check",
+}
 # Detected capability categories (`profiles.detect_capabilities`) that fill each gap category.
 CATEGORY_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "static_check": ("linters", "typecheckers"),
@@ -84,6 +89,20 @@ def _hook_index(hooks: Sequence[Any]) -> dict[str, tuple[list[str], list[str]]]:
             if name not in names:
                 names.append(name)
     return index
+
+
+def embedded_architecture_hooks(index: Mapping[str, tuple[list[str], list[str]]],
+                                configured: Sequence[tuple[str, str, str]]) -> tuple[list[str], list[str]]:
+    """The ``architecture`` (required, optional) hook names: the declared ones, then the hooks of the categories
+    that run a configured `EMBEDDED_ARCHITECTURE_LINTERS` tool (in `GAP_CATEGORIES` order), each without repeats."""
+    covering = {EMBEDDED_ARCHITECTURE_LINTERS[name] for cap, name, _ in configured
+                if cap == "architecture_linters" and name in EMBEDDED_ARCHITECTURE_LINTERS}
+    required, optional = (list(names) for names in index["architecture"])
+    for category in (c for c in GAP_CATEGORIES if c in covering):
+        found_required, found_optional = index[category]
+        required += [n for n in found_required if n not in required]
+        optional += [n for n in found_optional if n not in optional]
+    return required, optional
 
 
 def _declared(hooks: Sequence[Any]) -> set[tuple[str, str]]:
@@ -294,6 +313,7 @@ def gap_report(
     index = _hook_index(hooks)
     declared = _declared(hooks)
     configured = _configured(capabilities)
+    index["architecture"] = embedded_architecture_hooks(index, configured)
     signal_set = set(signals)
     statuses = {c: category_status(c, *index[c], fully_waived(c, waivers, stacks), stateful_core,
                                    opted_in_signal(c, c in signal_set or any(cap in CATEGORY_CAPABILITIES.get(c, ())

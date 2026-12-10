@@ -14,6 +14,20 @@ default_hooks:
     capability: "phpstan"
     description: "PHPStan static analysis."
     optional: true
+  - name: "tests-php"
+    kind: "custom"
+    command: "vendor/bin/phpunit"
+    category: "test_runners"
+    capability: "phpunit"
+    description: "PHPUnit tests."
+    optional: true
+  - name: "architecture-php"
+    kind: "architecture"
+    command: "vendor/bin/deptrac analyse"
+    category: "architecture_linters"
+    capability: "deptrac"
+    description: "Deptrac layer rules from deptrac.yaml."
+    optional: true
 cache_env:
   COMPOSER_CACHE_DIR: "{cache_dir}/composer"
 slotted_cache_env: []
