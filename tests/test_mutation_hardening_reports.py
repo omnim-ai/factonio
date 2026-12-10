@@ -327,6 +327,34 @@ class TestCoberturaMutationHardening(unittest.TestCase):
                          {"file_count": 2, "line_count": 3, "covered_line_count": 1})
         self.assertIsNotNone(cobertura(cls("/r/a", "1:1") + cls("/s/b", "1:1"), roots).line_coverage)
 
+    def test_repeated_relative_filename_fails_closed_only_under_several_roots(self) -> None:
+        roots = "<source>/r</source><source>/s</source>"
+        for body in (cls("a", "1:1") + cls("a", "2:0"), cls("/r/b", "1:1") + cls("a", "1:0") + cls("a", "1:1")):
+            with self.subTest(body=body), self.assertRaisesRegex(ReportParseError, "duplicate relative filenames"):
+                cobertura(body, roots)
+        self.assertIsNone(cobertura(cls("/r/a", "1:1") + cls("/r/a", "2:0") + cls("b", "1:1"), roots).line_coverage)
+        self.assertEqual(lines(cobertura(cls("a", "1:1") + cls("a", "2:0"), "<source>/r</source>")),
+                         {"/r/a": ({1}, {2})})
+        self.assertEqual(lines(cobertura(cls("a", "1:1") + cls("a", "2:0"))), {"a": ({1}, {2})})
+
+    def test_expanded_key_budget_counts_each_key_exactly(self) -> None:
+        from factonio.adapters.reports import cobertura as module
+
+        def parse(sources: str, *filenames: str) -> set[str]:
+            return set(lines(cobertura("".join(cls(f, "1:1") for f in filenames), sources)))
+
+        original = module.MAX_EXPANDED_PATH_CHARS
+        try:
+            module.MAX_EXPANDED_PATH_CHARS = 11  # both accepted reports expand to exactly 11 chars
+            self.assertEqual(parse("<source>/r/</source>", "abcd", "/abs"), {"/r/abcd", "/abs"})
+            self.assertEqual(parse("", "ab", "/abs", "abcde"), {"ab", "/abs", "abcde"})
+            for sources, filenames in (("<source>/r/</source>", ("abcde", "/abs")), ("", ("ab", "/abs", "abcdef")),
+                                       ("<source>/rr</source>", ("abcd", "/abs"))):
+                with self.subTest(filenames=filenames), self.assertRaisesRegex(ReportParseError, "past 11 chars"):
+                    parse(sources, *filenames)
+        finally:
+            module.MAX_EXPANDED_PATH_CHARS = original
+
     def test_strict_xml_helper_rejects_entities_and_foreign_roots(self) -> None:
         dtd = '<!DOCTYPE coverage SYSTEM "x">'
         for data, message in ((f"{dtd}<coverage>{cls('a&e;')}</coverage>", "entity"),

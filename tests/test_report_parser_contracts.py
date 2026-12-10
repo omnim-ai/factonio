@@ -1046,6 +1046,25 @@ class TestCoberturaParserMetrics(unittest.TestCase):
             hr.mapped_report_paths(summary, ("/r1",))
         self.assertEqual(hr.mapped_report_paths(_parse("cobertura", GCOVR_SAMPLE), ("/repo",)), {"m.c"})
 
+    def test_repeated_relative_filename_under_several_roots_fails_closed(self) -> None:
+        # /r1/a.py and /r2/a.py each covering one of two lines must not merge into 100%.
+        with self.assertRaisesRegex(ReportParseError, "^cobertura report has duplicate relative filenames"):
+            _parse("cobertura", cobertura("a.py|1:1,2:0", "a.py|1:0,2:1", sources=("/r1", "/r2")))
+        for sources in ((), ("/r1",)):
+            with self.subTest(sources=sources):
+                self.assertEqual(_metrics("cobertura", cobertura("a.py|1:1,2:0", "a.py|2:1", sources=sources))
+                                 ["line_coverage"], 100.0)
+
+    def test_expanded_source_paths_share_one_budget(self) -> None:
+        from factonio.adapters.reports.cobertura import MAX_EXPANDED_PATH_CHARS
+
+        root = "/" + "r" * (2**20 - 4) + "/"  # 16 keys of len(root) - 1 + 1 + 2 chars fill the 16 MiB budget exactly
+        names = [f"f{i:x}" for i in range(16)]
+        self.assertEqual(MAX_EXPANDED_PATH_CHARS, 16 * 2**20)
+        self.assertEqual(len(_line_sets("cobertura", cobertura(*(f"{n}|1:1" for n in names), sources=(root,)))), 16)
+        with self.assertRaisesRegex(ReportParseError, "^cobertura report expands source paths past 16777216"):
+            _parse("cobertura", cobertura(*(f"{n}|1:1" for n in [*names[:-1], "f0x"]), sources=(root,)))
+
     def test_report_must_be_nul_free_strict_utf8(self) -> None:
         _xml_parsers_require_strict_utf8(self, "cobertura", lambda prolog, name: cobertura(f"{name}|1:1", prolog=prolog))
 

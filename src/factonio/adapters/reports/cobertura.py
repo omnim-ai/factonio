@@ -3,7 +3,9 @@ line sets and line-coverage metrics recomputed from every ``<line number hits>``
 report's own ``line-rate`` / ``lines-covered`` are ignored). Lines repeated under ``<methods>`` and ``<lines>`` or
 across classes of one file merge, a line being covered when any record hits it. A relative ``filename`` is keyed
 below the single ``<sources><source>`` root; with two or more roots it is ambiguous, so the summary keeps its
-aggregate metrics but no per-file line data (a ``min_changed_line_coverage`` bound then fails closed)."""
+aggregate metrics but no per-file line data (a ``min_changed_line_coverage`` bound then fails closed), and a relative
+``filename`` repeated across classes fails closed (its records may belong to different roots). Expanded keys share
+one ``MAX_EXPANDED_PATH_CHARS`` budget, checked before each key is built."""
 
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ from .common import MAX_REPORT_BYTES, hit_lines_summary, parse_xml_strict, sourc
 _NUMBER = re.compile(r"[0-9]{1,18}")
 _HITS = re.compile(r"[0-9]+")
 _ABSOLUTE = re.compile(r"[/\\]|[A-Za-z]:")
+MAX_EXPANDED_PATH_CHARS = MAX_REPORT_BYTES
 
 
 def _line(attrs: dict[str, str]) -> tuple[int, bool]:
@@ -41,12 +44,15 @@ class _Collector:
         self.text: list[str] = []
         self.files: dict[str, dict[int, bool]] = {}
         self.current: Optional[dict[int, bool]] = None
+        self.duplicate_relative = False
 
     def start(self, name: str, attrs: dict[str, str]) -> None:
         if name == "class":
             if self.current is not None:
                 raise ReportParseError("cobertura class must not nest in another class")
-            self.current = self.files.setdefault(source_path(attrs.get("filename"), "cobertura class filename"), {})
+            filename = source_path(attrs.get("filename"), "cobertura class filename")
+            self.duplicate_relative |= filename in self.files and not _ABSOLUTE.match(filename)
+            self.current = self.files.setdefault(filename, {})
         elif name == "line":
             if self.current is None:
                 raise ReportParseError("cobertura line outside a class")
@@ -65,6 +71,12 @@ class _Collector:
             self.current = None
         elif name == "source" and self.stack[-1] == "sources" and "".join(self.text).strip():
             self.sources.append("".join(self.text).strip())
+
+    def key_length(self, filename: str) -> int:
+        """``len(self.key(filename))`` without building the key."""
+        if len(self.sources) != 1 or _ABSOLUTE.match(filename):
+            return len(filename)
+        return len(self.sources[0].rstrip("/")) + 1 + len(filename)
 
     def key(self, filename: str) -> str:
         if len(self.sources) != 1 or _ABSOLUTE.match(filename):
@@ -89,9 +101,15 @@ class CoberturaReportParser:
                          end=collector.end, text=collector.chars, allowed_doctype_root="coverage")
         if not collector.files:
             raise ReportParseError("cobertura report has no class")
+        if len(collector.sources) > 1 and collector.duplicate_relative:
+            raise ReportParseError("cobertura report has duplicate relative filenames across multiple source roots")
         if len(collector.sources) > 1 and not all(_ABSOLUTE.match(name) for name in collector.files):
             return ReportSummary(self.id, hit_lines_summary(self.id, collector.files).metrics, (), 0)
         merged: dict[str, dict[int, bool]] = {}
+        budget = MAX_EXPANDED_PATH_CHARS
         for filename, lines in collector.files.items():
+            budget -= collector.key_length(filename)
+            if budget < 0:
+                raise ReportParseError(f"cobertura report expands source paths past {MAX_EXPANDED_PATH_CHARS} chars")
             _merge(merged.setdefault(collector.key(filename), {}), lines)
         return hit_lines_summary(self.id, merged)
