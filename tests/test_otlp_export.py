@@ -640,6 +640,34 @@ class TestTrailExportOtlp(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("no matching Workstream", err)
 
+    def test_repo_filter_matches_trail_only_and_card_only_workstreams(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.config.config import save_repos_store
+
+        with isolated_hermes_home():
+            save_repos_store({"omnim-ai-factonio": {"slug": "omnim-ai-factonio", "repo": "omnim-ai/factonio"},
+                              "acme-lib": {"slug": "acme-lib", "repo": "acme/lib"}})
+            trail.log_decision("note", workstream="trail-only-ws", repo_slug="omnim-ai-factonio", why="w")
+            trail.log_decision("note", workstream="lib-trail-ws", repo_slug="acme-lib", why="w")
+            with connect_closing() as conn:
+                kb.create_task(conn, title="[build] c", body="- Repository: `omnim-ai/factonio`\n- Unit: `c`",
+                               assignee="factonio", created_by="factonio", tenant="card-only-ws",
+                               skills=["factonio:build"])
+            for repo in ("omnim-ai/factonio", "omnim-ai-factonio", "OMNIM-AI/Factonio"):
+                code, out, _ = _run("--json", "trail", "export-otlp", "--repo", repo)
+                self.assertEqual((repo, code, [w["workstream"] for w in json.loads(out)["workstreams"]]),
+                                 (repo, 0, ["card-only-ws", "trail-only-ws"]))
+            code, out, _ = _run("--json", "trail", "export-otlp", "--repo", "acme-lib")
+            self.assertEqual((code, [w["workstream"] for w in json.loads(out)["workstreams"]]), (0, ["lib-trail-ws"]))
+            root = _spans(_run("trail", "export-otlp", "--workstream", "trail-only-ws")[1])[0]
+            self.assertEqual({a["key"]: a["value"] for a in root["attributes"]}["factonio.repo"],
+                             {"stringValue": "omnim-ai/factonio"})
+            for repo in ("omnim-ai/unknown", "omnim-ai"):
+                code, out, _ = _run("trail", "export-otlp", "--repo", repo, "--json")
+                self.assertEqual((repo, code, json.loads(out)["ok"]), (repo, 1, False))
+
     def test_out_writes_atomically_private_and_refuses_unsafe_targets(self):
         with isolated_hermes_home() as home:
             _seed(home)

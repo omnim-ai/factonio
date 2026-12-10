@@ -32,10 +32,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from ..config.config import get_repo, get_root_hermes_home_path, read_plugin_settings_strict, save_settings
+from ..config.config import get_repo, get_root_hermes_home_path, list_repos, read_plugin_settings_strict, \
+    save_settings
 from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, \
     table_columns, task_workstream
-from ..foundation.validators import OWNER_REPO_RE, is_local_only_entry
+from ..foundation.validators import is_local_only_entry
 from ..foundation.vocabulary import PLUGIN_ID, VERIFY_PHASES, WORKER_PROFILE
 from ..metrics.otlp import (
     AUTH_HEADER_ENV_VARS,
@@ -60,6 +61,7 @@ from ..metrics.otlp import (
     trace_id_for,
     validate_otlp_endpoint,
 )
+from ..metrics.cards import resolve_workstream_repo
 from ..repos.forge import repo_forge, repo_identity
 from ..trail.decisions import workstream_modes_from_trail, workstream_repos_on_conn
 from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
@@ -538,17 +540,17 @@ def _read_trail(workstream: Optional[str]) -> tuple[list[DecisionFacts], dict[st
         rows = conn.execute(_DECISION_SQL.format(ws=ws, where=where), params).fetchall()
         facts = [f for f in (decision_facts(_decision_row(r)) for r in rows) if f.workstream]
         names = sorted({f.workstream for f in facts})
-        repos = workstream_repos_on_conn(conn, names)
+        repos = workstream_repos_on_conn(conn, names, any_decision=True)
         modes = workstream_modes_from_trail(names, conn=conn)
     return facts, repos, {name: str(v.get("mode") or "") for name, v in modes.items()}
 
 
-def _read_kanban(workstream: Optional[str]) -> dict[str, list[CardFacts]]:
-    """``{workstream: [CardFacts]}`` for every Factonio Card (archived included) from one read-only `kanban.db`
-    snapshot; a corrupt or non-regular store raises ``sqlite3.Error``."""
+def _read_kanban(workstream: Optional[str]) -> tuple[dict[str, list[CardFacts]], dict[str, list[dict[str, Any]]]]:
+    """``{workstream: [CardFacts]}`` plus the raw task rows (newest first) for every Factonio Card (archived
+    included) from one read-only `kanban.db` snapshot; a corrupt or non-regular store raises ``sqlite3.Error``."""
     conn = open_kanban_ro(resolve_kanban_db_path(None), strict=True)
     if conn is None:
-        return {}
+        return {}, {}
     with closing(conn), read_trail_snapshot(conn):
         cols = select_list(_TASK_COLUMNS, table_columns(conn, "tasks", strict=True))
         tasks = [dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks ORDER BY id").fetchall()]
@@ -556,9 +558,12 @@ def _read_kanban(workstream: Optional[str]) -> dict[str, list[CardFacts]]:
                  and (workstream is None or task_workstream(t) == workstream)]
         runs = load_runs_by_task(conn, [t["id"] for t in tasks])
     cards: dict[str, list[CardFacts]] = {}
+    rows: dict[str, list[dict[str, Any]]] = {}
     for task in tasks:
         cards.setdefault(task_workstream(task), []).append(card_facts(task, runs.get(task["id"], [])))
-    return cards
+    for task in sorted(tasks, key=lambda t: (t.get("created_at") or 0, t["id"]), reverse=True):
+        rows.setdefault(task_workstream(task), []).append(task)
+    return cards, rows
 
 
 def _forge_url(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
@@ -570,12 +575,12 @@ def _forge_url(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
         return None
 
 
-def _repo_facts(slug: str) -> tuple[str, Optional[str]]:
-    """A trail repo slug's ``owner/name`` (registry entry, else the slug itself when it has that shape) and forge URL."""
-    entry = get_repo(slug) if slug else None
-    if entry:
-        return str(entry.get("repo") or ""), _forge_url(entry)
-    return (slug if OWNER_REPO_RE.fullmatch(slug) else ""), None
+def _repo_facts(name: str, tasks: Sequence[Mapping[str, Any]], slug: str,
+               registry: Mapping[str, Any]) -> tuple[str, Optional[str]]:
+    """A Workstream's ``owner/name`` via the shared `resolve_workstream_repo` chain (Card ``- Repository:`` stamps,
+    then the trail slug, then the registered Workstream prefix) and its registered forge URL."""
+    full = resolve_workstream_repo(name, tasks, slug or None, registry) or ""
+    return full, (_forge_url(get_repo(full)) if full else None)
 
 
 def _repo_keys(repo: str) -> set[str]:
@@ -598,7 +603,8 @@ def export_workstreams(workstream: Optional[str] = None, repo: Optional[str] = N
     """Read-only on-demand export: one complete tree per Workstream found in `trail.db` / `kanban.db` (``workstream``
     only, filtered by ``repo``), sorted by slug. Works whatever ``otlp_export`` is; mutates no store."""
     decisions, repos, modes = _read_trail(workstream)
-    cards = _read_kanban(workstream)
+    cards, tasks = _read_kanban(workstream)
+    registry = list_repos()
     by_workstream: dict[str, list[DecisionFacts]] = {}
     for decision in decisions:
         by_workstream.setdefault(decision.workstream, []).append(decision)
@@ -606,7 +612,7 @@ def export_workstreams(workstream: Optional[str] = None, repo: Optional[str] = N
     exports = []
     for name in sorted(set(by_workstream) | set(cards)):
         slug = repos.get(name, "")
-        full, url = _repo_facts(slug)
+        full, url = _repo_facts(name, tasks.get(name, []), slug, registry)
         if keys is not None and not ({slug.lower(), full.lower()} - {""}) & keys:
             continue
         exports.append(_export(WorkstreamFacts(name, full, modes.get(name, ""), url, tuple(cards.get(name, ())),
