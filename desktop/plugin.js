@@ -8247,7 +8247,7 @@ function Doctor({ doctor, onRecheck }) {
 }
 function openAgentSettings(e) {
   e.preventDefault();
-  host.navigate(PLUGIN_SETTINGS_ROUTE);
+  host.navigate(DEFAULT_AUX_MODEL_ROUTE);
 }
 function PolicyView({ data, onRecheck }) {
   const panelBadge = data.verify_panel.valid ? /* @__PURE__ */ jsx28(Badge, {
@@ -8267,7 +8267,7 @@ function PolicyView({ data, onRecheck }) {
         }, "p"),
         /* @__PURE__ */ jsx28("a", {
           className: "fc2-btn fc2-btn--sm",
-          href: PLUGIN_SETTINGS_ROUTE,
+          href: DEFAULT_AUX_MODEL_ROUTE,
           "data-action": "open-agent-settings",
           onClick: openAgentSettings,
           children: "Edit in Agent settings"

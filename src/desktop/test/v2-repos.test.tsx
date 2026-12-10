@@ -395,9 +395,17 @@ describe('Factory policy & Doctor (GET /v2/policy)', () => {
     expect(findAll(doc(tree), byAttr('data-ok', 'true')).map(h => normText(h.node))).toEqual(['kanban', 'trail'])
     click(tree, btn(tree, 'recheck-doctor'))
     expect(m.client.invalidated).toEqual(['factonio/v2/policy'])
-    click(tree, btn(tree, 'open-agent-settings'))
-    expect(env.navigations.at(-1)).toBe('/settings?tab=plugins&plugin=factonio')
     expect(m.rests).toEqual([])
+  })
+
+  test('"Edit in Agent settings" opens the host Agent model editor, not the Plugins card that links back here', () => {
+    answer()
+    const tree = mountRepos('&section=policy').tree()
+    const link = btn(tree, 'open-agent-settings')
+    expect([link.type, link.props['href']]).toEqual(['a', '/settings?tab=config:model&aux=factonio_define'])
+    const r = click(tree, link)
+    expect([r.prevented, env.navigations]).toEqual([true, ['/settings?tab=config:model&aux=factonio_define']])
+    expect(env.navigations).not.toContain('/settings?tab=plugins&plugin=factonio')
   })
 
   test('an older backend without v2_policy shows the per-surface notice', () => {

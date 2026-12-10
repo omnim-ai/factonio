@@ -8,8 +8,7 @@ import { Disclosure } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
 import { KeyValue } from '../../components/KeyValue'
 import { ScreenState } from '../../components/ScreenState'
-import { PLUGIN_SETTINGS_ROUTE } from '../../pure/constants'
-import { plural } from '../../pure/formatters'
+import { DEFAULT_AUX_MODEL_ROUTE, plural } from '../../pure/formatters'
 import type { DoctorSummaryV2, ModelFieldV2, PolicyResponse, VerifyPanelV2, WatchdogPolicyV2 } from '../../types/api.generated'
 import { PolicyList } from './policyFields'
 
@@ -85,7 +84,7 @@ function Doctor({ doctor, onRecheck }: { doctor: DoctorSummaryV2; onRecheck: () 
 
 function openAgentSettings(e: MouseEvent<HTMLAnchorElement>) {
   e.preventDefault()
-  host.navigate(PLUGIN_SETTINGS_ROUTE)
+  host.navigate(DEFAULT_AUX_MODEL_ROUTE)
 }
 
 function PolicyView({ data, onRecheck }: { data: PolicyResponse; onRecheck: () => void }) {
@@ -93,7 +92,7 @@ function PolicyView({ data, onRecheck }: { data: PolicyResponse; onRecheck: () =
   return [
     <div key="lead" className="fc2-policy-lead">
       <p key="p" className="fc2-sub">{`Read-only here. ${precedenceLine(data.precedence)}.`}</p>
-      <a key="a" className="fc2-btn fc2-btn--sm" href={PLUGIN_SETTINGS_ROUTE} data-action="open-agent-settings" onClick={openAgentSettings}>{'Edit in Agent settings'}</a>
+      <a key="a" className="fc2-btn fc2-btn--sm" href={DEFAULT_AUX_MODEL_ROUTE} data-action="open-agent-settings" onClick={openAgentSettings}>{'Edit in Agent settings'}</a>
     </div>,
     <Section key="defaults" id="fc2-pg-h" title="Global defaults"><PolicyList fields={data.defaults} level="global" /></Section>,
     <Section key="models" id="fc2-pm-h" title="Phase models"><PhaseModels models={data.phase_models} /></Section>,
