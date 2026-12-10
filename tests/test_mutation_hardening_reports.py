@@ -459,10 +459,12 @@ class TestOtelTracesMutationHardening(unittest.TestCase):
         for data, message in ((b"", "empty"), (b"\n \n", "empty"), (one + b"\n" + one, "repeats"),
                               (one + b"\n{", "line 2 is not valid JSON"), (one + b"\n[]", "document must be"),
                               (b'{"resourceSpans": [{"instrumentationLibrarySpans": []}]}', "legacy"),
-                              (b'{"resourceSpans": [], "x": NaN}', "non-finite"), (b"[" * 100000 + b"]" * 100000,
-                                                                                    "RecursionError")):
+                              (b'{"resourceSpans": [], "x": NaN}', "non-finite")):
             with self.subTest(message=message), self.assertRaisesRegex(ReportParseError, message):
                 OTEL.parse(data)
+        with mock.patch("factonio.adapters.reports.otel_traces.strict_json", side_effect=RecursionError), \
+                self.assertRaisesRegex(ReportParseError, "not valid JSON: RecursionError"):
+            OTEL.parse(one)
         legacy_and_scope = b'{"resourceSpans": [{"instrumentationLibrarySpans": [], "scopeSpans": []}]}'
         self.assertEqual(otel_metrics(legacy_and_scope)["spans"], 0)
 

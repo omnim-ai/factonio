@@ -1124,11 +1124,14 @@ class TestOtelTracesParserMetrics(unittest.TestCase):
             "repeats a \\(traceId, spanId\\)": jsonl(otel(ROOT_SPAN), otel(ROOT_SPAN)),
             "non-finite": jsonl(otel(ROOT_SPAN)) + b'{"x": NaN}\n',
             "not valid JSON: ValueError": b'{"resourceSpans": [], "x": ' + b"9" * 5000 + b"}",
-            "not valid JSON: RecursionError": b"[" * 100000 + b"]" * 100000,
         }
         for message, data in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(ReportParseError, message):
                 _otel(data)
+        # The C decoder's nesting limit is platform-dependent, so force the RecursionError deterministically.
+        with mock.patch("factonio.adapters.reports.otel_traces.strict_json", side_effect=RecursionError), \
+                self.assertRaisesRegex(ReportParseError, "^otel_traces report is not valid JSON: RecursionError$"):
+            _otel(jsonl(otel(ROOT_SPAN)))
 
 
 class TestRequiredAttributesConfig(unittest.TestCase):
