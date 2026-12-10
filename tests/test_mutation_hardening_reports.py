@@ -598,6 +598,7 @@ class TestRequiredEventsHardening(unittest.TestCase):
             with self.subTest(count=count, attrs=attrs), self.assertRaisesRegex(ValueError, "^event presence"):
                 EventPresence(count, attrs)  # type: ignore[arg-type]  # fail-closed probe
         seen = EventPresence(1, {})
+        self.assertEqual(hash(seen), hash(EventPresence(1, {"a": 1})))
         summary = ReportSummary("p", {}, (), 0, event_presence={"e": seen})
         self.assertIsInstance(summary.event_presence, MappingProxyType)
         self.assertIsInstance(seen.attributes, MappingProxyType)

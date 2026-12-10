@@ -336,7 +336,8 @@ def validate_report_parser(parser: Any) -> ReportParser:
     for threshold in thresholds:
         _report_bound(threshold, threshold.default, f"report parser {pid!r} threshold {threshold.key} default")
     for flag in ("supports_required_attributes", "supports_required_events"):
-        _require(type(getattr(parser, flag, False)) is bool, f"report parser {pid!r} {flag} must be a boolean")
+        _require(not hasattr(parser, flag) or type(getattr(parser, flag)) is bool,
+                 f"report parser {pid!r} {flag} must be a boolean")
     return parser
 
 
