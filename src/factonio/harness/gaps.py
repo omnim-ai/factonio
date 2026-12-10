@@ -27,6 +27,8 @@ TOOLKIT_STATUSES: tuple[str, ...] = ("starter", "canonical", "non_canonical", "m
 PHASE_2_CATEGORIES: tuple[str, ...] = ("o11y_check", "flag_audit")
 # Promoted Phase 2 categories a detected Repository signal turns from `not_applicable` into a `gap`.
 SIGNAL_CATEGORIES: tuple[str, ...] = ("flag_audit",)
+OPT_IN_TITLES: dict[str, str] = {"o11y_check": "O11y Tracing", "flag_audit": "Feature Flags"}
+_OPT_IN_FLAGS: dict[str, str] = {"o11y_check": "--o11y-check", "flag_audit": "--flag-audit"}
 TEST_REPORT_PARSERS: tuple[str, ...] = ("junit", "lcov", "coverage_py")
 # Detected capability categories (`profiles.detect_capabilities`) that fill each gap category.
 CATEGORY_CAPABILITIES: dict[str, tuple[str, ...]] = {
@@ -119,6 +121,35 @@ def profile_signals(profile: Mapping[str, Any]) -> tuple[str, ...]:
 def opted_in_signal(category: str, detected: bool, opt_ins: Mapping[str, str]) -> bool:
     """A detected signal of ``category`` counts only outside `PHASE_2_CATEGORIES` or when its opt-in is ``on``."""
     return detected and (category not in PHASE_2_CATEGORIES or opt_ins.get(category) == "on")
+
+
+def _flag_signals(flags: Any) -> list[str]:
+    if not isinstance(flags, Mapping):
+        return []
+    sdks = sorted({str(sdk.get("name")) for sdk in flags.get("sdks") or () if isinstance(sdk, Mapping)})
+    formats = flags.get("registry_formats")
+    registries = [f"{path} ({fmt})" for path, fmt in sorted(formats.items())] if isinstance(formats, Mapping) else []
+    return sdks + registries
+
+
+def opt_in_opportunities(profile: Mapping[str, Any], opt_ins: Mapping[str, str], slug: str) -> list[dict[str, Any]]:
+    """The `harness init` advertisement of each `PHASE_2_CATEGORIES` opt-in, always both in that order: its
+    ``setting`` (``on`` only when exactly ``on``), the ``detected`` ``signals`` (configured ``tracing_sdks`` names;
+    sorted unique flag SDK vendors, then each flag registry as ``<path> (<format>)``) and, while ``off`` for a
+    registered ``slug``, the owner ``command`` enabling it (else ``None``)."""
+    capabilities = profile.get("capabilities")
+    configured = _configured(capabilities) if isinstance(capabilities, Mapping) else []
+    signals = {
+        "o11y_check": sorted({name for cap, name, _ in configured if cap in CATEGORY_CAPABILITIES["o11y_check"]}),
+        "flag_audit": _flag_signals(profile.get("feature_flags")),
+    }
+    out = []
+    for category in PHASE_2_CATEGORIES:
+        setting = "on" if opt_ins.get(category) == "on" else "off"
+        command = f"hermes factonio update {slug} {_OPT_IN_FLAGS[category]} on" if setting == "off" and slug else None
+        out.append({"category": category, "title": OPT_IN_TITLES[category], "setting": setting,
+                    "detected": bool(signals[category]), "signals": signals[category], "command": command})
+    return out
 
 
 def _default_status(category: str, stateful_core: Mapping[str, Any], signals: bool) -> str:

@@ -316,6 +316,19 @@ def _print_storage_advisories(codes: Any) -> None:
         print(f"  advisory: {code} ({STORAGE_ADVISORY_TEXT.get(code, '')})")
 
 
+def _print_opt_in_opportunities(entries: list[dict[str, Any]]) -> None:
+    if not entries:
+        return
+    print("  Opt-in checks (owner-only, per Repository, default off):")
+    for e in entries:
+        enable = ""
+        if e["setting"] == "off":
+            how = f"{e['command']} (or Dashboard Repo Policy Settings)" if e["command"] else (
+                "register the Repository first (hermes factonio add)")
+            enable = f" | enable: {how}"
+        print(f"    {e['title']} ({e['category']}): {e['setting']} | detected: {', '.join(e['signals']) or 'none'}{enable}")
+
+
 def _print_harness_init(res: dict[str, Any]) -> None:
     if res.get("refused"):
         print(f"Refused: {res['error']}")
@@ -332,6 +345,7 @@ def _print_harness_init(res: dict[str, Any]) -> None:
         f"  Stack: {', '.join(m['stack']) or '-'} | features={len(m['feature_map'])} hooks={len(m['hooks'])}"
         f" routes={len(m['discovered_surfaces']['routes'])} cli={len(m['discovered_surfaces']['cli_commands'])}"
     )
+    _print_opt_in_opportunities(res.get("opt_in_opportunities") or [])
     if proof.get("ran"):
         doctor, hooks = proof.get("doctor") or {}, proof.get("hooks") or {}
         print(

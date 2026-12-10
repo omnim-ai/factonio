@@ -6,7 +6,7 @@ license: MIT
 
 # Factonio Onboard
 
-Give a Repository a thin, owner-approved `.factonio/` Harness running the commands it already trusts, so Mechanical Verification gates Changes as its maintainers and CI do.
+Give a Repository a thin, owner-approved `.factonio/` Harness running the commands it already trusts.
 
 ## When to Use
 
@@ -23,7 +23,7 @@ Give a Repository a thin, owner-approved `.factonio/` Harness running the comman
 
 - **Adopt first:** wrap the Repository's own commands (task runner targets, CI job steps, environment manager tasks) as hooks verbatim; never write new parsers, override its workflows, or invent commands it does not already run.
 - **Owner approval before execution:** never run Doctor, hooks or read-only probes before the owner runs `hermes factonio harness approve <repo>`; an agent never approves on the owner's behalf.
-- **Thin over clever:** one hook per existing command; no output-grepping pipelines or generated wrapper scripts. A check the Repository lacks stays a reported gap; scaffold a starter only on the owner's `clarify` choice.
+- **Thin over clever:** one hook per existing command; no output-grepping pipelines or generated wrapper scripts.
 - **No gate loosening:** keep every required hook, baseline, `formal_spec`, `gap_waivers` and `sensitivity_probes` entry of an existing Harness.
 
 ## Procedure
@@ -55,19 +55,18 @@ Ask independent questions in one `clarify` call, recommended choice first:
 5. `runtime.runner`: `host` (default); `mise` or `devcontainer` only if the Repository already uses it (a host-side `initializeCommand` is blocked).
 6. Storage: `dep_cache` opt-in and each `storage_advisories` code (reference §5).
 
-Drop commands that deploy, publish or need secrets; they never become hooks.
+Commands that deploy, publish or need secrets never become hooks.
 
 ### 3b. Upgrade Gaps with `clarify`
 
-Present each `gap` / `optional_only` category and each toolkit opportunity in `gap_report` through one batched `clarify` call whose choices follow its `actions` order (recommended first): adopt the existing Repository tool, scaffold the Factonio default starter, migrate to the recommended Top-4 toolkit, or record a schema-v4 `gap_waiver` with the owner's rationale; nothing in the Repository is edited without that answer. Details: reference §6.
+Present each `gap` / `optional_only` category and each toolkit opportunity in `gap_report` through one batched `clarify` call whose choices follow its `actions` order (recommended first): adopt the existing Repository tool, scaffold the Factonio default starter, migrate to the recommended Top-4 toolkit, or record a schema-v4 `gap_waiver` with the owner's rationale; nothing in the Repository is edited without that answer. Also ask both init `opt_in_opportunities`, O11y Tracing (`o11y_check`) and Feature Flags (`flag_audit`); the owner enables one via `hermes factonio update <repo> --o11y-check on` / `--flag-audit on` or the `Dashboard Repo Policy Settings`; leaving it `off` keeps the audit quiet. Details: reference §6-7.
 
 ### 4. Write the Thin v4 Harness
 
 - `factonio_bootstrap_verify(action="init", repo=<repo>, hooks=[...])` with the confirmed hooks writes `.factonio/harness.json` and the `.factonio/verify.md` playbook.
 - Add the confirmed fields to `harness.json` (`schema_version: 4`): `runtime`, `setup_steps`, `watched_files`, `cache_env`, `regenerable_dirs`, `gap_waivers` (shapes in the reference).
-- Hooks run the Repository's commands verbatim (`make test`); `setup_steps` are argv lists, never shell strings; opt-in `report` gates: reference §2.
+- `setup_steps` are argv lists, never shell strings; opt-in `report` gates: reference §2.
 - Validate without running anything: `factonio_bootstrap_verify(action="check", repo=<repo>)`; fix every schema error.
-- The Harness lands through owner review like any gate change.
 
 ### 5. Hand Off Owner Approval and Check
 
@@ -80,7 +79,7 @@ hermes factonio harness check <repo> --run-doctor --run-hooks --json
 
 - Triage failing hooks with reference §4; make a hook optional only when the owner confirms via `clarify` that the default branch already fails it.
 - Any edit to executable fields invalidates approval; the owner re-runs `approve`.
-- Done when `check` is `ok` with every required hook passing and the audit is clean. Report adopted hooks with sources, gaps, waivers and pending owner commands.
+- Done when `check` is `ok` with every required hook passing and the audit is clean. Report adopted hooks, gaps, waivers and pending owner commands.
 
 ## Error Handling
 
