@@ -1,5 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
+import { revealItem } from '../../api/host'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { itemHref, pageHref } from '../../api/routes'
 import { getInbox, getWorkstreams, v2Key } from '../../api/v2'
@@ -18,15 +19,35 @@ export const POPOVER_REQUIRES = ['v2_inbox', 'v2_workstreams'] as const
 
 const needPhrase = (n: number) => (n > 0 ? `${n} ${n === 1 ? 'needs' : 'need'} you` : 'Nothing needs you')
 
-function ItemRow({ item, taxonomy, onNavigate }: { item: InboxItemV2; taxonomy: TaxonomyResponse | null; onNavigate: () => void }) {
+function RowText({ item }: { item: InboxItemV2 }) {
+  return <span className="fc2-pop-text">
+    <span key="t" className="fc2-nav-title">{item.title}</span>
+    {item.context ? <span key="c" className="fc2-pop-sub">{item.context}</span> : null}
+  </span>
+}
+
+/** A being-handled row: watched where it lives (`↗`). */
+function ItemRow({ item, onNavigate }: { item: InboxItemV2; onNavigate: () => void }) {
   return <li>
     <NavLink className="fc2-nav-row fc2-pop-row" href={itemHref(item)} onNavigate={onNavigate}>
-      {item.needs_you ? <Badge key="b" tone="warn">{kindLabel(taxonomy, item.kind)}</Badge> : <span key="b" className="fc2-tone" data-tone="muted"><Glyph kind="ring" /></span>}
-      <span key="t" className="fc2-pop-text">
-        <span key="t" className="fc2-nav-title">{item.title}</span>
-        {item.context ? <span key="c" className="fc2-pop-sub">{item.context}</span> : null}
-      </span>
+      <span key="b" className="fc2-tone" data-tone="muted"><Glyph kind="ring" /></span>
+      <RowText key="t" item={item} />
     </NavLink>
+  </li>
+}
+
+/** A needs-you row: closes the popover and reveals the item in the sidebar (`This chat` when served in the focused
+ *  chat, else `All chats`); the canvas never changes. */
+function NeedRow({ ctx, item, taxonomy, onReveal }: { ctx: PluginContext; item: InboxItemV2; taxonomy: TaxonomyResponse | null; onReveal: () => void }) {
+  const reveal = () => {
+    onReveal()
+    revealItem(ctx, item.id, item.in_session === true ? 'session' : 'global')
+  }
+  return <li>
+    <button type="button" className="fc2-nav-row fc2-pop-row" data-action="reveal-item" data-id={item.id} onClick={reveal}>
+      <Badge key="b" tone="warn">{kindLabel(taxonomy, item.kind)}</Badge>
+      <RowText key="t" item={item} />
+    </button>
   </li>
 }
 
@@ -71,18 +92,18 @@ function Running({ ctx, taxonomy, total, onNavigate }: { ctx: PluginContext; tax
   </ScreenState>
 }
 
-function InboxRows({ inbox, taxonomy, onNavigate }: { inbox: InboxResponse; taxonomy: TaxonomyResponse | null; onNavigate: () => void }) {
+function InboxRows({ ctx, inbox, taxonomy, onNavigate }: { ctx: PluginContext; inbox: InboxResponse; taxonomy: TaxonomyResponse | null; onNavigate: () => void }) {
   const need = inbox.items.filter(i => i.needs_you)
   const handled = inbox.items.filter(i => !i.needs_you)
   return [
     <div key="head" className="fc2-pop-head">
       <h2 key="t" className="fc2-pop-title">{needPhrase(inbox.summary.need_you_count)}</h2>
       <span key="s" className="fc2-pop-sub">{'All sessions, all repositories'}</span>
-      <NavLink key="o" href={pageHref({ tab: 'inbox' })} onNavigate={onNavigate}>{'Open Inbox'}</NavLink>
+      <NavLink key="o" href={pageHref({ tab: 'inbox' })} onNavigate={onNavigate}>{'Open page'}</NavLink>
     </div>,
-    need.length > 0 ? <ul key="need" className="fc2-pop-list">{need.map(i => <ItemRow key={i.id} item={i} taxonomy={taxonomy} onNavigate={onNavigate} />)}</ul> : null,
+    need.length > 0 ? <ul key="need" className="fc2-pop-list">{need.map(i => <NeedRow key={i.id} ctx={ctx} item={i} taxonomy={taxonomy} onReveal={onNavigate} />)}</ul> : null,
     handled.length > 0 ? <h3 key="hh" className="fc2-pop-h">{'Being handled · nothing needed from you'}</h3> : null,
-    handled.length > 0 ? <ul key="handled" className="fc2-pop-list">{handled.map(i => <ItemRow key={i.id} item={i} taxonomy={taxonomy} onNavigate={onNavigate} />)}</ul> : null,
+    handled.length > 0 ? <ul key="handled" className="fc2-pop-list">{handled.map(i => <ItemRow key={i.id} item={i} onNavigate={onNavigate} />)}</ul> : null,
   ]
 }
 
@@ -90,14 +111,15 @@ function PopoverContent({ ctx, total, onNavigate }: { ctx: PluginContext; total:
   const taxonomy = useTaxonomy(ctx)
   const { query, paused } = useV2Query<InboxResponse>(ctx, { queryKey: v2Key('inbox', 'global'), queryFn: () => getInbox(ctx, { scope: 'global' }) })
   return [
-    <ScreenState key="inbox" query={query} paused={paused}>{data => <InboxRows inbox={data} taxonomy={taxonomy} onNavigate={onNavigate} />}</ScreenState>,
+    <ScreenState key="inbox" query={query} paused={paused}>{data => <InboxRows ctx={ctx} inbox={data} taxonomy={taxonomy} onNavigate={onNavigate} />}</ScreenState>,
     <Running key="run" ctx={ctx} taxonomy={taxonomy} total={total} onNavigate={onNavigate} />,
   ]
 }
 
 /**
- * The global Inbox popover the Beacon opens: need-you rows, "Being handled", and up to 8 running units. A row
- * navigates to its deep link and closes; Escape closes and hands focus back to the Beacon (`onClose`).
+ * The global Inbox popover the Beacon opens: need-you rows, "Being handled", and up to 8 running units. A needs-you
+ * row reveals its item in the sidebar and closes; a `↗` row navigates and closes; Escape closes and hands focus back
+ * to the Beacon (`onClose`).
  */
 export function BeaconPopover({ ctx, onClose, onNavigate, popRef }: { ctx: PluginContext; onClose: () => void; onNavigate: () => void; popRef: { current: HTMLDivElement | null } }) {
   const { status } = useStatusQuery(ctx)

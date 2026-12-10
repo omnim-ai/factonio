@@ -1053,24 +1053,38 @@ const BEACON_ATT = { need_you_count: 2, running_count: 9, preview: [] }
 const BEACON_LABEL = 'Factonio: 2 need you · 9 running. Open the global inbox'
 const beaconAnswers = (o: Answers = {}): Answers => ({ status: status(BEACON_ATT), 'meta/taxonomy': TAXONOMY, 'inbox/global': GLOBAL_INBOX, 'workstreams/global/in_progress': RUNNING, ...o })
 const beaconBtn = (tree: unknown) => get(tree, hasCls('fc2-beacon'))
+const revealRows = (tree: unknown) => findAll(tree, byAttr('data-action', 'reveal-item')).map(h => [h.node.type, h.node.props['data-id'], h.node.props['href']])
+const revealRow = (tree: unknown, id: string) => hit(tree, n => n.props['data-action'] === 'reveal-item' && n.props['data-id'] === id)
 
-function openBeacon(answers: Answers = beaconAnswers()) {
+function openBeacon(answers: Answers = beaconAnswers(), opts: Parameters<typeof mountArea>[1] = {}) {
   serve(answers)
-  const m = mountArea('status-pill')
+  const m = mountArea('status-pill', opts)
   fire(find(m.render(), hasCls('fc2-beacon')))
   return { m, tree: m.render() }
 }
 
+/** Run `fn` with `host.revealPane` recording its pane ids (or absent, for an older host). */
+function withReveal<T>(fn: (reveals: unknown[]) => T, supported = true): T {
+  const reveals: unknown[] = []
+  const restore = patchHost({ revealPane: supported ? (id: unknown) => { reveals.push(id) } : undefined })
+  try { return fn(reveals) } finally { restore() }
+}
+
 describe('Beacon global Inbox popover', () => {
-  test('need-you rows, Being handled and Running · N (at most 8) with their deep links', () => {
+  test('need-you rows are reveal buttons (no href, no ↗); Being handled, Running · N (at most 8) and Open page keep ↗ links', () => {
     const { tree } = openBeacon()
     const pop = get(tree, byAttr('role', 'dialog'))
     expect([beaconBtn(tree).props['aria-expanded'], beaconBtn(tree).props['aria-haspopup']]).toEqual(['true', 'dialog'])
     expect(findAll(pop, n => n.type === 'h2' || n.type === 'h3').map(h => normText(h.node))).toEqual(['2 need you', 'Being handled · nothing needed from you', 'Running · 9'])
+    // D2: a needs-you row reveals the item in the sidebar; only a link carrying ↗ changes the canvas.
+    expect(revealRows(pop)).toEqual([['button', 'land:1', undefined], ['button', 'harness:acme', undefined]])
+    expect(findAll(pop, byAttr('data-action', 'reveal-item')).map(h => normText(h.node))).toEqual(['Ready to land Item land:1 ctx land:1', 'approve_harness Item harness:acme ctx harness:acme'])
     const hrefs = findAll(pop, n => n.type === 'a' && String(n.props['className']).includes('fc2-pop-row')).map(h => h.node.props['href'])
-    // K6: a needs-you row opens its Inbox row; a being-handled row opens where it is watched (the Inspector).
-    expect(hrefs.slice(0, 3)).toEqual(['/factonio?tab=inbox&item=land%3A1', '/factonio?tab=inbox&item=harness%3Aacme', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'])
-    expect(hrefs.length).toBe(3 + 8)
+    // K6: a being-handled row opens where it is watched (the Inspector).
+    expect(hrefs[0]).toBe('/factonio?tab=workstreams&ws=alpha&unit=pr%3A1')
+    expect(hrefs.length).toBe(1 + 8)
+    const anchors = findAll(pop, n => n.type === 'a').map(h => normText(h.node))
+    expect([anchors.filter(t => !t.endsWith('↗')), link(pop, 'Open page').props['href']]).toEqual([[], '/factonio?tab=inbox'])
     // S1: a running unit's spine names the four unit stages, never the framing stage.
     expect(String(findAll(pop, hasCls('fc2-spine'))[0]?.node.props['aria-label'])).toMatch(/^Build \w+, Mechanical Verification \w+, AI Verification \w+, Merge Gate \w+$/)
     expect(normText(pop)).toContain('and 1 more in Workstreams')
@@ -1088,11 +1102,30 @@ describe('Beacon global Inbox popover', () => {
     expect(link(get(stale, byAttr('role', 'dialog')), 'More in Workstreams').props['href']).toBe('/factonio?tab=workstreams&status=in_progress')
   })
 
-  test('a row navigates and closes; Escape and an outside pointer close and restore focus to the Beacon', async () => {
+  test('a needs-you row closes and reveals the item in the sidebar (This chat when served in_session, else All chats), never navigating', () => {
+    const inbox = { ...GLOBAL_INBOX, items: [item('land:1', 'land_change', true, { in_session: true }), item('harness:acme', 'approve_harness', true, { in_session: false }), item('far:9', 'land_change', true, { in_session: null })] }
+    for (const [id, scope] of [['land:1', 'session'], ['harness:acme', 'global'], ['far:9', 'global']] as const) {
+      const storage = makeStorage()
+      const { m, tree } = openBeacon(beaconAnswers({ 'inbox/global': inbox }), { storage })
+      withReveal(reveals => {
+        fire(revealRow(tree, id))
+        expect([id, reveals, env.navigations, storage.data['rail.focus']]).toEqual([id, ['factonio:pane'], [], { itemId: id, scope, at: expect.any(Number) }])
+      })
+      // Closed without taking focus back: the sidebar item takes it.
+      expect([find(m.render(), byAttr('role', 'dialog')), m.focusLog.at(-1)]).toEqual([null, 'dialog'])
+    }
+    // A host that cannot reveal panes opens the item on the page instead.
+    const storage = makeStorage()
+    const { m, tree } = openBeacon(beaconAnswers({ 'inbox/global': inbox }), { storage })
+    withReveal(reveals => { fire(revealRow(tree, 'harness:acme')); expect(reveals).toEqual([]) }, false)
+    expect([env.navigations, storage.data['rail.focus'], find(m.render(), byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=inbox&item=harness%3Aacme'], undefined, null])
+  })
+
+  test('a ↗ row navigates and closes; Escape and an outside pointer close and restore focus to the Beacon', async () => {
     let { m, tree } = openBeacon()
-    fire(find(tree, n => n.type === 'a' && normText(n).startsWith('approve_harness')))
+    fire(find(tree, n => n.type === 'a' && normText(n).startsWith('Item fyi:2')))
     tree = m.render()
-    expect([env.navigations, find(tree, byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=inbox&item=harness%3Aacme'], null])
+    expect([env.navigations, find(tree, byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'], null])
     ;({ m, tree } = openBeacon())
     expect(m.focusLog.at(-1)).toBe('dialog')
     keydown(get(tree, byAttr('role', 'dialog')), 'Escape')
@@ -1142,15 +1175,15 @@ describe('Beacon global Inbox popover', () => {
 
 // --- ::your-turn ---------------------------------------------------------------------------------------
 
-function renderYourTurn(props: Rec, ctx: Rec = {}) {
-  const yt = must(registerPlugin({ ctx }).regs.find(r => r.id === 'your-turn'))
+function renderYourTurn(props: Rec, ctx: Rec = {}, opts: { focused?: string | null; storage?: Storage } = {}) {
+  const yt = must(registerPlugin({ ctx, ...opts }).regs.find(r => r.id === 'your-turn'))
   const hooks = new Hooks()
   const render = () => { env.hooks = hooks; const t = expand((yt.data as { render: (p: unknown) => unknown }).render(props)); hooks.flush(); return t }
   return render
 }
 
 describe('::your-turn card', () => {
-  test('step, where and command (host clipboard door) plus this session\'s items: needs-you to the Inbox, the rest to the Inspector', async () => {
+  test('step, where and command (host clipboard door) plus this session\'s items: needs-you reveal in the sidebar, the rest ↗ the Inspector', async () => {
     serve({ status: status(ATT(2)), 'meta/taxonomy': TAXONOMY, [`inbox/session/${S}`]: SESSION_INBOX })
     const copied: string[] = []
     const render = renderYourTurn({ attrs: { do: 'Rotate key', where: 'terminal', cmd: 'vault rotate' }, sessionId: S }, { os: { writeClipboard: async (t: string) => { copied.push(t); return true } } })
@@ -1161,16 +1194,43 @@ describe('::your-turn card', () => {
     await Promise.all(copy.results)
     await tick()
     expect([copied, env.notifications.at(-1)]).toEqual([['vault rotate'], { kind: 'info', message: 'Copied command' }])
-    const items = findAll(get(tree, hasCls('fc2-yt-items')), n => n.type === 'a')
-    expect(items.map(h => [normText(h.node), h.node.props['href']])).toEqual([
-      ['Ready to land Item land:1 ↗', '/factonio?tab=inbox&item=land%3A1'], ['Approve design Item design:a ↗', '/factonio?tab=inbox&item=design%3Aa'], ['Item fyi:1 ↗', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'],
-    ])
+    const list = get(tree, hasCls('fc2-yt-items'))
+    expect(revealRows(list)).toEqual([['button', 'land:1', undefined], ['button', 'design:a', undefined]])
+    expect(findAll(list, byAttr('data-action', 'reveal-item')).map(h => normText(h.node))).toEqual(['Ready to land Item land:1', 'Approve design Item design:a'])
+    expect(findAll(list, n => n.type === 'a').map(h => [normText(h.node), h.node.props['href']])).toEqual([['Item fyi:1 ↗', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1']])
     serve({ status: status(ATT(0)), [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [] } })
     expect(normText(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toContain('Nothing is waiting on you in this session.')
     // No v2_inbox: the step card still works, without the list.
     serve({ status: status(ATT(0), []) })
     const old = renderYourTurn({ attrs: { do: 'x' }, sessionId: S })()
     expect([find(old, hasCls('fc2-yt-items')), find(old, byAttr('data-action', 'mark-done')) !== null]).toEqual([null, true])
+  })
+
+  test('a needs-you row reveals in the sidebar (This chat for the focused chat\'s card, else All chats); Mark Done stays', async () => {
+    serve({ status: status(ATT(2)), 'meta/taxonomy': TAXONOMY, [`inbox/session/${S}`]: SESSION_INBOX })
+    for (const [focused, scope] of [[S, 'session'], ['sess_other', 'global'], [null, 'global']] as const) {
+      const storage = makeStorage()
+      const tree = renderYourTurn({ attrs: { do: 'Rotate key' }, sessionId: S }, {}, { focused, storage })()
+      withReveal(reveals => {
+        fire(revealRow(tree, 'design:a'))
+        expect([focused, reveals, env.navigations, storage.data['rail.focus']]).toEqual([focused, ['factonio:pane'], [], { itemId: 'design:a', scope, at: expect.any(Number) }])
+      })
+    }
+    // No directive session: the focused chat's list, revealed in This chat.
+    const storage = makeStorage()
+    const render = renderYourTurn({ attrs: { do: 'Rotate key' } }, {}, { focused: S, storage })
+    withReveal(() => { fire(revealRow(render(), 'land:1')) })
+    expect((storage.data['rail.focus'] as Rec)['scope']).toBe('session')
+    // An older host opens the item on the page; Mark Done still prefills the reply.
+    withReveal(() => { fire(revealRow(render(), 'land:1')) }, false)
+    expect(env.navigations).toEqual(['/factonio?tab=inbox&item=land%3A1'])
+    const drafts: string[] = []
+    const restore = patchHost({ composer: { setDraft: async (_s: unknown, t: string) => { drafts.push(t); return true } } })
+    try {
+      await Promise.all(fire(find(render(), byAttr('data-action', 'mark-done'))).results)
+      await tick()
+    } finally { restore() }
+    expect([drafts, get(render(), byAttr('data-action', 'mark-done')).props['data-state']]).toEqual([['Done: Rotate key.'], 'composer'])
   })
 
   test('a failed, loading or older-backend /status is surfaced, never collapsed into an empty card', () => {
@@ -1188,6 +1248,63 @@ describe('::your-turn card', () => {
       const old = renderYourTurn({ attrs: { do: 'x' }, sessionId: S })()
       expect([states(old), get(old, byAttr('data-state', 'unsupported')).props['data-missing']]).toEqual([['unsupported'], 'v2_inbox'])
       expect(normText(old)).toContain('This session\'s Inbox list needs a newer Factonio backend.')
+    }
+  })
+})
+
+// --- ambient -> sidebar (end to end) ------------------------------------------------------------------
+
+describe('ambient rows act in the sidebar', () => {
+  const AMBIENT_GLOBAL = { ...GLOBAL_INBOX, items: COCKPIT_INBOX.items.map(i => ({ ...i, in_session: true })) }
+  const answers = () => cockpit({ 'inbox/global': AMBIENT_GLOBAL, 'workstreams/global/in_progress': RUNNING })
+  /** Click `id` on one ambient producer mounted beside the rail on the same `ctx.storage`. */
+  const producers: [string, (storage: Storage, id: string) => void][] = [
+    ['beacon', (storage, id) => { fire(revealRow(openBeacon(answers(), { focused: S, storage }).tree, id)) }],
+    ['your-turn', (storage, id) => { fire(revealRow(renderYourTurn({ attrs: { do: 'x' }, sessionId: S }, {}, { focused: S, storage })(), id)) }],
+  ]
+
+  test('a Beacon or ::your-turn row reveals the sidebar, writes rail.focus, never navigates; the rail unfolds, scrolls and focuses the item once', async () => {
+    for (const [name, click] of producers) {
+      // The rail sits on All chats; the reveal switches it to This chat, where the item is served.
+      const storage = makeStorage({ 'rail.scope': 'global' })
+      const rail = mountRail({ width: 320, storage, answers: answers() })
+      expect([name, find(rail.render(), byAttr('data-id', 'land:5'))]).toEqual([name, null])
+      const seen: unknown[] = []
+      const set = storage.set
+      storage.set = (k, v) => { if (k === 'rail.focus') seen.push(v); set(k, v) }
+      withReveal(reveals => {
+        click(storage, 'land:5')
+        expect([name, reveals, env.navigations]).toEqual([name, ['factonio:pane'], []])
+      })
+      rail.render()
+      rail.render()
+      await settle()
+      const tree = rail.render()
+      // The folded fifth item: shown, scrolled into view, its hold focused; the request written once, then consumed.
+      expect([name, ids(tree).includes('land:5'), rail.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([name, true, 'Land #45: Item land:5', 'Land #45: Item land:5'])
+      expect([name, seen, storage.data['rail.scope'], segBtn(tree, 'session').node.props['aria-pressed'], env.navigations])
+        .toEqual([name, [{ itemId: 'land:5', scope: 'session', at: expect.any(Number) }, null], 'session', 'true', []])
+      rail.unmount()
+    }
+  })
+
+  test('a row whose sidebar form is open moves focus from the composer to its field, keeping the typed text and the form', async () => {
+    for (const [name, click] of producers) {
+      const storage = makeStorage()
+      const rail = mountRail({ width: 320, storage, answers: answers() })
+      rail.render()
+      fire(find(stackItem(rail.render(), 'land:1'), byAttr('data-action', 'type-sha')))
+      act(get(stackItem(rail.render(), 'land:1'), byAttr('data-action', 'sha')), 'onChange', { target: { value: 'abc' } })
+      rail.render()
+      rail.focusLog.push('composer')
+      withReveal(() => { click(storage, 'land:1') })
+      rail.render()
+      rail.render()
+      await settle()
+      const row = stackItem(rail.render(), 'land:1')
+      expect([name, rail.focusLog.at(-1), get(row, byAttr('data-action', 'sha')).props['value'], storage.data['rail.focus'], env.navigations])
+        .toEqual([name, expect.stringMatching(/^fc2-act-.*-sha$/), 'abc', null, []])
+      rail.unmount()
     }
   })
 })

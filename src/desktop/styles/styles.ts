@@ -122,6 +122,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pop-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
 .fc2-pop-sub { color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; }
 .fc2-pop-more { margin: 0; padding: 4px 8px 8px; }
+/* A long served context (a block reason) stays two lines; the sidebar item has the full text. */
+.fc2-pop-row .fc2-pop-sub { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .fc2-pop .fc2-state { padding: 16px 8px; }
 
 /* == fc2:inbox == */
@@ -395,6 +397,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-nav-link:hover { text-decoration: underline; }
 .fc2-nav-arrow { flex: none; font-size: var(--fc2-t12); line-height: 1; }
 .fc2-nav-row { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 4px 8px; border-radius: var(--fc2-r2); color: var(--fc2-fg-0); font-size: var(--fc2-t13); text-decoration: none; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; }
 .fc2-nav-row:hover { background: var(--fc2-bg-2); }
 .fc2-nav-row > .fc2-nav-arrow { margin-left: auto; color: var(--fc2-fg-2); }
 .fc2-nav-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
