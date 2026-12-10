@@ -21,26 +21,6 @@ import { FactonioPage } from './views/page/FactonioPage'
 import { RailPane } from './views/rail/RailPane'
 import { SettingsPage } from './views/settings/SettingsPage'
 
-// Pure helpers exposed for clean-room tests; the host only consumes the default export.
-export { replyInChat } from './api/host'
-export { stripHoldout, formatReplyPrompt } from './pure/barrier'
-export { resolveUnitMechanicalVerification, resolveGateVerifyOnCi, blockingCheckGroup, checkGroupRows, headShaOf, displayUnitChecks } from './pure/checks'
-export { elapsedSeconds, slowThresholdS, isSlowCheck, hasLiveChecks, checkTimer } from './pure/checkTimers'
-export { verdictTone, sparkPoints, sparkPath, phaseDisplayLabel, normalizeWirePhase, resolvePageTab, hasCustomModelSource, panelMemberVendorPill, statusPillSummary } from './pure/formatters'
-export { safeMarkdownHref, parseInlineMarkdown, parseMarkdownBlocks, reportView } from './pure/markdown'
-export { computeWorkstreamPanels, workstreamMode, computeWorkstreamArenas, isCompactArena, isCompactPanel } from './pure/panels'
-export { localVerification, publishEligibility, publishRequestBody } from './pure/publish'
-export { shouldShowPanelQuote, sidebarCardsRequest, shouldInlinePanelFooter, shouldHideCardPrLink, verdictLabel, calloutKindLabel, isFramingRunning, gateTone, checksTone } from './pure/sidebar'
-export { BUILD_WORD, VF_WORD, CK_WORD, CHECK_GROUP_WORD, checkValues, checksWord, verifyWord, flowAria, gateNodeView, isStageRunning, detailAnchor } from './pure/pipeline'
-export { validateRepoDraft, repoDraftChanges, seedRepoDraft, describeSaveError, summarizeHarnessBadge, formatHarnessAudit, ciPreGateHint, resolveMergeMethod, mergeMethodHint, inheritedMergeMethod } from './pure/repos'
-export type { TrailImportance } from './types/domain'
-export { isRoutineDecision, isAttentionDecision, trailImportance, foldRoutineDecisions, groupTrailRows, buildSupersessionChains, summarizeTrailAudit, validateDecisionDraft, humanDecisionBody, designApprovalState } from './pure/trail'
-export { formatDecisionCountMeta, groupRepoFilterOptions, decisionPresetOptions, decisionAttribution, inspectorRows, isRiskyDecision, trailFilterPath, trailFilterPath as trailPath, trailQueryPlan } from './pure/decisions'
-export { humanizeAuditCode, parseInlineCodeSpans, auditSections } from './pure/audit'
-export { retriesView, designOffSource, rebuildCommandView } from './pure/repoCells'
-export { parseRebuildCommand, formatRebuildCommand } from './pure/rebuildCmd'
-export { humanizeSnapshotSource, splitVerificationBadges, decisionTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, routineFoldText, matchesTrailQuery as decisionMatchesQuery, trailEvidencePills as evidencePills, trailScanEvidence as scanEvidence } from './pure/labels'
-export { spotlightCardTitle, statusBucket, statusCounts, matchStatus, filterCards, wsState, deliveryUnitKey, isSupersededVerdict, isUnresolvedVerdict, isUnitMerged, computeUnitRounds, computeUnitFlow, partitionWorkstreamUnits, initiativeState, activeVerifyLanes, mergedVerifyFallback, canArchiveWorkstream, archiveErrorText } from './pure/workstreams'
 
 export default {
   id: 'factonio',

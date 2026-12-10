@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import type { Card } from '../types/domain'
 import { latestCard, posInt } from './cards'
+import type { Card } from './cards'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1100, numRuns: 100 } as const

@@ -1740,10 +1740,10 @@ class TestRetiredTenantInputs(unittest.TestCase):
                            ("const by = canonicalField(s, 'by_workstream', 'by_tenant')\n", 0)):
             with self.subTest(text=text):
                 self.assertEqual(len(self._desktop_retired_hits(text)), hits)
-        # No per-file exemption: the old copy is reported in every non-test Desktop source, trail.ts included.
+        # No per-file exemption: the old copy is reported in every non-test Desktop source, api/v2.ts included.
         desktop = {p.relative_to(PLUGIN_ROOT).as_posix(): p.read_text(encoding="utf-8")
                    for p in sorted((PLUGIN_ROOT / "src/desktop").rglob("*.ts*")) if ".test." not in p.name}
-        self.assertIn("src/desktop/pure/trail.ts", desktop)
+        self.assertIn("src/desktop/api/v2.ts", desktop)
         for rel, source in desktop.items():
             with self.subTest(source=rel):
                 self.assertEqual(len(self._desktop_retired_hits(source + old_line)), 1)

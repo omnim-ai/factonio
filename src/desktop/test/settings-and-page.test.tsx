@@ -1,94 +1,26 @@
 // Settings → Plugins → Factonio landing page, the /factonio page shell (Inbox · Workstreams · Insights ·
-// Ledger · Repositories & policy, landing on Inbox), its governance alert bar and model
-// routing chip, the status-bar Beacon, the `::your-turn` Mark Done flow and tri-state (`inconclusive`) verdicts. Pure derivations that are
-// not already pinned in pure/*.test.ts are pinned here too.
+// Ledger · Repositories & policy, landing on Inbox), the status-bar Beacon and the `::your-turn` Mark Done flow.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
-import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, mountArea, mountPage, must, normText, patchHost, registerPlugin, text, tick } from './harness'
-import { formatDecisionCountMeta } from '../pure/decisions'
+import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, mountArea, mountPage, must, normText, patchHost, registerPlugin, tick } from './harness'
 import { STYLES } from '../styles/styles'
-import { hasCustomModelSource, panelMemberVendorPill, resolvePageTab, statusPillSummary } from '../pure/formatters'
 
 type Rec = Record<string, unknown>
 type Opts = UseQueryOptions<unknown>
 
 // --- fixtures ----------------------------------------------------------------------------------
 
-const SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
-const WARNING = 'Verification uses the same model as Implementation!'
-
-const MODELS = {
-  models: {
-    define: { provider: 'anthropic', model: 'claude-x', source: 'auxiliary.factonio_define' },
-    design: { provider: 'anthropic', model: 'claude-design-m', source: 'auxiliary.factonio_design' },
-    build: { provider: 'openai', model: 'gpt-y', source: 'auxiliary.factonio_build' },
-    verify: { provider: '', model: 'solo-model', source: 'auxiliary.factonio_verify' },
-    watchdog: {},
-  },
-  cross_model_warning: WARNING,
-}
-const PANEL_OK = { entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'google/gemini-3-pro', vendor: 'google', index: 1 }], vendors: ['openai', 'google'], distinct_vendor_count: 2, duplicate_vendors: [], unknown_vendor_models: [], valid: true, warning: null, source: 'settings.verify_panel', advisories: [] }
-const MODELS_OK = { ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }
-
-const PAGE_METRICS = {
-  range: '30d', workstream: null,
-  totals: { cards: 9, done: 7, running: 1, blocked: 1, triage: 0, workstreams: 3 },
-  phases: { define: { count: 18, done: 18, median_seconds: 370, p90_seconds: 842 }, build: { count: 7, done: 6, median_seconds: 600, p90_seconds: 900 } },
-  verification: { code: { pass: 4, reject: 1, inconclusive: 0, pass_rate: 0.8 }, behavior: { pass: 3, reject: 1, inconclusive: 1, pass_rate: 0.6 } },
-  rework: { avg_runs_per_build_card: 1.2, cards_with_rework: 1, first_pass_rate: 0.8 },
-  escapes: { count: 1, verified_total: 20, escape_rate: 0.05 },
-}
-
-const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
-const REPOS_DATA = {
-  repos: [
-    { slug: 'omnim-ai-factonio', repo: 'omnim-ai/factonio', forge: 'github', host: null, url: 'https://github.com/omnim-ai/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null },
-    { slug: 'acme-api', repo: 'acme/api', forge: 'github', host: null, url: 'https://github.com/acme/api', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] },
-  ],
-  defaults: REPO_DEFAULTS,
-}
-
-const W2 = 'omnim-ai-factonio-wave-2-watchdog-liveness'
-const ACME_T = 'acme-api-i42'
-const dec = (o: Rec): Rec => ({ workstream: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
-const TRAIL = [
-  dec({ id: 'd_f012c8a47b99', ts: '2026-11-25T16:40:00.000000Z', phase: 'merge', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_merged', why: 'Squash-merged PR #12 after GraphQL readback confirmed all four gate tiers green.', evidence: { pr_number: 12, head_sha: '5d178304', tests_passed: 114 }, result: 'merged' }),
-  dec({ id: 'd_c4f08e2a91b7', ts: '2026-11-25T16:12:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304', patch_id: '91e4f0a2c7b1' }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
-  dec({ id: 'd_9a1e4c0b2f31', ts: '2026-11-25T15:41:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'change_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout.', evidence: { pr_number: 12, head_sha: '5d178304', failing_check: 'e2e-linux' }, result: 'inconclusive', superseded_by: ['d_c4f08e2a91b7'], is_superseded: true }),
-  dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', workstream: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
-  dec({ id: 'd_6f19b3d28e45', ts: '2026-11-25T14:38:00.000000Z', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail UI.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
-  dec({ id: 'd_4b81e2c0a119', ts: '2026-11-25T14:05:00.123456Z', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0' }, result: 'pivot' }),
-]
-const TRAIL_DATA = {
-  decisions: TRAIL,
-  summary: { total: 6, active: 5, superseded: 1, by_phase: {}, by_actor: {}, by_workstream: { [W2]: 5, [ACME_T]: 1 }, latest_ts: '2026-11-25T16:40:00.000000Z' },
-  filters: { workstream: null, repo: null, phase: null, card_id: null, limit: 200 },
-}
-const AUDIT_CLEAN = { ok: true, clean: true, inspected: 8, active_inspected: 7, counts: {}, findings: [], filters: {} }
-const AUDIT_FINDINGS = {
-  ok: true, clean: false, inspected: 8, active_inspected: 7, counts: { gate_loosening: 1, missing_evidence: 1, weak_evidence: 1 }, filters: {},
-  findings: [
-    { kind: 'gate_loosening', decision_id: 'd_f012c8a47b99', severity: 'high', message: 'A required hook was removed without a human countersign.' },
-    { kind: 'missing_evidence', decision_id: 'd_9a1e4c0b2f31', message: 'change_gate_wait carries no head_sha proof.' },
-    { kind: 'weak_evidence', decision_id: 'd_6f19b3d28e45', message: 'Evidence is thin.' },
-    { kind: 'unknown_kind', decision_id: 'd_4b81e2c0a119', message: 'dropped' },
-  ],
-}
-
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
-const ERRORED: QueryResult = { data: undefined, isLoading: false, isError: true }
-const isAudit = (o: Opts) => o.queryKey[2] === 'audit'
-const routeTrail = (audit: unknown): QueryAnswer => (o: Opts) => ok(isAudit(o) ? audit : TRAIL_DATA)
 
 /** `GET /status` of a backend serving the /v2 Insights and Ledger (every other /v2 query stays loading). */
 const V2_PAGE_STATUS = { capabilities: ['v2_insights', 'v2_trail'], attention: null }
 const v2Page: QueryAnswer = (o: Opts) => (o.queryKey[2] === 'status' ? ok(V2_PAGE_STATUS) : LOADING)
 
-/** Page queries: `/models`, `/metrics`, `/repos`, the routed `/trail` (+ audit) answers and the /v2 status. */
-function pageEnv(models: QueryResult = ok(MODELS_OK), trail: QueryAnswer = routeTrail(AUDIT_FINDINGS)): void {
-  env.queryData = { models, metrics: ok(PAGE_METRICS), repos: ok(REPOS_DATA), trail, v2: v2Page }
+/** Page queries: only the /v2 status (every other /v2 query stays loading). */
+function pageEnv(): void {
+  env.queryData = { v2: v2Page }
 }
 
 // --- readers -----------------------------------------------------------------------------------
@@ -96,21 +28,6 @@ function pageEnv(models: QueryResult = ok(MODELS_OK), trail: QueryAnswer = route
 const cls = (n: unknown): string => String((n as HostNode).props['className'] ?? '')
 const kids = (n: HostNode): HostNode[] => [n.props['children']].flat(2).filter((c): c is HostNode => typeof c === 'object' && c !== null)
 const activeTab = (tree: unknown): unknown => find(tree, byAttr('role', 'tabpanel'))?.node.props['data-tab'] ?? null
-const firstButtonAction = (n: HostNode): unknown => find(n, x => x.type === 'button')?.node.props['data-action'] ?? null
-
-function readGovRow(n: HostNode) {
-  const chips = findAll(n, hasCls('fc-gov-chip')).map(c => c.node)
-  return {
-    kind: n.props['data-kind'], text: normText(n), chips: chips.map(c => normText(c)),
-    chipTones: chips.map(c => [c.props['data-kind'], c.props['data-tone']]), action: firstButtonAction(n),
-  }
-}
-
-function readGov(tree: unknown) {
-  const gov = find(tree, hasCls('fc-gov'))
-  return gov === null ? null : findAll(gov.node, hasCls('fc-gov-row')).map(h => readGovRow(h.node))
-}
-const govKinds = (tree: unknown) => must(readGov(tree), 'governance bar').map(g => g.kind)
 
 const tabsOf = (tree: unknown) => findAll(get(tree, byAttr('role', 'tablist')), byAttr('role', 'tab')).map(h => ({
   tab: h.node.props['data-tab'], selected: h.node.props['aria-selected'], tabIndex: h.node.props['tabIndex'],
@@ -121,11 +38,6 @@ const hasTrail = (tree: unknown) => find(tree, hasCls('fc2-led')) !== null
 const hasRepos = (tree: unknown) => find(tree, hasCls('fc2-repos-tab')) !== null
 
 // --- mounts ------------------------------------------------------------------------------------
-
-function dashboardTree(models: QueryResult): unknown {
-  env.queryData = { models }
-  return mountPage('overview').render()
-}
 
 function withLocation<T>(hash: string, fn: () => T): T {
   const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
@@ -175,27 +87,11 @@ describe('plugin registration', () => {
     expect(ids).not.toContain('settings')
   })
 
-  test('statusPillSummary is a public export of the plugin entry', async () => {
-    const mod = (await import('../index')) as Rec
-    expect(mod['statusPillSummary']).toBe(statusPillSummary)
-  })
-})
-
-// --- settings page -----------------------------------------------------------------------------
-
-// --- /factonio dashboard: models -----------------------------------------------------------------
-
-describe('/factonio Overview model routing', () => {
-
-  test('the cross-model warning shows only when /models reports one', () => {
-    expect(text(dashboardTree(ok(MODELS)))).toContain('Verification uses the same model')
-    expect(text(dashboardTree(ok({ models: MODELS.models, cross_model_warning: null })))).not.toContain('Verification uses the same model')
-  })
 })
 
 // --- /factonio page shell ---------------------------------------------------------------------
 
-const ORDER = [['inbox', 'Inbox'], ['workstreams', 'Workstreams'], ['insights', 'Insights'], ['ledger', 'Ledger 3'], ['repos', 'Repositories & policy']]
+const ORDER = [['inbox', 'Inbox'], ['workstreams', 'Workstreams'], ['insights', 'Insights'], ['ledger', 'Ledger'], ['repos', 'Repositories & policy']]
 
 describe('/factonio page shell', () => {
   test('APG tabs in order, landing on Inbox; only the active panel mounts or fetches', () => {
@@ -216,11 +112,12 @@ describe('/factonio page shell', () => {
     expect(panelsOf(o)).toEqual([{ tab: 'inbox', id: 'fc2-panel-inbox', labelledBy: 'fc2-tab-inbox' }])
     // Inactive panels never mount or fetch.
     expect([hasTrail(o), hasRepos(o), env.queries.some(q => q.key[1] === 'v2' && q.key[2] === 'trail')]).toEqual([false, false, false])
-    // Header, then the governance bar, then the single active panel.
+    // Header, then the single active panel; the shell itself makes no request.
     const wrap = get(o, hasCls('fc2-wrap'))
-    expect(kids(wrap).map(c => c.props['role'] ?? cls(c))).toEqual(['fc2-page-head', 'region', 'tabpanel'])
+    expect(kids(wrap).map(c => c.props['role'] ?? cls(c))).toEqual(['fc2-page-head', 'tabpanel'])
+    expect(m.rests).toEqual([])
     const repos = mountPage('repos').render()
-    expect([panelsOf(repos).map(x => x.tab), hasRepos(repos), hasTrail(repos), find(repos, hasCls('fc-grid--6'))]).toEqual([['repos'], true, false, null])
+    expect([panelsOf(repos).map(x => x.tab), hasRepos(repos), hasTrail(repos)]).toEqual([['repos'], true, false])
     const ledger = mountPage('ledger').render()
     expect([panelsOf(ledger).map(x => x.tab), hasTrail(ledger), hasRepos(ledger)]).toEqual([['ledger'], true, false])
   })
@@ -235,11 +132,6 @@ describe('/factonio page shell', () => {
       ['#/factonio?tab=bogus', 'inbox'], ['#/factonio?workstream=%20%20', 'inbox'],
     ]
     for (const [hash, want] of cases) expect([hash, activeTab(renderAt(mountArea('page'), hash))]).toEqual([hash, want])
-  })
-
-  test('no Ledger tab count when the audit is clean', () => {
-    pageEnv(ok(MODELS_OK), routeTrail(AUDIT_CLEAN))
-    expect(tabsOf(mountPage('insights').render()).find(x => x.tab === 'ledger')?.text).toBe('Ledger')
   })
 
   test('keyboard: arrows wrap over visible tabs, Home/End jump, selection follows focus and writes the route', () => {
@@ -263,153 +155,6 @@ describe('/factonio page shell', () => {
     expect([activeTab(m.render()), env.navigations.at(-1)]).toEqual(['ledger', '/factonio?tab=ledger'])
   })
 
-  test('no Phase Model Configuration table on /factonio', () => {
-    pageEnv()
-    const tree = mountPage('overview').render()
-    expect(find(tree, hasCls('fc-models'))).toBeNull()
-    expect(text(tree)).not.toContain('Phase Model Configuration')
-    expect(find(tree, n => cls(n).startsWith('fc-card fc-vp'))).toBeNull()
-  })
-})
-
-// --- /factonio dashboard: governance -------------------------------------------------------------
-
-describe('governance alert bar', () => {
-  test('audit findings and the cross-model warning, page-level on every tab', async () => {
-    const seen: Opts[] = []
-    pageEnv(ok(MODELS_OK), (o: Opts) => { seen.push(o); return ok(isAudit(o) ? AUDIT_FINDINGS : TRAIL_DATA) })
-    const m = mountPage('overview')
-    const tree = m.render()
-    const gov = must(readGov(tree))
-    expect(gov.map(g => g.kind)).toEqual(['audit', 'model'])
-    expect(gov[0]?.chips).toEqual(['gate loosening 1', 'weak evidence 1', 'missing evidence 1'])
-    expect(gov[0]?.text).toStartWith('3 audit findings')
-    expect(gov[0]?.action).toBe('inspect-audit')
-    expect([gov[1]?.text, gov[1]?.action]).toEqual([`Same vendor ${WARNING} Factonio settings`, 'open-settings'])
-    // The audit query shares the unscoped Decisions key and never polls.
-    const aud = must(seen.filter(isAudit).at(-1))
-    expect([aud.queryKey, aud.refetchInterval]).toEqual([['factonio', 'trail', 'audit', 'all'], undefined])
-    m.rests.length = 0
-    await aud.queryFn?.({} as never)
-    expect(m.rests.map(r => r.path)).toEqual(['/trail/audit'])
-    fire(find(get(tree, hasCls('fc-gov')), byAttr('data-action', 'open-settings')))
-    expect(env.navigations.slice(-1)).toEqual([SETTINGS_ROUTE])
-    expect(readGov(mountPage('repositories').render())).toEqual(gov)
-  })
-
-  test('nothing renders for a clean audit without a warning; loading or errored audits never show a row', () => {
-    pageEnv(ok({ ...MODELS_OK, cross_model_warning: null }), routeTrail(AUDIT_CLEAN))
-    expect(readGov(mountPage('overview').render())).toBeNull()
-    pageEnv(ok(MODELS_OK), (o: Opts) => (isAudit(o) ? LOADING : ok(TRAIL_DATA)))
-    expect(govKinds(mountPage('overview').render())).toEqual(['model'])
-    pageEnv(ok(MODELS_OK), (o: Opts) => (isAudit(o) ? ERRORED : ok(TRAIL_DATA)))
-    expect(govKinds(mountPage('overview').render())).toEqual(['model'])
-  })
-
-  test('Inspect in Ledger switches tab to the unscoped Flagged preset', () => {
-    pageEnv()
-    const m = mountPage('overview')
-    let tree = m.render()
-    env.navigations.length = 0
-    fire(find(get(tree, hasCls('fc-gov')), byAttr('data-action', 'inspect-audit')))
-    m.render()
-    tree = m.render()
-    expect(activeTab(tree)).toBe('ledger')
-    expect(env.navigations).toEqual(['/factonio?tab=ledger&preset=flagged'])
-    const pressed = findAll(get(tree, byAttr('aria-label', 'Category')), byAttr('aria-pressed', 'true')).map(h => h.node.props['data-value'])
-    expect(pressed).toEqual(['flagged'])
-  })
-
-  test('the Ledger dedups the audit row; gate loosening chips are destructive', () => {
-    pageEnv()
-    const decisions = mountPage('ledger').render()
-    expect(govKinds(decisions)).toEqual(['model'])
-    expect(tabsOf(decisions).find(x => x.tab === 'ledger')?.text).toBe('Ledger 3')
-    for (const tab of ['insights', 'repos']) {
-      const gov = must(readGov(mountPage(tab).render()))
-      expect([tab, gov.map(g => g.kind)]).toEqual([tab, ['audit', 'model']])
-      expect(gov[0]?.chipTones).toEqual([['gate_loosening', 'bad'], ['weak_evidence', 'warn'], ['missing_evidence', 'warn']])
-    }
-    pageEnv(ok({ ...MODELS_OK, cross_model_warning: null }))
-    expect(readGov(mountPage('ledger').render())).toBeNull()
-    expect(govKinds(mountPage('overview').render())).toEqual(['audit'])
-  })
-
-  test('a workstream-scoped Ledger deep link keeps the global audit row until it is inspected', () => {
-    const CLEAN_T = 'clean-workstream'
-    const scoped = { decisions: [], summary: { total: 0, active: 0, superseded: 0, by_workstream: {} }, filters: { workstream: CLEAN_T } }
-    pageEnv(ok({ ...MODELS, cross_model_warning: null }), (o: Opts) => {
-      if (isAudit(o)) return ok(o.queryKey[3] === 'all' ? AUDIT_FINDINGS : AUDIT_CLEAN)
-      return ok(o.queryKey.includes('workstream') ? scoped : TRAIL_DATA)
-    })
-    const hash = `#/factonio?workstream=${CLEAN_T}`
-    const m = mountArea('page')
-    let tree = renderAt(m, hash)
-    expect(activeTab(tree)).toBe('ledger')
-    expect(govKinds(tree)).toEqual(['audit'])
-    fire(find(get(tree, hasCls('fc-gov')), byAttr('data-action', 'inspect-audit')))
-    tree = renderAt(m, hash)
-    expect(readGov(tree)).toBeNull()
-  })
-})
-
-// --- pure helpers ------------------------------------------------------------------------------
-
-describe('page pure helpers', () => {
-  test('resolvePageTab routing fails closed', () => {
-    const cases: [unknown, unknown, string][] = [
-      [null, null, 'overview'], ['overview', null, 'overview'], ['decisions', null, 'decisions'], ['repositories', null, 'repositories'],
-      [' Repositories ', null, 'repositories'], [null, 'acme-api-i42', 'decisions'], ['repositories', 'acme', 'repositories'],
-      ['bogus', null, 'overview'], ['bogus', 'acme', 'decisions'], [null, '  ', 'overview'], [42, {}, 'overview'],
-    ]
-    for (const [tab, workstream, want] of cases) expect([tab, workstream, resolvePageTab(tab, workstream)]).toEqual([tab, workstream, want])
-  })
-
-  test('custom model sources, vendor pills and decision count meta', () => {
-    expect([
-      hasCustomModelSource(MODELS.models),
-      hasCustomModelSource({ define: { source: 'profile:default' }, verify: { source: 'unset' } }),
-      hasCustomModelSource({ ...MODELS.models, build: { source: 'repo:omnim-ai/factonio' } }),
-      hasCustomModelSource({ define: { source: 'auxiliary.factonio_verify' } }),
-      hasCustomModelSource(null),
-    ]).toEqual([false, false, true, true, false])
-    expect(panelMemberVendorPill({ label: 'openai/gpt-5', vendor: 'openai' } as never, [])).toBeNull()
-    expect(panelMemberVendorPill({ label: 'OpenAI/gpt-5', vendor: 'openai' } as never, [])).toBeNull()
-    expect(panelMemberVendorPill({ label: 'openrouter/claude-opus', vendor: 'anthropic' } as never, [])).toEqual({ text: 'anthropic', warn: false })
-    expect(panelMemberVendorPill({ label: 'openai/o4-mini', vendor: 'openai' } as never, ['openai'])).toEqual({ text: 'openai · dup', warn: true })
-    expect(panelMemberVendorPill({ label: 'mystery-model', vendor: null } as never, [])).toEqual({ text: 'unknown', warn: true })
-    expect(panelMemberVendorPill({ label: 'openai-compat/x', vendor: 'openai' } as never, null)).toEqual({ text: 'openai', warn: false })
-    expect([
-      formatDecisionCountMeta({ shown: 14, routineHidden: 10, supersededHidden: 2 }),
-      formatDecisionCountMeta({ shown: 14, routineHidden: 10, supersededHidden: 0 }),
-      formatDecisionCountMeta({ shown: 14, routineHidden: 0, supersededHidden: 0 }),
-      formatDecisionCountMeta({ shown: 3, supersededHidden: 1 }),
-      formatDecisionCountMeta({ shown: -1, routineHidden: 1.5, supersededHidden: Number.NaN }),
-      formatDecisionCountMeta(),
-    ]).toEqual(['14 shown · 10 routine, 2 superseded hidden', '14 shown · 10 routine hidden', '14 shown', '3 shown · 1 superseded hidden', '0 shown', '0 shown'])
-  })
-})
-
-// --- status pill -------------------------------------------------------------------------------
-
-describe('status-bar pill', () => {
-  test('statusPillSummary prefers unresolved_attention with a blocked + triage fallback', () => {
-    const s = (c: unknown) => statusPillSummary(c as never)
-    expect(s({ running: 2, blocked: 0, triage: 0, unresolved_attention: 2 })).toEqual({ running: 2, attention: 2, dot: 'red', label: 'Factonio 2 run · 2 attn' })
-    expect(s({ running: 0, blocked: 0, triage: 0, unresolved_attention: 3 })).toEqual({ running: 0, attention: 3, dot: 'red', label: 'Factonio 0 run · 3 attn' })
-    expect(s({ running: 1, blocked: 0, triage: 0, unresolved_attention: 0 })).toEqual({ running: 1, attention: 0, dot: 'green', label: 'Factonio 1 run · 0 attn' })
-    // Older backends omit the additive count: blocked + triage.
-    const legacy = s({ running: 1, blocked: 2, triage: 1 })
-    expect([legacy.attention, legacy.dot]).toEqual([3, 'red'])
-    expect(s({ running: 0, blocked: 1, triage: 0, unresolved_attention: null }).attention).toBe(1)
-    // A malformed count (negative, fractional, string, NaN) is never trusted; fall back instead.
-    expect(s({ running: 0, blocked: 1, triage: 1, unresolved_attention: -1 }).attention).toBe(2)
-    expect(s({ running: 0, blocked: 1, triage: 0, unresolved_attention: 1.5 }).attention).toBe(1)
-    expect(s({ running: 0, blocked: 1, triage: 0, unresolved_attention: '4' }).attention).toBe(1)
-    const idle = { running: 0, attention: 0, dot: 'muted', label: 'Factonio idle' }
-    const idles = [{ running: Number.NaN, blocked: Number.POSITIVE_INFINITY, triage: 0, unresolved_attention: Number.NaN }, { running: 0, blocked: 0, triage: 0 }, {}, null, 7]
-    for (const c of idles) expect<unknown[]>([c, s(c)]).toEqual([c, idle])
-  })
 })
 
 // --- status-bar Beacon ---------------------------------------------------------------------------

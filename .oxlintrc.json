@@ -8,33 +8,5 @@
     "react/exhaustive-deps": "error",
     "typescript/no-explicit-any": "error"
   },
-  // Pinned per-file exceptions for code ported verbatim from the pre-TypeScript bundle. Fixing
-  // them changes VDOM keys or hook/ref semantics, which the refactor contract forbids; new files
-  // get every default rule.
-  "overrides": [
-    {
-      // ANSI escape stripping for the holdout barrier matches ESC on purpose.
-      "files": ["src/desktop/pure/barrier.ts"],
-      "rules": { "eslint/no-control-regex": "off" }
-    },
-    {
-      // Fixed-length child arrays rendered positionally; adding keys would change the VDOM.
-      "files": [
-        "src/desktop/views/dashboard/AuditDrawer.tsx"
-      ],
-      "rules": { "react/jsx-key": "off" }
-    },
-    {
-      // Ref/sequence counters and in-flight guards mutated in handlers (React Compiler rules).
-      "files": [
-        "src/desktop/api/queries.ts",
-        "src/desktop/components/ConfirmModal.tsx",
-        "src/desktop/views/dashboard/ReposSection.tsx",
-        "src/desktop/views/dashboard/TrailLedger.tsx",
-        "src/desktop/views/dashboard/TrailSection.tsx"
-      ],
-      "rules": { "react/immutability": "off", "react/refs": "off", "react/purity": "off" }
-    }
-  ],
   "ignorePatterns": ["node_modules/**", "desktop/**", ".stryker-tmp/**"]
 }
