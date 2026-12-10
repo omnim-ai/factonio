@@ -40,6 +40,7 @@ from ..foundation.vocabulary import (
 )
 from ..harness import approval
 from ..harness.approval import APPROVALS_FILE
+from ..metrics import otlp
 from ..setup.profile_setup import run_doctor
 from . import memo
 from .actions import approve_harness_action, revoke_harness_action
@@ -609,9 +610,32 @@ def _compute_policy(settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _expand_otlp_file_path(settings: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The shell-side ``~`` expansion `otlp.resolve_otlp_settings` requires; an unresolvable ``~user`` stays unexpanded
+    so the core fails it closed as invalid."""
+    raw = settings.get("otlp_file_path") if isinstance(settings, Mapping) else None
+    if not (isinstance(raw, str) and raw.strip().startswith("~")):
+        return settings
+    try:
+        return {**settings, "otlp_file_path": str(Path(raw.strip()).expanduser())}
+    except (RuntimeError, ValueError):
+        return settings
+
+
+def telemetry_policy(settings: Mapping[str, Any], environ: Mapping[str, str]) -> dict[str, Any]:
+    """The `/v2/policy` ``telemetry`` block (`otlp.telemetry_view`) plus how many auth headers the env configures:
+    a count only, never a header name or value. Path arithmetic and env reads only: nothing is created or sent."""
+    default_path = config.repos_store_path().parent.joinpath(*otlp.DEFAULT_TRACES_RELPATH)
+    resolved = otlp.resolve_otlp_settings(_expand_otlp_file_path(settings), default_file_path=str(default_path))
+    headers, _ = otlp.parse_otlp_headers(*(environ.get(name) for name in otlp.AUTH_HEADER_ENV_VARS))
+    return {**otlp.telemetry_view(resolved), "auth_headers_configured": len(headers)}
+
+
 def load_policy(plugin_dir: Path) -> dict[str, Any]:
-    """`GET /v2/policy`: ``{defaults, phase_models, verify_panel, precedence, watchdog, doctor}``."""
+    """`GET /v2/policy`: ``{defaults, phase_models, verify_panel, precedence, watchdog, telemetry, doctor}``
+    (``telemetry`` is outside the memo: it also reads the OTLP header env vars)."""
     settings, registry = _read_inputs()
     version = _version(registry)
     policy = memo.get_or_compute(("v2.policy",), version, lambda: _compute_policy(settings))
-    return public_tree({**policy, "doctor": doctor_summary(plugin_dir)}, _all_aliases(registry))
+    live = {"telemetry": telemetry_policy(settings, os.environ), "doctor": doctor_summary(plugin_dir)}
+    return public_tree({**policy, **live}, _all_aliases(registry))

@@ -5069,11 +5069,83 @@ function Doctor({ doctor, onRecheck }) {
     ]
   });
 }
+var FILE_SINK_LABEL = { default: "Default location", custom: "Custom path" };
+function OtlpEndpoint({ endpoint }) {
+  if (endpoint.source === "invalid")
+    return /* @__PURE__ */ jsx25(Badge, {
+      tone: "warn",
+      children: "Invalid value · HTTP export disabled"
+    });
+  if (endpoint.value === null)
+    return /* @__PURE__ */ jsx25("span", {
+      className: "fc2-help",
+      children: "Not set"
+    });
+  return /* @__PURE__ */ jsx25("code", {
+    className: "fc2-mono",
+    children: endpoint.value
+  });
+}
+var fileSink = (source) => source === "invalid" ? /* @__PURE__ */ jsx25(Badge, {
+  tone: "warn",
+  children: "Invalid path · file export disabled"
+}) : FILE_SINK_LABEL[source] ?? source;
+function telemetryRows(t) {
+  const traces = t.otlp_endpoint.effective === null ? [] : [["Traces URL", /* @__PURE__ */ jsx25("code", {
+    className: "fc2-mono",
+    children: t.otlp_endpoint.effective
+  }, "u")]];
+  return [
+    ["Export mode", /* @__PURE__ */ jsx25(PolicyValue, {
+      field: t.otlp_export,
+      level: "global"
+    }, "m")],
+    ["Collector endpoint", /* @__PURE__ */ jsx25(OtlpEndpoint, {
+      endpoint: t.otlp_endpoint
+    }, "e")],
+    ...traces,
+    ["Trace file", fileSink(t.file_sink)],
+    ["Active sinks", t.sinks.length === 0 ? "None" : t.sinks.join(" + ")],
+    ["Auth headers", `${plural(t.auth_headers_configured, "header", "headers")} configured`]
+  ];
+}
+function TraceExport({ ctx, telemetry }) {
+  if (telemetry === undefined)
+    return null;
+  return /* @__PURE__ */ jsxs19(Section, {
+    id: "fc2-pt-h",
+    title: "Trace export (OTLP)",
+    children: [
+      /* @__PURE__ */ jsx25(KeyValue, {
+        rows: telemetryRows(telemetry)
+      }, "kv"),
+      telemetry.warnings.map((w) => /* @__PURE__ */ jsxs19("p", {
+        className: "fc2-note",
+        "data-tone": "warn",
+        children: [
+          /* @__PURE__ */ jsx25(Glyph, {
+            kind: "dia"
+          }),
+          ` ${w}`
+        ]
+      }, `w:${w}`)),
+      /* @__PURE__ */ jsx25("p", {
+        className: "fc2-help",
+        "data-note": "headers",
+        children: `Read-only here. Auth headers come only from ${telemetry.auth_header_env.join(" / ")}; their values are never shown.`
+      }, "note"),
+      /* @__PURE__ */ jsx25(CopyCommand, {
+        ctx,
+        command: "hermes factonio telemetry"
+      }, "cmd")
+    ]
+  });
+}
 function openAgentSettings(e) {
   e.preventDefault();
   host.navigate(DEFAULT_AUX_MODEL_ROUTE);
 }
-function PolicyView({ data, onRecheck }) {
+function PolicyView({ ctx, data, onRecheck }) {
   const panelBadge = data.verify_panel.valid ? /* @__PURE__ */ jsx25(Badge, {
     tone: "ok",
     children: "Ready"
@@ -5128,6 +5200,10 @@ function PolicyView({ data, onRecheck }) {
         rows: watchdogRows(data.watchdog)
       })
     }, "watchdog"),
+    /* @__PURE__ */ jsx25(TraceExport, {
+      ctx,
+      telemetry: data.telemetry
+    }, "telemetry"),
     /* @__PURE__ */ jsx25(Doctor, {
       doctor: data.doctor,
       onRecheck
@@ -5148,6 +5224,7 @@ function PolicySection({ ctx }) {
       query,
       paused,
       children: (data) => /* @__PURE__ */ jsx25(PolicyView, {
+        ctx,
         data,
         onRecheck: recheck
       })

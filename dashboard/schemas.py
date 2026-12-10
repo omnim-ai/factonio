@@ -13,8 +13,8 @@ __all__ = [
     "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyPhase", "TaxonomyResponse", "ChangeEvent",
     "EventsResponse",
     "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse", "VerifyPanelMemberV2",
-    "VerifyPanelV2", "WatchdogPolicyV2", "DoctorCheckV2", "DoctorSummaryV2", "PolicyResponse",
-    "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
+    "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2", "DoctorSummaryV2",
+    "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile", "InsightsPhaseDuration",
     "InsightsResponse",
     "FramingV2", "UnitSummaryV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
@@ -464,8 +464,35 @@ class DoctorSummaryV2(BaseModel):
     checks: list[DoctorCheckV2]
 
 
+class OtlpEndpointV2(BaseModel):
+    """The global OTLP collector: ``value`` only when valid (an invalid one is never echoed), ``effective`` its traces
+    URL."""
+
+    model_config = _WIRE
+
+    value: Optional[str]
+    effective: Optional[str]
+    source: Literal["global", "default", "invalid"]
+
+
+class TelemetryPolicyV2(BaseModel):
+    """Trace export (OTLP), server-resolved and fail-closed: never a file path, an invalid endpoint or a header; only
+    the number of auth headers the env configures."""
+
+    model_config = _WIRE
+
+    otlp_export: PolicyFieldV2
+    otlp_endpoint: OtlpEndpointV2
+    file_sink: Literal["default", "custom", "invalid"]
+    sinks: list[Literal["file", "http"]]
+    auth_header_env: list[str]
+    auth_headers_configured: int
+    warnings: list[str]
+
+
 class PolicyResponse(BaseModel):
-    """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog and Doctor."""
+    """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog, trace export and
+    Doctor."""
 
     model_config = _WIRE
 
@@ -474,6 +501,7 @@ class PolicyResponse(BaseModel):
     verify_panel: VerifyPanelV2
     precedence: list[str]
     watchdog: WatchdogPolicyV2
+    telemetry: TelemetryPolicyV2
     doctor: DoctorSummaryV2
 
 
