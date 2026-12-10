@@ -283,6 +283,24 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
         self.assertEqual(profile["capabilities"]["typecheckers"], [])
         self.assertFalse(any(e["installed"] for entries in profile["capabilities"].values() for e in entries))
 
+    def test_dedicated_formal_verifiers_are_adopted_only_from_repository_evidence(self):
+        from factonio.harness.profiles import toolkit_metadata
+
+        kani = self._profile({"Cargo.toml": "[package]\nname = \"k\"\n\n[package.metadata.kani.flags]\n"
+                                            "default-unwind = \"8\"\n", "src/lib.rs": "pub fn f() {}\n",
+                              "lean-toolchain": "leanprover/lean4:v4.20.0\n", "proofs/cbmc/Makefile": "all:\n"},
+                             found=False)
+        self.assertEqual([(e["name"], e["stack"], e["configured"], e["paths"])
+                          for e in kani["capabilities"]["formal_verifiers"]],
+                         [("cbmc", "any", True, ["proofs/cbmc/Makefile"]), ("kani", "rust", True, []),
+                          ("lean4", "any", True, ["lean-toolchain"])])
+        self.assertIn("kani", toolkit_metadata(kani)["rust"]["adopted"])
+        bare = self._profile(RUST_FILES)
+        self.assertEqual([(e["name"], e["configured"], e["installed"]) for e in bare["capabilities"]["formal_verifiers"]
+                          if e["name"] in {"kani", "lean4", "cbmc"}],
+                         [("cbmc", False, True), ("kani", False, True), ("lean4", False, True)])
+        self.assertNotIn("kani", toolkit_metadata(bare)["rust"].get("adopted", []))
+
     def test_mixed_repository_matches_profiles_in_order(self):
         profile = self._profile({**JS_FILES, **GO_FILES, "pyproject.toml": "[project]\nname = \"m\"\n"})
         self.assertEqual(profile["stack_profiles"], ["python", "js_ts", "go"])
