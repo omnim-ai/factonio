@@ -688,41 +688,95 @@ def profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str]
     return _profile_default_model(profile_name)
 
 
-def _normalize_aux_pair(cfg: Mapping[str, Any]) -> tuple[str, str]:
+REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_EFFORT_KEY = "reasoning_effort"
+
+
+def normalize_reasoning_effort(value: object) -> Optional[str]:
+    """Strict ``reasoning_effort``: ``None``/blank -> ``None`` (unset); a level string -> its ``.strip().lower()``.
+
+    Anything else (unknown strings, bools, numbers, lists, mappings) raises ``ValueError`` naming the accepted levels;
+    the offending value is never echoed.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"reasoning_effort must be a string (got {type(value).__name__}); "
+                         f"accepted levels: {', '.join(REASONING_EFFORT_LEVELS)}")
+    level = value.strip().lower()
+    if not level:
+        return None
+    if level not in REASONING_EFFORT_LEVELS:
+        raise ValueError(f"reasoning_effort is not a known level; accepted levels: {', '.join(REASONING_EFFORT_LEVELS)}")
+    return level
+
+
+def _effort_is_set(raw: Any) -> bool:
+    return raw is not None and not (isinstance(raw, str) and not raw.strip())
+
+
+def _effort_is_invalid(raw: Any) -> bool:
+    try:
+        normalize_reasoning_effort(raw)
+    except ValueError:
+        return True
+    return False
+
+
+def _resolve_effort_chain(layers: list[tuple[str, str, Any]]) -> dict[str, Any]:
+    """First layer ``(source, config_path, raw)`` that sets an effort decides; an invalid value stops the chain."""
+    for source, path, raw in layers:
+        if not _effort_is_set(raw):
+            continue
+        try:
+            level = normalize_reasoning_effort(raw)
+        except ValueError:
+            return {"reasoning_effort": None, "reasoning_effort_source": "invalid",
+                    "reasoning_effort_warning": f"Ignoring invalid {path} (accepted levels: "
+                                                f"{', '.join(REASONING_EFFORT_LEVELS)}); the Card inherits the "
+                                                "worker profile's reasoning effort."}
+        return {"reasoning_effort": level, "reasoning_effort_source": source, "reasoning_effort_warning": None}
+    return {"reasoning_effort": None, "reasoning_effort_source": "unset", "reasoning_effort_warning": None}
+
+
+def _normalize_aux_slot(cfg: Mapping[str, Any]) -> tuple[str, str, Any]:
     provider = str(cfg.get("provider") or "").strip()
     model = str(cfg.get("model") or "").strip()
-    return ("" if provider.lower() == "auto" else provider), model
+    return ("" if provider.lower() == "auto" else provider), model, cfg.get(_EFFORT_KEY)
 
 
-def _parse_aux_slot_yaml(safe_load: Any, cfg_path: Path, task_key: str) -> tuple[str, str]:
+def _parse_aux_slot_yaml(safe_load: Any, cfg_path: Path, task_key: str) -> tuple[str, str, Any]:
     try:
         data = safe_load(cfg_path.read_text(encoding="utf-8")) or {}
         aux = (data.get("auxiliary") or {}).get(task_key) if isinstance(data, dict) else None
-        return _normalize_aux_pair(aux) if isinstance(aux, dict) else ("", "")
+        return _normalize_aux_slot(aux) if isinstance(aux, dict) else ("", "", None)
     except Exception:
-        return "", ""
+        return "", "", None
 
 
-def _read_aux_slot_from_yaml(task_key: str) -> tuple[str, str]:
+def _read_aux_slot_from_yaml(task_key: str) -> tuple[str, str, Any]:
     """Direct YAML fallback when auxiliary_task_config isn't hydrated (e.g. cold CLI tests)."""
     from hermes_yaml import safe_load
 
     cfg_path = get_root_hermes_home_path() / "config.yaml"
     if not cfg_path.is_file():
-        return "", ""
+        return "", "", None
     return _parse_aux_slot_yaml(safe_load, cfg_path, task_key)
 
 
-def _read_aux_slot(task_key: str) -> tuple[str, str]:
-    """Configured (provider, model) of the ``auxiliary.<task_key>`` slot (active config, else root YAML)."""
+def _read_aux_slot(task_key: str) -> tuple[str, str, Any]:
+    """Configured ``(provider, model, raw reasoning_effort)`` of ``auxiliary.<task_key>``.
+
+    The active config slot wins when it sets any of the three, else the root YAML slot.
+    """
     try:
         from hermes_cli.config import load_config_readonly
 
         aux = (load_config_readonly() or {}).get("auxiliary")
         slot = aux.get(task_key) if isinstance(aux, dict) else None
-        pair = _normalize_aux_pair(slot) if isinstance(slot, dict) else ("", "")
-        if any(pair):
-            return pair
+        found = _normalize_aux_slot(slot) if isinstance(slot, dict) else ("", "", None)
+        if found[0] or found[1] or _effort_is_set(found[2]):
+            return found
     except Exception:
         pass
     return _read_aux_slot_from_yaml(task_key)
@@ -737,12 +791,17 @@ def _model_override(override: Any) -> Optional[tuple[Optional[str], str]]:
     return None
 
 
-def _repo_phase_override(repo_slug: str, keys: tuple[str, ...], canon_phase: str) -> Optional[dict[str, Any]]:
+def _repo_models_map(repo_slug: str) -> tuple[str, Optional[Mapping[str, Any]]]:
     repo = get_repo(repo_slug)
     models_map = repo.get("models") if repo is not None else None
     if repo is None or not isinstance(models_map, dict):
-        return None
-    resolved_slug = str(repo.get("slug") or repo_slug)
+        return repo_slug, None
+    return str(repo.get("slug") or repo_slug), models_map
+
+
+def _repo_phase_override(
+    resolved_slug: str, models_map: Mapping[str, Any], keys: tuple[str, ...], canon_phase: str
+) -> Optional[dict[str, Any]]:
     for key in keys:
         found = _model_override(models_map.get(key))
         if found is not None:
@@ -751,10 +810,8 @@ def _repo_phase_override(repo_slug: str, keys: tuple[str, ...], canon_phase: str
     return None
 
 
-def _aux_phase_override(canon_phase: str) -> Optional[dict[str, Any]]:
-    aux_keys = ("factonio_build", "factonio_implement") if canon_phase == "build" else (f"factonio_{canon_phase}",)
-    for aux_key in aux_keys:
-        aux_provider, aux_model = _read_aux_slot(aux_key)
+def _aux_phase_override(canon_phase: str, slots: list[tuple[str, tuple[str, str, Any]]]) -> Optional[dict[str, Any]]:
+    for aux_key, (aux_provider, aux_model, _effort) in slots:
         if aux_model:
             return {"phase": canon_phase, "provider": aux_provider or None, "model": aux_model,
                     "source": f"auxiliary.{aux_key}"}
@@ -767,9 +824,9 @@ def resolve_phase_model(
     repo_slug: Optional[str] = None,
     subphase: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Resolve effective provider and model for a Factonio phase (historical ``implement`` reads as ``build``).
+    """Resolve effective provider, model and ``reasoning_effort`` for a Factonio phase (``implement`` reads as ``build``).
 
-    Resolution order:
+    Model resolution order:
     1. Per-repo override (``repos.<slug>.models.<subphase>`` (canonical ``verify_code`` / ``verify_behavior``
        before legacy ``verify_diff`` / ``verify_blackbox``) then ``<phase>`` (``build`` before ``implement``))
     2. Hermes auxiliary task slot (``auxiliary.factonio_<phase>``, ``factonio_build`` before
@@ -777,18 +834,36 @@ def resolve_phase_model(
     3. Fallback to the ``factonio`` worker profile default model (then root profile); an opt-in phase
        (`OPT_IN_PHASES`, i.e. ``summary``) never falls back and resolves to ``source: "off"`` instead
 
+    ``reasoning_effort`` walks the same layers independently of the model (only mapping repo entries carry it):
+    the first layer that sets it decides; an invalid value stops the chain as ``null`` / ``invalid`` + a warning.
     Unknown phases and unknown subphases raise ``ValueError``.
     """
     canon_phase = normalize_phase(phase)
     subphase_keys = normalize_verify_subphase_keys(subphase) if subphase is not None else ()
     phase_keys = ("build", "implement") if canon_phase == "build" else (canon_phase,)
+    aux_keys = ("factonio_build", "factonio_implement") if canon_phase == "build" else (f"factonio_{canon_phase}",)
 
-    found = _repo_phase_override(repo_slug, (*subphase_keys, *phase_keys), canon_phase) if repo_slug else None
-    found = found or _aux_phase_override(canon_phase)
+    effort_layers: list[tuple[str, str, Any]] = []
+    found = None
+    if repo_slug:
+        resolved_slug, models_map = _repo_models_map(repo_slug)
+        if models_map is not None:
+            repo_keys = (*subphase_keys, *phase_keys)
+            found = _repo_phase_override(resolved_slug, models_map, repo_keys, canon_phase)
+            for key in repo_keys:
+                entry = models_map.get(key)
+                if isinstance(entry, Mapping):
+                    effort_layers.append((f"repo:{resolved_slug}.models.{key}",
+                                          f"repos.{resolved_slug}.models.{key}.{_EFFORT_KEY}", entry.get(_EFFORT_KEY)))
+    slots = [(aux_key, _read_aux_slot(aux_key)) for aux_key in aux_keys]
+    effort_layers += [(f"auxiliary.{key}", f"auxiliary.{key}.{_EFFORT_KEY}", slot[2]) for key, slot in slots]
+    effort = _resolve_effort_chain(effort_layers)
+
+    found = found or _aux_phase_override(canon_phase, slots)
     if found is not None:
-        return found
+        return {**found, **effort}
     if canon_phase in OPT_IN_PHASES:
-        return {"phase": canon_phase, "provider": None, "model": None, "source": "off"}
+        return {"phase": canon_phase, "provider": None, "model": None, "source": "off", **effort}
 
     default_provider, default_model = _profile_default_model(WORKER_PROFILE)
     return {
@@ -796,6 +871,7 @@ def resolve_phase_model(
         "provider": default_provider or None,
         "model": default_model or None,
         "source": f"profile:{WORKER_PROFILE}" if default_model else "unset",
+        **effort,
     }
 
 
@@ -1407,19 +1483,25 @@ def resolve_generated_rebuild_command(repo: Optional[Mapping[str, Any]]) -> Opti
 
 
 def normalize_panel_entry(raw: Any, *, source: str, index: int) -> Optional[dict[str, Any]]:
-    """Normalize one panel member: ``{"provider", "model", "label"}``, ``"provider/model"`` or ``"model"``.
+    """Normalize one panel member: ``{"provider", "model", "label", "reasoning_effort"}``, ``"provider/model"`` or
+    ``"model"`` (string members carry ``reasoning_effort: None``).
 
     ``"openrouter/anthropic/claude-opus-4-6"`` splits at the first ``/`` into provider
     ``openrouter`` and model ``anthropic/claude-opus-4-6``; the vendor family is inferred from the
     model id first, so router-backed models resolve to their real vendor. Returns ``None`` for
-    entries without a model.
+    entries without a model or with an invalid ``reasoning_effort``.
     """
     provider: Optional[str] = None
     label: Optional[str] = None
+    effort: Optional[str] = None
     if isinstance(raw, Mapping):
         model = str(raw.get("model") or "").strip()
         provider = str(raw.get("provider") or "").strip() or None
         label = single_line(raw.get("label")) or None
+        try:
+            effort = normalize_reasoning_effort(raw.get(_EFFORT_KEY))
+        except ValueError:
+            return None
     elif isinstance(raw, str):
         text = raw.strip()
         head, sep, tail = text.partition("/")
@@ -1440,6 +1522,7 @@ def normalize_panel_entry(raw: Any, *, source: str, index: int) -> Optional[dict
         "vendor": infer_model_vendor(provider, model),
         "source": source,
         "index": int(index),
+        "reasoning_effort": effort,
     }
 
 
@@ -1530,8 +1613,15 @@ def _panel_advisories(valid: bool, duplicate_vendors: list[str], unknown: list[s
         advisories.append(f"Panel repeats vendor family: {', '.join(duplicate_vendors)}.")
     if valid and unknown:
         advisories.append(f"Vendor could not be inferred for: {', '.join(unknown)} (not counted toward diversity).")
-    if invalid:
-        advisories.append(f"Ignored {len(invalid)} malformed panel entr{'y' if len(invalid) == 1 else 'ies'}.")
+    bad_effort = sum(1 for raw in invalid if isinstance(raw, Mapping) and _effort_is_invalid(raw.get(_EFFORT_KEY)))
+    malformed = len(invalid) - bad_effort
+    if malformed:
+        advisories.append(f"Ignored {malformed} malformed panel entr{'y' if malformed == 1 else 'ies'}.")
+    if bad_effort:
+        advisories.append(
+            f"Ignored {bad_effort} panel entr{'y' if bad_effort == 1 else 'ies'} with an invalid reasoning_effort "
+            f"(accepted levels: {', '.join(REASONING_EFFORT_LEVELS)})."
+        )
     return advisories
 
 

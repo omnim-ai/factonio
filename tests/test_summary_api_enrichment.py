@@ -331,7 +331,9 @@ class TestModelsAndStatusSummarySlot(unittest.TestCase):
             client = _api("factonio_test_sum_models_off")
             for route in ("models", "status"):
                 self.assertEqual(client.get(f"{BASE}/{route}").json()["models"]["summary"],
-                                 {"phase": "summary", "provider": None, "model": None, "source": "off"}, route)
+                                 {"phase": "summary", "provider": None, "model": None, "source": "off",
+                                  "reasoning_effort": None, "reasoning_effort_source": "unset",
+                                  "reasoning_effort_warning": None}, route)
             (home / "config.yaml").write_text(
                 "model:\n  provider: openai\n  default: m\nauxiliary:\n  factonio_summary:\n"
                 "    provider: openrouter\n    model: cheap-1\n", encoding="utf-8")

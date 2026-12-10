@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, NoReturn, Optional
+from typing import Any, Callable, Mapping, NoReturn, Optional
 
 from ..arena.arena import ARENA_TARGETS, evaluate_arena, spawn_arena
 from ..config.config import (
@@ -685,10 +685,21 @@ def _print_history(payload: dict[str, Any]) -> None:
     print(render_metric_snapshots_text(payload["snapshots"]))
 
 
+def _panel_member_text(entry: Mapping[str, Any]) -> str:
+    effort = f"; reasoning_effort: {entry['reasoning_effort']}" if entry.get("reasoning_effort") else ""
+    return f"{entry['label']} [{entry.get('vendor') or 'unknown'}{effort}]"
+
+
+def _effort_suffix(info: Mapping[str, Any]) -> str:
+    if info.get("reasoning_effort_source") == "invalid":
+        return " [reasoning_effort: invalid]"
+    return f" [reasoning_effort: {info['reasoning_effort']}]" if info.get("reasoning_effort") else ""
+
+
 def _print_verify_panel(panel: dict[str, Any], rigor: Any) -> None:
     print(f"\n  default rigor -> {rigor or '(invalid)'}")
     if panel["entries"]:
-        rendered = ", ".join(f"{e['label']} [{e.get('vendor') or 'unknown'}]" for e in panel["entries"])
+        rendered = ", ".join(_panel_member_text(e) for e in panel["entries"])
         state = "valid" if panel["valid"] else "INVALID"
         print(f"  Verification Panel -> {rendered} ({panel['source']}, {state})")
     else:
@@ -1344,10 +1355,13 @@ def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
         label = f"{info['provider']}/{info['model']}" if info.get("provider") else (info.get("model") or "(unset)")
         if phase in OPT_IN_PHASES and not info.get("model"):
             label = "Off (not configured)"
-        print(f"  {labels[phase]:<15} -> {label:<36} ({info['source']})")
+        print(f"  {labels[phase]:<15} -> {label:<36} ({info['source']}){_effort_suffix(info)}")
     _print_verify_panel(panel, rigor)
     if rigor == "high" and not panel["valid"]:
         print(f"\nWarning: {panel['warning']}")
+    for info in models.values():
+        if info.get("reasoning_effort_warning"):
+            print(f"\nWarning: {info['reasoning_effort_warning']}")
     if warn:
         print(f"\nWarning: {warn}")
     print("\nConfigure per-phase models in `hermes model` -> Auxiliary Models (factonio_*).")

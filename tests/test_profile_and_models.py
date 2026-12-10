@@ -193,6 +193,146 @@ auxiliary:
             self.assertIsNone(check_cross_model_warning(repo_slug="acme-api"))
 
 
+_EFFORT_CONFIG = """model:
+  provider: openai
+  default: model-default
+auxiliary:
+  factonio_design:
+    provider: auto
+    model: ""
+    reasoning_effort: " XHigh "
+  factonio_verify:
+    provider: auto
+    model: ""
+    reasoning_effort: true
+  factonio_define:
+    reasoning_effort: "  "
+  factonio_build:
+    reasoning_effort: NONE
+"""
+
+
+class TestReasoningEffort(unittest.TestCase):
+    def test_levels_match_hermes_and_normalizer_is_strict(self):
+        import hermes_constants
+        from factonio.config.config import REASONING_EFFORT_LEVELS, normalize_reasoning_effort
+
+        self.assertEqual(REASONING_EFFORT_LEVELS, ("none", *hermes_constants.VALID_REASONING_EFFORTS))
+        for raw, want in ((None, None), ("", None), (" \t", None), (" XHigh ", "xhigh"), ("NONE", "none"),
+                          *((lvl, lvl) for lvl in REASONING_EFFORT_LEVELS)):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_reasoning_effort(raw), want)
+        for bad in ("hgih", "fast", "disabled", "false", "high\x00", True, False, 0, 1, 2.5, float("nan"),
+                    ["high"], {"level": "high"}, b"high"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as ctx:
+                normalize_reasoning_effort(bad)
+            self.assertIn("none, minimal, low, medium, high, xhigh, max, ultra", str(ctx.exception))
+            self.assertNotIn("hgih", str(ctx.exception))
+
+    def test_effort_resolves_independently_of_model_and_invalid_stops_the_chain(self):
+        from factonio.config.config import resolve_phase_model, save_repos_store
+
+        with isolated_hermes_home() as home:
+            (home / "config.yaml").write_text(_EFFORT_CONFIG, encoding="utf-8")
+            design = resolve_phase_model("design")
+            self.assertEqual(design, {"phase": "design", "provider": "openai", "model": "model-default",
+                                      "source": "profile:factonio", "reasoning_effort": "xhigh",
+                                      "reasoning_effort_source": "auxiliary.factonio_design",
+                                      "reasoning_effort_warning": None})
+            self.assertEqual(resolve_phase_model("build")["reasoning_effort"], "none")
+            define = resolve_phase_model("define")
+            self.assertEqual((define["reasoning_effort"], define["reasoning_effort_source"]), (None, "unset"))
+            verify = resolve_phase_model("verify")
+            self.assertEqual((verify["model"], verify["reasoning_effort"], verify["reasoning_effort_source"]),
+                             ("model-default", None, "invalid"))
+            self.assertIn("auxiliary.factonio_verify.reasoning_effort", verify["reasoning_effort_warning"])
+            self.assertIn("xhigh, max, ultra", verify["reasoning_effort_warning"])
+
+            save_repos_store({"acme": {"repo": "acme/api", "path": str(home), "models": {
+                "design": "repo-design",
+                "define": {"model": "repo-define", "reasoning_effort": "low"},
+                "watchdog": {"reasoning_effort": "Medium"},
+                "verify_code": {"reasoning_effort": "low"},
+                "verify": {"model": "repo-verify", "reasoning_effort": "high"},
+                "summary": {"reasoning_effort": "hgih"},
+            }}})
+            design = resolve_phase_model("design", repo_slug="acme")  # (b) string entry keeps the aux effort
+            self.assertEqual((design["model"], design["source"], design["reasoning_effort"],
+                              design["reasoning_effort_source"]),
+                             ("repo-design", "repo:acme.models.design", "xhigh", "auxiliary.factonio_design"))
+            watchdog = resolve_phase_model("watchdog", repo_slug="acme")  # (c) effort-only repo entry
+            self.assertEqual((watchdog["model"], watchdog["source"], watchdog["reasoning_effort"],
+                              watchdog["reasoning_effort_source"]),
+                             ("model-default", "profile:factonio", "medium", "repo:acme.models.watchdog"))
+            code = resolve_phase_model("verify", repo_slug="acme", subphase="verify_code")  # (d) subphase first
+            behavior = resolve_phase_model("verify", repo_slug="acme", subphase="verify_behavior")
+            self.assertEqual((code["model"], code["reasoning_effort"], code["reasoning_effort_source"]),
+                             ("repo-verify", "low", "repo:acme.models.verify_code"))
+            self.assertEqual((behavior["reasoning_effort"], behavior["reasoning_effort_source"]),
+                             ("high", "repo:acme.models.verify"))
+            summary = resolve_phase_model("summary", repo_slug="acme")  # opt-in parity + repo-layer invalid
+            self.assertEqual((summary["source"], summary["model"], summary["reasoning_effort"],
+                              summary["reasoning_effort_source"]), ("off", None, None, "invalid"))
+            self.assertIn("repos.acme.models.summary.reasoning_effort", summary["reasoning_effort_warning"])
+            self.assertNotIn("hgih", summary["reasoning_effort_warning"])
+
+    def test_invalid_repo_effort_does_not_fall_through_to_aux(self):
+        from factonio.config.config import resolve_phase_model, save_repos_store
+
+        with isolated_hermes_home() as home:
+            (home / "config.yaml").write_text(_EFFORT_CONFIG, encoding="utf-8")
+            for bad in (False, 0, "fast", ["xhigh"]):
+                with self.subTest(bad=bad):
+                    save_repos_store({"acme": {"repo": "acme/api", "path": str(home),
+                                               "models": {"design": {"model": "m", "reasoning_effort": bad}}}})
+                    res = resolve_phase_model("design", repo_slug="acme")
+                    self.assertEqual((res["model"], res["reasoning_effort"], res["reasoning_effort_source"]),
+                                     ("m", None, "invalid"))
+
+    def test_models_cli_renders_effort_and_warns_on_invalid(self):
+        import argparse
+        import io
+        import json
+
+        from factonio.config.config import save_repos_store
+        from factonio.entrypoints.commands import register_cli
+
+        captured: dict[str, Any] = {}
+
+        class _Ctx:
+            def register_cli_command(self, name: str, **kw: Any) -> None:
+                captured.update(kw)
+
+        register_cli(_Ctx(), PLUGIN_ROOT)
+
+        def run(*argv: str) -> str:
+            parser = argparse.ArgumentParser(prog="hermes factonio")
+            captured["setup_fn"](parser)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                captured["handler_fn"](parser.parse_args(list(argv)))
+            return out.getvalue()
+
+        with isolated_hermes_home() as home:
+            (home / "config.yaml").write_text(_EFFORT_CONFIG, encoding="utf-8")
+            save_repos_store({"acme": {"repo": "acme/api", "path": str(home), "models": {"verify_panel": [
+                {"model": "anthropic/claude-opus-4-6", "reasoning_effort": "HIGH"}, "openai/gpt-5"]}}})
+            lines = run("models", "--repo", "acme").splitlines()
+            line = {ln.split()[0]: ln for ln in lines if ln.startswith("  ") and "->" in ln}
+            self.assertTrue(line["design"].endswith("(profile:factonio) [reasoning_effort: xhigh]"), line["design"])
+            self.assertTrue(line["define"].endswith("(profile:factonio)"), line["define"])
+            self.assertTrue(line["verify"].endswith(" [reasoning_effort: invalid]"), line["verify"])
+            panel = next(ln for ln in lines if "Verification Panel" in ln)
+            self.assertIn("anthropic/claude-opus-4-6 [anthropic; reasoning_effort: high], openai/gpt-5 [openai] (", panel)
+            warnings = [ln for ln in lines if ln.startswith("Warning:") and "reasoning_effort" in ln]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("auxiliary.factonio_verify.reasoning_effort", warnings[0])
+            data = json.loads(run("--json", "models", "--repo", "acme"))
+            self.assertEqual(data["models"]["design"]["reasoning_effort"], "xhigh")
+            self.assertEqual(data["models"]["verify"]["reasoning_effort_source"], "invalid")
+            self.assertEqual([e["reasoning_effort"] for e in data["verify_panel"]["entries"]], ["high", None])
+
+
 def _neutral_temp_base() -> str:
     """A writable temp base outside every path the link guard treats as ephemeral."""
     from factonio.setup.profile_setup import _is_ephemeral_path
@@ -534,10 +674,10 @@ class TestPolicyPrimitives(unittest.TestCase):
             (home / "config.yaml").write_text(
                 "auxiliary:\n  factonio_define:\n    provider: auto\n    model: m-1\n", encoding="utf-8")
             with mock.patch.dict(sys.modules, {"agent.auxiliary_task_config": None}):
-                self.assertEqual(_read_aux_slot("factonio_define"), ("", "m-1"))
+                self.assertEqual(_read_aux_slot("factonio_define"), ("", "m-1", None))
             with mock.patch("hermes_cli.config.load_config_readonly", side_effect=OSError("unreadable")):
-                self.assertEqual(_read_aux_slot("factonio_define"), ("", "m-1"))
-            self.assertEqual(_read_aux_slot("factonio_missing"), ("", ""))
+                self.assertEqual(_read_aux_slot("factonio_define"), ("", "m-1", None))
+            self.assertEqual(_read_aux_slot("factonio_missing"), ("", "", None))
 
 
 class TestMultiVendorRouterInference(unittest.TestCase):
