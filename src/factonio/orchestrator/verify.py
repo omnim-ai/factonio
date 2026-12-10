@@ -8,7 +8,11 @@ from typing import Any, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_verify_panel, spec_file_path
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
-from ..foundation.store_kanban import create_workstream_task, resolve_calling_session_id
+from ..foundation.store_kanban import (
+    create_workstream_task,
+    require_reasoning_effort_support,
+    resolve_calling_session_id,
+)
 from ..trail import record_transition, scrub_public
 from ..foundation.validators import is_full_sha, validate_workstream_slug
 from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
@@ -82,6 +86,7 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
         skills=[skill],
         model_override=model["model_override"],
         provider_override=model["provider_override"],
+        reasoning_effort=model["reasoning_effort"],
         goal_mode=False,
         session_id=ctx["session_id"],
         board=ctx["board"],
@@ -203,6 +208,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
         **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
         acceptance_path=ctx["acceptance_path"]) + bb_suffix
     require_verify_unit_stamps(ctx, [diff_body] + ([bb_body] if bb_body is not None else []))
+    require_reasoning_effort_support([code_lane_model["reasoning_effort"], (behavior_lane_model or {}).get("reasoning_effort")])
     with connect_closing(board=ctx["board"]) as conn:
         diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
                                      skill="factonio:verify-code", model=code_lane_model)
@@ -229,14 +235,19 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
 
 
 def panel_lane_model(panel: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """A lane runs at its own member's effort only (``None`` = worker profile), never the ``verify`` Phase effort."""
+    effort = entry.get("reasoning_effort")
     return {
         "model_override": entry["model"],
         "provider_override": entry.get("provider") or None,
+        "reasoning_effort": effort,
         "resolved": {
             "phase": "verify",
             "provider": entry.get("provider") or None,
             "model": entry["model"],
             "source": panel["source"],
+            "reasoning_effort": effort,
+            "reasoning_effort_source": panel["source"] if effort else "unset",
         },
     }
 
@@ -294,6 +305,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
     suffixes = (ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
     bodies = [panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
     require_verify_unit_stamps(ctx, [body for pair in bodies for body in pair])
+    require_reasoning_effort_support([entry.get("reasoning_effort") for entry in panel["entries"]])
     with connect_closing(board=ctx["board"]) as conn:
         lanes = [spawn_panel_lane(ctx, conn, panel, entry, pair) for entry, pair in zip(panel["entries"], bodies, strict=True)]
     # A list, not a generator: the private key is popped from every lane before aggregating.

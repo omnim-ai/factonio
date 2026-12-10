@@ -683,6 +683,46 @@ class TestStoreKanban(unittest.TestCase):
             self.assertNotIn("tenant", tasks[0])
             self.assertEqual(sk.query_workstream_cards(db, workstream="ws-b")[1], [])
 
+    def test_create_workstream_task_forwards_reasoning_effort_strictly(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.foundation import store_kanban as sk
+
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            with connect_closing(db_path=db) as conn:
+                set_id = sk.create_workstream_task(conn, workstream="ws", title="a", reasoning_effort=" XHigh ")
+                unset_id = sk.create_workstream_task(conn, workstream="ws", title="b", reasoning_effort="  ")
+                for bad in ("hgih", True, 0, ["high"]):
+                    with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "accepted levels"):
+                        sk.create_workstream_task(conn, workstream="ws", title="c", reasoning_effort=bad)
+                self.assertEqual((kb.get_task(conn, set_id).reasoning_effort, kb.get_task(conn, unset_id).reasoning_effort),
+                                 ("xhigh", None))
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 2)
+
+        calls: list[dict[str, Any]] = []
+
+        def old_create_task(conn: Any, *, tenant: str, title: str) -> str:  # a Hermes without reasoning_effort
+            calls.append({"tenant": tenant, "title": title})
+            return "t_old"
+
+        def new_create_task(conn: Any, **kwargs: Any) -> str:
+            calls.append(kwargs)
+            return "t_new"
+
+        with mock.patch.object(kb, "create_task", old_create_task):
+            self.assertEqual(sk.create_workstream_task(None, workstream="ws", title="x", reasoning_effort=None), "t_old")
+            with self.assertRaisesRegex(ValueError, "upgrade Hermes or unset reasoning_effort"):
+                sk.create_workstream_task(None, workstream="ws", title="y", reasoning_effort="high")
+            with self.assertRaisesRegex(ValueError, "upgrade Hermes"):
+                sk.require_reasoning_effort_support([None, "low"])
+            sk.require_reasoning_effort_support([None, ""])
+        with mock.patch.object(kb, "create_task", new_create_task):
+            sk.create_workstream_task(None, workstream="ws", title="z", reasoning_effort="MAX")
+        self.assertEqual(calls, [{"tenant": "ws", "title": "x"},
+                                 {"tenant": "ws", "title": "z", "reasoning_effort": "max"}])
+
 
 class TestAutoSubscribe(unittest.TestCase):
     def _subs(self, conn: sqlite3.Connection) -> list[tuple]:

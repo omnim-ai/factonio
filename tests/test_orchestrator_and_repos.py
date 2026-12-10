@@ -149,6 +149,43 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertIn(impl["task_id"], by_id[ver["verify_code_task_id"]]["parents"])
             self.assertIn(impl["task_id"], by_id[ver["verify_behavior_task_id"]]["parents"])
 
+    def test_phase_cards_store_resolved_reasoning_effort(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from factonio.config.config import list_repos, save_repos_store
+        from factonio.orchestrator import spawn_build_card, spawn_design_card, start_workstream
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            local_repo = home / "dev" / "eff"
+            (local_repo / ".git").mkdir(parents=True)
+            add_repo("acme/eff", local_path=str(local_repo), clone=False, inspect_remote=False)
+            (home / "config.yaml").write_text(
+                "auxiliary:\n  factonio_design:\n    reasoning_effort: ' XHigh '\n"
+                "  factonio_build:\n    reasoning_effort: none\n  factonio_define:\n    reasoning_effort: fast\n",
+                encoding="utf-8",
+            )
+            define = start_workstream("acme/eff", "Define with an invalid effort", session_id="s")
+            direct = start_workstream("acme/eff", "Quick fix", mode="quick", session_id="s")
+            design = spawn_design_card("acme/eff", define["workstream"], title="UI", brief="b", session_id="s")
+            build = spawn_build_card("acme/eff", define["workstream"], "Unit", "Body", session_id="s")
+            repos = list_repos()
+            repos["acme-eff"]["models"] = {"build": {"model": "repo-build", "reasoning_effort": "low"}}
+            save_repos_store(repos)
+            skip = start_workstream("acme/eff", "Skip define", skip_define=True, session_id="s")
+            with connect_closing() as conn:
+                stored = {name: kb.get_task(conn, res["task_id"]).reasoning_effort
+                          for name, res in (("define", define), ("quick", direct), ("design", design),
+                                            ("build", build), ("skip", skip))}
+            self.assertEqual(stored, {"define": None, "quick": "none", "design": "xhigh", "build": "none",
+                                      "skip": "low"})
+            self.assertEqual((define["model"]["reasoning_effort"], define["model"]["reasoning_effort_source"]),
+                             (None, "invalid"))
+            self.assertEqual((design["model"]["reasoning_effort"], design["model"]["reasoning_effort_source"]),
+                             ("xhigh", "auxiliary.factonio_design"))
+            self.assertEqual((skip["model"]["model"], skip["model"]["reasoning_effort_source"]),
+                             ("repo-build", "repo:acme-eff.models.build"))
+
     def test_phase_1b_design_provider_fallback_and_artifact_linkage(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing

@@ -343,6 +343,7 @@ def spawn_build_locked(
             skills=["factonio:build"],
             model_override=model_info["model_override"],
             provider_override=model_info["provider_override"],
+            reasoning_effort=model_info["reasoning_effort"],
             goal_mode=False,
             session_id=effective_session_id,
             board=board,

@@ -547,6 +547,53 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertEqual([lane["vendor"] for lane in ev["panel_lanes"]], ["anthropic", "openai"])
             self.assertTrue(ev["harness_present"])
 
+    def test_verify_cards_store_subphase_and_member_reasoning_effort(self):
+        from hermes_cli import kanban_db as kb
+        from factonio.orchestrator import spawn_verification_pair
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            (home / "config.yaml").write_text("auxiliary:\n  factonio_verify:\n    reasoning_effort: xhigh\n",
+                                              encoding="utf-8")
+            _set_repo_field("acme-svc", models={"verify_code": {"reasoning_effort": " Low "}})
+            res = spawn_verification_pair("acme/svc", "t-eff", 5, session_id="s")
+            self.assertEqual((_get_task(res["verify_code_task_id"]).reasoning_effort,
+                              _get_task(res["verify_behavior_task_id"]).reasoning_effort), ("low", "xhigh"))
+            self.assertEqual(res["behavior_model"]["reasoning_effort_source"], "auxiliary.factonio_verify")
+            ev = _trail_rows("spawn_verify", "t-eff")[0]["evidence"]
+            self.assertEqual((ev["code_model"]["reasoning_effort"], ev["behavior_model"]["reasoning_effort"]),
+                             ("low", "xhigh"))
+
+            # Panel lanes use only their own member's effort, never the verify Phase effort (`xhigh`).
+            members = [{"provider": "anthropic", "model": "claude-opus-4-6", "reasoning_effort": "HIGH"}, "openai/gpt-5"]
+            res = spawn_verification_pair("acme/svc", "t-effp", 6, rigor="high", panel_models=members, session_id="s")
+            source = res["panel"]["source"]
+            lanes = {lane["vendor"]: lane for lane in res["panel"]["lanes"]}
+            for vendor, want, want_source in (("anthropic", "high", source), ("openai", None, "unset")):
+                lane = lanes[vendor]
+                with self.subTest(vendor=vendor):
+                    self.assertEqual([_get_task(lane[k]).reasoning_effort for k in ("verify_code_task_id", "verify_behavior_task_id")],
+                                     [want, want])
+                    self.assertEqual((lane["code_model"]["reasoning_effort"], lane["code_model"]["reasoning_effort_source"]),
+                                     (want, want_source))
+            ev = _trail_rows("spawn_verify", "t-effp")[0]["evidence"]
+            self.assertEqual([lane["behavior_model"]["reasoning_effort"] for lane in ev["panel_lanes"]], ["high", None])
+
+            # A Hermes whose create_task cannot take reasoning_effort fails closed before any lane Card exists.
+            count = _task_count()
+
+            def old_create_task(conn: Any, *, tenant: str, title: str) -> str:
+                raise AssertionError("no Card may be created")
+
+            with mock.patch.object(kb, "create_task", old_create_task):
+                with self.assertRaisesRegex(ValueError, "upgrade Hermes"):
+                    spawn_verification_pair("acme/svc", "t-old", 7, session_id="s")
+                with self.assertRaisesRegex(ValueError, "upgrade Hermes"):
+                    spawn_verification_pair("acme/svc", "t-old", 7, rigor="high",
+                                            panel_models=["openai/gpt-5", members[0]], session_id="s")
+            self.assertEqual(_task_count(), count)
+            self.assertEqual(_trail_rows("spawn_verify", "t-old"), [])
+
     def test_standard_failed_subscription_still_subscribes_every_card(self):
         from factonio.orchestrator import spawn_verification_pair
 
@@ -582,7 +629,8 @@ class TestPanelSpawn(unittest.TestCase):
             tools = _tools()
             props = tools["factonio_spawn_verify"]["schema"]["parameters"]["properties"]
             self.assertEqual(props["rigor"]["enum"], ["standard", "high"])
-            self.assertIn("panel_models", props)
+            member_schema = props["panel_models"]["items"]["anyOf"][1]["properties"]["reasoning_effort"]
+            self.assertEqual(member_schema["enum"], ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
             handler = tools["factonio_spawn_verify"]["handler"]
             bad = json.loads(handler({
                 "repo": "acme/svc", "workstream": "t-tool", "change_id": 3, "rigor": "high",
