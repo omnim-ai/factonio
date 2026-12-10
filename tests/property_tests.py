@@ -11,6 +11,7 @@ to the working tree.
 from __future__ import annotations
 
 import atexit
+import base64
 import importlib
 import importlib.util
 import io
@@ -2222,6 +2223,11 @@ COVERAGE_PY_FUZZ = st.fixed_dictionaries({"meta": st.fixed_dictionaries({"format
                                               "executed_lines": st.lists(st.integers(-1, 3) | st.booleans(), max_size=3),
                                               "missing_lines": st.lists(st.integers(-1, 3), max_size=3)}), max_size=2)})
 
+# Spans as (trace index, duration ns, error, attribute keys, parent pick: -1 root, else an earlier span of the trace).
+OTEL_FOREST = st.lists(st.tuples(st.integers(0, 2), st.integers(0, 10**12), st.booleans(),
+                                 st.frozensets(st.sampled_from(["a", "b", "service.name"]), max_size=3),
+                                 st.integers(-1, 30)), max_size=25)
+
 
 def _report_parser(parser_id: str) -> Any:
     return registries.REPORT_PARSER_REGISTRY.get(parser_id)
@@ -2356,6 +2362,57 @@ class TestReportParserProperties(unittest.TestCase):
             self.assertLessEqual(len(summary.findings), ports.MAX_REPORT_FINDINGS)
             if summary.line_coverage is not None:
                 self.assertTrue(all(not (f.covered & f.missed) for f in summary.line_coverage.values()))
+
+    @BOUNDED
+    @given(forest=OTEL_FOREST, data=st.data())
+    def test_otel_traces_metrics_are_framing_order_and_id_encoding_invariant(
+            self, forest: list[tuple[int, int, bool, frozenset[str], int]], data: Any) -> None:
+        records: list[dict[str, Any]] = []
+        for i, (trace, duration, error, keys, pick) in enumerate(forest):
+            earlier = [r for r in records if r["trace"] == trace]
+            records.append({"trace": trace, "id": i + 1, "parent": earlier[pick % len(earlier)]["id"]
+                            if earlier and pick >= 0 else None, "duration": duration, "error": error, "keys": keys})
+
+        def render(record: dict[str, Any], b64: tuple[bool, bool, bool], upper: bool) -> dict[str, Any]:
+            def ident(value: int, size: int, as_b64: bool) -> str:
+                raw = value.to_bytes(size, "big")
+                return base64.b64encode(raw).decode() if as_b64 else (raw.hex().upper() if upper else raw.hex())
+
+            span = {"traceId": ident(record["trace"] + 1, 16, b64[0]), "spanId": ident(record["id"], 8, b64[1]),
+                    "startTimeUnixNano": "7", "endTimeUnixNano": 7 + record["duration"],
+                    "attributes": [{"key": k, "value": {"stringValue": "v"}} for k in sorted(record["keys"])]}
+            if record["parent"] is not None:
+                span["parentSpanId"] = ident(record["parent"], 8, b64[2])
+            if record["error"]:
+                span["status"] = {"code": data.draw(st.sampled_from([2, "STATUS_CODE_ERROR"]))}
+            return span
+
+        def doc(spans: list[dict[str, Any]]) -> dict[str, Any]:
+            return {"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}
+
+        canonical = _report_parser("otel_traces").parse(json.dumps(doc([render(r, (False,) * 3, False)
+                                                                         for r in records])).encode())
+        order = data.draw(st.permutations(records))
+        rendered = [render(r, data.draw(st.tuples(st.booleans(), st.booleans(), st.booleans())), data.draw(
+            st.booleans())) for r in order]
+        cuts = sorted(data.draw(st.sets(st.integers(1, max(len(rendered), 1)), max_size=4)) | {0, len(rendered)})
+        lines = [json.dumps(doc(rendered[a:b])) for a, b in zip(cuts, cuts[1:], strict=False)] or [json.dumps(doc([]))]
+        shuffled = _report_parser("otel_traces").parse("\n".join(lines).encode())
+        m = shuffled.metrics
+        self.assertEqual(dict(m), dict(canonical.metrics))
+        self.assertEqual(dict(shuffled.attribute_presence or {}), dict(canonical.attribute_presence or {}))
+        self.assertEqual((m["spans"], m["orphan_spans"], m["traces"]),
+                         (len(records), 0, len({r["trace"] for r in records})))
+        self.assertEqual(m["error_spans"], sum(r["error"] for r in records))
+        self.assertLessEqual(m["error_spans"], m["spans"])
+        self.assertEqual(shuffled.finding_count, m["error_spans"])
+        self.assertEqual(dict(canonical.attribute_presence or {}),
+                         {k: sum(k in r["keys"] for r in records) for r in records for k in r["keys"]})
+        if records:
+            self.assertLessEqual(m["p95_duration_ms"], m["duration_ms"])
+            self.assertEqual(m["duration_ms"], max(r["duration"] for r in records) / 1e6)
+        else:
+            self.assertEqual((m["duration_ms"], m["p95_duration_ms"]), (None, None))
 
 
 tlc = _load("adapters.formal.tlc")

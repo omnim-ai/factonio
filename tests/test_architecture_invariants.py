@@ -725,6 +725,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "adapters.reports.lcov": frozenset(),
     "adapters.reports.coverage_py": frozenset(),
     "adapters.reports.flag_audit": frozenset(),
+    "adapters.reports.otel_traces": frozenset(),
     "projections.taxonomy": frozenset(),
     "harness.reports": frozenset(),
     "harness.gaps": frozenset(),

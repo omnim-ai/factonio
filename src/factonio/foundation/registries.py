@@ -91,7 +91,9 @@ ENV_RUNNER_REGISTRY: Registry[EnvRunner] = Registry("env_runner")
 REPORT_PARSER_REGISTRY: Registry[ReportParser] = Registry("report_parser", id_re=STACK_PACK_ID_RE)
 FORMAL_BACKEND_REGISTRY: Registry[FormalBackend] = Registry("formal_backend")
 
-REPORT_CONFIG_KEYS: tuple[str, ...] = ("parser", "path", "thresholds")
+REPORT_CONFIG_KEYS: tuple[str, ...] = ("parser", "path", "thresholds", "required_attributes")
+MAX_REQUIRED_ATTRIBUTES = 32
+MAX_REQUIRED_ATTRIBUTE_CHARS = 128
 DEFAULT_FORMAL_BACKEND = "quint"
 _REPORT_SUFFIX_RE = re.compile(r"(?:\.[a-z0-9]+){1,3}")
 # Metrics on a 0..100 scale: a bound above 100 can never fail (min) or never pass (max), so it is a typo.
@@ -313,7 +315,8 @@ def _report_bound(threshold: ReportThreshold, value: Any, what: str) -> Optional
 def validate_report_parser(parser: Any) -> ReportParser:
     """``parser`` unchanged when its metadata is well formed, else ``ValueError``: a `STACK_PACK_ID_RE` id, unique
     lowercase ``.ext`` suffixes and known hook kinds (at least one each), a positive integer ``max_bytes`` and
-    uniquely keyed `ReportThreshold` records whose defaults are valid bounds."""
+    uniquely keyed `ReportThreshold` records whose defaults are valid bounds; an optional
+    ``supports_required_attributes`` must be a ``bool``."""
     _require(isinstance(parser, ReportParser), "report parser must implement ports.ReportParser")
     pid = parser.id
     _require(isinstance(pid, str) and STACK_PACK_ID_RE.fullmatch(pid) is not None,
@@ -331,6 +334,8 @@ def validate_report_parser(parser: Any) -> ReportParser:
              f"report parser {pid!r} thresholds must be a tuple of uniquely keyed ReportThreshold")
     for threshold in thresholds:
         _report_bound(threshold, threshold.default, f"report parser {pid!r} threshold {threshold.key} default")
+    _require(type(getattr(parser, "supports_required_attributes", False)) is bool,
+             f"report parser {pid!r} supports_required_attributes must be a boolean")
     return parser
 
 
@@ -341,19 +346,40 @@ def _effective_thresholds(parser: ReportParser, raw: Any) -> dict[str, Optional[
     return {key: _report_bound(t, raw.get(key, t.default), f"report.thresholds.{key}") for key, t in published.items()}
 
 
+def _is_attribute_key(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= MAX_REQUIRED_ATTRIBUTE_CHARS and value.isprintable()
+
+
+def _required_attributes(parser: ReportParser, value: Mapping[str, Any]) -> tuple[str, ...]:
+    """The sorted ``required_attributes`` of a ``report`` object (``()`` when absent): only a parser whose
+    ``supports_required_attributes`` is ``True`` takes them, as a list of 1 to `MAX_REQUIRED_ATTRIBUTES` distinct,
+    non-empty, printable strings of at most `MAX_REQUIRED_ATTRIBUTE_CHARS` characters."""
+    if "required_attributes" not in value:
+        return ()
+    _require(getattr(parser, "supports_required_attributes", False) is True,
+             f"report parser {parser.id!r} does not support required_attributes")
+    keys = value["required_attributes"]
+    _require(isinstance(keys, list) and 0 < len(keys) <= MAX_REQUIRED_ATTRIBUTES
+             and all(_is_attribute_key(k) for k in keys) and len(set(keys)) == len(keys),
+             f"report.required_attributes must be a list of 1 to {MAX_REQUIRED_ATTRIBUTES} distinct non-empty "
+             f"printable strings of at most {MAX_REQUIRED_ATTRIBUTE_CHARS} characters")
+    return tuple(sorted(keys))
+
+
 def validate_report_config(value: Any, *, hook_kind: str) -> ReportConfig:
     """The `ReportConfig` of a Harness hook ``report`` object on a ``hook_kind`` hook, with every threshold the
     parser publishes filled from its default unless given (an explicit ``null`` unbounds it).
 
     ``RuntimeError`` when no parser is registered (the package ``__init__`` never ran); ``ValueError`` on a
-    non-mapping, a key other than ``parser`` / ``path`` / ``thresholds``, an unregistered parser, a hook kind the
-    parser does not support, a path `validators.validate_runner_rel_path` rejects (``.git`` / ``.factonio`` included)
-    or without the parser's suffix, an unknown threshold or an invalid bound."""
+    non-mapping, a key other than ``parser`` / ``path`` / ``thresholds`` / ``required_attributes``, an unregistered
+    parser, a hook kind the parser does not support, a path `validators.validate_runner_rel_path` rejects (``.git`` /
+    ``.factonio`` included) or without the parser's suffix, an unknown threshold, an invalid bound or invalid
+    ``required_attributes`` (`_required_attributes`)."""
     ids = REPORT_PARSER_REGISTRY.ids()
     if not ids:
         raise RuntimeError("no report_parser adapter is registered; import the factonio package first")
     _require(isinstance(value, Mapping) and all(k in REPORT_CONFIG_KEYS for k in value),
-             "report must be a mapping with parser, path and optional thresholds keys")
+             "report must be a mapping with parser, path and optional thresholds / required_attributes keys")
     parser_id = value.get("parser")
     _require(isinstance(parser_id, str) and REPORT_PARSER_REGISTRY.has(parser_id),
              f"report.parser must be one of {', '.join(ids)}")
@@ -361,7 +387,8 @@ def validate_report_config(value: Any, *, hook_kind: str) -> ReportConfig:
     _require(hook_kind in parser.hook_kinds,
              f"report parser {parser_id!r} supports only {', '.join(parser.hook_kinds)} hooks")
     path = validate_runner_rel_path(value.get("path"), "report.path", allowed_suffixes=parser.suffixes)
-    return ReportConfig(parser_id, path, _effective_thresholds(parser, value.get("thresholds", {})))
+    return ReportConfig(parser_id, path, _effective_thresholds(parser, value.get("thresholds", {})),
+                        _required_attributes(parser, value))
 
 
 def validate_formal_config(value: Any) -> FormalBackendConfig:

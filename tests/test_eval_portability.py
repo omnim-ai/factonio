@@ -176,7 +176,8 @@ class TestReportParserDocs(unittest.TestCase):
         from factonio.foundation.registries import REPORT_PARSER_REGISTRY
 
         names = sorted(REPORT_PARSER_REGISTRY.ids())
-        self.assertEqual(names, ["code_health", "coverage_py", "flag_audit", "junit", "lcov", "mutation_v2", "sarif"])
+        self.assertEqual(names, ["code_health", "coverage_py", "flag_audit", "junit", "lcov", "mutation_v2", "otel_traces",
+                                 "sarif"])
         for doc in ("docs/ARCHITECTURE.md", "README.md", "docs/THREAT_MODEL.md"):
             text = (PLUGIN_ROOT / doc).read_text(encoding="utf-8")
             for name in names:

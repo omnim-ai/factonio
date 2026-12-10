@@ -237,6 +237,30 @@ class TestReportApproval(unittest.TestCase):
                          [{"hook": "arch", "command": "make arch",
                            "report": {"invalid": {"parser": "junit", "path": "out/lint.sarif"}}}])
 
+    def test_required_attributes_move_the_digest_only_when_declared(self):
+        from factonio.harness import compute_harness_command_digest, extract_harness_commands
+
+        # Pinned before `required_attributes` existed: undeclared, every existing report keeps its canonical bytes.
+        self.assertEqual(compute_harness_command_digest(_with_report(MANIFEST))[0],
+                         "fe6202248d2a53daabb86e461712d64adf01740dda1e48219c0351d787f94ff8")
+
+        def traces(**report: Any) -> dict[str, Any]:
+            out = copy.deepcopy(MANIFEST)
+            out["schema_version"] = 4
+            out["hooks"][0] = {"name": "traces", "kind": "o11y_check", "command": "make traces",
+                               "report": {"parser": "otel_traces", "path": "out/spans.json", **report}}
+            return out
+
+        bare, keyed = traces(), traces(required_attributes=["service.name", "http.route"])
+        self.assertEqual(extract_harness_commands(keyed)["hook_reports"][0]["report"]["required_attributes"],
+                         ["http.route", "service.name"])
+        self.assertNotIn("required_attributes", extract_harness_commands(bare)["hook_reports"][0]["report"])
+        digests = [compute_harness_command_digest(m)[0] for m in (
+            bare, keyed, traces(required_attributes=["service.name"]),
+            traces(required_attributes=["http.route", "service.name"]))]
+        self.assertEqual(len(set(digests)), 3)
+        self.assertEqual(digests[1], digests[3])  # canonical sorted order, not raw order
+
     def test_max_dry_failed_default_moves_only_implicit_digests(self):
         from factonio.harness import compute_harness_command_digest
 

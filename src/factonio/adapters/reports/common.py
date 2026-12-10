@@ -28,6 +28,12 @@ def _finite_float(text: str) -> float:
     return value
 
 
+def strict_json(text: str) -> Any:
+    """``json.loads`` of ``text`` that raises `ReportParseError` on ``NaN``, ``Infinity`` or an overflowing float
+    (any other decoding error propagates unchanged)."""
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
 def decode_report(data: Any, max_bytes: int, what: str) -> dict[str, Any]:
     """The JSON object of ``data`` (bytes, at most ``max_bytes``), else `ReportParseError`; ``NaN``, ``Infinity``
     and overflowing floats are rejected while decoding."""
@@ -135,5 +141,6 @@ class Findings:
             self._kept.append(ReportFinding(clean_text(rule), level, clean_text(message),
                                             None if path is None else clean_text(path), line))
 
-    def summary(self, parser: str, metrics: dict[str, Optional[float]]) -> ReportSummary:
-        return ReportSummary(parser, metrics, tuple(self._kept), self.count)
+    def summary(self, parser: str, metrics: dict[str, Optional[float]],
+                attribute_presence: Optional[dict[str, int]] = None) -> ReportSummary:
+        return ReportSummary(parser, metrics, tuple(self._kept), self.count, attribute_presence=attribute_presence)

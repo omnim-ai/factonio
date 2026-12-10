@@ -63,8 +63,8 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "projections/taxonomy.py", "foundation/ports.py", "foundation/registries.py", "foundation/validators.py",
     "foundation/vocabulary.py", "verification/panel.py", "verification/formal.py", "adapters/reports/junit.py",
     "harness/profiles.py", "trail/render.py", "adapters/reports/lcov.py", "harness/schema.py",
-    "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "harness/markdown.py", "summaries/core.py",
-    "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py")]
+    "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
+    "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
 _DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
