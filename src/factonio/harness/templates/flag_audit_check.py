@@ -274,14 +274,19 @@ def _lines(text: str, found: Sequence[Tuple[str, int]]) -> List[Tuple[str, int]]
     return [(item, bisect.bisect_right(starts, pos)) for item, pos in found]
 
 
-def _whole_literal_key(code: str, m: "re.Match[str]", stack: str) -> bool:
-    """Whether the built-in lookup match ``m`` (of the raw text) is a fixed key: never an interpolated JS/TS template,
-    and either inside a comment of ``code`` (`blank_comments`) or the whole key argument up to comment trivia."""
-    if stack == "js_ts" and m["q"] == "`" and "${" in m["key"]:
-        return False
-    if code[m.start("q")] != m["q"]:  # a commented-out lookup counts, as before comment awareness
-        return True
-    return not code[m.end():_argument_end(code, m.start("q"))].strip()
+def _commented_lookups(text: str, code: str, stack: str) -> List[Tuple[str, int]]:
+    """``(key, offset)`` of every commented-out built-in string-literal lookup of the raw ``text``: its key literal
+    is blanked in ``code`` (`blank_comments`); never an interpolated JS/TS template."""
+    found: List[Tuple[str, int]] = []
+    for pattern in BUILTIN_LOOKUPS.get(stack, ()):
+        found.extend((m["key"], m.start("key")) for m in pattern.finditer(text)
+                     if code[m.start("q")] != m["q"] and not _interpolated(m, stack))
+    return found
+
+
+def _interpolated(m: "re.Match[str]", stack: str) -> bool:
+    """Whether the `_KEY` match ``m`` is an interpolated JS/TS template (no fixed key)."""
+    return stack == "js_ts" and m["q"] == "`" and "${" in m["key"]
 
 
 def _usable_key(key: Optional[str]) -> bool:
@@ -290,12 +295,10 @@ def _usable_key(key: Optional[str]) -> bool:
 
 
 def find_references(text: str, ext: str, patterns: Sequence["re.Pattern[str]"]) -> List[Tuple[str, int]]:
-    """``(key, line)`` for every built-in lookup of ``ext``'s stack and every ``patterns`` match in ``text``."""
-    found: List[Tuple[str, int]] = []
+    """``(key, line)`` of every commented-out built-in lookup of ``ext``'s stack and every ``patterns`` match in
+    ``text`` (`resolve_arguments` classifies the live built-in lookups)."""
     stack = EXT_STACK.get(ext, "")
-    code = blank_comments(text, stack)
-    for pattern in BUILTIN_LOOKUPS.get(stack, ()):
-        found.extend((m["key"], m.start("key")) for m in pattern.finditer(text) if _whole_literal_key(code, m, stack))
+    found = _commented_lookups(text, blank_comments(text, stack), stack)
     for pattern in patterns:
         found.extend((m[1], m.start(1)) for m in pattern.finditer(text) if _usable_key(m[1]))
     return _lines(text, found)
@@ -397,11 +400,14 @@ REGEX_CONSTANTS: Dict[str, Tuple["re.Pattern[str]", Tuple["re.Pattern[str]", ...
                re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*=>"),
                re.compile(r"\b(?:const|let|var)\s*(?P<names>[{\[][^;]*?[}\]])\s*(?::[^=;\n]*)?(?:=(?![=>])|\bof\b|\bin\b)"),
                re.compile(r"(?:^|(?<=[(;,{}=]))\s*(?P<names>" + _DESTRUCTURE + r")\s*=(?![=>])", re.M),  # reassignment
+               re.compile(r"\bfor\s*(?:await\s*)?\(\s*(?P<names>" + _JS_NAME + "|" + _DESTRUCTURE
+                          + r")\s*(?<![\w$])(?:of|in)\b"),  # non-declaration for-of / for-in targets
                re.compile(r"\bimport\b(?P<names>[^;'\"`]*?)\bfrom\b"))),
     "go": (re.compile(r"\bconst[ \t]+(?P<name>[A-Za-z_]\w*)(?:[ \t]+string)?[ \t]*=[ \t]*"
                       r"(?P<lit>\"[^\"\n]*\"|`[^`\n]*`)" + _COMMENTS + r"(?://[^\n]*)?$", re.M),
            (re.compile(r"\b(?:const|var)[ \t]+(?P<names>" + _GO_NAMES + ")"),
             re.compile(r"\b(?P<names>" + _GO_NAMES + r")[ \t]*:="),
+            re.compile(r"\bfor[ \t]+(?P<names>" + _GO_NAMES + r")[ \t]*=[ \t]*range\b"),
             re.compile(r"\bfunc\b(?P<names>(?:[^{}()\n]|" + _PARENS + ")*)"),  # receiver, name, parameters, results
             re.compile(r"(?:^|\bimport\b)[ \t]*(?P<names>[A-Za-z_]\w*)[ \t]+\"", re.M))),
     "rust": (re.compile(r"\b(?:const|static)\s+(?P<name>[A-Za-z_]\w*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*"
@@ -482,27 +488,43 @@ def _literal_owned(expression: str, stack: str) -> bool:
                                                             and "${" in expression)
 
 
-def key_arguments(text: str, stack: str) -> List[Tuple[str, int]]:
-    """``(expression, offset)`` of the non-empty, non-literal key argument of every built-in lookup of ``stack``."""
-    found = []
+def _literal_key(code: str, pos: int, stack: str) -> Optional[Tuple[str, int]]:
+    """``(key, offset)`` when the key argument at ``pos`` of ``code`` is one whole `_KEY` string literal (up to
+    blanked comments), never an interpolated JS/TS template; else ``None``."""
+    m = _PLAIN_LITERAL_RE.match(code, pos)
+    if not m or _interpolated(m, stack) or code[m.end():_argument_end(code, pos)].strip():
+        return None
+    return m["key"], m.start("key")
+
+
+def key_arguments(code: str, stack: str) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int]]]:
+    """``(literals, others)`` of every built-in lookup of ``stack`` in the comment-blanked ``code``: ``(key,
+    offset)`` of each whole string-literal key, ``(expression, offset)`` of each other non-empty key argument that
+    is not one whole (escaped) string literal."""
+    literals: List[Tuple[str, int]] = []
+    others: List[Tuple[str, int]] = []
     for head in HEAD_LOOKUPS.get(stack, ()):
-        for m in head.finditer(text):
-            expression = key_argument(text, m.end())
-            if expression and not _literal_owned(expression, stack):
-                found.append((expression, m.end()))
-    return found
+        for m in head.finditer(code):
+            literal = _literal_key(code, m.end(), stack)
+            expression = key_argument(code, m.end())
+            if literal is not None:
+                literals.append(literal)
+            elif expression and not _literal_owned(expression, stack):
+                others.append((expression, m.end()))
+    return literals, others
 
 
 def resolve_arguments(text: str, ext: str) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int]]]:
-    """``(resolved, dynamic)`` for ``text``'s non-literal key arguments: ``(key, line)`` of each identifier bound once
-    in the file to a plain string literal, ``(expression, line)`` of every other one."""
+    """``(references, dynamic)`` of ``text``'s live built-in lookups, classified in one pass over the comment-blanked
+    text: ``(key, line)`` of each string-literal key and of each identifier bound once in the file to a plain string
+    literal, ``(expression, line)`` of every other key argument."""
     stack = EXT_STACK.get(ext, "")
-    arguments = key_arguments(blank_comments(text, stack), stack)
+    literals, arguments = key_arguments(blank_comments(text, stack), stack)
     name_re = IDENT_RE.get(stack, _IDENT)
     table = constant_table(text, stack) if any(name_re.fullmatch(e) for e, _ in arguments) else {}
     resolved = [(table[e], pos) for e, pos in arguments if e in table]  # table keys are identifiers only
     dynamic = [(e[:MAX_EXPRESSION_CHARS], pos) for e, pos in arguments if e not in table]
-    return _lines(text, resolved), _lines(text, dynamic)
+    return _lines(text, literals + resolved), _lines(text, dynamic)
 
 
 def find_markers(text: str) -> List[Tuple[str, str]]:

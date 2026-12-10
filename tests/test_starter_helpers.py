@@ -760,6 +760,29 @@ class TestFlagAuditCheck(_RepoCase):
             ("a.go", 3, "KEY"), ("a.js", 2, "KEY"), ("a.rs", 2, "KEY"), ("c.ts", 2, '"old" + x'),
             ("c.ts", 3, '"new-ui" + "-x"'), ("main.js", 3, "FLAG")])
 
+    def test_inline_comments_around_key_arguments_and_loop_or_catch_targets_bind(self) -> None:
+        table = flag_check.constant_table
+        for form in ("for (KEY of xs) f()", "for (KEY in o) f()", "for ({KEY} of xs) f()", "for ({a: KEY} of xs) {}",
+                     "for ([KEY] of xs) f()", "for await (KEY of xs) f()", "try {} catch ({KEY}) {}"):
+            self.assertEqual(table(f'let KEY = "k"\n{form}\n', "js_ts"), {}, form)
+        self.assertEqual(table('const KEY = "k"\nfor (const k of KEYS) f(KEY)\n', "js_ts"), {"KEY": "k"})
+        for form in ("for KEY = range xs {}", "for _, KEY = range xs {}", "for KEY := range xs {}"):
+            self.assertEqual(table(f'const KEY = "k"\nfunc f() {{ {form} }}\n', "go"), {}, form)
+        for form in ("if let Some(KEY) = x {}", "while let Some(KEY) = x {}", "for (a, KEY) in x {}"):
+            self.assertEqual(table(f'const KEY: &str = "k";\nfn f() {{ {form} }}\n', "rust"), {}, form)
+        _write(self.repo, "a.ts", 'useFlag(/* key */ "new-ui", false)\nuseFlag("new-ui" /* key */, false)\n'
+                                  'const KEY = "new-ui"\nuseFlag(/* a */ KEY /* b */, false)\n')
+        _write(self.repo, "a.py", 'c.get_boolean_value(\n  # key\n  "new-ui", False)\n')
+        for name, loop in (("for-of", 'for (KEY of ["new-ui"])'), ("for-in", 'for (KEY in {"new-ui": true})'),
+                           ("destructure", 'for ({KEY} of [{KEY: "new-ui"}])')):
+            _write(self.repo, f"{name}.js", f'let KEY = "old";\n{loop} useFlag(KEY);\n')
+        code, report, _ = self.audit(REGISTRY_V1, "--as-of", "2026-12-10")
+        assert report is not None
+        self.assertEqual((code, report["undeclared_references"]), (0, []))
+        self.assertEqual({f["key"]: f["references_count"] for f in report["flags"]}, {"beta": 0, "new-ui": 4, "old": 0})
+        self.assertEqual(report["dynamic_references"], [{"file": f"{name}.js", "line": 2, "expression": "KEY"}
+                                                        for name in ("destructure", "for-in", "for-of")])
+
     def test_symlinked_parent_directories_are_never_followed(self) -> None:
         lookup = 'c.get_boolean_value("{}")\n'
         _write(self.repo, "src/app.py", lookup.format("inside"))
