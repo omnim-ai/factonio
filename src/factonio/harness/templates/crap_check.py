@@ -8,9 +8,12 @@ Usage:
                                     --out <report.json> [--root .] [--base REF] [--max-crap N] [--all]
 
 Complexity comes from SARIF 2.1.0 results of one of the drivers in ``DRIVERS`` (other rule ids are ignored).
-A function spans ``startLine..endLine`` when the region has ``endLine > startLine``; otherwise (tools reporting a
-start line only) it runs to the line before the next reported start in the same file, or to the end of the file:
-spans are approximate by design (no AST). Coverage is covered / measured lines inside the span (coverage.py
+A function spans ``startLine..endLine`` when the region has ``endLine > startLine``. Otherwise (tools reporting a
+start line only) a ``.py`` file read inside ``--root`` is parsed with ``ast``: the one ``def`` / ``async def`` whose
+``def`` or decorator line is the start line spans its first decorator (where coverage.py measures a decorated ``def``)
+through its last line. Every other span (non-Python, unreadable, unparsable or no unique match) is the heuristic: to
+the line before the next reported start in the same file, or to the end of the file. Each report entry records its
+``span_source`` (``ast`` or ``heuristic``). Coverage is covered / measured lines inside the span (coverage.py
 ``executed_lines`` / ``missing_lines`` or lcov ``DA:<line>,<hits>``); a measured file with no measured line in the
 span is ``1.0``, an unmeasured file (or a missing coverage file) ``null``.
 
@@ -27,15 +30,18 @@ parse error (nothing is written). Read-only towards git (every probe uses ``--no
 from __future__ import annotations
 
 import argparse
+import ast
 import bisect
 import json
 import math
 import operator
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
@@ -55,6 +61,8 @@ _LCOV_RECORD_TAGS = frozenset({"VER", "FN", "FNDA", "FNF", "FNH", "FNL", "FNA", 
                                "MCDC"})
 LineCoverage = Dict[int, bool]
 Scope = Optional[Dict[str, Optional[Set[int]]]]
+Span = Tuple[int, int]
+_READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
 # --- pure core -------------------------------------------------------------------------------------------------
@@ -123,6 +131,34 @@ def function_spans(regions: Sequence[Tuple[int, Optional[int]]], line_count: int
         else:
             spans.append((start, max(line_count, start)))
     return spans
+
+
+def start_line_only(result: Mapping[str, Any]) -> bool:
+    """Whether a complexity result lacks an exact span (no ``endLine`` past its ``startLine``)."""
+    return result["end"] is None or result["end"] <= result["start"]
+
+
+def python_function_spans(tree: ast.AST) -> Dict[int, Span]:
+    """Inclusive span of each ``def`` / ``async def`` in ``tree`` keyed by its ``def`` line and decorator lines; a
+    decorated function starts at its first decorator. A line claimed by several functions maps to nothing."""
+    claims: Dict[int, List[Span]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            lines = {node.lineno, *(decorator.lineno for decorator in node.decorator_list)}
+            span = (min(lines), node.end_lineno or node.lineno)
+            for line in lines:
+                claims.setdefault(line, []).append(span)
+    return {line: spans[0] for line, spans in claims.items() if len(spans) == 1}
+
+
+def python_source_spans(source: bytes) -> Dict[int, Span]:
+    """`python_function_spans` of ``source``; ``{}`` when it does not parse."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return python_function_spans(ast.parse(source))
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
 
 
 def _coverage_lines(value: Any, label: str) -> List[int]:
@@ -224,23 +260,27 @@ def shown_crap(raw: float, max_crap: float) -> float:
 
 def build_report(results: Sequence[Dict[str, Any]], coverage: Mapping[str, LineCoverage],
                  line_counts: Mapping[str, int], scope: Scope, base: Optional[str],
-                 max_crap: float) -> Dict[str, Any]:
-    """A ``code_health`` report for root-relative ``results`` (each with a ``path``)."""
+                 max_crap: float, ast_spans: Optional[Mapping[str, Mapping[int, Span]]] = None) -> Dict[str, Any]:
+    """A ``code_health`` report for root-relative ``results`` (each with a ``path``); ``ast_spans`` maps a path to
+    its `python_function_spans`, which replace the heuristic span of a `start_line_only` result."""
     by_path: Dict[str, List[Dict[str, Any]]] = {}
     for result in results:
         by_path.setdefault(result["path"], []).append(result)
     checked: List[Dict[str, Any]] = []
     violations: List[Dict[str, Any]] = []
     for path, items in by_path.items():
+        exact = (ast_spans or {}).get(path, {})
         spans = function_spans([(r["start"], r["end"]) for r in items], line_counts.get(path, 0))
-        for index, span in enumerate(spans):  # `zip(..., strict=True)` needs Python 3.10
+        for index, heuristic in enumerate(spans):  # `zip(..., strict=True)` needs Python 3.10
             result = items[index]
+            found = exact.get(result["start"]) if start_line_only(result) else None
+            span = heuristic if found is None else found
             if _in_scope(path, span, scope):
                 cov = function_coverage(span, coverage.get(path))
                 raw = crap(result["complexity"], cov)
                 entry = {"path": path, "function": result["function"], "line": result["start"],
                          "complexity": result["complexity"], "coverage": None if cov is None else round(cov, 4),
-                         "crap": shown_crap(raw, max_crap)}
+                         "crap": shown_crap(raw, max_crap), "span_source": "heuristic" if found is None else "ast"}
                 checked.append(entry)
                 if raw > max_crap:
                     violations.append(entry)
@@ -303,11 +343,17 @@ def load_coverage(args: argparse.Namespace, roots: Sequence[str]) -> Dict[str, L
     return out
 
 
-def _line_count(path: Path) -> int:
+def read_inside(root: Path, rel: str) -> Optional[bytes]:
+    """Bytes of the regular file ``rel`` whose resolved path stays inside the resolved ``root``, else ``None``."""
+    real_root = os.path.realpath(root)
+    real = os.path.realpath(os.path.join(real_root, rel))
+    if os.path.commonpath([real_root, real]) != real_root:
+        return None
     try:
-        return len(path.read_bytes().splitlines()) if path.is_file() else 0
+        with os.fdopen(os.open(real, _READ_FLAGS), "rb") as handle:
+            return handle.read() if stat.S_ISREG(os.fstat(handle.fileno()).st_mode) else None
     except OSError:
-        return 0
+        return None
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -355,8 +401,12 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             results.append({**result, "path": path})
     coverage = load_coverage(args, roots)
     scope = None if args.all else changed_lines(root, args.base)
-    line_counts = {r["path"]: _line_count(root / r["path"]) for r in results}
-    return build_report(results, coverage, line_counts, scope, None if args.all else args.base, args.max_crap)
+    sources = {path: read_inside(root, path) for path in {r["path"] for r in results}}
+    line_counts = {path: len(data.splitlines()) if data is not None else 0 for path, data in sources.items()}
+    parse = {r["path"] for r in results if r["path"].endswith(".py") and start_line_only(r)}
+    ast_spans = {path: python_source_spans(data) for path, data in sources.items() if path in parse and data is not None}
+    return build_report(results, coverage, line_counts, scope, None if args.all else args.base, args.max_crap,
+                        ast_spans)
 
 
 def main(argv: Optional[List[str]] = None) -> int:

@@ -5,6 +5,7 @@ lifecycle scan into a `flag_audit` report), over real temp git repos."""
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import datetime
 import importlib.util
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import types
 import unittest
+import warnings
 import urllib.parse
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -66,6 +68,38 @@ def _result(driver: str, uri: str, start: int, cc: int, name: str = "f", end: Op
 
 def _sarif(driver: str, results: list[dict[str, Any]], version: str = "2.1.0") -> dict[str, Any]:
     return {"version": version, "runs": [{"tool": {"driver": {"name": driver}}, "results": results}]}
+
+
+PY_SOURCE = """import functools
+
+
+def plain(x):
+    if x:
+        return 1
+    return 2
+
+
+@functools.lru_cache(maxsize=None)
+def decorated(x):
+    return x
+
+
+async def coro():
+    return 1
+
+
+class C:
+    def method(self):
+        def nested():
+            return 1
+        return nested()
+
+
+TRAILER = [
+    plain(0),
+]
+"""
+PY_COVERAGE = {"executed_lines": [1, 4, 5, 6, 10, 11, 12, 15, 19, 20, 21, 22, 23], "missing_lines": [7, 16, 26]}
 
 
 SOURCE = "".join(f"line {n}\n" for n in range(1, 21))  # 20 lines
@@ -122,7 +156,8 @@ class TestCrapCheck(_RepoCase):
                                               "--all")
                 self.assertEqual(code, 0, out)
                 self.assertEqual(report["checked"], [{"path": "src/a.py", "function": name, "line": 1,
-                                                      "complexity": 4, "coverage": None, "crap": 4.0}])
+                                                      "complexity": 4, "coverage": None, "crap": 4.0,
+                                                      "span_source": "heuristic"}])
                 self.assertEqual({k: report[k] for k in ("base", "files", "exempt", "errors", "dry", "ok")},
                                  {"base": None, "files": ["src/a.py"], "exempt": [], "errors": [],
                                   "dry": {"ran": False, "ok": True, "files": 0}, "ok": True})
@@ -242,12 +277,56 @@ class TestCrapCheck(_RepoCase):
 
     def test_script_runs_standalone_as_a_cli(self) -> None:
         sarif, out = self.tmp / "s.sarif", self.tmp / "o.json"
-        sarif.write_text(json.dumps(_sarif("ruff", [_result("ruff", "src/a.py", 1, 2)])), encoding="utf-8")
+        _write(self.repo, "src/m.py", PY_SOURCE)
+        sarif.write_text(json.dumps(_sarif("ruff", [_result("ruff", "src/a.py", 1, 2),
+                                                    _result("ruff", "src/m.py", 4, 2)])), encoding="utf-8")
         proc = subprocess.run([sys.executable, "-I", "-S", str(TEMPLATES / "crap_check.py"), "--complexity",
                                str(sarif), "--out", str(out), "--all"], cwd=self.repo, capture_output=True,
                               text=True, timeout=60)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
-        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["checked"][0]["crap"], 2.0)
+        checked = json.loads(out.read_text(encoding="utf-8"))["checked"]
+        self.assertEqual([(e["crap"], e["span_source"]) for e in checked], [(2.0, "heuristic"), (2.0, "ast")])
+
+    def py_crap(self, source: str, results: list[tuple[str, int, int, str]]) -> dict[str, tuple[Any, ...]]:
+        _write(self.repo, "src/m.py", source)
+        cov = self.tmp / "coverage.json"
+        cov.write_text(json.dumps({"files": {"src/m.py": PY_COVERAGE}}), encoding="utf-8")
+        sarif = _sarif("ruff", [_result("ruff", uri, line, cc, name) for uri, line, cc, name in results])
+        code, report, out = self.crap(sarif, "--coverage-json", str(cov), "--all")
+        self.assertEqual(code, 1 if report["violations"] else 0, out)
+        self.assert_parses(report)
+        self.assertTrue(all(v in report["checked"] for v in report["violations"]))
+        return {e["function"]: (e["line"], e["coverage"], e["crap"], e["span_source"]) for e in report["checked"]}
+
+    def test_python_ast_spans_end_each_function_at_its_last_line(self) -> None:
+        results = [("src/m.py", 4, 10, "plain"), ("src/m.py", 10, 3, "decorated"), ("src/m.py", 15, 3, "coro"),
+                   ("src/m.py", 20, 3, "method"), ("src/m.py", 21, 3, "nested")]
+        # plain 4..7 -> 3/4; decorated 10..12; coro 15..16 -> 1/2; method 20..23; nested 21..22 (not to EOF 28,
+        # whose uncovered module line 26 the heuristic would count).
+        self.assertEqual(self.py_crap(PY_SOURCE, results), {
+            "plain": (4, 0.75, 11.56, "ast"), "decorated": (10, 1.0, 3.0, "ast"), "coro": (15, 0.5, 4.12, "ast"),
+            "method": (20, 1.0, 3.0, "ast"), "nested": (21, 1.0, 3.0, "ast")})
+        rows = self.py_crap(PY_SOURCE, [("src/m.py", 11, 3, "decorated_def_line"), ("src/m.py", 25, 3, "blank")])
+        self.assertEqual(rows, {"decorated_def_line": (11, 1.0, 3.0, "ast"), "blank": (25, 0.0, 12.0, "heuristic")})
+
+    def test_python_spans_fall_back_to_the_heuristic(self) -> None:
+        outside = self.tmp / "outside.py"
+        outside.write_text(PY_SOURCE, encoding="utf-8")
+        (self.repo / "src" / "link.py").symlink_to(outside)
+        _write(self.repo, "src/m.txt", PY_SOURCE)
+        results = [("src/m.py", 4, 10, "plain"), ("src/m.py", 21, 3, "nested"), ("src/m.txt", 21, 3, "text"),
+                   ("src/link.py", 21, 3, "escaping"), ("src/missing.py", 21, 3, "missing")]
+        # Unparsable: nested runs 21..EOF and counts the uncovered module line 26.
+        broken = self.py_crap(PY_SOURCE.replace("\n\n\ndef plain", "\n\ndef (:\ndef plain", 1), results)
+        self.assertEqual(broken, {"plain": (4, 0.8182, 10.6, "heuristic"), "nested": (21, 0.75, 3.14, "heuristic"),
+                                  "text": (21, None, 3.0, "heuristic"), "escaping": (21, None, 3.0, "heuristic"),
+                                  "missing": (21, None, 3.0, "heuristic")})
+        rows = self.py_crap(PY_SOURCE, results)
+        self.assertEqual((rows["nested"], rows["text"][3], rows["escaping"][3]),
+                         ((21, 1.0, 3.0, "ast"), "heuristic", "heuristic"))
+        sarif = _sarif("ruff", [_result("ruff", "src/m.py", 21, 3, "exact", end=28)])
+        code, report, _ = self.crap(sarif, "--all")
+        self.assertEqual((code, report["checked"][0]["span_source"]), (0, "heuristic"))
 
 
 _FAKE_TOOLS = """import json, os, sys
@@ -386,6 +465,30 @@ class TestCrapCheckPureCore(unittest.TestCase):
                          {"a": {1: True, 2: False}})
         self.assertEqual(crap_check.function_coverage((1, 3), {9: False}), 1.0)
         self.assertIsNone(crap_check.function_coverage((1, 3), None))
+
+    def test_python_function_spans_key_def_and_decorator_lines_and_drop_shared_lines(self) -> None:
+        source = ("@a\n@b(\n)\nasync def f():\n    pass\nclass C:\n    @c\n    def m(self):\n        def n(): pass\n"
+                  "        x = '\\d'\n        return n\n").encode()
+        spans = {1: (1, 5), 2: (1, 5), 4: (1, 5), 7: (7, 11), 8: (7, 11), 9: (9, 9)}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")  # the invalid escape warns but must not fail the parse
+            self.assertEqual(crap_check.python_source_spans(source), spans)
+        for bad in (b"def (:\n", b"def f():\n    pass\0\n", b"\xff\n", b"(" * 1000 + b")" * 1000):
+            with self.subTest(bad=bad[:20]):
+                self.assertEqual(crap_check.python_source_spans(bad), {})
+        # Valid Python never puts two defs on one line; a tree that does keeps the heuristic for that line.
+        shared = ast.Module(body=[*ast.parse("def a():\n    pass\n").body, *ast.parse("def b(): pass\n").body],
+                            type_ignores=[])
+        self.assertEqual(crap_check.python_function_spans(shared), {})
+        results = [{"path": "a.py", "function": f, "start": 1, "end": end, "complexity": 1}
+                   for f, end in (("a", None), ("b", 1), ("c", 3))]
+        for ast_spans in (None, {"a.py": crap_check.python_function_spans(shared)}):
+            report = crap_check.build_report(results, {}, {"a.py": 9}, None, None, 10.0, ast_spans)
+            self.assertEqual([e["span_source"] for e in report["checked"]], ["heuristic"] * 3)
+        report = crap_check.build_report(results, {"a.py": {1: True, 2: False, 4: False}}, {"a.py": 9}, None, None, 10.0,
+                                         {"a.py": {1: (1, 1)}})
+        self.assertEqual([(e["coverage"], e["span_source"]) for e in report["checked"]],
+                         [(1.0, "ast"), (1.0, "ast"), (0.5, "heuristic")])
 
     def test_violations_compare_unrounded_crap_and_the_report_never_contradicts_them(self) -> None:
         self.assertEqual(crap_check.shown_crap(4.125, 10), 4.12)
