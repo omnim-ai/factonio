@@ -19,23 +19,35 @@ Materialized by `hermes factonio harness init` as `.factonio/architecture_check.
 
 Usage:
     python3 .factonio/architecture_check.py [--root .] [--baseline .factonio/architecture_baseline.json]
-                                            [--write-baseline] [--json]
+                                            [--write-baseline] [--json] [--base REF | --no-base] [--sarif PATH]
 
-Exit 0 when clean or only baselined violations remain; exit 1 on any new violation; exit 2 on usage errors.
-`--write-baseline` re-records the current state and keeps every rule key verbatim (review the diff: it may only
-shrink in a healthy PR).
+Exit 0 when clean or only baselined violations remain; exit 1 on any new violation or ratchet failure; exit 2 on
+usage errors. `--write-baseline` re-records the current state and keeps every rule key verbatim (review the diff:
+it may only shrink in a healthy PR).
+
+`--base REF` (default ``FACTONIO_BASE_REF``; skipped when neither is set or with ``--no-base``) is a shrink-only
+ratchet: the live baseline (a regular file inside ``--root``) is compared with its copy at
+``merge-base(REF, HEAD)`` and fails when a baselined set grew or a committed rule was weakened (a baseline absent
+there is new). git is only invoked read-only (``--no-optional-locks``).
+
+`--sarif PATH` atomically writes a deterministic SARIF 2.1.0 log (mode 0o600, confined to ``--root``, parent must
+exist): one error per new violation / ratchet failure and one accepted suppression per baselined violation.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import fnmatch
 import json
 import os
+import stat
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
+from urllib.parse import quote
 
 IO_IMPORTS = frozenset({
     "subprocess", "socket", "urllib", "http", "sqlite3", "ftplib", "smtplib", "ssl", "shutil", "tempfile",
@@ -209,20 +221,29 @@ def summarize(scanned: Scan, pure_core_modules: Iterable[str] = (), enforce_sdp:
             "pure_core_io": pure_io, "enforce_sdp": bool(enforce_sdp), "sdp_violations": sdp_violations(graph)}
 
 
-def new_violations(current: Mapping[str, Any], baseline: Mapping[str, Any]) -> list[str]:
-    """Violations in ``current`` that the ratchet ``baseline`` does not already allow."""
+Subject = tuple[Optional[str], ...]  # the modules (or module + I/O name) a violation is about
+Item = tuple[str, Subject, str, bool]  # (SARIF rule id, subject, message, baselined)
+
+
+def classify(current: Mapping[str, Any], baseline: Mapping[str, Any]) -> list[Item]:
+    """Every ADP / Pure Core / SDP violation in ``current``, marked baselined when ``baseline`` allows it."""
     allowed_cycles = [set(c) for c in baseline.get("cycles") or []]
-    found = [f"new import cycle: {' -> '.join(c)}" for c in current["cycles"]
-             if not any(set(c) <= allowed for allowed in allowed_cycles)]
+    items: list[Item] = [("adp-cycle", tuple(c), f"import cycle: {' -> '.join(c)}",
+                          any(set(c) <= allowed for allowed in allowed_cycles)) for c in current["cycles"]]
     allowed_io = baseline.get("pure_core_io") or {}
-    for mod, names in sorted(current["pure_core_io"].items()):
-        extra = sorted(set(names) - set(allowed_io.get(mod) or []))
-        found += [f"new I/O import in pure-core module {mod}: {name}" for name in extra]
+    items += [("pure-core-io", (mod, name), f"I/O import in pure-core module {mod}: {name}",
+               name in set(allowed_io.get(mod) or [])) for mod, names in sorted(current["pure_core_io"].items())
+              for name in sorted(set(names))]
     if baseline.get("enforce_sdp"):
         allowed_sdp = {tuple(e) for e in baseline.get("sdp_violations") or []}
-        found += [f"new SDP violation: {a} -> {b} (depends on a less stable module)"
-                  for a, b in current["sdp_violations"] if (a, b) not in allowed_sdp]
-    return found
+        items += [("sdp", (a, b), f"SDP violation: {a} -> {b} (depends on a less stable module)",
+                   (a, b) in allowed_sdp) for a, b in current["sdp_violations"]]
+    return items
+
+
+def new_violations(current: Mapping[str, Any], baseline: Mapping[str, Any]) -> list[str]:
+    """Violations in ``current`` that the ratchet ``baseline`` does not already allow."""
+    return [f"new {message}" for _, _, message, baselined in classify(current, baseline) if not baselined]
 
 
 class Rules(NamedTuple):
@@ -360,9 +381,184 @@ def recorded_rule_violations(found: Mapping[str, list[Violation]]) -> dict[str, 
     return {key: [[a, b] for a, b, _ in items] for key, items in found.items()}
 
 
+def _rule_id(key: str, target: Optional[str]) -> str:
+    if key == "forbidden_edge_violations":
+        return "forbidden-edge"
+    return "layer-unmapped-module" if target is None else "layer-upward-import"
+
+
+def classify_rules(found: Mapping[str, list[Violation]], rules: Rules) -> list[Item]:
+    return [(_rule_id(key, b), (a, b), message, (a, b) in rules.allowed[key])
+            for key, items in sorted(found.items()) for a, b, message in items]
+
+
 def new_rule_violations(found: Mapping[str, list[Violation]], rules: Rules) -> list[str]:
-    return [f"new {message}" for key, items in sorted(found.items()) for a, b, message in items
-            if (a, b) not in rules.allowed[key]]
+    return [f"new {message}" for _, _, message, baselined in classify_rules(found, rules) if not baselined]
+
+
+# --- shrink-only baseline ratchet (pure) ------------------------------------------------------------------------
+
+PAIR_SETS = ("sdp_violations", "layer_violations", "forbidden_edge_violations")
+
+
+def _pair_set(doc: Mapping[str, Any], key: str) -> set[tuple[Any, ...]]:
+    return {tuple(pair) for pair in doc.get(key) or []}
+
+
+def _grown(base: Mapping[str, Any], live: Mapping[str, Any]) -> list[str]:
+    """Entries of the live baselined sets that the base copy does not allow."""
+    base_cycles = [set(c) for c in base.get("cycles") or []]
+    out = [f"cycles grew: {' -> '.join(c)}" for c in live.get("cycles") or []
+           if not any(set(c) <= allowed for allowed in base_cycles)]
+    base_io = base.get("pure_core_io") or {}
+    out += [f"pure_core_io grew: {mod}: {name}" for mod, names in sorted((live.get("pure_core_io") or {}).items())
+            for name in sorted(set(names) - set(base_io.get(mod) or []))]
+    for key in PAIR_SETS:
+        out += [f"{key} grew: {json.dumps(list(pair))}" for pair in sorted(_pair_set(live, key) - _pair_set(base, key),
+                                                                         key=repr)]
+    return out
+
+
+def _auto(doc: Mapping[str, Any]) -> bool:
+    auto = doc.get("auto_discover_pure_core")
+    return auto if isinstance(auto, bool) else not doc.get("pure_core_modules")
+
+
+def _weakened_pure_core(base: Mapping[str, Any], live: Mapping[str, Any], modules: set[str]) -> list[str]:
+    kept = set(live.get("pure_core_modules") or [])
+    discovered = {m for m in modules if set(m.split(".")) & PURE_CORE_NAMES} if _auto(base) and not _auto(live) else set()
+    out = [f"auto_discover_pure_core turned off, dropping covered module {m}" for m in sorted(discovered - kept)]
+    dropped = (set(base.get("pure_core_modules") or []) & modules) - kept
+    return out + [f"pure_core_modules dropped {m}, which still exists" for m in sorted(dropped)]
+
+
+def _weakened_rules(base: Mapping[str, Any], live: Mapping[str, Any]) -> list[str]:
+    out = [f"{flag} weakened from true to false" for flag in ("enforce_sdp", "fail_on_unmapped")
+           if base.get(flag) is True and live.get(flag) is not True]
+    old_layers, new_layers = base.get("layers") or [], live.get("layers") or []
+    if [layer for layer in new_layers if layer in old_layers] != old_layers:
+        out.append(f"layers dropped or reordered: {json.dumps(old_layers)} -> {json.dumps(new_layers)}")
+    new_map = live.get("module_layers") or {}
+    out += [f"module_layers entry {key} removed or re-pointed from {layer}"
+            for key, layer in sorted((base.get("module_layers") or {}).items()) if new_map.get(key) != layer]
+    new_edges = live.get("forbidden_edges") or []
+    return out + [f"forbidden_edges rule removed: {json.dumps(rule, sort_keys=True)}"
+                  for rule in base.get("forbidden_edges") or [] if rule not in new_edges]
+
+
+def ratchet_failures(base: Optional[Mapping[str, Any]], live: Optional[Mapping[str, Any]],
+                     modules: set[str]) -> list[str]:
+    """Why the ``live`` baseline grew or weakened against its ``base`` copy (``None``: absent); ``modules`` is the
+    current module set. A baseline absent at the base is new and always passes."""
+    if base is None:
+        return []
+    if live is None:
+        return ["baseline ratchet: the live baseline was deleted"]
+    found = _grown(base, live) + _weakened_pure_core(base, live, modules) + _weakened_rules(base, live)
+    return [f"baseline ratchet: {message}" for message in found]
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _is_names(value: Any) -> bool:
+    return isinstance(value, list) and all(_is_name(x) for x in value)
+
+
+def check_recorded(doc: Mapping[str, Any]) -> None:
+    """`ValueError` unless the recorded ADP / Pure Core / SDP keys have their baseline shape."""
+    cycles, io = doc.get("cycles", []), doc.get("pure_core_io", {})
+    if not isinstance(cycles, list) or not all(_is_names(c) for c in cycles):
+        raise ValueError("cycles must be a list of module lists")
+    if not isinstance(io, dict) or not all(_is_names(names) for names in io.values()):
+        raise ValueError("pure_core_io must map modules to lists of import names")
+    if not _is_names(doc.get("pure_core_modules", [])):
+        raise ValueError("pure_core_modules must be a list of modules")
+    _pairs(doc, "sdp_violations", False)
+
+
+def parse_baseline(text: str, label: str) -> dict[str, Any]:
+    """A ratchet-checked baseline: a JSON object (no ``NaN``) with well-formed recorded sets and rules."""
+    try:
+        doc = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{label} is not valid JSON: {str(exc)[:200]}") from None
+    if not isinstance(doc, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    try:
+        check_recorded(doc)
+        parse_rules(doc)
+    except ValueError as exc:
+        raise ValueError(f"{label}: {exc}") from None
+    return doc
+
+
+# --- SARIF 2.1.0 (pure) -----------------------------------------------------------------------------------------
+
+SARIF_RULES = {
+    "adp-cycle": "No new import cycle (Acyclic Dependencies Principle).",
+    "baseline-ratchet": "The architecture baseline only shrinks against the merge-base.",
+    "forbidden-edge": "No new import matching a forbidden_edges rule.",
+    "layer-unmapped-module": "Every module maps to a layer (fail_on_unmapped).",
+    "layer-upward-import": "No new import from a lower onto a higher layer.",
+    "pure-core-io": "No new I/O import in a pure-core module.",
+    "sdp": "No new dependency onto a less stable module (Stable Dependencies Principle).",
+}
+SARIF_RULE_IDS = sorted(SARIF_RULES)
+
+
+class Finding(NamedTuple):
+    rule: str
+    path: str
+    line: int
+    message: str
+    baselined: bool
+
+
+def locate(scanned: Scan, rule: str, subject: Subject) -> Site:
+    """First import line of the violating edge / I/O import, else line 1 of the module's file."""
+    first = str(subject[0])
+    sites = scanned.io_sites if rule == "pure-core-io" else scanned.edge_sites
+    targets = subject[1:] if rule == "adp-cycle" else subject[1:2]
+    keys = [(first, target) for target in targets if target is not None]
+    return next((sites[key] for key in keys if key in sites), (scanned.paths[first], 1))
+
+
+def findings(scanned: Scan, items: list[Item], failures: list[str], baseline_rel: str) -> list[Finding]:
+    out = [Finding(rule, *locate(scanned, rule, subject), message if old else f"new {message}", old)
+           for rule, subject, message, old in items]
+    return out + [Finding("baseline-ratchet", baseline_rel, 1, message, False) for message in failures]
+
+
+def _sarif_result(finding: Finding) -> dict[str, Any]:
+    location = {"artifactLocation": {"uri": quote(finding.path, safe="/")}, "region": {"startLine": finding.line}}
+    result: dict[str, Any] = {"ruleId": finding.rule, "ruleIndex": SARIF_RULE_IDS.index(finding.rule),
+                              "level": "error", "message": {"text": finding.message},
+                              "locations": [{"physicalLocation": location}]}
+    if finding.baselined:
+        result["suppressions"] = [{"kind": "external", "status": "accepted",
+                                   "justification": "recorded in the architecture baseline"}]
+    return result
+
+
+def _sarif_key(result: dict[str, Any]) -> tuple[str, str, int, str]:
+    location = result["locations"][0]["physicalLocation"]
+    return (result["ruleId"], location["artifactLocation"]["uri"], location["region"]["startLine"],
+            result["message"]["text"])
+
+
+def sarif_log(found: Iterable[Finding]) -> dict[str, Any]:
+    rules = [{"id": rule, "name": rule, "shortDescription": {"text": SARIF_RULES[rule]},
+              "defaultConfiguration": {"level": "error"}} for rule in SARIF_RULE_IDS]
+    driver = {"name": "factonio-architecture-check", "rules": rules}
+    results = sorted((_sarif_result(f) for f in found), key=_sarif_key)
+    return {"$schema": "https://json.schemastore.org/sarif-2.1.0.json", "version": "2.1.0",
+            "runs": [{"tool": {"driver": driver}, "results": results}]}
+
+
+def sarif_text(log: Mapping[str, Any]) -> str:
+    return json.dumps(log, indent=2, sort_keys=True) + "\n"
 
 
 def load_baseline(path: Path) -> dict[str, Any]:
@@ -379,21 +575,146 @@ def load_sources(root: Path) -> dict[str, str]:
     return {p: (root / p).read_text(encoding="utf-8", errors="replace") for p in source_paths(root)}
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Ratcheted ADP / Pure Core / SDP architecture check.")
+# --- thin shell ---------------------------------------------------------------------------------------------------
+
+def _git(root: str, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "--no-optional-locks", *args], cwd=root, capture_output=True, text=True,
+                          timeout=120)
+
+
+def _inside(real_root: str, path: str) -> str:
+    """Root-relative POSIX path of ``path`` (parent resolved); `ValueError` when it leaves the root."""
+    parent = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    name = os.path.basename(os.path.abspath(path))
+    rel = os.path.relpath(os.path.join(parent, name), real_root)
+    if name in ("", os.curdir, os.pardir) or rel.split(os.sep)[0] == os.pardir:
+        raise ValueError(f"{path!r} is outside the root {real_root!r}")
+    return Path(rel).as_posix()
+
+
+def read_live(real_root: str, rel: str) -> Optional[dict[str, Any]]:
+    """The live baseline (``None`` when absent); never follows a symlinked final component."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(os.path.join(real_root, rel), flags)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError(f"{rel} must be a regular file")
+    with os.fdopen(fd, "rb") as handle:
+        return parse_baseline(handle.read().decode("utf-8"), rel)
+
+
+def read_base(real_root: str, ref: str, rel: str) -> Optional[dict[str, Any]]:
+    """The baseline at ``merge-base(ref, HEAD)``, ``None`` when the file does not exist there."""
+    if not ref or ref.startswith("-"):
+        raise ValueError(f"base ref must be non-empty and not start with '-': {ref!r}")
+    merge_base = _git(real_root, "merge-base", ref, "HEAD")
+    if merge_base.returncode != 0:
+        raise ValueError(f"git merge-base {ref} HEAD failed: {merge_base.stderr.strip()[-300:]}")
+    spec = f"{merge_base.stdout.strip()}:./{rel}"
+    if _git(real_root, "cat-file", "-e", spec).returncode != 0:
+        return None
+    shown = _git(real_root, "show", spec)
+    if shown.returncode != 0:
+        raise ValueError(f"git show {spec} failed: {shown.stderr.strip()[-300:]}")
+    return parse_baseline(shown.stdout, f"{rel} at {ref}")
+
+
+def _open_parent(real_root: str, path: str) -> tuple[int, str]:
+    """An ``O_NOFOLLOW`` directory fd for the existing parent of ``path`` inside the root, and the file name."""
+    _inside(real_root, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    if not os.path.samestat(os.fstat(fd), os.stat(os.path.realpath(parent))):
+        os.close(fd)
+        raise ValueError(f"{path!r}: its parent directory changed while opening it")
+    return fd, os.path.basename(os.path.abspath(path))
+
+
+def _refuse_non_regular(name: str, dir_fd: int) -> None:
+    try:
+        mode = os.lstat(name, dir_fd=dir_fd).st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"{name!r} exists and is not a regular file (symlinks are refused)")
+
+
+def write_sarif(real_root: str, path: str, text: str) -> None:
+    """Atomically replace ``path`` (inside the root, parent must exist) with ``text``, mode 0o600."""
+    dir_fd, name = _open_parent(real_root, path)
+    tmp = f".{name}.{os.getpid()}.tmp"
+    try:
+        _refuse_non_regular(name, dir_fd)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(text)
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp, dir_fd=dir_fd)
+        raise
+    finally:
+        os.close(dir_fd)
+
+
+class Inputs(NamedTuple):
+    baseline: dict[str, Any]
+    rules: Rules
+    ratchet: Optional[tuple[str, Optional[dict[str, Any]], Optional[dict[str, Any]]]]  # (rel, base, live)
+
+
+def load_inputs(args: argparse.Namespace, real_root: str, baseline_path: Path) -> Inputs:
+    ref = None if args.no_base or args.write_baseline else args.base
+    if ref is None:
+        baseline = load_baseline(baseline_path)
+        return Inputs(baseline, parse_rules(baseline), None)
+    rel = _inside(real_root, str(baseline_path))
+    live = read_live(real_root, rel)
+    base = read_base(real_root, ref, rel)
+    baseline = live if live is not None else {}
+    return Inputs(baseline, parse_rules(baseline), (rel, base, live))
+
+
+def _parse_args(argv: Optional[list[str]]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Ratcheted ADP / Pure Core / SDP / layer architecture check.")
     parser.add_argument("--root", default=".")
     parser.add_argument("--baseline", default=None, help=f"default: <root>/{DEFAULT_BASELINE}")
     parser.add_argument("--write-baseline", action="store_true")
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
+    parser.add_argument("--base", default=os.environ.get("FACTONIO_BASE_REF") or None,
+                        help="shrink-only ratchet against merge-base(REF, HEAD) (default: FACTONIO_BASE_REF)")
+    parser.add_argument("--no-base", action="store_true", help="skip the baseline ratchet")
+    parser.add_argument("--sarif", default=None, help="write a SARIF 2.1.0 log to PATH (inside --root)")
+    return parser.parse_args(argv)
+
+
+def _print(args: argparse.Namespace, found: list[str], current: Mapping[str, Any]) -> int:
+    if args.json:
+        print(json.dumps({"ok": not found, "violations": found, "current": current}, indent=2, sort_keys=True))
+    else:
+        print("\n".join(found) if found else "architecture_check: no new violations")
+    return 1 if found else 0
+
+
+def _fail(exc: BaseException) -> int:
+    print(f"architecture_check: {exc}", file=sys.stderr)
+    return 2
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = _parse_args(argv)
     root = Path(args.root).resolve()
+    real_root = os.path.realpath(root)
     baseline_path = Path(args.baseline) if args.baseline else root / DEFAULT_BASELINE
     try:
-        baseline = load_baseline(baseline_path)
-        rules = parse_rules(baseline)
-    except ValueError as exc:
-        print(f"architecture_check: {exc}", file=sys.stderr)
-        return 2
+        inputs = load_inputs(args, real_root, baseline_path)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return _fail(exc)
+    baseline, rules = inputs.baseline, inputs.rules
     auto = baseline.get("auto_discover_pure_core")
     scanned = scan_sources(load_sources(root))
     current = summarize(scanned, baseline.get("pure_core_modules") or (), bool(baseline.get("enforce_sdp")),
@@ -404,13 +725,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         recorded = {**current, **kept, **recorded_rule_violations(found_rules)}
         baseline_path.write_text(json.dumps(recorded, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         return 0
-    found = new_violations(current, baseline) + new_rule_violations(found_rules, rules)
-    current = {**current, **recorded_rule_violations(found_rules)}
-    if args.json:
-        print(json.dumps({"ok": not found, "violations": found, "current": current}, indent=2, sort_keys=True))
-    else:
-        print("\n".join(found) if found else "architecture_check: no new violations")
-    return 1 if found else 0
+    rel, base, live = inputs.ratchet or ("", None, None)
+    failures = ratchet_failures(base, live, set(scanned.graph))
+    items = classify(current, baseline) + classify_rules(found_rules, rules)
+    if args.sarif:
+        try:
+            write_sarif(real_root, args.sarif, sarif_text(sarif_log(findings(scanned, items, failures, rel))))
+        except (ValueError, OSError) as exc:
+            return _fail(exc)
+    found = [f"new {message}" for _, _, message, old in items if not old] + failures
+    return _print(args, found, {**current, **recorded_rule_violations(found_rules)})
 
 
 if __name__ == "__main__":
