@@ -1,7 +1,8 @@
 """`ActionV2` builders (pure, zero I/O), one ``<kind>_action`` per kind: already-decided facts in, an action dict out.
 
 Clients render an action and POST ``{**pins, **inputs, "confirmed": true}`` to its ``endpoint`` (relative to
-``/api/plugins/factonio``); they never re-derive eligibility. ``disabled_reason`` is non-null iff ``enabled`` is false.
+``/api/plugins/factonio``), plus an ``idempotency_key`` iff ``accepts_idempotency_key``; they never re-derive
+eligibility. ``disabled_reason`` is non-null iff ``enabled`` is false.
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ ACTION_KINDS: tuple[str, ...] = (
 WHY_MAX_LENGTH = 4000
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
 RESERVED_TARGET_REASON = "A reserved system decision cannot be corrected; record a note instead."
+# The only action endpoints whose body accepts ``idempotency_key`` (every other route rejects unknown keys).
+IDEMPOTENT_ENDPOINTS: frozenset[str] = frozenset({"/trail/decisions", "/countersign", "/v2/trail/decisions"})
 _PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 Pin = Any  # str | int | bool | list[str]; None-valued pins are dropped
@@ -54,7 +57,7 @@ def action(kind: str, label: str, consequence_label: str, endpoint: str, *, pins
     return {
         "kind": kind, "label": label, "consequence_label": consequence_label, "enabled": disabled_reason is None,
         "disabled_reason": disabled_reason, "endpoint": endpoint, "method": method, "pins": clean_pins,
-        "inputs": fields, "confirmation": confirmation,
+        "inputs": fields, "confirmation": confirmation, "accepts_idempotency_key": endpoint in IDEMPOTENT_ENDPOINTS,
     }
 
 

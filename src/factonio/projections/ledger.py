@@ -234,7 +234,7 @@ def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], register
         "result_tone": result_tone, "actor": actor,
         "actor_kind": "human" if actor.strip().lower() in taxonomy.HUMAN_ACTORS else "system",
         "workstream": _opt(row.get("workstream")), "repo": repo, "repo_registered": repo in set(registered),
-        "card_id": _opt(row.get("card_id")), "why": str(row.get("why") or ""),
+        "card_id": _opt(row.get("card_id")), "phase": _opt(row.get("phase")), "why": str(row.get("why") or ""),
         "evidence": scrub_host_paths(evidence), "supersedes_id": _opt(row.get("supersedes_id")),
         "superseded_by": successors, "is_superseded": bool(successors), "flagged": bool(kinds), "flag_kinds": kinds,
     }

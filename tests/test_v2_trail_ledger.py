@@ -203,6 +203,9 @@ class TestClassification(unittest.TestCase):
         self.assertEqual((item["result_label"], item["result_tone"], item["actor_kind"]), ("Merged", "ok", "human"))
         self.assertEqual((item["repo"], item["repo_registered"], item["evidence"]), ("acme", True, {"n": 1}))
         self.assertEqual((item["card_id"], item["supersedes_id"], item["ts_ms"]), (None, None, 1796083200000))
+        self.assertIsNone(item["phase"])
+        for stored, served in (("merge", "merge"), ("implement", "implement"), ("  ", None), (None, None)):
+            self.assertEqual(self._item("note", phase=stored)["phase"], served, stored)
         cases = {"mine": True, "human": False, "merges": True, "flagged": False, "all": True}
         for preset, expected in cases.items():
             self.assertEqual(ledger.matches(item, ledger.LedgerQuery(preset=preset)), expected, preset)
@@ -513,6 +516,23 @@ class TestDecisionsApi(unittest.TestCase):
             _assert_v2_error(self, _post(client, {"kind": "override"}), 403, "forbidden")
             self.assertEqual(_post(client, NOTE).status_code, 201)
             self.assertEqual(_count(), 1)
+
+    def test_items_carry_the_stored_phase_and_taxonomy_lists_exactly_the_accepted_phases(self):
+        with isolated_hermes_home():
+            client = _client()
+            phases = client.get(f"{API}/v2/meta/taxonomy").json()["phases"]
+            self.assertEqual([p["label"] for p in phases], [p["code"].title() for p in phases])
+            for phase in [p["code"] for p in phases]:
+                with self.subTest(phase=phase):
+                    res = _post(client, {**NOTE, "phase": phase})
+                    self.assertEqual((res.status_code, res.json()["decision"]["phase"]), (201, phase), res.text)
+            for bad in ("implement", "Build", " build", "unknown", ""):
+                with self.subTest(bad=bad):
+                    _assert_v2_error(self, _post(client, {**NOTE, "phase": bad}), 422, "invalid_request")
+            _insert([_row("d_legacy", _ts(1), phase="implement"), _row("d_blank", _ts(2), phase="")])
+            listed = {i["id"]: i["phase"] for i in _get(client, "?preset=all&limit=200").json()["items"]}
+        self.assertEqual(len(listed), len(phases) + 2)
+        self.assertEqual((listed["d_legacy"], listed["d_blank"]), ("implement", None))
 
     def test_idempotency_matches_v1(self):
         with isolated_hermes_home():

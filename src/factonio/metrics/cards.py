@@ -420,6 +420,16 @@ def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, 
     return list(out.values())
 
 
+def open_gate_targets(entry: Mapping[str, Any], targets: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The `repos.kick_gate_refresh_if_due` targets of one `thread_cards` workstream ``entry``: none once it is
+    ``closed``, else each of ``targets`` (`change_gate_targets`) flagged ``merged`` when its Change landed."""
+    if entry.get("closed") is True:
+        return []
+    merged = {(str(m.get("repo") or "").lower(), m.get("number")) for m in entry.get("merged_prs") or ()
+              if isinstance(m, Mapping)}
+    return [{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged} for t in targets]
+
+
 def _registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
     """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``(None, None)`` when the
     registry is unreadable (an absent ``repos.json`` reads as ``{}``)."""

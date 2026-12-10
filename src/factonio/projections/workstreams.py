@@ -185,6 +185,7 @@ class WorkstreamFacts:
     host_roots: tuple[str, ...] = ()  # absolute host prefixes no served text may contain
     block_reasons: Mapping[str, Any] = field(default_factory=dict)  # card id -> latest `blocked` event reason
     audit: Sequence[Mapping[str, Any]] = ()  # this workstream's open `trail --audit` rows (`ledger.flagged_on`)
+    gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
 
 
 def _stage(stage: str, label: str, status: str, started: Optional[int] = None,
@@ -593,7 +594,8 @@ def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any
                     ) -> dict[str, list[dict[str, Any]]]:
     """What the inbox reads beyond the detail, oldest first: the needs-input cards outside landed units (``reply``,
     with their `block_reason`), the designs awaiting the owner (``designs``) and the open audit rows (``audit``),
-    exactly what `project_view` counts."""
+    exactly what `project_view` counts; plus the Merge Gate refresh targets ``POST /v2/refresh`` kicks
+    (``gate_targets``)."""
     roots = facts.host_roots
     settled = {id(c) for u in unit_rows if u["merged"] for c in u["cards"]}
     owner = {id(c): u["key"] for u in unit_rows for c in u["cards"]}
@@ -605,7 +607,7 @@ def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any
     return {"reply": [{**view(c), "reason": block_reason(c, facts.block_reasons, roots)}
                       for c in ordered if awaits_reply(c) and id(c) not in settled],
             "designs": [view(c) for c in ordered if design_awaiting(c, facts.cards, trail_rows)],
-            "audit": [dict(row) for row in facts.audit]}
+            "audit": [dict(row) for row in facts.audit], "gate_targets": [dict(t) for t in facts.gate_targets]}
 
 
 def card_fact(card: Card, roots: Sequence[str], unit_key: Optional[str] = None) -> dict[str, Any]:
@@ -912,7 +914,7 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
     return WorkstreamFacts(ws, cards, meta, arenas, whys.get(ws), timers, policy, method, slug,
                            _changes(cards, registry), version,
                            {repo.lower(): _policy(registry, repo) for repo in _card_repos(cards)}, roots, reasons,
-                           audit)
+                           audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)))
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
