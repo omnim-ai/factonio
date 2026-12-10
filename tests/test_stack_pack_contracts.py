@@ -29,6 +29,7 @@ from factonio.foundation.registries import REPORT_PARSER_REGISTRY, STACK_PACK_RE
 from factonio.foundation.vocabulary import RESERVED_HOOK_KINDS  # noqa: E402
 from factonio.harness.flags import FEATURE_FLAG_SDKS, FeatureFlagSdk  # noqa: E402
 from factonio.harness.formal_starter import FORMAL_STARTER_STACKS  # noqa: E402
+from factonio.harness.o11y_starter import O11Y_STARTER_STACKS  # noqa: E402
 
 BUILTIN_IDS = ("python", "js_ts", "go", "rust", "jvm", "dotnet", "ruby", "php", "elixir", "cpp", "generic")
 TOP4 = ("python", "js_ts", "go", "rust")
@@ -640,13 +641,30 @@ def tracing_sdk_names(specs: tuple[hp.CapabilitySpec, ...] = hp.CAPABILITY_SPECS
     return out
 
 
+def _o11y_cell_errors(col: str, cell: str, parser_ids: tuple[str, ...], tracing: dict[str, set[str]],
+                      o11y_stacks: tuple[str, ...]) -> list[str]:
+    """A cell names its `tracing_sdks`, plus `otel_traces` and `--stack <col>` exactly when ``col`` has a starter."""
+    ticks = _ticks(cell)
+    sdks = {t for t in ticks if t not in parser_ids and not t.startswith("--stack ")}
+    errors = [f"o11y tracing {col}: README SDKs {sorted(sdks)} != tracing_sdks {sorted(tracing.get(col, set()))}"
+              ] if sdks != tracing.get(col, set()) else []
+    starter = {col} & set(o11y_stacks)
+    if (stacks := set(re.findall(r"--stack ([a-z0-9_]+)", cell))) != starter:
+        errors.append(f"o11y starter {col}: --stack {sorted(stacks)} != {sorted(starter)}")
+    if ("otel_traces" in ticks) != bool(starter):
+        errors.append(f"o11y starter {col}: `otel_traces` must be named exactly in starter stack columns")
+    return errors
+
+
 def _o11y_row_errors(first: str, cells: dict[str, str], parser_ids: tuple[str, ...],
-                     tracing: dict[str, set[str]]) -> list[str]:
+                     tracing: dict[str, set[str]], o11y_stacks: tuple[str, ...]) -> list[str]:
     errors = [] if first == O11Y_LABEL else [f"O11y Tracing label {first!r} != {O11Y_LABEL!r}"]
-    errors += [f"o11y tracing {col}: README SDKs {sorted(got)} != tracing_sdks {sorted(tracing.get(col, set()))}"
-               for col, cell in cells.items() if (got := set(_ticks(cell)) - set(parser_ids)) != tracing.get(col, set())]
+    for col, cell in cells.items():
+        errors += _o11y_cell_errors(col, cell, parser_ids, tracing, o11y_stacks)
     if missing := sorted(set(tracing) - set(cells)):
         errors.append(f"tracing_sdks stacks without a column: {missing}")
+    if missing := sorted(set(o11y_stacks) - set(cells)):
+        errors.append(f"o11y starter stacks without a column: {missing}")
     return errors
 
 
@@ -661,11 +679,12 @@ def _flag_signal_row_errors(first: str, cells: dict[str, str], flag_sdks: dict[s
 
 def _labelled_row_errors(label: str, first: str, cells: dict[str, str], formal_stacks: tuple[str, ...],
                          reserved_kinds: frozenset[str], parser_ids: tuple[str, ...],
-                         tracing: dict[str, set[str]], flag_sdks: dict[str, set[str]]) -> list[str]:
+                         tracing: dict[str, set[str]], flag_sdks: dict[str, set[str]],
+                         o11y_stacks: tuple[str, ...]) -> list[str]:
     if label == PHASE_2_SEAMS and set(_ticks(first)) != set(reserved_kinds):
         return [f"Phase 2 seams {sorted(_ticks(first))} != {sorted(reserved_kinds)}"]
     if label == "O11y Tracing":
-        return _o11y_row_errors(first, cells, parser_ids, tracing)
+        return _o11y_row_errors(first, cells, parser_ids, tracing, o11y_stacks)
     if label == "Feature Flag Signals":
         return _flag_signal_row_errors(first, cells, flag_sdks)
     if label != "Formal Trace Starters":
@@ -679,7 +698,8 @@ def _labelled_row_errors(label: str, first: str, cells: dict[str, str], formal_s
 
 def stack_matrix_errors(readme: str, packs: dict[str, StackPack], parser_ids: tuple[str, ...],
                         formal_stacks: tuple[str, ...], reserved_kinds: frozenset[str],
-                        flag_sdks: dict[str, set[str]], tracing: Optional[dict[str, set[str]]] = None) -> list[str]:
+                        flag_sdks: dict[str, set[str]], tracing: Optional[dict[str, set[str]]] = None,
+                        o11y_stacks: tuple[str, ...] = O11Y_STARTER_STACKS) -> list[str]:
     """Every parity violation between the README matrix and the given registries (``[]`` = in parity)."""
     parsed = parse_stack_matrix(readme)
     if parsed is None:
@@ -706,7 +726,7 @@ def stack_matrix_errors(readme: str, packs: dict[str, StackPack], parser_ids: tu
         elif label is not None and not row_kinds:
             seen_labels.append(label)
             errors += _labelled_row_errors(label, first, cells, formal_stacks, reserved_kinds, parser_ids,
-                                           tracing_sdk_names() if tracing is None else tracing, flag_sdks)
+                                           tracing_sdk_names() if tracing is None else tracing, flag_sdks, o11y_stacks)
         else:
             errors.append(f"unclassified row {first!r}")
     if sorted(seen_kinds) != sorted(kinds):
@@ -727,12 +747,13 @@ class TestReadmeStackSupportMatrix(unittest.TestCase):
     def errors(readme: str, packs: Optional[dict[str, StackPack]] = None,
                formal: tuple[str, ...] = FORMAL_STARTER_STACKS, reserved: frozenset[str] = RESERVED_HOOK_KINDS,
                tracing: Optional[dict[str, set[str]]] = None,
-               sdks: tuple[FeatureFlagSdk, ...] = FEATURE_FLAG_SDKS) -> list[str]:
+               sdks: tuple[FeatureFlagSdk, ...] = FEATURE_FLAG_SDKS,
+               o11y: tuple[str, ...] = O11Y_STARTER_STACKS) -> list[str]:
         flag_sdks: dict[str, set[str]] = {}
         for sdk in sdks:
             flag_sdks.setdefault(sdk.stack, set()).add(sdk.name)
         return stack_matrix_errors(readme, dict(STACK_PACK_REGISTRY.items()) if packs is None else packs,
-                                   REPORT_PARSER_REGISTRY.ids(), formal, reserved, flag_sdks, tracing)
+                                   REPORT_PARSER_REGISTRY.ids(), formal, reserved, flag_sdks, tracing, o11y)
 
     def mutated(self, old: str, new: str) -> list[str]:
         self.assertEqual(self.readme.count(old), 1, old)
@@ -767,10 +788,15 @@ class TestReadmeStackSupportMatrix(unittest.TestCase):
             ("Go (`go`)", "Go (`golang`)"): "columns ['python', 'js_ts', 'golang', 'rust']",
             ("`php`, `ruby`", "`php`, Ruby"): "Adopt-First fallback line",
             ("`cpp`, `dotnet`", "`cpp`, `rust`, `dotnet`"): "Adopt-First fallback line",
-            ("`--stack go`", "`go`"): "formal starter go: --stack []",
-            ("| `opentelemetry-go` |", "| `opentelemetry-golang` |"): "o11y tracing go: README SDKs",
-            ("| `opentelemetry-rust` |", "| Reserved |"): "o11y tracing rust: README SDKs []",
-            ("| `opentelemetry-js` |", "| `opentelemetry-js`, `opentelemetry-python` |"): "o11y tracing js_ts",
+            ("| `--stack go` |", "| `go` |"): "formal starter go: --stack []",
+            ("`opentelemetry-go`,", "`opentelemetry-golang`,"): "o11y tracing go: README SDKs",
+            ("| `opentelemetry-rust`, `otel_traces`, `--stack rust` |", "| Reserved |"):
+                "o11y tracing rust: README SDKs []",
+            ("`opentelemetry-js`,", "`opentelemetry-js`, `opentelemetry-python`,"): "o11y tracing js_ts",
+            ("`otel_traces`, `--stack go`", "`--stack go`"): "o11y starter go: `otel_traces`",
+            ("`otel_traces`, `--stack rust`", "`otel_traces`"): "o11y starter rust: --stack [] != ['rust']",
+            ("`--stack js_ts` | `opentelemetry-go`", "`--stack go` | `opentelemetry-go`"):
+                "o11y starter js_ts: --stack ['go'] != ['js_ts']",
             ("O11y Tracing — `o11y_check`", "O11y Tracing — `o11y`"): "O11y Tracing label",
             ("O11y Tracing — `o11y_check`", "Tracing — `o11y_check`"): "unclassified row 'Tracing",
             ("`unleash`, `flagsmith` |", "`unleash` |"): "feature flag SDKs rust: README ['launchdarkly', 'openfeature', "
@@ -839,6 +865,14 @@ class TestReadmeStackSupportMatrix(unittest.TestCase):
         for name, (sdks, expected) in sdk_cases.items():
             with self.subTest(name):
                 self.assert_fails(self.errors(self.readme, sdks=sdks), expected)
+
+    def test_o11y_starter_stack_mutations_fail_parity(self) -> None:
+        self.assertEqual(O11Y_STARTER_STACKS, ("python", "js_ts", "go", "rust"))
+        for o11y, expected in (((*O11Y_STARTER_STACKS, "jvm"), "o11y starter stacks without a column: ['jvm']"),
+                               (("python", "js_ts", "rust"), "o11y starter go: --stack ['go'] != []"),
+                               (("python", "js_ts", "rust"), "o11y starter go: `otel_traces`")):
+            with self.subTest(expected):
+                self.assert_fails(self.errors(self.readme, o11y=o11y), expected)
 
     def test_vocabulary_and_capability_mutations_fail_parity(self) -> None:
         live = tracing_sdk_names()

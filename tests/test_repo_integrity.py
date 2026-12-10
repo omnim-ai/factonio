@@ -396,7 +396,7 @@ class TestCheckTemplates(_TmpRepo):
         integrity.check_templates(errors)
         return errors
 
-    def test_every_formal_starter_template_is_required_and_py_json_must_parse(self) -> None:
+    def test_every_starter_template_is_required_and_py_json_must_parse(self) -> None:
         for name in integrity.EXPECTED_TEMPLATES:
             self.write(f"{integrity.TEMPLATES_DIR}/{name}", "x = 1\n" if name.endswith(".py") else "{}\n")
         self.assertEqual(self.run_check(), [])
@@ -405,8 +405,13 @@ class TestCheckTemplates(_TmpRepo):
         self.write(f"{formal}_trace_emitter.py", "def (:\n")
         (self.root / f"{formal}_trace_emitter.rs").unlink()
         (self.root / f"{formal}.qnt").unlink()
+        o11y = f"{integrity.TEMPLATES_DIR}/o11y/otlp_capture"
+        self.write(f"{o11y}.py", "def (:\n")
+        (self.root / f"{o11y}.go").unlink()
         errors = self.run_check()
-        self.assertEqual(len(errors), 4, errors)
+        self.assertEqual(len(errors), 6, errors)
+        self.assertIn(f"Missing template: {o11y}.go", errors)
+        self.assertTrue(any(e.startswith(f"{o11y}.py does not parse:") for e in errors), errors)
         self.assertIn(f"Missing template: {formal}.qnt", errors)
         self.assertIn(f"Missing template: {formal}_trace_emitter.rs", errors)
         self.assertTrue(any(e.startswith(f"{formal}_trace.json does not parse:") for e in errors), errors)

@@ -12,7 +12,7 @@ from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Optional
 
 from ..foundation.ports import StackToolkitEntry
-from ..foundation.vocabulary import RESERVED_HOOK_KINDS
+from ..foundation.vocabulary import O11Y_STARTER_STACKS, RESERVED_HOOK_KINDS
 from .formal_starter import FORMAL_STARTER_STACKS
 from .schema import gap_waiver_label
 
@@ -202,21 +202,28 @@ def toolkit_entries(stacks: Sequence[str], toolkits: Mapping[str, Sequence[Stack
     return out
 
 
+def _can_scaffold(category: str, mine: Sequence[Mapping[str, Any]], declared: set[tuple[str, str]],
+                  stateful_core: Mapping[str, Any], stacks: Collection[str]) -> bool:
+    """A starter exists: a formal starter for a stateful-core gap's stack, an o11y starter for a detected stack, or
+    an undeclared toolkit starter hook."""
+    if category == "formal_spec":
+        return any(g.get("stack") in FORMAL_STARTER_STACKS for g in stateful_core.get("gaps") or ())
+    if category == "o11y_check":
+        return bool(set(stacks) & set(O11Y_STARTER_STACKS))
+    kind = "custom" if category == "tests" else category
+    return any((h, kind) not in declared for e in mine for h in e["starter_hooks"])
+
+
 def category_actions(category: str, status: str, *, optional: Sequence[str], configured_tool: bool,
                      toolkit: Sequence[Mapping[str, Any]], declared: set[tuple[str, str]],
-                     stateful_core: Mapping[str, Any]) -> list[str]:
+                     stateful_core: Mapping[str, Any], stacks: Collection[str] = ()) -> list[str]:
     """The `GAP_ACTIONS` (in that order) of a ``gap`` / ``optional_only`` category, else ``[]``."""
     if status not in _ACTIONABLE:
         return []
     mine = [e for e in toolkit if e["category"] == category]
-    kind = "custom" if category == "tests" else category
-    if category == "formal_spec":
-        scaffold = any(g.get("stack") in FORMAL_STARTER_STACKS for g in stateful_core.get("gaps") or ())
-    else:
-        scaffold = any((h, kind) not in declared for e in mine for h in e["starter_hooks"])
     wanted = {
         "adopt": bool(optional) or configured_tool or any(e["adopted"] for e in mine),
-        "scaffold": scaffold,
+        "scaffold": _can_scaffold(category, mine, declared, stateful_core, stacks),
         "migrate": any(e["action"] == "migrate" for e in mine),
         "waive": category != "tests",
     }
@@ -263,7 +270,8 @@ def gap_report(
             "waivers": [_waiver_entry(w) for w in waivers if w.get("gap") == category],
             "actions": category_actions(category, statuses[category], optional=optional,
                                         configured_tool=any(cap in caps for cap, _, _ in configured),
-                                        toolkit=toolkit, declared=declared, stateful_core=stateful_core),
+                                        toolkit=toolkit, declared=declared, stateful_core=stateful_core,
+                                        stacks=stacks),
         })
     return {
         "schema_version": GAP_REPORT_SCHEMA_VERSION,

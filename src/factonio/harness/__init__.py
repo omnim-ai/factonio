@@ -120,6 +120,7 @@ from .prove import (
     prove_probe_sensitivity as prove_probe_sensitivity,
     prove_red_before_green as prove_red_before_green,
     scaffold_formal_starter as scaffold_formal_starter,
+    scaffold_o11y_starter as scaffold_o11y_starter,
     verify_formal_trace as verify_formal_trace,
 )
 from .audit import (
@@ -153,6 +154,9 @@ from .formal_starter import (
     EMITTER_EXT as EMITTER_EXT,
     FORMAL_STARTER_STACKS as FORMAL_STARTER_STACKS,
     render_formal_starter as render_formal_starter,
+)
+from .o11y_starter import (
+    O11Y_STARTER_STACKS as O11Y_STARTER_STACKS,
 )
 from .dep_snapshot import (
     setup_with_dep_cache as setup_with_dep_cache,
@@ -278,6 +282,7 @@ __all__ = [
     "prove_probe_sensitivity",
     "prove_red_before_green",
     "render_formal_starter",
+    "O11Y_STARTER_STACKS",
     "render_verify_md",
     "report_loosening",
     "resolve_cache_env",
@@ -289,6 +294,7 @@ __all__ = [
     "run_harness_hooks",
     "run_setup_steps",
     "scaffold_formal_starter",
+    "scaffold_o11y_starter",
     "setup_with_dep_cache",
     "show_harness",
     "split_sections",

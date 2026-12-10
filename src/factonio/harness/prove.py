@@ -1,5 +1,5 @@
 """`harness init --prove`, red-before-green, probe sensitivity and formal trace replay proofs, plus the
-non-clobbering `harness formal-starter` kit writer."""
+non-clobbering `harness formal-starter` / `harness o11y-starter` writers."""
 
 from __future__ import annotations
 
@@ -39,6 +39,14 @@ from .formal_starter import (
     formal_starter_template_names,
     render_formal_starter,
     validate_starter_name,
+)
+from .o11y_starter import (
+    STARTER_DIR as O11Y_STARTER_DIR,
+    o11y_starter_next_steps,
+    o11y_starter_run_command,
+    o11y_starter_template_name,
+    render_o11y_starter,
+    suggested_o11y_hook,
 )
 from .storage import storage_commands, storage_repo_facts
 from .loosening import committed_text
@@ -1102,9 +1110,10 @@ def verify_formal_trace(
 FORMAL_STARTER_TEMPLATES = Path(__file__).resolve().parent / "templates" / "formal"
 
 
-def _starter_blockers(root: Path, files: list[dict[str, str]]) -> tuple[list[str], str]:
-    """Repo-relative paths that block writing the kit, and why (empty when it can be written)."""
-    for rel in (".factonio", STARTER_DIR):
+def _starter_blockers(root: Path, files: list[dict[str, str]],
+                      starter_dir: str = STARTER_DIR) -> tuple[list[str], str]:
+    """Repo-relative paths that block writing the kit into ``starter_dir``, and why (empty when it can be written)."""
+    for rel in (".factonio", starter_dir):
         path = root / rel
         if os.path.islink(path) or (os.path.lexists(path) and not path.is_dir()):
             return [rel], f"{rel} is a symlink or not a directory"
@@ -1134,7 +1143,7 @@ def _write_new(dir_fd: int, name: str, content: str, created_files: list[str]) -
 
 
 def _rollback_starter(dir_fds: list[int], created_dirs: list[tuple[int, str]], created_files: list[str]) -> None:
-    for name in reversed(created_files):  # non-empty only once the formal dir fd (dir_fds[-1]) is open
+    for name in reversed(created_files):  # non-empty only once the starter dir fd (dir_fds[-1]) is open
         with contextlib.suppress(FileNotFoundError):
             os.unlink(name, dir_fd=dir_fds[-1])
     for parent_fd, name in reversed(created_dirs):
@@ -1142,16 +1151,16 @@ def _rollback_starter(dir_fds: list[int], created_dirs: list[tuple[int, str]], c
             os.rmdir(name, dir_fd=parent_fd)
 
 
-def _write_starter_kit(root: Path, files: list[dict[str, str]]) -> None:
-    """Create missing dirs and every file exclusively, all relative to directory fds opened without following
-    symlinks (a ``.factonio`` / ``.factonio/formal`` swapped for a symlink raises ``OSError``); on any failure remove
-    what this call created."""
+def _write_starter_kit(root: Path, files: list[dict[str, str]], starter_dir: str = STARTER_DIR) -> None:
+    """Create missing dirs and every file exclusively in ``starter_dir``, all relative to directory fds opened
+    without following symlinks (a ``.factonio`` / ``starter_dir`` swapped for a symlink raises ``OSError``); on any
+    failure remove what this call created."""
     dir_fds: list[int] = []
     created_dirs: list[tuple[int, str]] = []
     created_files: list[str] = []
     try:
         dir_fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
-        for name in STARTER_DIR.split("/"):
+        for name in starter_dir.split("/"):
             dir_fds.append(_open_child_dir(dir_fds[-1], name, created_dirs))
         for f in files:
             _write_new(dir_fds[-1], f["path"].rpartition("/")[2], f["content"], created_files)
@@ -1193,6 +1202,39 @@ def scaffold_formal_starter(repo_spec: str, *, stack: str, name: str = DEFAULT_S
         res["files"] = files
         return res
     _write_starter_kit(root, files)
+    res["written"] = True
+    return res
+
+
+O11Y_STARTER_TEMPLATES = Path(__file__).resolve().parent / "templates" / "o11y"
+
+
+def scaffold_o11y_starter(repo_spec: str, *, stack: str, dry_run: bool = False) -> dict[str, Any]:
+    """Write (or with ``dry_run`` only render) the ``stack`` OTLP/JSON capture under ``.factonio/o11y/``.
+
+    ``ValueError`` on an unknown stack or repo. Never overwrites: an existing target (a dangling symlink included)
+    or a symlinked / non-directory ``.factonio`` / ``.factonio/o11y`` is ``ok: False, refused: True`` with the
+    blocking repo-relative paths in ``existing`` and nothing written. An ``OSError`` while writing removes what was
+    created and propagates. Never edits ``harness.json``; ``suggested_hook`` is for the owner to declare.
+    """
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    name = o11y_starter_template_name(stack)
+    files = render_o11y_starter(stack, {name: (O11Y_STARTER_TEMPLATES / name).read_text(encoding="utf-8")})
+    res: dict[str, Any] = {"ok": True, "written": False, "dry_run": bool(dry_run), "repo": target["repo"],
+                           "repo_path": str(root), "stack": stack,
+                           "files": [{"path": f["path"], "role": f["role"]} for f in files],
+                           "run_demo": o11y_starter_run_command(stack),
+                           "next_steps": o11y_starter_next_steps(str(root), stack),
+                           "suggested_hook": suggested_o11y_hook(stack)}
+    existing, why = _starter_blockers(root, files, O11Y_STARTER_DIR)
+    if existing:
+        res.update({"ok": False, "refused": True, "existing": existing, "error": f"{why}: {', '.join(existing)}"})
+        return res
+    if dry_run:
+        res["files"] = files
+        return res
+    _write_starter_kit(root, files, O11Y_STARTER_DIR)
     res["written"] = True
     return res
 

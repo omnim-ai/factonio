@@ -793,6 +793,75 @@ class TestHarnessFormalStarterCli(unittest.TestCase):
             self.assertEqual(list(formal.iterdir()), [])
 
 
+class TestHarnessO11yStarterCli(unittest.TestCase):
+    """`harness o11y-starter`: WROTE / WOULD WRITE / REFUSED output, JSON fields, exit codes and zero-write refusals."""
+
+    def test_writes_once_then_refuses_and_refuses_bad_arguments_without_writing(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            self.assertIn("o11y-starter", run("harness", "--help")[1])
+            for argv, why in (((), "requires --stack python|js_ts|go|rust; got None"),
+                              (("--stack", "java"), "got 'java'"), (("--stack", "go", "--force"), "--force"),
+                              (("--stack", "go", "--name", "job"), "--name is not supported")):
+                code, out, err = run("harness", "o11y-starter", str(repo), *argv)
+                self.assertEqual((code, err), (1, ""), argv)
+                self.assertTrue(out.startswith(f"REFUSED: {repo} o11y starter: harness o11y-starter "), out)
+                self.assertTrue(out.endswith(" (nothing written)\n") and why in out, out)
+                code, out, _ = run("harness", "o11y-starter", str(repo), *argv, "--json")
+                payload = json.loads(out)
+                self.assertEqual((code, payload["ok"], payload["refused"], payload["written"]), (1, False, True, False))
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "o11y-starter", str(repo), "--stack", "go", "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("WOULD WRITE: svc go o11y starter (1 file)\n"
+                                           "  capture: .factonio/o11y/otlp_capture.go\n"
+                                           "  run demo: go run .factonio/o11y/otlp_capture.go\n"), out)
+            self.assertIn('  suggested hook: {"name": "o11y-traces", "kind": "o11y_check", ', out)
+            self.assertIn("\n--- .factonio/o11y/otlp_capture.go ---\n// Factonio o11y starter", out)
+            code, out, _ = run("harness", "o11y-starter", str(repo), "--stack", "go", "--dry-run", "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["action"], payload["written"], payload["dry_run"]),
+                             (0, "o11y-starter", False, True))
+            self.assertTrue(payload["files"][0]["content"].startswith("// Factonio o11y starter"))
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "o11y-starter", str(repo), "--stack", "python", "--json")
+            payload = json.loads(out)
+            self.assertEqual(sorted(payload), sorted(["action", "ok", "written", "dry_run", "repo", "repo_path", "stack",
+                                                      "files", "run_demo", "next_steps", "suggested_hook"]))
+            self.assertEqual((code, payload["ok"], payload["written"], payload["files"], payload["run_demo"]),
+                             (0, True, True, [{"path": ".factonio/o11y/otlp_capture.py", "role": "capture"}],
+                              "python3 .factonio/o11y/otlp_capture.py"))
+            self.assertEqual(payload["suggested_hook"]["report"], {
+                "parser": "otel_traces", "path": "build/factonio/o11y/spans.json", "required_attributes": ["service.name"]})
+            self.assertEqual(_git_status(repo), ["?? .factonio/o11y/otlp_capture.py"])
+            before = (repo / ".factonio/o11y/otlp_capture.py").read_bytes()
+            code, out, _ = run("harness", "o11y-starter", str(repo), "--stack", "python")
+            self.assertEqual((code, out), (1, "REFUSED: svc o11y starter: would overwrite existing path(s): "
+                                              ".factonio/o11y/otlp_capture.py (nothing written)\n"))
+            self.assertEqual((repo / ".factonio/o11y/otlp_capture.py").read_bytes(), before)
+            code, out, _ = run("harness", "o11y-starter", str(repo), "--stack", "rust")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("WROTE: svc rust o11y starter (1 file)\n"), out)
+            self.assertIn('run demo: rustc --edition 2021 -o "${TMPDIR:-/tmp}/otlp_capture"', out)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unwritable_o11y_dir_is_a_json_error_with_nothing_written(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            starter = repo / ".factonio" / "o11y"
+            starter.mkdir(parents=True)
+            starter.chmod(0o500)
+            try:
+                code, out, _ = run("harness", "o11y-starter", str(repo), "--stack", "go", "--json")
+            finally:
+                starter.chmod(0o700)
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertIn("could not write the capture (nothing kept)", json.loads(out)["error"])
+            self.assertEqual(list(starter.iterdir()), [])
+
+
 def _git_status(repo: Path) -> list[str]:
     proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(repo),
                           capture_output=True, text=True, check=True)

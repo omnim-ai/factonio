@@ -58,6 +58,9 @@ HOOK_KINDS: tuple[str, ...] = (
 V4_ONLY_HOOK_KINDS: frozenset[str] = frozenset({"o11y_check", "flag_audit"})
 # The not-yet-delivered `V4_ONLY_HOOK_KINDS`: banned as Stack Pack toolkit kinds and `planned` in the gap report.
 RESERVED_HOOK_KINDS: frozenset[str] = frozenset()
+# Stacks `harness o11y-starter` ships a stdlib-only OTLP/JSON span capture for; `gap_report` offers `scaffold` for
+# `o11y_check` on them.
+O11Y_STARTER_STACKS: tuple[str, ...] = ("python", "js_ts", "go", "rust")
 # Verification gaps a schema-v4 `gap_waivers` entry may waive: every hook kind except `custom`.
 GAP_IDS: tuple[str, ...] = tuple(k for k in HOOK_KINDS if k != "custom")
 # Harness schema versions carrying every schema-v3 feature (setup_steps, runtime, cache_env, dep_cache, report hooks).
