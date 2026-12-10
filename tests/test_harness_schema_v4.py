@@ -700,6 +700,18 @@ class TestAuditGapReport(unittest.TestCase):
             _save(v3, {**_load(v3), "schema_version": 3})
             self.assertEqual(audit_harness(str(v3), record_trail=False)["gap_report"]["manifest_schema_version"], 3)
 
+    def test_a_configured_stack_agnostic_tool_is_a_migration_opportunity(self):
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            (repo / ".jscpd.json").write_text("{}", encoding="utf-8")
+            report = audit_harness(str(repo), record_trail=False)["gap_report"]
+            health = next(e for e in report["toolkit"] if (e["stack"], e["category"]) == ("python", "code_health"))
+            self.assertEqual((health["status"], health["non_canonical"], health["action"]),
+                             ("non_canonical", ["jscpd"], "migrate"))
+            self.assertIn("migrate", next(c for c in report["categories"] if c["category"] == "code_health")["actions"])
+
 
 if __name__ == "__main__":
     unittest.main()

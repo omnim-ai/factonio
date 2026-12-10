@@ -193,13 +193,24 @@ class TestToolkit(unittest.TestCase):
                          ("starter", ["ruff"], ["pyright"], None))
         health = _tk(report, "python", "code_health")
         self.assertEqual((health["status"], health["adopted"], health["non_canonical"], health["action"]),
-                         ("canonical", ["ruff"], [], "adopt"))
+                         ("canonical", ["ruff"], ["jscpd"], "adopt"))
         mutation = _tk(report, "python", "mutation")
         self.assertEqual((mutation["status"], mutation["non_canonical"], mutation["action"]),
                          ("non_canonical", ["python-mutation-check"], "migrate"))
         prop = _tk(report, "python", "property_test")
         self.assertEqual((prop["status"], prop["adopted"], prop["action"]), ("missing", [], "scaffold"))
         self.assertEqual(_cat(report, "mutation")["actions"], ["adopt", "scaffold", "migrate", "waive"])
+
+    def test_stack_agnostic_configured_tools_count_for_every_stack(self) -> None:
+        caps = {"code_health_tools": [_cap("jscpd", "any")], "linters": [_cap("oxlint", "js_ts")]}
+        report = _report(stacks=["js_ts", "python"], toolkits={"python": PY_TOOLKIT, "js_ts": JS_TOOLKIT},
+                         capabilities=caps)
+        health = _tk(report, "python", "code_health")
+        self.assertEqual((health["status"], health["adopted"], health["non_canonical"], health["action"]),
+                         ("non_canonical", [], ["jscpd"], "migrate"))
+        self.assertEqual(_tk(report, "python", "static_check")["non_canonical"], [])
+        self.assertEqual(_tk(report, "js_ts", "static_check")["adopted"], ["oxlint"])
+        self.assertEqual(_cat(report, "code_health")["actions"], ["adopt", "scaffold", "migrate", "waive"])
 
     def test_canonical_tool_in_a_gated_category_is_no_opportunity(self) -> None:
         caps = {"linters": [_cap("ruff", "python")]}

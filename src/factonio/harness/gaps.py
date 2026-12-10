@@ -151,7 +151,7 @@ def _toolkit_entry(stack: str, category: str, tools: Sequence[StackToolkitEntry]
     canonical = sorted({t.tool for t in tools})
     starters = sorted({t.hook for t in tools if t.hook is not None})
     kind = tools[0].kind
-    stack_tools = [(cap, name) for cap, name, tool_stack in configured if tool_stack == stack]
+    stack_tools = [(cap, name) for cap, name, tool_stack in configured if tool_stack in (stack, "any")]
     adopted = sorted({name for _, name in stack_tools if name in canonical})
     non_canonical = sorted({name for cap, name in stack_tools
                             if cap in CATEGORY_CAPABILITIES.get(category, ()) and name not in canonical})
