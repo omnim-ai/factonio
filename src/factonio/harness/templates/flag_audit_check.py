@@ -74,6 +74,8 @@ TEST_DIRS = frozenset({"tests", "test", "__tests__", "spec"})
 _TEST_NAME_RE = re.compile(r"(test_.*\.py|.*_test\.(py|go)|.*\.(test|spec)\.[^.]+)")
 MARKER_RE = re.compile(r"factonio-flag:\s*([^\s=]+)=(on|off)\b")
 EVALUATION_EVENT = "feature_flag.evaluation"
+ANY_VALUE_FIELDS = frozenset({"stringValue", "boolValue", "intValue", "doubleValue", "arrayValue", "kvlistValue",
+                              "bytesValue"})
 ON_TOKENS = frozenset({"on", "true", "enabled"})
 OFF_TOKENS = frozenset({"off", "false", "disabled"})
 _INT_STRING_RE = re.compile(r"-?[0-9]{1,4300}")  # int() rejects longer decimal strings
@@ -138,7 +140,7 @@ def _reject_constant(token: str) -> Any:
 
 def scalar(value: Any) -> Optional[Scalar]:
     """``value`` when it is a bool, a string, an int or a finite float, else ``None``."""
-    if isinstance(value, (bool, str, int)) or (isinstance(value, float) and math.isfinite(value)):
+    if isinstance(value, (bool, str)) or _is_finite_number(value):
         return value
     return None
 
@@ -595,13 +597,16 @@ def _objects(parent: Dict[str, Any], name: str, what: str) -> List[Dict[str, Any
 
 
 def _attributes(item: Dict[str, Any], what: str) -> Dict[str, Dict[str, Any]]:
-    """``{key: AnyValue}`` of ``item``'s OTLP ``attributes`` list (unique non-empty string keys, object values)."""
+    """``{key: AnyValue}`` of ``item``'s OTLP ``attributes`` list (unique non-empty string keys, object values
+    holding at most one AnyValue ``oneof`` member)."""
     out: Dict[str, Dict[str, Any]] = {}
     for attribute in _objects(item, "attributes", what):
-        key = attribute.get("key")
-        if not isinstance(key, str) or not key or key in out or not isinstance(attribute.get("value"), dict):
+        key, value = attribute.get("key"), attribute.get("value")
+        if not isinstance(key, str) or not key or key in out or not isinstance(value, dict):
             raise RegistryError(f"{what}: every attribute needs a unique non-empty string key and an object value")
-        out[key] = attribute["value"]
+        if len(value) > 1 or not value.keys() <= ANY_VALUE_FIELDS:
+            raise RegistryError(f"{what}: attribute {key!r} must hold at most one AnyValue field")
+        out[key] = value
     return out
 
 
@@ -638,9 +643,13 @@ def _int_value(value: Any) -> Optional[Scalar]:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _is_finite_number(value: Any) -> bool:
+    """Whether ``value`` is a non-bool int (any size, never converted to float) or a finite float."""
+    return (isinstance(value, int) and not isinstance(value, bool)) or (isinstance(value, float) and math.isfinite(value))
+
+
 def _double_value(value: Any) -> Optional[Scalar]:
-    number = isinstance(value, (int, float)) and not isinstance(value, bool)
-    return value if number and math.isfinite(value) else None
+    return value if _is_finite_number(value) else None
 
 
 _ANY_VALUES: Tuple[Tuple[str, Callable[[Any], Optional[Scalar]]], ...] = (
@@ -744,12 +753,13 @@ def _named_state(observation: Observation) -> Optional[str]:
 
 
 def _token(observation: Observation) -> Tuple[Any, ...]:
-    """The typed token of an unclassified observation (``1`` and ``1.0`` are one numeric token)."""
+    """The typed token of an unclassified observation; numbers stay exact (``1 == 1.0`` share a hash, distinct large
+    integers stay distinct)."""
     value = observation.value
     if observation.variant is not None:
         return ("variant", observation.variant)
     if isinstance(value, (int, float)):
-        return ("value", "num", float(value))
+        return ("value", "num", value)
     return ("value", "str", value)
 
 

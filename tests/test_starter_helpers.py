@@ -946,7 +946,7 @@ class TestFlagAuditCheck(_RepoCase):
                          flag_check.evaluations_from_otlp([logs, spans], "t"))
         self.assertEqual(flag_check.evaluations_from_otlp([{"resourceLogs": []}, {"resourceSpans": [{}]},
                                                            _otlp_spans({"name": "x"})], "t"), [])
-        for value, expected in (({"bytesValue": "AA=="}, None), ({"intValue": 3, "x": 1}, 3),
+        for value, expected in (({"bytesValue": "AA=="}, None), ({"doubleValue": 10**400}, 10**400),
                                 ({"doubleValue": 2}, 2), ({"stringValue": ""}, ""), ({"boolValue": False}, False)):
             with self.subTest(value=value):
                 record = {"eventName": EVAL, "attributes": _evaluation("k", value, "v")}
@@ -979,7 +979,8 @@ class TestFlagAuditCheck(_RepoCase):
             _otlp_spans({"name": EVAL, "attributes": [{"key": "k", "value": {}}]})]
         values = ({"boolValue": "true"}, {"boolValue": 1}, {"stringValue": 1}, {"intValue": True}, {"intValue": 1.5},
                   {"intValue": "1.0"}, {"intValue": " 1"}, {"intValue": "0x1"}, {"intValue": "1" * 4301},
-                  {"doubleValue": True}, {"doubleValue": "1.5"}, {"doubleValue": 1e400}, {"doubleValue": None})
+                  {"doubleValue": True}, {"doubleValue": "1.5"}, {"doubleValue": 1e400}, {"doubleValue": None},
+                  {"intValue": 3, "x": 1}, {"boolValue": True, "stringValue": "off"}, {"x": 1})
         attrs = [_evaluation(None, {"boolValue": True}), _evaluation(" ", {"boolValue": True}),
                  _evaluation("a\0", {"boolValue": True}), _evaluation("k"), _evaluation("k", {}),
                  _evaluation("k", {"arrayValue": {}}), [_attr("feature_flag.key", intValue=1), *_evaluation(
@@ -1141,6 +1142,47 @@ class TestFlagAuditCheck(_RepoCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(flag_check.main(["--root", str(self.repo / "missing"), "--require-runtime-proof"]), 2)
         self.assertIn("is not a directory", err.getvalue())
+
+    def test_cli_numeric_tokens_stay_exact(self) -> None:
+        _write(self.repo, "otel/big.json", json.dumps(_otlp_logs(
+            {"eventName": EVAL, "attributes": _evaluation("new-ui", {"doubleValue": 10**400})})))
+        args = ("--require-runtime-proof", "--as-of", "2026-12-10")
+        for values, expected in (([2**53, 2**53 + 1], (True, True)), ([1, 1.0], (False, False)),
+                                 ([10**400], (False, False)), ([10**400, 10**400 + 1], (True, True))):
+            with self.subTest(values=values):
+                _write(self.repo, "evals.jsonl", "".join(json.dumps({"key": "beta", "value": v}) + "\n" for v in values))
+                code, report, err = self.audit(REGISTRY_V1, "--eval-log", "evals.jsonl", *args)
+                self.assertEqual((code, err), (0, ""))
+                assert report is not None
+                beta = next(f for f in report["flags"] if f["key"] == "beta")
+                self.assertEqual((beta["tested_on"], beta["tested_off"]), expected)
+        code, report, err = self.audit(REGISTRY_V1, "--telemetry", "otel/big.json", *args)
+        self.assertEqual((code, err), (0, ""))
+        assert report is not None
+        self.assertIn(("new-ui", True, False), [(f["key"], f["tested_on"], f["tested_off"]) for f in report["flags"]])
+
+    def test_cli_multi_member_any_value_exits_2_and_keeps_the_report(self) -> None:
+        out = self.repo / "build/factonio/flag-audit.json"
+        self.assertEqual(self.audit(REGISTRY_V1, "--as-of", "2026-12-10")[0], 0)
+        before = out.read_bytes()
+        key_attr = [{"key": "feature_flag.key", "value": {"stringValue": "beta", "boolValue": True}},
+                    _attr("feature_flag.result.value", boolValue=True)]
+        bad = {"bool-str": _evaluation("beta", {"boolValue": True, "stringValue": "off"}),
+               "int-str": _evaluation("beta", {"intValue": 2, "stringValue": "2"}), "key": key_attr,
+               "variant": _evaluation("beta", None, None, **{"feature_flag.result.variant": {
+                   "stringValue": "a", "intValue": 1}}),
+               "unknown": _evaluation("beta", {"boolValue": True}, None, **{"x": {"mapValue": {}}}),
+               "inf": [*_evaluation("beta"), {"key": "feature_flag.result.value", "value": {"doubleValue": "INF"}}]}
+        for name, attributes in bad.items():
+            _write(self.repo, f"ev/{name}.json", json.dumps(_otlp_logs({"eventName": EVAL, "attributes": attributes})))
+        _write(self.repo, "ev/nonfinite.json", '{"resourceLogs": [{"scopeLogs": [{"logRecords": [{"eventName": "'
+               + EVAL + '", "attributes": [{"key": "feature_flag.key", "value": {"stringValue": "beta"}}, '
+               '{"key": "feature_flag.result.value", "value": {"doubleValue": 1e400}}]}]}]}]}')
+        for name in (*bad, "nonfinite"):
+            with self.subTest(name=name):
+                code, _, err = self.audit(None, "--telemetry", f"ev/{name}.json", "--as-of", "2026-12-11")
+                self.assertEqual((code, out.read_bytes()), (2, before))
+                self.assertTrue(err.startswith("flag_audit_check: ") and err.count("\n") == 1, err)
 
 
 depcruise = _load("depcruise_to_sarif")
