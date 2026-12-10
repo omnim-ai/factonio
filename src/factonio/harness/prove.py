@@ -1,4 +1,4 @@
-"""`harness init --prove`, red-before-green, probe sensitivity and formal trace replay proofs, plus the
+"""`harness init --prove`, red-before-green, probe sensitivity, formal model check and trace replay proofs, plus the
 non-clobbering `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` writers."""
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from .approval import (
 )
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .formal_starter import (
+    DEFAULT_STARTER_BACKEND,
     DEFAULT_STARTER_NAME,
     STARTER_DIR,
     formal_starter_next_steps,
@@ -1123,6 +1124,51 @@ def verify_formal_trace(
     return out
 
 
+def verify_formal_model(
+    repo_spec: str,
+    *,
+    config_path: str,
+    spec_path: Optional[str] = None,
+    timeout: int = DEFAULT_HOOK_TIMEOUT,
+) -> dict[str, Any]:
+    """Syntax-check and model-check the repo's formal spec with its trace config's backend (`harness verify-model`).
+
+    The same config, spec and sibling rules as `verify_formal_trace`, without a trace: ``quint`` runs ``parse`` ->
+    ``typecheck`` -> ``run`` (the config's invariants, bounds and seed), ``tlc`` runs SANY -> TLC (bounded
+    simulation, or exhaustive with ``mode: "check"`` including ``properties``), stopping at the first failed step.
+    ``ValueError`` on an invalid repo / config / timeout; a failed, timed-out or unrunnable step is ``ok: False``.
+    """
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    timeout = validate_timeout(timeout)
+    config = load_trace_config(root, config_path, spec_path)
+    backend = FORMAL_BACKEND_REGISTRY.get(config.backend)
+    out: dict[str, Any] = {"ok": False, "repo": target["repo"], "spec": config.options["spec_path"],
+                           "module": config.options.get("module"), "backend": backend.engine,
+                           "formal_backend": config.backend, "model_check_ok": None, "steps": [],
+                           "exit_code": None, "timed_out": False, "unrunnable": False, "stdout": "", "stderr": "",
+                           "errors": []}
+    try:
+        sources = formal_sources(root, config.options["spec_path"], backend.spec_suffix)
+    except ValueError as exc:
+        out["errors"].append(f"invalid spec: {exc}")
+        return out
+    result = backend.verify(FormalVerifyRequest(config, sources, None, True, True, timeout))
+    out["steps"] = [{"name": s.name, "ok": s.ok, "exit_code": s.exit_code, "timed_out": s.timed_out,
+                     "unrunnable": s.unrunnable} for s in result.steps]
+    if not result.steps:  # rejected before any spawn, e.g. (tlc) a missing jar is unrunnable
+        out.update({"unrunnable": result.unrunnable, "errors": list(result.errors)})
+        return out
+    step = result.steps[-1]
+    out.update({"ok": result.ok, "model_check_ok": result.model_check_ok, "exit_code": step.exit_code,
+                "timed_out": step.timed_out, "unrunnable": result.unrunnable, "stdout": step.stdout,
+                "stderr": step.stderr})
+    if not result.ok:
+        why = "could not run" if result.unrunnable else "failed"
+        out["errors"].append(f"{config.backend} {step.name} {why} (exit {step.exit_code})")
+    return out
+
+
 FORMAL_STARTER_TEMPLATES = Path(__file__).resolve().parent / "templates" / "formal"
 
 
@@ -1188,26 +1234,27 @@ def _write_starter_kit(root: Path, files: list[dict[str, str]], starter_dir: str
 
 
 def scaffold_formal_starter(repo_spec: str, *, stack: str, name: str = DEFAULT_STARTER_NAME,
-                            dry_run: bool = False) -> dict[str, Any]:
-    """Write (or with ``dry_run`` only render) one formal starter kit under ``.factonio/formal/``, all-or-nothing.
+                            dry_run: bool = False, backend: str = DEFAULT_STARTER_BACKEND) -> dict[str, Any]:
+    """Write (or with ``dry_run`` only render) one ``backend`` (``quint`` / ``tlc``) formal starter kit under
+    ``.factonio/formal/``, all-or-nothing.
 
-    ``ValueError`` on an unknown stack, an invalid name or repo. Never overwrites: any existing target path (a
-    dangling symlink included) or a symlinked / non-directory ``.factonio`` / ``.factonio/formal`` is ``ok: False,
-    refused: True`` with the blocking repo-relative paths in ``existing`` and nothing written. An ``OSError`` while
+    ``ValueError`` on an unknown stack or backend, an invalid name or repo. Never overwrites: any existing target
+    path (a dangling symlink included) or a symlinked / non-directory ``.factonio`` / ``.factonio/formal`` is ``ok:
+    False, refused: True`` with the blocking repo-relative paths in ``existing`` and nothing written. An ``OSError`` while
     writing (e.g. a directory swapped for a symlink after the check) removes what was created and propagates. Never
     edits ``harness.json``.
     """
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
-    names = formal_starter_template_names(stack)
+    names = formal_starter_template_names(stack, backend)
     validate_starter_name(name)
     templates = {n: (FORMAL_STARTER_TEMPLATES / n).read_text(encoding="utf-8") for n in names.values()}
-    files = render_formal_starter(stack, name, templates)
+    files = render_formal_starter(stack, name, templates, backend)
     res: dict[str, Any] = {"ok": True, "written": False, "dry_run": bool(dry_run), "repo": target["repo"],
-                           "repo_path": str(root), "stack": stack, "name": name,
+                           "repo_path": str(root), "stack": stack, "backend": backend, "name": name,
                            "files": [{"path": f["path"], "role": f["role"]} for f in files],
                            "run_emitter": formal_starter_run_command(stack, name),
-                           "next_steps": formal_starter_next_steps(str(root), stack, name)}
+                           "next_steps": formal_starter_next_steps(str(root), stack, name, backend)}
     return _scaffold_starter(res, root, files, STARTER_DIR, dry_run)
 
 

@@ -1,0 +1,12 @@
+{
+  "backend": "tlc",
+  "schema_version": 1,
+  "spec_path": ".factonio/formal/factonio_starter.tla",
+  "module": "factonio_starter",
+  "mode": "check",
+  "specification": "Spec",
+  "invariants": ["safety_inv"],
+  "properties": ["Progress"],
+  "state_vars": ["completed", "phase", "started"],
+  "event_actions": {"init": [], "start": [], "finish": ["ok"], "reset": []}
+}
