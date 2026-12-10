@@ -13,7 +13,7 @@ Define, optional UI Design, parallel git-Worktree Build, and mutually isolated C
 [![Hermes Upstream](https://github.com/omnim-ai/factonio/actions/workflows/hermes-upstream.yml/badge.svg)](https://github.com/omnim-ai/factonio/actions/workflows/hermes-upstream.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**[Quick Start](#quick-start)** · **[How It Works](#how-it-works)** · **[Desktop UI](#desktop-ui)** · **[Guides](#guides)** · **[Develop & Contribute](#developing-and-contributing)**
+**[Quick Start](#quick-start)** · **[How It Works](#how-it-works)** · **[Desktop UI](#desktop-ui)** · **[Stack Support](#stack-support-matrix)** · **[Guides](#guides)** · **[Develop & Contribute](#developing-and-contributing)**
 
 ![Animated walkthrough of Factonio taking an issue from Define and Design through parallel Build, an isolated Behavior Check catch, Retry 1, a Verify pass, and PR merge in Hermes Desktop](docs/images/demo-workflow.gif)
 
@@ -98,6 +98,22 @@ hermes factonio add --local --path ~/src/app                # local Git checkout
 ```
 
 Then ask your Hermes chat session to onboard `owner/repo` and build a feature on it. Edit settings anytime with `hermes factonio update`; see [docs/configuration.md](docs/configuration.md).
+
+## Stack Support Matrix
+
+| Capability | Python (`python`) | JS/TS (`js_ts`) | Go (`go`) | Rust (`rust`) |
+|-|-|-|-|-|
+| Lint & Types (SARIF) — `static_check` | `ruff`, `mypy` | `oxlint`, `tsrs` | `golangci-lint`, `go-vet` | `cargo-clippy`, `clippy-sarif` |
+| Tests & Coverage (`junit` / `lcov` / `coverage_py`) — `custom` | `pytest`, `coverage-py` | `vitest`, `bun-test` | `gotestsum`, `gcov2lcov` | `cargo-llvm-cov` |
+| Dependency Rules — `architecture` | `python-ast-invariants`, `import-linter` | `dependency-cruiser` | `depguard` | `cargo-deny`, `rust-workspace` |
+| Code Health / CRAP (no forced DRY) — `code_health` | `ruff` | `oxlint` | `gocyclo` | `cargo-clippy` |
+| Property Tests — `property_test` | `hypothesis` | `fast-check` | `go-fuzz` | `proptest` |
+| Mutation — `mutation` | `mutmut` | `stryker` | `gremlins` | `cargo-mutants` |
+| Fast Setup & CoW Caches ([recipes](docs/configuration.md#fast-setup-recipes)) | uv clone | bun CoW | Go caches | sccache |
+| Formal Trace Starters | `--stack python` | `--stack js_ts` | `--stack go` | `--stack rust` |
+| Phase 2 seams (`o11y_check`, `flag_audit`) | Reserved | Reserved | Reserved | Reserved |
+
+**Adopt-First fallback:** `cpp`, `dotnet`, `elixir`, `generic`, `jvm`, `php`, `ruby` adopt your checks ([Stack Packs](docs/configuration.md#stack-packs)).
 
 ## Guides
 

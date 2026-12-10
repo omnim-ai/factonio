@@ -24,7 +24,10 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.harness import profiles as hp  # noqa: E402
 from factonio.adapters import stacks  # noqa: E402
 from factonio.foundation.ports import StackDepTree, StackHookDefault, StackPack, StackToolkitEntry  # noqa: E402
-from factonio.foundation.registries import STACK_PACK_REGISTRY, Registry  # noqa: E402
+from factonio.adapters import reports as _reports  # noqa: E402,F401  (registers the Report Parsers)
+from factonio.foundation.registries import REPORT_PARSER_REGISTRY, STACK_PACK_REGISTRY, Registry  # noqa: E402
+from factonio.foundation.vocabulary import RESERVED_HOOK_KINDS  # noqa: E402
+from factonio.harness.formal_starter import FORMAL_STARTER_STACKS  # noqa: E402
 
 BUILTIN_IDS = ("python", "js_ts", "go", "rust", "jvm", "dotnet", "ruby", "php", "elixir", "cpp", "generic")
 TOP4 = ("python", "js_ts", "go", "rust")
@@ -582,6 +585,187 @@ class TestStackPackToolkit(unittest.TestCase):
             self.assertEqual(names(["go", "jvm"]), ["code-health-go", *(h.name for h in STACK_PACK_REGISTRY.get(
                 "jvm").default_hooks), "mutation"])
 
+
+# README `## Stack Support Matrix` parity: the table and fallback line vs the live registries, both ways.
+MATRIX_HEADING = "## Stack Support Matrix"
+MATRIX_LABELS = ("Fast Setup & CoW Caches", "Formal Trace Starters", "Phase 2 seams")
+FALLBACK_PREFIX = "**Adopt-First fallback:**"
+TICKS_RE = re.compile(r"`([^`]+)`")
+
+
+def _ticks(text: str) -> list[str]:
+    return TICKS_RE.findall(text)
+
+
+def parse_stack_matrix(readme: str) -> Optional[tuple[list[str], list[list[str]], str]]:
+    """``(header cells, body rows, first non-blank line after the table)`` of the README matrix, or ``None``."""
+    parts = readme.split(f"\n{MATRIX_HEADING}\n", 1)
+    if len(parts) != 2:
+        return None
+    lines = parts[1].split("\n## ", 1)[0].splitlines()
+    start = next((i for i, line in enumerate(lines) if line.startswith("|")), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start, len(lines)) if not lines[i].startswith("|")), len(lines))
+    table = [[c.strip() for c in line.strip().strip("|").split("|")] for line in lines[start:end]]
+    if len(table) < 3:
+        return None
+    return table[0], table[2:], next((line for line in lines[end:] if line.strip()), "")
+
+
+def _toolkit_cell_errors(kind: str, cells: dict[str, str], packs: dict[str, StackPack],
+                         parser_ids: tuple[str, ...]) -> list[str]:
+    errors = []
+    for col, cell in cells.items():
+        got = set(_ticks(cell)) - set(parser_ids)
+        want = {e.tool for e in packs[col].toolkit if e.kind == kind} if col in packs else set()
+        if got != want:
+            errors.append(f"{kind}/{col}: README tools {sorted(got)} != toolkit tools {sorted(want)}")
+    return errors
+
+
+def _labelled_row_errors(label: str, first: str, cells: dict[str, str], formal_stacks: tuple[str, ...],
+                         reserved_kinds: frozenset[str]) -> list[str]:
+    if label == "Phase 2 seams" and set(_ticks(first)) != set(reserved_kinds):
+        return [f"Phase 2 seams {sorted(_ticks(first))} != {sorted(reserved_kinds)}"]
+    if label != "Formal Trace Starters":
+        return []
+    errors = [f"formal starter {col}: --stack {sorted(got)}" for col, cell in cells.items()
+              if (got := set(re.findall(r"--stack ([a-z0-9_]+)", cell))) != {col} & set(formal_stacks)]
+    if missing := sorted(set(formal_stacks) - set(cells)):
+        errors.append(f"formal starter stacks without a column: {missing}")
+    return errors
+
+
+def stack_matrix_errors(readme: str, packs: dict[str, StackPack], parser_ids: tuple[str, ...],
+                        formal_stacks: tuple[str, ...], reserved_kinds: frozenset[str]) -> list[str]:
+    """Every parity violation between the README matrix and the given registries (``[]`` = in parity)."""
+    parsed = parse_stack_matrix(readme)
+    if parsed is None:
+        return [f"missing {MATRIX_HEADING} table"]
+    header, rows, footer = parsed
+    errors: list[str] = []
+    columns = [ticks[0] if len(ticks := _ticks(cell)) == 1 else cell for cell in header[1:]]
+    toolkit_packs = [pack_id for pack_id, pack in packs.items() if pack.toolkit]
+    if columns != toolkit_packs:
+        errors.append(f"columns {columns} != packs with a toolkit {toolkit_packs}")
+    kinds = {e.kind for pack in packs.values() for e in pack.toolkit}
+    seen_kinds: list[str] = []
+    seen_labels: list[str] = []
+    for first, *rest in rows:
+        if len(rest) != len(columns):
+            errors.append(f"row {first!r} has {len(rest)} stack cells, header has {len(columns)}")
+            continue
+        cells = dict(zip(columns, rest, strict=True))
+        row_kinds = sorted(set(_ticks(first)) & kinds)
+        label = next((lbl for lbl in MATRIX_LABELS if first.startswith(lbl)), None)
+        if label is None and len(row_kinds) == 1:
+            seen_kinds.append(row_kinds[0])
+            errors += _toolkit_cell_errors(row_kinds[0], cells, packs, parser_ids)
+        elif label is not None and not row_kinds:
+            seen_labels.append(label)
+            errors += _labelled_row_errors(label, first, cells, formal_stacks, reserved_kinds)
+        else:
+            errors.append(f"unclassified row {first!r}")
+    if sorted(seen_kinds) != sorted(kinds):
+        errors.append(f"toolkit rows {sorted(seen_kinds)} != toolkit kinds {sorted(kinds)}")
+    if sorted(seen_labels) != sorted(MATRIX_LABELS):
+        errors.append(f"labelled rows {sorted(seen_labels)} != {sorted(MATRIX_LABELS)}")
+    fallback = sorted(pack_id for pack_id, pack in packs.items() if not pack.toolkit)
+    if not footer.startswith(FALLBACK_PREFIX) or sorted(_ticks(footer)) != fallback:
+        errors.append(f"Adopt-First fallback line {footer!r} != {fallback}")
+    return errors
+
+
+class TestReadmeStackSupportMatrix(unittest.TestCase):
+    readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+
+    @staticmethod
+    def errors(readme: str, packs: Optional[dict[str, StackPack]] = None,
+               formal: tuple[str, ...] = FORMAL_STARTER_STACKS) -> list[str]:
+        return stack_matrix_errors(readme, dict(STACK_PACK_REGISTRY.items()) if packs is None else packs,
+                                   REPORT_PARSER_REGISTRY.ids(), formal, RESERVED_HOOK_KINDS)
+
+    def mutated(self, old: str, new: str) -> list[str]:
+        self.assertEqual(self.readme.count(old), 1, old)
+        return self.errors(self.readme.replace(old, new))
+
+    def test_delivered_readme_matches_the_live_registries(self) -> None:
+        self.assertEqual(set(REPORT_PARSER_REGISTRY.ids()),
+                         {"sarif", "mutation_v2", "code_health", "junit", "lcov", "coverage_py"})
+        self.assertIn("| Capability | Python (`python`) | JS/TS (`js_ts`) | Go (`go`) | Rust (`rust`) |", self.readme)
+        self.assertIn("(#stack-support-matrix)", self.readme)
+        self.assertEqual(self.errors(self.readme), [])
+
+    def test_every_matrix_tool_is_in_a_fresh_init_toolkit(self) -> None:
+        header, rows, _ = parse_stack_matrix(self.readme) or self.fail("no matrix")
+        for col, stack in enumerate(_ticks(" ".join(header[1:])), start=1):
+            meta = hp.toolkit_metadata({"stack_profiles": [stack], "capabilities": {}})[stack]
+            tools = {t for row in rows if not row[0].startswith(MATRIX_LABELS)
+                     for t in _ticks(row[col])} - set(REPORT_PARSER_REGISTRY.ids())
+            with self.subTest(stack=stack):
+                self.assertLessEqual(tools, set(meta.get("adopted", [])) | set(meta["recommended"]))
+
+    def assert_fails(self, errors: list[str], expected: str) -> None:
+        self.assertTrue(any(e.startswith(expected) for e in errors), errors)
+
+    def test_readme_mutations_fail_parity(self) -> None:
+        cases = {
+            ("`ruff`, `mypy`", "`ruff`, `pyright`"): "static_check/python: README tools",
+            ("| `cargo-deny`, `rust-workspace` |", "| `cargo-deny` |"): "architecture/rust: README tools",
+            ("| `gremlins` |", "| `gremlins`, `go-mutesting` |"): "mutation/go: README tools",
+            ("Mutation — `mutation`", "Mutation — `mutations`"): "unclassified row 'Mutation",
+            ("Go (`go`)", "Go (`golang`)"): "columns ['python', 'js_ts', 'golang', 'rust']",
+            ("`php`, `ruby`", "`php`, Ruby"): "Adopt-First fallback line",
+            ("`cpp`, `dotnet`", "`cpp`, `rust`, `dotnet`"): "Adopt-First fallback line",
+            ("`--stack go`", "`go`"): "formal starter go: --stack []",
+            ("Phase 2 seams (`o11y_check`, `flag_audit`)", "Phase 2 seams (`o11y_check`)"): "Phase 2 seams ['o11y_check']",
+            (MATRIX_HEADING, "## Stack Matrix"): f"missing {MATRIX_HEADING} table",
+        }
+        for (old, new), expected in cases.items():
+            with self.subTest(old=old, new=new):
+                self.assert_fails(self.mutated(old, new), expected)
+        self.assertEqual(self.mutated("| `hypothesis` |", "| `hypothesis` (`junit`) |"), [])  # Report Parser ids are ignored
+
+    def test_structural_readme_mutations_fail_parity(self) -> None:
+        mutation_row = next(line for line in self.readme.splitlines() if line.startswith("| Mutation"))
+        table = [line for line in self.readme.split(MATRIX_HEADING, 1)[1].split("\n## ", 1)[0].splitlines()
+                 if line.startswith("|")]
+        dropped_column = self.readme
+        for line in table:  # drop the last (Rust) column from every table line
+            dropped_column = dropped_column.replace(line, line.rsplit("|", 2)[0] + "|")
+        for readme, expected in (
+            (self.readme.replace(mutation_row, f"{mutation_row}\n{mutation_row}"), "toolkit rows ['architecture'"),
+            (self.readme.replace(f"{mutation_row}\n", ""), "toolkit rows ['architecture'"),
+            (dropped_column, "columns ['python', 'js_ts', 'go'] != "),
+            (self.readme.replace(mutation_row, f"{mutation_row} `mutmut` |"), "row 'Mutation"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertNotEqual(readme, self.readme)
+                self.assert_fails(self.errors(readme), expected)
+
+    def test_registry_mutations_fail_parity(self) -> None:
+        packs = dict(STACK_PACK_REGISTRY.items())
+        python, go = packs["python"], packs["go"]
+        renamed = tuple(dataclasses.replace(e, tool="pyright") if e.tool == "mypy" else e for e in python.toolkit)
+        cases: dict[str, tuple[dict[str, StackPack], tuple[str, ...], str]] = {
+            "added tool": (packs | {"python": dataclasses.replace(python, toolkit=(
+                *python.toolkit, StackToolkitEntry("pyright", "static_check", None)))}, FORMAL_STARTER_STACKS,
+                "static_check/python: README tools"),
+            "renamed tool": (packs | {"python": dataclasses.replace(python, toolkit=renamed)}, FORMAL_STARTER_STACKS,
+                             "static_check/python: README tools"),
+            "removed kind": (packs | {"go": dataclasses.replace(go, toolkit=tuple(
+                e for e in go.toolkit if e.kind != "mutation"))}, FORMAL_STARTER_STACKS, "mutation/go: README tools"),
+            "stack lost its toolkit": (packs | {"go": dataclasses.replace(go, toolkit=())}, FORMAL_STARTER_STACKS,
+                                       "columns ['python', 'js_ts', 'go', 'rust'] != "),
+            "stack gained a toolkit": (packs | {"ruby": dataclasses.replace(packs["ruby"], toolkit=(
+                StackToolkitEntry("rubocop", "static_check", None),))}, FORMAL_STARTER_STACKS,
+                "Adopt-First fallback line"),
+            "new formal starter": (packs, (*FORMAL_STARTER_STACKS, "jvm"), "formal starter stacks without a column"),
+        }
+        for name, (mutated, formal, expected) in cases.items():
+            with self.subTest(name):
+                self.assert_fails(self.errors(self.readme, mutated, formal), expected)
 
 if __name__ == "__main__":
     unittest.main()
