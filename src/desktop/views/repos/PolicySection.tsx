@@ -34,11 +34,12 @@ function PhaseModels({ models }: { models: Readonly<Record<string, ModelFieldV2>
   const rows = Object.entries(models)
   if (rows.length === 0) return <p className="fc2-help">{'No phase models are reported.'}</p>
   return <table className="fc2-tbl">
-    <thead key="h"><tr><th key="p" scope="col">{'Phase'}</th><th key="m" scope="col">{'Model'}</th><th key="v" scope="col">{'Vendor'}</th><th key="s" scope="col">{'Short name'}</th></tr></thead>
+    <thead key="h"><tr><th key="p" scope="col">{'Phase'}</th><th key="m" scope="col">{'Model'}</th><th key="e" scope="col">{'Effort'}</th><th key="v" scope="col">{'Vendor'}</th><th key="s" scope="col">{'Short name'}</th></tr></thead>
     <tbody key="b">
       {rows.map(([phase, m]) => <tr key={phase} data-phase={phase}>
         <th key="p" scope="row">{phase}</th>
         <td key="m"><code className="fc2-mono">{m.effective ?? 'Not configured'}</code></td>
+        <td key="e">{m.reasoning_effort_source === 'invalid' ? 'Invalid' : m.reasoning_effort ?? '—'}</td>
         <td key="v">{m.vendor ?? '—'}</td>
         <td key="s">{m.model_short ?? '—'}</td>
       </tr>)}
@@ -54,7 +55,7 @@ function VerifyPanel({ panel }: { panel: VerifyPanelV2 }) {
       ? <p key="m" className="fc2-help">{'No panel members are configured.'}</p>
       : <ul key="m" className="fc2-vp-members">{panel.members.map((m, i) => <li key={`${i}:${m.label}`} data-vendor={m.vendor ?? ''}>
           <code key="l" className="fc2-mono">{m.label}</code>
-          <span key="v" className="fc2-help">{[m.vendor ?? 'unknown vendor', m.model_short].filter(Boolean).join(' · ')}</span>
+          <span key="v" className="fc2-help">{[m.vendor ?? 'unknown vendor', m.model_short, m.reasoning_effort ? `effort ${m.reasoning_effort}` : null].filter(Boolean).join(' · ')}</span>
         </li>)}</ul>}
   </div>
 }

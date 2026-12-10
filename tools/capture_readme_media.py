@@ -828,14 +828,14 @@ export const V2_REPOS = {
     harness: { ...V2_HARNESS_OK, commands: ['pnpm test', 'pnpm lint'] },
   }],
 };
-const model = (effective, vendor) => ({ value: effective, inherited: null, effective, source: 'global', vendor, model_short: effective.split('/').pop() });
+const model = (effective, vendor, effort = null) => ({ value: effective, inherited: null, effective, source: 'global', vendor, model_short: effective.split('/').pop(), reasoning_effort: effort, reasoning_effort_source: effort === null ? 'default' : 'global' });
 export const V2_POLICY = {
   defaults: V2_POLICY_DEFAULTS, precedence: ['repo', 'global', 'default'],
   phase_models: {
-    define: model('anthropic/claude-opus-5-5', 'anthropic'), design: model('anthropic/claude-sonnet-5-5', 'anthropic'), build: model('anthropic/claude-sonnet-5-5', 'anthropic'),
+    define: model('anthropic/claude-opus-5-5', 'anthropic'), design: model('anthropic/claude-sonnet-5-5', 'anthropic', 'xhigh'), build: model('anthropic/claude-sonnet-5-5', 'anthropic'),
     verify: model('openai/gpt-6.1', 'openai'), watchdog: model('google/gemini-4-flash', 'google'),
   },
-  verify_panel: { source: 'global', valid: true, warning: null, advisories: [], members: [{ label: 'openai/gpt-6.1', vendor: 'openai', model_short: 'gpt-6.1' }, { label: 'google/gemini-4-pro', vendor: 'google', model_short: 'gemini-4-pro' }] },
+  verify_panel: { source: 'global', valid: true, warning: null, advisories: [], members: [{ label: 'openai/gpt-6.1', vendor: 'openai', model_short: 'gpt-6.1', reasoning_effort: 'high' }, { label: 'google/gemini-4-pro', vendor: 'google', model_short: 'gemini-4-pro', reasoning_effort: null }] },
   watchdog: { interval_minutes: 5, stale_heartbeat_minutes: 30, initial_progress_minutes: 15 },
   telemetry: {
     otlp_export: { value: 'both', inherited: 'off', effective: 'both', source: 'global' },

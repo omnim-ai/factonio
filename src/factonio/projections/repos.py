@@ -202,16 +202,29 @@ def _model_source(source: Any) -> str:
     return "repo" if text.startswith("repo:") else "global" if text.startswith("auxiliary.") else "default"
 
 
+def _effort(value: Any) -> Optional[str]:
+    """A served reasoning effort: a known level, else ``None``."""
+    return value if isinstance(value, str) and value in config.REASONING_EFFORT_LEVELS else None
+
+
+def _effort_source(source: Any) -> str:
+    return "invalid" if source == "invalid" else _model_source(source)
+
+
 def model_field(info: Mapping[str, Any], inherited: Optional[str], own_source: str) -> dict[str, Any]:
-    """``{value, inherited, effective, source, vendor, model_short}`` of one resolved phase model; ``value`` is the
-    override stored at ``own_source`` (the level being viewed), ``None`` when inherited from another level."""
+    """``{value, inherited, effective, source, vendor, model_short, reasoning_effort, reasoning_effort_source}`` of one
+    resolved phase model; ``value`` is the override stored at ``own_source`` (the level being viewed), ``None`` when
+    inherited from another level. The resolver's ``reasoning_effort_warning`` may quote operator input: never served."""
     model = info.get("model") if isinstance(info.get("model"), str) and info.get("model") else None
     provider = info.get("provider") if isinstance(info.get("provider"), str) else None
     source = _model_source(info.get("source"))
+    effort_source = _effort_source(info.get("reasoning_effort_source"))
     return {
         "value": model if source == own_source else None, "inherited": inherited or None, "effective": model,
         "source": source, "vendor": config.infer_model_vendor(provider, model) if model else None,
         "model_short": model.rsplit("/", 1)[-1] if model else None,
+        "reasoning_effort": None if effort_source == "invalid" else _effort(info.get("reasoning_effort")),
+        "reasoning_effort_source": effort_source,
     }
 
 
@@ -425,7 +438,8 @@ def verify_panel_view(panel: Mapping[str, Any], aliases: Iterable[str] = ()) -> 
         "advisories": [redact_host_paths(a, aliases) for a in panel.get("advisories") or [] if isinstance(a, str)],
         "members": [{"label": redact_host_paths(str(e.get("label") or e.get("model")), aliases),
                      "vendor": e.get("vendor") if isinstance(e.get("vendor"), str) else None,
-                     "model_short": str(e.get("model") or "").rsplit("/", 1)[-1] or None} for e in entries],
+                     "model_short": str(e.get("model") or "").rsplit("/", 1)[-1] or None,
+                     "reasoning_effort": _effort(e.get("reasoning_effort"))} for e in entries],
     }
 
 
