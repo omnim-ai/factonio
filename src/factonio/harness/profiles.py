@@ -146,10 +146,17 @@ def _node_dependency_tables(manifests: Mapping[str, Any]) -> list[Any]:
     return [pkg.get("dependencies"), pkg.get("devDependencies")]
 
 
-def _declares_dependency(tables: Callable[[Mapping[str, Any]], list[Any]],
-                         *names: str) -> Callable[[Mapping[str, Any]], bool]:
-    """Any of ``names`` declared in the dependency ``tables`` of one ecosystem only (no cross-manifest leak)."""
-    return lambda m: bool(_table_names(tables(m)) & set(names))
+def _pep503(name: str) -> str:
+    """PEP 503 normalized Python distribution name: ``OpenTelemetry_SDK`` and ``opentelemetry.sdk`` are equal."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _declares_dependency(tables: Callable[[Mapping[str, Any]], list[Any]], *names: str,
+                         normalize: Callable[[str], str] = str) -> Callable[[Mapping[str, Any]], bool]:
+    """Any of ``names`` declared in the dependency ``tables`` of one ecosystem only (no cross-manifest leak),
+    compared after that ecosystem's ``normalize``."""
+    wanted = {normalize(name) for name in names}
+    return lambda m: bool({normalize(name) for name in _table_names(tables(m))} & wanted)
 
 
 _GO_INDIRECT_RE = re.compile(r"//\s*indirect\b")
@@ -183,10 +190,24 @@ _CARGO_DEP_TABLES: tuple[tuple[str, ...], ...] = (("dependencies",), ("dev-depen
                                                   ("workspace", "dependencies"))
 
 
+def _cargo_tables(cargo: Any) -> list[Any]:
+    targets = _dig(cargo, "target")
+    per_target = targets.values() if isinstance(targets, dict) else ()
+    return [*(_dig(cargo, *path) for path in _CARGO_DEP_TABLES),
+            *(_dig(target, kind) for target in per_target for kind in ("dependencies", "dev-dependencies"))]
+
+
+def _cargo_package(key: str, spec: Any) -> str:
+    """The crate a dependency entry resolves to: its non-empty ``package`` rename, else its table key."""
+    package = spec.get("package") if isinstance(spec, dict) else None
+    return package if isinstance(package, str) and package.strip() else key
+
+
 def cargo_dependency_names(cargo: Any) -> set[str]:
-    """Crate names (``-`` read as ``_``, as crates.io does) of the `_CARGO_DEP_TABLES` tables of ``Cargo.toml``."""
-    tables = (_dig(cargo, *path) for path in _CARGO_DEP_TABLES)
-    return {name.replace("-", "_") for table in tables if isinstance(table, dict) for name in _strings(table)}
+    """Crate names (``-`` read as ``_``, as crates.io does) of the `_CARGO_DEP_TABLES` and ``[target.*]``
+    dependency tables of ``Cargo.toml``, honoring ``package = "..."`` renames."""
+    return {_cargo_package(str(key), spec).replace("-", "_") for table in _cargo_tables(cargo)
+            if isinstance(table, dict) for key, spec in table.items()}
 
 
 def _cargo_declares(*crates: str) -> Callable[[Mapping[str, Any]], bool]:
@@ -324,7 +345,7 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("code_health_tools", "cppcheck", "cpp", "cppcheck", "cppcheck --error-exitcode=1 --quiet .",
                    (".cppcheck", "cppcheck.cfg")),
     CapabilitySpec("tracing_sdks", "opentelemetry-python", "python", probe=_declares_dependency(
-        _python_dependency_tables, "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-distro")),
+        _python_dependency_tables, "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-distro", normalize=_pep503)),
     CapabilitySpec("tracing_sdks", "opentelemetry-js", "js_ts", probe=_declares_dependency(
         _node_dependency_tables, "@opentelemetry/api", "@opentelemetry/sdk-node", "@opentelemetry/sdk-trace-base",
         "@opentelemetry/sdk-trace-node", "@opentelemetry/sdk-trace-web")),

@@ -193,8 +193,6 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
         self.assertEqual(nested["capabilities"]["tracing_sdks"], [])
 
     def test_tracing_sdks_from_any_poetry_group_legacy_dev_dependencies_or_a_lone_root_requirements_file_open_an_o11y_gap(self):
-        from factonio.harness.gaps import gap_report
-
         poetry = ("[tool.poetry]\nname = \"p\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\n\n"
                   "[tool.poetry.group.observability.dependencies]\nopentelemetry-sdk = \"^1.39.1\"\n")
         legacy_poetry = ("[tool.poetry]\nname = \"p\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\n\n"
@@ -208,12 +206,50 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
                 self.assertEqual((profile["stack"], profile["manifests"], profile["stack_profiles"]),
                                  (["python"], manifests, ["python"]))
                 self.assertEqual([e["name"] for e in profile["capabilities"]["tracing_sdks"]], ["opentelemetry-python"])
-                report = gap_report(hooks=[], stacks=profile["stack_profiles"], toolkits={},
-                                    capabilities=profile["capabilities"], waivers=[], unhonored=[],
-                                    stateful_core={"gaps": [], "waived": []}, storage_advisories=[],
-                                    harness_present=True, manifest_schema_version=4)
-                o11y = next(c for c in report["categories"] if c["category"] == "o11y_check")
-                self.assertEqual((o11y["status"], o11y["actions"]), ("gap", ["adopt", "waive"]))
+                self.assertEqual(self._o11y(profile), ("gap", ["adopt", "waive"]))
+
+    @staticmethod
+    def _o11y(profile: dict[str, Any]) -> tuple[str, list[str]]:
+        from factonio.harness.gaps import gap_report
+
+        report = gap_report(hooks=[], stacks=profile["stack_profiles"], toolkits={},
+                            capabilities=profile["capabilities"], waivers=[], unhonored=[],
+                            stateful_core={"gaps": [], "waived": []}, storage_advisories=[],
+                            harness_present=True, manifest_schema_version=4)
+        o11y = next(c for c in report["categories"] if c["category"] == "o11y_check")
+        return o11y["status"], o11y["actions"]
+
+    def test_python_tracing_sdk_names_match_under_pep503_normalization(self):
+        poetry = "[tool.poetry]\nname = \"p\"\n\n[tool.poetry.{}]\nOpenTelemetry.Distro = \"*\"\n"
+        for files in ({"requirements.txt": "OpenTelemetry_SDK==1.39.1\n"},
+                      {"pyproject.toml": "[project]\nname = \"p\"\ndependencies = [\"opentelemetry.sdk>=1.20\"]\n"},
+                      {"pyproject.toml": poetry.format("dependencies").replace("OpenTelemetry.Distro", "opentelemetry_api")},
+                      {"pyproject.toml": poetry.format("dev-dependencies").replace("OpenTelemetry.Distro",
+                                                                                   "\"OpenTelemetry.Distro\"")},
+                      {"pyproject.toml": poetry.format("group.obs.dependencies").replace("OpenTelemetry.Distro",
+                                                                                         "opentelemetry__sdk")}):
+            with self.subTest(files=files):
+                profile = self._profile(files)
+                self.assertEqual([e["name"] for e in profile["capabilities"]["tracing_sdks"]], ["opentelemetry-python"])
+                self.assertEqual(self._o11y(profile), ("gap", ["adopt", "waive"]))
+        exporter = self._profile({"requirements.txt": "OpenTelemetry_Exporter.OTLP==1\n"})
+        self.assertEqual((exporter["capabilities"]["tracing_sdks"], self._o11y(exporter)), ([], ("not_applicable", [])))
+
+    def test_rust_tracing_sdk_resolves_cargo_package_renames(self):
+        cargo = "[package]\nname = \"c\"\nversion = \"0.1.0\"\n\n[{}]\n{}\n"
+        cases = (("dependencies", 'otel = { package = "opentelemetry", version = "0.27" }', True),
+                 ("dependencies", 'opentelemetry = { package = "serde", version = "1" }', False),
+                 ("dev-dependencies", 'otel-sdk = { package = "opentelemetry_sdk", version = "0.27" }', True),
+                 ('target.\'cfg(unix)\'.dependencies', 'otel = { package = "tracing-opentelemetry" }', True),
+                 ("dependencies", 'opentelemetry = { package = "", version = "0.27" }', True))
+        for table, line, detected in cases:
+            with self.subTest(line=line):
+                profile = self._profile({"Cargo.toml": cargo.format(table, line), "src/lib.rs": "\n"})
+                self.assertEqual(profile["stack_profiles"], ["rust"])
+                self.assertEqual([e["name"] for e in profile["capabilities"]["tracing_sdks"]],
+                                 ["opentelemetry-rust"] if detected else [])
+                self.assertEqual(self._o11y(profile),
+                                 ("gap", ["adopt", "waive"]) if detected else ("not_applicable", []))
 
     def test_js_ts_go_and_rust_profiles(self):
         js = self._profile(JS_FILES)

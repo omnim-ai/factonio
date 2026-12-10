@@ -1829,6 +1829,12 @@ class TestHarnessProfilesToolkitHardening(unittest.TestCase):
                        ["opentelemetry-python"]),
             "requirements": ({"requirements": "flask\nopentelemetry-api==1.0\n"}, ["opentelemetry-python"]),
             "python exporter only": ({"requirements": "opentelemetry-exporter-otlp\n"}, []),
+            "python pep503 spelling": ({"requirements": "OpenTelemetry_._SDK==1\n"}, ["opentelemetry-python"]),
+            "npm keeps its own identity": ({"package_json": {"dependencies": {"@opentelemetry/sdk_node": "1"}}}, []),
+            "cargo package rename": ({"cargo_toml": {"dependencies": {"o": {"package": "opentelemetry"}}}},
+                                     ["opentelemetry-rust"]),
+            "cargo sdk key renaming another crate": ({"cargo_toml": {"dependencies": {
+                "opentelemetry": {"package": "serde"}}}}, []),
             "package.json dev": ({"package_json": {"devDependencies": {"@opentelemetry/sdk-trace-web": "1"}}},
                                  ["opentelemetry-js"]),
             "package.json peer": ({"package_json": {"peerDependencies": {"@opentelemetry/api": "1"}}}, []),
@@ -1837,6 +1843,11 @@ class TestHarnessProfilesToolkitHardening(unittest.TestCase):
             "go indirect": ({"go_mod": "require go.opentelemetry.io/otel v1.2.0 // indirect\n"}, []),
             "go sibling module": ({"go_mod": "require go.opentelemetry.io/otelx v1.0.0\n"}, []),
             "go contrib": ({"go_mod": "require go.opentelemetry.io/contrib/otel v1.0.0\n"}, []),
+            "go comment only": ({"go_mod": "module m\n// go.opentelemetry.io/otel v1.2.0\nrequire (\n"
+                                           "\t// go.opentelemetry.io/otel v1.2.0\n)\n"}, []),
+            "go quoted direct": ({"go_mod": 'require "go.opentelemetry.io/otel" v1.30.0\n'}, ["opentelemetry-go"]),
+            "go quoted indirect": ({"go_mod": 'require (\n\t"go.opentelemetry.io/otel" v1.30.0 // indirect\n)\n'},
+                                   []),
             "cargo deps": ({"cargo_toml": {"dependencies": {"opentelemetry": "0.2"}}}, ["opentelemetry-rust"]),
             "cargo dev": ({"cargo_toml": {"dev-dependencies": {"opentelemetry-sdk": "0.2"}}}, ["opentelemetry-rust"]),
             "cargo workspace": ({"cargo_toml": {"workspace": {"dependencies": {"tracing-opentelemetry": "0.2"}}}},
@@ -1864,6 +1875,11 @@ class TestHarnessProfilesToolkitHardening(unittest.TestCase):
         self.assertEqual(hp.go_direct_requires("require (\n\ta.io/x v1\n"), ["a.io/x"])
         self.assertEqual(hp.go_direct_requires(None), [])
         self.assertEqual(hp.cargo_dependency_names({"dependencies": ["x"], "dev-dependencies": {"a-b": "1"}}), {"a_b"})
+        self.assertEqual(hp.cargo_dependency_names({
+            "dependencies": {"o": {"package": "o-t"}, "p": {"package": " "}, "q": {"package": 1}, "r": "1"},
+            "target": {"x": {"dev-dependencies": {"s": {"package": "u"}}, "build-dependencies": {"v": "1"}}, "y": 1},
+        }), {"o_t", "p", "q", "r", "u"})
+        self.assertEqual(hp.cargo_dependency_names({"target": ["x"]}), set())
 
     def test_toolkit_metadata_never_adopts_tracing_sdks(self) -> None:
         caps = {"tracing_sdks": [{"name": "opentelemetry-python", "stack": "python", "configured": True}],
