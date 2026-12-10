@@ -115,6 +115,8 @@ class JunitReportParser:
     suffixes: tuple[str, ...] = (".xml",)
     hook_kinds: tuple[str, ...] = ("property_test", "custom")
     max_bytes = MAX_REPORT_BYTES
+    # A hook may declare `quarantined_tests`; the runtime hands the active ids to its command.
+    supports_quarantined_tests = True
     thresholds: tuple[ReportThreshold, ...] = (
         ReportThreshold("max_failures", "failures", "max", 0.0),
         ReportThreshold("max_errors", "errors", "max", 0.0),

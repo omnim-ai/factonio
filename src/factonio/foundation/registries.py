@@ -12,7 +12,8 @@ import re
 from typing import Any, Generic, Iterable, Mapping, Optional, TypeVar
 
 from .ports import (
-    EnvRunner, EnvRunnerConfig, FormalBackend, FormalBackendConfig, ForgeAdapter, ReportConfig, ReportParser,
+    MAX_QUARANTINE_HORIZON_DAYS as MAX_QUARANTINE_HORIZON_DAYS, MAX_QUARANTINED_TESTS, EnvRunner, EnvRunnerConfig,
+    FormalBackend, FormalBackendConfig, ForgeAdapter, QuarantinedTest, ReportConfig, ReportParser,
     ReportThreshold, RequiredEvent, StackDepTree as StackDepTree, StackHookDefault, StackPack as StackPack,
     StackToolkitEntry as StackToolkitEntry, is_report_bound,
 )
@@ -91,7 +92,9 @@ ENV_RUNNER_REGISTRY: Registry[EnvRunner] = Registry("env_runner")
 REPORT_PARSER_REGISTRY: Registry[ReportParser] = Registry("report_parser", id_re=STACK_PACK_ID_RE)
 FORMAL_BACKEND_REGISTRY: Registry[FormalBackend] = Registry("formal_backend")
 
-REPORT_CONFIG_KEYS: tuple[str, ...] = ("parser", "path", "thresholds", "required_attributes", "required_events")
+REPORT_CONFIG_KEYS: tuple[str, ...] = (
+    "parser", "path", "thresholds", "required_attributes", "required_events", "quarantined_tests")
+QUARANTINED_TEST_KEYS: frozenset[str] = frozenset({"test", "owner", "expires_at", "reason"})
 MAX_REQUIRED_ATTRIBUTES = 32
 MAX_REQUIRED_EVENTS = 16
 MAX_REQUIRED_ATTRIBUTE_CHARS = 128
@@ -317,7 +320,8 @@ def validate_report_parser(parser: Any) -> ReportParser:
     """``parser`` unchanged when its metadata is well formed, else ``ValueError``: a `STACK_PACK_ID_RE` id, unique
     lowercase ``.ext`` suffixes and known hook kinds (at least one each), a positive integer ``max_bytes`` and
     uniquely keyed `ReportThreshold` records whose defaults are valid bounds; an optional
-    ``supports_required_attributes`` / ``supports_required_events`` must be a ``bool``."""
+    ``supports_required_attributes`` / ``supports_required_events`` / ``supports_quarantined_tests`` must be a
+    ``bool``."""
     _require(isinstance(parser, ReportParser), "report parser must implement ports.ReportParser")
     pid = parser.id
     _require(isinstance(pid, str) and STACK_PACK_ID_RE.fullmatch(pid) is not None,
@@ -335,7 +339,7 @@ def validate_report_parser(parser: Any) -> ReportParser:
              f"report parser {pid!r} thresholds must be a tuple of uniquely keyed ReportThreshold")
     for threshold in thresholds:
         _report_bound(threshold, threshold.default, f"report parser {pid!r} threshold {threshold.key} default")
-    for flag in ("supports_required_attributes", "supports_required_events"):
+    for flag in ("supports_required_attributes", "supports_required_events", "supports_quarantined_tests"):
         _require(not hasattr(parser, flag) or type(getattr(parser, flag)) is bool,
                  f"report parser {pid!r} {flag} must be a boolean")
     return parser
@@ -401,22 +405,49 @@ def _required_events(parser: ReportParser, value: Mapping[str, Any]) -> tuple[Re
     return tuple(sorted(events, key=lambda event: event.name))
 
 
+def _quarantined_test(index: int, entry: Any) -> QuarantinedTest:
+    what = f"report.quarantined_tests[{index}]"
+    _require(isinstance(entry, Mapping) and set(entry) == QUARANTINED_TEST_KEYS,
+             f"{what} must be an object with exactly the keys {', '.join(sorted(QUARANTINED_TEST_KEYS))}")
+    try:
+        return QuarantinedTest(entry["test"], entry["owner"], entry["expires_at"], entry["reason"])
+    except ValueError as exc:
+        raise ValueError(f"{what}: {exc}") from None
+
+
+def _quarantined_tests(parser: ReportParser, value: Mapping[str, Any]) -> tuple[QuarantinedTest, ...]:
+    """The ``quarantined_tests`` of a ``report`` object sorted by test id (``()`` when absent): only a parser whose
+    ``supports_quarantined_tests`` is ``True`` takes them, as a list of 1 to `ports.MAX_QUARANTINED_TESTS`
+    `ports.QuarantinedTest` objects with unique ``test`` ids."""
+    if "quarantined_tests" not in value:
+        return ()
+    _require(getattr(parser, "supports_quarantined_tests", False) is True,
+             f"report parser {parser.id!r} does not support quarantined_tests")
+    entries = value["quarantined_tests"]
+    _require(isinstance(entries, list) and 0 < len(entries) <= MAX_QUARANTINED_TESTS,
+             f"report.quarantined_tests must be a list of 1 to {MAX_QUARANTINED_TESTS} quarantine objects")
+    tests = [_quarantined_test(i, entry) for i, entry in enumerate(entries)]
+    _require(len({q.test for q in tests}) == len(tests), "report.quarantined_tests test ids must be unique")
+    return tuple(sorted(tests, key=lambda q: q.test))
+
+
 def validate_report_config(value: Any, *, hook_kind: str) -> ReportConfig:
     """The `ReportConfig` of a Harness hook ``report`` object on a ``hook_kind`` hook, with every threshold the
     parser publishes filled from its default unless given (an explicit ``null`` unbounds it).
 
     ``RuntimeError`` when no parser is registered (the package ``__init__`` never ran); ``ValueError`` on a
     non-mapping, a key other than ``parser`` / ``path`` / ``thresholds`` / ``required_attributes`` /
-    ``required_events``, an unregistered
+    ``required_events`` / ``quarantined_tests``, an unregistered
     parser, a hook kind the parser does not support, a path `validators.validate_runner_rel_path` rejects (``.git`` /
     ``.factonio`` included) or without the parser's suffix, an unknown threshold, an invalid bound or invalid
-    ``required_attributes`` (`_required_attributes`) or ``required_events`` (`_required_events`)."""
+    ``required_attributes`` (`_required_attributes`), ``required_events`` (`_required_events`) or
+    ``quarantined_tests`` (`_quarantined_tests`)."""
     ids = REPORT_PARSER_REGISTRY.ids()
     if not ids:
         raise RuntimeError("no report_parser adapter is registered; import the factonio package first")
     _require(isinstance(value, Mapping) and all(k in REPORT_CONFIG_KEYS for k in value),
              "report must be a mapping with parser, path and optional thresholds / required_attributes / "
-             "required_events keys")
+             "required_events / quarantined_tests keys")
     parser_id = value.get("parser")
     _require(isinstance(parser_id, str) and REPORT_PARSER_REGISTRY.has(parser_id),
              f"report.parser must be one of {', '.join(ids)}")
@@ -425,7 +456,8 @@ def validate_report_config(value: Any, *, hook_kind: str) -> ReportConfig:
              f"report parser {parser_id!r} supports only {', '.join(parser.hook_kinds)} hooks")
     path = validate_runner_rel_path(value.get("path"), "report.path", allowed_suffixes=parser.suffixes)
     return ReportConfig(parser_id, path, _effective_thresholds(parser, value.get("thresholds", {})),
-                        _required_attributes(parser, value), _required_events(parser, value))
+                        _required_attributes(parser, value), _required_events(parser, value),
+                        _quarantined_tests(parser, value))
 
 
 def validate_formal_config(value: Any) -> FormalBackendConfig:

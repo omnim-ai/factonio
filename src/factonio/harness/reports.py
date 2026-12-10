@@ -16,6 +16,7 @@ import contextlib
 import os
 import re
 import stat
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Collection, Iterable, Mapping, Optional, Union
 
@@ -26,7 +27,9 @@ from ..foundation.ports import (
 )
 # `scrub_public` comes through `registries` (its documented re-export) so this module keeps the Stable Dependencies
 # balance with `runtime` after adding `git_cli` for `changed_lines`.
-from ..foundation.registries import REPORT_PARSER_REGISTRY, scrub_public, validate_report_config
+from ..foundation.registries import (
+    MAX_QUARANTINE_HORIZON_DAYS, REPORT_PARSER_REGISTRY, scrub_public, validate_report_config,
+)
 
 REPORT_ERROR_CODES: tuple[str, ...] = (
     "missing", "stale", "unreadable", "too_large", "invalid", "not_run", "diff_unavailable")
@@ -114,13 +117,55 @@ def _event_violations(config: ReportConfig, summary: ReportSummary) -> list[str]
     return violations
 
 
-def evaluate_report(config: ReportConfig, summary: ReportSummary) -> dict[str, Any]:
+EXPIRED_QUARANTINE = "expired_quarantine"
+QUARANTINE_HORIZON_EXCEEDED = "quarantine_horizon_exceeded"
+
+
+def _require_as_of(as_of: Any) -> date:
+    if not isinstance(as_of, date) or isinstance(as_of, datetime):
+        raise ValueError("a report with quarantined_tests needs the host UTC as_of date")
+    return as_of
+
+
+def quarantine_state(expires: date, as_of: date) -> Optional[str]:
+    """`EXPIRED_QUARANTINE` when ``expires`` is before ``as_of``, `QUARANTINE_HORIZON_EXCEEDED` when it lies more
+    than `ports.MAX_QUARANTINE_HORIZON_DAYS` days after it, else ``None`` (active)."""
+    if expires < as_of:
+        return EXPIRED_QUARANTINE
+    if (expires - as_of).days > MAX_QUARANTINE_HORIZON_DAYS:
+        return QUARANTINE_HORIZON_EXCEEDED
+    return None
+
+
+def active_quarantined_tests(config: ReportConfig, as_of: Optional[date]) -> list[str]:
+    """The sorted ``test`` ids of ``config``'s quarantines active on the host UTC day ``as_of`` (`quarantine_state`);
+    ``ValueError`` when ``as_of`` is not a `date`."""
+    day = _require_as_of(as_of)
+    return [q.test for q in config.quarantined_tests if quarantine_state(q.expires_on(), day) is None]
+
+
+def _quarantine_violations(config: ReportConfig, as_of: date) -> list[str]:
+    violations: list[str] = []
+    for q in config.quarantined_tests:
+        state = quarantine_state(q.expires_on(), as_of)
+        if state == EXPIRED_QUARANTINE:
+            violations.append(f"{state}: quarantined test `{report_text(q.test)}` expired on {q.expires_at} "
+                              f"(as of {as_of.isoformat()})")
+        elif state is not None:
+            violations.append(f"{state}: quarantined test `{report_text(q.test)}` expires on {q.expires_at}, more "
+                              f"than {MAX_QUARANTINE_HORIZON_DAYS} days after {as_of.isoformat()}")
+    return violations
+
+
+def evaluate_report(config: ReportConfig, summary: ReportSummary, as_of: Optional[date] = None) -> dict[str, Any]:
     """``{ok, violations, metrics, thresholds, finding_count, findings}`` of ``summary`` against every effective
     threshold of ``config`` (the parser's ``max`` / ``min`` direction), its ``required_attributes`` and its
     ``required_events``. ``ok`` only without violations: a summary of another parser, an unpublished bounded
     threshold, a bounded metric that is ``None``, required attributes without attribute data or required events
     without span-event data fail closed. At most `ports.MAX_REPORT_FINDINGS` scrubbed
-    findings are kept; ``finding_count`` stays the true total."""
+    findings are kept; ``finding_count`` stays the true total. A ``config`` with ``quarantined_tests`` needs the
+    host UTC day ``as_of`` (``ValueError`` otherwise), adds ``as_of`` and the ``quarantined_tests`` ids to the result
+    and fails each expired or over-horizon entry (`quarantine_state`)."""
     published = _published(config.parser)
     violations = [] if summary.parser == config.parser else [
         f"report was parsed by {report_text(summary.parser)!r}, not {config.parser!r}"]
@@ -129,10 +174,15 @@ def evaluate_report(config: ReportConfig, summary: ReportSummary) -> dict[str, A
         if why is not None:
             violations.append(why)
     violations += _attribute_violations(config, summary) + _event_violations(config, summary)
+    quarantine: dict[str, Any] = {}
+    if config.quarantined_tests:
+        day = _require_as_of(as_of)
+        violations += _quarantine_violations(config, day)
+        quarantine = {"as_of": day.isoformat(), "quarantined_tests": [q.test for q in config.quarantined_tests]}
     return {"ok": not violations, "violations": violations,
             "metrics": {key: summary.metrics[key] for key in sorted(summary.metrics)},
             "thresholds": dict(sorted(config.thresholds.items())), "finding_count": summary.finding_count,
-            "findings": [_finding(f) for f in summary.findings[:MAX_REPORT_FINDINGS]]}
+            "findings": [_finding(f) for f in summary.findings[:MAX_REPORT_FINDINGS]], **quarantine}
 
 
 def report_config(hook: Mapping[str, Any]) -> Optional[ReportConfig]:
@@ -206,6 +256,33 @@ def _dropped_events(base: Mapping[str, Any], live: Mapping[str, Any]) -> list[st
     return reasons
 
 
+def _quarantine_loosening(base: Mapping[str, Any], live: Mapping[str, Any]) -> list[str]:
+    """One reason per live ``quarantined_tests`` id the canonical ``base`` report does not quarantine and per id
+    whose ``expires_at`` moved later; removing an entry or expiring it sooner tightens."""
+    committed = {entry["test"]: entry["expires_at"] for entry in base.get("quarantined_tests", [])}
+    reasons: list[str] = []
+    for entry in live.get("quarantined_tests", []):
+        test, expires = entry["test"], entry["expires_at"]
+        if test not in committed:
+            reasons.append(f"quarantines test `{report_text(test)}` (until {expires}) that its committed report "
+                           "does not quarantine")
+        elif date.fromisoformat(expires) > date.fromisoformat(committed[test]):
+            reasons.append(f"extends its committed quarantine of test `{report_text(test)}` from "
+                           f"{committed[test]} to {expires}")
+    return reasons
+
+
+def _added_report_reasons(live_hook: Mapping[str, Any]) -> list[str]:
+    """A ``report`` added to a hook committed without one tightens it unless it quarantines tests: every quarantine
+    is new (an invalid added report declaring ``quarantined_tests`` is flagged as a whole)."""
+    state, live = _comparable(live_hook)
+    if state == _INVALID:
+        raw = live_hook.get("report")
+        return (["adds a `report` declaring (invalid) `quarantined_tests`"]
+                if isinstance(raw, Mapping) and "quarantined_tests" in raw else [])
+    return _quarantine_loosening({}, live)
+
+
 def _report_reasons(base_hook: Mapping[str, Any], live_hook: Mapping[str, Any]) -> list[str]:
     if "report" not in live_hook:
         return ["removes its committed `report`"]
@@ -214,13 +291,14 @@ def _report_reasons(base_hook: Mapping[str, Any], live_hook: Mapping[str, Any]) 
         return [] if _identical(live_hook.get("report"), base) else ["changes its committed (invalid) `report`"]
     if live_state == _INVALID:
         return ["replaces its committed `report` with an invalid one"]
+    quarantined = _quarantine_loosening(base, live)  # before the parser / path early return
     reasons = [f"changes its committed report `{key}` from {base[key]!r} to {live[key]!r}"
                for key in ("parser", "path") if live[key] != base[key]]
     kept = live.get("required_attributes", [])
     dropped = [f"drops its committed report required attribute `{key}`"
                for key in base.get("required_attributes", []) if key not in kept]
     dropped += _dropped_events(base, live)
-    return reasons or _threshold_loosening(base["thresholds"], live["thresholds"]) + dropped
+    return quarantined + (reasons or _threshold_loosening(base["thresholds"], live["thresholds"]) + dropped)
 
 
 def _by_name(hooks: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
@@ -237,14 +315,19 @@ def report_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> li
     removing it, changing its ``parser`` or ``path``, replacing it with an invalid one, raising / unbounding a
     ``max_*`` or lowering / unbounding a ``min_*`` effective threshold (parser defaults filled on both sides), or
     dropping a committed ``required_attributes`` key, ``required_events`` name or attribute of a committed required
-    event. Adding a ``report``, tightening a threshold or adding a required attribute, event or event attribute is no
-    finding; a removed hook is reported elsewhere."""
+    event, quarantining a test the committed report does not (also by adding a ``report`` to a hook committed
+    without one) or moving a committed quarantine's ``expires_at`` later. Adding a ``report`` without quarantines,
+    tightening a threshold, adding a required attribute, event or event attribute, or dropping / shortening a
+    quarantine is no finding; a removed hook is reported elsewhere."""
     live = _by_name(live_hooks)
     out: list[dict[str, Any]] = []
     for name, hook in _by_name(base_hooks).items():
         current = live.get(name)
-        if "report" in hook and current is not None:
-            out.extend({"name": name, "reason": why} for why in _report_reasons(hook, current))
+        if current is None:
+            continue
+        reasons = _report_reasons(hook, current) if "report" in hook else (
+            _added_report_reasons(current) if "report" in current else [])
+        out.extend({"name": name, "reason": why} for why in reasons)
     return out
 
 
@@ -452,7 +535,7 @@ def _with_changed_lines(root: Path, config: ReportConfig, summary: ReportSummary
 
 
 def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool,
-                             base_ref: Optional[str] = None) -> dict[str, Any]:
+                             base_ref: Optional[str] = None, as_of: Optional[date] = None) -> dict[str, Any]:
     if timed_out:
         return report_failure(config, "not_run", "the hook command timed out, so its report was not parsed")
     parser = REPORT_PARSER_REGISTRY.get(config.parser)
@@ -475,21 +558,23 @@ def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool,
     gated = _with_changed_lines(root, config, summary, base_ref)
     if not isinstance(gated, ReportSummary):
         return gated
-    evaluation = evaluate_report(config, gated)
+    evaluation = evaluate_report(config, gated, as_of)
+    quarantine: dict[str, Any] = {key: evaluation[key] for key in ("as_of", "quarantined_tests") if key in evaluation}
     return {"parser": config.parser, "path": config.path, "ok": evaluation.pop("ok"), "error_code": None,
             "metrics": evaluation["metrics"], "thresholds": evaluation["thresholds"],
             "violations": evaluation["violations"], "errors": [], "finding_count": evaluation["finding_count"],
-            "findings": evaluation["findings"]}
+            "findings": evaluation["findings"], **quarantine}
 
 
-def gate_report(root: Path, config: ReportConfig, *, timed_out: bool, base_ref: Optional[str] = None) -> dict[str, Any]:
+def gate_report(root: Path, config: ReportConfig, *, timed_out: bool, base_ref: Optional[str] = None,
+                as_of: Optional[date] = None) -> dict[str, Any]:
     """After the hook command ran (on the host checkout, never inside a runner session): the report result of the
     file the hook created at ``config.path`` (``not_run`` when the command ``timed_out``; ``missing`` /
     ``unreadable`` / ``too_large`` / ``invalid`` when it cannot be evaluated; ``diff_unavailable`` when a bounded
     ``min_changed_line_coverage`` cannot diff against ``base_ref``, default ``HEAD``), then that entry is removed when
     it is a regular file or a symlink (never following it). `check_preexisting_report` must have found nothing there
-    before the command ran."""
+    before the command ran. ``as_of`` is the host UTC day a ``quarantined_tests`` config needs (`evaluate_report`)."""
     try:
-        return _evaluate_created_report(Path(root), config, timed_out, base_ref)
+        return _evaluate_created_report(Path(root), config, timed_out, base_ref, as_of)
     finally:
         _remove_created_report(Path(root), config.path)

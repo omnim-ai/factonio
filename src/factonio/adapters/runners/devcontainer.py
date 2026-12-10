@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any, Collection, Iterator, Mapping, Optional, Sequence, Union
 
 from ...foundation.git_cli import minimal_subprocess_env, run_command, run_process_captured
-from ...foundation.ports import EnvCommandResult, EnvRunnerConfig, EnvRunnerError, EnvSession
+from ...foundation.ports import (
+    QUARANTINED_TESTS_ENV, EnvCommandResult, EnvRunnerConfig, EnvRunnerError, EnvSession,
+)
 from ...foundation.validators import validate_cache_env_key, validate_container_abs_path, validate_runner_rel_path
 from .common import (
     ENV_NAME_RE,
@@ -79,9 +81,20 @@ def _is_container_cache_path(value: str) -> bool:
     return len(segments) >= 3 and segments[1] == "tmp" and _CACHE_ROOT_RE.fullmatch(segments[2]) is not None
 
 
-def _forwardable(key: str, value: str) -> bool:
-    if ENV_NAME_RE.fullmatch(key) is None or _CONTROL_RE.search(value):
+def _is_test_id_array(value: str) -> bool:
+    """True only for a JSON array of control-character-free strings: test ids are data, not paths."""
+    try:
+        parsed = json.loads(value)
+    except ValueError:
         return False
+    return isinstance(parsed, list) and all(isinstance(i, str) and not _CONTROL_RE.search(i) for i in parsed)
+
+
+def _forwardable(key: str, value: str) -> bool:
+    if ENV_NAME_RE.fullmatch(key) is None or not isinstance(value, str) or _CONTROL_RE.search(value):
+        return False
+    if key == QUARANTINED_TESTS_ENV:
+        return _is_test_id_array(value)
     control = key in _FORWARD_NAMES or key.startswith("FACTONIO_")
     if value.startswith("/"):
         return _is_container_cache_path(value) and (control or _safe_cache_key(key))
@@ -91,7 +104,7 @@ def _forwardable(key: str, value: str) -> bool:
 def container_env(env: Mapping[str, str]) -> dict[str, str]:
     """The entries of ``env`` safe to set inside the container: control-character-free `_FORWARD_NAMES` and
     ``FACTONIO_*`` values that are relative without ``..`` segments, plus those names and safe cache variables whose
-    absolute values satisfy `_is_container_cache_path`."""
+    absolute values satisfy `_is_container_cache_path`; `QUARANTINED_TESTS_ENV` only as a JSON array of strings."""
     return {k: v for k, v in env.items() if _forwardable(k, v)}
 
 

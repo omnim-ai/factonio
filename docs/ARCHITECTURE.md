@@ -128,7 +128,11 @@ thresholds (`evaluate_report`), canonical gate loosening (`report_loosening`) an
 (`report_rel_path`, `hunk_added_lines`, `apply_changed_line_coverage`), while its thin shell reads the report
 confined to the Repository root without following symlinks, at most the parser's 16 MiB cap, and never inside a
 runner session, and diffs the checkout against the PR base with read-only `git` (`changed_lines`) only for a bounded
-`min_changed_line_coverage`; owner approval digests every hook `report`. The `quint` backend is the default; `tlc` is opt-in and
+`min_changed_line_coverage`; owner approval digests every hook `report`. A `junit` report's owner-approved
+`ports.QuarantinedTest` entries (`quarantined_tests`) are judged on one host UTC day per run (`run_harness_hooks`):
+the Pure Core picks the active ids (`active_quarantined_tests`), which reach the hook as `FACTONIO_QUARANTINED_TESTS`,
+fails expired or over-90-day entries and flags new or extended quarantines as loosening; the exit code stays
+authoritative. The `quint` backend is the default; `tlc` is opt-in and
 runs `java` with `$FACTONIO_TLA2TOOLS_JAR`, rejecting a replay whose distinct-states count is below its record count.
 The declarative Stack Packs ([adapters/stacks/](../src/factonio/adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
@@ -215,7 +219,7 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | [validators.py](../src/factonio/foundation/validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths, `mise` tool specs and `TOOLKIT_TOOL_RE` toolkit tool ids) | Coerce invalid input in an adapter |
 | [git_cli.py](../src/factonio/foundation/git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [store_kanban.py](../src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
-| [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` (with its `StackToolkitEntry` toolkit) / `EnvRunnerConfig` / `ReportConfig` (with its `RequiredEvent` entries) / `ReportSummary` (with its `EventPresence` tallies) / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
+| [ports.py](../src/factonio/foundation/ports.py) + [registries.py](../src/factonio/foundation/registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` (with its `StackToolkitEntry` toolkit) / `EnvRunnerConfig` / `ReportConfig` (with its `RequiredEvent` and `QuarantinedTest` entries) / `ReportSummary` (with its `EventPresence` tallies) / `FileLineCoverage` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
 | `registries.validate_report_config` / `validate_formal_config` | Turning a hook `report` object or a formal trace config into its immutable, registry-validated config | Validate report or formal configs anywhere else |
 
 ## Component Map (On-Demand C4 Level 3)

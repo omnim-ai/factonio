@@ -24,8 +24,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.foundation import registries
 from factonio.foundation.ports import (
-    MAX_REPORT_FINDINGS, EventPresence, ReportConfig, ReportFinding, ReportParseError, ReportSummary, ReportThreshold,
-    RequiredEvent,
+    MAX_REPORT_FINDINGS, EventPresence, QuarantinedTest, ReportConfig, ReportFinding, ReportParseError, ReportSummary,
+    ReportThreshold, RequiredEvent,
 )
 from factonio.foundation.registries import STACK_PACK_ID_RE, Registry, validate_report_config, validate_report_parser
 
@@ -1652,7 +1652,7 @@ class TestRequiredEventsConfig(unittest.TestCase):
                     ValueError, f"^report parser '{raw['parser']}' does not support required_events$"):
                 validate_report_config({**raw, "required_events": [{"name": "e"}]}, hook_kind=kind)
         with self.assertRaisesRegex(ValueError, "^report must be a mapping with parser, path and optional thresholds / "
-                                                "required_attributes / required_events keys$"):
+                                                "required_attributes / required_events / quarantined_tests keys$"):
             validate_report_config({**self.RAW, "required_event": []}, hook_kind="o11y_check")
 
     def test_opt_in_is_a_boolean_class_attribute(self) -> None:
@@ -1692,6 +1692,87 @@ class TestRequiredEventsConfig(unittest.TestCase):
         for bad in ({"e": 1}, {"": seen}, {1: seen}, [("e", seen)]):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "event_presence"):
                 ReportSummary("p", {}, (), 0, event_presence=bad)  # type: ignore[arg-type]  # fail-closed probe
+
+
+def quarantine(test: str = "pkg.Suite.test_flaky", expires_at: str = "2027-01-31", **fields: Any) -> dict[str, Any]:
+    return {"test": test, "owner": "team-core", "expires_at": expires_at, "reason": "flaky on CI (issue 42)",
+            **fields}
+
+
+class TestQuarantinedTestsConfig(unittest.TestCase):
+    RAW = {"parser": "junit", "path": "build/junit.xml"}
+
+    def _tests(self, value: Any) -> tuple[QuarantinedTest, ...]:
+        return validate_report_config({**self.RAW, "quarantined_tests": value}, hook_kind="property_test"
+                                      ).quarantined_tests
+
+    def test_junit_takes_entries_sorted_by_test_and_canonical_bytes_appear_only_when_declared(self) -> None:
+        config = validate_report_config({**self.RAW, "quarantined_tests": [quarantine("b c[1], d"), quarantine("a")]},
+                                        hook_kind="custom")
+        self.assertEqual([q.test for q in config.quarantined_tests], ["a", "b c[1], d"])
+        self.assertEqual(list(config.to_dict()), ["parser", "path", "thresholds", "quarantined_tests"])
+        self.assertEqual(config.to_dict()["quarantined_tests"][0], {
+            "expires_at": "2027-01-31", "owner": "team-core", "reason": "flaky on CI (issue 42)", "test": "a"})
+        bare = validate_report_config(self.RAW, hook_kind="custom")
+        self.assertEqual(json.dumps(bare.to_dict()), json.dumps(
+            {"parser": "junit", "path": "build/junit.xml",
+             "thresholds": {"max_errors": 0.0, "max_failures": 0.0, "min_tests": 1.0}}))
+        self.assertEqual(len(self._tests([quarantine(f"t{i:02}") for i in range(64)])), 64)
+        top = self._tests([quarantine("x" * 256, owner="o" * 128, reason="r" * 256)])[0]
+        self.assertEqual((len(top.test), len(top.owner), len(top.reason), top.expires_on().isoformat()),
+                         (256, 128, 256, "2027-01-31"))
+        self.assertEqual(self._tests([quarantine(expires_at="2028-02-29")])[0].expires_at, "2028-02-29")
+
+    def test_invalid_quarantined_tests_fail_closed(self) -> None:
+        for value in ([], [quarantine(f"t{i}") for i in range(65)], quarantine(), "t", None, (quarantine(),)):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "^report.quarantined_tests must be a list of 1 to 64 quarantine objects$"):
+                self._tests(value)
+        entry = quarantine()
+        for bad in ({k: v for k, v in entry.items() if k != "owner"}, {**entry, "extra": 1}, "t", ["t"], None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                    ValueError, r"^report\.quarantined_tests\[1\] must be an object with exactly the keys "
+                                "expires_at, owner, reason, test$"):
+                self._tests([quarantine("ok"), bad])
+        fields: dict[str, tuple[Any, ...]] = {
+            "test": ("", " t", "t ", "a\nb", "a\rb", "a\0b", "a\x1bb", "x" * 257, 1, None),
+            "owner": ("", " o", "o\t", "o" * 129, ["o"]),
+            "reason": ("", "r\n", "r" * 257, 3),
+            "expires_at": ("2026-02-30", "2026-13-01", "20260101", "2026-01-01T00:00:00Z", "2026-W01-1",
+                           "2026-1-01", " 2026-01-01", "\u0662\u0660\u0662\u0666-01-01", "", 20260101, None)}
+        for key, values in fields.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(
+                        ValueError, rf"^report\.quarantined_tests\[0\]: quarantined test {key} must be"):
+                    self._tests([quarantine(**{key: value})])
+        with self.assertRaisesRegex(ValueError, "^report.quarantined_tests test ids must be unique$"):
+            self._tests([quarantine("t"), quarantine("t", expires_at="2027-01-01")])
+        for raw, kind in (({"parser": "sarif", "path": "a.sarif"}, "custom"),
+                          ({"parser": "otel_traces", "path": "a.json"}, "o11y_check"),
+                          ({"parser": "lcov", "path": "a.info"}, "custom")):
+            with self.subTest(parser=raw["parser"]), self.assertRaisesRegex(
+                    ValueError, f"^report parser '{raw['parser']}' does not support quarantined_tests$"):
+                validate_report_config({**raw, "quarantined_tests": [quarantine()]}, hook_kind=kind)
+
+    def test_opt_in_is_a_boolean_class_attribute(self) -> None:
+        install_parsers(self, _parser(supports_quarantined_tests=True))
+        raw = {"parser": "fake_json", "path": "r.fake.json", "quarantined_tests": [quarantine()]}
+        self.assertEqual(len(validate_report_config(raw, hook_kind="custom").quarantined_tests), 1)
+        for flag in (False, 1, "yes", None):
+            install_parsers(self, _parser(supports_quarantined_tests=flag))
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                validate_report_config(raw, hook_kind="custom")
+        for flag in (1, "yes", None):
+            with self.subTest(flag=flag), self.assertRaisesRegex(
+                    ValueError, "^report parser 'fake_json' supports_quarantined_tests must be a boolean$"):
+                validate_report_parser(_parser(supports_quarantined_tests=flag))
+
+    def test_value_types_validate(self) -> None:
+        a, b = QuarantinedTest(**quarantine("a")), QuarantinedTest(**quarantine("b"))
+        for tests in ((b, a), (a, a), ("a",), [a], tuple(QuarantinedTest(**quarantine(f"t{i:02}")) for i in range(65))):
+            with self.subTest(tests=tests), self.assertRaisesRegex(ValueError, "quarantined_tests"):
+                ReportConfig("junit", "a.xml", {}, (), (), tests)  # type: ignore[arg-type]  # fail-closed probe
+        self.assertEqual(ReportConfig("junit", "a.xml", {}, (), (), (a, b)).quarantined_tests, (a, b))
 
 
 class TestBuiltinReportParsers(unittest.TestCase):
@@ -1734,6 +1815,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
                                  {"max_dynamic": None, "max_unreferenced": None} if pid == "flag_audit" else {})
                 self.assertIs(getattr(parser, "supports_required_attributes", False), pid == "otel_traces")
                 self.assertIs(getattr(parser, "supports_required_events", False), pid == "otel_traces")
+                self.assertIs(getattr(parser, "supports_quarantined_tests", False), pid == "junit")
 
     def test_findings_are_capped_with_the_true_count(self) -> None:
         cases = {
