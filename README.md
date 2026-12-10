@@ -15,7 +15,7 @@ Define, optional UI Design, parallel git-Worktree Build, and mutually isolated C
 
 **[Quick Start](#quick-start)** · **[How It Works](#how-it-works)** · **[Desktop UI](#desktop-ui)** · **[Stack Support](#stack-support-matrix)** · **[Guides](#guides)** · **[Develop & Contribute](#developing-and-contributing)**
 
-![Animated walkthrough of Factonio taking an issue from Define and Design through parallel Build, an isolated Behavior Check catch, Retry 1, a Verify pass, and PR merge in Hermes Desktop](docs/images/demo-workflow.gif)
+![Animated walkthrough of Factonio taking an issue from Define and Design through parallel Build, an isolated Behavior Check catch, a bounded Retry, a Verify pass, and PR merge in Hermes Desktop](docs/images/demo-workflow.gif)
 
 *End-to-end Factonio Workstream in Hermes Desktop: Define → Design → Build → isolated Code Check + Behavior Check Verify → bounded Retry → exact-HEAD Merge Gate.*
 
