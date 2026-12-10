@@ -134,6 +134,15 @@ export const getInbox = (ctx: Rest, query?: InboxQuery) => ctx.rest<InboxRespons
 export const getTrail = (ctx: Rest, query?: TrailQuery) => ctx.rest<LedgerResponse>(withQuery('/v2/trail', QUERY_PARAMS.trail, query))
 export const postTrailDecision = (ctx: Rest, body: Record<string, unknown>) =>
   ctx.rest<TrailDecisionResponseV2>('/v2/trail/decisions', { method: 'POST', body })
+/** `GET /workstreams/{ws}/report` (v1 route, no capability): an investigation's barrier-scrubbed `investigation.md`. */
+export interface ReportResponse {
+  readonly exists: boolean
+  readonly content: string | null
+  readonly updated_at: string | null
+  readonly truncated: boolean
+  readonly redacted: boolean
+}
+export const getReport = (ctx: Rest, workstream: string) => ctx.rest<ReportResponse>(`/workstreams/${seg(workstream)}/report`)
 export const getRepos = (ctx: Rest) => ctx.rest<ReposResponse>('/v2/repos')
 export const getRepo = (ctx: Rest, slug: string) => ctx.rest<RepoV2>(`/v2/repos/${seg(slug)}`)
 export const getRepoHarness = (ctx: Rest, slug: string) => ctx.rest<RepoHarnessV2>(`/v2/repos/${seg(slug)}/harness`)

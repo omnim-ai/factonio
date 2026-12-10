@@ -1,15 +1,17 @@
-// The `/factonio` URL scheme (spec "URL scheme"): `?tab=inbox|workstreams|insights|ledger|repos` plus each tab's
+// The `/factonio` URL scheme (spec "URL scheme"): `?tab=work|insights|ledger|repos` plus each tab's
 // documented parameters. Read through `useRoute` (the reactive `ROUTE` atom), written through `navigatePage`.
 import type { InboxItemV2 } from '../types/api.generated'
 import { ROUTE_PATH } from '../pure/constants'
 import { ROUTE, routeQueryParam } from './host'
 import { host, useValue } from './runtime'
 
-export const PAGE_TABS = ['inbox', 'workstreams', 'insights', 'ledger', 'repos'] as const
+export const PAGE_TABS = ['work', 'insights', 'ledger', 'repos'] as const
 export type PageTab = (typeof PAGE_TABS)[number]
 
-/** Historical `?tab=` values keep opening their successor tab. */
-export const TAB_ALIASES: Readonly<Record<string, PageTab>> = { overview: 'insights', decisions: 'ledger', repositories: 'repos' }
+/** Historical `?tab=` values keep opening their successor tab (every other parameter keeps its meaning). */
+export const TAB_ALIASES: Readonly<Record<string, PageTab>> = {
+  inbox: 'work', workstreams: 'work', overview: 'insights', decisions: 'ledger', repositories: 'repos',
+}
 
 export const INSPECTOR_STAGES = ['framing', 'build', 'mechanical_verification', 'ai_verification', 'merge_gate'] as const
 export const LEDGER_PRESETS = ['mine', 'human', 'merges', 'overrides', 'flagged', 'all'] as const
@@ -88,17 +90,23 @@ export function pageHref(params: RouteParams): string {
 
 export const navigatePage = (params: RouteParams): void => host.navigate(pageHref(params))
 
+/** The Inspector in `Work` on a workstream (and its unit and stage, when given). */
+export const inspectorHref = (ws: string, unit?: string | null, stage?: string | null): string => pageHref({ tab: 'work', ws, unit, stage })
+
+/** One gate selected in `Work`. */
+export const gateHref = (itemId: string): string => pageHref({ tab: 'work', item: itemId })
+
 /**
  * Where an inbox item leads, from its fields alone: a workstream item opens the Inspector (on its unit),
- * `approve_harness` the repo's harness drawer, `audit_finding` the flagged Ledger; anything else its Inbox row.
+ * `approve_harness` the repo's harness drawer, `audit_finding` the flagged Ledger; anything else its gate in `Work`.
  */
 export function inboxItemHref(item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo'>): string {
-  if (item.workstream) return pageHref({ tab: 'workstreams', ws: item.workstream, unit: item.unit_key })
+  if (item.workstream) return inspectorHref(item.workstream, item.unit_key)
   if (item.kind === 'approve_harness' && item.repo) return pageHref({ tab: 'repos', repo: item.repo, harness: '1' })
   if (item.kind === 'audit_finding') return pageHref({ tab: 'ledger', preset: 'flagged' })
-  return pageHref({ tab: 'inbox', item: item.id })
+  return gateHref(item.id)
 }
 
-/** The link rule: an item that needs you opens its Inbox row; anything else opens where you watch it. */
+/** The link rule: an item that needs you opens its gate in `Work`; anything else opens where you watch it. */
 export const itemHref = (item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo' | 'needs_you'>): string =>
-  (item.needs_you ? pageHref({ tab: 'inbox', item: item.id }) : inboxItemHref(item))
+  (item.needs_you ? gateHref(item.id) : inboxItemHref(item))

@@ -6,10 +6,9 @@ import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
-import { pageHref } from '../../api/routes'
 import { plural } from '../../pure/formatters'
 import type { TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
-import { AuditLink, NavLink } from '../rail/NavLink'
+import { AuditLink } from '../rail/NavLink'
 import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
 import { listQuery, useOlderPages, useRepoOptions, useTaxonomy, useWorkstreamList } from './data'
 import type { ListFilters } from './data'
@@ -21,26 +20,16 @@ const ALL = 'all'
 const unitsLine = (w: Pick<WorkstreamSummaryV2, 'done_units' | 'planned_units'>): string =>
   w.planned_units === null ? `${plural(w.done_units, 'unit', 'units')} done` : `${w.done_units} of ${plural(w.planned_units, 'unit', 'units')} done`
 
-/** The served gates (`needs`, at most three) as Inbox links, then "N more in Inbox ↗" up to `needs_you_count`. */
-function NeedLines({ w, taxonomy }: { w: WorkstreamSummaryV2; taxonomy: TaxonomyResponse | undefined }) {
-  const needs = w.needs as WorkstreamSummaryV2['needs'] | undefined
-  if (!Array.isArray(needs)) return null // an older backend serves no `needs`
-  const more = w.needs_you_count - needs.length
-  if (needs.length === 0 && more <= 0) return null
-  return <ul className="fc2-ws-needs" aria-label="Needs you">
-    {needs.map(n => <li key={n.item_id} data-kind={n.kind}>
-      <NavLink href={pageHref({ tab: 'inbox', item: n.item_id })}>
-        <span key="k" className="fc2-chip">{taxonomyLabel(taxonomy, 'inbox_kinds', n.kind)}</span>
-        <span key="t" className="fc2-ws-need-title">{n.title}</span>
-      </NavLink>
-    </li>)}
-    {more > 0 ? <li key="more"><NavLink href={pageHref({ tab: 'inbox' })}>{`${more} more in Inbox`}</NavLink></li> : null}
-  </ul>
-}
+/** The selected workstream (and unit) of `Work`, marked current in the list. */
+export interface Current { readonly ws: string | null; readonly unit: string | null }
 
-/** One workstream: title, served status badge, menu, repo, done / planned, its gates, audit link and unit rows. */
-function WorkstreamCard({ ctx, w, taxonomy, labels, go }: { ctx: PluginContext; w: WorkstreamSummaryV2; taxonomy: TaxonomyResponse | undefined; labels: readonly string[]; go: Go }) {
-  return <article className="fc2-ws" data-ws={w.workstream} data-status={w.status}>
+/**
+ * One workstream: title, served status badge, repo, done / planned, menu, audit link and unit rows. Its gates are
+ * not repeated here: they are the `Needs you` section at the top of the same column (DESIGN V4).
+ */
+function WorkstreamCard({ ctx, w, labels, go, current }: { ctx: PluginContext; w: WorkstreamSummaryV2; labels: readonly string[]; go: Go; current: Current }) {
+  const here = current.ws === w.workstream
+  return <article className="fc2-ws" data-ws={w.workstream} data-status={w.status} data-current={here && current.unit === null ? 'true' : 'false'}>
     <header key="h" className="fc2-ws-head">
       <h3 key="t" className="fc2-ws-title">
         <button type="button" className="fc2-link" data-action="open-ws" onClick={() => go({ ws: w.workstream, unit: null, stage: null })}>{w.title}</button>
@@ -49,10 +38,9 @@ function WorkstreamCard({ ctx, w, taxonomy, labels, go }: { ctx: PluginContext; 
       <span key="m" className="fc2-ws-meta">{[w.repo ?? 'No repository', unitsLine(w)].join(' · ')}</span>
       <WorkstreamMenu key="menu" ctx={ctx} ws={w} inWorkstreams />
     </header>
-    <NeedLines key="n" w={w} taxonomy={taxonomy} />
     <AuditLink key="a" count={w.audit_count} workstream={w.workstream} />
     {w.units.length > 0
-      ? <ul key="u" className="fc2-units">{w.units.map(u => <UnitRow key={u.key} unit={u} labels={labels} onOpen={() => go({ ws: w.workstream, unit: u.key, stage: null })} />)}</ul>
+      ? <ul key="u" className="fc2-units">{w.units.map(u => <UnitRow key={u.key} unit={u} labels={labels} current={here && current.unit === u.key} onOpen={() => go({ ws: w.workstream, unit: u.key, stage: null })} />)}</ul>
       : <p key="u" className="fc2-help fc2-ws-pad">{noUnitsCopy(w.framing)}</p>}
   </article>
 }
@@ -104,7 +92,7 @@ function NoMatch({ filtered, go }: { filtered: boolean; go: Go }) {
   </div>
 }
 
-function ListBody({ ctx, route, go }: { ctx: PluginContext; route: WsRoute; go: Go }) {
+function ListBody({ ctx, route, go, current }: ListProps) {
   const taxonomy = useTaxonomy(ctx)
   const known = taxonomy?.workstream_statuses.map(e => e.code)
   const f: ListFilters = { status: known === undefined || known.includes(route.status ?? '') ? route.status : null, repo: route.repo }
@@ -119,7 +107,7 @@ function ListBody({ ctx, route, go }: { ctx: PluginContext; route: WsRoute; go: 
     </div>
     <ScreenState key="list" query={page.query} paused={page.paused} isEmpty={d => d.workstreams.length === 0} empty={<NoMatch filtered={f.status !== null || f.repo !== null} go={go} />}>
       {() => <div className="fc2-ws-list">
-        {more.rows.map(w => <WorkstreamCard key={w.workstream} ctx={ctx} w={w} taxonomy={taxonomy} labels={labels} go={go} />)}
+        {more.rows.map(w => <WorkstreamCard key={w.workstream} ctx={ctx} w={w} labels={labels} go={go} current={current} />)}
         {more.canLoad ? <button key="more" type="button" className="fc2-btn fc2-more" data-action="load-more" disabled={more.busy} aria-busy={more.busy ? 'true' : 'false'} onClick={() => { void more.load() }}>{'Load more'}</button> : null}
         {more.error ? <p key="err" className="fc2-err" role="alert">{more.error}</p> : null}
       </div>}
@@ -127,16 +115,15 @@ function ListBody({ ctx, route, go }: { ctx: PluginContext; route: WsRoute; go: 
   </>
 }
 
-/** Every live workstream in every session and repository (`GET /v2/workstreams?scope=global`). No text search. */
-export function WorkstreamsList({ ctx, route, go }: { ctx: PluginContext; route: WsRoute; go: Go }) {
-  const { status } = useStatusQuery(ctx)
-  return <div className="fc2-workstreams">
-    <header key="h" className="fc2-view-head">
-      <h2 key="t" className="fc2-view-title">{'Workstreams'}</h2>
-      <p key="s" className="fc2-sub">{'Every workstream in every session and repository. The rail shows only the focused session.'}</p>
-    </header>
+interface ListProps { ctx: PluginContext; route: WsRoute; go: Go; current: Current }
+
+/** The `Work` list's workstreams in every chat and repository (`GET /v2/workstreams?scope=global`). No text search. */
+export function WorkstreamsList(p: ListProps) {
+  const { status } = useStatusQuery(p.ctx)
+  return <section className="fc2-sec fc2-workstreams" aria-labelledby="fc2-wk-ws" data-section="workstreams">
+    <h3 key="h" id="fc2-wk-ws" className="fc2-sec-head">{'Workstreams'}</h3>
     <CapabilityGate key="g" status={status} requires={['v2_workstreams']} surface="Workstreams">
-      {() => <ListBody ctx={ctx} route={route} go={go} />}
+      {() => <ListBody {...p} />}
     </CapabilityGate>
-  </div>
+  </section>
 }

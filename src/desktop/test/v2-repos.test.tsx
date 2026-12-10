@@ -290,8 +290,8 @@ describe('pending repository mutations stay single-flight across drawer, editor 
 
   for (const [how, away] of [
     ['closing and reopening the drawer', (m: { render: () => unknown }) => { const t = m.render(); click(t, btn(t, 'close-harness')); expect(drawerOf(m.render())).toBeNull() }],
-    ['switching Repos → Workstreams → Repos', (m: { render: () => unknown }) => { viaTab(m, 'workstreams') }],
-    ['switching Repos → Inbox → Repos', (m: { render: () => unknown }) => { viaTab(m, 'inbox') }],
+    ['switching Repos → Work → Repos', (m: { render: () => unknown }) => { viaTab(m, 'work') }],
+    ['switching Repos → Ledger → Repos', (m: { render: () => unknown }) => { viaTab(m, 'ledger') }],
   ] as const) {
     test(`a pending Run audit survives ${how}: still busy, a click posts nothing, settling re-enables it`, async () => {
       answer()
@@ -341,7 +341,7 @@ describe('pending repository mutations stay single-flight across drawer, editor 
     const m = mountRepos('', () => gate.promise)
     let tree = openDrawer(m)
     click(tree, btn(tree, 'run-audit'))
-    viaTab(m, 'inbox')
+    viaTab(m, 'work')
     if (drawerOf(m.render()) === null) openDrawer(m)
     gate.reject({ status: 503, body: { detail: 'busy' } })
     await tick()
@@ -369,7 +369,7 @@ describe('pending repository mutations stay single-flight across drawer, editor 
     choose(m.render(), 'merge_policy', 'auto')
     let tree = await submit(m)
     expect(get(editor(tree), n => n.type === 'fieldset').props['disabled']).toBe(true)
-    viaTab(m, 'workstreams')
+    viaTab(m, 'work')
     tree = m.render()
     click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'edit-policy')))
     tree = m.render()

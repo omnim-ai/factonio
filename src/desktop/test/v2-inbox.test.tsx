@@ -1,6 +1,7 @@
-// The Inbox tab (Unit 3): landing tab with the global need-you badge, "Needs you · N" then "Being handled · N",
-// each item's served text, chips and `actions[]`, expansion and its deep links, `?item=` deep links, "Reply in
-// chat" (composer prefill with clipboard fallback), the empty state and the loading / error / unsupported states.
+// The Work tab's gates (page-work-tab): landing tab with the global need-you badge, "Needs you · N" then the
+// collapsible "Being handled · N" as rows that select a gate, the master-detail selection (default, `?item=`, the
+// `inbox` / `workstreams` aliases, Back to Work, a closed gate), the gate detail (served text, facts, actions and links,
+// "Reply in chat", "Archive workstream…"), the empty state and the loading / error / unsupported states.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
@@ -68,12 +69,16 @@ const again = (m: Mounted): unknown => { m.render(); return m.render() }
 const at = (m: Mounted, hash: string): unknown => atLocation(hash, () => again(m))
 
 const panel = (tree: unknown): HostNode => get(tree, byAttr('role', 'tabpanel'), 'tab panel')
-const items = (tree: unknown) => findAll(tree, hasCls('fc2-item')).map(h => h.node)
-const itemById = (tree: unknown, id: string) => get(tree, n => hasCls('fc2-item')(n) && n.props['data-id'] === id, `item ${id}`)
-const sections = (tree: unknown) => findAll(tree, hasCls('fc2-sec')).map(h => ({
-  section: h.node.props['data-section'], head: normText(get(h.node, hasCls('fc2-sec-head'))), ids: items(h.node).map(n => n.props['data-id']),
+const list = (tree: unknown): HostNode => get(tree, hasCls('fc2-work-list'), 'work list')
+const detail = (tree: unknown): HostNode => get(tree, hasCls('fc2-work-detail'), 'work detail')
+const picks = (tree: unknown) => findAll(tree, hasCls('fc2-pick')).map(h => h.node)
+const pickById = (tree: unknown, id: string) => get(tree, n => hasCls('fc2-pick')(n) && n.props['data-id'] === id, `pick ${id}`)
+const gateSections = (tree: unknown) => findAll(list(tree), n => hasCls('fc2-sec')(n) && n.props['data-section'] !== 'workstreams').map(h => ({
+  section: h.node.props['data-section'], head: normText(get(h.node, hasCls('fc2-sec-head'))), ids: picks(h.node).map(n => n.props['data-id']),
 }))
 const links = (n: HostNode) => findAll(n, byAttr('data-action', 'open-link')).map(h => [normText(h.node), h.node.props['data-href']])
+const picked = (tree: unknown) => get(tree, hasCls('fc2-work')).props['data-picked']
+const gate = (tree: unknown) => get(detail(tree), hasCls('fc2-work-item'), 'gate detail')
 
 beforeEach(() => {
   env.navigations.length = 0
@@ -81,14 +86,14 @@ beforeEach(() => {
 })
 afterEach(() => { env.queryData = {} })
 
-describe('Inbox tab', () => {
-  test('lands on Inbox; the tab carries the global need-you count from GET /v2/inbox?scope=global', async () => {
+describe('Work tab: gates', () => {
+  test('lands on Work; the tab carries the global need-you count from GET /v2/inbox?scope=global', async () => {
     v2Env(ok(inboxOf([LAND, REPLY, HANDLED])))
     const m = mountArea('page')
     const tree = at(m, '#/factonio')
-    expect(panel(tree).props['data-tab']).toBe('inbox')
-    const tab = get(tree, byAttr('id', 'fc2-tab-inbox'))
-    expect([normText(tab), get(tab, byAttr('data-badge', 'need-you')).props['aria-label']]).toEqual(['Inbox 2', '2 need you'])
+    expect(panel(tree).props['data-tab']).toBe('work')
+    const tab = get(tree, byAttr('id', 'fc2-tab-work'))
+    expect([normText(tab), get(tab, byAttr('data-badge', 'need-you')).props['aria-label']]).toEqual(['Work 2', '2 need you'])
     const q = seen.filter(o => o.queryKey[2] === 'inbox')
     expect(q.length).toBeGreaterThan(1)
     expect(new Set(q.map(o => JSON.stringify(o.queryKey)))).toEqual(new Set([JSON.stringify(['factonio', 'v2', 'inbox', 'global'])]))
@@ -99,85 +104,93 @@ describe('Inbox tab', () => {
     v2Env(ok(inboxOf([HANDLED])))
     expect(find(at(mountArea('page'), '#/factonio'), byAttr('data-badge', 'need-you'))).toBeNull()
     v2Env(LOADING)
-    expect(normText(get(at(mountArea('page'), '#/factonio'), byAttr('id', 'fc2-tab-inbox')))).toBe('Inbox')
+    expect(normText(get(at(mountArea('page'), '#/factonio'), byAttr('id', 'fc2-tab-work')))).toBe('Work')
   })
 
-  test('"Needs you · N" then "Being handled · N (nothing needed from you)", in served order', () => {
+  test('"Needs you · N" then the open, collapsible "Being handled · N (nothing needed from you)", in served order', () => {
     v2Env(ok(inboxOf([LAND, REPLY, HARNESS, HANDLED])))
-    const tree = at(mountArea('page'), '#/factonio?tab=inbox')
-    expect(sections(tree)).toEqual([
+    const m = mountArea('page')
+    let tree = at(m, '#/factonio?tab=work')
+    expect(gateSections(tree)).toEqual([
       { section: 'needs-you', head: 'Needs you · 3', ids: [LAND.id, REPLY.id, HARNESS.id] },
       { section: 'being-handled', head: 'Being handled · 1 (nothing needed from you)', ids: [HANDLED.id] },
     ])
     expect(find(tree, byAttr('data-empty', 'inbox'))).toBeNull()
+    const handled = get(list(tree), byAttr('data-section', 'being-handled'))
+    expect(get(handled, hasCls('fc2-disc-btn')).props['aria-expanded']).toBe('true')
+    fire(find(handled, hasCls('fc2-disc-btn')))
+    tree = again(m)
+    expect([get(list(tree), hasCls('fc2-disc-btn')).props['aria-expanded'], find(list(tree), byAttr('data-id', HANDLED.id)), env.navigations]).toEqual(['false', null, []])
   })
 
-  test('each item shows title, sentence, context, kind / repo / time chips and its served actions', () => {
+  test('a row is its title over kind · repository · age (being handled: its served sentence); no actions in the list', () => {
     v2Env(ok(inboxOf([LAND, HARNESS, HANDLED])))
-    const tree = at(mountArea('page'), '#/factonio?tab=inbox')
-    const land = itemById(tree, LAND.id)
-    expect([normText(get(land, hasCls('fc2-item-title'))), normText(get(land, hasCls('fc2-item-sub'))), normText(get(land, hasCls('fc2-item-ctx')))])
-      .toEqual(['PR #42 is ready to land', 'A verified Change with a green Merge Gate waits for you to land it.', 'Acme API retries'])
-    expect(findAll(get(land, hasCls('fc2-item-meta')), () => true).slice(1).map(h => normText(h.node))).toEqual(['Land change', 'acme-api', '5m ago'])
-    // Glyph names the group without colour; actions come from the descriptor only.
-    expect(get(land, n => n.type === 'svg').props['aria-label']).toBe('Needs you')
-    expect(findAll(land, hasCls('fc2-act')).map(h => [h.node.props['data-kind'], normText(h.node)])).toEqual([['land_change', 'Land change']])
-    // An unknown kind label renders the raw code; a dateless item has no time chip.
-    const harness = itemById(tree, HARNESS.id)
-    expect(findAll(get(harness, hasCls('fc2-item-meta')), n => n.type === 'span').map(h => normText(h.node))).toEqual(['approve_harness', 'acme-api'])
-    const handled = itemById(tree, HANDLED.id)
-    expect(get(handled, n => n.type === 'svg').props['aria-label']).toBe('Being handled')
-    const act = get(handled, hasCls('fc2-act'))
-    expect([act.props['data-state'], get(act, n => n.type === 'button').props['disabled'], normText(get(act, hasCls('fc2-act-reason')))])
-      .toEqual(['disabled', true, 'A Build retry is running; countersign opens when it ends.'])
+    const tree = at(mountArea('page'), '#/factonio?tab=work')
+    const row = (id: string) => [normText(get(pickById(tree, id), hasCls('fc2-pick-title'))), normText(get(pickById(tree, id), hasCls('fc2-pick-sub'))), get(pickById(tree, id), n => n.type === 'svg').props['aria-label']]
+    expect(row(LAND.id)).toEqual(['PR #42 is ready to land', 'Land change · acme-api · 5m ago', 'Needs you'])
+    // An unknown kind label renders the raw code; a dateless item has no age.
+    expect(row(HARNESS.id)).toEqual(['Approve the harness of acme-api', 'approve_harness · acme-api', 'Needs you'])
+    expect(row(HANDLED.id)).toEqual(['Rail unit', HANDLED.sentence, 'Being handled'])
+    expect(findAll(list(tree), hasCls('fc2-act'))).toEqual([])
   })
 
-  test('expanding shows the detail and the deep link; ?item= opens it directly', () => {
-    v2Env(ok(inboxOf([LAND, HARNESS, AUDIT, AUDIT_LOOSE])))
+  test('master-detail: the first needs-you gate is the default detail; a row picks its gate and keeps the list filters', () => {
+    v2Env(ok(inboxOf([HANDLED, LAND, HARNESS])))
     const m = mountArea('page')
-    let tree = at(m, '#/factonio?tab=inbox')
-    expect(find(tree, hasCls('fc2-item-body'))).toBeNull()
-    const head = (id: string) => find(itemById(tree, id), byAttr('data-action', 'toggle-item'))
-    fire(head(LAND.id))
-    tree = again(m)
-    const land = itemById(tree, LAND.id)
-    expect([land.props['data-open'], get(land, byAttr('data-action', 'toggle-item')).props['aria-expanded']]).toEqual(['true', 'true'])
-    expect(env.navigations.at(-1)).toBe(`/factonio?tab=inbox&item=${LAND.id}`)
-    const body = get(land, hasCls('fc2-item-body'))
-    expect(normText(body)).toContain('Workstream acme-api-i42 Unit pr:42 Repository acme-api Card t_aaaa1111')
-    expect(links(body)).toEqual([['Open in the Inspector', `/factonio?tab=workstreams&ws=${WS}&unit=pr%3A42`]])
-    fire(find(body, byAttr('data-action', 'open-link')))
-    expect(env.navigations.at(-1)).toBe(`/factonio?tab=workstreams&ws=${WS}&unit=pr%3A42`)
-    // Toggling again collapses and clears `item`.
-    fire(head(LAND.id))
-    tree = again(m)
-    expect([find(tree, hasCls('fc2-item-body')), env.navigations.at(-1)]).toEqual([null, '/factonio?tab=inbox'])
+    let tree = at(m, '#/factonio?tab=work&status=done')
+    // Default: not picked (a narrow page shows the list alone), the first needs-you row reads as current.
+    expect([picked(tree), gate(tree).props['data-id'], pickById(tree, LAND.id).props['aria-current'], m.focusLog]).toEqual(['false', LAND.id, 'true', []])
+    fire(find(list(tree), n => hasCls('fc2-pick')(n) && n.props['data-id'] === HARNESS.id))
+    expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&item=${HARNESS.id}&status=done`)
+    tree = at(m, `#/factonio?tab=work&item=${HARNESS.id}&status=done`)
+    expect([picked(tree), gate(tree).props['data-id'], pickById(tree, HARNESS.id).props['aria-current'], pickById(tree, LAND.id).props['aria-current']]).toEqual(['true', HARNESS.id, 'true', undefined])
+    // A pick moves focus to the detail once (the list it was made in may be hidden).
+    expect(m.focusLog).toEqual(['Selected work'])
+    again(m)
+    expect(m.focusLog).toEqual(['Selected work'])
+    fire(find(gate(tree), byAttr('data-action', 'back-to-work')))
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=work&status=done')
+    // Nothing needs you and nothing routed: nothing is selected.
+    v2Env(ok(inboxOf([HANDLED])))
+    expect(normText(get(detail(at(mountArea('page'), '#/factonio?tab=work')), byAttr('data-empty', 'not-found')))).toBe('Nothing is selected Pick a gate or a workstream on the left.')
+  })
+
+  test('legacy ?tab=inbox&item= opens the same gate in Work; a gate that has since closed says so', () => {
+    v2Env(ok(inboxOf([LAND, HARNESS])))
+    const legacy = at(mountArea('page'), `#/factonio?tab=inbox&item=${HARNESS.id}`)
+    expect([panel(legacy).props['data-tab'], picked(legacy), gate(legacy).props['data-id']]).toEqual(['work', 'true', HARNESS.id])
+    const m = mountArea('page')
+    const closed = get(detail(at(m, '#/factonio?tab=work&item=gone-1')), byAttr('data-empty', 'not-found'))
+    expect(normText(closed)).toBe('That gate is closed It was handled since this link was made. Back to Work')
+    fire(find(closed, byAttr('data-action', 'back-to-work')))
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=work')
+  })
+
+  test('the gate detail: title, sentence, context, facts, actions only when it needs you, and its ways out', () => {
+    v2Env(ok(inboxOf([LAND, HARNESS, AUDIT, AUDIT_LOOSE, HANDLED])))
+    const open = (id: string) => gate(at(mountArea('page'), `#/factonio?tab=work&item=${id}`))
+    const land = open(LAND.id)
+    expect([normText(get(land, hasCls('fc2-view-title'))), normText(get(land, hasCls('fc2-sub'))), normText(get(land, hasCls('fc2-item-context')))])
+      .toEqual(['PR #42 is ready to land', LAND.sentence, 'Acme API retries'])
+    expect(normText(land)).toContain('Workstream acme-api-i42 Unit pr:42 Repository acme-api Card t_aaaa1111')
+    expect(findAll(land, hasCls('fc2-act')).map(h => [h.node.props['data-kind'], normText(get(h.node, n => n.type === 'button'))])).toEqual([['land_change', 'Land change']])
+    expect(links(land)).toEqual([['Open in the Inspector', `/factonio?tab=work&ws=${WS}&unit=pr%3A42`]])
+    fire(find(land, byAttr('data-action', 'open-link')))
+    expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&unit=pr%3A42`)
+    // A being-handled gate shows its served sentence and no control.
+    const handled = open(HANDLED.id)
+    expect([handled.props['data-needs'], findAll(handled, hasCls('fc2-act')), normText(get(handled, hasCls('fc2-sub')))]).toEqual(['false', [], HANDLED.sentence])
     // Deep links: harness → Open harness, audit → View in the Ledger (plus the Inspector when it names a workstream).
-    const open = (id: string) => links(get(itemById(at(mountArea('page'), `#/factonio?tab=inbox&item=${id}`), id), hasCls('fc2-item-body')))
-    expect(open(HARNESS.id)).toEqual([['Open harness', '/factonio?tab=repos&repo=acme-api&harness=1']])
-    expect(open(AUDIT.id)).toEqual([['Open in the Inspector', `/factonio?tab=workstreams&ws=${WS}`], ['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
-    expect(open(AUDIT_LOOSE.id)).toEqual([['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
-  })
-
-  test('a routed item (?item=) scrolls into view and focuses its head once; a later toggle focuses the newly opened head', () => {
-    v2Env(ok(inboxOf([LAND, HARNESS, AUDIT])))
-    env.scrolls.length = 0
-    const m = mountArea('page')
-    const headName = (tree: unknown, id: string) => normText(get(itemById(tree, id), byAttr('data-action', 'toggle-item')))
-    let tree = at(m, `#/factonio?tab=inbox&item=${HARNESS.id}`)
-    expect([m.focusLog, env.scrolls]).toEqual([[headName(tree, HARNESS.id)], [headName(tree, HARNESS.id)]])
-    tree = again(m)
-    expect(m.focusLog.length).toBe(1)
-    fire(find(itemById(tree, AUDIT.id), byAttr('data-action', 'toggle-item')))
-    tree = again(m)
-    expect([m.focusLog.at(-1), env.scrolls.at(-1), itemById(tree, HARNESS.id).props['data-open']]).toEqual([headName(tree, AUDIT.id), headName(tree, AUDIT.id), 'false'])
+    expect(links(open(HARNESS.id))).toEqual([['Open harness', '/factonio?tab=repos&repo=acme-api&harness=1']])
+    expect(links(open(AUDIT.id))).toEqual([['Open in the Inspector', `/factonio?tab=work&ws=${WS}`], ['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
+    expect(links(open(AUDIT_LOOSE.id))).toEqual([['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
   })
 
   test('reply_blocked offers Reply in chat: composer prefill (never sent), else clipboard, with feedback', async () => {
     v2Env(ok(inboxOf([REPLY, LAND])))
-    const hash = `#/factonio?tab=inbox&item=${REPLY.id}`
+    const hash = `#/factonio?tab=work&item=${REPLY.id}`
     const prompt = 'Re: Factonio card t_bbbb2222 (Which retry budget applies?)\n> Blocked: 3 or 5 retries?\n\nMy answer: '
-    expect(find(itemById(at(mountArea('page'), `#/factonio?tab=inbox&item=${LAND.id}`), LAND.id), byAttr('data-action', 'reply-in-chat'))).toBeNull()
+    expect(find(at(mountArea('page'), `#/factonio?tab=work&item=${LAND.id}`), byAttr('data-action', 'reply-in-chat'))).toBeNull()
     const drafts: unknown[][] = []
     const restore = patchHost({ composer: { insertText: async (...a: unknown[]) => { drafts.push(a); return true }, focus: () => undefined, submit: () => { throw new Error('never submit') } } })
     try {
@@ -201,36 +214,33 @@ describe('Inbox tab', () => {
 
   test('empty: "Nothing needs you"; being-handled items still list under the calm card', () => {
     v2Env(ok(inboxOf([], 0, 3)))
-    const empty = panel(at(mountArea('page'), '#/factonio?tab=inbox'))
+    const empty = list(at(mountArea('page'), '#/factonio?tab=work'))
     expect(get(empty, byAttr('data-state', 'empty'))).toBeTruthy()
-    expect(normText(get(empty, byAttr('data-empty', 'inbox')))).toBe('Nothing needs you 3 units are moving without you. New gates appear here and on the Beacon. Watch workstreams')
+    expect(normText(get(empty, byAttr('data-empty', 'inbox')))).toBe('Nothing needs you 3 units are moving without you. New gates appear here and on the Beacon.')
     v2Env(ok(inboxOf([HANDLED], 0, 0)))
-    const tree = at(mountArea('page'), '#/factonio?tab=inbox')
-    expect(normText(get(tree, hasCls('fc2-calm-title')))).toBe('Nothing needs you')
-    expect(normText(get(tree, byAttr('data-empty', 'inbox')))).toContain('The factory is idle.')
-    expect(sections(tree).map(s => s.head)).toEqual(['Being handled · 1 (nothing needed from you)'])
-    fire(find(tree, byAttr('data-action', 'watch-workstreams')))
-    expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams')
+    const tree = at(mountArea('page'), '#/factonio?tab=work')
+    expect(normText(get(list(tree), hasCls('fc2-calm-title')))).toBe('Nothing needs you')
+    expect(normText(get(list(tree), byAttr('data-empty', 'inbox')))).toContain('The factory is idle.')
+    expect(gateSections(tree).map(s => s.head)).toEqual(['Being handled · 1 (nothing needed from you)'])
   })
 
-  test('the quiet audit link shows once at the foot when summary.audit_count > 0, also under the calm card', () => {
-    const foot = (summary: Rec, list: unknown[] = [LAND]) => {
-      v2Env(ok({ ...inboxOf(list), summary: { ...inboxOf(list).summary, ...summary } }))
-      return findAll(panel(at(mountArea('page'), '#/factonio?tab=inbox')), hasCls('fc2-audit-link')).map(h => [normText(h.node), h.node.props['href']])
+  test('the quiet audit link shows once under the gates when summary.audit_count > 0, also under the calm card', () => {
+    const foot = (summary: Rec, items: unknown[] = [LAND]) => {
+      v2Env(ok({ ...inboxOf(items), summary: { ...inboxOf(items).summary, ...summary } }))
+      return findAll(list(at(mountArea('page'), '#/factonio?tab=work')), hasCls('fc2-audit-link')).map(h => [normText(h.node), h.node.props['href']])
     }
     expect(foot({ audit_count: 2 })).toEqual([['2 audit findings \u2197', '/factonio?tab=ledger&preset=flagged']])
     expect(foot({ audit_count: 1 }, [])).toEqual([['1 audit finding \u2197', '/factonio?tab=ledger&preset=flagged']])
     expect([foot({ audit_count: 0 }), foot({})]).toEqual([[], []])
   })
 
-  test('an expanded item naming a workstream offers "Archive workstream…": inline confirmation, server refusal shown, /v2 refetched', async () => {
+  test('a gate naming a workstream offers "Archive workstream…": inline confirmation, server refusal shown, /v2 refetched', async () => {
     const refusal = { status: 409, body: { detail: { ok: false, refused: true, error: 'The workstream has running cards.', code: 'conflict', message: 'The workstream has running cards.' } } }
     v2Env(ok(inboxOf([LAND, HARNESS])))
     const m = mountArea('page', { rest: () => Promise.reject(refusal) })
-    const body = (id: string) => get(itemById(at(m, `#/factonio?tab=inbox&item=${id}`), id), hasCls('fc2-item-body'))
+    const body = (id: string) => gate(at(m, `#/factonio?tab=work&item=${id}`))
     expect(find(body(HARNESS.id), byAttr('data-action', 'ws-archive'))).toBeNull()
-    const archive = get(body(LAND.id), byAttr('data-action', 'ws-archive'))
-    expect(normText(archive)).toBe('Archive workstream\u2026')
+    expect(normText(get(body(LAND.id), byAttr('data-action', 'ws-archive')))).toBe('Archive workstream\u2026')
     fire(find(body(LAND.id), byAttr('data-action', 'ws-archive')))
     expect(m.posts()).toEqual([])
     fire(find(body(LAND.id), byAttr('data-action', 'cancel-archive')))
@@ -246,16 +256,16 @@ describe('Inbox tab', () => {
   test('loading, error (server message), stale content with the paused note, and an older backend', () => {
     const state = (r: QueryResult, caps?: string[]) => {
       v2Env(r, caps === undefined ? {} : { caps })
-      return panel(at(mountArea('page'), '#/factonio?tab=inbox'))
+      return list(at(mountArea('page'), '#/factonio?tab=work'))
     }
     expect(get(state(LOADING), hasCls('fc2-state')).props['data-state']).toBe('loading')
     const err = { data: undefined, isLoading: false, isError: true, error: new Error('503: {"detail":{"code":"store_unavailable","message":"kanban.db is unreadable."}}') } as QueryResult
     const failed = get(state(err), hasCls('fc2-state'))
     expect([failed.props['data-state'], failed.props['role'], normText(failed)]).toEqual(['error', 'alert', 'kanban.db is unreadable.'])
     const stale = state({ data: inboxOf([LAND]), isLoading: false, isError: true } as QueryResult)
-    expect([normText(get(stale, hasCls('fc2-note'))), items(stale).length]).toEqual(['Live updates paused · retrying', 1])
+    expect([normText(get(stale, hasCls('fc2-note'))), picks(stale).length]).toEqual(['Live updates paused · retrying', 1])
     const old = get(state(ok(inboxOf([LAND])), ['v2_workstreams']), byAttr('data-state', 'unsupported'))
-    expect([normText(old), old.props['data-missing']]).toEqual(['The Inbox needs a newer Factonio backend. Update Factonio, then reload Hermes. Nothing is shown until then.', 'v2_inbox'])
+    expect([normText(old), old.props['data-missing']]).toEqual(['Needs you needs a newer Factonio backend. Update Factonio, then reload Hermes. Nothing is shown until then.', 'v2_inbox'])
     // The inbox query is never enabled without v2_inbox.
     expect(seen.filter(o => o.queryKey[2] === 'inbox').every(o => o.enabled === false)).toBe(true)
   })

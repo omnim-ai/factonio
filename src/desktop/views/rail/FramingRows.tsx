@@ -2,7 +2,7 @@
 // (`framing_active`) with the stock spinner, its ticking active time and vendor / model chip; the workstream-level
 // need (`framing_need`, e.g. a design awaiting approval) with its served actions inline. Served fields only.
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { pageHref } from '../../api/routes'
+import { gateHref } from '../../api/routes'
 import { Badge } from '../../components/Badge'
 import { Glyph } from '../../components/Glyph'
 import type { FramingActiveV2, InboxItemV2, TaxonomyResponse, UnitNeedRefV2, WorkstreamSummaryV2 } from '../../types/api.generated'
@@ -31,7 +31,7 @@ function NeedRow({ ctx, need, item, taxonomy }: { ctx: PluginContext; need: Unit
   if (item?.needs_you !== true) {
     return <p className="fc2-rws-need">
       <Badge key="b" tone="warn">{kindLabel(taxonomy, need.kind)}</Badge>
-      <NavLink key="l" href={pageHref({ tab: 'inbox', item: need.item_id })}>{'Open in Work'}</NavLink>
+      <NavLink key="l" href={gateHref(need.item_id)}>{'Open in Work'}</NavLink>
     </p>
   }
   return <div className="fc2-u-need" data-needs="true" data-id={item.id}>

@@ -1,5 +1,5 @@
-// Settings → Plugins → Factonio landing page, the /factonio page shell (Inbox · Workstreams · Insights ·
-// Ledger · Repositories & policy, landing on Inbox), the status-bar Beacon and the `::your-turn` Mark Done flow.
+// Settings → Plugins → Factonio landing page, the /factonio page shell (Work · Insights · Ledger · Repositories &
+// policy, landing on Work), the status-bar Beacon and the `::your-turn` Mark Done flow.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
@@ -80,10 +80,10 @@ describe('plugin registration', () => {
 
 // --- /factonio page shell ---------------------------------------------------------------------
 
-const ORDER = [['inbox', 'Inbox'], ['workstreams', 'Workstreams'], ['insights', 'Insights'], ['ledger', 'Ledger'], ['repos', 'Repositories & policy']]
+const ORDER = [['work', 'Work'], ['insights', 'Insights'], ['ledger', 'Ledger'], ['repos', 'Repositories & policy']]
 
 describe('/factonio page shell', () => {
-  test('APG tabs in order, landing on Inbox; only the active panel mounts or fetches', () => {
+  test('APG tabs in order, landing on Work; only the active panel mounts or fetches', () => {
     pageEnv()
     const m = mountArea('page')
     const o = renderAt(m, '#/factonio')
@@ -92,13 +92,12 @@ describe('/factonio page shell', () => {
     expect(normText(get(head, n => n.type === 'h1'))).toBe('Factonio')
     expect(tabsOf(o).map(x => [x.tab, x.text])).toEqual(ORDER)
     expect(tabsOf(o).map(x => [x.selected, x.tabIndex, x.controls, x.id])).toEqual([
-      ['true', 0, 'fc2-panel-inbox', 'fc2-tab-inbox'],
-      ['false', -1, 'fc2-panel-workstreams', 'fc2-tab-workstreams'],
+      ['true', 0, 'fc2-panel-work', 'fc2-tab-work'],
       ['false', -1, 'fc2-panel-insights', 'fc2-tab-insights'],
       ['false', -1, 'fc2-panel-ledger', 'fc2-tab-ledger'],
       ['false', -1, 'fc2-panel-repos', 'fc2-tab-repos'],
     ])
-    expect(panelsOf(o)).toEqual([{ tab: 'inbox', id: 'fc2-panel-inbox', labelledBy: 'fc2-tab-inbox' }])
+    expect(panelsOf(o)).toEqual([{ tab: 'work', id: 'fc2-panel-work', labelledBy: 'fc2-tab-work' }])
     // Inactive panels never mount or fetch.
     expect([hasTrail(o), hasRepos(o), env.queries.some(q => q.key[1] === 'v2' && q.key[2] === 'trail')]).toEqual([false, false, false])
     // Header, then the single active panel; the shell itself makes no request.
@@ -111,14 +110,15 @@ describe('/factonio page shell', () => {
     expect([panelsOf(ledger).map(x => x.tab), hasTrail(ledger), hasRepos(ledger)]).toEqual([['ledger'], true, false])
   })
 
-  test('canonical, legacy and workstream deep links resolve; unknown tabs land on the first visible tab (Inbox)', () => {
+  test('canonical, legacy and workstream deep links resolve; unknown tabs land on the first visible tab (Work)', () => {
     pageEnv()
     const cases: [string, string][] = [
-      ['#/factonio', 'inbox'], ['#/factonio?tab=insights', 'insights'], ['#/factonio?tab=ledger', 'ledger'], ['#/factonio?tab=repos', 'repos'],
+      ['#/factonio', 'work'], ['#/factonio?tab=insights', 'insights'], ['#/factonio?tab=ledger', 'ledger'], ['#/factonio?tab=repos', 'repos'],
       ['#/factonio?tab=overview', 'insights'], ['#/factonio?tab=decisions', 'ledger'], ['#/factonio?tab=repositories', 'repos'],
       ['#/factonio?tab=%20Repositories%20', 'repos'], ['#/factonio?workstream=acme-api-i42', 'ledger'], ['#/factonio?tenant=acme-api-i42', 'ledger'],
-      ['#/factonio?tab=repos&workstream=acme', 'repos'], ['#/factonio?tab=inbox', 'inbox'], ['#/factonio?tab=workstreams&workstream=acme', 'workstreams'],
-      ['#/factonio?tab=bogus', 'inbox'], ['#/factonio?workstream=%20%20', 'inbox'],
+      ['#/factonio?tab=repos&workstream=acme', 'repos'], ['#/factonio?tab=work', 'work'], ['#/factonio?tab=workstreams&workstream=acme', 'work'],
+      ['#/factonio?tab=inbox&item=x', 'work'], ['#/factonio?tab=Workstreams&ws=w&unit=u&stage=build', 'work'],
+      ['#/factonio?tab=bogus', 'work'], ['#/factonio?workstream=%20%20', 'work'],
     ]
     for (const [hash, want] of cases) expect([hash, activeTab(renderAt(mountArea('page'), hash))]).toEqual([hash, want])
   })
@@ -136,7 +136,7 @@ describe('/factonio page shell', () => {
     expect(activeTab(m.render())).toBe('repos')
     const before = m.renderCounts.get('FactonioPage')
     m.unmount()
-    setLocation('#/factonio?tab=inbox')
+    setLocation('#/factonio?tab=work')
     expect(m.renderCounts.get('FactonioPage')).toBe(before)
   })
 
@@ -153,10 +153,10 @@ describe('/factonio page shell', () => {
     }
     const keys = ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowLeft', 'Home', 'End', 'a'].map(press)
     expect(keys).toEqual([
-      ['ledger', true], ['repos', true], ['inbox', true], ['repos', true], ['inbox', true], ['repos', true], ['repos', false],
+      ['ledger', true], ['repos', true], ['work', true], ['repos', true], ['work', true], ['repos', true], ['repos', false],
     ])
-    expect(m.focusLog).toEqual(['fc2-tab-ledger', 'fc2-tab-repos', 'fc2-tab-inbox', 'fc2-tab-repos', 'fc2-tab-inbox', 'fc2-tab-repos'])
-    expect(env.navigations).toEqual(['ledger', 'repos', 'inbox', 'repos', 'inbox', 'repos'].map(t => `/factonio?tab=${t}`))
+    expect(m.focusLog).toEqual(['fc2-tab-ledger', 'fc2-tab-repos', 'fc2-tab-work', 'fc2-tab-repos', 'fc2-tab-work', 'fc2-tab-repos'])
+    expect(env.navigations).toEqual(['ledger', 'repos', 'work', 'repos', 'work', 'repos'].map(t => `/factonio?tab=${t}`))
     fire(find(tree, byAttr('data-tab', 'ledger')))
     expect([activeTab(m.render()), env.navigations.at(-1)]).toEqual(['ledger', '/factonio?tab=ledger'])
   })

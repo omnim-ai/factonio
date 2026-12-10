@@ -27,6 +27,16 @@ export const framingGlyph = (code: string | null): StageState => (code === null 
 export const Actions = ({ ctx, actions }: { ctx: PluginContext; actions: readonly ActionV2[] }) =>
   <div className="fc2-acts">{actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} />)}</div>
 
+/** Served unit action kinds that render in their stage panel (not in the owner bar), by stage. */
+const STAGE_ACTIONS: Readonly<Record<string, string>> = { recheck_panel: 'ai_verification', refresh_gate: 'merge_gate' }
+export const STAGE_ACTION_KINDS: readonly string[] = Object.keys(STAGE_ACTIONS)
+
+/** The unit's served actions that belong to `stage` (`Re-check panel`, `Refresh gate`); nothing when none is served. */
+function StageActions({ ctx, unit, stage }: { ctx: PluginContext; unit: UnitDetailV2; stage: string }) {
+  const actions = unit.actions.filter(a => Object.hasOwn(STAGE_ACTIONS, a.kind) && STAGE_ACTIONS[a.kind] === stage)
+  return actions.length > 0 ? <Actions ctx={ctx} actions={actions} /> : null
+}
+
 const NotStarted = ({ children }: { children: string }) => <p className="fc2-help" data-empty="stage">{children}</p>
 
 const msAgo = (ms: number | null): string => (ms === null ? '—' : fmtAgo(new Date(ms).toISOString()))
@@ -84,7 +94,7 @@ function PanelLanes({ panel }: { panel: PanelV2 }) {
   </>
 }
 
-function AiPanel({ unit }: { unit: UnitDetailV2 }) {
+function AiPanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   const isVerify = (c: { phase: string | null }) => c.phase !== null && c.phase !== 'build'
   const rounds = unit.rounds.filter(r => r.cards.some(isVerify))
   const body = unit.panel !== null
@@ -95,6 +105,7 @@ function AiPanel({ unit }: { unit: UnitDetailV2 }) {
     {unit.countersign
       ? <p key="cs" className="fc2-note" data-countersign={unit.countersign.id}>{`Countersigned by the owner · record ${unit.countersign.id}${unit.countersign.panel_id ? ` · panel ${unit.countersign.panel_id}` : ''}`}</p>
       : null}
+    <StageActions key="acts" ctx={ctx} unit={unit} stage="ai_verification" />
   </>
 }
 
@@ -105,10 +116,12 @@ function GateFacts({ gate }: { gate: MergeGateV2 }) {
   return <KeyValue rows={rows} />
 }
 
-function GatePanel({ unit }: { unit: UnitDetailV2 }) {
+function GatePanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   const gate = unit.merge_gate
-  if (gate === null) return <NotStarted>{'Not started. CI, reviews and branch freshness are checked after AI Verification.'}</NotStarted>
+  const acts = <StageActions key="acts" ctx={ctx} unit={unit} stage="merge_gate" />
+  if (gate === null) return <>{acts}<NotStarted key="n">{'Not started. CI, reviews and branch freshness are checked after AI Verification.'}</NotStarted></>
   return <>
+    {acts}
     {gate.stale ? <p key="stale" className="fc2-note" data-tone="warn" role="status">{'This Merge Gate snapshot is stale; a refresh is under way.'}</p> : null}
     <GateFacts key="f" gate={gate} />
     <div key="cells" className="fc2-cells">{gate.cells.map(c => <Badge key={c.key} tone={c.state}>{c.label}</Badge>)}</div>

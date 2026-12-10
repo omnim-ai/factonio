@@ -2,7 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { revealItem } from '../../api/host'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { itemHref, pageHref } from '../../api/routes'
+import { inspectorHref, itemHref, pageHref } from '../../api/routes'
 import { getInbox, getWorkstreams, v2Key } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
@@ -51,13 +51,13 @@ function NeedRow({ ctx, item, taxonomy, onReveal }: { ctx: PluginContext; item: 
   </li>
 }
 
-const RUNNING_HREF = pageHref({ tab: 'workstreams', status: 'in_progress' })
+const RUNNING_HREF = pageHref({ tab: 'work', status: 'in_progress' })
 
 /** "and N more" from the served total; a stale total below what is listed still points at the rest on `has_more`. */
 function moreText(total: number | null, shown: number, hasMore: boolean): string | null {
   const more = total === null ? 0 : total - shown
-  if (more > 0) return `and ${more} more in Workstreams`
-  return hasMore ? 'More in Workstreams' : null
+  if (more > 0) return `and ${more} more in Work`
+  return hasMore ? 'More in Work' : null
 }
 
 /** Up to 8 running units from page 1 of `/v2/workstreams`; the count is `/status.attention.running_count`
@@ -77,7 +77,7 @@ function Running({ ctx, taxonomy, total, onNavigate }: { ctx: PluginContext; tax
         <h3 key="h" className="fc2-pop-h">{total === null ? 'Running' : `Running · ${total}`}</h3>,
         <ul key="l" className="fc2-pop-list">
           {shown.map(({ ws, u }) => <li key={`${ws.workstream}/${u.key}`}>
-            <NavLink className="fc2-nav-row fc2-pop-row" href={pageHref({ tab: 'workstreams', ws: ws.workstream, unit: u.key })} onNavigate={onNavigate}>
+            <NavLink className="fc2-nav-row fc2-pop-row" href={inspectorHref(ws.workstream, u.key)} onNavigate={onNavigate}>
               <Spine key="s" states={u.spine} labels={stageLabels(taxonomy)} />
               <span key="t" className="fc2-pop-text">
                 <span key="t" className="fc2-nav-title">{u.title}</span>
@@ -99,7 +99,7 @@ function InboxRows({ ctx, inbox, taxonomy, onNavigate }: { ctx: PluginContext; i
     <div key="head" className="fc2-pop-head">
       <h2 key="t" className="fc2-pop-title">{needPhrase(inbox.summary.need_you_count)}</h2>
       <span key="s" className="fc2-pop-sub">{'All sessions, all repositories'}</span>
-      <NavLink key="o" href={pageHref({ tab: 'inbox' })} onNavigate={onNavigate}>{'Open page'}</NavLink>
+      <NavLink key="o" href={pageHref({ tab: 'work' })} onNavigate={onNavigate}>{'Open page'}</NavLink>
     </div>,
     need.length > 0 ? <ul key="need" className="fc2-pop-list">{need.map(i => <NeedRow key={i.id} ctx={ctx} item={i} taxonomy={taxonomy} onReveal={onNavigate} />)}</ul> : null,
     handled.length > 0 ? <h3 key="hh" className="fc2-pop-h">{'Being handled · nothing needed from you'}</h3> : null,

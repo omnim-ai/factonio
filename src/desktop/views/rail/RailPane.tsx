@@ -125,7 +125,7 @@ function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }: W
     </div>,
     list.length === 0 ? <p key="none" className="fc2-rail-calm">{`Nothing is moving ${WHERE[scope]}. Describe a goal in chat to start a workstream.`}</p> : null,
     ...body,
-    data.has_more ? <NavLink key="more" className="fc2-nav-link fc2-rail-more" href={pageHref({ tab: 'workstreams' })}>{'More in page'}</NavLink> : null,
+    data.has_more ? <NavLink key="more" className="fc2-nav-link fc2-rail-more" href={pageHref({ tab: 'work' })}>{'More in page'}</NavLink> : null,
   ]
 }
 

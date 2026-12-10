@@ -204,7 +204,7 @@ describe('session watch rail', () => {
     expect([normText(beta), find(beta, hasCls('fc2-spine'))]).toEqual(['Unit pr:9 Queued', null])
     // Only the ↗ changes the canvas: Inspector on that unit and its served featured stage.
     const open = get(alpha, n => n.type === 'a' && n.props['className'] === 'fc2-u-open')
-    expect([open.props['href'], open.props['aria-label'], normText(open), open.props['aria-current']]).toEqual(['/factonio?tab=workstreams&ws=alpha&unit=pr%3A1&stage=merge_gate', 'Open Land me in the Inspector', '↗', undefined])
+    expect([open.props['href'], open.props['aria-label'], normText(open), open.props['aria-current']]).toEqual(['/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate', 'Open Land me in the Inspector', '↗', undefined])
     // Every spinner (the spine's running step and the right slot) is an image named "Running"; the spine keeps its aggregate name.
     expect(findAll(tree, byAttr('data-glyph', 'spinner')).map(h => [h.node.props['role'], h.node.props['aria-label'], h.node.props['aria-hidden']])).toEqual(Array(2).fill(['img', 'Running', undefined]))
     expect(get(row('pr:2'), hasCls('fc2-spine')).props['aria-label']).toContain('running')
@@ -221,7 +221,7 @@ describe('session watch rail', () => {
     expect(normText(get(alpha, hasCls('fc2-frame')))).toBe('Define · done Design · done 2 units')
     expect(liveSeconds({ active_seconds: 10, live_anchors_ms: [1_000, 3_000] }, 5_000)).toBe(16)
     // ↗ is marked current while the Inspector shows that unit.
-    setLocation('#/factonio?tab=workstreams&ws=alpha&unit=pr%3A1')
+    setLocation('#/factonio?tab=work&ws=alpha&unit=pr%3A1')
     expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['aria-current']).toBe('page')
   })
 
@@ -271,7 +271,7 @@ describe('session watch rail', () => {
     tree = m.render()
     expect([menu(tree).props['aria-expanded'], findAll(section(tree, 'alpha'), byAttr('role', 'menuitem')).map(h => normText(h.node))]).toEqual(['true', ['Open in page ↗', 'Archive']])
     fire(find(section(tree, 'alpha'), byAttr('data-action', 'ws-open')))
-    expect(env.navigations).toEqual(['/factonio?tab=workstreams&ws=alpha'])
+    expect(env.navigations).toEqual(['/factonio?tab=work&ws=alpha'])
     fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-menu')))
     fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-archive')))
     tree = m.render()
@@ -456,10 +456,10 @@ describe('sidebar cockpit', () => {
     const reply = stackItem(tree, 'reply:1')
     expect(get(reply, byAttr('data-action', 'toggle-item')).props['aria-expanded']).toBe('true')
     expect(normText(get(reply, hasCls('fc2-item-body')))).toMatch(/^s Which store holds the keys\? reply_blocked acme \d+d ago Show unit Open in Work ↗$/)
-    expect(get(reply, n => n.type === 'a').props['href']).toBe('/factonio?tab=inbox&item=reply%3A1')
+    expect(get(reply, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&item=reply%3A1')
     expect(env.navigations).toEqual([])
     fire(find(reply, n => n.type === 'a'))
-    expect(env.navigations).toEqual(['/factonio?tab=inbox&item=reply%3A1'])
+    expect(env.navigations).toEqual(['/factonio?tab=work&item=reply%3A1'])
   })
 
   test('V2: Type SHA instead opens the field (focused); a matching prefix lands once, a mismatch says so; digest pins say digest', async () => {
@@ -559,7 +559,7 @@ describe('sidebar cockpit', () => {
     try {
       expect(revealItem({ storage } as never, 'land:5', 'global')).toBe('navigated')
     } finally { old() }
-    expect([env.navigations, storage.data['rail.focus']]).toEqual([['/factonio?tab=inbox&item=land%3A5'], null])
+    expect([env.navigations, storage.data['rail.focus']]).toEqual([['/factonio?tab=work&item=land%3A5'], null])
   })
 
   test('reveal of an item whose form is open: focus leaves the composer for its first field (else Confirm; no action: its head), typed text and form kept; consumed after', async () => {
