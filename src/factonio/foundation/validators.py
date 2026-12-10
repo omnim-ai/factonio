@@ -344,8 +344,8 @@ def validate_retry_limit(value: Any, field: str = "max_retries") -> int:
 
 
 def validate_opt_in(value: Any, *, source: str) -> str:
-    """A per-Repository opt-in state (trimmed, any case) in `OPT_IN_STATES`; anything else raises ``ValueError``."""
-    norm = value.strip().lower() if isinstance(value, str) else ""
+    """A per-Repository opt-in state (space-trimmed, any case, no control chars) in `OPT_IN_STATES`, else ``ValueError``."""
+    norm = value.strip().lower() if isinstance(value, str) and not _CONTROL_CHARS_RE.search(value) else ""
     if norm not in OPT_IN_STATES:
         raise ValueError(f"{source} must be one of {', '.join(OPT_IN_STATES)}; got {_safe_repr(value)}")
     return norm

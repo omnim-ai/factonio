@@ -1468,9 +1468,9 @@ class TestOverlapRebasePolicyVocabularyHardening(unittest.TestCase):
         self.assertEqual(vocabulary.MERGE_METHODS, ("squash", "merge", "rebase"))
         self.assertEqual((vocabulary.REPO_OPT_IN_FIELDS, vocabulary.OPT_IN_STATES, vocabulary.OPT_IN_DEFAULT),
                          (("o11y_check", "flag_audit"), ("off", "on"), "off"))
-        for raw, norm in ((" ON ", "on"), ("Off\t", "off"), ("on", "on")):
+        for raw, norm in ((" ON ", "on"), ("oFF", "off"), ("on", "on")):
             self.assertEqual(validators.validate_opt_in(raw, source="x"), norm)
-        for bad in (None, True, 1, "", "inherit", "default", "o n", "on\x00", ["on"]):
+        for bad in (None, True, 1, "", "inherit", "default", "o n", "on\x00", "Off\t", "\ton\n", "\x85on", ["on"]):
             with self.assertRaisesRegex(ValueError, rf"^flag_audit must be one of off, on; got {re.escape(repr(bad))}$"):
                 validators.validate_opt_in(bad, source="flag_audit")
         self.assertEqual([list(validators.effective_opt_ins(e).items()) for e in (None, {"flag_audit": "x", "o11y_check": " On "})],

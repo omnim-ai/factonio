@@ -886,8 +886,8 @@ _GATE_CI_HELP = (
     "Remote CI pre-gate before the AI Code Check and Behavior Check: 'auto' (green CI before a high-Rigor "
     "Verification Panel on PRs), 'always' (before every PR Verify) or 'never' (local Mechanical Verification only)."
 )
-_O11Y_HELP = "Owner-only opt-in: let `harness audit` raise detected OpenTelemetry tracing as a gap (default: off)."
-_FLAG_AUDIT_HELP = "Owner-only opt-in: let `harness audit` raise detected feature flags as a gap (default: off)."
+_O11Y_HELP = "Owner-only opt-in for o11y_check, stored per Repository for future `harness audit` gap gating (default: off)."
+_FLAG_AUDIT_HELP = "Owner-only opt-in for flag_audit, stored per Repository for future `harness audit` gap gating (default: off)."
 
 
 def _parser_init(sub: Any) -> Any:
