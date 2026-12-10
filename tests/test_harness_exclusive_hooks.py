@@ -1,10 +1,12 @@
 """Schema-v3 hook ``exclusive``: strict-boolean, v3-only validation (`harness/schema.py`), solo scheduling under
 parallel hooks (`runtime.hook_schedule` / `run_harness_hooks`, real hook timestamps), session-failure stops, and
-neutrality to the owner approval digest and gate loosening."""
+neutrality to the owner approval digest and gate loosening; plus the read-only `FACTONIO_CHANGED_FILES_FILE` hand-off
+every hook of one run shares (`runtime.write_changed_files_file`)."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -12,7 +14,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _make_repo, approval_stub, fake_env_runner, start_approval_stub
+from tests._harness_fixtures import _commit_all, _git, _make_repo, approval_stub, fake_env_runner, start_approval_stub
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -20,7 +22,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.foundation.ports import EnvRunnerError
 from factonio.harness import runtime as hr
 from factonio.harness import schema as hs
-from tests.test_harness_v3_and_migrate import MISE, _py, _report_hook, _runtime_repo, _v2, _v3
+from tests.test_harness_v3_and_migrate import DEVCONTAINER, MISE, _py, _report_hook, _runtime_repo, _v2, _v3
 
 
 def setUpModule() -> None:
@@ -200,6 +202,117 @@ class TestExclusiveSessionFailure(unittest.TestCase):
                 self.assertEqual(started, want_started)
                 self.assertEqual(([r["name"] for r in res["results"]], res["ok"]), (want_results, False))
                 self.assertEqual(res["error"], hr.SESSION_FAILED_ERROR.format("runner died"))
+
+
+PROBE_HOOK = """import json, os, pathlib, stat, sys
+path = os.environ.get("FACTONIO_CHANGED_FILES_FILE")
+rec = {"path": path}
+if path:
+    rec.update(mode=stat.S_IMODE(os.stat(path).st_mode), content=pathlib.Path(path).read_bytes().decode("utf-8"),
+               writable=os.access(path, os.W_OK))
+pathlib.Path(sys.argv[1]).write_text(json.dumps(rec))
+"""
+
+
+class TestChangedFilesHandOff(unittest.TestCase):
+    """`FACTONIO_CHANGED_FILES_FILE`: one ``0o400`` newline list of the changed paths shared by every host / mise hook
+    of a run with a resolvable ``base_ref``, removed afterwards; unset (full suite) whenever it could be wrong."""
+
+    def _repo(self, home: Path, names: tuple[str, ...] = ("probe",)) -> tuple[Path, Path]:
+        from factonio.harness import bootstrap_verify_harness
+
+        repo, logs, script = _make_repo(home), home / "logs", home / "probe.py"
+        logs.mkdir()
+        script.write_text(PROBE_HOOK, encoding="utf-8")
+        self.assertTrue(bootstrap_verify_harness(str(repo), hooks=self._hooks(home, names))["written"])
+        path = repo / ".factonio" / "harness.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(manifest["schema_version"], 3)  # regenerable_dirs is v3+
+        path.write_text(json.dumps({**manifest, "regenerable_dirs": ["out"]}, indent=2) + "\n", encoding="utf-8")
+        _commit_all(repo, "harness")
+        return repo, logs
+
+    @staticmethod
+    def _hooks(home: Path, names: tuple[str, ...] = ("probe",)) -> list[dict[str, Any]]:
+        return [{"name": n, "kind": "custom", "command": [sys.executable, str(home / "probe.py"),
+                                                           str(home / "logs" / f"{n}.json")]} for n in names]
+
+    @staticmethod
+    def _record(home: Path, name: str = "probe") -> dict[str, Any]:
+        rec: dict[str, Any] = json.loads((home / "logs" / f"{name}.json").read_text(encoding="utf-8"))
+        return rec
+
+    def _assert_list(self, rec: dict[str, Any], content: str) -> None:
+        self.assertTrue(os.path.isabs(rec["path"]), rec)
+        self.assertEqual(Path(rec["path"]).name, hr.CHANGED_FILES_FILE_NAME)
+        self.assertEqual((rec["mode"], rec["content"]), (0o400, content), rec)
+        if os.geteuid() != 0:  # root bypasses the mode bits
+            self.assertFalse(rec["writable"], rec)
+        self.assertFalse(os.path.lexists(rec["path"]), "the list outlives its run")
+
+    def test_parallel_host_hooks_share_one_read_only_list_removed_after_the_run(self) -> None:
+        from factonio.harness import run_harness_hooks
+
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home, ("a", "b"))
+            base = _git(repo, "rev-parse", "HEAD")
+            res = run_harness_hooks(repo, base_ref=base)  # base == HEAD, clean tree: an empty list
+            self.assertTrue(res["ok"], res)
+            self._assert_list(self._record(home, "a"), "")
+            (repo / "api" / "server.py").write_text("changed = 1\n", encoding="utf-8")
+            _commit_all(repo, "committed change")
+            (repo / "svc" / "cli.py").write_text("dirty = 1\n", encoding="utf-8")
+            for rel in ("new file.py", "out/gen.txt", ".factonio/notes.txt"):  # untracked regenerable/harness: noise
+                (repo / rel).parent.mkdir(exist_ok=True)
+                (repo / rel).write_text("x\n", encoding="utf-8")
+            with mock.patch("os.cpu_count", return_value=8):
+                res = run_harness_hooks(repo, base_ref=base, parallel_hooks=True)
+            self.assertTrue(res["ok"], res)
+            a, b = self._record(home, "a"), self._record(home, "b")
+            self.assertEqual(a, b)
+            self._assert_list(a, "api/server.py\nnew file.py\nsvc/cli.py\n")
+
+    def test_the_list_is_unset_without_a_trustworthy_base(self) -> None:
+        from factonio.harness import run_harness_hooks
+
+        def changed(paths: list[str], fail: bool) -> Any:
+            def fake(*args: Any, failed: list[str], **kwargs: Any) -> list[str]:
+                failed.extend(["git status"] if fail else [])
+                return paths
+            return fake
+
+        unsafe = [["ok.py", "a\nb.py"], ["a\rb.py"], ["a\x00b.py"], ["\udcff.py"]]
+        cases = [("no base_ref", None, None), ("unresolvable base_ref", "refs/heads/missing", None),
+                 ("failed git probe", "HEAD", changed(["ok.py"], True)),
+                 *((f"unsafe {p!r}", "HEAD", changed(p, False)) for p in unsafe)]
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home)
+            for label, base_ref, fake in cases:
+                with self.subTest(label), mock.patch.dict(os.environ, {hr.CHANGED_FILES_FILE_ENV: "/ambient"}), \
+                        mock.patch.object(hr, "changed_files", fake or hr.changed_files):
+                    res = run_harness_hooks(repo, base_ref=base_ref)
+                    self.assertTrue(res["ok"], res)
+                    self.assertEqual(self._record(home), {"path": None})
+
+    def test_mise_sessions_receive_the_list_and_devcontainer_sessions_never_do(self) -> None:
+        from factonio.harness import run_harness_hooks
+
+        for runtime, handed in ((MISE, True), (DEVCONTAINER, False)):
+            with self.subTest(runner=runtime["runner"]), isolated_hermes_home() as home:
+                (home / "logs").mkdir()
+                (home / "probe.py").write_text(PROBE_HOOK, encoding="utf-8")
+                repo = _runtime_repo(home, home / "m", runtime, setup=False)
+                with approval_stub(), fake_env_runner(runtime["runner"]) as rec:
+                    res = run_harness_hooks(repo, hooks=self._hooks(home), base_ref="HEAD")
+                self.assertTrue(res["ok"], res)
+                (env,) = [e for c, _, e in rec["runs"] if c == self._hooks(home)[0]["command"]]
+                self.assertEqual(env.get("FACTONIO_BASE_REF"), "HEAD")
+                if handed:
+                    self.assertEqual(env[hr.CHANGED_FILES_FILE_ENV], self._record(home)["path"])
+                    self._assert_list(self._record(home), "")
+                else:
+                    self.assertNotIn(hr.CHANGED_FILES_FILE_ENV, env)
+                    self.assertEqual(self._record(home), {"path": None})
 
 
 if __name__ == "__main__":
