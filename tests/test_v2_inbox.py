@@ -180,7 +180,7 @@ class TestWorkstreamItems(unittest.TestCase):
         self.assertNotEqual(land[0]["id"], first[0]["id"])
 
 
-class TestHarnessAndAuditItems(unittest.TestCase):
+class TestHarnessItems(unittest.TestCase):
     def test_approve_harness_pins_the_live_digest_and_is_disabled_for_workers(self):
         [item] = inbox.harness_items(_harness_payload(), lambda _r: True)
         self.assertEqual((item["kind"], item["needs_you"], item["repo"], item["deep_link"]),
@@ -196,24 +196,6 @@ class TestHarnessAndAuditItems(unittest.TestCase):
         revoke_only = {"repos": [{"slug": "acme-svc", "harness": {
             "actions": [actions.revoke_harness_action(slug="acme-svc")], "live_digest": DIGEST, "reason": None}}]}
         self.assertEqual(inbox.harness_items(revoke_only, lambda _r: True), [])
-
-    def test_audit_finding_offers_a_correction_superseding_the_row(self):
-        [item] = inbox.audit_items([_flagged()], lambda _r: True)
-        self.assertEqual((item["kind"], item["needs_you"], item["title"], item["context"], item["created_ms"]),
-                         ("audit_finding", True, "Change landed (missing evidence)", "First line", 5_000))
-        [act] = item["actions"]
-        self.assertEqual((act["kind"], act["endpoint"], act["enabled"]), ("add_evidence", "/v2/trail/decisions", True))
-        self.assertEqual(act["pins"], {"kind": "correction", "phase": "merge", "supersedes_id": "d_1",
-                                       "workstream": "ws-a", "repo": "acme-api", "card_id": "t_1"})
-        [override] = inbox.audit_items([_flagged(is_override=True)], lambda _r: True)
-        self.assertEqual(override["actions"][0]["disabled_reason"], actions.OVERRIDE_TARGET_REASON)
-        [odd] = inbox.audit_items([_flagged(phase=None, workstream="a/b", repo="x" * 201, card_id=" ", why="")],
-                                  lambda _r: True)
-        self.assertEqual(odd["actions"][0]["pins"], {"kind": "correction", "phase": "retro", "supersedes_id": "d_1"})
-        self.assertIsNone(odd["context"])
-        self.assertEqual(inbox.audit_items([_flagged(phase="implement")], lambda _r: True)[0]["actions"][0]["pins"]
-                         ["phase"], "build")
-        self.assertEqual(inbox.audit_items([_flagged()], lambda _r: False), [])
 
 
 class TestBuildInbox(unittest.TestCase):
@@ -435,7 +417,7 @@ class TestV2InboxRoutes(unittest.TestCase):
 
     def test_one_response_reads_every_audit_finding_from_one_trail_snapshot(self):
         from factonio import trail
-        from factonio.projections import inbox, workstreams
+        from factonio.projections import workstreams
 
         with _home() as home:
             _insert(home, "ws-in", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
@@ -452,7 +434,7 @@ class TestV2InboxRoutes(unittest.TestCase):
                 return read
 
             _, client = fx._client()
-            with mock.patch.object(inbox.workstreams, "load_scope", side_effect=then_write):
+            with mock.patch.object(workstreams, "load_scope", side_effect=then_write):
                 body = self._get(client).json()
             after = self._get(client).json()
             self.assertEqual([(b["summary"]["audit_count"], b["summary"]["need_you_count"], b["items"])

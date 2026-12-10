@@ -5,8 +5,8 @@ publish / land / review items (exactly what `workstreams.project_view` counts, s
 equals its needs-you items), `reply_items` also serves the workstream-less needs-input cards
 (`workstreams.loose_replies`), `harness_items` reads the `repos.load_repos` harness snapshot, and `build_inbox`
 scopes, orders and summarizes them; open audit findings (`ledger.flagged_on`) are only counted (``audit_count``),
-never items: they live in Ledger → Flagged. Thin shell:
-`load_inbox` composes those read-only loaders; nothing is written, spawned or kicked.
+never items: they live in Ledger → Flagged. The `/v2/inbox` and `/status` adapters gather those read-only
+inputs (`workstreams.load_scope`, `repos.load_repos`) and call `build_inbox`; nothing here does I/O.
 """
 
 from __future__ import annotations
@@ -16,19 +16,14 @@ import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
-from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import normalize_trail_phase
-from . import actions, ledger, repos, taxonomy, workstreams
-from .workstreams import WorkstreamView, served_text
+from . import taxonomy
+from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
 KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
 QUERY_PARAMS: tuple[str, ...] = ("scope", "session_id")
 PREVIEW_MAX = 5
-AUDIT_LINK = f"/v2/trail?preset={ledger.FLAGGED_PRESET}"
 LOOSE_LINK = "/cards"  # shortcut: a workstream-less card has no /v2 detail; link a /v2 card view once one exists
-AUDIT_FALLBACK_PHASE = "retro"  # a flagged row without a recordable phase is corrected as a retrospective
-_PIN_MAX_CHARS = 200
 SENTENCES: dict[str, str] = {
     "reply_blocked": "A worker is blocked and waits for your reply.",
     "approve_design": "A design waits for your approval before Build starts.",
@@ -40,6 +35,7 @@ SENTENCES: dict[str, str] = {
 }
 
 Item = dict[str, Any]
+WorkstreamView = tuple[Mapping[str, Any], Mapping[str, Any]]  # `workstreams.project_view`: (detail, attention facts)
 
 
 # --- item builders (pure) ----------------------------------------------------------------------------------------
@@ -54,10 +50,10 @@ def item_id(kind: str, ident: Sequence[Any]) -> str:
 def make_item(kind: str, ident: Sequence[Any], *, needs_you: bool, title: Any, deep_link: str,
               roots: Sequence[str] = (), context: Any = None, actions_: Iterable[Mapping[str, Any]] = (),
               **refs: Any) -> Item:
-    """One inbox item; served text is clipped and host-path / barrier-checked (`workstreams.served_text`), and
+    """One inbox item; served text is clipped and host-path / barrier-checked (`served.served_text`), and
     ``refs`` sets ``workstream``, ``unit_key``, ``repo``, ``card_id`` and ``created_ms`` (``None`` when absent)."""
     out = {"id": item_id(kind, ident), "kind": kind, "needs_you": needs_you,
-           "title": served_text(title, workstreams.TITLE_MAX_CHARS, roots) or KIND_LABELS[kind],
+           "title": served_text(title, TITLE_MAX_CHARS, roots) or KIND_LABELS[kind],
            "sentence": SENTENCES[kind], "context": served_text(context, roots=roots)}
     out.update({key: refs.get(key) for key in ("workstream", "unit_key", "repo", "card_id", "created_ms")})
     return {**out, "deep_link": deep_link, "actions": [dict(a) for a in actions_]}
@@ -137,56 +133,6 @@ def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]]
     return out
 
 
-def _pin(value: Any) -> Optional[str]:
-    """A ledger field usable as a `POST /v2/trail/decisions` text pin, else ``None`` (the pin is omitted)."""
-    ok = isinstance(value, str) and value.strip() and len(value) <= _PIN_MAX_CHARS and value.isprintable()
-    return value if ok else None
-
-
-def _slug(value: Any) -> Optional[str]:
-    try:
-        return validate_workstream_slug(value)
-    except ValueError:
-        return None
-
-
-def _phase(value: Any) -> str:
-    try:
-        return normalize_trail_phase(value)
-    except ValueError:
-        return AUDIT_FALLBACK_PHASE
-
-
-def add_evidence(row: Mapping[str, Any]) -> dict[str, Any]:
-    """The ``add_evidence`` correction of one flagged row (disabled for an override or a reserved system row)."""
-    return actions.add_evidence_action(
-        supersedes_id=row["id"], phase=_phase(row.get("phase")), workstream=_slug(row.get("workstream")),
-        repo=_pin(row.get("repo")), card_id=_pin(row.get("card_id")), target_is_override=row["is_override"] is True,
-        target_is_reserved=row.get("is_reserved") is True)
-
-
-def audit_items(flagged: Iterable[Mapping[str, Any]], keep: Callable[[Mapping[str, Any]], bool],
-                roots: Sequence[str] = ()) -> list[Item]:
-    """One ``audit_finding`` item per kept open `trail --audit` finding row (non-enacting ``note`` / ``correction``
-    rows never have one); its ``add_evidence`` action posts a correction superseding the row.
-
-    shortcut: `build_inbox` no longer serves these items (findings are only ``audit_count``); deleting this and
-    `add_evidence` drops this module to 3 imports and inverts SDP onto `workstreams` / `repos` (the zero-entry
-    `SDP_RATCHET` of `tests/test_architecture_invariants.py`); delete them once a new consumer or a split restores
-    the instability order."""
-    out = []
-    for row in flagged:
-        if keep(row):
-            kinds = ", ".join(str(k).replace("_", " ") for k in row["flag_kinds"])
-            why = str(row.get("why") or "").strip().splitlines()
-            out.append(make_item("audit_finding", (row["id"],), needs_you=True, title=f"{row['label']} ({kinds})",
-                                 context=why[0] if why else None, workstream=_slug(row.get("workstream")),
-                                 repo=_pin(row.get("repo")), card_id=_pin(row.get("card_id")),
-                                 created_ms=row.get("ts_ms"), deep_link=AUDIT_LINK, actions_=[add_evidence(row)],
-                                 roots=roots))
-    return out
-
-
 # --- scope, order, summary (pure) --------------------------------------------------------------------------------
 
 
@@ -228,17 +174,3 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     digest = hashlib.sha256(json.dumps([summary, ordered], sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {"scope": scope, "summary": summary, "items": ordered, "version": f"i{digest}"}
 
-
-# --- thin read-only shell ----------------------------------------------------------------------------------------
-
-
-def load_inbox(session_id: Optional[str] = None) -> dict[str, Any]:
-    """The global (``session_id`` ``None``) or chat-session inbox from one `workstreams.load_scope` read (memoized
-    views, running count, workstream-less replies and every audit finding, all from one
-    `trail.db` snapshot) and the harness snapshot. `watermark.StoreUnavailableError` (never an empty body) when
-    `kanban.db`, `trail.db`, `config.yaml` or `repos.json` is unreadable or corrupt."""
-    read = workstreams.load_scope(session_id)
-    registry = repos.read_registry()
-    payload = repos.load_repos()
-    return build_inbox("global" if session_id is None else "session", read.views, payload, read.flagged,
-                       read.running_count, workstreams.host_roots(registry), read.loose_replies)

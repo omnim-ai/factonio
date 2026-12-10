@@ -31,12 +31,11 @@ from ..foundation.store_kanban import (
     resolve_kanban_db_path,
 )
 from ..foundation.validators import validate_workstream_slug
-from ..foundation.vocabulary import HOLDOUT_REDACTED, is_host_path_value, scrub_public
+from ..foundation.vocabulary import scrub_public
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
     can_publish,
     chrono_key,
-    clip_line,
     completion_durations,
     countersign_target,
     design_awaiting,
@@ -55,6 +54,7 @@ from ..metrics.workstream_summary import (
 )
 from ..repos.forge import change_url, repo_forge_id
 from . import actions, ledger, memo, taxonomy
+from .served import TITLE_MAX_CHARS, served_text
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -83,8 +83,6 @@ SCOPES: tuple[str, ...] = ("global", "session")
 LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo")
 LIMIT_DEFAULT, LIMIT_MAX = 50, 200
 READ_ATTEMPTS = 3  # an idle store checkpointed under an immutable read is re-read, then fails closed (503)
-TITLE_MAX_CHARS = 200
-_TEXT_MAX_CHARS = 200
 _CURSOR_MAX_CHARS = 512
 _LIMIT_RE = re.compile(r"[1-9][0-9]{0,2}")
 _CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -98,16 +96,6 @@ _DONE_STATES = frozenset({"done", "merged", "countersigned"})
 
 
 # --- pure helpers ---------------------------------------------------------------------------------------------
-
-
-def served_text(value: Any, limit: int = _TEXT_MAX_CHARS, roots: Sequence[str] = ()) -> Optional[str]:
-    """One served line of free text (whitespace / controls folded, ellipsized above ``limit``), or ``None`` when it
-    is not a string, blank, barrier-tainted (or already redacted), names a host path or contains one of the host
-    ``roots`` (the active `HERMES_HOME`, registered checkout paths: `WorkstreamFacts.host_roots`)."""
-    if not isinstance(value, str) or is_host_path_value(value) or HOLDOUT_REDACTED in value \
-            or any(root in value for root in roots):
-        return None
-    return clip_line(value, limit)
 
 
 def _ms(seconds: Any) -> Optional[int]:

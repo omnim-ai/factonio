@@ -316,7 +316,7 @@ def _status_attention() -> Optional[dict[str, Any]]:
     """The `GET /v2/inbox?scope=global` ``summary`` (same memoized snapshot, validated and scrubbed the same way), or
     ``None`` while a store it reads is unreadable: ``/status`` itself stays up, and never reports a false zero."""
     try:
-        summary = _projection_inbox.load_inbox()["summary"]
+        summary = _load_inbox(None)["summary"]
     except _projection_watermark.StoreUnavailableError:
         return None
     return _v2_public(_schemas.AttentionSummaryV2, summary)
@@ -1788,7 +1788,19 @@ def v2_inbox(request: Request):
         _, session_id = _projection_workstreams.parse_scope(query)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    return _v2_public(_schemas.InboxResponse, _v2_store(lambda: _projection_inbox.load_inbox(session_id)))
+    return _v2_public(_schemas.InboxResponse, _v2_store(lambda: _load_inbox(session_id)))
+
+
+def _load_inbox(session_id: Optional[str]) -> dict[str, Any]:
+    """The global (``session_id`` ``None``) or chat-session inbox from one `workstreams.load_scope` read (memoized
+    views, running count, workstream-less replies and every audit finding, all from one `trail.db` snapshot) and the
+    harness snapshot. `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`,
+    `config.yaml` or `repos.json` is unreadable or corrupt."""
+    read = _projection_workstreams.load_scope(session_id)
+    roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
+    return _projection_inbox.build_inbox("global" if session_id is None else "session", read.views,
+                                         _projection_repos.load_repos(), read.flagged, read.running_count, roots,
+                                         read.loose_replies)
 
 
 @router.get("/v2/workstreams/{workstream}")
