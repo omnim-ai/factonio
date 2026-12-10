@@ -66,7 +66,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
-    "harness/flags.py", "harness/o11y_starter.py", "metrics/otlp.py")]
+    "harness/flags.py", "harness/o11y_starter.py", "harness/arch_starter.py", "metrics/otlp.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
 # Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles.py` only.
 _ARCH_RULES = "tests.test_mutation_hardening_arch_rules"
@@ -1021,6 +1021,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_harness_gap_report"] if p.endswith("harness/gaps.py") else
                           ["tests.test_feature_flags"] if p.endswith("harness/flags.py") else
                           ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else
+                          ["tests.test_python_architecture_rules"] if p.endswith("harness/arch_starter.py") else
                           ["tests.test_otlp_core"] if p.endswith("metrics/otlp.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
