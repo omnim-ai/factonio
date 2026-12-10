@@ -377,7 +377,7 @@ FAKE_JAVA = """#!{python}
 import json, os, re, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 argv = sys.argv[1:]
-step = "sany" if "tla2sany.SANY" in argv else "tlc" if "-simulate" in argv else "replay"
+step = "sany" if "tla2sany.SANY" in argv else "tlc" if "_ft_sim.cfg" in argv else "replay"
 texts = {{n: open(n, encoding="utf-8").read() for n in sorted(os.listdir("."))}}
 with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"step": step, "argv": argv, "cwd": os.getcwd(), "files": texts,
@@ -502,6 +502,18 @@ class TestTlcConfigAndGeneration(unittest.TestCase):
             "duplicate arg": {"event_actions": {"init": [], "Inc": ["by", "by"]}},
             "bool samples": {"max_samples": True}, "zero steps": {"max_steps": 0}, "null seed": {"seed": None},
             "negative seed": {"seed": -1}, "float samples": {"max_samples": 2.0},
+            "unknown mode": {"mode": "bfs"}, "mode case": {"mode": "Check"}, "null mode": {"mode": None},
+            "list mode": {"mode": ["check"]}, "null specification": {"specification": None},
+            "reserved specification": {"specification": "SPECIFICATION"},
+            "fairness specification": {"specification": "WF_vars"}, "bad specification": {"specification": "S-1"},
+            "properties by default": {"properties": ["Live"]},
+            "simulated properties": {"mode": "simulate", "properties": ["Live"]},
+            "empty properties": {"mode": "check", "properties": []},
+            "duplicate properties": {"mode": "check", "properties": ["Live", "Live"]},
+            "reserved property": {"mode": "check", "properties": ["TRUE"]},
+            "string properties": {"mode": "check", "properties": "Live"},
+            "int deadlock": {"check_deadlock": 0}, "one deadlock": {"check_deadlock": 1},
+            "string deadlock": {"check_deadlock": "false"}, "null deadlock": {"check_deadlock": None},
         }
         for why, over in bad.items():
             with self.subTest(why=why), self.assertRaises(ValueError):
@@ -512,6 +524,43 @@ class TestTlcConfigAndGeneration(unittest.TestCase):
         for raw in (None, [], "Counter"):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 TlcFormalBackend().validate_config(raw)
+
+    def test_model_check_options_default_to_the_legacy_canonical_config(self) -> None:
+        legacy = tlc.validate_tlc_config(TLC_RAW)
+        defaulted = tlc.validate_tlc_config({**TLC_RAW, "mode": "simulate", "check_deadlock": True})
+        self.assertEqual(json.dumps(defaulted), json.dumps(legacy))
+        self.assertFalse({"mode", "specification", "properties", "check_deadlock"} & set(legacy))
+        full = tlc.validate_tlc_config({**TLC_RAW, "mode": "check", "specification": "Spec",
+                                        "properties": ["Live", "Done"], "check_deadlock": False})
+        self.assertEqual(full, {**legacy, "mode": "check", "specification": "Spec", "properties": ["Live", "Done"],
+                                "check_deadlock": False})
+        for over in ({"mode": "check"}, {"specification": "Spec"}, {"check_deadlock": False}):
+            with self.subTest(over=over):
+                self.assertEqual(tlc.validate_tlc_config({**TLC_RAW, **over}), {**legacy, **over})
+        with self.assertRaisesRegex(ValueError, 'properties .* need mode "check"'):
+            tlc.validate_tlc_config({**TLC_RAW, "properties": ["Live"]})
+        backend = TlcFormalBackend()
+        config = backend.validate_config({**TLC_RAW, "mode": "check", "properties": ["Live"]})
+        self.assertEqual(backend.validate_config({k: v for k, v in config.to_dict().items() if k != "backend"}),
+                         config)
+
+    def test_model_cfg_uses_specification_properties_and_deadlock_only_for_the_model_check(self) -> None:
+        legacy = tlc.validate_tlc_config({**TLC_RAW, "invariants": ["Safe", "Typed"]})
+        self.assertEqual(tlc.tlc_model_cfg(legacy), tlc.tla_cfg("Init", "Next", ["Safe", "Typed"]))
+        self.assertEqual(tlc.tlc_model_cfg({**legacy, "specification": "Spec"}),
+                         "SPECIFICATION Spec\nINVARIANT Safe\nINVARIANT Typed\n")
+        full = {**legacy, "init": "Start", "mode": "check", "specification": "Spec", "properties": ["Live", "Done"],
+                "check_deadlock": False}
+        self.assertEqual(tlc.tlc_model_cfg(full), "SPECIFICATION Spec\nINVARIANT Safe\nINVARIANT Typed\n"
+                                                  "PROPERTY Live\nPROPERTY Done\nCHECK_DEADLOCK FALSE\n")
+        self.assertEqual(tlc.tlc_model_cfg({**legacy, "mode": "check", "properties": ["Live"]}),
+                         "INIT Init\nNEXT Next\nINVARIANT Safe\nINVARIANT Typed\nPROPERTY Live\n")
+        self.assertEqual(tlc.tlc_model_cfg({**legacy, "check_deadlock": False}),
+                         "INIT Init\nNEXT Next\nINVARIANT Safe\nINVARIANT Typed\nCHECK_DEADLOCK FALSE\n")
+        files, _, _ = tlc.tlc_replay_files(TLC_TWO_TRACES, full)
+        for name in ("_ft_replay_1.cfg", "_ft_replay_2.cfg"):
+            self.assertEqual(files[name], "INIT ReplayInit\nNEXT ReplayNext\nINVARIANT Safe\nINVARIANT Typed\n")
+        self.assertIn("ReplayInit == Start /\\ _ft_k = 1", files["_ft_replay_1.tla"])
 
     def test_tla_identifiers(self) -> None:
         for ok in ("Init", "x", "x_1", "_x", "1x", "Safe2", "a" * 64):
@@ -574,6 +623,11 @@ class TestTlcConfigAndGeneration(unittest.TestCase):
             "-config", "_ft_sim.cfg", "Counter.tla"])
         self.assertEqual(tlc.tlc_argv("/j.jar", "replay", "_ft_replay_2.tla", config), [
             *base, "tlc2.TLC", "-workers", "1", "-cleanup", "-config", "_ft_replay_2.cfg", "_ft_replay_2.tla"])
+        check = tlc.validate_tlc_config({**TLC_RAW, "mode": "check", "max_samples": 9, "max_steps": 4, "seed": 7})
+        self.assertEqual(tlc.tlc_argv("/j.jar", "tlc", "Counter.tla", check), [
+            *base, "tlc2.TLC", "-workers", "1", "-cleanup", "-config", "_ft_sim.cfg", "Counter.tla"])
+        self.assertEqual(tlc.tlc_argv("/j.jar", "replay", "_ft_replay_2.tla", check),
+                         tlc.tlc_argv("/j.jar", "replay", "_ft_replay_2.tla", config))
         self.assertEqual(tlc.distinct_states("3 states generated, 3 distinct states found, 0 states left"), 3)
         self.assertEqual(tlc.distinct_states("x 1 distinct states found\n1,234 distinct states found."), 1234)
         self.assertIsNone(tlc.distinct_states("Model checking completed. No error has been found."))
@@ -660,6 +714,28 @@ class TestTlcFormalBackend(unittest.TestCase):
         for call in calls:
             self.assertTrue(Path(call["cwd"]).name.startswith("factonio-tlc-"), call["cwd"])
             self.assertEqual((call["files"], call["fake"]), (staged, "1"))
+
+    def test_exhaustive_check_is_judged_by_its_exit_code_alone(self) -> None:
+        raw = {**TLC_RAW, "mode": "check", "specification": "Spec", "properties": ["Live"], "check_deadlock": False}
+        config = tlc.validate_tlc_config(raw)
+        result = self._verify(tlc_request(self.fake.env(), raw=raw))
+        self.assertEqual((result.ok, [s.name for s in result.steps], result.model_check_ok, result.trace_ok),
+                         (True, ["sany", "tlc", "replay"], True, True), result)
+        calls, jar = self.fake.calls(), str(self.fake.jar)
+        self.assertEqual(calls[1]["argv"], tlc.tlc_argv(jar, "tlc", "Counter.tla", config)[1:])
+        self.assertFalse({"-simulate", "-depth", "-seed"} & set(calls[1]["argv"]))
+        files = calls[1]["files"]
+        self.assertEqual(files["_ft_sim.cfg"], "SPECIFICATION Spec\nINVARIANT Safe\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n")
+        self.assertEqual(files["_ft_replay_1.cfg"], "INIT ReplayInit\nNEXT ReplayNext\nINVARIANT Safe\n")
+        for code in (11, 12, 13, 1):
+            with self.subTest(code=code):
+                self.fake.behave(tlc={"exit": code, "stdout": "Model checking completed. No error has been found."})
+                failed = self._verify(tlc_request(self.fake.env(), raw=raw))
+                self.assertEqual((failed.ok, failed.model_check_ok, [s.name for s in failed.steps]),
+                                 (False, False, ["sany", "tlc"]), failed)
+                self.assertTrue(failed.errors[0].startswith(f"tlc tlc failed (exit {code}): "), failed.errors)
+        self.fake.behave(tlc={"exit": 0, "stdout": "Error: Temporal properties were violated."})
+        self.assertTrue(self._verify(tlc_request(self.fake.env(), raw=raw, trace=None)).model_check_ok)
 
     def test_requested_checks_select_the_steps(self) -> None:
         replay_only = self._verify(tlc_request(self.fake.env(), model_check=False, syntax_check=False))
@@ -885,6 +961,10 @@ def _load_formal_tool() -> Any:
 
 
 REAL_JAR = os.environ.get("FACTONIO_TLA2TOOLS_JAR", "")
+# A bounded Counter whose fair `Spec` always reaches `Done`; it deadlocks at n = 3.
+TLC_BOUNDED_SPEC = TLC_SPEC.replace("Inc(by) == n' = n + by", "Inc(by) == n + by <= 3 /\\ n' = n + by").replace(
+    "Safe ==", "Spec == Init /\\ [][Next]_<<n, seen>> /\\ WF_<<n, seen>>(Next)\nDone == <>(n >= 2)\n"
+               "Never == <>(n > 5)\nSafe ==")
 
 
 @unittest.skipUnless(REAL_JAR and shutil.which("java"), "opt-in: needs $FACTONIO_TLA2TOOLS_JAR and java on PATH")
@@ -903,6 +983,26 @@ class TestRealTlcSmoke(unittest.TestCase):
                          diverging)
         mismatch = self._verify(TLC_TRACE.replace('"n": 0', '"n": 9'))
         self.assertEqual((mismatch.ok, mismatch.trace_ok, mismatch.unrunnable), (False, False, False), mismatch)
+
+    def _check(self, **over: Any) -> FormalVerifyResult:
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""),
+               "FACTONIO_TLA2TOOLS_JAR": REAL_JAR}
+        raw = {**TLC_RAW, "mode": "check", "specification": "Spec", "properties": ["Done"], "check_deadlock": False,
+               **over}
+        request = tlc_request(env, timeout=300, raw={k: v for k, v in raw.items() if v is not None},
+                              sources={"Counter.tla": TLC_BOUNDED_SPEC})
+        return registries.FORMAL_BACKEND_REGISTRY.get("tlc").verify(request)
+
+    def test_real_exhaustive_check_verifies_fair_liveness_and_opt_out_deadlock(self) -> None:
+        ok = self._check()
+        self.assertEqual((ok.ok, [s.name for s in ok.steps], ok.trace_ok), (True, ["sany", "tlc", "replay"], True), ok)
+        for why, (over, code) in {"deadlock checked by default": ({"check_deadlock": None}, 11),
+                                  "liveness needs the fair specification": ({"specification": None}, 13),
+                                  "violated property": ({"properties": ["Never"]}, 13)}.items():
+            with self.subTest(why=why):
+                failed = self._check(**over)
+                self.assertEqual((failed.ok, failed.model_check_ok, failed.unrunnable, failed.steps[-1].exit_code),
+                                 (False, False, False, code), failed)
 
 
 if __name__ == "__main__":
