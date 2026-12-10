@@ -10,12 +10,12 @@ Usage:
 Complexity comes from SARIF 2.1.0 results of one of the drivers in ``DRIVERS`` (other rule ids are ignored).
 A function spans ``startLine..endLine`` when the region has ``endLine > startLine``. Otherwise (tools reporting a
 start line only) a ``.py`` file read inside ``--root`` is parsed with ``ast``: the one ``def`` / ``async def`` whose
-``def`` or decorator line is the start line spans its first decorator (where coverage.py measures a decorated ``def``)
-through its last line. Every other span (non-Python, unreadable, unparsable or no unique match) is the heuristic: to
-the line before the next reported start in the same file, or to the end of the file. Each report entry records its
-``span_source`` (``ast`` or ``heuristic``). Coverage is covered / measured lines inside the span (coverage.py
-``executed_lines`` / ``missing_lines`` or lcov ``DA:<line>,<hits>``); a measured file with no measured line in the
-span is ``1.0``, an unmeasured file (or a missing coverage file) ``null``.
+``def``, decorator or decorator ``@`` line is the start line spans its first decorator's opening ``@`` (where
+coverage.py measures a decorated ``def``) through its last line. Every other span (non-Python, unreadable, unparsable
+or no unique match) is the heuristic: to the line before the next reported start in the same file, or to the end of
+the file. Each report entry records its ``span_source`` (``ast`` or ``heuristic``). Coverage is covered / measured
+lines inside the span (coverage.py ``executed_lines`` / ``missing_lines`` or lcov ``DA:<line>,<hits>``); a measured
+file with no measured line in the span is ``1.0``, an unmeasured file (or a missing coverage file) ``null``.
 
 CRAP = CC^2 * (1 - coverage)^3 + CC (``CC`` without coverage); a function violates when its unrounded CRAP exceeds
 ``--max-crap`` (the report rounds to 2 decimals only where that keeps the comparison).
@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import ast
 import bisect
+import io
 import json
 import math
 import operator
@@ -41,6 +42,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tokenize
 import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -138,13 +140,32 @@ def start_line_only(result: Mapping[str, Any]) -> bool:
     return result["end"] is None or result["end"] <= result["start"]
 
 
-def python_function_spans(tree: ast.AST) -> Dict[int, Span]:
+def decorator_at_positions(source: bytes) -> List[Tuple[int, int]]:
+    """``(row, col)`` of every ``@`` token of ``source`` in token order; ``[]`` when it does not tokenize."""
+    try:
+        return [token.start for token in tokenize.tokenize(io.BytesIO(source).readline)
+                if token.exact_type == tokenize.AT]
+    except (tokenize.TokenError, SyntaxError, ValueError):
+        return []
+
+
+def _opening_at_line(decorator: ast.expr, ats: Sequence[Tuple[int, int]]) -> int:
+    # Only whitespace, comments and "(" separate a decorator's "@" from its expression, so its "@" is the last one
+    # before the expression start; on that ASCII-only prefix ast byte and tokenize character columns agree.
+    index = bisect.bisect_left(ats, (decorator.lineno, decorator.col_offset)) - 1
+    return ats[index][0] if index >= 0 else decorator.lineno
+
+
+def python_function_spans(tree: ast.AST, ats: Sequence[Tuple[int, int]] = ()) -> Dict[int, Span]:
     """Inclusive span of each ``def`` / ``async def`` in ``tree`` keyed by its ``def`` line and decorator lines; a
-    decorated function starts at its first decorator. A line claimed by several functions maps to nothing."""
+    decorated function starts at its first decorator's opening ``@`` (from `decorator_at_positions` ``ats``, else the
+    decorator expression line). A line claimed by several functions maps to nothing."""
     claims: Dict[int, List[Span]] = {}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            lines = {node.lineno, *(decorator.lineno for decorator in node.decorator_list)}
+            lines = {node.lineno}
+            for decorator in node.decorator_list:
+                lines.update((decorator.lineno, _opening_at_line(decorator, ats)))
             span = (min(lines), node.end_lineno or node.lineno)
             for line in lines:
                 claims.setdefault(line, []).append(span)
@@ -156,9 +177,10 @@ def python_source_spans(source: bytes) -> Dict[int, Span]:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            return python_function_spans(ast.parse(source))
+            tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return {}
+    return python_function_spans(tree, decorator_at_positions(source))
 
 
 def _coverage_lines(value: Any, label: str) -> List[int]:

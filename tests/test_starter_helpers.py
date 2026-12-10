@@ -308,6 +308,12 @@ class TestCrapCheck(_RepoCase):
             "method": (20, 1.0, 3.0, "ast"), "nested": (21, 1.0, 3.0, "ast")})
         rows = self.py_crap(PY_SOURCE, [("src/m.py", 11, 3, "decorated_def_line"), ("src/m.py", 25, 3, "blank")])
         self.assertEqual(rows, {"decorated_def_line": (11, 1.0, 3.0, "ast"), "blank": (25, 0.0, 12.0, "heuristic")})
+        # A parenthesized multiline decorator spans from its opening "@" (line 4, where coverage.py measures the
+        # def; ast puts the decorator on line 5): 4/5 measured lines, not the 3/4 of a span starting at line 5.
+        source = "import functools\n\n\n@(\n    functools.lru_cache\n)\ndef target(x):\n    if x:\n        return 1\n" \
+                 "    return 2\n"
+        rows = self.py_crap(source, [("src/m.py", line, 10, f"at_{line}") for line in (4, 5, 7)])
+        self.assertEqual(rows, {f"at_{line}": (line, 0.8, 10.8, "ast") for line in (4, 5, 7)})
 
     def test_python_spans_fall_back_to_the_heuristic(self) -> None:
         outside = self.tmp / "outside.py"
@@ -473,6 +479,16 @@ class TestCrapCheckPureCore(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("error")  # the invalid escape warns but must not fail the parse
             self.assertEqual(crap_check.python_source_spans(source), spans)
+        # Each decorator keys its opening "@" line too, even past comments, "(" and a matmul "@" in the expression.
+        source = b"x = 1\n@(  # c\n\n    a @ b\n)\n@ \\\n  (\n  c)\ndef g():\n    pass\n"
+        spans = {2: (2, 10), 4: (2, 10), 6: (2, 10), 8: (2, 10), 9: (2, 10)}
+        self.assertEqual(crap_check.python_source_spans(source), spans)
+        tree = ast.parse(source)
+        self.assertEqual(crap_check.python_function_spans(tree), {4: (4, 10), 8: (4, 10), 9: (4, 10)})
+        self.assertEqual(crap_check.decorator_at_positions(source), [(2, 0), (4, 6), (6, 0)])
+        for bad in (b"(\n", b"\xff\n", b"def f():\n  pass\n pass\n"):
+            with self.subTest(bad=bad):
+                self.assertEqual(crap_check.decorator_at_positions(bad), [])
         for bad in (b"def (:\n", b"def f():\n    pass\0\n", b"\xff\n", b"(" * 1000 + b")" * 1000):
             with self.subTest(bad=bad[:20]):
                 self.assertEqual(crap_check.python_source_spans(bad), {})
