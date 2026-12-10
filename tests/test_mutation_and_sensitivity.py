@@ -65,7 +65,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "harness/profiles.py", "trail/render.py", "adapters/reports/lcov.py", "harness/schema.py",
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
-    "harness/flags.py", "harness/o11y_starter.py")]
+    "harness/flags.py", "harness/o11y_starter.py", "metrics/otlp.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
 _DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
@@ -1017,7 +1017,8 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else
                           ["tests.test_harness_gap_report"] if p.endswith("harness/gaps.py") else
                           ["tests.test_feature_flags"] if p.endswith("harness/flags.py") else
-                          ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else [
+                          ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else
+                          ["tests.test_otlp_core"] if p.endswith("metrics/otlp.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
