@@ -94,6 +94,7 @@ from ..repos import (
     update_repo,
 )
 from ..foundation.store_kanban import resolve_env_workstream
+from ..runtime.otlp_sinks import save_telemetry, telemetry_status, telemetry_updates
 from ..trail import (
     RECALL_DEFAULT_LIMIT,
     audit_trail_evidence,
@@ -2536,6 +2537,62 @@ def _parser_arena(sub: Any) -> Any:
     return p
 
 
+# --- telemetry -------------------------------------------------------------------------------------------------------
+
+_TELEMETRY_WRITE_FLAGS = ("export", "endpoint", "clear_endpoint", "file_path", "clear_file_path")
+
+
+def _parser_telemetry(sub: Any) -> Any:
+    p = sub.add_parser(
+        "telemetry",
+        help="Show (read-only) or set (owner only) the OTLP trace export settings in the root config.yaml.",
+    )
+    p.add_argument("--export", default=None, metavar="off|file|http|both", help="Set otlp_export (owner only).")
+    endpoint = p.add_mutually_exclusive_group()
+    endpoint.add_argument("--endpoint", default=None, metavar="URL",
+                          help="Set otlp_endpoint: an http(s) OTLP collector base URL (owner only).")
+    endpoint.add_argument("--clear-endpoint", action="store_true", help="Unset otlp_endpoint (owner only).")
+    file_path = p.add_mutually_exclusive_group()
+    file_path.add_argument("--file-path", default=None, metavar="PATH",
+                           help="Set otlp_file_path: an absolute JSONL file path (owner only).")
+    file_path.add_argument("--clear-file-path", action="store_true",
+                           help="Restore the default traces/factory-traces.jsonl file sink (owner only).")
+    return p
+
+
+def _handle_telemetry(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    updated: list[str] = []
+    if any(getattr(args, k, None) not in (None, False) for k in _TELEMETRY_WRITE_FLAGS):
+        _refuse_in_worker("telemetry --export/--endpoint/--file-path", as_json)
+        try:
+            updates = telemetry_updates(
+                export=args.export, endpoint=args.endpoint, clear_endpoint=bool(args.clear_endpoint),
+                file_path=args.file_path, clear_file_path=bool(args.clear_file_path))
+            save_telemetry(updates)
+        except ValueError as exc:
+            _emit_error_and_exit(exc, as_json)
+        updated = sorted(updates)
+    res = {"ok": True, "updated": updated, **telemetry_status()}
+    if as_json:
+        _emit_json(res)
+        return
+    _print_telemetry(res)
+
+
+def _print_telemetry(res: dict[str, Any]) -> None:
+    if res["updated"]:
+        print(f"Updated {', '.join(res['updated'])}")
+    export, endpoint, file = res["otlp_export"], res["otlp_endpoint"], res["otlp_file"]
+    print(f"OTLP trace export: {export['effective']} ({export['source']})")
+    print(f"  Endpoint: {endpoint['traces_url'] or 'not set'} ({endpoint['source']})")
+    print(f"  File sink: {file['path'] or 'disabled'} ({file['source']})")
+    print(f"  Active sinks: {', '.join(k for k, on in res['sinks'].items() if on) or 'none'}")
+    print(f"  Auth headers: {res['auth_headers_configured']} from {' / '.join(res['auth_header_env'])}; "
+          f"compression: {res['compression']}")
+    for warning in res["warnings"]:
+        print(f"  Warning: {warning}")
+
+
 # --- Declarative registry ---------------------------------------------------------------------------------
 
 CommandHandler = Callable[[argparse.Namespace, bool, Path], None]
@@ -2580,6 +2637,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("eval", _parser_eval, _handle_eval, adds_own_json=True),
     CommandSpec("doctor", _parser_doctor, _handle_doctor),
     CommandSpec("arena", _parser_arena, _handle_arena),
+    CommandSpec("telemetry", _parser_telemetry, _handle_telemetry),
 )
 
 _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
@@ -2589,7 +2647,7 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 _USAGE = (
     "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|change-gate|publish-change"
     "|land-change|countersign|close-change|archive|restack-change|worktrees|cache"
-    "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
+    "|harness|eval|issues|trail|metrics|arena|telemetry|doctor} [--json]"
 )
 
 
@@ -2621,7 +2679,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
             "(init, add, update, models, start, status, verify, panel, change-gate, publish-change, land-change, countersign, close-change, archive, restack-change, worktrees, cache, "
             "harness, "
             "eval, issues, "
-            "trail, metrics, arena, doctor)."
+            "trail, metrics, arena, telemetry, doctor)."
         ),
         setup_fn=setup_parser,
         handler_fn=lambda args: handle_cli(args, plugin_dir),

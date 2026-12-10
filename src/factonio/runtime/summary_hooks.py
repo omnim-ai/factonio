@@ -27,7 +27,7 @@ logger = logging.getLogger("factonio.summary_hooks")
 ATTENTION_VERDICTS = frozenset({"reject", "inconclusive"})
 ARENA_FAILED_STATUSES = frozenset({"failed", "cancelled"})
 # `exit_kind` values of a worker that exited without a failure.
-_CLEAN_EXIT_KINDS = frozenset({"clean_exit", "rate_limited"})
+CLEAN_EXIT_KINDS = frozenset({"clean_exit", "rate_limited"})
 _TASK_COLUMNS = ("id", "title", "status", "workstream", "assignee", "skills", "result", "block_kind",
                  "last_failure_error")
 
@@ -99,7 +99,7 @@ def _completed(kwargs: Mapping[str, Any]) -> Optional[str]:
 
 
 def _worker_exited(kwargs: Mapping[str, Any]) -> Optional[str]:
-    failed = kwargs.get("exit_kind") not in _CLEAN_EXIT_KINDS
+    failed = kwargs.get("exit_kind") not in CLEAN_EXIT_KINDS
     task = _factonio_task(kwargs)
     if task is None or not (failed or task.get("status") == "triage"):
         return None

@@ -303,6 +303,22 @@ Silences: `setup_without_cache_env`, `cargo_target_dir_opt_in`, `sccache_not_wir
 
 `cache_env` blocks `RUSTC_WRAPPER`, so wire `sccache` outside it: the committed `.cargo/config.toml` above (every `cargo` call, contributors included, then needs `sccache` installed), or an `env RUSTC_WRAPPER=sccache` argv prefix on the setup steps and hook commands that compile.
 
+## Trace export (OTLP)
+
+Factonio can export its own delivery pipeline (Decision Trail decisions, Mechanical Verification hook results, Card runs) as OpenTelemetry traces: OTLP 1.12.0 `ExportTraceServiceRequest` documents in `http/json` encoding, with no SDK dependency. Live export is off by default and global (root `config.yaml` `plugins.entries.factonio.settings`, edited in the host Agent settings or with the owner-only `hermes factonio telemetry`):
+
+| Setting | Values | Effect |
+| --- | --- | --- |
+| `otlp_export` | `off` (default), `file`, `http`, `both` | `off` exports nothing and creates no `traces/` file or directory; any invalid value is treated as `off` (with a warning) |
+| `otlp_endpoint` | `http://` / `https://` URL with a host, optional port 1-65535 and path | Collector base URL; `/v1/traces` is appended unless the path already ends with it. User-info, query, fragment, whitespace and control characters are rejected; an invalid stored value disables the HTTP sink and is never echoed |
+| `otlp_file_path` | absolute path (default `<root HERMES_HOME>/plugin-data/factonio/traces/factory-traces.jsonl`) | JSONL file sink; an invalid stored value disables the file sink |
+
+- **Live payloads:** each decision row actually written to `trail.db` for a Workstream (an idempotent replay or an existing row emits nothing) and each `kanban_task_completed`, `kanban_task_blocked` and non-clean `on_kanban_worker_exited` event of a `factonio` Card with a Workstream emits one self-contained payload; a `mechanical_verify` decision carries one span per hook. Spans carry metadata only (ids, phases, results, model/provider, Change id, head SHA): never a decision's `why`, evidence, prompts, diffs or Card titles / bodies.
+- **File sink:** one `\n`-terminated JSON line per payload, appended under an exclusive `flock` with `O_APPEND`; missing parent directories are created `0700` and the file `0600`; a symlinked or non-regular final path component is refused (skipped with a warning), never written through.
+- **HTTP sink:** `POST <traces URL>` with `Content-Type: application/json`, a 2 s timeout and no redirect following (3xx is a failure), from one background sender thread with a bounded queue (256 payloads; overflow is dropped); process exit waits at most 2 s. Failures log one rate-limited warning on the `factonio.otlp` logger and never change a command's result, exit code or output.
+- **Auth headers:** only from the environment: `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (wins per case-insensitive key) over `OTEL_EXPORTER_OTLP_HEADERS`, as W3C Baggage `key=value,key2=value2` (members trimmed, `;` properties ignored, values percent-decoded as UTF-8). A member with an invalid key, a bad percent-escape, a control character, or a reserved header (`content-type`, `content-encoding`, `content-length`, `host`, `transfer-encoding`) is dropped with a warning naming the key only. Header values are never stored, logged, printed or served.
+- **Compression:** `Content-Encoding: gzip` when `OTEL_EXPORTER_OTLP_TRACES_COMPRESSION`, else `OTEL_EXPORTER_OTLP_COMPRESSION`, is `gzip`; anything else sends uncompressed.
+
 ## Local storage
 
 Factonio stores registered Repositories in `<HERMES_HOME>/plugin-data/factonio/repos.json`, per-Workstream Specifications, designs, and reports under `<HERMES_HOME>/plugin-data/factonio/runs/`, and the append-only Decision Trail in `<HERMES_HOME>/plugin-data/factonio/trail.db`. `hermes factonio add` clones a Repository (unless `--no-clone`) to `--path` or `<repos_root>/<path>` (e.g. `<repos_root>/<owner>/<name>` or `<repos_root>/group/subgroup/repo`; default `~/dev`; an existing `<repos_root>/<name>` checkout whose `origin` is the same Repository is reused, and a path claimed by another registered Repository or occupied by an unrelated checkout fails closed), and Build works in git Worktrees under that checkout.

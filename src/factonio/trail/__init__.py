@@ -74,6 +74,7 @@ from .decisions import (
     DecisionNotFoundError as DecisionNotFoundError,
     IdempotencyConflictError as IdempotencyConflictError,
     RESERVED_SYSTEM_DECISIONS as RESERVED_SYSTEM_DECISIONS,
+    add_written_listener as add_written_listener,
     mechanical_verify_from_trail as mechanical_verify_from_trail,
     find_active_spawn_verify as find_active_spawn_verify,
     find_mechanical_verify_receipt as find_mechanical_verify_receipt,

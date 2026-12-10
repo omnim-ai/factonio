@@ -407,11 +407,14 @@ def settings_payload(settings: OtlpSettings, *, header_count: int, compression: 
     if compression not in ("gzip", "none"):
         raise ValueError("compression must be gzip or none")
     return {
-        "otlp_export": settings.export, "export_source": settings.export_source, "otlp_endpoint": settings.endpoint,
-        "traces_url": settings.traces_url, "endpoint_source": settings.endpoint_source,
-        "otlp_file_path": settings.file_path, "file_source": settings.file_source, "sinks": _sinks(settings),
-        "auth_header_env": list(AUTH_HEADER_ENV_VARS), "auth_header_count": header_count, "compression": compression,
-        "warnings": list(settings.warnings), "otlp_spec_version": OTLP_SPEC_VERSION,
+        "otlp_export": {"value": settings.export if settings.export_source == "global" else None,
+                        "effective": settings.export, "source": settings.export_source},
+        "otlp_endpoint": {"value": settings.endpoint, "traces_url": settings.traces_url,
+                          "source": settings.endpoint_source},
+        "otlp_file": {"path": settings.file_path, "source": settings.file_source},
+        "sinks": {"file": settings.file_enabled, "http": settings.http_enabled},
+        "auth_header_env": list(AUTH_HEADER_ENV_VARS), "auth_headers_configured": header_count,
+        "compression": compression, "warnings": list(settings.warnings), "otlp_spec_version": OTLP_SPEC_VERSION,
     }
 
 
