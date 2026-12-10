@@ -48,11 +48,10 @@ FEATURE_FLAG_SDKS: tuple[FeatureFlagSdk, ...] = (
     FeatureFlagSdk("unleash", "rust", ("unleash-api-client",)),
     FeatureFlagSdk("flagsmith", "rust", ("flagsmith",)),
 )
-# The `capability_manifests` keys each stack's root dependencies are read from (`profiles.dependency_names`).
+# The `capability_manifests` keys each other stack's root dependencies are read from (`profiles.dependency_names`).
 _STACK_MANIFEST_KEYS: dict[str, tuple[str, ...]] = {
     "python": ("pyproject", "requirements"),
     "js_ts": ("package_json",),
-    "rust": ("cargo_toml",),
 }
 _PEP503_SEPARATORS_RE = re.compile(r"[-_.]+")
 # One `go.mod` lexer token; module paths never contain a backslash, so an escaped or unterminated quote is `bad`.
@@ -89,10 +88,30 @@ def _go_modules(go_mod: str) -> set[str]:
     return paths | {re.sub(r"/v\d+$", "", path) for path in paths}
 
 
+def _cargo_crates(cargo: Any) -> set[str]:
+    """The lower-cased crate names of a parsed `Cargo.toml`'s `[dependencies]`, `[dev-dependencies]`,
+    `[workspace.dependencies]` and `[target.*.(dev-)dependencies]`: an entry's non-blank string `package`
+    (a renamed dependency) when present, else its table key."""
+    cargo = cargo if isinstance(cargo, Mapping) else {}
+    workspace, targets = cargo.get("workspace"), cargo.get("target")
+    scopes = [cargo, *(targets.values() if isinstance(targets, Mapping) else ())]
+    tables = [scope.get(key) for scope in scopes if isinstance(scope, Mapping)
+              for key in ("dependencies", "dev-dependencies")]
+    tables.append(workspace.get("dependencies") if isinstance(workspace, Mapping) else None)
+    crates: set[str] = set()
+    for table in tables:
+        for key, spec in (table.items() if isinstance(table, Mapping) else ()):
+            package = spec.get("package") if isinstance(spec, Mapping) else None
+            crates.add((package if isinstance(package, str) and package.strip() else str(key)).lower())
+    return crates
+
+
 def stack_dependencies(manifests: Mapping[str, Any], stack: str) -> set[str]:
     """The root dependency names (Go: module paths) of ``stack`` in the pre-read ``manifests``."""
     if stack == "go":
         return _go_modules(str(manifests.get("go_mod") or ""))
+    if stack == "rust":
+        return _cargo_crates(manifests.get("cargo_toml"))
     names = dependency_names({key: manifests.get(key) for key in _STACK_MANIFEST_KEYS.get(stack, ())})
     return {_PEP503_SEPARATORS_RE.sub("-", n) for n in names} if stack == "python" else names
 

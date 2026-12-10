@@ -113,6 +113,26 @@ class TestDetect(unittest.TestCase):
             with self.subTest(go_mod=go_mod):
                 self.assertEqual(_sdks({"go_mod": go_mod}, ["go"]), want)
 
+    def test_rust_reads_cargo_package_identity_not_alias(self) -> None:
+        sdk = {"package": "open-feature", "version": "0.2"}
+        cases: list[tuple[Any, list[tuple[str, str]]]] = [
+            ({"dependencies": {"flag_client": sdk}}, [("rust", "openfeature")]),
+            ({"dev-dependencies": {"x": {"package": "Flagsmith"}}}, [("rust", "flagsmith")]),
+            ({"workspace": {"dependencies": {"x": sdk}}}, [("rust", "openfeature")]),
+            ({"target": {"cfg(unix)": {"dependencies": {"x": sdk}}}}, [("rust", "openfeature")]),
+            ({"target": {"wasm32": {"dev-dependencies": {"open-feature": "0.2"}}}}, [("rust", "openfeature")]),
+            ({"dependencies": {"open-feature": {"package": "serde", "version": "1"}}}, []),
+            ({"dependencies": {"open-feature": {"package": " ", "version": "1"}}}, [("rust", "openfeature")]),
+            ({"dependencies": {"open-feature": {"package": 1}, "flagsmith": {"version": "1"}}},
+             [("rust", "flagsmith"), ("rust", "openfeature")]),
+            ({"workspace": {"dev-dependencies": {"open-feature": "1"}}, "target": [], "dependencies": []}, []),
+            ({"target": {"a": "x", "b": {"build-dependencies": {"open-feature": "1"}}}}, []),
+            ("open-feature", []),
+        ]
+        for cargo, want in cases:
+            with self.subTest(cargo=cargo):
+                self.assertEqual(_sdks({"cargo_toml": cargo}, ["rust"]), want)
+
     def test_shape_and_detected(self) -> None:
         none = ff.detect_feature_flags({}, ["python"], {"flags.json": '{"cflags": []}'})
         self.assertEqual(none, {"detected": False, "sdks": [], "registries": []})
@@ -210,6 +230,23 @@ class TestGapReportEndToEnd(unittest.TestCase):
             code, out, _ = harness_cli()("harness", "audit", str(repo))
             self.assertIn("  gap: flag_audit (actions: waive)\n", out)
             self.assertNotIn("  planned: ", out)
+
+    def test_renamed_cargo_dependency_signal_follows_package(self) -> None:
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            for dep, detected, status in (
+                    ('flag_client = { package = "open-feature", version = "0.2" }', True, "gap"),
+                    ('open-feature = { package = "serde", version = "1" }', False, "not_applicable")):
+                with self.subTest(dep=dep):
+                    _write(repo, "Cargo.toml", f'[package]\nname = "x"\nversion = "0.1.0"\n\n[dependencies]\n{dep}\n')
+                    _commit_all(repo, "Cargo.toml")
+                    self.assertEqual(_flags(repo), {"detected": detected, "registries": [],
+                                                    "sdks": [{"name": "openfeature", "stack": "rust"}] if detected else []})
+                    report = audit_harness(str(repo), record_trail=False)["gap_report"]
+                    flag = next(c for c in report["categories"] if c["category"] == "flag_audit")
+                    self.assertEqual(flag["status"], status)
 
     def test_go_sdk_comment_is_no_signal_and_quoted_require_is(self) -> None:
         from factonio.harness import audit_harness
