@@ -603,6 +603,8 @@ HEALTH = {"parser": "code_health", "path": "out/health.json"}
 JUNIT = {"parser": "junit", "path": "out/junit.xml"}
 LCOV = {"parser": "lcov", "path": "out/cov.info"}
 COVERAGE_PY = {"parser": "coverage_py", "path": "out/cov.json"}
+FLAGS = {"parser": "flag_audit", "path": "build/factonio/flag-audit.json"}
+FLAG_THRESHOLDS = ("max_undeclared", "max_stale", "max_missing_owner", "max_missing_default")
 
 
 def _rh(report: Any = None, *, name: str = "lint", kind: str = "static_check", **extra: Any) -> dict[str, Any]:
@@ -778,6 +780,63 @@ class TestReportGateLoosening(unittest.TestCase):
             self.assertFalse(chk["valid"])
             self.assertIsNone(chk["hook_results"])
             self.assertIn(f"Gate loosening: hook 'lint' removes its committed `report` (vs {base[:12]})", chk["errors"])
+
+    def test_flag_audit_thresholds_parser_path_and_kind_are_loosening_pinned(self):
+        fa = dict(kind="flag_audit", name="flags")
+        for key in FLAG_THRESHOLDS:
+            with self.subTest(key=key):
+                self.assertEqual(self._reasons(_rh(FLAGS, **fa), _rh({**FLAGS, "thresholds": {key: 1}}, **fa)),
+                                 [f"loosens its committed report threshold `{key}` from 0 to 1"])
+                self.assertEqual(self._reasons(_rh(FLAGS, **fa), _rh({**FLAGS, "thresholds": {key: None}}, **fa)),
+                                 [f"unbounds its committed report threshold `{key}` (was 0)"])
+                self.assertEqual(self._reasons(_rh({**FLAGS, "thresholds": {key: 2}}, **fa),
+                                               _rh({**FLAGS, "thresholds": {key: 0}}, **fa)), [])
+        bounded = _rh({**FLAGS, "thresholds": {"max_untested_branches": 3}}, **fa)
+        self.assertEqual(self._reasons(bounded, _rh({**FLAGS, "thresholds": {"max_untested_branches": 4}}, **fa)),
+                         ["loosens its committed report threshold `max_untested_branches` from 3 to 4"])
+        self.assertEqual(self._reasons(bounded, _rh(FLAGS, **fa)),
+                         ["unbounds its committed report threshold `max_untested_branches` (was 3)"])
+        for live in (_rh({**FLAGS, "thresholds": {"max_untested_branches": 0}}, **fa), _rh(FLAGS, **fa), bounded):
+            with self.subTest(live=live["report"]):
+                self.assertEqual(self._reasons(_rh(FLAGS, **fa), live), [])
+        self.assertEqual(self._reasons(bounded, _rh({**FLAGS, "thresholds": {"max_untested_branches": 1}}, **fa)), [])
+        cases = [
+            (_rh(**fa), ["removes its committed `report`"]),
+            (_rh({**FLAGS, "path": "out/flags.json"}, **fa),
+             ["changes its committed report `path` from 'build/factonio/flag-audit.json' to 'out/flags.json'"]),
+            (_rh({**HEALTH, "path": FLAGS["path"]}, kind="code_health", name="flags"),
+             ["changes its committed report `parser` from 'flag_audit' to 'code_health'"]),
+            (_rh(FLAGS, kind="custom", name="flags"), ["replaces its committed `report` with an invalid one"]),
+            (_rh({**FLAGS, "thresholds": {"max_bogus": 0}}, **fa), ["replaces its committed `report` with an invalid one"]),
+        ]
+        for live, want in cases:
+            with self.subTest(live=live):
+                self.assertEqual(self._reasons(_rh(FLAGS, **fa), live), want)
+
+    def test_check_flags_a_loosened_committed_flag_audit_report_in_a_schema_v4_harness(self):
+        from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[_rh(FLAGS, kind="flag_audit", name="flags")])
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 4)
+            hook = manifest["hooks"][0]
+            base = _commit_all(repo, "flag_audit report hook")
+            self.assertTrue(check_harness(str(repo), base_ref=base)["valid"])
+            for live in ({**hook, "report": {**FLAGS, "thresholds": {"max_stale": 2}}}, {**hook, "kind": "custom"}):
+                _rewrite_manifest(repo, hooks=[live])
+                res = check_harness(str(repo), base_ref=base)
+                with self.subTest(live=live):
+                    self.assertFalse(res["valid"])
+                    if live["kind"] == "custom":
+                        self.assertIn("report parser 'flag_audit' supports only flag_audit hooks",
+                                      " ".join(res["errors"]))
+                        continue
+                    for out in (res, audit_harness(str(repo), base_ref=base)):
+                        self.assertEqual(out["gate_loosening"]["findings"], [
+                            "Gate loosening: hook 'flags' loosens its committed report threshold `max_stale` from 0 "
+                            f"to 2 (vs {base[:12]})"])
 
     def test_check_and_audit_flag_a_removed_explicit_max_dry_failed(self):
         from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness

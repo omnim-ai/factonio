@@ -810,6 +810,126 @@ class TestCoveragePyParserMetrics(unittest.TestCase):
             _parse("coverage_py", coverage_py({"a.py": {"executed_lines": [1, 5], "missing_lines": [5]}}))
 
 
+def flag(key: str = "f", status: str = "active", **fields: Any) -> dict[str, Any]:
+    """A clean flag_audit flag (owned, defaulted, tested both ways) with ``fields`` overriding."""
+    return {"key": key, "status": status, "owner": "team", "has_default": True, "tested_on": True, "tested_off": True,
+            **fields}
+
+
+def flag_audit(flags: Any = (), undeclared: Any = (), **extra: Any) -> bytes:
+    return _dump({"schema_version": 1, "flags": list(flags), "undeclared_references": list(undeclared), **extra})
+
+
+FLAG_ZERO = {"flag_count": 0, "undeclared": 0, "stale": 0, "missing_owner": 0, "missing_default": 0,
+             "untested_branches": 0}
+
+
+class TestFlagAuditParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "flag_audit"
+    valid_reports = (
+        flag_audit(), flag_audit([flag()]),
+        flag_audit([flag("a", expires_at="2026-12-31", references_count=0), flag("b", "stale", owner=" ")],
+                   [{"key": "x", "file": "a.py", "line": 3}, {"key": "y", "file": "b.go"}], as_of="2026-12-10",
+                   tool={"totals": "ignored"}),
+        _dump({"schema_version": 1, "flags": [{"key": "k", "status": "permanent"}], "undeclared_references": []}),
+    )
+    malformed_reports = (
+        *(flag_audit(schema_version=v) for v in (0, 2, 1.0, "1", True, None)),
+        _dump({"flags": [], "undeclared_references": []}),
+        _dump({"schema_version": 1, "undeclared_references": []}), _dump({"schema_version": 1, "flags": []}),
+        _dump({"schema_version": 1, "flags": None, "undeclared_references": []}),
+        _dump({"schema_version": 1, "flags": {}, "undeclared_references": []}),
+        _dump({"schema_version": 1, "flags": [], "undeclared_references": None}),
+        flag_audit([1]), flag_audit([{"status": "active"}]), flag_audit([flag(" ")]), flag_audit([flag("")]),
+        flag_audit([flag(1)]), flag_audit([flag("a\u0000b")]), flag_audit([flag(status="retired")]),
+        flag_audit([{"key": "k"}]), flag_audit([flag(status=None)]), flag_audit([flag(), flag()]),
+        *(flag_audit([flag(**{field: None})]) for field in (
+            "owner", "expires_at", "references_count", "has_default", "tested_on", "tested_off")),
+        flag_audit([flag(owner=1)]), flag_audit([flag(owner="a\u0000")]),
+        *(flag_audit([flag(references_count=v)]) for v in (-1, 1.0, "2", True)),
+        *(flag_audit([flag(**{field: v})]) for field in ("has_default", "tested_on", "tested_off") for v in (1, "true")),
+        flag_audit([flag(expires_at="2026-12-31")]), flag_audit([flag(expires_at="2026-12-31")], as_of=None),
+        *(flag_audit([flag(expires_at=d)], as_of="2026-12-10") for d in (
+            "2026-02-30", "20261231", "2026-1-01", "2026-12-31T00:00", " 2026-12-31", "2026-12-31\n", 20261231,
+            "\u0662\u0660\u0662\u0666-12-31")),
+        flag_audit(as_of="2026-13-01"), flag_audit(as_of=None), flag_audit(as_of=""),
+        flag_audit(undeclared=[1]), flag_audit(undeclared=[{"file": "a.py"}]), flag_audit(undeclared=[{"key": "k"}]),
+        flag_audit(undeclared=[{"key": "k", "file": ""}]), flag_audit(undeclared=[{"key": "k", "file": "a\u0000"}]),
+        *(flag_audit(undeclared=[{"key": "k", "file": "a.py", "line": v}]) for v in (0, -1, None, 1.5, "2", True)),
+    )
+
+
+class TestFlagAuditParserMetrics(unittest.TestCase):
+    def test_metrics_and_findings_are_recomputed_from_raw_items(self) -> None:
+        data = flag_audit(
+            [flag("on"), flag("old", "stale", owner=" ", has_default=False),
+             flag("gone", "expired", references_count=0, tested_on=False),
+             {k: v for k, v in flag("late", "permanent", expires_at="2026-12-09").items() if k != "owner"},
+             flag("ok", expires_at="2026-12-10"),
+             {"key": "bare", "status": "active"}],
+            [{"key": "x", "file": "src/a.py", "line": 7}, {"key": "y", "file": "b.ts"}],
+            as_of="2026-12-10", stale=0, flag_count=99)
+        summary = _parse("flag_audit", data)
+        self.assertEqual(dict(summary.metrics), {"flag_count": 6, "undeclared": 2, "stale": 2, "missing_owner": 3,
+                                                 "missing_default": 2, "untested_branches": 1})
+        self.assertEqual(summary.findings, (
+            ReportFinding("undeclared_flag", "error", "flag x is referenced but not declared", "src/a.py", 7),
+            ReportFinding("undeclared_flag", "error", "flag y is referenced but not declared", "b.ts", None),
+            ReportFinding("stale_flag", "error", "flag old is stale but still referenced"),
+            ReportFinding("missing_owner", "error", "flag old has no owner"),
+            ReportFinding("missing_default", "error", "flag old declares no default"),
+            ReportFinding("stale_flag", "error", "flag late expired on 2026-12-09 (as of 2026-12-10) but still referenced"),
+            ReportFinding("missing_owner", "error", "flag late has no owner"),
+            ReportFinding("missing_owner", "error", "flag bare has no owner"),
+            ReportFinding("missing_default", "error", "flag bare declares no default"),
+            ReportFinding("untested_branch", "warning", "flag bare is not tested both on and off")))
+        self.assertEqual(summary.finding_count, 10)
+
+    def test_stale_needs_a_reference_and_a_retired_status_or_a_past_expiry(self) -> None:
+        cases = (
+            (flag(status="stale"), 1), (flag(status="expired", references_count=3), 1),
+            (flag(status="stale", references_count=0), 0), (flag(status="permanent"), 0),
+            (flag(expires_at="2026-12-09"), 1), (flag(expires_at="2026-12-10"), 0), (flag(expires_at="2027-01-01"), 0),
+            (flag(expires_at="2026-12-09", references_count=0), 0), (flag(expires_at="2025-12-31", references_count=1), 1),
+        )
+        for entry, stale in cases:
+            with self.subTest(entry=entry):
+                self.assertEqual(_metrics("flag_audit", flag_audit([entry], as_of="2026-12-10"))["stale"], stale)
+        finding = _parse("flag_audit", flag_audit([flag("k", expires_at="2026-01-01")], as_of="2026-12-10")).findings
+        self.assertEqual(finding, (ReportFinding("stale_flag", "error",
+                                                 "flag k expired on 2026-01-01 (as of 2026-12-10) but still referenced"),))
+        self.assertEqual(_metrics("flag_audit", flag_audit([flag(status="stale")], as_of="2026-12-10"))["stale"], 1)
+
+    def test_untested_branches_count_only_live_flags_missing_either_side(self) -> None:
+        for status in ("active", "permanent", "stale", "expired"):
+            for on, off in ((True, True), (True, False), (False, True), (None, None)):
+                fields = {k: v for k, v in (("tested_on", on), ("tested_off", off)) if v is not None}
+                entry = {**{k: v for k, v in flag(status=status).items() if k not in ("tested_on", "tested_off")},
+                         **fields}
+                want = int(status in ("active", "permanent") and not (on is True and off is True))
+                with self.subTest(status=status, on=on, off=off):
+                    self.assertEqual(_metrics("flag_audit", flag_audit([entry]))["untested_branches"], want)
+
+    def test_an_empty_report_passes_the_defaults_and_unknown_keys_are_ignored(self) -> None:
+        self.assertEqual(_metrics("flag_audit", flag_audit()), FLAG_ZERO)
+        extra = flag_audit([flag(description="x", default="on")], [{"key": "k", "file": "a.py", "col": 2}], v=1)
+        self.assertEqual(_metrics("flag_audit", extra), {**FLAG_ZERO, "flag_count": 1, "undeclared": 1})
+        config = validate_report_config({"parser": "flag_audit", "path": "build/factonio/flag-audit.json"},
+                                        hook_kind="flag_audit")
+        parser = registries.REPORT_PARSER_REGISTRY.get("flag_audit")
+        self.assertEqual(config.thresholds, {t.key: t.default for t in parser.thresholds})
+        self.assertEqual([t.key for t in parser.thresholds], ["max_undeclared", "max_stale", "max_missing_owner",
+                                                               "max_missing_default", "max_untested_branches"])
+        for kind in ("custom", "code_health", "static_check"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError,
+                                                                 "report parser 'flag_audit' supports only flag_audit"):
+                validate_report_config({"parser": "flag_audit", "path": "a.json"}, hook_kind=kind)
+        with self.assertRaisesRegex(ValueError, "max_undeclared, max_stale, max_missing_owner, max_missing_default, "
+                                                "max_untested_branches"):
+            validate_report_config({"parser": "flag_audit", "path": "a.json", "thresholds": {"max_bogus": 0}},
+                                   hook_kind="flag_audit")
+
+
 class TestLineCoverageThresholds(unittest.TestCase):
     def test_min_line_coverage_is_a_percentage_capped_at_100(self) -> None:
         for pid, suffix in (("lcov", ".info"), ("lcov", ".lcov"), ("coverage_py", ".json")):
@@ -847,7 +967,7 @@ class TestLineCoverageThresholds(unittest.TestCase):
 class TestBuiltinReportParsers(unittest.TestCase):
     def test_registered_in_order_with_published_metadata(self) -> None:
         self.assertEqual(registries.REPORT_PARSER_REGISTRY.ids(),
-                         ("sarif", "mutation_v2", "code_health", "junit", "lcov", "coverage_py"))
+                         ("sarif", "mutation_v2", "code_health", "junit", "lcov", "coverage_py", "flag_audit"))
         expected = {
             "sarif": ((".sarif", ".sarif.json"), ("static_check", "architecture", "code_health", "custom",
                                                   "property_test"),
@@ -863,6 +983,8 @@ class TestBuiltinReportParsers(unittest.TestCase):
                      {"min_line_coverage": None, "min_changed_line_coverage": None}),
             "coverage_py": ((".json",), ("code_health", "property_test", "custom"),
                             {"min_line_coverage": None, "min_changed_line_coverage": None}),
+            "flag_audit": ((".json",), ("flag_audit",), {"max_undeclared": 0.0, "max_stale": 0.0, "max_missing_owner": 0.0,
+                                                         "max_missing_default": 0.0, "max_untested_branches": None}),
         }
         for pid, (suffixes, kinds, thresholds) in expected.items():
             parser = registries.REPORT_PARSER_REGISTRY.get(pid)
@@ -877,6 +999,8 @@ class TestBuiltinReportParsers(unittest.TestCase):
             "mutation_v2": mutation(*(["Survived"] * 30 + ["NoCoverage"] * 15 + ["Killed"] * 5)),
             "code_health": health(violations=[fn(f"f{i}", 11.0, i + 1) for i in range(40)],
                                   errors=[f"e{i}" for i in range(5)]),
+            "flag_audit": flag_audit([flag(f"f{i}", owner="") for i in range(40)],
+                                     [{"key": f"u{i}", "file": "a.py"} for i in range(5)]),
             "junit": junit(*(case(f"t{i}", "failure" if i % 3 else "error") for i in range(45)), case("ok")),
         }
         for pid, data in cases.items():
@@ -891,6 +1015,8 @@ class TestBuiltinReportParsers(unittest.TestCase):
             "mutation_v2": lambda text: _dump({"schemaVersion": "2", "files": {text: {"mutants": [
                 {"status": "Survived", "mutatorName": text}]}}}),
             "code_health": lambda text: health(violations=[fn(text, 11.0, path=text)], errors=[text]),
+            "flag_audit": lambda text: flag_audit([flag(text, status="stale", has_default=False)],
+                                                  [{"key": text, "file": text, "line": 1}]),
             "junit": lambda text: junit(case(text, "failure", text, classname=text, file=text)),
         }
         texts = ("see holdout/s1.md", "ho\x1b[31mldout", "a\nb\rc\u2028d", "x" * 1000)

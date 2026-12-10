@@ -129,7 +129,7 @@ Factonio runs with your OS user's permissions:
 
 - **Subprocesses:** `git`, `gh`, `glab` (pinned via `GITLAB_HOST`), your Repositories' own commands, and the `claude` CLI only with `design_provider: claude-design`. It never reads `~/.claude/`.
 - **Env Runners:** opt-in `mise` / `devcontainer` runtimes run only Harness commands; gates and LLM sessions stay on the host, and `initializeCommand` is refused.
-- **Hook reports:** opt-in `sarif`, `mutation_v2`, `code_health`, `junit`, `lcov` and `coverage_py` reports are parsed on the host only and fail closed.
+- **Hook reports:** opt-in `sarif`, `mutation_v2`, `code_health`, `junit`, `lcov`, `coverage_py` and `flag_audit` reports parse host-only and fail closed.
 - **Formal backends:** `quint` by default, opt-in `tlc`; neither writes the checkout.
 - **Forge operations:** `gh` / `glab` push, open, close and merge Changes per `publish_policy` / `merge_policy`, both `ask` by default.
 - **Worker profile:** `hermes factonio init` creates a separate `factonio` profile with `approvals.mode: off`.
