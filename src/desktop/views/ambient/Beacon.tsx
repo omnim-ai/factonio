@@ -73,7 +73,8 @@ const focusOf = (ref: { current: HTMLElement | null }) => {
   try { ref.current?.focus() } catch { /* focus is best-effort */ }
 }
 
-/** Open/close of the global Inbox popover: Escape or a pointer outside closes it and focuses the Beacon again. */
+/** Open/close of the global Inbox popover: Escape or a pointer outside closes it and focuses the Beacon again. A
+ *  pointer refocuses after the browser's own mousedown focus move, and only when that left focus on nothing. */
 function usePopover() {
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement | null>(null)
@@ -91,7 +92,14 @@ function usePopover() {
       setOpen(false)
       focusOf(button)
     }
-    const onPointer = (e: Event) => { if (wrap.current?.contains?.(e.target as Node | null) !== true) dismiss() }
+    const onPointer = (e: Event) => {
+      if (wrap.current?.contains?.(e.target as Node | null) === true) return
+      setOpen(false)
+      setTimeout(() => {
+        const active = doc?.activeElement
+        if (active === undefined || active === null || active === doc?.body) focusOf(button)
+      }, 0)
+    }
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') dismiss() }
     doc?.addEventListener?.('pointerdown', onPointer, true)
     doc?.addEventListener?.('keydown', onKey)

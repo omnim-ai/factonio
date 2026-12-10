@@ -4,8 +4,8 @@ import type { MarkStepDoneResult } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
 import { pageHref } from '../../api/routes'
 import { useState, useValue } from '../../api/runtime'
-import { hasCapability } from '../../api/v2'
 import { Badge } from '../../components/Badge'
+import { CapabilityGate } from '../../components/Capability'
 import { CopyCommand } from '../../components/CopyCommand'
 import { Glyph } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
@@ -49,13 +49,18 @@ function SessionItems({ ctx, session }: { ctx: PluginContext; session: string })
   </ScreenState>
 }
 
-/** The session's items once `v2_inbox` is advertised (the directive's own session, else the focused one). */
+const INBOX_REQUIRES = ['v2_inbox'] as const
+
+/** The session's items (the directive's own session, else the focused one); a loading or failed `/status` or a
+ *  missing `v2_inbox` shows its own state. Only a card with no session at all has no list. */
 function InboxSection({ ctx, sessionId }: { ctx: PluginContext; sessionId: string | null | undefined }) {
   const focused = useValue(focusedSessionAtom())
   const { status } = useStatusQuery(ctx)
   const session = [sessionId, focused].find((s): s is string => typeof s === 'string' && s.trim() !== '')
-  if (session === undefined || !hasCapability(status.data, 'v2_inbox')) return null
-  return <SessionItems ctx={ctx} session={session} />
+  if (session === undefined) return null
+  return <CapabilityGate status={status} requires={INBOX_REQUIRES} surface="This session's Inbox list">
+    {() => <SessionItems ctx={ctx} session={session} />}
+  </CapabilityGate>
 }
 
 /** The in-chat manual step: step, where and command (copied through the host clipboard door), Mark Done, and

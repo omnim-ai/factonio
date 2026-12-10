@@ -30,7 +30,18 @@ function ItemRow({ item, taxonomy, onNavigate }: { item: InboxItemV2; taxonomy: 
   </li>
 }
 
-function Running({ ctx, taxonomy, onNavigate }: { ctx: PluginContext; taxonomy: TaxonomyResponse | null; onNavigate: () => void }) {
+const RUNNING_HREF = pageHref({ tab: 'workstreams', status: 'in_progress' })
+
+/** "and N more" from the served total; a stale total below what is listed still points at the rest on `has_more`. */
+function moreText(total: number | null, shown: number, hasMore: boolean): string | null {
+  const more = total === null ? 0 : total - shown
+  if (more > 0) return `and ${more} more in Workstreams`
+  return hasMore ? 'More in Workstreams' : null
+}
+
+/** Up to 8 running units from page 1 of `/v2/workstreams`; the count is `/status.attention.running_count`
+ *  (`total`, null while the store is unreadable), never the paginated page. */
+function Running({ ctx, taxonomy, total, onNavigate }: { ctx: PluginContext; taxonomy: TaxonomyResponse | null; total: number | null; onNavigate: () => void }) {
   const { query, paused } = useV2Query<WorkstreamListResponse>(ctx, {
     queryKey: v2Key('workstreams', 'global', 'in_progress'),
     queryFn: () => getWorkstreams(ctx, { scope: 'global', status: 'in_progress' }),
@@ -38,11 +49,13 @@ function Running({ ctx, taxonomy, onNavigate }: { ctx: PluginContext; taxonomy: 
   return <ScreenState query={query} paused={paused}>
     {data => {
       const rows = data.workstreams.flatMap(ws => ws.units.filter(u => u.state === 'running').map(u => ({ ws, u })))
-      if (rows.length === 0) return null
+      if (rows.length === 0 && (total ?? 0) === 0 && !data.has_more) return null
+      const shown = rows.slice(0, RUNNING_MAX)
+      const more = moreText(total, shown.length, data.has_more || rows.length > shown.length)
       return [
-        <h3 key="h" className="fc2-pop-h">{`Running · ${rows.length}`}</h3>,
+        <h3 key="h" className="fc2-pop-h">{total === null ? 'Running' : `Running · ${total}`}</h3>,
         <ul key="l" className="fc2-pop-list">
-          {rows.slice(0, RUNNING_MAX).map(({ ws, u }) => <li key={`${ws.workstream}/${u.key}`}>
+          {shown.map(({ ws, u }) => <li key={`${ws.workstream}/${u.key}`}>
             <NavLink className="fc2-nav-row fc2-pop-row" href={pageHref({ tab: 'workstreams', ws: ws.workstream, unit: u.key })} onNavigate={onNavigate}>
               <Spine key="s" states={u.spine} labels={stageLabels(taxonomy)} />
               <span key="t" className="fc2-pop-text">
@@ -52,7 +65,7 @@ function Running({ ctx, taxonomy, onNavigate }: { ctx: PluginContext; taxonomy: 
             </NavLink>
           </li>)}
         </ul>,
-        rows.length > RUNNING_MAX ? <p key="more" className="fc2-pop-sub fc2-pop-more">{`and ${rows.length - RUNNING_MAX} more in Workstreams`}</p> : null,
+        more === null ? null : <p key="more" className="fc2-pop-sub fc2-pop-more"><NavLink href={RUNNING_HREF} onNavigate={onNavigate}>{more}</NavLink></p>,
       ]
     }}
   </ScreenState>
@@ -73,12 +86,12 @@ function InboxRows({ inbox, taxonomy, onNavigate }: { inbox: InboxResponse; taxo
   ]
 }
 
-function PopoverContent({ ctx, onNavigate }: { ctx: PluginContext; onNavigate: () => void }) {
+function PopoverContent({ ctx, total, onNavigate }: { ctx: PluginContext; total: number | null; onNavigate: () => void }) {
   const taxonomy = useTaxonomy(ctx)
   const { query, paused } = useV2Query<InboxResponse>(ctx, { queryKey: v2Key('inbox', 'global'), queryFn: () => getInbox(ctx, { scope: 'global' }) })
   return [
     <ScreenState key="inbox" query={query} paused={paused}>{data => <InboxRows inbox={data} taxonomy={taxonomy} onNavigate={onNavigate} />}</ScreenState>,
-    <Running key="run" ctx={ctx} taxonomy={taxonomy} onNavigate={onNavigate} />,
+    <Running key="run" ctx={ctx} taxonomy={taxonomy} total={total} onNavigate={onNavigate} />,
   ]
 }
 
@@ -96,7 +109,7 @@ export function BeaconPopover({ ctx, onClose, onNavigate, popRef }: { ctx: Plugi
   }
   return <div ref={popRef} className="fc2-root fc2-pop" id="fc2-beacon-pop" role="dialog" aria-label="Global inbox" tabIndex={-1} onKeyDown={onKeyDown}>
     <CapabilityGate status={status} requires={POPOVER_REQUIRES} surface="The global Inbox">
-      {() => <PopoverContent ctx={ctx} onNavigate={onNavigate} />}
+      {() => <PopoverContent ctx={ctx} total={status.data?.attention?.running_count ?? null} onNavigate={onNavigate} />}
     </CapabilityGate>
   </div>
 }

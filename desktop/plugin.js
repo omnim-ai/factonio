@@ -2937,7 +2937,14 @@ function ItemRow({ item, taxonomy, onNavigate }) {
     })
   });
 }
-function Running({ ctx, taxonomy, onNavigate }) {
+var RUNNING_HREF = pageHref({ tab: "workstreams", status: "in_progress" });
+function moreText(total, shown, hasMore) {
+  const more = total === null ? 0 : total - shown;
+  if (more > 0)
+    return `and ${more} more in Workstreams`;
+  return hasMore ? "More in Workstreams" : null;
+}
+function Running({ ctx, taxonomy, total, onNavigate }) {
   const { query, paused } = useV2Query(ctx, {
     queryKey: v2Key("workstreams", "global", "in_progress"),
     queryFn: () => getWorkstreams(ctx, { scope: "global", status: "in_progress" })
@@ -2947,16 +2954,18 @@ function Running({ ctx, taxonomy, onNavigate }) {
     paused,
     children: (data) => {
       const rows = data.workstreams.flatMap((ws) => ws.units.filter((u) => u.state === "running").map((u) => ({ ws, u })));
-      if (rows.length === 0)
+      if (rows.length === 0 && (total ?? 0) === 0 && !data.has_more)
         return null;
+      const shown = rows.slice(0, RUNNING_MAX);
+      const more = moreText(total, shown.length, data.has_more || rows.length > shown.length);
       return [
         /* @__PURE__ */ jsx7("h3", {
           className: "fc2-pop-h",
-          children: `Running · ${rows.length}`
+          children: total === null ? "Running" : `Running · ${total}`
         }, "h"),
         /* @__PURE__ */ jsx7("ul", {
           className: "fc2-pop-list",
-          children: rows.slice(0, RUNNING_MAX).map(({ ws, u }) => /* @__PURE__ */ jsx7("li", {
+          children: shown.map(({ ws, u }) => /* @__PURE__ */ jsx7("li", {
             children: /* @__PURE__ */ jsxs5(NavLink, {
               className: "fc2-nav-row fc2-pop-row",
               href: pageHref({ tab: "workstreams", ws: ws.workstream, unit: u.key }),
@@ -2983,10 +2992,14 @@ function Running({ ctx, taxonomy, onNavigate }) {
             })
           }, `${ws.workstream}/${u.key}`))
         }, "l"),
-        rows.length > RUNNING_MAX ? /* @__PURE__ */ jsx7("p", {
+        more === null ? null : /* @__PURE__ */ jsx7("p", {
           className: "fc2-pop-sub fc2-pop-more",
-          children: `and ${rows.length - RUNNING_MAX} more in Workstreams`
-        }, "more") : null
+          children: /* @__PURE__ */ jsx7(NavLink, {
+            href: RUNNING_HREF,
+            onNavigate,
+            children: more
+          })
+        }, "more")
       ];
     }
   });
@@ -3035,7 +3048,7 @@ function InboxRows({ inbox, taxonomy, onNavigate }) {
     }, "handled") : null
   ];
 }
-function PopoverContent({ ctx, onNavigate }) {
+function PopoverContent({ ctx, total, onNavigate }) {
   const taxonomy = useTaxonomy(ctx);
   const { query, paused } = useV2Query(ctx, { queryKey: v2Key("inbox", "global"), queryFn: () => getInbox(ctx, { scope: "global" }) });
   return [
@@ -3051,6 +3064,7 @@ function PopoverContent({ ctx, onNavigate }) {
     /* @__PURE__ */ jsx7(Running, {
       ctx,
       taxonomy,
+      total,
       onNavigate
     }, "run")
   ];
@@ -3078,6 +3092,7 @@ function BeaconPopover({ ctx, onClose, onNavigate, popRef }) {
       surface: "The global Inbox",
       children: () => /* @__PURE__ */ jsx7(PopoverContent, {
         ctx,
+        total: status.data?.attention?.running_count ?? null,
         onNavigate
       })
     })
@@ -3191,8 +3206,14 @@ function usePopover() {
       focusOf(button);
     };
     const onPointer = (e) => {
-      if (wrap.current?.contains?.(e.target) !== true)
-        dismiss();
+      if (wrap.current?.contains?.(e.target) === true)
+        return;
+      setOpen(false);
+      setTimeout(() => {
+        const active = doc?.activeElement;
+        if (active === undefined || active === null || active === doc?.body)
+          focusOf(button);
+      }, 0);
     };
     const onKey = (e) => {
       if (e.key === "Escape")
@@ -3313,15 +3334,21 @@ function SessionItems({ ctx, session }) {
     })
   });
 }
+var INBOX_REQUIRES = ["v2_inbox"];
 function InboxSection({ ctx, sessionId }) {
   const focused = useValue(focusedSessionAtom());
   const { status } = useStatusQuery(ctx);
   const session = [sessionId, focused].find((s) => typeof s === "string" && s.trim() !== "");
-  if (session === undefined || !hasCapability(status.data, "v2_inbox"))
+  if (session === undefined)
     return null;
-  return /* @__PURE__ */ jsx10(SessionItems, {
-    ctx,
-    session
+  return /* @__PURE__ */ jsx10(CapabilityGate, {
+    status,
+    requires: INBOX_REQUIRES,
+    surface: "This session's Inbox list",
+    children: () => /* @__PURE__ */ jsx10(SessionItems, {
+      ctx,
+      session
+    })
   });
 }
 function YourTurnCard({ ctx, attrs, sessionId }) {
@@ -14141,10 +14168,12 @@ var archivePath = (workstream) => `/workstreams/${encodeURIComponent(workstream)
 function useArchive(ctx, workstream) {
   const client = useQueryClient();
   const [busy, setBusy] = useState(false);
+  const inFlightRef = useRef(false);
   const [error, setError] = useState(null);
   const run = async () => {
-    if (busy)
+    if (inFlightRef.current)
       return false;
+    inFlightRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -14158,13 +14187,13 @@ function useArchive(ctx, workstream) {
       setError(parseV2Error(err).message);
       return false;
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   };
   return { busy, error, run, reset: () => setError(null) };
 }
-function ArchiveConfirm({ ctx, ws, onDone }) {
-  const archive = useArchive(ctx, ws.workstream);
+function ArchiveConfirm({ archive, ws, onDone }) {
   const confirm = async () => {
     if (await archive.run())
       onDone();
@@ -14189,7 +14218,7 @@ function ArchiveConfirm({ ctx, ws, onDone }) {
             onClick: () => {
               confirm();
             },
-            children: "Archive"
+            children: archive.busy ? "Archiving…" : "Archive"
           }, "ok"),
           /* @__PURE__ */ jsx51("button", {
             type: "button",
@@ -14210,6 +14239,7 @@ function ArchiveConfirm({ ctx, ws, onDone }) {
 }
 function WorkstreamMenu({ ctx, ws }) {
   const [menu, setMenu] = useState("closed");
+  const archive = useArchive(ctx, ws.workstream);
   const button = useRef(null);
   const close = () => {
     setMenu("closed");
@@ -14260,13 +14290,19 @@ function WorkstreamMenu({ ctx, ws }) {
             role: "menuitem",
             className: "fc2-rws-menu-item",
             "data-action": "ws-archive",
-            onClick: () => setMenu("confirm"),
-            children: "Archive"
+            disabled: archive.busy,
+            onClick: () => {
+              if (archive.busy)
+                return;
+              archive.reset();
+              setMenu("confirm");
+            },
+            children: archive.busy ? "Archiving…" : "Archive"
           }, "a")
         ]
       }, "m") : null,
       menu === "confirm" ? /* @__PURE__ */ jsx51(ArchiveConfirm, {
-        ctx,
+        archive,
         ws,
         onDone: close
       }, "c") : null

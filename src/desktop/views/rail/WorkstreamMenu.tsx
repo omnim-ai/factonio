@@ -16,9 +16,11 @@ const archivePath = (workstream: string) => `/workstreams/${encodeURIComponent(w
 function useArchive(ctx: PluginContext, workstream: string) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
+  const inFlightRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const run = async (): Promise<boolean> => {
-    if (busy) return false
+    if (inFlightRef.current) return false
+    inFlightRef.current = true
     setBusy(true)
     setError(null)
     try {
@@ -30,28 +32,32 @@ function useArchive(ctx: PluginContext, workstream: string) {
       setError(parseV2Error(err).message)
       return false
     } finally {
+      inFlightRef.current = false
       setBusy(false)
     }
   }
   return { busy, error, run, reset: () => setError(null) }
 }
 
-function ArchiveConfirm({ ctx, ws, onDone }: { ctx: PluginContext; ws: WorkstreamSummaryV2; onDone: () => void }) {
-  const archive = useArchive(ctx, ws.workstream)
+type Archive = ReturnType<typeof useArchive>
+
+function ArchiveConfirm({ archive, ws, onDone }: { archive: Archive; ws: WorkstreamSummaryV2; onDone: () => void }) {
   const confirm = async () => { if (await archive.run()) onDone() }
   return <div className="fc2-confirm fc2-rws-confirm" role="group" aria-label={`Archive ${ws.title}`}>
     <p key="c" className="fc2-act-consequence">{'Archive this workstream? Its cards leave the board; Changes and branches are untouched.'}</p>
     <div key="row" className="fc2-act-row">
-      <button key="ok" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="confirm-archive" disabled={archive.busy} onClick={() => { void confirm() }}>{'Archive'}</button>
+      <button key="ok" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="confirm-archive" disabled={archive.busy} onClick={() => { void confirm() }}>{archive.busy ? 'Archiving…' : 'Archive'}</button>
       <button key="no" type="button" className="fc2-btn fc2-btn--sm" data-action="cancel-archive" onClick={onDone}>{'Cancel'}</button>
     </div>
     {archive.error ? <p key="e" className="fc2-err" role="alert">{archive.error}</p> : null}
   </div>
 }
 
-/** Per-workstream overflow menu: Open in Workstreams, Archive (inline confirmation). */
+/** Per-workstream overflow menu: Open in Workstreams, Archive (inline confirmation). The archive request lives
+ *  here, not in the transient confirmation, so Cancel and reopening keep it single-flight until it settles. */
 export function WorkstreamMenu({ ctx, ws }: { ctx: PluginContext; ws: WorkstreamSummaryV2 }) {
   const [menu, setMenu] = useState<Menu>('closed')
+  const archive = useArchive(ctx, ws.workstream)
   const button = useRef<HTMLButtonElement | null>(null)
   const close = () => {
     setMenu('closed')
@@ -73,9 +79,10 @@ export function WorkstreamMenu({ ctx, ws }: { ctx: PluginContext; ws: Workstream
     </button>
     {menu === 'open' ? <div key="m" className="fc2-rws-menu" role="menu" aria-label={`Actions for ${ws.title}`}>
         <button key="o" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-open" onClick={open}>{'Open in Workstreams'}</button>
-        <button key="a" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-archive" onClick={() => setMenu('confirm')}>{'Archive'}</button>
+        <button key="a" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-archive"
+          disabled={archive.busy} onClick={() => { if (archive.busy) return; archive.reset(); setMenu('confirm') }}>{archive.busy ? 'Archiving…' : 'Archive'}</button>
       </div> : null}
-    {menu === 'confirm' ? <ArchiveConfirm key="c" ctx={ctx} ws={ws} onDone={close} /> : null}
+    {menu === 'confirm' ? <ArchiveConfirm key="c" archive={archive} ws={ws} onDone={close} /> : null}
   </div>
 }
 
