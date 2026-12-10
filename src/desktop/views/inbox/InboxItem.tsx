@@ -1,5 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { RefObject } from 'react'
+import type { ReactNode, RefObject } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
 import { inboxItemHref, itemHref, pageHref } from '../../api/routes'
@@ -56,10 +56,11 @@ export function ReplyInChat({ ctx, item, compact = false, focus }: { ctx: Plugin
   </div>
 }
 
-const createdAt = (ms: number | null): string | null => (ms === null ? null : fmtAgo(new Date(ms).toISOString()))
+/** A served `created_ms` as an age (`5m ago`); none when unknown. */
+export const createdAgo = (ms: number | null): string | null => (ms === null ? null : fmtAgo(new Date(ms).toISOString()))
 
 function Chips({ item, taxonomy }: { item: InboxItemV2; taxonomy: TaxonomyResponse | undefined }) {
-  const when = createdAt(item.created_ms)
+  const when = createdAgo(item.created_ms)
   return <div className="fc2-item-meta">
     <span key="k" className="fc2-chip">{taxonomyLabel(taxonomy, 'inbox_kinds', item.kind)}</span>
     {item.repo ? <span key="r" className="fc2-chip" data-chip="repo">{item.repo}</span> : null}
@@ -67,7 +68,8 @@ function Chips({ item, taxonomy }: { item: InboxItemV2; taxonomy: TaxonomyRespon
   </div>
 }
 
-function ItemDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
+/** An item's facts and ways out; `children` (e.g. its actions) sit between the facts and the links. */
+export function ItemDetail({ ctx, item, children }: { ctx: PluginContext; item: InboxItemV2; children?: ReactNode }) {
   const rows: [string, string][] = []
   if (item.workstream) rows.push(['Workstream', item.workstream])
   if (item.unit_key) rows.push(['Unit', item.unit_key])
@@ -78,6 +80,7 @@ function ItemDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
     {item.context ? <p key="c" className="fc2-item-context">{item.context}</p> : null}
     <KeyValue key="kv" rows={rows} />
     {item.kind === 'reply_blocked' ? <ReplyInChat key="reply" ctx={ctx} item={item} /> : null}
+    {children}
     <div key="links" className="fc2-links">
       {itemLinks(item).map(l => <button key={l.label} type="button" className="fc2-link" data-action="open-link" data-href={l.href} onClick={() => host.navigate(l.href)}>{l.label}</button>)}
       {item.workstream ? <ArchiveWorkstream key="archive" ctx={ctx} ws={{ workstream: item.workstream, title: item.workstream }} /> : null}

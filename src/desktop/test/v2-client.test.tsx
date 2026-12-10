@@ -429,22 +429,22 @@ describe('feed-aware queries', () => {
 // --- URL scheme -----------------------------------------------------------------------------------
 
 describe('/factonio URL scheme', () => {
-  const ALL = ['inbox', 'workstreams', 'insights', 'ledger', 'repos'] as const
+  const ALL = ['work', 'insights', 'ledger', 'repos'] as const
   const SHIPPED = ['insights', 'ledger', 'repos'] as const
 
   test('tabs, legacy aliases and ?workstream= resolve among the visible tabs', () => {
-    const cases: [string | null, string | null, readonly ('inbox' | 'workstreams' | 'insights' | 'ledger' | 'repos')[], string | null][] = [
-      ['inbox', null, ALL, 'inbox'], [null, null, ALL, 'inbox'], [null, null, SHIPPED, 'insights'], ['overview', null, ALL, 'insights'],
-      ['decisions', 'w', ALL, 'ledger'], [' Repositories ', null, ALL, 'repos'], [null, 'acme-i42', ALL, 'ledger'], ['workstreams', 'w', ALL, 'workstreams'],
-      ['inbox', null, SHIPPED, 'insights'], ['bogus', 'w', SHIPPED, 'ledger'], [null, '  ', SHIPPED, 'insights'], [null, 'w', ['insights'], 'insights'], [null, null, [], null],
+    const cases: [string | null, string | null, readonly ('work' | 'insights' | 'ledger' | 'repos')[], string | null][] = [
+      ['work', null, ALL, 'work'], [null, null, ALL, 'work'], [null, null, SHIPPED, 'insights'], ['overview', null, ALL, 'insights'],
+      ['decisions', 'w', ALL, 'ledger'], [' Repositories ', null, ALL, 'repos'], [null, 'acme-i42', ALL, 'ledger'], ['workstreams', 'w', ALL, 'work'],
+      ['inbox', null, ALL, 'work'], [' Inbox ', 'w', ALL, 'work'], ['inbox', null, SHIPPED, 'insights'], ['bogus', 'w', SHIPPED, 'ledger'], [null, '  ', SHIPPED, 'insights'], [null, 'w', ['insights'], 'insights'], [null, null, [], null],
     ]
     for (const [tab, ws, visible, want] of cases) expect([tab, ws, visible, resolveTab(tab, ws, visible)]).toEqual([tab, ws, visible, want])
   })
 
   test('pageHref writes only documented, non-blank parameters in canonical order; navigatePage goes through host.navigate', () => {
     expect(pageHref({})).toBe('/factonio')
-    expect(pageHref({ unit: 'unit a/b', ws: 'acme-i42', tab: 'workstreams', stage: 'merge_gate', bogus: 'x', q: '  ' } as never))
-      .toBe('/factonio?tab=workstreams&ws=acme-i42&unit=unit+a%2Fb&stage=merge_gate')
+    expect(pageHref({ unit: 'unit a/b', ws: 'acme-i42', tab: 'work', stage: 'merge_gate', bogus: 'x', q: '  ' } as never))
+      .toBe('/factonio?tab=work&ws=acme-i42&unit=unit+a%2Fb&stage=merge_gate')
     expect(pageHref({ tab: 'ledger', until: '2026-12-09', since: '2026-12-01', repo_scope: 'other', repo: 'r', q: 'gate', preset: 'human', workstream: 'w' }))
       .toBe('/factonio?tab=ledger&preset=human&q=gate&repo=r&repo_scope=other&since=2026-12-01&until=2026-12-09&workstream=w')
     expect(pageHref({ tab: 'repos', harness: '1', repo: 'acme', section: 'list' })).toBe('/factonio?tab=repos&repo=acme&section=list&harness=1')
@@ -453,24 +453,24 @@ describe('/factonio URL scheme', () => {
     expect(env.navigations).toEqual(['/factonio?tab=insights&repo=acme&range=7d'])
   })
 
-  test('inbox items navigate from their fields: Inspector, harness drawer, flagged Ledger, else the Inbox row', () => {
+  test('inbox items navigate from their fields: Inspector, harness drawer, flagged Ledger, else the gate in Work', () => {
     const item = (o: Rec) => ({ id: 'i1', kind: 'land_change', workstream: null, unit_key: null, repo: null, ...o }) as never
     expect([
       inboxItemHref(item({ workstream: 'acme-i42', unit_key: 'pr:42' })), inboxItemHref(item({ workstream: 'acme-i42' })),
       inboxItemHref(item({ kind: 'approve_harness', repo: 'acme' })), inboxItemHref(item({ kind: 'approve_harness' })),
       inboxItemHref(item({ kind: 'audit_finding', repo: 'acme' })), inboxItemHref(item({ kind: 'publish_change' })),
     ]).toEqual([
-      '/factonio?tab=workstreams&ws=acme-i42&unit=pr%3A42', '/factonio?tab=workstreams&ws=acme-i42', '/factonio?tab=repos&repo=acme&harness=1',
-      '/factonio?tab=inbox&item=i1', '/factonio?tab=ledger&preset=flagged', '/factonio?tab=inbox&item=i1',
+      '/factonio?tab=work&ws=acme-i42&unit=pr%3A42', '/factonio?tab=work&ws=acme-i42', '/factonio?tab=repos&repo=acme&harness=1',
+      '/factonio?tab=work&item=i1', '/factonio?tab=ledger&preset=flagged', '/factonio?tab=work&item=i1',
     ])
   })
 
-  test('the link rule: a needs-you item opens its Inbox row; anything else opens where it is watched', () => {
+  test('the link rule: a needs-you item opens its gate in Work; anything else opens where it is watched', () => {
     const item = (o: Rec) => ({ id: 'i1', kind: 'land_change', workstream: 'acme-i42', unit_key: 'pr:42', repo: 'acme', needs_you: true, ...o }) as never
     expect([
       itemHref(item({})), itemHref(item({ kind: 'approve_harness', workstream: null, unit_key: null })),
       itemHref(item({ needs_you: false })), itemHref(item({ needs_you: false, kind: 'approve_harness', workstream: null, unit_key: null })),
-    ]).toEqual(['/factonio?tab=inbox&item=i1', '/factonio?tab=inbox&item=i1', '/factonio?tab=workstreams&ws=acme-i42&unit=pr%3A42', '/factonio?tab=repos&repo=acme&harness=1'])
+    ]).toEqual(['/factonio?tab=work&item=i1', '/factonio?tab=work&item=i1', '/factonio?tab=work&ws=acme-i42&unit=pr%3A42', '/factonio?tab=repos&repo=acme&harness=1'])
   })
 
   test('ROUTE: the live search + hash, heard on hashchange and popstate until unsubscribed; subscribe emits at once', () => {

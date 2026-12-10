@@ -1,13 +1,14 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { navigatePage, useRoute } from '../../api/routes'
-import { CapabilityGate } from '../../components/Capability'
+import { taxonomyLabel } from '../../api/v2'
+import { Disclosure } from '../../components/Disclosure'
+import { Glyph } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse } from '../../types/api.generated'
 import { AuditLink } from '../rail/NavLink'
 import { useTaxonomy } from '../workstreams/data'
 import { useGlobalInbox } from './data'
-import { InboxItem } from './InboxItem'
+import { createdAgo } from './InboxItem'
 
 function NothingNeedsYou({ running }: { running: number }) {
   return <div className="fc2-calm" data-empty="inbox">
@@ -15,69 +16,72 @@ function NothingNeedsYou({ running }: { running: number }) {
     <p key="p" className="fc2-help">
       {`${running > 0 ? `${plural(running, 'unit is', 'units are')} moving without you.` : 'The factory is idle.'} New gates appear here and on the Beacon.`}
     </p>
-    <button key="b" type="button" className="fc2-link" data-action="watch-workstreams" onClick={() => navigatePage({ tab: 'workstreams' })}>{'Watch workstreams'}</button>
   </div>
 }
 
-interface ListProps { ctx: PluginContext; items: readonly InboxItemV2[]; openId: string | null; toggle: (id: string) => void; taxonomy: TaxonomyResponse | undefined }
+/** Under a gate's title: kind · repository · age when it needs you, else its served sentence. */
+const pickSub = (item: InboxItemV2, taxonomy: TaxonomyResponse | undefined): string =>
+  (item.needs_you ? [taxonomyLabel(taxonomy, 'inbox_kinds', item.kind), item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' · ') : item.sentence)
 
-function ItemList({ ctx, items, openId, toggle, taxonomy }: ListProps) {
-  return <ul className="fc2-items">
-    {items.map(item => <InboxItem key={item.id} ctx={ctx} item={item} open={openId === item.id} onToggle={() => toggle(item.id)} taxonomy={taxonomy} />)}
+interface ListProps { items: readonly InboxItemV2[]; current: string | null; onPick: (id: string) => void; taxonomy: TaxonomyResponse | undefined }
+
+/** One gate per row; a row selects its gate (the detail opens beside or instead of the list). */
+function Picks({ items, current, onPick, taxonomy, needs }: ListProps & { needs: boolean }) {
+  return <ul className="fc2-picks" data-needs={needs ? 'true' : 'false'}>
+    {items.map(item => <li key={item.id}>
+      <button type="button" className="fc2-pick" data-action="pick-item" data-id={item.id} aria-current={current === item.id ? 'true' : undefined} onClick={() => onPick(item.id)}>
+        <span key="g" className="fc2-tone" data-tone={item.needs_you ? 'warn' : 'muted'}>
+          <Glyph kind={item.needs_you ? 'dia' : 'ring'} label={item.needs_you ? 'Needs you' : 'Being handled'} />
+        </span>
+        <span key="t" className="fc2-pick-text">
+          <span key="t" className="fc2-pick-title">{item.title}</span>
+          <span key="s" className="fc2-pick-sub">{pickSub(item, taxonomy)}</span>
+        </span>
+      </button>
+    </li>)}
   </ul>
 }
 
-/** "Needs you · N" (or the calm card), then "Being handled · N (nothing needed from you)", in served order. */
-function InboxSections({ data, ...rest }: Omit<ListProps, 'items'> & { data: InboxResponse }) {
+/** "Needs you · N" (or the calm card), then the collapsible "Being handled · N (nothing needed from you)", served order. */
+function GateSections({ data, ...rest }: Omit<ListProps, 'items'> & { data: InboxResponse }) {
   const need = data.items.filter(i => i.needs_you)
   const handled = data.items.filter(i => !i.needs_you)
   return <>
     {need.length > 0
-      ? <section key="need" className="fc2-sec" aria-labelledby="fc2-in-need" data-section="needs-you">
-          <h3 key="h" id="fc2-in-need" className="fc2-sec-head">{`Needs you · ${need.length}`}</h3>
-          <ItemList key="l" {...rest} items={need} />
+      ? <section key="need" className="fc2-sec" aria-labelledby="fc2-wk-need" data-section="needs-you">
+          <h3 key="h" id="fc2-wk-need" className="fc2-sec-head">{`Needs you · ${need.length}`}</h3>
+          <Picks key="l" {...rest} items={need} needs />
         </section>
       : <NothingNeedsYou key="calm" running={data.summary.running_count} />}
     {handled.length > 0
-      ? <section key="handled" className="fc2-sec" aria-labelledby="fc2-in-handled" data-section="being-handled">
-          <h3 key="h" id="fc2-in-handled" className="fc2-sec-head">
+      ? <section key="handled" className="fc2-sec" data-section="being-handled">
+          <Disclosure id="fc2-wk-handled" defaultOpen summary={<span className="fc2-sec-head">
             {`Being handled · ${handled.length} `}
             <span key="m" className="fc2-sec-note">{'(nothing needed from you)'}</span>
-          </h3>
-          <ItemList key="l" {...rest} items={handled} />
+          </span>}>
+            <Picks {...rest} items={handled} needs={false} />
+          </Disclosure>
         </section>
       : null}
   </>
 }
 
-function InboxBody({ ctx }: { ctx: PluginContext }) {
+/**
+ * The gates column of `Work`: every human-only gate across chats and repositories (`GET /v2/inbox?scope=global`),
+ * then the quiet audit link. `current` marks the selected gate; `onPick` selects one.
+ */
+export function GateList({ ctx, current, onPick }: { ctx: PluginContext; current: string | null; onPick: (id: string) => void }) {
   const { inbox, paused } = useGlobalInbox(ctx)
   const taxonomy = useTaxonomy(ctx)
-  const openId = useRoute().item
-  const toggle = (id: string) => navigatePage({ tab: 'inbox', item: openId === id ? null : id })
   return <>
     <ScreenState key="s" query={inbox} paused={paused} isEmpty={d => d.items.length === 0} empty={<NothingNeedsYou running={inbox.data?.summary.running_count ?? 0} />}>
-      {data => <InboxSections data={data} ctx={ctx} openId={openId} toggle={toggle} taxonomy={taxonomy} />}
+      {data => <GateSections data={data} current={current} onPick={onPick} taxonomy={taxonomy} />}
     </ScreenState>
     <AuditLink key="audit" count={inbox.data?.summary.audit_count} />
   </>
 }
 
-/** The Inbox tab: every human-only gate across sessions and repositories (`GET /v2/inbox?scope=global`). */
-export function InboxView({ ctx }: { ctx: PluginContext }) {
-  const { status } = useGlobalInbox(ctx)
-  return <div className="fc2-inbox">
-    <header key="h" className="fc2-view-head">
-      <h2 key="t" className="fc2-view-title">{'Inbox'}</h2>
-      <p key="s" className="fc2-sub">{'Every human-only gate, across all sessions and repositories.'}</p>
-    </header>
-    <CapabilityGate key="g" status={status} requires={['v2_inbox']} surface="The Inbox">
-      {() => <InboxBody ctx={ctx} />}
-    </CapabilityGate>
-  </div>
-}
-
-/** The Inbox tab's global need-you count; nothing while loading, failed, zero or unsupported. */
+/** The Work tab's global need-you count; nothing while loading, failed, zero or unsupported. */
 export function InboxCount({ ctx }: { ctx: PluginContext }) {
   const n = useGlobalInbox(ctx).inbox.data?.summary.need_you_count ?? 0
   return n > 0 ? <span className="fc2-tab-n" data-badge="need-you" aria-label={`${n} ${n === 1 ? 'needs' : 'need'} you`}>{String(n)}</span> : null

@@ -6,7 +6,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
-import { pageHref } from '../../api/routes'
+import { inspectorHref } from '../../api/routes'
 import { useRef } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
@@ -45,7 +45,6 @@ const notGreen = (rows: readonly CheckV2[]) => rows.filter(c => c.state !== 'pas
 const decided = (c: { readonly verdict: string | null }) => c.verdict !== null
 /** Served unit actions that render inside a stage detail rather than in the need strip. */
 const STAGE_ACTIONS: Readonly<Record<string, StageCode>> = { recheck_panel: 'ai_verification', revoke_countersign: 'ai_verification', refresh_gate: 'merge_gate' }
-export const unitHref = (ws: string, unit: string, stage: string) => pageHref({ tab: 'workstreams', ws, unit, stage })
 const idPart = (part: string) => part.replace(/[^A-Za-z0-9]/gu, ch => `_${(ch.codePointAt(0) ?? 0).toString(16)}_`)
 /** A collision-free DOM id from served parts: each part escapes anything outside `[A-Za-z0-9]` as `_<hex>_`. */
 export const domId = (...parts: string[]) => ['fc2', ...parts.map(idPart)].join('-')
@@ -293,7 +292,7 @@ function StageDetail({ id, workstream, heading, onClose, ...p }: DetailProps) {
   return <div className="fc2-sp-peek" id={id} role="group" aria-label={`${p.stage.label} detail`} data-stage={p.stage.stage} onKeyDown={onKeyDown}>
     {heading ? <h4 key="h" className="fc2-sp-peek-h">{p.stage.label}</h4> : null}
     <DetailBody key="b" {...p} />
-    <NavLink key="i" href={unitHref(workstream, p.unit.key, p.stage.stage)}>{`Open ${p.stage.label} in Inspector`}</NavLink>
+    <NavLink key="i" href={inspectorHref(workstream, p.unit.key, p.stage.stage)}>{`Open ${p.stage.label} in Inspector`}</NavLink>
   </div>
 }
 
@@ -352,7 +351,7 @@ function Foot({ ctx, workstream, unit, stage }: { ctx: PluginContext; workstream
       {head ? <span key="h"><code className="fc2-mono">{shortSha(head)}</code></span> : null}
       {unit.merge_gate?.method ? <span key="me">{unit.merge_gate.method}</span> : null}
     </p>
-    <NavLink key="i" href={unitHref(workstream, unit.key, stage)}>{'Open in Inspector'}</NavLink>
+    <NavLink key="i" href={inspectorHref(workstream, unit.key, stage)}>{'Open in Inspector'}</NavLink>
   </div>
 }
 

@@ -1,7 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useCardClock } from '../../api/clock'
 import { useFocusWhen, usePersistedEntry } from '../../api/host'
-import { pageHref, useRoute } from '../../api/routes'
+import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
 import { Badge } from '../../components/Badge'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
@@ -62,8 +62,9 @@ function Line2({ unit, taxonomy }: { unit: UnitSummaryV2; taxonomy: TaxonomyResp
 
 type Route = ReturnType<typeof useRoute>
 
-/** True while the Inspector shows this unit. */
-const inInspector = (route: Route, workstream: string, key: string) => route.tab === 'workstreams' && route.ws === workstream && route.unit === key
+/** True while the Inspector shows this unit (the `Work` tab, also through an alias or a bare `/factonio`). */
+const inInspector = (route: Route, workstream: string, key: string) =>
+  resolveTab(route.tab, route.workstream, PAGE_TABS) === 'work' && route.ws === workstream && route.unit === key
 
 /** The unit's served detail; a payload without a `units` array (outside the contract) finds none rather than throwing. */
 function servedUnit(detail: WorkstreamDetailResponse | undefined, key: string): UnitDetailV2 | undefined {
@@ -117,7 +118,7 @@ export function UnitRow(p: UnitRowProps) {
         <RightSlot key="r" unit={p.unit} />
         {isQuiet(p.unit) ? null : <Line2 key="l2" unit={p.unit} taxonomy={p.taxonomy} />}
       </button>
-      <NavLink key="open" className="fc2-u-open" href={pageHref({ tab: 'workstreams', ws: p.workstream, unit: key, stage: current ?? p.unit.featured_stage })}
+      <NavLink key="open" className="fc2-u-open" href={inspectorHref(p.workstream, key, current ?? p.unit.featured_stage)}
         label={`Open ${p.unit.title} in the Inspector`} current={shown}>{null}</NavLink>
     </div>
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>

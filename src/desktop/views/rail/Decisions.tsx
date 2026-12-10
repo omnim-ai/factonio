@@ -19,8 +19,8 @@ import { NavLink } from './NavLink'
 /** Rows per read of the rail's Decisions (a workstream shows only its newest page). */
 export const DECISIONS_PAGE = 5
 
-const trailQuery = (workstream: string, unit?: string, before?: string): TrailQuery =>
-  ({ workstream, ...(unit === undefined ? {} : { unit }), preset: 'human', limit: DECISIONS_PAGE, ...(before === undefined ? {} : { before }) })
+const trailQuery = (workstream: string, unit?: string, before?: string, limit = DECISIONS_PAGE): TrailQuery =>
+  ({ workstream, ...(unit === undefined ? {} : { unit }), preset: 'human', limit, ...(before === undefined ? {} : { before }) })
 
 const Row = ({ d }: { d: LedgerItem }) => <li className="fc2-decision" data-id={d.id}>
   <span key="l" className="fc2-decision-label">{d.label}</span>
@@ -33,12 +33,13 @@ const List = ({ rows }: { rows: readonly LedgerItem[] }) => <ul className="fc2-d
 
 interface Props { ctx: PluginContext; workstream: string }
 
-function UnitPages({ ctx, workstream, unitKey }: Props & { unitKey: string }) {
+/** One unit's human decisions from the server unit filter, newest first, `limit` rows per keyset page (`Show more`). */
+export function UnitDecisionPages({ ctx, workstream, unitKey, limit = DECISIONS_PAGE }: Props & { unitKey: string; limit?: number }) {
   const { query, paused } = useV2Query<LedgerResponse>(ctx, {
-    queryKey: v2Key('trail', 'unit', workstream, unitKey),
-    queryFn: () => getTrail(ctx, trailQuery(workstream, unitKey)),
+    queryKey: v2Key('trail', 'unit', workstream, unitKey, limit),
+    queryFn: () => getTrail(ctx, trailQuery(workstream, unitKey, undefined, limit)),
   })
-  const more = useOlderPages(`${workstream}\u0000${unitKey}`, query.data, before => getTrail(ctx, trailQuery(workstream, unitKey, before)))
+  const more = useOlderPages(`${workstream}\u0000${unitKey}`, query.data, before => getTrail(ctx, trailQuery(workstream, unitKey, before, limit)))
   return <ScreenState query={query} paused={paused} isEmpty={d => d.items.length === 0} empty="No one has had to decide anything on this unit.">
     {() => <>
       <List key="l" rows={more.pages.flatMap(p => p.items)} />
@@ -78,6 +79,6 @@ export function WorkstreamDecisions({ id, ...p }: Props & { id: string }) {
 /** An open unit's `Decisions`, paged by keyset. */
 export function UnitDecisions({ id, unitKey, ...p }: Props & { id: string; unitKey: string }) {
   return <div className="fc2-u-dec" data-note="decisions">
-    <Disclosure id={id} summary="Decisions"><Gated ctx={p.ctx} surface="Unit decisions">{() => <UnitPages {...p} unitKey={unitKey} />}</Gated></Disclosure>
+    <Disclosure id={id} summary="Decisions"><Gated ctx={p.ctx} surface="Unit decisions">{() => <UnitDecisionPages {...p} unitKey={unitKey} />}</Gated></Disclosure>
   </div>
 }

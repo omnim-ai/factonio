@@ -3,15 +3,14 @@ import type { KeyboardEvent } from 'react'
 import { navigatePage, resolveTab, useRoute } from '../../api/routes'
 import type { PageTab } from '../../api/routes'
 import { useRef } from '../../api/runtime'
-import { INBOX_TAB } from './InboxTab'
 import { INSIGHTS_TAB } from './InsightsTab'
 import { LEDGER_TAB } from './LedgerTab'
 import { REPOS_TAB } from './ReposTab'
 import type { PageTabSpec } from './tabSpec'
-import { WORKSTREAMS_TAB } from './WorkstreamsTab'
+import { WORK_TAB } from './WorkTab'
 
-/** Tab order Inbox · Workstreams · Insights · Ledger · Repositories & policy; unshipped tabs are hidden. */
-export const TABS: readonly PageTabSpec[] = [INBOX_TAB, WORKSTREAMS_TAB, INSIGHTS_TAB, LEDGER_TAB, REPOS_TAB]
+/** Tab order Work · Insights · Ledger · Repositories & policy; unshipped tabs are hidden. */
+export const TABS: readonly PageTabSpec[] = [WORK_TAB, INSIGHTS_TAB, LEDGER_TAB, REPOS_TAB]
 const VISIBLE: readonly PageTabSpec[] = TABS.filter(t => t.shipped)
 const VISIBLE_IDS: readonly PageTab[] = VISIBLE.map(t => t.id)
 
@@ -45,7 +44,7 @@ export function FactonioPage({ ctx }: { ctx: PluginContext }) {
   const select = (next: PageTab) => navigatePage({ tab: next })
   const active = VISIBLE.find(t => t.id === tab)
   return <div className="fc2-page">
-    <div className="fc2-wrap">
+    <div className="fc2-wrap" data-tab={tab ?? undefined}>
       <header key="head" className="fc2-page-head">
         <h1 key="t" className="fc2-title">{'Factonio'}</h1>
         <p key="s" className="fc2-sub">{'One factory, three jobs: act, watch, audit and tune.'}</p>

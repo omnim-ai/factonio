@@ -105,7 +105,7 @@ export function onRailFocus(listener: () => void): () => void {
  */
 export function revealItem(ctx: PluginContext, itemId: string, scope: RailScope): 'revealed' | 'navigated' {
   if (typeof host.revealPane !== 'function') {
-    host.navigate(`${ROUTE_PATH}?${new URLSearchParams({ tab: 'inbox', item: itemId }).toString()}`)
+    host.navigate(`${ROUTE_PATH}?${new URLSearchParams({ tab: 'work', item: itemId }).toString()}`)
     return 'navigated'
   }
   try {

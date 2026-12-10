@@ -155,13 +155,13 @@ describe('Beacon global Inbox popover', () => {
     expect(findAll(pop, byAttr('data-action', 'reveal-item')).map(h => normText(h.node))).toEqual(['Ready to land Item land:1 ctx land:1', 'approve_harness Item harness:acme ctx harness:acme'])
     const hrefs = findAll(pop, n => n.type === 'a' && String(n.props['className']).includes('fc2-pop-row')).map(h => h.node.props['href'])
     // K6: a being-handled row opens where it is watched (the Inspector).
-    expect(hrefs[0]).toBe('/factonio?tab=workstreams&ws=alpha&unit=pr%3A1')
+    expect(hrefs[0]).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1')
     expect(hrefs.length).toBe(1 + 8)
     const anchors = findAll(pop, n => n.type === 'a').map(h => normText(h.node))
-    expect([anchors.filter(t => !t.endsWith('↗')), link(pop, 'Open page').props['href']]).toEqual([[], '/factonio?tab=inbox'])
+    expect([anchors.filter(t => !t.endsWith('↗')), link(pop, 'Open page').props['href']]).toEqual([[], '/factonio?tab=work'])
     // S1: a running unit's spine names the four unit stages, never the framing stage.
     expect(String(findAll(pop, hasCls('fc2-spine'))[0]?.node.props['aria-label'])).toMatch(/^Build \w+, Mechanical Verification \w+, AI Verification \w+, Merge Gate \w+$/)
-    expect(normText(pop)).toContain('and 1 more in Workstreams')
+    expect(normText(pop)).toContain('and 1 more in Work')
     expect(normText(pop)).toContain('Ready to land Item land:1 ctx land:1')
   })
 
@@ -170,10 +170,10 @@ describe('Beacon global Inbox popover', () => {
     const { tree } = openBeacon(beaconAnswers({ status: status({ ...BEACON_ATT, running_count: 65 }), 'workstreams/global/in_progress': page }))
     const pop = get(tree, byAttr('role', 'dialog'))
     expect(findAll(pop, n => n.type === 'h3').map(h => normText(h.node))).toContain('Running · 65')
-    expect(link(pop, 'and 57 more in Workstreams').props['href']).toBe('/factonio?tab=workstreams&status=in_progress')
+    expect(link(pop, 'and 57 more in Work').props['href']).toBe('/factonio?tab=work&status=in_progress')
     // A stale count lower than what is listed still points at the rest while the server says has_more.
     const stale = openBeacon(beaconAnswers({ status: status({ ...BEACON_ATT, running_count: 3 }), 'workstreams/global/in_progress': page })).tree
-    expect(link(get(stale, byAttr('role', 'dialog')), 'More in Workstreams').props['href']).toBe('/factonio?tab=workstreams&status=in_progress')
+    expect(link(get(stale, byAttr('role', 'dialog')), 'More in Work').props['href']).toBe('/factonio?tab=work&status=in_progress')
   })
 
   test('a needs-you row closes and reveals the item in the sidebar (This chat when served in_session, else All chats), never navigating', () => {
@@ -192,14 +192,14 @@ describe('Beacon global Inbox popover', () => {
     const storage = makeStorage()
     const { m, tree } = openBeacon(beaconAnswers({ 'inbox/global': inbox }), { storage })
     withReveal(reveals => { fire(revealRow(tree, 'harness:acme')); expect(reveals).toEqual([]) }, false)
-    expect([env.navigations, storage.data['rail.focus'], find(m.render(), byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=inbox&item=harness%3Aacme'], undefined, null])
+    expect([env.navigations, storage.data['rail.focus'], find(m.render(), byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=work&item=harness%3Aacme'], undefined, null])
   })
 
   test('a ↗ row navigates and closes; Escape and an outside pointer close and restore focus to the Beacon', async () => {
     let { m, tree } = openBeacon()
     fire(find(tree, n => n.type === 'a' && normText(n).startsWith('Item fyi:2')))
     tree = m.render()
-    expect([env.navigations, find(tree, byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'], null])
+    expect([env.navigations, find(tree, byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=work&ws=alpha&unit=pr%3A1'], null])
     ;({ m, tree } = openBeacon())
     expect(m.focusLog.at(-1)).toBe('dialog')
     keydown(get(tree, byAttr('role', 'dialog')), 'Escape')
@@ -271,7 +271,7 @@ describe('::your-turn card', () => {
     const list = get(tree, hasCls('fc2-yt-items'))
     expect(revealRows(list)).toEqual([['button', 'land:1', undefined], ['button', 'design:a', undefined]])
     expect(findAll(list, byAttr('data-action', 'reveal-item')).map(h => normText(h.node))).toEqual(['Ready to land Item land:1', 'Approve design Item design:a'])
-    expect(findAll(list, n => n.type === 'a').map(h => [normText(h.node), h.node.props['href']])).toEqual([['Item fyi:1 ↗', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1']])
+    expect(findAll(list, n => n.type === 'a').map(h => [normText(h.node), h.node.props['href']])).toEqual([['Item fyi:1 ↗', '/factonio?tab=work&ws=alpha&unit=pr%3A1']])
     serve({ status: status(ATT(0)), [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [] } })
     expect(normText(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toContain('Nothing is waiting on you in this session.')
     // No v2_inbox: the step card still works, without the list.
@@ -297,7 +297,7 @@ describe('::your-turn card', () => {
     expect((storage.data['rail.focus'] as Rec)['scope']).toBe('session')
     // An older host opens the item on the page; Mark Done still prefills the reply.
     withReveal(() => { fire(revealRow(render(), 'land:1')) }, false)
-    expect(env.navigations).toEqual(['/factonio?tab=inbox&item=land%3A1'])
+    expect(env.navigations).toEqual(['/factonio?tab=work&item=land%3A1'])
     const drafts: string[] = []
     const restore = patchHost({ composer: { setDraft: async (_s: unknown, t: string) => { drafts.push(t); return true } } })
     try {

@@ -1,24 +1,28 @@
-// The routed Unit Inspector (`?tab=workstreams&ws=<ws>[&unit=<key>][&stage=<stage>]`, `GET /v2/workstreams/{ws}`):
-// breadcrumb, header, merged recap line, stage stepper and panel, rounds history, unit decisions and a sticky owner bar.
+// The routed Unit Inspector (`?tab=work&ws=<ws>[&unit=<key>][&stage=<stage>]`, `GET /v2/workstreams/{ws}`): breadcrumb,
+// header, merged recap line, stage stepper and panel, an investigation's report, rounds history, unit decisions and a
+// sticky owner bar.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { openExternalUrl } from '../../api/host'
-import { useStatusQuery } from '../../api/live'
+import { useStatusQuery, useV2Query } from '../../api/live'
 import { useEffect } from '../../api/runtime'
-import { parseV2Error, refreshWorkstream } from '../../api/v2'
+import { getReport, parseV2Error, refreshWorkstream, v2Key } from '../../api/v2'
+import type { ReportResponse } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Spine } from '../../components/Spine'
-import { fmtAgo, plural, shortSha } from '../../pure/formatters'
-import type { ActionV2, InboxItemV2, LedgerItem, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
+import { shortSha } from '../../pure/formatters'
+import type { ActionV2, InboxItemV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
+import { ReplyInChat } from '../inbox/InboxItem'
+import { UnitDecisionPages } from '../rail/Decisions'
 import { AuditLink } from '../rail/NavLink'
 import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
-import { useTaxonomy, useWorkstreamDecisions, useWorkstreamDetail } from './data'
+import { useTaxonomy, useWorkstreamDetail } from './data'
 import type { Go, WsRoute } from './route'
 import { RoundsHistory } from './Rounds'
-import { Actions, StagePanel, framingGlyph, framingWord, stageSub } from './StagePanels'
+import { Actions, STAGE_ACTION_KINDS, StagePanel, framingGlyph, framingWord, stageSub } from './StagePanels'
 import { UnitRow, unitStageLabels } from './UnitRow'
 
 const FRAMING = 'framing'
@@ -82,84 +86,86 @@ function Recap({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   </section>
 }
 
-const NO_DECISIONS = 'No one has had to decide anything on this unit.'
+/** Rows per keyset page of the Inspector's unit decisions. */
+export const UNIT_DECISIONS_PAGE = 20
 
-/** This unit's rows of the loaded Ledger pages (deduped by id), oldest first. */
-function unitRows(unit: UnitDetailV2, scanned: readonly LedgerItem[]): LedgerItem[] {
-  const ids = new Set(unit.rounds.flatMap(r => r.cards.map(c => c.id)))
-  const byId = new Map(scanned.filter(d => d.card_id !== null && ids.has(d.card_id)).map(d => [d.id, d]))
-  return [...byId.values()].sort((a, b) => (a.ts_ms ?? 0) - (b.ts_ms ?? 0))
-}
-
-function DecisionList({ rows }: { rows: readonly LedgerItem[] }) {
-  return <ul className="fc2-decisions">{rows.map(d => <li key={d.id} className="fc2-decision" data-id={d.id}>
-    <span key="w" className="fc2-help">{fmtAgo(d.ts)}</span>
-    <span key="l" className="fc2-decision-label">{d.label}</span>
-    <Badge key="r" tone={d.result_tone}>{d.result_label}</Badge>
-    <span key="a" className="fc2-help">{d.actor}</span>
-    {d.why ? <span key="y" className="fc2-decision-why">{d.why}</span> : null}
-  </li>)}</ul>
-}
-
-/**
- * The unit's decisions from the workstream's human Ledger rows, keyset-paged: while older rows remain it never claims
- * there are none, it says how many rows were searched and offers "Load older decisions".
- */
-function DecisionsBody({ ctx, ws, unit }: { ctx: PluginContext; ws: string; unit: UnitDetailV2 }) {
-  const { query, paused, older } = useWorkstreamDecisions(ctx, ws)
-  const scanned = older.pages.flatMap(p => p.items)
-  const rows = unitRows(unit, scanned)
-  return <ScreenState query={query} paused={paused} isEmpty={() => rows.length === 0 && !older.canLoad} empty={NO_DECISIONS}>
-    {() => <>
-      {rows.length === 0
-        ? <p key="l" className="fc2-help" data-empty="window">{`No decisions in the newest ${plural(scanned.length, 'workstream row', 'workstream rows')}.`}</p>
-        : <DecisionList key="l" rows={rows} />}
-      {older.canLoad
-        ? <button key="more" type="button" className="fc2-btn fc2-more" data-action="load-older-decisions" disabled={older.busy} aria-busy={older.busy ? 'true' : 'false'} onClick={() => { void older.load() }}>{'Load older decisions'}</button>
-        : null}
-      {older.error ? <p key="err" className="fc2-err" role="alert">{older.error}</p> : null}
-    </>}
-  </ScreenState>
-}
-
+/** This unit's decisions by people from the server unit filter (`/v2/trail?workstream=&unit=`), newest first. */
 function UnitDecisions({ ctx, ws, unit }: { ctx: PluginContext; ws: string; unit: UnitDetailV2 }) {
   const { status } = useStatusQuery(ctx)
   return <section className="fc2-sec" aria-labelledby="fc2-dec-h" data-section="decisions">
     <div key="h" className="fc2-sec-head">
       <h3 key="t" id="fc2-dec-h">{'Decisions on this unit'}</h3>
-      <span key="m" className="fc2-sec-note">{'by people, oldest to newest'}</span>
+      <span key="m" className="fc2-sec-note">{'by people, newest first'}</span>
     </div>
     <CapabilityGate key="g" status={status} requires={['v2_trail']} surface="Unit decisions">
-      {() => <DecisionsBody ctx={ctx} ws={ws} unit={unit} />}
+      {() => <UnitDecisionPages ctx={ctx} workstream={ws} unitKey={unit.key} limit={UNIT_DECISIONS_PAGE} />}
     </CapabilityGate>
+  </section>
+}
+
+const NO_REPORT = 'The investigation has not written its report yet. It appears here when the investigate card finishes.'
+
+/** An investigation's report as plain text (`GET /workstreams/{ws}/report`): barrier-scrubbed, bounded, read-only. */
+function Report({ ctx, ws }: { ctx: PluginContext; ws: string }) {
+  const { query, paused } = useV2Query<ReportResponse>(ctx, { queryKey: v2Key('workstream', ws, 'report'), queryFn: () => getReport(ctx, ws) })
+  const missing = (r: ReportResponse) => r.exists !== true || typeof r.content !== 'string'
+  return <section className="fc2-sec" aria-labelledby="fc2-rep-h" data-section="report">
+    <div key="h" className="fc2-sec-head">
+      <h3 key="t" id="fc2-rep-h">{'Report'}</h3>
+      <span key="m" className="fc2-sec-note">{'read-only investigation'}</span>
+    </div>
+    <ScreenState key="s" query={query} paused={paused} isEmpty={missing} empty={NO_REPORT}>
+      {r => <>
+        {r.truncated ? <p key="t" className="fc2-note" data-tone="warn">{'Truncated at 256 KiB; the end of the report is not shown.'}</p> : null}
+        {r.redacted ? <p key="r" className="fc2-note">{'Lines the information barrier restricts were withheld.'}</p> : null}
+        <pre key="p" className="fc2-report" tabIndex={0} aria-label="Investigation report">{r.content}</pre>
+      </>}
+    </ScreenState>
   </section>
 }
 
 const UNSETTLED: ReadonlySet<string | null> = new Set(['bad', 'warn'])
 
+/** Served unit actions that render in their stage panel (AI Verification, Merge Gate), not in the owner bar. */
+const IN_STAGE_PANEL: ReadonlySet<string> = new Set(STAGE_ACTION_KINDS)
+
+/** The item's served sentence and context, each once (a retry's served `context` can repeat its `sentence`). */
+const itemText = (item: InboxItemV2): string => [...new Set([item.sentence, item.context].filter(Boolean))].join(' ')
+
+/** The owner bar's text: the item's (unless a being-handled unit has actions, DESIGN V3), else "Nothing needed from you". */
+function barText(item: InboxItemV2 | undefined, acts: readonly ActionV2[], tone: string | null): string {
+  if (item && (item.needs_you || acts.length === 0)) return itemText(item)
+  return acts.length === 0 && !UNSETTLED.has(tone) ? 'Nothing needed from you' : ''
+}
+
 /**
- * Sticky owner bar: the served actions, else the matching inbox item's sentence and context, else "Nothing needed
- * from you" unless the served tone is `bad`/`warn` (a rejected unit without an action is not settled); else no bar.
+ * Sticky owner bar: a needs-you item's sentence and its actions (and `Reply in chat` for a blocked card); for a
+ * being-handled unit its served actions only (a disabled one carries its `disabled_reason`, DESIGN V3), else its
+ * sentence; with neither, "Nothing needed from you" unless the served tone is `bad`/`warn` (a rejected unit without an
+ * action is not settled); else no bar.
  */
 function ActionBar({ ctx, actions, item, tone }: { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined; tone: string | null }) {
-  const text = item ? [item.sentence, item.context].filter(Boolean).join(' ') : actions.length === 0 && !UNSETTLED.has(tone) ? 'Nothing needed from you' : ''
-  if (!text && actions.length === 0) return null
+  const acts = actions.filter(a => !IN_STAGE_PANEL.has(a.kind))
+  const reply = item?.needs_you === true && item.kind === 'reply_blocked'
+  const text = barText(item, acts, tone)
+  if (!text && acts.length === 0 && !reply) return null
   return <div className="fc2-actbar" role="region" aria-label="Owner action">
     {text ? <p key="t" className="fc2-actbar-text">{text}</p> : null}
-    {actions.length > 0 ? <Actions key="a" ctx={ctx} actions={actions} /> : null}
+    {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} /> : null}
+    {reply ? <ReplyInChat key="r" ctx={ctx} item={item} /> : null}
   </div>
 }
 
 function NotHere({ title, go }: { title: string; go: Go }) {
   return <div className="fc2-calm" data-empty="not-found" role="status">
     <h3 key="h" className="fc2-calm-title">{title}</h3>
-    <button key="b" type="button" className="fc2-link" data-action="back-to-workstreams" onClick={() => go({ ws: null, unit: null, stage: null })}>{'Back to Workstreams'}</button>
+    <button key="b" type="button" className="fc2-link" data-action="back-to-work" onClick={() => go({ ws: null, unit: null, stage: null })}>{'Back to Work'}</button>
   </div>
 }
 
 function Breadcrumb({ detail, unit, go }: { detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null; go: Go }) {
   return <nav className="fc2-bc" aria-label="Breadcrumb">
-    <button key="w" type="button" className="fc2-link" data-action="crumb-workstreams" onClick={() => go({ ws: null, unit: null, stage: null })}>{'Workstreams'}</button>
+    <button key="w" type="button" className="fc2-link" data-action="crumb-work" onClick={() => go({ ws: null, unit: null, stage: null })}>{'Work'}</button>
     <span key="s1" aria-hidden="true">{'/'}</span>
     {unit === null
       ? <span key="t" aria-current="page">{detail.title}</span>
@@ -184,12 +190,22 @@ function Header({ ctx, detail, unit }: { ctx: PluginContext; detail: WorkstreamD
 
 interface ContentProps { ctx: PluginContext; detail: WorkstreamDetailResponse; route: WsRoute; go: Go }
 
+const INVESTIGATE = 'investigate'
+
 function UnitsSection({ detail, go, labels }: { detail: WorkstreamDetailResponse; go: Go; labels: readonly string[] }) {
-  if (detail.units.length === 0) return <p className="fc2-help">{noUnitsCopy(detail.framing)}</p>
+  if (detail.units.length === 0) return detail.mode === INVESTIGATE ? null : <p className="fc2-help">{noUnitsCopy(detail.framing)}</p>
   return <section className="fc2-sec" aria-labelledby="fc2-units-h" data-section="units">
     <h3 key="h" id="fc2-units-h" className="fc2-sec-head">{'Units'}</h3>
     <ul key="l" className="fc2-units">{detail.units.map(u => <UnitRow key={u.key} unit={u} labels={labels} onOpen={() => go({ unit: u.key, stage: null })} />)}</ul>
   </section>
+}
+
+/** Workstream level: an investigation's report, then its units. */
+function WorkstreamSections({ ctx, detail, go, labels }: { ctx: PluginContext; detail: WorkstreamDetailResponse; go: Go; labels: readonly string[] }) {
+  return <>
+    {detail.mode === INVESTIGATE ? <Report key="report" ctx={ctx} ws={detail.workstream} /> : null}
+    <UnitsSection key="units" detail={detail} go={go} labels={labels} />
+  </>
 }
 
 /** The stepper and the selected stage panel for every unit state; a merged unit adds its recap line above. */
@@ -221,7 +237,7 @@ function InspectorContent({ ctx, detail, route, go }: ContentProps) {
     <Header key="h" ctx={ctx} detail={detail} unit={unit} />
     <Stages key="stages" ctx={ctx} detail={detail} unit={unit} route={route} go={go} />
     {unit === null
-      ? <UnitsSection key="units" detail={detail} go={go} labels={unitStageLabels(taxonomy)} />
+      ? <WorkstreamSections key="ws" ctx={ctx} detail={detail} go={go} labels={unitStageLabels(taxonomy)} />
       : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} />}
     <ActionBar key="bar" ctx={ctx} actions={unit?.actions ?? detail.actions} item={item} tone={unit === null ? detail.tone : unit.tone} />
   </>

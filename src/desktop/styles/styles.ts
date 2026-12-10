@@ -178,12 +178,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ws-title .fc2-link:hover { text-decoration: underline; }
 .fc2-ws-meta { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-ws-pad { margin: 0; padding: 0 8px 8px; }
-.fc2-ws-needs { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0 8px 6px; list-style: none; }
-.fc2-ws-needs .fc2-nav-link { gap: 6px; max-width: 100%; }
-.fc2-ws-need-title { min-width: 0; overflow: hidden; color: var(--fc2-fg-0); text-overflow: ellipsis; white-space: nowrap; }
 .fc2-audit-link { color: var(--fc2-fg-2); font-weight: 400; }
 .fc2-ws > .fc2-audit-link { margin: 0 8px 6px; }
-.fc2-inbox .fc2-audit-link { margin-top: 12px; }
 .fc2-units { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .fc2-unit-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 4px 8px; border: 0; border-top: 1px solid var(--fc2-line); background: none; color: inherit; font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-unit-row:hover { background: var(--fc2-bg-2); }
@@ -237,6 +233,49 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 @media (forced-colors: active) {
   .fc2-step[aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
   .fc2-item, .fc2-ws, .fc2-stepper, .fc2-stage-panel, .fc2-recap, .fc2-actbar, .fc2-chip { border-color: CanvasText; }
+}
+
+/* == fc2:work == The Work tab: list (gates, workstreams) beside the selected gate or the Inspector from 1100 px. */
+.fc2-wrap[data-tab="work"] { max-width: 1320px; }
+.fc2-work { display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
+.fc2-work-list, .fc2-work-detail { min-width: 0; }
+.fc2-work-detail:focus { outline: none; }
+.fc2-work-list > .fc2-content > .fc2-audit-link { margin-top: 12px; }
+.fc2-work-list .fc2-filters > .fc2-seg { flex-wrap: wrap; }
+/* In the narrow list column the card header wraps; its menu stays at the end of the last line. */
+.fc2-work-list .fc2-ws-head > .fc2-rws-menu-wrap { margin-left: auto; }
+.fc2-picks { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 4px; list-style: none; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-picks[data-needs="true"] { border-color: color-mix(in srgb, var(--fc2-warn) 35%, var(--fc2-line)); }
+.fc2-pick { display: flex; align-items: flex-start; gap: 10px; width: 100%; min-height: 32px; padding: 6px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-pick:hover { background: var(--fc2-bg-2); }
+.fc2-pick:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-pick[aria-current="true"] { background: var(--fc2-sel); }
+.fc2-pick > .fc2-tone { margin-top: 4px; }
+.fc2-pick-text { flex: 1 1 auto; min-width: 0; }
+.fc2-pick-title { display: block; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-pick-sub { display: block; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-unit-row[aria-current="true"], .fc2-ws[data-current="true"] > .fc2-ws-head { background: var(--fc2-sel); }
+.fc2-ws[data-current="true"] > .fc2-ws-head { border-radius: var(--fc2-r2); }
+.fc2-work-item { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-work-item[data-needs="true"] { border-color: color-mix(in srgb, var(--fc2-warn) 35%, var(--fc2-line)); }
+.fc2-work-item .fc2-sub { margin: 4px 0 0; }
+.fc2-work-item .fc2-item-context { margin: 0; }
+.fc2-work-item .fc2-item-act { align-items: flex-start; max-width: none; padding: 0; }
+.fc2-report { max-height: 420px; margin: 0; padding: 12px 16px; overflow: auto; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); line-height: 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fc2-report:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+@container (min-width: 1100px) {
+  .fc2-work { grid-template-columns: minmax(320px, 400px) minmax(0, 1fr); gap: 24px 28px; align-items: start; }
+  .fc2-work-back { display: none; }
+}
+@container (max-width: 1099.98px) {
+  .fc2-work[data-picked="true"] > .fc2-work-list { display: none; }
+  .fc2-work[data-picked="false"] > .fc2-work-detail { display: none; }
+  /* Stacked: the default selection has no detail on screen, so no row reads as current. */
+  .fc2-work[data-picked="false"] :is(.fc2-pick, .fc2-unit-row)[aria-current="true"]:not(:hover) { background: none; }
+}
+@media (forced-colors: active) {
+  .fc2-picks, .fc2-work-item, .fc2-report { border-color: CanvasText; }
+  .fc2-pick[aria-current="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 
 /* == fc2:ledger == */

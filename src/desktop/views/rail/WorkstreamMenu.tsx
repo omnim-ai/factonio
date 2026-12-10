@@ -2,7 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { isStaleState, refreshStale } from '../../api/actions'
 import { usePendingLocks } from '../../api/locks'
-import { pageHref } from '../../api/routes'
+import { inspectorHref } from '../../api/routes'
 import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { V2_KEY, parseV2Error } from '../../api/v2'
 import { plural } from '../../pure/formatters'
@@ -82,7 +82,7 @@ function Menu({ ctx, ws, inWorkstreams = false }: MenuProps) {
   }
   const open = () => {
     setMenu('closed')
-    host.navigate(pageHref({ tab: 'workstreams', ws: ws.workstream }))
+    host.navigate(inspectorHref(ws.workstream))
   }
   return <div className="fc2-rws-menu-wrap" onKeyDown={onKeyDown}>
     <button key="b" ref={button} type="button" className="fc2-btn fc2-btn--sm fc2-btn--ghost fc2-rws-menu-btn" data-action="ws-menu" aria-haspopup="menu"

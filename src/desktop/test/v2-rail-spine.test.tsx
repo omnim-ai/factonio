@@ -200,7 +200,7 @@ describe('unit Signal Spine', () => {
       const peek = get(tree, hasCls('fc2-sp-peek'))
       expect([stageRow(tree, 'merge_gate').props['aria-expanded'], stageRow(tree, 'merge_gate').props['aria-controls'], peek.props['id']]).toEqual(['true', 'fc2-ub-alpha-pr_3a_1-merge_gate', 'fc2-ub-alpha-pr_3a_1-merge_gate'])
       expect(normText(peek)).toBe(`${width >= 560 ? 'Merge Gate ' : ''}1 of 3 CI checks passed. squash Head abcdef123456 Checked — Open Merge Gate in Inspector ↗`)
-      expect(get(peek, n => n.type === 'a').props['href']).toBe('/factonio?tab=workstreams&ws=alpha&unit=pr%3A1&stage=merge_gate')
+      expect(get(peek, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
       // Same state, new place: under its stage row when narrow, in the right column when wide.
       const side = find(tree, hasCls('fc2-u-side'))
       const inSide = side === null ? null : find(side.node, hasCls('fc2-sp-peek'))
@@ -210,15 +210,15 @@ describe('unit Signal Spine', () => {
       tree = m.render()
       expect(findAll(tree, hasCls('fc2-sp-peek')).map(h => h.node.props['data-stage'])).toEqual(['build'])
       expect(normText(get(tree, hasCls('fc2-sp-peek')))).toContain('sonnet 30s Round 1 Code Check: Reject 6m 54s Open Build in Inspector ↗')
-      expect(get(section(tree, 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=workstreams&ws=alpha&unit=pr%3A1&stage=build')
-      expect(get(get(tree, hasCls('fc2-u-foot')), n => n.type === 'a').props['href']).toBe('/factonio?tab=workstreams&ws=alpha&unit=pr%3A1&stage=build')
+      expect(get(section(tree, 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=build')
+      expect(get(get(tree, hasCls('fc2-u-foot')), n => n.type === 'a').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=build')
       // Escape closes it and hands focus back to its stage row.
       expect(keydown(get(tree, hasCls('fc2-sp-peek')), 'Escape').prevented).toBe(true)
       tree = m.render()
       expect([find(tree, hasCls('fc2-sp-peek')), m.focusLog.at(-1)?.startsWith('Build'), env.navigations]).toEqual([null, true, []])
       expect(keydown(get(tree, hasCls('fc2-u-body')), 'Enter').prevented).toBe(false)
       // Closed by the owner, it stays closed; the row's ↗ falls back to the served featured stage.
-      expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=workstreams&ws=alpha&unit=pr%3A1&stage=merge_gate')
+      expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
     }
   })
 
@@ -248,7 +248,7 @@ describe('unit Signal Spine', () => {
     // Footer: the change as a forge link, head, method and the way into the Inspector at the featured stage.
     const foot = get(get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_1')), hasCls('fc2-u-foot'))
     expect(normText(foot)).toBe('#41 abcdef123456 squash Open in Inspector ↗')
-    expect(get(foot, n => n.type === 'a').props['href']).toBe('/factonio?tab=workstreams&ws=alpha&unit=pr%3A1&stage=merge_gate')
+    expect(get(foot, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
     fire(find(foot, byAttr('data-action', 'open-change')))
     // Without a served need the spine has no strip; the running AI stage shows its lanes grouped by served phase, live.
     serve(sessionAnswers({ 'workstream/alpha': detail }))
@@ -287,14 +287,14 @@ describe('unit Signal Spine', () => {
   })
 
   test('Decisions: closed until opened, then the unit\'s rows from GET /v2/trail?workstream=&unit= (newest first), Show more pages by keyset', async () => {
-    const m = mountRail({ answers: sessionAnswers({ 'trail/unit/alpha/pr:1': page([row('d3', 'Countersigned'), row('d2', 'Approved design')], 'cur1') }), rest: () => page([row('d1', 'Requested revision')], null) })
+    const m = mountRail({ answers: sessionAnswers({ 'trail/unit/alpha/pr:1/5': page([row('d3', 'Countersigned'), row('d2', 'Approved design')], 'cur1') }), rest: () => page([row('d1', 'Requested revision')], null) })
     m.render()
     toggle(m, 'pr:1')
     const dec = () => get(get(m.render(), byAttr('id', 'fc2-ub-alpha-pr_3a_1')), hasCls('fc2-u-dec'))
     expect([get(dec(), hasCls('fc2-disc-btn')).props['aria-expanded'], normText(get(dec(), hasCls('fc2-disc-btn'))), trailReads()]).toEqual(['false', 'Decisions', []])
     fire(find(dec(), hasCls('fc2-disc-btn')))
     const tree = m.render()
-    expect(trailReads().map(q => (q.key as unknown[]).join('/'))).toEqual(['factonio/v2/trail/unit/alpha/pr:1'])
+    expect(trailReads().map(q => (q.key as unknown[]).join('/'))).toEqual(['factonio/v2/trail/unit/alpha/pr:1/5'])
     await trailReads()[0]?.fn?.({} as never)
     expect(m.rests.map(r => r.path)).toContain('/v2/trail?limit=5&preset=human&workstream=alpha&unit=pr%3A1')
     expect(findAll(get(tree, hasCls('fc2-u-dec')), hasCls('fc2-decision')).map(h => normText(h.node))).toEqual(['Countersigned Accepted owner · 1h 0m ago why d3', 'Approved design Accepted owner · 1h 0m ago why d2'])
@@ -303,7 +303,7 @@ describe('unit Signal Spine', () => {
     expect(m.rests.map(r => r.path)).toContain('/v2/trail?limit=5&before=cur1&preset=human&workstream=alpha&unit=pr%3A1')
     expect([findAll(dec(), hasCls('fc2-decision')).map(h => h.node.props['data-id']), find(dec(), byAttr('data-action', 'more-decisions')), env.navigations]).toEqual([['d3', 'd2', 'd1'], null, []])
     // Empty: the calm line; an older backend without v2_trail: the capability notice instead of a request.
-    const empty = mountRail({ answers: sessionAnswers({ 'trail/unit/alpha/pr:1': page([], null) }) })
+    const empty = mountRail({ answers: sessionAnswers({ 'trail/unit/alpha/pr:1/5': page([], null) }) })
     empty.render()
     toggle(empty, 'pr:1')
     fire(find(get(empty.render(), hasCls('fc2-u-dec')), hasCls('fc2-disc-btn')))
@@ -527,7 +527,7 @@ describe('unit Signal Spine', () => {
     // A need whose item the inbox in scope lacks: its served kind and the one way out (↗).
     tree = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [{ ...awaiting, framing_need: { item_id: 'design:x', kind: 'approve_design' } }] } }) }).render()
     const far = get(section(tree, 'alpha'), hasCls('fc2-rws-need'))
-    expect([normText(far), get(far, n => n.type === 'a').props['href']]).toEqual(['Approve design Open in Work ↗', '/factonio?tab=inbox&item=design%3Ax'])
+    expect([normText(far), get(far, n => n.type === 'a').props['href']]).toEqual(['Approve design Open in Work ↗', '/factonio?tab=work&item=design%3Ax'])
     tree = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [{ ...framing, framing: { define: 'done', design: null }, framing_active: null }] } }) }).render()
     expect(normText(section(tree, 'alpha'))).toContain('No delivery units yet.')
   })

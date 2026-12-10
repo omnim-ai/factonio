@@ -1,11 +1,11 @@
-// Workstreams-tab reads: the session taxonomy, registered repos (repo select), the keyset-paged global list
-// with its status counts, one workstream's detail and its Ledger rows. Every key lives under ['factonio','v2'].
+// Work-tab reads: the session taxonomy, registered repos (repo select), the keyset-paged global list with its status
+// counts and one workstream's detail; `useOlderPages` keyset-pages any list. Every key lives under ['factonio','v2'].
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { useQuery, useState } from '../../api/runtime'
-import { getRepos, getTrail, getWorkstream, getWorkstreams, hasCapability, parseV2Error, taxonomyOnce, v2Key } from '../../api/v2'
+import { getRepos, getWorkstream, getWorkstreams, hasCapability, parseV2Error, taxonomyOnce, v2Key } from '../../api/v2'
 import type { WorkstreamsQuery } from '../../api/v2'
-import type { LedgerResponse, ReposResponse, TaxonomyResponse, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
+import type { ReposResponse, TaxonomyResponse, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
 
 /** `GET /v2/meta/taxonomy` once per session (`taxonomyOnce`), only when advertised. */
 export function useTaxonomy(ctx: PluginContext): TaxonomyResponse | undefined {
@@ -49,8 +49,6 @@ export function useWorkstreamList(ctx: PluginContext, f: ListFilters) {
 export const useWorkstreamDetail = (ctx: PluginContext, ws: string) =>
   useV2Query<WorkstreamDetailResponse>(ctx, { queryKey: v2Key('workstream', ws), queryFn: () => getWorkstream(ctx, ws) })
 
-export const UNIT_DECISIONS_LIMIT = 200
-
 interface Keyset { readonly next_cursor: string | null; readonly has_more: boolean }
 interface Older<P> { readonly sig: string; readonly after: string; readonly pages: readonly P[] }
 
@@ -80,13 +78,4 @@ export function useOlderPages<P extends Keyset>(sig: string, first: P | undefine
     }
   }
   return { pages: first === undefined ? [] : [first, ...pages], canLoad: cursor !== null, busy, error, load }
-}
-
-const decisionsQuery = (ws: string, before?: string) => ({ workstream: ws, preset: 'human', limit: UNIT_DECISIONS_LIMIT, ...(before === undefined ? {} : { before }) })
-
-/** The human Ledger rows of one workstream (page 1 kept fresh by the feed) plus the older pages loaded on demand. */
-export function useWorkstreamDecisions(ctx: PluginContext, ws: string) {
-  const { query, paused } = useV2Query<LedgerResponse>(ctx, { queryKey: v2Key('trail', 'workstream', ws), queryFn: () => getTrail(ctx, decisionsQuery(ws)) })
-  const older = useOlderPages(ws, query.data, before => getTrail(ctx, decisionsQuery(ws, before)))
-  return { query, paused, older }
 }
