@@ -436,5 +436,65 @@ class TestJsCaptureApi(unittest.TestCase):
                          (51, 1, 0))
 
 
+_RUST_DRIVER = r"""
+#[cfg(test)]
+mod ownership {
+    use super::*;
+
+    const FOREIGN: &str = "span handle does not belong to this capture";
+
+    #[test]
+    fn foreign_handles_fail_closed_without_touching_either_capture() {
+        let mut a = Capture::new("service-a").unwrap();
+        let mut b = Capture::new("service-b").unwrap();
+        let ra = a.start_span("a-work", &[], None).unwrap();
+        let rb = b.start_span("b-work", &[("k", "v".into())], None).unwrap();
+        assert_eq!((ra.index, rb.index), (0, 0));
+        assert_ne!(ra, rb);
+        for (this, alien, mine) in [(&mut a, rb, ra), (&mut b, ra, rb)] {
+            let before = (this.spans.len(), this.ids.len(), this.spans[0].end_ns, this.spans[0].attributes.clone());
+            assert_eq!(this.end_span(alien, true), Err(FOREIGN.to_string()));
+            assert_eq!(this.set_attributes(alien, &[("x", 1i64.into())]), Err(FOREIGN.to_string()));
+            assert_eq!(this.start_span("child", &[], Some(alien)), Err(FOREIGN.to_string()));
+            let after = (this.spans.len(), this.ids.len(), this.spans[0].end_ns, this.spans[0].attributes.clone());
+            assert_eq!(before, after);
+            assert!(!this.spans[0].is_error);
+            let child = this.start_span("child", &[], Some(mine)).unwrap();
+            this.set_attributes(mine, &[("late", true.into())]).unwrap();
+            this.end_span(child, false).unwrap();
+            this.end_span(mine, false).unwrap();
+            assert_eq!(this.end_span(mine, false), Err(format!("span {:?} already ended", this.spans[0].name)));
+        }
+        for (capture, service, work) in [(&a, "service-a", "a-work"), (&b, "service-b", "b-work")] {
+            let doc = capture.to_otlp_json();
+            assert!(doc.contains(&format!("\"stringValue\":\"{}\"", service)), "{}", doc);
+            assert!(doc.contains(&format!("\"name\":\"{}\"", work)) && doc.contains("\"name\":\"child\""), "{}", doc);
+            assert!(!doc.contains("\"code\":2") && !doc.contains("\"key\":\"x\""), "{}", doc);
+            assert_eq!(doc.matches("\"spanId\"").count(), 2, "{}", doc);
+            assert_eq!(doc.matches("\"parentSpanId\"").count(), 1, "{}", doc);
+        }
+    }
+}
+"""
+
+
+@unittest.skipUnless(HAS_RUSTC, "rustc unavailable")
+class TestRustCaptureApi(unittest.TestCase):
+    def test_span_handles_are_bound_to_their_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            attr = "#![allow(dead_code)] // the demo exercises only part of the copyable API\n"
+            source = (TEMPLATES / "otlp_capture.rs").read_text(encoding="utf-8")
+            self.assertEqual(source.count(attr), 1)  # an inner attribute must lead the crate, so hoist it
+            (Path(tmp) / "driver.rs").write_text(attr + source.replace(attr, "") + _RUST_DRIVER, encoding="utf-8")
+            env = {**os.environ, "PATH": os.pathsep.join(filter(None, (RUST_BIN, os.environ.get("PATH", "")))),
+                   "TMPDIR": tmp}
+            build = subprocess.run(["rustc", "--edition", "2021", "--test", "-o", "driver", "driver.rs"], cwd=tmp,
+                                   capture_output=True, text=True, timeout=300, check=False, env=env)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            proc = subprocess.run([str(Path(tmp) / "driver")], cwd=tmp, capture_output=True, text=True, timeout=120,
+                                  check=False, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("test result: ok. 1 passed", proc.stdout)
+
 if __name__ == "__main__":
     unittest.main()

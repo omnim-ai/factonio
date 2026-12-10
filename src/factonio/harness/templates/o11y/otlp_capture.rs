@@ -20,12 +20,14 @@ use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCOPE_NAME: &str = "factonio.otlp_capture";
 const MAX_ID_ATTEMPTS: usize = 64;
 const DEMO_SERVICE: &str = "factonio-o11y-demo";
 const DEMO_START_NS: u64 = 1_700_000_000_000_000_000;
+static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// An attribute value.
 #[derive(Clone, Debug)]
@@ -93,9 +95,12 @@ fn wall_clock_ns() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 
-/// A handle to one span of a `Capture`.
+/// A handle to one span of the `Capture` that started it; any other capture rejects it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpanRef(usize);
+pub struct SpanRef {
+    capture_id: u64,
+    index: usize,
+}
 
 struct SpanData {
     trace_id: Vec<u8>,
@@ -136,6 +141,7 @@ impl SpanData {
 
 /// Collects the spans of one service. `clock` returns Unix nanoseconds; `new_id(n)` returns `n` bytes.
 pub struct Capture {
+    capture_id: u64,
     service_name: String,
     clock: Box<dyn FnMut() -> u64>,
     new_id: Box<dyn FnMut(usize) -> Vec<u8>>,
@@ -170,7 +176,14 @@ impl Capture {
         if service_name.is_empty() {
             return Err("service_name must be a non-empty string".to_string());
         }
-        Ok(Capture { service_name: service_name.to_string(), clock, new_id, spans: Vec::new(), ids: HashSet::new() })
+        Ok(Capture {
+            capture_id: NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed),
+            service_name: service_name.to_string(),
+            clock,
+            new_id,
+            spans: Vec::new(),
+            ids: HashSet::new(),
+        })
     }
 
     fn fresh_id(&mut self, size: usize) -> Result<Vec<u8>, String> {
@@ -185,7 +198,10 @@ impl Capture {
     }
 
     fn span(&mut self, span: SpanRef) -> Result<&mut SpanData, String> {
-        self.spans.get_mut(span.0).ok_or_else(|| "unknown span".to_string())
+        if span.capture_id != self.capture_id {
+            return Err("span handle does not belong to this capture".to_string());
+        }
+        self.spans.get_mut(span.index).ok_or_else(|| "unknown span".to_string())
     }
 
     /// Starts a span; `None` as `parent` starts a new trace.
@@ -218,7 +234,7 @@ impl Capture {
             is_error: false,
             attributes: encoded,
         });
-        Ok(SpanRef(self.spans.len() - 1))
+        Ok(SpanRef { capture_id: self.capture_id, index: self.spans.len() - 1 })
     }
 
     /// Validates every value first, then sets them all (an error sets none).
