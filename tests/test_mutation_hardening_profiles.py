@@ -169,10 +169,10 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
         self.assertTrue(hp._mentions(("a", "b"), "x")({"b": "aXa"}))
 
     def test_dependency_names_composer(self) -> None:
-        self.assertEqual(hp._dependency_names({"composer_json": {"require": {"PHP": "^8"},
+        self.assertEqual(hp.dependency_names({"composer_json": {"require": {"PHP": "^8"},
                                                                  "require-dev": {"Vimeo/Psalm": "5"}}}),
                          {"php", "vimeo/psalm"})
-        self.assertEqual(hp._dependency_names({"composer_json": {"require": ["x"]}}), {"x"})
+        self.assertEqual(hp.dependency_names({"composer_json": {"require": ["x"]}}), {"x"})
 
     def test_jvm_gradle_runner(self) -> None:
         cases: list[tuple[set[str], Any]] = [

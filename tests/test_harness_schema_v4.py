@@ -663,12 +663,12 @@ class TestAuditGapReport(unittest.TestCase):
             before = (_tree(repo), _git(repo, "status", "--porcelain", "--ignored"))
             code, out, _ = harness_cli()("harness", "audit", str(repo))
             self.assertEqual(code, 1)
-            self.assertIn("  gap_report: 3 gap(s), 0 optional-only, 1 waived, 2 gated, 1 planned (advisory, "
+            self.assertIn("  gap_report: 3 gap(s), 0 optional-only, 1 waived, 2 gated, 0 planned (advisory, "
                           "non-blocking)\n  gap: static_check (actions: scaffold, waive)\n  gap: tests (actions: "
                           "scaffold)\n  gap: code_health (actions: scaffold, waive)\n  waived: mutation "
                           "[mutation@python]: HONORED-REASON\n  toolkit: python static_check scaffold: - -> mypy, ruff\n",
                           out)
-            self.assertIn("  planned: flag_audit (Phase 2 seams)\n  Warning: Gate loosening", out)
+            self.assertNotIn("  planned: ", out)  # both Phase 2 kinds are delivered
             code, raw, _ = harness_cli()("harness", "audit", str(repo), "--json")
             payload = json.loads(raw)
             self.assertEqual((code, payload["severity"], payload["gap_report"]["unhonored_waivers"]),

@@ -1,0 +1,193 @@
+"""Feature-flag signals: the pure `harness/flags.py` core, its read-only `detect.py` shell (`profile.feature_flags`)
+and the signal-gated `flag_audit` `gap_report` status end to end."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _commit_all, _harnessed_repo, _make_repo, _write, harness_cli
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.harness import flags as ff
+
+REGISTRY = '{"schema_version": 1, "flags": []}\n'
+VENDORS = {"openfeature", "launchdarkly", "unleash", "flagsmith", "growthbook"}
+
+
+def _sdks(manifests: dict[str, Any], stacks: list[str]) -> list[tuple[str, str]]:
+    return [(s["stack"], s["name"]) for s in ff.detect_feature_flags(manifests, stacks, {})["sdks"]]
+
+
+class TestSdkTable(unittest.TestCase):
+    def test_top4_vendors_only(self) -> None:
+        self.assertEqual({s.name for s in ff.FEATURE_FLAG_SDKS}, VENDORS)
+        self.assertEqual({s.stack for s in ff.FEATURE_FLAG_SDKS}, {"python", "js_ts", "go", "rust"})
+        self.assertEqual({s.name for s in ff.FEATURE_FLAG_SDKS if s.stack == "rust"}, VENDORS - {"growthbook"})
+        packages = {p for s in ff.FEATURE_FLAG_SDKS for p in s.packages}
+        self.assertEqual(packages, {p.lower() for p in packages})
+        self.assertFalse({p for p in packages if "posthog" in p or "flipper" in p})
+        self.assertEqual(len({(s.name, s.stack) for s in ff.FEATURE_FLAG_SDKS}), len(ff.FEATURE_FLAG_SDKS))
+        self.assertEqual(ff.MAX_FLAG_REGISTRY_BYTES, 1 << 20)
+
+
+class TestRegistry(unittest.TestCase):
+    def test_is_flag_registry(self) -> None:
+        cases = {
+            REGISTRY: True,
+            '{"schema_version": 1, "flags": [{"key": "a"}], "lookup_patterns": []}': True,
+            '{"schema_version": 1, "flags": {}}': False,
+            '{"schema_version": 1}': False,
+            '{"flags": []}': False,
+            '{"schema_version": true, "flags": []}': False,
+            '{"schema_version": 1.0, "flags": []}': False,
+            '{"schema_version": "1", "flags": []}': False,
+            '{"schema_version": 2, "flags": []}': False,
+            '{"schema_version": 0, "flags": []}': False,
+            '{"cflags": []}': False,
+            '[{"schema_version": 1, "flags": []}]': False,
+            '{"schema_version": 1, "flags": [], "x": NaN}': False,
+            '{"schema_version": 1, "flags": [Infinity]}': False,
+            "not json": False,
+            "": False,
+            "[" * 100_000: False,
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text[:60]):
+                self.assertIs(ff.is_flag_registry(text), want)
+
+
+class TestDetect(unittest.TestCase):
+    def test_each_stack_reads_only_its_own_root_manifest(self) -> None:
+        manifests = {
+            "pyproject": {"project": {"dependencies": ["OpenFeature_SDK>=0.7", "posthog"]},
+                          "dependency-groups": {"dev": ["growthbook"]}},
+            "requirements": "UnleashClient==5\nlaunchdarkly-server-sdk[x]\n# flagsmith\n",
+            "package_json": {"dependencies": {"@openfeature/web-sdk": "1", "posthog-js": "1"},
+                             "devDependencies": {"flagsmith-nodejs": "1"}, "peerDependencies": {"unleash-client": "1"}},
+            "go_mod": "module x\nrequire (\n\tgithub.com/launchdarkly/go-server-sdk/v7 v7.1.0\n"
+                      "\tgithub.com/Unleash/unleash-client-go/v4 v4.0.0\n\tgithub.com/open-feature/go-sdk-contrib v1\n)\n",
+            "cargo_toml": {"dependencies": {"open-feature": "0.2"}, "dev-dependencies": {"flagsmith": "1"},
+                           "workspace": {"dependencies": {"unleash-api-client": "1"}}},
+        }
+        self.assertEqual(_sdks(manifests, ["rust", "python", "go", "js_ts", "jvm"]), [
+            ("go", "launchdarkly"), ("go", "unleash"), ("js_ts", "flagsmith"), ("js_ts", "openfeature"),
+            ("python", "growthbook"), ("python", "launchdarkly"), ("python", "openfeature"), ("python", "unleash"),
+            ("rust", "flagsmith"), ("rust", "openfeature"), ("rust", "unleash")])
+        self.assertEqual(_sdks(manifests, ["js_ts"]), [("js_ts", "flagsmith"), ("js_ts", "openfeature")])
+        self.assertEqual(_sdks(manifests, []), [])
+        self.assertEqual(_sdks({"requirements": "flagsmith\n"}, ["js_ts", "rust"]), [])
+        self.assertEqual(_sdks({"package_json": {"dependencies": {"flagsmith": "1"}}}, ["python", "js_ts"]),
+                         [("js_ts", "flagsmith")])
+        self.assertEqual(_sdks({"go_mod": "require github.com/growthbook/growthbook-golang v0.1\n"}, ["go"]),
+                         [("go", "growthbook")])
+        self.assertEqual(_sdks({"go_mod": "require github.com/flagsmith/flagsmith-go-client/v2v v1\n"}, ["go"]), [])
+
+    def test_shape_and_detected(self) -> None:
+        none = ff.detect_feature_flags({}, ["python"], {"flags.json": '{"cflags": []}'})
+        self.assertEqual(none, {"detected": False, "sdks": [], "registries": []})
+        reg = ff.detect_feature_flags({}, [], {"flags.json": REGISTRY, ".factonio/flags.json": REGISTRY})
+        self.assertEqual(reg, {"detected": True, "sdks": [], "registries": [".factonio/flags.json", "flags.json"]})
+        sdk = ff.detect_feature_flags({"requirements": "flagsmith\n"}, ["python"], {})
+        self.assertEqual(sdk, {"detected": True, "sdks": [{"name": "flagsmith", "stack": "python"}], "registries": []})
+        self.assertEqual(list(sdk), ["detected", "sdks", "registries"])
+        self.assertEqual(list(sdk["sdks"][0]), ["name", "stack"])
+
+
+def _flags(repo: Path) -> dict[str, Any]:
+    from factonio.harness import detect_repo_profile
+
+    return detect_repo_profile(repo)["feature_flags"]
+
+
+class TestDetectShell(unittest.TestCase):
+    def test_profile_reports_sdks_and_registries(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            self.assertEqual(_flags(repo), {"detected": False, "sdks": [], "registries": []})
+            _write(repo, "requirements.txt", "openfeature-sdk\nposthog\n")
+            _write(repo, "package.json", json.dumps({"dependencies": {"flagsmith": "1"}}))
+            _write(repo, "flags.json", REGISTRY)
+            _write(repo, ".factonio/flags.json", REGISTRY)
+            _write(repo, "sub/flags.json", REGISTRY)
+            _commit_all(repo, "flags")
+            self.assertEqual(_flags(repo), {
+                "detected": True, "sdks": [{"name": "flagsmith", "stack": "js_ts"},
+                                           {"name": "openfeature", "stack": "python"}],
+                "registries": [".factonio/flags.json", "flags.json"]})
+
+    def test_registry_reads_are_confined_bounded_and_fail_closed(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            outside = home / "outside.json"
+            outside.write_text(REGISTRY, encoding="utf-8")
+            (repo / "flags.json").symlink_to(outside)
+            (repo / ".factonio").mkdir()
+            (repo / ".factonio" / "flags.json").symlink_to(outside)
+            _commit_all(repo, "symlinks")
+            self.assertEqual(_flags(repo)["registries"], [])
+            for path in (repo / "flags.json", repo / ".factonio" / "flags.json"):
+                path.unlink()
+            pad = ff.MAX_FLAG_REGISTRY_BYTES - len(REGISTRY)
+            _write(repo, ".factonio/flags.json", REGISTRY + " " * pad)
+            _write(repo, "flags.json", REGISTRY + " " * (pad + 1))
+            _commit_all(repo, "sizes")
+            self.assertEqual(_flags(repo)["registries"], [".factonio/flags.json"])
+            (repo / ".factonio" / "flags.json").write_bytes(b'{"schema_version": 1, "flags": [], "x": "\xff"}')
+            self.assertEqual(_flags(repo)["registries"], [])
+
+    def test_symlinked_harness_dir_is_refused(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            real = home / "real"
+            real.mkdir()
+            (real / "flags.json").write_text(REGISTRY, encoding="utf-8")
+            os.symlink(real, repo / ".factonio")
+            self.assertEqual(_flags(repo), {"detected": False, "sdks": [], "registries": []})
+
+
+class TestGapReportEndToEnd(unittest.TestCase):
+    def test_init_dry_run_reports_signals_and_writes_no_flag_key(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _write(repo, "requirements.txt", "launchdarkly-server-sdk\n")
+            _commit_all(repo, "sdk")
+            code, out, _ = harness_cli()("harness", "init", str(repo), "--dry-run", "--json")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(json.loads(out)["profile"]["feature_flags"], {
+                "detected": True, "sdks": [{"name": "launchdarkly", "stack": "python"}], "registries": []})
+            self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
+            manifest = (repo / ".factonio" / "harness.json").read_text(encoding="utf-8")
+            for word in ("feature_flags", "launchdarkly", "flags.json"):
+                self.assertNotIn(word, manifest)
+
+    def test_audit_gap_report_flag_audit_follows_the_signal(self) -> None:
+        from factonio.harness import audit_harness
+
+        def flag_category(repo: Path) -> dict[str, Any]:
+            report = audit_harness(str(repo), record_trail=False)["gap_report"]
+            return next(c for c in report["categories"] if c["category"] == "flag_audit")
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            self.assertEqual((flag_category(repo)["status"], flag_category(repo)["actions"]), ("not_applicable", []))
+            _write(repo, ".factonio/flags.json", REGISTRY)
+            _commit_all(repo, "registry")
+            flag = flag_category(repo)
+            self.assertEqual((flag["status"], flag["actions"], flag["phase"]), ("gap", ["waive"], 2))
+            code, out, _ = harness_cli()("harness", "audit", str(repo))
+            self.assertIn("  gap: flag_audit (actions: waive)\n", out)
+            self.assertNotIn("  planned: ", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

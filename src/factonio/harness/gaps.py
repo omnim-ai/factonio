@@ -1,8 +1,8 @@
 """Pure core of the advisory `gap_report` block of `harness audit` (schema v1).
 
 `gap_report` takes already gathered hooks, Stack Pack ids and toolkits, detected capabilities, honored gap waivers,
-unhonored waiver labels, the audit's `stateful_core` block and storage advisory codes, and returns one deterministic
-dict (no I/O). The read-only shell is `audit.audit_gap_report`. The block never feeds an audit's drift verdict.
+unhonored waiver labels, the audit's `stateful_core` block, storage advisory codes and detected signal categories, and
+returns one deterministic dict (no I/O). The read-only shell is `audit.audit_gap_report`. The block never feeds an audit's drift verdict.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ GAP_STATUSES: tuple[str, ...] = ("gated", "optional_only", "waived", "gap", "not
 GAP_ACTIONS: tuple[str, ...] = ("adopt", "scaffold", "migrate", "waive")
 TOOLKIT_STATUSES: tuple[str, ...] = ("starter", "canonical", "non_canonical", "missing")
 PHASE_2_CATEGORIES: tuple[str, ...] = ("o11y_check", "flag_audit")
+# Promoted Phase 2 categories a detected Repository signal turns from `not_applicable` into a `gap`.
+SIGNAL_CATEGORIES: tuple[str, ...] = ("flag_audit",)
 TEST_REPORT_PARSERS: tuple[str, ...] = ("junit", "lcov", "coverage_py")
 # Detected capability categories (`profiles.detect_capabilities`) that fill each gap category.
 CATEGORY_CAPABILITIES: dict[str, tuple[str, ...]] = {
@@ -104,6 +106,13 @@ def fully_waived(category: str, waivers: Sequence[Mapping[str, Any]], stacks: Se
             return True
         scoped.add(str(waiver["stack"]))
     return bool(stacks) and set(stacks) <= scoped
+
+
+def profile_signals(profile: Mapping[str, Any]) -> tuple[str, ...]:
+    """The `SIGNAL_CATEGORIES` a `detect_repo_profile` ``profile`` signals: ``flag_audit`` when its
+    ``feature_flags.detected`` is ``True``."""
+    flags = profile.get("feature_flags")
+    return ("flag_audit",) if isinstance(flags, Mapping) and flags.get("detected") is True else ()
 
 
 def _default_status(category: str, stateful_core: Mapping[str, Any], signals: bool) -> str:
@@ -229,7 +238,8 @@ def gap_report(
     """The advisory, non-blocking `gap_report` schema-v1 block: the ten `GAP_CATEGORIES` with their status, hooks,
     honored waivers (``reason`` echoed only for these) and actions, the Top-4 toolkit opportunities, the storage
     advisory codes and the unhonored waiver labels (never their ``reason``). A category has a signal when named in
-    ``signals`` or when a configured capability of its `CATEGORY_CAPABILITIES` is detected."""
+    ``signals`` (the detected `SIGNAL_CATEGORIES`, `profile_signals`) or when a configured capability of its
+    `CATEGORY_CAPABILITIES` is detected."""
     index = _hook_index(hooks)
     declared = _declared(hooks)
     configured = _configured(capabilities)

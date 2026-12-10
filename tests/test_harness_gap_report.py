@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import unittest
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
@@ -110,7 +111,7 @@ class TestStatus(unittest.TestCase):
     def test_defaults_by_category(self) -> None:
         expected = {"static_check": "gap", "tests": "gap", "architecture": "gap", "code_health": "gap",
                     "property_test": "gap", "mutation": "gap", "formal_spec": "not_applicable",
-                    "visual_diff": "not_applicable", "o11y_check": "not_applicable", "flag_audit": "planned"}
+                    "visual_diff": "not_applicable", "o11y_check": "not_applicable", "flag_audit": "not_applicable"}
         report = _report()
         self.assertEqual({c["category"]: c["status"] for c in report["categories"]}, expected)
         self.assertEqual([c["phase"] for c in report["categories"]], [1, 1, 1, 1, 1, 1, 1, 1, 2, 2])
@@ -144,12 +145,14 @@ class TestStatus(unittest.TestCase):
                 report = _report(**kw)
                 self.assertEqual((_cat(report, "o11y_check")["status"], _cat(report, "o11y_check")["actions"]),
                                  (status, actions))
-                self.assertEqual(_cat(report, "flag_audit")["status"], "planned")
-                self.assertEqual(_cat(report, "o11y_check")["phase"], 2)
+                self.assertEqual((_cat(report, "o11y_check")["phase"], report["summary"]["planned"]), (2, 0))
 
-    def test_reserved_kind_is_planned_even_with_signals(self) -> None:
-        self.assertEqual(g.category_status("flag_audit", [], [], False, STATEFUL_NONE, True), "planned")
+    def test_delivered_phase_2_kinds_follow_signals(self) -> None:
+        self.assertEqual(g.category_status("flag_audit", [], [], False, STATEFUL_NONE, True), "gap")
+        self.assertEqual(g.category_status("flag_audit", [], [], False, STATEFUL_NONE), "not_applicable")
         self.assertEqual(g.category_status("o11y_check", [], [], False, STATEFUL_NONE, True), "gap")
+        with mock.patch.object(g, "RESERVED_HOOK_KINDS", frozenset({"flag_audit"})):  # a future reserved kind
+            self.assertEqual(g.category_status("flag_audit", [], [], False, STATEFUL_NONE, True), "planned")
         self.assertEqual(g.category_status("o11y_check", [], [], False, STATEFUL_NONE), "not_applicable")
         self.assertEqual(g.category_status("visual_diff", [], [], False, STATEFUL_NONE, True), "not_applicable")
         self.assertEqual(g.CATEGORY_CAPABILITIES["o11y_check"], ("tracing_sdks",))
@@ -158,6 +161,37 @@ class TestStatus(unittest.TestCase):
         report = _report(hooks=[_hook("o", "o11y_check"), _hook("v", "visual_diff", optional=True)])
         self.assertEqual((_cat(report, "o11y_check")["status"], _cat(report, "visual_diff")["status"]),
                          ("gated", "optional_only"))
+
+
+class TestFlagAuditSignal(unittest.TestCase):
+    def test_profile_signals(self) -> None:
+        cases = (({"feature_flags": {"detected": True}}, ("flag_audit",)), ({"feature_flags": {"detected": False}}, ()),
+                 ({"feature_flags": {"detected": 1}}, ()), ({"feature_flags": [True]}, ()), ({}, ()))
+        for profile, want in cases:
+            with self.subTest(profile=profile):
+                self.assertEqual(g.profile_signals(profile), want)
+        self.assertEqual(g.SIGNAL_CATEGORIES, ("flag_audit",))
+
+    def test_precedence_gated_waived_optional_gap_not_applicable(self) -> None:
+        sig = {"signals": ("flag_audit",)}
+        cases = {
+            "gated": (_report(hooks=[_hook("f", "flag_audit"), _hook("o", "flag_audit", optional=True)],
+                              waivers=[{"gap": "flag_audit"}], **sig), "gated", []),
+            "waived": (_report(hooks=[_hook("o", "flag_audit", optional=True)], waivers=[{"gap": "flag_audit"}],
+                               **sig), "waived", []),
+            "optional_only": (_report(hooks=[_hook("o", "flag_audit", optional=True)], **sig), "optional_only",
+                              ["adopt", "waive"]),
+            "gap": (_report(**sig), "gap", ["waive"]),
+            "no signal": (_report(), "not_applicable", []),
+            "other signal": (_report(signals=("o11y_check",)), "not_applicable", []),
+        }
+        for label, (report, status, actions) in cases.items():
+            with self.subTest(label):
+                flag = _cat(report, "flag_audit")
+                self.assertEqual((flag["status"], flag["actions"], flag["phase"]), (status, actions, 2))
+        gap = _report(**sig)
+        self.assertEqual((gap["summary"]["gap"], gap["summary"]["planned"]), (7, 0))
+        self.assertEqual(_cat(gap, "o11y_check")["status"], "not_applicable")
 
 
 class TestWaivers(unittest.TestCase):
@@ -339,7 +373,7 @@ class TestReportShape(unittest.TestCase):
                           report["manifest_schema_version"], report["stacks"], report["storage_advisories"]),
                          (1, "advisory", False, False, None, ["go", "python"], ["go_cache_opt_in"]))
         self.assertEqual(report["summary"], {"gated": 1, "optional_only": 1, "waived": 0, "gap": 4,
-                                             "not_applicable": 3, "planned": 1, "opportunities": 0})
+                                             "not_applicable": 4, "planned": 0, "opportunities": 0})
         self.assertEqual(list(_cat(report, "tests")), ["category", "phase", "status", "hooks", "optional_hooks",
                                                        "waivers", "actions"])
         self.assertEqual(_report(manifest_schema_version=3)["manifest_schema_version"], 3)

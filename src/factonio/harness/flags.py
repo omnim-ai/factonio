@@ -1,0 +1,99 @@
+"""Pure feature-flag domain core (no I/O): the Top-4 SDK table and the `profile["feature_flags"]` signal decision.
+
+The read-only shell is `detect.profile_repo_files`, which pre-reads the root manifests and flag registry texts.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, NamedTuple
+
+from .profiles import dependency_names
+
+# A flag registry (`flags.json` / `.factonio/flags.json`) larger than this is never read, hence no signal.
+MAX_FLAG_REGISTRY_BYTES = 1024 * 1024
+FLAG_REGISTRY_SCHEMA_VERSION = 1
+
+
+class FeatureFlagSdk(NamedTuple):
+    """One vendor's SDK packages for one stack: dependency names (Go: module paths), all lower-case."""
+
+    name: str
+    stack: str
+    packages: tuple[str, ...]
+
+
+FEATURE_FLAG_SDKS: tuple[FeatureFlagSdk, ...] = (
+    FeatureFlagSdk("openfeature", "python", ("openfeature-sdk",)),
+    FeatureFlagSdk("launchdarkly", "python", ("launchdarkly-server-sdk",)),
+    FeatureFlagSdk("unleash", "python", ("unleashclient",)),
+    FeatureFlagSdk("flagsmith", "python", ("flagsmith",)),
+    FeatureFlagSdk("growthbook", "python", ("growthbook",)),
+    FeatureFlagSdk("openfeature", "js_ts", ("@openfeature/server-sdk", "@openfeature/web-sdk",
+                                            "@openfeature/react-sdk", "@openfeature/js-sdk")),
+    FeatureFlagSdk("launchdarkly", "js_ts", ("@launchdarkly/node-server-sdk", "launchdarkly-node-server-sdk",
+                                             "launchdarkly-js-client-sdk", "launchdarkly-react-client-sdk")),
+    FeatureFlagSdk("unleash", "js_ts", ("unleash-client", "unleash-proxy-client", "@unleash/proxy-client-react")),
+    FeatureFlagSdk("flagsmith", "js_ts", ("flagsmith", "flagsmith-nodejs")),
+    FeatureFlagSdk("growthbook", "js_ts", ("@growthbook/growthbook", "@growthbook/growthbook-react")),
+    FeatureFlagSdk("openfeature", "go", ("github.com/open-feature/go-sdk",)),
+    FeatureFlagSdk("launchdarkly", "go", ("github.com/launchdarkly/go-server-sdk",)),
+    FeatureFlagSdk("unleash", "go", ("github.com/unleash/unleash-client-go",)),
+    FeatureFlagSdk("flagsmith", "go", ("github.com/flagsmith/flagsmith-go-client",)),
+    FeatureFlagSdk("growthbook", "go", ("github.com/growthbook/growthbook-golang",)),
+    FeatureFlagSdk("openfeature", "rust", ("open-feature",)),
+    FeatureFlagSdk("launchdarkly", "rust", ("launchdarkly-server-sdk",)),
+    FeatureFlagSdk("unleash", "rust", ("unleash-api-client",)),
+    FeatureFlagSdk("flagsmith", "rust", ("flagsmith",)),
+)
+# The `capability_manifests` keys each stack's root dependencies are read from (`profiles.dependency_names`).
+_STACK_MANIFEST_KEYS: dict[str, tuple[str, ...]] = {
+    "python": ("pyproject", "requirements"),
+    "js_ts": ("package_json",),
+    "rust": ("cargo_toml",),
+}
+_PEP503_SEPARATORS_RE = re.compile(r"[-_.]+")
+
+
+def _go_modules(go_mod: str) -> set[str]:
+    """Lower-cased whitespace-separated `go.mod` words, each also without its `/vN` major-version suffix."""
+    words = {w.lower() for w in go_mod.split() if "/" in w}
+    return words | {re.sub(r"/v\d+$", "", w) for w in words}
+
+
+def stack_dependencies(manifests: Mapping[str, Any], stack: str) -> set[str]:
+    """The root dependency names (Go: module paths) of ``stack`` in the pre-read ``manifests``."""
+    if stack == "go":
+        return _go_modules(str(manifests.get("go_mod") or ""))
+    names = dependency_names({key: manifests.get(key) for key in _STACK_MANIFEST_KEYS.get(stack, ())})
+    return {_PEP503_SEPARATORS_RE.sub("-", n) for n in names} if stack == "python" else names
+
+
+def is_flag_registry(text: str) -> bool:
+    """Whether ``text`` is a JSON object with the integer (never ``bool``) ``schema_version`` 1 and a ``flags``
+    list; anything else (invalid JSON, NaN/Infinity, another shape) is no registry."""
+    try:
+        doc = json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(doc, dict) and type(doc.get("schema_version")) is int
+            and doc["schema_version"] == FLAG_REGISTRY_SCHEMA_VERSION and isinstance(doc.get("flags"), list))
+
+
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON number {token}")
+
+
+def detect_feature_flags(manifests: Mapping[str, Any], stack_profiles: Sequence[str],
+                         registries: Mapping[str, str]) -> dict[str, Any]:
+    """`profile["feature_flags"]`: the `FEATURE_FLAG_SDKS` vendors whose packages a root manifest of a detected
+    ``stack_profiles`` stack declares, sorted by (``stack``, ``name``), and the sorted paths of the ``registries``
+    texts that are flag registries; ``detected`` iff either is non-empty."""
+    deps = {stack: stack_dependencies(manifests, stack) for stack in set(stack_profiles)}
+    sdks = sorted({(sdk.stack, sdk.name) for sdk in FEATURE_FLAG_SDKS
+                   if sdk.stack in deps and deps[sdk.stack] & set(sdk.packages)})
+    found = sorted(path for path, text in registries.items() if is_flag_registry(text))
+    return {"detected": bool(sdks or found), "sdks": [{"name": name, "stack": stack} for stack, name in sdks],
+            "registries": found}

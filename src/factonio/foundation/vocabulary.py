@@ -54,10 +54,10 @@ HOOK_KINDS: tuple[str, ...] = (
     "static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec", "visual_diff",
     "o11y_check", "flag_audit", "custom",
 )
-# Phase 2 hook kinds only a schema-v4 harness.json may declare (ordinary command hooks, no kind-specific keys).
+# Phase 2 hook kinds only a schema-v4 harness.json may declare (the schema-v4 version gate; it never shrinks).
 V4_ONLY_HOOK_KINDS: frozenset[str] = frozenset({"o11y_check", "flag_audit"})
-# Phase 2 hook kinds not yet delivered: no toolkit may name them and `gap_report` reports them `planned`.
-RESERVED_HOOK_KINDS: frozenset[str] = frozenset({"flag_audit"})
+# The not-yet-delivered `V4_ONLY_HOOK_KINDS`: banned as Stack Pack toolkit kinds and `planned` in the gap report.
+RESERVED_HOOK_KINDS: frozenset[str] = frozenset()
 # Verification gaps a schema-v4 `gap_waivers` entry may waive: every hook kind except `custom`.
 GAP_IDS: tuple[str, ...] = tuple(k for k in HOOK_KINDS if k != "custom")
 # Harness schema versions carrying every schema-v3 feature (setup_steps, runtime, cache_env, dep_cache, report hooks).

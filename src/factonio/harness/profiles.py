@@ -381,7 +381,7 @@ def _table_names(tables: Iterable[Any]) -> set[str]:
     return {m.group(0).lower() for m in map(_DEP_NAME_RE.match, specs) if m}
 
 
-def _dependency_names(manifests: Mapping[str, Any]) -> set[str]:
+def dependency_names(manifests: Mapping[str, Any]) -> set[str]:
     """Lower-cased dependency names declared by pyproject, requirements, package.json, Cargo.toml, composer.json
     and go.mod."""
     cargo = manifests.get("cargo_toml") or {}
@@ -484,7 +484,7 @@ def detect_capabilities(
     pre-loaded ``pyproject`` / ``package_json`` / ``cargo_toml`` dicts and ``go_mod`` / ``golangci`` /
     ``requirements`` texts plus ``go_fuzz`` (Go test files declaring ``func Fuzz``); ``local_installs`` lists
     the `LOCAL_INSTALL_PATHS` present in the repository."""
-    deps = _dependency_names(manifests)
+    deps = dependency_names(manifests)
     local = set(local_installs)
     runner = jvm_gradle_runner(file_set)
     out: dict[str, list[dict[str, Any]]] = {c: [] for c in CAPABILITY_CATEGORIES}
@@ -951,7 +951,7 @@ def _doc_text(docs: Mapping[str, Any], name: str) -> str:
 
 def _python_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
     setup = detect_python_setup_command(names)
-    pytest = bool(names & {"pytest.ini", "conftest.py"}) or "pytest" in _dependency_names(
+    pytest = bool(names & {"pytest.ini", "conftest.py"}) or "pytest" in dependency_names(
         {"pyproject": docs.get("pyproject.toml")})
     test = "python3 -m pytest -q" if pytest else "python3 -m unittest discover -s tests -q"
     return {"setup": [setup] if setup else [], "build": ["python3 -W error -m compileall -q ."],
@@ -992,7 +992,7 @@ def _ruby_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
 
 
 def _php_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
-    deps = _dependency_names({"composer_json": docs.get("composer.json")})
+    deps = dependency_names({"composer_json": docs.get("composer.json")})
     phpunit = bool(names & {"phpunit.xml", "phpunit.xml.dist"}) or "phpunit/phpunit" in deps
     phpstan = bool(names & {"phpstan.neon", "phpstan.neon.dist", "phpstan.dist.neon"}) or "phpstan/phpstan" in deps
     return {"setup": ["composer install"], "test": ["vendor/bin/phpunit"] if phpunit else [],

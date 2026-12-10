@@ -114,7 +114,7 @@ Then ask your Hermes chat session to onboard `owner/repo` and build a feature on
 | Fast Setup & CoW Caches ([recipes](docs/configuration.md#fast-setup-recipes)) | uv clone | bun CoW | Go caches | sccache |
 | Formal Trace Starters | `--stack python` | `--stack js_ts` | `--stack go` | `--stack rust` |
 | O11y Tracing — `o11y_check` | `opentelemetry-python` | `opentelemetry-js` | `opentelemetry-go` | `opentelemetry-rust` |
-| Phase 2 seams (`flag_audit`) | Reserved | Reserved | Reserved | Reserved |
+| Feature Flag Signals (`flag_audit`) | `openfeature`, `launchdarkly`, `unleash`, `flagsmith`, `growthbook` | `openfeature`, `launchdarkly`, `unleash`, `flagsmith`, `growthbook` | `openfeature`, `launchdarkly`, `unleash`, `flagsmith`, `growthbook` | `openfeature`, `launchdarkly`, `unleash`, `flagsmith` |
 
 **Adopt-First fallback:** `cpp`, `dotnet`, `elixir`, `generic`, `jvm`, `php`, `ruby` adopt your checks ([Stack Packs](docs/configuration.md#stack-packs)).
 
@@ -163,8 +163,8 @@ Special thanks to **Lauren Tan ([@poteto](https://x.com/poteto))** and **[pstack
 - **Define rigor:** data-shape-first design, an Architect step with two candidate shapes, empirical prototypes, a Throughput Checkpoint before the Unit DAG, and binary-search bug diagnosis.
 - **Build discipline:** the Attack the Premise circuit breaker, skeptical review-thread triage with prompt-injection hygiene, comment hygiene, and a short PR briefing template.
 - **Verify and Merge Gate rigor:** run-proven findings, blast-radius proof, base-vs-PR attribution, tri-state `pass`/`reject`/`inconclusive` Verdicts, the tiered Merge Gate, live merge readback, and `git patch-id` verdict continuity.
-- **Observability, audit & liveness adaptations:** `show-me-your-work` (the append-only `trail.db` Decision Trail and `factonio_log_decision`), `ketchup` (decision-ready human handoffs in the Orchestrator skill), `/correct` (the retro's recurring-mistake mining, enforcement ladder, and prove-it-fails rule, plus Escaped Regression Verification Gap Analysis), `worktree-audit.sh` (safety-bucketed worktree audit and opt-in pruning), and side-effect liveness (Watchdog progress detection beyond heartbeats).
-- **Stacked PR & Verification Panel adaptations:** stacked PR landing (`base_branch` / `stack_parent_change_id` Build Cards and `--onto` restacks in a throwaway Worktree with `git patch-id` Verdict continuity via `factonio_restack_change`), and an opt-in multi-model Verification Panel (`rigor: high` Verify fanned out across distinct vendor families with fail-closed consensus via `factonio_evaluate_panel`).
+- **Observability, audit & liveness adaptations:** `show-me-your-work` (the append-only `trail.db` Decision Trail), `ketchup` (decision-ready human handoffs), `/correct` (recurring-mistake mining, enforcement ladder and prove-it-fails rule), `worktree-audit.sh` (safety-bucketed worktree audit), and side-effect liveness (Watchdog progress beyond heartbeats).
+- **Stacked PR & Verification Panel adaptations:** stacked PR landing (`--onto` restacks via `factonio_restack_change`) and an opt-in multi-model Verification Panel (`rigor: high` Verify across distinct vendor families with fail-closed consensus via `factonio_evaluate_panel`).
 
 pstack's copyright and permission notice is reproduced in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
