@@ -15,7 +15,7 @@ Define, optional UI Design, parallel git-Worktree Build, and mutually isolated C
 
 **[Quick Start](#quick-start)** · **[How It Works](#how-it-works)** · **[Desktop UI](#desktop-ui)** · **[Stack Support](#stack-support-matrix)** · **[Guides](#guides)** · **[Develop & Contribute](#developing-and-contributing)**
 
-![Animated walkthrough of Factonio taking an issue from Define and Design through parallel Build, an isolated Behavior Check catch, a bounded Retry, a Verify pass, and PR merge in Hermes Desktop](docs/images/demo-workflow.gif)
+![Animated walkthrough of Factonio taking an issue from Define and Design through parallel Build, an isolated Behavior Check catch, a bounded Retry, a Verify pass and PR merge](docs/images/demo-workflow.gif)
 
 *End-to-end Factonio Workstream in Hermes Desktop: Define → Design → Build → isolated Code Check + Behavior Check Verify → bounded Retry → exact-HEAD Merge Gate.*
 
@@ -43,15 +43,15 @@ Details: [docs/pipeline.md](docs/pipeline.md).
 
 A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at `/factonio` (Inbox, Workstreams, Overview, Decisions, Repositories), a docked **Factonio** sidebar tab and a Settings page ([details](docs/cli-and-tools.md#desktop-ui)):
 
-![Factonio Workstreams tab: each card lists the gates that need you with Inbox links, a quiet audit-findings link and the Archive menu](docs/images/dashboard.png)
+![Factonio Workstreams tab: cards list gates that need you with Inbox links, an audit-findings link and the Archive menu](docs/images/dashboard.png)
 
-![Factonio Inbox tab: "Needs you" items with one expanded, a "Being handled" item and the audit-findings link](docs/images/inbox.png)
+![Factonio Inbox tab: "Needs you" items, one expanded, a "Being handled" item and the audit-findings link](docs/images/inbox.png)
 
 ![Animated walkthrough of the Repositories & policy tab: policy sources, harness drawer and policy editor](docs/images/demo-repo-editor.gif)
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio sidebar tab: two Units opened in place on their four-stage Signal Spine, one ready to land by hold, beside folded Units](docs/images/sidebar.png) | ![Settings Plugins Factonio page: one card linking to Factory policy and Doctor, then Agent settings](docs/images/settings.png) |
+| ![Factonio sidebar tab: two Units open in place on four-stage Signal Spines, one ready to land, beside folded Units](docs/images/sidebar.png) | ![Settings Plugins Factonio page: one card linking to Factory policy and Doctor, then Agent settings](docs/images/settings.png) |
 
 ## Quick start
 
