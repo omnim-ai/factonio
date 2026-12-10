@@ -657,7 +657,7 @@ export const V2_CAPABILITIES = [
   'v2_insights', 'v2_meta_taxonomy', 'v2_policy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions', 'v2_workstreams',
 ];
 export const V2_ATTENTION = {
-  need_you_count: 2, running_count: 3,
+  need_you_count: 2, running_count: 3, audit_count: 0,
   preview: [{ kind: 'land_change', title: 'PR #352 is ready to land' }, { kind: 'approve_harness', title: 'Harness commands changed in omnim-ai/factonio' }],
 };
 export const V2_STATUS = {
@@ -698,7 +698,7 @@ export const V2_INBOX = {
     })],
   }, {
     id: 'review_rejection-51b7e09c3a2d8f14', kind: 'review_rejection', needs_you: false, title: 'Rail, Beacon popover and ::your-turn',
-    sentence: 'Verification did not pass this unit; countersign the round to accept it.', context: 'Build Retry 2 of 5 is running; countersign opens when it ends.',
+    sentence: 'Retry 2 of 5 is running.', context: 'Build Retry 2 of 5 is running; countersign opens when it ends.',
     workstream: V2_WS, unit_key: 'pr:356', repo: V2_REPO, card_id: 't_6e2a90b1', created_ms: V2_NOW - 2400000, deep_link: `/v2/workstreams/${V2_WS}`, actions: [v2Action({
       kind: 'countersign', label: 'Countersign', consequence_label: 'Accepts the rejected round of change 356 at 51b7e09 and sends it to the Merge Gate.',
       endpoint: '/countersign', enabled: false, disabled_reason: 'A Build retry is running; countersign opens when it ends.', accepts_idempotency_key: true,
@@ -710,7 +710,7 @@ export const V2_INBOX = {
 const V2_UNIT = { key: 'pr:352', title: 'v2 client foundation', state: 'gate_wait', spine: ['pass', 'pass', 'pass', 'running'] };
 const V2_SUMMARY = {
   workstream: V2_WS, title: 'UI-v2 Wave 2: thin desktop UI', repo: V2_REPO, mode: 'feature', status: 'needs_you', status_label: 'Needs you', tone: 'warn',
-  framing: { define: 'done', design: 'done' }, planned_units: 7, done_units: 1, running_count: 1, needs_you_count: 1,
+  framing: { define: 'done', design: 'done' }, planned_units: 7, done_units: 1, running_count: 1, needs_you_count: 1, audit_count: 0,
   latest_activity_ms: V2_NOW - 600000, created_ms: V2_NOW - 86400000, version: 'w1',
   units: [V2_UNIT, { key: 'pr:356', title: 'Rail, Beacon popover and ::your-turn', state: 'running', spine: ['running', 'pending', 'fail', 'pending'] }],
 };
@@ -874,7 +874,7 @@ export const railUnit = (key, title, state, spine) => ({ key, title, state, spin
 export const railWs = (workstream, title, status, units, o = {}) => ({
   workstream, title, repo: V2_REPO, mode: 'feature', status, status_label: RAIL_LABEL[status], tone: RAIL_TONE[status],
   framing: { define: 'done', design: 'done' }, planned_units: units.length, done_units: units.filter(u => u.state === 'merged').length,
-  running_count: units.filter(u => u.state === 'running').length, needs_you_count: 0, latest_activity_ms: V2_NOW - 60000,
+  running_count: units.filter(u => u.state === 'running').length, needs_you_count: 0, audit_count: 0, latest_activity_ms: V2_NOW - 60000,
   created_ms: V2_NOW - 86400000, version: `rw-${workstream}`, units, ...o,
 });
 /** `{scope, workstreams, counts}` with served per-status counts of the whole list. */
@@ -905,7 +905,7 @@ export const railItem = (id, kind, needs, title, o = {}) => ({
 });
 export const railInbox = (scope, items) => {
   const need = items.filter(i => i.needs_you);
-  return { scope, version: `ri-${items.length}`, items, summary: { need_you_count: need.length, running_count: 0, preview: need.slice(0, 5).map(i => ({ kind: i.kind, title: i.title })) } };
+  return { scope, version: `ri-${items.length}`, items, summary: { need_you_count: need.length, running_count: 0, audit_count: 0, preview: need.slice(0, 5).map(i => ({ kind: i.kind, title: i.title })) } };
 };
 const RW_UI = 'omnim-ai-factonio-ui-v2-w2';
 const RW_CHK = 'omnim-ai-factonio-checkout-retry';
@@ -1404,7 +1404,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       const items = current.items || [];
       if (route === '/status') return {{ ok: true, repos_count: 1, counts: {{}}, models: {{}}, cross_model_warning: null, api_version: 1,
         capabilities: ['v2_events', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_workstreams'],
-        attention: {{ need_you_count: 0, running_count: runningOf(current), preview: [] }} }};
+        attention: {{ need_you_count: 0, running_count: runningOf(current), audit_count: 0, preview: [] }} }};
       if (route === '/v2/meta/taxonomy') return RAIL_TAXONOMY;
       if (route === '/v2/inbox') return railInbox(query.includes('scope=session') ? 'session' : 'global', items);
       if (route === '/v2/workstreams') {{

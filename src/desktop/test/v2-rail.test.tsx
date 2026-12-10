@@ -425,7 +425,7 @@ describe('Beacon global Inbox popover', () => {
     serve({ status: status(ATT(1), ['v2_refresh']) })
     const old = beaconBtn(mountArea('status-pill').render())
     expect([old.props['data-state'], old.props['title']]).toEqual(['unsupported', 'The Beacon needs a newer Factonio backend.'])
-    expect(beaconTitle({ need_you_count: 1, running_count: 0, preview: null as never })).toBe('1 needs you · nothing running')
+    expect(beaconTitle({ need_you_count: 1, running_count: 0, audit_count: 0, preview: null as never })).toBe('1 needs you · nothing running')
     // The popover of an older backend names what is missing instead of probing.
     const { tree } = openBeacon({ status: status(ATT(1), ['v2_inbox']) })
     expect(normText(get(tree, byAttr('role', 'dialog')))).toContain('The global Inbox needs a newer Factonio backend.')

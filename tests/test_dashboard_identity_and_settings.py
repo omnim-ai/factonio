@@ -635,7 +635,12 @@ class TestCountersignRoute(unittest.TestCase):
                 self.assertEqual(forge.calls, 0)
                 conflict = post("/countersign", json={**good, "verify_card_ids": [code]})
                 self.assertEqual(conflict.status_code, 409, conflict.text)
-                self.assertEqual(conflict.json()["detail"]["expected"], {"verify_card_ids": [behavior], "panel_id": None})
+                detail = conflict.json()["detail"]
+                self.assertEqual({k: detail[k] for k in ("ok", "code", "expected")},
+                                 {"ok": False, "code": "conflict",
+                                  "expected": {"verify_card_ids": [behavior], "panel_id": None}})
+                self.assertTrue(detail["error"].strip())
+                self.assertEqual(detail["message"], detail["error"])
                 with mock.patch.object(cs, "repo_forge", _FakeForge(error=True)):
                     self.assertEqual(post("/countersign", json=good).status_code, 502)
                 with mock.patch.object(cs, "log_decision_once", side_effect=sqlite3.OperationalError("ro")):
@@ -788,7 +793,7 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         body = res.json()
         self.assertEqual(set(body), {"ok", "repos_count", "counts", "models", "cross_model_warning", "api_version",
                                      "capabilities", "attention"})
-        self.assertEqual(body["attention"], {"need_you_count": 0, "running_count": 0, "preview": []})
+        self.assertEqual(body["attention"], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": []})
         self.assertEqual((body["ok"], body["repos_count"], body["cross_model_warning"], body["api_version"]),
                          (True, 0, None, 1))
         self.assertEqual((body["counts"]["total"], body["models"]["build"]["phase"]), (0, "build"))
