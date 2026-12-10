@@ -308,12 +308,54 @@ class TestLedgerApi(unittest.TestCase):
             flagged = {i["id"]: i["flag_kinds"] for i in _get(client).json()["items"] if i["flagged"]}
             self.assertEqual(flagged, {"d_6": ["missing_evidence"], "d_4": ["weak_evidence"]})
 
+    def test_unit_filter_keeps_the_units_card_and_evidence_rows_and_pages_only_them(self):
+        from tests.test_merged_pr_unit_settlement import _insert_cards
+
+        unit = "pr:omnim-ai/factonio#152"
+        with isolated_hermes_home() as home:
+            pr = {"repo": "omnim-ai/factonio", "pr_number": 152}
+            _insert_cards(home / "kanban.db", "ws-u", [
+                {"id": "t_i", "title": "[build] U1", "status": "done", "skill": "factonio:build", "offset": 0,
+                 "meta": pr},
+                {"id": "t_c", "title": "[verify:code] #152", "status": "done", "skill": "factonio:verify-code",
+                 "offset": 10, "meta": {"verdict": "pass"}},
+                {"id": "t_x", "title": "[build] U2", "status": "done", "skill": "factonio:build", "offset": 20,
+                 "meta": {"repo": "omnim-ai/factonio", "pr_number": 153}},
+            ], links=[("t_i", "t_c")])
+            _insert([_row("d_1", _ts(1), card="t_i", workstream="ws-u"), _row("d_2", _ts(2), workstream="ws-u"),
+                     _row("d_3", _ts(3), card="t_c", workstream="ws-u"), _row("d_4", _ts(4), card="t_x", workstream="ws-u"),
+                     _row("d_5", _ts(5), workstream="ws-u", evidence={"unit": unit}),
+                     _row("d_6", _ts(6), card="t_i", workstream="ws-other"),
+                     _row("d_7", _ts(7), card="t_x", workstream="ws-u"), _row("d_8", _ts(8), workstream="ws-u")])
+            client = _client()
+            query = f"workstream=ws-u&unit={unit.replace('#', '%23')}"
+            body = _get(client, f"?{query}").json()
+            self.assertEqual(([i["id"] for i in body["items"]], body["total_count"]), (["d_5", "d_3", "d_1"], 3))
+            first = _get(client, f"?{query}&limit=2").json()
+            self.assertEqual(([i["id"] for i in first["items"]], first["has_more"]), (["d_5", "d_3"], True))
+            last = _get(client, f"?{query}&limit=2&before={first['next_cursor']}").json()
+            self.assertEqual(([i["id"] for i in last["items"]], last["has_more"], last["next_cursor"]),
+                             (["d_1"], False, None))
+            exact = _get(client, f"?{query}&limit=3").json()  # no non-matching row past the page makes has_more true
+            self.assertEqual((len(exact["items"]), exact["has_more"], exact["next_cursor"]), (3, False, None))
+            self.assertEqual(_all_ids(client, query, limit=1), ["d_5", "d_3", "d_1"])
+            self.assertEqual(_all_ids(client, "workstream=ws-u&unit=pr%3Aomnim-ai%2Ffactonio%23153", limit=1),
+                             ["d_7", "d_4"])
+            for other in ("workstream=ws-u&unit=pr%3Anope%231", f"workstream=ws-none&unit={unit.replace('#', '%23')}"):
+                with self.subTest(query=other):
+                    res = _get(client, f"?{other}")
+                    self.assertEqual((res.status_code, res.json()["items"], res.json()["total_count"]), (200, [], 0))
+            (home / "plugin-data" / "factonio" / "repos.json").write_text("{", encoding="utf-8")
+            _assert_v2_error(self, _get(client, f"?{query}"), 503, "store_unavailable")
+
     def test_invalid_queries_are_v2_422s(self):
         with isolated_hermes_home():
             client = _client()
             for query in ("?limit=0", "?limit=201", "?limit=true", "?before=abc", "?preset=x", "?since=2026-12-02&"
                           "until=2026-12-01", "?q=", "?bogus=1", "?limit=1&limit=2", "?workstream=..",
-                          "?repo_scope=everything"):
+                          "?repo_scope=everything", "?unit=pr%3Aa%231", "?workstream=ws-a&unit=",
+                          "?workstream=ws-a&unit=%20%20", f"?workstream=ws-a&unit={'u' * 201}",
+                          "?workstream=ws-a&unit=a%00b", "?workstream=ws-a&unit=x&unit=y"):
                 with self.subTest(query=query):
                     _assert_v2_error(self, _get(client, query), 422, "invalid_request")
 

@@ -417,11 +417,16 @@ def _panel_rank(panel: Mapping[str, Any]) -> int:
     return PANEL_SEVERITY.get(str(panel.get("consensus")), PANEL_SEVERITY["inconclusive"])
 
 
+def served_panel_id(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]]) -> Optional[str]:
+    """The id of the panel `panel_view` serves (the most severe active one), else ``None``."""
+    known = [p for p in unit["panel_ids"] if p in panels and _card_id(p)]
+    return max(known, key=lambda p: _panel_rank(panels[p]), default=None)
+
+
 def panel_view(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]], roots: Sequence[str] = ()
                ) -> Optional[dict[str, Any]]:
     """The unit's most severe active panel (reject > inconclusive > pending > pass; the first listed on a tie)."""
-    known = [p for p in unit["panel_ids"] if p in panels and _card_id(p)]
-    pid = max(known, key=lambda p: _panel_rank(panels[p]), default=None)
+    pid = served_panel_id(unit, panels)
     if pid is None:
         return None
     panel = panels[pid]
@@ -564,13 +569,34 @@ def _revoke(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, A
     return [actions.revoke_countersign_action(repo=slug, change_id=change[1], countersign_id=cid)]
 
 
+def _refresh_gate(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, Any]]:
+    """Refresh of the unit's open numbered remote Change (`WorkstreamFacts.gate_targets`: registered on GitHub /
+    GitLab, not local-only, not merged), pinned to the unit's head when it has one."""
+    repo = str(unit.get("repo") or "").strip().lower()
+    for target in facts.gate_targets if unit["kind"] == "pr" else ():
+        if target["change_id"] == unit["number"] and not target.get("merged") and repo in (
+                str(target["repo"]).strip().lower(), str(target["repo_slug"]).strip().lower()):
+            return [actions.refresh_gate_action(slug=str(target["repo_slug"]), change_id=unit["number"],
+                                                expected_head_sha=unit_head(unit["cards"]), workstream=facts.workstream)]
+    return []
+
+
+def _recheck_panel(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
+    """Re-check of the panel `panel_view` serves (none when its id is not one `POST /panels/evaluate` accepts)."""
+    pid = served_panel_id(unit, panels)
+    if pid is None or not actions.PANEL_ID_RE.fullmatch(pid):
+        return []
+    return [actions.recheck_panel_action(panel_id=pid, workstream=facts.workstream)]
+
+
 def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: WorkstreamFacts,
                  panels: Any) -> list[dict[str, Any]]:
-    """The unit's `ActionV2` list: land, publish, countersign (disabled while a Build retry runs) and revoke."""
+    """The unit's `ActionV2` list: land, publish, countersign (disabled while a Build retry runs), revoke, refresh
+    gate and re-check panel; none once merged."""
     if unit["merged"]:
         return []
     return [*_land(unit, gate, facts), *_publish(unit, facts.cards, facts, panels), *_countersign(unit, facts, panels),
-            *_revoke(unit, facts)]
+            *_revoke(unit, facts), *_refresh_gate(unit, facts), *_recheck_panel(unit, facts, panels)]
 
 
 def design_actions(facts: WorkstreamFacts, trail_rows: Any) -> list[dict[str, Any]]:
@@ -823,6 +849,13 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "framing_cards": framing_cards(facts, unit_rows), "actions": design_actions(facts, rows),
     }
     return detail, attention_facts(facts, unit_rows, rows)
+
+
+def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
+    """The card ids of the served unit ``unit_key`` of one `project_workstream` payload (every round's cards), else
+    empty."""
+    return frozenset(c["id"] for u in detail["units"] if u["key"] == unit_key for r in u["rounds"] for c in r["cards"]
+                     if _card_id(c["id"]))
 
 
 def framing_cards(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

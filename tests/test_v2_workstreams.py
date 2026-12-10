@@ -71,6 +71,15 @@ def _verified_pr_unit(**verify: Any) -> list[dict[str, Any]]:
             _card("t_vb", "verify-behavior", "done", T0 + 11, pr=_pr(), parents=["t_b1"], verdict="pass")]
 
 
+PANEL = "vp_0123abcdef"
+
+
+def _target(**over: Any) -> dict[str, Any]:
+    """One `WorkstreamFacts.gate_targets` row (`metrics.open_gate_targets`)."""
+    return {"forge": "github", "repo": "acme/api", "repo_slug": "acme-api", "change_id": 7, "head_sha": SHA,
+            "merged": False, **over}
+
+
 def _facts(cards: list[dict[str, Any]], **kw: Any) -> ws.WorkstreamFacts:
     meta = {"merged_prs": [], "change_gates": [], "governing_trail": [], "max_retries": 3, "repo": "acme/api",
             **kw.pop("meta", {})}
@@ -252,19 +261,63 @@ class TestStatusAndActions(unittest.TestCase):
             "planned_units": 2, "merged_prs": [{"repo": "acme/api", "number": 7}]}))
         self.assertEqual((planned["status"], planned["planned_units"], planned["done_units"]), ("waiting", 2, 1))
 
+    def test_refresh_gate_and_recheck_panel_follow_the_open_change_and_the_served_panel(self):
+        cards = _verified_pr_unit(panel_id=PANEL)
+        detail = ws.project_workstream(_facts(cards, meta={"change_gates": [_gate()]}, gate_targets=[_target()]))
+        unit = detail["units"][0]
+        refresh, recheck = _kinds(unit)["refresh_gate"], _kinds(unit)["recheck_panel"]
+        self.assertEqual((refresh["endpoint"], refresh["pins"], refresh["confirmation"], refresh["enabled"]),
+                         ("/changes/acme-api/7/refresh-gate", {"expected_head_sha": SHA, "workstream": "ws-a"}, "none",
+                          True))
+        self.assertEqual((unit["panel"]["id"], recheck["endpoint"], recheck["pins"], recheck["confirmation"]),
+                         (PANEL, "/panels/evaluate", {"panel_id": PANEL, "workstream": "ws-a"}, "none"))
+        self.assertFalse(refresh["accepts_idempotency_key"] or recheck["accepts_idempotency_key"])
+        self.assertEqual((detail["status"], detail["needs_you_count"]), ("needs_you", 1))  # neither is a human gate
+        quiet = ws.project_workstream(_facts([_card("t_b1", "build", "running", T0, pr=_pr())],
+                                             gate_targets=[_target()]))
+        self.assertEqual((quiet["status"], quiet["needs_you_count"], _kinds(quiet["units"][0])["refresh_gate"]["enabled"]),
+                         ("in_progress", 0, True))
+        slug_pr = {**_pr(), "repo": "Acme-API"}  # a card may name its repository by registry slug
+        by_slug = ws.project_workstream(_facts([_card("t_b1", "build", "done", T0, pr=slug_pr)],
+                                               gate_targets=[_target()]))
+        self.assertEqual(_kinds(by_slug["units"][0])["refresh_gate"]["endpoint"], "/changes/acme-api/7/refresh-gate")
+        headless = ws.project_workstream(_facts([_card("t_b1", "build", "done", T0, pr=_pr(head=None))],
+                                                gate_targets=[_target()]))
+        self.assertEqual(_kinds(headless["units"][0])["refresh_gate"]["pins"], {"workstream": "ws-a"})
+        for name, kw in {"no remote target": {}, "merged target": {"gate_targets": [_target(merged=True)]},
+                         "other change": {"gate_targets": [_target(change_id=8)]},
+                         "other repo": {"gate_targets": [_target(repo="zeta/web", repo_slug="zeta-web")]}}.items():
+            with self.subTest(name):
+                self.assertNotIn("refresh_gate", _kinds(ws.project_workstream(_facts(cards, **kw))["units"][0]))
+        local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        branch = ws.project_workstream(_facts([_card("t_b1", "build", "done", T0, local_target=local)],
+                                              gate_targets=[_target()]))
+        self.assertNotIn("refresh_gate", _kinds(branch["units"][0]))
+        for name, unit in {"no panel": ws.project_workstream(_facts(_verified_pr_unit()))["units"][0],
+                           "unservable id": ws.project_workstream(_facts(_verified_pr_unit(panel_id="vp_1")))[
+                               "units"][0]}.items():
+            with self.subTest(name):
+                self.assertNotIn("recheck_panel", _kinds(unit))
+        merged = ws.project_workstream(_facts(cards, meta={"merged_prs": [{"repo": "acme/api", "number": 7}]},
+                                              gate_targets=[_target()]))
+        self.assertEqual((merged["units"][0]["state"], merged["units"][0]["actions"]), ("merged", []))
+
     def test_actions_validate_and_post_to_routes_accepting_their_pins(self):
         from dashboard import plugin_api as api
 
         allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
-                   "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS}
+                   "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS,
+                   "/changes/acme-api/7/refresh-gate": api._REFRESH_GATE_FIELDS,
+                   "/panels/evaluate": api._PANEL_EVALUATE_FIELDS}
         rejected = _verified_pr_unit()
         rejected[1].update(verdict="reject")
-        built = [ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]})),
+        built = [ws.project_workstream(_facts(_verified_pr_unit(panel_id=PANEL), meta={"change_gates": [_gate()]},
+                                              gate_targets=[_target()])),
                  ws.project_workstream(_facts(rejected)),
                  ws.project_workstream(_facts([_card("t_ds", "design", "done", T0)]))]
         found = [a for d in built for a in [*d["actions"], *(a for u in d["units"] for a in u["actions"])]]
-        self.assertEqual({a["kind"] for a in found},
-                         {"land_change", "countersign", "approve_design", "request_design_revision"})
+        self.assertEqual({a["kind"] for a in found}, {"land_change", "countersign", "approve_design",
+                                                      "request_design_revision", "refresh_gate", "recheck_panel"})
         for act in found:
             with self.subTest(kind=act["kind"]):
                 _schemas().ActionV2.model_validate(act)
@@ -939,6 +992,32 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                                      dict.fromkeys(names, member))
                     unmarked = [{**w, "in_session": None} for w in marked["workstreams"]]
                     self.assertEqual(unmarked, body["workstreams"])
+
+    def test_served_refresh_gate_and_recheck_panel_pins_post_to_their_real_routes(self):
+        from tests._mechanical_verify import _register
+
+        panel_tag = f"- Verification panel: `{PANEL}` (rigor=`high`, vendor=`anthropic`)\n\n## Brief\n"
+        with _home() as home:
+            _register(home)
+            _fixtures()[1]._insert_cards(home / "kanban.db", "ws-gate", [
+                {"id": "t_i", "title": "[build] U1", "status": "done", "skill": "factonio:build", "offset": 0,
+                 "meta": {"repo": "acme/sample", "pr_number": 7, "head_sha": SHA}},
+                {"id": "t_c", "title": "[verify:code] #7", "status": "done", "skill": "factonio:verify-code",
+                 "offset": 10, "meta": {"verdict": "pass"}, "body": panel_tag},
+            ], links=[("t_i", "t_c")])
+            api, client = _client()
+            unit = self._get(client, "/v2/workstreams/ws-gate").json()["units"][0]
+            refresh, recheck = _kinds(unit)["refresh_gate"], _kinds(unit)["recheck_panel"]
+            self.assertEqual((refresh["endpoint"], refresh["pins"]),
+                             ("/changes/acme-sample/7/refresh-gate", {"expected_head_sha": SHA, "workstream": "ws-gate"}))
+            self.assertEqual((unit["panel"]["id"], recheck["pins"]), (PANEL, {"panel_id": PANEL, "workstream": "ws-gate"}))
+            snap = {"ok": True, "head_sha": SHA, "checked_at": "2027-01-01T00:00:00+00:00"}
+            with mock.patch.object(api._repos, "refresh_change_gate", return_value=(True, snap, None)) as kick:
+                res = client.post(f"{API}{refresh['endpoint']}", json={**refresh["pins"], "confirmed": True})
+            self.assertEqual((res.status_code, res.json()["head_sha_matches"]), (200, True), res.text)
+            kick.assert_called_once_with("acme-sample", 7, source="manual_refresh")
+            res = client.post(f"{API}{recheck['endpoint']}", json={**recheck["pins"], "confirmed": True})
+            self.assertEqual((res.status_code, res.json()["panel_id"]), (200, PANEL), res.text)
 
     def test_merged_pr_fixture_is_done_with_a_passing_merge_gate_stage(self):
         from factonio import trail
