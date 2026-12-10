@@ -1,0 +1,628 @@
+// Repositories & policy on /v2 (Unit 5): repo cards with served policy sources, the read-only harness drawer
+// (zero requests on open, served approve / revoke actions, a separate Run audit), the repo policy editor
+// (minimal PATCH, dirty fields kept across a background refresh, the discard guard), Factory policy & Doctor,
+// the capability gate and the one-card Settings page. No JSX: this module loads before the harness mocks it.
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { UseQueryOptions } from '@hermes/plugin-sdk'
+import type { HostNode, Mounted, QueryResult, RestHandler } from './harness'
+import { byAttr, deferred, env, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, must, normText, tick } from './harness'
+import type { ActionV2, PolicyFieldV2, PolicyResponse, RepoV2, ReposResponse } from '../types/api.generated'
+
+// --- fixtures ------------------------------------------------------------------------------------------
+
+const DIGEST = 'feedbeef0123456789abcdef'
+const pf = (effective: string | number | null, source: PolicyFieldV2['source'] = 'default', value: string | number | null = null, inherited: string | number | null = effective): PolicyFieldV2 =>
+  ({ value, inherited, effective, source })
+const DEFAULTS = {
+  merge_policy: pf('ask', 'global', 'ask'), merge_method: pf('squash'), publish_policy: pf('ask'), max_retries: pf(3),
+  gate_verify_on_ci: pf('auto'), overlap_rebase_policy: pf('strict'), default_rigor: pf('standard'), design_provider: pf('hermes'), design_approval: pf('ask'),
+}
+const repoDefaults = { ...DEFAULTS, merge_policy: pf('ask', 'global', null, 'ask') }
+const act = (o: Partial<ActionV2>): ActionV2 => ({
+  kind: 'x', label: 'X', consequence_label: 'Does X.', enabled: true, disabled_reason: null, endpoint: '/x', method: 'POST', pins: {}, inputs: [],
+  confirmation: 'confirm', accepts_idempotency_key: false, ...o,
+})
+const APPROVE = act({ kind: 'approve_harness', label: 'Approve harness', consequence_label: 'Approves the reviewed digest.', endpoint: '/repos/acme-api/harness/approve', pins: { expected_digest: DIGEST }, confirmation: 'hold_or_sha' })
+const REVOKE = act({ kind: 'revoke_harness', label: 'Revoke harness approval', consequence_label: 'Revokes the approval.', endpoint: '/repos/acme-api/harness/approve', pins: { revoke: true } })
+const WORKER_REASON = 'Harness approval is owner-only.'
+
+const API: RepoV2 = {
+  slug: 'acme-api', repo: 'acme/api', forge: 'github', host: null, url: null, default_branch: 'main', has_required_checks: true,
+  ...repoDefaults, merge_method: pf('rebase', 'repo', 'rebase', 'squash'), publish_policy: pf('ask', 'invalid', 'sometimes', 'ask'), max_retries: pf(5, 'repo', 5, 3),
+  models: {},
+  harness: {
+    present: true, approved: false, reason: 'the harness commands changed since the approval', live_digest: DIGEST, approved_digest: '0123abcd9999',
+    approved_at: '2026-12-01T10:00:00Z', approved_by: 'tozes', commands: ['bun test', 'bunx oxlint .'], added_commands: ['bunx oxlint .'],
+    removed_commands: ['eslint .'], actions: [APPROVE, REVOKE],
+  },
+}
+const WEB: RepoV2 = {
+  ...API, slug: 'grp-web', repo: 'grp/web', forge: 'gitlab', host: 'gitlab.internal:8443', default_branch: 'develop', ...repoDefaults,
+  harness: { ...API.harness, approved: true, reason: null, approved_digest: DIGEST, added_commands: [], removed_commands: [], actions: [{ ...REVOKE, endpoint: '/repos/grp-web/harness/approve', enabled: false, disabled_reason: WORKER_REASON }] },
+}
+const REPOS: ReposResponse = { repos: [API, WEB], defaults: DEFAULTS }
+
+const POLICY: PolicyResponse = {
+  defaults: { ...DEFAULTS, merge_method: pf(null, 'invalid', 'zip', 'squash') }, precedence: ['repo', 'global', 'default'],
+  phase_models: { build: { value: 'anthropic/claude-x', inherited: null, effective: 'anthropic/claude-x', source: 'global', vendor: 'anthropic', model_short: 'claude-x' } },
+  verify_panel: { source: 'global', valid: false, warning: 'The panel collapses to one vendor.', advisories: ['Ignored 1 malformed entry.'], members: [{ label: 'openai/gpt-5', vendor: 'openai', model_short: 'gpt-5' }] },
+  watchdog: { interval_minutes: 5, stale_heartbeat_minutes: 30, initial_progress_minutes: 1 },
+  doctor: { ok: false, failing: ['gh auth'], warnings_count: 2, checks: [{ name: 'kanban', ok: true }, { name: 'gh auth', ok: false }, { name: 'trail', ok: true }] },
+}
+
+const CAPS = ['v2_repos', 'v2_policy']
+const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
+const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
+
+/** Answers `['factonio','v2',<entity>]` queries; the live feed stays off (no `v2_events`). */
+function answer(over: Readonly<Record<string, QueryResult>> = {}, caps: readonly string[] = CAPS): void {
+  const table: Record<string, QueryResult> = { status: ok({ capabilities: caps, attention: null }), repos: ok(REPOS), policy: ok(POLICY), ...over }
+  env.queryData = { v2: (o: UseQueryOptions<unknown>) => table[String(o.queryKey[2])] ?? LOADING }
+}
+
+function withHash<T>(hash: string, fn: () => T): T {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
+  try { return fn() } finally {
+    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
+    else Object.defineProperty(globalThis, 'location', prev)
+  }
+}
+
+/** The /factonio page at `#/factonio?tab=repos<query>`; `render()` re-renders under the same route. */
+function mountRepos(query = '', rest?: RestHandler): Mounted & { tree: () => unknown } {
+  const m = mountArea('page', rest === undefined ? {} : { rest })
+  const render = () => withHash(`#/factonio?tab=repos${query}`, () => { m.render(); return m.render() })
+  return { ...m, render, tree: render }
+}
+
+beforeEach(() => {
+  env.navigations.length = 0
+  env.notifications.length = 0
+})
+afterEach(() => { env.queryData = {} })
+
+const card = (tree: unknown, slug: string): HostNode => get(tree, n => n.type === 'article' && n.props['data-slug'] === slug, `card ${slug}`)
+const btn = (tree: unknown, action: string): HostNode => get(tree, byAttr('data-action', action), action)
+const click = (tree: unknown, node: HostNode) => fire(must(find(tree, n => n === node)))
+const polText = (tree: unknown, slug: string) => Object.fromEntries(findAll(card(tree, slug), hasCls('fc2-pol-item')).map(h => [h.node.props['data-field'], normText(get(h.node, n => n.type === 'dd'))]))
+const drawerOf = (tree: unknown): HostNode | null => find(tree, byAttr('data-drawer', 'harness'))?.node ?? null
+const editor = (tree: unknown): HostNode => get(tree, n => n.type === 'form' && n.props['data-editor'] !== undefined, 'editor')
+const control = (tree: unknown, name: string): HostNode => get(editor(tree), n => (n.type === 'select' || n.type === 'input') && n.props['name'] === name, name)
+const restLog = (m: Mounted) => m.rests.map(r => ({ path: r.path, method: r.opts?.method ?? 'GET', body: r.opts?.body ?? null }))
+
+function choose(tree: unknown, name: string, value: string): void {
+  (control(tree, name).props['onChange'] as (e: { target: { value: string } }) => void)({ target: { value } })
+}
+
+async function submit(m: { render: () => unknown }): Promise<unknown> {
+  const form = editor(m.render())
+  ;(form.props['onSubmit'] as (e: unknown) => void)(makeEvent())
+  await tick()
+  await tick()
+  return m.render()
+}
+
+// --- repositories ----------------------------------------------------------------------------------------
+
+describe('Repositories (GET /v2/repos)', () => {
+  test('one card per repository: name, forge and default branch, never a checkout path', () => {
+    answer()
+    const tree = mountRepos().tree()
+    expect(findAll(tree, n => n.type === 'article').map(h => h.node.props['data-slug'])).toEqual(['acme-api', 'grp-web'])
+    expect(normText(get(card(tree, 'acme-api'), n => n.type === 'h3'))).toBe('acme/api')
+    expect(normText(get(card(tree, 'acme-api'), byAttr('data-field', 'meta')))).toBe('GitHub · default branch main')
+    expect(normText(get(card(tree, 'grp-web'), byAttr('data-field', 'meta')))).toBe('GitLab · gitlab.internal:8443 · default branch develop')
+    expect(normText(tree)).not.toContain('/home/')
+    expect(normText(get(tree, hasCls('fc2-repos-defaults')))).toBe('Global defaults: merge policy ask · merge method squash · publish policy ask · max retries 3 · Factory policy')
+  })
+
+  test('every policy field shows the effective value and its served source; an invalid value fails closed', () => {
+    answer()
+    const pol = polText(mountRepos().tree(), 'acme-api')
+    expect(Object.keys(pol)).toEqual(['merge_policy', 'merge_method', 'publish_policy', 'max_retries', 'gate_verify_on_ci', 'overlap_rebase_policy', 'default_rigor', 'design_provider', 'design_approval'])
+    expect([pol['merge_policy'], pol['merge_method'], pol['publish_policy'], pol['max_retries'], pol['default_rigor']]).toEqual([
+      'ask inherited from global', 'rebase set here', 'Invalid value · using ask', '5 set here', 'standard inherited from default',
+    ])
+  })
+
+  test('the harness badge comes only from harness.approved / reason', () => {
+    answer()
+    const tree = mountRepos().tree()
+    const trust = (slug: string) => normText(get(card(tree, slug), hasCls('fc2-repo-trust')))
+    expect(trust('acme-api')).toBe('Harness not approved the harness commands changed since the approval')
+    expect(trust('grp-web')).toBe('Harness approved')
+  })
+
+  test('Add a repository shows the copyable registration command (there is no add route)', () => {
+    answer()
+    const m = mountRepos()
+    let tree = m.tree()
+    expect(find(tree, hasCls('fc2-cmd'))).toBeNull()
+    click(tree, btn(tree, 'add-repo'))
+    tree = m.render()
+    expect(normText(get(get(tree, hasCls('fc2-cmd')), n => n.type === 'code'))).toBe('hermes factonio add owner/repo')
+    expect(m.rests).toEqual([])
+  })
+
+  test('loading, error (served message), empty and older-backend states', () => {
+    answer({ repos: LOADING })
+    expect(get(mountRepos().tree(), byAttr('data-state', 'loading'))).toBeTruthy()
+    answer({ repos: { data: undefined, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'repos.json is unreadable.' } } } } as QueryResult })
+    expect(normText(get(mountRepos().tree(), byAttr('data-state', 'error')))).toBe('repos.json is unreadable.')
+    answer({ repos: ok({ repos: [], defaults: DEFAULTS }) })
+    expect(normText(get(mountRepos().tree(), byAttr('data-state', 'empty')))).toBe('No repositories are registered yet.')
+    answer({}, ['v2_policy'])
+    expect(normText(get(mountRepos().tree(), byAttr('data-state', 'unsupported')))).toContain('Repositories needs a newer Factonio backend.')
+  })
+})
+
+// --- harness drawer --------------------------------------------------------------------------------------
+
+describe('read-only harness drawer', () => {
+  test('opening it makes zero requests and writes the deep link; the route opens it directly', () => {
+    answer()
+    const m = mountRepos()
+    let tree = m.tree()
+    expect(drawerOf(tree)).toBeNull()
+    click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'harness-open')))
+    tree = m.render()
+    expect(drawerOf(tree)?.props['aria-label']).toBe('Harness status for acme/api')
+    expect(m.rests).toEqual([])
+    expect(env.navigations).toEqual(['/factonio?tab=repos&repo=acme-api&harness=1'])
+    click(tree, btn(tree, 'close-harness'))
+    expect([drawerOf(m.render()), env.navigations.at(-1)]).toEqual([null, '/factonio?tab=repos'])
+    const deep = mountRepos('&repo=grp-web&harness=1')
+    expect(drawerOf(deep.tree())?.props['aria-label']).toBe('Harness status for grp/web')
+    expect(deep.rests).toEqual([])
+  })
+
+  test('approval by/at, live vs approved digest, commands and the added / removed diff', () => {
+    answer()
+    const d = must(drawerOf(mountRepos('&repo=acme-api&harness=1').tree()))
+    const kv = findAll(get(d, hasCls('fc2-kv')), n => n.type === 'dd').map(h => normText(h.node))
+    expect(kv[0]).toMatch(/^Approved by tozes \d+d ago$/)
+    expect(kv.slice(1)).toEqual(['feedbeef0123…', '0123abcd9999'])
+    expect(normText(get(d, hasCls('fc2-note')))).toBe('the harness commands changed since the approval')
+    expect(findAll(get(d, hasCls('fc2-cmds')), n => n.type === 'code').map(h => normText(h.node))).toEqual(['bun test', 'bunx oxlint .'])
+    expect(findAll(get(d, hasCls('fc2-diff')), n => n.type === 'li').map(h => [h.node.props['data-op'], normText(h.node)])).toEqual([['added', '+ bunx oxlint .'], ['removed', '− eslint .']])
+    expect(normText(get(d, hasCls('fc2-audit')))).toContain('adds one Harness audit row to the Ledger')
+  })
+
+  test('served actions: approve pins expected_digest by typed SHA prefix; revoke confirms; a disabled action shows its reason', async () => {
+    answer()
+    const m = mountRepos('&repo=acme-api&harness=1', () => ({ ok: true }))
+    let tree = m.tree()
+    const sha = get(must(drawerOf(tree)), byAttr('data-action', 'sha'))
+    ;(sha.props['onChange'] as (e: unknown) => void)({ target: { value: DIGEST.slice(0, 7) } })
+    await tick()
+    tree = m.render()
+    click(tree, btn(tree, 'open-confirm'))
+    tree = m.render()
+    expect(normText(get(tree, hasCls('fc2-act-consequence')))).toBe('Revokes the approval.')
+    click(tree, btn(tree, 'confirm'))
+    await tick()
+    expect(restLog(m)).toEqual([
+      { path: '/repos/acme-api/harness/approve', method: 'POST', body: { expected_digest: DIGEST, confirmed: true } },
+      { path: '/repos/acme-api/harness/approve', method: 'POST', body: { revoke: true, confirmed: true } },
+    ])
+    const web = must(drawerOf(mountRepos('&repo=grp-web&harness=1').tree()))
+    expect(normText(get(web, hasCls('fc2-act-reason')))).toBe(WORKER_REASON)
+    expect(get(web, n => n.type === 'button' && normText(n) === 'Revoke harness approval').props['disabled']).toBe(true)
+  })
+
+  test('Run audit alone posts the audit route; its result or server error shows inline', async () => {
+    answer()
+    let fail = false
+    const m = mountRepos('&repo=acme-api&harness=1', () => (fail ? Promise.reject({ status: 409, body: { detail: 'Local checkout for acme-api is missing.' } }) : { ok: true, drifted: true }))
+    let tree = m.tree()
+    click(tree, btn(tree, 'run-audit'))
+    await tick()
+    tree = m.render()
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api/harness/audit', method: 'POST', body: {} }])
+    expect(normText(get(tree, byAttr('data-audit', 'done')))).toBe('Audit recorded in the Ledger: the harness has drifted.')
+    expect(m.client.invalidated).toEqual(['factonio/v2/trail'])
+    fail = true
+    click(tree, btn(tree, 'run-audit'))
+    await tick()
+    tree = m.render()
+    expect(normText(get(tree, byAttr('data-audit', 'error')))).toBe('Local checkout for acme-api is missing.')
+  })
+})
+
+// --- single-flight across remounts ------------------------------------------------------------------------
+
+const tabBtn = (tree: unknown, tab: string): HostNode => get(tree, n => n.props['role'] === 'tab' && n.props['data-tab'] === tab, `tab ${tab}`)
+
+/** Switches to another tab (unmounting Repositories), then back to Repositories. */
+function viaTab(m: { render: () => unknown }, tab: string): unknown {
+  let tree = m.render()
+  click(tree, tabBtn(tree, tab))
+  tree = m.render()
+  expect([tabBtn(tree, tab).props['aria-selected'], find(tree, n => n.type === 'article' && n.props['data-slug'] === 'acme-api')]).toEqual(['true', null])
+  click(tree, tabBtn(tree, 'repos'))
+  return m.render()
+}
+
+const openDrawer = (m: { render: () => unknown }): unknown => {
+  const tree = m.render()
+  click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'harness-open')))
+  return m.render()
+}
+
+const auditState = (tree: unknown) => {
+  const b = btn(tree, 'run-audit')
+  return { disabled: b.props['disabled'], busy: b.props['aria-busy'], text: normText(b) }
+}
+
+describe('pending repository mutations stay single-flight across drawer, editor and tab remounts', () => {
+  const BUSY = { disabled: true, busy: 'true', text: 'Auditing…' }
+  const IDLE = { disabled: false, busy: 'false', text: 'Run audit' }
+  const AUDIT = { path: '/repos/acme-api/harness/audit', method: 'POST', body: {} }
+
+  for (const [how, away] of [
+    ['closing and reopening the drawer', (m: { render: () => unknown }) => { const t = m.render(); click(t, btn(t, 'close-harness')); expect(drawerOf(m.render())).toBeNull() }],
+    ['switching Repos → Workstreams → Repos', (m: { render: () => unknown }) => { viaTab(m, 'workstreams') }],
+    ['switching Repos → Inbox → Repos', (m: { render: () => unknown }) => { viaTab(m, 'inbox') }],
+  ] as const) {
+    test(`a pending Run audit survives ${how}: still busy, a click posts nothing, settling re-enables it`, async () => {
+      answer()
+      const gate = deferred<unknown>()
+      const m = mountRepos('', () => gate.promise)
+      let tree = openDrawer(m)
+      click(tree, btn(tree, 'run-audit'))
+      expect(auditState(m.render())).toEqual(BUSY)
+      away(m)
+      tree = drawerOf(m.render()) === null ? openDrawer(m) : m.render()
+      expect(auditState(tree)).toEqual(BUSY)
+      click(tree, btn(tree, 'run-audit'))
+      expect(restLog(m)).toEqual([AUDIT])
+      gate.resolve({ ok: true, drifted: false })
+      await tick()
+      await tick()
+      tree = m.render()
+      expect(auditState(tree)).toEqual(IDLE)
+      click(tree, btn(tree, 'run-audit'))
+      expect(restLog(m)).toEqual([AUDIT, AUDIT])
+    })
+  }
+
+  test('a pending Approve survives closing and reopening the drawer: disabled, a retyped SHA posts nothing, a failure re-enables it', async () => {
+    answer()
+    const gate = deferred<unknown>()
+    const m = mountRepos('', () => gate.promise)
+    const typeSha = (tree: unknown) => { (get(must(drawerOf(tree)), byAttr('data-action', 'sha')).props['onChange'] as (e: unknown) => void)({ target: { value: DIGEST.slice(0, 7) } }) }
+    const hold = () => btn(must(drawerOf(m.render())), 'hold').props['disabled']
+    typeSha(openDrawer(m))
+    expect(hold()).toBe(true)
+    const tree = m.render()
+    click(tree, btn(tree, 'close-harness'))
+    typeSha(openDrawer(m))
+    expect(hold()).toBe(true)
+    const APPROVE_POST = { path: '/repos/acme-api/harness/approve', method: 'POST', body: { expected_digest: DIGEST, confirmed: true } }
+    expect(restLog(m)).toEqual([APPROVE_POST])
+    gate.reject({ status: 409, body: { detail: 'digest moved' } })
+    await tick()
+    await tick()
+    expect([hold(), restLog(m)]).toEqual([false, [APPROVE_POST]])
+  })
+
+  test('a failed audit releases the lock for a remounted drawer too', async () => {
+    answer()
+    const gate = deferred<unknown>()
+    const m = mountRepos('', () => gate.promise)
+    let tree = openDrawer(m)
+    click(tree, btn(tree, 'run-audit'))
+    viaTab(m, 'inbox')
+    if (drawerOf(m.render()) === null) openDrawer(m)
+    gate.reject({ status: 503, body: { detail: 'busy' } })
+    await tick()
+    await tick()
+    expect(auditState(m.render())).toEqual(IDLE)
+  })
+
+  test('the audit lock is per repository: another repository audits while acme-api is pending', () => {
+    answer()
+    const m = mountRepos('', () => deferred<unknown>().promise)
+    let tree = openDrawer(m)
+    click(tree, btn(tree, 'run-audit'))
+    tree = m.render()
+    click(tree, get(card(tree, 'grp-web'), byAttr('data-action', 'harness-open')))
+    tree = m.render()
+    expect(drawerOf(tree)?.props['aria-label']).toBe('Harness status for grp/web')
+    expect(auditState(tree)).toEqual(IDLE)
+    click(tree, btn(tree, 'run-audit'))
+    expect(restLog(m).map(r => r.path)).toEqual(['/repos/acme-api/harness/audit', '/repos/grp-web/harness/audit'])
+  })
+
+  test('a pending policy Save survives a tab switch: the reopened editor is locked and a second submit PATCHes nothing', async () => {
+    const gate = deferred<unknown>()
+    const m = openEditor(() => gate.promise)
+    choose(m.render(), 'merge_policy', 'auto')
+    let tree = await submit(m)
+    expect(get(editor(tree), n => n.type === 'fieldset').props['disabled']).toBe(true)
+    viaTab(m, 'workstreams')
+    tree = m.render()
+    click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'edit-policy')))
+    tree = m.render()
+    const locked = () => {
+      const t = m.render()
+      return { fieldset: get(editor(t), n => n.type === 'fieldset').props['disabled'], save: btn(t, 'save-policy').props['disabled'], busy: editor(t).props['aria-busy'] }
+    }
+    expect(locked()).toEqual({ fieldset: true, save: true, busy: 'true' })
+    choose(tree, 'design_provider', 'off')
+    await submit(m)
+    keydown(editor(m.render()), 'Escape')
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { merge_policy: 'auto', confirmed: true } }])
+    expect(find(m.render(), n => n.type === 'form')).not.toBeNull()
+    gate.resolve({ ok: true })
+    await tick()
+    await tick()
+    tree = m.render()
+    // The first editor's onClose may target the remounted card in this path-keyed harness; React drops it.
+    if (find(tree, n => n.type === 'form') === null) click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'edit-policy')))
+    choose(m.render(), 'design_provider', 'off')
+    expect(locked()).toEqual({ fieldset: false, save: false, busy: 'false' })
+    await submit(m)
+    expect(restLog(m).map(r => r.body)).toEqual([{ merge_policy: 'auto', confirmed: true }, { design_provider: 'off', confirmed: true }])
+  })
+})
+
+// --- repo policy editor ----------------------------------------------------------------------------------
+
+function openEditor(rest?: RestHandler) {
+  answer()
+  const m = mountRepos('', rest)
+  const tree = m.tree()
+  click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'edit-policy')))
+  return m
+}
+
+const optionsOf = (sel: HostNode) => findAll(sel, n => n.type === 'option').map(h => [h.node.props['value'], normText(h.node)])
+const CLEARABLE = ['merge_method', 'gate_verify_on_ci', 'overlap_rebase_policy', 'default_rigor', 'design_provider', 'design_approval'] as const
+const MANDATORY = ['merge_policy', 'publish_policy', 'max_retries'] as const
+const dirtyFields = (tree: unknown) => findAll(editor(tree), byAttr('data-dirty', 'true')).map(h => h.node.props['data-field'])
+
+describe('repo policy editor (PATCH /repos/{slug})', () => {
+  test('clearable fields offer Inherit (global: <inherited>); mandatory fields edit their explicit value; starts from the served override', () => {
+    const tree = openEditor().render()
+    expect(optionsOf(control(tree, 'merge_method'))).toEqual([['', 'Inherit (global: squash)'], ['squash', 'squash'], ['merge', 'merge'], ['rebase', 'rebase']])
+    for (const k of CLEARABLE) expect([k, optionsOf(control(tree, k))[0]]).toEqual([k, ['', `Inherit (global: ${String(DEFAULTS[k].inherited)})`]])
+    expect(optionsOf(control(tree, 'merge_policy'))).toEqual([['ask', 'ask'], ['auto', 'auto']])
+    expect(optionsOf(control(tree, 'publish_policy'))).toEqual([['ask', 'ask'], ['auto', 'auto'], ['sometimes', 'sometimes']])
+    const retries = control(tree, 'max_retries')
+    expect([retries.type, retries.props['type'], retries.props['min'], retries.props['step'], retries.props['value'], optionsOf(retries)]).toEqual(['input', 'number', 1, 1, '5', []])
+    expect(findAll(editor(tree), n => n.type === 'option' && normText(n).startsWith('Inherit')).length).toBe(CLEARABLE.length)
+    expect(findAll(editor(tree), n => n.type === 'select').map(h => [h.node.props['name'], h.node.props['value']])).toEqual([
+      ['merge_policy', 'ask'], ['merge_method', 'rebase'], ['publish_policy', 'sometimes'], ['gate_verify_on_ci', ''],
+      ['overlap_rebase_policy', ''], ['default_rigor', ''], ['design_provider', ''], ['design_approval', ''],
+    ])
+    expect(normText(get(get(editor(tree), byAttr('data-field', 'publish_policy')), hasCls('fc2-err')))).toBe('Invalid value · using ask')
+  })
+
+  test('all six clearable fields send null on Inherit; mandatory fields send explicit values, never null', async () => {
+    const stored = Object.fromEntries(CLEARABLE.map(k => [k, pf(DEFAULTS[k].effective, 'repo', 'x', DEFAULTS[k].inherited)]))
+    const m = openEditor(() => ({ ok: true }))
+    answer({ repos: ok({ ...REPOS, repos: [{ ...API, ...stored }, WEB] }) })
+    for (const k of CLEARABLE) choose(m.render(), k, '')
+    choose(m.render(), 'merge_policy', 'auto')
+    choose(m.render(), 'publish_policy', 'ask')
+    choose(m.render(), 'max_retries', '1')
+    await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: {
+      merge_policy: 'auto', merge_method: null, publish_policy: 'ask', max_retries: 1, gate_verify_on_ci: null,
+      overlap_rebase_policy: null, default_rigor: null, design_provider: null, design_approval: null, confirmed: true,
+    } }])
+  })
+
+  test('an emptied mandatory field blocks Save: no PATCH, the error names it, the editor and every edit stay', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    for (const k of MANDATORY) choose(m.render(), k, '')
+    choose(m.render(), 'default_rigor', 'high')
+    const tree = await submit(m)
+    expect([restLog(m), env.notifications]).toEqual([[], []])
+    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('Merge policy is required. Publish policy is required. Max retries must be a positive integer.')
+    expect(dirtyFields(tree)).toEqual(['merge_policy', 'publish_policy', 'max_retries', 'default_rigor'])
+  })
+
+  test('clearing max_retries alongside a valid edit blocks Save until a whole number is typed, then PATCHes both', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    choose(m.render(), 'merge_method', 'merge')
+    choose(m.render(), 'max_retries', '')
+    let tree = await submit(m)
+    expect([restLog(m), env.notifications, m.client.invalidated]).toEqual([[], [], []])
+    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('Max retries must be a positive integer.')
+    expect(['merge_method', 'max_retries'].map(k => control(tree, k).props['value'])).toEqual(['merge', ''])
+    expect(dirtyFields(tree)).toEqual(['merge_method', 'max_retries'])
+    choose(m.render(), 'max_retries', '7')
+    tree = await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { merge_method: 'merge', max_retries: 7, confirmed: true } }])
+    expect(find(tree, n => n.type === 'form')).toBeNull()
+  })
+
+  test('0, -1, 2.5 and abc for max_retries never PATCH; the edit stays as typed', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    for (const bad of ['0', '-1', '2.5', 'abc', ' 3']) {
+      choose(m.render(), 'max_retries', bad)
+      const tree = await submit(m)
+      expect([bad, normText(get(editor(tree), byAttr('role', 'alert'))), control(tree, 'max_retries').props['value']]).toEqual([bad, 'Max retries must be a positive integer.', bad])
+    }
+    expect(restLog(m)).toEqual([])
+  })
+
+  test('max_retries above Number.MAX_SAFE_INTEGER never PATCHes a rounded number; the edit stays as typed', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    const range = `Max retries must be ${Number.MAX_SAFE_INTEGER} or less.`
+    for (const bad of ['9007199254740992', '9007199254740993', '9999999999999999999999']) {
+      choose(m.render(), 'max_retries', bad)
+      const tree = await submit(m)
+      expect([bad, normText(get(editor(tree), byAttr('role', 'alert'))), control(tree, 'max_retries').props['value'], dirtyFields(tree)]).toEqual([bad, range, bad, ['max_retries']])
+    }
+    expect(restLog(m)).toEqual([])
+    choose(m.render(), 'max_retries', String(Number.MAX_SAFE_INTEGER))
+    await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { max_retries: Number.MAX_SAFE_INTEGER, confirmed: true } }])
+  })
+
+  test('editsBody only turns max_retries into a number JS represents exactly', async () => {
+    const { editErrors, editsBody } = await import('../views/repos/RepoPolicyEditor')
+    expect([editErrors({ max_retries: '9007199254740991' }), editsBody({ max_retries: '9007199254740991' })]).toEqual([[], { max_retries: 9007199254740991 }])
+    for (const bad of ['9007199254740992', '9007199254740993', '9999999999999999999999']) {
+      expect([editErrors({ max_retries: bad }), editsBody({ max_retries: bad })]).toEqual([[`Max retries must be ${Number.MAX_SAFE_INTEGER} or less.`], { max_retries: bad }])
+    }
+  })
+
+  test('max_retries takes any typed whole number, not just presets: 7 PATCHes { max_retries: 7 }', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    // A closed <select> of presets cannot reach 7 in a real browser; the control must be a typeable number input.
+    expect([control(m.render(), 'max_retries').type, control(m.render(), 'max_retries').props['type']]).toEqual(['input', 'number'])
+    choose(m.render(), 'max_retries', '7')
+    const tree = m.render()
+    expect([control(tree, 'max_retries').props['value'], dirtyFields(tree)]).toEqual(['7', ['max_retries']])
+    await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { max_retries: 7, confirmed: true } }])
+  })
+
+  test('only changed fields are PATCHed (Inherit is null, retries a number); dirty fields survive a background refresh', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    choose(m.render(), 'merge_policy', 'auto')
+    choose(m.render(), 'merge_method', '')
+    choose(m.render(), 'max_retries', '8')
+    choose(m.render(), 'default_rigor', 'high')
+    choose(m.render(), 'default_rigor', '')
+    let tree = m.render()
+    expect(dirtyFields(tree)).toEqual(['merge_policy', 'merge_method', 'max_retries'])
+    expect(normText(get(tree, byAttr('data-field', 'merge_policy')))).toContain('changed')
+    // A background refresh moves untouched fields and never the user's edits.
+    answer({ repos: ok({ ...REPOS, repos: [{ ...API, merge_policy: pf('ask', 'repo', 'ask'), design_approval: pf('auto', 'repo', 'auto') }, WEB] }) })
+    tree = m.render()
+    expect(['merge_policy', 'merge_method', 'design_approval'].map(k => control(tree, k).props['value'])).toEqual(['auto', '', 'auto'])
+    tree = await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { merge_policy: 'auto', merge_method: null, max_retries: 8, confirmed: true } }])
+    expect([m.client.invalidated, env.notifications]).toEqual([['factonio/v2/repos'], [{ kind: 'success', message: 'Saved policy for acme/api' }]])
+    expect(find(tree, n => n.type === 'form')).toBeNull()
+  })
+
+  test('server validation text shows inline on save and the edits stay', async () => {
+    const m = openEditor(() => Promise.reject({ status: 422, body: { detail: 'merge_policy must be one of: auto, ask.' } }))
+    choose(m.render(), 'merge_policy', 'auto')
+    const tree = await submit(m)
+    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('merge_policy must be one of: auto, ask.')
+    expect(control(tree, 'merge_policy').props['value']).toBe('auto')
+    expect(env.notifications).toEqual([])
+  })
+
+  test('Escape / Close with unsaved edits asks "Discard N unsaved changes?"; Keep editing keeps them, Discard closes', () => {
+    const m = openEditor()
+    choose(m.render(), 'merge_policy', 'auto')
+    choose(m.render(), 'design_provider', 'off')
+    keydown(editor(m.render()), 'Escape')
+    let tree = m.render()
+    const guard = get(tree, byAttr('role', 'alertdialog'))
+    expect(normText(guard)).toBe('Discard 2 unsaved changes? Keep editing Discard')
+    click(tree, btn(tree, 'keep-editing'))
+    tree = m.render()
+    expect([find(tree, byAttr('role', 'alertdialog')), dirtyFields(tree)]).toEqual([null, ['merge_policy', 'design_provider']])
+    click(tree, btn(tree, 'close-editor'))
+    tree = m.render()
+    click(tree, btn(tree, 'discard'))
+    tree = m.render()
+    expect(find(tree, n => n.type === 'form')).toBeNull()
+    expect(m.rests).toEqual([])
+    // Without edits, Escape closes at once.
+    click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'edit-policy')))
+    keydown(editor(m.render()), 'Escape')
+    expect(find(m.render(), n => n.type === 'form')).toBeNull()
+  })
+
+  test('two open editors share no ids; every label targets a control in its own form', () => {
+    const m = openEditor()
+    let tree = m.render()
+    click(tree, get(card(tree, 'grp-web'), byAttr('data-action', 'edit-policy')))
+    tree = m.render()
+    const forms = findAll(tree, n => n.type === 'form')
+    expect(forms.map(f => f.node.props['data-editor'])).toEqual(['acme-api', 'grp-web'])
+    const ids = findAll(tree, n => typeof n.props['id'] === 'string').map(h => String(h.node.props['id']))
+    expect(ids.filter((id, i) => ids.indexOf(id) !== i)).toEqual([])
+    for (const f of forms) {
+      const own = findAll(f.node, n => n.type === 'select' || n.type === 'input').map(h => h.node.props['id'])
+      const fors = findAll(f.node, n => n.type === 'label').map(h => h.node.props['htmlFor'])
+      expect([f.node.props['data-editor'], fors.length, fors]).toEqual([f.node.props['data-editor'], 9, own])
+    }
+  })
+})
+
+// --- Factory policy & Doctor -----------------------------------------------------------------------------
+
+describe('Factory policy & Doctor (GET /v2/policy)', () => {
+  test('section switch writes the route; ?section=policy renders the read-only policy', () => {
+    answer()
+    const m = mountRepos()
+    const tree = m.tree()
+    click(tree, get(tree, n => n.type === 'button' && n.props['data-value'] === 'policy'))
+    expect(env.navigations).toEqual(['/factonio?tab=repos&section=policy'])
+    expect(get(m.render(), hasCls('fc2-repos-tab')).props['data-section']).toBe('policy')
+    expect(findAll(mountRepos('&section=policy').tree(), n => n.type === 'select')).toEqual([])
+  })
+
+  test('defaults with sources, phase models, Verification Panel, watchdog and the precedence line', () => {
+    answer()
+    const tree = mountRepos('&section=policy').tree()
+    const sec = (id: string) => get(tree, byAttr('data-section', id))
+    const defaults = Object.fromEntries(findAll(sec('fc2-pg-h'), hasCls('fc2-pol-item')).map(h => [h.node.props['data-field'], normText(get(h.node, n => n.type === 'dd'))]))
+    expect([defaults['merge_policy'], defaults['merge_method'], defaults['max_retries']]).toEqual(['ask set globally', 'Invalid value · using —', '3 built-in default'])
+    expect(normText(get(sec('fc2-pm-h'), n => n.type === 'tbody'))).toBe('build anthropic/claude-x anthropic claude-x')
+    expect(normText(sec('fc2-pv-h'))).toBe('Verification Panel Needs attention The panel collapses to one vendor. Ignored 1 malformed entry. openai/gpt-5 openai · gpt-5')
+    expect(normText(sec('fc2-pw-h'))).toBe('Watchdog Check interval 5 minutes Stale heartbeat 30 minutes First progress within 1 minute')
+    expect(normText(get(tree, hasCls('fc2-policy-lead')))).toBe('Read-only here. Precedence: Repository → Factory policy → Built-in default. Edit in Agent settings')
+  })
+
+  test('Doctor: failing names first, the warnings count, healthy checks folded, Re-check refetches', () => {
+    answer()
+    const m = mountRepos('&section=policy')
+    let tree = m.tree()
+    const doc = (t: unknown) => get(t, byAttr('data-section', 'fc2-doctor-h'))
+    expect(normText(get(doc(tree), hasCls('fc2-doc-tally')))).toBe('1 failing 2 warnings')
+    expect(normText(get(doc(tree), byAttr('aria-label', 'Failing checks')))).toBe('gh auth')
+    expect(normText(doc(tree))).not.toContain('kanban')
+    click(tree, get(doc(tree), hasCls('fc2-disc-btn')))
+    tree = m.render()
+    expect(findAll(doc(tree), byAttr('data-ok', 'true')).map(h => normText(h.node))).toEqual(['kanban', 'trail'])
+    click(tree, btn(tree, 'recheck-doctor'))
+    expect(m.client.invalidated).toEqual(['factonio/v2/policy'])
+    expect(m.rests).toEqual([])
+  })
+
+  test('"Edit in Agent settings" opens the host Agent model editor, not the Plugins card that links back here', () => {
+    answer()
+    const tree = mountRepos('&section=policy').tree()
+    const link = btn(tree, 'open-agent-settings')
+    expect([link.type, link.props['href']]).toEqual(['a', '/settings?tab=config:model&aux=factonio_define'])
+    const r = click(tree, link)
+    expect([r.prevented, env.navigations]).toEqual([true, ['/settings?tab=config:model&aux=factonio_define']])
+    expect(env.navigations).not.toContain('/settings?tab=plugins&plugin=factonio')
+  })
+
+  test('an older backend without v2_policy shows the per-surface notice', () => {
+    answer({}, ['v2_repos'])
+    expect(normText(get(mountRepos('&section=policy').tree(), byAttr('data-state', 'unsupported')))).toContain('Factory policy & Doctor needs a newer Factonio backend.')
+  })
+})
+
+// --- Settings → Plugins → Factonio ---------------------------------------------------------------------
+
+describe('Settings → Plugins → Factonio', () => {
+  test('one "configured in one place" card linking to Factory policy; no requests', () => {
+    env.queryData = {}
+    const m = mountArea('settings')
+    const tree = m.render()
+    expect(findAll(tree, n => n.type === 'section').length).toBe(1)
+    expect(normText(get(tree, n => n.type === 'h3'))).toBe('Factonio is configured in one place')
+    const link = btn(tree, 'open-policy')
+    expect([link.type, link.props['href']]).toEqual(['a', '/factonio?tab=repos&section=policy'])
+    const r = click(tree, link)
+    expect([r.prevented, env.navigations]).toEqual([true, ['/factonio?tab=repos&section=policy']])
+    expect([m.rests, env.queries]).toEqual([[], []])
+  })
+})
+

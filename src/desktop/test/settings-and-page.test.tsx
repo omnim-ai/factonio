@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
-import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, mountPage, must, normText, patchHost, registerPlugin, text, tick } from './harness'
+import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, mountArea, mountPage, must, normText, patchHost, registerPlugin, text, tick } from './harness'
 import { formatDecisionCountMeta } from '../pure/decisions'
 import { STYLES } from '../styles/styles'
 import { hasCustomModelSource, panelMemberVendorPill, resolvePageTab, statusPillSummary } from '../pure/formatters'
@@ -15,9 +15,6 @@ type Opts = UseQueryOptions<unknown>
 
 // --- fixtures ----------------------------------------------------------------------------------
 
-const PHASES = ['define', 'design', 'build', 'verify', 'watchdog', 'summary']
-const DISPLAY: Record<string, string> = { build: 'build' }
-const auxRoute = (phase: string) => `/settings?tab=config:model&aux=factonio_${phase}`
 const SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
 const WARNING = 'Verification uses the same model as Implementation!'
 
@@ -32,7 +29,6 @@ const MODELS = {
   cross_model_warning: WARNING,
 }
 const PANEL_OK = { entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'google/gemini-3-pro', vendor: 'google', index: 1 }], vendors: ['openai', 'google'], distinct_vendor_count: 2, duplicate_vendors: [], unknown_vendor_models: [], valid: true, warning: null, source: 'settings.verify_panel', advisories: [] }
-const PANEL_BAD = { entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'openai/o4-mini', vendor: 'openai', index: 1 }, { label: 'mystery-model', vendor: null, index: 2 }], vendors: ['openai'], distinct_vendor_count: 1, duplicate_vendors: ['openai'], unknown_vendor_models: ['mystery-model'], valid: false, warning: 'rigor=high verify panel collapses to a single vendor family (openai).', source: 'auxiliary.factonio_verify_panel', advisories: ['Ignored 1 malformed panel entry.'] }
 const MODELS_OK = { ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }
 
 const PAGE_METRICS = {
@@ -122,61 +118,9 @@ const tabsOf = (tree: unknown) => findAll(get(tree, byAttr('role', 'tablist')), 
 }))
 const panelsOf = (tree: unknown) => findAll(tree, byAttr('role', 'tabpanel')).map(h => ({ tab: h.node.props['data-tab'], id: h.node.props['id'], labelledBy: h.node.props['aria-labelledby'] }))
 const hasTrail = (tree: unknown) => find(tree, hasCls('fc2-led')) !== null
-const hasRepos = (tree: unknown) => find(tree, n => n.type === 'table' && cls(n).includes('fc-repos')) !== null
-
-/** Click every button in render order and record the navigation each one triggered. */
-function clickAll(tree: unknown): { label: string; navigated: string[] }[] {
-  return findAll(tree, n => n.type === 'button').map(h => {
-    env.navigations.length = 0
-    const onClick = h.node.props['onClick']
-    if (typeof onClick === 'function') (onClick as (e: unknown) => unknown)(makeEvent())
-    return { label: text(h.node).trim(), navigated: [...env.navigations] }
-  })
-}
-
-function modelRows(tree: unknown) {
-  const tbody = get(get(tree, hasCls('fc-models')), n => n.type === 'tbody')
-  return findAll(tbody, n => n.type === 'tr').map(h => {
-    const [ph, model] = kids(h.node)
-    const btn = get(h.node, n => n.type === 'button')
-    return { key: h.node.key, phase: text(ph).trim(), source: model?.props['title'], title: btn.props['title'], aria: btn.props['aria-label'] }
-  })
-}
-
-function readSettings(tree: unknown) {
-  const root = get(tree, hasCls('fc-settings'))
-  const tbl = get(root, hasCls('fc-models'))
-  const vp = find(root, n => cls(n).startsWith('fc-card fc-vp'))
-  return {
-    order: kids(root).map(c => cls(c) || c.type),
-    text: normText(root),
-    buttons: findAll(root, n => n.type === 'button').map(b => normText(b.node)),
-    gov: findAll(root, hasCls('fc-gov-row')).map(h => ({ text: normText(h.node), buttons: findAll(h.node, n => n.type === 'button').length })),
-    headers: findAll(tbl, n => n.type === 'th').map(h => normText(h.node)),
-    sourceCol: tbl.props['data-source-col'],
-    titles: findAll(get(tbl, n => n.type === 'tbody'), n => n.type === 'tr').map(h => kids(h.node)[1]?.props['title']),
-    members: vp === null ? null : findAll(vp.node, hasCls('fc-vp-member')).map(h => readMember(h.node)),
-  }
-}
-
-function readMember(n: HostNode) {
-  const v = find(n, hasCls('fc-vendor'))
-  return [normText(get(n, hasCls('fc-mono'))), v === null ? null : normText(v.node), v === null ? null : v.node.props['data-dup']]
-}
+const hasRepos = (tree: unknown) => find(tree, hasCls('fc2-repos-tab')) !== null
 
 // --- mounts ------------------------------------------------------------------------------------
-
-const STATES: Record<string, QueryResult> = {
-  full: ok(MODELS),
-  noWarn: ok({ models: MODELS.models, cross_model_warning: null }),
-  loading: LOADING,
-  error: ERRORED,
-}
-
-function settingsTree(models: QueryResult): unknown {
-  env.queryData = { models }
-  return mountArea('settings').render()
-}
 
 function dashboardTree(models: QueryResult): unknown {
   env.queryData = { models }
@@ -238,88 +182,6 @@ describe('plugin registration', () => {
 })
 
 // --- settings page -----------------------------------------------------------------------------
-
-describe('Settings → Plugins → Factonio page', () => {
-  test('renders the Auxiliary Models note, resolved phase models and the cross-model warning', () => {
-    const t = text(settingsTree(STATES['full'] ?? LOADING))
-    expect(t).toContain('Auxiliary Models ↗')
-    expect(t).toContain('Phase models for Define, Design, Build, Verify, Watchdog, and Summary (opt-in) are configured in')
-    // The opt-in Summary slot never falls back to the profile default: unset reads Off.
-    expect(t).toContain('Off (not configured)')
-    for (const phase of PHASES) expect(t).toContain(DISPLAY[phase] ?? phase)
-    for (const s of ['anthropic/claude-x', 'openai/gpt-y', 'solo-model', '(profile default)', WARNING]) expect(t).toContain(s)
-    // Standard sources (auxiliary.factonio_<phase>, profile:*, unset) move into the model-cell tooltip.
-    expect(t).not.toContain('auxiliary.factonio_define')
-    expect(text(settingsTree(ok({ models: MODELS.models, cross_model_warning: null })))).not.toContain('Verification uses the same model')
-  })
-
-  test('the phase models table says build and routes to the factonio_build slot in every state', () => {
-    for (const [state, models] of Object.entries(STATES)) {
-      const tree = settingsTree(models)
-      const rows = modelRows(tree)
-      expect([state, rows.map(r => r.key)]).toEqual([state, PHASES])
-      expect(rows.map(r => r.phase)).toEqual(['define', 'design', 'build', 'verify', 'watchdog', 'summary'])
-      const b = must(rows[2])
-      expect([b.title, b.aria]).toEqual(['Configure the build phase model in Auxiliary Models', 'Configure build model'])
-      expect(`${String(b.title)}${String(b.aria)}`).not.toContain('implement')
-      expect(clickAll(tree).map(c => c.navigated)).toContainEqual(['/settings?tab=config:model&aux=factonio_build'])
-    }
-    expect(modelRows(settingsTree(ok(MODELS)))[2]?.source).toBe('auxiliary.factonio_build')
-    // An existing user's historical `auxiliary.factonio_implement` route still reads as standard (no Source column).
-    const legacy = readSettings(settingsTree(ok({ ...MODELS_OK, models: { ...MODELS.models, build: { provider: 'openai', model: 'gpt-y', source: 'auxiliary.factonio_implement' } } })))
-    expect([legacy.sourceCol, legacy.titles[2]]).toEqual(['false', 'auxiliary.factonio_implement'])
-  })
-
-  test('the /models query polls every 30s with a query function', () => {
-    const seen: Opts[] = []
-    env.queryData = { models: (o: Opts) => { seen.push(o); return ok(MODELS) } }
-    mountArea('settings').render()
-    const q = must(seen[0])
-    expect([q.queryKey, q.refetchInterval, typeof q.queryFn]).toEqual([['factonio', 'models'], 30000, 'function'])
-  })
-
-  test('deep links: the note opens Auxiliary Models, then one Configure link per phase', () => {
-    for (const [state, models] of Object.entries(STATES)) {
-      const clicks = clickAll(settingsTree(models))
-      // No duplicate top "Configure phase models" button.
-      expect([state, clicks.filter(c => c.label === 'Configure phase models')]).toEqual([state, []])
-      expect(clicks[0]).toEqual({ label: 'Auxiliary Models ↗', navigated: [auxRoute('define')] })
-      const configure = clicks.slice(1).filter(c => c.label !== 'Retry')
-      expect(configure.flatMap(c => c.navigated)).toEqual(PHASES.map(auxRoute))
-      expect(new Set(configure.map(c => c.label))).toEqual(new Set(['Configure ↗']))
-    }
-  })
-
-  test('loading and error states degrade to defaults', () => {
-    for (const models of [LOADING, ERRORED]) {
-      const t = text(settingsTree(models))
-      expect(t).toContain('Auxiliary Models')
-      for (const phase of PHASES) expect(t).toContain(DISPLAY[phase] ?? phase)
-      expect(t).toContain('(profile default)')
-    }
-    expect(text(settingsTree(ERRORED))).toContain('Could not load')
-  })
-
-  test('unified Verification Panel status above a decluttered phase models table', () => {
-    const alias = { ...PANEL_OK, entries: [...PANEL_OK.entries, { label: 'openrouter/claude-opus', vendor: 'anthropic', index: 2 }] }
-    const std = readSettings(settingsTree(ok({ ...MODELS_OK, verify_panel: alias })))
-    expect(std.order).toEqual(['fc-aux-note', 'fc-gov-row', 'fc-card fc-vp', 'fc-table fc-models'])
-    expect(std.buttons).toEqual(['Auxiliary Models ↗', ...Array<string>(6).fill('Configure ↗')])
-    expect(std.gov).toEqual([{ text: `Same vendor ${WARNING}`, buttons: 0 }])
-    expect([std.headers, std.sourceCol]).toEqual([['Phase', 'Provider / Model', 'Configure'], 'false'])
-    expect(std.titles).toEqual(['auxiliary.factonio_define', 'auxiliary.factonio_design', 'auxiliary.factonio_build', 'auxiliary.factonio_verify', 'profile default', 'off'])
-    // Redundant vendor pills are stripped; routed aliases keep a subtle pill.
-    expect(std.members).toEqual([['openai/gpt-5.4', null, null], ['google/gemini-3-pro', null, null], ['openrouter/claude-opus', 'anthropic', 'false']])
-    const bad = readSettings(settingsTree(ok({ ...MODELS_OK, verify_panel: PANEL_BAD })))
-    expect(bad.members).toEqual([['openai/gpt-5.4', 'openai · dup', 'true'], ['openai/o4-mini', 'openai · dup', 'true'], ['mystery-model', 'unknown', 'true']])
-    const custom = readSettings(settingsTree(ok({ ...MODELS_OK, models: { ...MODELS.models, build: { provider: 'openai', model: 'gpt-y', source: 'repo:omnim-ai/factonio' } } })))
-    expect([custom.headers, custom.sourceCol]).toEqual([['Phase', 'Provider / Model', 'Source', 'Configure'], 'true'])
-    expect(custom.text).toContain('repo:omnim-ai/factonio')
-    const err = readSettings(settingsTree(ERRORED))
-    expect(err.order).toEqual(['fc-aux-note', 'fc-alert', 'fc-table fc-models'])
-    expect(err.buttons.slice(0, 2)).toEqual(['Auxiliary Models ↗', 'Retry'])
-  })
-})
 
 // --- /factonio dashboard: models -----------------------------------------------------------------
 

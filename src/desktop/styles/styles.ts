@@ -1592,7 +1592,78 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 @media (forced-colors: active) { .fc2-ins-tile, .fc2-ins-routing, .fc2-ins-scope { border-color: CanvasText; } .fc2-ins-line { stroke: CanvasText; } .fc2-ins-dot { fill: CanvasText; } }
 
 /* == fc2:repos == */
-/* Unit 5 (v2-repos-policy-settings) appends Repositories, policy and Settings rules here. */
+.fc2-repos-tab { display: flex; flex-direction: column; gap: 16px; padding-top: 12px; font-size: var(--fc2-t13); color: var(--fc2-fg-0); }
+.fc2-repos-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.fc2-repos-tab .fc2-sub { margin: 0; }
+.fc2-repos { display: flex; flex-direction: column; gap: 12px; }
+.fc2-repos > .fc2-content { display: flex; flex-direction: column; gap: 12px; }
+.fc2-repos-tab .fc2-link { display: inline; padding: 0; border: 0; background: none; color: var(--fc2-info); font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.fc2-repos-tab .fc2-link:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+:is(.fc2-repo, .fc2-repos-tab .fc2-card) { border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-repo-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px; border-bottom: 1px solid var(--fc2-line); }
+.fc2-repo-id { flex: 1 1 220px; min-width: 0; }
+.fc2-repo-t { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.fc2-repo-id .fc2-help { margin: 2px 0 0; }
+.fc2-repo-trust { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.fc2-repo-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.fc2-pol { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 12px 16px; margin: 0; padding: 12px 16px; }
+.fc2-pol dt { font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
+.fc2-pol dd { margin: 2px 0 0; min-width: 0; }
+.fc2-pol-v { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
+.fc2-pol-eff { font-weight: 500; overflow-wrap: anywhere; }
+.fc2-pol-src { font-size: var(--fc2-t11); color: var(--fc2-fg-2); }
+.fc2-pol-v[data-source="repo"] .fc2-pol-src { color: color-mix(in srgb, var(--fc2-info) 70%, var(--fc2-fg-0)); }
+.fc2-repos-tab .fc2-drawer { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 12px 16px; border: 0; border-top: 1px solid var(--fc2-line); }
+.fc2-repos-tab .fc2-drawer-head { display: flex; align-items: center; gap: 8px; }
+.fc2-repos-tab .fc2-drawer-t { flex: 1; margin: 0; font-size: var(--fc2-t13); font-weight: 600; }
+.fc2-repos-tab .fc2-drawer-sub { margin: 0 0 4px; font-size: var(--fc2-t12); font-weight: 500; color: var(--fc2-fg-1); }
+.fc2-repos-tab .fc2-drawer .fc2-note { display: flex; align-items: center; gap: 6px; margin: 0; }
+.fc2-repos-tab .fc2-note[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc2-tone) 45%, transparent); background: color-mix(in srgb, var(--fc2-tone) 10%, transparent); color: var(--fc2-fg-0); }
+.fc2-repos-tab .fc2-cmds, .fc2-repos-tab .fc2-diff-l, .fc2-repos-tab .fc2-vp-adv, .fc2-repos-tab .fc2-vp-members, .fc2-repos-tab .fc2-doc { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.fc2-repos-tab .fc2-diff { padding: 8px 12px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-2); }
+.fc2-repos-tab .fc2-diff-h { margin: 0 0 6px; font-size: var(--fc2-t12); font-weight: 500; }
+.fc2-repos-tab .fc2-diff-l li { display: flex; align-items: baseline; gap: 8px; }
+.fc2-repos-tab .fc2-diff-sign { width: 12px; flex: none; font-weight: 600; text-align: center; }
+.fc2-repos-tab .fc2-diff-l li[data-op="added"] .fc2-diff-sign { color: color-mix(in srgb, var(--fc2-ok) 80%, var(--fc2-fg-0)); }
+.fc2-repos-tab .fc2-diff-l li[data-op="removed"] .fc2-diff-sign { color: color-mix(in srgb, var(--fc2-bad) 72%, var(--fc2-fg-0)); }
+.fc2-repos-tab .fc2-drawer-acts { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 16px; }
+.fc2-audit, .fc2-add-repo, .fc2-add-repo-body { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.fc2-audit-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.fc2-audit .fc2-help, .fc2-add-repo-body .fc2-help { margin: 0; }
+.fc2-add-repo-body { padding: 12px 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-repos-tab .fc2-form-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px 16px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.fc2-repos-tab .fc2-form-grid .fc2-in { width: 100%; }
+.fc2-repos-tab .fc2-field[data-dirty="true"] .fc2-in { border-color: var(--fc2-info); }
+.fc2-repos-tab .fc2-changed { font-weight: 600; color: var(--fc2-fg-0); }
+.fc2-repos-tab .fc2-savebar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-2); }
+.fc2-repos-tab .fc2-savebar[data-guard="true"] { border-color: color-mix(in srgb, var(--fc2-warn) 55%, transparent); background: color-mix(in srgb, var(--fc2-warn) 10%, transparent); }
+.fc2-repos-tab .fc2-savebar-t { flex: 1; min-width: 0; color: var(--fc2-fg-1); }
+.fc2-repos-tab .fc2-savebar[data-guard="true"] .fc2-savebar-t { font-weight: 600; color: var(--fc2-fg-0); }
+.fc2-policy > .fc2-content { display: flex; flex-direction: column; gap: 12px; }
+.fc2-policy-lead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.fc2-policy-lead .fc2-sub { flex: 1; }
+.fc2-repos-tab .fc2-card { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; }
+.fc2-repos-tab .fc2-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.fc2-repos-tab .fc2-card-t { flex: 1; margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-repos-tab .fc2-card .fc2-pol { padding: 0; }
+.fc2-repos-tab .fc2-tbl { width: 100%; border-collapse: collapse; font-size: var(--fc2-t13); }
+.fc2-repos-tab .fc2-tbl :is(th, td) { padding: 6px 8px; border-bottom: 1px solid var(--fc2-line); text-align: left; vertical-align: top; }
+.fc2-repos-tab .fc2-tbl thead th { font-size: var(--fc2-t12); font-weight: 500; color: var(--fc2-fg-2); }
+.fc2-repos-tab .fc2-tbl tbody th { font-weight: 500; }
+.fc2-repos-tab .fc2-vp { display: flex; flex-direction: column; gap: 8px; }
+.fc2-repos-tab .fc2-vp .fc2-note { display: flex; align-items: center; gap: 6px; margin: 0; }
+.fc2-repos-tab .fc2-vp-adv li { font-size: var(--fc2-t12); color: var(--fc2-fg-1); }
+.fc2-repos-tab .fc2-vp-members li, .fc2-repos-tab .fc2-doc li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.fc2-repos-tab .fc2-doc-tally { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; }
+.fc2-repos-tab .fc2-doc li { min-height: 24px; }
+@container (max-width: 640px) { .fc2-repo-head, .fc2-pol, .fc2-repos-tab .fc2-drawer { padding-left: 12px; padding-right: 12px; } }
+
+/* == fc2:settings == */
+.fc2-settings { max-width: 640px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); }
+.fc2-settings-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-settings .fc2-card-t { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-settings .fc2-sub { margin: 0; font-size: var(--fc2-t13); line-height: 20px; color: var(--fc2-fg-1); }
+.fc2-settings a.fc2-btn, .fc2-repos-tab a.fc2-btn { text-decoration: none; }
 
 /* == fc2:rail == */
 .fc2-nav-link { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--ui-accent); font-size: var(--fc2-t12); font-weight: 500; text-decoration: none; }

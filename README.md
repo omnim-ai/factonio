@@ -47,11 +47,11 @@ A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at
 
 ![Factonio Inbox tab: "Needs you" items with one expanded, and a "Being handled" item](docs/images/inbox.png)
 
-![Animated walkthrough of editing a Repository inline on the Repositories tab](docs/images/demo-repo-editor.gif)
+![Animated walkthrough of the Repositories & policy tab: policy sources, harness drawer and policy editor](docs/images/demo-repo-editor.gif)
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio sidebar tab showing delivery Units on a signal spine, with folded blocked and rejected Units](docs/images/sidebar.png) | ![Settings Plugins Factonio page with Panel status and Phase Models](docs/images/settings.png) |
+| ![Factonio sidebar tab showing delivery Units on a signal spine, with folded blocked and rejected Units](docs/images/sidebar.png) | ![Settings Plugins Factonio page: one card linking to Factory policy and Doctor, then Agent settings](docs/images/settings.png) |
 
 ## Quick start
 

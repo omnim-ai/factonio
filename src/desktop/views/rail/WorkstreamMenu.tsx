@@ -1,7 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
+import { usePendingLocks } from '../../api/locks'
 import { pageHref } from '../../api/routes'
-import { host, useEffect, useQueryClient, useRef, useState } from '../../api/runtime'
+import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { V2_KEY, parseV2Error } from '../../api/v2'
 import { plural } from '../../pure/formatters'
 import type { WorkstreamSummaryV2 } from '../../types/api.generated'
@@ -12,49 +13,10 @@ const MENU_ICON = <svg className="fc2-g" viewBox="0 0 16 16" aria-hidden="true" 
 
 const archivePath = (workstream: string) => `/workstreams/${encodeURIComponent(workstream)}/archive`
 
-/** In-flight archives of one `register(ctx)`, keyed by workstream: the lock outlives any row, menu, filter or session
- *  view, so a remounted menu shows the pending request and cannot post a second one until it settles. */
-class ArchiveLocks {
-  private readonly pending = new Set<string>()
-  private readonly listeners = new Set<() => void>()
-  has(workstream: string): boolean { return this.pending.has(workstream) }
-  /** Take the lock; false while an archive of `workstream` is already in flight. */
-  claim(workstream: string): boolean {
-    if (this.pending.has(workstream)) return false
-    this.pending.add(workstream)
-    this.emit()
-    return true
-  }
-  release(workstream: string): void {
-    this.pending.delete(workstream)
-    this.emit()
-  }
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener)
-    return () => { this.listeners.delete(listener) }
-  }
-  private emit(): void {
-    for (const listener of [...this.listeners]) listener()
-  }
-}
-
-const archiveLocks = new WeakMap<object, ArchiveLocks>()
-
-function archiveLocksFor(ctx: PluginContext): ArchiveLocks {
-  let locks = archiveLocks.get(ctx)
-  if (locks === undefined) {
-    locks = new ArchiveLocks()
-    archiveLocks.set(ctx, locks)
-  }
-  return locks
-}
-
 /** The owner `POST /workstreams/{ws}/archive` (explicit confirmation); the server refuses while a card runs. */
 function useArchive(ctx: PluginContext, workstream: string) {
   const client = useQueryClient()
-  const locks = archiveLocksFor(ctx)
-  const [, setVersion] = useState(0)
-  useEffect(() => locks.subscribe(() => setVersion(v => v + 1)), [locks])
+  const locks = usePendingLocks(ctx, 'archive')
   const [error, setError] = useState<string | null>(null)
   const run = async (): Promise<boolean> => {
     if (!locks.claim(workstream)) return false

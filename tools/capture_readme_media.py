@@ -1115,22 +1115,58 @@ export const V2_INSIGHTS = {
 
 // ===== v2 fixtures: repositories, policy and settings (Unit 5) =====
 const V2_POLICY_DEFAULTS = {
-  merge_policy: pf('ask'), merge_method: pf('squash'), publish_policy: pf('auto'), max_retries: pf(3), gate_verify_on_ci: pf('auto'),
-  overlap_rebase_policy: pf('auto'), default_rigor: pf('standard'), design_provider: pf('hermes'), design_approval: pf('ask'),
+  merge_policy: pf('ask', 'global', 'ask'), merge_method: pf('squash'), publish_policy: pf('ask', 'global', 'ask'), max_retries: pf(3),
+  gate_verify_on_ci: pf('auto'), overlap_rebase_policy: pf('strict'), default_rigor: pf('standard'), design_provider: pf('hermes'), design_approval: pf('ask'),
+};
+// A repository field inheriting the global level, one set on the repository, one with an unreadable stored value.
+const inh = (field) => ({ ...field, value: null, inherited: field.effective });
+const own = (value, field) => ({ value, inherited: field.effective, effective: value, source: 'repo' });
+const bad = (value, field) => ({ value, inherited: field.effective, effective: field.effective, source: 'invalid' });
+const V2_REPO_INHERIT = Object.fromEntries(Object.entries(V2_POLICY_DEFAULTS).map(([k, f]) => [k, inh(f)]));
+const V2_DIGEST = 'a3f9c2d17e5b40c8916f2a7d3e0b5c4f';
+const harnessAction = (slug, o) => v2Action({ endpoint: `/repos/${slug}/harness/approve`, ...o });
+const V2_HARNESS_OK = {
+  present: true, approved: true, reason: null, live_digest: 'feedbeef00c0ffee', approved_digest: 'feedbeef00c0ffee', approved_at: '2026-12-02T10:00:00Z',
+  approved_by: 'tozes', commands: ['bun test', 'bunx tsc --noEmit', 'bunx oxlint .'], added_commands: [], removed_commands: [], actions: [],
 };
 export const V2_REPOS = {
   defaults: V2_POLICY_DEFAULTS,
   repos: [{
     slug: V2_REPO, repo: 'omnim-ai/factonio', forge: 'github', host: null, url: null, default_branch: 'main', has_required_checks: true,
-    ...V2_POLICY_DEFAULTS, merge_policy: pf('auto', 'repo', 'auto'), models: {},
-    harness: { present: true, approved: true, reason: null, live_digest: 'feedbeef00', approved_digest: 'feedbeef00', approved_at: '2026-12-09T10:00:00Z', approved_by: 'tozes', commands: ['python3 tools/run_tests.py'], added_commands: [], removed_commands: [], actions: [] },
+    ...V2_REPO_INHERIT, merge_policy: own('auto', V2_POLICY_DEFAULTS.merge_policy), models: {},
+    harness: {
+      present: true, approved: false, reason: 'the live .factonio/ commands differ from the approved digest', live_digest: V2_DIGEST,
+      approved_digest: 'feedbeef00c0ffee', approved_at: '2026-12-07T09:30:00Z', approved_by: 'tozes',
+      commands: ['python3 tools/run_tests.py', 'uvx ruff check .', 'bun run desktop:test', 'bun run desktop:mutation'],
+      added_commands: ['bun run desktop:mutation'], removed_commands: ['node --check desktop/plugin.js'],
+      actions: [
+        harnessAction(V2_REPO, { kind: 'approve_harness', label: 'Approve harness', consequence_label: `Approves the reviewed .factonio/ command digest ${V2_DIGEST.slice(0, 12)} of ${V2_REPO} for Mechanical Verification.`, pins: { expected_digest: V2_DIGEST }, confirmation: 'hold_or_sha' }),
+        harnessAction(V2_REPO, { kind: 'revoke_harness', label: 'Revoke harness approval', consequence_label: `Revokes the harness approval of ${V2_REPO}; Mechanical Verification stops until it is re-approved.`, pins: { revoke: true } }),
+      ],
+    },
+  }, {
+    slug: 'acme-payments-api', repo: 'acme/payments-api', forge: 'github', host: null, url: null, default_branch: 'main', has_required_checks: true,
+    ...V2_REPO_INHERIT, publish_policy: own('auto', V2_POLICY_DEFAULTS.publish_policy), max_retries: own(5, V2_POLICY_DEFAULTS.max_retries), models: {},
+    harness: V2_HARNESS_OK,
+  }, {
+    slug: 'platform-web', repo: 'platform/web', forge: 'gitlab', host: 'gitlab.internal', url: null, default_branch: 'develop', has_required_checks: false,
+    ...V2_REPO_INHERIT, default_rigor: own('high', V2_POLICY_DEFAULTS.default_rigor), merge_method: bad('fast', V2_POLICY_DEFAULTS.merge_method), models: {},
+    harness: { ...V2_HARNESS_OK, commands: ['pnpm test', 'pnpm lint'] },
   }],
 };
+const model = (effective, vendor) => ({ value: effective, inherited: null, effective, source: 'global', vendor, model_short: effective.split('/').pop() });
 export const V2_POLICY = {
-  defaults: V2_POLICY_DEFAULTS, phase_models: {}, precedence: ['repo', 'global', 'default'],
-  verify_panel: { source: 'global', valid: true, warning: null, advisories: [], members: [{ label: 'openai/gpt-5', vendor: 'openai', model_short: 'gpt-5' }, { label: 'google/gemini-2.5-pro', vendor: 'google', model_short: 'gemini-2.5-pro' }] },
+  defaults: V2_POLICY_DEFAULTS, precedence: ['repo', 'global', 'default'],
+  phase_models: {
+    define: model('anthropic/claude-opus-5-5', 'anthropic'), design: model('anthropic/claude-sonnet-5-5', 'anthropic'), build: model('anthropic/claude-sonnet-5-5', 'anthropic'),
+    verify: model('openai/gpt-6.1', 'openai'), watchdog: model('google/gemini-4-flash', 'google'),
+  },
+  verify_panel: { source: 'global', valid: true, warning: null, advisories: [], members: [{ label: 'openai/gpt-6.1', vendor: 'openai', model_short: 'gpt-6.1' }, { label: 'google/gemini-4-pro', vendor: 'google', model_short: 'gemini-4-pro' }] },
   watchdog: { interval_minutes: 5, stale_heartbeat_minutes: 30, initial_progress_minutes: 15 },
-  doctor: { ok: true, failing: [], warnings_count: 0, checks: [{ name: 'kanban', ok: true }] },
+  doctor: {
+    ok: false, failing: ['GitLab CLI signed in'], warnings_count: 1,
+    checks: [{ name: 'Kanban database', ok: true }, { name: 'GitHub CLI signed in', ok: true }, { name: 'GitLab CLI signed in', ok: false }, { name: 'Decision trail', ok: true }, { name: 'Worker profile', ok: true }],
+  },
 };
 
 // ===== v2 fixtures: rail, Beacon popover and ::your-turn (Unit 6) =====
@@ -1549,13 +1585,11 @@ SETTINGS_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ MODELS_DATA, bootPlugin }} from '/__harness/mock-data.js';
+    import {{ bootPlugin }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_set', visible: true, __version: 1 }};
-    const {{ settingsPage }} = await bootPlugin((path) => {{
-      if (path === '/models') return MODELS_DATA;
-      return {{}};
-    }});
+    // The page is one static card: it reads nothing.
+    const {{ settingsPage }} = await bootPlugin(() => ({{}}));
 
     __mount(document.getElementById('settings-mount'), () => settingsPage.render());
     window.__ready = true;
@@ -1747,11 +1781,10 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Factonio Inline Repo Settings Demo</title>
+  <title>Factonio Repositories &amp; policy Demo</title>
   <style>{DESKTOP_SHELL_CSS}
     .fc2-page-head, .fc-gov {{ display: none !important; }}
-    .fc2-wrap {{ padding: 18px 24px 28px !important; }}
-    .fc-repos-sec {{ margin-top: 0 !important; }}
+    .fc2-wrap {{ padding: 14px 24px 28px !important; }}
   </style>
   {BOOT_SNIPPET}
 </head>
@@ -1761,15 +1794,15 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
       <div class="hd-dots"><span></span><span></span><span></span></div>
       <span>Hermes Desktop</span>
       <span class="hd-crumb-sep">/</span>
-      <span class="hd-crumb">Factonio · Registered Repositories</span>
-      <span class="hd-profile-pill">PATCH /api/plugins/factonio/repos/:slug</span>
+      <span class="hd-crumb">Factonio · Repositories &amp; policy</span>
+      <span class="hd-profile-pill">GET /v2/repos · PATCH /repos/:slug</span>
     </div>
     <div class="hd-main">
       <main class="hd-content" id="page-mount"></main>
     </div>
     <div class="hd-statusbar">
       <div class="hd-statusbar-left">
-        <span id="demo-caption">Live per-repository settings · dashed = global default · solid = override</span>
+        <span id="demo-caption">Per-repository policy and harness trust</span>
       </div>
       <div class="hd-statusbar-right">
         <span id="demo-badge" class="hd-step-badge">STEP 1 / 6</span>
@@ -1778,117 +1811,95 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
   </div>
   <div id="toast-root"></div>
   <script type="module">
-    import {{ __mount, __rerender }} from 'react';
-    import {{ MODELS_DATA, METRICS_BY_RANGE, initialReposState, bootPlugin, trailPayload, DASHBOARD_TRAIL }} from '/__harness/mock-data.js';
+    import {{ __mount }} from 'react';
+    import {{ V2_REPOS, bootPlugin }} from '/__harness/mock-data.js';
 
-    let reposState = initialReposState();
     window.__fcMock = {{ sessionId: 'sess_ed', visible: true, __version: 1 }};
-
     window.__fcOnNotify = (n) => {{
-      const el = document.getElementById('toast-root');
-      el.innerHTML = `<div class="hd-toast">✓ ${{n.message}}</div>`;
+      document.getElementById('toast-root').innerHTML = `<div class="hd-toast">✓ ${{n.message}}</div>`;
     }};
 
+    // PATCH /repos/:slug applies the sent fields to the /v2/repos fixture, as the server would re-project them.
     const {{ regs }} = await bootPlugin((path, opts) => {{
-      if (path.startsWith('/metrics')) return METRICS_BY_RANGE['30d'];
-      if (path === '/models') return MODELS_DATA;
-      if (path === '/repos' && (!opts || opts.method !== 'PATCH')) return reposState;
       if (path.startsWith('/repos/') && opts?.method === 'PATCH') {{
         const slug = decodeURIComponent(path.slice('/repos/'.length));
-        const body = opts.body || {{}};
-        let updated = null;
-        reposState = {{
-          ...reposState,
-          repos: reposState.repos.map(r => {{
-            if (r.slug !== slug) return r;
-            const next = {{ ...r, ...body }};
-            if (next.merge_method === 'inherit') next.merge_method = null;
-            next.effective_merge_method = next.merge_method || reposState.defaults.merge_method;
-            next.effective_design_provider = next.design_provider || reposState.defaults.design_provider;
-            next.effective_design_approval = next.design_approval || reposState.defaults.design_approval;
-            next.resolved_design_provider = next.effective_design_provider === 'auto' ? 'hermes' : next.effective_design_provider;
-            next.effective_default_rigor = next.default_rigor || reposState.defaults.default_rigor;
-            updated = next;
-            return next;
-          }})
-        }};
-        window.__fcMock.__version++;
-        return Promise.resolve({{ ok: true, repo: updated }});
+        const i = V2_REPOS.repos.findIndex(r => r.slug === slug);
+        const next = {{ ...V2_REPOS.repos[i] }};
+        for (const [k, v] of Object.entries(opts.body || {{}})) {{
+          if (k === 'confirmed') continue;
+          const global = V2_REPOS.defaults[k];
+          next[k] = v === null ? {{ ...global, value: null, inherited: global.effective }} : {{ value: v, inherited: global.effective, effective: v, source: 'repo' }};
+        }}
+        V2_REPOS.repos[i] = next;
+        return Promise.resolve({{ ok: true }});
       }}
       return {{}};
     }});
 
-    // Deep-link straight to the Repositories tab (`?tab=repositories`).
-    history.replaceState(null, '', location.pathname + location.search + '#/factonio?tab=repositories');
+    history.replaceState(null, '', location.pathname + location.search + '#/factonio?tab=repos');
     __mount(document.getElementById('page-mount'), () => regs.page.render());
 
-    // Repositories top in view; an open editor panel (below the table) is kept fully visible.
-    function scrollToRepos() {{
-      const sec = document.querySelector('.fc-repos-sec');
-      const page = document.querySelector('.fc-page');
-      if (!sec || !page) return;
-      const panel = sec.querySelector('.fc-repo-panel');
-      const top = Math.max(0, sec.offsetTop - 20);
-      if (!panel) {{
-        page.scrollTop = top;
-        return;
-      }}
-      const pageTop = page.getBoundingClientRect().top;
-      const panelBottom = panel.getBoundingClientRect().bottom - pageTop + page.scrollTop;
-      page.scrollTop = Math.max(top, panelBottom + 16 - page.clientHeight);
-    }}
-
+    const wait = (ms) => new Promise(r => setTimeout(r, ms));
+    const card = () => document.querySelector('article[data-slug="omnim-ai-factonio"]');
     function setCaption(step, text) {{
       document.getElementById('demo-badge').textContent = `STEP ${{step}} / 6`;
       document.getElementById('demo-caption').textContent = text;
     }}
-
-    function setControlValue(name, value) {{
-      const form = document.querySelector('form.fc-ed');
-      if (!form) return;
-      const el = form.querySelector(`[id$="-${{name}}"]`);
+    function keepInView(sel) {{
+      const page = document.querySelector('.fc-page');
+      const el = document.querySelector(sel);
+      if (!page || !el) return;
+      const top = el.getBoundingClientRect().top - page.getBoundingClientRect().top + page.scrollTop;
+      page.scrollTop = Math.max(0, top - 12);
+    }}
+    function choose(name, value) {{
+      const el = document.querySelector(`form[data-editor] select[name="${{name}}"]`);
       if (!el) return;
       el.value = value;
-      el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
     }}
+    const press = (sel) => document.querySelector(sel)?.click();
 
     window.__demo = {{
       count: 6,
       async setStep(i) {{
-        await new Promise(r => setTimeout(r, 40));
+        await wait(40);
         if (i === 0) {{
           document.getElementById('toast-root').innerHTML = '';
-          setCaption(1, 'Inspect per-repository settings — quiet text inherits global defaults, solid pills are repository overrides');
-          scrollToRepos();
+          setCaption(1, 'Every policy field shows its effective value and where it comes from: set here, inherited, or an invalid value that fails closed');
         }} else if (i === 1) {{
-          setCaption(2, 'Click Edit on omnim-ai/factonio to open its full-width editor below the table');
-          const btn = document.querySelector('tr[data-slug="omnim-ai-factonio"] button[data-action="edit-repo"]');
-          if (btn && btn.getAttribute('aria-expanded') !== 'true') btn.click();
-          await new Promise(r => setTimeout(r, 40));
-          scrollToRepos();
+          setCaption(2, 'Harness status is read-only: opening it sends no request; Approve pins the reviewed digest, Run audit is its own button');
+          press('article[data-slug="omnim-ai-factonio"] button[data-action="harness-open"]');
+          await wait(40);
+          keepInView('[data-drawer="harness"]');
         }} else if (i === 2) {{
-          setCaption(3, 'Change Merge policy from auto → ask (wait for human sign-off before merging)');
-          setControlValue('merge_policy', 'ask');
-          await new Promise(r => setTimeout(r, 40));
-          scrollToRepos();
+          setCaption(3, 'Edit policy: optional fields offer Inherit (global: …); merge/publish policy and max retries are set explicitly per repository');
+          press('button[data-action="close-harness"]');
+          await wait(40);
+          press('article[data-slug="omnim-ai-factonio"] button[data-action="edit-policy"]');
+          await wait(40);
+          keepInView('article[data-slug="omnim-ai-factonio"]');
         }} else if (i === 3) {{
-          setCaption(4, 'Override Merge method: Inherit (squash) → rebase (keep each commit on a linear history)');
-          setControlValue('merge_method', 'rebase');
-          await new Promise(r => setTimeout(r, 40));
-          scrollToRepos();
+          setCaption(4, 'Override Merge method to rebase and Rigor to high: changed fields are marked, a background refresh never resets them');
+          choose('merge_method', 'rebase');
+          await wait(20);
+          choose('default_rigor', 'high');
+          await wait(40);
+          keepInView('article[data-slug="omnim-ai-factonio"]');
         }} else if (i === 4) {{
-          setCaption(5, 'Raise Rigor to High — CI pre-gate auto now holds high-rigor PRs for CI; live counter tracks 3 unsaved changes');
-          setControlValue('default_rigor', 'high');
-          await new Promise(r => setTimeout(r, 40));
-          scrollToRepos();
+          setCaption(5, 'Escape with unsaved edits asks first: Discard 2 unsaved changes? Keep editing or Discard');
+          document.querySelector('form[data-editor]')?.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Escape', bubbles: true }}));
+          await wait(40);
+          keepInView('article[data-slug="omnim-ai-factonio"]');
         }} else if (i === 5) {{
-          setCaption(6, 'Save sends PATCH with only changed fields — table updates live with solid rebase and high-rigor override badges');
-          const saveBtn = document.querySelector('button[data-action="save-repo"]');
-          if (saveBtn) saveBtn.click();
-          await new Promise(r => setTimeout(r, 80));
-          scrollToRepos();
+          setCaption(6, 'Keep editing, then Save policy: PATCH sends only the two changed fields; the card now reads "set here"');
+          press('button[data-action="keep-editing"]');
+          await wait(40);
+          press('button[data-action="save-policy"]');
+          await wait(120);
+          keepInView('article[data-slug="omnim-ai-factonio"]');
         }}
-        await new Promise(r => setTimeout(r, 30));
+        await wait(30);
       }}
     }};
 
