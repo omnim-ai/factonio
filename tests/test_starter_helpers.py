@@ -1,5 +1,6 @@
 """Standalone starter helpers shipped as templates: `crap_check.py` (SARIF complexity + coverage CRAP into a
-`code_health` report), `baseline_ratchet.py` (shrink-only JSON-array baseline) and `flag_audit_check.py` (feature-flag
+`code_health` report), `baseline_ratchet.py` (shrink-only JSON-array baseline), `depcruise_to_sarif.py`
+(dependency-cruiser JSON into SARIF) and `flag_audit_check.py` (feature-flag
 lifecycle scan into a `flag_audit` report), over real temp git repos."""
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.adapters.reports.code_health import CodeHealthReportParser
 from factonio.adapters.reports.flag_audit import FlagAuditReportParser
+from factonio.adapters.reports.sarif import SarifReportParser
 from factonio.harness import profiles as hp
 from factonio.harness.reports import check_preexisting_report, gate_report, report_config
 
@@ -736,6 +738,122 @@ class TestFlagAuditCheck(_RepoCase):
                               capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("nope.json", proc.stderr)
+
+
+depcruise = _load("depcruise_to_sarif")
+
+
+def _violation(rule: str, severity: str, frm: str, to: str, **extra: Any) -> dict[str, Any]:
+    return {"type": "dependency", "from": frm, "to": to, "rule": {"name": rule, "severity": severity}, **extra}
+
+
+DEPCRUISE = {"summary": {
+    "violations": [
+        _violation("not-to-unresolvable", "error", "src/b.js", "./gone"),
+        _violation("no-circular", "error", "src/a.js", "src/b.js", type="cycle",
+                   cycle=[{"name": "src/b.js", "dependencyTypes": ["local"]}, {"name": "src/a.js"}]),
+        _violation("no-orphans", "warn", "src/lone.js", "src/lone.js", type="module"),
+        _violation("layers-x", "info", "src/c.js", "src/d.js"),
+        _violation("no-circular", "ignore", "src/k.js", "src/l.js", type="cycle", cycle=["src/l.js", "src/k.js"]),
+    ],
+    "error": 2, "warn": 1, "info": 1, "ignore": 1,
+    "ruleSetUsed": {"forbidden": [{"name": "no-circular", "comment": "No cycles."}, {"name": "no-orphans"}]},
+}}
+
+
+class TestDepcruiseToSarif(_RepoCase):
+    def convert(self, doc: Any, out: str = "build/out.sarif", *extra: str) -> tuple[int, str]:
+        if doc is not None:
+            _write(self.repo, "build/dc.json", doc if isinstance(doc, str) else json.dumps(doc))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = depcruise.main(["build/dc.json", out, "--root", str(self.repo), *extra])
+        return code, stdout.getvalue() + stderr.getvalue()
+
+    def test_severities_messages_rules_and_suppressions_parse_as_sarif(self) -> None:
+        sarif, errors = depcruise.to_sarif(DEPCRUISE)
+        run = sarif["runs"][0]
+        self.assertEqual((sarif["version"], run["tool"]["driver"]["name"], errors), ("2.1.0", "dependency-cruiser", 2))
+        self.assertEqual(run["tool"]["driver"]["rules"], [
+            {"id": "layers-x"}, {"id": "no-circular", "shortDescription": {"text": "No cycles."}},
+            {"id": "no-orphans"}, {"id": "not-to-unresolvable"}])
+        got = [(r["ruleId"], r["level"], r["message"]["text"], "suppressions" in r,
+                r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]) for r in run["results"]]
+        self.assertEqual(got, [
+            ("layers-x", "note", "src/c.js -> src/d.js", False, "src/c.js"),
+            ("no-circular", "error", "src/a.js -> src/b.js (cycle: src/a.js -> src/b.js -> src/a.js): No cycles.",
+             False, "src/a.js"),
+            ("no-circular", "note", "src/k.js -> src/l.js (cycle: src/k.js -> src/l.js -> src/k.js): No cycles.",
+             True, "src/k.js"),
+            ("no-orphans", "warning", "src/lone.js", False, "src/lone.js"),
+            ("not-to-unresolvable", "error", "src/b.js -> ./gone", False, "src/b.js")])
+        self.assertEqual(run["results"][2]["suppressions"][0]["status"], "accepted")
+        summary = SarifReportParser().parse(depcruise.render(sarif))
+        self.assertEqual({k: summary.metrics[k] for k in ("error_count", "warning_count", "note_count",
+                                                          "suppressed_count")},
+                         {"error_count": 2, "warning_count": 1, "note_count": 1, "suppressed_count": 1})
+
+    def test_exit_codes_mode_and_byte_identical_output(self) -> None:
+        clean = {"summary": {"violations": [DEPCRUISE["summary"]["violations"][i] for i in (2, 4)]}}
+        self.assertEqual(self.convert(clean)[0], 0)
+        self.assertEqual(self.convert({"summary": {"violations": []}})[0], 0)
+        code, out = self.convert(DEPCRUISE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("5 result(s), 2 error(s)", out)
+        path = self.repo / "build" / "out.sarif"
+        first = path.read_bytes()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        reordered = {"summary": {**DEPCRUISE["summary"], "violations": DEPCRUISE["summary"]["violations"][::-1]}}
+        self.assertEqual(self.convert(reordered)[0], 1)
+        self.assertEqual(path.read_bytes(), first)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["dc.json", "out.sarif"])
+
+    def test_malformed_input_and_unsafe_paths_exit_2_and_write_nothing(self) -> None:
+        bad_violation = {"summary": {"violations": [_violation("r", "fatal", "a.js", "b.js")]}}
+        cases: list[tuple[Any, str]] = [
+            ("{", "build/out.sarif"), ('{"summary": {"violations": [NaN]}}', "build/out.sarif"),
+            ('{"summary": {"violations": []}, "summary": {}}', "build/out.sarif"), ([], "build/out.sarif"),
+            ({"summary": {}}, "build/out.sarif"), ({"summary": {"violations": {}}}, "build/out.sarif"),
+            (bad_violation, "build/out.sarif"), ({"summary": {"violations": [_violation("r", "error", "", "b")]}},
+                                                 "build/out.sarif"),
+            ({"summary": {"violations": [{"from": "a.js", "rule": {"name": "r", "severity": ["error"]}}]}},
+             "build/out.sarif"),
+            ({"summary": {"violations": [], "ruleSetUsed": {"forbidden": [{"name": "r", "comment": 3}]}}},
+             "build/out.sarif"),
+            ({"summary": {"violations": []}}, "../out.sarif"), ({"summary": {"violations": []}}, "missing/out.sarif"),
+            ({"summary": {"violations": []}}, "linked/out.sarif"), ({"summary": {"violations": []}}, "build/link.sarif"),
+            ({"summary": {"violations": []}}, "."),
+        ]
+        (self.repo / "build").mkdir()
+        (self.repo / "linked").symlink_to(self.repo / "build", target_is_directory=True)
+        (self.repo / "build" / "link.sarif").symlink_to(self.tmp / "victim.sarif")
+        for doc, out in cases:
+            with self.subTest(doc=doc, out=out):
+                code, text = self.convert(doc, out)
+                self.assertEqual(code, 2, text)
+                self.assertIn("depcruise_to_sarif: error:", text)
+                self.assertFalse((self.repo / "build" / "out.sarif").exists())
+                self.assertFalse((self.tmp / "out.sarif").exists() or (self.tmp / "victim.sarif").exists())
+        with mock.patch.object(depcruise, "MAX_INPUT_BYTES", 10):
+            self.assertEqual(self.convert({"summary": {"violations": []}})[0], 2)
+        (self.repo / "build" / "dc.json").unlink()
+        (self.repo / "build" / "dc.json").symlink_to(self.repo / "README.md")
+        self.assertEqual(self.convert(None)[0], 2)
+        (self.repo / "build" / "dc.json").unlink()
+        self.assertEqual(self.convert(None)[0], 2)
+
+    def test_script_runs_standalone_and_the_starter_config_keeps_three_active_rules(self) -> None:
+        _write(self.repo, "build/dc.json", json.dumps(DEPCRUISE))
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run([sys.executable, "-I", str(TEMPLATES / "depcruise_to_sarif.py"), "build/dc.json",
+                               "build/x.sarif"], cwd=self.repo, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual((proc.returncode, proc.stderr), (1, ""))
+        self.assertEqual(SarifReportParser().parse((self.repo / "build/x.sarif").read_bytes()).metrics["error_count"], 2)
+        lines = (TEMPLATES / "dependency-cruiser.cjs").read_text(encoding="utf-8").splitlines()
+        names = [line.split('"')[1] for line in lines if line.lstrip().startswith("name:")]
+        self.assertEqual(names, ["no-circular", "not-to-unresolvable", "no-orphans"])  # the active rules
+        commented = [line.split('"')[1] for line in lines if line.lstrip().startswith("//   name:")]
+        self.assertEqual([name.split("-")[0] for name in commented], ["layers", "layers", "pure", "pure"])
 
 
 if __name__ == "__main__":
