@@ -57,7 +57,8 @@ class TestVocabularyV4(unittest.TestCase):
 
         self.assertEqual(voc.HOOK_KINDS, ("static_check", "architecture", "code_health", "property_test", "mutation",
                                           "formal_spec", "visual_diff", "o11y_check", "flag_audit", "custom"))
-        self.assertEqual(voc.RESERVED_HOOK_KINDS, {"o11y_check", "flag_audit"})
+        self.assertEqual(voc.V4_ONLY_HOOK_KINDS, {"o11y_check", "flag_audit"})
+        self.assertEqual(voc.RESERVED_HOOK_KINDS, {"flag_audit"})
         self.assertEqual(voc.GAP_IDS, voc.HOOK_KINDS[:-1])
         self.assertEqual(voc.V3_PLUS_SCHEMA_VERSIONS, (3, 4))
         for manifest, want in (({"schema_version": 3}, True), ({"schema_version": 4}, True),

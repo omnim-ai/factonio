@@ -1814,6 +1814,65 @@ class TestHarnessProfilesToolkitHardening(unittest.TestCase):
         self.assertEqual(hp.toolkit_metadata({"stack": ["jvm"], "stack_profiles": ["jvm", "generic"]}), {})
         self.assertEqual(hp.toolkit_metadata({}), {})
 
+    def test_tracing_sdks_detection_per_top4_stack(self) -> None:
+        def sdks(manifests: dict[str, Any], stacks: tuple[str, ...] = _TOP4) -> list[str]:
+            out = hp.detect_capabilities(set(), manifests=manifests, stack_profiles=list(stacks), which=_which_none)
+            self.assertTrue(all(e["configured"] and not e["installed"] and e["command"] is None
+                                for e in out["tracing_sdks"]))
+            return [e["name"] for e in out["tracing_sdks"]]
+
+        go_mod = "module m\nrequire (\n\tgo.opentelemetry.io/otel/sdk v1.2.0\n)\n"
+        cases: dict[str, tuple[dict[str, Any], list[str]]] = {
+            "pyproject": ({"pyproject": {"project": {"dependencies": ["opentelemetry-sdk>=1.2"]}}},
+                          ["opentelemetry-python"]),
+            "poetry": ({"pyproject": {"tool": {"poetry": {"dependencies": {"opentelemetry-distro": "*"}}}}},
+                       ["opentelemetry-python"]),
+            "requirements": ({"requirements": "flask\nopentelemetry-api==1.0\n"}, ["opentelemetry-python"]),
+            "python exporter only": ({"requirements": "opentelemetry-exporter-otlp\n"}, []),
+            "package.json dev": ({"package_json": {"devDependencies": {"@opentelemetry/sdk-trace-web": "1"}}},
+                                 ["opentelemetry-js"]),
+            "package.json peer": ({"package_json": {"peerDependencies": {"@opentelemetry/api": "1"}}}, []),
+            "go direct block": ({"go_mod": go_mod}, ["opentelemetry-go"]),
+            "go direct line": ({"go_mod": "require go.opentelemetry.io/otel v1.2.0 // pinned\n"}, ["opentelemetry-go"]),
+            "go indirect": ({"go_mod": "require go.opentelemetry.io/otel v1.2.0 // indirect\n"}, []),
+            "go sibling module": ({"go_mod": "require go.opentelemetry.io/otelx v1.0.0\n"}, []),
+            "go contrib": ({"go_mod": "require go.opentelemetry.io/contrib/otel v1.0.0\n"}, []),
+            "cargo deps": ({"cargo_toml": {"dependencies": {"opentelemetry": "0.2"}}}, ["opentelemetry-rust"]),
+            "cargo dev": ({"cargo_toml": {"dev-dependencies": {"opentelemetry-sdk": "0.2"}}}, ["opentelemetry-rust"]),
+            "cargo workspace": ({"cargo_toml": {"workspace": {"dependencies": {"tracing-opentelemetry": "0.2"}}}},
+                                ["opentelemetry-rust"]),
+            "cargo tracing alone": ({"cargo_toml": {"dependencies": {"tracing": "0.1"}}}, []),
+            "cargo build deps": ({"cargo_toml": {"build-dependencies": {"opentelemetry": "0.2"}}}, []),
+            "cargo crate named like a python sdk": ({"cargo_toml": {"dependencies": {"opentelemetry-api": "0"}}}, []),
+            "composer named like a js sdk": ({"composer_json": {"require": {"@opentelemetry/api": "1"}}}, []),
+            "go module named opentelemetry": ({"go_mod": "require example.com/opentelemetry v1.0.0\n"}, []),
+            "everything": ({"requirements": "opentelemetry-api\n", "go_mod": go_mod,
+                            "package_json": {"dependencies": {"@opentelemetry/api": "1"}},
+                            "cargo_toml": {"dependencies": {"opentelemetry_sdk": "0.2"}}},
+                           ["opentelemetry-go", "opentelemetry-js", "opentelemetry-python", "opentelemetry-rust"]),
+        }
+        for label, (manifests, want) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(sdks(manifests), want)
+        self.assertEqual(sdks(cases["everything"][0], ("go", "jvm")), ["opentelemetry-go"])
+
+    def test_go_direct_requires(self) -> None:
+        text = ("module m\nrequire a.io/x v1 // indirect\nrequire \"b.io/y\" v2\nrequire(\n\tc.io/z v3\n"
+                "\td.io/w v4 //indirect\n\te.io/v v5 // indirectly pinned\n\tbad\n)\nrequire f.io/u v6 x\n"
+                "require ( // grouped\n\tg.io/t v7\n)\ng.io/s v8\n")
+        self.assertEqual(hp.go_direct_requires(text), ["b.io/y", "c.io/z", "e.io/v", "g.io/t"])
+        self.assertEqual(hp.go_direct_requires("require (\n\ta.io/x v1\n"), ["a.io/x"])
+        self.assertEqual(hp.go_direct_requires(None), [])
+        self.assertEqual(hp.cargo_dependency_names({"dependencies": ["x"], "dev-dependencies": {"a-b": "1"}}), {"a_b"})
+
+    def test_toolkit_metadata_never_adopts_tracing_sdks(self) -> None:
+        caps = {"tracing_sdks": [{"name": "opentelemetry-python", "stack": "python", "configured": True}],
+                "linters": [{"name": "ruff", "stack": "python", "configured": True}]}
+        meta = hp.toolkit_metadata({"stack_profiles": ["python"], "capabilities": caps})
+        self.assertEqual(meta["python"]["adopted"], ["ruff"])
+        self.assertNotIn("opentelemetry-python", meta["python"]["recommended"])
+        self.assertEqual(hp.NON_TOOLKIT_CAPABILITY_CATEGORIES, {"tracing_sdks"})
+
     def test_manifest_stack_adds_one_token_per_matched_pack_the_stack_does_not_select(self) -> None:
         self.assertEqual(hp.manifest_stack([], ["js_ts"]), ["node"])
         self.assertEqual(hp.manifest_stack(["make"], ["python", "generic"]), ["make", "python"])

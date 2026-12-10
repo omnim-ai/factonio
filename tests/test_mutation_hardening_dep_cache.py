@@ -145,9 +145,11 @@ class TestStackPackToolkit(unittest.TestCase):
               StackToolkitEntry("x" * 64, "custom", None), StackToolkitEntry("mypy", "static_check", None))
         item = dataclasses.replace(pack, toolkit=ok)
         self.assertIs(validate_stack_pack(item), item)
+        delivered = dataclasses.replace(pack, toolkit=(StackToolkitEntry("ruff", "o11y_check", None),))
+        self.assertIs(validate_stack_pack(delivered), delivered)  # o11y_check is delivered, no longer reserved
         what = "^stack pack 'jvm' toolkit "
         tools: tuple[Any, ...] = (1, None, "", "Ruff", "-x", "x" * 65, "é")
-        kinds: tuple[Any, ...] = (1, None, "lint", "o11y_check", "flag_audit", "invariant")
+        kinds: tuple[Any, ...] = (1, None, "lint", "flag_audit", "invariant")
         hooks: tuple[Any, ...] = (1, False, "", "Lint", "a_b")
         cases: list[tuple[Any, str]] = [
             (list(ok), "must be a tuple of StackToolkitEntry records$"),

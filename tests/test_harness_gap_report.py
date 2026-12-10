@@ -110,7 +110,7 @@ class TestStatus(unittest.TestCase):
     def test_defaults_by_category(self) -> None:
         expected = {"static_check": "gap", "tests": "gap", "architecture": "gap", "code_health": "gap",
                     "property_test": "gap", "mutation": "gap", "formal_spec": "not_applicable",
-                    "visual_diff": "not_applicable", "o11y_check": "planned", "flag_audit": "planned"}
+                    "visual_diff": "not_applicable", "o11y_check": "not_applicable", "flag_audit": "planned"}
         report = _report()
         self.assertEqual({c["category"]: c["status"] for c in report["categories"]}, expected)
         self.assertEqual([c["phase"] for c in report["categories"]], [1, 1, 1, 1, 1, 1, 1, 1, 2, 2])
@@ -121,6 +121,38 @@ class TestStatus(unittest.TestCase):
                                  ({}, "not_applicable")):
             with self.subTest(stateful=stateful):
                 self.assertEqual(_cat(_report(stateful_core=stateful), "formal_spec")["status"], status)
+
+    def test_o11y_check_status_precedence_follows_tracing_sdk_signals(self) -> None:
+        sdk = {"tracing_sdks": [_cap("opentelemetry-go", "go")]}
+        waiver = [{"gap": "o11y_check"}]
+        cases: dict[str, tuple[dict[str, Any], str, list[str]]] = {
+            "required hook": ({"hooks": [_hook("o", "o11y_check")], "capabilities": sdk, "waivers": waiver},
+                              "gated", []),
+            "waived": ({"hooks": [_hook("o", "o11y_check", optional=True)], "capabilities": sdk, "waivers": waiver},
+                       "waived", []),
+            "optional hook": ({"hooks": [_hook("o", "o11y_check", optional=True)]}, "optional_only", ["adopt", "waive"]),
+            "configured sdk": ({"capabilities": sdk}, "gap", ["adopt", "waive"]),
+            "external signal": ({"signals": ["o11y_check"]}, "gap", ["waive"]),
+            "unconfigured sdk": ({"capabilities": {"tracing_sdks": [_cap("opentelemetry-go", "go", False)]}},
+                                 "not_applicable", []),
+            "other capability": ({"capabilities": {"linters": [_cap("ruff", "python")]}}, "not_applicable", []),
+            "other signal": ({"signals": ["flag_audit"]}, "not_applicable", []),
+            "no signal": ({}, "not_applicable", []),
+        }
+        for label, (kw, status, actions) in cases.items():
+            with self.subTest(label):
+                report = _report(**kw)
+                self.assertEqual((_cat(report, "o11y_check")["status"], _cat(report, "o11y_check")["actions"]),
+                                 (status, actions))
+                self.assertEqual(_cat(report, "flag_audit")["status"], "planned")
+                self.assertEqual(_cat(report, "o11y_check")["phase"], 2)
+
+    def test_reserved_kind_is_planned_even_with_signals(self) -> None:
+        self.assertEqual(g.category_status("flag_audit", [], [], False, STATEFUL_NONE, True), "planned")
+        self.assertEqual(g.category_status("o11y_check", [], [], False, STATEFUL_NONE, True), "gap")
+        self.assertEqual(g.category_status("o11y_check", [], [], False, STATEFUL_NONE), "not_applicable")
+        self.assertEqual(g.category_status("visual_diff", [], [], False, STATEFUL_NONE, True), "not_applicable")
+        self.assertEqual(g.CATEGORY_CAPABILITIES["o11y_check"], ("tracing_sdks",))
 
     def test_reserved_kinds_and_visual_diff_hooks_gate(self) -> None:
         report = _report(hooks=[_hook("o", "o11y_check"), _hook("v", "visual_diff", optional=True)])
@@ -307,7 +339,7 @@ class TestReportShape(unittest.TestCase):
                           report["manifest_schema_version"], report["stacks"], report["storage_advisories"]),
                          (1, "advisory", False, False, None, ["go", "python"], ["go_cache_opt_in"]))
         self.assertEqual(report["summary"], {"gated": 1, "optional_only": 1, "waived": 0, "gap": 4,
-                                             "not_applicable": 2, "planned": 2, "opportunities": 0})
+                                             "not_applicable": 3, "planned": 1, "opportunities": 0})
         self.assertEqual(list(_cat(report, "tests")), ["category", "phase", "status", "hooks", "optional_hooks",
                                                        "waivers", "actions"])
         self.assertEqual(_report(manifest_schema_version=3)["manifest_schema_version"], 3)

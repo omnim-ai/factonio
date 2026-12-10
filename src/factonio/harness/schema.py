@@ -32,7 +32,7 @@ from ..foundation.vocabulary import (
     GAP_IDS,
     HOLDOUT_REDACTED,
     HOOK_KINDS as HOOK_KINDS,
-    RESERVED_HOOK_KINDS,
+    V4_ONLY_HOOK_KINDS,
     is_utf8_text,
     is_v3_plus_manifest as is_v3_plus_manifest,
     redact_holdout_text,
@@ -451,14 +451,14 @@ def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") 
 
 
 def reserved_kind_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
-    """One error per hook of ``hooks`` whose ``kind`` is a `RESERVED_HOOK_KINDS` kind unless ``manifest`` is a
+    """One error per hook of ``hooks`` whose ``kind`` is a `V4_ONLY_HOOK_KINDS` kind unless ``manifest`` is a
     schema-v4 harness.json (a v2/v3, unsupported or absent manifest, i.e. a verify.md-only Harness, never runs one)."""
     version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
     if type(version) is int and version == V4_SCHEMA_VERSION:
         return []
     return [f"{label}[{idx}].kind {hook['kind']!r} requires a schema_version 4 harness.json"
             for idx, hook in enumerate(parse_hooks_list(hooks))
-            if isinstance(hook, dict) and isinstance(hook.get("kind"), str) and hook["kind"] in RESERVED_HOOK_KINDS]
+            if isinstance(hook, dict) and isinstance(hook.get("kind"), str) and hook["kind"] in V4_ONLY_HOOK_KINDS]
 
 
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may

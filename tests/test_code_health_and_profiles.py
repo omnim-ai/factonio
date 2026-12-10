@@ -30,7 +30,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.harness import profiles as hp  # noqa: E402
 
 CATEGORIES = {"typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
-              "formal_verifiers", "mutation_tools", "linters", "test_runners"}
+              "formal_verifiers", "mutation_tools", "linters", "test_runners", "tracing_sdks"}
 LEGACY_PROFILE_KEYS = {"repo_path", "stack", "manifests", "entrypoints", "workflows", "ci_commands", "commands",
                        "routes", "route_sources", "cli_commands", "cli_sources", "source_files", "files_scanned",
                        "truncated"}
@@ -179,6 +179,18 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
         for entries in profile["capabilities"].values():
             self.assertEqual([e["name"] for e in entries], sorted(e["name"] for e in entries))
         self.assertNotIn("tsc", _names(profile, "typecheckers"))
+
+    def test_tracing_sdks_read_every_root_requirements_file_and_stay_out_of_the_toolkit(self):
+        from factonio.harness.profiles import toolkit_metadata
+
+        profile = self._profile({"requirements-dev.txt": "opentelemetry-sdk==1.2\n", "requirements.txt": "flask\n",
+                                 "app/core.py": "x = 1\n", "sub/requirements.txt": "opentelemetry-api\n"})
+        self.assertEqual([(e["name"], e["configured"], e["installed"]) for e in profile["capabilities"]["tracing_sdks"]],
+                         [("opentelemetry-python", True, False)])
+        self.assertNotIn("opentelemetry-python", str(toolkit_metadata(profile)))
+        nested = self._profile({"requirements.txt": "flask\n", "app/core.py": "x = 1\n",
+                                "sub/requirements-dev.txt": "opentelemetry-api\n"})
+        self.assertEqual(nested["capabilities"]["tracing_sdks"], [])
 
     def test_js_ts_go_and_rust_profiles(self):
         js = self._profile(JS_FILES)

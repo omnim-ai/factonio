@@ -632,7 +632,8 @@ def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, An
         "tsconfig": load_json(root / "tsconfig.json"),
         "go_mod": read_text(root / "go.mod") if "go.mod" in file_set else "",
         "golangci": read_text(root / golangci) if golangci else "",
-        "requirements": read_text(root / "requirements.txt") if "requirements.txt" in file_set else "",
+        "requirements": "\n".join(read_text(root / f) for f in sorted(file_set)
+                                  if "/" not in f and f.startswith("requirements") and f.endswith(".txt")),
         "go_fuzz": sorted(f for f in file_set if f.endswith("_test.go") and "func Fuzz" in read_text(root / f)),
     }
 

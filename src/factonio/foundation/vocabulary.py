@@ -55,7 +55,9 @@ HOOK_KINDS: tuple[str, ...] = (
     "o11y_check", "flag_audit", "custom",
 )
 # Phase 2 hook kinds only a schema-v4 harness.json may declare (ordinary command hooks, no kind-specific keys).
-RESERVED_HOOK_KINDS: frozenset[str] = frozenset({"o11y_check", "flag_audit"})
+V4_ONLY_HOOK_KINDS: frozenset[str] = frozenset({"o11y_check", "flag_audit"})
+# Phase 2 hook kinds not yet delivered: no toolkit may name them and `gap_report` reports them `planned`.
+RESERVED_HOOK_KINDS: frozenset[str] = frozenset({"flag_audit"})
 # Verification gaps a schema-v4 `gap_waivers` entry may waive: every hook kind except `custom`.
 GAP_IDS: tuple[str, ...] = tuple(k for k in HOOK_KINDS if k != "custom")
 # Harness schema versions carrying every schema-v3 feature (setup_steps, runtime, cache_env, dep_cache, report hooks).
@@ -74,7 +76,7 @@ def is_v3_plus_manifest(manifest: Any) -> bool:
 # Verification capability categories `harness_profiles` detects and a `ports.StackHookDefault` names.
 CAPABILITY_CATEGORIES: tuple[str, ...] = (
     "typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
-    "formal_verifiers", "mutation_tools", "linters", "test_runners",
+    "formal_verifiers", "mutation_tools", "linters", "test_runners", "tracing_sdks",
 )
 # Schema v1 hook kinds that schema v2 refuses on live manifests (decision d_878d99b03add).
 DEPRECATED_HOOK_KINDS: frozenset[str] = frozenset({"invariant"})
