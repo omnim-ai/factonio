@@ -90,6 +90,29 @@ class TestDetect(unittest.TestCase):
                          [("go", "growthbook")])
         self.assertEqual(_sdks({"go_mod": "require github.com/flagsmith/flagsmith-go-client/v2v v1\n"}, ["go"]), [])
 
+    def test_go_reads_only_require_declarations(self) -> None:
+        sdk = "github.com/open-feature/go-sdk"
+        cases = {
+            f"module x\n// Removed SDK: {sdk}\n": [],
+            f'require "{sdk}" v1.0.0\n': [("go", "openfeature")],
+            f'require (\n\t"{sdk}" v1.0.0\n)\n': [("go", "openfeature")],
+            f"require (\n\t`{sdk}/v2` v2.0.0 // indirect\n)\n": [("go", "openfeature")],
+            f"require {sdk} v1.0.0 // indirect\n": [("go", "openfeature")],
+            f"require(\n// {sdk} v1\n\n)\n": [],
+            f"require (\n)\n{sdk} v1\n": [],
+            f"module {sdk}\nreplace {sdk} => ../x\nexclude {sdk} v1\nretract v1\n": [],
+            f"require x v1 {sdk}\n": [],
+            f'require "{sdk} v1\n': [],
+            f'require "{sdk}\\x" v1\n': [],
+            f"require `{sdk} v1\n": [],
+            f'require "" v1\nrequire {sdk}"x v1\n': [],
+            f"// require {sdk} v1\n": [],
+            f"Require {sdk} v1\n": [],
+        }
+        for go_mod, want in cases.items():
+            with self.subTest(go_mod=go_mod):
+                self.assertEqual(_sdks({"go_mod": go_mod}, ["go"]), want)
+
     def test_shape_and_detected(self) -> None:
         none = ff.detect_feature_flags({}, ["python"], {"flags.json": '{"cflags": []}'})
         self.assertEqual(none, {"detected": False, "sdks": [], "registries": []})
@@ -187,6 +210,24 @@ class TestGapReportEndToEnd(unittest.TestCase):
             code, out, _ = harness_cli()("harness", "audit", str(repo))
             self.assertIn("  gap: flag_audit (actions: waive)\n", out)
             self.assertNotIn("  planned: ", out)
+
+    def test_go_sdk_comment_is_no_signal_and_quoted_require_is(self) -> None:
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            for go_mod, detected, status in (
+                    ("module x\n\n// Removed SDK: github.com/open-feature/go-sdk\n", False, "not_applicable"),
+                    ('module x\n\nrequire "github.com/open-feature/go-sdk" v1.0.0\n', True, "gap"),
+                    ('module x\n\nrequire (\n\t"github.com/open-feature/go-sdk" v1.0.0\n)\n', True, "gap")):
+                with self.subTest(go_mod=go_mod):
+                    _write(repo, "go.mod", go_mod)
+                    _commit_all(repo, "go.mod")
+                    self.assertEqual(_flags(repo)["detected"], detected)
+                    self.assertEqual(_flags(repo)["sdks"], [{"name": "openfeature", "stack": "go"}] if detected else [])
+                    report = audit_harness(str(repo), record_trail=False)["gap_report"]
+                    flag = next(c for c in report["categories"] if c["category"] == "flag_audit")
+                    self.assertEqual(flag["status"], status)
 
 
 if __name__ == "__main__":

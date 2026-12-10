@@ -55,12 +55,38 @@ _STACK_MANIFEST_KEYS: dict[str, tuple[str, ...]] = {
     "rust": ("cargo_toml",),
 }
 _PEP503_SEPARATORS_RE = re.compile(r"[-_.]+")
+# One `go.mod` lexer token; module paths never contain a backslash, so an escaped or unterminated quote is `bad`.
+_GO_TOKEN_RE = re.compile(r'(?P<comment>//)|"(?P<quoted>[^"\\]*)"|`(?P<raw>[^`]*)`|(?P<bad>["`])|[()]|[^\s()"`]+')
+
+
+def _go_words(line: str) -> list[str]:
+    """``line``'s `go.mod` tokens before any `//` comment, quoted paths unquoted; ``[]`` for a malformed quote."""
+    words: list[str] = []
+    for match in _GO_TOKEN_RE.finditer(line):
+        if match["comment"]:
+            break
+        if match["bad"]:
+            return []
+        words.append(match["quoted"] or match["raw"] or match[0])
+    return words
 
 
 def _go_modules(go_mod: str) -> set[str]:
-    """Lower-cased whitespace-separated `go.mod` words, each also without its `/vN` major-version suffix."""
-    words = {w.lower() for w in go_mod.split() if "/" in w}
-    return words | {re.sub(r"/v\d+$", "", w) for w in words}
+    """The lower-cased module paths of the `go.mod` `require` declarations (single-line and `require ( ... )`
+    blocks; comments, `replace`/`exclude`/`retract` ignored), each also without its `/vN` major-version suffix."""
+    paths: set[str] = set()
+    in_block = False
+    for line in go_mod.splitlines():
+        words = _go_words(line)
+        if in_block:
+            in_block = words[:1] != [")"]
+            required = words if in_block else []
+        elif words[:2] == ["require", "("]:
+            in_block, required = True, []
+        else:
+            required = words[1:] if words[:1] == ["require"] else []
+        paths.update(path.lower() for path in required[:1])
+    return paths | {re.sub(r"/v\d+$", "", path) for path in paths}
 
 
 def stack_dependencies(manifests: Mapping[str, Any], stack: str) -> set[str]:
