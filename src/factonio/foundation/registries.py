@@ -334,7 +334,7 @@ def validate_report_parser(parser: Any) -> ReportParser:
              f"report parser {pid!r} thresholds must be a tuple of uniquely keyed ReportThreshold")
     for threshold in thresholds:
         _report_bound(threshold, threshold.default, f"report parser {pid!r} threshold {threshold.key} default")
-    _require(type(getattr(parser, "supports_required_attributes", False)) is bool,
+    _require(not hasattr(parser, "supports_required_attributes") or type(parser.supports_required_attributes) is bool,
              f"report parser {pid!r} supports_required_attributes must be a boolean")
     return parser
 

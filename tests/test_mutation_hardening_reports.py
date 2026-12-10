@@ -479,7 +479,7 @@ class TestRequiredAttributesHardening(unittest.TestCase):
         self.assertEqual(self._keys(["x" * 128]), ("x" * 128,))
         self.assertEqual(len(self._keys([f"k{i}" for i in range(32)])), 32)
         for bad in ([], ["x" * 129], [f"k{i}" for i in range(33)], ["a", "a"], [""], ["\x01"], [1], "ab"):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, r"^report\.required_attributes must be"):
                 self._keys(bad)
         self.assertEqual(validate_report_config(self.RAW, hook_kind="o11y_check").required_attributes, ())
 
@@ -523,6 +523,7 @@ class TestRequiredAttributesHardening(unittest.TestCase):
         bare = validate_report_config(self.RAW, hook_kind="o11y_check")
         self.assertEqual(hr.evaluate_report(bare, ReportSummary("otel_traces", metrics, (), 0))["violations"], [])
         hook = {"name": "t", "kind": "o11y_check", "command": "true"}
+        self.assertEqual(hr.report_loosening([hook], [hook]), [])
         base = {**hook, "report": {**self.RAW, "required_attributes": ["a", "b"]}}
         for live, want in ((["a", "b", "c"], []), (["b"], ["drops its committed report required attribute `a`"]),
                            (None, ["drops its committed report required attribute `a`",
