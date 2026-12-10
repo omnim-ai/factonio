@@ -14,6 +14,20 @@ default_hooks:
     capability: "rubocop"
     description: "RuboCop offenses."
     optional: true
+  - name: "tests-ruby"
+    kind: "custom"
+    command: "bundle exec rspec"
+    category: "test_runners"
+    capability: "rspec"
+    description: "RSpec tests, else Minitest via rake test."
+    optional: true
+  - name: "architecture-ruby"
+    kind: "architecture"
+    command: "bundle exec packwerk check"
+    category: "architecture_linters"
+    capability: "packwerk"
+    description: "Packwerk package boundaries from packwerk.yml."
+    optional: true
 cache_env:
   BUNDLE_USER_CACHE: "{cache_dir}/bundler"
 slotted_cache_env: []

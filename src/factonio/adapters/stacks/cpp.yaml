@@ -14,6 +14,13 @@ default_hooks:
     capability: "cppcheck"
     description: "cppcheck static analysis."
     optional: true
+  - name: "tests-cpp"
+    kind: "custom"
+    command: "ctest --test-dir build --output-on-failure"
+    category: "test_runners"
+    capability: "ctest"
+    description: "CTest over the CMake build directory."
+    optional: true
 cache_env:
   CCACHE_DIR: "{cache_dir}/ccache"
 slotted_cache_env: []

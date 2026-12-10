@@ -365,6 +365,20 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("code_health_tools", "clang-tidy", "cpp", "clang-tidy", "run-clang-tidy -p build", (".clang-tidy",)),
     CapabilitySpec("code_health_tools", "cppcheck", "cpp", "cppcheck", "cppcheck --error-exitcode=1 --quiet .",
                    (".cppcheck", "cppcheck.cfg")),
+    CapabilitySpec("test_runners", "maven-surefire", "jvm", "mvn", f"{_MAVEN} test", ("pom.xml",), gradle_task="test"),
+    CapabilitySpec("test_runners", "gradle-test", "jvm", "gradle", "gradle test",
+                   ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"), gradle_task="test"),
+    CapabilitySpec("test_runners", "dotnet-test", "dotnet", "dotnet", "dotnet test",
+                   probe=_declares(("dotnet_proj",), "Microsoft.NET.Test.Sdk")),
+    CapabilitySpec("test_runners", "phpunit", "php", "phpunit", "vendor/bin/phpunit", ("phpunit.xml", "phpunit.xml.dist"),
+                   ("phpunit/phpunit",), installs=("vendor/bin/phpunit",)),
+    CapabilitySpec("test_runners", "rspec", "ruby", "rspec", "bundle exec rspec", (".rspec", "spec/spec_helper.rb"),
+                   probe=_mentions(("gemfile",), "rspec")),
+    CapabilitySpec("test_runners", "minitest", "ruby", "rake", "bundle exec rake test", ("test/test_helper.rb",),
+                   probe=_mentions(("gemfile",), "minitest")),
+    CapabilitySpec("test_runners", "exunit", "elixir", "mix", "mix test", ("test/test_helper.exs",)),
+    CapabilitySpec("test_runners", "ctest", "cpp", "ctest", "ctest --test-dir build --output-on-failure",
+                   ("CMakeLists.txt",)),
     CapabilitySpec("tracing_sdks", "opentelemetry-python", "python", probe=_declares_dependency(
         _python_dependency_tables, "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-distro", normalize=_pep503)),
     CapabilitySpec("tracing_sdks", "opentelemetry-js", "js_ts", probe=_declares_dependency(
@@ -2009,9 +2023,12 @@ def _go_hooks(profile: Mapping[str, Any],
             hook["report"] = report
     tests["exclusive"] = True
     health.update(max_crap=10, changed_only=True)
+    arch_lint = _caps(profile, "architecture_linters", "go-arch-lint")
+    go_arch = [_native("architecture-go-arch-lint", "architecture", "go-arch-lint check", _ready(arch_lint),
+                       "go-arch-lint component rules from .go-arch-lint.yml.")] if arch_lint.get("configured") else []
     return [
         _native("go-vet", "static_check", "go vet ./...", _ready(vet), "go vet over every package."),
-        lint, arch, tests, health,
+        lint, arch, *go_arch, tests, health,
         _native("property-tests-go", "property_test", "go test -run '^Fuzz' ./..." if _ready(fuzz) else "go test ./...",
                 go_ready, "Go fuzz seed corpora / rapid properties."),
     ], planned
@@ -2080,20 +2097,24 @@ def _optional_stack_hook_rows() -> tuple[tuple[str, str, str, str, str, str, str
 
 
 # A pack hook's bound capability -> same-category alternatives, in preference order, used when it is not configured.
-_CAPABILITY_ALTERNATIVES: dict[str, tuple[str, ...]] = {"checkstyle": ("detekt", "ktlint-gradle", "spotless")}
+_CAPABILITY_ALTERNATIVES: dict[str, tuple[str, ...]] = {"checkstyle": ("detekt", "ktlint-gradle", "spotless"),
+                                                         "maven-surefire": ("gradle-test",), "rspec": ("minitest",)}
 
 
 def _optional_stack_hooks(profile: Mapping[str, Any], stacks: list[str],
                           files: Iterable[str] = ()) -> list[dict[str, Any]]:
     """Always-optional native hooks of the matched optional-hook stacks (a configured capability's command wins,
     then a configured `_CAPABILITY_ALTERNATIVES` entry's, else the bound capability's Gradle task in a Gradle
-    repository, else the pack's fallback command)."""
+    repository, else the pack's fallback command). An `architecture_linters` row is scaffolded only when its
+    capability is configured: an unconfigured architecture tool can only fail."""
     runner = jvm_gradle_runner(files)
     hooks: list[dict[str, Any]] = []
     for stack, name, kind, category, cap_name, fallback, description in _optional_stack_hook_rows():
         if stack in stacks:
             candidates = [_caps(profile, category, n) for n in (cap_name, *_CAPABILITY_ALTERNATIVES.get(cap_name, ()))]
             chosen = next((c for c in candidates if c.get("configured") and c.get("command")), candidates[0])
+            if category == "architecture_linters" and not chosen.get("configured"):
+                continue
             task = _GRADLE_TASKS.get(cap_name)
             fallback = f"{runner} {task}" if runner and task else fallback
             command = str(chosen["command"]) if chosen.get("configured") and chosen.get("command") else fallback

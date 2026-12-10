@@ -21,6 +21,20 @@ default_hooks:
     capability: "dialyzer"
     description: "Dialyzer analysis."
     optional: true
+  - name: "tests-elixir"
+    kind: "custom"
+    command: "mix test"
+    category: "test_runners"
+    capability: "exunit"
+    description: "ExUnit tests."
+    optional: true
+  - name: "architecture-elixir"
+    kind: "architecture"
+    command: "mix compile --warnings-as-errors"
+    category: "architecture_linters"
+    capability: "boundary"
+    description: "Boundary rules enforced by the compiler."
+    optional: true
 cache_env:
   HEX_HOME: "{cache_dir}/hex"
 slotted_cache_env: []

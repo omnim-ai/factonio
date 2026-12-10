@@ -73,6 +73,8 @@ class TestHookCategories(unittest.TestCase):
             "junit": (_hook("a", "static_check", report={"parser": "junit"}), ["static_check", "tests"]),
             "lcov": (_hook("a", "code_health", report={"parser": "lcov"}), ["code_health", "tests"]),
             "coverage_py": (_hook("a", "mutation", report={"parser": "coverage_py"}), ["mutation", "tests"]),
+            "cobertura": (_hook("a", "code_health", report={"parser": "cobertura"}), ["code_health", "tests"]),
+            "jacoco": (_hook("a", "static_check", report={"parser": "jacoco"}), ["static_check", "tests"]),
             "custom with report": (_hook("a", "custom", report={"parser": "lcov"}), ["tests"]),
             "sarif": (_hook("a", "static_check", report={"parser": "sarif"}), ["static_check"]),
             "report not a mapping": (_hook("a", "mutation", report="junit"), ["mutation"]),
@@ -101,6 +103,69 @@ class TestHookCategories(unittest.TestCase):
         self.assertEqual((_cat(report, "mutation")["hooks"], _cat(report, "mutation")["status"]), ([], "gap"))
         self.assertEqual((_cat(report, "tests")["hooks"], _cat(report, "tests")["optional_hooks"]), ([], ["cov"]))
         self.assertEqual(_cat(report, "code_health")["status"], "optional_only")
+
+
+class TestEmbeddedArchitectureLinters(unittest.TestCase):
+    def test_vocabularies(self) -> None:
+        self.assertEqual(g.TEST_REPORT_PARSERS, ("junit", "lcov", "coverage_py", "cobertura", "jacoco"))
+        self.assertEqual(g.EMBEDDED_ARCHITECTURE_LINTERS, {"archunit": "tests", "konsist": "tests",
+                                                           "netarchtest": "tests", "archunitnet": "tests",
+                                                           "phpat": "static_check"})
+
+    def _arch(self, hooks: list[Any], *caps: tuple[str, str, Any], cap_category: str = "architecture_linters",
+              **kw: Any) -> tuple[str, list[str], list[str], list[str]]:
+        entries = [_cap(name, stack, configured) for name, stack, configured in caps]
+        arch = _cat(_report(hooks=hooks, capabilities={cap_category: entries}, **kw), "architecture")
+        return arch["status"], arch["hooks"], arch["optional_hooks"], arch["actions"]
+
+    def test_tests_hooks_cover_test_embedded_linters(self) -> None:
+        tests = [_hook("tests-jvm", "custom"), _hook("cov", "code_health", optional=True, report={"parser": "jacoco"}),
+                 _hook("lint", "static_check")]
+        for name, stack in (("archunit", "jvm"), ("konsist", "jvm"), ("netarchtest", "dotnet"),
+                            ("archunitnet", "dotnet")):
+            with self.subTest(name):
+                self.assertEqual(self._arch(tests, (name, stack, True)), ("gated", ["tests-jvm"], ["cov"], []))
+        optional = [_hook("tests-jvm", "custom", optional=True), _hook("lint", "static_check")]
+        self.assertEqual(self._arch(optional, ("archunit", "jvm", True)),
+                         ("optional_only", [], ["tests-jvm"], ["adopt", "waive"]))
+        self.assertEqual(self._arch([_hook("lint", "static_check")], ("archunit", "jvm", True)),
+                         ("gap", [], [], ["adopt", "waive"]))
+
+    def test_static_check_hooks_cover_phpat(self) -> None:
+        hooks = [_hook("phpstan", "static_check"), _hook("lint", "static_check", optional=True),
+                 _hook("tests-php", "custom")]
+        self.assertEqual(self._arch(hooks, ("phpat", "php", True)), ("gated", ["phpstan"], ["lint"], []))
+        both = self._arch(hooks, ("phpat", "php", True), ("archunit", "jvm", True), ("deptrac", "php", True))
+        self.assertEqual(both, ("gated", ["phpstan", "tests-php"], ["lint"], []))
+        shared = [_hook("junit", "static_check", report={"parser": "junit"}),
+                  _hook("opt", "static_check", optional=True, report={"parser": "junit"})]
+        self.assertEqual(self._arch(shared, ("phpat", "php", True), ("archunit", "jvm", True)),
+                         ("gated", ["junit"], ["opt"], []))
+        self.assertEqual(self._arch([_hook("lint", "static_check", optional=True)], ("phpat", "php", True)),
+                         ("optional_only", [], ["lint"], ["adopt", "waive"]))
+
+    def test_unconfigured_or_dedicated_linters_keep_the_exact_status(self) -> None:
+        hooks = [_hook("tests", "custom"), _hook("lint", "static_check")]
+        gap = ("gap", [], [], ["waive"])
+        self.assertEqual(self._arch(hooks), gap)
+        self.assertEqual(self._arch(hooks, ("archunit", "jvm", False)), gap)
+        self.assertEqual(self._arch(hooks, ("archunit", "jvm", "true")), gap)
+        self.assertEqual(self._arch(hooks, ("archunit", "jvm", True), cap_category="test_runners"), gap)
+        self.assertEqual(self._arch(hooks, ("deptrac", "php", True)), ("gap", [], [], ["adopt", "waive"]))
+        self.assertEqual(self._arch(hooks, ("archunit", "jvm", True), waivers=[{"gap": "architecture"}])[:2],
+                         ("gated", ["tests"]))
+
+    def test_a_declared_architecture_hook_wins(self) -> None:
+        hooks = [_hook("tests", "custom"), _hook("arch", "architecture", optional=True)]
+        self.assertEqual(self._arch(hooks, ("archunit", "jvm", True)),
+                         ("optional_only", [], ["arch"], ["adopt", "waive"]))
+        index = {"architecture": (["a"], []), "tests": (["t"], ["o"]), "static_check": ([], [])}
+        self.assertEqual(g.embedded_architecture_hooks(index, [("architecture_linters", "archunit", "jvm")]),
+                         (["a"], []))
+        index["architecture"] = ([], [])
+        self.assertEqual(g.embedded_architecture_hooks(index, [("architecture_linters", "archunit", "jvm")]),
+                         (["t"], ["o"]))
+        self.assertEqual(g.embedded_architecture_hooks(index, []), ([], []))
 
 
 class TestStatus(unittest.TestCase):
