@@ -728,6 +728,38 @@ class TestFlagAuditCheck(_RepoCase):
         self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
             ("a.go", 2, "KEY"), ("a.js", 2, "KEY"), ("a.ts", 2, "KEY"), ("b.go", 8, "V")])
 
+    def test_comments_never_bind_or_break_literal_keys_and_destructuring_reassignments_bind(self) -> None:
+        table = flag_check.constant_table
+        for form in ("({KEY} = obj)", "({a: KEY} = obj)", '({KEY = "x"} = obj)', "[KEY] = arr", "[a, KEY] = arr",
+                     "({a: {KEY}} = obj)", "x = [KEY] = arr"):
+            self.assertEqual(table(f'let KEY = "k"\n{form}\n', "js_ts"), {}, form)
+        for form in ("obj[KEY] = 1", "f([KEY], x)", "if ([KEY] == x) {}", "x = {KEY}", "f(KEY)\nfoo[i] = 1",
+                     "// [KEY] = arr", "/* KEY = 1 */", 'f("// KEY = 1", `[KEY] = a`)'):
+            self.assertEqual(table(f'const KEY = "k"\n{form}\n', "js_ts"), {"KEY": "k"}, form)
+        self.assertEqual(table('const K = "a // b";\nconst L = "x" /* y */ ;\nconst M = "m" /* + */ + x\n', "js_ts"),
+                         {"K": "a // b", "L": "x"})
+        self.assertEqual(table("const K: &str = \"k\";\n// let K = 1;\nfn f<'a>(x: &'a str) {}\n", "rust"), {"K": "k"})
+        self.assertEqual(table('const K = "k"\n/* var K = 1\n*/\nvar s = `// K := 1`\n', "go"), {"K": "k"})
+        self.assertEqual(flag_check.blank_comments('a = "#x" # c\nb\n', "python"), 'a = "#x"    \nb\n')
+        self.assertEqual(flag_check.blank_comments("x /* a\nb */ y", "rust"), "x     \n     y")
+        self.assertEqual(flag_check.blank_comments("// c\n", "other"), "// c\n")
+        self.assertEqual(flag_check.blank_comments("f('a;b', `x\ny`) // c", "js_ts", strings=True), "f('   ', ` \n `)     ")
+        _write(self.repo, "a.js", '// const KEY = "old"\nuseFlag(KEY)\n')
+        _write(self.repo, "b.js", 'const KEY = "old";\n// KEY = "other"\nuseFlag(KEY)\n')
+        _write(self.repo, "a.go", 'package a\n// const KEY = "old"\nfunc f() { c.BooleanValue(ctx, KEY, false, ec) }\n')
+        _write(self.repo, "a.rs", '/* const KEY: &str = "old"; */\nfn f() { c.get_bool_value(KEY, None, None); }\n')
+        _write(self.repo, "c.ts", 'useFlag("old" /* key */, false)\nuseFlag("old" + x)\nuseFlag("new-ui" + "-x")\n'
+                                  '// useFlag("new-ui")\n')
+        _write(self.repo, "c.py", 'c.get_boolean_value("old" # key\n, False)\n')
+        _write(self.repo, "main.js", 'let FLAG = "beta";\n({FLAG} = config);\nclient.getBooleanValue(FLAG, false);\n')
+        code, report, _ = self.audit(REGISTRY_V1, "--as-of", "2026-12-10")
+        assert report is not None
+        self.assertEqual((code, report["undeclared_references"]), (0, []))
+        self.assertEqual({f["key"]: f["references_count"] for f in report["flags"]}, {"beta": 0, "new-ui": 1, "old": 3})
+        self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
+            ("a.go", 3, "KEY"), ("a.js", 2, "KEY"), ("a.rs", 2, "KEY"), ("c.ts", 2, '"old" + x'),
+            ("c.ts", 3, '"new-ui" + "-x"'), ("main.js", 3, "FLAG")])
+
     def test_symlinked_parent_directories_are_never_followed(self) -> None:
         lookup = 'c.get_boolean_value("{}")\n'
         _write(self.repo, "src/app.py", lookup.format("inside"))

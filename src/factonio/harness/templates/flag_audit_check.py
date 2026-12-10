@@ -240,18 +240,48 @@ def is_test_file(rel: str) -> bool:
     return bool(TEST_DIRS.intersection(dirs)) or bool(_TEST_NAME_RE.fullmatch(name))
 
 
+_C_COMMENT = r"(?P<comment>//[^\n]*|/\*[\s\S]*?(?:\*/|\Z))"
+# Per stack: the string literals or comments of `blank_comments`.
+# shortcut: JS/TS regex literals and nested template / Rust block comments are not lexed; a parser would need them.
+_LEXEMES: Dict[str, "re.Pattern[str]"] = {
+    "python": re.compile(r"'''[\s\S]*?'''|" + r'"""[\s\S]*?"""|' + r"'(?:[^'\\\n]|\\[\s\S])*'|"
+                         + r'"(?:[^"\\\n]|\\[\s\S])*"|(?P<comment>#[^\n]*)'),
+    "js_ts": re.compile(_STRING + "|" + _C_COMMENT),
+    "go": re.compile(r'"(?:[^"\\\n]|\\[^\n])*"|`[^`]*`|' + r"'(?:[^'\\\n]|\\[^\n])*'|" + _C_COMMENT),
+    "rust": re.compile(r'(?<!\w)b?r(#*)"[\s\S]*?"\1|b?"(?:[^"\\]|\\[\s\S])*"|'
+                       + r"b?'(?:[^'\\\n]|\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}|[^\n]))'|" + _C_COMMENT),
+}
+
+
+def _spaces(raw: str) -> str:
+    return re.sub(r"[^\n]", " ", raw)
+
+
+def blank_comments(text: str, stack: str, strings: bool = False) -> str:
+    """``text`` with every comment of ``stack``'s language (and, with ``strings``, every string literal's contents)
+    replaced by spaces: line breaks and offsets stay exact; the other string literals stay untouched."""
+    def blank(m: "re.Match[str]") -> str:
+        if m["comment"] is not None:
+            return _spaces(m[0])
+        return m[0][0] + _spaces(m[0][1:-1]) + m[0][-1] if strings else m[0]
+    lexemes = _LEXEMES.get(stack)
+    return lexemes.sub(blank, text) if lexemes else text
+
+
 def _lines(text: str, found: Sequence[Tuple[str, int]]) -> List[Tuple[str, int]]:
     """``found`` with each character offset replaced by its 1-based line number."""
     starts = [0] + [m.end() for m in re.finditer("\n", text)]
     return [(item, bisect.bisect_right(starts, pos)) for item, pos in found]
 
 
-def _whole_literal_key(text: str, m: "re.Match[str]", stack: str) -> bool:
-    """Whether the built-in lookup match ``m`` is a fixed key: its literal is the whole key argument and never an
-    interpolated JS/TS template."""
+def _whole_literal_key(code: str, m: "re.Match[str]", stack: str) -> bool:
+    """Whether the built-in lookup match ``m`` (of the raw text) is a fixed key: never an interpolated JS/TS template,
+    and either inside a comment of ``code`` (`blank_comments`) or the whole key argument up to comment trivia."""
     if stack == "js_ts" and m["q"] == "`" and "${" in m["key"]:
         return False
-    return not text[m.end():_argument_end(text, m.start("q"))].strip()
+    if code[m.start("q")] != m["q"]:  # a commented-out lookup counts, as before comment awareness
+        return True
+    return not code[m.end():_argument_end(code, m.start("q"))].strip()
 
 
 def _usable_key(key: Optional[str]) -> bool:
@@ -263,8 +293,9 @@ def find_references(text: str, ext: str, patterns: Sequence["re.Pattern[str]"]) 
     """``(key, line)`` for every built-in lookup of ``ext``'s stack and every ``patterns`` match in ``text``."""
     found: List[Tuple[str, int]] = []
     stack = EXT_STACK.get(ext, "")
+    code = blank_comments(text, stack)
     for pattern in BUILTIN_LOOKUPS.get(stack, ()):
-        found.extend((m["key"], m.start("key")) for m in pattern.finditer(text) if _whole_literal_key(text, m, stack))
+        found.extend((m["key"], m.start("key")) for m in pattern.finditer(text) if _whole_literal_key(code, m, stack))
     for pattern in patterns:
         found.extend((m[1], m.start(1)) for m in pattern.finditer(text) if _usable_key(m[1]))
     return _lines(text, found)
@@ -347,6 +378,7 @@ _GO_NAMES = r"[A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*"
 _GO_BLOCK_RE = re.compile(r"\b(?P<kw>const|var)[ \t]*\((?:(?P<body>[ \t]*(?://[^\n]*)?\n.*?)^[ \t]*\)|"
                           r"(?P<line>[^\n]*?)\))", re.S | re.M)
 _PARENS = r"\((?:[^()]|\([^()]*\))*\)"  # a parenthesised list with at most one nesting level
+_DESTRUCTURE = r"\{(?:[^{};]|\{[^{};]*\})*\}|\[(?:[^\[\];]|\[[^\[\];]*\])*\]"  # at most one nesting level
 _COMMENTS = r"[ \t]*(?:/\*[^\n]*?\*/[ \t]*)*"
 _JS_NOT_PARAMS = r"(?!(?:if|while|switch|return|typeof|await|new|in|of|else|do|case|void|delete|throw|yield)\b)"
 # Per stack: the literal declaration (groups ``name`` and ``lit``) and every binding form (group ``names``).
@@ -364,6 +396,7 @@ REGEX_CONSTANTS: Dict[str, Tuple["re.Pattern[str]", Tuple["re.Pattern[str]", ...
                re.compile(r"(?P<names>" + _PARENS + r")\s*(?::[^{};=()]*)?=>"),
                re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*=>"),
                re.compile(r"\b(?:const|let|var)\s*(?P<names>[{\[][^;]*?[}\]])\s*(?::[^=;\n]*)?(?:=(?![=>])|\bof\b|\bin\b)"),
+               re.compile(r"(?:^|(?<=[(;,{}=]))\s*(?P<names>" + _DESTRUCTURE + r")\s*=(?![=>])", re.M),  # reassignment
                re.compile(r"\bimport\b(?P<names>[^;'\"`]*?)\bfrom\b"))),
     "go": (re.compile(r"\bconst[ \t]+(?P<name>[A-Za-z_]\w*)(?:[ \t]+string)?[ \t]*=[ \t]*"
                       r"(?P<lit>\"[^\"\n]*\"|`[^`\n]*`)" + _COMMENTS + r"(?://[^\n]*)?$", re.M),
@@ -412,9 +445,10 @@ def constant_table(text: str, stack: str) -> Dict[str, str]:
         return python_constants(text)
     if stack not in REGEX_CONSTANTS:
         return {}
-    source = _flatten_go_blocks(text) if stack == "go" else text
+    flat = _flatten_go_blocks if stack == "go" else str
     literal, bindings = REGEX_CONSTANTS[stack]
-    return _single_literals(_binding_counts(source, bindings), {m["name"]: m["lit"] for m in literal.finditer(source)})
+    counts = _binding_counts(flat(blank_comments(text, stack, strings=True)), bindings)
+    return _single_literals(counts, {m["name"]: m["lit"] for m in literal.finditer(flat(blank_comments(text, stack)))})
 
 
 # --- pure core: key arguments ----------------------------------------------------------------------------------
@@ -463,7 +497,7 @@ def resolve_arguments(text: str, ext: str) -> Tuple[List[Tuple[str, int]], List[
     """``(resolved, dynamic)`` for ``text``'s non-literal key arguments: ``(key, line)`` of each identifier bound once
     in the file to a plain string literal, ``(expression, line)`` of every other one."""
     stack = EXT_STACK.get(ext, "")
-    arguments = key_arguments(text, stack)
+    arguments = key_arguments(blank_comments(text, stack), stack)
     name_re = IDENT_RE.get(stack, _IDENT)
     table = constant_table(text, stack) if any(name_re.fullmatch(e) for e, _ in arguments) else {}
     resolved = [(table[e], pos) for e, pos in arguments if e in table]  # table keys are identifiers only
