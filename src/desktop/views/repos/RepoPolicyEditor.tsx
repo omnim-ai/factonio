@@ -9,20 +9,27 @@ import type { PolicyFieldV2, RepoV2 } from '../../types/api.generated'
 import { POLICY_FIELDS, fmtPolicyValue } from './policyFields'
 import type { PolicyFieldSpec, PolicyKey } from './policyFields'
 
-/** Field -> the user's selection, only for fields the user changed; `''` means Inherit. */
+/** Field -> the user's selection, only for fields the user changed; `''` means Inherit (clearable fields). */
 export type RepoEdits = Partial<Record<PolicyKey, string>>
 
-/** The select value the live snapshot implies: the stored override (valid or not), else `''` (Inherit). */
-export function liveChoice(field: PolicyFieldV2): string {
-  return (field.source === 'repo' || field.source === 'invalid') && field.value !== null ? String(field.value) : ''
+/**
+ * The select value the live snapshot implies: the stored override (valid or not), else `''` (Inherit) for a
+ * clearable field or the effective value for a mandatory one (`''` only when nothing is served).
+ */
+export function liveChoice(spec: PolicyFieldSpec, field: PolicyFieldV2): string {
+  if ((field.source === 'repo' || field.source === 'invalid') && field.value !== null) return String(field.value)
+  return spec.clearable === true || field.effective === null ? '' : String(field.effective)
 }
 
-/** The PATCH body of `edits`: Inherit is `null`, a numeric field a whole number, anything else its option code. */
+/**
+ * The PATCH body of `edits`: Inherit is `null` (clearable fields only; a mandatory field never sends `null`),
+ * a numeric field a whole number, anything else its option code.
+ */
 export function editsBody(edits: RepoEdits): Record<string, RepoPatchValue> {
   const body: Record<string, RepoPatchValue> = {}
   for (const f of POLICY_FIELDS) {
     const v = edits[f.key]
-    if (v === undefined) continue
+    if (v === undefined || (v === '' && f.clearable !== true)) continue
     body[f.key] = v === '' ? null : f.numeric === true && /^\d+$/.test(v) ? Number(v) : v
   }
   return body
@@ -45,7 +52,9 @@ function FieldSelect({ spec, field, value, dirty, onChange }: { spec: PolicyFiel
       {dirty ? <span key="c" className="fc2-changed">{' · changed'}</span> : null}
     </label>
     <select key="s" id={id} name={spec.key} className="fc2-in" value={value} onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(String(e.target.value))}>
-      <option key="__inherit" value="">{`Inherit (global: ${fmtPolicyValue(field.inherited)})`}</option>
+      {spec.clearable === true
+        ? <option key="__inherit" value="">{`Inherit (global: ${fmtPolicyValue(field.inherited)})`}</option>
+        : value === '' ? <option key="__unset" value="" disabled>{'—'}</option> : null}
       {[...spec.options, ...extra].map(o => <option key={o} value={o}>{o}</option>)}
     </select>
     {field.source === 'invalid' ? <span key="w" className="fc2-err">{`Invalid value · using ${fmtPolicyValue(field.effective)}`}</span> : null}
@@ -117,7 +126,7 @@ export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginCont
     <fieldset key="f" className="fc2-form-grid" disabled={saving}>
       {POLICY_FIELDS.map(spec => {
         const field = repo[spec.key]
-        const live = liveChoice(field)
+        const live = liveChoice(spec, field)
         const value = edits[spec.key] ?? live
         return <FieldSelect key={spec.key} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {
           setEdits(prev => applyEdit(prev, spec.key, v, live))

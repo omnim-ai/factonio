@@ -9,18 +9,20 @@ export interface PolicyFieldSpec {
   /** The choices offered for a repository override; the PATCH route stays the only validator. */
   readonly options: readonly string[]
   readonly numeric?: true
+  /** Offers "Inherit" (PATCH `null`); the other fields are mandatory explicit per-repo values (`CLEARABLE_REPO_FIELDS`). */
+  readonly clearable?: true
 }
 
 export const POLICY_FIELDS: readonly PolicyFieldSpec[] = [
   { key: 'merge_policy', label: 'Merge policy', options: ['ask', 'auto'] },
-  { key: 'merge_method', label: 'Merge method', options: ['squash', 'merge', 'rebase'] },
+  { key: 'merge_method', label: 'Merge method', options: ['squash', 'merge', 'rebase'], clearable: true },
   { key: 'publish_policy', label: 'Publish policy', options: ['ask', 'auto'] },
   { key: 'max_retries', label: 'Max retries', options: ['1', '2', '3', '4', '5', '6', '8', '10'], numeric: true },
-  { key: 'gate_verify_on_ci', label: 'CI pre-gate', options: ['auto', 'always', 'never'] },
-  { key: 'overlap_rebase_policy', label: 'Overlap-rebase policy', options: ['strict', 'conflicts_only'] },
-  { key: 'default_rigor', label: 'Rigor', options: ['standard', 'high'] },
-  { key: 'design_provider', label: 'Design provider', options: ['hermes', 'claude-design', 'off'] },
-  { key: 'design_approval', label: 'Design approval', options: ['ask', 'auto'] },
+  { key: 'gate_verify_on_ci', label: 'CI pre-gate', options: ['auto', 'always', 'never'], clearable: true },
+  { key: 'overlap_rebase_policy', label: 'Overlap-rebase policy', options: ['strict', 'conflicts_only'], clearable: true },
+  { key: 'default_rigor', label: 'Rigor', options: ['standard', 'high'], clearable: true },
+  { key: 'design_provider', label: 'Design provider', options: ['hermes', 'claude-design', 'off'], clearable: true },
+  { key: 'design_approval', label: 'Design approval', options: ['ask', 'auto'], clearable: true },
 ]
 
 export const fmtPolicyValue = (v: string | number | null): string => (v === null ? '—' : String(v))

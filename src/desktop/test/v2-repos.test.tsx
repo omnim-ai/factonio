@@ -241,17 +241,47 @@ function openEditor(rest?: RestHandler) {
 }
 
 const optionsOf = (sel: HostNode) => findAll(sel, n => n.type === 'option').map(h => [h.node.props['value'], normText(h.node)])
+const CLEARABLE = ['merge_method', 'gate_verify_on_ci', 'overlap_rebase_policy', 'default_rigor', 'design_provider', 'design_approval'] as const
+const MANDATORY = ['merge_policy', 'publish_policy', 'max_retries'] as const
 const dirtyFields = (tree: unknown) => findAll(editor(tree), byAttr('data-dirty', 'true')).map(h => h.node.props['data-field'])
 
 describe('repo policy editor (PATCH /repos/{slug})', () => {
-  test('every field offers Inherit (global: <inherited>) and starts from the served override', () => {
+  test('clearable fields offer Inherit (global: <inherited>); mandatory fields edit their explicit value; starts from the served override', () => {
     const tree = openEditor().render()
     expect(optionsOf(control(tree, 'merge_method'))).toEqual([['', 'Inherit (global: squash)'], ['squash', 'squash'], ['merge', 'merge'], ['rebase', 'rebase']])
+    for (const k of CLEARABLE) expect([k, optionsOf(control(tree, k))[0]]).toEqual([k, ['', `Inherit (global: ${String(DEFAULTS[k].inherited)})`]])
+    expect(optionsOf(control(tree, 'merge_policy'))).toEqual([['ask', 'ask'], ['auto', 'auto']])
+    expect(optionsOf(control(tree, 'publish_policy'))).toEqual([['ask', 'ask'], ['auto', 'auto'], ['sometimes', 'sometimes']])
+    expect(optionsOf(control(tree, 'max_retries'))).toEqual(['1', '2', '3', '4', '5', '6', '8', '10'].map(v => [v, v]))
+    expect(findAll(editor(tree), n => n.type === 'option' && normText(n).startsWith('Inherit')).length).toBe(CLEARABLE.length)
     expect(findAll(editor(tree), n => n.type === 'select').map(h => [h.node.props['name'], h.node.props['value']])).toEqual([
-      ['merge_policy', ''], ['merge_method', 'rebase'], ['publish_policy', 'sometimes'], ['max_retries', '5'], ['gate_verify_on_ci', ''],
+      ['merge_policy', 'ask'], ['merge_method', 'rebase'], ['publish_policy', 'sometimes'], ['max_retries', '5'], ['gate_verify_on_ci', ''],
       ['overlap_rebase_policy', ''], ['default_rigor', ''], ['design_provider', ''], ['design_approval', ''],
     ])
     expect(normText(get(get(editor(tree), byAttr('data-field', 'publish_policy')), hasCls('fc2-err')))).toBe('Invalid value · using ask')
+  })
+
+  test('all six clearable fields send null on Inherit; mandatory fields send explicit values, never null', async () => {
+    const stored = Object.fromEntries(CLEARABLE.map(k => [k, pf(DEFAULTS[k].effective, 'repo', 'x', DEFAULTS[k].inherited)]))
+    const m = openEditor(() => ({ ok: true }))
+    answer({ repos: ok({ ...REPOS, repos: [{ ...API, ...stored }, WEB] }) })
+    for (const k of CLEARABLE) choose(m.render(), k, '')
+    choose(m.render(), 'merge_policy', 'auto')
+    choose(m.render(), 'publish_policy', 'ask')
+    choose(m.render(), 'max_retries', '1')
+    await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: {
+      merge_policy: 'auto', merge_method: null, publish_policy: 'ask', max_retries: 1, gate_verify_on_ci: null,
+      overlap_rebase_policy: null, default_rigor: null, design_provider: null, design_approval: null, confirmed: true,
+    } }])
+  })
+
+  test('a mandatory field never sends null, even for an empty selection', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    for (const k of MANDATORY) choose(m.render(), k, '')
+    choose(m.render(), 'default_rigor', 'high')
+    await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { default_rigor: 'high', confirmed: true } }])
   })
 
   test('only changed fields are PATCHed (Inherit is null, retries a number); dirty fields survive a background refresh', async () => {
@@ -275,10 +305,10 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
   })
 
   test('server validation text shows inline on save and the edits stay', async () => {
-    const m = openEditor(() => Promise.reject({ status: 422, body: { detail: 'merge_policy cannot be cleared.' } }))
+    const m = openEditor(() => Promise.reject({ status: 422, body: { detail: 'merge_policy must be one of: auto, ask.' } }))
     choose(m.render(), 'merge_policy', 'auto')
     const tree = await submit(m)
-    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('merge_policy cannot be cleared.')
+    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('merge_policy must be one of: auto, ask.')
     expect(control(tree, 'merge_policy').props['value']).toBe('auto')
     expect(env.notifications).toEqual([])
   })

@@ -1873,7 +1873,7 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
           await wait(40);
           keepInView('[data-drawer="harness"]');
         }} else if (i === 2) {{
-          setCaption(3, 'Edit policy: every field offers Inherit (global: …), naming the value it would inherit');
+          setCaption(3, 'Edit policy: optional fields offer Inherit (global: …); merge/publish policy and max retries are set explicitly per repository');
           press('button[data-action="close-harness"]');
           await wait(40);
           press('article[data-slug="omnim-ai-factonio"] button[data-action="edit-policy"]');
