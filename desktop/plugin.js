@@ -4941,7 +4941,7 @@ function Field({ label, required, error, id, children }) {
     ]
   });
 }
-function KindPicker({ draft, hasTarget, set }) {
+function KindPicker({ draft, hasTarget, disabled, set }) {
   if (draft.kind === "override" || !hasTarget)
     return null;
   const radio = (kind, label) => /* @__PURE__ */ jsxs15("label", {
@@ -4952,6 +4952,7 @@ function KindPicker({ draft, hasTarget, set }) {
         name: "fc2-led-kind",
         value: kind,
         checked: draft.kind === kind,
+        disabled,
         onChange: () => set({ kind })
       }, "i"),
       /* @__PURE__ */ jsx20("span", {
@@ -4970,7 +4971,7 @@ function KindPicker({ draft, hasTarget, set }) {
     ]
   });
 }
-function EvidenceRows({ rows, error, required, onChange }) {
+function EvidenceRows({ rows, error, required, disabled, onChange }) {
   const edit = (i, patch) => onChange(rows.map((r, j) => j === i ? { ...r, ...patch } : r));
   return /* @__PURE__ */ jsxs15("fieldset", {
     className: "fc2-led-ev",
@@ -4991,6 +4992,7 @@ function EvidenceRows({ rows, error, required, onChange }) {
             "aria-label": `Evidence ${i + 1} key`,
             placeholder: "Key",
             value: r.key,
+            disabled,
             onChange: (e) => edit(i, { key: String(e.target.value) })
           }, "k"),
           /* @__PURE__ */ jsx20("input", {
@@ -4998,6 +5000,7 @@ function EvidenceRows({ rows, error, required, onChange }) {
             "aria-label": `Evidence ${i + 1} value`,
             placeholder: "Value",
             value: r.value,
+            disabled,
             onChange: (e) => edit(i, { value: String(e.target.value) })
           }, "v"),
           /* @__PURE__ */ jsx20("button", {
@@ -5005,6 +5008,7 @@ function EvidenceRows({ rows, error, required, onChange }) {
             className: "fc2-btn fc2-btn--sm fc2-btn--ghost",
             "data-action": "ev-remove",
             "aria-label": `Remove evidence row ${i + 1}`,
+            disabled,
             onClick: () => onChange(rows.filter((_r, j) => j !== i)),
             children: "Remove"
           }, "x")
@@ -5014,6 +5018,7 @@ function EvidenceRows({ rows, error, required, onChange }) {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "ev-add",
+        disabled,
         onClick: () => onChange([...rows, { key: "", value: "" }]),
         children: "Add evidence row"
       }, "add"),
@@ -5048,10 +5053,10 @@ function Target({ target }) {
   });
 }
 var NO_DECISION = "Factonio answered without the recorded decision; refresh the Ledger to check it.";
-function useDecisionPost(ctx, onBusy) {
+function useDecisionPost(ctx, initial, onAttempt, onBusy) {
   const client = useQueryClient();
   const inflightRef = useRef(false);
-  const [attempt, setAttempt] = useState(null);
+  const attemptRef = useRef(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const post = async (body) => {
@@ -5059,8 +5064,10 @@ function useDecisionPost(ctx, onBusy) {
       return null;
     inflightRef.current = true;
     const sig = JSON.stringify(body);
-    const key = attempt?.sig === sig ? attempt.key : newIdempotencyKey();
-    setAttempt({ sig, key });
+    const prev = attemptRef.current;
+    const key = prev?.sig === sig ? prev.key : newIdempotencyKey();
+    attemptRef.current = { sig, key };
+    onAttempt({ sig, key });
     setBusy(true);
     onBusy(true);
     setError(null);
@@ -5092,7 +5099,7 @@ var SUBS = {
 function submitLabel(draft) {
   return { note: "Add note", correction: "Add correction", override: "Issue override" }[draft.kind];
 }
-function PhaseSelect({ draft, phases, error, set }) {
+function PhaseSelect({ draft, phases, error, disabled, set }) {
   return /* @__PURE__ */ jsx20(Field, {
     label: "Phase",
     required: true,
@@ -5102,6 +5109,7 @@ function PhaseSelect({ draft, phases, error, set }) {
       className: "fc2-in",
       name: "phase",
       value: draft.phase,
+      disabled,
       "aria-required": "true",
       ...invalid(error, "fc2-led-phase-err"),
       onChange: (e) => set({ phase: String(e.target.value) }),
@@ -5118,7 +5126,7 @@ function PhaseSelect({ draft, phases, error, set }) {
     })
   });
 }
-function OverrideFields({ draft, target, errors, set }) {
+function OverrideFields({ draft, target, errors, disabled, set }) {
   if (draft.kind !== "override")
     return null;
   return [
@@ -5131,6 +5139,7 @@ function OverrideFields({ draft, target, errors, set }) {
         className: "fc2-in fc2-mono",
         name: "decision",
         value: draft.decision,
+        disabled,
         "aria-required": "true",
         ...invalid(errors.decision, "fc2-led-decision-err"),
         onChange: (e) => set({ decision: String(e.target.value) }),
@@ -5147,6 +5156,7 @@ function OverrideFields({ draft, target, errors, set }) {
           type: "checkbox",
           name: "ack",
           checked: draft.ack,
+          disabled,
           ...invalid(errors.ack, "fc2-led-ack-err"),
           onChange: (e) => set({ ack: e.target.checked === true })
         }, "i"),
@@ -5198,11 +5208,12 @@ function GuardBar({ setGuard, onClose }) {
     ]
   });
 }
-function Composer({ ctx, mode, target, phases, scope, base, initial, restored, onDraft, onBusy, onClose, onSaved }) {
+function Composer({ ctx, mode, target, phases, scope, base, initial, restored, attempt, onAttempt, onDraft, onBusy, onClose, onSaved }) {
   const [draft, setDraft] = useState(initial);
   const [shown, setShown] = useState({});
   const [guard, setGuard] = useState(false);
-  const send = useDecisionPost(ctx, onBusy);
+  const send = useDecisionPost(ctx, attempt, onAttempt, onBusy);
+  const locked = send.busy;
   const set = (patch) => setDraft((d) => {
     const next = { ...d, ...patch };
     onDraft(next);
@@ -5264,6 +5275,7 @@ function Composer({ ctx, mode, target, phases, scope, base, initial, restored, o
       /* @__PURE__ */ jsx20(KindPicker, {
         draft,
         hasTarget: target !== null,
+        disabled: locked,
         set
       }, "k"),
       /* @__PURE__ */ jsx20(Field, {
@@ -5278,6 +5290,7 @@ function Composer({ ctx, mode, target, phases, scope, base, initial, restored, o
           maxLength: WHY_MAX,
           "aria-required": "true",
           value: draft.why,
+          disabled: locked,
           ...invalid(shown.why, "fc2-led-why-err"),
           onChange: (e) => set({ why: String(e.target.value) })
         })
@@ -5286,18 +5299,21 @@ function Composer({ ctx, mode, target, phases, scope, base, initial, restored, o
         draft,
         phases,
         error: shown.phase,
+        disabled: locked,
         set
       }, "phase"),
       /* @__PURE__ */ jsx20(OverrideFields, {
         draft,
         target,
         errors: shown,
+        disabled: locked,
         set
       }, "ov"),
       /* @__PURE__ */ jsx20(EvidenceRows, {
         rows: draft.evidence,
         error: shown.evidence,
         required: draft.kind === "override",
+        disabled: locked,
         onChange: (evidence) => set({ evidence })
       }, "ev"),
       send.error === null ? null : /* @__PURE__ */ jsx20("p", {
@@ -5920,6 +5936,11 @@ function useComposer(phases) {
   const [composer, setComposer] = useState(null);
   const [busy, setBusy] = useState(false);
   const draftsRef = useRef(new Map);
+  const attemptsRef = useRef(new Map);
+  const forget = (key) => {
+    draftsRef.current.delete(key);
+    attemptsRef.current.delete(key);
+  };
   const activeRef = useRef(0);
   const open = (mode, target) => {
     const key = draftKey(mode, target);
@@ -5928,7 +5949,7 @@ function useComposer(phases) {
     const restored = kept !== undefined && isDirty(kept, base);
     activeRef.current += 1;
     setBusy(false);
-    setComposer({ token: activeRef.current, mode, target, key, base, initial: restored ? kept : base, restored });
+    setComposer({ token: activeRef.current, mode, target, key, base, initial: restored ? kept : base, restored, attempt: attemptsRef.current.get(key) ?? null });
   };
   const props = (c, flash) => {
     const live = () => activeRef.current === c.token;
@@ -5942,18 +5963,22 @@ function useComposer(phases) {
         if (live())
           draftsRef.current.set(c.key, d);
       },
+      onAttempt: (a) => {
+        if (live())
+          attemptsRef.current.set(c.key, a);
+      },
       onBusy: (b) => {
         if (live())
           setBusy(b);
       },
       onClose: (keep) => {
         if (!keep)
-          draftsRef.current.delete(c.key);
+          forget(c.key);
         if (live())
           close();
       },
       onSaved: (item) => {
-        draftsRef.current.delete(c.key);
+        forget(c.key);
         if (!live())
           return;
         close();
@@ -6060,6 +6085,7 @@ function LedgerSurface({ ctx, status, openAuditTick }) {
         base: open.base,
         initial: open.initial,
         restored: open.restored,
+        attempt: open.attempt,
         ...c.props(open, rows.setFlash)
       }, `c-${open.token}`),
       /* @__PURE__ */ jsx22(Filters, {

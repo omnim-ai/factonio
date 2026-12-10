@@ -6,7 +6,7 @@ import { V2_KEY, parseV2Error, postTrailDecision } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import type { LedgerItem, TaxonomyPhase, TrailDecisionResponseV2 } from '../../types/api.generated'
 import { WHY_MAX, decisionBody, draftErrors, isDirty, overrideCodes } from './draft'
-import type { ComposerMode, Draft, DraftErrors, EvidenceRow } from './draft'
+import type { ComposerMode, Draft, DraftErrors, EvidenceRow, PostAttempt } from './draft'
 
 export interface ComposerProps {
   readonly ctx: PluginContext
@@ -21,6 +21,9 @@ export interface ComposerProps {
   /** The draft to start from: a kept one, or `base`. */
   readonly initial: Draft
   readonly restored: boolean
+  /** The kept draft's last post attempt, so a retry after reopening reuses its key. */
+  readonly attempt: PostAttempt | null
+  onAttempt(attempt: PostAttempt): void
   /** Every edit, so the Ledger can keep the draft when this composer closes. */
   onDraft(draft: Draft): void
   onBusy(busy: boolean): void
@@ -50,10 +53,10 @@ function Field({ label, required, error, id, children }: { label: string; requir
   </label>
 }
 
-function KindPicker({ draft, hasTarget, set }: { draft: Draft; hasTarget: boolean; set: (d: Partial<Draft>) => void }) {
+function KindPicker({ draft, hasTarget, disabled, set }: { draft: Draft; hasTarget: boolean; disabled: boolean; set: (d: Partial<Draft>) => void }) {
   if (draft.kind === 'override' || !hasTarget) return null
   const radio = (kind: 'note' | 'correction', label: string) => <label key={kind} className="fc2-check">
-    <input key="i" type="radio" name="fc2-led-kind" value={kind} checked={draft.kind === kind} onChange={() => set({ kind })} />
+    <input key="i" type="radio" name="fc2-led-kind" value={kind} checked={draft.kind === kind} disabled={disabled} onChange={() => set({ kind })} />
     <span key="t">{label}</span>
   </label>
   return <fieldset className="fc2-led-kind">
@@ -62,7 +65,7 @@ function KindPicker({ draft, hasTarget, set }: { draft: Draft; hasTarget: boolea
   </fieldset>
 }
 
-function EvidenceRows({ rows, error, required, onChange }: { rows: readonly EvidenceRow[]; error: string | undefined; required: boolean; onChange: (rows: EvidenceRow[]) => void }) {
+function EvidenceRows({ rows, error, required, disabled, onChange }: { rows: readonly EvidenceRow[]; error: string | undefined; required: boolean; disabled: boolean; onChange: (rows: EvidenceRow[]) => void }) {
   const edit = (i: number, patch: Partial<EvidenceRow>) => onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
   return <fieldset className="fc2-led-ev" {...invalid(error, 'fc2-led-ev-err')}>
     <legend key="l" className="fc2-label">
@@ -70,11 +73,11 @@ function EvidenceRows({ rows, error, required, onChange }: { rows: readonly Evid
       {required ? <Req key="r" /> : null}
     </legend>
     {rows.map((r, i) => <div key={`row-${i}`} className="fc2-led-ev-row">
-      <input key="k" className="fc2-in" aria-label={`Evidence ${i + 1} key`} placeholder="Key" value={r.key} onChange={(e: ChangeEvent<HTMLInputElement>) => edit(i, { key: String(e.target.value) })} />
-      <input key="v" className="fc2-in" aria-label={`Evidence ${i + 1} value`} placeholder="Value" value={r.value} onChange={(e: ChangeEvent<HTMLInputElement>) => edit(i, { value: String(e.target.value) })} />
-      <button key="x" type="button" className="fc2-btn fc2-btn--sm fc2-btn--ghost" data-action="ev-remove" aria-label={`Remove evidence row ${i + 1}`} onClick={() => onChange(rows.filter((_r, j) => j !== i))}>{'Remove'}</button>
+      <input key="k" className="fc2-in" aria-label={`Evidence ${i + 1} key`} placeholder="Key" value={r.key} disabled={disabled} onChange={(e: ChangeEvent<HTMLInputElement>) => edit(i, { key: String(e.target.value) })} />
+      <input key="v" className="fc2-in" aria-label={`Evidence ${i + 1} value`} placeholder="Value" value={r.value} disabled={disabled} onChange={(e: ChangeEvent<HTMLInputElement>) => edit(i, { value: String(e.target.value) })} />
+      <button key="x" type="button" className="fc2-btn fc2-btn--sm fc2-btn--ghost" data-action="ev-remove" aria-label={`Remove evidence row ${i + 1}`} disabled={disabled} onClick={() => onChange(rows.filter((_r, j) => j !== i))}>{'Remove'}</button>
     </div>)}
-    <button key="add" type="button" className="fc2-btn fc2-btn--sm" data-action="ev-add" onClick={() => onChange([...rows, { key: '', value: '' }])}>{'Add evidence row'}</button>
+    <button key="add" type="button" className="fc2-btn fc2-btn--sm" data-action="ev-add" disabled={disabled} onClick={() => onChange([...rows, { key: '', value: '' }])}>{'Add evidence row'}</button>
     <FieldError key="e" id="fc2-led-ev-err" text={error} />
   </fieldset>
 }
@@ -92,18 +95,20 @@ function Target({ target }: { target: LedgerItem | null }) {
 const NO_DECISION = 'Factonio answered without the recorded decision; refresh the Ledger to check it.'
 
 /** The idempotent single-flight post: one key per unchanged body (a retry), rotated on any edit. */
-function useDecisionPost(ctx: PluginContext, onBusy: (busy: boolean) => void) {
+function useDecisionPost(ctx: PluginContext, initial: PostAttempt | null, onAttempt: (a: PostAttempt) => void, onBusy: (busy: boolean) => void) {
   const client = useQueryClient()
   const inflightRef = useRef(false)
-  const [attempt, setAttempt] = useState<{ sig: string; key: string } | null>(null)
+  const attemptRef = useRef<PostAttempt | null>(initial)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const post = async (body: Record<string, unknown>): Promise<LedgerItem | null> => {
     if (inflightRef.current) return null
     inflightRef.current = true
     const sig = JSON.stringify(body)
-    const key = attempt?.sig === sig ? attempt.key : newIdempotencyKey()
-    setAttempt({ sig, key })
+    const prev = attemptRef.current
+    const key = prev?.sig === sig ? prev.key : newIdempotencyKey()
+    attemptRef.current = { sig, key }
+    onAttempt({ sig, key })
     setBusy(true)
     onBusy(true)
     setError(null)
@@ -135,25 +140,25 @@ function submitLabel(draft: Draft): string {
   return { note: 'Add note', correction: 'Add correction', override: 'Issue override' }[draft.kind]
 }
 
-function PhaseSelect({ draft, phases, error, set }: { draft: Draft; phases: readonly TaxonomyPhase[]; error: string | undefined; set: (d: Partial<Draft>) => void }) {
+function PhaseSelect({ draft, phases, error, disabled, set }: { draft: Draft; phases: readonly TaxonomyPhase[]; error: string | undefined; disabled: boolean; set: (d: Partial<Draft>) => void }) {
   return <Field label="Phase" required error={error} id="fc2-led-phase-err">
-    <select className="fc2-in" name="phase" value={draft.phase} aria-required="true" {...invalid(error, 'fc2-led-phase-err')} onChange={(e: ChangeEvent<HTMLSelectElement>) => set({ phase: String(e.target.value) })}>
+    <select className="fc2-in" name="phase" value={draft.phase} disabled={disabled} aria-required="true" {...invalid(error, 'fc2-led-phase-err')} onChange={(e: ChangeEvent<HTMLSelectElement>) => set({ phase: String(e.target.value) })}>
       <option key="" value="">{'Choose a phase'}</option>
       {phases.map(p => <option key={p.code} value={p.code}>{p.label}</option>)}
     </select>
   </Field>
 }
 
-function OverrideFields({ draft, target, errors, set }: { draft: Draft; target: LedgerItem | null; errors: DraftErrors; set: (d: Partial<Draft>) => void }) {
+function OverrideFields({ draft, target, errors, disabled, set }: { draft: Draft; target: LedgerItem | null; errors: DraftErrors; disabled: boolean; set: (d: Partial<Draft>) => void }) {
   if (draft.kind !== 'override') return null
   return [
     <Field key="decision" label="Override" required error={errors.decision} id="fc2-led-decision-err">
-      <select className="fc2-in fc2-mono" name="decision" value={draft.decision} aria-required="true" {...invalid(errors.decision, 'fc2-led-decision-err')} onChange={(e: ChangeEvent<HTMLSelectElement>) => set({ decision: String(e.target.value) })}>
+      <select className="fc2-in fc2-mono" name="decision" value={draft.decision} disabled={disabled} aria-required="true" {...invalid(errors.decision, 'fc2-led-decision-err')} onChange={(e: ChangeEvent<HTMLSelectElement>) => set({ decision: String(e.target.value) })}>
         {overrideCodes(target).map(c => <option key={c} value={c}>{c}</option>)}
       </select>
     </Field>,
     <label key="ack" className="fc2-check">
-      <input key="i" type="checkbox" name="ack" checked={draft.ack} {...invalid(errors.ack, 'fc2-led-ack-err')} onChange={(e: ChangeEvent<HTMLInputElement>) => set({ ack: e.target.checked === true })} />
+      <input key="i" type="checkbox" name="ack" checked={draft.ack} disabled={disabled} {...invalid(errors.ack, 'fc2-led-ack-err')} onChange={(e: ChangeEvent<HTMLInputElement>) => set({ ack: e.target.checked === true })} />
       <span key="t">
         {'I accept the risk of this override; it stays in the Ledger for good.'}
         <Req key="r" />
@@ -174,11 +179,13 @@ function GuardBar({ setGuard, onClose }: { setGuard: (open: boolean) => void; on
 }
 
 /** "Add note or correction" / "Issue override…": an inline form posting `POST /v2/trail/decisions`. */
-export function Composer({ ctx, mode, target, phases, scope, base, initial, restored, onDraft, onBusy, onClose, onSaved }: ComposerProps) {
+export function Composer({ ctx, mode, target, phases, scope, base, initial, restored, attempt, onAttempt, onDraft, onBusy, onClose, onSaved }: ComposerProps) {
   const [draft, setDraft] = useState<Draft>(initial)
   const [shown, setShown] = useState<DraftErrors>({})
   const [guard, setGuard] = useState(false)
-  const send = useDecisionPost(ctx, onBusy)
+  const send = useDecisionPost(ctx, attempt, onAttempt, onBusy)
+  // Edits made while a post is in flight would be lost when it succeeds and clears the draft.
+  const locked = send.busy
   // Keeping the draft is idempotent, so a replayed updater is harmless.
   const set = (patch: Partial<Draft>) => setDraft(d => {
     const next = { ...d, ...patch }
@@ -210,13 +217,13 @@ export function Composer({ ctx, mode, target, phases, scope, base, initial, rest
     <p key="s" className="fc2-help">{SUBS[mode]}</p>
     {restored ? <p key="r" className="fc2-note fc2-led-restored" role="status">{'Draft restored from earlier.'}</p> : null}
     <Target key="t" target={target} />
-    <KindPicker key="k" draft={draft} hasTarget={target !== null} set={set} />
+    <KindPicker key="k" draft={draft} hasTarget={target !== null} disabled={locked} set={set} />
     <Field key="why" label={draft.kind === 'override' ? 'Reason' : 'Text'} required error={shown.why} id="fc2-led-why-err">
-      <textarea className="fc2-in" name="why" rows={3} maxLength={WHY_MAX} aria-required="true" value={draft.why} {...invalid(shown.why, 'fc2-led-why-err')} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => set({ why: String(e.target.value) })} />
+      <textarea className="fc2-in" name="why" rows={3} maxLength={WHY_MAX} aria-required="true" value={draft.why} disabled={locked} {...invalid(shown.why, 'fc2-led-why-err')} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => set({ why: String(e.target.value) })} />
     </Field>
-    <PhaseSelect key="phase" draft={draft} phases={phases} error={shown.phase} set={set} />
-    <OverrideFields key="ov" draft={draft} target={target} errors={shown} set={set} />
-    <EvidenceRows key="ev" rows={draft.evidence} error={shown.evidence} required={draft.kind === 'override'} onChange={evidence => set({ evidence })} />
+    <PhaseSelect key="phase" draft={draft} phases={phases} error={shown.phase} disabled={locked} set={set} />
+    <OverrideFields key="ov" draft={draft} target={target} errors={shown} disabled={locked} set={set} />
+    <EvidenceRows key="ev" rows={draft.evidence} error={shown.evidence} required={draft.kind === 'override'} disabled={locked} onChange={evidence => set({ evidence })} />
     {send.error === null ? null : <p key="err" className="fc2-err" role="alert">{send.error}</p>}
     {guard
       ? <GuardBar key="guard" setGuard={setGuard} onClose={onClose} />

@@ -10,7 +10,7 @@ import { Seg } from '../../components/Seg'
 import { dayKeyOfMs, groupBy, plural, trailMs } from '../../pure/formatters'
 import type { LedgerItem, LedgerResponse, ReposResponse, StatusResponse, TaxonomyPhase, TaxonomyResponse } from '../../types/api.generated'
 import { draftKey, isDirty, newDraft } from './draft'
-import type { ComposerMode, Draft } from './draft'
+import type { ComposerMode, Draft, PostAttempt } from './draft'
 import { Composer } from './Composer'
 import { DEFAULT_PRESET, OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, sameFilters, trailQuery } from './filters'
 import type { LedgerFilters, LedgerPreset } from './filters'
@@ -164,6 +164,7 @@ interface ComposerState {
   readonly base: Draft
   readonly initial: Draft
   readonly restored: boolean
+  readonly attempt: PostAttempt | null
 }
 
 /** The open composer, its kept drafts (in memory, per header / row and mode) and whether a post is in flight. */
@@ -171,6 +172,9 @@ function useComposer(phases: readonly TaxonomyPhase[]) {
   const [composer, setComposer] = useState<ComposerState | null>(null)
   const [busy, setBusy] = useState(false)
   const draftsRef = useRef(new Map<string, Draft>())
+  // Kept with its draft: a retry after "Close & keep the draft" reuses the key of an ambiguous post.
+  const attemptsRef = useRef(new Map<string, PostAttempt>())
+  const forget = (key: string) => { draftsRef.current.delete(key); attemptsRef.current.delete(key) }
   const activeRef = useRef(0)
   const open = (mode: ComposerMode, target: LedgerItem | null) => {
     const key = draftKey(mode, target)
@@ -179,20 +183,21 @@ function useComposer(phases: readonly TaxonomyPhase[]) {
     const restored = kept !== undefined && isDirty(kept, base)
     activeRef.current += 1
     setBusy(false)
-    setComposer({ token: activeRef.current, mode, target, key, base, initial: restored ? kept : base, restored })
+    setComposer({ token: activeRef.current, mode, target, key, base, initial: restored ? kept : base, restored, attempt: attemptsRef.current.get(key) ?? null })
   }
   const props = (c: ComposerState, flash: (id: string) => void) => {
     const live = () => activeRef.current === c.token
     const close = () => { activeRef.current += 1; setBusy(false); setComposer(null) }
     return {
       onDraft: (d: Draft) => { if (live()) draftsRef.current.set(c.key, d) },
+      onAttempt: (a: PostAttempt) => { if (live()) attemptsRef.current.set(c.key, a) },
       onBusy: (b: boolean) => { if (live()) setBusy(b) },
       onClose: (keep: boolean) => {
-        if (!keep) draftsRef.current.delete(c.key)
+        if (!keep) forget(c.key)
         if (live()) close()
       },
       onSaved: (item: LedgerItem) => {
-        draftsRef.current.delete(c.key)
+        forget(c.key)
         if (!live()) return
         close()
         flash(item.id)
@@ -267,7 +272,7 @@ function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; sta
     {open === null || compose === null
       ? null
       : <Composer key={`c-${open.token}`} ctx={ctx} mode={open.mode} target={open.target} phases={meta.phases} scope={filters.workstream}
-          base={open.base} initial={open.initial} restored={open.restored} {...c.props(open, rows.setFlash)} />}
+          base={open.base} initial={open.initial} restored={open.restored} attempt={open.attempt} {...c.props(open, rows.setFlash)} />}
     <Filters key="f" filters={filters} repos={meta.repos} apply={apply} />
     <ScreenState key="l" query={page.query} paused={page.paused} isEmpty={(d: LedgerResponse) => d.items.length === 0} empty={<NoMatch filters={filters} apply={apply} />}>
       {(data: LedgerResponse) => (list === null ? null : <LedgerContent data={data} list={list} filters={filters} state={rows} />)}

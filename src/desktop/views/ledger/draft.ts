@@ -17,6 +17,9 @@ export interface Draft {
   readonly ack: boolean
 }
 
+/** The last post's body signature and `idempotency_key`: a retry of the same body reuses the key. */
+export interface PostAttempt { readonly sig: string; readonly key: string }
+
 export type DraftErrors = Partial<Record<'why' | 'phase' | 'decision' | 'evidence' | 'ack', string>>
 
 export const ACCEPT_RISK = 'accept_risk'

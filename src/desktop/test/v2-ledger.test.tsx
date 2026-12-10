@@ -479,6 +479,81 @@ describe('Ledger composer', () => {
     expect(named(m.at(), 'why').props['value']).toBe('')
   })
 
+  test('every draft field is disabled while a post is in flight and editable again after an error', async () => {
+    const gates = [deferred<unknown>(), deferred<unknown>()]
+    let calls = 0
+    v2Env()
+    const m = mountLedger('', path => (path === '/v2/trail/decisions' ? must(gates[calls++]).promise : {}))
+    const locked = () => {
+      const tree = m.at()
+      const fields = ['why', 'phase', 'fc2-led-kind', 'decision', 'ack'].flatMap(n => findAll(tree, byAttr('name', n)))
+      const ev = findAll(tree, n => String(n.props['aria-label']).startsWith('Evidence ') || String(n.props['data-action']).startsWith('ev-'))
+      return [...fields, ...ev].map(h => [h.node.props['name'] ?? h.node.props['aria-label'] ?? h.node.props['data-action'], h.node.props['disabled']])
+    }
+    click(get(row(m.at(), 'd_a'), byAttr('data-action', 'toggle-row')))
+    click(get(row(m.at(), 'd_a'), byAttr('data-action', 'note-row')))
+    change(named(m.at(), 'why'), 'Wrong change id.')
+    click(act(m.at(), 'ev-add'))
+    change(get(m.at(), byAttr('aria-label', 'Evidence 1 key')), 'pr')
+    change(get(m.at(), byAttr('aria-label', 'Evidence 1 value')), '357')
+    click(act(m.at(), 'save'))
+    await settle()
+    const note = ['why', 'phase', 'fc2-led-kind', 'fc2-led-kind', 'Evidence 1 key', 'Evidence 1 value', 'Remove evidence row 1', 'ev-add']
+    expect(locked()).toEqual(note.map(n => [n, true]))
+    must(gates[0]).reject(new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable: the decision was not recorded."}}'))
+    await settle()
+    expect(locked()).toEqual(note.map(n => [n, false]))
+    click(act(m.at(), 'cancel'))
+    click(act(m.at(), 'modal-discard'))
+    click(get(row(m.at(), 'd_c'), byAttr('data-action', 'toggle-row')))
+    click(get(row(m.at(), 'd_c'), byAttr('data-action', 'override-row')))
+    change(named(m.at(), 'why'), 'Flaky e2e; accepted.')
+    change(get(m.at(), byAttr('aria-label', 'Evidence 1 key')), 'failing_check')
+    change(get(m.at(), byAttr('aria-label', 'Evidence 1 value')), 'e2e-linux')
+    change(named(m.at(), 'ack'), true)
+    click(act(m.at(), 'save'))
+    await settle()
+    const override = ['why', 'phase', 'decision', 'ack', 'Evidence 1 key', 'Evidence 1 value', 'Remove evidence row 1', 'ev-add']
+    expect(locked()).toEqual(override.map(n => [n, true]))
+    must(gates[1]).reject(new Error('network down'))
+    await settle()
+    expect(locked()).toEqual(override.map(n => [n, false]))
+  })
+
+  test('a kept draft keeps its idempotency key: reopening and retrying the unchanged body reuses it, an edit rotates it, Discard drops it', async () => {
+    v2Env()
+    const m = mountLedger('', path => {
+      if (path === '/v2/trail/decisions') throw new Error('network down')
+      return {}
+    })
+    const keys = () => bodies(m).map(b => b['idempotency_key'])
+    const stashAndReopen = () => {
+      click(act(m.at(), 'cancel'))
+      click(act(m.at(), 'modal-stash'))
+      click(act(m.at(), 'note-new'))
+    }
+    const save = async () => { click(act(m.at(), 'save')); await settle() }
+    click(act(m.at(), 'note-new'))
+    change(named(m.at(), 'why'), 'Checked by hand.')
+    change(named(m.at(), 'phase'), 'build')
+    await save()
+    stashAndReopen()
+    await save()
+    change(named(m.at(), 'why'), 'Checked by hand, twice.')
+    await save()
+    stashAndReopen()
+    await save()
+    click(act(m.at(), 'cancel'))
+    click(act(m.at(), 'modal-discard'))
+    click(act(m.at(), 'note-new'))
+    change(named(m.at(), 'why'), 'Checked by hand, twice.')
+    change(named(m.at(), 'phase'), 'build')
+    await save()
+    const [k1, k2, k3, k4, k5] = keys()
+    expect([keys().length, k2 === k1, k3 === k1, k4 === k3, k5 === k3]).toEqual([5, true, false, true, false])
+    expect(bodies(m).map(b => b['why'])).toEqual(['Checked by hand.', 'Checked by hand.', 'Checked by hand, twice.', 'Checked by hand, twice.', 'Checked by hand, twice.'])
+  })
+
   test('override needs evidence and the acknowledgement; decision is override_<code> or accept_risk', async () => {
     v2Env()
     const m = mountLedger('', () => saved('d_ov'))
