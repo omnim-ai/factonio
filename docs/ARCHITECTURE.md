@@ -166,7 +166,9 @@ contract: every label, state, eligibility and change notification a `/v2` client
   FastAPI's list-shaped 422), validate through `dashboard/schemas.py` (the source of `api.generated.ts`) and scrub.
 - `repos.py` serves `GET /v2/repos*` and `GET /v2/policy`: pure Repository > global > default inheritance with an explicit
   `source` per setting (approval policies fail closed to `ask`), harness trust from direct `.factonio/` and approval
-  store reads, and a Doctor summary that spawns nothing; a corrupt `config.yaml` / `repos.json` is a `503`.
+  store reads, and a Doctor summary that spawns nothing; a corrupt `config.yaml` / `repos.json` is a `503`. Its
+  `telemetry` block is `metrics.otlp.telemetry_view` plus an env auth-header count (never a path, invalid endpoint
+  or header name / value); it creates no `traces/` file and opens no socket.
 - `POST /v2/refresh` (capability `v2_refresh`) is the one `/v2` kick: the summary drainer and, for a `workstream`, the
   TTL-throttled Merge Gate refresher over the memoized view's `gate_targets` (v1 `GET /cards?workstream=` semantics);
   it returns `202` without waiting on the forge.
