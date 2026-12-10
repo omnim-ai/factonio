@@ -16,6 +16,14 @@ const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; 
 /** The words of one served stage state (`pass` → `passed`); unknown states read as waiting. */
 export const stageStateWord = (state: StageState): string => (STATE_VIEW[state] ?? STATE_VIEW.pending).word
 
+/** One served state as its tone-coloured shape glyph; decorative unless `label` names it. */
+export function StateGlyph({ state, label }: { state: StageState; label?: string | undefined }) {
+  const v = STATE_VIEW[state] ?? STATE_VIEW.pending
+  return <span className="fc2-spine-step" data-tone={v.tone} data-state={state}>
+    <Glyph kind={v.glyph} label={label} />
+  </span>
+}
+
 /**
  * The micro-spine: one glyph per served stage state, oldest first. `labels` are the served stage labels
  * (taxonomy `stages`); the whole spine is one image named "<label> <state>, …".
@@ -24,8 +32,6 @@ export function Spine({ states, labels }: { states: readonly StageState[]; label
   const views = states.map(s => STATE_VIEW[s] ?? STATE_VIEW.pending)
   const name = views.map((v, i) => `${labels[i] ?? `Stage ${i + 1}`} ${v.word}`).join(', ')
   return <span className="fc2-spine" role="img" aria-label={name}>
-    {views.map((v, i) => <span key={String(i)} className="fc2-spine-step" data-tone={v.tone} data-state={states[i]}>
-      <Glyph kind={v.glyph} />
-    </span>)}
+    {states.map((s, i) => <StateGlyph key={String(i)} state={s} />)}
   </span>
 }

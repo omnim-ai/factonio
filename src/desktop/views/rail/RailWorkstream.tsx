@@ -1,8 +1,10 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useState } from '../../api/runtime'
 import { plural } from '../../pure/formatters'
-import type { InboxItemV2, TaxonomyResponse, UnitSummaryV2, WorkstreamSummaryV2 } from '../../types/api.generated'
-import { ACTIVE_STATUSES, unitNeed } from './railData'
+import type { InboxItemV2, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
+import type { ScreenQuery } from '../../components/ScreenState'
+import { FramingRows, framingRunning } from './FramingRows'
+import { ACTIVE_STATUSES, unitItem, useWorkstreamDetail } from './railData'
 import { UnitRow } from './UnitRow'
 import { FramingLine, WorkstreamMenu, noUnitsCopy } from './WorkstreamMenu'
 
@@ -11,9 +13,10 @@ const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true"
 /** Merged units fold behind one disclosure only when there are more than this many. */
 export const MERGED_FOLD_MIN = 3
 
-export interface RailSelection {
-  readonly selectedKey: string | null
-  readonly onOpen: (ws: WorkstreamSummaryV2, unit: UnitSummaryV2) => void
+/** The rail's persisted set of open units (`unitId`s), shared by every section. */
+export interface OpenUnits {
+  has(id: string): boolean
+  toggle(id: string): void
 }
 
 interface SectionProps {
@@ -21,7 +24,9 @@ interface SectionProps {
   ws: WorkstreamSummaryV2
   items: readonly InboxItemV2[]
   taxonomy: TaxonomyResponse | null
-  selection: RailSelection
+  open: OpenUnits
+  /** Pane >= 560px: an open unit shows two columns (placement only). */
+  wide: boolean
 }
 
 /** A unit's identity across workstreams (unit keys repeat between workstreams). */
@@ -30,7 +35,9 @@ export const unitId = (ws: WorkstreamSummaryV2, unit: UnitSummaryV2) => `${ws.wo
 const collapsedSummary = (ws: WorkstreamSummaryV2) =>
   `${ws.status_label} · ${ws.done_units} of ${plural(ws.planned_units ?? ws.units.length, 'unit', 'units')} done`
 
-function Units({ ctx, ws, items, taxonomy, selection }: SectionProps) {
+type UnitsProps = SectionProps & { detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean }
+
+function Units({ ctx, ws, items, taxonomy, open, wide, detail, paused }: UnitsProps) {
   const merged = ws.units.filter(u => u.state === 'merged')
   const canFold = merged.length >= MERGED_FOLD_MIN
   const [unfolded, setUnfolded] = useState(false)
@@ -42,20 +49,24 @@ function Units({ ctx, ws, items, taxonomy, selection }: SectionProps) {
         {`${merged.length} merged units`}
       </button> : null,
     <ul key="units" className="fc2-rws-units">
-      {shown.map(u => <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} need={unitNeed(items, ws.workstream, u.key)} taxonomy={taxonomy}
-        selected={selection.selectedKey === unitId(ws, u)} onOpen={unit => selection.onOpen(ws, unit)} />)}
+      {shown.map(u => <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} detail={detail} paused={paused} item={unitItem(items, ws.workstream, u.key)}
+        taxonomy={taxonomy} open={open.has(unitId(ws, u))} onToggle={() => open.toggle(unitId(ws, u))} wide={wide} />)}
     </ul>,
   ]
 }
 
+/** An open section: one workstream detail query (shared by its rows), framing, then the unit rows or the empty copy. */
 function Body(p: SectionProps) {
+  const { query, paused } = useWorkstreamDetail(p.ctx, p.ws.workstream)
+  const empty = framingRunning(p.ws, query.data) ? null : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>
   return <div className="fc2-rws-body">
     <FramingLine key="f" ws={p.ws} />
-    {p.ws.units.length > 0 ? <Units key="u" {...p} /> : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>}
+    <FramingRows key="r" detail={query.data} item={unitItem(p.items, p.ws.workstream, null)} taxonomy={p.taxonomy} />
+    {p.ws.units.length > 0 ? <Units key="u" {...p} detail={query} paused={paused} /> : empty}
   </div>
 }
 
-/** A workstream: a collapsible header (open by default while active), its framing line and one-line unit rows. */
+/** A workstream: a collapsible header (open by default while active), its framing and its unit disclosure rows. */
 export function RailWorkstream(p: SectionProps) {
   const [open, setOpen] = useState(() => ACTIVE_STATUSES.has(p.ws.status))
   return <section className="fc2-rws" data-ws={p.ws.workstream} data-status={p.ws.status}>

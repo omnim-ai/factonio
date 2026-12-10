@@ -1,23 +1,23 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { focusedSessionAtom, usePersistedChoice } from '../../api/host'
+import { focusedSessionAtom, usePersistedChoice, usePersistedSet } from '../../api/host'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { itemHref, pageHref } from '../../api/routes'
-import { host, useEffect, useRef, useState, useValue } from '../../api/runtime'
+import { useEffect, useRef, useState, useValue } from '../../api/runtime'
 import { getWorkstreams, v2Key } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import { plural } from '../../pure/formatters'
-import type { InboxItemV2, InboxResponse, StatusResponse, TaxonomyResponse, UnitSummaryV2, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
+import type { InboxItemV2, InboxResponse, StatusResponse, TaxonomyResponse, WorkstreamListResponse } from '../../types/api.generated'
 import { NavLink } from './NavLink'
-import { RailDetail } from './RailDetail'
-import type { DetailTarget } from './RailDetail'
-import { RailWorkstream, unitId } from './RailWorkstream'
-import { ACTIVE_STATUSES, kindLabel, unitNeed, useSessionInbox, useSessionWorkstreams, useTaxonomy } from './railData'
+import { RailWorkstream } from './RailWorkstream'
+import { ACTIVE_STATUSES, kindLabel, useSessionInbox, useSessionWorkstreams, useTaxonomy } from './railData'
 
-/** From this pane width the rail is master–detail: a unit row selects, the detail pane shows its stages. */
-export const WIDE_MIN_PX = 560
+/** From this pane width an open unit shows two columns (placement only; the open/selected state is the same). */
+export const TWO_COLUMN_MIN_PX = 560
+/** Open units remembered across rail remounts (`ctx.storage` `rail.open`, most recent kept). */
+const OPEN_MAX = 24
 export const RAIL_REQUIRES = ['v2_workstreams', 'v2_inbox'] as const
 const FILTERS = ['active', 'all'] as const
 const EMPTY: Readonly<Record<string, string>> = {
@@ -61,16 +61,6 @@ function NeedsYou({ items, outside, taxonomy }: { items: readonly InboxItemV2[];
   </section>
 }
 
-/** The default selection: the chosen unit, else the first that needs you, else the first running, else the first. */
-function pickTarget(list: readonly WorkstreamSummaryV2[], items: readonly InboxItemV2[], chosen: string | null): DetailTarget | null {
-  const rows = list.flatMap(ws => ws.units.map(u => ({ ws, u })))
-  const pick = rows.find(r => unitId(r.ws, r.u) === chosen)
-    ?? rows.find(r => unitNeed(items, r.ws.workstream, r.u.key) !== undefined)
-    ?? rows.find(r => r.u.state === 'running')
-    ?? rows[0]
-  return pick === undefined ? null : { workstream: pick.ws.workstream, unitKey: pick.u.key }
-}
-
 interface ListProps {
   ctx: PluginContext
   data: WorkstreamListResponse
@@ -88,22 +78,13 @@ function outsideCount(status: StatusResponse | undefined, inbox: InboxResponse):
 }
 
 function SessionList({ ctx, data, inbox, status, taxonomy, filter, wide }: ListProps) {
-  const [chosen, setChosen] = useState<string | null>(null)
+  const open = usePersistedSet(ctx, 'rail.open', OPEN_MAX)
   const list = data.workstreams.filter(ws => filter === 'all' || ACTIVE_STATUSES.has(ws.status))
-  const target = wide ? pickTarget(list, inbox.items, chosen) : null
-  const onOpen = (ws: WorkstreamSummaryV2, unit: UnitSummaryV2) => {
-    if (wide) setChosen(unitId(ws, unit))
-    else host.navigate(pageHref({ tab: 'workstreams', ws: ws.workstream, unit: unit.key }))
-  }
-  const selection = { selectedKey: target === null ? null : `${target.workstream}\u0000${target.unitKey}`, onOpen }
-  return <div className="fc2-rail-body">
-    <div key="list" className="fc2-rail-list">
-      <NeedsYou key="needs" items={inbox.items.filter(i => i.needs_you)} outside={outsideCount(status, inbox)} taxonomy={taxonomy} />
-      {list.length === 0 ? <p key="none" className="fc2-rail-calm">{EMPTY[filter] ?? EMPTY['all']}</p> : null}
-      {list.map(ws => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={inbox.items} taxonomy={taxonomy} selection={selection} />)}
-      {data.has_more ? <NavLink key="more" className="fc2-nav-link fc2-rail-more" href={pageHref({ tab: 'workstreams' })}>{'More in Workstreams'}</NavLink> : null}
-    </div>
-    {wide ? <RailDetail key="detail" ctx={ctx} target={target} need={target === null ? undefined : unitNeed(inbox.items, target.workstream, target.unitKey)} taxonomy={taxonomy} /> : null}
+  return <div className="fc2-rail-list">
+    <NeedsYou key="needs" items={inbox.items.filter(i => i.needs_you)} outside={outsideCount(status, inbox)} taxonomy={taxonomy} />
+    {list.length === 0 ? <p key="none" className="fc2-rail-calm">{EMPTY[filter] ?? EMPTY['all']}</p> : null}
+    {list.map(ws => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={inbox.items} taxonomy={taxonomy} open={open} wide={wide} />)}
+    {data.has_more ? <NavLink key="more" className="fc2-nav-link fc2-rail-more" href={pageHref({ tab: 'workstreams' })}>{'More in Workstreams'}</NavLink> : null}
   </div>
 }
 
@@ -124,7 +105,6 @@ function SessionRail({ ctx, session, wide }: { ctx: PluginContext; session: stri
     <header key="head" className="fc2-rail-head">
       <div key="t" className="fc2-rail-title">
         <h2 key="h" className="fc2-rail-h">{'Factonio'}</h2>
-        <span key="s" className="fc2-rail-session" title={session}>{`· ${session}`}</span>
         <NavLink key="a" className="fc2-nav-link fc2-rail-all" href={pageHref({ tab: 'workstreams' })}>{'All workstreams'}</NavLink>
       </div>
       <Seg key="seg" label="Workstreams in this session" options={options} value={filter} onChange={setFilter} />
@@ -165,12 +145,12 @@ function NoSessionRail({ ctx }: { ctx: PluginContext }) {
   </div>
 }
 
-/** The right-rail pane: a watcher of the focused session's workstreams, never deeper than workstream → unit row. */
+/** The right-rail pane: a watcher of the focused session's workstreams; units open their Signal Spine in place. */
 export function RailPane({ ctx }: { ctx: PluginContext }) {
   const session = useValue(focusedSessionAtom())
   const { status } = useStatusQuery(ctx)
   const pane = usePaneWidth()
-  const wide = pane.width >= WIDE_MIN_PX
+  const wide = pane.width >= TWO_COLUMN_MIN_PX
   const focused = typeof session === 'string' && session.trim() !== '' ? session : null
   return <div ref={pane.ref} className="fc2-root fc2-rail" data-wide={wide ? 'true' : 'false'}>
     <CapabilityGate status={status} requires={RAIL_REQUIRES} surface="The Factonio rail">
