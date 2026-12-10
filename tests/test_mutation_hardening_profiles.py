@@ -1511,17 +1511,21 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
         profile = {"capabilities": {"architecture_linters": [dc], "property_frameworks": [fc]},
                    "commands": {"test": ["npm test"]}}
         (*_, arch, prop), planned = hp._js_hooks(profile, {hp.KNOWN_VIOLATIONS, "src/a.js"}, _STARTER_TEXTS)
-        self.assertEqual(arch["command"], "npx --no-install depcruise --config .dependency-cruiser.cjs "
-                         "--ignore-known .dependency-cruiser-known-violations.json src && python3 "
-                         ".factonio/baseline_ratchet.py .dependency-cruiser-known-violations.json")
+        mk, raw = "mkdir -p build/factonio && ", "build/factonio/depcruise.json"
+        conv = f" && python3 .factonio/depcruise_to_sarif.py {raw} build/factonio/architecture-js.sarif"
+        self.assertEqual(arch["command"], f"{mk}npx --no-install depcruise --config .dependency-cruiser.cjs "
+                         f"--ignore-known .dependency-cruiser-known-violations.json --output-type json src > {raw}"
+                         f"{conv} && python3 .factonio/baseline_ratchet.py .dependency-cruiser-known-violations.json")
         self.assertEqual(sorted(planned), [".factonio/baseline_ratchet.py", ".factonio/crap_check.py",
-                                           ".factonio/oxlint-complexity.json", ".factonio/oxlintrc.json"])
+                                           ".factonio/depcruise_to_sarif.py", ".factonio/oxlint-complexity.json",
+                                           ".factonio/oxlintrc.json"])
         self.assertTrue(arch["description"].endswith("on this repository."))
         self.assertTrue(prop["description"].endswith("on this repository."))
         (*_, arch2, prop2), planned2 = hp._js_hooks({}, {"lib/a.js", "x/src/b.js"}, _STARTER_TEXTS)
-        self.assertEqual(arch2["command"], "npx --no-install depcruise --config .factonio/dependency-cruiser.cjs "
-                         "--ignore-known .factonio/dependency-cruiser-known-violations.json --output-type err . && "
-                         "python3 .factonio/baseline_ratchet.py .factonio/dependency-cruiser-known-violations.json")
+        self.assertEqual(arch2["command"], f"{mk}npx --no-install depcruise --config .factonio/dependency-cruiser.cjs "
+                         f"--ignore-known .factonio/dependency-cruiser-known-violations.json --output-type json . > "
+                         f"{raw}{conv} && python3 .factonio/baseline_ratchet.py "
+                         ".factonio/dependency-cruiser-known-violations.json")
         self.assertEqual(planned2, {f".factonio/{n}": f"<{n}>" for n in hp.JS_STARTERS})
         self.assertEqual(arch2["description"], "dependency-cruiser rules (ratcheted by the known-violations baseline).")
         self.assertEqual(prop2["description"], "fast-check properties run by the package test script.")
@@ -1533,7 +1537,8 @@ class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
         self.assertFalse(prop3["description"].endswith("on this repository."))
         # Adopted rules without a root known-violations file: today's command, no ratchet and no ratchet starter.
         (*_, arch4, _p), planned4 = hp._js_hooks(profile, {"src/a.js"}, _STARTER_TEXTS)
-        self.assertEqual(arch4["command"], "npx --no-install depcruise --config .dependency-cruiser.cjs src")
+        self.assertEqual(arch4["command"], f"{mk}npx --no-install depcruise --config .dependency-cruiser.cjs "
+                         f"--output-type json src > {raw}{conv}")
         self.assertNotIn(".factonio/baseline_ratchet.py", planned4)
         with self.assertRaisesRegex(ValueError, "templates/oxlintrc.json is required"):
             hp._js_hooks({}, set(), {})

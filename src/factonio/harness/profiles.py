@@ -36,6 +36,9 @@ PURE_CORE_NAMES: frozenset[str] = frozenset({"domain", "core", "validators", "vo
 ARCHITECTURE_TEST = "tests/test_architecture_invariants.py"
 ARCHITECTURE_CHECK = ".factonio/architecture_check.py"
 ARCHITECTURE_BASELINE = ".factonio/architecture_baseline.json"
+ARCHITECTURE_SARIF = "build/factonio/architecture-python.sarif"
+# The scaffolded required `architecture` hook (`--base` defaults to `FACTONIO_BASE_REF`, so it ratchets in Verify).
+ARCHITECTURE_COMMAND = f"mkdir -p build/factonio && python3 {ARCHITECTURE_CHECK} --sarif {ARCHITECTURE_SARIF}"
 JSCPD = "npx --yes jscpd@4.0.5"
 KNOWN_VIOLATIONS = ".dependency-cruiser-known-violations.json"
 CODE_HEALTH_DEFAULTS: dict[str, Any] = {"max_crap": 10, "max_clone_percent": 5, "changed_only": True}
@@ -1698,7 +1701,8 @@ def toolkit_metadata(profile: Mapping[str, Any]) -> dict[str, dict[str, list[str
 # Starter templates (`harness/templates/<name>`) each Top-4 stack builder may plan as `.factonio/<name>`.
 PYTHON_STARTERS: tuple[str, ...] = ("crap_check.py",)
 JS_STARTERS: tuple[str, ...] = ("crap_check.py", "baseline_ratchet.py", "oxlintrc.json", "oxlint-complexity.json",
-                                 "dependency-cruiser.cjs", "dependency-cruiser-known-violations.json")
+                                 "dependency-cruiser.cjs", "dependency-cruiser-known-violations.json",
+                                 "depcruise_to_sarif.py")
 GO_STARTERS: tuple[str, ...] = ("crap_check.py", "golangci.yml", "golangci-complexity.yml")
 RUST_STARTERS: tuple[str, ...] = ("crap_check.py", "clippy.toml", "deny.toml")
 # `gate_report` deletes the registered `tests-rust` lcov report; `code-health-rust` reads this fresh copy instead.
@@ -1822,8 +1826,12 @@ def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[
         planned[ARCHITECTURE_CHECK] = template
         baseline = compute_python_architecture_baseline(sources)
         planned[ARCHITECTURE_BASELINE] = json.dumps(baseline, indent=2, sort_keys=True) + "\n"
-        arch = _hook("architecture", "architecture", f"python3 {ARCHITECTURE_CHECK}", True,
-                     "Ratcheted ADP (no new cycles) + Pure Core (no new I/O imports) vs architecture_baseline.json.")
+        arch = _hook("architecture", "architecture", ARCHITECTURE_COMMAND, True,
+                     "Ratcheted ADP (no new cycles) + Pure Core (no new I/O imports) + optional layers / forbidden "
+                     "edges vs architecture_baseline.json, which may only shrink vs FACTONIO_BASE_REF (SARIF report).")
+        report = _starter_report("sarif", ARCHITECTURE_SARIF, "architecture")
+        if report:
+            arch["report"] = report
     hypothesis = _caps(profile, "property_frameworks", "hypothesis")
     prop_files = sorted(f for f in files if f == "tests/property_tests.py"
                         or (f.startswith("tests/test_") and "propert" in f and f.endswith(".py")))
@@ -1880,6 +1888,35 @@ def _uses_bun(profile: Mapping[str, Any]) -> bool:
     return manager == "bun" or bool(_caps(profile, "test_runners", "bun-test").get("configured"))
 
 
+def _js_arch_hook(cruiser: Mapping[str, Any], files: set[str], planned: dict[str, str],
+                  starter_texts: Mapping[str, str]) -> dict[str, Any]:
+    """`architecture-js`: depcruise JSON converted by `depcruise_to_sarif.py` into the gated SARIF report (the
+    converter fails on error-severity violations), then the known-violations ratchet when a baseline applies."""
+    target = "src" if any(f.startswith("src/") for f in files) else "."
+    # Declaring the dependency is not enough: the rules file must exist for depcruise to have anything to check.
+    if cruiser.get("paths"):
+        # `--ignore-known` takes an optional file operand: name it so the target directory is never consumed as one.
+        known = f" --ignore-known {KNOWN_VIOLATIONS}" if KNOWN_VIOLATIONS in files else ""
+        rules = f"--config {cruiser['paths'][0]}{known}"
+        baseline = KNOWN_VIOLATIONS if known else None
+    else:
+        config = _plan_starter(planned, starter_texts, "dependency-cruiser.cjs")
+        baseline = _plan_starter(planned, starter_texts, "dependency-cruiser-known-violations.json")
+        rules = f"--config {config} --ignore-known {baseline}"
+    converter = _plan_starter(planned, starter_texts, "depcruise_to_sarif.py")
+    raw, sarif = f"{_REPORT_DIR}/depcruise.json", f"{_REPORT_DIR}/architecture-js.sarif"
+    command = (f"mkdir -p {_REPORT_DIR} && npx --no-install depcruise {rules} --output-type json {target} > {raw} "
+               f"&& python3 {converter} {raw} {sarif}")
+    if baseline:
+        command += f" && python3 {_plan_starter(planned, starter_texts, 'baseline_ratchet.py')} {baseline}"
+    arch = _native("architecture-js", "architecture", command, _ready(cruiser) and bool(cruiser.get("paths")),
+                   "dependency-cruiser rules (ratcheted by the known-violations baseline).")
+    report = _starter_report("sarif", sarif, "architecture")
+    if report:
+        arch["report"] = report
+    return arch
+
+
 def _js_hooks(profile: Mapping[str, Any], files: set[str],
               starter_texts: Mapping[str, str]) -> tuple[list[dict[str, Any]], dict[str, str]]:
     planned: dict[str, str] = {}
@@ -1919,22 +1956,7 @@ def _js_hooks(profile: Mapping[str, Any], files: set[str],
                          (health, _starter_report("code_health", f"{out}/code-health-js.json", "code_health"))):
         if report:
             hook["report"] = report
-    cruiser = _caps(profile, "architecture_linters", "dependency-cruiser")
-    target = "src" if any(f.startswith("src/") for f in files) else "."
-    # Declaring the dependency is not enough: the rules file must exist for depcruise to have anything to check.
-    if cruiser.get("paths"):
-        # `--ignore-known` takes an optional file operand: name it so the target directory is never consumed as one.
-        known = f" --ignore-known {KNOWN_VIOLATIONS}" if KNOWN_VIOLATIONS in files else ""
-        arch_cmd = f"npx --no-install depcruise --config {cruiser['paths'][0]}{known} {target}"
-        baseline = KNOWN_VIOLATIONS if known else None
-    else:
-        config = _plan_starter(planned, starter_texts, "dependency-cruiser.cjs")
-        baseline = _plan_starter(planned, starter_texts, "dependency-cruiser-known-violations.json")
-        arch_cmd = f"npx --no-install depcruise --config {config} --ignore-known {baseline} --output-type err {target}"
-    if baseline:
-        arch_cmd += f" && python3 {_plan_starter(planned, starter_texts, 'baseline_ratchet.py')} {baseline}"
-    arch = _native("architecture-js", "architecture", arch_cmd, _ready(cruiser) and bool(cruiser.get("paths")),
-                   "dependency-cruiser rules (ratcheted by the known-violations baseline).")
+    arch = _js_arch_hook(_caps(profile, "architecture_linters", "dependency-cruiser"), files, planned, starter_texts)
     fast_check = _caps(profile, "property_frameworks", "fast-check")
     tests = (profile.get("commands") or {}).get("test") or []
     test_script = next((c for c in tests if c in NODE_TEST_COMMANDS), None)

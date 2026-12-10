@@ -74,7 +74,11 @@ def _new_repo(root: Path, files: dict[str, str], name: str = "repo") -> Path:
 
 JS_HOOKS = ("lint-js", "typecheck-js", "tests-js", "code-health-js", "architecture-js", "property-tests-js")
 # The JS/TS starters of a repository with adopted dependency-cruiser rules and no root known-violations baseline.
-JS_ADOPTED_DEPCRUISE_STARTERS = ("crap_check.py", "oxlint-complexity.json", "oxlintrc.json")
+JS_ADOPTED_DEPCRUISE_STARTERS = ("crap_check.py", "depcruise_to_sarif.py", "oxlint-complexity.json", "oxlintrc.json")
+DEPCRUISE_JSON = "build/factonio/depcruise.json"
+DEPCRUISE_SARIF = f" && python3 .factonio/depcruise_to_sarif.py {DEPCRUISE_JSON} build/factonio/architecture-js.sarif"
+ARCH_PY_SARIF = "build/factonio/architecture-python.sarif"
+ARCH_PY_CMD = f"mkdir -p build/factonio && python3 .factonio/architecture_check.py --sarif {ARCH_PY_SARIF}"
 TEMPLATES = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
 OXLINT = next((str(p) for p in (PLUGIN_ROOT / "node_modules" / ".bin" / "oxlint",) if p.is_file()),
               shutil.which("oxlint"))
@@ -306,7 +310,7 @@ def _hooks(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 class TestScaffoldedBootstrap(unittest.TestCase):
     def test_legacy_python_repo_ratchets_existing_debt_and_rejects_new_violations(self):
-        from factonio.harness import bootstrap_verify_harness, check_harness
+        from factonio.harness import bootstrap_verify_harness, check_harness, reports
 
         with isolated_hermes_home() as home:
             repo = _new_repo(home, LEGACY_PY)
@@ -315,8 +319,9 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             self.assertEqual(res["scaffolded_files"], [".factonio/architecture_baseline.json",
                                                        ".factonio/architecture_check.py", ".factonio/crap_check.py"])
             hooks = _hooks(res)
-            self.assertEqual((hooks["architecture"]["command"], hooks["architecture"]["optional"]),
-                             ("python3 .factonio/architecture_check.py", False))
+            arch_report = hooks["architecture"]["report"]
+            self.assertEqual((hooks["architecture"]["command"], hooks["architecture"]["optional"], arch_report["parser"],
+                              arch_report["path"]), (ARCH_PY_CMD, False, "sarif", ARCH_PY_SARIF))
             self.assertTrue(hooks["property-tests"]["optional"])
             self.assertNotIn("code-health", hooks)
             self.assertEqual({k: hooks["code-health-python"].get(k) for k in ("kind", "optional", "max_crap",
@@ -330,6 +335,16 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                              (PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates" / "python_architecture_invariants.py").read_bytes())
             _commit_all(repo, "harness")
             self.assertTrue(check_harness(str(repo), run_hooks=True)["valid"])
+            with mock.patch.dict(os.environ, {"FACTONIO_BASE_REF": "HEAD"}):
+                ran = subprocess.run(["sh", "-c", hooks["architecture"]["command"]], cwd=repo, capture_output=True,
+                                     timeout=60)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            config = reports.report_config(hooks["architecture"])
+            assert config is not None
+            gated = reports.gate_report(repo, config, timed_out=False)
+            self.assertTrue(gated["ok"], gated)
+            self.assertEqual((gated["metrics"]["error_count"], gated["metrics"]["suppressed_count"]), (0, 2))
+            self.assertFalse((repo / ARCH_PY_SARIF).exists())
 
             _write(repo, "pkg/c.py", "from . import d\n")
             _write(repo, "pkg/d.py", "from . import c\n")
@@ -360,8 +375,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             self.assertTrue(proved["ok"] and proved["proof"]["ok"], proved.get("error"))
             arch = next(r for r in proved["proof"]["hooks"]["results"] if r["name"] == "architecture")
             self.assertTrue(arch["ok"])
-            self.assertEqual(json.loads(proved["harness_json_content"])["hooks"][0]["command"],
-                             "python3 .factonio/architecture_check.py")
+            self.assertEqual(json.loads(proved["harness_json_content"])["hooks"][0]["command"], ARCH_PY_CMD)
             self.assertFalse((repo / ".factonio").exists())
             self.assertEqual(_index_fingerprint(repo), index)
             self.assertEqual(_git(repo, "status", "--porcelain", "--ignored"), status)
@@ -576,10 +590,14 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             self.assertEqual([n for n in hooks if n in JS_HOOKS], list(JS_HOOKS))
             self.assertNotIn("code-health", hooks)
             self.assertIn("vitest run", hooks["tests-js"]["command"])
-            self.assertEqual(hooks["architecture-js"]["command"], "npx --no-install depcruise --config "
-                             ".factonio/dependency-cruiser.cjs --ignore-known "
-                             ".factonio/dependency-cruiser-known-violations.json --output-type err src && python3 "
+            self.assertEqual(hooks["architecture-js"]["command"], "mkdir -p build/factonio && npx --no-install "
+                             "depcruise --config .factonio/dependency-cruiser.cjs --ignore-known "
+                             ".factonio/dependency-cruiser-known-violations.json --output-type json src > "
+                             f"{DEPCRUISE_JSON}{DEPCRUISE_SARIF} && python3 "
                              ".factonio/baseline_ratchet.py .factonio/dependency-cruiser-known-violations.json")
+            js_report = hooks["architecture-js"]["report"]
+            self.assertEqual((hooks["architecture-js"]["optional"], js_report["parser"], js_report["path"]),
+                             (True, "sarif", "build/factonio/architecture-js.sarif"))
             _commit_all(repo, "harness")
             self.assertEqual(check_harness(str(repo))["errors"], [])
 
@@ -588,6 +606,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             res = bootstrap_verify_harness(str(other))
             self.assertTrue(res["written"], res.get("error"))
             self.assertEqual(res["scaffolded_files"], [".factonio/baseline_ratchet.py", ".factonio/crap_check.py",
+                                                       ".factonio/depcruise_to_sarif.py",
                                                        ".factonio/oxlint-complexity.json"])
             self.assertEqual({rel: (other / rel).read_bytes() for rel in adopted}, before)
             hooks = _hooks(res)
@@ -599,8 +618,8 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                              ["dependency-cruiser", "oxlint", "tsc"])
             self.assertIn("tsrs", res["manifest"]["toolkit"]["js_ts"]["recommended"])
             self.assertTrue(hooks["architecture-js"]["command"].endswith(
-                "--ignore-known .dependency-cruiser-known-violations.json src && python3 "
-                ".factonio/baseline_ratchet.py .dependency-cruiser-known-violations.json"))
+                f"--ignore-known .dependency-cruiser-known-violations.json --output-type json src > {DEPCRUISE_JSON}"
+                f"{DEPCRUISE_SARIF} && python3 .factonio/baseline_ratchet.py .dependency-cruiser-known-violations.json"))
 
             clobber = _new_repo(home, fresh, name="clobber")
             (clobber / ".factonio").mkdir()
@@ -815,8 +834,8 @@ class TestScaffoldedBootstrap(unittest.TestCase):
         for hook in native:
             self.assertIn("make it required once it passes", hook["description"], hook["name"])
         self.assertEqual(go["property-tests-go"]["command"], "go test -run '^Fuzz' ./...")
-        self.assertEqual(js["architecture-js"]["command"],
-                         "npx --no-install depcruise --config .dependency-cruiser.js src")
+        self.assertEqual(js["architecture-js"]["command"], "mkdir -p build/factonio && npx --no-install depcruise "
+                         f"--config .dependency-cruiser.js --output-type json src > {DEPCRUISE_JSON}{DEPCRUISE_SARIF}")
         self.assertNotIn("code-health", go)
 
 
