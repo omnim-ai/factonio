@@ -479,7 +479,7 @@ class TestPolicyRoute(unittest.TestCase):
             self.assertEqual(res.status_code, 200, res.text)
             body = res.json()
             self.assertEqual(set(body), {"defaults", "phase_models", "verify_panel", "precedence", "watchdog",
-                                         "doctor"})
+                                         "telemetry", "doctor"})
             self.assertEqual(body["precedence"], ["repo", "global", "default"])
             self.assertEqual(body["defaults"]["publish_policy"], {"value": "nope", "inherited": "ask",
                                                                   "effective": "ask", "source": "invalid"})
@@ -602,6 +602,92 @@ class TestPolicyRoute(unittest.TestCase):
             repo_view = json.loads(texts[1])
             self.assertEqual(repo_view["merge_method"]["source"], "invalid")
             self.assertEqual(repo_view["url"], None)
+
+
+# --- trace export (OTLP) ------------------------------------------------------------------------------------------
+
+HEADER_ENV = dict.fromkeys(("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "OTEL_EXPORTER_OTLP_HEADERS"), "")
+SECRET = "s3cr3t-token-value"
+
+
+class TestTelemetryPolicy(unittest.TestCase):
+    def _get(self, settings: dict[str, Any], env: dict[str, str] | None = None) -> tuple[dict[str, Any], str]:
+        with _home() as (home, client, _), mock.patch.dict(os.environ, {**HEADER_ENV, **(env or {})}):
+            _write_settings(home, settings)
+            res = client.get(f"{API}/v2/policy")
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertFalse((config.repos_store_path().parent / "traces").exists())
+            return res.json()["telemetry"], res.text
+
+    def test_default_is_off_with_no_sinks(self):
+        telemetry, _ = self._get({})
+        self.assertEqual(telemetry, {
+            "otlp_export": {"value": None, "inherited": "off", "effective": "off", "source": "default"},
+            "otlp_endpoint": {"value": None, "effective": None, "source": "default"},
+            "file_sink": "default", "sinks": [], "auth_header_env": list(HEADER_ENV), "auth_headers_configured": 0,
+            "warnings": []})
+
+    def test_configured_modes_serve_their_effective_sinks(self):
+        endpoint = {"otlp_endpoint": "https://collector.example.com:4318/otel"}
+        cases = {"file": (["file"], "default"), "http": (["http"], "default"), "both": (["file", "http"], "custom")}
+        for mode, (sinks, file_sink) in cases.items():
+            with self.subTest(mode=mode):
+                path = {"otlp_file_path": "/var/tmp/custom-traces.jsonl"} if file_sink == "custom" else {}
+                telemetry, text = self._get({"otlp_export": mode, **endpoint, **path})
+                self.assertEqual(telemetry["otlp_export"],
+                                 {"value": mode, "inherited": "off", "effective": mode, "source": "global"})
+                self.assertEqual(telemetry["otlp_endpoint"], {
+                    "value": "https://collector.example.com:4318/otel",
+                    "effective": "https://collector.example.com:4318/otel/v1/traces", "source": "global"})
+                self.assertEqual((telemetry["sinks"], telemetry["file_sink"], telemetry["warnings"]),
+                                 (sinks, file_sink, []))
+                self.assertNotIn("custom-traces", text)
+                self.assertNotIn("factory-traces", text)
+
+    def test_invalid_values_fail_closed_without_echoing_them(self):
+        bad = "https://user:hunter2@collector.example.com/?q=1"
+        telemetry, text = self._get({"otlp_export": "everything", "otlp_endpoint": bad, "otlp_file_path": "rel/x"})
+        self.assertEqual(telemetry["otlp_export"],
+                         {"value": None, "inherited": "off", "effective": "off", "source": "invalid"})
+        self.assertEqual(telemetry["otlp_endpoint"], {"value": None, "effective": None, "source": "invalid"})
+        self.assertEqual((telemetry["file_sink"], telemetry["sinks"], len(telemetry["warnings"])), ("invalid", [], 3))
+        for leak in ("hunter2", "everything", "rel/x", "collector.example.com"):
+            self.assertNotIn(leak, text)
+        http, _ = self._get({"otlp_export": "both", "otlp_endpoint": bad})
+        self.assertEqual((http["sinks"], http["otlp_endpoint"]["source"]), (["file"], "invalid"))
+        missing, _ = self._get({"otlp_export": "http"})
+        self.assertEqual((missing["sinks"], missing["warnings"]),
+                         ([], ["otlp_export needs otlp_endpoint for HTTP trace export"]))
+
+    def test_env_auth_headers_are_counted_never_served(self):
+        env = {"OTEL_EXPORTER_OTLP_TRACES_HEADERS": f"Authorization=Bearer%20{SECRET},X-Tenant=tenant-qq7",
+               "OTEL_EXPORTER_OTLP_HEADERS": f"authorization=generic-{SECRET},X-Org=org-zz9,content-type=text/plain"}
+        telemetry, text = self._get({"otlp_export": "file"}, env)
+        self.assertEqual(telemetry["auth_headers_configured"], 3)  # traces wins per key; reserved header dropped
+        for leak in (SECRET, "Bearer", "tenant-qq7", "X-Tenant", "X-Org", "org-zz9", "content-type", "text/plain"):
+            self.assertNotIn(leak, text)
+        with mock.patch.dict(os.environ, {**HEADER_ENV, "OTEL_EXPORTER_OTLP_HEADERS": "k=v"}):
+            self.assertEqual(proj.telemetry_policy({}, os.environ)["auth_headers_configured"], 1)
+
+    def test_header_env_changes_are_not_hidden_by_the_policy_memo(self):
+        with _home() as (_, client, _):
+            counts = []
+            for value in ("", "a=1", "a=1,b=2"):
+                with mock.patch.dict(os.environ, {**HEADER_ENV, "OTEL_EXPORTER_OTLP_HEADERS": value}):
+                    counts.append(client.get(f"{API}/v2/policy").json()["telemetry"]["auth_headers_configured"])
+            self.assertEqual(counts, [0, 1, 2])
+
+    def test_reading_telemetry_writes_nothing_and_opens_no_socket(self):
+        with _home() as (home, client, _), mock.patch.dict(os.environ, HEADER_ENV):
+            _write_settings(home, {"otlp_export": "both", "otlp_endpoint": "http://127.0.0.1:9/"})
+            client.get(f"{API}/v2/repos")  # warm any lazily created state before the snapshot
+            before = _snapshot(home)
+            memo.clear()
+            with mock.patch("socket.socket", side_effect=AssertionError("socket opened")) as sock:
+                self.assertEqual(proj.load_policy(PLUGIN_ROOT)["telemetry"]["sinks"], ["file", "http"])
+            sock.assert_not_called()
+            self.assertEqual(_snapshot(home), before)
+            self.assertFalse((config.repos_store_path().parent / "traces").exists())
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult, RestHandler } from './harness'
 import { byAttr, deferred, env, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, must, normText, tick } from './harness'
-import type { ActionV2, PolicyFieldV2, PolicyResponse, RepoV2, ReposResponse } from '../types/api.generated'
+import type { ActionV2, PolicyFieldV2, PolicyResponse, RepoV2, ReposResponse, TelemetryPolicyV2 } from '../types/api.generated'
 
 // --- fixtures ------------------------------------------------------------------------------------------
 
@@ -43,11 +43,17 @@ const WEB: RepoV2 = {
 }
 const REPOS: ReposResponse = { repos: [API, WEB], defaults: DEFAULTS }
 
+const HEADER_ENV = ['OTEL_EXPORTER_OTLP_TRACES_HEADERS', 'OTEL_EXPORTER_OTLP_HEADERS']
+const TELEMETRY_OFF: TelemetryPolicyV2 = {
+  otlp_export: { value: null, inherited: 'off', effective: 'off', source: 'default' },
+  otlp_endpoint: { value: null, effective: null, source: 'default' },
+  file_sink: 'default', sinks: [], auth_header_env: HEADER_ENV, auth_headers_configured: 0, warnings: [],
+}
 const POLICY: PolicyResponse = {
   defaults: { ...DEFAULTS, merge_method: pf(null, 'invalid', 'zip', 'squash') }, precedence: ['repo', 'global', 'default'],
   phase_models: { build: { value: 'anthropic/claude-x', inherited: null, effective: 'anthropic/claude-x', source: 'global', vendor: 'anthropic', model_short: 'claude-x' } },
   verify_panel: { source: 'global', valid: false, warning: 'The panel collapses to one vendor.', advisories: ['Ignored 1 malformed entry.'], members: [{ label: 'openai/gpt-5', vendor: 'openai', model_short: 'gpt-5' }] },
-  watchdog: { interval_minutes: 5, stale_heartbeat_minutes: 30, initial_progress_minutes: 1 },
+  watchdog: { interval_minutes: 5, stale_heartbeat_minutes: 30, initial_progress_minutes: 1 }, telemetry: TELEMETRY_OFF,
   doctor: { ok: false, failing: ['gh auth'], warnings_count: 2, checks: [{ name: 'kanban', ok: true }, { name: 'gh auth', ok: false }, { name: 'trail', ok: true }] },
 }
 
@@ -643,6 +649,69 @@ describe('Factory policy & Doctor (GET /v2/policy)', () => {
     const r = click(tree, link)
     expect([r.prevented, env.navigations]).toEqual([true, ['/settings?tab=config:model&aux=factonio_define']])
     expect(env.navigations).not.toContain('/settings?tab=plugins&plugin=factonio')
+  })
+
+  const traceSection = (telemetry?: TelemetryPolicyV2) => {
+    const { telemetry: _omitted, ...legacy } = POLICY
+    answer({ policy: ok(telemetry === undefined ? legacy : { ...POLICY, telemetry }) })
+    const tree = mountRepos('&section=policy').tree()
+    return { tree, sec: find(tree, byAttr('data-section', 'fc2-pt-h'))?.node ?? null }
+  }
+  const traceRows = (sec: HostNode | null) => {
+    const kv = get(must(sec), hasCls('fc2-kv'))
+    const terms = findAll(kv, n => n.type === 'dt').map(h => normText(h.node))
+    const values = findAll(kv, n => n.type === 'dd').map(h => normText(h.node))
+    return Object.fromEntries(terms.map((t, i) => [t, values[i]]))
+  }
+
+  test('Trace export (OTLP) defaults to off: no endpoint, no sinks, the header env note and the telemetry command', () => {
+    const { sec } = traceSection(TELEMETRY_OFF)
+    expect(normText(get(must(sec), n => n.type === 'h3'))).toBe('Trace export (OTLP)')
+    expect(traceRows(sec)).toEqual({
+      'Export mode': 'off built-in default', 'Collector endpoint': 'Not set', 'Trace file': 'Default location',
+      'Active sinks': 'None', 'Auth headers': '0 headers configured',
+    })
+    expect(normText(get(must(sec), byAttr('data-note', 'headers')))).toBe('Read-only here. Auth headers come only from OTEL_EXPORTER_OTLP_TRACES_HEADERS / OTEL_EXPORTER_OTLP_HEADERS; their values are never shown.')
+    expect(normText(get(must(sec), hasCls('fc2-cmd')))).toBe('hermes factonio telemetry Copy')
+    expect(findAll(must(sec), byAttr('data-tone', 'warn'))).toEqual([])
+  })
+
+  test('Trace export (OTLP) configured as both: the served endpoint, traces URL, sinks and header count', () => {
+    const { sec } = traceSection({
+      ...TELEMETRY_OFF, otlp_export: { value: 'both', inherited: 'off', effective: 'both', source: 'global' },
+      otlp_endpoint: { value: 'https://otel.example.com:4318', effective: 'https://otel.example.com:4318/v1/traces', source: 'global' },
+      file_sink: 'custom', sinks: ['file', 'http'], auth_headers_configured: 1,
+    })
+    expect(traceRows(sec)).toEqual({
+      'Export mode': 'both set globally', 'Collector endpoint': 'https://otel.example.com:4318', 'Traces URL': 'https://otel.example.com:4318/v1/traces',
+      'Trace file': 'Custom path', 'Active sinks': 'file + http', 'Auth headers': '1 header configured',
+    })
+  })
+
+  test('Trace export (OTLP) invalid values show the served warnings and fail-closed badges', () => {
+    const warnings = ['otlp_export is invalid; trace export is off', 'otlp_endpoint is invalid; HTTP trace export is disabled']
+    const { sec } = traceSection({
+      ...TELEMETRY_OFF, otlp_export: { value: null, inherited: 'off', effective: 'off', source: 'invalid' },
+      otlp_endpoint: { value: null, effective: null, source: 'invalid' }, file_sink: 'invalid', warnings,
+    })
+    expect(traceRows(sec)).toEqual({
+      'Export mode': 'Invalid value · using off', 'Collector endpoint': 'Invalid value · HTTP export disabled',
+      'Trace file': 'Invalid path · file export disabled', 'Active sinks': 'None', 'Auth headers': '0 headers configured',
+    })
+    expect(findAll(must(sec), hasCls('fc2-note')).map(h => normText(h.node))).toEqual(warnings)
+  })
+
+  test('Trace export (OTLP) is read-only: no form controls, only the Copy button', () => {
+    const { sec } = traceSection({ ...TELEMETRY_OFF, sinks: ['file'] })
+    expect(findAll(must(sec), n => ['select', 'input', 'textarea', 'form'].includes(String(n.type)))).toEqual([])
+    expect(findAll(must(sec), n => n.type === 'button').map(h => h.node.props['data-action'])).toEqual(['copy'])
+  })
+
+  test('an older backend without telemetry hides Trace export (OTLP) and renders the rest', () => {
+    const { tree, sec } = traceSection()
+    expect(sec).toBeNull()
+    expect(['fc2-pg-h', 'fc2-pw-h', 'fc2-doctor-h'].map(id => find(tree, byAttr('data-section', id)) !== null)).toEqual([true, true, true])
+    expect(find(tree, byAttr('data-state', 'error'))).toBeNull()
   })
 
   test('an older backend without v2_policy shows the per-surface notice', () => {
