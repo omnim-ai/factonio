@@ -1084,7 +1084,8 @@ class TestHarnessFormalStarterCli(unittest.TestCase):
             self.assertEqual((code, payload["ok"], payload["written"], payload["run_emitter"]),
                              (0, True, True, "node .factonio/formal/job_trace_emitter.mjs"))
             self.assertEqual(sorted(payload), sorted(["action", "ok", "written", "dry_run", "repo", "repo_path", "stack",
-                                                      "name", "files", "run_emitter", "next_steps"]))
+                                                      "backend", "name", "files", "run_emitter", "next_steps"]))
+            self.assertEqual(payload["backend"], "quint")
             self.assertEqual(_git_status(repo), [f"?? {f['path']}" for f in payload["files"]])
             before = {f["path"]: (repo / f["path"]).read_bytes() for f in payload["files"]}
             code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "js_ts", "--name", "job")
@@ -1100,6 +1101,40 @@ class TestHarnessFormalStarterCli(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertTrue(out.startswith("WROTE: "), out)
             self.assertIn('run emitter: rustc --edition 2021 -o "${TMPDIR:-/tmp}/other_trace_emitter"', out)
+
+    def test_backend_tlc_writes_the_tla_kit_and_other_starters_reject_backend(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            code, _, err = run("harness", "formal-starter", str(repo), "--stack", "go", "--backend", "apalache")
+            self.assertEqual(code, 2)
+            self.assertIn("invalid choice: 'apalache'", err)
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "go", "--backend", "tlc", "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("WOULD WRITE: ") and " go tlc formal starter `state_machine` (3 files)\n" in out,
+                            out)
+            self.assertIn("---- MODULE state_machine ----", out)
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "go", "--name", "job", "--backend",
+                               "tlc", "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"], payload["written"], payload["backend"]), (0, True, True, "tlc"))
+            self.assertEqual([f["path"] for f in payload["files"]], [
+                ".factonio/formal/job.tla", ".factonio/formal/job_tla_trace.json", ".factonio/formal/job_trace_emitter.go"])
+            self.assertIn(f"Model-check: hermes factonio harness verify-model {payload['repo_path']} --config "
+                          ".factonio/formal/job_tla_trace.json", payload["next_steps"])
+            self.assertEqual(_git_status(repo), [f"?? {f['path']}" for f in payload["files"]])
+            code, out, _ = run("harness", "formal-starter", str(repo), "--stack", "go", "--name", "job", "--backend",
+                               "tlc")
+            self.assertEqual(code, 1)
+            self.assertTrue(out.startswith("REFUSED: "), out)
+            code, out, _ = run("harness", "o11y-starter", str(repo), "--stack", "go", "--backend", "tlc")
+            self.assertEqual(code, 1)
+            self.assertIn("--backend is not supported", out)
+            code, out, err = run("harness", "flag-starter", str(repo), "--backend", "quint")
+            self.assertEqual((code, out), (1, ""))
+            self.assertIn("--backend is not supported", err)
+            self.assertEqual(_git_status(repo), [f"?? {f['path']}" for f in payload["files"]])
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
     def test_an_unwritable_formal_dir_is_a_json_error_with_nothing_written(self):
@@ -1117,6 +1152,83 @@ class TestHarnessFormalStarterCli(unittest.TestCase):
             self.assertEqual((code, payload["ok"]), (1, False))
             self.assertIn("could not write the kit (nothing kept)", payload["error"])
             self.assertEqual(list(formal.iterdir()), [])
+
+
+class TestHarnessVerifyModelCli(unittest.TestCase):
+    """`harness verify-model`: argument checks, PASS / FAIL output and exit codes over `verify_formal_model`."""
+
+    RESULT = {"ok": True, "repo": "acme/svc", "spec": ".factonio/formal/job.tla", "module": "job", "backend": "tlc",
+              "formal_backend": "tlc", "model_check_ok": True,
+              "steps": [{"name": "sany", "ok": True, "exit_code": 0, "timed_out": False, "unrunnable": False},
+                        {"name": "tlc", "ok": True, "exit_code": 0, "timed_out": False, "unrunnable": False}],
+              "exit_code": 0, "timed_out": False, "unrunnable": False, "stdout": "", "stderr": "", "errors": []}
+
+    def _run(self, result: Any, *argv: str) -> tuple[int, str, str, mock.MagicMock]:
+        run = harness_cli()
+        kwargs = {"side_effect": result} if isinstance(result, Exception) else {"return_value": result}
+        with isolated_hermes_home(), mock.patch("factonio.entrypoints.commands.verify_formal_model", **kwargs) as stub:
+            code, out, err = run("harness", "verify-model", "/r", *argv)
+        return code, out, err, stub
+
+    def test_passes_config_spec_and_timeout_and_exits_by_ok(self):
+        code, out, _, stub = self._run(self.RESULT, "--config", "c.json", "--spec", "s/job.tla", "--timeout", "30")
+        self.assertEqual((code, out), (0, "PASS: acme/svc tlc model check of .factonio/formal/job.tla (steps: sany ok, "
+                                          "tlc ok; exit 0)\n"))
+        self.assertEqual(stub.call_args.args, ("/r",))
+        self.assertEqual(stub.call_args.kwargs, {"config_path": "c.json", "spec_path": "s/job.tla", "timeout": 30})
+        _, _, _, stub = self._run(self.RESULT, "--config", "c.json")
+        self.assertEqual(stub.call_args.kwargs, {"config_path": "c.json", "spec_path": None, "timeout": 120})
+        failed = {**self.RESULT, "ok": False, "model_check_ok": False, "exit_code": 12,
+                  "steps": [self.RESULT["steps"][0], {**self.RESULT["steps"][1], "ok": False, "exit_code": 12}],
+                  "errors": ["tlc tlc failed (exit 12)"]}
+        code, out, _, _ = self._run(failed, "--config", "c.json")
+        self.assertEqual((code, out.splitlines()), (1, [
+            "FAIL: acme/svc tlc model check of .factonio/formal/job.tla (steps: sany ok, tlc FAILED; exit 12)",
+            "  Error: tlc tlc failed (exit 12)"]))
+        unrunnable = {**self.RESULT, "ok": False, "unrunnable": True, "steps": [], "exit_code": None,
+                      "errors": ["tlc could not run: $FACTONIO_TLA2TOOLS_JAR must be an absolute path"]}
+        code, out, _, _ = self._run(unrunnable, "--config", "c.json", "--json")
+        payload = json.loads(out)
+        self.assertEqual((code, payload["action"], payload["ok"], payload["unrunnable"]), (1, "verify-model", False, True))
+        code, out, _, _ = self._run(unrunnable, "--config", "c.json")
+        self.assertTrue(out.startswith("FAIL (unrunnable): acme/svc tlc model check of "), out)
+
+    def test_missing_config_a_trace_or_an_invalid_config_exits_2(self):
+        for argv, why in (((), "requires --config"), (("--config", "c.json", "--trace", "t.jsonl"), "verify-trace")):
+            code, out, err, stub = self._run(self.RESULT, *argv)
+            self.assertEqual((code, out, stub.called), (2, "", False), argv)
+            self.assertTrue(err.startswith("Error: harness verify-model ") and why in err, err)
+            code, out, err, stub = self._run(self.RESULT, *argv, "--json")
+            self.assertEqual((code, json.loads(out)["ok"], err, stub.called), (2, False, "", False), argv)
+            self.assertIn(why, json.loads(out)["error"])
+        for why in ("trace config c.json is unreadable", "spec_path must be a normalized repository-relative path",
+                    "timeout must be a positive integer"):
+            code, out, err, _ = self._run(ValueError(why), "--config", "c.json")
+            self.assertEqual((code, out, err), (2, "", f"Error: {why}\n"))
+            code, out, _, _ = self._run(ValueError(why), "--config", "c.json", "--json")
+            self.assertEqual((code, json.loads(out)), (2, {"ok": False, "error": why}))
+
+    def test_invalid_spec_path_or_timeout_exits_2_without_running_a_backend(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            self.assertEqual(run("harness", "formal-starter", str(repo), "--stack", "js_ts", "--backend", "tlc",
+                                 "--name", "job")[0], 0)
+            config = ".factonio/formal/job_tla_trace.json"
+            for argv, why in ((("--spec", "../job.tla"), "spec"), (("--spec", "/abs/job.tla"), "spec"),
+                              (("--timeout", "0"), "timeout"), (("--timeout", "-5"), "timeout"),
+                              (("--config", "missing.json"), "missing.json")):
+                for mode in ((), ("--json",)):
+                    with mock.patch("factonio.harness.prove.FORMAL_BACKEND_REGISTRY") as backends:
+                        code, out, err = run("harness", "verify-model", str(repo), "--config", config, *argv, *mode)
+                    self.assertEqual((code, backends.get.called), (2, False), (argv, mode, out, err))
+                    message = json.loads(out)["error"] if mode else err
+                    self.assertIn(why, message, (argv, mode))
+
+    def test_verify_trace_keeps_exit_1_on_invalid_args(self):
+        code, out, err = harness_cli()("harness", "verify-trace", "/r", "--config", "c.json")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("requires --config", err)
 
 
 class TestHarnessO11yStarterCli(unittest.TestCase):

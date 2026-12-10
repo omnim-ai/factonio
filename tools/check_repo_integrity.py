@@ -349,7 +349,7 @@ EXPECTED_TEMPLATES = (
     "clippy.toml", "deny.toml",
     "golangci.yml", "golangci-complexity.yml",
     *(f"formal/factonio_starter{suffix}" for suffix in (
-        ".qnt", "_trace.json", "_trace_emitter.py", "_trace_emitter.mjs", "_trace_emitter.go", "_trace_emitter.rs")),
+        ".qnt", "_trace.json", ".tla", "_tla_trace.json", "_trace_emitter.py", "_trace_emitter.mjs", "_trace_emitter.go", "_trace_emitter.rs")),
     *(f"o11y/otlp_capture.{ext}" for ext in ("py", "mjs", "go", "rs")),
     "flag_audit_check.py", "flags.json",
 )

@@ -122,6 +122,7 @@ from .prove import (
     scaffold_formal_starter as scaffold_formal_starter,
     scaffold_flag_starter as scaffold_flag_starter,
     scaffold_o11y_starter as scaffold_o11y_starter,
+    verify_formal_model as verify_formal_model,
     verify_formal_trace as verify_formal_trace,
 )
 from .audit import (
@@ -151,8 +152,10 @@ from .storage import (
     storage_diagnostics as storage_diagnostics,
 )
 from .formal_starter import (
+    DEFAULT_STARTER_BACKEND as DEFAULT_STARTER_BACKEND,
     DEFAULT_STARTER_NAME as DEFAULT_STARTER_NAME,
     EMITTER_EXT as EMITTER_EXT,
+    FORMAL_STARTER_BACKENDS as FORMAL_STARTER_BACKENDS,
     FORMAL_STARTER_STACKS as FORMAL_STARTER_STACKS,
     render_formal_starter as render_formal_starter,
 )
@@ -228,8 +231,10 @@ __all__ = [
     "remove_temp_dir",
     "CODE_HEALTH_META_KEYS",
     "DEFAULT_HOOK_TIMEOUT",
+    "DEFAULT_STARTER_BACKEND",
     "DEFAULT_STARTER_NAME",
     "EMITTER_EXT",
+    "FORMAL_STARTER_BACKENDS",
     "FORMAL_STARTER_STACKS",
     "DEFAULT_SETUP_TIMEOUT",
     "EXTRA_SECTIONS",
@@ -310,6 +315,7 @@ __all__ = [
     "validate_setup_steps",
     "validate_setup_timeout",
     "validate_watched_files",
+    "verify_formal_model",
     "verify_formal_trace",
     "watched_file_matches",
 ]

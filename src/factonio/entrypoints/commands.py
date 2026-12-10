@@ -38,7 +38,9 @@ from ..config.config import (
 from ..evals.eval_skills import add_eval_arguments, run_eval_cli
 from ..harness import (
     DEFAULT_HOOK_TIMEOUT,
+    DEFAULT_STARTER_BACKEND,
     DEFAULT_STARTER_NAME,
+    FORMAL_STARTER_BACKENDS,
     O11Y_STARTER_STACKS,
     STORAGE_ADVISORY_TEXT,
     approve_harness,
@@ -55,6 +57,7 @@ from ..harness import (
     scaffold_formal_starter,
     scaffold_o11y_starter,
     show_harness,
+    verify_formal_model,
     verify_formal_trace,
 )
 from ..repos.cache_gc import SELECTORS as CACHE_SELECTORS, cache_status, prune_caches
@@ -214,13 +217,13 @@ def _emit_json(data: Any) -> None:
     print(json.dumps(data, indent=2, default=str))
 
 
-def _emit_error_and_exit(message: Any, as_json: bool, *, stream: Any = None) -> NoReturn:
-    """Report a fail-closed CLI error as ``{"ok": false, "error": ...}`` JSON or ``Error: ...`` text; exit 1."""
+def _emit_error_and_exit(message: Any, as_json: bool, *, stream: Any = None, code: int = 1) -> NoReturn:
+    """Report a fail-closed CLI error as ``{"ok": false, "error": ...}`` JSON or ``Error: ...`` text; exit ``code``."""
     if as_json:
         print(json.dumps({"ok": False, "error": str(message)}, indent=2))
     else:
         print(f"Error: {message}", file=stream if stream is not None else sys.stderr)
-    sys.exit(1)
+    sys.exit(code)
 
 
 def _exit_unless(ok: Any) -> None:
@@ -431,6 +434,15 @@ def _print_harness_verify_trace(res: dict[str, Any]) -> None:
         print(f"  Error: {err}")
 
 
+def _print_harness_verify_model(res: dict[str, Any]) -> None:
+    flag = " (unrunnable)" if res.get("unrunnable") else ""
+    steps = ", ".join(f"{s['name']} {'ok' if s['ok'] else 'FAILED'}" for s in res.get("steps") or []) or "none"
+    print(f"{'PASS' if res.get('ok') else 'FAIL'}{flag}: {res['repo']} {res.get('formal_backend')} model check of "
+          f"{res.get('spec')} (steps: {steps}; exit {res.get('exit_code')})")
+    for err in res.get("errors") or []:
+        print(f"  Error: {err}")
+
+
 def _print_harness_run_mechanical_checks(res: dict[str, Any]) -> None:
     la = res.get("mechanical_checks_result") or {}
     scenarios = res.get("holdout_scenarios")
@@ -547,7 +559,8 @@ def _print_harness_formal_starter(res: dict[str, Any]) -> None:
         print(f"REFUSED: {res['repo']} formal starter: {res.get('error')} (nothing written)")
         return
     verb = "WOULD WRITE" if res.get("dry_run") else "WROTE"
-    print(f"{verb}: {res['repo']} {res['stack']} formal starter `{res['name']}` ({len(res['files'])} files)")
+    print(f"{verb}: {res['repo']} {res['stack']} {res.get('backend', 'quint')} formal starter `{res['name']}` "
+          f"({len(res['files'])} files)")
     for item in res["files"]:
         print(f"  {item['role']}: {item['path']}")
     print(f"  run emitter: {res['run_emitter']}")
@@ -597,6 +610,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "prove-red": _print_harness_prove_red,
     "prove-sensitivity": _print_harness_prove_sensitivity,
     "verify-trace": _print_harness_verify_trace,
+    "verify-model": _print_harness_verify_model,
     "run-mechanical-checks": _print_harness_run_mechanical_checks,
     "approve": _print_harness_approve,
     "migrate": _print_harness_migrate,
@@ -2332,14 +2346,16 @@ def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
-        "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
+        "formal JSONL trace (verify-trace) or model-check a formal spec (verify-model), run the zero-LLM "
+        "Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
         "the owner-approved cache environment and setup of a Worktree, scaffold a non-clobbering formal starter kit "
         "(formal-starter), OTLP/JSON span capture (o11y-starter) or feature-flag audit script and registry "
         "(flag-starter), or (owner only) approve the exact "
         "auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                      "verify-trace", "run-mechanical-checks", "approve", "migrate", "env", "setup",
+                                      "verify-trace", "verify-model", "run-mechanical-checks", "approve", "migrate",
+                                      "env", "setup",
                                       "formal-starter", "o11y-starter", "flag-starter"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path (env / setup: the registered "
@@ -2375,11 +2391,13 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--test-file", dest="test_files", action="append", default=None,
                    help="prove-red: Repository-relative test file overlaid onto the base worktree (repeatable).")
     p.add_argument("--config", dest="config_path", default=None,
-                   help="verify-trace: Repository-relative formal trace config JSON (e.g. a formal_spec trace_config).")
+                   help="verify-trace / verify-model: Repository-relative formal trace config JSON (e.g. a formal_spec "
+                   "trace_config).")
     p.add_argument("--trace", dest="trace_path", default=None,
                    help="verify-trace: schema-v1 JSONL boundary trace (relative paths resolve against the Repository).")
     p.add_argument("--spec", dest="spec_path", default=None,
-                   help="verify-trace: override the config's Repository-relative `.qnt` spec_path.")
+                   help="verify-trace / verify-model: override the config's Repository-relative `.qnt` / `.tla` "
+                   "spec_path.")
     p.add_argument("--holdout-dir", dest="holdout_dir", default=None,
                    help="run-mechanical-checks: optional hidden scenario directory, only listed read-only (never executed) "
                    "into an opaque prose inventory.")
@@ -2387,8 +2405,9 @@ def _parser_harness(sub: Any) -> Any:
                    help="run-mechanical-checks: Unit slug; list only <holdout-dir>/<unit>/ (flat dirs whole; an unresolvable "
                    "scope leaves the inventory unclassified).")
     p.add_argument("--timeout", type=int, default=None,
-                   help=f"prove-red / prove-sensitivity / verify-trace / run-mechanical-checks: per-run timeout in "
-                   f"seconds (default {DEFAULT_HOOK_TIMEOUT}); setup: wall budget (default: the manifest's setup_timeout).")
+                   help=f"prove-red / prove-sensitivity / verify-trace / verify-model / run-mechanical-checks: per-run "
+                   f"timeout in seconds (default {DEFAULT_HOOK_TIMEOUT}); setup: wall budget (default: the manifest's "
+                   "setup_timeout).")
     p.add_argument("--ref", default=None,
                    help="approve: approve the harness committed at this git ref (read with git show; the checkout "
                    "is never touched) instead of the working tree.")
@@ -2398,6 +2417,9 @@ def _parser_harness(sub: Any) -> Any:
                    "capture's language).")
     p.add_argument("--name", default=None,
                    help="formal-starter: Quint module / file stem (default state_machine; ^[a-z][a-z0-9_]{0,47}$).")
+    p.add_argument("--backend", default=None, choices=FORMAL_STARTER_BACKENDS,
+                   help="formal-starter: the kit's formal backend, quint (default) or tlc (TLA+ model and trace "
+                   "config).")
     return p
 
 
@@ -2430,6 +2452,15 @@ def _run_harness_verify_trace(args: Any) -> dict[str, Any]:
                                timeout=_hook_timeout(args))
 
 
+def _run_harness_verify_model(args: Any) -> dict[str, Any]:
+    if not getattr(args, "config_path", None):
+        raise ValueError("harness verify-model requires --config <trace_config.json>")
+    if getattr(args, "trace_path", None):
+        raise ValueError("harness verify-model checks the model only; replay a trace with harness verify-trace")
+    return verify_formal_model(args.repo, config_path=args.config_path, spec_path=getattr(args, "spec_path", None),
+                               timeout=_hook_timeout(args))
+
+
 def _run_harness_run_mechanical_checks(args: Any) -> dict[str, Any]:
     return run_mechanical_checks(args.repo, holdout_dir=getattr(args, "holdout_dir", None), base_ref=args.base_ref,
                                 timeout=_hook_timeout(args), unit=getattr(args, "unit", None))
@@ -2450,9 +2481,11 @@ def _run_harness_formal_starter(args: Any) -> dict[str, Any]:
         raise ValueError("harness formal-starter requires --stack python|js_ts|go|rust")
     name = getattr(args, "name", None)
     try:
+        backend = getattr(args, "backend", None)
         return scaffold_formal_starter(args.repo, stack=args.stack,
                                        name=DEFAULT_STARTER_NAME if name is None else name,
-                                       dry_run=bool(getattr(args, "dry_run", False)))
+                                       dry_run=bool(getattr(args, "dry_run", False)),
+                                       backend=DEFAULT_STARTER_BACKEND if backend is None else backend)
     except OSError as exc:  # the partial kit is already rolled back
         raise ValueError(f"harness formal-starter could not write the kit (nothing kept): {exc}") from exc
 
@@ -2460,8 +2493,9 @@ def _run_harness_formal_starter(args: Any) -> dict[str, Any]:
 def _o11y_starter_refusal(args: Any) -> Optional[str]:
     if getattr(args, "force", False):
         return "harness o11y-starter never overwrites existing files; --force is not supported"
-    if getattr(args, "name", None) is not None:
-        return "harness o11y-starter writes one fixed file; --name is not supported"
+    for flag in ("name", "backend"):
+        if getattr(args, flag, None) is not None:
+            return f"harness o11y-starter writes one fixed file; --{flag} is not supported"
     stack = getattr(args, "stack", None)
     if stack not in O11Y_STARTER_STACKS:
         return f"harness o11y-starter requires --stack {'|'.join(O11Y_STARTER_STACKS)}; got {stack!r}"
@@ -2484,7 +2518,8 @@ def _run_harness_o11y_starter(args: Any) -> dict[str, Any]:
 
 def _run_harness_flag_starter(args: Any) -> dict[str, Any]:
     for flag, set_ in (("--force", getattr(args, "force", False)), ("--stack", getattr(args, "stack", None) is not None),
-                       ("--name", getattr(args, "name", None) is not None)):
+                       ("--name", getattr(args, "name", None) is not None),
+                       ("--backend", getattr(args, "backend", None) is not None)):
         if set_:
             raise ValueError(f"harness flag-starter writes two fixed files and never overwrites; {flag} is not "
                              "supported")
@@ -2498,6 +2533,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
     "verify-trace": _run_harness_verify_trace,
+    "verify-model": _run_harness_verify_model,
     "run-mechanical-checks": _run_harness_run_mechanical_checks,
     "approve": lambda args: approve_harness(args.repo, ref=getattr(args, "ref", None),
                                             revoke=bool(getattr(args, "revoke", False))),
@@ -2531,8 +2567,8 @@ def _handle_harness(args: Any, as_json: bool, plugin_dir: Path) -> None:
     action = args.action
     try:
         res = _run_harness(args)
-    except ValueError as exc:
-        _emit_error_and_exit(exc, as_json)
+    except ValueError as exc:  # verify-model: exit 2 on invalid args/config (1 stays its fail/unrunnable exit)
+        _emit_error_and_exit(exc, as_json, code=2 if action == "verify-model" else 1)
     if as_json:
         _emit_json(res if action == "env" else {"action": action, **res})  # env: exactly its documented keys
     else:

@@ -1,7 +1,7 @@
 """Formal starters: the pure `render_formal_starter` core, the non-clobbering `prove.scaffold_formal_starter`
-shell, and the bundled Quint model / trace config / Python, JS, Go and Rust JSONL trace emitters (byte-identical
-demo output, fail-closed validation, Quint model check and trace replay). A language is skipped only when its
-toolchain is absent.
+shell, the bundled Quint and TLA+ models / trace configs / Python, JS, Go and Rust JSONL trace emitters (byte-identical
+demo output, fail-closed validation, Quint and TLC model check and trace replay) and `prove.verify_formal_model`. A
+language or tool is skipped only when its toolchain (or `$FACTONIO_TLA2TOOLS_JAR`) is absent.
 """
 
 from __future__ import annotations
@@ -69,10 +69,13 @@ RUST_BIN = _rust_bin()
 HAS_RUSTC = bool(RUST_BIN)
 HAS_NPX = shutil.which("npx") is not None
 AVAILABLE = {"python": True, "js_ts": HAS_NODE, "go": HAS_GO, "rust": HAS_RUSTC}
+TLA2TOOLS_JAR = os.environ.get("FACTONIO_TLA2TOOLS_JAR", "")
+HAS_TLC = os.path.isabs(TLA2TOOLS_JAR) and os.path.isfile(TLA2TOOLS_JAR) and _toolchain("java", "-version")
 
 
-def _templates(stack: str) -> dict[str, str]:
-    return {n: (TEMPLATES / n).read_text(encoding="utf-8") for n in fs.formal_starter_template_names(stack).values()}
+def _templates(stack: str, backend: str = "quint") -> dict[str, str]:
+    return {n: (TEMPLATES / n).read_text(encoding="utf-8")
+            for n in fs.formal_starter_template_names(stack, backend).values()}
 
 
 def _load_python_emitter() -> types.ModuleType:
@@ -154,6 +157,62 @@ class TestRenderFormalStarter(unittest.TestCase):
             '"${TMPDIR:-/tmp}/job_trace_emitter"'])
 
 
+class TestTlcFormalStarterRender(unittest.TestCase):
+    def test_every_stack_renders_a_tla_model_and_a_valid_tlc_config_with_the_quint_kit_events(self) -> None:
+        from factonio.foundation.registries import validate_formal_config
+
+        quint = fv.validate_trace_config(json.loads(_templates("python")["factonio_starter_trace.json"]))
+        for stack in fs.FORMAL_STARTER_STACKS:
+            files = fs.render_formal_starter(stack, "job", _templates(stack, "tlc"), "tlc")
+            self.assertEqual([(f["path"], f["role"]) for f in files], [
+                (".factonio/formal/job.tla", "model"), (".factonio/formal/job_tla_trace.json", "trace_config"),
+                (f".factonio/formal/job_trace_emitter.{fs.EMITTER_EXT[stack]}", "emitter")])
+            self.assertTrue(all("factonio_starter" not in f["content"] for f in files))
+            self.assertTrue(files[0]["content"].startswith("---- MODULE job ----\n"))
+            self.assertIn("--config .factonio/formal/job_tla_trace.json", files[2]["content"])
+            self.assertNotIn("job_trace.json", files[2]["content"])
+            config = validate_formal_config(json.loads(files[1]["content"])).to_dict()
+            self.assertEqual(config, {
+                "backend": "tlc", "schema_version": 1, "spec_path": ".factonio/formal/job.tla", "module": "job",
+                "init": "Init", "next": "Next", "invariants": ["safety_inv"], "state_vars": quint["state_vars"],
+                "set_vars": [], "event_actions": quint["event_actions"], "max_samples": 500, "max_steps": 8,
+                "seed": 42, "mode": "check", "specification": "Spec", "properties": ["Progress"]})
+        self.assertEqual((fs.FORMAL_STARTER_BACKENDS, fs.DEFAULT_STARTER_BACKEND), (("quint", "tlc"), "quint"))
+
+    def test_the_tla_model_defines_every_configured_operator(self) -> None:
+        model = (TEMPLATES / "factonio_starter.tla").read_text(encoding="utf-8")
+        for definition in ("VARIABLES phase, started, completed\n", "\nInit ==", "\nstart ==", "\nfinish(ok) ==",
+                           "\nreset ==", "\nNext ==", "\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\n",
+                           "\nsafety_inv ==", "\nProgress =="):
+            self.assertIn(definition, model)
+        self.assertTrue(model.rstrip().endswith("===="))
+
+    def test_an_unknown_backend_fails_closed_everywhere(self) -> None:
+        backends: list[Any] = ["apalache", "TLC", "", None, ["tlc"]]
+        for backend in backends:
+            with self.subTest(backend=backend):
+                with self.assertRaisesRegex(ValueError, "--backend must be one of quint, tlc"):
+                    fs.formal_starter_template_names("python", backend)
+                with self.assertRaisesRegex(ValueError, "--backend must be one of"):
+                    fs.render_formal_starter("python", "job", _templates("python"), backend)
+                with self.assertRaisesRegex(ValueError, "--backend must be one of"):
+                    fs.formal_starter_next_steps("/r", "python", "job", backend)
+        with self.assertRaisesRegex(ValueError, "missing formal starter template factonio_starter.tla"):
+            fs.render_formal_starter("python", "job", _templates("python"), "tlc")
+
+    def test_tlc_next_steps_model_check_and_replay_with_the_tla_config(self) -> None:
+        steps = fs.formal_starter_next_steps("/tmp/my repo", "go", "job", "tlc")
+        self.assertEqual(steps[0], "From the repository root run the demo emitter: go run "
+                                   ".factonio/formal/job_trace_emitter.go > .factonio/formal/job_demo.jsonl")
+        self.assertIn("$FACTONIO_TLA2TOOLS_JAR", steps[1])
+        self.assertEqual(steps[2], "Model-check: hermes factonio harness verify-model '/tmp/my repo' --config "
+                                   ".factonio/formal/job_tla_trace.json")
+        self.assertEqual(steps[3], "Replay the trace: hermes factonio harness verify-trace '/tmp/my repo' --config "
+                                   ".factonio/formal/job_tla_trace.json --trace .factonio/formal/job_demo.jsonl")
+        self.assertEqual(fs.formal_starter_next_steps("/r", "go", "job"),
+                         fs.formal_starter_next_steps("/r", "go", "job", "quint"))
+
+
 class TestScaffoldFormalStarter(unittest.TestCase):
     def setUp(self) -> None:
         self._home = isolated_hermes_home()
@@ -183,6 +242,31 @@ class TestScaffoldFormalStarter(unittest.TestCase):
         self.assertEqual((res["ok"], res["written"], res["dry_run"], res["name"]), (True, False, True, "state_machine"))
         self.assertEqual(res["files"], fs.render_formal_starter("rust", "state_machine", _templates("rust")))
         self.assertEqual(_tree(self.repo), before)
+
+    def test_tlc_kit_writes_its_own_files_and_never_clobbers(self) -> None:
+        res = prove.scaffold_formal_starter(str(self.repo), stack="python", name="job", backend="tlc")
+        self.assertEqual((res["ok"], res["written"], res["backend"]), (True, True, "tlc"))
+        rendered = fs.render_formal_starter("python", "job", _templates("python", "tlc"), "tlc")
+        self.assertEqual(res["files"], [{"path": f["path"], "role": f["role"]} for f in rendered])
+        self.assertEqual([(self.repo / f["path"]).read_text(encoding="utf-8") for f in rendered],
+                         [f["content"] for f in rendered])
+        self.assertEqual(res["next_steps"], fs.formal_starter_next_steps(str(self.repo.resolve()), "python", "job",
+                                                                         "tlc"))
+        self.assertFalse((self.repo / ".factonio" / "harness.json").exists())
+        before = _tree(self.repo)
+        for backend, existing in (("tlc", [".factonio/formal/job.tla", ".factonio/formal/job_tla_trace.json",
+                                           ".factonio/formal/job_trace_emitter.py"]),
+                                  ("quint", [".factonio/formal/job_trace_emitter.py"])):
+            for dry_run in (False, True):
+                res = prove.scaffold_formal_starter(str(self.repo), stack="python", name="job", backend=backend,
+                                                    dry_run=dry_run)
+                self.assertEqual((res["ok"], res["written"], res["refused"], res["existing"]),
+                                 (False, False, True, existing))
+        self.assertEqual(_tree(self.repo), before)
+        self.assertEqual(prove.scaffold_formal_starter(str(self.repo), stack="go", name="other")["backend"], "quint")
+        with self.assertRaisesRegex(ValueError, "--backend must be one of"):
+            prove.scaffold_formal_starter(str(self.repo), stack="go", name="third", backend="apalache")
+        self.assertFalse((self.repo / ".factonio/formal/third.qnt").exists())
 
     def test_any_existing_target_refuses_the_whole_kit_and_keeps_bytes(self) -> None:
         formal = self.repo / ".factonio" / "formal"
@@ -511,6 +595,154 @@ class TestNativeEmitters(unittest.TestCase):
         (self.tmp / "driver.rs").write_text(_RUST_DRIVER % {"two": json.dumps(TWO_LINES)}, encoding="utf-8")
         self._run(["rustc", "--edition", "2021", "--test", "-o", str(self.tmp / "driver"), "driver.rs"], self.tmp)
         self._run([str(self.tmp / "driver")], self.tmp)
+
+
+_FAKE_TOOL = """#!{python}
+import json, os, sys
+argv = sys.argv[1:]
+step = ("sany" if "tla2sany.SANY" in argv else "tlc") if "-cp" in argv else argv[2]
+here = os.path.dirname(os.path.abspath(__file__))
+files = {{n: open(n, encoding="utf-8").read() for n in sorted(os.listdir("."))}}
+with open(os.path.join(here, "calls.jsonl"), "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"step": step, "argv": argv, "files": files}}) + "\\n")
+sys.stdout.write(step + " out")
+with open(os.path.join(here, "fail"), encoding="utf-8") as fh:
+    sys.exit(12 if fh.read() == step else 0)
+"""
+
+
+class TestVerifyFormalModel(unittest.TestCase):
+    """`prove.verify_formal_model` over the `FormalBackend` port, with fake `java` / `npx` executables on PATH."""
+
+    def setUp(self) -> None:
+        self._home = isolated_hermes_home()
+        self.home = self._home.__enter__()
+        self.addCleanup(self._home.__exit__, None, None, None)
+        self.repo = _git_repo(self.home)
+        bin_dir = self.home / "fakebin"
+        bin_dir.mkdir()
+        for tool in ("java", "npx"):
+            (bin_dir / tool).write_text(_FAKE_TOOL.format(python=sys.executable), encoding="utf-8")
+            (bin_dir / tool).chmod(0o755)
+        self.jar = self.home / "tla2tools.jar"
+        self.jar.write_bytes(b"PK")
+        self.log, self.fail = bin_dir / "calls.jsonl", bin_dir / "fail"
+        self.fail.write_text("", encoding="utf-8")
+        patcher = mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                                               "FACTONIO_TLA2TOOLS_JAR": str(self.jar)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        prove.scaffold_formal_starter(str(self.repo), stack="python", name="job", backend="tlc")
+        prove.scaffold_formal_starter(str(self.repo), stack="go", name="job")
+
+    def _calls(self) -> list[dict[str, Any]]:
+        calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.log.write_text("", encoding="utf-8")
+        return calls
+
+    def _verify(self, config: str, **kwargs: Any) -> dict[str, Any]:
+        self.log.write_text("", encoding="utf-8")
+        return prove.verify_formal_model(str(self.repo), config_path=f".factonio/formal/{config}", **kwargs)
+
+    def test_tlc_runs_sany_then_exhaustive_tlc_with_spec_invariants_and_properties(self) -> None:
+        res = self._verify("job_tla_trace.json")
+        self.assertEqual(sorted(res), sorted(["ok", "repo", "spec", "module", "backend", "formal_backend",
+                                              "model_check_ok", "steps", "exit_code", "timed_out", "unrunnable",
+                                              "stdout", "stderr", "errors"]))
+        self.assertEqual({k: res[k] for k in ("ok", "spec", "module", "backend", "formal_backend", "model_check_ok",
+                                              "exit_code", "timed_out", "unrunnable", "stdout", "errors")},
+                         {"ok": True, "spec": ".factonio/formal/job.tla", "module": "job", "backend": "tlc",
+                          "formal_backend": "tlc", "model_check_ok": True, "exit_code": 0, "timed_out": False,
+                          "unrunnable": False, "stdout": "tlc out", "errors": []})
+        self.assertEqual(res["steps"], [{"name": n, "ok": True, "exit_code": 0, "timed_out": False, "unrunnable": False}
+                                        for n in ("sany", "tlc")])
+        calls = self._calls()
+        self.assertEqual([c["step"] for c in calls], ["sany", "tlc"])
+        self.assertEqual(calls[1]["argv"][-3:], ["-config", "_ft_sim.cfg", "job.tla"])
+        self.assertNotIn("-simulate", calls[1]["argv"])
+        self.assertEqual(calls[1]["files"]["_ft_sim.cfg"], "SPECIFICATION Spec\nINVARIANT safety_inv\nPROPERTY Progress\n")
+        self.assertEqual(sorted(calls[1]["files"]), ["_ft_sim.cfg", "job.tla"])
+        self.assertFalse(any(name.startswith("_ft_replay") for c in calls for name in c["files"]))
+
+    def test_quint_runs_parse_typecheck_and_run_with_the_config_bounds(self) -> None:
+        res = self._verify("job_trace.json")
+        self.assertEqual((res["ok"], res["backend"], res["formal_backend"], res["model_check_ok"], res["spec"]),
+                         (True, "typescript", "quint", True, ".factonio/formal/job.qnt"))
+        self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run"])
+        run = self._calls()[-1]["argv"]
+        for flag, value in (("--invariant", "safety_inv"), ("--max-samples", "500"), ("--max-steps", "8"),
+                            ("--seed", "42")):
+            self.assertEqual(run[run.index(flag) + 1], value)
+        self.assertEqual(run[-1], "job.qnt")
+
+    def test_a_failing_step_stops_the_run_and_fails_closed(self) -> None:
+        for config, step, ran, model in (("job_tla_trace.json", "tlc", ["sany", "tlc"], False),
+                                         ("job_tla_trace.json", "sany", ["sany"], None),
+                                         ("job_trace.json", "run", ["parse", "typecheck", "run"], False),
+                                         ("job_trace.json", "parse", ["parse"], None)):
+            with self.subTest(config=config, step=step):
+                self.fail.write_text(step, encoding="utf-8")
+                res = self._verify(config)
+                backend = "tlc" if config.endswith("tla_trace.json") else "quint"
+                self.assertEqual((res["ok"], res["model_check_ok"], res["exit_code"], res["unrunnable"], res["stdout"]),
+                                 (False, model, 12, False, f"{step} out"))
+                self.assertEqual([s["name"] for s in res["steps"]], ran)
+                self.assertEqual(res["errors"], [f"{backend} {step} failed (exit 12)"])
+
+    def test_a_missing_jar_or_spec_is_not_ok_and_spawns_nothing(self) -> None:
+        with mock.patch.dict(os.environ, {"FACTONIO_TLA2TOOLS_JAR": ""}):
+            res = self._verify("job_tla_trace.json")
+        self.assertEqual((res["ok"], res["unrunnable"], res["steps"], res["exit_code"]), (False, True, [], None))
+        self.assertIn("$FACTONIO_TLA2TOOLS_JAR", res["errors"][0])
+        (self.repo / ".factonio/formal/job.tla").unlink()
+        res = self._verify("job_tla_trace.json")
+        self.assertEqual((res["ok"], res["unrunnable"], res["steps"]), (False, False, []))
+        self.assertTrue(res["errors"][0].startswith("invalid spec: spec .factonio/formal/job.tla is unreadable"))
+        self.assertEqual(self._calls(), [])
+
+    def test_invalid_repo_config_or_timeout_raises(self) -> None:
+        (self.repo / "bad.json").write_text('{"backend": "tlc", "module": "job"}', encoding="utf-8")
+        for kwargs in ({"config_path": "../x.json"}, {"config_path": "/abs.json"}, {"config_path": "missing.json"},
+                       {"config_path": "bad.json"}, {"config_path": ".factonio/formal/job_tla_trace.json", "timeout": 0},
+                       {"config_path": ".factonio/formal/job_tla_trace.json", "spec_path": "../job.tla"},
+                       {"config_path": ".factonio/formal/job_tla_trace.json", "spec_path": ".factonio/formal/job.qnt"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                prove.verify_formal_model(str(self.repo), **kwargs)
+        with self.assertRaises(ValueError):
+            prove.verify_formal_model(str(self.home / "nope"), config_path=".factonio/formal/job_tla_trace.json")
+
+
+@unittest.skipUnless(HAS_TLC, "java or an absolute $FACTONIO_TLA2TOOLS_JAR unavailable")
+class TestTlcStarter(unittest.TestCase):
+    def test_model_checks_and_the_demo_replays_while_a_broken_model_or_tampered_trace_fails(self) -> None:
+        from factonio.harness import verify_formal_model, verify_formal_trace
+
+        with isolated_hermes_home() as home:
+            repo = _git_repo(home)
+            prove.scaffold_formal_starter(str(repo), stack="python", name="job", backend="tlc")
+            config = ".factonio/formal/job_tla_trace.json"
+            model = verify_formal_model(str(repo), config_path=config, timeout=600)
+            self.assertEqual((model["ok"], model["model_check_ok"], [s["name"] for s in model["steps"]]),
+                             (True, True, ["sany", "tlc"]), model)
+            self.assertIn("Model checking completed. No error has been found.", model["stdout"])
+            demo = subprocess.run([sys.executable, ".factonio/formal/job_trace_emitter.py"], cwd=str(repo),
+                                  capture_output=True, text=True, timeout=60, check=True).stdout
+            self.assertEqual(hashlib.sha256(demo.encode("utf-8")).hexdigest(), DEMO_SHA256)
+            (repo / "out.jsonl").write_text(demo, encoding="utf-8")
+            (repo / "bad.jsonl").write_text(demo.replace(THIRD_LINE, THIRD_LINE.replace('"completed":1', '"completed":2')),
+                                            encoding="utf-8")
+            ok = verify_formal_trace(str(repo), config_path=config, trace_path="out.jsonl", timeout=600)
+            self.assertEqual((ok["ok"], ok["trace_count"], ok["record_count"]), (True, 2, 9), ok)
+            bad = verify_formal_trace(str(repo), config_path=config, trace_path="bad.jsonl", timeout=600)
+            self.assertEqual((bad["ok"], bad["errors"]), (False, ["tlc replay rejected the trace (exit 11)"]), bad)
+            spec = repo / ".factonio/formal/job.tla"
+            good = spec.read_text(encoding="utf-8")
+            for fault, violated in ((" /\\ WF_vars(Next)", "Temporal property Progress was violated"),
+                                    ("completed + 1 ELSE", "Invariant safety_inv is violated")):
+                spec.write_text(good.replace(fault, "" if "WF" in fault else "completed + 2 ELSE"), encoding="utf-8")
+                broken = verify_formal_model(str(repo), config_path=config, timeout=600)
+                self.assertEqual((broken["ok"], broken["model_check_ok"]), (False, False), broken)
+                self.assertIn(violated, broken["stdout"])
 
 
 @unittest.skipUnless(HAS_NPX, "npx (Quint) unavailable")
