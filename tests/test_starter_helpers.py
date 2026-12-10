@@ -640,13 +640,12 @@ class TestFlagAuditCheck(_RepoCase):
             _write(self.repo, rel, "c.get_boolean_value(cfg.KEY)\nuseFlag(cfg.KEY)\nc.BooleanValue(ctx, cfg.KEY)\n")
         code, report, _ = self.audit({"schema_version": 1, "flags": []}, "--as-of", "2026-12-10")
         assert report is not None
-        self.assertEqual((code, [(r["key"], r["file"]) for r in report["undeclared_references"]]),
-                         (0, [("lit", "web/a.js")]))
+        self.assertEqual((code, report["undeclared_references"]), (0, []))
         self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
             ("src/a.go", 1, "flags.Key()"),
             ("src/b.py", 1, "cfg.KEY"), ("src/b.py", 2, "key=K"), ("src/b.py", 5, "prefix + name(a, [b, c])"),
             ("src/b.py", 6, "x" * 120), ("src/b.py", 8, "keys[0]"), ("src/c.rs", 1, "&key"),
-            ("web/a.js", 1, "`flag-${x}`"), ("web/a.js", 3, "useFlag")])
+            ("web/a.js", 1, "`flag-${x}`"), ("web/a.js", 2, '"lit" + x'), ("web/a.js", 3, "useFlag")])
         self.assertEqual(sorted(report), ["as_of", "dynamic_references", "flags", "schema_version",
                                           "undeclared_references"])
         FlagAuditReportParser().parse(json.dumps(report).encode())
@@ -672,16 +671,62 @@ class TestFlagAuditCheck(_RepoCase):
             self.assertEqual(flag_check.constant_table('A = "a"\n', "python"), {})
         go = 'const (\n\tA = "a"\n\tB, C = "b", "c"\n)\nvar (\n\tD = 1\n)\nconst D = "d"\nconst E string = "e"\n'
         self.assertEqual(flag_check.constant_table(go, "go"), {"A": "a", "E": "e"})
-        self.assertEqual(flag_check.constant_table('const ( A = "a" )\n', "go"), {})
+        self.assertEqual(flag_check.constant_table('const ( A = "a" )\nvar ( B = 1; C = "c" ) // v\nconst C = "x"\n'
+                                                   'const ( // block\n\tD = "d"\n)\n', "go"), {"A": "a", "D": "d"})
         rs = 'const A: & str = "a";\nstatic mut B: &str = "b";\nconst C: &str = "c"; fn f(){ let C = 1; }\n'
         self.assertEqual(flag_check.constant_table(rs, "rust"), {"A": "a"})
-        js = ('const A = "a"\nconst X = { A: 1 }\nlet B = "b"; if (B !== A && B <= 1 && B => 1) {}\nlet C = "c"\n'
+        js = ('const A = "a"\nconst X = { A: 1 }\nlet B = "b"; if (B !== A && B <= 1 && (() => B)) {}\nlet C = "c"\n'
               "C ||= 'd'\nconst D = 'd'\nobj.D = 1\nconst E = 'e' as const\nfunction* F() {}\nconst F = 'f'\n")
         self.assertEqual(flag_check.constant_table(js, "js_ts"), {"A": "a", "B": "b", "D": "d"})
         warned = 'A = "a\\d"\nB = "b"\nc.get_boolean_value(B)\n'
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(flag_check.resolve_arguments(warned, ".py"), ([("b", 3)], []))
         self.assertEqual(err.getvalue(), "")
+
+    def test_long_arguments_classify_on_full_text_and_truncate_only_the_reported_expression(self) -> None:
+        p = "K" * 120
+        _write(self.repo, "a.py", f'{p} = "old"\n{p}X = "new-ui"\nc.get_boolean_value({p}X)\n'
+                                  f"c.get_boolean_value({p} + suffix)\n")
+        _write(self.repo, "a.js", 'useFlag(`flag,${x}`)\nuseFlag(`flag)${x}`)\nuseFlag(`${"' + "x" * 125 + '"}${x}`)\n'
+                                  'useFlag("a,b)c")\nuseFlag(\'it\\\'s\', x)\n')
+        _write(self.repo, "b.py", 'c.get_boolean_value("new-ui" + "-x", False)\nc.get_boolean_value("old" "x")\n')
+        code, report, _ = self.audit(REGISTRY_V1, "--as-of", "2026-12-10")
+        assert report is not None
+        self.assertEqual({f["key"]: f["references_count"] for f in report["flags"]}, {"beta": 0, "new-ui": 1, "old": 0})
+        self.assertEqual((code, [(r["key"], r["file"]) for r in report["undeclared_references"]]), (0, [("a,b)c", "a.js")]))
+        self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
+            ("a.js", 1, "`flag,${x}`"), ("a.js", 2, "`flag)${x}`"), ("a.js", 3, ('`${"' + "x" * 125)[:120]),
+            ("a.py", 4, p), ("b.py", 1, '"new-ui" + "-x"'), ("b.py", 2, '"old" "x"')])
+
+    def test_shadowing_bindings_and_commented_or_compact_declarations(self) -> None:
+        table = flag_check.constant_table
+        for form in ("function f(KEY) {}", "(KEY) => 1", "KEY => 1", "async (a, {KEY}) => 1", "const { KEY } = obj",
+                     "let [KEY] = arr", "for (const [a, KEY] of x) {}", "try {} catch (KEY) {}", "class A { m(KEY) {} }",
+                     'import { KEY } from "x"', 'import KEY from "x"', 'import * as KEY from "x"', 'KEY = "y"'):
+            self.assertEqual(table(f'const KEY = "k"\n{form}\n', "js_ts"), {}, form)
+        for form in ("func f(KEY string) {}", "func (KEY *T) m() {}", "func f() (KEY string) {}",
+                     "var x = func(a func(int) error, KEY int) {}", 'import KEY "fmt"', 'import (\n\tKEY "fmt"\n)'):
+            self.assertEqual(table(f'const KEY = "k"\n{form}\n', "go"), {}, form)
+        for form in ("fn f(a: (i32, u8), KEY: &str) {}", "let (a, KEY) = x;", "|KEY| 1", "for KEY in x {}",
+                     "use a::KEY;", "match x {\n    KEY => 1,\n}"):
+            self.assertEqual(table(f'const KEY: &str = "k";\n{form}\n', "rust"), {}, form)
+        js = ('const A = "a" // key\nconst B = \'b\' /* k */;\nconst C = "c" /* k */ + x\nconst D = "d" + x // k\n'
+              "if (A === x) { useFlag(A) }\nconst o = { A: 1 }\nf(() => A)\n")
+        self.assertEqual(table(js, "js_ts"), {"A": "a", "B": "b"})
+        self.assertEqual(table('const A = "a" /* k */ // c\nconst B = "b" /* k */ + x\nfunc main() { f(A) }\n', "go"),
+                         {"A": "a"})
+        _write(self.repo, "a.js", 'const KEY = "new-ui"\nfunction f(KEY) { c.getBooleanValue(KEY, false) }\n')
+        _write(self.repo, "a.ts", 'const KEY = "new-ui"\nfunction g() { const {KEY} = obj; c.getBooleanValue(KEY, false) }\n')
+        _write(self.repo, "a.go", 'const KEY = "new-ui"\nfunc f(KEY string) { c.BooleanValue(ctx, KEY, false, ec) }\n')
+        _write(self.repo, "b.go", 'package b\n\nconst ( OLD = "old" )\nvar ( V = "beta" )\n\nfunc f() {\n'
+                                  "\tc.BooleanValue(ctx, OLD, false, ec)\n\tc.BooleanValue(ctx, V, false, ec)\n}\n")
+        _write(self.repo, "b.js", 'const OLD = "old" // key\nuseFlag(OLD)\n')
+        code, report, _ = self.audit(REGISTRY_V1, "--as-of", "2026-12-10")
+        assert report is not None
+        self.assertEqual((code, report["undeclared_references"]), (0, []))
+        self.assertEqual({f["key"]: f["references_count"] for f in report["flags"]}, {"beta": 0, "new-ui": 0, "old": 2})
+        self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
+            ("a.go", 2, "KEY"), ("a.js", 2, "KEY"), ("a.ts", 2, "KEY"), ("b.go", 8, "V")])
 
     def test_symlinked_parent_directories_are_never_followed(self) -> None:
         lookup = 'c.get_boolean_value("{}")\n'

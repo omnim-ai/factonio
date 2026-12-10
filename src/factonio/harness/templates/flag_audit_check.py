@@ -16,8 +16,8 @@ Relative ``--registry`` / ``--out`` paths resolve against ``--root``. The regist
 
 The scan covers git-tracked plus untracked non-ignored files (a directory walk outside git) with a source
 extension, skipping vendored / build directories, symlinks (also as parent directories) and files over 1 MiB. Each
-OpenFeature lookup with a string-literal key (Python, JS/TS incl. React hooks, Go, Rust; never an interpolated
-``${...}`` template), with a bare identifier bound exactly once in the same file to a plain string literal, or a
+OpenFeature lookup whose whole key argument is a string literal (Python, JS/TS incl. React hooks, Go, Rust; never an
+interpolated ``${...}`` template), with a bare identifier bound exactly once in the same file to a plain string literal, or a
 registry ``lookup_patterns`` match (exactly one capture group: the key) is one reference; every other non-empty
 built-in key argument in a non-test file (an interpolated template, a dotted name, a call, a concatenation, an
 ambiguous or unknown name) is a sorted ``dynamic_references`` entry. Test files only count towards ``tested_on`` /
@@ -80,7 +80,9 @@ EXT_STACK = {".py": "python", ".go": "go", ".rs": "rust", **{e: "js_ts" for e in
 MAX_EXPRESSION_CHARS = 120
 IDENT_RE = {"js_ts": re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")}
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_ARG_TOKEN_RE = re.compile(r"[()\[\]{},\n\0]")
+_STRING = r"""(?:"(?:[^"\\\n\0]|\\[^\n\0])*"|'(?:[^'\\\n\0]|\\[^\n\0])*'|`(?:[^`\\\0]|\\[^\0])*`)"""
+_STRING_RE = re.compile(_STRING)
+_ARG_TOKEN_RE = re.compile(_STRING + r"|[()\[\]{},\n\0]")
 _PLAIN_LITERAL_RE = re.compile(_KEY)
 
 
@@ -244,15 +246,27 @@ def _lines(text: str, found: Sequence[Tuple[str, int]]) -> List[Tuple[str, int]]
     return [(item, bisect.bisect_right(starts, pos)) for item, pos in found]
 
 
+def _whole_literal_key(text: str, m: "re.Match[str]", stack: str) -> bool:
+    """Whether the built-in lookup match ``m`` is a fixed key: its literal is the whole key argument and never an
+    interpolated JS/TS template."""
+    if stack == "js_ts" and m["q"] == "`" and "${" in m["key"]:
+        return False
+    return not text[m.end():_argument_end(text, m.start("q"))].strip()
+
+
+def _usable_key(key: Optional[str]) -> bool:
+    """Whether a ``lookup_patterns`` capture is a key: non-blank, without NUL."""
+    return bool(key and key.strip() and "\0" not in key)
+
+
 def find_references(text: str, ext: str, patterns: Sequence["re.Pattern[str]"]) -> List[Tuple[str, int]]:
     """``(key, line)`` for every built-in lookup of ``ext``'s stack and every ``patterns`` match in ``text``."""
     found: List[Tuple[str, int]] = []
     stack = EXT_STACK.get(ext, "")
     for pattern in BUILTIN_LOOKUPS.get(stack, ()):
-        found.extend((m["key"], m.start("key")) for m in pattern.finditer(text)
-                     if not (stack == "js_ts" and m["q"] == "`" and "${" in m["key"]))  # interpolated: no fixed key
+        found.extend((m["key"], m.start("key")) for m in pattern.finditer(text) if _whole_literal_key(text, m, stack))
     for pattern in patterns:
-        found.extend((m[1], m.start(1)) for m in pattern.finditer(text) if m[1] and m[1].strip() and "\0" not in m[1])
+        found.extend((m[1], m.start(1)) for m in pattern.finditer(text) if _usable_key(m[1]))
     return _lines(text, found)
 
 
@@ -330,33 +344,54 @@ def python_constants(text: str) -> Dict[str, str]:
 
 _JS_NAME = r"[A-Za-z_$][\w$]*"
 _GO_NAMES = r"[A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*"
-_GO_BLOCK_RE = re.compile(r"\b(?P<kw>const|var)[ \t]*\((?P<body>[ \t]*\n.*?)^[ \t]*\)", re.S | re.M)
+_GO_BLOCK_RE = re.compile(r"\b(?P<kw>const|var)[ \t]*\((?:(?P<body>[ \t]*(?://[^\n]*)?\n.*?)^[ \t]*\)|"
+                          r"(?P<line>[^\n]*?)\))", re.S | re.M)
+_PARENS = r"\((?:[^()]|\([^()]*\))*\)"  # a parenthesised list with at most one nesting level
+_COMMENTS = r"[ \t]*(?:/\*[^\n]*?\*/[ \t]*)*"
+_JS_NOT_PARAMS = r"(?!(?:if|while|switch|return|typeof|await|new|in|of|else|do|case|void|delete|throw|yield)\b)"
 # Per stack: the literal declaration (groups ``name`` and ``lit``) and every binding form (group ``names``).
 REGEX_CONSTANTS: Dict[str, Tuple["re.Pattern[str]", Tuple["re.Pattern[str]", ...]]] = {
     "js_ts": (re.compile(r"\b(?:const|let|var)\s+(?P<name>" + _JS_NAME + r")\s*(?::[^=;\n]+)?=\s*"
-                         r"""(?P<lit>"[^"\n]*"|'[^'\n]*'|`[^`\n]*`)[ \t]*(?:;|$)""", re.M),
+                         r"""(?P<lit>"[^"\n]*"|'[^'\n]*'|`[^`\n]*`)""" + _COMMENTS + r"(?:;|//|$)", re.M),
               (re.compile(r"\b(?:const|let|var|class)\s+(?P<names>" + _JS_NAME + ")"),
                re.compile(r"\bfunction\b\s*\*?\s*(?P<names>" + _JS_NAME + ")"),
                re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?="
                           r"(?![=>])"),
                re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*(?:\+\+|--)"),
-               re.compile(r"(?:\+\+|--)\s*(?P<names>" + _JS_NAME + ")"))),
+               re.compile(r"(?:\+\+|--)\s*(?P<names>" + _JS_NAME + ")"),
+               re.compile(r"(?<![\w$.])" + _JS_NOT_PARAMS + _JS_NAME + r"\s*(?:<[^<>()]*>\s*)?(?P<names>" + _PARENS
+                          + r")\s*(?::[^{};=()]*)?\{"),  # function, method and catch parameters
+               re.compile(r"(?P<names>" + _PARENS + r")\s*(?::[^{};=()]*)?=>"),
+               re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*=>"),
+               re.compile(r"\b(?:const|let|var)\s*(?P<names>[{\[][^;]*?[}\]])\s*(?::[^=;\n]*)?(?:=(?![=>])|\bof\b|\bin\b)"),
+               re.compile(r"\bimport\b(?P<names>[^;'\"`]*?)\bfrom\b"))),
     "go": (re.compile(r"\bconst[ \t]+(?P<name>[A-Za-z_]\w*)(?:[ \t]+string)?[ \t]*=[ \t]*"
-                      r"(?P<lit>\"[^\"\n]*\"|`[^`\n]*`)[ \t]*(?://[^\n]*)?$", re.M),
+                      r"(?P<lit>\"[^\"\n]*\"|`[^`\n]*`)" + _COMMENTS + r"(?://[^\n]*)?$", re.M),
            (re.compile(r"\b(?:const|var)[ \t]+(?P<names>" + _GO_NAMES + ")"),
-            re.compile(r"\b(?P<names>" + _GO_NAMES + r")[ \t]*:=")),),
+            re.compile(r"\b(?P<names>" + _GO_NAMES + r")[ \t]*:="),
+            re.compile(r"\bfunc\b(?P<names>(?:[^{}()\n]|" + _PARENS + ")*)"),  # receiver, name, parameters, results
+            re.compile(r"(?:^|\bimport\b)[ \t]*(?P<names>[A-Za-z_]\w*)[ \t]+\"", re.M))),
     "rust": (re.compile(r"\b(?:const|static)\s+(?P<name>[A-Za-z_]\w*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*"
                         r"(?P<lit>\"[^\"\n]*\")\s*;"),
              (re.compile(r"\b(?:const|static)\s+(?:mut\s+)?(?P<names>[A-Za-z_]\w*)"),
-              re.compile(r"\blet\s+(?:mut\s+)?(?P<names>[A-Za-z_]\w*)"))),
+              re.compile(r"\blet\b(?P<names>[^=;]*)"),
+              re.compile(r"\bfn\b(?P<names>(?:[^{};()]|" + _PARENS + ")*)"),
+              re.compile(r"\|(?P<names>[^|\n]*)\|"),  # closure parameters
+              re.compile(r"\bfor\b(?P<names>[^{;]*?)\bin\b"),
+              re.compile(r"\buse\b(?P<names>[^;]*);"),
+              re.compile(r"^[ \t]*(?P<names>[^\n{}=;]*)=>", re.M))),  # match arm patterns
 }
 
 
+def _flat_go_block(m: "re.Match[str]") -> str:
+    """One ``const`` / ``var`` line per non-blank line of a multiline block, per ``;``-part of a compact one."""
+    parts = m["body"].splitlines() if m["body"] is not None else m["line"].split(";")
+    return "".join(f"{m['kw']} {part.strip()}\n" for part in parts if part.strip())
+
+
 def _flatten_go_blocks(text: str) -> str:
-    """``text`` with every ``const ( ... )`` / ``var ( ... )`` block rewritten as one ``const`` / ``var`` line per
-    non-blank block line."""
-    return _GO_BLOCK_RE.sub(lambda m: "".join(f"{m['kw']} {line.strip()}\n" for line in m["body"].splitlines()
-                                              if line.strip()), text)
+    """``text`` with every multiline or single-line ``const ( ... )`` / ``var ( ... )`` block flattened."""
+    return _GO_BLOCK_RE.sub(_flat_go_block, text)
 
 
 def _binding_counts(text: str, patterns: Sequence["re.Pattern[str]"]) -> Dict[str, int]:
@@ -384,24 +419,33 @@ def constant_table(text: str, stack: str) -> Dict[str, str]:
 
 # --- pure core: key arguments ----------------------------------------------------------------------------------
 
-def key_argument(text: str, pos: int) -> str:
-    """The key argument starting at ``pos``: up to the first ``,`` or unmatched closing bracket at bracket depth 0, or
-    the end of the line; whitespace runs collapsed, trimmed, truncated to `MAX_EXPRESSION_CHARS`."""
-    depth, end = 0, len(text)
+def _argument_end(text: str, pos: int) -> int:
+    """The end offset of the argument starting at ``pos``: the first ``,`` or unmatched closing bracket at bracket
+    depth 0, line break or NUL outside a string literal, else the end of ``text``."""
+    depth = 0
     for token in _ARG_TOKEN_RE.finditer(text, pos):
-        if token[0] in "([{":
+        char = token[0][0]
+        if char in "([{":
             depth += 1
-        elif depth == 0 or token[0] in "\n\0":
-            end = token.start()
-            break
-        elif token[0] in ")]}":
+        elif char in "\"'`":
+            continue
+        elif depth == 0 or char in "\n\0":
+            return token.start()
+        elif char in ")]}":
             depth -= 1
-    return " ".join(text[pos:end].split())[:MAX_EXPRESSION_CHARS]
+    return len(text)
+
+
+def key_argument(text: str, pos: int) -> str:
+    """The full key argument starting at ``pos`` (`_argument_end`), whitespace runs collapsed and trimmed."""
+    return " ".join(text[pos:_argument_end(text, pos)].split())
 
 
 def _literal_owned(expression: str, stack: str) -> bool:
-    """Whether the string-literal path owns ``expression`` (a quoted key, never an interpolated JS/TS template)."""
-    return expression[0] in "\"'`" and not (stack == "js_ts" and expression[0] == "`" and "${" in expression)
+    """Whether the string-literal path owns ``expression``: one whole string literal, never an interpolated JS/TS
+    template."""
+    return bool(_STRING_RE.fullmatch(expression)) and not (stack == "js_ts" and expression[0] == "`"
+                                                            and "${" in expression)
 
 
 def key_arguments(text: str, stack: str) -> List[Tuple[str, int]]:
@@ -423,7 +467,8 @@ def resolve_arguments(text: str, ext: str) -> Tuple[List[Tuple[str, int]], List[
     name_re = IDENT_RE.get(stack, _IDENT)
     table = constant_table(text, stack) if any(name_re.fullmatch(e) for e, _ in arguments) else {}
     resolved = [(table[e], pos) for e, pos in arguments if e in table]  # table keys are identifiers only
-    return _lines(text, resolved), _lines(text, [(e, pos) for e, pos in arguments if e not in table])
+    dynamic = [(e[:MAX_EXPRESSION_CHARS], pos) for e, pos in arguments if e not in table]
+    return _lines(text, resolved), _lines(text, dynamic)
 
 
 def find_markers(text: str) -> List[Tuple[str, str]]:
