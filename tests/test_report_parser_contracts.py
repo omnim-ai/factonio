@@ -839,6 +839,266 @@ class TestCoveragePyParserMetrics(unittest.TestCase):
             _parse("coverage_py", coverage_py({"a.py": {"executed_lines": [1, 5], "missing_lines": [5]}}))
 
 
+# Verbatim `gcovr --cobertura-pretty` (gcovr 8.9) and `jacoco report --xml` (JaCoCo 0.8.12) output for a C / Java
+# file with one branch half taken (the gcovr source root shortened to /repo, the JaCoCo method counters trimmed).
+GCOVR_SAMPLE = b"""<?xml version='1.0' encoding='utf-8'?>
+<!DOCTYPE coverage SYSTEM 'https://github.com/cobertura/cobertura/blob/e5eea8679ebce047ec6ccdfdbf6cf2c14b376875/cobertura/src/site/htdocs/xml/coverage-04.dtd'>
+<coverage line-rate="0.75" branch-rate="0.5" lines-covered="3" lines-valid="4" branches-covered="1" branches-valid="2" complexity="0.0" timestamp="1796937988" version="gcovr 8.9">
+  <sources>
+    <source>/repo</source>
+  </sources>
+  <packages>
+    <package name="" line-rate="0.75" branch-rate="0.5" complexity="0.0">
+      <classes>
+        <class name="m_c" filename="m.c" line-rate="0.75" branch-rate="0.5" complexity="0.0">
+          <methods>
+            <method name="f" signature="" line-rate="0.6666666666666666" branch-rate="0.5" complexity="0.0">
+              <lines>
+                <line number="1" hits="1" branch="false"/>
+                <line number="2" hits="1" branch="true" condition-coverage="50% (1/2)">
+                  <conditions>
+                    <condition number="0" type="jump" coverage="50%"/>
+                  </conditions>
+                </line>
+                <line number="3" hits="0" branch="false"/>
+              </lines>
+            </method>
+            <method name="main" signature="" line-rate="1.0" branch-rate="1.0" complexity="0.0">
+              <lines>
+                <line number="5" hits="1" branch="false"/>
+              </lines>
+            </method>
+          </methods>
+          <lines>
+            <line number="1" hits="1" branch="false"/>
+            <line number="2" hits="1" branch="true" condition-coverage="50% (1/2)">
+              <conditions>
+                <condition number="0" type="jump" coverage="50%"/>
+              </conditions>
+            </line>
+            <line number="3" hits="0" branch="false"/>
+            <line number="5" hits="1" branch="false"/>
+          </lines>
+        </class>
+      </classes>
+    </package>
+  </packages>
+</coverage>
+"""
+JACOCO_SAMPLE = (
+    b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" '
+    b'"report.dtd"><report name="JaCoCo Coverage Report"><sessioninfo id="dev02-5ca7b714" start="1796938008582" '
+    b'dump="1796938008654"/><package name="demo"><class name="demo/M" sourcefilename="M.java"><method name="f" '
+    b'desc="(I)I" line="4"><counter type="LINE" missed="1" covered="1"/></method></class><sourcefile name="M.java">'
+    b'<line nr="2" mi="3" ci="0" mb="0" cb="0"/><line nr="4" mi="0" ci="4" mb="1" cb="1"/>'
+    b'<line nr="5" mi="2" ci="0" mb="0" cb="0"/><line nr="7" mi="6" ci="0" mb="0" cb="0"/>'
+    b'<counter type="INSTRUCTION" missed="11" covered="4"/><counter type="BRANCH" missed="1" covered="1"/>'
+    b'<counter type="LINE" missed="3" covered="1"/></sourcefile><counter type="LINE" missed="3" covered="1"/>'
+    b'</package><counter type="LINE" missed="3" covered="1"/></report>')
+JACOCO_METRICS = {"file_count": 1, "line_count": 4, "covered_line_count": 1, "line_coverage": 25.0,
+                  "branch_count": 2, "covered_branch_count": 1, "branch_coverage": 50.0}
+
+
+def cobertura(*classes: str, sources: tuple[str, ...] = (), prolog: str = "", root: str = "coverage") -> bytes:
+    """A Cobertura report of ``classes`` (``"<filename>|<number>:<hits>,..."`` or raw XML) below ``sources``."""
+    def render(spec: str) -> str:
+        if spec.startswith("<"):
+            return spec
+        filename, _, lines = spec.partition("|")
+        body = "".join(f'<line number="{n}" hits="{h}"/>' for n, h in (item.split(":") for item in lines.split(",") if item))
+        return f"<class name='c' filename={quoteattr(filename)}><lines>{body}</lines></class>"
+    roots = "".join(f"<source>{s}</source>" for s in sources)
+    return (f"{prolog}<{root} line-rate='1.0'><sources>{roots}</sources><packages><package name='p'><classes>"
+            f"{''.join(map(render, classes))}</classes></package></packages></{root}>").encode()
+
+
+def jacoco(*body: str, prolog: str = "", root: str = "report") -> bytes:
+    return f"{prolog}<{root} name='r'>{''.join(body)}</{root}>".encode()
+
+
+def jpkg(name: str, *files: str) -> str:
+    """A JaCoCo ``<package>`` of ``files`` (``"<name>|<nr>:<mi>:<ci>:<mb>:<cb>,..."``)."""
+    def render(spec: str) -> str:
+        fname, _, lines = spec.partition("|")
+        body = "".join("<line nr='{}' mi='{}' ci='{}' mb='{}' cb='{}'/>".format(*item.split(":"))
+                       for item in lines.split(",") if item)
+        return f"<sourcefile name={quoteattr(fname)}>{body}</sourcefile>"
+    return f"<package name={quoteattr(name)}>{''.join(map(render, files))}</package>"
+
+
+SECRET_DTDS = ('<!DOCTYPE {root} [<!ENTITY e SYSTEM "{uri}">]>', '<!DOCTYPE {root} [<!ENTITY e "x">]>',
+               '<!DOCTYPE {root} [<!ELEMENT {root} ANY>]>', '<!DOCTYPE other SYSTEM "{uri}">',
+               '<!DOCTYPE {root} [<!ENTITY % p SYSTEM "{uri}">%p;]>', '<!DOCTYPE {root} [<!NOTATION n SYSTEM "x">]>',
+               '<!DOCTYPE {root} [<!ENTITY u SYSTEM "{uri}" NDATA n>]>')
+
+
+class TestCoberturaParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "cobertura"
+    valid_reports = (
+        GCOVR_SAMPLE, cobertura("a.py|1:1,2:0"), cobertura("a.py|1:0", "b.py|", sources=("/r", "/s")),
+        cobertura("a.py|1:18446744073709551615", sources=(".",), prolog='<!DOCTYPE coverage SYSTEM "x.dtd">'),
+        cobertura("<class filename='a.py'/>", prolog='<?xml version="1.0"?><!DOCTYPE coverage>'),
+    )
+    malformed_reports = (
+        cobertura(), cobertura("a.py|1:1", root="report"), cobertura("a.py|1:1", root="Coverage"),
+        b"<coverage><class filename='a'/></coverage><coverage/>", b"<coverage><class filename='a'></coverage>",
+        cobertura("<class filename=''/>"), cobertura("<class/>"), cobertura("<class filename=' '/>"),
+        cobertura("<class filename='a'><class filename='b'/></class>"),
+        cobertura("a|1:1", "<lines><line number='1' hits='1'/></lines>"),
+        *(cobertura(f"a|{line}") for line in ("0:1", "-1:1", "1:-1", "1:x", "x:1", "1.0:1", "1:1.5", " 1:1", "1: 1",
+                                              "1:", ":1", f"{'9' * 19}:1", "\u0663:1", "1:+1", "1:1e3")),
+        cobertura("<class filename='a'><line hits='1'/></class>"), cobertura("<class filename='a'><line number='1'/>"
+                                                                             "</class>"),
+        *(cobertura("a|1:1", prolog=dtd.format(root="coverage", uri="file:///etc/passwd")) for dtd in SECRET_DTDS),
+        cobertura("<class filename='&e;'/>", prolog='<!DOCTYPE coverage SYSTEM "x.dtd">'),
+        cobertura("a|1:1", prolog='<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd">'),
+        cobertura("a|1:1", prolog='<?xml version="1.0" encoding="utf-7"?>'), b"<coverage>\xff</coverage>",
+    )
+
+
+class TestJacocoParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "jacoco"
+    valid_reports = (
+        JACOCO_SAMPLE, jacoco(jpkg("", "A.java|1:0:0:0:0")), jacoco("<group name='g'>", jpkg("p", "B.java"), "</group>"),
+        jacoco(jpkg("p", "A.java"), prolog='<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd">'),
+        jacoco(jpkg("p", "A.java|1:1:0:0:0").replace(" mb='0' cb='0'", "")),
+    )
+    malformed_reports = (
+        jacoco(), jacoco(jpkg("p")), jacoco(jpkg("p", "A.java"), root="coverage"), jacoco("<sourcefile name='A'/>"),
+        jacoco("<package><sourcefile name='A'/></package>"), jacoco(jpkg("p", "|")), jacoco(jpkg("p", " |")),
+        jacoco("<package name='p'><sourcefile name='A'><sourcefile name='B'/></sourcefile></package>"),
+        jacoco(jpkg("p", "A.java").replace("</package>", "<package name='q'/></package>")),
+        jacoco(jpkg("p", "A.java"), "<line nr='1'/>"),
+        jacoco("<package name='p'><sourcefile name='A'><line mi='1'/></sourcefile></package>"),
+        *(jacoco(jpkg("p", f"A.java|{line}")) for line in (
+            "0:1:0:0:0", "-1:1:0:0:0", "1:-1:0:0:0", "1:1:x:0:0", "1:1:0:1.0:0", "1:1:0:0:+1", "1: 1:0:0:0",
+            f"1:{'9' * 19}:0:0:0", "1::0:0:0", "\u0663:1:0:0:0")),
+        *(jacoco(jpkg("p", "A.java"), prolog=dtd.format(root="report", uri="file:///etc/passwd")) for dtd in SECRET_DTDS),
+        jacoco("<package name='&e;'/>", prolog='<!DOCTYPE report SYSTEM "report.dtd">'),
+        jacoco(jpkg("p", "A.java"), prolog="<!DOCTYPE coverage>"),
+    )
+
+
+def _xml_parsers_reject_dtds(test: unittest.TestCase, pid: str, root: str, data: Any) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        secret = Path(tmp, "secret.txt")
+        secret.write_text("factonio-secret", encoding="utf-8")
+        for dtd in SECRET_DTDS:
+            report = data(dtd.format(root=root, uri=secret.as_uri()))
+            with test.subTest(dtd=dtd), test.assertRaisesRegex(ReportParseError, "DOCTYPE|entity") as ctx:
+                _parse(pid, report)
+            test.assertNotIn("factonio-secret", str(ctx.exception))
+
+
+class TestCoberturaParserMetrics(unittest.TestCase):
+    def test_real_gcovr_output_merges_method_and_class_lines_and_ignores_rates(self) -> None:
+        self.assertEqual(_metrics("cobertura", GCOVR_SAMPLE), SAMPLE_METRICS | {"line_count": 4,
+                                                                                "covered_line_count": 3,
+                                                                                "line_coverage": 75.0})
+        self.assertEqual(_line_sets("cobertura", GCOVR_SAMPLE), {"/repo/m.c": ({1, 2, 5}, {3})})
+
+    def test_classes_of_one_file_merge_and_any_hit_covers_a_line(self) -> None:
+        data = cobertura("a.py|1:0,2:0,3:5", "b.py|1:0", "a.py|1:2,2:0,4:0", "a.py|4:000", "c.py|")
+        self.assertEqual(_line_sets("cobertura", data), {"a.py": ({1, 3}, {2, 4}), "b.py": (set(), {1}),
+                                                          "c.py": (set(), set())})
+        self.assertEqual(_metrics("cobertura", data), {"file_count": 3, "line_count": 5, "covered_line_count": 2,
+                                                       "line_coverage": 40.0, **CHANGED_NONE})
+        self.assertEqual(_metrics("cobertura", cobertura("a|"))["line_coverage"], None)
+
+    def test_one_source_root_prefixes_relative_filenames_only(self) -> None:
+        data = cobertura("a.c|1:1", "/abs/b.c|1:1", "C:\\w\\c.c|1:1", "\\\\s\\d.c|1:1", "/e/f.c|1:0",
+                         sources=(" /repo/ ", "  "))
+        self.assertEqual(set(_line_sets("cobertura", data)),
+                         {"/repo/a.c", "/abs/b.c", "C:\\w\\c.c", "\\\\s\\d.c", "/e/f.c"})
+        self.assertEqual(set(_line_sets("cobertura", cobertura("./a.c|1:1", sources=(".",)))), {"././a.c"})
+        self.assertEqual(set(_line_sets("cobertura", cobertura("a.c|1:1", "a.c|2:0"))), {"a.c"})
+        nested = b"<coverage><source>/x</source><sources><source>\n/repo\n</source></sources>" \
+                 b"<class filename='a'><lines><line number='1' hits='1'/></lines></class></coverage>"
+        self.assertEqual(set(_line_sets("cobertura", nested)), {"/repo/a"})
+
+    def test_several_source_roots_keep_metrics_but_no_line_data(self) -> None:
+        data = cobertura("a.c|1:1,2:0", "/abs/b.c|1:1", sources=("/r1", "/r2"))
+        summary = _parse("cobertura", data)
+        self.assertIsNone(summary.line_coverage)
+        self.assertEqual(dict(summary.metrics), {"file_count": 2, "line_count": 3, "covered_line_count": 2,
+                                                 "line_coverage": 200.0 / 3, **CHANGED_NONE})
+        absolute = cobertura("/r1/a.c|1:1", "C:/r2/b.c|1:0", sources=("/r1", "C:/r2"))
+        self.assertEqual(set(_line_sets("cobertura", absolute)), {"/r1/a.c", "C:/r2/b.c"})
+        from factonio.harness import reports as hr
+
+        with self.assertRaisesRegex(ReportParseError, "no per-file line data"):
+            hr.mapped_report_paths(summary, ("/r1",))
+        self.assertEqual(hr.mapped_report_paths(_parse("cobertura", GCOVR_SAMPLE), ("/repo",)), {"m.c"})
+
+    def test_dtds_and_entities_are_rejected_before_any_expansion_or_fetch(self) -> None:
+        _xml_parsers_reject_dtds(self, "cobertura", "coverage", lambda dtd: cobertura("a|1:1", prolog=dtd))
+        behind_dtd = '<!DOCTYPE coverage SYSTEM "x">'  # expat drops undeclared attribute entities behind one
+        for data in (cobertura("<class filename='a&e;'/>", prolog=behind_dtd), cobertura("a|1&e;0:1", prolog=behind_dtd),
+                     cobertura("<class filename='a'>&e;</class>", prolog=behind_dtd)):
+            with self.subTest(data=data[-60:]), self.assertRaisesRegex(ReportParseError, "entity"):
+                _parse("cobertura", data)
+        amp = "<class filename='a&amp;&#98;&#x63;&lt;'><lines><line number='1' hits='1'/></lines></class>"
+        self.assertEqual(set(_line_sets("cobertura", cobertura(amp, prolog=behind_dtd))), {"a&bc<"})
+        with self.assertRaisesRegex(ReportParseError, "not valid XML: ExpatError"):
+            _parse("cobertura", cobertura("<class filename='&e;'/>"))
+
+    def test_each_malformed_shape_names_its_rule(self) -> None:
+        cases = {"root must be coverage": cobertura("a|1:1", root="report"), "has no class": cobertura(),
+                 "must not nest": cobertura("<class filename='a'><class filename='b'/></class>"),
+                 "line outside a class": cobertura("<lines><line number='1' hits='1'/></lines>"),
+                 "positive number": cobertura("a|0:1"), "non-empty path": cobertura("<class/>"),
+                 "must be bytes": "<coverage/>", "exceeds": b" " * (16 * 1024 * 1024 + 1)}
+        for message, data in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ReportParseError, message):
+                _parse("cobertura", data)  # type: ignore[arg-type]  # fail-closed probe of a str report
+
+
+class TestJacocoParserMetrics(unittest.TestCase):
+    def test_real_jacoco_output_recomputes_line_and_branch_coverage_ignoring_counters(self) -> None:
+        summary = _parse("jacoco", JACOCO_SAMPLE)
+        self.assertEqual((dict(summary.metrics), summary.line_coverage), (JACOCO_METRICS, None))
+        self.assertEqual(_metrics("jacoco", jacoco(jpkg("p", "A.java|1:0:0:0:0"))), {
+            "file_count": 1, "line_count": 0, "covered_line_count": 0, "line_coverage": None, "branch_count": 0,
+            "covered_branch_count": 0, "branch_coverage": None})
+
+    def test_nested_groups_merge_repeated_lines_once(self) -> None:
+        dup = jpkg("p", "A.java|1:2:0:2:0,2:1:0:0:0")
+        data = jacoco("<group name='g1'><group name='g2'>", jpkg("p", "A.java|1:0:2:1:1,3:0:0:0:0"), "</group>",
+                      dup, "</group>", "<group name='g3'>", jpkg("q", "A.java|1:1:0:0:0"), dup, "</group>",
+                      jpkg("", "B.java|9:0:1:0:4,9:1:0:2:2"))
+        self.assertEqual(_metrics("jacoco", data), {
+            "file_count": 3, "line_count": 4, "covered_line_count": 2, "line_coverage": 50.0, "branch_count": 6,
+            "covered_branch_count": 5, "branch_coverage": 500.0 / 6})
+
+    def test_branch_coverage_threshold_gates(self) -> None:
+        from factonio.harness import evaluate_report
+
+        config = validate_report_config({"parser": "jacoco", "path": "target/site/jacoco/jacoco.xml",
+                                         "thresholds": {"min_branch_coverage": 60, "min_line_coverage": 20}},
+                                        hook_kind="code_health")
+        self.assertEqual(evaluate_report(config, _parse("jacoco", JACOCO_SAMPLE))["violations"],
+                         ["branch_coverage 50 is below min_branch_coverage 60"])
+        with self.assertRaisesRegex(ValueError, "keys among min_line_coverage, min_branch_coverage$"):
+            validate_report_config({"parser": "jacoco", "path": "j.xml", "thresholds": {
+                "min_changed_line_coverage": 80}}, hook_kind="custom")
+
+    def test_dtds_and_entities_are_rejected_before_any_expansion_or_fetch(self) -> None:
+        _xml_parsers_reject_dtds(self, "jacoco", "report", lambda dtd: jacoco(jpkg("p", "A.java"), prolog=dtd))
+
+    def test_each_malformed_shape_names_its_rule(self) -> None:
+        cases = {"root must be report": jacoco(root="coverage"), "has no sourcefile": jacoco(jpkg("p")),
+                 "package needs a name": jacoco("<package/>"),
+                 "must not nest in another package": jacoco("<package name='a'><package name='b'/></package>"),
+                 "directly in a package": jacoco("<sourcefile name='A'/>"),
+                 "line outside a sourcefile": jacoco("<package name='p'><line nr='1'/></package>"),
+                 "nr must be a positive integer": jacoco(jpkg("p", "A|0:0:0:0:0")),
+                 "line cb must be a non-negative integer": jacoco(jpkg("p", "A|1:0:0:0:-1")),
+                 "non-empty path": jacoco(jpkg("p", " |"))}
+        for message, data in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ReportParseError, message):
+                _parse("jacoco", data)
+
+
 def flag(key: str = "f", status: str = "active", **fields: Any) -> dict[str, Any]:
     """A clean flag_audit flag (owned, defaulted, tested both ways) with ``fields`` overriding."""
     return {"key": key, "status": status, "owner": "team", "has_default": True, "tested_on": True, "tested_off": True,
@@ -1013,7 +1273,7 @@ class TestFlagAuditParserMetrics(unittest.TestCase):
 
 class TestLineCoverageThresholds(unittest.TestCase):
     def test_min_line_coverage_is_a_percentage_capped_at_100(self) -> None:
-        for pid, suffix in (("lcov", ".info"), ("lcov", ".lcov"), ("coverage_py", ".json")):
+        for pid, suffix in (("lcov", ".info"), ("lcov", ".lcov"), ("coverage_py", ".json"), ("cobertura", ".xml")):
             raw = {"parser": pid, "path": f"out/c{suffix}"}
             for key in ("min_line_coverage", "min_changed_line_coverage"):
                 for bound in (0, 80, 99.5, 100):
@@ -1397,7 +1657,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
     def test_registered_in_order_with_published_metadata(self) -> None:
         self.assertEqual(registries.REPORT_PARSER_REGISTRY.ids(),
                          ("sarif", "mutation_v2", "code_health", "junit", "lcov", "coverage_py", "flag_audit",
-                          "otel_traces"))
+                          "otel_traces", "cobertura", "jacoco"))
         expected = {
             "sarif": ((".sarif", ".sarif.json"), ("static_check", "architecture", "code_health", "custom",
                                                   "property_test"),
@@ -1418,6 +1678,10 @@ class TestBuiltinReportParsers(unittest.TestCase):
             "otel_traces": ((".json", ".jsonl"), ("o11y_check",),
                             {"min_spans": 1.0, "max_error_spans": 0.0, "max_orphan_spans": 0.0,
                              "max_p95_duration_ms": None, "max_duration_ms": None}),
+            "cobertura": ((".xml",), ("code_health", "property_test", "custom"),
+                          {"min_line_coverage": None, "min_changed_line_coverage": None}),
+            "jacoco": ((".xml",), ("code_health", "property_test", "custom"),
+                       {"min_line_coverage": None, "min_branch_coverage": None}),
         }
         for pid, (suffixes, kinds, thresholds) in expected.items():
             parser = registries.REPORT_PARSER_REGISTRY.get(pid)

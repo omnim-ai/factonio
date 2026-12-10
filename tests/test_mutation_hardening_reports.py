@@ -1,5 +1,5 @@
 """Mutation-hardening tests for the pure Report Parsers under `adapters/reports/` (`junit`, `lcov`, `coverage_py`,
-`flag_audit`, `otel_traces`), the line-coverage and attribute-presence port seams they share (`ports.FileLineCoverage`,
+`flag_audit`, `otel_traces`, `cobertura`, `jacoco`), the line-coverage and attribute-presence port seams they share (`ports.FileLineCoverage`,
 `ReportSummary.line_coverage` / ``attribute_presence`` / ``event_presence``, `ReportConfig.required_attributes` /
 ``required_events``, `registries._PERCENT_METRIC_RE`) and the report gate's changed-line coverage, required attributes
 and required span events (`harness/reports.py`).
@@ -27,8 +27,10 @@ from tests._env import PLUGIN_ROOT
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.adapters.reports.cobertura import CoberturaReportParser
 from factonio.adapters.reports.coverage_py import CoveragePyReportParser
 from factonio.adapters.reports.flag_audit import FlagAuditReportParser
+from factonio.adapters.reports.jacoco import JacocoReportParser
 from factonio.adapters.reports.junit import JunitReportParser
 from factonio.adapters.reports.lcov import LcovReportParser
 from factonio.adapters.reports.otel_traces import OtelTracesReportParser
@@ -243,6 +245,152 @@ class TestCoveragePyMutationHardening(unittest.TestCase):
         for doc in (b'{"files": {"a": {"executed_lines": [], "missing_lines": []}}}', b'{"meta": [], "files": {}}'):
             with self.subTest(doc=doc), self.assertRaisesRegex(ReportParseError, "meta"):
                 COVERAGE_PY.parse(doc)
+
+
+COBERTURA, JACOCO = CoberturaReportParser(), JacocoReportParser()
+
+
+def cobertura(body: str, sources: str = "") -> ReportSummary:
+    return COBERTURA.parse(f"<coverage><sources>{sources}</sources><packages>{body}</packages></coverage>".encode())
+
+
+def cls(filename: str, *lines: str) -> str:
+    """A Cobertura ``<class>`` of ``"<number>:<hits>"`` lines."""
+    body = "".join(f"<line number='{n}' hits='{h}'/>" for n, h in (line.split(":") for line in lines))
+    return f"<class filename='{filename}'><lines>{body}</lines></class>"
+
+
+def jacoco(*packages: str) -> dict[str, Optional[float]]:
+    summary = JACOCO.parse(f"<report name='r'>{''.join(packages)}</report>".encode())
+    assert summary.line_coverage is None
+    return dict(summary.metrics)
+
+
+def jfile(name: str, *lines: str) -> str:
+    """A JaCoCo ``<sourcefile>`` of ``"<nr>:<mi>:<ci>:<mb>:<cb>"`` lines."""
+    body = "".join("<line nr='{}' mi='{}' ci='{}' mb='{}' cb='{}'/>".format(*line.split(":")) for line in lines)
+    return f"<sourcefile name='{name}'>{body}</sourcefile>"
+
+
+def jpkg(name: str, *files: str) -> str:
+    return f"<package name='{name}'>{''.join(files)}</package>"
+
+
+class TestCoberturaMutationHardening(unittest.TestCase):
+    def test_line_boundaries_and_hits(self) -> None:
+        summary = cobertura(cls("a", "1:1", "2:0", "3:00", "4:010", "5:" + "0" * 30))
+        self.assertEqual(lines(summary), {"a": ({1, 4}, {2, 3, 5})})
+        self.assertEqual(dict(summary.metrics), {"file_count": 1, "line_count": 5, "covered_line_count": 2,
+                                                 "line_coverage": 40.0, "changed_line_coverage": None,
+                                                 "changed_coverable_line_count": None,
+                                                 "changed_covered_line_count": None})
+        for bad in ("0:1", "1:x", "x:1", "1:-1"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ReportParseError, "positive number"):
+                cobertura(cls("a", bad))
+        for attrs in ("number='1'", "hits='1'"):
+            with self.subTest(attrs=attrs), self.assertRaisesRegex(ReportParseError, "positive number"):
+                cobertura(f"<class filename='a'><line {attrs}/></class>")
+
+    def test_any_hit_covers_a_line_in_either_order(self) -> None:
+        summary = cobertura(cls("a", "1:1", "1:0", "2:0", "2:3", "3:0", "3:0") + cls("a", "4:2") + cls("a", "4:0"))
+        self.assertEqual(lines(summary), {"a": ({1, 2, 4}, {3})})
+        one_root = cobertura(cls("a", "1:0") + cls("/r/a", "1:4") + cls("/r/a", "2:0") + cls("a", "2:1"),
+                             "<source>/r</source>")
+        self.assertEqual(lines(one_root), {"/r/a": ({1, 2}, set())})
+
+    def test_nesting_and_placement_fail_closed(self) -> None:
+        cases = {"must not nest": cls("a").replace("</class>", cls("b") + "</class>"),
+                 "line outside a class": "<lines><line number='1' hits='1'/></lines>",
+                 "line outside a class ": cls("a") + "<line number='1' hits='1'/>", "has no class": "<package/>"}
+        for message, body in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ReportParseError, message.strip()):
+                cobertura(body)
+        self.assertEqual(lines(cobertura(cls("a", "1:1") + cls("b", "1:0"))), {"a": ({1}, set()), "b": (set(), {1})})
+
+    def test_source_roots_key_relative_filenames(self) -> None:
+        def keys(sources: str, *filenames: str) -> set[str]:
+            return set(lines(cobertura("".join(cls(f, "1:1") for f in filenames), sources)))
+
+        self.assertEqual(keys("", "a", "/b"), {"a", "/b"})
+        self.assertEqual(keys("<source>/r/</source>", "a", "/b", "c:/d", "\\e"), {"/r/a", "/b", "c:/d", "\\e"})
+        self.assertEqual(keys("<source> </source><source>\n/r\n</source>", "/a", "b"), {"/a", "/r/b"})
+        self.assertEqual(keys("<source>/r</source><source>/s</source>", "/r/a", "Z:\\s\\b"), {"/r/a", "Z:\\s\\b"})
+        outside = cobertura(cls("a", "1:1") + "<source>/x</source>" + "<source>/y</source>", "<source>/r</source>")
+        self.assertEqual(set(lines(outside)), {"/r/a"})
+
+    def test_several_roots_drop_line_data_only_for_a_relative_filename(self) -> None:
+        roots = "<source>/r</source><source>/s</source>"
+        ambiguous = cobertura(cls("/r/a", "1:1") + cls("b", "1:0", "2:0"), roots)
+        self.assertIsNone(ambiguous.line_coverage)
+        self.assertEqual((ambiguous.parser, ambiguous.findings, ambiguous.finding_count), ("cobertura", (), 0))
+        self.assertEqual({k: ambiguous.metrics[k] for k in ("file_count", "line_count", "covered_line_count")},
+                         {"file_count": 2, "line_count": 3, "covered_line_count": 1})
+        self.assertIsNotNone(cobertura(cls("/r/a", "1:1") + cls("/s/b", "1:1"), roots).line_coverage)
+
+    def test_strict_xml_helper_rejects_entities_and_foreign_roots(self) -> None:
+        dtd = '<!DOCTYPE coverage SYSTEM "x">'
+        for data, message in ((f"{dtd}<coverage>{cls('a&e;')}</coverage>", "entity"),
+                              (f"{dtd}<coverage>{cls('a')}&e;</coverage>", "entity"),
+                              ("<!DOCTYPE coverage [<!ELEMENT coverage ANY>]><coverage/>", "DOCTYPE"),
+                              ("<!DOCTYPE report><coverage/>", "DOCTYPE"), ("<report/>", "root must be coverage"),
+                              ("<coverage><x a='&e;'/></coverage>", "not valid XML")):
+            with self.subTest(data=data), self.assertRaisesRegex(ReportParseError, message):
+                COBERTURA.parse(data.encode())
+        ok = f"<?xml version='1.0'?>{dtd}<?pi x?><!-- &c; --><coverage><x a='&amp;&#38;'/><![CDATA[&d;]]>{cls('a')}"
+        self.assertEqual(set(lines(COBERTURA.parse(f"{ok}</coverage>".encode()))), {"a"})
+
+
+class TestJacocoMutationHardening(unittest.TestCase):
+    def test_executable_covered_and_branch_counts(self) -> None:
+        metrics = jacoco(jpkg("p", jfile("A", "1:1:1:1:2", "2:0:0:0:0", "3:1:0:0:0", "4:0:1:3:0")))
+        self.assertEqual(metrics, {"file_count": 1, "line_count": 3, "covered_line_count": 2,
+                                   "line_coverage": 200.0 / 3, "branch_count": 6, "covered_branch_count": 2,
+                                   "branch_coverage": 100.0 / 3})
+        bare = jacoco(jpkg("p", "<sourcefile name='A'><line nr='1' ci='2'/><line nr='2' mi='1'/></sourcefile>"))
+        self.assertEqual((bare["line_count"], bare["covered_line_count"], bare["branch_count"],
+                          bare["branch_coverage"]), (2, 1, 0, None))
+        self.assertIsNone(jacoco(jpkg("p", jfile("A")))["line_coverage"])
+
+    def test_repeated_lines_merge_in_either_order(self) -> None:
+        a = jpkg("p", jfile("A", "1:1:1:2:1", "2:0:0:0:0", "3:1:0:0:0"))
+        b = jpkg("p", jfile("A", "1:0:0:0:0", "2:1:0:1:1", "3:0:2:4:0"))
+        for packages in ((a, b), (b, a)):
+            with self.subTest(first=packages[0][:40]):
+                self.assertEqual(jacoco(f"<group name='g'>{packages[0]}</group>", packages[1]), {
+                    "file_count": 1, "line_count": 3, "covered_line_count": 2, "line_coverage": 200.0 / 3,
+                    "branch_count": 9, "covered_branch_count": 2, "branch_coverage": 200.0 / 9})
+        split = jacoco(jpkg("p", jfile("A", "1:0:1:0:0"), jfile("B", "1:1:0:0:0")), jpkg("q", jfile("A", "1:1:0:0:0")))
+        self.assertEqual((split["file_count"], split["line_count"], split["covered_line_count"]), (3, 3, 1))
+
+    def test_counts_and_line_numbers_are_strict(self) -> None:
+        self.assertEqual(jacoco(jpkg("p", jfile("A", "1:0:1:0:0")))["covered_line_count"], 1)
+        for line, message in (("0:1:0:0:0", "nr must be"), ("x:1:0:0:0", "nr must be"), ("1:a:0:0:0", "line mi"),
+                              ("1:0:-1:0:0", "line ci"), ("1:0:0:+1:0", "line mb"), ("1:0:0:0: 1", "line cb")):
+            with self.subTest(line=line), self.assertRaisesRegex(ReportParseError, message):
+                jacoco(jpkg("p", jfile("A", line)))
+        with self.assertRaisesRegex(ReportParseError, "nr must be"):
+            jacoco(jpkg("p", "<sourcefile name='A'><line ci='1'/></sourcefile>"))
+
+    def test_placement_fails_closed(self) -> None:
+        cases = {"has no sourcefile": jpkg("p"), "package needs a name": "<package/>",
+                 "must not nest": jpkg("p", jpkg("q")), "directly in a package": jfile("A"),
+                 "directly in a package ": jpkg("p", jfile("A").replace("</sourcefile>", jfile("B") + "</sourcefile>")),
+                 "directly in a package  ": jpkg("p") + jfile("A"),
+                 "outside a sourcefile": jpkg("p", "<line nr='1' ci='1'/>"),
+                 "outside a sourcefile ": jpkg("p", jfile("A"), "<line nr='1' ci='1'/>"),
+                 "outside a sourcefile  ": jpkg("p", jfile("A")) + "<line nr='1' ci='1'/>",
+                 "root must be report": "<x/>"}
+        for message, body in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ReportParseError, message.strip()):
+                jacoco(body) if body != "<x/>" else JACOCO.parse(b"<x/>")
+        self.assertEqual(jacoco(jpkg("", jfile("A", "1:0:1:0:0")), jpkg("p", jfile("A")))["file_count"], 2)
+        dtd = b'<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd">'
+        self.assertEqual(JACOCO.parse(dtd + b"<report><package name='p'><sourcefile name='A'/></package></report>")
+                         .metrics["file_count"], 1)
+        for bad in (b'<!DOCTYPE coverage SYSTEM "x"><report/>', b"<!DOCTYPE report [<!ENTITY e 'x'>]><report/>",
+                    dtd + b"<report><package name='&e;'/></report>"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ReportParseError, "DOCTYPE|entity"):
+                JACOCO.parse(bad)
 
 
 

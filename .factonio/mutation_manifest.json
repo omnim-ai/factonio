@@ -21,6 +21,8 @@
     {"path": "src/factonio/adapters/reports/coverage_py.py", "tests": ["tests.test_mutation_hardening_reports"]},
     {"path": "src/factonio/adapters/reports/flag_audit.py", "tests": ["tests.test_mutation_hardening_reports"]},
     {"path": "src/factonio/adapters/reports/otel_traces.py", "tests": ["tests.test_mutation_hardening_reports"]},
+    {"path": "src/factonio/adapters/reports/cobertura.py", "tests": ["tests.test_mutation_hardening_reports"]},
+    {"path": "src/factonio/adapters/reports/jacoco.py", "tests": ["tests.test_mutation_hardening_reports"]},
     {"path": "src/factonio/harness/markdown.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/summaries/core.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/harness/dep_policy.py", "tests": ["tests.test_mutation_hardening_dep_cache"]},

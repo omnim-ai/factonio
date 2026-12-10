@@ -1,10 +1,13 @@
-"""Shared zero-I/O helpers of the built-in Report Parsers: capped strict JSON / UTF-8 decoding, fail-closed field access,
-barrier-scrubbed, single-line, length-capped findings and recomputed line-coverage summaries."""
+"""Shared zero-I/O helpers of the built-in Report Parsers: capped strict JSON / UTF-8 / entity-free XML decoding,
+fail-closed field access, barrier-scrubbed, single-line, length-capped findings and recomputed line-coverage
+summaries."""
 
 from __future__ import annotations
 
 import json
-from typing import Any, Optional
+import re
+from typing import Any, Callable, NoReturn, Optional
+from xml.parsers import expat
 
 from ...foundation.ports import (
     MAX_REPORT_FINDINGS, EventPresence, FileLineCoverage, ReportFinding, ReportParseError, ReportSummary, is_finite_number,
@@ -15,6 +18,7 @@ from ...foundation.vocabulary import scrub_public
 MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_FINDING_TEXT = 240
 ELLIPSIS = "\u2026"
+_UNDECLARED_REF = re.compile(r"&(?!amp;|lt;|gt;|quot;|apos;|#)")
 
 
 def _reject_constant(name: str) -> Any:
@@ -63,6 +67,73 @@ def decode_text(data: Any, max_bytes: int, what: str) -> str:
     return text
 
 
+def _strict_expat(what: str, allowed_doctype_root: Optional[str]) -> Any:
+    """An expat parser that never reads a DTD and fails closed on every entity / notation declaration, external or
+    skipped entity reference and DOCTYPE other than ``<!DOCTYPE allowed_doctype_root ...>`` without internal subset."""
+    def reject(*_: Any) -> NoReturn:
+        raise ReportParseError(f"{what} report must not declare or reference an entity or notation")
+
+    def doctype(name: str, _system: Any, _public: Any, has_internal_subset: int) -> None:
+        if allowed_doctype_root is None or name != allowed_doctype_root or has_internal_subset:
+            raise ReportParseError(f"{what} report must not declare a DOCTYPE with another root or an internal subset")
+
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.StartDoctypeDeclHandler = doctype
+    parser.EntityDeclHandler = parser.UnparsedEntityDeclHandler = parser.NotationDeclHandler = reject
+    parser.ExternalEntityRefHandler = parser.SkippedEntityHandler = reject
+    return parser
+
+
+def _feed(parser: Any, data: bytes, what: str) -> None:
+    try:
+        parser.Parse(data, True)
+    except ReportParseError:
+        raise
+    except (expat.ExpatError, LookupError, ValueError) as exc:  # malformed XML, unknown or multi-byte encoding
+        raise ReportParseError(f"{what} report is not valid XML: {type(exc).__name__}") from None
+
+
+def parse_xml_strict(data: Any, max_bytes: int, what: str, *, root: str,
+                     start: Callable[[str, dict[str, str]], None], end: Callable[[str], None],
+                     text: Optional[Callable[[str], None]] = None,
+                     allowed_doctype_root: Optional[str] = None) -> None:
+    """Feed ``data`` (bytes, at most ``max_bytes``) to the ``start`` / ``end`` / ``text`` expat handlers, else
+    `ReportParseError` on malformed XML or a document element other than ``root``. No entity is ever declared,
+    expanded or fetched (no XXE, no billion laughs): every entity / notation declaration, external or undeclared
+    entity reference fails closed, and so does every DOCTYPE except a ``<!DOCTYPE allowed_doctype_root ...>`` without
+    an internal subset (its external DTD is never read)."""
+    if not isinstance(data, bytes):
+        raise ReportParseError(f"{what} report must be bytes")
+    if len(data) > max_bytes:
+        raise ReportParseError(f"{what} report exceeds {max_bytes} bytes")
+
+    # Behind an unread external DTD expat silently drops an undeclared entity in an attribute value (it reports
+    # only those in content as skipped), so a first pass checks every raw start tag for one.
+    def start_tag(raw: str) -> None:
+        if raw[:1] == "<" and raw[1:2] not in ("!", "?", "/") and _UNDECLARED_REF.search(raw):
+            raise ReportParseError(f"{what} report must not declare or reference an entity or notation")
+
+    audit = _strict_expat(what, allowed_doctype_root)
+    audit.DefaultHandler = start_tag
+    _feed(audit, data, what)
+    seen_root = False
+
+    def first(name: str, attrs: dict[str, str]) -> None:
+        nonlocal seen_root
+        if not seen_root and name != root:
+            raise ReportParseError(f"{what} report root must be {root}")
+        seen_root = True
+        start(name, attrs)
+
+    parser = _strict_expat(what, allowed_doctype_root)
+    parser.buffer_text = True
+    parser.StartElementHandler, parser.EndElementHandler = first, end
+    if text is not None:
+        parser.CharacterDataHandler = text
+    _feed(parser, data, what)
+
+
 def source_path(value: Any, what: str) -> str:
     """A coverage record's source file path: a non-blank, NUL-free string, else `ReportParseError`."""
     if not isinstance(value, str) or not value.strip() or "\0" in value:
@@ -83,6 +154,14 @@ def line_coverage_summary(parser: str, files: dict[str, FileLineCoverage]) -> Re
         "changed_line_coverage": None, "changed_coverable_line_count": None, "changed_covered_line_count": None,
     }
     return ReportSummary(parser, metrics, (), 0, files)
+
+
+def hit_lines_summary(parser: str, files: dict[str, dict[int, bool]]) -> ReportSummary:
+    """`line_coverage_summary` of ``{path: {line: hit}}``: each file's hit lines are covered, the rest missed."""
+    return line_coverage_summary(parser, {
+        path: FileLineCoverage(frozenset(n for n, hit in lines.items() if hit),
+                               frozenset(n for n, hit in lines.items() if not hit))
+        for path, lines in files.items()})
 
 
 def require(value: Any, kind: type, what: str) -> Any:
