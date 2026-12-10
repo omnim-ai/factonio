@@ -839,7 +839,7 @@ describe('sidebar cockpit', () => {
     const m = mountArea('pane', { focused: S, storage })
     m.render()
     // A fresh answer serving the item only as being handled (not in Needs you) also confirms it absent.
-    for (const fresh of [{ data: COCKPIT_INBOX }, { data: { ...COCKPIT_INBOX, items: [item('gone:1', 'land_change', false)] } }, new Error('offline')]) {
+    for (const fresh of [{ data: COCKPIT_INBOX, isSuccess: true, isError: false, error: null }, { data: { ...COCKPIT_INBOX, items: [item('gone:1', 'land_change', false)] } }]) {
       answer = fresh
       revealItem({ storage } as never, 'gone:1', 'session')
       m.render()
@@ -848,7 +848,7 @@ describe('sidebar cockpit', () => {
       await settle()
       expect([storage.data['rail.focus'], m.focusLog]).toEqual([null, []])
     }
-    expect(refetches.length).toBe(3)
+    expect(refetches.length).toBe(2)
     // Without a fresh read (no refetch door) a stale list keeps the request pending instead of dropping it.
     env.queryData = { v2: (o: Opts) => {
       const k = (o.queryKey as QueryKey).slice(2).join('/')
@@ -860,6 +860,41 @@ describe('sidebar cockpit', () => {
     m.render()
     expect((storage.data['rail.focus'] as Rec)['itemId']).toBe('gone:1')
     m.unmount()
+  })
+
+  test('reveal survives a failed fresh read (error result or rejection): the recovered feed unfolds and focuses it past the fold', async () => {
+    const NEW = item('new:1', 'land_change', true, { unit_key: 'pr:7', actions: [{ ...LAND, label: 'Land #7' }] })
+    const failures: [string, (box: unknown) => Promise<unknown>][] = [
+      ['error result', box => Promise.resolve({ data: box, isError: true, isSuccess: false, error: new Error('503 offline') })],
+      ['rejected', () => Promise.reject(new Error('offline'))],
+    ]
+    for (const [how, fail] of failures) {
+      const storage = makeStorage()
+      let box: Rec = COCKPIT_INBOX
+      const answers = cockpit()
+      env.queryData = { v2: (o: Opts) => {
+        const k = (o.queryKey as QueryKey).slice(2).join('/')
+        if (k === `inbox/session/${S}`) return { ...ok(box), refetch: () => fail(box) }
+        return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+      } }
+      const m = mountArea('pane', { focused: S, storage })
+      m.render()
+      revealItem({ storage } as never, 'new:1', 'session')
+      m.render()
+      await settle()
+      m.render()
+      await settle()
+      m.render()
+      // The failed read proves nothing: the request stays pending.
+      expect([how, (storage.data['rail.focus'] as Rec)['itemId'], m.focusLog]).toEqual([how, 'new:1', []])
+      box = { ...COCKPIT_INBOX, items: [...COCKPIT_INBOX.items, NEW] }
+      const tree = m.render()
+      expect([how, ids(tree).includes('new:1'), m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([how, true, 'Land #7: Item new:1', 'Land #7: Item new:1'])
+      await settle()
+      const after = m.render()
+      expect([how, storage.data['rail.focus'], get(after, byAttr('data-action', 'fold-needs')).props['aria-expanded']]).toEqual([how, null, 'true'])
+      m.unmount()
+    }
   })
 
   test('↗ contract: every link in the sidebar carries ↗; scope, folds, disclosures and item toggles never navigate', () => {

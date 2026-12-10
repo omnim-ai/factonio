@@ -9224,9 +9224,12 @@ function useRailFocus(ctx) {
   };
   return { focus, done };
 }
-var servesNeed = (answer, id) => {
-  const items = answer?.data?.items;
-  return Array.isArray(items) && items.some((i) => {
+var confirmsAbsent = (answer, id) => {
+  const r = answer;
+  const items = r?.data?.items;
+  if (r === null || r.isError === true || r.isSuccess === false || r.error != null || !Array.isArray(items))
+    return false;
+  return !items.some((i) => {
     const row = i;
     return row?.id === id && row.needs_you === true;
   });
@@ -9244,12 +9247,11 @@ function useAbsentReveal(focus, query) {
     if (at === null || id === null || typeof q.refetch !== "function")
       return;
     let live = true;
-    const settle = (answer) => {
-      if (live && !servesNeed(answer, id))
+    q.refetch().then((answer) => {
+      if (live && confirmsAbsent(answer, id))
         setAbsent(at);
-    };
-    q.refetch().then(settle, () => {
-      settle(null);
+    }, () => {
+      return;
     });
     return () => {
       live = false;

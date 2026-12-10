@@ -51,10 +51,15 @@ function useRailFocus(ctx: PluginContext) {
   return { focus, done }
 }
 
-/** True when an inbox answer serves `id` as needing you (the `Needs you` stack's membership). */
-const servesNeed = (answer: unknown, id: string): boolean => {
-  const items = (answer as { data?: { items?: unknown } } | null)?.data?.items
-  return Array.isArray(items) && items.some((i: unknown) => {
+/**
+ * True only when a successful inbox read lists its items and none serves `id` as needing you. A failed read (an
+ * error result carrying the cached list, or no list at all) proves nothing, so the reveal stays pending.
+ */
+const confirmsAbsent = (answer: unknown, id: string): boolean => {
+  const r = answer as { data?: { items?: unknown }; isError?: unknown; isSuccess?: unknown; error?: unknown } | null
+  const items = r?.data?.items
+  if (r === null || r.isError === true || r.isSuccess === false || r.error != null || !Array.isArray(items)) return false
+  return !items.some((i: unknown) => {
     const row = i as { id?: unknown; needs_you?: unknown } | null
     return row?.id === id && row.needs_you === true
   })
@@ -62,7 +67,8 @@ const servesNeed = (answer: unknown, id: string): boolean => {
 
 /**
  * A reveal starts a fresh inbox read (TanStack's `refetch` cancels one already in flight); the reveal whose fresh
- * answer settled without its item is returned, so that request expires rather than waiting forever.
+ * read succeeded without its item is returned, so that request expires rather than waiting forever. A failed or
+ * rejected read keeps it pending until the feed recovers.
  */
 function useAbsentReveal(focus: RailFocus | null, query: { refetch(): Promise<unknown> }): number | null {
   const [absent, setAbsent] = useState<number | null>(null)
@@ -74,8 +80,7 @@ function useAbsentReveal(focus: RailFocus | null, query: { refetch(): Promise<un
     const q = queryRef.current
     if (at === null || id === null || typeof q.refetch !== 'function') return undefined
     let live = true
-    const settle = (answer: unknown) => { if (live && !servesNeed(answer, id)) setAbsent(at) }
-    q.refetch().then(settle, () => { settle(null) })
+    q.refetch().then(answer => { if (live && confirmsAbsent(answer, id)) setAbsent(at) }, () => undefined)
     return () => { live = false }
   }, [at, id])
   return absent
