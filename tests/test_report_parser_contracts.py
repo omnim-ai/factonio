@@ -856,6 +856,8 @@ class TestFlagAuditParserContract(ReportContractTests, unittest.TestCase):
         flag_audit(undeclared=[1]), flag_audit(undeclared=[{"file": "a.py"}]), flag_audit(undeclared=[{"key": "k"}]),
         flag_audit(undeclared=[{"key": "k", "file": ""}]), flag_audit(undeclared=[{"key": "k", "file": "a\u0000"}]),
         *(flag_audit(undeclared=[{"key": "k", "file": "a.py", "line": v}]) for v in (0, -1, None, 1.5, "2", True)),
+        *(flag_audit().decode().encode(encoding) for encoding in ("utf-16", "utf-32", "utf-16-le", "utf-32-be")),
+        flag_audit([flag("\u00e9")]).replace(b"\\u00e9", b"\xe9"),
     )
 
 

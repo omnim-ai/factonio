@@ -10,7 +10,7 @@ import re
 from typing import Any, NamedTuple, Optional
 
 from ...foundation.ports import ReportParseError, ReportSummary, ReportThreshold
-from .common import MAX_REPORT_BYTES, Findings, decode_report, line_number, optional, require, source_path
+from .common import MAX_REPORT_BYTES, Findings, decode_report, decode_text, line_number, optional, require, source_path
 
 SCHEMA_VERSION = 1
 STATUSES: tuple[str, ...] = ("active", "permanent", "stale", "expired")
@@ -141,6 +141,7 @@ class FlagAuditReportParser:
     )
 
     def parse(self, data: bytes) -> ReportSummary:
+        decode_text(data, self.max_bytes, "flag_audit")  # strict UTF-8: json.loads(bytes) would accept UTF-16/32
         doc = decode_report(data, self.max_bytes, "flag_audit")
         if require(doc.get("schema_version"), int, "flag_audit schema_version") != SCHEMA_VERSION:
             raise ReportParseError(f"flag_audit schema_version must be {SCHEMA_VERSION}")

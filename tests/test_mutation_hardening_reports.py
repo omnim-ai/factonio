@@ -270,6 +270,16 @@ class TestFlagAuditMutationHardening(unittest.TestCase):
         self.assert_rejects("flags must be", flags=None)
         self.assert_rejects("undeclared_references must be", undeclared_references={})
 
+    def test_report_must_be_strict_utf8(self) -> None:
+        clean = json.dumps({"schema_version": 1, "flags": [], "undeclared_references": []})
+        self.assertEqual(FLAG_AUDIT.parse(clean.encode("utf-8")).metrics["flag_count"], 0)
+        for encoding in ("utf-16", "utf-32"):
+            with self.subTest(encoding=encoding), self.assertRaisesRegex(ReportParseError,
+                                                                         "^flag_audit report is not valid UTF-8$"):
+                FLAG_AUDIT.parse(clean.encode(encoding))
+        with self.assertRaisesRegex(ReportParseError, "^flag_audit report is not valid UTF-8$"):
+            FLAG_AUDIT.parse(clean.replace("[]}", '[{"key": "\xe9", "file": "a.py"}]}').encode("latin-1"))
+
     def test_text_fields_reject_blank_nul_and_non_strings_but_owner_may_be_blank(self) -> None:
         for key in ("", "  ", "a\0", 7):
             with self.subTest(key=key):
