@@ -7977,13 +7977,27 @@ function OtherChats({ outside, onOtherChats }) {
     children: `${outside} more in other chats`
   });
 }
-function NeedsStack({ items, scope, outside, onOtherChats, onRevealed, ...rest }) {
-  const open = useOpenIds();
-  const at = rest.reveal?.at ?? null;
+function useConsumeReveal(reveal, items, absent, onRevealed) {
+  const consumeRef = useRef(onRevealed);
   useEffect(() => {
-    if (at !== null)
-      onRevealed();
-  }, [at, onRevealed]);
+    consumeRef.current = onRevealed;
+  });
+  const at = reveal?.at ?? null;
+  const found = reveal !== null && items.some((i) => i.id === reveal.itemId);
+  useEffect(() => {
+    if (at === null || !(found || absent === at))
+      return;
+    const t = setTimeout(() => {
+      consumeRef.current();
+    }, 0);
+    return () => {
+      clearTimeout(t);
+    };
+  }, [at, found, absent]);
+}
+function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }) {
+  const open = useOpenIds();
+  useConsumeReveal(rest.reveal, items, absent, onRevealed);
   const more = scope === "session" ? /* @__PURE__ */ jsx39(OtherChats, {
     outside,
     onOtherChats
@@ -9210,6 +9224,39 @@ function useRailFocus(ctx) {
   };
   return { focus, done };
 }
+var servesNeed = (answer, id) => {
+  const items = answer?.data?.items;
+  return Array.isArray(items) && items.some((i) => {
+    const row = i;
+    return row?.id === id && row.needs_you === true;
+  });
+};
+function useAbsentReveal(focus, query) {
+  const [absent, setAbsent] = useState(null);
+  const queryRef = useRef(query);
+  useEffect(() => {
+    queryRef.current = query;
+  });
+  const at = focus?.at ?? null;
+  const id = focus?.itemId ?? null;
+  useEffect(() => {
+    const q = queryRef.current;
+    if (at === null || id === null || typeof q.refetch !== "function")
+      return;
+    let live = true;
+    const settle = (answer) => {
+      if (live && !servesNeed(answer, id))
+        setAbsent(at);
+    };
+    q.refetch().then(settle, () => {
+      settle(null);
+    });
+    return () => {
+      live = false;
+    };
+  }, [at, id]);
+  return absent;
+}
 var activeCount = (counts) => [...ACTIVE_STATUSES].reduce((n, s) => n + (counts[s] ?? 0), 0);
 function Workstreams({ ctx, scope, data, taxonomy, wide, items }) {
   const open = usePersistedSet(ctx, "rail.open", OPEN_MAX);
@@ -9258,7 +9305,7 @@ function Workstreams({ ctx, scope, data, taxonomy, wide, items }) {
     }, "more") : null
   ];
 }
-function Cockpit({ box, reveal, onRevealed, onOtherChats, ...list }) {
+function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }) {
   const outside = list.scope === "session" ? box.summary.outside_need_you_count ?? null : null;
   const stack = /* @__PURE__ */ jsx44(NeedsStack, {
     ctx: list.ctx,
@@ -9268,6 +9315,7 @@ function Cockpit({ box, reveal, onRevealed, onOtherChats, ...list }) {
     onOtherChats,
     taxonomy: list.taxonomy,
     reveal,
+    absent,
     onRevealed
   }, "needs");
   if (list.data.total_count === 0 && box.items.length === 0) {
@@ -9327,6 +9375,7 @@ function ScopedRail({ ctx, focused, wide }) {
   const [scope, setScope] = useScope2(ctx, focused, focus);
   const ws = useRailRead(ctx, "workstreams", scope, focused);
   const inbox = useRailRead(ctx, "inbox", scope, focused);
+  const absent = useAbsentReveal(focus, inbox.query);
   const session = useSessionInbox(ctx, focused ?? "", focused !== null);
   const taxonomy = useTaxonomy(ctx);
   const options = scopeOptions(focused, session.query.data, status.data);
@@ -9375,6 +9424,7 @@ function ScopedRail({ ctx, focused, wide }) {
           taxonomy,
           wide,
           reveal: focus,
+          absent,
           onRevealed: done,
           onOtherChats: () => setScope("global")
         })

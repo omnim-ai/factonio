@@ -3,7 +3,7 @@
 // Membership (`in_session`) and counts are served; the rail only groups and folds them.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { RailFocus, RailScope } from '../../api/host'
-import { useEffect, useState } from '../../api/runtime'
+import { useEffect, useRef, useState } from '../../api/runtime'
 import { Disclosure } from '../../components/Disclosure'
 import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
 import { InboxItem } from '../inbox/InboxItem'
@@ -63,7 +63,9 @@ interface StackProps extends ItemsProps {
   /** Served `summary.outside_need_you_count` (session scope): `N more in other chats` switches scope in place. */
   outside: number | null
   onOtherChats: () => void
-  /** Called once per reveal after this render: the request is consumed (focused here, or not in this scope). */
+  /** The reveal (`at`) a fresh inbox read confirmed absent from this scope: it expires instead of waiting. */
+  absent: number | null
+  /** Consumes the reveal, once its item rendered here and took focus, or once it was confirmed absent. */
   onRevealed: () => void
 }
 
@@ -73,11 +75,27 @@ export function OtherChats({ outside, onOtherChats }: { outside: number | null; 
   return <button type="button" className="fc2-link" data-action="other-chats" onClick={onOtherChats}>{`${outside} more in other chats`}</button>
 }
 
+/**
+ * Consume a reveal once its item is in `items` (so rendered, unfolded, scrolled and focused by its own effects) or
+ * confirmed absent; a stale list without the item keeps it pending. Consumed a task later, after those effects ran
+ * (effect order across components is not relied upon).
+ */
+function useConsumeReveal(reveal: RailFocus | null, items: readonly InboxItemV2[], absent: number | null, onRevealed: () => void) {
+  const consumeRef = useRef(onRevealed)
+  useEffect(() => { consumeRef.current = onRevealed })
+  const at = reveal?.at ?? null
+  const found = reveal !== null && items.some(i => i.id === reveal.itemId)
+  useEffect(() => {
+    if (at === null || !(found || absent === at)) return undefined
+    const t = setTimeout(() => { consumeRef.current() }, 0)
+    return () => { clearTimeout(t) }
+  }, [at, found, absent])
+}
+
 /** The pinned `Needs you` stack (first block of the sidebar at every width), or its calm line. */
-export function NeedsStack({ items, scope, outside, onOtherChats, onRevealed, ...rest }: StackProps) {
+export function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }: StackProps) {
   const open = useOpenIds()
-  const at = rest.reveal?.at ?? null
-  useEffect(() => { if (at !== null) onRevealed() }, [at, onRevealed])
+  useConsumeReveal(rest.reveal, items, absent, onRevealed)
   const more = scope === 'session' ? <OtherChats key="o" outside={outside} onOtherChats={onOtherChats} /> : null
   if (items.length === 0) {
     return <p className="fc2-rail-calm" data-note="needs">{scope === 'session' ? 'Nothing needs you in this chat. ' : 'Nothing needs you in any chat. '}{more}</p>

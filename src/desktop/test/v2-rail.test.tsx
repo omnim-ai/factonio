@@ -761,7 +761,7 @@ describe('sidebar cockpit', () => {
     expect(env.navigations).toEqual([])
   })
 
-  test('reveal: revealItem stores rail.focus and reveals the pane; the rail switches scope, unfolds and focuses the item\'s first action once', () => {
+  test('reveal: revealItem stores rail.focus and reveals the pane; the rail switches scope, unfolds and focuses the item\'s first action once', async () => {
     const storage = makeStorage({ 'rail.scope': 'global' })
     const m = mountRail({ width: 320, storage, answers: cockpit() })
     m.render()
@@ -772,6 +772,8 @@ describe('sidebar cockpit', () => {
     } finally { restore() }
     expect([reveals, (storage.data['rail.focus'] as Rec)['itemId']]).toEqual([['factonio:pane'], 'land:5'])
     m.render()
+    m.render()
+    await settle()
     const tree = m.render()
     // Folded fifth item: shown, scrolled into view, its hold focused; the request is consumed and the scope kept.
     expect([ids(tree).includes('land:5'), m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([true, 'Land #45: Item land:5', 'Land #45: Item land:5'])
@@ -784,6 +786,80 @@ describe('sidebar cockpit', () => {
       expect(revealItem({ storage } as never, 'land:5', 'global')).toBe('navigated')
     } finally { old() }
     expect([env.navigations, storage.data['rail.focus']]).toEqual([['/factonio?tab=inbox&item=land%3A5'], null])
+  })
+
+  test('reveal of an item a cached inbox lacks: pending until the fresh read serves it (in the top 3 or past the fold), then unfolded, focused and consumed', async () => {
+    const NEW = item('new:1', 'land_change', true, { unit_key: 'pr:7', actions: [{ ...LAND, label: 'Land #7' }] })
+    const needs = COCKPIT_INBOX.items.filter(i => i.needs_you)
+    for (const [where, fresh] of [['top 3', [needs[0], NEW, ...needs.slice(1)]], ['past the fold', [...needs, NEW]]] as const) {
+      const storage = makeStorage()
+      const consumed: string[][] = []
+      const set = storage.set
+      storage.set = (k, v) => { if (k === 'rail.focus' && v === null) consumed.push([...m.focusLog]); set(k, v) }
+      let box: Rec = COCKPIT_INBOX
+      let arrive: (r: unknown) => void = () => undefined
+      const refetch = () => new Promise(r => { arrive = r })
+      const answers = cockpit()
+      env.queryData = { v2: (o: Opts) => {
+        const k = (o.queryKey as QueryKey).slice(2).join('/')
+        if (k === `inbox/session/${S}`) return { ...ok(box), refetch }
+        return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+      } }
+      const m = mountArea('pane', { focused: S, storage })
+      m.render()
+      revealItem({ storage } as never, 'new:1', 'session')
+      m.render()
+      await settle()
+      m.render()
+      // The cached list lacks the item: the request stays pending and nothing is focused.
+      expect([where, (storage.data['rail.focus'] as Rec)['itemId'], m.focusLog, consumed]).toEqual([where, 'new:1', [], []])
+      box = { ...COCKPIT_INBOX, items: fresh }
+      arrive({ data: box })
+      const tree = m.render()
+      expect([where, ids(tree).includes('new:1'), m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([where, true, 'Land #7: Item new:1', 'Land #7: Item new:1'])
+      await settle()
+      // Consumed only after the item took focus; past the fold the group stays unfolded.
+      const after = m.render()
+      expect([where, storage.data['rail.focus'], consumed]).toEqual([where, null, [['Land #7: Item new:1']]])
+      expect(get(after, byAttr('data-action', 'fold-needs')).props['aria-expanded']).toBe(where === 'top 3' ? 'false' : 'true')
+      m.unmount()
+    }
+  })
+
+  test('reveal of an item the fresh read confirms absent (closed or elsewhere) expires cleanly; stale lists never expire it', async () => {
+    const storage = makeStorage()
+    const answers = cockpit()
+    let answer: unknown = { data: COCKPIT_INBOX }
+    const refetches: number[] = []
+    const refetch = () => { refetches.push(1); return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer) }
+    env.queryData = { v2: (o: Opts) => {
+      const k = (o.queryKey as QueryKey).slice(2).join('/')
+      return Object.hasOwn(answers, k) ? { ...ok(answers[k]), refetch } : LOADING
+    } }
+    const m = mountArea('pane', { focused: S, storage })
+    m.render()
+    // A fresh answer serving the item only as being handled (not in Needs you) also confirms it absent.
+    for (const fresh of [{ data: COCKPIT_INBOX }, { data: { ...COCKPIT_INBOX, items: [item('gone:1', 'land_change', false)] } }, new Error('offline')]) {
+      answer = fresh
+      revealItem({ storage } as never, 'gone:1', 'session')
+      m.render()
+      await settle()
+      m.render()
+      await settle()
+      expect([storage.data['rail.focus'], m.focusLog]).toEqual([null, []])
+    }
+    expect(refetches.length).toBe(3)
+    // Without a fresh read (no refetch door) a stale list keeps the request pending instead of dropping it.
+    env.queryData = { v2: (o: Opts) => {
+      const k = (o.queryKey as QueryKey).slice(2).join('/')
+      return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+    } }
+    revealItem({ storage } as never, 'gone:1', 'session')
+    m.render()
+    await settle()
+    m.render()
+    expect((storage.data['rail.focus'] as Rec)['itemId']).toBe('gone:1')
+    m.unmount()
   })
 
   test('↗ contract: every link in the sidebar carries ↗; scope, folds, disclosures and item toggles never navigate', () => {

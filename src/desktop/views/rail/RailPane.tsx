@@ -51,6 +51,36 @@ function useRailFocus(ctx: PluginContext) {
   return { focus, done }
 }
 
+/** True when an inbox answer serves `id` as needing you (the `Needs you` stack's membership). */
+const servesNeed = (answer: unknown, id: string): boolean => {
+  const items = (answer as { data?: { items?: unknown } } | null)?.data?.items
+  return Array.isArray(items) && items.some((i: unknown) => {
+    const row = i as { id?: unknown; needs_you?: unknown } | null
+    return row?.id === id && row.needs_you === true
+  })
+}
+
+/**
+ * A reveal starts a fresh inbox read (TanStack's `refetch` cancels one already in flight); the reveal whose fresh
+ * answer settled without its item is returned, so that request expires rather than waiting forever.
+ */
+function useAbsentReveal(focus: RailFocus | null, query: { refetch(): Promise<unknown> }): number | null {
+  const [absent, setAbsent] = useState<number | null>(null)
+  const queryRef = useRef(query)
+  useEffect(() => { queryRef.current = query })
+  const at = focus?.at ?? null
+  const id = focus?.itemId ?? null
+  useEffect(() => {
+    const q = queryRef.current
+    if (at === null || id === null || typeof q.refetch !== 'function') return undefined
+    let live = true
+    const settle = (answer: unknown) => { if (live && !servesNeed(answer, id)) setAbsent(at) }
+    q.refetch().then(settle, () => { settle(null) })
+    return () => { live = false }
+  }, [at, id])
+  return absent
+}
+
 const activeCount = (counts: Readonly<Record<string, number>>) => [...ACTIVE_STATUSES].reduce((n, s) => n + (counts[s] ?? 0), 0)
 
 interface ListProps {
@@ -86,15 +116,16 @@ function Workstreams({ ctx, scope, data, taxonomy, wide, items }: ListProps & { 
 interface CockpitProps extends ListProps {
   box: InboxResponse
   reveal: RailFocus | null
+  absent: number | null
   onRevealed: () => void
   onOtherChats: () => void
 }
 
 /** The scoped body: `Needs you`, `Being handled · N`, then the workstreams; an empty scope is the idle card. */
-function Cockpit({ box, reveal, onRevealed, onOtherChats, ...list }: CockpitProps) {
+function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }: CockpitProps) {
   const outside = list.scope === 'session' ? box.summary.outside_need_you_count ?? null : null
   const stack = <NeedsStack key="needs" ctx={list.ctx} items={box.items.filter(i => i.needs_you)} scope={list.scope} outside={outside} onOtherChats={onOtherChats}
-    taxonomy={list.taxonomy} reveal={reveal} onRevealed={onRevealed} />
+    taxonomy={list.taxonomy} reveal={reveal} absent={absent} onRevealed={onRevealed} />
   if (list.data.total_count === 0 && box.items.length === 0) {
     return <div className="fc2-rail-list">
       {stack}
@@ -134,6 +165,7 @@ function ScopedRail({ ctx, focused, wide }: { ctx: PluginContext; focused: strin
   const [scope, setScope] = useScope(ctx, focused, focus)
   const ws = useRailRead(ctx, 'workstreams', scope, focused)
   const inbox = useRailRead(ctx, 'inbox', scope, focused)
+  const absent = useAbsentReveal(focus, inbox.query)
   const session = useSessionInbox(ctx, focused ?? '', focused !== null)
   const taxonomy = useTaxonomy(ctx)
   const options = scopeOptions(focused, session.query.data, status.data)
@@ -148,7 +180,7 @@ function ScopedRail({ ctx, focused, wide }: { ctx: PluginContext; focused: strin
     </header>,
     <ScreenState key="body" query={ws.query} paused={ws.paused || inbox.paused}>
       {data => <ScreenState query={inbox.query}>
-        {box => <Cockpit ctx={ctx} scope={scope} data={data} box={box} taxonomy={taxonomy} wide={wide} reveal={focus} onRevealed={done} onOtherChats={() => setScope('global')} />}
+        {box => <Cockpit ctx={ctx} scope={scope} data={data} box={box} taxonomy={taxonomy} wide={wide} reveal={focus} absent={absent} onRevealed={done} onOtherChats={() => setScope('global')} />}
       </ScreenState>}
     </ScreenState>,
   ]
