@@ -296,10 +296,14 @@ class TestV2InboxProperties(unittest.TestCase):
             self.assertEqual(body["summary"]["need_you_count"], len(needs))
             self.assertEqual(body["summary"]["preview"], [{"kind": i["kind"], "title": i["title"]} for i in needs[:5]])
             self.assertEqual(body["items"][:len(needs)], needs)
-            for detail, _ in views:
+            for view in views:
+                detail = view[0]
                 mine = [i for i in needs if i["workstream"] == detail["workstream"]]
                 self.assertEqual(detail["needs_you_count"], len(mine))
                 self.assertEqual(detail["status"] == "needs_you", bool(mine))
+                summary = ws.summary_of(detail, inbox.workstream_needs(view))  # the same items, ids included
+                self.assertEqual(summary["needs"], [{"item_id": i["id"], "kind": i["kind"], "title": i["title"],
+                                                     "unit_key": i["unit_key"]} for i in mine[:3]])
 
 
 # --- routes ------------------------------------------------------------------------------------------------------
@@ -360,6 +364,8 @@ class TestV2InboxRoutes(unittest.TestCase):
             for summary in self._get(client, "/v2/workstreams").json()["workstreams"]:
                 mine = [i for i in body["items"] if i["needs_you"] and i["workstream"] == summary["workstream"]]
                 self.assertEqual(summary["needs_you_count"], len(mine), summary["workstream"])
+                self.assertEqual([(n["item_id"], n["kind"], n["title"]) for n in summary["needs"]],
+                                 [(i["id"], i["kind"], i["title"]) for i in mine[:3]])
             session = self._get(client, scope="session", session_id="sess_repro").json()
             self.assertEqual(session["items"], body["items"])
             self.assertEqual(session["scope"], "session")
@@ -658,6 +664,7 @@ class TestV2InboxRouteProperties(unittest.TestCase):
                 for summary in client.get(f"{API}/v2/workstreams").json()["workstreams"]:
                     mine = [i for i in needs if i["workstream"] == summary["workstream"]]
                     self.assertEqual(summary["needs_you_count"], len(mine))
+                    self.assertEqual([n["item_id"] for n in summary["needs"]], [i["id"] for i in mine[:3]])
 
 
 if __name__ == "__main__":

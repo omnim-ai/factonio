@@ -70,7 +70,7 @@ def _path_slug(slug: str) -> str:
 def land_change_action(*, repo: str, change_id: Any, expected_head_sha: str, method: str, workstream: Optional[str] = None,
                 disabled_reason: Optional[str] = None) -> dict[str, Any]:
     return action(
-        "land_change", "Land change",
+        "land_change", f"Land #{change_id}",
         f"Merges change {change_id} of {repo} at {_short(expected_head_sha)} ({method}).", "/land-change",
         pins={"repo": repo, "change_id": change_id, "expected_head_sha": expected_head_sha, "method": method,
               "workstream": workstream},

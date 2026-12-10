@@ -212,9 +212,9 @@ class TestStatusAndActions(unittest.TestCase):
             detail = ws.project_workstream(_facts(cards, meta=meta, audit=audit))
             self.assertEqual((detail["status"], detail["needs_you_count"], detail["audit_count"]),
                              (clean["status"], 0, 2))
-            self.assertEqual(ws.summary_of(detail)["audit_count"], 2)
+            self.assertEqual(ws.summary_of(detail, [])["audit_count"], 2)
             _schemas().WorkstreamDetailResponse.model_validate(detail)
-            _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(detail))
+            _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(detail, []))
         self.assertEqual((clean["status"], clean["audit_count"]), ("done", 0))  # a finding never moves it out of done
 
     def test_publish_reply_design_and_merged_units(self):
@@ -557,9 +557,118 @@ class TestRejectedRoundsNeverLand(unittest.TestCase):
                                                                        "mechanical_verifications": receipts}))["units"][0]
         self.assertEqual([(c["group"], c["name"], c["state"]) for c in unit["checks"]],
                          [("harness", "ruff", "pass"), ("ci", "CI / unit-tests", "pass"), ("ci", "CI / e2e", "fail")])
-        self.assertEqual(unit["merge_gate"]["cells"][0], {"key": "ci", "label": "CI", "state": "bad"})
+        self.assertEqual(unit["merge_gate"]["cells"][0], {"key": "ci", "label": "CI", "state": "bad", "value": "Failed"})
         stale = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate(OTHER_SHA)]}))
         self.assertEqual(stale["units"][0]["checks"], [])
+
+
+def _flow(*statuses: str) -> list[dict[str, Any]]:
+    return [{"stage": s, "status": status} for (s, _), status in zip(ws.UNIT_STAGES, statuses, strict=True)]
+
+
+class TestUnitEnrichments(unittest.TestCase):
+    def test_featured_stage_prefers_running_then_fail_then_warn_then_the_furthest_reached(self):
+        for statuses, want in ((("pass", "fail", "running", "pending"), "ai_verification"),
+                               (("pass", "warn", "fail", "pending"), "ai_verification"),
+                               (("pass", "warn", "pass", "pending"), "mechanical_verification"),
+                               (("pass", "pass", "skipped", "pending"), "mechanical_verification"),
+                               (("pass", "pass", "pass", "pass"), "merge_gate"),
+                               (("pending", "skipped", "pending", "pending"), "build")):
+            with self.subTest(statuses=statuses):
+                self.assertEqual(ws.featured_stage(_flow(*statuses)), want)
+
+    def test_mechanical_verification_is_timed_by_its_receipt(self):
+        def mv(**receipt: Any) -> dict[str, Any]:
+            meta = {"mechanical_verifications": [{**_receipt("acme-api", "ruff"), **receipt}]}
+            return ws.project_workstream(_facts(_verified_pr_unit(), meta=meta))["units"][0]["stage_flow"][1]
+
+        end = 1_798_761_600_000  # 2027-01-01T00:00:00Z
+        self.assertEqual((mv(duration_s=68.4)["started_ms"], mv(duration_s=68.4)["ended_ms"]), (end - 68_400, end))
+        for bad in (None, -1, float("nan"), float("inf"), True, "68"):
+            with self.subTest(duration=bad):
+                self.assertEqual((mv(duration_s=bad)["started_ms"], mv(duration_s=bad)["ended_ms"]), (None, end))
+        self.assertEqual(mv(duration_s=68.4, ts="bogus")["started_ms"], None)
+
+    def test_merge_gate_runs_from_ai_verification_end_to_its_settled_snapshot(self):
+        cards = _verified_pr_unit()  # AI Verification ends at T0 + 16 (t_vb completes 5s after it starts)
+        flow = ws.project_workstream(_facts(cards, meta={"change_gates": [_gate()]}))["units"][0]["stage_flow"]
+        self.assertEqual((flow[3]["status"], flow[3]["started_ms"], flow[3]["ended_ms"]),
+                         ("pass", int((T0 + 16) * 1000), 1_798_761_600_000))
+        running = ws.project_workstream(_facts(cards, meta={"change_gates": [_gate(check="running")]}))
+        self.assertEqual(running["units"][0]["stage_flow"][3]["ended_ms"], None)
+        inverted = ws._stage("merge_gate", "Merge Gate", "pass", 2, 1)  # never served as ended < started
+        self.assertEqual((inverted["started_ms"], inverted["ended_ms"]), (None, None))
+        with self.assertRaises(ValueError):
+            _schemas().StageV2.model_validate({"stage": "build", "label": "Build", "status": "pass",
+                                               "started_ms": 2, "ended_ms": 1})
+
+    def test_checks_formal_row_durations_ci_links_fast_path_and_cell_words(self):
+        receipt = {**_receipt("acme-api", "ruff"), "formal_spec": "pass", "blackbox_mode": "mechanical_only",
+                   "check_group_durations": {"formal": 3.5}}
+        receipt["hooks"][0]["duration_s"] = 1.25
+        gate = _gate()
+        gate["ci"]["checks"] = [{"name": "e2e", "status": "pass", "duration_s": 60, "url": "https://ci.example/1"},
+                                {"name": "lint", "status": "fail", "url": "http://ci.example/2"}]
+        gate["reviews"], gate["branch"] = {"approved": False}, {"behind": True}
+        detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [gate],
+                                                                         "mechanical_verifications": [receipt]}))
+        unit = detail["units"][0]
+        self.assertEqual([(c["group"], c["name"], c["state"], c["duration_seconds"], c["url"]) for c in unit["checks"]],
+                         [("harness", "ruff", "pass", 1.25, None), ("formal", "Formal", "pass", 3.5, None),
+                          ("ci", "e2e", "pass", 60.0, "https://ci.example/1"), ("ci", "lint", "fail", None, None)])
+        self.assertEqual({c["repro_command"] for c in unit["checks"]}, {None})
+        self.assertEqual([c["value"] for c in unit["merge_gate"]["cells"]], ["Failed", "Changes requested", "Behind"])
+        self.assertIs(unit["fast_path"], True)
+        _schemas().WorkstreamDetailResponse.model_validate(detail)
+        plain = ws.project_workstream(_facts(_verified_pr_unit(), meta={
+            "mechanical_verifications": [_receipt("acme-api", "ruff")]}))["units"][0]
+        self.assertEqual(([c["group"] for c in plain["checks"]], plain["fast_path"]), (["harness"], False))
+        for snap, words in (({"clear_confirmed": True}, {"mergeable": True}), ({}, {})):
+            cells = ws._gate_cells({"reviews": snap, "branch": words}, "none")
+            self.assertEqual([c["value"] for c in cells], ["No checks", *(("Approved", "Up to date") if snap else
+                                                                          ("Pending", None))])
+        self.assertEqual([ws._gate_cells({"branch": {"conflicts": True}}, ci)[0]["value"] for ci in
+                          ("pass", "running", "pending", "weird")], ["Passed", "Running", "Running", None])
+        self.assertEqual(ws._gate_cells({"branch": {"conflicts": True}}, "pass")[2]["value"], "Conflicts")
+
+    def test_retry_land_label_and_unit_summary_fields(self):
+        cards = _verified_pr_unit()
+        cards[1].update(verdict="reject")
+        self.assertIsNone(ws.project_workstream(_facts(cards))["units"][0]["retry"])
+        retry = [*cards, _card("t_b2", "build", "running", T0 + 30, pr=_pr(), completed_at=None)]
+        for max_retries, rounds in ((3, 4), (0, 1), (True, None), (-1, None), ("3", None), (None, None)):
+            with self.subTest(max_retries=max_retries):
+                unit = ws.project_workstream(_facts(retry, meta={"max_retries": max_retries}))["units"][0]
+                self.assertEqual(unit["retry"], {"round": 2, "max_rounds": rounds})
+                self.assertEqual(unit["featured_stage"], "build")
+        detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]}))
+        self.assertEqual(_kinds(detail["units"][0])["land_change"]["label"], "Land #7")
+        [unit] = ws.summary_of(detail, [])["units"]
+        self.assertEqual(list(unit), ["key", "title", "state", "spine", "badge", "tone", "change", "featured_stage"])
+        self.assertEqual({k: unit[k] for k in ("badge", "tone", "change", "featured_stage")},
+                         {k: detail["units"][0][k] for k in ("badge", "tone", "change", "featured_stage")})
+
+    def test_framing_cards_are_the_unit_less_define_and_design_cards_oldest_first(self):
+        cards = [_card("t_ds", "design", "running", T0 + 1), _card("t_df", "define", "done", T0),
+                 *_verified_pr_unit()]
+        detail = ws.project_workstream(_facts(cards, timers={"t_ds": (12, 1_790_000_100_000)},
+                                              arenas=[{"arena_id": "ar_1", "candidates": [{}, {}]}]))
+        self.assertEqual([(c["id"], c["phase"], c["status"]) for c in detail["framing_cards"]],
+                         [("t_df", "define", "done"), ("t_ds", "design", "running")])
+        self.assertEqual((detail["framing_cards"][1]["active_seconds"], detail["framing_cards"][1]["anchor_epoch_ms"]),
+                         (12, 1_790_000_100_000))
+        self.assertEqual(detail["arenas"][0]["candidate_count"], 2)
+        _schemas().WorkstreamDetailResponse.model_validate(detail)
+
+    def test_summary_needs_must_be_the_first_needs_you_items(self):
+        cards = _verified_pr_unit()
+        cards[1].update(verdict="reject")
+        detail = ws.project_workstream(_facts(cards))
+        need = {"item_id": "review_rejection-0", "kind": "review_rejection", "title": "x", "unit_key": None}
+        _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(detail, [need]))
+        for needs in ([], [need, need]):
+            with self.subTest(n=len(needs)), self.assertRaises(ValueError):
+                _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(detail, needs))
 
 
 # --- Hypothesis properties (list/detail agreement, status invariants) ------------------------------------------
@@ -594,7 +703,7 @@ class TestV2WorkstreamProperties(unittest.TestCase):
             cards = _build_cards(raw)
             meta = {"merged_prs": [{"repo": "acme/api", "number": 1}] if merged else [], "change_gates": [_gate()]}
             detail = ws.project_workstream(_facts(cards, meta=meta, merge_policy=policy))
-            summary = ws.summary_of(detail)
+            summary = ws.summary_of(detail, [])
             self.assertEqual([u["key"] for u in summary["units"]], [u["key"] for u in detail["units"]])
             self.assertEqual((summary["status"], summary["title"]), (detail["status"], detail["title"]))
             self.assertEqual(detail["tone"], ws.STATUS_TONES[detail["status"]])
