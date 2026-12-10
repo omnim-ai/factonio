@@ -1,9 +1,11 @@
 """Standalone starter helpers shipped as templates: `crap_check.py` (SARIF complexity + coverage CRAP into a
-`code_health` report) and `baseline_ratchet.py` (shrink-only JSON-array baseline), over real temp git repos."""
+`code_health` report), `baseline_ratchet.py` (shrink-only JSON-array baseline) and `flag_audit_check.py` (feature-flag
+lifecycle scan into a `flag_audit` report), over real temp git repos."""
 
 from __future__ import annotations
 
 import contextlib
+import datetime
 import importlib.util
 import io
 import json
@@ -25,6 +27,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.adapters.reports.code_health import CodeHealthReportParser
+from factonio.adapters.reports.flag_audit import FlagAuditReportParser
 from factonio.harness import profiles as hp
 from factonio.harness.reports import check_preexisting_report, gate_report, report_config
 
@@ -452,6 +455,287 @@ class TestBaselineRatchet(_RepoCase):
     def test_ratchet_additions_counts_multiset_growth(self) -> None:
         self.assertEqual(ratchet.ratchet_additions([1, 1, {"a": [1]}], [{"a": [1]}, 1, 1, 1, 2]), 2)
         self.assertEqual(ratchet.ratchet_additions([{"b": 1, "a": 2}], [{"a": 2, "b": 1}]), 0)
+
+
+flag_check = _load("flag_audit_check")
+REGISTRY_V1 = {"schema_version": 1, "flags": [
+    {"key": "new-ui", "status": "active", "owner": "web", "default": False, "description": "d"},
+    {"key": "old", "status": "permanent", "owner": "core", "default": "x", "expires_at": "2026-01-01"},
+    {"key": "beta", "status": "stale", "default": None},
+], "lookup_patterns": [r"isEnabled\(\"([^\"]+)\""]}
+LOOKUPS = {
+    "src/app.py": ('c.get_boolean_value("new-ui", False)\nc.get_string_value_details(\'old\', "x")\n'
+                   'c.get_integer_value("py-ghost", 1)\nc.get_float_value_details("beta", 1.0)\n'
+                   'c.get_object_value("old", {})\n'),
+    "web/a.tsx": ('client.getBooleanValue("new-ui", false)\nclient.getStringValueDetails(`js-tpl`, "")\n'
+                  'useNumberFlagValue(\'js-hook\', 1)\nconst f = useFlag("js-flag")\nuseObjectFlagValue("old", {})\n'),
+    "web/b.cjs": 'c.getNumberValue("js-cjs", 0)\nc.getObjectValueDetails("old", {})\n',
+    "cmd/main.go": ('v, _ := c.BooleanValue(context.Background(), "go-a", false, ec)\n'
+                    'c.IntValueDetails(ctx, `go-b`, 1, ec)\nc.FloatValue(ctx, "new-ui", 1, ec)\n'),
+    "src/lib.rs": 'c.get_bool_value("rs-a", None, None)\nc.get_struct_value_details("new-ui", None, None)\n',
+    "src/custom.py": 'isEnabled("old")\nisEnabled("custom-ghost")\n',
+}
+
+
+class TestFlagAuditCheck(_RepoCase):
+    """`.factonio/flag_audit_check.py`: registry formats, Top-4 lookups, test markers, deterministic atomic report."""
+
+    def audit(self, registry: Any = None, *extra: str, env: Optional[dict[str, str]] = None,
+              rel: str = ".factonio/flags.json") -> tuple[int, Optional[dict[str, Any]], str]:
+        if registry is not None:
+            _write(self.repo, rel, registry if isinstance(registry, str) else json.dumps(registry))
+        out = self.repo / "build" / "factonio" / "flag-audit.json"
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, env or {}), contextlib.redirect_stderr(stderr):
+            if env is None:
+                os.environ.pop("SOURCE_DATE_EPOCH", None)
+            code = flag_check.main(["--root", str(self.repo), *extra])
+        report = json.loads(out.read_text(encoding="utf-8")) if out.exists() else None
+        return code, report, stderr.getvalue()
+
+    def test_lookups_in_every_stack_and_custom_patterns_with_test_markers(self) -> None:
+        for rel, text in LOOKUPS.items():
+            _write(self.repo, rel, text)
+        _write(self.repo, "tests/test_app.py", 'c.get_boolean_value("new-ui")\n# factonio-flag: new-ui=on\n'
+                                               "# factonio-flag: new-ui=off\n# factonio-flag: old=on\n")
+        _write(self.repo, "web/x.spec.ts", '// factonio-flag: beta=off\nuseFlag("spec-ghost")\n')
+        _write(self.repo, "src/notes.py", "# factonio-flag: old=off (not a test file)\n")
+        code, report, err = self.audit(REGISTRY_V1, "--as-of", "2026-12-10")
+        self.assertEqual((code, err), (0, ""))
+        assert report is not None
+        self.maxDiff = None
+        self.assertEqual(report["flags"], [
+            {"key": "beta", "status": "stale", "references_count": 1, "has_default": False, "tested_on": False,
+             "tested_off": True},
+            {"key": "new-ui", "status": "active", "owner": "web", "references_count": 4, "has_default": True,
+             "tested_on": True, "tested_off": True},
+            {"key": "old", "status": "permanent", "owner": "core", "expires_at": "2026-01-01", "references_count": 5,
+             "has_default": True, "tested_on": True, "tested_off": False}])
+        self.assertEqual(report["undeclared_references"], [
+            {"key": k, "file": f, "line": n} for k, f, n in (
+                ("custom-ghost", "src/custom.py", 2), ("go-a", "cmd/main.go", 1), ("go-b", "cmd/main.go", 2),
+                ("js-cjs", "web/b.cjs", 1), ("js-flag", "web/a.tsx", 4), ("js-hook", "web/a.tsx", 3),
+                ("js-tpl", "web/a.tsx", 2), ("py-ghost", "src/app.py", 3), ("rs-a", "src/lib.rs", 1),
+                ("spec-ghost", "web/x.spec.ts", 2))])
+        self.assertEqual((report["schema_version"], report["as_of"]), (1, "2026-12-10"))
+        summary = FlagAuditReportParser().parse(json.dumps(report).encode())
+        self.assertEqual(dict(summary.metrics), {"flag_count": 3, "undeclared": 10, "stale": 2, "missing_owner": 1,
+                                                 "missing_default": 1, "untested_branches": 1})
+
+    def test_builtin_lookups_are_per_stack_and_need_a_literal_key(self) -> None:
+        _write(self.repo, "a.py", 'c.getBooleanValue("js-in-py")\nc.get_bool_value("rs-in-py")\n'
+                                  "c.get_boolean_value(KEY)\nc.get_boolean_value(f\"x{y}\")\n")
+        _write(self.repo, "a.go", 'c.get_boolean_value("py-in-go")\nc.BooleanValue("no-ctx")\n')
+        _write(self.repo, "a.rs", 'c.get_boolean_value("py-in-rs")\n')
+        _write(self.repo, "a.md", 'c.get_boolean_value("md")\n')
+        _write(self.repo, "a.js", 'c.get_boolean_value("py-in-js")\nusestringFlagValue("bad-case")\n')
+        code, report, _ = self.audit({"schema_version": 1, "flags": []}, "--as-of", "2026-12-10")
+        self.assertEqual((code, report and report["undeclared_references"]), (0, []))
+
+    def test_scan_scope_skips_ignored_vendored_symlinked_oversized_and_other_files(self) -> None:
+        lookup = 'c.get_boolean_value("{}")\n'
+        for rel in ("node_modules/m.py", "vendor/v.py", "target/t.rs", "dist/d.js", "build/b.py", ".venv/x.py",
+                    "venv/x.py", "__pycache__/x.py", "src/vendor/deep.py", "ignored.py", "a.txt"):
+            _write(self.repo, rel, lookup.format(rel))
+        _write(self.repo, ".gitignore", "ignored.py\n")
+        _write(self.repo, "big.py", lookup.format("big") + "#" * (flag_check.MAX_FILE_BYTES + 1))
+        _write(self.repo, "edge.py", lookup.format("edge").ljust(flag_check.MAX_FILE_BYTES, "#"))
+        _write(self.repo, "tracked.py", lookup.format("tracked"))
+        _write(self.repo, "untracked.mts", 'c.getBooleanValue("untracked")\n')
+        _commit_all(self.repo, "sources")
+        (self.repo / "link.py").symlink_to(self.repo / "tracked.py")
+        os.mkfifo(self.repo / "fifo.py")
+        code, report, err = self.audit({"schema_version": 1, "flags": []}, "--as-of", "2026-12-10")
+        self.assertEqual((code, err), (0, ""))
+        assert report is not None
+        self.assertEqual([r["key"] for r in report["undeclared_references"]], ["edge", "tracked", "untracked"])
+        shutil.rmtree(self.repo / ".git")  # outside git: a directory walk with the same skips (and no .gitignore)
+        code, report, _ = self.audit(None, "--as-of", "2026-12-10")
+        assert report is not None
+        self.assertEqual([r["key"] for r in report["undeclared_references"]],
+                         ["edge", "ignored.py", "tracked", "untracked"])
+
+    def test_interpolated_js_templates_are_no_keys_but_static_templates_and_quotes_are(self) -> None:
+        _write(self.repo, "web/t.ts", "client.getBooleanValue(`flag-${user.id}`, false)\nuseFlag(`flag-${env}`)\n"
+                                      "useBooleanFlagValue(`flag-${env}`, false)\nclient.getBooleanValue(`flag-fixed`)\n"
+                                      'useFlag("dq-${x}")\nuseFlag(\'sq-${x}\')\n')
+        _write(self.repo, "cmd/t.go", "c.BooleanValue(ctx, `go-${raw}`, false, ec)\n")
+        code, report, _ = self.audit({"schema_version": 1, "flags": []}, "--as-of", "2026-12-10")
+        self.assertEqual((code, report and [(r["key"], r["file"], r["line"]) for r in report["undeclared_references"]]),
+                         (0, [("dq-${x}", "web/t.ts", 5), ("flag-fixed", "web/t.ts", 4), ("go-${raw}", "cmd/t.go", 1),
+                              ("sq-${x}", "web/t.ts", 6)]))
+
+    def test_symlinked_parent_directories_are_never_followed(self) -> None:
+        lookup = 'c.get_boolean_value("{}")\n'
+        _write(self.repo, "src/app.py", lookup.format("inside"))
+        _write(self.repo, "pkg/sub/deep.py", lookup.format("deep"))
+        _commit_all(self.repo, "sources")
+        outside = self.tmp / "outside"
+        _write(outside, "app.py", lookup.format("outside-only"))
+        shutil.rmtree(self.repo / "src")
+        (self.repo / "src").symlink_to(outside, target_is_directory=True)  # src/app.py stays in the git index
+        code, report, err = self.audit({"schema_version": 1, "flags": []}, "--as-of", "2026-12-10")
+        self.assertEqual((code, err, report and [r["key"] for r in report["undeclared_references"]]), (0, "", ["deep"]))
+        root_fd = os.open(self.repo, os.O_RDONLY)
+        self.addCleanup(os.close, root_fd)
+        self.assertEqual([flag_check._read_beneath(root_fd, rel) for rel in ("pkg/../pkg/sub/deep.py", "src/app.py")],
+                         [None, None])
+        self.assertEqual(flag_check._read_beneath(root_fd, "pkg/sub/deep.py"), lookup.format("deep").encode())
+
+    def test_report_is_byte_identical_and_read_only_towards_git(self) -> None:
+        for rel, text in LOOKUPS.items():
+            _write(self.repo, rel, text)
+        _write(self.repo, ".factonio/flags.json", json.dumps(REGISTRY_V1))
+        _commit_all(self.repo, "flags")
+        git_dir = self.repo / ".git"
+        before = {p: p.stat().st_mtime_ns for p in git_dir.rglob("*") if p.is_file()}
+        outputs = []
+        for _ in range(2):
+            code, _, _ = self.audit(None, "--as-of", "2026-12-10")
+            outputs.append((self.repo / "build/factonio/flag-audit.json").read_bytes())
+        self.assertEqual((code, outputs[0]), (0, outputs[1]))
+        self.assertEqual({p: p.stat().st_mtime_ns for p in git_dir.rglob("*") if p.is_file()}, before)
+        self.assertEqual(sorted(p.name for p in (self.repo / "build/factonio").iterdir()), ["flag-audit.json"])
+        self.assertEqual(outputs[0].decode(), flag_check.render_report(json.loads(outputs[0])))
+
+    def test_as_of_comes_from_flag_then_source_date_epoch_then_utc_today(self) -> None:
+        reg = {"schema_version": 1, "flags": []}
+        self.assertEqual(self.audit(reg, "--as-of", "2026-02-28", env={"SOURCE_DATE_EPOCH": "0"})[1]["as_of"],
+                         "2026-02-28")
+        self.assertEqual(self.audit(reg, env={"SOURCE_DATE_EPOCH": "1796889600"})[1]["as_of"], "2026-12-10")
+        self.assertEqual(self.audit(reg, env={"SOURCE_DATE_EPOCH": "86399"})[1]["as_of"], "1970-01-01")
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        self.assertIn(self.audit(reg)[1]["as_of"], {today.isoformat(), (today + datetime.timedelta(1)).isoformat()})
+        for env, extra in (({}, ("--as-of", "2026-02-30")), ({}, ("--as-of", "20261210")),
+                           ({"SOURCE_DATE_EPOCH": "-1"}, ()), ({"SOURCE_DATE_EPOCH": "1.5"}, ()),
+                           ({"SOURCE_DATE_EPOCH": ""}, ()), ({"SOURCE_DATE_EPOCH": "9" * 12}, ())):
+            with self.subTest(env=env, extra=extra):
+                (self.repo / "build/factonio/flag-audit.json").unlink(missing_ok=True)
+                code, report, err = self.audit(reg, *extra, env=env)
+                self.assertEqual((code, report), (2, None))
+                self.assertTrue(err.startswith("flag_audit_check: "), err)
+
+    def test_invalid_registries_exit_2_and_write_nothing(self) -> None:
+        flag = {"key": "a", "status": "active"}
+        cases = {
+            "wrong schema_version": {"schema_version": 2, "flags": []},
+            "bool schema_version": {"schema_version": True, "flags": []},
+            "string schema_version": {"schema_version": "1", "flags": []},
+            "missing schema_version": {"flags": []},
+            "flags not a list": {"schema_version": 1, "flags": {}},
+            "flag not an object": {"schema_version": 1, "flags": ["a"]},
+            "duplicate key": {"schema_version": 1, "flags": [flag, flag]},
+            "invalid key": {"schema_version": 1, "flags": [{**flag, "key": "-a"}]},
+            "blank key": {"schema_version": 1, "flags": [{**flag, "key": " "}]},
+            "long key": {"schema_version": 1, "flags": [{**flag, "key": "a" * 129}]},
+            "unknown status": {"schema_version": 1, "flags": [{**flag, "status": "on"}]},
+            "missing status": {"schema_version": 1, "flags": [{"key": "a"}]},
+            "bad date": {"schema_version": 1, "flags": [{**flag, "expires_at": "2026-02-30"}]},
+            "compact date": {"schema_version": 1, "flags": [{**flag, "expires_at": "20260101"}]},
+            "null date": {"schema_version": 1, "flags": [{**flag, "expires_at": None}]},
+            "owner not a string": {"schema_version": 1, "flags": [{**flag, "owner": 7}]},
+            "owner with NUL": {"schema_version": 1, "flags": [{**flag, "owner": "a\0"}]},
+            "description not a string": {"schema_version": 1, "flags": [{**flag, "description": []}]},
+            "patterns not a list": {"schema_version": 1, "flags": [], "lookup_patterns": "x(y)"},
+            "invalid regex": {"schema_version": 1, "flags": [], "lookup_patterns": ["x(("]},
+            "no group": {"schema_version": 1, "flags": [], "lookup_patterns": ["xy"]},
+            "two groups": {"schema_version": 1, "flags": [], "lookup_patterns": ["(x)(y)"]},
+            "pattern not a string": {"schema_version": 1, "flags": [], "lookup_patterns": [1]},
+            "empty pattern": {"schema_version": 1, "flags": [], "lookup_patterns": [""]},
+            "long pattern": {"schema_version": 1, "flags": [], "lookup_patterns": ["(x)" + "y" * 510]},
+            "too many patterns": {"schema_version": 1, "flags": [], "lookup_patterns": ["(x)"] * 33},
+            "not an object": [],
+            "not JSON": "{",
+            "NaN": '{"schema_version": 1, "flags": [], "x": NaN}',
+            "duplicate JSON key": '{"schema_version": 1, "flags": [], "flags": []}',
+            "empty foreign flags": {"flags": {}},
+            "mixed foreign entries": {"flags": {"a": {"flagType": "boolean", "defaultValue": True},
+                                                "b": {"state": "ENABLED", "variants": {}, "defaultVariant": "on"}}},
+            "unknown flagType": {"flags": {"a": {"flagType": "bool", "defaultValue": True}}},
+            "blank foreign key": {"flags": {" ": {"flagType": "boolean", "defaultValue": True}}},
+            "foreign bad date": {"flags": {"a": {"flagType": "boolean", "defaultValue": True, "expires_at": "x"}}},
+        }
+        for label, registry in cases.items():
+            with self.subTest(label):
+                code, report, err = self.audit(registry)
+                self.assertEqual((code, report), (2, None))
+                self.assertTrue(err.startswith("flag_audit_check: "), err)
+        for label, mutate in (("missing", lambda p: p.unlink()), ("symlink", lambda p: (
+                p.rename(p.with_name("real.json")), p.symlink_to(p.with_name("real.json")))),
+                              ("oversized", lambda p: p.write_text(" " * (flag_check.MAX_FILE_BYTES + 1))),
+                              ("invalid UTF-8", lambda p: p.write_bytes(b'{"flags": "\xff"}'))):
+            with self.subTest(label):
+                path = self.repo / ".factonio" / "flags.json"
+                shutil.rmtree(path.parent, ignore_errors=True)
+                _write(self.repo, ".factonio/flags.json", '{"schema_version": 1, "flags": []}')
+                mutate(path)
+                self.assertEqual(self.audit()[:2], (2, None))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            flag_check.main(["--root", str(self.repo), "--bogus"])
+        self.assertEqual(exc.exception.code, 2)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(flag_check.main(["--root", str(self.repo / "missing")]), 2)
+        self.assertIn("is not a directory", err.getvalue())
+
+    def test_openfeature_cli_and_flagd_registries_via_registry_flag(self) -> None:
+        _write(self.repo, "a.py", 'c.get_boolean_value("on")\nc.get_object_value("nul")\nc.get_string_value("x")\n')
+        openfeature = {"$schema": "https://example/flag-manifest.json", "flags": {
+            "on": {"flagType": "boolean", "defaultValue": False, "description": "d"},
+            "nul": {"flagType": "object", "defaultValue": None, "owner": "team", "expires_at": "2026-01-01"}}}
+        flagd = {"$schema": "https://flagd.dev/schema/v0/flags.json", "$evaluators": {}, "flags": {
+            "on": {"state": "ENABLED", "variants": {"a": True, "b": False}, "defaultVariant": "b"},
+            "nul": {"state": "DISABLED", "variants": {"a": None}, "defaultVariant": "a"},
+            "lost": {"state": "ENABLED", "variants": {"a": 1}, "defaultVariant": "zz"}}}
+        common = {"status": "active", "references_count": 1, "tested_on": False, "tested_off": False}
+        for name, registry, flags in (
+                ("openfeature", openfeature, [
+                    {"key": "nul", **common, "has_default": False, "owner": "team", "expires_at": "2026-01-01"},
+                    {"key": "on", **common, "has_default": True}]),
+                ("flagd", flagd, [{"key": "lost", **common, "references_count": 0, "has_default": False},
+                                  {"key": "nul", **common, "has_default": False},
+                                  {"key": "on", **common, "has_default": True}])):
+            with self.subTest(name):
+                code, report, err = self.audit(registry, "--registry", f"{name}.json", "--as-of", "2026-12-10",
+                                               rel=f"{name}.json")
+                self.assertEqual((code, err), (0, ""))
+                assert report is not None
+                self.assertEqual((report["flags"], report["undeclared_references"]),
+                                 (flags, [{"key": "x", "file": "a.py", "line": 3}]))
+                FlagAuditReportParser().parse(json.dumps(report).encode())
+
+    def test_test_file_detection(self) -> None:
+        tests = ("tests/a.py", "src/test/a.go", "web/__tests__/a.js", "spec/a.rs", "pkg/test_a.py", "a_test.py",
+                 "a_test.go", "a.test.ts", "web/a.spec.jsx")
+        others = ("src/a.py", "latest/a.py", "testing/a.py", "a_test.rs", "test_a.js", "a.tests.ts", "contest.py",
+                  "specs/a.py", "tests.py")
+        self.assertEqual([p for p in tests if not flag_check.is_test_file(p)], [])
+        self.assertEqual([p for p in others if flag_check.is_test_file(p)], [])
+
+    def test_out_creates_parents_and_a_failed_write_keeps_the_old_report(self) -> None:
+        reg = {"schema_version": 1, "flags": []}
+        code, _, _ = self.audit(reg, "--out", "deep/er/r.json", "--as-of", "2026-12-10")
+        self.assertEqual((code, json.loads((self.repo / "deep/er/r.json").read_text())["flags"]), (0, []))
+        with mock.patch.object(flag_check.os, "replace", side_effect=OSError("disk full")):
+            code, _, err = self.audit(None, "--out", "deep/er/r.json", "--as-of", "2026-12-11")
+        self.assertEqual((code, json.loads((self.repo / "deep/er/r.json").read_text())["as_of"]), (2, "2026-12-10"))
+        self.assertIn("disk full", err)
+        self.assertEqual(sorted(p.name for p in (self.repo / "deep/er").iterdir()), ["r.json"])
+
+    def test_script_runs_standalone_and_reports_findings_with_exit_0(self) -> None:
+        script = self.repo / ".factonio" / "flag_audit_check.py"
+        _write(self.repo, ".factonio/flag_audit_check.py", (TEMPLATES / "flag_audit_check.py").read_text())
+        _write(self.repo, ".factonio/flags.json", (TEMPLATES / "flags.json").read_text())
+        _write(self.repo, "a.py", 'c.get_boolean_value("ghost")\n')
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run([sys.executable, "-I", str(script), "--as-of", "2026-12-10"], cwd=self.repo, env=env,
+                              capture_output=True, text=True, check=False)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+        report = json.loads((self.repo / "build/factonio/flag-audit.json").read_text())
+        self.assertEqual(report["undeclared_references"], [{"key": "ghost", "file": "a.py", "line": 1}])
+        proc = subprocess.run([sys.executable, "-I", str(script), "--registry", "nope.json"], cwd=self.repo, env=env,
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("nope.json", proc.stderr)
 
 
 if __name__ == "__main__":

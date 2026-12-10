@@ -1,5 +1,5 @@
 """`harness init --prove`, red-before-green, probe sensitivity and formal trace replay proofs, plus the
-non-clobbering `harness formal-starter` / `harness o11y-starter` writers."""
+non-clobbering `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` writers."""
 
 from __future__ import annotations
 
@@ -39,6 +39,14 @@ from .formal_starter import (
     formal_starter_template_names,
     render_formal_starter,
     validate_starter_name,
+)
+from .flags import (
+    FLAG_STARTER_DIR,
+    FLAG_STARTER_FILES,
+    flag_starter_hook,
+    flag_starter_next_steps,
+    flag_starter_run_command,
+    render_flag_starter,
 )
 from .o11y_starter import (
     STARTER_DIR as O11Y_STARTER_DIR,
@@ -1234,6 +1242,29 @@ def scaffold_o11y_starter(repo_spec: str, *, stack: str, dry_run: bool = False) 
                            "next_steps": o11y_starter_next_steps(str(root), stack),
                            "suggested_hook": suggested_o11y_hook(stack)}
     return _scaffold_starter(res, root, files, O11Y_STARTER_DIR, dry_run)
+
+
+HARNESS_TEMPLATES = Path(__file__).resolve().parent / "templates"
+
+
+def scaffold_flag_starter(repo_spec: str, *, dry_run: bool = False) -> dict[str, Any]:
+    """Write (or with ``dry_run`` only render) the feature-flag audit script and empty registry under ``.factonio/``,
+    all-or-nothing.
+
+    ``ValueError`` on an unknown repo. Never overwrites: an existing target (a dangling symlink included) or a
+    symlinked / non-directory ``.factonio`` is ``ok: False, refused: True`` with the blocking repo-relative paths in
+    ``existing`` and nothing written. An ``OSError`` while writing removes what was created and propagates. Never
+    edits ``harness.json``; ``hook`` is for the owner to declare.
+    """
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    files = render_flag_starter({name: (HARNESS_TEMPLATES / name).read_text(encoding="utf-8")
+                                 for name, _ in FLAG_STARTER_FILES})
+    res: dict[str, Any] = {"ok": True, "written": False, "dry_run": bool(dry_run), "repo": target["repo"],
+                           "repo_path": str(root), "files": [{"path": f["path"], "role": f["role"]} for f in files],
+                           "run_audit": flag_starter_run_command(), "hook": flag_starter_hook(),
+                           "next_steps": flag_starter_next_steps(str(root))}
+    return _scaffold_starter(res, root, files, FLAG_STARTER_DIR, dry_run)
 
 
 def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]], *,

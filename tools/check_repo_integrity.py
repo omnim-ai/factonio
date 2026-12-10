@@ -13,7 +13,8 @@ Validates:
 - docs/ARCHITECTURE.md names every Python layer in LAYER_ORDER and points to tools/generate_arch_map.py
 - Standalone reference templates (src/factonio/harness/templates/*.py), every formal starter template
   (templates/formal/: Quint model, trace config, Python / JS / Go / Rust emitters) and every o11y starter capture
-  (templates/o11y/: Python / JS / Go / Rust) exist; `.py` parses, `.json` loads
+  (templates/o11y/: Python / JS / Go / Rust) and the flag starter (flag_audit_check.py, flags.json) exist; `.py`
+  parses, `.json` loads
 - Bundled skills, docs/**/*.md and live top-level docs name no retired `*_pr` tool, CLI, route, parameter or decision
 - src/desktop/types/api.generated.ts exists and its `inputs-sha256` / `body-sha256` header digests match
   dashboard/schemas.py + tools/generate_api_types.py and its own body (stdlib only: no Pydantic needed)
@@ -346,13 +347,14 @@ EXPECTED_TEMPLATES = (
     *(f"formal/factonio_starter{suffix}" for suffix in (
         ".qnt", "_trace.json", "_trace_emitter.py", "_trace_emitter.mjs", "_trace_emitter.go", "_trace_emitter.rs")),
     *(f"o11y/otlp_capture.{ext}" for ext in ("py", "mjs", "go", "rs")),
+    "flag_audit_check.py", "flags.json",
 )
 TEMPLATES_DIR = "src/factonio/harness/templates"
 
 
 def check_templates(errors: list[str]) -> None:
-    """`harness init` / `harness formal-starter` / `harness o11y-starter` copy each template into other repositories, so it must exist and
-    (`.py` / `.json`) parse."""
+    """`harness init` / `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` copy each template
+    into other repositories, so it must exist and (`.py` / `.json`) parse."""
     for name in EXPECTED_TEMPLATES:
         path = REPO_ROOT / TEMPLATES_DIR / name
         if not path.is_file():

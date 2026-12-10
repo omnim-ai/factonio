@@ -1,16 +1,26 @@
-"""Pure feature-flag domain core (no I/O): the Top-4 SDK table and the `profile["feature_flags"]` signal decision.
+"""Pure feature-flag domain core (no I/O): the Top-4 SDK table, the `profile["feature_flags"]` signal decision and
+the `harness flag-starter` kit (audit script + registry) rendering.
 
-The read-only shell is `detect.profile_repo_files`, which pre-reads the root manifests and flag registry texts.
+The read-only shell is `detect.profile_repo_files`, which pre-reads the root manifests and flag registry texts; the
+non-clobbering starter writer is `prove.scaffold_flag_starter`.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
+from ..foundation.vocabulary import FLAG_STARTER_STACKS as FLAG_STARTER_STACKS
 from .profiles import dependency_names
+
+FLAG_STARTER_DIR = ".factonio"
+# Bundled template file name -> role, in write order.
+FLAG_STARTER_FILES: tuple[tuple[str, str], ...] = (("flag_audit_check.py", "script"), ("flags.json", "registry"))
+FLAG_AUDIT_REPORT_PATH = "build/factonio/flag-audit.json"
+FLAG_STARTER_HOOK_NAME = "flag-audit"
 
 # A flag registry (`flags.json` / `.factonio/flags.json`) larger than this is never read, hence no signal.
 MAX_FLAG_REGISTRY_BYTES = 1024 * 1024
@@ -173,3 +183,45 @@ def detect_feature_flags(manifests: Mapping[str, Any], stack_profiles: Sequence[
     formats = {path: fmt for path, text in sorted(registries.items()) if (fmt := flag_registry_format(text))}
     return {"detected": bool(sdks or formats), "sdks": [{"name": name, "stack": stack} for stack, name in sdks],
             "registries": list(formats), "registry_formats": formats}
+
+
+def flag_starter_run_command() -> str:
+    """The shell command (run from the repository root) that writes the audit report to `FLAG_AUDIT_REPORT_PATH`."""
+    return f"python3 {FLAG_STARTER_DIR}/{FLAG_STARTER_FILES[0][0]}"
+
+
+def flag_starter_hook() -> dict[str, Any]:
+    """A required schema-v4 ``flag_audit`` hook gating the audit report with the ``flag_audit`` parser (default
+    thresholds); valid ``harness.json`` hook input as is."""
+    return {
+        "name": FLAG_STARTER_HOOK_NAME,
+        "kind": "flag_audit",
+        "command": f"{flag_starter_run_command()} --out {FLAG_AUDIT_REPORT_PATH}",
+        "optional": False,
+        "description": "Gate feature-flag lifecycle hygiene: undeclared, stale, ownerless and default-less flags.",
+        "report": {"parser": "flag_audit", "path": FLAG_AUDIT_REPORT_PATH},
+    }
+
+
+def flag_starter_next_steps(repo_path: str) -> list[str]:
+    registry = f"{FLAG_STARTER_DIR}/{FLAG_STARTER_FILES[1][0]}"
+    return [
+        f"Declare every flag in {registry} (key, status, owner, default, optional expires_at) and any custom "
+        "lookup_patterns (one capture group: the key), or pass an OpenFeature CLI / flagd flags.json via --registry.",
+        f"From the repository root write the report: {flag_starter_run_command()} (-> {FLAG_AUDIT_REPORT_PATH})",
+        "Mark tests covering both branches with `factonio-flag: <key>=on` and `factonio-flag: <key>=off` comments.",
+        "Ask the owner to declare the hook in a schema-v4 .factonio/harness.json and approve it; then "
+        f"hermes factonio harness check {shlex.quote(repo_path)} --run-hooks gates the report.",
+    ]
+
+
+def render_flag_starter(templates: Mapping[str, str]) -> list[dict[str, str]]:
+    """``[{path, role, content}]``: the audit ``script`` and the empty ``registry``, copied verbatim from
+    ``templates`` (bundled template file name -> text); ``ValueError`` on a missing template."""
+    out = []
+    for name, role in FLAG_STARTER_FILES:
+        template = templates.get(name)
+        if not isinstance(template, str):
+            raise ValueError(f"missing flag starter template {name}")
+        out.append({"path": f"{FLAG_STARTER_DIR}/{name}", "role": role, "content": template})
+    return out

@@ -12,7 +12,7 @@ from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Optional
 
 from ..foundation.ports import StackToolkitEntry
-from ..foundation.vocabulary import O11Y_STARTER_STACKS, RESERVED_HOOK_KINDS
+from ..foundation.vocabulary import FLAG_STARTER_STACKS, O11Y_STARTER_STACKS, RESERVED_HOOK_KINDS
 from .formal_starter import FORMAL_STARTER_STACKS
 from .schema import gap_waiver_label
 
@@ -202,14 +202,18 @@ def toolkit_entries(stacks: Sequence[str], toolkits: Mapping[str, Sequence[Stack
     return out
 
 
+# Categories whose `harness *-starter` kit serves any of these stacks.
+_STARTER_STACKS: dict[str, tuple[str, ...]] = {"o11y_check": O11Y_STARTER_STACKS, "flag_audit": FLAG_STARTER_STACKS}
+
+
 def _can_scaffold(category: str, mine: Sequence[Mapping[str, Any]], declared: set[tuple[str, str]],
                   stateful_core: Mapping[str, Any], stacks: Collection[str]) -> bool:
-    """A starter exists: a formal starter for a stateful-core gap's stack, an o11y starter for a detected stack, or
-    an undeclared toolkit starter hook."""
+    """A starter exists: a formal starter for a stateful-core gap's stack, an o11y / flag starter for a detected
+    stack, or an undeclared toolkit starter hook."""
     if category == "formal_spec":
         return any(g.get("stack") in FORMAL_STARTER_STACKS for g in stateful_core.get("gaps") or ())
-    if category == "o11y_check":
-        return bool(set(stacks) & set(O11Y_STARTER_STACKS))
+    if category in _STARTER_STACKS:
+        return bool(set(stacks) & set(_STARTER_STACKS[category]))
     kind = "custom" if category == "tests" else category
     return any((h, kind) not in declared for e in mine for h in e["starter_hooks"])
 

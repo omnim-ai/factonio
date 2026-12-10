@@ -999,6 +999,75 @@ class TestHarnessO11yStarterCli(unittest.TestCase):
             self.assertEqual(list(starter.iterdir()), [])
 
 
+class TestHarnessFlagStarterCli(unittest.TestCase):
+    """`harness flag-starter`: WROTE / WOULD WRITE / REFUSED output, JSON fields, exit codes and zero-write refusals."""
+
+    def test_writes_once_then_refuses_and_rejects_unsupported_flags_without_writing(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            self.assertIn("flag-starter", run("harness", "--help")[1])
+            for argv in (("--force",), ("--stack", "python"), ("--name", "x")):
+                code, out, err = run("harness", "flag-starter", str(repo), *argv)
+                self.assertEqual((code, out), (1, ""), argv)
+                self.assertEqual(err, f"Error: harness flag-starter writes two fixed files and never overwrites; "
+                                      f"{argv[0]} is not supported\n")
+                code, out, _ = run("harness", "flag-starter", str(repo), *argv, "--json")
+                self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "flag-starter", str(repo), "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("WOULD WRITE: svc flag starter (2 files)\n"
+                                           "  script: .factonio/flag_audit_check.py\n"
+                                           "  registry: .factonio/flags.json\n"
+                                           "  run audit: python3 .factonio/flag_audit_check.py\n"), out)
+            self.assertIn('  hook: {"name": "flag-audit", "kind": "flag_audit", ', out)
+            self.assertIn("\n--- .factonio/flag_audit_check.py ---\n#!/usr/bin/env python3\n", out)
+            self.assertTrue(out.endswith('\n--- .factonio/flags.json ---\n'
+                                         '{"schema_version": 1, "flags": [], "lookup_patterns": []}\n'), out[-200:])
+            code, out, _ = run("harness", "flag-starter", str(repo), "--dry-run", "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["action"], payload["written"], payload["dry_run"]),
+                             (0, "flag-starter", False, True))
+            self.assertEqual([f["role"] for f in payload["files"]], ["script", "registry"])
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "flag-starter", str(repo), "--json")
+            payload = json.loads(out)
+            self.assertEqual(list(payload), ["action", "ok", "written", "dry_run", "repo", "repo_path", "files",
+                                             "run_audit", "hook", "next_steps"])
+            self.assertEqual((code, payload["ok"], payload["written"], payload["files"], payload["run_audit"]),
+                             (0, True, True, [{"path": ".factonio/flag_audit_check.py", "role": "script"},
+                                              {"path": ".factonio/flags.json", "role": "registry"}],
+                              "python3 .factonio/flag_audit_check.py"))
+            self.assertEqual(payload["hook"]["report"], {"parser": "flag_audit", "path": "build/factonio/flag-audit.json"})
+            self.assertEqual(_git_status(repo), ["?? .factonio/flag_audit_check.py", "?? .factonio/flags.json"])
+            before = (repo / ".factonio/flags.json").read_bytes()
+            code, out, _ = run("harness", "flag-starter", str(repo))
+            self.assertEqual((code, out), (1, "REFUSED: svc flag starter: would overwrite existing path(s): "
+                                              ".factonio/flag_audit_check.py, .factonio/flags.json (nothing written)\n"))
+            code, out, _ = run("harness", "flag-starter", str(repo), "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["refused"], payload["existing"]),
+                             (1, True, [".factonio/flag_audit_check.py", ".factonio/flags.json"]))
+            self.assertEqual((repo / ".factonio/flags.json").read_bytes(), before)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unwritable_factonio_dir_is_an_error_with_nothing_written(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            starter = repo / ".factonio"
+            starter.mkdir()
+            starter.chmod(0o500)
+            try:
+                code, out, _ = run("harness", "flag-starter", str(repo), "--json")
+            finally:
+                starter.chmod(0o700)
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertIn("could not write the kit (nothing kept)", json.loads(out)["error"])
+            self.assertEqual(list(starter.iterdir()), [])
+
+
 def _git_status(repo: Path) -> list[str]:
     proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(repo),
                           capture_output=True, text=True, check=True)
