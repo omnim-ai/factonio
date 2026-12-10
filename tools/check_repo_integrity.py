@@ -351,13 +351,14 @@ EXPECTED_TEMPLATES = (
     *(f"formal/factonio_starter{suffix}" for suffix in (
         ".qnt", "_trace.json", ".tla", "_tla_trace.json", "_trace_emitter.py", "_trace_emitter.mjs", "_trace_emitter.go", "_trace_emitter.rs")),
     *(f"o11y/otlp_capture.{ext}" for ext in ("py", "mjs", "go", "rs")),
-    "flag_audit_check.py", "flags.json",
+    "flag_audit_check.py", "flags.json", "architecture_graph_check.py",
 )
 TEMPLATES_DIR = "src/factonio/harness/templates"
 
 
 def check_templates(errors: list[str]) -> None:
-    """`harness init` / `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` copy each template
+    """`harness init` / `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` /
+    `harness arch-starter` copy each template
     into other repositories, so it must exist and (`.py` / `.json`) parse."""
     for name in EXPECTED_TEMPLATES:
         path = REPO_ROOT / TEMPLATES_DIR / name

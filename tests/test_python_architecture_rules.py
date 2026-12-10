@@ -1,16 +1,23 @@
 """Python architecture checker template (`.factonio/architecture_check.py`): `layers` / `module_layers` /
 `fail_on_unmapped` / `forbidden_edges` rules, their baselined violation arrays, fail-closed rule validation,
 rule-preserving `--write-baseline`, the `--base` shrink-only ratchet (real temp git repos) and `--sarif` output
-(checked with the `sarif` Report Parser and `reports.gate_report`), over real temp source trees."""
+(checked with the `sarif` Report Parser and `reports.gate_report`), over real temp source trees.
+
+Also the Go / Rust graph checker template (`.factonio/architecture_graph_check.py`) over stubbed `go list` /
+`cargo metadata` output (and a real `go list` when `go` is on PATH), the pure `harness.arch_starter` kit and the
+non-clobbering `prove.scaffold_arch_starter` writer."""
 
 from __future__ import annotations
 
 import contextlib
+import copy
 import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import types
@@ -19,15 +26,18 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.adapters.reports.sarif import SarifReportParser
-from factonio.harness import reports
+from factonio.foundation.registries import validate_report_config
+from factonio.harness import arch_starter as starter
+from factonio.harness import prove, reports
 from factonio.harness.profiles import compute_python_architecture_baseline
+from factonio.harness.schema import validate_hooks
 
 
 def _load() -> types.ModuleType:
@@ -563,6 +573,633 @@ class TestSarifOutput(unittest.TestCase):
         repo.set_baseline({"layers": "x"})
         self.assertEqual(repo.run("--sarif", str(repo.root / "out.sarif"))[0], 2)
         self.assertFalse((repo.root / "out.sarif").exists())
+
+
+# -- Go / Rust architecture graph check (`.factonio/architecture_graph_check.py`) and `harness arch-starter` --------
+
+def _load_graph() -> types.ModuleType:
+    path = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates" / "architecture_graph_check.py"
+    spec = importlib.util.spec_from_file_location("_arch_graph_template", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+graph = _load_graph()
+GO_MOD = "example.com/app"
+_STUB = """import json, os, sys
+with open(os.environ["ARCH_STUB_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "GOFLAGS": os.environ.get("GOFLAGS"),
+                         "GOPROXY": os.environ.get("GOPROXY")}) + "\\n")
+with open(os.environ["ARCH_STUB_OUT"], encoding="utf-8") as fh:
+    sys.stdout.write(fh.read())
+sys.stderr.write("stub stderr\\n")
+sys.exit(int(os.environ.get("ARCH_STUB_EXIT", "0")))
+"""
+
+
+def _pkg(rel: str, imports: tuple[str, ...] = (), **extra: Any) -> dict[str, Any]:
+    return {"ImportPath": f"{GO_MOD}/{rel}", "Dir": f"@ROOT@/{rel}", "GoFiles": ["b.go", "a.go"],
+            "Module": {"Path": GO_MOD}, "Imports": list(imports), **extra}
+
+
+GO_PACKAGES = [
+    _pkg("internal/domain", ("fmt", "net/http"), TestImports=["testing", f"{GO_MOD}/internal/testutil"],
+         IgnoredGoFiles=["z_windows.go", "x_plan9.go"]),
+    _pkg("internal/testutil", (f"{GO_MOD}/internal/domain",)),
+    _pkg("cmd/app", (f"{GO_MOD}/internal/domain", "github.com/spf13/cobra", "os/exec")),
+]
+
+
+def _crate(name: str, *deps: tuple[str, Optional[str]]) -> dict[str, Any]:
+    return {"id": f"path+file:///@ROOT@/{name}#0.1.0", "name": name, "manifest_path": f"@ROOT@/{name}/Cargo.toml",
+            "dependencies": [{"name": dep, "kind": kind} for dep, kind in deps]}
+
+
+CRATES = [_crate("app-core", ("serde", None), ("tokio", None), ("app-testkit", "dev")),
+          _crate("app-db", ("app-core", None), ("rusqlite", None), ("cc", "build")),
+          _crate("app-web", ("app-db", None), ("app-core", None), ("reqwest", None)),
+          _crate("app-testkit", ("app-core", None))]
+CARGO_META = {"packages": [*CRATES, {"id": "registry+serde#1.0", "name": "serde", "dependencies": []}],
+              "workspace_members": [c["id"] for c in CRATES]}
+RUST_LAYERS = {"layers": ["core", "db", "web"],
+               "module_layers": {"app-core": "core", "app-db": "db", "app-web": "web", "app-testkit": "web"}}
+
+
+class _GraphRepo:
+    """A temp root whose `go` / `cargo` is a stub printing ``payload`` (``@ROOT@`` -> the real root)."""
+
+    def __init__(self, test: unittest.TestCase, source: str, payload: Any) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="arch-graph-")
+        test.addCleanup(tmp.cleanup)
+        self.source, self.root = source, Path(os.path.realpath(tmp.name)) / "repo"
+        self.bin, self.out, self.log = self.root.parent / "bin", self.root.parent / "stub.out", self.root.parent / "log"
+        self.baseline = self.root / ".factonio" / "architecture_graph_baseline.json"
+        self.baseline.parent.mkdir(parents=True)
+        self.bin.mkdir()
+        tool = self.bin / ("go" if source == "go" else "cargo")
+        tool.write_text(f"#!{sys.executable}\n{_STUB}", encoding="utf-8")
+        tool.chmod(0o755)
+        self.set_payload(payload)
+
+    def set_payload(self, payload: Any) -> None:
+        text = "".join(json.dumps(p, indent=1) + "\n" for p in payload) if self.source == "go" else json.dumps(payload)
+        self.out.write_text(text.replace("@ROOT@", str(self.root)), encoding="utf-8")
+
+    def set_baseline(self, data: Any) -> None:
+        self.baseline.write_text(json.dumps(data), encoding="utf-8")
+
+    def calls(self) -> list[dict[str, Any]]:
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+    def run(self, *extra: str, base_env: Optional[str] = None, tool_exit: int = 0,
+            path: Optional[str] = None) -> tuple[int, str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("FACTONIO_BASE_REF", "GOFLAGS", "GOPROXY")}
+        env.update({"PATH": path if path is not None else f"{self.bin}{os.pathsep}{env.get('PATH', '')}",
+                    "ARCH_STUB_OUT": str(self.out), "ARCH_STUB_LOG": str(self.log), "ARCH_STUB_EXIT": str(tool_exit)})
+        env.update({} if base_env is None else {"FACTONIO_BASE_REF": base_env})
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = graph.main(["--source", self.source, "--root", str(self.root), *extra])
+        return code, out.getvalue(), err.getvalue()
+
+    def recorded(self) -> dict[str, Any]:
+        self.run("--write-baseline")
+        return json.loads(self.baseline.read_text(encoding="utf-8"))
+
+
+class TestArchStarterCore(unittest.TestCase):
+    """`harness/arch_starter.py`: the pure kit rendering, pinned exactly (mutation suite)."""
+
+    def test_stacks_template_names_and_unknown_stacks(self):
+        self.assertEqual(starter.ARCH_STARTER_STACKS, ("go", "rust"))
+        for stack in starter.ARCH_STARTER_STACKS:
+            self.assertEqual(starter.arch_starter_template_names(stack), ("architecture_graph_check.py",))
+        for bad in ("python", "Go", "", None, ["go"]):
+            for fn in (starter.arch_starter_template_names, starter.arch_starter_baseline,
+                       starter.arch_starter_suggested_hook, lambda s: starter.render_arch_starter(s, "x")):
+                with self.subTest(bad=bad, fn=fn), self.assertRaises(ValueError) as caught:
+                    fn(bad)
+                self.assertEqual(str(caught.exception), f"--stack must be one of go, rust; got {bad!r}")
+
+    def test_baselines_are_empty_schema_v1_rule_sets(self):
+        empty = {"schema_version": 1, "layers": [], "module_layers": {}, "fail_on_unmapped": False,
+                 "forbidden_edges": [], "pure_core_modules": [], "cycles": [], "layer_violations": [],
+                 "forbidden_edge_violations": [], "pure_core_violations": []}
+        self.assertEqual(starter.arch_starter_baseline("go"), {
+            **empty, "source": "go", "include_test_imports": False, "allow_ignored_go_files": False,
+            "pure_core_forbidden_imports": ["database/sql", "net", "net/http", "os/exec", "syscall"]})
+        self.assertEqual(starter.arch_starter_baseline("rust"), {
+            **empty, "source": "rust", "include_dev_deps": False, "include_build_deps": False,
+            "pure_core_forbidden_imports": ["diesel", "hyper", "reqwest", "rusqlite", "sqlx", "tokio"]})
+        for stack in starter.ARCH_STARTER_STACKS:
+            baseline = starter.arch_starter_baseline(stack)
+            self.assertEqual(baseline["pure_core_forbidden_imports"], list(graph.DEFAULT_PURE_CORE_FORBIDDEN[stack]))
+            self.assertEqual(set(baseline) - {"schema_version", "source", *graph.PAIR_SETS, "cycles"},
+                             {k for k in graph.RULE_KEYS if graph.KNOBS.get(k, (stack,))[0] == stack})
+            graph.parse_rules(baseline, stack)
+            baseline["pure_core_forbidden_imports"].append("mutated")
+            self.assertNotIn("mutated", starter.arch_starter_baseline(stack)["pure_core_forbidden_imports"])
+
+    def test_suggested_hook_is_valid_sarif_gated_architecture_input(self):
+        self.assertEqual(starter.arch_starter_suggested_hook("go"), {
+            "name": "architecture-go", "kind": "architecture",
+            "command": "mkdir -p build/factonio && python3 .factonio/architecture_graph_check.py --source go "
+                       "--sarif build/factonio/architecture-go.sarif",
+            "optional": False,
+            "description": "Gate the ratcheted go architecture graph: no new cycle, upward layer edge, forbidden edge "
+                           "or pure-core I/O import.",
+            "report": {"parser": "sarif", "path": "build/factonio/architecture-go.sarif"}})
+        for stack in starter.ARCH_STARTER_STACKS:
+            with self.subTest(stack=stack):
+                hook = starter.arch_starter_suggested_hook(stack)
+                self.assertEqual(hook["command"], f"mkdir -p build/factonio && python3 .factonio/architecture_graph_"
+                                                  f"check.py --source {stack} --sarif build/factonio/architecture-"
+                                                  f"{stack}.sarif")
+                [valid] = validate_hooks([hook])
+                self.assertEqual((valid["name"], valid["kind"], valid["optional"], valid["report"]["parser"]),
+                                 (f"architecture-{stack}", "architecture", False, "sarif"))
+                self.assertIsNotNone(validate_report_config(hook["report"], hook_kind="architecture"))
+
+    def test_render_copies_the_script_verbatim_with_a_sorted_baseline(self):
+        kit = starter.render_arch_starter("rust", "#!/usr/bin/env python3\n")
+        self.assertEqual(list(kit), ["files", "suggested_hook", "run_check", "next_steps"])
+        self.assertEqual(kit["files"], [
+            {"path": ".factonio/architecture_graph_check.py", "role": "script", "content": "#!/usr/bin/env python3\n"},
+            {"path": ".factonio/architecture_graph_baseline.json", "role": "baseline",
+             "content": json.dumps(starter.arch_starter_baseline("rust"), indent=2, sort_keys=True) + "\n"}])
+        self.assertEqual((kit["suggested_hook"], kit["run_check"]), (
+            starter.arch_starter_suggested_hook("rust"), "python3 .factonio/architecture_graph_check.py --source rust"))
+        self.assertEqual(kit["next_steps"], [
+            "Declare layers, module_layers, forbidden_edges and pure_core_modules in "
+            ".factonio/architecture_graph_baseline.json.",
+            "From the repository root record the existing debt: python3 .factonio/architecture_graph_check.py "
+            "--source rust --write-baseline (review the diff).",
+            "Check for new violations: python3 .factonio/architecture_graph_check.py --source rust (exit 0 clean, 1 "
+            "new violation or ratchet failure, 2 tool / config error).",
+            "Ask the owner to declare the suggested_hook in a schema-v4 .factonio/harness.json and approve it; then "
+            "hermes factonio harness check . --run-hooks gates the SARIF log."])
+        for bad in ("", " \n", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError,
+                                                               "^missing arch starter template architecture_graph"):
+                starter.render_arch_starter("go", bad)
+
+
+class TestGraphSources(unittest.TestCase):
+    def test_go_stream_is_concatenated_package_objects(self):
+        self.assertEqual(graph.parse_go_stream(' {"ImportPath": "a"}\n{"ImportPath": "b"}{"ImportPath": "c"}\n'),
+                         [{"ImportPath": "a"}, {"ImportPath": "b"}, {"ImportPath": "c"}])
+        self.assertEqual(graph.parse_go_stream(" \n"), [])
+        for text, pattern in (('{"ImportPath": "a"} {', "invalid JSON"), ("[]", "not a package object"),
+                              ('{"Dir": "x"}', "not a package object"), ('{"ImportPath": 1}', "not a package")):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, pattern):
+                graph.parse_go_stream(text)
+
+    def test_go_package_errors_fail_closed(self):
+        self.assertEqual(graph.go_package_errors([{"ImportPath": "a", "Error": None, "DepsErrors": [],
+                                                   "Incomplete": False}]), [])
+        self.assertEqual(graph.go_package_errors([
+            {"ImportPath": "a", "Error": {"Err": "no Go files"}}, {"ImportPath": "b", "Error": "boom"},
+            {"ImportPath": "c", "DepsErrors": [{"Err": "x"}]}, {"ImportPath": "d", "Incomplete": True}]), [
+            "go list: package 'a': 'no Go files'", "go list: package 'b': 'boom'",
+            "go list: package 'c' has dependency errors: [{'Err': 'x'}]", "go list: package 'd' is incomplete"])
+
+    def test_go_graph_splits_internal_external_tests_and_ignored_files(self):
+        root = "/r"
+        packages = json.loads(json.dumps(GO_PACKAGES).replace("@ROOT@", root))
+        packages.append({"ImportPath": "fmt", "Standard": True, "Imports": ["errors"]})
+        found = graph.go_graph(packages, root)
+        dom, util, cmd = (f"{GO_MOD}/{p}" for p in ("internal/domain", "internal/testutil", "cmd/app"))
+        self.assertEqual(found.internal, {dom: set(), util: {dom}, cmd: {dom}})
+        self.assertEqual(found.external, {dom: {"fmt", "net/http"}, util: set(),
+                                          cmd: {"github.com/spf13/cobra", "os/exec"}})
+        self.assertEqual(found.paths, {dom: "internal/domain/a.go", util: "internal/testutil/a.go",
+                                       cmd: "cmd/app/a.go"})
+        self.assertEqual(found.ignored, {dom: ["x_plan9.go", "z_windows.go"]})
+        tests = graph.go_graph(packages, root, include_test_imports=True)
+        self.assertEqual((tests.internal[dom], tests.external[dom]), ({util}, {"fmt", "net/http", "testing"}))
+        self.assertEqual(graph.cycles(tests.internal), [[dom, util]])
+
+    def test_go_graph_module_from_go_mod_and_unlisted_internal_targets(self):
+        packages = [{"ImportPath": "m/a", "Dir": "/elsewhere/a", "GoFiles": ["a.go"],
+                     "Imports": ["m/b", "m/a", "mx/c"], "XTestImports": ["m/c"]}]
+        alone = graph.go_graph(packages, "/r")
+        self.assertEqual((alone.internal, alone.external), ({"m/a": set()}, {"m/a": {"m/b", "mx/c"}}),
+                         "without a module path only listed packages are internal")
+        found = graph.go_graph(packages, "/r", '// x\nmodule "m"\n\ngo 1.22\n', include_test_imports=True)
+        self.assertEqual(found.internal, {"m/a": {"m/b", "m/c"}, "m/b": set(), "m/c": set()})
+        self.assertEqual(found.external["m/a"], {"mx/c"})
+        self.assertEqual(found.paths, {"m/a": "go.mod", "m/b": "go.mod", "m/c": "go.mod"})
+
+    def test_cargo_graph_members_dependency_kinds_and_manifests(self):
+        meta = json.loads(json.dumps(CARGO_META).replace("@ROOT@", "/r"))
+        found = graph.cargo_graph(meta, "/r")
+        self.assertEqual(found.internal, {"app-core": set(), "app-db": {"app-core"}, "app-web": {"app-core", "app-db"},
+                                          "app-testkit": {"app-core"}})
+        self.assertEqual(found.external, {"app-core": {"serde", "tokio"}, "app-db": {"rusqlite"}, "app-web": {"reqwest"},
+                                          "app-testkit": set()})
+        self.assertEqual(found.paths["app-db"], "app-db/Cargo.toml")
+        self.assertEqual(graph.cargo_graph(meta, "/r", include_dev=True).internal["app-core"], {"app-testkit"})
+        self.assertEqual(graph.cargo_graph(meta, "/r", include_build=True).external["app-db"], {"rusqlite", "cc"})
+        self.assertEqual(graph.cargo_graph(meta, "/other").paths["app-db"], "Cargo.toml")
+        for bad in ([], {"packages": []}, {"packages": {}, "workspace_members": []},
+                    {"packages": [{"id": "x", "dependencies": []}], "workspace_members": ["x"]},
+                    {"packages": [{"id": "x", "name": "x"}], "workspace_members": ["x"]}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cargo metadata printed"):
+                graph.cargo_graph(bad, "/r")
+
+    def test_patterns_use_the_source_separators(self):
+        go, rust = graph.SEPARATORS["go"], graph.SEPARATORS["rust"]
+        self.assertTrue(graph.matches("net/http", "net", go))
+        self.assertFalse(graph.matches("network", "net", go))
+        self.assertTrue(graph.matches("app_core", "app", rust) and graph.matches("app-core", "app", rust))
+        self.assertFalse(graph.matches("apple", "app", rust))
+        self.assertTrue(graph.matches("x/internal/y", "*/internal/*", go))
+        self.assertEqual(graph.layer_of("app-core-x", {"app": "web", "app-core": "core"}, rust), "core")
+        self.assertIsNone(graph.layer_of("other", {"app": "web"}, rust))
+
+
+class TestGraphCli(unittest.TestCase):
+    def test_go_tool_is_invoked_read_only_and_offline(self):
+        repo = _GraphRepo(self, "go", GO_PACKAGES)
+        code, out, err = repo.run("--json")
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(json.loads(out)["violations"], [
+            f"new build-constraint blind spot: package {GO_MOD}/internal/domain ignores x_plan9.go, z_windows.go "
+            "(set allow_ignored_go_files: true to accept)"])
+        self.assertEqual(repo.calls(), [{"argv": ["list", "-json", "./..."], "cwd": str(repo.root),
+                                         "GOFLAGS": "-mod=readonly", "GOPROXY": "off"}])
+        repo.set_baseline({"allow_ignored_go_files": True})
+        self.assertEqual(repo.run(), (0, "architecture_graph_check: no new violations\n", ""))
+
+    def test_cargo_tool_invocation_and_default_pure_core_set(self):
+        repo = _GraphRepo(self, "rust", CARGO_META)
+        self.assertEqual(repo.run()[0], 0)
+        self.assertEqual(repo.calls()[0]["argv"], ["metadata", "--format-version", "1", "--no-deps", "--offline"])
+        repo.set_baseline({"pure_core_modules": ["app-core", "app-db"]})
+        self.assertEqual(repo.run()[1].splitlines(), ["new forbidden import in pure-core module app-core: tokio",
+                                                      "new forbidden import in pure-core module app-db: rusqlite"])
+        repo.set_baseline({"pure_core_modules": ["app-db"], "pure_core_forbidden_imports": ["app-c*"]})
+        self.assertEqual(repo.run()[1], "new forbidden import in pure-core module app-db: app-core\n")
+
+    def test_tool_and_build_errors_exit_2(self):
+        repo = _GraphRepo(self, "go", [_pkg("a", DepsErrors=[{"Err": "missing"}]), _pkg("b", Incomplete=True)])
+        code, out, err = repo.run("--write-baseline")
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err.startswith(f"architecture_graph_check: go list: package '{GO_MOD}/a' has dependency"), err)
+        self.assertIn(f"package '{GO_MOD}/b' is incomplete", err)
+        self.assertFalse(repo.baseline.exists())
+        repo.set_payload(GO_PACKAGES)
+        code, _, err = repo.run(tool_exit=1)
+        self.assertEqual((code, err), (2, "architecture_graph_check: go list -json ./... failed (exit 1): stub stderr\n"))
+        code, _, err = repo.run(path=str(repo.root))
+        self.assertEqual((code, err), (2, "architecture_graph_check: go is not on PATH\n"))
+        repo.out.write_text("{oops", encoding="utf-8")
+        self.assertIn("go list printed invalid JSON", repo.run()[2])
+        rust = _GraphRepo(self, "rust", CARGO_META)
+        rust.out.write_text('{"packages": NaN}', encoding="utf-8")
+        self.assertIn("cargo metadata printed invalid JSON", rust.run()[2])
+        rust.set_payload({"packages": []})
+        self.assertEqual(rust.run()[0], 2)
+
+    def test_layers_forbidden_edges_cycles_and_dev_deps(self):
+        repo = _GraphRepo(self, "rust", CARGO_META)
+        rules = {**RUST_LAYERS, "forbidden_edges": [{"from": "app-web", "to": "app-db", "reason": "use core"},
+                                                    {"from": "app_*", "to": "x"}]}
+        repo.set_baseline(rules)
+        self.assertEqual(repo.run()[1].splitlines(), [
+            "new forbidden edge: app-web -> app-db (rule app-web -> app-db): use core"])
+        repo.set_baseline({**rules, "include_dev_deps": True, "fail_on_unmapped": True,
+                           "module_layers": {k: v for k, v in RUST_LAYERS["module_layers"].items() if k != "app-db"}})
+        self.assertEqual(repo.run()[1].splitlines(), [
+            "new import cycle: app-core -> app-testkit",
+            "new forbidden edge: app-web -> app-db (rule app-web -> app-db): use core",
+            "new unmapped module: app-db matches no module_layers entry",
+            "new layer violation: app-core (layer core) imports app-testkit (higher layer web)"])
+
+    def test_write_baseline_records_debt_preserves_rules_and_ratchets_new_debt(self):
+        repo = _GraphRepo(self, "rust", CARGO_META)
+        rules = {**RUST_LAYERS, "include_dev_deps": True, "pure_core_modules": ["app-core"],
+                 "forbidden_edges": [{"from": "app-web", "to": "app-db"}], "unknown": 1}
+        repo.set_baseline(rules)
+        data = repo.recorded()
+        self.assertEqual({k: data[k] for k in rules if k != "unknown"}, {k: v for k, v in rules.items()
+                                                                       if k != "unknown"})
+        self.assertNotIn("unknown", data)
+        self.assertEqual((data["schema_version"], data["source"], data["cycles"]), (1, "rust", [["app-core",
+                                                                                                "app-testkit"]]))
+        self.assertEqual((data["layer_violations"], data["forbidden_edge_violations"], data["pure_core_violations"]),
+                         ([["app-core", "app-testkit"]], [["app-web", "app-db"]], [["app-core", "tokio"]]))
+        self.assertEqual(repo.run(), (0, "architecture_graph_check: no new violations\n", ""))
+        meta = copy.deepcopy(CARGO_META)
+        meta["packages"][1]["dependencies"].append({"name": "sqlx", "kind": None})
+        repo.set_payload(meta)
+        repo.set_baseline({**data, "pure_core_modules": ["app-core", "app-db"]})
+        self.assertEqual(repo.run()[1].splitlines(), ["new forbidden import in pure-core module app-db: rusqlite",
+                                                      "new forbidden import in pure-core module app-db: sqlx"])
+
+    def test_starter_baseline_round_trips_byte_identically(self):
+        for source, payload in (("go", [_pkg("a", ("fmt",))]), ("rust", CARGO_META)):
+            with self.subTest(source=source):
+                repo = _GraphRepo(self, source, payload)
+                text = starter.render_arch_starter(source, "x")["files"][1]["content"]
+                repo.baseline.write_text(text, encoding="utf-8")
+                self.assertEqual(repo.run("--write-baseline")[0], 0)
+                self.assertEqual(repo.baseline.read_text(encoding="utf-8"), text)
+                self.assertEqual(repo.run()[0], 0)
+
+    BAD = [({"schema_version": 2}, "schema_version must be 1"), ({"schema_version": True}, "schema_version must be 1"),
+           ({"source": "rust"}, "does not match --source go"), ({"layers": "a"}, "layers must be a list"),
+           ({"module_layers": {"a": "x"}}, "module_layers requires layers"),
+           ({"layers": ["x"], "module_layers": {"a*": "x"}}, "without"), ({"fail_on_unmapped": True}, "requires layers"),
+           ({"forbidden_edges": [{"from": "a"}]}, "needs non-empty"), ({"pure_core_modules": "a"}, "pure_core_modules"),
+           ({"pure_core_forbidden_imports": [""]}, "pure_core_forbidden_imports"),
+           ({"include_test_imports": 1}, "include_test_imports must be true or false"),
+           ({"allow_ignored_go_files": "yes"}, "allow_ignored_go_files must be"),
+           ({"cycles": [["a", 1]]}, "cycles must be"), ({"pure_core_violations": [["a", None]]}, "pure_core_violations"),
+           ({"layer_violations": [[None, "a"]]}, "layer_violations")]
+
+    def test_malformed_baselines_exit_2_without_writing(self):
+        repo = _GraphRepo(self, "go", GO_PACKAGES)
+        for bad, pattern in self.BAD + [("[]", "must be a JSON object"), ('{"a": NaN}', "NaN")]:
+            for extra in ((), ("--write-baseline",)):
+                with self.subTest(bad=bad, extra=extra):
+                    text = bad if isinstance(bad, str) else json.dumps(bad)
+                    repo.baseline.write_text(text, encoding="utf-8")
+                    code, out, err = repo.run(*extra)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertRegex(err, f"^architecture_graph_check: .*{pattern}")
+                    self.assertEqual(repo.baseline.read_text(encoding="utf-8"), text)
+
+
+RATCHET_BASE: dict[str, Any] = {
+    "schema_version": 1, "source": "rust", "cycles": [["a", "b", "c"]], **RUST_LAYERS, "fail_on_unmapped": True,
+    "forbidden_edges": [{"from": "a", "to": "b", "reason": "r"}], "pure_core_modules": ["app-core", "app-db"],
+    "include_dev_deps": True, "include_build_deps": True, "include_test_imports": True,
+    "layer_violations": [["x", None]], "forbidden_edge_violations": [["a", "b"]], "pure_core_violations": [["a", "t"]]}
+
+
+class TestGraphRatchet(unittest.TestCase):
+    GROWTH = [({"cycles": [["a", "b", "d"]]}, "cycles grew: a -> b -> d"),
+              ({"layer_violations": [["x", None], ["y", "z"]]}, 'layer_violations grew: ["y", "z"]'),
+              ({"forbidden_edge_violations": [["a", "c"]]}, 'forbidden_edge_violations grew: ["a", "c"]'),
+              ({"pure_core_violations": [["a", "t"], ["a", "u"]]}, 'pure_core_violations grew: ["a", "u"]')]
+    WEAKENING = [({"fail_on_unmapped": False}, "fail_on_unmapped weakened from true to false"),
+                 ({"include_dev_deps": False}, "include_dev_deps weakened from true to false"),
+                 ({"include_build_deps": None}, "include_build_deps weakened from true to false"),
+                 ({"include_test_imports": False}, "include_test_imports weakened from true to false"),
+                 ({"allow_ignored_go_files": True}, "allow_ignored_go_files weakened from false to true"),
+                 ({"layers": ["core", "web"]}, 'layers dropped or reordered: ["core", "db", "web"] -> ["core", "web"]'),
+                 ({"module_layers": {**RUST_LAYERS["module_layers"], "app-db": "web"}},
+                  "module_layers entry app-db removed or re-pointed from db"),
+                 ({"forbidden_edges": []}, 'forbidden_edges rule removed: {"from": "a", "reason": "r", "to": "b"}'),
+                 ({"pure_core_modules": ["app-db"]}, "pure_core_modules dropped app-core"),
+                 ({"pure_core_forbidden_imports": ["tokio"]}, "pure_core_forbidden_imports dropped diesel")]
+
+    def test_unchanged_shrunk_or_strengthened_baseline_passes(self):
+        self.assertEqual(graph.ratchet_failures(RATCHET_BASE, RATCHET_BASE, "rust"), [])
+        stronger = {**RATCHET_BASE, "cycles": [["a", "b"]], "layer_violations": [], "forbidden_edge_violations": [],
+                    "pure_core_violations": [], "layers": ["base", "core", "db", "web"], "allow_ignored_go_files": False,
+                    "pure_core_modules": ["app-core", "app-db", "x"], "forbidden_edges": [
+                        *RATCHET_BASE["forbidden_edges"], {"from": "c", "to": "d"}],
+                    "pure_core_forbidden_imports": [*graph.DEFAULT_PURE_CORE_FORBIDDEN["rust"], "mio"]}
+        self.assertEqual(graph.ratchet_failures(RATCHET_BASE, stronger, "rust"), [])
+        self.assertEqual(graph.ratchet_failures(None, RATCHET_BASE, "rust"), [])
+        self.assertEqual(graph.ratchet_failures(RATCHET_BASE, None, "rust"),
+                         ["baseline ratchet: the live baseline was deleted"])
+        loose = {"include_dev_deps": False, "allow_ignored_go_files": True}
+        self.assertEqual(graph.ratchet_failures(loose, {}, "go"), [], "nothing was strict at the base")
+
+    def test_growth_and_weakening_each_fail(self):
+        for change, message in self.GROWTH + self.WEAKENING:
+            with self.subTest(change=change):
+                failures = graph.ratchet_failures(RATCHET_BASE, {**RATCHET_BASE, **change}, "rust")
+                self.assertEqual(failures[:1], [f"baseline ratchet: {message}"])
+                self.assertEqual(len(failures), 5 if "pure_core_forbidden_imports" in change else 1, failures)
+
+    def test_cli_compares_against_the_merge_base(self):
+        repo = _GraphRepo(self, "rust", CARGO_META)
+        repo.set_baseline({**RUST_LAYERS, "pure_core_modules": ["app-core"]})
+        repo.recorded()
+        _git(repo.root, "init", "-q")
+        _commit_all(repo.root, "baseline")
+        data = json.loads(repo.baseline.read_text(encoding="utf-8"))
+        self.assertEqual(repo.run("--base", "HEAD"), (0, "architecture_graph_check: no new violations\n", ""))
+        repo.set_baseline({**data, "pure_core_modules": [], "pure_core_violations": [["app-web", "x"]]})
+        expected = ['baseline ratchet: pure_core_violations grew: ["app-web", "x"]',
+                    "baseline ratchet: pure_core_modules dropped app-core"]
+        self.assertEqual(repo.run(base_env="HEAD")[1].splitlines(), expected)
+        self.assertEqual(repo.run("--base", "HEAD", "--no-base")[0], 0)
+        code, _, log = _sarif(repo, "--base", "HEAD")
+        rows = [(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], r["message"]["text"])
+                for r in log["runs"][0]["results"]]
+        self.assertEqual((code, rows), (1, [("baseline-ratchet", ".factonio/architecture_graph_baseline.json", m)
+                                            for m in sorted(expected)]))
+        repo.baseline.unlink()
+        self.assertIn("baseline ratchet: the live baseline was deleted", repo.run("--base", "HEAD")[1])
+        for extra, pattern in ((("--base", "nope"), "merge-base nope HEAD failed"), (("--base=-x",), "not start")):
+            with self.subTest(extra=extra):
+                code, out, err = repo.run(*extra)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn(pattern, err)
+
+
+def _sarif(repo: _GraphRepo, *extra: str) -> tuple[int, str, dict[str, Any]]:
+    target = repo.root / "build" / "arch.sarif"
+    target.parent.mkdir(exist_ok=True)
+    code, out, err = repo.run("--sarif", str(target), *extra)
+    return code, out + err, json.loads(target.read_text(encoding="utf-8"))
+
+
+class TestGraphSarif(unittest.TestCase):
+    def test_new_and_baselined_violations_gate_through_the_sarif_parser(self):
+        repo = _GraphRepo(self, "go", GO_PACKAGES)
+        dom, cmd = f"{GO_MOD}/internal/domain", f"{GO_MOD}/cmd/app"
+        repo.set_baseline({"pure_core_modules": [f"{GO_MOD}/internal"], "pure_core_violations": [[dom, "net/http"]],
+                           "forbidden_edges": [{"from": f"{GO_MOD}/cmd", "to": "github.com/spf13"}]})
+        code, out, log = _sarif(repo)
+        self.assertEqual(code, 1, out)
+        run = log["runs"][0]
+        self.assertEqual((log["version"], run["tool"]["driver"]["name"]), ("2.1.0", "factonio-architecture-graph-check"))
+        ids = [rule["id"] for rule in run["tool"]["driver"]["rules"]]
+        self.assertEqual(ids, ["adp-cycle", "baseline-ratchet", "forbidden-edge", "go-ignored-files",
+                               "layer-unmapped-module", "layer-upward-import", "pure-core-import"])
+        rows = [(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "suppressions" in r,
+                 ids[r["ruleIndex"]] == r["ruleId"]) for r in run["results"]]
+        self.assertEqual(rows, [("forbidden-edge", "cmd/app/a.go", False, True),
+                                ("go-ignored-files", "internal/domain/a.go", False, True),
+                                ("pure-core-import", "internal/domain/a.go", True, True)])
+        self.assertEqual(run["results"][0]["message"]["text"],
+                         f"new forbidden edge: {cmd} -> github.com/spf13/cobra (rule {GO_MOD}/cmd -> github.com/spf13)")
+        self.assertEqual(run["results"][2]["suppressions"], [{"justification": "recorded in the architecture graph "
+                                                              "baseline", "kind": "external", "status": "accepted"}])
+        metrics = _parsed(log)
+        self.assertEqual((metrics["error_count"], metrics["suppressed_count"]), (2, 1))
+
+    def test_deterministic_private_write_and_report_gate(self):
+        repo = _GraphRepo(self, "rust", CARGO_META)
+        repo.set_baseline({"pure_core_modules": ["app-core"]})
+        repo.recorded()
+        rel = "build/factonio/architecture-rust.sarif"
+        (repo.root / "build" / "factonio").mkdir(parents=True)
+        first = repo.run("--sarif", str(repo.root / rel))
+        data = (repo.root / rel).read_bytes()
+        self.assertEqual((first, repo.run("--sarif", str(repo.root / rel)), (repo.root / rel).read_bytes()),
+                         ((0, "architecture_graph_check: no new violations\n", ""), first, data))
+        self.assertEqual(stat.S_IMODE((repo.root / rel).stat().st_mode), 0o600)
+        self.assertEqual(sorted(os.listdir(repo.root / "build" / "factonio")), ["architecture-rust.sarif"])
+        config = reports.report_config({"kind": "architecture", "report": {"parser": "sarif", "path": rel}})
+        assert config is not None
+        gated = reports.gate_report(repo.root, config, timed_out=False)
+        self.assertTrue(gated["ok"], gated)
+        self.assertEqual((gated["metrics"]["error_count"], gated["metrics"]["suppressed_count"]), (0, 1))
+        self.assertIn('"uri": "app-core/Cargo.toml"', data.decode())
+
+    def test_unsafe_sarif_paths_exit_2_writing_nothing(self):
+        repo = _GraphRepo(self, "rust", CARGO_META)
+        outside = tempfile.TemporaryDirectory(prefix="arch-outside-")
+        self.addCleanup(outside.cleanup)
+        victim = repo.root / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        (repo.root / "link.sarif").symlink_to(victim)
+        (repo.root / "escape").symlink_to(outside.name)
+        for path, pattern in ((str(Path(outside.name) / "x.sarif"), "outside the root"),
+                              (str(repo.root / "escape" / "x.sarif"), "outside the root"),
+                              (str(repo.root / "missing" / "x.sarif"), "Errno"),
+                              (str(repo.root / "link.sarif"), "not a regular file")):
+            with self.subTest(path=path):
+                code, out, err = repo.run("--sarif", path)
+                self.assertEqual((code, out), (2, ""))
+                self.assertRegex(err, f"^architecture_graph_check: .*{pattern}")
+        self.assertEqual((os.listdir(outside.name), victim.read_text(encoding="utf-8")), ([], "keep"))
+
+
+@unittest.skipUnless(shutil.which("go"), "go is not on PATH")
+class TestRealGoList(unittest.TestCase):
+    def test_a_real_module_end_to_end(self):
+        tmp = tempfile.TemporaryDirectory(prefix="arch-go-", ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(os.path.realpath(tmp.name))
+        files = {"go.mod": "module example.com/real\n\ngo 1.21\n",
+                 "domain/model.go": 'package domain\n\nimport "os/exec"\n\nvar Cmd = exec.Command\n',
+                 "adapters/db.go": 'package adapters\n\nimport "example.com/real/domain"\n\nvar X = domain.Cmd\n',
+                 "domain/model_test.go": 'package domain\n\nimport "testing"\n\nfunc TestX(t *testing.T) {}\n'}
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        baseline = root / "baseline.json"
+        baseline.write_text(json.dumps({"layers": ["domain", "adapters"], "fail_on_unmapped": True, "module_layers": {
+            "example.com/real/domain": "domain", "example.com/real/adapters": "adapters"},
+            "pure_core_modules": ["example.com/real/domain"]}), encoding="utf-8")
+
+        def run(*extra: str) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            env = {k: v for k, v in os.environ.items() if k not in ("FACTONIO_BASE_REF", "GOFLAGS", "GOWORK")}
+            with mock.patch.dict(os.environ, {**env, "GOWORK": "off"}, clear=True), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = graph.main(["--source", "go", "--root", str(root), "--baseline", str(baseline), *extra])
+            return code, out.getvalue(), err.getvalue()
+
+        self.assertEqual(run(), (1, "new forbidden import in pure-core module example.com/real/domain: os/exec\n", ""))
+        self.assertEqual(run("--write-baseline")[0], 0)
+        self.assertEqual(json.loads(baseline.read_text(encoding="utf-8"))["pure_core_violations"],
+                         [["example.com/real/domain", "os/exec"]])
+        self.assertEqual(run("--sarif", str(root / "out.sarif"))[0], 0)
+        log = json.loads((root / "out.sarif").read_text(encoding="utf-8"))
+        self.assertEqual([(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"])
+                          for r in log["runs"][0]["results"]], [("pure-core-import", "domain/model.go")])
+        (root / "domain" / "bad.go").write_text('package domain\n\nimport "example.com/nope"\n', encoding="utf-8")
+        code, out, err = run()
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("go list -json ./... failed", err)
+
+
+class TestScaffoldArchStarter(unittest.TestCase):
+    def setUp(self) -> None:
+        self._home = isolated_hermes_home()
+        self.home = self._home.__enter__()
+        self.addCleanup(self._home.__exit__, None, None, None)
+        self.repo = self.home / "repo"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q")
+
+    def test_writes_both_files_then_refuses_without_touching_them(self):
+        harness = self.repo / ".factonio" / "harness.json"
+        harness.parent.mkdir()
+        harness.write_text("{}\n", encoding="utf-8")
+        res = prove.scaffold_arch_starter(str(self.repo), stack="go")
+        self.assertEqual(list(res), ["ok", "written", "dry_run", "repo", "repo_path", "stack", "files", "run_check",
+                                     "next_steps", "suggested_hook"])
+        kit = starter.render_arch_starter("go", TEMPLATE_GRAPH.read_text(encoding="utf-8"))
+        self.assertEqual((res["ok"], res["written"], res["dry_run"], res["stack"], res["repo_path"]),
+                         (True, True, False, "go", str(self.repo.resolve())))
+        self.assertEqual((res["files"], res["run_check"], res["next_steps"], res["suggested_hook"]),
+                         ([{"path": f["path"], "role": f["role"]} for f in kit["files"]], kit["run_check"],
+                          kit["next_steps"], kit["suggested_hook"]))
+        for f in kit["files"]:
+            self.assertEqual((self.repo / f["path"]).read_text(encoding="utf-8"), f["content"])
+        self.assertEqual(harness.read_text(encoding="utf-8"), "{}\n")
+        before = (self.repo / ".factonio" / "architecture_graph_baseline.json").read_bytes()
+        again = prove.scaffold_arch_starter(str(self.repo), stack="rust")
+        self.assertEqual((again["ok"], again["refused"], again["written"], again["existing"]), (
+            False, True, False, [".factonio/architecture_graph_check.py", ".factonio/architecture_graph_baseline.json"]))
+        self.assertEqual((self.repo / ".factonio" / "architecture_graph_baseline.json").read_bytes(), before)
+
+    def test_dry_run_one_existing_target_and_symlinked_factonio_write_nothing(self):
+        res = prove.scaffold_arch_starter(str(self.repo), stack="rust", dry_run=True)
+        self.assertEqual((res["ok"], res["written"], res["files"]),
+                         (True, False, starter.render_arch_starter("rust", TEMPLATE_GRAPH.read_text("utf-8"))["files"]))
+        self.assertFalse((self.repo / ".factonio").exists())
+        (self.repo / ".factonio").mkdir()
+        (self.repo / ".factonio" / "architecture_graph_baseline.json").symlink_to(self.home / "missing")
+        res = prove.scaffold_arch_starter(str(self.repo), stack="go")
+        self.assertEqual((res["refused"], res["existing"]), (True, [".factonio/architecture_graph_baseline.json"]))
+        self.assertEqual(os.listdir(self.repo / ".factonio"), ["architecture_graph_baseline.json"])
+        shutil.rmtree(self.repo / ".factonio")
+        (self.home / "elsewhere").mkdir()
+        (self.repo / ".factonio").symlink_to(self.home / "elsewhere")
+        res = prove.scaffold_arch_starter(str(self.repo), stack="go")
+        self.assertEqual((res["refused"], res["existing"], res["error"]),
+                         (True, [".factonio"], ".factonio is a symlink or not a directory: .factonio"))
+        self.assertEqual(os.listdir(self.home / "elsewhere"), [])
+        with self.assertRaisesRegex(ValueError, "--stack must be one of go, rust"):
+            prove.scaffold_arch_starter(str(self.repo), stack="python")
+
+    def test_a_failed_write_rolls_back_everything(self):
+        real = prove._write_new
+        calls: list[str] = []
+
+        def flaky(dir_fd: int, name: str, content: str, created: list[str]) -> None:
+            calls.append(name)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            real(dir_fd, name, content, created)
+
+        with mock.patch.object(prove, "_write_new", flaky), self.assertRaisesRegex(OSError, "disk full"):
+            prove.scaffold_arch_starter(str(self.repo), stack="go")
+        self.assertFalse((self.repo / ".factonio").exists())
+
+    def test_the_suggested_hook_runs_and_its_sarif_gates(self):
+        res = prove.scaffold_arch_starter(str(self.repo), stack="rust")
+        stub = _GraphRepo(self, "rust", CARGO_META)
+        stub.set_payload(json.loads(json.dumps(CARGO_META).replace("@ROOT@", str(self.repo.resolve()))))
+        env = {**os.environ, "PATH": f"{stub.bin}{os.pathsep}{os.environ.get('PATH', '')}",
+               "ARCH_STUB_OUT": str(stub.out), "ARCH_STUB_LOG": str(stub.log)}
+        env.pop("FACTONIO_BASE_REF", None)
+        proc = subprocess.run(["sh", "-c", res["suggested_hook"]["command"]], cwd=str(self.repo), env=env,
+                              capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr),
+                         (0, "architecture_graph_check: no new violations\n", ""))
+        config = reports.report_config(res["suggested_hook"])
+        assert config is not None
+        gated = reports.gate_report(self.repo, config, timed_out=False)
+        self.assertTrue(gated["ok"], gated)
+        self.assertEqual(gated["metrics"]["error_count"], 0)
+
+
+TEMPLATE_GRAPH = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates" / "architecture_graph_check.py"
 
 
 if __name__ == "__main__":

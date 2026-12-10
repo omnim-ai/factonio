@@ -119,6 +119,7 @@ from .prove import (
     migrate_harness as migrate_harness,
     prove_probe_sensitivity as prove_probe_sensitivity,
     prove_red_before_green as prove_red_before_green,
+    scaffold_arch_starter as scaffold_arch_starter,
     scaffold_formal_starter as scaffold_formal_starter,
     scaffold_flag_starter as scaffold_flag_starter,
     scaffold_o11y_starter as scaffold_o11y_starter,
@@ -161,6 +162,9 @@ from .formal_starter import (
 )
 from .o11y_starter import (
     O11Y_STARTER_STACKS as O11Y_STARTER_STACKS,
+)
+from .arch_starter import (
+    ARCH_STARTER_STACKS as ARCH_STARTER_STACKS,
 )
 from .dep_snapshot import (
     setup_with_dep_cache as setup_with_dep_cache,
@@ -289,6 +293,7 @@ __all__ = [
     "prove_red_before_green",
     "render_formal_starter",
     "O11Y_STARTER_STACKS",
+    "ARCH_STARTER_STACKS",
     "render_verify_md",
     "report_loosening",
     "resolve_cache_env",
@@ -299,6 +304,7 @@ __all__ = [
     "run_mechanical_verify_local",
     "run_harness_hooks",
     "run_setup_steps",
+    "scaffold_arch_starter",
     "scaffold_formal_starter",
     "scaffold_flag_starter",
     "scaffold_o11y_starter",

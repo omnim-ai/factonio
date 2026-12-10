@@ -1,5 +1,6 @@
 """`harness init --prove`, red-before-green, probe sensitivity, formal model check and trace replay proofs, plus the
-non-clobbering `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` writers."""
+non-clobbering `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` / `harness arch-starter`
+writers."""
 
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ from .formal_starter import (
     render_formal_starter,
     validate_starter_name,
 )
+from .arch_starter import ARCH_STARTER_DIR, arch_starter_template_names, render_arch_starter
 from .flags import (
     FLAG_STARTER_DIR,
     FLAG_STARTER_FILES,
@@ -1320,6 +1322,28 @@ def scaffold_flag_starter(repo_spec: str, *, dry_run: bool = False) -> dict[str,
                            "run_audit": flag_starter_run_command(), "hook": flag_starter_hook(),
                            "next_steps": flag_starter_next_steps(str(root))}
     return _scaffold_starter(res, root, files, FLAG_STARTER_DIR, dry_run)
+
+
+def scaffold_arch_starter(repo_spec: str, *, stack: str, dry_run: bool = False) -> dict[str, Any]:
+    """Write (or with ``dry_run`` only render) the ``stack`` (``go`` / ``rust``) architecture graph check script and
+    its empty baseline under ``.factonio/``, all-or-nothing.
+
+    ``ValueError`` on an unknown stack or repo. Never overwrites: an existing target (a dangling symlink included) or
+    a symlinked / non-directory ``.factonio`` is ``ok: False, refused: True`` with the blocking repo-relative paths in
+    ``existing`` and nothing written. An ``OSError`` while writing removes what was created and propagates. Never
+    edits ``harness.json``; ``suggested_hook`` is for the owner to declare.
+    """
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    [name] = arch_starter_template_names(stack)
+    kit = render_arch_starter(stack, (HARNESS_TEMPLATES / name).read_text(encoding="utf-8"))
+    files = kit["files"]
+    res: dict[str, Any] = {"ok": True, "written": False, "dry_run": bool(dry_run), "repo": target["repo"],
+                           "repo_path": str(root), "stack": stack,
+                           "files": [{"path": f["path"], "role": f["role"]} for f in files],
+                           "run_check": kit["run_check"], "next_steps": kit["next_steps"],
+                           "suggested_hook": kit["suggested_hook"]}
+    return _scaffold_starter(res, root, files, ARCH_STARTER_DIR, dry_run)
 
 
 def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]], *,
