@@ -631,6 +631,32 @@ class TestUnitEnrichments(unittest.TestCase):
                           ("pass", "running", "pending", "weird")], ["Passed", "Running", "Running", None])
         self.assertEqual(ws._gate_cells({"branch": {"conflicts": True}}, "pass")[2]["value"], "Conflicts")
 
+    def test_forge_reported_ci_links_reach_served_checks_through_the_stored_gate_snapshot(self):
+        from factonio.repos.pr_gate import _classify_contexts
+        from factonio.trail.gate_snapshots import build_gate_snapshot, public_gate_snapshot
+
+        run = {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        contexts = [{**run, "name": "unit", "detailsUrl": "https://github.com/acme/api/actions/runs/1/job/2"},
+                    {"__typename": "StatusContext", "context": "legacy", "state": "FAILURE",
+                     "targetUrl": "https://ci.example.com/build/3"},
+                    {**run, "name": "plain", "detailsUrl": "http://ci.example.com/4"},
+                    {**run, "name": "blank", "detailsUrl": ""}, {**run, "name": "script", "detailsUrl": "javascript:x"},
+                    {**run, "name": "missing"},
+                    {"__typename": "StatusContext", "context": "old", "state": "SUCCESS", "targetUrl": None}]
+        details: list[dict[str, Any]] = []
+        _classify_contexts(contexts, details)
+        gate = {"ok": True, "repo": "acme/api", "state": "OPEN", "head_sha": SHA, "base_branch": "main", "check_details": details,
+                "mergeable": "MERGEABLE", "review_decision": "APPROVED", "unresolved_threads": []}
+        snapshot = public_gate_snapshot(build_gate_snapshot(
+            gate, repo_slug="acme-api", forge="github", change_id=7, url="https://github.com/acme/api/pull/7",
+            entry_has_required_checks=True, source="change_gate", checked_at="2027-01-01T00:00:00+00:00"))
+        detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [snapshot]}))
+        ci = [(c["name"], c["url"]) for c in detail["units"][0]["checks"] if c["group"] == "ci"]
+        self.assertEqual(ci, [("unit", "https://github.com/acme/api/actions/runs/1/job/2"),
+                              ("legacy", "https://ci.example.com/build/3"), ("plain", None), ("blank", None),
+                              ("script", None), ("missing", None), ("old", None)])
+        _schemas().WorkstreamDetailResponse.model_validate(detail)
+
     def test_retry_land_label_and_unit_summary_fields(self):
         cards = _verified_pr_unit()
         cards[1].update(verdict="reject")

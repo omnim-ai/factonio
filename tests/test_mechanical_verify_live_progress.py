@@ -923,8 +923,9 @@ HEAD = "B" * 40
 def _gh_gate(**over: Any) -> dict[str, Any]:
     """An `inspect_pr_gate`-shaped healthy GitHub result."""
     details = [
-        {"name": "lint", "status": "pass", "optional": False, "duration_s": 12.5},
-        {"name": "build / test", "status": "fail", "optional": False, "duration_s": None},
+        {"name": "lint", "status": "pass", "optional": False, "duration_s": 12.5,
+         "url": "https://github.com/acme/sample/actions/runs/9"},
+        {"name": "build / test", "status": "fail", "optional": False, "duration_s": None, "url": "http://ci/9"},
         {"name": "e2e", "status": "running", "optional": False, "duration_s": None},
         {"name": "deploy", "status": "queued", "optional": False, "duration_s": None},
         {"name": "docs", "status": "skipped", "optional": False, "duration_s": 0},
@@ -960,7 +961,9 @@ class TestGateSnapshotCore(unittest.TestCase):
         self.assertEqual((ci["checks_passed"], ci["checks_failed"], ci["checks_pending"], ci["checks_skipped"]),
                          (4, 1, 2, 1))
         self.assertEqual((ci["checks_truncated"], ci["head_rollup_state"]), (False, "PENDING"))
-        self.assertEqual(ci["checks"][0], {"name": "lint", "status": "pass", "optional": False, "duration_s": 12.5})
+        self.assertEqual(ci["checks"][0], {"name": "lint", "status": "pass", "optional": False, "duration_s": 12.5,
+                                           "url": "https://github.com/acme/sample/actions/runs/9"})
+        self.assertEqual([c["url"] for c in ci["checks"][1:]], [None] * 7)  # http and missing links are dropped
         self.assertIs(ci["checks"][-1]["optional"], True)
         self.assertEqual((snap["forge_label"], snap["change_ref"], snap["state"], snap["head_sha"]),
                          ("GitHub", "#7", "open", HEAD.lower()))
@@ -974,6 +977,15 @@ class TestGateSnapshotCore(unittest.TestCase):
         text = json.dumps(snap)
         for leaked in ("holdout", "/home/me", ".hermes", "\x1b", "failure)", "checks_green"):
             self.assertNotIn(leaked, text)
+
+    def test_check_urls_keep_only_clean_https_links(self):
+        from factonio.trail.gate_snapshots import public_check_url as url
+
+        self.assertEqual(url("https://ci.example.com/r/1?a=b"), "https://ci.example.com/r/1?a=b")
+        for bad in (None, 7, "", " ", "https://", "http://ci/1", "javascript:alert(1)", "HTTPS://ci/1",
+                    " https://ci/1", "https://ci/1 x", "https://ci/\x1b1", "https://ci/\u20281", "https://ci/a\x00",
+                    "https://ci/holdout/s1.py", "https://ci/" + "a" * 500):
+            self.assertIsNone(url(bad), bad)
 
     def test_checks_cap_at_200_with_explicit_truncation(self):
         from factonio.trail.gate_snapshots import MAX_GATE_CHECKS
