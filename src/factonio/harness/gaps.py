@@ -1,8 +1,9 @@
 """Pure core of the advisory `gap_report` block of `harness audit` (schema v1).
 
 `gap_report` takes already gathered hooks, Stack Pack ids and toolkits, detected capabilities, honored gap waivers,
-unhonored waiver labels, the audit's `stateful_core` block, storage advisory codes and detected signal categories, and
-returns one deterministic dict (no I/O). The read-only shell is `audit.audit_gap_report`. The block never feeds an audit's drift verdict.
+unhonored waiver labels, the audit's `stateful_core` block, storage advisory codes and detected signal categories,
+and returns one deterministic dict (no I/O). The read-only shell is `audit.audit_gap_report`. The block never feeds
+an audit's drift verdict.
 """
 
 from __future__ import annotations
