@@ -1,10 +1,10 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { navigatePage, readRoute } from '../../api/routes'
+import { navigatePage, useRoute } from '../../api/routes'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse } from '../../types/api.generated'
-import { useRouted, useTaxonomy } from '../workstreams/data'
+import { useTaxonomy } from '../workstreams/data'
 import { useGlobalInbox } from './data'
 import { InboxItem } from './InboxItem'
 
@@ -52,12 +52,8 @@ function InboxSections({ data, ...rest }: Omit<ListProps, 'items'> & { data: Inb
 function InboxBody({ ctx }: { ctx: PluginContext }) {
   const { inbox, paused } = useGlobalInbox(ctx)
   const taxonomy = useTaxonomy(ctx)
-  const [openId, setOpenId] = useRouted(readRoute().item)
-  const toggle = (id: string) => {
-    const next = openId === id ? null : id
-    setOpenId(next)
-    navigatePage({ tab: 'inbox', item: next })
-  }
+  const openId = useRoute().item
+  const toggle = (id: string) => navigatePage({ tab: 'inbox', item: openId === id ? null : id })
   return <ScreenState query={inbox} paused={paused} isEmpty={d => d.items.length === 0} empty={<NothingNeedsYou running={inbox.data?.summary.running_count ?? 0} />}>
     {data => <InboxSections data={data} ctx={ctx} openId={openId} toggle={toggle} taxonomy={taxonomy} />}
   </ScreenState>

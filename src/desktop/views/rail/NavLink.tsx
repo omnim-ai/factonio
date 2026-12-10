@@ -1,7 +1,8 @@
 import type { MouseEvent, ReactNode } from 'react'
 import { host } from '../../api/runtime'
 
-const ARROW = <svg className="fc2-nav-arrow" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.5 8h9m-3.5-3.5L12.5 8 9 11.5" /></svg>
+/** `↗`: the one in-app navigation glyph (the link changes the main canvas). */
+const ARROW = <span className="fc2-nav-arrow" aria-hidden="true">{'\u2197'}</span>
 
 /** An in-app link: a real `href` for the URL scheme, followed through `host.navigate` (then `onNavigate`). */
 export function NavLink({ href, className = 'fc2-nav-link', arrow = true, onNavigate, children }: { href: string; className?: string; arrow?: boolean; onNavigate?: () => void; children: ReactNode }) {

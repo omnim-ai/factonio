@@ -1,9 +1,9 @@
 // The `/factonio` URL scheme (spec "URL scheme"): `?tab=inbox|workstreams|insights|ledger|repos` plus each tab's
-// documented parameters. Read through `routeQueryParam`, written through `host.navigate`.
+// documented parameters. Read through `useRoute` (the reactive `ROUTE` atom), written through `navigatePage`.
 import type { InboxItemV2 } from '../types/api.generated'
 import { ROUTE_PATH } from '../pure/constants'
-import { routeQueryParam } from './host'
-import { host } from './runtime'
+import { ROUTE, routeQueryParam } from './host'
+import { host, useValue } from './runtime'
 
 export const PAGE_TABS = ['inbox', 'workstreams', 'insights', 'ledger', 'repos'] as const
 export type PageTab = (typeof PAGE_TABS)[number]
@@ -69,6 +69,12 @@ export function readRoute() {
 }
 export type Route = ReturnType<typeof readRoute>
 
+/** The documented route state, re-read whenever the route changes (hash change, Back, Forward). */
+export function useRoute(): Route {
+  useValue(ROUTE)
+  return readRoute()
+}
+
 /** `/factonio?…` with only documented, non-blank parameters in canonical order. */
 export function pageHref(params: RouteParams): string {
   const qs = new URLSearchParams()
@@ -92,3 +98,7 @@ export function inboxItemHref(item: Pick<InboxItemV2, 'id' | 'kind' | 'workstrea
   if (item.kind === 'audit_finding') return pageHref({ tab: 'ledger', preset: 'flagged' })
   return pageHref({ tab: 'inbox', item: item.id })
 }
+
+/** The link rule: an item that needs you opens its Inbox row; anything else opens where you watch it. */
+export const itemHref = (item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo' | 'needs_you'>): string =>
+  (item.needs_you ? pageHref({ tab: 'inbox', item: item.id }) : inboxItemHref(item))

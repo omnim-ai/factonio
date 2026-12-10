@@ -8,6 +8,41 @@ const NO_FOCUSED_SESSION: ReadableAtom<string | null> = { get: () => null, subsc
 // The focused stored session atom; an older or minimal host without `host.state` reads as unfocused.
 export const focusedSessionAtom = (): ReadableAtom<string | null> => host.state?.focusedStoredSessionId ?? NO_FOCUSED_SESSION
 
+const currentRoute = (): string => {
+  try {
+    const loc = globalThis.location
+    return `${String(loc?.search ?? '')}${String(loc?.hash ?? '')}`
+  } catch { return '' }
+}
+
+type RouteListener = (value: string) => void
+
+/**
+ * The page route as a host-compatible atom (`useValue(ROUTE)` re-renders on a route change). The host's
+ * `useValue` is nanostores' `useStore`, which reads `value` and calls `listen`, so both are served.
+ * shortcut: only `hashchange` / `popstate` are seen; a host `history.pushState` to another `/factonio` query
+ * stays invisible until the SDK serves a route atom of its own.
+ */
+export const ROUTE: ReadableAtom<string> & { readonly value: string; listen(listener: RouteListener): () => void } = {
+  get: currentRoute,
+  get value() { return currentRoute() },
+  listen(listener) {
+    const target = globalThis as { addEventListener?: unknown; removeEventListener?: unknown }
+    if (typeof target.addEventListener !== 'function' || typeof target.removeEventListener !== 'function') return () => undefined
+    const on = () => listener(currentRoute())
+    globalThis.addEventListener('hashchange', on)
+    globalThis.addEventListener('popstate', on)
+    return () => {
+      globalThis.removeEventListener('hashchange', on)
+      globalThis.removeEventListener('popstate', on)
+    }
+  },
+  subscribe(listener) {
+    listener(currentRoute())
+    return ROUTE.listen(listener)
+  },
+}
+
 // `?workstream=` from the hash route (`#/factonio?workstream=…`) or the plain search string; a deep link
 // naming only the historical `legacy` key (`?tenant=`) still resolves.
 export function routeQueryParam(name: string, legacy: string = name) {

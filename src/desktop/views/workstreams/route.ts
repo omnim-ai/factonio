@@ -1,7 +1,6 @@
 // The Workstreams tab's route state (spec URL scheme): list filters `status`, `repo`, and the Inspector's
-// `ws`, `unit`, `stage`. Read through `readRoute`, written through `navigatePage`.
-import { navigatePage, readRoute } from '../../api/routes'
-import { useRouted } from './data'
+// `ws`, `unit`, `stage`. Read through `useRoute`, written through `navigatePage`.
+import { navigatePage, useRoute } from '../../api/routes'
 
 export interface WsRoute {
   readonly status: string | null
@@ -13,22 +12,10 @@ export interface WsRoute {
 
 export type Go = (next: Partial<WsRoute>) => void
 
-const FIELDS = ['status', 'repo', 'ws', 'unit', 'stage'] as const
-
-const decode = (key: string): WsRoute => {
-  const [status = null, repo = null, ws = null, unit = null, stage = null] = JSON.parse(key) as (string | null)[]
-  return { status, repo, ws, unit, stage }
-}
-
-/** Route-owned state: a click shows at once (local mirror) and writes the route; a later route change wins. */
+/** The route is the only state: a click writes it and the tab re-renders from it. */
 export function useWorkstreamsRoute(): [WsRoute, Go] {
-  const r = readRoute()
-  const [key, setKey] = useRouted(JSON.stringify(FIELDS.map(f => r[f])))
-  const route = decode(key)
-  const go: Go = next => {
-    const merged = { ...route, ...next }
-    setKey(JSON.stringify(FIELDS.map(f => merged[f])))
-    navigatePage({ tab: 'workstreams', ...merged })
-  }
+  const { status, repo, ws, unit, stage } = useRoute()
+  const route: WsRoute = { status, repo, ws, unit, stage }
+  const go: Go = next => navigatePage({ tab: 'workstreams', ...route, ...next })
   return [route, go]
 }

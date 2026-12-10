@@ -67,6 +67,25 @@ describe('ActionV2 executor', () => {
     expect(client.invalidated).toEqual(['factonio/v2'])
   })
 
+  test('a 404 or 409 refusal keeps its message, posts a notice and refetches every /v2 query; other failures do not refetch', async () => {
+    const refusal = async (status: number, detail: unknown) => {
+      env.notifications.length = 0
+      const { ctx } = fakeCtx(() => Promise.reject({ status, body: { detail } }))
+      const client = makeClient()
+      const out = await new ActionExecutor(ctx).run(action(), {}, client)
+      return [out, env.notifications.slice(), client.invalidated]
+    }
+    const v1 = { ok: false, error: 'The round moved on.', expected: { round: 2 } }
+    expect(await refusal(409, v1)).toEqual([
+      { ok: false, error: { status: 409, code: 'conflict', message: 'The round moved on.' } }, [{ kind: 'error', message: 'The round moved on.' }], ['factonio/v2'],
+    ])
+    expect(await refusal(404, 'Unknown repository.')).toEqual([
+      { ok: false, error: { status: 404, code: 'not_found', message: 'Unknown repository.' } }, [{ kind: 'error', message: 'Unknown repository.' }], ['factonio/v2'],
+    ])
+    expect(await refusal(422, { code: 'invalid_request', message: 'Bad SHA.' })).toEqual([{ ok: false, error: { status: 422, code: 'invalid_request', message: 'Bad SHA.' } }, [], []])
+    expect(await refusal(503, 'Down.')).toEqual([{ ok: false, error: { status: 503, code: 'store_unavailable', message: 'Down.' } }, [], []])
+  })
+
   test('idempotency key: sent only when accepted, reused on retry of an unchanged body, rotated on edit, fresh after success', async () => {
     let failNext = true
     const { ctx, calls } = fakeCtx(() => { if (failNext) throw new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable."}}'); return { ok: true } })

@@ -6,6 +6,7 @@ import { useV2Query } from '../../api/live'
 import { useQuery } from '../../api/runtime'
 import { getInbox, getWorkstream, getWorkstreams, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse, UnitDetailV2, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
+import { unitStageLabels } from '../workstreams/UnitRow'
 
 /** The rail's `Active` filter: the served statuses that still move or wait on you. */
 export const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'in_progress'])
@@ -17,7 +18,8 @@ export function useTaxonomy(ctx: PluginContext): TaxonomyResponse | null {
 /** The served inbox-kind label (raw code until the taxonomy loads or for an unknown kind). */
 export const kindLabel = (taxonomy: TaxonomyResponse | null, kind: string) => taxonomyLabel(taxonomy, 'inbox_kinds', kind)
 
-export const stageLabels = (taxonomy: TaxonomyResponse | null): string[] => (taxonomy?.stages ?? []).map(s => s.label)
+/** The four unit-spine labels (Build … Merge Gate), never the Define / Design framing stage. */
+export const stageLabels = (taxonomy: TaxonomyResponse | null): string[] => unitStageLabels(taxonomy ?? undefined)
 
 export const useSessionWorkstreams = (ctx: PluginContext, session: string) => useV2Query<WorkstreamListResponse>(ctx, {
   queryKey: v2Key('workstreams', 'session', session),

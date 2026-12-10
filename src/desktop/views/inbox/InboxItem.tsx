@@ -2,7 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import { prefillReply } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
 import { inboxItemHref, pageHref } from '../../api/routes'
-import { host, useState } from '../../api/runtime'
+import { host, useEffect, useRef, useState } from '../../api/runtime'
 import { actionId } from '../../api/actions'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
@@ -80,9 +80,23 @@ function ItemDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
 
 const domSafe = (id: string) => id.replace(/[^A-Za-z0-9_-]+/g, '-')
 
+/** An opened (routed) item scrolls into view and takes focus on its head, once per opening. */
+function useOpenFocus(open: boolean) {
+  const ref = useRef<HTMLButtonElement | null>(null)
+  useEffect(() => {
+    if (!open) return
+    try {
+      ref.current?.scrollIntoView?.({ block: 'nearest' })
+      ref.current?.focus?.()
+    } catch { /* scrolling is best-effort */ }
+  }, [open])
+  return ref
+}
+
 function ItemHead({ item, open, bodyId, onToggle }: { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void }) {
   const needs = item.needs_you
-  return <button type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
+  const ref = useOpenFocus(open)
+  return <button ref={ref} type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
     <span key="g" className="fc2-tone" data-tone={needs ? 'warn' : 'muted'}>
       <Glyph kind={needs ? 'dia' : 'ring'} label={needs ? 'Needs you' : 'Being handled'} />
     </span>

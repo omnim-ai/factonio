@@ -296,8 +296,10 @@ window.__fcMock = state;
 const cache = new Map();
 
 export const host = {
+  // Like the host: the route moves in the hash, so ROUTE readers re-render on `hashchange`.
   navigate(path) {
     state.lastNav = path;
+    location.hash = '#' + String(path).replace(/^#/, '');
   },
   notify(n) {
     state.toasts = [...(state.toasts || []), n];
@@ -319,8 +321,15 @@ export const host = {
   }
 };
 
+// Like the host's nanostores `useStore`: read the atom and re-render when it emits (atoms with `listen`).
+const listenedAtoms = new WeakSet();
 export function useValue(v) {
-  return v && typeof v === 'object' && typeof v.get === 'function' ? v.get() : v;
+  if (!v || typeof v !== 'object' || typeof v.get !== 'function') return v;
+  if (typeof v.listen === 'function' && !listenedAtoms.has(v)) {
+    listenedAtoms.add(v);
+    v.listen(() => __rerender());
+  }
+  return v.get();
 }
 
 export function useQuery({ queryKey, queryFn, enabled = true }) {

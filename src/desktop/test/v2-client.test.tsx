@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { PluginContext, PluginRestOptions, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, QueryResult } from './harness'
-import { Hooks, byAttr, env, expand, find, findAll, fire, get, makeClient, mountArea, normText, tick } from './harness'
+import { Hooks, atLocation, byAttr, env, expand, find, findAll, fire, get, makeClient, mountArea, normText, setLocation, tick } from './harness'
 import type { FeedDeps, FeedHealth } from '../api/live'
 
 // Host-runtime modules load only after ./harness has mocked react, the jsx-runtime and @hermes/plugin-sdk.
@@ -17,7 +17,8 @@ const { Disclosure } = await import('../components/Disclosure')
 const { KeyValue } = await import('../components/KeyValue')
 const { CopyCommand } = await import('../components/CopyCommand')
 const { Beacon } = await import('../views/ambient/Beacon')
-const { inboxItemHref, navigatePage, pageHref, readRoute, resolveTab } = await import('../api/routes')
+const { inboxItemHref, itemHref, navigatePage, pageHref, readRoute, resolveTab } = await import('../api/routes')
+const { ROUTE } = await import('../api/host')
 const { PAUSED_NOTE, ScreenState } = await import('../components/ScreenState')
 const { BACKOFF_CAP_MS, EVENTS_TIMEOUT_MS, FALLBACK_REFETCH_MS, IDLE_MIN_CYCLE_MS, LiveFeed, backoffMs, invalidationKeys, isEventsResponse } = await import('../api/live')
 const {
@@ -69,6 +70,15 @@ describe('parseV2Error', () => {
     expect(parseV2Error({ status: 409, body: '{"detail":{"code":"conflict","message":"Key reused."}}'})).toEqual({ status: 409, code: 'conflict', message: 'Key reused.' })
     expect(parseV2Error({ status: 404, body: { detail: 'Not Found' } })).toEqual({ status: 404, code: 'not_found', message: 'Not Found' })
     expect(parseV2Error({ status: 500 })).toEqual({ status: 500, code: 'server_error', message: 'Factonio answered HTTP 500.' })
+  })
+
+  test('a v1 dict detail surfaces its `error` text: the first non-blank of detail.message, then detail.error', () => {
+    const countersign = { ok: false, error: 'The unit moved: expected head a1b2c3d.', expected: { head_sha: 'a1b2c3d' } }
+    expect(parseV2Error({ status: 409, body: { detail: countersign } })).toEqual({ status: 409, code: 'conflict', message: 'The unit moved: expected head a1b2c3d.' })
+    expect(parseV2Error(hostError(409, JSON.stringify({ detail: countersign })))).toEqual({ status: 409, code: 'conflict', message: 'The unit moved: expected head a1b2c3d.' })
+    const both = (message: unknown, error: unknown) => parseV2Error({ status: 409, body: { detail: { code: 'conflict', message, error } } }).message
+    expect([both('Served message.', 'Old error.'), both('  ', 'Old error.'), both(null, 'Old error.'), both(42, ' '), both(undefined, ['x'])])
+      .toEqual(['Served message.', 'Old error.', 'Old error.', 'Factonio answered HTTP 409.', 'Factonio answered HTTP 409.'])
   })
 
   test('anything without an HTTP status is a network failure', () => {
@@ -418,15 +428,6 @@ describe('feed-aware queries', () => {
 
 // --- URL scheme -----------------------------------------------------------------------------------
 
-function atLocation<T>(hash: string, fn: () => T): T {
-  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
-  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
-  try { return fn() } finally {
-    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
-    else Object.defineProperty(globalThis, 'location', prev)
-  }
-}
-
 describe('/factonio URL scheme', () => {
   const ALL = ['inbox', 'workstreams', 'insights', 'ledger', 'repos'] as const
   const SHIPPED = ['insights', 'ledger', 'repos'] as const
@@ -462,6 +463,29 @@ describe('/factonio URL scheme', () => {
       '/factonio?tab=workstreams&ws=acme-i42&unit=pr%3A42', '/factonio?tab=workstreams&ws=acme-i42', '/factonio?tab=repos&repo=acme&harness=1',
       '/factonio?tab=inbox&item=i1', '/factonio?tab=ledger&preset=flagged', '/factonio?tab=inbox&item=i1',
     ])
+  })
+
+  test('the link rule: a needs-you item opens its Inbox row; anything else opens where it is watched', () => {
+    const item = (o: Rec) => ({ id: 'i1', kind: 'land_change', workstream: 'acme-i42', unit_key: 'pr:42', repo: 'acme', needs_you: true, ...o }) as never
+    expect([
+      itemHref(item({})), itemHref(item({ kind: 'approve_harness', workstream: null, unit_key: null })),
+      itemHref(item({ needs_you: false })), itemHref(item({ needs_you: false, kind: 'approve_harness', workstream: null, unit_key: null })),
+    ]).toEqual(['/factonio?tab=inbox&item=i1', '/factonio?tab=inbox&item=i1', '/factonio?tab=workstreams&ws=acme-i42&unit=pr%3A42', '/factonio?tab=repos&repo=acme&harness=1'])
+  })
+
+  test('ROUTE: the live search + hash, heard on hashchange and popstate until unsubscribed; subscribe emits at once', () => {
+    setLocation('#/factonio?tab=inbox')
+    const heard: string[] = []
+    const off = ROUTE.listen(v => heard.push(v))
+    const offSub = ROUTE.subscribe(v => heard.push(`sub:${v}`))
+    expect([ROUTE.get(), ROUTE.value, heard]).toEqual(['#/factonio?tab=inbox', '#/factonio?tab=inbox', ['sub:#/factonio?tab=inbox']])
+    setLocation('#/factonio?tab=ledger', '?x=1')
+    Object.defineProperty(globalThis, 'location', { value: { hash: '#/factonio?tab=repos', search: '' }, configurable: true, writable: true })
+    globalThis.dispatchEvent(new Event('popstate'))
+    off()
+    offSub()
+    setLocation('#/factonio?tab=insights')
+    expect(heard).toEqual(['sub:#/factonio?tab=inbox', '?x=1#/factonio?tab=ledger', 'sub:?x=1#/factonio?tab=ledger', '#/factonio?tab=repos', 'sub:#/factonio?tab=repos'])
   })
 
   test('readRoute reads documented params (legacy tenant included); invalid enumerated values read as absent', () => {

@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
-import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, mountArea, mountPage, must, normText, patchHost, registerPlugin, tick } from './harness'
+import { Hooks, atLocation, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, mountArea, mountPage, must, normText, patchHost, registerPlugin, setLocation, tick } from './harness'
 import { STYLES } from '../styles/styles'
 
 type Rec = Record<string, unknown>
@@ -39,19 +39,8 @@ const hasRepos = (tree: unknown) => find(tree, hasCls('fc2-repos-tab')) !== null
 
 // --- mounts ------------------------------------------------------------------------------------
 
-function withLocation<T>(hash: string, fn: () => T): T {
-  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
-  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
-  try {
-    return fn()
-  } finally {
-    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
-    else Object.defineProperty(globalThis, 'location', prev)
-  }
-}
-
-/** Render a page mount twice under `hash` so routed effects settle. */
-const renderAt = (m: Mounted, hash: string): unknown => withLocation(hash, () => { m.render(); return m.render() })
+/** Move to `hash`, then render a page mount twice so effects settle. */
+const renderAt = (m: Mounted, hash: string): unknown => atLocation(hash, () => { m.render(); return m.render() })
 
 beforeEach(() => {
   env.navigations.length = 0
@@ -132,6 +121,23 @@ describe('/factonio page shell', () => {
       ['#/factonio?tab=bogus', 'inbox'], ['#/factonio?workstream=%20%20', 'inbox'],
     ]
     for (const [hash, want] of cases) expect([hash, activeTab(renderAt(mountArea('page'), hash))]).toEqual([hash, want])
+  })
+
+  test('route reactivity: a hash change, Back or Forward re-renders the page from the new route; unmount stops listening', () => {
+    pageEnv()
+    const m = mountPage('insights')
+    expect(activeTab(m.render())).toBe('insights')
+    setLocation('#/factonio?tab=ledger')
+    expect(activeTab(m.renderDirty())).toBe('ledger')
+    Object.defineProperty(globalThis, 'location', { value: { hash: '#/factonio?tab=repos', search: '' }, configurable: true, writable: true })
+    globalThis.dispatchEvent(new Event('popstate'))
+    expect(activeTab(m.renderDirty())).toBe('repos')
+    // An unrelated re-render never re-applies an older route.
+    expect(activeTab(m.render())).toBe('repos')
+    const before = m.renderCounts.get('FactonioPage')
+    m.unmount()
+    setLocation('#/factonio?tab=inbox')
+    expect(m.renderCounts.get('FactonioPage')).toBe(before)
   })
 
   test('keyboard: arrows wrap over visible tabs, Home/End jump, selection follows focus and writes the route', () => {

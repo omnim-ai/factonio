@@ -1,6 +1,5 @@
 import { useStatusQuery } from '../../api/live'
-import { navigatePage, readRoute } from '../../api/routes'
-import { useEffect, useState } from '../../api/runtime'
+import { navigatePage, useRoute } from '../../api/routes'
 import { CapabilityGate } from '../../components/Capability'
 import { Seg } from '../../components/Seg'
 import { PolicySection } from '../repos/PolicySection'
@@ -13,28 +12,15 @@ const SECTIONS = [{ value: 'list', label: 'Repositories' }, { value: 'policy', l
 
 /**
  * Repositories & policy: `?section=list|policy`; the list's harness drawer is `?repo=<slug>&harness=1`.
- * Route state seeds local state and re-applies on any route change; every change writes the route.
+ * The route is the only state: every change writes it and the tab re-renders from it.
  */
 export function ReposTab({ ctx }: TabProps) {
-  const route = readRoute()
-  const routeSection: Section = route.section ?? 'list'
-  const routeDrawer = route.harness ? route.repo : null
-  const [section, setSection] = useState<Section>(routeSection)
-  const [drawer, setDrawer] = useState<string | null>(routeDrawer)
-  useEffect(() => {
-    setSection(routeSection)
-    setDrawer(routeDrawer)
-  }, [routeSection, routeDrawer])
+  const route = useRoute()
+  const section: Section = route.section ?? 'list'
+  const drawer = route.harness ? route.repo : null
   const { status } = useStatusQuery(ctx)
-  const go = (next: Section) => {
-    setSection(next)
-    setDrawer(null)
-    navigatePage({ tab: 'repos', section: next === 'policy' ? 'policy' : null })
-  }
-  const openDrawer = (slug: string | null) => {
-    setDrawer(slug)
-    navigatePage(slug === null ? { tab: 'repos' } : { tab: 'repos', repo: slug, harness: '1' })
-  }
+  const go = (next: Section) => navigatePage({ tab: 'repos', section: next === 'policy' ? 'policy' : null })
+  const openDrawer = (slug: string | null) => navigatePage(slug === null ? { tab: 'repos' } : { tab: 'repos', repo: slug, harness: '1' })
   return <div className="fc2-repos-tab" data-section={section}>
     <div key="nav" className="fc2-repos-nav">
       <Seg key="seg" label="Section" options={SECTIONS} value={section} onChange={v => go(v === 'policy' ? 'policy' : 'list')} />

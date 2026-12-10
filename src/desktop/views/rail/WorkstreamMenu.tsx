@@ -1,5 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
+import { isStaleState, refreshStale } from '../../api/actions'
 import { usePendingLocks } from '../../api/locks'
 import { pageHref } from '../../api/routes'
 import { host, useQueryClient, useRef, useState } from '../../api/runtime'
@@ -27,7 +28,9 @@ function useArchive(ctx: PluginContext, workstream: string) {
       client.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
       return true
     } catch (err) {
-      setError(parseV2Error(err).message)
+      const error = parseV2Error(err)
+      setError(error.message)
+      if (isStaleState(error)) refreshStale(client, error.message)
       return false
     } finally {
       locks.release(workstream)

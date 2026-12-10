@@ -1,10 +1,10 @@
 // The routed Unit Inspector (`?tab=workstreams&ws=<ws>[&unit=<key>][&stage=<stage>]`, `GET /v2/workstreams/{ws}`):
-// breadcrumb, header, stage stepper and panel, merged recap, rounds history, unit decisions and a sticky owner bar.
+// breadcrumb, header, merged recap line, stage stepper and panel, rounds history, unit decisions and a sticky owner bar.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { openExternalUrl } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
-import { useEffect, useState } from '../../api/runtime'
+import { useEffect } from '../../api/runtime'
 import { parseV2Error, refreshWorkstream } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
@@ -67,7 +67,8 @@ function ChangeLink({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
     : <code className="fc2-mono">{label}</code>
 }
 
-function Recap({ ctx, unit, open, toggle }: { ctx: PluginContext; unit: UnitDetailV2; open: boolean; toggle: () => void }) {
+/** The merged unit's one-line recap above its stepper: badge, change, merge method and head. */
+function Recap({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   const sha = unit.merge_gate?.head_sha ?? unit.change?.head_sha ?? null
   return <section className="fc2-recap" aria-label="Merge recap">
     <Badge key="b" tone="ok" size="md">{unit.badge}</Badge>
@@ -76,9 +77,6 @@ function Recap({ ctx, unit, open, toggle }: { ctx: PluginContext; unit: UnitDeta
       {unit.merge_gate?.method ? <span key="m">{` · ${unit.merge_gate.method}`}</span> : null}
       {sha ? <code key="s" className="fc2-mono">{` ${shortSha(sha)}`}</code> : null}
     </span>
-    <button key="x" type="button" className="fc2-btn fc2-btn--sm" data-action="show-stages" aria-expanded={open ? 'true' : 'false'} aria-controls="fc2-stage-panel" onClick={toggle}>
-      {open ? 'Hide stages' : 'Show stages'}
-    </button>
   </section>
 }
 
@@ -183,16 +181,12 @@ function UnitsSection({ detail, go, labels }: { detail: WorkstreamDetailResponse
   </section>
 }
 
-/** The merged recap (stages folded behind "Show stages"), else the stepper and the selected stage panel. */
+/** The stepper and the selected stage panel for every unit state; a merged unit adds its recap line above. */
 function Stages({ ctx, detail, unit, route, go }: Omit<ContentProps, 'route'> & { route: WsRoute; unit: UnitDetailV2 | null }) {
-  const [showStages, setShowStages] = useState(false)
   const steps = stepsOf(detail, unit)
   const stage = selectedStage(steps, route.stage)
-  const merged = unit !== null && unit.state === 'merged'
-  const recap = merged ? <Recap key="recap" ctx={ctx} unit={unit} open={showStages} toggle={() => setShowStages(o => !o)} /> : null
-  if (merged && !showStages) return recap
   return <>
-    {recap}
+    {unit !== null && unit.state === 'merged' ? <Recap key="recap" ctx={ctx} unit={unit} /> : null}
     <Stepper key="steps" steps={steps} stage={stage} go={go} />
     <StagePanel key="panel" ctx={ctx} detail={detail} unit={unit} stage={stage} title={steps.find(s => s.stage === stage)?.label ?? ''} />
   </>

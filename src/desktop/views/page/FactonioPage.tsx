@@ -1,9 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
-import { routeQueryParam } from '../../api/host'
-import { navigatePage, resolveTab } from '../../api/routes'
+import { navigatePage, resolveTab, useRoute } from '../../api/routes'
 import type { PageTab } from '../../api/routes'
-import { useEffect, useRef, useState } from '../../api/runtime'
+import { useRef } from '../../api/runtime'
 import { INBOX_TAB } from './InboxTab'
 import { INSIGHTS_TAB } from './InsightsTab'
 import { LEDGER_TAB } from './LedgerTab'
@@ -41,16 +40,9 @@ function PageTabs({ ctx, tab, onSelect }: { ctx: PluginContext; tab: PageTab; on
 
 /** The `/factonio` page shell: header, tabs and the active tab's panel (route state in `?tab=`). */
 export function FactonioPage({ ctx }: { ctx: PluginContext }) {
-  const tabParam = routeQueryParam('tab')
-  const workstreamParam = routeQueryParam('workstream', 'tenant')
-  const [tab, setTab] = useState(() => resolveTab(tabParam, workstreamParam, VISIBLE_IDS))
-  useEffect(() => {
-    setTab(resolveTab(tabParam, workstreamParam, VISIBLE_IDS))
-  }, [tabParam, workstreamParam])
-  const select = (next: PageTab) => {
-    setTab(next)
-    navigatePage({ tab: next })
-  }
+  const route = useRoute()
+  const tab = resolveTab(route.tab, route.workstream, VISIBLE_IDS)
+  const select = (next: PageTab) => navigatePage({ tab: next })
   const active = VISIBLE.find(t => t.id === tab)
   return <div className="fc2-page">
     <div className="fc2-wrap">
