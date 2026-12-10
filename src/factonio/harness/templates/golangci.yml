@@ -18,6 +18,17 @@ linters:
           deny:
             - pkg: "io/ioutil"
               desc: "deprecated since Go 1.16: use io and os"
+        # Package boundaries: scope a rule to the domain layer with `files:` and deny its outward imports
+        # (replace example.com/app with the module path from go.mod). `$test` exempts test files.
+        # domain:
+        #   files:
+        #     - "**/internal/domain/**"
+        #     - "!$test"
+        #   deny:
+        #     - pkg: "example.com/app/internal/adapters"
+        #       desc: "internal/domain must not import the adapters layer"
+        #     - pkg: "net/http"
+        #       desc: "internal/domain stays transport-free: handle HTTP in an adapter"
 issues:
   max-issues-per-linter: 0
   max-same-issues: 0

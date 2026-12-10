@@ -67,6 +67,8 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
     "harness/flags.py", "harness/o11y_starter.py", "metrics/otlp.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
+# Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles.py` only.
+_ARCH_RULES = "tests.test_mutation_hardening_arch_rules"
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
 _DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
                                                      "foundation/validators.py", "harness/schema.py")}
@@ -1023,7 +1025,8 @@ class TestMutationManifestWiring(unittest.TestCase):
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
                                                                               if p in polyglot else [])]),
-                             *(dep if p in _DEP_CACHE_TARGETS else [])]
+                             *(dep if p in _DEP_CACHE_TARGETS else []),
+                             *([_ARCH_RULES] if p.endswith("harness/profiles.py") else [])]
                           for p in PURE_CORE_TARGETS})
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],

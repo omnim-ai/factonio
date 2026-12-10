@@ -250,6 +250,11 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    probe=_has_text("golangci", "depguard")),
     CapabilitySpec("architecture_linters", "rust-workspace", "rust", "cargo", "cargo check --workspace",
                    probe=_has_key("cargo_toml", "workspace")),
+    CapabilitySpec("architecture_linters", "go-arch-lint", "go", "go-arch-lint", "go-arch-lint check",
+                   (".go-arch-lint.yml", ".go-arch-lint.yaml")),
+    # No config file: cargo-modules' acyclic check is only ever listed as installed, never adopted.
+    CapabilitySpec("architecture_linters", "cargo-modules", "rust", "cargo-modules",
+                   "cargo modules dependencies --lib --acyclic"),
     CapabilitySpec("property_frameworks", "hypothesis", "python", "uv", None, deps=("hypothesis",)),
     CapabilitySpec("property_frameworks", "fast-check", "js_ts", None, "npm test", deps=("fast-check",),
                    installs=_node_installs("fast-check")),
@@ -320,6 +325,19 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
                    probe=_declares(_JVM_BUILD, "konsist"), gradle_task="test"),
     CapabilitySpec("architecture_linters", "archunit", "jvm", "mvn", f"{_MAVEN} test",
                    probe=_declares(_JVM_BUILD, "archunit"), gradle_task="test"),
+    CapabilitySpec("architecture_linters", "netarchtest", "dotnet", "dotnet", "dotnet test",
+                   probe=_declares(("dotnet_proj",), "NetArchTest.Rules")),
+    CapabilitySpec("architecture_linters", "archunitnet", "dotnet", "dotnet", "dotnet test",
+                   probe=_declares(("dotnet_proj",), "TngTech.ArchUnitNET")),
+    CapabilitySpec("architecture_linters", "deptrac", "php", "deptrac", "vendor/bin/deptrac analyse",
+                   ("deptrac.yaml", "deptrac.yml", "depfile.yaml"),
+                   ("qossmic/deptrac", "qossmic/deptrac-shim", "deptrac/deptrac"), installs=("vendor/bin/deptrac",)),
+    CapabilitySpec("architecture_linters", "phpat", "php", "phpstan", "vendor/bin/phpstan analyse", deps=("phpat/phpat",),
+                   installs=("vendor/bin/phpstan",)),
+    CapabilitySpec("architecture_linters", "packwerk", "ruby", "packwerk", "bundle exec packwerk check",
+                   ("packwerk.yml",), probe=_mentions(("gemfile",), "packwerk")),
+    CapabilitySpec("architecture_linters", "boundary", "elixir", "mix", "mix compile --warnings-as-errors",
+                   probe=_declares(("mix_exs",), ":boundary")),
     CapabilitySpec("property_frameworks", "kotest-property", "jvm", "mvn", f"{_MAVEN} test",
                    probe=_declares(_JVM_BUILD, "kotest-property"), gradle_task="test"),
     CapabilitySpec("code_health_tools", "dotnet-format", "dotnet", "dotnet", "dotnet format --verify-no-changes",
@@ -1685,6 +1703,9 @@ GO_STARTERS: tuple[str, ...] = ("crap_check.py", "golangci.yml", "golangci-compl
 RUST_STARTERS: tuple[str, ...] = ("crap_check.py", "clippy.toml", "deny.toml")
 # `gate_report` deletes the registered `tests-rust` lcov report; `code-health-rust` reads this fresh copy instead.
 RUST_COVERAGE = "build/factonio/coverage-rust.info"
+# Appended to the `deps-rust` description in a Cargo workspace (`rust-workspace` configured).
+RUST_WORKSPACE_HINT = (" Cargo workspace: ban member-crate edges with the commented workspace recipe"
+                       " (`deny = [{ crate, wrappers }]`) in the deny.toml starter.")
 STACK_STARTERS: dict[str, tuple[str, ...]] = {
     "python": PYTHON_STARTERS, "js_ts": JS_STARTERS, "go": GO_STARTERS, "rust": RUST_STARTERS,
 }
@@ -2010,7 +2031,8 @@ def _rust_hooks(profile: Mapping[str, Any],
                 _ready(llvm_cov), "Workspace tests with cargo-llvm-cov lcov coverage.")
         | {"exclusive": True} | gated_report("lcov", "build/factonio/lcov.info", "custom"),
         _native("deps-rust", "architecture", f"cargo deny{deny_config} check bans licenses sources", _ready(deny),
-                "cargo-deny bans, licenses and sources (crate-boundary wrappers in deny.toml)."),
+                "cargo-deny bans, licenses and sources (crate-boundary wrappers in deny.toml)."
+                + (RUST_WORKSPACE_HINT if workspace.get("configured") else "")),
         _native("code-health-rust", "code_health", health, clippy and _ready(llvm_cov),
                 "CRAP of changed functions: clippy cognitive complexity joined with tests-rust lcov coverage.")
         | {"max_crap": 10, "changed_only": True} | gated_report("code_health", "build/factonio/code-health-rust.json",
