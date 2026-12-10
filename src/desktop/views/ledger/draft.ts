@@ -1,0 +1,88 @@
+// The Ledger composer's draft, its required-field checks and the `POST /v2/trail/decisions` body. Pure.
+import type { LedgerItem, TaxonomyPhase } from '../../types/api.generated'
+
+export type ComposerMode = 'note' | 'override'
+export type DecisionKind = 'note' | 'correction' | 'override'
+
+export interface EvidenceRow { readonly key: string; readonly value: string }
+
+export interface Draft {
+  readonly kind: DecisionKind
+  readonly why: string
+  readonly phase: string
+  /** Override only: `accept_risk` or `override_<row canonical_code>`. */
+  readonly decision: string
+  readonly evidence: readonly EvidenceRow[]
+  /** Override only: the explicit acknowledgement. */
+  readonly ack: boolean
+}
+
+export type DraftErrors = Partial<Record<'why' | 'phase' | 'decision' | 'evidence' | 'ack', string>>
+
+export const ACCEPT_RISK = 'accept_risk'
+
+export const WHY_MAX = 4000
+
+/** The override codes on offer: the row's own `override_<canonical_code>` (from a row), then `accept_risk`. */
+export const overrideCodes = (target: Pick<LedgerItem, 'canonical_code'> | null): string[] =>
+  target === null ? [ACCEPT_RISK] : [`override_${target.canonical_code}`, ACCEPT_RISK]
+
+/** The row's own phase when the taxonomy lists it, else none (the owner picks one). */
+export const defaultPhase = (target: Pick<LedgerItem, 'phase'> | null, phases: readonly TaxonomyPhase[]): string =>
+  target?.phase != null && phases.some(p => p.code === target.phase) ? target.phase : ''
+
+export function newDraft(mode: ComposerMode, target: LedgerItem | null, phases: readonly TaxonomyPhase[]): Draft {
+  return {
+    kind: mode === 'override' ? 'override' : 'note',
+    why: '',
+    phase: defaultPhase(target, phases),
+    decision: mode === 'override' ? overrideCodes(target)[0] ?? ACCEPT_RISK : '',
+    evidence: mode === 'override' ? [{ key: '', value: '' }] : [],
+    ack: false,
+  }
+}
+
+const filled = (r: EvidenceRow) => r.key.trim() !== '' && r.value.trim() !== ''
+const blank = (r: EvidenceRow) => r.key.trim() === '' && r.value.trim() === ''
+
+function evidenceError(draft: Draft): string | undefined {
+  if (draft.evidence.some(r => !filled(r) && !blank(r))) return 'Each evidence row needs both a key and a value.'
+  if (draft.kind === 'override' && !draft.evidence.some(filled)) return 'An override needs at least one evidence row.'
+  return undefined
+}
+
+/** Required-field errors of `draft` (empty when it can be sent); the server still validates everything. */
+export function draftErrors(draft: Draft, phases: readonly TaxonomyPhase[]): DraftErrors {
+  const errors: DraftErrors = {}
+  if (draft.why.trim() === '') errors.why = draft.kind === 'override' ? 'Reason is required.' : 'Text is required.'
+  else if (draft.why.length > WHY_MAX) errors.why = `Keep it to ${WHY_MAX} characters.`
+  if (!phases.some(p => p.code === draft.phase)) errors.phase = 'Choose a phase.'
+  const evidence = evidenceError(draft)
+  if (evidence !== undefined) errors.evidence = evidence
+  if (draft.kind === 'override') {
+    if (draft.decision === '') errors.decision = 'Choose what this override records.'
+    if (!draft.ack) errors.ack = 'Confirm that you accept the risk.'
+  }
+  return errors
+}
+
+/** Context a row hands its note, correction or override; `scope` is the Ledger's `?workstream=` scope. */
+function context(target: LedgerItem | null, scope: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  const workstream = target === null ? scope : target.workstream ?? ''
+  if (workstream !== '') out['workstream'] = workstream
+  if (target?.card_id) out['card_id'] = target.card_id
+  if (target?.repo && target.repo_registered) out['repo'] = target.repo
+  return out
+}
+
+/** The `POST /v2/trail/decisions` body without its `idempotency_key`. */
+export function decisionBody(draft: Draft, target: LedgerItem | null, scope: string): Record<string, unknown> {
+  const body: Record<string, unknown> = { kind: draft.kind, why: draft.why.trim(), phase: draft.phase, ...context(target, scope) }
+  if (draft.kind === 'correction' && target !== null) body['supersedes_id'] = target.id
+  if (draft.kind === 'override') body['decision'] = draft.decision
+  const rows = draft.evidence.filter(filled)
+  if (rows.length > 0) body['evidence'] = Object.fromEntries(rows.map(r => [r.key.trim(), r.value.trim()]))
+  body['confirmed'] = true
+  return body
+}

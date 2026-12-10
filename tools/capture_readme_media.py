@@ -992,7 +992,7 @@ export const V2_TAXONOMY = {
   stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
   workstream_statuses: [{ code: 'needs_you', label: 'Needs you' }, { code: 'attention', label: 'Attention' }, { code: 'in_progress', label: 'In progress' }, { code: 'waiting', label: 'Waiting' }, { code: 'done', label: 'Done' }],
   inbox_kinds: [{ code: 'land_change', label: 'Land change' }, { code: 'approve_harness', label: 'Approve harness' }, { code: 'review_rejection', label: 'Review rejection' }],
-  phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }],
+  phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }, { code: 'verify', label: 'Verify' }],
 };
 export const V2_EVENTS_FIRST = { cursor: 'c1', reset: false, events: [] };
 export const V2_REFRESH = { summaries_kicked: true, gate_refresh_kicked: false };
@@ -1061,23 +1061,56 @@ export const V2_WORKSTREAM_DETAIL = {
 };
 
 // ===== v2 fixtures: ledger (Unit 4) =====
+const ledgerItem = (o) => ({
+  ts: new Date(o.ts_ms).toISOString(), code: o.canonical_code, kind: o.canonical_code, category: 'gate', importance: 'key', result: null,
+  result_label: 'Recorded', result_tone: 'info', actor: 'orchestrator', actor_kind: 'system', workstream: V2_WS, repo: V2_REPO, repo_registered: true,
+  card_id: null, phase: null, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [], ...o,
+});
 export const V2_TRAIL = {
-  items: [{
-    id: 'd_v2fixture0001', ts: new Date(V2_NOW - 900000).toISOString(), ts_ms: V2_NOW - 900000, code: 'land_change', canonical_code: 'land_change', label: 'Change landed',
-    category: 'gate', importance: 'key', kind: 'land_change', result: 'merged', result_label: 'Merged', result_tone: 'ok', actor: 'orchestrator', actor_kind: 'system',
-    workstream: V2_WS, repo: V2_REPO, repo_registered: true, card_id: 't_9c9cc2a2', phase: 'merge', why: 'PR #351 merged after every gate passed.',
-    evidence: { change_id: 351, head_sha: '06c2ff04' }, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [],
-  }],
-  next_cursor: null, has_more: false, total_count: 1,
-  facets: { by_category: { gate: 1 }, by_repo: { [V2_REPO]: 1 }, by_result_tone: { ok: 1 }, by_actor_kind: { system: 1 } },
+  items: [
+    ledgerItem({ id: 'd_v2fixture0003', ts_ms: V2_NOW - 300000, canonical_code: 'note', label: 'Note', category: 'human', actor: 'human', actor_kind: 'human', phase: 'merge', why: 'Checked the Insights capture against the prototype at 1240px.', evidence: { screenshot: 'docs/images/dashboard.png' } }),
+    ledgerItem({ id: 'd_v2fixture0001', ts_ms: V2_NOW - 900000, canonical_code: 'land_change', label: 'Change landed', result: 'merged', result_label: 'Merged', result_tone: 'ok', card_id: 't_9c9cc2a2', phase: 'merge', why: 'PR #351 merged after every gate passed.', evidence: { change_id: 351, head_sha: '06c2ff04' } }),
+    ledgerItem({ id: 'd_v2fixture0002', ts_ms: V2_NOW - 86400000 - 3600000, canonical_code: 'override_code_check', label: 'Override', category: 'human', importance: 'attention', actor: 'human', actor_kind: 'human', result_tone: 'warn', result_label: 'Override', phase: 'verify', why: 'Accepted a flaky e2e timeout on PR #349.', evidence: { failing_check: 'e2e-linux' }, flagged: true, flag_kinds: ['weak_evidence'] }),
+  ],
+  next_cursor: null, has_more: false, total_count: 3,
+  facets: { by_category: { gate: 1, human: 2 }, by_repo: { [V2_REPO]: 3 }, by_result_tone: { ok: 1, info: 1, warn: 1 }, by_actor_kind: { system: 1, human: 2 } },
 };
 
 // ===== v2 fixtures: insights (Unit 4) =====
+// 30 daily buckets; the tiles are the window totals the server folds from them (value, previous window, delta).
+const insightsBuckets = Array.from({ length: 30 }, (_, i) => {
+  const units = 5 + ((i * 7) % 4);
+  const codePass = Math.max(0, units - (i % 9 === 0 ? 1 : 0));
+  const behPass = Math.max(0, units - (i % 7 === 3 ? 1 : 0));
+  return {
+    start_ms: V2_NOW - (30 - i) * 86400000, end_ms: V2_NOW - (29 - i) * 86400000,
+    code_check: { pass: codePass, total: units }, behavior_check: { pass: behPass, total: units },
+    escapes: { escaped: i === 11 || i === 23 ? 1 : 0, verified: units }, retries: { retries: i % 3 === 0 ? 1 : 0, units },
+    workstreams_started: [1, 0, 1, 1, 0, 1][i % 6] + (i % 10 === 4 ? 1 : 0),
+  };
+});
+const sumOf = (f) => insightsBuckets.reduce((n, b) => n + f(b), 0);
+const insightsTile = (key, label, num, den, previous) => {
+  const value = den ? num / den : null;
+  return { key, label, value, previous, delta: value !== null && previous !== null ? value - previous : null, numerator: num, denominator: den };
+};
+const unitsTotal = sumOf(b => b.retries.units);
 export const V2_INSIGHTS = {
-  range: '30d', repo: null, generated_ms: V2_NOW,
-  buckets: [{ start_ms: V2_NOW - 86400000, end_ms: V2_NOW, code_check: { pass: 4, total: 5 }, behavior_check: { pass: 3, total: 4 }, escapes: { escaped: 0, verified: 9 }, retries: { retries: 2, units: 5 }, workstreams_started: 1 }],
-  tiles: [{ key: 'code_check_pass_rate', label: 'Code Check pass rate', value: 0.8, previous: 0.75, delta: 0.05, numerator: 4, denominator: 5 }],
-  phase_durations: [{ phase: 'build', label: 'Build', median_seconds: 1800, p90_seconds: 3600, count: 5 }],
+  range: '30d', repo: null, generated_ms: V2_NOW, buckets: insightsBuckets,
+  tiles: [
+    insightsTile('code_check_pass_rate', 'Code Check pass rate', sumOf(b => b.code_check.pass), sumOf(b => b.code_check.total), 0.86),
+    insightsTile('behavior_check_pass_rate', 'Behavior Check pass rate', sumOf(b => b.behavior_check.pass), sumOf(b => b.behavior_check.total), 0.9),
+    insightsTile('escape_rate', 'Escape rate', sumOf(b => b.escapes.escaped), sumOf(b => b.escapes.verified), 0.03),
+    insightsTile('avg_retries', 'Avg retries per unit', sumOf(b => b.retries.retries), unitsTotal, 0.14),
+    { ...insightsTile('workstreams_count', 'Workstreams started', sumOf(b => b.workstreams_started), 1, 18), denominator: 1 },
+  ],
+  phase_durations: [
+    { phase: 'define', label: 'Define', median_seconds: 370, p90_seconds: 842, count: 18 },
+    { phase: 'design', label: 'Design', median_seconds: 1260, p90_seconds: 2400, count: 6 },
+    { phase: 'build', label: 'Build', median_seconds: 1800, p90_seconds: 5400, count: unitsTotal },
+    { phase: 'verify-code', label: 'Code Check', median_seconds: 540, p90_seconds: 1320, count: unitsTotal },
+    { phase: 'verify-behavior', label: 'Behavior Check', median_seconds: 780, p90_seconds: 1800, count: unitsTotal },
+  ],
 };
 
 // ===== v2 fixtures: repositories, policy and settings (Unit 5) =====
@@ -1341,7 +1374,7 @@ DASHBOARD_HTML = f"""<!doctype html>
       return {{}};
     }});
 
-    // /factonio lands on the Inbox; dashboard.png stays on Insights (the v1 Overview sections until Unit 4) unless
+    // /factonio lands on the Inbox; dashboard.png stays on the /v2 Insights tab under the governance alerts unless
     // the URL names a tab (`?tab=inbox` is inbox.png). The status-bar Beacon reads GET /status.attention.
     if (!new URLSearchParams(location.search).has('tab')) history.replaceState(null, '', location.pathname + '?tab=insights');
     __mount(document.getElementById('page-mount'), () => regs.page.render());

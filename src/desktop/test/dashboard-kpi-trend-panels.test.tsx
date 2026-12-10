@@ -1,11 +1,9 @@
-// Dashboard polish (v0.2.0): the Verification Panels KPI card, the Settings Verification Panel status,
-// the /metrics/history Trends strip (inline SVG sparklines, keyboard/pointer readout, empty / loading /
-// error / partial states), and the sidebar's verification panels (fail-closed consensus, panel strip and
-// footer, vendor badges, inconclusive tones, card drawer rows, missing expected lanes).
+// The Settings Verification Panel status, sparkline geometry, and the sidebar's verification panels
+// (fail-closed consensus, panel strip and footer, vendor badges, inconclusive tones, card drawer rows,
+// missing expected lanes).
 import { afterEach, describe, expect, test } from 'bun:test'
-import type { UseQueryOptions } from '@hermes/plugin-sdk'
-import type { Hit, HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
-import { byAttr, cls, env, find, findAll, fire, get, keydown, mountArea, mountPage, must, normText } from './harness'
+import type { Hit, HostNode, QueryAnswer, QueryResult } from './harness'
+import { cls, env, find, findAll, get, mountArea, mountPage, must, normText } from './harness'
 import { sparkPath, sparkPoints, verdictTone } from '../pure/formatters'
 import { computeWorkstreamPanels } from '../pure/panels'
 
@@ -21,26 +19,7 @@ const clsIs = (c: string) => (n: HostNode): boolean => n.props['className'] === 
 const clsStarts = (c: string) => (n: HostNode): boolean => cls(n).startsWith(c)
 const prop = (n: HostNode, k: string): unknown => n.props[k] ?? null
 const opt = <T,>(hit: Hit | null, f: (n: HostNode) => T): T | null => (hit === null ? null : f(hit.node))
-const isNode = (v: unknown): v is HostNode => typeof v === 'object' && v !== null && 'props' in v && 'type' in v
-const flat = (v: unknown): unknown[] => (Array.isArray(v) ? v.flatMap(flat) : [v])
-const kids = (n: HostNode): HostNode[] => flat(n.props['children']).filter(isNode)
 const textOf = (tree: unknown, pred: (n: HostNode) => boolean): string | null => opt(find(tree, pred), normText)
-
-function readBar(b: HostNode) {
-  return { role: prop(b, 'role'), label: prop(b, 'aria-label'), segs: kids(b).map(s => [prop(s, 'data-tone'), (s.props['style'] as Rec)['flex']]) }
-}
-
-function readKpi(tree: unknown) {
-  const k = find(tree, clsStarts('fc-card fc-kpi-vp'))
-  if (k === null) return null
-  return {
-    flag: prop(k.node, 'data-flag'),
-    text: normText(k.node),
-    flagText: textOf(k.node, clsIs('fc-kpi-flag')),
-    bar: opt(find(k.node, clsIs('fc-kpi-bar')), readBar),
-    grid: opt(find(tree, clsStarts('fc-grid')), n => prop(n, 'className')),
-  }
-}
 
 function readMember(m: HostNode) {
   const vendor = find(m, clsIs('fc-vendor'))
@@ -80,89 +59,10 @@ function readVp(tree: unknown) {
   }
 }
 
-function readSvg(svg: HostNode) {
-  const all = (t: string) => findAll(svg, x => x.type === t).map(h => h.node)
-  return {
-    viewBox: prop(svg, 'viewBox'),
-    par: prop(svg, 'preserveAspectRatio'),
-    hidden: prop(svg, 'aria-hidden'),
-    paths: all('path').map(p => [prop(p, 'className'), String(prop(p, 'd'))] as const),
-    circles: all('circle').map(c => [prop(c, 'className'), prop(c, 'cx'), prop(c, 'cy'), prop(c, 'r')]),
-    lines: all('line').map(l => [prop(l, 'className'), prop(l, 'y1'), prop(l, 'strokeDasharray')]),
-    hover: opt(find(svg, clsIs('fc-spark-hover')), n => prop(n, 'visibility')),
-  }
-}
-
-function readSpark(n: HostNode) {
-  const plot = get(n, clsIs('fc-spark-plot'))
-  const delta = get(n, clsIs('fc-spark-delta'))
-  const read = get(n, clsIs('fc-spark-read'))
-  return {
-    metric: String(prop(n, 'data-metric')),
-    title: normText(get(n, clsIs('fc-k'))),
-    value: normText(get(n, clsIs('fc-spark-v'))),
-    delta: { tone: prop(delta, 'data-tone'), text: normText(delta), arrow: find(delta, x => x.type === 'svg') !== null },
-    plot: { tabIndex: prop(plot, 'tabIndex'), role: prop(plot, 'role'), label: prop(plot, 'aria-label') },
-    svg: must(opt(find(n, x => x.type === 'svg' && x.props['className'] === 'fc-spark-svg'), readSvg), 'spark svg'),
-    legend: textOf(n, clsIs('fc-spark-legend')),
-    read: { live: prop(read, 'aria-live'), text: normText(read) },
-  }
-}
-
-function readTrendBox(sec: HostNode) {
-  return {
-    alert: opt(find(sec, byAttr('role', 'alert')), a => ({ text: normText(a), retry: find(a, byAttr('data-action', 'retry-history')) !== null })),
-    empty: opt(find(sec, clsIs('fc-trail-state')), b => ({ title: normText(get(b, x => x.type === 'h3')), cmd: normText(get(b, clsIs('fc-trend-cmd'))) })),
-    skeletons: opt(find(sec, clsIs('fc-trend-skel')), k => kids(k).length) ?? 0,
-  }
-}
-
-function readTrend(tree: unknown) {
-  const sec = must(find(tree, n => n.type === 'section' && n.props['className'] === 'fc-trend'), 'Trends section').node
-  const sub = find(sec, clsIs('fc-sec-sub'))
-  return {
-    state: prop(sec, 'data-state'),
-    busy: prop(sec, 'aria-busy'),
-    stale: prop(sec, 'data-stale'),
-    labelledBy: prop(sec, 'aria-labelledby'),
-    heading: normText(get(sec, n => n.type === 'h2')),
-    sub: opt(sub, normText),
-    subTitle: opt(sub, n => prop(n, 'title')),
-    srcs: findAll(sec, n => n.props['className'] === 'fc-trail-pill' && find(n, clsIs('fc-trail-k')) !== null).map(h => normText(h.node)),
-    cards: findAll(sec, clsIs('fc-card fc-spark')).map(h => readSpark(h.node)),
-    ...readTrendBox(sec),
-  }
-}
-
-type Spark = ReturnType<typeof readSpark>
-const byMetric = (cards: readonly Spark[]): Record<string, Spark> => Object.fromEntries(cards.map(c => [c.metric, c]))
-const pick = (cards: readonly Spark[], metric: string): Spark => must(byMetric(cards)[metric], metric)
-
-// --- dashboard fixtures -------------------------------------------------------------------------
-
-const TREND_TS = (i: number) => `2026-11-${String(1 + i * 2).padStart(2, '0')}T12:00:00.000000+00:00`
-const SNAP_SRC = ['merge', 'merge', 'retro', 'merge', 'panel_consensus', 'merge', 'merge', 'retro', 'merge', 'panel_consensus', 'merge', 'merge', 'panel_consensus', 'merge']
+// The code pass-rate series the sparkline geometry tests draw.
 const DIFF = [0.78, 0.8, 0.79, 0.82, 0.83, 0.81, 0.84, 0.85, 0.84, 0.86, 0.87, 0.86, 0.88, 0.88]
-const BB = [0.7, 0.72, 0.73, 0.72, 0.75, 0.76, 0.75, 0.78, 0.79, 0.78, 0.8, 0.81, 0.8, 0.82]
-const ESC = [0.15, 0.14, 0.14, 0.13, 0.12, 0.12, 0.11, 0.11, 0.1, 0.1, 0.09, 0.09, 0.08, 0.08]
-const WS = [4, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 12]
-const DONE = [12, 14, 17, 19, 21, 29, 34, 36, 39, 48, 52, 55, 58, 61]
-const SNAPS: Rec[] = DIFF.map((d, i) => ({
-  id: `ms_${String(i).padStart(12, '0')}`, ts: TREND_TS(i), source: SNAP_SRC[i], code_pass_rate: d,
-  behavior_pass_rate: BB[i], escape_rate: ESC[i], workstreams_total: WS[i], cards_done: DONE[i],
-}))
 
-function bySource(snaps: readonly Rec[]): Record<string, number> {
-  const out: Record<string, number> = {}
-  for (const s of snaps) out[String(s['source'])] = (out[String(s['source'])] ?? 0) + 1
-  return out
-}
-
-const HISTORY = (snaps: readonly Rec[]) => ({
-  snapshots: snaps,
-  summary: { total: snaps.length, snapshot_count: snaps.length, first_ts: snaps[0]?.['ts'] ?? null, latest_ts: snaps[snaps.length - 1]?.['ts'] ?? null, by_source: bySource(snaps) },
-  filters: { since: '30d', limit: 100 },
-})
+// --- Settings fixtures ---------------------------------------------------------------------------
 
 const MODELS = {
   models: {
@@ -190,87 +90,28 @@ const PANEL_NONE = {
   warning: 'rigor=high requires a verification panel of at least 2 models from distinct vendor families, but no verify_panel is configured.',
   source: 'unset', advisories: [],
 }
-const POLISH_METRICS = (vp: unknown) => ({
-  range: '30d', workstream: null,
-  totals: { cards: 9, done: 7, running: 1, blocked: 1, triage: 0, workstreams: 3 },
-  phases: {},
-  verification: { code: { pass: 4, reject: 1, inconclusive: 0, pass_rate: 0.8 }, behavior: { pass: 3, reject: 1, inconclusive: 1, pass_rate: 0.6 } },
-  rework: { avg_runs_per_build_card: 1.2, cards_with_rework: 1, first_pass_rate: 0.8 },
-  escapes: { count: 0, verified_total: 4, escape_rate: 0 },
-  ...(vp === undefined ? {} : { verification_panels: vp }),
-})
-const vpCounts = (total: number, pass: number, reject: number, inconclusive: number, pending: number, disagreements: number) =>
-  ({ total, pass, reject, inconclusive, pending, disagreements })
-
-// The harness `QueryResult` omits `error` / `refetch`; the views read them off the real query object.
+// The harness `QueryResult` omits `error`; the views read it off the real query object.
 const q = (o: Rec): QueryResult => o as QueryResult
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
 
-interface DashRun { m: Mounted; tree: unknown; settings: unknown; history: UseQueryOptions<unknown>[] }
+interface DashRun { tree: unknown; settings: unknown }
 
-/** Overview tab of `/factonio` plus Settings → Plugins → Factonio, both reading one fixture set. */
-function dash(metrics: QueryAnswer, models: QueryAnswer, history: QueryResult): DashRun {
-  const seen: UseQueryOptions<unknown>[] = []
-  env.queryData = { metrics, models, 'metrics-history': opts => { seen.push(opts); return history } }
+/** Settings → Plugins → Factonio and the `/factonio` Insights tab, both reading one `/models` fixture. */
+function dash(models: QueryAnswer): DashRun {
+  env.queryData = { models }
   const settings = mountArea('settings').render()
-  const m = mountPage('overview')
-  seen.length = 0
-  return { m, tree: m.render(), settings, history: seen }
+  return { tree: mountPage('insights').render(), settings }
 }
 
-const read = (r: DashRun) => ({ kpi: readKpi(r.tree), vp: readVp(r.settings), trend: readTrend(r.tree) })
-const populatedDash = () => dash(ok(POLISH_METRICS(vpCounts(5, 2, 1, 1, 1, 2))), ok({ ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }), ok(HISTORY(SNAPS)))
-const singleDash = () => dash(ok(POLISH_METRICS(vpCounts(3, 3, 0, 0, 0, 0))), ok({ ...MODELS, verify_panel: PANEL_BAD, default_rigor: 'high' }), ok(HISTORY(SNAPS.slice(-1))))
-const emptyDash = () => dash(ok(POLISH_METRICS(vpCounts(0, 0, 0, 0, 0, 0))), ok({ ...MODELS, verify_panel: PANEL_NONE, default_rigor: 'standard' }), ok(HISTORY([])))
-const loadingDash = () => dash(LOADING, LOADING, LOADING)
-const errorNoDataDash = (refetches: string[] = []) => dash(
-  ok(POLISH_METRICS(undefined)),
-  q({ data: undefined, isLoading: false, isError: true, error: new Error('500') }),
-  q({ data: undefined, isLoading: false, isError: true, error: new Error('503: {"detail":"trail.db is locked"}'), refetch: () => refetches.push('h') }),
-)
-const errorStaleDash = () => dash(
-  ok(POLISH_METRICS(vpCounts(1, 0, 0, 0, 1, 0))),
-  ok({ ...MODELS }),
-  q({ data: HISTORY(SNAPS.slice(0, 4)), isLoading: false, isError: true, error: new Error('fetch failed'), dataUpdatedAt: Date.now() - 4 * 60000 }),
-)
-// Partial / null KPI values and unsorted snapshots never crash the strip.
-const PARTIAL = [
-  { id: 'ms_c', ts: '2026-11-20T00:00:00Z', source: 'retro', code_pass_rate: null, behavior_pass_rate: 0.5, escape_rate: null, workstreams_total: 3, cards_done: null },
-  { id: 'ms_a', ts: '2026-11-10T00:00:00Z', source: 'merge', code_pass_rate: 0.9, behavior_pass_rate: null, escape_rate: 0.25, workstreams_total: null, cards_done: 4 },
-  { id: 'ms_b', ts: '2026-11-15T00:00:00Z', source: 'merge' },
-]
-const partialDash = () => dash(ok(POLISH_METRICS(null)), ok({ ...MODELS, verify_panel: null }), ok({ snapshots: PARTIAL, summary: {}, filters: {} }))
-
-// --- Verification Panels KPI card -------------------------------------------------------------
-
-describe('Verification Panels KPI card', () => {
-  test('populated: six-card grid, amber disagreement flag and a segmented outcome bar', () => {
-    const k = must(read(populatedDash()).kpi, 'KPI card')
-    expect(k.grid).toBe('fc-grid fc-grid--6')
-    expect(k.flag).toBe('disagree')
-    expect(k.flagText).toBe('2 panel disagreements')
-    expect(k.bar).toEqual({ role: 'img', label: '2 pass, 1 reject, 1 inconclusive, 1 pending', segs: [['ok', 2], ['bad', 1], ['warn', 1], ['pending', 1]] })
-    expect(k.text).toContain('5 panels')
-    expect(k.text).toContain('2 pass 1 reject 1 inconcl. 1 pending')
-  })
-
-  test('no amber flag without disagreements and zero counts are omitted from the bar', () => {
-    const one = must(read(singleDash()).kpi, 'KPI card')
-    expect(one.flag).toBeNull()
-    expect(must(one.bar).segs).toEqual([['ok', 3]])
-  })
-
-  test('stale, empty, missing, loading states', () => {
-    expect(read(errorStaleDash()).kpi?.text).toBe('Verification Panels 1 panel 0 pass 0 reject 0 inconcl. 1 pending')
-    for (const [state, run] of [['empty', emptyDash], ['errorNoData', errorNoDataDash], ['partial', partialDash]] as const) {
-      const k = must(read(run()).kpi, `${state} KPI card`)
-      expect([state, k.text]).toEqual([state, 'Verification Panels 0 No panels yet · repositories with high rigor run one'])
-      expect([state, k.bar]).toEqual([state, null])
-    }
-    expect(read(loadingDash()).kpi?.text).toBe('Verification Panels — Loading')
-  })
-})
+const read = (r: DashRun) => ({ vp: readVp(r.settings) })
+const populatedDash = () => dash(ok({ ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }))
+const singleDash = () => dash(ok({ ...MODELS, verify_panel: PANEL_BAD, default_rigor: 'high' }))
+const emptyDash = () => dash(ok({ ...MODELS, verify_panel: PANEL_NONE, default_rigor: 'standard' }))
+const loadingDash = () => dash(LOADING)
+const errorNoDataDash = () => dash(q({ data: undefined, isLoading: false, isError: true, error: new Error('500') }))
+const errorStaleDash = () => dash(ok({ ...MODELS }))
+const partialDash = () => dash(ok({ ...MODELS, verify_panel: null }))
 
 // --- Settings: Verification Panel status --------------------------------------------------------
 
@@ -329,192 +170,6 @@ describe('Settings Verification Panel status', () => {
 })
 
 // --- Trends strip (/metrics/history) ----------------------------------------------------------
-
-describe('Trends strip query and placement', () => {
-  test('one 30s-polled /metrics/history query placed between the KPIs and Phase Durations', async () => {
-    const r = populatedDash()
-    const h = must(r.history[0], 'history query')
-    expect({ key: h.queryKey, interval: h.refetchInterval }).toEqual({ key: ['factonio', 'metrics-history', '30d'], interval: 30000 })
-    await h.queryFn({ queryKey: h.queryKey, signal: new AbortController().signal })
-    expect(r.m.rests[r.m.rests.length - 1]?.path).toBe('/metrics/history?since=30d&limit=100')
-    expect(findAll(r.tree, n => n.type === 'h2').map(x => normText(x.node))).toEqual(['Last 30 days', 'Trends', 'Phase Durations'])
-  })
-})
-
-describe('Overview KPIs when GET /metrics fails', () => {
-  const metricsAlertOf = (tree: unknown) => opt(find(tree, byAttr('data-alert', 'metrics')), n => ({ cls: prop(n, 'className'), role: prop(n, 'role'), stale: prop(n, 'data-stale'), text: normText(n) }))
-  const sections = (tree: unknown) => findAll(tree, n => n.type === 'h2').map(x => normText(x.node))
-  const failing = (data: unknown, error: Error, refetches: string[]) => dash(q({ data, isLoading: false, isError: true, error, dataUpdatedAt: Date.now() - 6 * 60000, refetch: () => refetches.push('m') }), ok({ ...MODELS }), ok(HISTORY(SNAPS)))
-
-  test('initial failure: an error alert with Retry replaces the stuck KPI tiles and durations', () => {
-    const refetches: string[] = []
-    const r = failing(undefined, new Error('503: {"detail":"trail.db unreadable"}'), refetches)
-    expect(metricsAlertOf(r.tree)).toEqual({ cls: 'fc-alert fc-trail-alert', role: 'alert', stale: null, text: 'Couldn’t refresh KPIs (HTTP 503). The metrics endpoint could not be loaded. Retry' })
-    expect([find(r.tree, clsStarts('fc-grid')), readKpi(r.tree), sections(r.tree)]).toEqual([null, null, ['Last 30 days', 'Trends']])
-    expect(normText(r.tree)).not.toContain('Loading')
-    fire(find(r.tree, byAttr('data-action', 'retry-metrics')))
-    expect(refetches).toEqual(['m'])
-    expect(metricsAlertOf(failing(undefined, new Error('Failed to fetch'), []).tree)?.text).toBe('Couldn’t refresh KPIs. The metrics endpoint could not be loaded. Retry')
-  })
-
-  test('failed refresh: cached KPI tiles and durations stay beneath a non-destructive stale alert', () => {
-    const r = failing(POLISH_METRICS(vpCounts(1, 0, 0, 0, 1, 0)), new Error('502: bad gateway'), [])
-    expect(metricsAlertOf(r.tree)).toEqual({ cls: 'fc-alert fc-trail-alert', role: 'alert', stale: 'true', text: 'Couldn’t refresh KPIs (HTTP 502). Showing data from 6 min ago. Retry' })
-    expect(readKpi(r.tree)?.text).toBe('Verification Panels 1 panel 0 pass 0 reject 0 inconcl. 1 pending')
-    expect(sections(r.tree)).toEqual(['Last 30 days', 'Trends', 'Phase Durations'])
-    expect(metricsAlertOf(populatedDash().tree)).toBeNull()
-  })
-})
-
-describe('Trends strip populated inline SVG', () => {
-  test('section header: state, heading, latest date, window tooltip and source pills', () => {
-    const t = readTrend(populatedDash().tree)
-    expect([t.state, t.labelledBy, t.heading]).toEqual(['populated', 'fc-trend-h', 'Trends'])
-    expect(t.busy).toBeNull()
-    expect(t.alert).toBeNull()
-    // The latest date lives once in the header; the window is its tooltip.
-    expect(t.sub).toMatch(/^14 snapshots · Latest · \w+ \d+$/)
-    expect(String(t.subTitle)).toMatch(/^\w+ \d+ – \w+ \d+$/)
-    expect(t.srcs).toEqual(['merge 9', 'retro 2', 'panel consensus 3'])
-    expect(t.cards.map(c => c.metric)).toEqual(['pass', 'escape', 'throughput'])
-  })
-
-  test('pass-rate card: two series, end dot, baseline and accessible plot', () => {
-    const p = pick(readTrend(populatedDash().tree).cards, 'pass')
-    expect(p.title).toBe('Verification Pass Rate')
-    expect(p.value).toBe('88% Behavior 82%')
-    expect(p.delta).toEqual({ tone: 'ok', text: '+10 pts', arrow: true })
-    expect([p.svg.viewBox, p.svg.par, p.svg.hidden, p.svg.hover]).toEqual(['0 0 240 56', 'none', 'true', 'hidden'])
-    expect(p.svg.paths.map(([c]) => c)).toEqual(['fc-spark-line fc-spark-line--2', 'fc-spark-line'])
-    const line = must(p.svg.paths[1])[1]
-    expect(line).toStartWith('M4,30.2 L21.8,28 ')
-    expect(line).toEndWith(' L236,19.2')
-    expect(p.svg.circles).toEqual([['fc-spark-end', 236, 19.2, 2.75]])
-    expect(p.svg.lines[0]).toEqual(['fc-spark-base', 50, null]) // baseline at H - PB
-    expect(p.plot).toEqual({ tabIndex: 0, role: 'group', label: 'Verification Pass Rate: 14 snapshots, latest 88%. Use left and right arrow keys to read each snapshot.' })
-    expect(p.legend).toBe('Code Check Behavior Check')
-    expect(p.read).toEqual({ live: 'polite', text: 'Hover or use ← → to read a snapshot' })
-  })
-
-  test('escape and throughput cards: area fill, good-direction deltas, one primary series', () => {
-    const cards = readTrend(populatedDash().tree).cards
-    const e = pick(cards, 'escape')
-    expect(e.legend).toBe('Escaped regressions')
-    expect(e.delta).toEqual({ tone: 'ok', text: '−7 pts', arrow: true }) // escape going down is good
-    expect(e.svg.paths.map(([c]) => c)).toEqual(['fc-spark-area', 'fc-spark-line'])
-    expect(must(e.svg.paths[0])[1]).toEndWith(' L236,50 L4,50 Z')
-    const w = pick(cards, 'throughput')
-    expect(w.value).toBe('12 61 cards done')
-    expect(w.delta).toEqual({ tone: 'ok', text: '+8', arrow: true })
-    // One primary series; `cards done` appears once (headline), never a second line.
-    expect(w.svg.paths.map(([c]) => c)).toEqual(['fc-spark-line'])
-    expect(w.legend).toBe('Workstreams')
-    expect(w.read.text).toBe('Hover or use ← → to read a snapshot')
-    for (const c of cards) {
-      expect([c.metric, c.read.text.includes('Latest')]).toEqual([c.metric, false])
-      expect([c.metric, Boolean(c.legend)]).toEqual([c.metric, true])
-    }
-  })
-})
-
-describe('Trends strip keyboard and pointer readout', () => {
-  const plotOf = (tree: unknown, metric: string): HostNode =>
-    get(get(tree, n => n.props['className'] === 'fc-card fc-spark' && n.props['data-metric'] === metric), clsIs('fc-spark-plot'), `${metric} plot`)
-  const handler = (n: HostNode, name: string) => n.props[name] as (e: unknown) => void
-  const card = (tree: unknown, metric: string) => pick(readTrend(tree).cards, metric)
-
-  test('Home / arrows / End scrub the pass-rate chart and clamp at the ends', () => {
-    const r = populatedDash()
-    let tree = r.tree
-    const key = (k: string) => {
-      const res = keydown(plotOf(tree, 'pass'), k)
-      tree = r.m.render()
-      return res.prevented
-    }
-    expect(key('Home')).toBe(true)
-    const home = card(tree, 'pass')
-    expect(home.svg.hover).toBe('visible')
-    expect(home.svg.circles).toContainEqual(['fc-spark-hot', 4, 30.2, 3.25])
-    expect(home.read.text).toMatch(/^\w+ \d+ merge Code 78% Behavior 70%$/)
-    key('ArrowRight')
-    expect(card(tree, 'pass').read.text).toMatch(/^\w+ \d+ merge Code 80% Behavior 72%$/)
-    key('ArrowLeft')
-    key('ArrowLeft')
-    expect(card(tree, 'pass').read.text).toMatch(/Code 78% Behavior 70%$/)
-    key('End')
-    expect(card(tree, 'pass').read.text).toMatch(/^\w+ \d+ merge Code 88% Behavior 82%$/)
-    expect(key('a')).toBe(false)
-  })
-
-  test('focus shows and blur hides the hover marker; pointer scrubs and leave resets', () => {
-    const r = populatedDash()
-    handler(plotOf(r.tree, 'escape'), 'onFocus')({})
-    let tree = r.m.render()
-    expect(card(tree, 'escape').svg.hover).toBe('visible')
-    handler(plotOf(tree, 'escape'), 'onBlur')({})
-    tree = r.m.render()
-    expect(card(tree, 'escape').svg.hover).toBe('hidden')
-    handler(plotOf(tree, 'throughput'), 'onPointerMove')({ clientX: 10, currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 240 }) } })
-    tree = r.m.render()
-    expect(card(tree, 'throughput').read.text).toMatch(/4 workstreams 12 done$/)
-    handler(plotOf(tree, 'throughput'), 'onPointerLeave')({ currentTarget: {} })
-    tree = r.m.render()
-    expect(card(tree, 'throughput').read.text).toBe('Hover or use ← → to read a snapshot')
-  })
-})
-
-describe('Trends strip edge states', () => {
-  test('a single snapshot draws a centred dot and a dashed baseline, never a 1-point path', () => {
-    const t = readTrend(singleDash().tree)
-    expect(t.sub).toMatch(/^1 snapshot · Latest · \w+ \d+$/)
-    expect(t.cards).toHaveLength(3)
-    for (const c of t.cards) {
-      expect([c.metric, c.delta]).toEqual([c.metric, { tone: 'flat', text: 'first snapshot', arrow: false }])
-      expect([c.metric, c.svg.paths]).toEqual([c.metric, []])
-      expect(c.svg.circles).toHaveLength(1)
-      const [klass, cx, cy, rad] = must(c.svg.circles[0])
-      expect([klass, cx, rad]).toEqual(['fc-spark-end', 120, 3.5])
-      expect(c.svg.lines).toEqual([['fc-spark-base', cy, '2 3']])
-    }
-  })
-
-  test('empty, loading and error states', () => {
-    const e = readTrend(emptyDash().tree)
-    expect(e.state).toBe('empty')
-    expect(e.empty).toEqual({ title: 'Snapshots appear automatically as PRs merge', cmd: 'hermes factonio metrics --snapshot' })
-    expect(e.cards).toEqual([])
-    const lo = readTrend(loadingDash().tree)
-    expect([lo.state, lo.busy, lo.sub, lo.skeletons]).toEqual(['loading', 'true', 'Loading snapshots…', 3])
-    expect(lo.cards).toEqual([])
-    const refetches: string[] = []
-    const er = errorNoDataDash(refetches)
-    const et = readTrend(er.tree)
-    expect(et.state).toBe('error')
-    expect(et.alert).toEqual({ text: 'Couldn’t refresh snapshots (HTTP 503). The history endpoint could not be loaded. Retry', retry: true })
-    expect(et.cards).toEqual([])
-    fire(find(er.tree, byAttr('data-action', 'retry-history')))
-    expect(refetches).toEqual(['h'])
-    const st = readTrend(errorStaleDash().tree)
-    expect([st.state, st.stale]).toEqual(['populated', 'true'])
-    expect(st.alert?.text).toBe('Couldn’t refresh snapshots. Showing data from 4 min ago. Retry')
-    expect(st.cards).toHaveLength(3)
-  })
-
-  test('partial / null KPIs and unsorted snapshots do not crash', () => {
-    const t = readTrend(partialDash().tree)
-    expect(t.state).toBe('populated')
-    expect(t.sub).toMatch(/^3 snapshots · /)
-    expect(pick(t.cards, 'pass').value).toBe('— Behavior 50%')
-    expect(pick(t.cards, 'escape').value).toBe('—')
-    expect(pick(t.cards, 'throughput').value).toBe('3 — cards done')
-    for (const c of t.cards) {
-      expect([c.metric, c.delta.tone]).toEqual([c.metric, 'flat'])
-      for (const [, d] of c.svg.paths) expect([c.metric, d.includes('NaN'), d.includes('undefined')]).toEqual([c.metric, false, false])
-    }
-    // Snapshots are re-sorted oldest -> newest before plotting.
-    expect(t.sub).toMatch(/Latest · \w+ 20$/)
-  })
-})
 
 describe('sparkline math and verdictTone', () => {
   test('verdictTone maps verdicts to tones', () => {

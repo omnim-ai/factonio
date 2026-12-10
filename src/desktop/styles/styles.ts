@@ -1513,10 +1513,80 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 }
 
 /* == fc2:ledger == */
-/* Unit 4 (v2-ledger-insights) appends Ledger rules here. */
+.fc2-led { display: flex; flex-direction: column; gap: 12px; }
+.fc2-led-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
+.fc2-led-head .fc2-sub { flex: 1 1 320px; }
+.fc2-led-h, .fc2-led-composer-title { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-led-filters { display: flex; flex-direction: column; gap: 8px; }
+.fc2-led-filters > .fc2-seg { align-self: flex-start; flex-wrap: wrap; }
+.fc2-led-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 12px; }
+.fc2-led-q { flex: 1 1 240px; }
+.fc2-led-date { display: inline-flex; align-items: center; gap: 6px; }
+.fc2-led-scope { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.fc2-led-list { border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); overflow: clip; }
+.fc2-led-total { margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--fc2-line); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-led-day { position: sticky; top: 0; z-index: 1; margin: 0; padding: 6px 12px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-chat-surface-background, var(--fc2-bg-1)); color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; }
+.fc2-led-rows { margin: 0; padding: 0; list-style: none; }
+.fc2-led-row { border-bottom: 1px solid var(--fc2-line); }
+.fc2-led-row[data-superseded="true"] .fc2-led-title { color: var(--fc2-fg-2); }
+.fc2-led-row[data-flash="true"] { animation: fc2-led-flash 2.4s var(--fc2-ease); }
+@keyframes fc2-led-flash { 0%, 40% { background: var(--fc2-sel); } 100% { background: transparent; } }
+.fc2-led-main { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto 96px minmax(0, 148px); gap: 10px; align-items: center; width: 100%; min-height: 36px; padding: 6px 12px; border: 0; background: none; color: inherit; font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; }
+.fc2-led-main:hover { background: var(--fc2-bg-2); }
+.fc2-led-main:focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-led-time, .fc2-led-actor, .fc2-led-repo { color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-led-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-led-why { color: var(--fc2-fg-1); }
+.fc2-led-badges { display: inline-flex; gap: 4px; }
+.fc2-led-detail { display: flex; flex-direction: column; gap: 12px; padding: 8px 12px 14px 66px; font-size: var(--fc2-t13); }
+.fc2-led-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 10px 12px; }
+.fc2-led-composer { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-led-composer[data-mode="override"] { border-color: color-mix(in srgb, var(--fc2-warn) 55%, var(--fc2-line-2)); }
+.fc2-led-target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.fc2-led-kind, .fc2-led-ev { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.fc2-led-kind { flex-direction: row; flex-wrap: wrap; gap: 6px 16px; }
+.fc2-led-ev-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; gap: 6px; }
+.fc2-led-ev[aria-invalid="true"] .fc2-in { border-color: var(--fc2-bad); }
+.fc2-led-ev > .fc2-btn { align-self: flex-start; }
+.fc2-led .fc2-check { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; font-size: var(--fc2-t13); }
+@container (max-width: 720px) {
+  .fc2-led-main { grid-template-columns: 44px minmax(0, 1fr) auto; }
+  .fc2-led-actor, .fc2-led-repo { display: none; }
+  .fc2-led-detail { padding-left: 12px; }
+}
+@media (prefers-reduced-motion: reduce) { .fc2-led-row[data-flash="true"] { animation: none; background: var(--fc2-sel); } }
+@media (forced-colors: active) { .fc2-led-row[data-flash="true"] { outline: 2px solid Highlight; outline-offset: -2px; } }
 
 /* == fc2:insights == */
-/* Unit 4 appends Insights rules here. */
+.fc2-ins { display: flex; flex-direction: column; gap: 16px; }
+.fc2-ins-head { display: flex; flex-direction: column; gap: 2px; }
+.fc2-ins-title { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-ins-h { margin: 0; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
+.fc2-ins-routing { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 12px 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-ins-routing .fc2-content, .fc2-ins-routing .fc2-state { padding: 0; text-align: left; }
+.fc2-ins-routing-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: var(--fc2-t13); }
+.fc2-ins-routing-row > span { display: inline-flex; align-items: center; gap: 6px; }
+.fc2-ins-scope { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); }
+.fc2-ins-scope > .fc2-content { display: flex; flex-direction: column; gap: 16px; }
+.fc2-ins-scope-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.fc2-ins-scope-head .fc2-ins-h { flex: 1 1 auto; }
+.fc2-ins-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.fc2-ins-tile { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 12px 14px 10px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-ins-tile-h { margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; }
+.fc2-ins-val { margin: 0; font-size: var(--fc2-t18); font-weight: 600; line-height: 24px; letter-spacing: -.012em; font-variant-numeric: tabular-nums; }
+.fc2-ins-delta, .fc2-ins-frac { margin: 0; font-size: var(--fc2-t11); line-height: 16px; font-variant-numeric: tabular-nums; }
+.fc2-ins-spark { display: block; width: 100%; height: 52px; margin-top: 4px; color: var(--fc2-fg-0); overflow: visible; }
+.fc2-ins-base { stroke: var(--fc2-line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.fc2-ins-line { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.fc2-ins-dot { fill: currentColor; }
+.fc2-ins-sec { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.fc2-ins-sec > div { align-self: stretch; overflow-x: auto; }
+.fc2-ins-table { width: 100%; border-collapse: collapse; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-ins-table th, .fc2-ins-table td { padding: 6px 10px; border-bottom: 1px solid var(--fc2-line); text-align: left; white-space: nowrap; }
+.fc2-ins-table thead th { color: var(--fc2-fg-2); font-weight: 500; }
+.fc2-ins-table tbody th { font-weight: 500; }
+.fc2-ins-table .fc2-num { text-align: right; font-variant-numeric: tabular-nums; }
+@media (forced-colors: active) { .fc2-ins-tile, .fc2-ins-routing, .fc2-ins-scope { border-color: CanvasText; } .fc2-ins-line { stroke: CanvasText; } .fc2-ins-dot { fill: CanvasText; } }
 
 /* == fc2:repos == */
 /* Unit 5 (v2-repos-policy-settings) appends Repositories, policy and Settings rules here. */

@@ -1,0 +1,459 @@
+// The /v2 Decision Ledger (views/ledger): capability gate, preset / search / repo / date / workstream filters in
+// the route, documented GET /v2/trail parameters, day groups, keyset "Load more" without duplicates (and its
+// collapse when page 1 moves), row disclosure with the supersede jump, and the note / correction / override
+// composer (taxonomy phases, required fields, inline server errors, idempotent retries, flash of the new row).
+// No JSX: this module loads before the harness mocks the jsx-runtime.
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { PluginRestOptions, UseQueryOptions } from '@hermes/plugin-sdk'
+import type { HostNode, Mounted, QueryResult, RecordedQuery } from './harness'
+import { byAttr, deferred, env, find, findAll, get, makeEvent, mountArea, must, normText, tick } from './harness'
+import type { LedgerItem, LedgerResponse } from '../types/api.generated'
+
+const { OTHER_REPOS, filtersFromRoute, ledgerRoute, trailQuery } = await import('../views/ledger/filters')
+const { decisionBody, draftErrors, newDraft, overrideCodes } = await import('../views/ledger/draft')
+const { dedupeRows, ledgerList } = await import('../views/ledger/useLedgerPages')
+const { SEARCH_DEBOUNCE_MS } = await import('../views/ledger/LedgerView')
+
+type Rec = Record<string, unknown>
+type Opts = UseQueryOptions<unknown>
+
+const ALL_CAPS = ['v2_events', 'v2_trail', 'v2_trail_decisions', 'v2_meta_taxonomy', 'v2_repos']
+const WS = 'omnim-ai-factonio-ui-v2'
+const DAY1 = Date.UTC(2026, 11, 9, 15, 0)
+const DAY0 = Date.UTC(2026, 11, 8, 9, 30)
+
+function item(id: string, o: Partial<LedgerItem> = {}): LedgerItem {
+  return {
+    id, ts: new Date(DAY1).toISOString(), ts_ms: DAY1, code: 'land_change', canonical_code: 'land_change', label: 'Change landed', category: 'gate',
+    importance: 'key', kind: 'land_change', result: 'merged', result_label: 'Merged', result_tone: 'ok', actor: 'orchestrator', actor_kind: 'system',
+    workstream: WS, repo: 'omnim-ai-factonio', repo_registered: true, card_id: 't_1', phase: 'merge', why: `Row ${id}.`,
+    evidence: { change_id: 351, head_sha: '06c2ff04' }, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [], ...o,
+  }
+}
+
+const ROWS: LedgerItem[] = [
+  item('d_a'),
+  item('d_b', { label: 'Correction', category: 'human', canonical_code: 'correction', actor: 'human', actor_kind: 'human', result: null, result_label: 'Recorded', result_tone: 'info', supersedes_id: 'd_c', repo: 'elsewhere', repo_registered: false, phase: 'verify', flagged: true, flag_kinds: ['missing_evidence'], evidence: {} }),
+  item('d_c', { ts: new Date(DAY0).toISOString(), ts_ms: DAY0, superseded_by: ['d_b'], is_superseded: true, result: 'reject', result_label: 'Rejected', result_tone: 'bad' }),
+]
+
+const page = (items: LedgerItem[], o: Partial<LedgerResponse> = {}): LedgerResponse => ({
+  items, next_cursor: null, has_more: false, total_count: items.length, facets: { by_category: {}, by_repo: {}, by_result_tone: {}, by_actor_kind: {} }, ...o,
+})
+
+const TAXONOMY = {
+  version: '1', decision_types: [], results: [], stages: [], workstream_statuses: [], inbox_kinds: [],
+  categories: [{ code: 'gate', label: 'Gate' }, { code: 'human', label: 'Human' }],
+  phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }, { code: 'verify', label: 'Verify' }],
+}
+const REPOS = { defaults: {}, repos: [{ slug: 'omnim-ai-factonio' }, { slug: 'acme-api' }] }
+
+const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
+const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
+
+interface Env { caps?: string[]; trail?: (o: Opts) => QueryResult; taxonomy?: QueryResult }
+
+function v2Env({ caps = ALL_CAPS, trail = () => ok(page(ROWS)), taxonomy = ok(TAXONOMY) }: Env = {}): void {
+  const answers: Record<string, (o: Opts) => QueryResult> = {
+    status: () => ok({ capabilities: caps, attention: null }), trail, taxonomy: () => taxonomy, repos: () => ok(REPOS),
+  }
+  env.queryData = { v2: (o: Opts) => answers[String(o.queryKey[2])]?.(o) ?? LOADING }
+}
+
+function withLocation<T>(hash: string, fn: () => T): T {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
+  try {
+    return fn()
+  } finally {
+    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
+    else Object.defineProperty(globalThis, 'location', prev)
+  }
+}
+
+interface Ledger extends Mounted { at: () => unknown }
+
+function mountLedger(query = '', rest?: (path: string, opts?: PluginRestOptions) => unknown): Ledger {
+  const m = mountArea('page', rest === undefined ? {} : { rest })
+  const hash = `#/factonio?tab=ledger${query}`
+  return { ...m, at: () => withLocation(hash, () => { m.render(); return m.render() }) }
+}
+
+const trailQs = (): RecordedQuery[] => env.queries.filter(q => q.key[1] === 'v2' && q.key[2] === 'trail')
+const lastTrail = (): RecordedQuery => must(trailQs().at(-1), 'trail query')
+
+async function requestOf(m: Mounted, q: RecordedQuery): Promise<string> {
+  m.rests.length = 0
+  await q.fn?.({} as never)
+  return must(m.rests.find(r => !r.path.startsWith('/v2/events')), 'request').path
+}
+
+const trailRests = (m: Mounted) => m.rests.map(r => r.path).filter(p => p.startsWith('/v2/trail'))
+const act = (tree: unknown, action: string): HostNode => get(tree, byAttr('data-action', action), action)
+const click = (n: HostNode) => (n.props['onClick'] as (e: unknown) => unknown)(makeEvent())
+const change = (n: HostNode, value: unknown) => (n.props['onChange'] as (e: unknown) => unknown)({ target: { value, checked: value } })
+const named = (tree: unknown, name: string): HostNode => get(tree, byAttr('name', name), name)
+const settle = async () => { for (let i = 0; i < 6; i++) await tick() }
+const wait = (ms: number) => new Promise(r => { setTimeout(r, ms) })
+const rowIds = (tree: unknown) => findAll(tree, n => n.type === 'li' && typeof n.props['data-id'] === 'string').map(h => h.node.props['data-id'])
+const row = (tree: unknown, id: string): HostNode => get(tree, n => n.type === 'li' && n.props['data-id'] === id, `row ${id}`)
+const pressed = (tree: unknown) => findAll(get(tree, byAttr('aria-label', 'Category')), byAttr('aria-pressed', 'true')).map(h => h.node.props['data-value'])
+
+beforeEach(() => { env.navigations.length = 0; env.notifications.length = 0 })
+afterEach(() => { env.queryData = {} })
+
+// --- pure helpers ------------------------------------------------------------------------------
+
+describe('ledger filters, draft and pages (pure)', () => {
+  test('route <-> filters <-> documented GET /v2/trail parameters', () => {
+    const none = { preset: null, q: null, repo: null, repo_scope: null, since: null, until: null, workstream: null }
+    expect(filtersFromRoute(none)).toEqual({ preset: 'human', q: '', repo: '', since: '', until: '', workstream: '' })
+    const f = filtersFromRoute({ ...none, preset: 'flagged', q: ' gate ', repo: 'x', repo_scope: 'other', since: '2026-12-01', until: '12/09/2026', workstream: WS })
+    expect(f).toEqual({ preset: 'flagged', q: 'gate', repo: OTHER_REPOS, since: '2026-12-01', until: '', workstream: WS })
+    expect(trailQuery(f)).toEqual({ preset: 'flagged', q: 'gate', repo: '', repo_scope: 'other', since: '2026-12-01', until: '', workstream: WS })
+    expect(ledgerRoute({ ...f, repo: 'acme-api' })).toMatchObject({ tab: 'ledger', repo: 'acme-api', repo_scope: '' })
+  })
+
+  test('the composer draft: defaults, required fields and the body', () => {
+    const target = must(ROWS[0])
+    expect(overrideCodes(null)).toEqual(['accept_risk'])
+    expect(overrideCodes(target)).toEqual(['override_land_change', 'accept_risk'])
+    const note = newDraft('note', target, TAXONOMY.phases)
+    expect([note.kind, note.phase, note.evidence]).toEqual(['note', 'merge', []])
+    expect(newDraft('note', { ...target, phase: 'retro' }, TAXONOMY.phases).phase).toBe('')
+    expect(draftErrors({ ...note, phase: '' }, TAXONOMY.phases)).toEqual({ why: 'Text is required.', phase: 'Choose a phase.' })
+    expect(draftErrors({ ...note, why: 'x', evidence: [{ key: 'k', value: ' ' }] }, TAXONOMY.phases)).toEqual({ evidence: 'Each evidence row needs both a key and a value.' })
+    const ov = newDraft('override', target, TAXONOMY.phases)
+    expect(draftErrors({ ...ov, why: 'ok' }, TAXONOMY.phases)).toEqual({ evidence: 'An override needs at least one evidence row.', ack: 'Confirm that you accept the risk.' })
+    const ovBody = decisionBody({ ...ov, why: ' because ', evidence: [{ key: ' pr ', value: '351' }, { key: '', value: '' }], ack: true }, target, '')
+    expect(ovBody).toEqual({ kind: 'override', why: 'because', phase: 'merge', workstream: WS, card_id: 't_1', repo: 'omnim-ai-factonio', decision: 'override_land_change', evidence: { pr: '351' }, confirmed: true })
+    const unregistered = must(ROWS[1])
+    expect(decisionBody({ ...note, kind: 'correction', why: 'fix' }, unregistered, 'ignored')).toEqual({ kind: 'correction', why: 'fix', phase: 'merge', workstream: WS, card_id: 't_1', supersedes_id: 'd_b', confirmed: true })
+    expect(decisionBody({ ...note, why: 'global' }, null, WS)).toEqual({ kind: 'note', why: 'global', phase: 'merge', workstream: WS, confirmed: true })
+  })
+
+  test('pages: dedup by id; appended pages survive only while page 1 still ends at their cursor', () => {
+    const [a, b, c] = ROWS as [LedgerItem, LedgerItem, LedgerItem]
+    expect(dedupeRows([[a, b], [b, c, a]]).map(r => r.id)).toEqual(['d_a', 'd_b', 'd_c'])
+    const first = page([a, b], { next_cursor: 'k1', has_more: true })
+    const more = { sig: 's', after: 'k1', items: [b, c], next: null, hasMore: false }
+    expect(ledgerList(first, 's', more)).toMatchObject({ hasMore: false, cursor: null })
+    expect(ledgerList(first, 's', more).rows.map(r => r.id)).toEqual(['d_a', 'd_b', 'd_c'])
+    expect(ledgerList({ ...first, next_cursor: 'k2' }, 's', more).rows.map(r => r.id)).toEqual(['d_a', 'd_b'])
+    expect(ledgerList(first, 'other', more)).toMatchObject({ hasMore: true, cursor: 'k1', kept: null })
+  })
+})
+
+// --- surface --------------------------------------------------------------------------------------
+
+describe('Ledger surface', () => {
+  test('an older backend without v2_trail shows the capability notice and never queries the trail', () => {
+    v2Env({ caps: ['v2_events'] })
+    const tree = mountLedger().at()
+    expect(normText(get(tree, byAttr('data-state', 'unsupported')))).toContain('The Ledger needs a newer Factonio backend.')
+    expect(trailQs()).toEqual([])
+  })
+
+  test('default Human preset, total, day-grouped rows and GET /v2/trail?preset=human', async () => {
+    v2Env()
+    const m = mountLedger()
+    const tree = m.at()
+    expect(pressed(tree)).toEqual(['human'])
+    expect(findAll(get(tree, byAttr('aria-label', 'Category')), n => n.type === 'button').map(h => normText(h.node)))
+      .toEqual(['Mine', 'Human', 'Merges', 'Overrides & escapes', 'Flagged', 'All'])
+    expect(normText(get(tree, n => n.props['className'] === 'fc2-led-total'))).toBe('3 decisions in Human · showing 3')
+    expect(findAll(tree, n => n.props['className'] === 'fc2-led-day').map(h => normText(h.node)))
+      .toEqual([new Date(DAY1).toLocaleDateString([], { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }), new Date(DAY0).toLocaleDateString([], { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })])
+    expect(rowIds(tree)).toEqual(['d_a', 'd_b', 'd_c'])
+    // The live feed keeps it fresh: no polling while it is healthy.
+    expect(lastTrail().interval).toBe(false)
+    expect(await requestOf(m, lastTrail())).toBe('/v2/trail?preset=human')
+    // The repo select lists the registered repos, then "Other repositories".
+    expect(findAll(named(tree, 'repo'), n => n.type === 'option').map(h => [h.node.props['value'], normText(h.node)]))
+      .toEqual([['', 'All repositories'], ['omnim-ai-factonio', 'omnim-ai-factonio'], ['acme-api', 'acme-api'], [OTHER_REPOS, 'Other repositories']])
+  })
+
+  test('preset, repo, Other repositories and dates write the route and refetch with documented parameters', async () => {
+    v2Env()
+    const m = mountLedger()
+    let tree = m.at()
+    click(get(get(tree, byAttr('aria-label', 'Category')), byAttr('data-value', 'flagged')))
+    tree = m.at()
+    change(named(tree, 'repo'), OTHER_REPOS)
+    tree = m.at()
+    change(named(tree, 'since'), '2026-12-01')
+    tree = m.at()
+    change(named(tree, 'until'), '2026-12-09')
+    tree = m.at()
+    expect(env.navigations).toEqual([
+      '/factonio?tab=ledger&preset=flagged',
+      '/factonio?tab=ledger&preset=flagged&repo_scope=other',
+      '/factonio?tab=ledger&preset=flagged&repo_scope=other&since=2026-12-01',
+      '/factonio?tab=ledger&preset=flagged&repo_scope=other&since=2026-12-01&until=2026-12-09',
+    ])
+    expect(await requestOf(m, lastTrail())).toBe('/v2/trail?preset=flagged&since=2026-12-01&until=2026-12-09&repo_scope=other')
+    change(named(tree, 'repo'), 'acme-api')
+    m.at()
+    expect(await requestOf(m, lastTrail())).toBe('/v2/trail?preset=flagged&since=2026-12-01&until=2026-12-09&repo=acme-api')
+  })
+
+  test('a deep link restores every filter; the workstream scope shows and clears', async () => {
+    v2Env()
+    const m = mountLedger(`&preset=all&q=gate&repo=acme-api&since=2026-12-01&workstream=${WS}`)
+    let tree = m.at()
+    expect([pressed(tree), named(tree, 'q').props['value'], named(tree, 'repo').props['value'], named(tree, 'since').props['value']]).toEqual([['all'], 'gate', 'acme-api', '2026-12-01'])
+    expect(await requestOf(m, lastTrail())).toBe(`/v2/trail?preset=all&since=2026-12-01&repo=acme-api&workstream=${WS}&q=gate`)
+    expect(normText(get(tree, n => String(n.props['className']).includes('fc2-led-scope')))).toContain(`Workstream ${WS}`)
+    click(act(tree, 'clear-workstream'))
+    tree = m.at()
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=ledger&preset=all&q=gate&repo=acme-api&since=2026-12-01')
+    expect(find(tree, byAttr('data-action', 'clear-workstream'))).toBeNull()
+  })
+
+  test(`search is debounced (>= ${SEARCH_DEBOUNCE_MS} ms) before it writes q`, async () => {
+    v2Env()
+    const m = mountLedger()
+    let tree = m.at()
+    change(named(tree, 'q'), 'merg')
+    tree = m.at()
+    change(named(tree, 'q'), 'merge ')
+    tree = m.at()
+    await wait(SEARCH_DEBOUNCE_MS - 150)
+    expect(env.navigations).toEqual([])
+    await wait(250)
+    m.at()
+    expect(env.navigations).toEqual(['/factonio?tab=ledger&preset=human&q=merge'])
+    expect(await requestOf(m, lastTrail())).toBe('/v2/trail?preset=human&q=merge')
+  })
+
+  test('Load more appends before=<next_cursor> pages without duplicates; page 1 moving collapses them', async () => {
+    const [a, b, c] = ROWS as [LedgerItem, LedgerItem, LedgerItem]
+    let first = page([a, b], { next_cursor: 'k1', has_more: true, total_count: 3 })
+    v2Env({ trail: () => ok(first) })
+    const gate = deferred<unknown>()
+    const m = mountLedger('', path => (path.startsWith('/v2/trail?') ? gate.promise : {}))
+    let tree = m.at()
+    expect(rowIds(tree)).toEqual(['d_a', 'd_b'])
+    click(act(tree, 'load-more'))
+    click(act(tree, 'load-more'))
+    tree = m.at()
+    expect([act(tree, 'load-more').props['disabled'], trailRests(m)]).toEqual([true, ['/v2/trail?before=k1&preset=human']])
+    gate.resolve(page([b, c]))
+    await settle()
+    tree = m.at()
+    expect(rowIds(tree)).toEqual(['d_a', 'd_b', 'd_c'])
+    expect([find(tree, byAttr('data-action', 'load-more')), normText(get(tree, n => n.props['className'] === 'fc2-led-pager'))]).toEqual([null, 'No older decisions match.'])
+    // A live refetch whose page 1 no longer ends at k1: back to page 1 with "Load more".
+    first = page([c, a], { next_cursor: 'k9', has_more: true })
+    tree = m.at()
+    expect([rowIds(tree), find(tree, byAttr('data-action', 'load-more')) !== null]).toEqual([['d_c', 'd_a'], true])
+  })
+
+  test('a failed Load more shows the server message inline and keeps the rows', async () => {
+    v2Env({ trail: () => ok(page(ROWS.slice(0, 2), { next_cursor: 'k1', has_more: true })) })
+    const m = mountLedger('', () => { throw new Error('422: {"detail":{"code":"invalid_request","message":"before must be a cursor returned by GET /v2/trail."}}') })
+    click(act(m.at(), 'load-more'))
+    await settle()
+    const tree = m.at()
+    expect([rowIds(tree), normText(get(tree, byAttr('role', 'alert')))]).toEqual([['d_a', 'd_b'], 'before must be a cursor returned by GET /v2/trail.'])
+  })
+
+  test('loading, error (V2 message), empty with Clear, and a paused refresh keeps the rows', () => {
+    v2Env({ trail: () => LOADING })
+    expect(find(mountLedger().at(), byAttr('data-state', 'loading'))).not.toBeNull()
+    v2Env({ trail: () => ({ data: undefined, isError: true, error: new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unreadable."}}') }) as QueryResult })
+    expect(normText(get(mountLedger().at(), byAttr('data-state', 'error')))).toBe('trail.db is unreadable.')
+    v2Env({ trail: () => ok(page([])) })
+    const m = mountLedger('&q=nothing&since=2026-12-01')
+    const empty = m.at()
+    expect(normText(get(empty, byAttr('data-state', 'empty')))).toContain('No decisions match Nothing in Human fits this search, repository and date range.')
+    click(act(empty, 'clear-filters'))
+    expect(env.navigations).toEqual(['/factonio?tab=ledger&preset=human'])
+    v2Env({ trail: () => ({ data: page(ROWS), isError: true, error: new Error('network') }) as QueryResult })
+    const stale = mountLedger().at()
+    expect([rowIds(stale), normText(get(stale, byAttr('className', 'fc2-note')))]).toEqual([['d_a', 'd_b', 'd_c'], 'Live updates paused · retrying'])
+  })
+})
+
+describe('Ledger rows', () => {
+  test('disclosure: category, code, result badge, actor, repo + not registered, evidence, flags and the supersede chain', () => {
+    v2Env()
+    const m = mountLedger()
+    let tree = m.at()
+    const main = get(row(tree, 'd_b'), byAttr('data-action', 'toggle-row'))
+    expect([main.props['aria-expanded'], findAll(main, n => String(n.props['className']).startsWith('fc2-badge')).map(h => [h.node.props['data-tone'], normText(h.node)])])
+      .toEqual(['false', [['warn', 'Flagged'], ['info', 'Recorded']]])
+    click(main)
+    tree = m.at()
+    const kv = get(row(tree, 'd_b'), n => n.type === 'dl')
+    const terms = findAll(kv, n => n.type === 'dt').map(h => normText(h.node))
+    expect(terms.filter(t => t !== 'Recorded')).toEqual(['Category', 'Type code', 'Result', 'Actor', 'Repository', 'Workstream', 'Card', 'Phase', 'Evidence', 'Flags', 'Supersedes'])
+    const text = normText(kv)
+    for (const s of ['Category Human', 'Type code correction', 'Actor human', 'Repository elsewhere (not registered)', 'Phase Verify', 'Evidence None recorded', 'Flags missing_evidence']) expect(text).toContain(s)
+    click(get(row(tree, 'd_a'), byAttr('data-action', 'toggle-row')))
+    tree = m.at()
+    expect(normText(get(row(tree, 'd_a'), n => n.type === 'dl'))).toContain('Evidence change_id 351 head_sha 06c2ff04')
+  })
+
+  test('the supersede chain jumps to a loaded row (open, focus, flash); an unloaded id stays plain text', () => {
+    v2Env()
+    const m = mountLedger()
+    let tree = m.at()
+    click(get(row(tree, 'd_b'), byAttr('data-action', 'toggle-row')))
+    tree = m.at()
+    m.focusLog.length = 0
+    click(get(row(tree, 'd_b'), byAttr('data-target', 'd_c')))
+    tree = m.at()
+    const target = row(tree, 'd_c')
+    expect([target.props['data-flash'], get(target, byAttr('data-action', 'toggle-row')).props['aria-expanded']]).toEqual(['true', 'true'])
+    expect(m.focusLog.length).toBeGreaterThan(0)
+    v2Env({ trail: () => ok(page(ROWS.slice(0, 2))) })
+    const m2 = mountLedger()
+    click(get(row(m2.at(), 'd_b'), byAttr('data-action', 'toggle-row')))
+    const t2 = m2.at()
+    expect([find(t2, byAttr('data-target', 'd_c')), normText(get(row(t2, 'd_b'), n => n.type === 'dl'))]).toEqual([null, expect.stringContaining('Supersedes d_c')])
+  })
+})
+
+// --- composer -------------------------------------------------------------------------------------
+
+const saved = (id: string, o: Partial<LedgerItem> = {}) => ({ ok: true, replayed: false, decision: item(id, o) })
+const bodies = (m: Mounted) => m.posts().map(p => p.opts?.body as Rec)
+
+describe('Ledger composer', () => {
+  test('without v2_trail_decisions there is no composer, only a notice', () => {
+    v2Env({ caps: ['v2_trail', 'v2_meta_taxonomy'] })
+    const tree = mountLedger().at()
+    expect([find(tree, byAttr('data-action', 'note-new')), normText(get(tree, n => n.type === 'header' && n.props['className'] === 'fc2-led-head'))])
+      .toEqual([null, expect.stringContaining('Recording notes and overrides needs a newer Factonio backend.')])
+  })
+
+  test('note: phases from the taxonomy only, required fields marked, nothing posts until valid; success notifies, invalidates, keeps filters and flashes the new row', async () => {
+    let rows = ROWS
+    v2Env({ trail: () => ok(page(rows)) })
+    const m = mountLedger('&preset=all&q=x', () => saved('d_new', { kind: 'note' }))
+    let tree = m.at()
+    click(act(tree, 'note-new'))
+    tree = m.at()
+    const form = get(tree, n => n.type === 'form')
+    expect(normText(get(form, n => n.type === 'h3'))).toBe('Add note or correction')
+    expect(findAll(named(form, 'phase'), n => n.type === 'option').map(h => h.node.props['value'])).toEqual(['', 'build', 'merge', 'verify'])
+    expect(find(form, byAttr('name', 'fc2-led-kind'))).toBeNull()
+    expect(normText(form)).toContain('Text (required)')
+    expect(normText(form)).toContain('Phase (required)')
+    click(act(tree, 'save'))
+    await settle()
+    tree = m.at()
+    expect([m.posts(), named(tree, 'why').props['aria-invalid'], named(tree, 'phase').props['aria-invalid']]).toEqual([[], 'true', 'true'])
+    change(named(tree, 'why'), ' Checked the gate by hand. ')
+    change(named(tree, 'phase'), 'build')
+    tree = m.at()
+    click(act(tree, 'save'))
+    await settle()
+    expect(bodies(m)).toEqual([{ kind: 'note', why: 'Checked the gate by hand.', phase: 'build', confirmed: true, idempotency_key: expect.stringMatching(/^ak_/) }])
+    expect(m.posts()[0]?.path).toBe('/v2/trail/decisions')
+    expect(env.notifications).toEqual([{ kind: 'success', message: 'Note added' }])
+    expect(m.client.invalidated).toEqual(['factonio/v2'])
+    rows = [item('d_new'), ...ROWS]
+    tree = m.at()
+    expect([find(tree, n => n.type === 'form'), row(tree, 'd_new').props['data-flash'], pressed(tree), named(tree, 'q').props['value'], env.navigations]).toEqual([null, 'true', ['all'], 'x', []])
+  })
+
+  test('correction from a row supersedes it, defaults to its phase and carries its context', async () => {
+    v2Env()
+    const m = mountLedger('', () => saved('d_fix'))
+    let tree = m.at()
+    click(get(row(tree, 'd_a'), byAttr('data-action', 'toggle-row')))
+    tree = m.at()
+    click(get(row(tree, 'd_a'), byAttr('data-action', 'note-row')))
+    tree = m.at()
+    const form = get(tree, n => n.type === 'form')
+    expect(normText(get(form, n => String(n.props['className']).includes('fc2-led-target')))).toBe('Applies to Change landed Row d_a. Merged')
+    expect(named(form, 'phase').props['value']).toBe('merge')
+    const correction = must(findAll(form, byAttr('name', 'fc2-led-kind')).find(h => h.node.props['value'] === 'correction'))
+    change(correction.node, true)
+    change(named(m.at(), 'why'), 'Wrong change id.')
+    tree = m.at()
+    expect(normText(act(tree, 'save'))).toBe('Add correction')
+    click(act(tree, 'save'))
+    await settle()
+    expect(bodies(m)).toEqual([{ kind: 'correction', why: 'Wrong change id.', phase: 'merge', workstream: WS, card_id: 't_1', repo: 'omnim-ai-factonio', supersedes_id: 'd_a', confirmed: true, idempotency_key: expect.any(String) }])
+    expect(env.notifications).toEqual([{ kind: 'success', message: 'Correction added' }])
+  })
+
+  test('override needs evidence and the acknowledgement; decision is override_<code> or accept_risk', async () => {
+    v2Env()
+    const m = mountLedger('', () => saved('d_ov'))
+    let tree = m.at()
+    click(get(row(tree, 'd_c'), byAttr('data-action', 'toggle-row')))
+    tree = m.at()
+    click(get(row(tree, 'd_c'), byAttr('data-action', 'override-row')))
+    tree = m.at()
+    expect(findAll(named(tree, 'decision'), n => n.type === 'option').map(h => h.node.props['value'])).toEqual(['override_land_change', 'accept_risk'])
+    change(named(tree, 'why'), 'Flaky e2e; accepted.')
+    tree = m.at()
+    click(act(tree, 'save'))
+    await settle()
+    tree = m.at()
+    expect(m.posts()).toEqual([])
+    expect(normText(get(tree, byAttr('id', 'fc2-led-ev-err')))).toBe('An override needs at least one evidence row.')
+    expect(normText(get(tree, byAttr('id', 'fc2-led-ack-err')))).toBe('Confirm that you accept the risk.')
+    change(get(tree, byAttr('aria-label', 'Evidence 1 key')), 'failing_check')
+    change(get(m.at(), byAttr('aria-label', 'Evidence 1 value')), 'e2e-linux')
+    change(named(m.at(), 'decision'), 'accept_risk')
+    change(named(m.at(), 'ack'), true)
+    tree = m.at()
+    click(act(tree, 'save'))
+    await settle()
+    expect(bodies(m)).toEqual([{ kind: 'override', why: 'Flaky e2e; accepted.', phase: 'merge', workstream: WS, card_id: 't_1', repo: 'omnim-ai-factonio', decision: 'accept_risk', evidence: { failing_check: 'e2e-linux' }, confirmed: true, idempotency_key: expect.any(String) }])
+    expect(env.notifications).toEqual([{ kind: 'success', message: 'Override recorded' }])
+  })
+
+  test('a server error shows inline; a retry of the unchanged body reuses the key, an edit rotates it; one post per double click', async () => {
+    const gate = deferred<unknown>()
+    let calls = 0
+    v2Env()
+    const m = mountLedger('', path => {
+      if (path !== '/v2/trail/decisions') return {}
+      calls++
+      if (calls === 1) throw new Error('403: {"detail":{"code":"forbidden","message":"Overrides are owner-only: they cannot be recorded from a Factonio worker."}}')
+      if (calls === 3) return gate.promise
+      throw new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable: the decision was not recorded."}}')
+    })
+    let tree = m.at()
+    click(act(tree, 'note-new'))
+    change(named(m.at(), 'why'), 'First try')
+    change(named(m.at(), 'phase'), 'build')
+    tree = m.at()
+    click(act(tree, 'save'))
+    await settle()
+    tree = m.at()
+    expect(normText(get(get(tree, n => n.type === 'form'), byAttr('role', 'alert')))).toBe('Overrides are owner-only: they cannot be recorded from a Factonio worker.')
+    click(act(tree, 'save'))
+    await settle()
+    change(named(m.at(), 'why'), 'Second try')
+    tree = m.at()
+    click(act(tree, 'save'))
+    click(act(tree, 'save'))
+    await settle()
+    const keys = bodies(m).map(b => b['idempotency_key'])
+    expect(keys).toHaveLength(3)
+    expect([keys[0] === keys[1], keys[1] === keys[2]]).toEqual([true, false])
+    expect(act(m.at(), 'save').props['disabled']).toBe(true)
+    gate.resolve(saved('d_ok'))
+    await settle()
+    expect(find(m.at(), n => n.type === 'form')).toBeNull()
+  })
+
+  test('a 2xx answer without the recorded decision fails closed: the form stays open with a notice', async () => {
+    v2Env()
+    const m = mountLedger('', path => (path === '/v2/trail/decisions' ? { ok: true } : {}))
+    click(act(m.at(), 'note-new'))
+    change(named(m.at(), 'why'), 'Anything')
+    change(named(m.at(), 'phase'), 'build')
+    click(act(m.at(), 'save'))
+    await settle()
+    const tree = m.at()
+    expect([normText(get(get(tree, n => n.type === 'form'), byAttr('role', 'alert'))), env.notifications]).toEqual(['Factonio answered without the recorded decision; refresh the Ledger to check it.', []])
+  })
+})
