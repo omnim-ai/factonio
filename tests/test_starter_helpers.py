@@ -1161,6 +1161,24 @@ class TestFlagAuditCheck(_RepoCase):
         assert report is not None
         self.assertIn(("new-ui", True, False), [(f["key"], f["tested_on"], f["tested_off"]) for f in report["flags"]])
 
+    def test_read_stops_at_the_cap_when_a_file_grows_after_fstat(self) -> None:
+        path = self.repo / "grown.json"
+        path.write_bytes(b"x" * 400)
+        real_fstat, real_read, read = os.fstat, os.read, []
+
+        def small_fstat(fd: int) -> Any:
+            info = real_fstat(fd)
+            return mock.Mock(st_mode=info.st_mode, st_size=100)
+
+        def counting_read(fd: int, n: int) -> bytes:
+            read.append(len(chunk := real_read(fd, min(n, 50))))
+            return chunk
+        with mock.patch.object(os, "fstat", small_fstat), mock.patch.object(os, "read", counting_read):
+            self.assertIsNone(flag_check._read_regular(str(path), 200))
+            self.assertEqual(sum(read), 201)
+            path.write_bytes(b"x" * 200)
+            self.assertEqual(flag_check._read_regular(str(path), 200), b"x" * 200)
+
     def test_cli_multi_member_any_value_exits_2_and_keeps_the_report(self) -> None:
         out = self.repo / "build/factonio/flag-audit.json"
         self.assertEqual(self.audit(REGISTRY_V1, "--as-of", "2026-12-10")[0], 0)

@@ -840,10 +840,9 @@ def _read_fd(fd: int, limit: int = MAX_FILE_BYTES) -> Optional[bytes]:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
         return None
-    chunks: List[bytes] = []
-    while chunk := os.read(fd, limit + 1):
-        chunks.append(chunk)
-    data = b"".join(chunks)
+    data = b""
+    while len(data) <= limit and (chunk := os.read(fd, limit + 1 - len(data))):
+        data += chunk
     return data if len(data) <= limit else None
 
 
