@@ -29,7 +29,7 @@ function UnitRight({ ctx, workstream, unit, need, taxonomy }: Omit<UnitRowProps,
   if (need !== undefined) return <Badge tone="warn">{kindLabel(taxonomy, need.kind)}</Badge>
   if (unit.state === 'running') {
     return <span className="fc2-urow-run">
-      <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="rs" label="Running" /></span>
+      <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="spin" label="Running" /></span>
       <UnitElapsed key="t" ctx={ctx} workstream={workstream} unitKey={unit.key} />
     </span>
   }

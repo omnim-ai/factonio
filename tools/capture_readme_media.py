@@ -159,6 +159,8 @@ function applyProps(el, props, isSvg) {
       el.setAttribute('clip-rule', String(v));
     } else if (k === 'strokeDasharray') {
       el.setAttribute('stroke-dasharray', String(v));
+    } else if (k === 'strokeOpacity') {
+      el.setAttribute('stroke-opacity', String(v));
     } else if (k === 'viewBox') {
       el.setAttribute('viewBox', String(v));
     } else if (k === 'onChange') {

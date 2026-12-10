@@ -1,13 +1,15 @@
 // Unit 6 (`v2-rail-beacon-directives`): the session watch rail (`/v2/workstreams` + `/v2/inbox` scoped to the
 // focused session), its master–detail from 560px and no-session state, the Beacon's global Inbox popover and the
 // `::your-turn` card kept in step with the Inbox. No JSX: views load after ./harness mocks the jsx-runtime.
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, registerPlugin, Hooks, expand, tick } from './harness'
 
 const { beaconTitle } = await import('../views/ambient/Beacon')
 const { liveSeconds } = await import('../views/rail/railData')
+const { STYLES } = await import('../styles/styles')
+const { WATERMARK_MASK } = await import('../styles/watermark.generated')
 
 type Rec = Record<string, unknown>
 type Opts = UseQueryOptions<unknown>
@@ -126,19 +128,51 @@ describe('session watch rail', () => {
     expect(find(m.render(), n => normText(n).includes('outside this session'))).toBeNull()
   })
 
-  test('one-line unit rows: spine, need badge, Raster Scan and live elapsed only while running', () => {
-    const tree = mountRail().render()
+  test('one-line unit rows: spine, need badge, the stock spinner and live elapsed only while running', () => {
+    const now = spyOn(performance, 'now').mockReturnValue(3_700)
+    const m = mountRail()
+    const tree = m.render()
     const alpha = section(tree, 'alpha')
     const row = (key: string) => get(alpha, n => n.props['data-action'] === 'open-unit' && n.props['data-unit'] === key)
     expect(get(row('pr:1'), byAttr('role', 'img')).props['aria-label']).toBe('Build passed, Mechanical Verification passed, AI Verification waiting, Merge Gate waiting')
     expect(normText(row('pr:1'))).toBe('Land me Ready to land')
     expect(normText(row('pr:2'))).toBe('Busy one 1h 0m')
-    expect(findAll(row('pr:2'), byAttr('data-glyph', 'rs')).length).toBeGreaterThan(0)
-    expect(find(get(row('pr:1'), n => n.type === 'span' && n.props['className'] === 'fc2-badge fc2-badge--sm'), byAttr('data-glyph', 'rs'))).toBeNull()
+    // The spine's running step is decorative; the right slot's spinner is named "Running".
+    expect(findAll(row('pr:2'), byAttr('data-glyph', 'spinner')).map(h => [h.node.props['aria-hidden'], h.node.props['aria-label']])).toEqual([['true', undefined], [undefined, 'Running']])
+    const spin = get(row('pr:2'), byAttr('aria-label', 'Running'))
+    expect([spin.props['className'], spin.props['viewBox'], spin.props['role'], spin.props['style']]).toEqual(['fc2-g fc2-spin', '0 0 10 10', 'img', { animationDelay: '-100ms' }])
+    expect(findAll(spin, n => n.type === 'circle' || n.type === 'path').map(h => h.node.props)).toEqual([
+      { cx: 5, cy: 5, fill: 'none', r: 4, stroke: 'currentColor', strokeOpacity: 0.25, strokeWidth: 1.6, children: null },
+      { d: 'M5 1a4 4 0 0 1 4 4', fill: 'none', stroke: 'currentColor', strokeLinecap: 'round', strokeWidth: 1.6, children: null },
+    ])
+    // Phase-locked at mount: a later render keeps the same negative delay, so the rotation never restarts.
+    now.mockReturnValue(5_000)
+    expect(findAll(section(m.render(), 'alpha'), byAttr('data-glyph', 'spinner')).map(h => h.node.props['style'])).toEqual([{ animationDelay: '-100ms' }, { animationDelay: '-100ms' }])
+    now.mockRestore()
+    expect(find(get(row('pr:1'), n => n.type === 'span' && n.props['className'] === 'fc2-badge fc2-badge--sm'), byAttr('data-glyph', 'spinner'))).toBeNull()
     expect(normText(get(alpha, hasCls('fc2-frame')))).toBe('Define · done Design · done 2 units')
     expect(liveSeconds({ active_seconds: 10, live_anchors_ms: [1_000, 3_000] }, 5_000)).toBe(16)
   })
 
+
+  test('styles: the spinner turns 1.2s and stops for reduced motion or paused renderers; idle states carry the watermark', () => {
+    const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
+    expect(rule('.fc2-spin')).toContain('transform-origin: 50% 50%; animation: fc2-spin 1.2s linear infinite;')
+    expect(rule(':root[data-renderer-animations-paused] .fc2-spin')).toContain('animation: none !important;')
+    expect(STYLES).toMatch(/@media \(prefers-reduced-motion: reduce\) \{[^@]*\n {2}\.fc2-spin \{ animation: none; \}/)
+    expect(STYLES).not.toMatch(/fc2-rs\b/)
+    expect(STYLES).toContain('--fc2-fg-2: color-mix(in srgb, var(--ui-text-primary) 70%, transparent);')
+    expect(STYLES).toContain('--fc2-ok: var(--ui-success, var(--ui-green, var(--ui-text-secondary)));')
+    // The mask is the generated inline PNG: no request, and it is painted in a theme colour, never a literal.
+    expect(WATERMARK_MASK).toMatch(/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/)
+    expect([...STYLES.matchAll(/url\(([^)]*)\)/g)].map(m => m[1])).toEqual([`"${WATERMARK_MASK}"`])
+    expect(STYLES).not.toMatch(/#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(/i)
+    const idle = ':is(.fc2-calm[data-empty="inbox"], .fc2-calm[data-empty="workstreams"], .fc2-rail-empty, .fc2-rail-list > .fc2-rail-calm:last-child):not(.fc2-rail-empty *)'
+    const after = STYLES.slice(STYLES.indexOf(`\n${idle}::after {`))
+    expect(after.slice(0, after.indexOf('}'))).toContain('background: color-mix(in srgb, var(--foreground, var(--ui-text-primary)) 10%, transparent);')
+    expect(after).toContain('mask-image: var(--fc2-wm);')
+    expect(STYLES).toContain(`@media (forced-colors: active) {\n  ${idle}::after { display: none; }\n}`)
+  })
 
   test('more than two merged units fold behind "N merged units"; two never fold', () => {
     const m = mountRail()

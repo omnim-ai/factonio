@@ -6,7 +6,7 @@ type StageState = UnitSummaryV2['spine'][number]
 
 const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; word: string }>> = {
   pending: { glyph: 'ring', tone: 'muted', word: 'waiting' },
-  running: { glyph: 'rs', tone: 'info', word: 'running' },
+  running: { glyph: 'spin', tone: 'info', word: 'running' },
   pass: { glyph: 'dot', tone: 'ok', word: 'passed' },
   fail: { glyph: 'x', tone: 'bad', word: 'failed' },
   warn: { glyph: 'dia', tone: 'warn', word: 'needs attention' },

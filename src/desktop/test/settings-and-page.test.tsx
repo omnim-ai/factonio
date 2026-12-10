@@ -190,7 +190,7 @@ describe('status-bar Beacon', () => {
     answerStatus(ok(statusOf(attention(7, 2, 7))))
     const tree = mountArea('status-pill').render()
     expect(readBeacon(tree).title.split('\n')).toEqual(['7 need you · 2 running', ...[1, 2, 3, 4, 5].map(i => `• Item ${i}`)])
-    expect(findAll(get(tree, hasCls('fc2-beacon')), n => n.type === 'svg').map(h => h.node.props['data-glyph'])).toEqual(['dia', 'rs'])
+    expect(findAll(get(tree, hasCls('fc2-beacon')), n => n.type === 'svg').map(h => h.node.props['data-glyph'])).toEqual(['dia', 'spinner'])
     answerStatus(ok(statusOf(attention(0, 0))))
     expect(findAll(get(mountArea('status-pill').render(), hasCls('fc2-beacon')), n => n.type === 'svg')).toEqual([])
   })
