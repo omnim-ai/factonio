@@ -107,13 +107,14 @@ def _stat_token(path: Path) -> Optional[tuple[Any, ...]]:
 
 def _expand_otlp_file_path(settings: Mapping[str, Any]) -> Mapping[str, Any]:
     """A copy of ``settings`` with a leading ``~`` in ``otlp_file_path`` expanded: the shell-side expansion the pure
-    absolute-only `resolve_otlp_settings` requires. An unresolvable ``~user`` (or NUL) stays raw so the core fails it
-    closed as invalid; ``settings`` itself is never mutated."""
+    absolute-only `resolve_otlp_settings` requires. Only the ``~`` prefix is rewritten (no strip, no normalization), so
+    a trailing ``/`` or control character still reaches the core validator; an unresolvable ``~user`` (or NUL) stays
+    raw so the core fails it closed as invalid; ``settings`` itself is never mutated."""
     raw = settings.get("otlp_file_path") if isinstance(settings, Mapping) else None
-    if not (isinstance(raw, str) and raw.strip().startswith("~")):
+    if not (isinstance(raw, str) and raw.startswith("~")):
         return settings
     try:
-        return {**settings, "otlp_file_path": str(Path(raw.strip()).expanduser())}
+        return {**settings, "otlp_file_path": os.path.expanduser(raw)}
     except (RuntimeError, ValueError):
         return settings
 

@@ -219,6 +219,11 @@ class TestSettingsAndListeners(unittest.TestCase):
             _write_settings(home, otlp_export="file", otlp_file_path="~nonexistentuser_factonio/t.jsonl")
             settings = sinks.current_settings()
             self.assertEqual((settings.file_enabled, settings.file_source), (False, "invalid"))
+            for bad in ("~/new-directory/", "~/control\n", "~/control\r", "~/control\t", "~/bad\x00.jsonl"):
+                _write_settings(home, otlp_export="file", otlp_file_path=bad)
+                settings = sinks.current_settings()
+                self.assertEqual((bad, settings.file_enabled, settings.file_source), (bad, False, "invalid"))
+            self.assertFalse((home / "new-directory").exists())
 
     def test_written_decisions_emit_once_and_replays_never_double_emit(self):
         with isolated_hermes_home() as home:
@@ -478,9 +483,12 @@ class TestTelemetryCli(unittest.TestCase):
                              (0, ["otlp_export", "otlp_file_path"],
                               {"path": str(home / "traces" / "cli.jsonl"), "source": "custom"}, True))
             before = (home / "config.yaml").read_bytes()
-            code, out, _ = self._run("telemetry", "--file-path", "~nonexistentuser_factonio/t.jsonl", "--json")
-            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
-            self.assertEqual((home / "config.yaml").read_bytes(), before)
+            for bad in ("~nonexistentuser_factonio/t.jsonl", "~/new-directory/", "~/control\n", "~/control\r",
+                        "~/control\t"):
+                code, out, _ = self._run("telemetry", "--file-path", bad, "--json")
+                self.assertEqual((bad, code, json.loads(out)["ok"]), (bad, 1, False))
+                self.assertEqual((home / "config.yaml").read_bytes(), before)
+            self.assertFalse((home / "new-directory").exists())
 
     def test_invalid_values_exit_1_and_write_nothing(self):
         with isolated_hermes_home() as home:
