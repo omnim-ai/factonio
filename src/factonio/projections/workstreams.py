@@ -441,17 +441,23 @@ def retry_reason(round_index: int, max_retries: Any) -> str:
     return f"Retry {round_index}{total} is running"
 
 
+def _change_slug(repo: str, facts: WorkstreamFacts) -> Optional[str]:
+    """Registered slug of a Change's own repository (a local unit's ``repo`` is empty, so `unit_policy` of the unit
+    would fall back to the workstream repository), else ``None``."""
+    return unit_policy({"repo": repo}, facts)[2] if repo.strip() else None
+
+
 def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
     """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge),
-    pinned to the registered slug of the unit's repository (none when it is unregistered); while a Build retry is
+    pinned to the registered slug of the target's repository (none when it is unregistered); while a Build retry is
     queued or running it pins the previous rounds and is disabled."""
-    slug = unit_policy(unit, facts)[2]
-    if unit["countersigned"] or slug is None:
+    if unit["countersigned"]:
         return []
     retry = retry_round(unit["cards"])
     rounds = unit_rounds(unit["cards"])[:-1] if retry is not None else [unit["cards"]]
     target = countersign_target(unit["key"], [c for rnd in rounds for c in rnd], panels)
-    if target is None:
+    slug = _change_slug(target["repo"], facts) if target is not None else None
+    if target is None or slug is None:
         return []
     reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
     return [actions.countersign_action(
@@ -461,10 +467,11 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -
 
 
 def _revoke(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, Any]]:
-    """Revoke of the unit's countersign, pinned to the registered slug of its repository (none when unregistered)
-    and the Change it covers (`unit_change`: a PR number or a branch)."""
-    cid, slug = _card_id(unit["countersign_id"]), unit_policy(unit, facts)[2]
+    """Revoke of the unit's countersign, pinned to the registered slug of the covered Change's repository (none when
+    unregistered) and that Change (`unit_change`: a PR number or a branch)."""
+    cid = _card_id(unit["countersign_id"])
     change = unit_change(str(unit["key"]), unit["cards"]) if unit["countersigned"] else None
+    slug = _change_slug(change[0], facts) if change is not None else None
     if cid is None or change is None or slug is None:
         return []
     return [actions.revoke_countersign_action(repo=slug, change_id=change[1], countersign_id=cid)]

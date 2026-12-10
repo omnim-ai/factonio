@@ -393,6 +393,24 @@ class TestRepoScopedUnits(unittest.TestCase):
         self.assertEqual(_kinds(unit)["revoke_countersign"]["pins"],
                          {"repo": "acme-api", "change_id": "feat-x", "revoke": "d_cs1"})
 
+    def test_local_unit_pins_its_targets_slug_not_the_workstream_repository(self):
+        local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        cards = [_card("t_b1", "build", "done", T0, local_target=local),
+                 _card("t_vc", "verify-code", "done", T0 + 1, local_target=local, parents=["t_b1"], verdict="reject")]
+        row = {"id": "d_cs1", "decision": "countersign_rejection", "ts": "2026-09-21T12:00:00+00:00",
+               "result": "countersigned", "is_superseded": False, "actor": "human",
+               "evidence": {"repo": "acme/api", "change_id": "feat-x", "head_sha": SHA, "verify_card_ids": ["t_vc"]}}
+        home = {"meta": {"repo": "zeta/web"}, "registered_repo": "zeta-web"}
+        for policies, slug in (({"acme/api": ("ask", "squash", "acme-registered")}, "acme-registered"),
+                               ({"acme/api": ("ask", "squash", None)}, None), ({}, None)):
+            with self.subTest(policies=policies):
+                fresh = ws.project_workstream(_facts(cards, repo_policies=policies, **home))["units"][0]
+                signed = ws.project_workstream(_facts(cards, repo_policies=policies, registered_repo="zeta-web",
+                                                      meta={"repo": "zeta/web", "governing_trail": [row]}))
+                pins = [_kinds(u).get(k, {}).get("pins", {}).get("repo")
+                        for u, k in ((fresh, "countersign"), (signed["units"][0], "revoke_countersign"))]
+                self.assertEqual(pins, [slug, slug])
+
 
 class TestFailClosedVerdictsAndCountersign(unittest.TestCase):
     def test_round_verdicts_fold_parallel_lanes_fail_closed(self):
