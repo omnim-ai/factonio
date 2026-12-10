@@ -1,15 +1,15 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { INSIGHT_RANGES, navigatePage, useRoute } from '../../api/routes'
+import { INSIGHT_RANGES, navigatePage, pageHref, useRoute } from '../../api/routes'
 import { useState } from '../../api/runtime'
-import { getInsights, getPolicy, getRepos, hasCapability, v2Key } from '../../api/v2'
-import { Badge } from '../../components/Badge'
+import { getInsights, getRepos, hasCapability, v2Key } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import { SPARK, fmtDur, sparkPath, sparkPoints } from '../../pure/formatters'
-import type { InsightsBucket, InsightsPhaseDuration, InsightsResponse, InsightsTile, PolicyResponse, ReposResponse, StatusResponse } from '../../types/api.generated'
+import type { InsightsBucket, InsightsPhaseDuration, InsightsResponse, InsightsTile, ReposResponse, StatusResponse } from '../../types/api.generated'
+import { NavLink } from '../rail/NavLink'
 import { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tileValue } from './tiles'
 
 export type InsightRange = (typeof INSIGHT_RANGES)[number]
@@ -32,30 +32,15 @@ function useScope() {
   return [scope, apply] as const
 }
 
-const sourceText = (source: string) => (source === 'invalid' ? 'invalid value' : `from ${source}`)
+/** The one pointer to where model routing is configured (Insights only measures it). */
+const POLICY_HREF = pageHref({ tab: 'settings', section: 'policy' })
 
-/** "Model routing": the current configuration, outside the range-scoped box. */
-function ModelRouting({ ctx }: { ctx: PluginContext }) {
-  const { query, paused } = useV2Query<PolicyResponse>(ctx, { queryKey: v2Key('policy'), queryFn: () => getPolicy(ctx) })
-  return <section className="fc2-ins-routing" aria-labelledby="fc2-ins-routing-h">
-    <h3 key="h" id="fc2-ins-routing-h" className="fc2-ins-h">{'Model routing'}</h3>
-    <ScreenState key="s" query={query} paused={paused}>
-      {(p: PolicyResponse) => <div className="fc2-ins-routing-row">
-        <span key="note" className="fc2-help">{'Current configuration, not affected by the range below'}</span>
-        <span key="rigor" data-field="default_rigor">
-          {'Rigor '}
-          <b key="v">{p.defaults.default_rigor.effective === null ? '—' : String(p.defaults.default_rigor.effective)}</b>
-          <span key="s" className="fc2-help">{` (${sourceText(p.defaults.default_rigor.source)})`}</span>
-        </span>
-        <span key="panel" data-field="verify_panel">
-          {'Verification Panel '}
-          {p.verify_panel.valid ? <Badge key="b" tone="ok">{'Valid'}</Badge> : <Badge key="b" tone="warn">{'Not valid'}</Badge>}
-        </span>
-        {p.verify_panel.warning ? <p key="w" className="fc2-err" role="status">{p.verify_panel.warning}</p> : null}
-        <button key="go" type="button" className="fc2-btn fc2-btn--sm fc2-btn--ghost" data-action="open-policy" onClick={() => navigatePage({ tab: 'repos', section: 'policy' })}>{'Edit in Factory policy'}</button>
-      </div>}
-    </ScreenState>
-  </section>
+function PolicyLink() {
+  return <p className="fc2-ins-policy">
+    {'Model routing and the Verification Panel are set in '}
+    <NavLink key="a" href={POLICY_HREF} className="fc2-link" arrow={false}>{'Factory policy'}</NavLink>
+    {'.'}
+  </p>
 }
 
 const shortDay = (ms: number) => new Date(ms).toLocaleDateString([], { month: 'short', day: 'numeric' })
@@ -160,7 +145,7 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
       <h2 key="t" className="fc2-ins-title">{'Insights'}</h2>
       <p key="s" className="fc2-sub">{'How the factory performed: every number below is served for the chosen range.'}</p>
     </header>
-    {hasCapability(status, 'v2_policy') ? <ModelRouting key="r" ctx={ctx} /> : null}
+    {hasCapability(status, 'v2_policy') ? <PolicyLink key="r" /> : null}
     <section key="s" className="fc2-ins-scope" aria-labelledby="fc2-ins-scope-h">
       <div key="head" className="fc2-ins-scope-head">
         <h3 key="h" id="fc2-ins-scope-h" className="fc2-ins-h">{`${scope.range === 'all' ? 'All time' : `Last ${rangeLabel(scope.range)}`} · ${scope.repo || 'All repositories'}`}</h3>
@@ -174,7 +159,7 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
   </div>
 }
 
-/** Insights (`GET /v2/insights`, `GET /v2/policy`): five served KPI tiles with per-period sparklines. */
+/** Insights (`GET /v2/insights`): five served KPI tiles with per-period sparklines. */
 export function InsightsView({ ctx }: { ctx: PluginContext }) {
   const { status } = useStatusQuery(ctx)
   return <CapabilityGate status={status} requires={['v2_insights']} surface="Insights">

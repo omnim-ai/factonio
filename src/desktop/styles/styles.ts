@@ -331,10 +331,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-head { display: flex; flex-direction: column; gap: 2px; }
 .fc2-ins-title { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
 .fc2-ins-h { margin: 0; font-size: var(--fc2-t13); font-weight: 600; line-height: 20px; }
-.fc2-ins-routing { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 12px 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
-.fc2-ins-routing .fc2-content, .fc2-ins-routing .fc2-state { padding: 0; text-align: left; }
-.fc2-ins-routing-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: var(--fc2-t13); }
-.fc2-ins-routing-row > span { display: inline-flex; align-items: center; gap: 6px; }
+.fc2-ins-policy { margin: 0; font-size: var(--fc2-t13); color: var(--fc2-fg-1); }
+.fc2-ins-policy .fc2-link { display: inline; min-height: 0; }
 .fc2-ins-scope { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); }
 .fc2-ins-scope > .fc2-content { display: flex; flex-direction: column; gap: 16px; }
 .fc2-ins-scope-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
@@ -355,7 +353,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ins-table thead th { color: var(--fc2-fg-2); font-weight: 500; }
 .fc2-ins-table tbody th { font-weight: 500; }
 .fc2-ins-table .fc2-num { text-align: right; font-variant-numeric: tabular-nums; }
-@media (forced-colors: active) { .fc2-ins-tile, .fc2-ins-routing, .fc2-ins-scope { border-color: CanvasText; } .fc2-ins-line { stroke: CanvasText; } .fc2-ins-dot { fill: CanvasText; } }
+@media (forced-colors: active) { .fc2-ins-tile, .fc2-ins-scope { border-color: CanvasText; } .fc2-ins-line { stroke: CanvasText; } .fc2-ins-dot { fill: CanvasText; } }
 
 /* == fc2:repos == */
 .fc2-repos-tab { display: flex; flex-direction: column; gap: 16px; padding-top: 12px; font-size: var(--fc2-t13); color: var(--fc2-fg-0); }
@@ -408,7 +406,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-policy > .fc2-content { display: flex; flex-direction: column; gap: 12px; }
 .fc2-policy-lead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .fc2-policy-lead .fc2-sub { flex: 1; }
-.fc2-repos-tab .fc2-card { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; }
+.fc2-repos-tab .fc2-card { display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 10px; padding: 12px 16px; }
 .fc2-repos-tab .fc2-card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .fc2-repos-tab .fc2-card-t { flex: 1; margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
 .fc2-repos-tab .fc2-card .fc2-pol { padding: 0; }
@@ -426,8 +424,6 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 
 /* == fc2:settings == */
 .fc2-settings { max-width: 640px; color: var(--fc2-fg-0); font-size: var(--fc2-t13); }
-.fc2-settings-card { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; padding: 16px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
-.fc2-settings .fc2-card-t { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
 .fc2-settings .fc2-sub { margin: 0; font-size: var(--fc2-t13); line-height: 20px; color: var(--fc2-fg-1); }
 .fc2-settings a.fc2-btn, .fc2-repos-tab a.fc2-btn { text-decoration: none; }
 

@@ -5,12 +5,12 @@ import type { PageTab } from '../../api/routes'
 import { useRef } from '../../api/runtime'
 import { INSIGHTS_TAB } from './InsightsTab'
 import { LEDGER_TAB } from './LedgerTab'
-import { REPOS_TAB } from './ReposTab'
+import { SETTINGS_TAB } from './SettingsTab'
 import type { PageTabSpec } from './tabSpec'
 import { WORK_TAB } from './WorkTab'
 
-/** Tab order Work · Insights · Ledger · Repositories & policy; unshipped tabs are hidden. */
-export const TABS: readonly PageTabSpec[] = [WORK_TAB, INSIGHTS_TAB, LEDGER_TAB, REPOS_TAB]
+/** Tab order Work · Ledger · Insights · Settings; unshipped tabs are hidden. */
+export const TABS: readonly PageTabSpec[] = [WORK_TAB, LEDGER_TAB, INSIGHTS_TAB, SETTINGS_TAB]
 const VISIBLE: readonly PageTabSpec[] = TABS.filter(t => t.shipped)
 const VISIBLE_IDS: readonly PageTab[] = VISIBLE.map(t => t.id)
 
@@ -47,7 +47,7 @@ export function FactonioPage({ ctx }: { ctx: PluginContext }) {
     <div className="fc2-wrap" data-tab={tab ?? undefined}>
       <header key="head" className="fc2-page-head">
         <h1 key="t" className="fc2-title">{'Factonio'}</h1>
-        <p key="s" className="fc2-sub">{'One factory, three jobs: act, watch, audit and tune.'}</p>
+        <p key="s" className="fc2-sub">{'Every chat and repository: act, audit, measure, tune.'}</p>
         {tab === null ? null : <PageTabs key="tabs" ctx={ctx} tab={tab} onSelect={select} />}
       </header>
       {active === undefined ? null : <section key={`panel-${active.id}`} className="fc2-panel" role="tabpanel" id={`fc2-panel-${active.id}`} aria-labelledby={`fc2-tab-${active.id}`} data-tab={active.id}>

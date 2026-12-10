@@ -37,6 +37,7 @@ const REPLY = item({
   id: 'reply_blocked-0000000000000002', kind: 'reply_blocked', title: 'Which retry budget applies?', sentence: 'A worker is blocked and waits for your reply.',
   context: 'Blocked: 3 or 5 retries?', unit_key: 'pr:43', card_id: 't_bbbb2222', actions: [],
 })
+const REPLY_2 = { ...REPLY, id: 'reply_blocked-0000000000000007', title: 'Which base branch?', card_id: 't_cccc3333' }
 const HARNESS = item({
   id: 'approve_harness-0000000000000003', kind: 'approve_harness', title: 'Approve the harness of acme-api', workstream: null, unit_key: null, card_id: null,
   sentence: 'The live .factonio/ harness is not approved; Mechanical Verification waits for you.', context: null, created_ms: null,
@@ -148,7 +149,7 @@ describe('Work tab: gates', () => {
     expect(m.focusLog).toEqual(['Selected work'])
     again(m)
     expect(m.focusLog).toEqual(['Selected work'])
-    fire(find(gate(tree), byAttr('data-action', 'back-to-work')))
+    fire(find(detail(tree), byAttr('data-action', 'back-to-work')))
     expect(env.navigations.at(-1)).toBe('/factonio?tab=work&status=done')
     // Nothing needs you and nothing routed: nothing is selected.
     v2Env(ok(inboxOf([HANDLED])))
@@ -160,8 +161,8 @@ describe('Work tab: gates', () => {
     const legacy = at(mountArea('page'), `#/factonio?tab=inbox&item=${HARNESS.id}`)
     expect([panel(legacy).props['data-tab'], picked(legacy), gate(legacy).props['data-id']]).toEqual(['work', 'true', HARNESS.id])
     const m = mountArea('page')
-    const closed = get(detail(at(m, '#/factonio?tab=work&item=gone-1')), byAttr('data-empty', 'not-found'))
-    expect(normText(closed)).toBe('That gate is closed It was handled since this link was made. Back to Work')
+    const closed = detail(at(m, '#/factonio?tab=work&item=gone-1'))
+    expect(normText(closed)).toBe('Back to Work That gate is closed It was handled since this link was made.')
     fire(find(closed, byAttr('data-action', 'back-to-work')))
     expect(env.navigations.at(-1)).toBe('/factonio?tab=work')
   })
@@ -181,13 +182,13 @@ describe('Work tab: gates', () => {
     const handled = open(HANDLED.id)
     expect([handled.props['data-needs'], findAll(handled, hasCls('fc2-act')), normText(get(handled, hasCls('fc2-sub')))]).toEqual(['false', [], HANDLED.sentence])
     // Deep links: harness → Open harness, audit → View in the Ledger (plus the Inspector when it names a workstream).
-    expect(links(open(HARNESS.id))).toEqual([['Open harness', '/factonio?tab=repos&repo=acme-api&harness=1']])
+    expect(links(open(HARNESS.id))).toEqual([['Open harness', '/factonio?tab=settings&repo=acme-api&harness=1']])
     expect(links(open(AUDIT.id))).toEqual([['Open in the Inspector', `/factonio?tab=work&ws=${WS}`], ['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
     expect(links(open(AUDIT_LOOSE.id))).toEqual([['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
   })
 
   test('reply_blocked offers Reply in chat: composer prefill (never sent), else clipboard, with feedback', async () => {
-    v2Env(ok(inboxOf([REPLY, LAND])))
+    v2Env(ok(inboxOf([REPLY, REPLY_2, LAND])))
     const hash = `#/factonio?tab=work&item=${REPLY.id}`
     const prompt = 'Re: Factonio card t_bbbb2222 (Which retry budget applies?)\n> Blocked: 3 or 5 retries?\n\nMy answer: '
     expect(find(at(mountArea('page'), `#/factonio?tab=work&item=${LAND.id}`), byAttr('data-action', 'reply-in-chat'))).toBeNull()
@@ -199,6 +200,10 @@ describe('Work tab: gates', () => {
       await tick()
       const fb = get(get(at(m, hash), hasCls('fc2-reply')), byAttr('role', 'status'))
       expect([drafts, fb.props['data-placed'], normText(fb)]).toEqual([[[null, prompt, { mode: 'block' }]], 'composer', 'Reply started in the chat composer. Finish it there and send it.'])
+      // Another reply_blocked gate in the same detail starts without the previous gate's feedback.
+      const other = get(at(m, `#/factonio?tab=work&item=${REPLY_2.id}`), hasCls('fc2-reply'))
+      const fresh = get(other, byAttr('role', 'status'))
+      expect([fresh.props['data-placed'], normText(fresh)]).toEqual([undefined, ''])
     } finally { restore() }
     const clip: string[] = []
     const noComposer = patchHost({ composer: {} })
@@ -268,5 +273,13 @@ describe('Work tab: gates', () => {
     expect([normText(old), old.props['data-missing']]).toEqual(['Needs you needs a newer Factonio backend. Update Factonio, then reload Hermes. Nothing is shown until then.', 'v2_inbox'])
     // The inbox query is never enabled without v2_inbox.
     expect(seen.filter(o => o.queryKey[2] === 'inbox').every(o => o.enabled === false)).toBe(true)
+    // A routed gate keeps `Back to Work` (with the list filters) above its loading and error states.
+    for (const r of [LOADING, err]) {
+      v2Env(r)
+      const d = detail(at(mountArea('page'), '#/factonio?tab=work&status=done&item=x'))
+      expect(findAll(d, hasCls('fc2-state')).length).toBe(1)
+      fire(find(d, byAttr('data-action', 'back-to-work')))
+      expect(env.navigations.at(-1)).toBe('/factonio?tab=work&status=done')
+    }
   })
 })
