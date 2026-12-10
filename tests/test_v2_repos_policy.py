@@ -659,6 +659,18 @@ class TestTelemetryPolicy(unittest.TestCase):
         self.assertEqual((missing["sinks"], missing["warnings"]),
                          ([], ["otlp_export needs otlp_endpoint for HTTP trace export"]))
 
+    def test_tilde_file_path_is_expanded_shell_side_and_never_served(self):
+        env = {"HOME": "/srv/home-qq7"}
+        telemetry, text = self._get({"otlp_export": "file", "otlp_file_path": "~/factonio-traces.jsonl"}, env)
+        self.assertEqual((telemetry["file_sink"], telemetry["sinks"], telemetry["warnings"]), ("custom", ["file"], []))
+        for leak in ("home-qq7", "factonio-traces", "~/"):
+            self.assertNotIn(leak, text)
+        for unresolvable in ("~nosuchuser-qq7/t.jsonl", "~\x00x/t.jsonl"):
+            with self.subTest(path=unresolvable):
+                bad, text = self._get({"otlp_export": "file", "otlp_file_path": unresolvable}, env)
+                self.assertEqual((bad["file_sink"], bad["sinks"], len(bad["warnings"])), ("invalid", [], 1))
+                self.assertNotIn("nosuchuser", text)
+
     def test_env_auth_headers_are_counted_never_served(self):
         env = {"OTEL_EXPORTER_OTLP_TRACES_HEADERS": f"Authorization=Bearer%20{SECRET},X-Tenant=tenant-qq7",
                "OTEL_EXPORTER_OTLP_HEADERS": f"authorization=generic-{SECRET},X-Org=org-zz9,content-type=text/plain"}
