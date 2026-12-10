@@ -954,6 +954,8 @@ class TestGraphRatchet(unittest.TestCase):
                  ({"layers": ["core", "web"]}, 'layers dropped or reordered: ["core", "db", "web"] -> ["core", "web"]'),
                  ({"module_layers": {**RUST_LAYERS["module_layers"], "app-db": "web"}},
                   "module_layers entry app-db removed or re-pointed from db"),
+                 ({"module_layers": {**RUST_LAYERS["module_layers"], "app-db-pool": "web"}},
+                  "module_layers moves app-db-pool from committed layer db to web"),
                  ({"forbidden_edges": []}, 'forbidden_edges rule removed: {"from": "a", "reason": "r", "to": "b"}'),
                  ({"pure_core_modules": ["app-db"]}, "pure_core_modules dropped app-core"),
                  ({"pure_core_forbidden_imports": ["tokio"]}, "pure_core_forbidden_imports dropped diesel")]
@@ -1004,6 +1006,57 @@ class TestGraphRatchet(unittest.TestCase):
                 code, out, err = repo.run(*extra)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn(pattern, err)
+
+    def test_new_module_layers_keys_may_not_move_a_committed_subtree_to_another_layer(self):
+        same = {**RUST_LAYERS["module_layers"], "app-db-pool": "db", "tool": "web"}
+        self.assertEqual(graph.ratchet_failures(RATCHET_BASE, {**RATCHET_BASE, "module_layers": same}, "rust",
+                                                ["app-db-pool", "tool"]), [], "same layer or previously unmapped")
+        glob = {**RATCHET_BASE, "module_layers": {**RUST_LAYERS["module_layers"], "app-d*b": "web"}}
+        self.assertEqual(graph.ratchet_failures(RATCHET_BASE, glob, "rust", ["app-core", "app-db"]),
+                         ["baseline ratchet: module_layers moves app-db from committed layer db to web"])
+
+    def test_cli_rejects_a_descendant_override_that_shadows_a_new_layer_violation(self):
+        dom, web = f"{GO_MOD}/internal/domain", f"{GO_MOD}/web"
+        repo = _GraphRepo(self, "go", [_pkg("internal/domain"), _pkg("web")])
+        repo.set_baseline({"layers": ["core", "web"], "module_layers": {f"{GO_MOD}/internal": "core", web: "web"}})
+        repo.recorded()
+        _git(repo.root, "init", "-q")
+        _commit_all(repo.root, "baseline")
+        committed = json.loads(repo.baseline.read_text(encoding="utf-8"))
+
+        def ratchet(key: str, layer: str) -> tuple[int, list[str], str]:
+            repo.set_baseline({**committed, "module_layers": {**committed["module_layers"], key: layer}})
+            code, out, err = repo.run("--base", "HEAD", "--json")
+            return code, json.loads(out)["violations"], err
+
+        repo.set_payload([_pkg("internal/domain", (web,)), _pkg("web")])
+        self.assertEqual(ratchet(dom, "web"), (1, [f"baseline ratchet: module_layers moves {dom} from committed "
+                                                    "layer core to web"], ""))
+        repo.set_payload([_pkg("internal/domain"), _pkg("web"), _pkg("cmd")])
+        for key, layer in ((dom, "core"), (f"{GO_MOD}/cmd", "web")):
+            with self.subTest(key=key):
+                self.assertEqual(ratchet(key, layer), (0, [], ""), "same layer or a previously unmapped prefix")
+
+    def test_write_baseline_errors_exit_2_without_a_traceback(self):
+        repo = _GraphRepo(self, "rust", CARGO_META)
+        locked = repo.root / "locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        outside = repo.root.parent / "outside.json"
+        (repo.root / "link.json").symlink_to(outside)
+        for target, pattern in ((repo.root / "missing" / "baseline.json", "No such file or directory"),
+                                (locked / "baseline.json", "Permission denied"),
+                                (repo.root / "link.json", "not a regular file"),
+                                (outside, "is outside the root")):
+            with self.subTest(target=target.name):
+                code, out, err = repo.run("--baseline", str(target), "--write-baseline")
+                self.assertEqual((code, out, "Traceback" in err), (2, "", False))
+                self.assertTrue(err.startswith("architecture_graph_check: "), err)
+                self.assertIn(pattern, err)
+        self.assertEqual((os.listdir(locked), outside.exists()), ([], False))
+        self.assertEqual(repo.run("--write-baseline")[0], 0)
+        self.assertEqual(stat.S_IMODE(repo.baseline.stat().st_mode), 0o644)
 
 
 def _sarif(repo: _GraphRepo, *extra: str) -> tuple[int, str, dict[str, Any]]:

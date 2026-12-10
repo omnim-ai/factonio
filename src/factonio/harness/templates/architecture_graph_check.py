@@ -31,12 +31,14 @@ Usage:
         [--base REF | --no-base] [--sarif PATH]
 
 Exit 0 when clean or only baselined violations remain; exit 1 on any new violation or ratchet failure; exit 2 on a
-usage, config, tool or build error. ``--write-baseline`` re-records the current violations and keeps every rule key
-verbatim (review the diff: it may only shrink in a healthy PR).
+usage, config, tool, build or write error. ``--write-baseline`` atomically re-records the current violations (a
+regular file inside ``--root``, parent must exist) and keeps every rule key verbatim (review the diff: it may only
+shrink in a healthy PR).
 
 ``--base REF`` (default ``FACTONIO_BASE_REF``; skipped when neither is set or with ``--no-base``) is a shrink-only
 ratchet: the live baseline (a regular file inside ``--root``) is compared with its copy at ``merge-base(REF, HEAD)``
-and fails when a recorded set grew or a committed rule was weakened (a baseline absent there is new). git is only
+and fails when a recorded set grew or a committed rule was weakened, including a new ``module_layers`` key that moves
+a committed key or graph node to another layer (a baseline absent there is new). git is only
 invoked read-only (``--no-optional-locks``).
 
 ``--sarif PATH`` atomically writes a deterministic SARIF 2.1.0 log (mode 0o600, confined to ``--root``, parent must
@@ -466,14 +468,26 @@ def _weakened_flags(base: Mapping[str, Any], live: Mapping[str, Any]) -> list[st
             if base.get(flag, False) is value and live.get(flag, False) is not value]
 
 
-def _weakened_rules(base: Mapping[str, Any], live: Mapping[str, Any], source: str) -> list[str]:
+def _reassigned_layers(old_map: Mapping[str, str], new_map: Mapping[str, str], seps: tuple[str, ...],
+                       nodes: Iterable[str]) -> list[str]:
+    """Committed entries stay, and no new (more specific or glob) key may move a committed key or graph node to
+    another layer than the committed mapping gives it."""
+    out = [f"module_layers entry {key} removed or re-pointed from {layer}"
+           for key, layer in sorted(old_map.items()) if new_map.get(key) != layer]
+    for name in sorted((set(new_map) | set(nodes)) - {key for key in old_map if new_map.get(key) != old_map[key]}):
+        committed, now = layer_of(name, old_map, seps), layer_of(name, new_map, seps)
+        if committed is not None and now != committed:
+            out.append(f"module_layers moves {name} from committed layer {committed} to {now}")
+    return out
+
+
+def _weakened_rules(base: Mapping[str, Any], live: Mapping[str, Any], source: str, nodes: Iterable[str]) -> list[str]:
     out: list[str] = []
     old_layers, new_layers = base.get("layers") or [], live.get("layers") or []
     if [layer for layer in new_layers if layer in old_layers] != old_layers:
         out.append(f"layers dropped or reordered: {json.dumps(old_layers)} -> {json.dumps(new_layers)}")
-    new_map = live.get("module_layers") or {}
-    out += [f"module_layers entry {key} removed or re-pointed from {layer}"
-            for key, layer in sorted((base.get("module_layers") or {}).items()) if new_map.get(key) != layer]
+    out += _reassigned_layers(base.get("module_layers") or {}, live.get("module_layers") or {}, SEPARATORS[source],
+                              nodes)
     new_edges = live.get("forbidden_edges") or []
     out += [f"forbidden_edges rule removed: {json.dumps(rule, sort_keys=True)}"
             for rule in base.get("forbidden_edges") or [] if rule not in new_edges]
@@ -481,14 +495,15 @@ def _weakened_rules(base: Mapping[str, Any], live: Mapping[str, Any], source: st
     return out + _dropped(base, live, "pure_core_forbidden_imports", DEFAULT_PURE_CORE_FORBIDDEN[source])
 
 
-def ratchet_failures(base: Optional[Mapping[str, Any]], live: Optional[Mapping[str, Any]], source: str) -> list[str]:
-    """Why the ``live`` baseline grew or weakened against its ``base`` copy (``None``: absent). A baseline absent at
-    the base is new and always passes."""
+def ratchet_failures(base: Optional[Mapping[str, Any]], live: Optional[Mapping[str, Any]], source: str,
+                     nodes: Iterable[str] = ()) -> list[str]:
+    """Why the ``live`` baseline grew or weakened against its ``base`` copy (``None``: absent) for the graph's
+    internal ``nodes``. A baseline absent at the base is new and always passes."""
     if base is None:
         return []
     if live is None:
         return ["baseline ratchet: the live baseline was deleted"]
-    found = _grown(base, live) + _weakened_flags(base, live) + _weakened_rules(base, live, source)
+    found = _grown(base, live) + _weakened_flags(base, live) + _weakened_rules(base, live, source, nodes)
     return [f"baseline ratchet: {message}" for message in found]
 
 
@@ -674,15 +689,15 @@ def _refuse_non_regular(name: str, dir_fd: int) -> None:
         raise ValueError(f"{name!r} exists and is not a regular file (symlinks are refused)")
 
 
-def write_sarif(real_root: str, path: str, text: str) -> None:
-    """Atomically replace ``path`` (inside the root, parent must exist) with ``text``, mode 0o600."""
+def write_atomic(real_root: str, path: str, text: str, mode: int = 0o600) -> None:
+    """Atomically replace ``path`` (inside the root, parent must exist) with ``text``, ``mode``."""
     dir_fd, name = _open_parent(real_root, path)
     tmp = f".{name}.{os.getpid()}.tmp"
     try:
         _refuse_non_regular(name, dir_fd)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode, dir_fd=dir_fd)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            os.fchmod(handle.fileno(), 0o600)
+            os.fchmod(handle.fileno(), mode)
             handle.write(text)
         os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
@@ -738,10 +753,14 @@ def _fail(exc: BaseException) -> int:
     return 2
 
 
-def _write_baseline(path: Path, baseline: Mapping[str, Any], source: str, current: Mapping[str, Any]) -> int:
+def _write_baseline(real_root: str, path: Path, baseline: Mapping[str, Any], source: str,
+                    current: Mapping[str, Any]) -> int:
     kept = {key: baseline[key] for key in RULE_KEYS if key in baseline}
     doc = {"schema_version": 1, "source": source, **kept, **current}
-    path.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        write_atomic(real_root, str(path), json.dumps(doc, indent=2, sort_keys=True) + "\n", 0o644)
+    except (ValueError, OSError) as exc:
+        return _fail(exc)
     return 0
 
 
@@ -765,14 +784,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     found_rules = rule_violations(graph, inputs.rules)
     current = recorded(graph, found_rules)
     if args.write_baseline:
-        return _write_baseline(baseline_path, inputs.baseline, args.source, current)
+        return _write_baseline(real_root, baseline_path, inputs.baseline, args.source, current)
     rel, base, live = inputs.ratchet or ("", None, None)
-    failures = ratchet_failures(base, live, args.source)
+    failures = ratchet_failures(base, live, args.source, graph.internal)
     items = classify(graph, found_rules, inputs.rules)
     if args.sarif:
         try:
-            write_sarif(real_root, args.sarif, sarif_text(sarif_log(findings(graph, items, failures, rel,
-                                                                             args.source))))
+            write_atomic(real_root, args.sarif, sarif_text(sarif_log(findings(graph, items, failures, rel,
+                                                                              args.source))))
         except (ValueError, OSError) as exc:
             return _fail(exc)
     found = [f"new {message}" for _, _, message, old in items if not old] + failures
