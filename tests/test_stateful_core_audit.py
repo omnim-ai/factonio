@@ -274,6 +274,22 @@ class TestHonoredFormalWaivers(unittest.TestCase):
                          ([], ["gap_waivers"]))
         self.assertEqual(hl.honored_formal_waivers(None, {}), ([], []))
         self.assertEqual(hl.honored_formal_waivers(self.V4, {"loosened_gap_waivers": ["gap_waivers"]}), ([], []))
+        mutation_only = {**self.V4, "gap_waivers": [{"gap": "mutation", "reason": "r"}]}
+        self.assertEqual(hl.honored_formal_waivers(mutation_only, {"loosened_gap_waivers": ["gap_waivers"]}), ([], []))
+
+    def test_honored_gap_waivers_keep_reason_only_when_honored(self) -> None:
+        manifest = {**self.V4, "gap_waivers": [{"gap": "mutation", "reason": "slow", "paths": ["gen/**"]},
+                                               {"gap": "formal_spec", "reason": "r", "stack": "python"}]}
+        self.assertEqual(hl.honored_gap_waivers(manifest, {}),
+                         ([{"gap": "formal_spec", "reason": "r", "stack": "python"},
+                           {"gap": "mutation", "reason": "slow", "paths": ["gen/**"]}], []))
+        self.assertEqual(hl.honored_gap_waivers(manifest, {"loosened_gap_waivers": ["mutation", "mutation"]}),
+                         ([{"gap": "formal_spec", "reason": "r", "stack": "python"}], ["mutation"]))
+        self.assertEqual(hl.honored_gap_waivers(manifest, {"loosened_gap_waivers": ["gap_waivers"]}),
+                         ([], ["gap_waivers"]))
+        self.assertEqual(hl.honored_gap_waivers({**manifest, "schema_version": 3}, {}), ([], ["gap_waivers"]))
+        self.assertEqual(hl.honored_gap_waivers(self.V4, {"loosened_gap_waivers": ["gap_waivers"]}), ([], []))
+        self.assertEqual(hl.honored_gap_waivers(None, {}), ([], []))
 
 
 def _manifest(repo: Path) -> dict[str, Any]:
@@ -327,6 +343,7 @@ class TestAuditStatefulCore(unittest.TestCase):
             self.assertTrue(out.startswith("CLEAN:"), out)
             self.assertIn("  stateful_core_gaps: svc/job_fsm.py (python): path_token, state_type, transition_table, "
                           "transition_fn\n", out)
+            self.assertIn("  gap: formal_spec (actions: scaffold, waive)\n", out)
             code, out, _ = harness_cli()("harness", "audit", str(repo), "--json")
             self.assertEqual((code, json.loads(out)["stateful_core"]), (0, block))
 
@@ -356,6 +373,12 @@ class TestAuditStatefulCore(unittest.TestCase):
             self.assertEqual(loosened["stateful_core"]["unhonored_waivers"], ["formal_spec@go"])
             self.assertEqual([g["path"] for g in loosened["stateful_core"]["gaps"]], ["svc/conn.go"])
             self.assertNotIn("SECRET_REASON_MARKER", json.dumps(loosened["stateful_core"]))
+            formal = loosened["gap_report"]["categories"][6]
+            self.assertEqual((formal["category"], formal["status"], formal["optional_hooks"], formal["waivers"],
+                              formal["actions"]), ("formal_spec", "optional_only", ["job-model"], [],
+                                                   ["adopt", "scaffold", "waive"]))
+            self.assertEqual(loosened["gap_report"]["unhonored_waivers"], ["formal_spec@go"])
+            self.assertNotIn("SECRET_REASON_MARKER", json.dumps(loosened))
 
             _commit_all(repo, "waiver")
             approve_test_repo(repo)
@@ -365,6 +388,10 @@ class TestAuditStatefulCore(unittest.TestCase):
                              [{"path": "svc/conn.go", "stack": "go", "waiver": "formal_spec@go"}])
             self.assertEqual((waived["stateful_core"]["gaps"], waived["stateful_core"]["unhonored_waivers"]), ([], []))
             self.assertFalse(any(r.startswith("Advisory") for r in waived["recommendations"]))
+            formal = waived["gap_report"]["categories"][6]
+            self.assertEqual((formal["status"], formal["actions"]), ("optional_only", ["adopt", "waive"]))
+            self.assertEqual(formal["waivers"], [{"label": "formal_spec@go", "gap": "formal_spec", "stack": "go",
+                                                  "paths": None, "reason": "SECRET_REASON_MARKER"}])
 
     def test_json_only_harness_applies_covers_waivers_and_regenerable_dirs(self) -> None:
         from factonio.harness import audit_harness

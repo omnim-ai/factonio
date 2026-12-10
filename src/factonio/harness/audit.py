@@ -8,6 +8,7 @@ from typing import Any, Mapping, Optional
 from .detect import detect_repo_profile
 from .loosening import (
     audit_formal_invariants,
+    audit_gap_report,
     audit_stateful_core,
     detect_harness_gate_loosening,
     frozen_baseline_changes,
@@ -135,8 +136,9 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
         "gate_loosening": unchecked_gate(base_ref),
         "watched_file_changes": [],
     }
+    profile = detect_repo_profile(root)
     if not info["present"]:
-        return audit_missing_harness(result, root, base_ref, target["repo"], info)
+        return audit_missing_harness(result, root, base_ref, target["repo"], info, profile)
 
     manifest = _readable_manifest(info)
     result["manifest_errors"] = _collect_manifest_errors(info, manifest)
@@ -157,7 +159,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
     result["unverified_globs"] = globs["unverified"]
     result["warnings"].extend(globs["warnings"])
 
-    audit_surface_drift(result, root, manifest)
+    audit_surface_drift(result, manifest, profile)
 
     formal = audit_formal_invariants(
         root, info["hooks"], files=invariant_files(root), harness_base=base_sha, harness_base_source=base_source,
@@ -185,7 +187,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
             f"Refresh with `hermes factonio harness init {target['repo']} --force` (hooks are preserved) "
             "or edit .factonio/ by hand, then commit it so the audit baseline moves forward."
         )
-    return _finalize_audit_result(result, root, info, target["repo"], base_ref, base_sha, is_git, doc_drifted)
+    return _finalize_audit_result(result, root, info, target["repo"], base_ref, base_sha, is_git, doc_drifted, profile)
 
 
 def audit_regenerable_dirs(manifest: Optional[dict[str, Any]]) -> list[str]:
@@ -210,7 +212,7 @@ def _collect_manifest_errors(info: dict[str, Any], manifest: Optional[dict[str, 
 
 def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, Any], target_repo: str,
                            base_ref: Optional[str], base_sha: Optional[str], is_git: bool,
-                           doc_drifted: bool) -> dict[str, Any]:
+                           doc_drifted: bool, profile: Mapping[str, Any]) -> dict[str, Any]:
     """Add the gate-loosening, frozen-baseline and manifest verdicts, then the severity and drift classification."""
     recs: list[str] = result["recommendations"]
     gate = audit_gate(root, base_ref, base_sha, is_git, result["head_commit"])
@@ -244,6 +246,7 @@ def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, A
         recs.append(f"Drift classification `{classification['classification']}`: {classification['recommended_action']}")
     result["stateful_core"] = audit_stateful_core(root, info["hooks"], _readable_manifest(info), gate)
     recs.extend(stateful_core_recommendation(result["stateful_core"]))
+    result["gap_report"] = audit_gap_report(root, info, gate, profile, result)
     return result
 
 
@@ -253,7 +256,7 @@ def _readable_manifest(info: dict[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional[str], repo: str,
-                          info: dict[str, Any]) -> dict[str, Any]:
+                          info: dict[str, Any], profile: Mapping[str, Any]) -> dict[str, Any]:
     """No readable `verify.md`; an unreadable `.factonio/` (``manifest_error``, relative and path-free) is also
     reported as a manifest error. A JSON-only harness's discovered hooks and manifest still drive `stateful_core`."""
     manifest_error = info["manifest_error"]
@@ -279,6 +282,7 @@ def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional
     result["drift_classification"] = classify_harness_drift(result)
     result["stateful_core"] = audit_stateful_core(root, info["hooks"], _readable_manifest(info), gate)
     recs.extend(stateful_core_recommendation(result["stateful_core"]))
+    result["gap_report"] = audit_gap_report(root, info, gate, profile, result)
     return result
 
 
@@ -312,14 +316,13 @@ def audit_feature_drift(result: dict[str, Any], manifest: Optional[dict[str, Any
             )
 
 
-def audit_surface_drift(result: dict[str, Any], root: Path, manifest: Optional[dict[str, Any]]) -> None:
+def audit_surface_drift(result: dict[str, Any], manifest: Optional[dict[str, Any]], profile: Mapping[str, Any]) -> None:
     surfaces = (manifest or {}).get("discovered_surfaces")
     if (
         isinstance(surfaces, dict)
         and is_str_list(surfaces.get("routes") or [])
         and is_str_list(surfaces.get("cli_commands") or [])
     ):
-        profile = detect_repo_profile(root)
         old_routes = set(str_list(surfaces.get("routes")))
         old_cli = set(str_list(surfaces.get("cli_commands")))
         live_routes, live_cli = set(profile["routes"]), set(profile["cli_commands"])

@@ -1,0 +1,249 @@
+"""Pure core of the advisory `gap_report` block of `harness audit` (schema v1).
+
+`gap_report` takes already gathered hooks, Stack Pack ids and toolkits, detected capabilities, honored gap waivers,
+unhonored waiver labels, the audit's `stateful_core` block and storage advisory codes, and returns one deterministic
+dict (no I/O). The read-only shell is `audit.audit_gap_report`. The block never feeds an audit's drift verdict.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any, Optional
+
+from ..foundation.ports import StackToolkitEntry
+from .formal_starter import FORMAL_STARTER_STACKS
+from .schema import gap_waiver_label
+
+GAP_REPORT_SCHEMA_VERSION = 1
+GAP_CATEGORIES: tuple[str, ...] = (
+    "static_check", "tests", "architecture", "code_health", "property_test", "mutation", "formal_spec",
+    "visual_diff", "o11y_check", "flag_audit",
+)
+GAP_STATUSES: tuple[str, ...] = ("gated", "optional_only", "waived", "gap", "not_applicable", "planned")
+GAP_ACTIONS: tuple[str, ...] = ("adopt", "scaffold", "migrate", "waive")
+TOOLKIT_STATUSES: tuple[str, ...] = ("starter", "canonical", "non_canonical", "missing")
+PHASE_2_CATEGORIES: tuple[str, ...] = ("o11y_check", "flag_audit")
+TEST_REPORT_PARSERS: tuple[str, ...] = ("junit", "lcov", "coverage_py")
+# Detected capability categories (`profiles.detect_capabilities`) that fill each gap category.
+CATEGORY_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "static_check": ("linters", "typecheckers"),
+    "tests": ("test_runners",),
+    "architecture": ("architecture_linters",),
+    "code_health": ("code_health_tools",),
+    "property_test": ("property_frameworks",),
+    "mutation": ("mutation_tools",),
+    "formal_spec": ("formal_verifiers",),
+}
+_ACTIONABLE = ("gap", "optional_only")
+
+
+def kind_category(kind: str) -> str:
+    """The gap category a hook / toolkit ``kind`` fills: ``tests`` for ``custom``, else the kind itself."""
+    return "tests" if kind == "custom" else kind
+
+
+def hook_categories(hook: Mapping[str, Any]) -> list[str]:
+    """The gap categories a hook counts toward: its own ``kind`` (``custom`` has none), plus ``tests`` when its
+    ``kind`` is ``custom`` or its ``report`` ``parser`` is a test report parser."""
+    kind = hook.get("kind")
+    report = hook.get("report")
+    parser = report.get("parser") if isinstance(report, Mapping) else None
+    out = [kind] if kind in GAP_CATEGORIES and kind != "tests" else []
+    if kind == "custom" or parser in TEST_REPORT_PARSERS:
+        out.append("tests")
+    return out
+
+
+def _hook_index(hooks: Sequence[Any]) -> dict[str, tuple[list[str], list[str]]]:
+    """Category -> (required hook names, optional hook names), each in declaration order without repeats."""
+    index: dict[str, tuple[list[str], list[str]]] = {c: ([], []) for c in GAP_CATEGORIES}
+    for hook in hooks:
+        if not isinstance(hook, Mapping):
+            continue
+        name = str(hook.get("name") or "")
+        for category in hook_categories(hook):
+            names = index[category][1 if hook.get("optional") is True else 0]
+            if name not in names:
+                names.append(name)
+    return index
+
+
+def _declared(hooks: Sequence[Any]) -> set[tuple[str, str]]:
+    return {(str(h.get("name") or ""), str(h.get("kind"))) for h in hooks if isinstance(h, Mapping)}
+
+
+def _waiver_entry(waiver: Mapping[str, Any]) -> dict[str, Any]:
+    paths = waiver.get("paths")
+    return {"label": gap_waiver_label(waiver), "gap": waiver["gap"], "stack": waiver.get("stack"),
+            "paths": list(paths) if paths is not None else None, "reason": waiver.get("reason")}
+
+
+def fully_waived(category: str, waivers: Sequence[Mapping[str, Any]], stacks: Sequence[str]) -> bool:
+    """Whether honored ``waivers`` cover ``category``: an all-stacks waiver of it, or stack-scoped waivers of it for
+    every id of a non-empty ``stacks``. ``tests`` is never waived."""
+    if category == "tests":
+        return False
+    scoped: set[str] = set()
+    for waiver in waivers:
+        if waiver.get("gap") != category:
+            continue
+        if waiver.get("stack") is None:
+            return True
+        scoped.add(str(waiver["stack"]))
+    return bool(stacks) and set(stacks) <= scoped
+
+
+def _default_status(category: str, stateful_core: Mapping[str, Any]) -> str:
+    if category in PHASE_2_CATEGORIES:
+        return "planned"
+    if category == "visual_diff":
+        return "not_applicable"
+    if category == "formal_spec":
+        if stateful_core.get("gaps"):
+            return "gap"
+        return "waived" if stateful_core.get("waived") else "not_applicable"
+    return "gap"
+
+
+def category_status(category: str, required: Sequence[str], optional: Sequence[str], waived: bool,
+                    stateful_core: Mapping[str, Any]) -> str:
+    """`GAP_STATUSES` precedence: ``gated`` > ``waived`` > ``optional_only`` > the per-category default."""
+    if required:
+        return "gated"
+    if waived:
+        return "waived"
+    if optional:
+        return "optional_only"
+    return _default_status(category, stateful_core)
+
+
+def _configured(capabilities: Mapping[str, Any]) -> list[tuple[str, str, str]]:
+    """``(capability category, tool name, stack)`` of every configured detected capability."""
+    out: list[tuple[str, str, str]] = []
+    for cap_category, entries in capabilities.items():
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, Mapping) and entry.get("configured") is True:
+                out.append((str(cap_category), str(entry.get("name")), str(entry.get("stack"))))
+    return out
+
+
+def toolkit_status(starter: bool, adopted: Sequence[str], non_canonical: Sequence[str]) -> str:
+    """`TOOLKIT_STATUSES` precedence: ``starter`` > ``canonical`` > ``non_canonical`` > ``missing``."""
+    if starter:
+        return "starter"
+    if adopted:
+        return "canonical"
+    return "non_canonical" if non_canonical else "missing"
+
+
+def toolkit_action(status: str, gated: bool) -> Optional[str]:
+    """``starter`` -> ``None``; ``canonical`` -> ``adopt`` unless the category is gated; ``non_canonical`` ->
+    ``migrate``; ``missing`` -> ``scaffold``."""
+    if status == "starter":
+        return None
+    if status == "canonical":
+        return None if gated else "adopt"
+    return "migrate" if status == "non_canonical" else "scaffold"
+
+
+def _toolkit_entry(stack: str, category: str, tools: Sequence[StackToolkitEntry], declared: set[tuple[str, str]],
+                   configured: Sequence[tuple[str, str, str]], gated: bool) -> dict[str, Any]:
+    canonical = sorted({t.tool for t in tools})
+    starters = sorted({t.hook for t in tools if t.hook is not None})
+    kind = tools[0].kind
+    stack_tools = [(cap, name) for cap, name, tool_stack in configured if tool_stack == stack]
+    adopted = sorted({name for _, name in stack_tools if name in canonical})
+    non_canonical = sorted({name for cap, name in stack_tools
+                            if cap in CATEGORY_CAPABILITIES.get(category, ()) and name not in canonical})
+    status = toolkit_status(any((h, kind) in declared for h in starters), adopted, non_canonical)
+    return {"stack": stack, "category": category, "status": status, "canonical": canonical, "adopted": adopted,
+            "non_canonical": non_canonical, "starter_hooks": starters, "action": toolkit_action(status, gated)}
+
+
+def toolkit_entries(stacks: Sequence[str], toolkits: Mapping[str, Sequence[StackToolkitEntry]],
+                    declared: set[tuple[str, str]], configured: Sequence[tuple[str, str, str]],
+                    statuses: Mapping[str, str]) -> list[dict[str, Any]]:
+    """One entry per (stack, toolkit hook kind) of every id of ``stacks`` with a non-empty toolkit, sorted by
+    (``stack``, category order)."""
+    out: list[dict[str, Any]] = []
+    for stack in sorted(stacks):
+        by_category: dict[str, list[StackToolkitEntry]] = {}
+        for tool in toolkits.get(stack, ()):
+            by_category.setdefault(kind_category(tool.kind), []).append(tool)
+        for category in (c for c in GAP_CATEGORIES if c in by_category):
+            out.append(_toolkit_entry(stack, category, by_category[category], declared, configured,
+                                      statuses.get(category) == "gated"))
+    return out
+
+
+def category_actions(category: str, status: str, *, optional: Sequence[str], configured_tool: bool,
+                     toolkit: Sequence[Mapping[str, Any]], declared: set[tuple[str, str]],
+                     stateful_core: Mapping[str, Any]) -> list[str]:
+    """The `GAP_ACTIONS` (in that order) of a ``gap`` / ``optional_only`` category, else ``[]``."""
+    if status not in _ACTIONABLE:
+        return []
+    mine = [e for e in toolkit if e["category"] == category]
+    kind = "custom" if category == "tests" else category
+    if category == "formal_spec":
+        scaffold = any(g.get("stack") in FORMAL_STARTER_STACKS for g in stateful_core.get("gaps") or ())
+    else:
+        scaffold = any((h, kind) not in declared for e in mine for h in e["starter_hooks"])
+    wanted = {
+        "adopt": bool(optional) or configured_tool,
+        "scaffold": scaffold,
+        "migrate": any(e["action"] == "migrate" for e in mine),
+        "waive": category != "tests",
+    }
+    return [a for a in GAP_ACTIONS if wanted[a]]
+
+
+def _summary(categories: Sequence[Mapping[str, Any]], toolkit: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    counts = {status: 0 for status in GAP_STATUSES}
+    for entry in categories:
+        counts[entry["status"]] += 1
+    return {**counts, "opportunities": sum(1 for e in toolkit if e["action"] is not None)}
+
+
+def gap_report(
+    *, hooks: Sequence[Any], stacks: Sequence[str], toolkits: Mapping[str, Sequence[StackToolkitEntry]],
+    capabilities: Mapping[str, Any], waivers: Sequence[Mapping[str, Any]], unhonored: Sequence[str],
+    stateful_core: Mapping[str, Any], storage_advisories: Sequence[str], harness_present: bool,
+    manifest_schema_version: Optional[int],
+) -> dict[str, Any]:
+    """The advisory, non-blocking `gap_report` schema-v1 block: the ten `GAP_CATEGORIES` with their status, hooks,
+    honored waivers (``reason`` echoed only for these) and actions, the Top-4 toolkit opportunities, the storage
+    advisory codes and the unhonored waiver labels (never their ``reason``)."""
+    index = _hook_index(hooks)
+    declared = _declared(hooks)
+    configured = _configured(capabilities)
+    statuses = {c: category_status(c, *index[c], fully_waived(c, waivers, stacks), stateful_core)
+                for c in GAP_CATEGORIES}
+    toolkit = toolkit_entries(stacks, toolkits, declared, configured, statuses)
+    categories = []
+    for category in GAP_CATEGORIES:
+        required, optional = index[category]
+        caps = CATEGORY_CAPABILITIES.get(category, ())
+        categories.append({
+            "category": category,
+            "phase": 2 if category in PHASE_2_CATEGORIES else 1,
+            "status": statuses[category],
+            "hooks": list(required),
+            "optional_hooks": list(optional),
+            "waivers": [_waiver_entry(w) for w in waivers if w.get("gap") == category],
+            "actions": category_actions(category, statuses[category], optional=optional,
+                                        configured_tool=any(cap in caps for cap, _, _ in configured),
+                                        toolkit=toolkit, declared=declared, stateful_core=stateful_core),
+        })
+    return {
+        "schema_version": GAP_REPORT_SCHEMA_VERSION,
+        "severity": "advisory",
+        "blocking": False,
+        "harness_present": harness_present,
+        "manifest_schema_version": manifest_schema_version,
+        "stacks": sorted(stacks),
+        "summary": _summary(categories, toolkit),
+        "categories": categories,
+        "toolkit": toolkit,
+        "storage_advisories": list(storage_advisories),
+        "unhonored_waivers": sorted(set(unhonored)),
+    }

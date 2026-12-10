@@ -1,0 +1,280 @@
+"""Pure `harness/gaps.py` core of the advisory `harness audit` `gap_report` (schema v1) on in-memory inputs."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from typing import Any
+
+from tests._env import PLUGIN_ROOT
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.foundation.ports import StackToolkitEntry as T
+from factonio.harness import gaps as g
+
+PY_TOOLKIT = (T("ruff", "static_check", "lint-python"), T("mypy", "static_check", "typecheck-python"),
+              T("pytest", "custom", "tests-python"), T("coverage-py", "custom", None),
+              T("ruff", "code_health", "code-health-python"), T("hypothesis", "property_test", "property-tests"),
+              T("mutmut", "mutation", "mutation"))
+JS_TOOLKIT = (T("oxlint", "static_check", "lint-js"), T("tsrs", "static_check", "typecheck-js"),
+              T("stryker", "mutation", "mutation"))
+STATEFUL_NONE: dict[str, Any] = {"gaps": [], "waived": []}
+
+
+def _hook(name: str, kind: str, **extra: Any) -> dict[str, Any]:
+    return {"name": name, "kind": kind, **extra}
+
+
+def _cap(name: str, stack: str, configured: Any = True) -> dict[str, Any]:
+    return {"name": name, "stack": stack, "configured": configured, "installed": True}
+
+
+def _report(**kw: Any) -> dict[str, Any]:
+    args: dict[str, Any] = {
+        "hooks": [], "stacks": [], "toolkits": {}, "capabilities": {}, "waivers": [], "unhonored": [],
+        "stateful_core": STATEFUL_NONE, "storage_advisories": [], "harness_present": True,
+        "manifest_schema_version": 4,
+    }
+    return g.gap_report(**{**args, **kw})
+
+
+def _cat(report: dict[str, Any], category: str) -> dict[str, Any]:
+    return next(c for c in report["categories"] if c["category"] == category)
+
+
+def _tk(report: dict[str, Any], stack: str, category: str) -> dict[str, Any]:
+    return next(e for e in report["toolkit"] if (e["stack"], e["category"]) == (stack, category))
+
+
+class TestVocabulary(unittest.TestCase):
+    def test_fixed_vocabularies(self) -> None:
+        self.assertEqual(g.GAP_REPORT_SCHEMA_VERSION, 1)
+        self.assertEqual(g.GAP_CATEGORIES, ("static_check", "tests", "architecture", "code_health", "property_test",
+                                            "mutation", "formal_spec", "visual_diff", "o11y_check", "flag_audit"))
+        self.assertEqual(g.GAP_STATUSES, ("gated", "optional_only", "waived", "gap", "not_applicable", "planned"))
+        self.assertEqual(g.GAP_ACTIONS, ("adopt", "scaffold", "migrate", "waive"))
+        self.assertEqual(g.TOOLKIT_STATUSES, ("starter", "canonical", "non_canonical", "missing"))
+
+    def test_kind_category(self) -> None:
+        self.assertEqual(g.kind_category("custom"), "tests")
+        self.assertEqual(g.kind_category("mutation"), "mutation")
+
+
+class TestHookCategories(unittest.TestCase):
+    def test_kind_and_test_reports(self) -> None:
+        cases = {
+            "plain": (_hook("a", "static_check"), ["static_check"]),
+            "custom": (_hook("a", "custom"), ["tests"]),
+            "junit": (_hook("a", "static_check", report={"parser": "junit"}), ["static_check", "tests"]),
+            "lcov": (_hook("a", "code_health", report={"parser": "lcov"}), ["code_health", "tests"]),
+            "coverage_py": (_hook("a", "mutation", report={"parser": "coverage_py"}), ["mutation", "tests"]),
+            "custom with report": (_hook("a", "custom", report={"parser": "lcov"}), ["tests"]),
+            "sarif": (_hook("a", "static_check", report={"parser": "sarif"}), ["static_check"]),
+            "report not a mapping": (_hook("a", "mutation", report="junit"), ["mutation"]),
+            "unknown kind": (_hook("a", "invariant"), []),
+            "tests is no kind": (_hook("a", "tests"), []),
+            "phase 2": (_hook("a", "o11y_check"), ["o11y_check"]),
+        }
+        for label, (hook, expected) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(g.hook_categories(hook), expected)
+
+    def test_hook_index_splits_required_and_optional(self) -> None:
+        hooks = [_hook("lint", "static_check"), _hook("lint", "static_check"), _hook("opt", "static_check",
+                 optional=True), _hook("str-opt", "static_check", optional="true"), "not-a-hook",
+                 {"kind": "mutation"}, _hook("cov", "code_health", optional=True, report={"parser": "lcov"})]
+        report = _report(hooks=hooks)
+        static = _cat(report, "static_check")
+        self.assertEqual((static["hooks"], static["optional_hooks"]), (["lint", "str-opt"], ["opt"]))
+        self.assertEqual(_cat(report, "mutation")["hooks"], [""])
+        self.assertEqual((_cat(report, "tests")["hooks"], _cat(report, "tests")["optional_hooks"]), ([], ["cov"]))
+        self.assertEqual(_cat(report, "code_health")["status"], "optional_only")
+
+
+class TestStatus(unittest.TestCase):
+    def test_precedence(self) -> None:
+        self.assertEqual(g.category_status("mutation", ["m"], ["o"], True, STATEFUL_NONE), "gated")
+        self.assertEqual(g.category_status("mutation", [], ["o"], True, STATEFUL_NONE), "waived")
+        self.assertEqual(g.category_status("mutation", [], ["o"], False, STATEFUL_NONE), "optional_only")
+        self.assertEqual(g.category_status("mutation", [], [], False, STATEFUL_NONE), "gap")
+
+    def test_defaults_by_category(self) -> None:
+        expected = {"static_check": "gap", "tests": "gap", "architecture": "gap", "code_health": "gap",
+                    "property_test": "gap", "mutation": "gap", "formal_spec": "not_applicable",
+                    "visual_diff": "not_applicable", "o11y_check": "planned", "flag_audit": "planned"}
+        report = _report()
+        self.assertEqual({c["category"]: c["status"] for c in report["categories"]}, expected)
+        self.assertEqual([c["phase"] for c in report["categories"]], [1, 1, 1, 1, 1, 1, 1, 1, 2, 2])
+
+    def test_formal_spec_follows_stateful_core(self) -> None:
+        gap = {"path": "a_fsm.py", "stack": "python"}
+        for stateful, status in (({"gaps": [gap], "waived": [gap]}, "gap"), ({"gaps": [], "waived": [gap]}, "waived"),
+                                 ({}, "not_applicable")):
+            with self.subTest(stateful=stateful):
+                self.assertEqual(_cat(_report(stateful_core=stateful), "formal_spec")["status"], status)
+
+    def test_reserved_kinds_and_visual_diff_hooks_gate(self) -> None:
+        report = _report(hooks=[_hook("o", "o11y_check"), _hook("v", "visual_diff", optional=True)])
+        self.assertEqual((_cat(report, "o11y_check")["status"], _cat(report, "visual_diff")["status"]),
+                         ("gated", "optional_only"))
+
+
+class TestWaivers(unittest.TestCase):
+    def test_full_coverage(self) -> None:
+        stacks = ["go", "python"]
+        cases = {
+            "all stacks": ([{"gap": "mutation"}], True),
+            "every stack scoped": ([{"gap": "mutation", "stack": "go"}, {"gap": "mutation", "stack": "python"}], True),
+            "one of two stacks": ([{"gap": "mutation", "stack": "go"}], False),
+            "other gap": ([{"gap": "code_health"}], False),
+            "none": ([], False),
+        }
+        for label, (waivers, covered) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(g.fully_waived("mutation", waivers, stacks), covered)
+        self.assertFalse(g.fully_waived("tests", [{"gap": "tests"}], stacks))
+        self.assertFalse(g.fully_waived("mutation", [{"gap": "mutation", "stack": "go"}], []))
+        self.assertTrue(g.fully_waived("mutation", [{"gap": "mutation", "stack": "go"}], ["go"]))
+
+    def test_honored_waivers_are_listed_and_partial_ones_keep_the_status(self) -> None:
+        waivers = [{"gap": "mutation", "reason": "slow", "stack": "go", "paths": ["gen/**"]},
+                   {"gap": "code_health", "reason": "legacy"}]
+        report = _report(stacks=["go", "python"], waivers=waivers)
+        mutation = _cat(report, "mutation")
+        self.assertEqual(mutation["status"], "gap")
+        self.assertEqual(mutation["waivers"], [{"label": "mutation@go", "gap": "mutation", "stack": "go",
+                                                "paths": ["gen/**"], "reason": "slow"}])
+        health = _cat(report, "code_health")
+        self.assertEqual((health["status"], health["actions"]), ("waived", []))
+        self.assertEqual(health["waivers"], [{"label": "code_health", "gap": "code_health", "stack": None,
+                                              "paths": None, "reason": "legacy"}])
+        self.assertEqual(report["summary"]["waived"], 1)
+
+    def test_unhonored_labels_are_sorted_unique(self) -> None:
+        report = _report(unhonored=["mutation@go", "formal_spec", "mutation@go"])
+        self.assertEqual(report["unhonored_waivers"], ["formal_spec", "mutation@go"])
+
+
+class TestToolkit(unittest.TestCase):
+    def test_status_and_action_tables(self) -> None:
+        self.assertEqual(g.toolkit_status(True, ["x"], ["y"]), "starter")
+        self.assertEqual(g.toolkit_status(False, ["x"], ["y"]), "canonical")
+        self.assertEqual(g.toolkit_status(False, [], ["y"]), "non_canonical")
+        self.assertEqual(g.toolkit_status(False, [], []), "missing")
+        self.assertIsNone(g.toolkit_action("starter", False))
+        self.assertEqual(g.toolkit_action("canonical", False), "adopt")
+        self.assertIsNone(g.toolkit_action("canonical", True))
+        self.assertEqual(g.toolkit_action("non_canonical", True), "migrate")
+        self.assertEqual(g.toolkit_action("missing", True), "scaffold")
+
+    def test_entries_sorted_by_stack_and_category_order(self) -> None:
+        report = _report(stacks=["python", "js_ts", "go"], toolkits={"python": PY_TOOLKIT, "js_ts": JS_TOOLKIT})
+        self.assertEqual([(e["stack"], e["category"]) for e in report["toolkit"]],
+                         [("js_ts", "static_check"), ("js_ts", "mutation"), ("python", "static_check"),
+                          ("python", "tests"), ("python", "code_health"), ("python", "property_test"),
+                          ("python", "mutation")])
+        tests = _tk(report, "python", "tests")
+        self.assertEqual(tests, {"stack": "python", "category": "tests", "status": "missing",
+                                 "canonical": ["coverage-py", "pytest"], "adopted": [], "non_canonical": [],
+                                 "starter_hooks": ["tests-python"], "action": "scaffold"})
+        self.assertEqual(report["summary"]["opportunities"], 7)
+
+    def test_starter_canonical_and_non_canonical(self) -> None:
+        caps = {"linters": [_cap("ruff", "python")], "typecheckers": [_cap("pyright", "python")],
+                "mutation_tools": [_cap("python-mutation-check", "python"), _cap("mutmut", "python", configured=False)],
+                "property_frameworks": [_cap("hypothesis", "js_ts")], "code_health_tools": [_cap("jscpd", "any")],
+                "test_runners": "malformed"}
+        hooks = [_hook("lint-python", "static_check"), _hook("mutation", "code_health", optional=True)]
+        report = _report(stacks=["python"], toolkits={"python": PY_TOOLKIT}, capabilities=caps, hooks=hooks)
+        static = _tk(report, "python", "static_check")
+        self.assertEqual((static["status"], static["adopted"], static["non_canonical"], static["action"]),
+                         ("starter", ["ruff"], ["pyright"], None))
+        health = _tk(report, "python", "code_health")
+        self.assertEqual((health["status"], health["adopted"], health["non_canonical"], health["action"]),
+                         ("canonical", ["ruff"], [], "adopt"))
+        mutation = _tk(report, "python", "mutation")
+        self.assertEqual((mutation["status"], mutation["non_canonical"], mutation["action"]),
+                         ("non_canonical", ["python-mutation-check"], "migrate"))
+        prop = _tk(report, "python", "property_test")
+        self.assertEqual((prop["status"], prop["adopted"], prop["action"]), ("missing", [], "scaffold"))
+        self.assertEqual(_cat(report, "mutation")["actions"], ["adopt", "scaffold", "migrate", "waive"])
+
+    def test_canonical_tool_in_a_gated_category_is_no_opportunity(self) -> None:
+        caps = {"linters": [_cap("ruff", "python")]}
+        report = _report(stacks=["python"], toolkits={"python": PY_TOOLKIT}, capabilities=caps,
+                         hooks=[_hook("ruff-static", "static_check")])
+        self.assertEqual((_tk(report, "python", "static_check")["action"],
+                          _tk(report, "python", "code_health")["action"]), (None, "adopt"))
+        self.assertEqual(report["summary"]["opportunities"], 4)
+
+
+class TestActions(unittest.TestCase):
+    def test_non_actionable_statuses_have_no_actions(self) -> None:
+        for status in ("gated", "waived", "not_applicable", "planned"):
+            with self.subTest(status=status):
+                self.assertEqual(g.category_actions("mutation", status, optional=["o"], configured_tool=True,
+                                                    toolkit=[], declared=set(), stateful_core={}), [])
+
+    def test_waive_only_and_tests_never_waive(self) -> None:
+        report = _report()
+        self.assertEqual(_cat(report, "mutation")["actions"], ["waive"])
+        self.assertEqual(_cat(report, "tests")["actions"], [])
+
+    def test_adopt_from_optional_hook_or_configured_tool(self) -> None:
+        optional = _report(hooks=[_hook("t", "custom", optional=True)])
+        self.assertEqual(_cat(optional, "tests")["actions"], ["adopt"])
+        configured = _report(capabilities={"test_runners": [_cap("pytest", "python")],
+                                           "linters": [_cap("ruff", "python", configured=False)]})
+        self.assertEqual(_cat(configured, "tests")["actions"], ["adopt"])
+        self.assertEqual(_cat(configured, "static_check")["actions"], ["waive"])
+
+    def test_scaffold_needs_an_undeclared_starter_of_that_kind(self) -> None:
+        tk = {"python": PY_TOOLKIT}
+        undeclared = _report(stacks=["python"], toolkits=tk)
+        self.assertEqual(_cat(undeclared, "tests")["actions"], ["scaffold"])
+        declared = _report(stacks=["python"], toolkits=tk, hooks=[_hook("tests-python", "custom", optional=True),
+                                                                   _hook("property-tests", "property_test",
+                                                                         optional=True)])
+        self.assertEqual(_cat(declared, "tests")["actions"], ["adopt"])
+        self.assertEqual(_cat(declared, "property_test")["actions"], ["adopt", "waive"])
+        wrong_kind = _report(stacks=["python"], toolkits=tk, hooks=[_hook("tests-python", "static_check",
+                                                                          optional=True)])
+        self.assertEqual(_cat(wrong_kind, "tests")["actions"], ["scaffold"])
+
+    def test_formal_spec_scaffold_follows_stateful_gaps_on_starter_stacks(self) -> None:
+        for stack, actions in (("go", ["scaffold", "waive"]), ("cobol", ["waive"])):
+            with self.subTest(stack=stack):
+                report = _report(stateful_core={"gaps": [{"path": "x", "stack": stack}]})
+                self.assertEqual(_cat(report, "formal_spec")["actions"], actions)
+        quint = _report(stateful_core={"gaps": [{"path": "x", "stack": "go"}]},
+                        capabilities={"formal_verifiers": [_cap("quint", "any")]})
+        self.assertEqual(_cat(quint, "formal_spec")["actions"], ["adopt", "scaffold", "waive"])
+
+
+class TestReportShape(unittest.TestCase):
+    def test_top_level_keys_and_summary(self) -> None:
+        report = _report(stacks=["python", "go"], storage_advisories=("go_cache_opt_in",), harness_present=False,
+                         manifest_schema_version=None, hooks=[_hook("lint", "static_check"),
+                                                              _hook("cov", "custom", optional=True)])
+        self.assertEqual(list(report), ["schema_version", "severity", "blocking", "harness_present",
+                                        "manifest_schema_version", "stacks", "summary", "categories", "toolkit",
+                                        "storage_advisories", "unhonored_waivers"])
+        self.assertEqual((report["schema_version"], report["severity"], report["blocking"], report["harness_present"],
+                          report["manifest_schema_version"], report["stacks"], report["storage_advisories"]),
+                         (1, "advisory", False, False, None, ["go", "python"], ["go_cache_opt_in"]))
+        self.assertEqual(report["summary"], {"gated": 1, "optional_only": 1, "waived": 0, "gap": 4,
+                                             "not_applicable": 2, "planned": 2, "opportunities": 0})
+        self.assertEqual(list(_cat(report, "tests")), ["category", "phase", "status", "hooks", "optional_hooks",
+                                                       "waivers", "actions"])
+        self.assertEqual(_report(manifest_schema_version=3)["manifest_schema_version"], 3)
+
+    def test_deterministic(self) -> None:
+        kw = {"stacks": ["python"], "toolkits": {"python": PY_TOOLKIT},
+              "capabilities": {"linters": [_cap("ruff", "python")]}}
+        self.assertEqual(_report(**kw), _report(**kw))
+
+
+if __name__ == "__main__":
+    unittest.main()
