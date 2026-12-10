@@ -115,60 +115,6 @@ const partialDash = () => dash(ok({ ...MODELS, verify_panel: null }))
 
 // --- Settings: Verification Panel status --------------------------------------------------------
 
-describe('Settings Verification Panel status', () => {
-  test('ready two-vendor panel: rigor, readiness, config source tooltip and members', () => {
-    const r = populatedDash()
-    const ok2 = must(readVp(r.settings), 'Verification panel status')
-    expect(ok2.label).toBe('Verification panel and rigor status')
-    expect(ok2.scope).toBe('Standard rigor uses the Verify phase model below; high rigor runs this multi-vendor Verification Panel.')
-    expect(ok2.state).toBe('ready')
-    expect(ok2.rigor).toEqual({ rigor: 'standard', text: 'standard' })
-    expect(ok2.ready).toEqual({ tone: 'ok', text: 'Ready · 2 vendors' })
-    // The raw config key lives only in the tooltip; visible copy says `Panel config`.
-    expect(ok2.src).toEqual({ text: 'Panel config', source: 'settings.verify_panel', title: 'Config source: settings.verify_panel' })
-    expect(ok2.text).not.toContain('settings.verify_panel')
-    // `openai/…` already names its vendor, so the redundant vendor pill is stripped.
-    expect(ok2.members).toEqual([
-      { idx: '1', label: 'openai/gpt-5.4', vendor: null, dup: null },
-      { idx: '2', label: 'google/gemini-3-pro', vendor: null, dup: null },
-    ])
-    expect(readVp(r.tree)).toBeNull() // VerifyPanelStatus lives on the Settings page only
-    expect(ok2.warn).toBeNull()
-  })
-
-  test('incomplete single-vendor panel flags duplicates, unknown vendors and advisories', () => {
-    const bad = must(read(singleDash()).vp, 'Verification panel status')
-    expect(bad.state).toBe('incomplete')
-    expect(bad.rigor).toEqual({ rigor: 'high', text: 'high' })
-    expect(bad.ready).toEqual({ tone: 'warn', text: 'Incomplete' })
-    expect(bad.members.map(m => m.dup)).toEqual(['true', 'true', 'true'])
-    expect(bad.members[2]?.vendor).toBe('unknown')
-    const warn = must(bad.warn, 'panel warning')
-    expect(warn.role).toBe('status')
-    expect(warn.text).toContain('collapses to a single vendor family')
-    expect(warn.advisories).toEqual(['Ignored 1 malformed panel entry.'])
-  })
-
-  test('unconfigured panel hides the unset source and keeps the config key in a tooltip', () => {
-    const none = must(read(emptyDash()).vp, 'Verification panel status')
-    expect(none.ready).toEqual({ tone: 'muted', text: 'Unconfigured' })
-    expect(none.src).toBeNull()
-    expect(none.empty).toContain('No panel members')
-    expect(none.empty).not.toContain('settings.verify_panel')
-    expect(none.emptyTip).toBe('settings.verify_panel')
-    expect(must(none.warn).text).toContain('no verify_panel is configured')
-  })
-
-  test('loading skeleton; query error or older backend renders nothing', () => {
-    const lo = must(read(loadingDash()).vp, 'loading status')
-    expect([lo.busy, lo.skel, lo.state]).toEqual(['true', true, 'loading'])
-    // Query error or an older backend without verify_panel renders nothing (ModelsQueryStatus covers it).
-    expect(read(errorNoDataDash()).vp).toBeNull()
-    expect(read(errorStaleDash()).vp).toBeNull()
-    expect(read(partialDash()).vp).toBeNull()
-  })
-})
-
 // --- Trends strip (/metrics/history) ----------------------------------------------------------
 
 describe('sparkline math and verdictTone', () => {

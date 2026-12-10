@@ -1,10 +1,8 @@
 // Mechanical Verification (`mechanical_verify`) and the CI pre-gate on the Desktop UI: the pure
 // `resolveUnitMechanicalVerification` / `computeUnitFlow` / `resolveGateVerifyOnCi` / `ciPreGateHint` / Decision Trail
-// pill contracts, the rendered sidebar pipeline (`.fc-vf`) and the Repositories CI pre-gate field, all
-// with GLOSSARY copy only. The Dashboard HTTP API half stays in tests/test_mechanical_verify_dashboard.py.
+// pill contracts, with GLOSSARY copy only. The Dashboard HTTP API half stays in tests/test_mechanical_verify_dashboard.py.
 import { describe, expect, test } from 'bun:test'
-import type { HostNode } from './harness'
-import { byAttr, byCls, env, find, findAll, fire, get, mountPage, must, normText } from './harness'
+import { must } from './harness'
 import { checkGroupRows, resolveGateVerifyOnCi, resolveUnitMechanicalVerification } from '../pure/checks'
 import { trailEvidencePills, trailScanEvidence } from '../pure/labels'
 import { forgeLinks } from '../pure/forge'
@@ -291,63 +289,5 @@ describe('Decision Trail pills', () => {
     for (const leaked of ['holdout', 'exploded', 'a.py', 'schema_version', 'acme/api"', 'scripts_run']) expect([leaked, json.includes(leaked)]).toEqual([leaked, false])
     expect(['pass', 'fail', 'pending'].map(r => [trailImportance(row(r, ev) as never, null), isAttentionDecision(row(r, ev) as never, null)]))
       .toEqual([['key', false], ['attention', true], ['key', false]])
-  })
-})
-
-function propStrings(props: Record<string, unknown>, out: string[]): void {
-  for (const [k, v] of Object.entries(props)) {
-    if (k === 'children') strings(v, out)
-    else if (typeof v === 'string' || typeof v === 'number') out.push(String(v))
-  }
-}
-
-/** Every string a DOM serializer would emit: text nodes and string/number attributes. */
-function strings(node: unknown, out: string[] = []): string[] {
-  if (Array.isArray(node)) for (const n of node) strings(n, out)
-  else if (typeof node === 'object' && node !== null) propStrings((node as HostNode).props, out)
-  else if (node !== null && node !== undefined && typeof node !== 'boolean') out.push(String(node))
-  return out
-}
-
-describe('Repositories CI pre-gate', () => {
-  const repo = (slug: string, own: string | null, eff: string | null, rigor: string | null = null) => ({
-    slug, repo: `acme/${slug}`, path: `/w/${slug}`, default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto',
-    max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'auto', effective_design_approval: 'ask',
-    default_rigor: rigor, effective_default_rigor: rigor ?? 'standard', gate_verify_on_ci: own, effective_gate_verify_on_ci: eff, models: {},
-  })
-  const data = {
-    repos: [repo('aa', null, 'auto', 'high'), repo('bb', 'always', 'always'), repo('cc', 'never', 'never'), repo('dd', null, null)],
-    defaults: { merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: 'auto', design_approval: 'ask', default_rigor: 'standard', gate_verify_on_ci: 'auto' },
-  }
-
-  test('the Merge Gate cell, the defaults line and the editor field', () => {
-    env.queryData = { repos: { data, isLoading: false, isError: false } }
-    const m = mountPage('repositories')
-    let tree = m.render()
-    expect(normText(get(tree, byAttr('data-field', 'defaults')))).toEndWith(' · rigor standard · CI pre-gate auto')
-    const pills = findAll(tree, n => n.props['data-field'] === 'gate_verify_on_ci' && n.type === 'span')
-      .map(h => [h.node.props['data-src'], h.node.props['data-pol'] ?? null, normText(h.node), h.node.props['title']])
-    // The `CI` label sits in the Merge Gate label column; the value cell carries the policy only.
-    expect(pills.map(p => p.slice(0, 3))).toEqual([['inherit', 'auto', 'auto (inherited)'], ['set', 'always', 'always'], ['set', 'never', 'never'], ['inherit', null, '— (inherited)']])
-    expect(pills[1]?.[3]).toBe('CI pre-gate always: every PR waits for CI (repository override)')
-    fire(find(tree, byAttr('data-action', 'edit-repo')))
-    tree = m.render()
-    const field = () => get(tree, n => n.props['className'] === 'fc-field' && n.props['data-field'] === 'gate_verify_on_ci', 'CI pre-gate field')
-    const sel = () => get(field(), n => n.type === 'select')
-    const hint = () => normText(get(field(), byCls('fc-field-hint')))
-    const rows = findAll(tree, n => String(n.props['className'] ?? '').startsWith('fc-ed-row '))
-      .map(h => [h.node.props['className'], findAll(h.node, byCls('fc-field')).map(x => x.node.props['data-field'])])
-    expect(rows[1]).toEqual(['fc-ed-row fc-ed-row--4', ['design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci']])
-    expect(normText(get(field(), n => n.type === 'label'))).toBe('CI pre-gate')
-    expect(findAll(sel(), n => n.type === 'option').map(h => [h.node.props['value'], normText(h.node)]))
-      .toEqual([['', 'Inherit (auto)'], ['auto', 'auto'], ['always', 'always'], ['never', 'never']])
-    expect(String(sel().props['aria-describedby'])).toEndWith('-gate_verify_on_ci-h')
-    expect(hint()).toContain('this repository is high rigor, so its PRs wait')
-    expect(hint()).toEndWith('(inherited)')
-    const onChange = sel().props['onChange'] as (e: { target: { value: string } }) => void
-    onChange({ target: { value: 'never' } })
-    tree = m.render()
-    expect(normText(get(tree, n => String(n.props['className'] ?? '').includes('fc-ed-msg')))).toBe('1 unsaved change · CI pre-gate')
-    expect(hint()).toStartWith('Automated checks run locally only')
   })
 })

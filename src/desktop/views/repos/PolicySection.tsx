@@ -1,0 +1,114 @@
+import type { PluginContext } from '@hermes/plugin-sdk'
+import type { MouseEvent, ReactNode } from 'react'
+import { useV2Query } from '../../api/live'
+import { host, useQueryClient } from '../../api/runtime'
+import { getPolicy, v2Key } from '../../api/v2'
+import { Badge } from '../../components/Badge'
+import { Disclosure } from '../../components/Disclosure'
+import { Glyph } from '../../components/Glyph'
+import { KeyValue } from '../../components/KeyValue'
+import { ScreenState } from '../../components/ScreenState'
+import { PLUGIN_SETTINGS_ROUTE } from '../../pure/constants'
+import { plural } from '../../pure/formatters'
+import type { DoctorSummaryV2, ModelFieldV2, PolicyResponse, VerifyPanelV2, WatchdogPolicyV2 } from '../../types/api.generated'
+import { PolicyList } from './policyFields'
+
+export const POLICY_KEY = v2Key('policy')
+
+const LEVEL_LABEL: Readonly<Record<string, string>> = { repo: 'Repository', global: 'Factory policy', default: 'Built-in default' }
+
+/** "Precedence: Repository → Factory policy → Built-in default", in the served order. */
+export const precedenceLine = (levels: readonly string[]) => `Precedence: ${levels.map(l => LEVEL_LABEL[l] ?? l).join(' → ')}`
+
+function Section({ id, title, aside, children }: { id: string; title: string; aside?: ReactNode; children: ReactNode }) {
+  return <section className="fc2-card" aria-labelledby={id} data-section={id}>
+    <div key="h" className="fc2-card-head">
+      <h3 key="t" id={id} className="fc2-card-t">{title}</h3>
+      {aside}
+    </div>
+    {children}
+  </section>
+}
+
+function PhaseModels({ models }: { models: Readonly<Record<string, ModelFieldV2>> }) {
+  const rows = Object.entries(models)
+  if (rows.length === 0) return <p className="fc2-help">{'No phase models are reported.'}</p>
+  return <table className="fc2-tbl">
+    <thead key="h"><tr><th key="p" scope="col">{'Phase'}</th><th key="m" scope="col">{'Model'}</th><th key="v" scope="col">{'Vendor'}</th><th key="s" scope="col">{'Short name'}</th></tr></thead>
+    <tbody key="b">
+      {rows.map(([phase, m]) => <tr key={phase} data-phase={phase}>
+        <th key="p" scope="row">{phase}</th>
+        <td key="m"><code className="fc2-mono">{m.effective ?? 'Not configured'}</code></td>
+        <td key="v">{m.vendor ?? '—'}</td>
+        <td key="s">{m.model_short ?? '—'}</td>
+      </tr>)}
+    </tbody>
+  </table>
+}
+
+function VerifyPanel({ panel }: { panel: VerifyPanelV2 }) {
+  return <div className="fc2-vp" data-valid={panel.valid ? 'true' : 'false'}>
+    {panel.warning === null ? null : <p key="w" className="fc2-note" data-tone="warn"><Glyph kind="dia" />{` ${panel.warning}`}</p>}
+    {panel.advisories.length === 0 ? null : <ul key="a" className="fc2-vp-adv">{panel.advisories.map(a => <li key={a}>{a}</li>)}</ul>}
+    {panel.members.length === 0
+      ? <p key="m" className="fc2-help">{'No panel members are configured.'}</p>
+      : <ul key="m" className="fc2-vp-members">{panel.members.map((m, i) => <li key={`${i}:${m.label}`} data-vendor={m.vendor ?? ''}>
+          <code key="l" className="fc2-mono">{m.label}</code>
+          <span key="v" className="fc2-help">{[m.vendor ?? 'unknown vendor', m.model_short].filter(Boolean).join(' · ')}</span>
+        </li>)}</ul>}
+  </div>
+}
+
+const watchdogRows = (w: WatchdogPolicyV2): [string, string][] => [
+  ['Check interval', plural(w.interval_minutes, 'minute', 'minutes')],
+  ['Stale heartbeat', plural(w.stale_heartbeat_minutes, 'minute', 'minutes')],
+  ['First progress within', plural(w.initial_progress_minutes, 'minute', 'minutes')],
+]
+
+/** Failing checks first, the warnings count, healthy checks folded; "Re-check" refetches `GET /v2/policy`. */
+function Doctor({ doctor, onRecheck }: { doctor: DoctorSummaryV2; onRecheck: () => void }) {
+  const healthy = doctor.checks.filter(c => c.ok)
+  const aside = <button key="r" type="button" className="fc2-btn fc2-btn--sm" data-action="recheck-doctor" onClick={onRecheck}>{'Re-check'}</button>
+  return <Section id="fc2-doctor-h" title="Doctor" aside={aside}>
+    <p key="tally" className="fc2-doc-tally">
+      {doctor.ok ? <Badge key="s" tone="ok">{'Healthy'}</Badge> : <Badge key="s" tone="bad">{`${doctor.failing.length} failing`}</Badge>}
+      <span key="w" className="fc2-help">{plural(doctor.warnings_count, 'warning', 'warnings')}</span>
+    </p>
+    {doctor.failing.length === 0 ? null : <ul key="f" className="fc2-doc" aria-label="Failing checks">
+        {doctor.failing.map(name => <li key={name} data-ok="false"><span key="g" className="fc2-tone" data-tone="bad"><Glyph kind="x" label="Failing" /></span><span key="n">{name}</span></li>)}
+      </ul>}
+    <Disclosure key="ok" id="fc2-doctor-ok" summary={plural(healthy.length, 'healthy check', 'healthy checks')}>
+      <ul className="fc2-doc">{healthy.map(c => <li key={c.name} data-ok="true"><span key="g" className="fc2-tone" data-tone="ok"><Glyph kind="dot" label="Healthy" /></span><span key="n">{c.name}</span></li>)}</ul>
+    </Disclosure>
+  </Section>
+}
+
+function openAgentSettings(e: MouseEvent<HTMLAnchorElement>) {
+  e.preventDefault()
+  host.navigate(PLUGIN_SETTINGS_ROUTE)
+}
+
+function PolicyView({ data, onRecheck }: { data: PolicyResponse; onRecheck: () => void }) {
+  const panelBadge = data.verify_panel.valid ? <Badge key="b" tone="ok">{'Ready'}</Badge> : <Badge key="b" tone="warn">{'Needs attention'}</Badge>
+  return [
+    <div key="lead" className="fc2-policy-lead">
+      <p key="p" className="fc2-sub">{`Read-only here. ${precedenceLine(data.precedence)}.`}</p>
+      <a key="a" className="fc2-btn fc2-btn--sm" href={PLUGIN_SETTINGS_ROUTE} data-action="open-agent-settings" onClick={openAgentSettings}>{'Edit in Agent settings'}</a>
+    </div>,
+    <Section key="defaults" id="fc2-pg-h" title="Global defaults"><PolicyList fields={data.defaults} level="global" /></Section>,
+    <Section key="models" id="fc2-pm-h" title="Phase models"><PhaseModels models={data.phase_models} /></Section>,
+    <Section key="panel" id="fc2-pv-h" title="Verification Panel" aside={panelBadge}><VerifyPanel panel={data.verify_panel} /></Section>,
+    <Section key="watchdog" id="fc2-pw-h" title="Watchdog"><KeyValue rows={watchdogRows(data.watchdog)} /></Section>,
+    <Doctor key="doctor" doctor={data.doctor} onRecheck={onRecheck} />,
+  ]
+}
+
+/** "Factory policy & Doctor" (`GET /v2/policy`): read-only; edits happen in the host Agent settings. */
+export function PolicySection({ ctx }: { ctx: PluginContext }) {
+  const client = useQueryClient()
+  const { query, paused } = useV2Query<PolicyResponse>(ctx, { queryKey: POLICY_KEY, queryFn: () => getPolicy(ctx) })
+  const recheck = () => { client.invalidateQueries({ queryKey: POLICY_KEY }).catch(() => undefined) }
+  return <div className="fc2-policy">
+    <ScreenState query={query} paused={paused}>{data => <PolicyView data={data} onRecheck={recheck} />}</ScreenState>
+  </div>
+}

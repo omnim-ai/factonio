@@ -270,39 +270,3 @@ function mountDashboard(tab: string, decisions: readonly Rec[] = DECISIONS): Mou
   return mountPage(tab)
 }
 
-function readBadge(td: unknown) {
-  const b = find(td, hasCls('fc-harness'))?.node
-  if (b === undefined) return null
-  const k = find(b, hasCls('fc-harness-k'))?.node
-  return { state: b.props['data-state'], text: normText(within(b, hasCls('fc-harness-t'), 'badge text')), key: k === undefined ? null : normText(k), icon: iconOf(b) }
-}
-
-function readRepoRow(tr: HostNode) {
-  const tds = kidsOf(tr).filter(isHostNode)
-  const first = must(tds[0], 'first cell')
-  const last = must(tds.at(-1), 'actions cell')
-  return { cells: tds.length, firstCell: childClasses(first), actions: childClasses(within(last, hasCls('fc-act-btns'), 'action buttons')), badge: readBadge(last) }
-}
-
-describe('dashboard repository harness badge', () => {
-  test('the harness pill is the Audit toggle in the actions cell; legacy repositories render none', () => {
-    const tree = mountDashboard('repositories').render()
-    const tbl = must(find(tree, n => n.type === 'table' && classOf(n).includes('fc-repos')), 'repositories table').node
-    expect([findAll(tbl, n => n.type === 'col').length, findAll(tbl, n => n.type === 'th').length]).toEqual([7, 7])
-    const r = Object.fromEntries(findAll(tbl, n => n.type === 'tr' && Boolean(n.props['data-slug'])).map(h => [String(h.node.props['data-slug']), readRepoRow(h.node)]))
-    expect(Object.keys(r)).toEqual(['omnim-ai-factonio', 'acme-api', 'acme-web', 'acme-cli', 'acme-old'])
-    for (const [slug, x] of Object.entries(r)) expect([slug, x.cells]).toEqual([slug, 7])
-    const om = must(r['omnim-ai-factonio'])
-    expect(om.firstCell).toEqual(['fc-trunc fc-repo-name', 'fc-trunc fc-repo-forge', 'fc-trunc fc-repo-path'])
-    expect(om.actions).toEqual(['fc-harness', 'fc-btn fc-btn--s'])
-    expect(om.badge).toEqual({ state: 'ok', key: 'harness', text: '5 hooks · 1 frozen', icon: 'shieldOk' })
-    const badge = (slug: string) => must(must(r[slug]).badge, `${slug} badge`)
-    expect([badge('acme-api').text, badge('acme-api').icon]).toEqual(['md only', 'shieldOk'])
-    expect([badge('acme-web').state, badge('acme-web').icon]).toEqual(['error', 'attention'])
-    expect([badge('acme-cli').state, badge('acme-cli').key, badge('acme-cli').icon]).toEqual(['absent', null, 'shield'])
-    const old = must(r['acme-old'])
-    expect(old.badge).toBeNull()
-    expect(old.actions).toEqual(['fc-btn fc-btn--s', 'fc-btn fc-btn--s'])
-  })
-})
-

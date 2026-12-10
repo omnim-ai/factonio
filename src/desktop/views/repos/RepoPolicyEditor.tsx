@@ -1,0 +1,133 @@
+import type { PluginContext } from '@hermes/plugin-sdk'
+import type { ChangeEvent, FormEvent, KeyboardEvent } from 'react'
+import { patchRepo } from '../../api/repos'
+import type { RepoPatchValue } from '../../api/repos'
+import { host, useQueryClient, useRef, useState } from '../../api/runtime'
+import { parseV2Error, v2Key } from '../../api/v2'
+import { plural } from '../../pure/formatters'
+import type { PolicyFieldV2, RepoV2 } from '../../types/api.generated'
+import { POLICY_FIELDS, fmtPolicyValue } from './policyFields'
+import type { PolicyFieldSpec, PolicyKey } from './policyFields'
+
+/** Field -> the user's selection, only for fields the user changed; `''` means Inherit. */
+export type RepoEdits = Partial<Record<PolicyKey, string>>
+
+/** The select value the live snapshot implies: the stored override (valid or not), else `''` (Inherit). */
+export function liveChoice(field: PolicyFieldV2): string {
+  return (field.source === 'repo' || field.source === 'invalid') && field.value !== null ? String(field.value) : ''
+}
+
+/** The PATCH body of `edits`: Inherit is `null`, a numeric field a whole number, anything else its option code. */
+export function editsBody(edits: RepoEdits): Record<string, RepoPatchValue> {
+  const body: Record<string, RepoPatchValue> = {}
+  for (const f of POLICY_FIELDS) {
+    const v = edits[f.key]
+    if (v === undefined) continue
+    body[f.key] = v === '' ? null : f.numeric === true && /^\d+$/.test(v) ? Number(v) : v
+  }
+  return body
+}
+
+/** Choosing the live value again drops the edit, so the field follows later refreshes again. */
+export function applyEdit(edits: RepoEdits, key: PolicyKey, value: string, live: string): RepoEdits {
+  const next: RepoEdits = { ...edits }
+  if (value === live) delete next[key]
+  else next[key] = value
+  return next
+}
+
+function FieldSelect({ spec, field, value, dirty, onChange }: { spec: PolicyFieldSpec; field: PolicyFieldV2; value: string; dirty: boolean; onChange: (v: string) => void }) {
+  const id = `fc2-pe-${spec.key}`
+  const extra = value !== '' && !spec.options.includes(value) ? [value] : []
+  return <div className="fc2-field" data-field={spec.key} data-dirty={dirty ? 'true' : 'false'}>
+    <label key="l" className="fc2-label" htmlFor={id}>
+      {spec.label}
+      {dirty ? <span key="c" className="fc2-changed">{' · changed'}</span> : null}
+    </label>
+    <select key="s" id={id} name={spec.key} className="fc2-in" value={value} onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(String(e.target.value))}>
+      <option key="__inherit" value="">{`Inherit (global: ${fmtPolicyValue(field.inherited)})`}</option>
+      {[...spec.options, ...extra].map(o => <option key={o} value={o}>{o}</option>)}
+    </select>
+    {field.source === 'invalid' ? <span key="w" className="fc2-err">{`Invalid value · using ${fmtPolicyValue(field.effective)}`}</span> : null}
+  </div>
+}
+
+function GuardBar({ count, onKeep, onDiscard }: { count: number; onKeep: () => void; onDiscard: () => void }) {
+  return <div className="fc2-savebar" role="alertdialog" aria-label="Discard changes?" data-guard="true">
+    <span key="t" className="fc2-savebar-t">{`Discard ${plural(count, 'unsaved change', 'unsaved changes')}?`}</span>
+    <button key="k" type="button" className="fc2-btn fc2-btn--sm" data-action="keep-editing" onClick={onKeep}>{'Keep editing'}</button>
+    <button key="d" type="button" className="fc2-btn fc2-btn--sm" data-action="discard" onClick={onDiscard}>{'Discard'}</button>
+  </div>
+}
+
+function SaveBar({ count, saving, onClose }: { count: number; saving: boolean; onClose: () => void }) {
+  return <div className="fc2-savebar">
+    <span key="t" className="fc2-savebar-t" aria-live="polite">{count > 0 ? plural(count, 'unsaved change', 'unsaved changes') : 'No changes yet'}</span>
+    <button key="c" type="button" className="fc2-btn fc2-btn--sm" data-action="close-editor" disabled={saving} onClick={onClose}>{count > 0 ? 'Cancel' : 'Close'}</button>
+    <button key="s" type="submit" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="save-policy" disabled={saving || count === 0} aria-busy={saving ? 'true' : 'false'}>
+      {saving ? 'Saving…' : 'Save policy'}
+    </button>
+  </div>
+}
+
+/**
+ * Per-repository policy editor. Untouched fields always show the live (possibly refreshed) snapshot; edited
+ * fields keep the user's choice across background refreshes. Save PATCHes only the edited fields.
+ */
+export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginContext; repo: RepoV2; name: string; onClose: () => void }) {
+  const client = useQueryClient()
+  const [edits, setEdits] = useState<RepoEdits>({})
+  const [guard, setGuard] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const inflightRef = useRef(false)
+  const count = Object.keys(edits).length
+  const close = () => {
+    if (inflightRef.current) return
+    if (count > 0) setGuard(true)
+    else onClose()
+  }
+  const save = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    if (inflightRef.current || count === 0) return
+    inflightRef.current = true
+    setSaving(true)
+    setError(null)
+    try {
+      await patchRepo(ctx, repo.slug, editsBody(edits))
+    } catch (err) {
+      setError(parseV2Error(err).message)
+      return
+    } finally {
+      inflightRef.current = false
+      setSaving(false)
+    }
+    client.invalidateQueries({ queryKey: v2Key('repos') }).catch(() => undefined)
+    host.notify({ kind: 'success', message: `Saved policy for ${name}` })
+    setEdits({})
+    onClose()
+  }
+  const onKeyDown = (e: KeyboardEvent<HTMLFormElement>) => {
+    if (e.key !== 'Escape') return
+    e.preventDefault()
+    e.stopPropagation()
+    close()
+  }
+  return <form className="fc2-drawer fc2-editor" data-editor={repo.slug} aria-label={`Edit policy for ${name}`} aria-busy={saving ? 'true' : 'false'} noValidate onSubmit={e => { void save(e) }} onKeyDown={onKeyDown}>
+    <fieldset key="f" className="fc2-form-grid" disabled={saving}>
+      {POLICY_FIELDS.map(spec => {
+        const field = repo[spec.key]
+        const live = liveChoice(field)
+        const value = edits[spec.key] ?? live
+        return <FieldSelect key={spec.key} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {
+          setEdits(prev => applyEdit(prev, spec.key, v, live))
+          setGuard(false)
+        }} />
+      })}
+    </fieldset>
+    {error === null ? null : <p key="e" className="fc2-err" role="alert">{error}</p>}
+    {guard && count > 0
+      ? <GuardBar key="bar" count={count} onKeep={() => setGuard(false)} onDiscard={() => { setEdits({}); setGuard(false); onClose() }} />
+      : <SaveBar key="bar" count={count} saving={saving} onClose={close} />}
+  </form>
+}

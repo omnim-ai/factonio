@@ -1,12 +1,11 @@
 // Control plane on the Desktop UI: the Publish PR flow (fail-closed eligibility, 409 refusals that keep
 // the draft, exact-SHA request bodies), the read-only investigation report viewer (plain elements and
-// https links only, barrier-scrubbed), the design approval strip, panel / arena Re-evaluate and the
-// Repositories harness audit drawer. The pure-helper parity block pins the scenario fixtures of the
+// https links only, barrier-scrubbed). The pure-helper parity block pins the scenario fixtures of the
 // former Python smoke suite; broader pure contracts live in pure/*.test.ts.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { Hit, HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, makeStorage, mountPage, must, normText, text, tick } from './harness'
+import type { Hit } from './harness'
+import { byAttr, env, find, must, text, tick } from './harness'
 import { stripHoldout } from '../pure/barrier'
 import { trailFilterPath as trailPath } from '../pure/decisions'
 import { parseInlineMarkdown, parseMarkdownBlocks, reportView, safeMarkdownHref } from '../pure/markdown'
@@ -248,35 +247,8 @@ function makeOs(): FakeOs {
   return os
 }
 
-const ready = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
-
-const throwing = (msg: string) => () => Promise.reject(new Error(msg))
-
 afterEach(() => { env.queryData = {} })
 const action = (node: unknown, a: string): Hit => must(find(node, byAttr('data-action', a)), a)
-const optNorm = (node: unknown, pred: (n: HostNode) => boolean): string | null => {
-  const hit = find(node, pred)
-  return hit === null ? null : normText(hit.node)
-}
-
-function propStrings(props: Rec, out: string[]): void {
-  for (const [k, v] of Object.entries(props)) {
-    if (k === 'children' || k === 'style') continue
-    if (typeof v === 'string') out.push(v)
-    else if (typeof v === 'object' && v !== null && !Array.isArray(v)) out.push(JSON.stringify(v))
-  }
-}
-
-/** Every string reachable in a rendered tree: text and every string / object prop. */
-function allStrings(node: unknown, out: string[] = []): string[] {
-  if (Array.isArray(node)) for (const n of node) allStrings(n, out)
-  else if (typeof node === 'string' || typeof node === 'number') out.push(String(node))
-  else if (typeof node === 'object' && node !== null) {
-    propStrings((node as HostNode).props, out)
-    allStrings((node as HostNode).props['children'], out)
-  }
-  return out
-}
 
 describe('investigation report viewer', () => {
 
@@ -298,174 +270,5 @@ describe('investigation report viewer', () => {
       await tick()
       expect([os.opened, opens]).toEqual([['https://x.test/'], []])
     } finally { g.window = saved }
-  })
-})
-
-// --- repo harness audit drawer ----------------------------------------------------------------------
-
-const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
-const REPOS = [
-  { slug: 'tozes-factonio', repo: 'tozes/factonio', forge: 'github', host: null, url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null },
-  { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', forge: 'github', host: null, url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] },
-  { slug: 'acme-cli-tools', repo: 'acme/cli-tools', forge: 'github', host: null, url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_retries: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} },
-]
-const STALE = { ok: true, repo: 'tozes/factonio', repo_path: '/home/tozes/dev/factonio', severity: 'stale', mode: 'advisory', drifted: true, drift_classification: { classification: 'harness_gap' },
-  uncovered_changed_files: ['desktop/plugin.js'], stale_invariants: ['skill-bloat'], gate_loosening: { checked: true, loosened: false, findings: [] }, manifest_errors: [], recommendations: ['Run `hermes factonio harness sync`.'], head_commit: '9c4e1a2f60' }
-
-const reposTable = (tree: unknown): HostNode => get(tree, n => n.type === 'table' && String(n.props['className']).includes('fc-repos'), 'repos table')
-const reposSection = (tree: unknown): HostNode => get(tree, hasCls('fc-repos-sec'), 'repos section')
-const repoPanels = (tree: unknown): Hit[] => findAll(reposSection(tree), hasCls('fc-repo-panel'))
-const auditBtn = (tree: unknown, repo: string): HostNode => get(reposTable(tree), n => n.type === 'button' && n.props['aria-label'] === `Audit harness for ${repo}`, `audit ${repo}`)
-const repoRow = (tree: unknown, slug: string): HostNode => get(reposTable(tree), n => n.type === 'tr' && n.props['data-slug'] === slug && !hasCls('fc-au-row')(n))
-const drawerOf = (tree: unknown, slug: string): HostNode | null => repoPanels(tree).find(h => hasCls('fc-au-panel')(h.node) && h.node.props['data-slug'] === slug)?.node ?? null
-const clickNode = (tree: unknown, node: HostNode) => fire(must(find(tree, n => n === node)))
-
-function flatChildren(node: unknown, out: unknown[] = []): unknown[] {
-  if (Array.isArray(node)) for (const n of node) flatChildren(n, out)
-  else out.push(node)
-  return out
-}
-
-/** Where a Repositories panel sits: never inside the scroll container, always a direct section child. */
-function panelPlacement(tree: unknown, node: HostNode) {
-  const sec = reposSection(tree)
-  const head = get(node, hasCls('fc-repo-panel-h'))
-  return {
-    inScroll: find(get(sec, hasCls('fc-repos-scroll')), x => x === node) !== null,
-    sectionChild: flatChildren(sec.props['children']).includes(node),
-    kind: text(get(head, hasCls('fc-repo-panel-k'))).trim(),
-    repo: text(get(head, hasCls('fc-repo-panel-t'))).trim(),
-    cls: node.props['className'],
-  }
-}
-
-const CHIP_SKIP = ['audit-note', 'audit-pass', 'panel-repo']
-const isChip = (n: HostNode) => Boolean(n.props['data-field']) && !CHIP_SKIP.includes(String(n.props['data-field']))
-
-function readSections(box: HostNode) {
-  return Object.fromEntries(findAll(box, n => n.type === 'section').map(h => [h.node.props['data-section'], {
-    title: normText(get(h.node, n => n.type === 'h4')),
-    items: findAll(h.node, n => n.type === 'li').map(x => normText(x.node)),
-  }]))
-}
-
-function readAudit(tree: unknown, slug: string) {
-  const d = must(drawerOf(tree, slug), `audit drawer ${slug}`)
-  const box = get(d, hasCls('fc-au'))
-  return {
-    placement: panelPlacement(tree, d), status: box.props['data-status'], id: box.props['id'], label: box.props['aria-label'],
-    landmark: { role: box.props['role'], head: find(box, hasCls('fc-repo-panel-h')) !== null, repo: normText(get(box, hasCls('fc-repo-panel-t'))), kind: normText(get(box, hasCls('fc-repo-panel-k'))) },
-    chips: findAll(box, isChip).map(h => [h.node.props['data-field'], normText(h.node), h.node.props['data-tone'] ?? null]),
-    pass: optNorm(box, byAttr('data-field', 'audit-pass')),
-    codes: findAll(box, n => n.type === 'li').flatMap(li => findAll(li.node, n => n.type === 'code').map(c => normText(c.node))),
-    copies: findAll(box, byAttr('data-action', 'copy-command')).map(b => [b.node.props['aria-label'], normText(b.node)]),
-    sections: readSections(box),
-    banner: optNorm(box, hasCls('fc-banner')),
-    text: normText(box),
-  }
-}
-
-function rowOrder(tree: unknown): string[] {
-  const tbody = get(reposTable(tree), n => n.type === 'tbody')
-  return [
-    ...findAll(tbody, n => n.type === 'tr').map(h => `row:${String(h.node.props['data-slug'])}`),
-    ...repoPanels(tree).map(h => `${String(h.node.props['data-panel'])}:${String(h.node.props['data-slug'])}`),
-  ]
-}
-
-function mountRepos(release: { fn: () => void }): Mounted {
-  env.queryData = { repos: ready({ repos: REPOS, defaults: REPO_DEFAULTS }), trail: ready({ decisions: [], summary: {} }) }
-  return mountPage('repositories', {
-    storage: makeStorage(),
-    rest: p => {
-      if (p === '/repos/tozes-factonio/harness/audit') return new Promise(res => { release.fn = () => { res(J(STALE)) } })
-      if (p === '/repos/acme-cli-tools/harness/audit') return throwing('409: {"detail":"Local checkout missing"}')()
-      return { ok: true }
-    },
-  })
-}
-
-describe('repository harness audit drawer', () => {
-  test('the Harness column opens a read-only, busy audit landmark below the table', () => {
-    const m = mountRepos({ fn: () => undefined })
-    let tree = m.render()
-    expect(findAll(reposTable(tree), n => n.type === 'th').map(h => normText(h.node)).slice(-1)).toEqual(['Harness and actions'])
-    const acts = findAll(repoRow(tree, 'tozes-factonio'), n => n.type === 'td' && hasCls('fc-act')(n)).map(h => findAll(h.node, n => n.type === 'button').map(b => b.node.props['data-action']))
-    expect(acts).toEqual([['audit-repo', 'edit-repo']])
-    expect(find(tree, byAttr('data-field', 'audit-note'))).toBeNull()
-    clickNode(tree, auditBtn(tree, 'tozes/factonio'))
-    tree = m.render()
-    const d = readAudit(tree, 'tozes-factonio')
-    expect(d.placement).toEqual({ inScroll: false, sectionChild: true, kind: 'Harness audit', repo: 'tozes/factonio', cls: 'fc-repo-panel fc-au-panel' })
-    expect(d.status).toBe('busy')
-    // The role="region" landmark (aria-controls target) itself carries the repository identity header.
-    expect(d.landmark).toEqual({ role: 'region', head: true, repo: 'tozes/factonio', kind: 'Harness audit' })
-    expect(d.text).toContain('read-only, no repository files touched')
-    const btn = auditBtn(tree, 'tozes/factonio')
-    expect({ disabled: Boolean(btn.props['disabled']), expanded: btn.props['aria-expanded'], controls: btn.props['aria-controls'] })
-      .toEqual({ disabled: true, expanded: 'true', controls: 'fc-repo-au-tozes-factonio' })
-    expect(repoRow(tree, 'tozes-factonio').props['data-audit']).toBe('true')
-  })
-
-  test('a stale result humanizes codes, collapses zero categories and renders commands as code + Copy', async () => {
-    const release = { fn: () => undefined as void }
-    const m = mountRepos(release)
-    let tree = m.render()
-    clickNode(tree, auditBtn(tree, 'tozes/factonio'))
-    m.render()
-    release.fn()
-    await tick()
-    await tick()
-    tree = m.render()
-    const st = readAudit(tree, 'tozes-factonio')
-    expect([st.status, st.id, st.label]).toEqual(['done', 'fc-repo-au-tozes-factonio', 'Harness audit result for tozes/factonio'])
-    expect(st.chips).toEqual([['severity', 'Stale', 'warn'], ['mode', 'Mode Advisory', null], ['drift', 'Drift Harness gap', 'bad']])
-    expect(st.text).not.toContain('harness_gap')
-    expect(st.text).not.toContain('harness_audit')
-    expect(st.text).toContain('Audited just now · logged to the Decision Trail')
-    expect(st.sections['drifted']).toEqual({ title: 'Drifted files · 1', items: ['desktop/plugin.js'] })
-    expect(st.sections['stale']?.items).toEqual(['skill-bloat'])
-    // Zero-count categories collapse into one pass strip instead of `None` cards.
-    expect(st.sections).not.toHaveProperty('gate')
-    expect(st.sections).not.toHaveProperty('manifest')
-    expect(st.pass).toBe('No gate loosening · No manifest errors')
-    expect(st.text).not.toContain('None')
-    // Inline backtick commands render as <code> + Copy, never literal backticks.
-    expect(st.sections['recs']).toEqual({ title: 'Recommendations · 1', items: ['Run hermes factonio harness sync Copy .'] })
-    expect(st.codes).toEqual(['hermes factonio harness sync'])
-    expect(st.copies).toEqual([['Copy hermes factonio harness sync', 'Copy']])
-    expect(st.text).not.toContain('`')
-    const drawer = must(drawerOf(tree, 'tozes-factonio'))
-    // The read-only note describes the committed-state comparison, never `.git/index`.
-    expect(normText(get(drawer, byAttr('data-field', 'audit-note')))).toBe('Read-only. Compares .factonio/ against the committed repository state without modifying any files.')
-    expect(findAll(drawer, n => n.type === 'button').map(b => b.node.props['data-action'])).toEqual(['re-audit', 'close-audit', 'copy-command'])
-    expect(m.rests.map(x => ({ path: x.path, method: x.opts?.method, body: x.opts?.body }))).toEqual([{ path: '/repos/tozes-factonio/harness/audit', method: 'POST', body: {} }])
-    expect(m.client.invalidated).toContain('factonio/repos')
-    expect(m.client.invalidated).toContain('factonio/trail')
-    // repo_path is never rendered.
-    expect(allStrings(drawer).filter(x => x.includes('/home/tozes'))).toEqual([])
-  })
-
-  test('a refused audit shows an error banner; panels follow the table in repository order; Close collapses', async () => {
-    const release = { fn: () => undefined as void }
-    const m = mountRepos(release)
-    let tree = m.render()
-    clickNode(tree, auditBtn(tree, 'tozes/factonio'))
-    m.render()
-    release.fn()
-    await tick()
-    await tick()
-    tree = m.render()
-    clickNode(tree, auditBtn(tree, 'acme/cli-tools'))
-    await tick()
-    await tick()
-    tree = m.render()
-    const missing = readAudit(tree, 'acme-cli-tools')
-    expect(missing.status).toBe('error')
-    expect(missing.banner).toContain('409 · Local checkout missing.')
-    expect(rowOrder(tree)).toEqual(['row:tozes-factonio', 'row:acme-web-dashboard', 'row:acme-cli-tools', 'audit:tozes-factonio', 'audit:acme-cli-tools'])
-    fire(action(must(drawerOf(tree, 'tozes-factonio')), 'close-audit'))
-    tree = m.render()
-    expect({ drawer: drawerOf(tree, 'tozes-factonio') !== null, expanded: auditBtn(tree, 'tozes/factonio').props['aria-expanded'] }).toEqual({ drawer: false, expanded: 'false' })
   })
 })
