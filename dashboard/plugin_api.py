@@ -451,6 +451,7 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
         "gate_verify_on_ci": _explicit_gate_verify_on_ci(info),
         "effective_gate_verify_on_ci": _safe_gate_verify_on_ci(info),
         "generated_rebuild_command": _safe_generated_rebuild_command(info),
+        **_validators.effective_opt_ins(info),
         "has_required_checks": bool(info.get("has_required_checks")),
         "models": _config.resolve_all_phase_models(repo_slug=slug),
         "harness": _harness.summarize_harness_readonly(info.get("path")),

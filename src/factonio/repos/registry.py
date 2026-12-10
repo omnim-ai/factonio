@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
@@ -40,9 +41,10 @@ from ..foundation.validators import (
     is_network_remote_url,
     normalize_repo,
     validate_default_branch,
+    validate_opt_in,
     validate_retry_limit,
 )
-from ..foundation.vocabulary import FORGE_IDS
+from ..foundation.vocabulary import FORGE_IDS, REPO_OPT_IN_FIELDS
 from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -67,13 +69,14 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "gate_verify_on_ci",
     "overlap_rebase_policy",
     "generated_rebuild_command",
+    *REPO_OPT_IN_FIELDS,
 )
 
 # Safety/policy fields only the owner may set (owner CLI and Dashboard `PATCH /repos/{slug}`); agent tools and
 # worker-profile CLI runs refuse them. Every other EDITABLE_REPO_FIELDS entry stays agent-editable.
 OWNER_ONLY_REPO_FIELDS: frozenset[str] = frozenset({
     "merge_policy", "publish_policy", "generated_rebuild_command", "gate_verify_on_ci", "overlap_rebase_policy",
-    "default_rigor", "design_approval",
+    "default_rigor", "design_approval", *REPO_OPT_IN_FIELDS,
 })
 AGENT_EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "merge_method", "max_retries", "default_branch", "design_provider",
@@ -213,6 +216,7 @@ _FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "gate_verify_on_ci": validate_gate_verify_on_ci_override,
     "overlap_rebase_policy": validate_overlap_rebase_policy_override,
     "generated_rebuild_command": validate_generated_rebuild_command_override,
+    **{field: partial(validate_opt_in, source=field) for field in REPO_OPT_IN_FIELDS},
 }
 
 
@@ -908,6 +912,8 @@ def add_repo(
     overlap_rebase_policy: Any = _UNSET,
     generated_rebuild_command: Any = _UNSET,
     merge_method: Any = _UNSET,
+    o11y_check: Any = _UNSET,
+    flag_audit: Any = _UNSET,
     host: Optional[str] = None,
     local_only: bool = False,
     forge: Optional[str] = None,
@@ -952,6 +958,8 @@ def add_repo(
             ("overlap_rebase_policy", overlap_rebase_policy),
             ("generated_rebuild_command", generated_rebuild_command),
             ("merge_method", merge_method),
+            ("o11y_check", o11y_check),
+            ("flag_audit", flag_audit),
         ) if v is not _UNSET
     }))
 
@@ -1072,6 +1080,8 @@ def update_repo(
     overlap_rebase_policy: Any = _UNSET,
     generated_rebuild_command: Any = _UNSET,
     merge_method: Any = _UNSET,
+    o11y_check: Any = _UNSET,
+    flag_audit: Any = _UNSET,
     actor: str = "orchestrator",
 ) -> dict[str, Any]:
     """Update editable parameters of a registered repository (only fields explicitly supplied).
@@ -1084,7 +1094,8 @@ def update_repo(
     ``plugin-data/factonio/repos.json``. Passing ``None``/``""``/``"inherit"``/``"default"`` for
     ``design_provider``, ``design_approval`` or ``default_rigor`` removes the per-repo override so
     the global default applies; ``gate_verify_on_ci``, ``overlap_rebase_policy`` and ``merge_method`` clear only
-    on ``None`` / ``"inherit"`` (``""`` raises); ``generated_rebuild_command`` clears only on ``None``.
+    on ``None`` / ``"inherit"`` (``""`` raises); ``generated_rebuild_command`` clears only on ``None``; the
+    owner-only opt-ins ``o11y_check`` / ``flag_audit`` never clear (only ``off`` / ``on``; ``None`` raises).
 
     Every successful write appends one immutable ``update_repo`` `trail.db` row naming the changed fields and
     ``actor`` (``human`` Dashboard, ``cli``, ``orchestrator`` agent tool); values are never recorded.
@@ -1105,6 +1116,8 @@ def update_repo(
         "gate_verify_on_ci": gate_verify_on_ci,
         "overlap_rebase_policy": overlap_rebase_policy,
         "generated_rebuild_command": generated_rebuild_command,
+        "o11y_check": o11y_check,
+        "flag_audit": flag_audit,
     }
     supplied = {k: v for k, v in supplied.items() if v is not _UNSET}
     if not supplied:

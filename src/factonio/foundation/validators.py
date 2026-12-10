@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-from .vocabulary import contains_holdout_reference, is_utf8_text
+from .vocabulary import OPT_IN_DEFAULT, OPT_IN_STATES, REPO_OPT_IN_FIELDS, contains_holdout_reference, is_utf8_text
 
 
 _HOLD_DEPTH_LIMIT = 8
@@ -341,6 +341,26 @@ def validate_retry_limit(value: Any, field: str = "max_retries") -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{field} must be an integer >= 1; got {_safe_repr(value)}")
     return value
+
+
+def validate_opt_in(value: Any, *, source: str) -> str:
+    """A per-Repository opt-in state (space-trimmed, any case, no control chars) in `OPT_IN_STATES`, else ``ValueError``."""
+    norm = value.strip().lower() if isinstance(value, str) and not _CONTROL_CHARS_RE.search(value) else ""
+    if norm not in OPT_IN_STATES:
+        raise ValueError(f"{source} must be one of {', '.join(OPT_IN_STATES)}; got {_safe_repr(value)}")
+    return norm
+
+
+def effective_opt_ins(entry: Optional[Mapping[str, Any]]) -> dict[str, str]:
+    """Each `REPO_OPT_IN_FIELDS` setting of a registry entry: its stored state, `OPT_IN_DEFAULT` when absent/invalid."""
+    found = entry if isinstance(entry, Mapping) else {}
+    result: dict[str, str] = {}
+    for field in REPO_OPT_IN_FIELDS:
+        try:
+            result[field] = validate_opt_in(found[field], source=field) if field in found else OPT_IN_DEFAULT
+        except ValueError:
+            result[field] = OPT_IN_DEFAULT
+    return result
 
 
 # `models --phase` selector (canonical and legacy spelling) -> (model-slot phase key, verification subphase).

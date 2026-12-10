@@ -336,6 +336,8 @@ class PolicyDefaultsV2(BaseModel):
     default_rigor: PolicyFieldV2
     design_provider: PolicyFieldV2
     design_approval: PolicyFieldV2
+    o11y_check: PolicyFieldV2
+    flag_audit: PolicyFieldV2
 
     @model_validator(mode="after")
     def _never_auto_by_fallback(self) -> "PolicyDefaultsV2":
@@ -398,6 +400,8 @@ class RepoV2(BaseModel):
     default_rigor: PolicyFieldV2
     design_provider: PolicyFieldV2
     design_approval: PolicyFieldV2
+    o11y_check: PolicyFieldV2
+    flag_audit: PolicyFieldV2
     models: dict[str, ModelFieldV2]
     harness: RepoHarnessV2
 

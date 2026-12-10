@@ -1461,17 +1461,20 @@ class TestMechanicalOnlyStatusHardening(unittest.TestCase):
 
 
 class TestOverlapRebasePolicyVocabularyHardening(unittest.TestCase):
-    def test_pinned_overlap_rebase_policies(self):
-        from factonio.foundation import vocabulary
+    def test_pinned_overlap_rebase_policies_merge_methods_and_repo_opt_ins(self):
+        from factonio.foundation import validators, vocabulary
 
-        self.assertEqual(vocabulary.OVERLAP_REBASE_POLICIES, ("strict", "conflicts_only"))
-        self.assertIsInstance(vocabulary.OVERLAP_REBASE_POLICIES, tuple)
-
-    def test_pinned_merge_methods(self):
-        from factonio.foundation import vocabulary
-
+        self.assertEqual(vocabulary.OVERLAP_REBASE_POLICIES, ("strict", "conflicts_only"))  # tuple equality pins type
         self.assertEqual(vocabulary.MERGE_METHODS, ("squash", "merge", "rebase"))
-        self.assertIsInstance(vocabulary.MERGE_METHODS, tuple)
+        self.assertEqual((vocabulary.REPO_OPT_IN_FIELDS, vocabulary.OPT_IN_STATES, vocabulary.OPT_IN_DEFAULT),
+                         (("o11y_check", "flag_audit"), ("off", "on"), "off"))
+        for raw, norm in ((" ON ", "on"), ("oFF", "off"), ("on", "on")):
+            self.assertEqual(validators.validate_opt_in(raw, source="x"), norm)
+        for bad in (None, True, 1, "", "inherit", "default", "o n", "on\x00", "Off\t", "\ton\n", "\x85on", ["on"]):
+            with self.assertRaisesRegex(ValueError, rf"^flag_audit must be one of off, on; got {re.escape(repr(bad))}$"):
+                validators.validate_opt_in(bad, source="flag_audit")
+        self.assertEqual([list(validators.effective_opt_ins(e).items()) for e in (None, {"flag_audit": "x", "o11y_check": " On "})],
+                         [[("o11y_check", "off"), ("flag_audit", "off")], [("o11y_check", "on"), ("flag_audit", "off")]])
 
 
 class TestQuintVocabularyHardening(unittest.TestCase):

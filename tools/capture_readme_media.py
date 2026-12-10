@@ -788,6 +788,7 @@ export const V2_INSIGHTS = {
 const V2_POLICY_DEFAULTS = {
   merge_policy: pf('ask', 'global', 'ask'), merge_method: pf('squash'), publish_policy: pf('ask', 'global', 'ask'), max_retries: pf(3),
   gate_verify_on_ci: pf('auto'), overlap_rebase_policy: pf('strict'), default_rigor: pf('standard'), design_provider: pf('hermes'), design_approval: pf('ask'),
+  o11y_check: pf('off'), flag_audit: pf('off'),
 };
 // A repository field inheriting the global level, one set on the repository, one with an unreadable stored value.
 const inh = (field) => ({ ...field, value: null, inherited: field.effective });

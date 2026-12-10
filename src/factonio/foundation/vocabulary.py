@@ -34,6 +34,10 @@ RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 GATE_VERIFY_ON_CI_POLICIES: tuple[str, ...] = ("auto", "always", "never")
 # Merge Gate trunk-overlap handling: `strict` blocks any overlap; `conflicts_only` waives GitHub-MERGEABLE overlap.
 OVERLAP_REBASE_POLICIES: tuple[str, ...] = ("strict", "conflicts_only")
+# Owner-only per-Repository opt-ins (no global level): an absent or invalid stored value reads as `OPT_IN_DEFAULT`.
+REPO_OPT_IN_FIELDS: tuple[str, ...] = ("o11y_check", "flag_audit")
+OPT_IN_STATES: tuple[str, ...] = ("off", "on")
+OPT_IN_DEFAULT = "off"
 # Mechanical Verification states (overall, Mechanical Checks, formal spec and CI sub-gates).
 MECHANICAL_VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
 # Live Mechanical Verification progress (`GET /cards` wire contract): check_groups, their states and per-hook statuses.

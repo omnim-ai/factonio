@@ -17,12 +17,13 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
 
 from ..config import config
 from ..foundation.registries import resolve_repo_forge_id
-from ..foundation.validators import is_local_only_entry
+from ..foundation.validators import is_local_only_entry, validate_opt_in
 from ..foundation.vocabulary import (
     DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS,
@@ -30,6 +31,7 @@ from ..foundation.vocabulary import (
     LEGACY_DESIGN_PROVIDERS,
     MERGE_METHODS,
     MERGE_POLICIES,
+    OPT_IN_DEFAULT,
     OPT_IN_PHASES,
     OVERLAP_REBASE_POLICIES,
     PUBLISH_POLICIES,
@@ -128,6 +130,11 @@ POLICY_SPECS: tuple[PolicySpec, ...] = (
                _falsy_inherits(_design_provider)),
     PolicySpec("design_approval", ("design_approval",), ("design_approval",), "ask",
                _falsy_inherits(_choice(DESIGN_APPROVAL_POLICIES)), "ask"),
+    # Owner-only per-Repository opt-ins: no global level, so an unset repo always inherits the built-in `off`.
+    PolicySpec("o11y_check", ("o11y_check",), (), OPT_IN_DEFAULT, partial(validate_opt_in, source="o11y_check"),
+               OPT_IN_DEFAULT),
+    PolicySpec("flag_audit", ("flag_audit",), (), OPT_IN_DEFAULT, partial(validate_opt_in, source="flag_audit"),
+               OPT_IN_DEFAULT),
 )
 POLICY_FIELDS: tuple[str, ...] = tuple(s.name for s in POLICY_SPECS)
 

@@ -107,8 +107,20 @@ from ..trail import (
     render_trail_text,
     trail_payload,
 )
-from ..foundation.validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector, validate_full_sha
-from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, FORGE_IDS, LAND_METHODS, canonical_glossary_phase
+from ..foundation.validators import (
+    MODEL_PHASE_SELECTORS,
+    effective_opt_ins,
+    resolve_model_phase_selector,
+    validate_full_sha,
+)
+from ..foundation.vocabulary import (
+    CLOSE_CHANGE_REASONS,
+    FORGE_IDS,
+    LAND_METHODS,
+    OPT_IN_STATES,
+    REPO_OPT_IN_FIELDS,
+    canonical_glossary_phase,
+)
 
 
 def _cli_trail_context() -> dict[str, Any]:
@@ -874,6 +886,8 @@ _GATE_CI_HELP = (
     "Remote CI pre-gate before the AI Code Check and Behavior Check: 'auto' (green CI before a high-Rigor "
     "Verification Panel on PRs), 'always' (before every PR Verify) or 'never' (local Mechanical Verification only)."
 )
+_O11Y_HELP = "Owner-only opt-in for o11y_check, stored per Repository for future `harness audit` gap gating (default: off)."
+_FLAG_AUDIT_HELP = "Owner-only opt-in for flag_audit, stored per Repository for future `harness audit` gap gating (default: off)."
 
 
 def _parser_init(sub: Any) -> Any:
@@ -1001,7 +1015,18 @@ def _parser_add(sub: Any) -> Any:
     p.add_argument("--no-clone", action="store_true", help="Do not clone if local directory is absent.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=_GATE_CI_HELP)
     p.add_argument("--generated-rebuild-command", default=None, metavar="CMD", help=_REBUILD_HELP + ".")
+    _add_opt_in_arguments(p)
     return p
+
+
+def _add_opt_in_arguments(p: Any) -> None:
+    p.add_argument("--o11y-check", choices=list(OPT_IN_STATES), default=None, help=_O11Y_HELP)
+    p.add_argument("--flag-audit", choices=list(OPT_IN_STATES), default=None, help=_FLAG_AUDIT_HELP)
+
+
+def _opt_ins_line(r: dict[str, Any]) -> str:
+    opt_ins = effective_opt_ins(r)
+    return f"  O11y check: {opt_ins['o11y_check']} | Flag audit: {opt_ins['flag_audit']}"
 
 
 def _max_retries_label(r: dict[str, Any]) -> str:
@@ -1028,7 +1053,7 @@ def _refuse_in_worker(command: str, as_json: bool) -> None:
 def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     policy_kwargs = {
         k: getattr(args, k)
-        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "merge_method")
+        for k in ("publish_policy", "overlap_rebase_policy", "gate_verify_on_ci", "merge_method", *REPO_OPT_IN_FIELDS)
         if getattr(args, k, None) is not None
     }
     policy_kwargs.update(_retry_limit_kwargs(args))
@@ -1065,6 +1090,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
     )
     print(f"  CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}")
     print(f"  Generated rebuild: {_rebuild_command_label(r)}")
+    print(_opt_ins_line(r))
 
 
 def _parser_update(sub: Any) -> Any:
@@ -1117,12 +1143,14 @@ def _parser_update(sub: Any) -> Any:
     rebuild.add_argument(
         "--clear-generated-rebuild-command", action="store_true", help="Remove the generated rebuild command.",
     )
+    _add_opt_in_arguments(p)
     return p
 
 
 _UPDATE_FIELDS = (
     "merge_policy", "merge_method", "publish_policy", "default_branch",
     "design_provider", "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
+    *REPO_OPT_IN_FIELDS,
 )
 
 
@@ -1154,6 +1182,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
         f" | CI pre-gate: {r.get('gate_verify_on_ci') or 'inherit'}"
     )
     print(f"  Generated rebuild: {_rebuild_command_label(r)}")
+    print(_opt_ins_line(r))
 
 
 def _parser_remove(sub: Any) -> Any:
