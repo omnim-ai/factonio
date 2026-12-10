@@ -20,7 +20,7 @@ import type { ActionV2, CardV2, ChangeV2, CheckV2, InboxItemV2, RoundV2, StageV2
 import { ItemActions } from '../inbox/InboxItem'
 import { CardTime } from '../workstreams/Rounds'
 import { NavLink } from './NavLink'
-import { UnitDecisions } from './UnitDecisions'
+import { UnitDecisions } from './Decisions'
 
 export type StageCode = StageV2['stage']
 type Tax = TaxonomyResponse | null

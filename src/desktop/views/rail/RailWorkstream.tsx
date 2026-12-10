@@ -3,9 +3,11 @@ import { useEffect, useState } from '../../api/runtime'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, TaxonomyResponse, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ScreenQuery } from '../../components/ScreenState'
+import { WorkstreamDecisions } from './Decisions'
 import { FramingRows, framingRunning } from './FramingRows'
 import { ACTIVE_STATUSES, useWorkstreamDetail } from './railData'
 import { UnitRow } from './UnitRow'
+import { domId } from './UnitSpine'
 import { FramingLine, WorkstreamMenu, noUnitsCopy } from './WorkstreamMenu'
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
@@ -61,7 +63,7 @@ function Units({ ctx, ws, items, taxonomy, open, wide, detail, paused, shown }: 
     <ul key="units" className="fc2-rws-units">
       {rows.map(u => {
         const id = unitId(ws.workstream, u.key)
-        return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)}
+        return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)}
           taxonomy={taxonomy} open={open.has(id)} onToggle={() => open.toggle(id)} wide={wide} focus={shown?.id === id ? shown.at : null} />
       })}
     </ul>,
@@ -69,8 +71,8 @@ function Units({ ctx, ws, items, taxonomy, open, wide, detail, paused, shown }: 
 }
 
 /**
- * An open section, from the list summary: framing, then the unit rows or the empty copy. The one workstream detail
- * query (shared by its rows) is enabled only while one of its units is open: closed rows never read it.
+ * An open section, from the list summary: framing, the unit rows or the empty copy, then its Decisions. The one
+ * workstream detail query (shared by its rows) is enabled only while one of its units is open: closed rows never read it.
  */
 function Body(p: SectionProps) {
   const anyOpen = p.ws.units.some(u => p.open.has(unitId(p.ws.workstream, u.key)))
@@ -80,6 +82,7 @@ function Body(p: SectionProps) {
     <FramingRows key="r" ctx={p.ctx} ws={p.ws} items={p.items} taxonomy={p.taxonomy} />
     {p.ws.units.length > 0 ? <Units key="u" {...p} detail={query} paused={paused} />
       : framingRunning(p.ws) ? null : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>}
+    <WorkstreamDecisions key="d" ctx={p.ctx} workstream={p.ws.workstream} id={domId('wd', p.ws.workstream)} />
   </div>
 }
 

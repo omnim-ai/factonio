@@ -282,3 +282,33 @@ export function usePersistedSet(ctx: PluginContext, key: string, cap: number) {
   const add = (id: string) => { if (!ids.includes(id)) toggle(id) }
   return { has: (id: string) => ids.includes(id), toggle, add }
 }
+
+type Entry<T> = readonly [string, T | null]
+
+/** The stored `[id, choice | null]` pairs under `key`: non-blank ids and allowed choices only, the `cap` most recent. */
+function readEntries<T extends string>(storage: PluginContext['storage'] | undefined, key: string, cap: number, allowed: readonly T[]): readonly Entry<T>[] {
+  try {
+    const v: unknown = typeof storage?.get === 'function' ? storage.get<unknown>(key, []) : []
+    if (!Array.isArray(v)) return []
+    return v.filter((e: unknown): e is Entry<T> => Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && e[0].trim() !== ''
+      && (e[1] === null || isAllowedChoice(e[1], allowed))).slice(-cap)
+  } catch { return [] }
+}
+
+/**
+ * One id's choice (or `null`: chosen none) in a map persisted through the same ctx.storage door as `[id, choice]`
+ * pairs, the `cap` most recently set kept; `undefined` while nothing is stored. Writes re-read storage, so the
+ * components sharing `key` never overwrite each other; setting `undefined` forgets the id.
+ */
+export function usePersistedEntry<T extends string>(ctx: PluginContext, key: string, id: string, cap: number, allowed: readonly T[]) {
+  const storage = ctx?.storage
+  const [value, setValue] = useState<T | null | undefined>(() => readEntries(storage, key, cap, allowed).find(e => e[0] === id)?.[1])
+  const update = (next: T | null | undefined) => {
+    setValue(next)
+    const rest = readEntries(storage, key, cap, allowed).filter(e => e[0] !== id)
+    try {
+      if (typeof storage?.set === 'function') storage.set(key, next === undefined ? rest : [...rest, [id, next]].slice(-cap))
+    } catch { /* storage is best-effort */ }
+  }
+  return [value, update] as const
+}

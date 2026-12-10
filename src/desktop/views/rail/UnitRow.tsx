@@ -1,8 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useCardClock } from '../../api/clock'
-import { useFocusWhen } from '../../api/host'
+import { useFocusWhen, usePersistedEntry } from '../../api/host'
 import { pageHref, useRoute } from '../../api/routes'
-import { useState } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
@@ -14,6 +13,10 @@ import { NavLink } from './NavLink'
 import { liveSeconds, stageLabels } from './railData'
 import { domId, UnitSpine } from './UnitSpine'
 import type { StageCode } from './UnitSpine'
+
+/** Each unit's chosen stage detail, remembered across reloads (`ctx.storage` `rail.stage`, most recent kept). */
+const STAGE_MAX = 24
+const STAGES: readonly StageCode[] = ['build', 'mechanical_verification', 'ai_verification', 'merge_gate']
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
 
@@ -72,6 +75,8 @@ export interface UnitRowProps {
   ctx: PluginContext
   workstream: string
   unit: UnitSummaryV2
+  /** The unit's rail identity (`unitId`): keys its open state and its remembered stage detail. */
+  id: string
   /** The section's one workstream detail query (never one per row; enabled only while one of its units is open). */
   detail: ScreenQuery<WorkstreamDetailResponse>
   paused: boolean
@@ -90,8 +95,12 @@ export interface UnitRowProps {
  * never navigates, at any width. Only the `↗` (and "Open in Inspector ↗" inside the spine) changes the main canvas.
  */
 export function UnitRow(p: UnitRowProps) {
-  // `undefined`: the served featured stage's detail is open; `null`: the owner closed it.
-  const [stage, setStage] = useState<StageCode | null | undefined>(undefined)
+  // `undefined`: the served featured stage's detail is open; `null`: the owner closed it. Closing the unit forgets it.
+  const [stage, setStage] = usePersistedEntry(p.ctx, 'rail.stage', p.id, STAGE_MAX, STAGES)
+  const toggle = () => {
+    if (p.open && stage !== undefined) setStage(undefined)
+    p.onToggle()
+  }
   const route = useRoute()
   const ref = useFocusWhen<HTMLButtonElement>(p.focus)
   const key = p.unit.key
@@ -102,7 +111,7 @@ export function UnitRow(p: UnitRowProps) {
   return <li className="fc2-u" data-unit={key} data-state={p.unit.state} data-open={p.open ? 'true' : 'false'}>
     <div key="top" className="fc2-u-top">
       <button key="row" ref={ref} type="button" className="fc2-urow" data-action="toggle-unit" data-unit={key} data-state={p.unit.state}
-        aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={p.onToggle}>
+        aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={toggle}>
         {CHEVRON}
         <span key="t" className="fc2-urow-title">{p.unit.title}</span>
         <RightSlot key="r" unit={p.unit} />

@@ -372,6 +372,29 @@ function usePersistedSet(ctx, key, cap) {
   };
   return { has: (id) => ids.includes(id), toggle, add };
 }
+function readEntries(storage, key, cap, allowed) {
+  try {
+    const v = typeof storage?.get === "function" ? storage.get(key, []) : [];
+    if (!Array.isArray(v))
+      return [];
+    return v.filter((e) => Array.isArray(e) && e.length === 2 && typeof e[0] === "string" && e[0].trim() !== "" && (e[1] === null || isAllowedChoice(e[1], allowed))).slice(-cap);
+  } catch {
+    return [];
+  }
+}
+function usePersistedEntry(ctx, key, id, cap, allowed) {
+  const storage = ctx?.storage;
+  const [value, setValue] = useState(() => readEntries(storage, key, cap, allowed).find((e) => e[0] === id)?.[1]);
+  const update = (next) => {
+    setValue(next);
+    const rest = readEntries(storage, key, cap, allowed).filter((e) => e[0] !== id);
+    try {
+      if (typeof storage?.set === "function")
+        storage.set(key, next === undefined ? rest : [...rest, [id, next]].slice(-cap));
+    } catch {}
+  };
+  return [value, update];
+}
 
 // src/desktop/styles/watermark.generated.ts
 var WATERMARK_MASK = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAQAAAAEAAQMAAABmvDolAAAABlBMVEUAAAD///+l2Z/dAAAAAXRSTlMAQObYZgAABMNJREFUeNrtmF1sVEUUx8/c/aYfuxRja6ndYglFJFKDJlWquwZR0BD6IOpDK8SYllQLRWJotPbeSJP2QYVqMBpCuvqELxYSApHa3g2aaAzJ+mRrquw2fpSo4W607W7b3T3O9n3+YyTxwew87Mv89sw5/3Nm5twhKo3SKI3S+K+G0AHhrAaI9GuA55c1wMSixscFtiDg4iUN8PtYHANnWAMcS2JALOc1FqYyGsC0NcAyRzVLOBonkzYWSlzOY4DscU02u29qgKYfNEDlt/+2mOMawJeu11jIhjXbIVeNBYoMVGMvWuslINJqoMqUgCunBgKjU3KJghrwRC6nyAc2jWhyUuQ1gaNjiZTcVsDLl6QFioDDIZiYjbrmQBjVY7MpEQZhVDizacowALpms9SRVMfp6Zruo50RdZyepfk+aj2eUm+ppVyWgo46TnGes+T2qcMQsZUsuRIgG5+zVOkaq524zZT/7sionWh7zU7RHUm1EzV9dprEqFrLLQ9l5sn17IDSy9odS4k4zfBBFeAPF+ysSKhrpjycswu0j9UlcZojhcJPrLwvPGeZ+ddJM6+0sLdg8/s2qw/zk2zz5BirxX7PMedyElCG0XkzyQm5xLQK2LrNYbmKOs66bSvMn2ZYma7yk/kCO44aoKBc4E+H1UK8WiiYeWb1aX7aNCN8AADdJk+xjEQJeEd5kXOsvpPKunjuyhEAeA7IfN7nqGtKHJc6cgZsjXO8OtTA+p+L80n1SXZPrVkk1JvLuzrv3FACxpBTJNR17fmMTQgYi8eKgYJGqefsdccEBUG1nUd4hSeIVGr7vh//i3nilF9pYvHHCeZJcL09fOn6Yd4R9arL8qmuzICZAh3KxQ9nmGPgevztcI/NcdDntI5cuso3gIWKLWde5xcN4MTeniH+DvYw7+5LXkPAnVs/4Y9gp7FnxmyHncLCM5M2bOfM/Qv9bQhY15HlBgQEjzabaejlof0DuGF6bGPED1vOJ61IDgFVu+IR2BCJnfH1H0MnhkSY0Xx0nILzbkQ8R8E0TMb22BOwt7ZCshtCgLE22pg7j5YwPqACTEZljN4YRj54r/qX2+ESkydufwcBMpVlTeD/oRPtd907gpRy/dH2shvl02i9u9lASgnjkZRAZSsufG0RLHzP215qQcD0FXLXQaWeJnocAX3yI2U7AjZIBwJIqdYXiNwICJ2SsSKl6h8wqAGclcJfJq30ogOgxqIAUsrtsSwqRwfAW9LDTUhJQ1ZDFaqYr+INFIAngKz6N4FSYk4q9Sg8KwdlZYNrh2a/lD9IKdpd7JLB/NHilYOUos2aj8+Wc8Udhi1YogLM13UXBUc1tUbzFVzZQHLrHUQVUfxpBgWxGsEwqXfwOnnM+EG2XKsBoHQ2Fn9Q4X9D8npHZ0hIruFpBmL/Ij0wDiEn5Jy7EzjxilyiZQNwwr2JXLQWrPBgVCqFdobRK4OsRAURIwsqKTYLP1KSymsMTdkObiR4t/rW+DUmRAjmilyDUcIPW7Lm4fUtvrA0PgR0b0f9sRB0kmoHNRZ26V6fjAsaoLFX98A1rHmdC92vi7NcM+8f0SwhdmssuPUPdS7N9D8woXHyVg24ydIyOiJ6q07gbVMapVEapfE/Gn8DQR7MkxjBzxMAAAAASUVORK5CYII=";
@@ -880,7 +903,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 34px; }
 .fc2-dots { display: inline-flex; align-items: center; gap: 2px; }
 .fc2-u-dec { padding: 0 4px 0 24px; font-size: var(--fc2-t12); }
-.fc2-u-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+.fc2-rws-dec { padding: 2px 8px 4px 28px; font-size: var(--fc2-t12); }
+.fc2-u-dec .fc2-decisions, .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
@@ -8187,34 +8211,168 @@ function BeingHandled({ ctx, items, taxonomy, onShowUnit }) {
   });
 }
 
+// src/desktop/views/rail/Decisions.tsx
+import { jsx as jsx40, jsxs as jsxs33, Fragment as Fragment7 } from "react/jsx-runtime";
+var DECISIONS_PAGE = 5;
+var trailQuery2 = (workstream, unit, before) => ({ workstream, ...unit === undefined ? {} : { unit }, preset: "human", limit: DECISIONS_PAGE, ...before === undefined ? {} : { before } });
+var Row = ({ d }) => /* @__PURE__ */ jsxs33("li", {
+  className: "fc2-decision",
+  "data-id": d.id,
+  children: [
+    /* @__PURE__ */ jsx40("span", {
+      className: "fc2-decision-label",
+      children: d.label
+    }, "l"),
+    /* @__PURE__ */ jsx40(Badge, {
+      tone: d.result_tone,
+      children: d.result_label
+    }, "r"),
+    /* @__PURE__ */ jsx40("span", {
+      className: "fc2-help",
+      children: `${d.actor} · ${fmtAgo(d.ts)}`
+    }, "m"),
+    d.why ? /* @__PURE__ */ jsx40("span", {
+      className: "fc2-decision-why",
+      children: d.why
+    }, "y") : null
+  ]
+});
+var List = ({ rows }) => /* @__PURE__ */ jsx40("ul", {
+  className: "fc2-decisions",
+  children: rows.map((d) => /* @__PURE__ */ jsx40(Row, {
+    d
+  }, d.id))
+});
+function UnitPages({ ctx, workstream, unitKey }) {
+  const { query, paused } = useV2Query(ctx, {
+    queryKey: v2Key("trail", "unit", workstream, unitKey),
+    queryFn: () => getTrail(ctx, trailQuery2(workstream, unitKey))
+  });
+  const more = useOlderPages(`${workstream}\x00${unitKey}`, query.data, (before) => getTrail(ctx, trailQuery2(workstream, unitKey, before)));
+  return /* @__PURE__ */ jsx40(ScreenState, {
+    query,
+    paused,
+    isEmpty: (d) => d.items.length === 0,
+    empty: "No one has had to decide anything on this unit.",
+    children: () => /* @__PURE__ */ jsxs33(Fragment7, {
+      children: [
+        /* @__PURE__ */ jsx40(List, {
+          rows: more.pages.flatMap((p) => p.items)
+        }, "l"),
+        more.canLoad ? /* @__PURE__ */ jsx40("button", {
+          type: "button",
+          className: "fc2-link",
+          "data-action": "more-decisions",
+          disabled: more.busy,
+          "aria-busy": more.busy ? "true" : "false",
+          onClick: () => {
+            more.load();
+          },
+          children: "Show more"
+        }, "more") : null,
+        more.error ? /* @__PURE__ */ jsx40("p", {
+          className: "fc2-err",
+          role: "alert",
+          children: more.error
+        }, "e") : null
+      ]
+    })
+  });
+}
+function NewestFive({ ctx, workstream }) {
+  const { query, paused } = useV2Query(ctx, {
+    queryKey: v2Key("trail", "workstream", workstream),
+    queryFn: () => getTrail(ctx, trailQuery2(workstream))
+  });
+  return [
+    /* @__PURE__ */ jsx40(ScreenState, {
+      query,
+      paused,
+      isEmpty: (d) => d.items.length === 0,
+      empty: "No one has had to decide anything in this workstream yet.",
+      children: (d) => /* @__PURE__ */ jsx40(List, {
+        rows: d.items.slice(0, DECISIONS_PAGE)
+      })
+    }, "s"),
+    /* @__PURE__ */ jsx40(NavLink, {
+      href: pageHref({ tab: "ledger", workstream }),
+      children: "All in Ledger"
+    }, "l")
+  ];
+}
+function Gated({ ctx, surface, children }) {
+  const { status } = useStatusQuery(ctx);
+  return /* @__PURE__ */ jsx40(CapabilityGate, {
+    status,
+    requires: ["v2_trail"],
+    surface,
+    children
+  });
+}
+function WorkstreamDecisions({ id, ...p }) {
+  return /* @__PURE__ */ jsx40("div", {
+    className: "fc2-rws-dec",
+    "data-note": "decisions",
+    children: /* @__PURE__ */ jsx40(Disclosure, {
+      id,
+      summary: "Decisions",
+      children: /* @__PURE__ */ jsx40(Gated, {
+        ctx: p.ctx,
+        surface: "Workstream decisions",
+        children: () => /* @__PURE__ */ jsx40(NewestFive, {
+          ...p
+        })
+      })
+    })
+  });
+}
+function UnitDecisions2({ id, unitKey, ...p }) {
+  return /* @__PURE__ */ jsx40("div", {
+    className: "fc2-u-dec",
+    "data-note": "decisions",
+    children: /* @__PURE__ */ jsx40(Disclosure, {
+      id,
+      summary: "Decisions",
+      children: /* @__PURE__ */ jsx40(Gated, {
+        ctx: p.ctx,
+        surface: "Unit decisions",
+        children: () => /* @__PURE__ */ jsx40(UnitPages, {
+          ...p,
+          unitKey
+        })
+      })
+    })
+  });
+}
+
 // src/desktop/views/rail/FramingRows.tsx
-import { jsx as jsx40, jsxs as jsxs33 } from "react/jsx-runtime";
+import { jsx as jsx41, jsxs as jsxs34 } from "react/jsx-runtime";
 var framingRunning = (ws) => ws.framing.define === "running" || ws.framing.design === "running" || (ws.framing_active ?? null) !== null;
 function ActiveRow({ active }) {
-  return /* @__PURE__ */ jsx40("ul", {
+  return /* @__PURE__ */ jsx41("ul", {
     className: "fc2-lanes-l fc2-rws-live",
     "aria-label": "Framing in progress",
-    children: /* @__PURE__ */ jsxs33("li", {
+    children: /* @__PURE__ */ jsxs34("li", {
       className: "fc2-ln",
       "data-phase": active.phase,
       children: [
-        /* @__PURE__ */ jsx40("span", {
+        /* @__PURE__ */ jsx41("span", {
           className: "fc2-tone",
           "data-tone": "info",
-          children: /* @__PURE__ */ jsx40(Glyph, {
+          children: /* @__PURE__ */ jsx41(Glyph, {
             kind: "spin",
             label: "Running"
           })
         }, "g"),
-        /* @__PURE__ */ jsx40("span", {
+        /* @__PURE__ */ jsx41("span", {
           className: "fc2-ln-model",
           children: active.label
         }, "t"),
-        /* @__PURE__ */ jsx40(VendorChip, {
+        /* @__PURE__ */ jsx41(VendorChip, {
           vendor: active.vendor,
           model: active.model_short
         }, "v"),
-        /* @__PURE__ */ jsx40(CardTime, {
+        /* @__PURE__ */ jsx41(CardTime, {
           active: active.active_seconds,
           anchor: active.anchor_epoch_ms
         }, "time")
@@ -8222,31 +8380,31 @@ function ActiveRow({ active }) {
     })
   });
 }
-function NeedRow({ ctx, need, item, taxonomy }) {
+function NeedRow2({ ctx, need, item, taxonomy }) {
   if (item?.needs_you !== true) {
-    return /* @__PURE__ */ jsxs33("p", {
+    return /* @__PURE__ */ jsxs34("p", {
       className: "fc2-rws-need",
       children: [
-        /* @__PURE__ */ jsx40(Badge, {
+        /* @__PURE__ */ jsx41(Badge, {
           tone: "warn",
           children: kindLabel(taxonomy, need.kind)
         }, "b"),
-        /* @__PURE__ */ jsx40(NavLink, {
+        /* @__PURE__ */ jsx41(NavLink, {
           href: pageHref({ tab: "inbox", item: need.item_id }),
           children: "Open in Work"
         }, "l")
       ]
     });
   }
-  return /* @__PURE__ */ jsxs33("div", {
+  return /* @__PURE__ */ jsxs34("div", {
     className: "fc2-u-need",
     "data-needs": "true",
     "data-id": item.id,
     children: [
-      /* @__PURE__ */ jsx40("p", {
+      /* @__PURE__ */ jsx41("p", {
         children: item.sentence
       }, "s"),
-      /* @__PURE__ */ jsx40(ItemActions, {
+      /* @__PURE__ */ jsx41(ItemActions, {
         ctx,
         item,
         rail: true,
@@ -8259,106 +8417,16 @@ function FramingRows({ ctx, ws, items, taxonomy }) {
   const active = ws.framing_active ?? null;
   const need = ws.framing_need ?? null;
   return [
-    active === null ? null : /* @__PURE__ */ jsx40(ActiveRow, {
+    active === null ? null : /* @__PURE__ */ jsx41(ActiveRow, {
       active
     }, "c"),
-    need === null ? null : /* @__PURE__ */ jsx40(NeedRow, {
+    need === null ? null : /* @__PURE__ */ jsx41(NeedRow2, {
       ctx,
       need,
       item: items.find((i) => i.id === need.item_id),
       taxonomy
     }, "n")
   ];
-}
-
-// src/desktop/views/rail/UnitDecisions.tsx
-import { jsx as jsx41, jsxs as jsxs34, Fragment as Fragment7 } from "react/jsx-runtime";
-var UNIT_DECISIONS_PAGE = 5;
-var unitQuery = (workstream, unit, before) => ({ workstream, unit, preset: "human", limit: UNIT_DECISIONS_PAGE, ...before === undefined ? {} : { before } });
-var Row = ({ d }) => /* @__PURE__ */ jsxs34("li", {
-  className: "fc2-decision",
-  "data-id": d.id,
-  children: [
-    /* @__PURE__ */ jsx41("span", {
-      className: "fc2-decision-label",
-      children: d.label
-    }, "l"),
-    /* @__PURE__ */ jsx41(Badge, {
-      tone: d.result_tone,
-      children: d.result_label
-    }, "r"),
-    /* @__PURE__ */ jsx41("span", {
-      className: "fc2-help",
-      children: `${d.actor} · ${fmtAgo(d.ts)}`
-    }, "m"),
-    d.why ? /* @__PURE__ */ jsx41("span", {
-      className: "fc2-decision-why",
-      children: d.why
-    }, "y") : null
-  ]
-});
-function Pages({ ctx, workstream, unitKey }) {
-  const { query, paused } = useV2Query(ctx, {
-    queryKey: v2Key("trail", "unit", workstream, unitKey),
-    queryFn: () => getTrail(ctx, unitQuery(workstream, unitKey))
-  });
-  const more = useOlderPages(`${workstream}\x00${unitKey}`, query.data, (before) => getTrail(ctx, unitQuery(workstream, unitKey, before)));
-  return /* @__PURE__ */ jsx41(ScreenState, {
-    query,
-    paused,
-    isEmpty: (d) => d.items.length === 0,
-    empty: "No one has had to decide anything on this unit.",
-    children: () => /* @__PURE__ */ jsxs34(Fragment7, {
-      children: [
-        /* @__PURE__ */ jsx41("ul", {
-          className: "fc2-decisions",
-          children: more.pages.flatMap((p) => p.items).map((d) => /* @__PURE__ */ jsx41(Row, {
-            d
-          }, d.id))
-        }, "l"),
-        more.canLoad ? /* @__PURE__ */ jsx41("button", {
-          type: "button",
-          className: "fc2-link",
-          "data-action": "more-decisions",
-          disabled: more.busy,
-          "aria-busy": more.busy ? "true" : "false",
-          onClick: () => {
-            more.load();
-          },
-          children: "Show more"
-        }, "more") : null,
-        more.error ? /* @__PURE__ */ jsx41("p", {
-          className: "fc2-err",
-          role: "alert",
-          children: more.error
-        }, "e") : null
-      ]
-    })
-  });
-}
-function Gated(p) {
-  const { status } = useStatusQuery(p.ctx);
-  return /* @__PURE__ */ jsx41(CapabilityGate, {
-    status,
-    requires: ["v2_trail"],
-    surface: "Unit decisions",
-    children: () => /* @__PURE__ */ jsx41(Pages, {
-      ...p
-    })
-  });
-}
-function UnitDecisions2({ id, ...p }) {
-  return /* @__PURE__ */ jsx41("div", {
-    className: "fc2-u-dec",
-    "data-note": "decisions",
-    children: /* @__PURE__ */ jsx41(Disclosure, {
-      id,
-      summary: "Decisions",
-      children: /* @__PURE__ */ jsx41(Gated, {
-        ...p
-      })
-    })
-  });
 }
 
 // src/desktop/views/rail/UnitSpine.tsx
@@ -9124,6 +9192,8 @@ function UnitSpine(p) {
 
 // src/desktop/views/rail/UnitRow.tsx
 import { jsx as jsx43, jsxs as jsxs36 } from "react/jsx-runtime";
+var STAGE_MAX = 24;
+var STAGES = ["build", "mechanical_verification", "ai_verification", "merge_gate"];
 var CHEVRON3 = /* @__PURE__ */ jsx43("svg", {
   className: "fc2-chev",
   viewBox: "0 0 16 16",
@@ -9202,7 +9272,12 @@ function servedUnit(detail, key) {
   return Array.isArray(units) ? units.find((u) => u.key === key) : undefined;
 }
 function UnitRow2(p) {
-  const [stage, setStage] = useState(undefined);
+  const [stage, setStage] = usePersistedEntry(p.ctx, "rail.stage", p.id, STAGE_MAX, STAGES);
+  const toggle = () => {
+    if (p.open && stage !== undefined)
+      setStage(undefined);
+    p.onToggle();
+  };
   const route = useRoute();
   const ref = useFocusWhen(p.focus);
   const key = p.unit.key;
@@ -9228,7 +9303,7 @@ function UnitRow2(p) {
             "data-state": p.unit.state,
             "aria-expanded": p.open ? "true" : "false",
             "aria-controls": p.open ? bodyId : undefined,
-            onClick: p.onToggle,
+            onClick: toggle,
             children: [
               CHEVRON3,
               /* @__PURE__ */ jsx43("span", {
@@ -9321,6 +9396,7 @@ function Units({ ctx, ws, items, taxonomy, open, wide, detail, paused, shown }) 
           ctx,
           workstream: ws.workstream,
           unit: u,
+          id,
           detail,
           paused,
           item: items.find((i) => i.id === u.need?.item_id),
@@ -9356,7 +9432,12 @@ function Body(p) {
       }, "u") : framingRunning(p.ws) ? null : /* @__PURE__ */ jsx44("p", {
         className: "fc2-rws-sum",
         children: noUnitsCopy(p.ws.framing)
-      }, "e")
+      }, "e"),
+      /* @__PURE__ */ jsx44(WorkstreamDecisions, {
+        ctx: p.ctx,
+        workstream: p.ws.workstream,
+        id: domId2("wd", p.ws.workstream)
+      }, "d")
     ]
   });
 }

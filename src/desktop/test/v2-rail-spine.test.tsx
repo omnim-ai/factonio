@@ -1,5 +1,6 @@
 // A unit's Signal Spine opened in place from its rail disclosure row (two columns from 560px): the featured stage
-// detail, the need strip and served actions, unit Decisions, Show unit, rollout skew and live framing from the summary.
+// detail (remembered across remounts), the need strip and served actions, workstream and unit Decisions, Show unit,
+// rollout skew and live framing from the summary.
 // Split from v2-rail.test.tsx. No JSX: views load after ./harness mocks the jsx-runtime.
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
@@ -139,6 +140,9 @@ const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, n
 const cockpit = (o: Answers = {}) => sessionAnswers({ [`inbox/session/${S}`]: COCKPIT_INBOX, ...o })
 const stackItem = (tree: unknown, id: string) => get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
 const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
+const row = (id: string, label: string) => ({ id, ts: new Date(Date.now() - 3_600_000).toISOString(), ts_ms: null, code: 'c', canonical_code: 'c', label, category: 'human', importance: 'key', kind: 'decision', result: null, result_label: 'Accepted', result_tone: 'ok', actor: 'owner', actor_kind: 'human', workstream: 'alpha', repo: 'acme', repo_registered: true, card_id: null, phase: null, why: `why ${id}`, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [] })
+const page = (items: Rec[], next: string | null) => ({ items, next_cursor: next, has_more: next !== null, total_count: 3, facets: { by_category: {} } })
+const trailReads = () => env.queries.filter(q => String(q.key[2]) === 'trail' && q.enabled)
 
 describe('unit Signal Spine', () => {
   const toggle = (m: Mounted, key: string) => fire(find(section(m.render(), 'alpha'), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key))
@@ -283,13 +287,10 @@ describe('unit Signal Spine', () => {
   })
 
   test('Decisions: closed until opened, then the unit\'s rows from GET /v2/trail?workstream=&unit= (newest first), Show more pages by keyset', async () => {
-    const row = (id: string, label: string) => ({ id, ts: new Date(Date.now() - 3_600_000).toISOString(), ts_ms: null, code: 'c', canonical_code: 'c', label, category: 'human', importance: 'key', kind: 'decision', result: null, result_label: 'Accepted', result_tone: 'ok', actor: 'owner', actor_kind: 'human', workstream: 'alpha', repo: 'acme', repo_registered: true, card_id: null, phase: null, why: `why ${id}`, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [] })
-    const page = (items: Rec[], next: string | null) => ({ items, next_cursor: next, has_more: next !== null, total_count: 3, facets: { by_category: {} } })
     const m = mountRail({ answers: sessionAnswers({ 'trail/unit/alpha/pr:1': page([row('d3', 'Countersigned'), row('d2', 'Approved design')], 'cur1') }), rest: () => page([row('d1', 'Requested revision')], null) })
     m.render()
     toggle(m, 'pr:1')
     const dec = () => get(get(m.render(), byAttr('id', 'fc2-ub-alpha-pr_3a_1')), hasCls('fc2-u-dec'))
-    const trailReads = () => env.queries.filter(q => String(q.key[2]) === 'trail' && q.enabled)
     expect([get(dec(), hasCls('fc2-disc-btn')).props['aria-expanded'], normText(get(dec(), hasCls('fc2-disc-btn'))), trailReads()]).toEqual(['false', 'Decisions', []])
     fire(find(dec(), hasCls('fc2-disc-btn')))
     const tree = m.render()
@@ -307,6 +308,61 @@ describe('unit Signal Spine', () => {
     toggle(empty, 'pr:1')
     fire(find(get(empty.render(), hasCls('fc2-u-dec')), hasCls('fc2-disc-btn')))
     expect(normText(get(empty.render(), hasCls('fc2-u-dec')))).toContain('No one has had to decide anything on this unit.')
+  })
+
+  test('the chosen stage detail survives a remount at 320px and 560px; closing it is remembered; closing the unit forgets it', () => {
+    const storage = makeStorage()
+    const m = mountRail({ width: 320, storage })
+    m.render()
+    toggle(m, 'pr:1')
+    const pick = (mm: Mounted, code: string) => fire(find(mm.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === code))
+    pick(m, 'ai_verification')
+    expect(storage.data['rail.stage']).toEqual([['alpha\u0000pr:1', 'ai_verification']])
+    const peeks = (mm: Mounted) => findAll(mm.render(), hasCls('fc2-sp-peek')).map(h => h.node.props['data-stage'])
+    let again = m
+    for (const width of [320, 560]) {
+      again = mountRail({ width, storage })
+      again.render()
+      expect([width, peeks(again), stageRow(again.render(), 'ai_verification').props['aria-expanded']]).toEqual([width, ['ai_verification'], 'true'])
+    }
+    // Closing the stage detail is remembered too; closing the unit forgets the choice (the served featured stage again).
+    pick(again, 'ai_verification')
+    expect([storage.data['rail.stage'], peeks(mountRail({ width: 320, storage }))]).toEqual([[['alpha\u0000pr:1', null]], []])
+    toggle(again, 'pr:1')
+    toggle(again, 'pr:1')
+    expect([storage.data['rail.stage'], peeks(again), peeks(mountRail({ storage }))]).toEqual([[], ['merge_gate'], ['merge_gate']])
+    // Stored pairs keep only non-blank ids and served stage codes, the 24 most recent.
+    const junk = [...Array.from({ length: 30 }, (_, i) => [`w\u0000u${i}`, 'build']), ['alpha\u0000pr:1', 'bogus'], ['', 'build'], 'x', ['alpha\u0000pr:2', 'build', 1]]
+    const stored = makeStorage({ 'rail.open': ['alpha\u0000pr:1'], 'rail.stage': [...junk, ['alpha\u0000pr:1', 'build']] })
+    const s = mountRail({ storage: stored })
+    expect(peeks(s)).toEqual(['build'])
+    pick(s, 'mechanical_verification')
+    expect([(stored.data['rail.stage'] as unknown[]).length, (stored.data['rail.stage'] as unknown[]).at(-1)]).toEqual([24, ['alpha\u0000pr:1', 'mechanical_verification']])
+    expect(peeks(mountRail({ storage: makeStorage({ 'rail.open': ['alpha\u0000pr:1'], 'rail.stage': 'merge_gate' }) }))).toEqual(['merge_gate'])
+  })
+
+  test('every open workstream (all units closed, or none yet) has a closed Decisions: opening reads GET /v2/trail?workstream=&preset=human&limit=5, newest 5 and All in Ledger', async () => {
+    const delta = ws('delta', 'in_progress', [], { planned_units: null })
+    const rows6 = ['d6', 'd5', 'd4', 'd3', 'd2', 'd1'].map(id => row(id, `Decided ${id}`))
+    const list = { ...WORKSTREAMS, workstreams: [WORKSTREAMS.workstreams[0], delta] }
+    const m = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: list, 'trail/workstream/alpha': page(rows6, 'cur'), 'trail/workstream/delta': page([], null) }) })
+    for (const [id, shown] of [['alpha', ['d6', 'd5', 'd4', 'd3', 'd2']], ['delta', []]] as const) {
+      const dec = () => get(section(m.render(), id), hasCls('fc2-rws-dec'))
+      const buttons = findAll(section(m.render(), id), n => n.type === 'button' && normText(n) === 'Decisions')
+      expect([id, buttons.length, get(dec(), hasCls('fc2-disc-btn')).props['aria-expanded'], trailReads().filter(q => q.key[4] === id)]).toEqual([id, 1, 'false', []])
+      fire(find(dec(), hasCls('fc2-disc-btn')))
+      m.render()
+      const reads = trailReads().filter(q => q.key[4] === id)
+      expect(reads.map(q => (q.key as unknown[]).join('/'))).toEqual([`factonio/v2/trail/workstream/${id}`])
+      await reads[0]?.fn?.({} as never)
+      expect(m.rests.at(-1)?.path).toBe(`/v2/trail?limit=5&preset=human&workstream=${id}`)
+      expect(findAll(dec(), hasCls('fc2-decision')).map(h => h.node.props['data-id'])).toEqual([...shown])
+      const link = get(dec(), n => n.type === 'a')
+      expect([normText(link), link.props['href']]).toEqual(['All in Ledger ↗', `/factonio?tab=ledger&workstream=${id}`])
+      fire(find(dec(), n => n.type === 'a'))
+      expect(env.navigations.at(-1)).toBe(`/factonio?tab=ledger&workstream=${id}`)
+    }
+    expect(normText(get(section(m.render(), 'delta'), hasCls('fc2-rws-dec')))).toContain('No one has had to decide anything in this workstream yet.')
   })
 
   test('Show unit (Being handled or Needs you) opens that unit\'s Signal Spine in place: lists and opens its workstream, unfolds merged units, scrolls and focuses the row', async () => {
