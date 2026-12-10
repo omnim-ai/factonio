@@ -42,6 +42,7 @@ const SHIMS = JSON.parse(process.env.FC_SHIMS)
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (Object.hasOwn(SHIMS, specifier)) return { url: 'shim:' + specifier, shortCircuit: true, format: 'module' }
+    if (specifier === '/desktop/plugin.js') return nextResolve(process.env.FC_PLUGIN_URL, context)
     return nextResolve(specifier, context)
   },
   load(url, context, nextLoad) {
@@ -50,7 +51,7 @@ registerHooks({
   }
 })
 globalThis.window = globalThis
-globalThis.document = { createTextNode: t => ({ t }) }
+globalThis.document = { createTextNode: t => ({ t }), createElement: () => ({ remove() {} }), head: { appendChild() {} } }
 const React = await import('react')
 const out = { exports: Object.keys(React).sort(), defaultKeys: Object.keys(React.default).sort() }
 try {
@@ -74,6 +75,11 @@ React.__rerender(); counts.push(runs)
 deps.a = 2; React.__rerender(); counts.push(runs)
 React.__rerender(); counts.push(runs)
 out.memoRuns = counts
+// The capture harness /v2 fixtures and bootPlugin's REST log (`window.__fcRestLog`).
+const mock = await import('mock-data')
+out.v2 = Object.fromEntries(Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]))
+const { ctx } = await mock.bootPlugin(() => 'scene')
+out.restLog = [ctx.rest('/repos'), ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r])]
 process.stdout.write(JSON.stringify(out))
 """
 
@@ -90,7 +96,8 @@ def _capture_module(name: str):
 def _shim_probe() -> dict:
     """Import the committed bundle under the README capture harness shims (once per run)."""
     mod = _capture_module("capture_readme_media")
-    shims = {"react": mod.REACT_SHIM_JS, "react/jsx-runtime": mod.JSX_RUNTIME_SHIM_JS, "@hermes/plugin-sdk": mod.PLUGIN_SDK_SHIM_JS}
+    shims = {"react": mod.REACT_SHIM_JS, "react/jsx-runtime": mod.JSX_RUNTIME_SHIM_JS, "@hermes/plugin-sdk": mod.PLUGIN_SDK_SHIM_JS,
+             "mock-data": mod.SHARED_MOCK_DATA_JS}
     proc = subprocess.run(
         ["node", "--input-type=module"],
         input=CAPTURE_SHIM_SCRIPT,
@@ -228,6 +235,15 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
 
     def test_shim_use_memo_caches_until_deps_change(self):
         self.assertEqual(_shim_probe()["memoRuns"], [1, 1, 2, 2])
+
+    def test_v2_fixtures_match_the_wire_schemas_and_boot_logs_every_rest_call(self):
+        from dashboard import schemas
+
+        for path, (model, payload) in _shim_probe()["v2"].items():
+            with self.subTest(path=path):
+                getattr(schemas, model).model_validate(payload)
+        log = [["number", {"method": "GET", "path": "/repos", "body": None}], ["number", {"method": "POST", "path": "/v2/refresh", "body": {}}]]
+        self.assertEqual(_shim_probe()["restLog"], ["scene", {"summaries_kicked": True, "gate_refresh_kicked": False}, log])
 
 
 if __name__ == "__main__":
