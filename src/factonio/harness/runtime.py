@@ -1100,13 +1100,21 @@ HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
+CHANGED_FILES_FILE_ENV = "FACTONIO_CHANGED_FILES_FILE"
+CHANGED_FILES_FILE_NAME = "changed_files.txt"
+
+
 def hook_env(hook: dict[str, Any], base_ref: Optional[str],
-             quarantined_tests: Optional[Sequence[str]] = None) -> dict[str, str]:
+             quarantined_tests: Optional[Sequence[str]] = None,
+             changed_files_file: Optional[str] = None) -> dict[str, str]:
     """The hook's minimal environment: declared thresholds reach the committed command as `FACTONIO_*` variables,
-    and the active ``quarantined_tests`` ids of a hook declaring any as the JSON array `QUARANTINED_TESTS_ENV`."""
+    the active ``quarantined_tests`` ids of a hook declaring any as the JSON array `QUARANTINED_TESTS_ENV`, and a
+    non-empty ``changed_files_file`` as `CHANGED_FILES_FILE_ENV` (never inherited from the caller's environment)."""
     extra: dict[str, str] = {}
     if quarantined_tests is not None:
         extra[QUARANTINED_TESTS_ENV] = json.dumps(list(quarantined_tests))
+    if changed_files_file:
+        extra[CHANGED_FILES_FILE_ENV] = changed_files_file
     if "max_diff" in hook:
         extra["FACTONIO_MAX_DIFF"] = repr(hook["max_diff"])
     if base_ref is not None:
@@ -1834,8 +1842,10 @@ def harness_setup(path: str | Path, timeout: Optional[int | float] = None) -> di
 def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   caches: tuple[str, Optional[str], Optional[Mapping[str, str]], Optional[Collection[str]]],
                   session: Optional[EnvSession], opt_outs: Collection[str] = (),
-                  quarantined_tests: Optional[Sequence[str]] = None) -> dict[str, Any]:
-    """The command result of ``hook`` run in ``session`` (`hook_env`, ``quarantined_tests`` exported) with its own
+                  quarantined_tests: Optional[Sequence[str]] = None,
+                  changed_files_file: Optional[str] = None) -> dict[str, Any]:
+    """The command result of ``hook`` run in ``session`` (`hook_env`, ``quarantined_tests`` and
+    ``changed_files_file`` exported) with its own
     throwaway `hook_cache_env` below
     ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
     ``(scratch_dir, cache_root, cache_env, slotted)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
@@ -1848,7 +1858,7 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
             return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
                     "stderr": f"hook did not run: {exc}"}
         scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
-        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests), scratch), **cache_vars},
+        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests, changed_files_file), scratch), **cache_vars},
                                opt_outs)
         return session_command(session, hook["command"], root, hook_timeout, env, opt_outs)
 
@@ -1857,8 +1867,8 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   cache_dirs: tuple[str, Optional[str]], progress_cb: Optional[ProgressCallback],
                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
                   opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
-                  as_of: Optional[date] = None) -> dict[str, Any]:
-    """One hook's result. A hook declaring ``report`` is gated on the host around its command: an entry already at
+                  as_of: Optional[date] = None, changed_files_file: Optional[str] = None) -> dict[str, Any]:
+    """One hook's result (``changed_files_file``: `write_changed_files_file`). A hook declaring ``report`` is gated on the host around its command: an entry already at
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
     the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise). A
     report declaring ``quarantined_tests`` hands the ids active on the host UTC day ``as_of`` to the command
@@ -1870,7 +1880,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     blocked = check_preexisting_report(root, config) if config is not None else None
     started = time.monotonic()
     res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
-                        opt_outs, quarantined) if blocked is None else {
+                        opt_outs, quarantined, changed_files_file) if blocked is None else {
         "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
     report = blocked if blocked is not None or config is None else gate_report(
         root, config, timed_out=res["timed_out"] is True, base_ref=base_ref, as_of=as_of)
@@ -1908,7 +1918,8 @@ def run_harness_hooks(
     manifest's active ``runtime``; ``approval`` is a verdict the caller already holds (`enforce_harness_approval`).
     Hooks run in the caller's ``runner_session``, else in ONE session of that runtime opened after approval
     (`runner_session_scope`). ``base_ref``
-    reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base. ``parallel_hooks``
+    reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base, and on a non-container
+    session as the read-only list `FACTONIO_CHANGED_FILES_FILE` (`write_changed_files_file`). ``parallel_hooks``
     (or `FACTONIO_PARALLEL_HOOKS=1`) runs each ``exclusive`` hook alone, then the others in a bounded thread pool
     (`hook_schedule`); the report keeps manifest order. Each hook
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards; the
@@ -1949,6 +1960,7 @@ def run_harness_hooks(
                 cache_root_scope(root, cache_env, approval_key, verdict, cache_root, slotted=slotted_cache_env) as (
                     shared_root, cache_warnings), \
                 runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
+            changed_list = write_changed_files_file(root, manifest, base_ref, session, caches)
 
             def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> None:
                 index, (hook, hook_timeout) = indexed
@@ -1957,7 +1969,7 @@ def run_harness_hooks(
                 try:
                     entry = _execute_hook(hook, root, hook_timeout, base_ref,
                                           (os.path.join(caches, str(index)), shared_root), progress_cb,
-                                          cache_env, session, opt_outs, slotted_cache_env, as_of)
+                                          cache_env, session, opt_outs, slotted_cache_env, as_of, changed_list)
                 except EnvRunnerError:
                     aborted.set()
                     raise
@@ -2136,3 +2148,52 @@ def frozen_baseline_base(root: Path, base_ref: Optional[str], base_sha: Optional
     proc = facade()._git_ro(root, ["log", "-1", "--format=%H", "--", HARNESS_DIR_NAME])
     sha = proc.stdout.strip()
     return sha if proc.returncode == 0 and sha else base_sha
+
+
+def line_safe_path(path: str) -> bool:
+    """Whether ``path`` is one strict-UTF-8 line: no ``\\n`` / ``\\r`` / NUL and no lone surrogate."""
+    if "\n" in path or "\r" in path or "\x00" in path:
+        return False
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def changed_files_payload(root: Path, base_ref: str, manifest: Any) -> Optional[bytes]:
+    """The newline-terminated UTF-8 `changed_files` list against ``base_ref`` (`.factonio/` and untracked
+    ``regenerable_dirs`` noise excluded), or None (fail safe: the hook runs its full suite) when ``base_ref`` does not
+    resolve, the regenerable dirs are invalid, a git probe failed or any path is not `line_safe_path`."""
+    base_sha = resolve_commit(root, base_ref)
+    if base_sha is None:
+        return None
+    try:
+        regenerable = effective_stack_metadata(manifest)["regenerable_dirs"]
+    except ValueError:
+        return None
+    failures: list[str] = []
+    paths = changed_files(root, base_sha, include_harness_dir=False, failed=failures, regenerable_dirs=regenerable)
+    if failures or not all(line_safe_path(p) for p in paths):
+        return None
+    return ("\n".join(paths) + ("\n" if paths else "")).encode("utf-8")
+
+
+def write_changed_files_file(root: Path, manifest: Any, base_ref: Optional[str], session: Optional[EnvSession],
+                             scratch_dir: str) -> Optional[str]:
+    """The absolute path of a fresh ``0o400`` `changed_files_payload` file in ``scratch_dir`` (removed with it) that
+    every hook of one `run_harness_hooks` run shares as `CHANGED_FILES_FILE_ENV`; None without ``base_ref``, on a
+    container session (the host scratch directory is not mounted there) or when the list fails safe."""
+    payload = None if base_ref is None or is_container_session(session) else changed_files_payload(
+        root, base_ref, manifest)
+    if payload is None:
+        return None
+    path = os.path.join(os.path.realpath(scratch_dir), CHANGED_FILES_FILE_NAME)
+    try:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600), "wb") as fh:
+            fh.write(payload)
+            os.fchmod(fh.fileno(), 0o400)
+    except OSError:  # an unwritable list fails safe like an unresolvable base: the hooks run their full suite
+        logger.debug("factonio harness: could not write the changed-files list", exc_info=True)
+        return None
+    return path
