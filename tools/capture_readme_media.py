@@ -40,8 +40,8 @@ const SVG_TAGS = new Set([
   'svg', 'path', 'circle', 'rect', 'line', 'polyline', 'polygon', 'g', 'defs', 'use'
 ]);
 
-let rootContainer = null;
-let rootComponent = null;
+// Mounted roots in mount order (a scene may mount the page and the status-bar Beacon side by side).
+let roots = [];
 let hookStore = new Map();
 let refStore = new Map();
 let effectStore = new Map();
@@ -227,10 +227,9 @@ function buildDom(vnode, path, inSvg = false) {
 }
 
 function renderNow() {
-  if (!rootContainer || !rootComponent) return;
+  if (!roots.length) return;
   pendingEffects = [];
-  const dom = buildDom(rootComponent(), 'root', false);
-  rootContainer.replaceChildren(dom);
+  roots.forEach((r, i) => r.container.replaceChildren(buildDom(r.component(), i ? `root:${i}` : 'root', false)));
   const effects = pendingEffects;
   pendingEffects = [];
   for (const eff of effects) {
@@ -244,8 +243,9 @@ function renderNow() {
 }
 
 export function __mount(container, componentFn) {
-  rootContainer = container;
-  rootComponent = componentFn;
+  const root = roots.find(r => r.container === container);
+  if (root) root.component = componentFn;
+  else roots.push({ container, component: componentFn });
   renderNow();
 }
 
@@ -984,14 +984,168 @@ const WORKFLOW_TRAIL = [
 ];
 export const workflowTrail = step => WORKFLOW_TRAIL.filter(x => x.step <= step).map(({ step: _s, ...rest }) => rest);
 
+// ---------------------------------------------------------------------------
+// /v2 fixtures (shapes of dashboard/schemas.py, checked by tests/test_desktop_plugin.py). One section per
+// surface: each Unit edits only its own section. `bootPlugin` answers `/status` and `/v2/*` from here.
+// ---------------------------------------------------------------------------
+const V2_NOW = Date.now();
+const V2_REPO = 'omnim-ai-factonio';
+const V2_WS = 'omnim-ai-factonio-ui-v2-w2-thin-desktop-ui';
+const V2_HEAD = '9c4e1a27d3b5f6a7c8d9e0f1a2b3c4d5e6f7a8b9';
+const pf = (effective, source = 'default', value = null) => ({ value, inherited: effective, effective, source });
+const v2Action = (o) => ({ enabled: true, disabled_reason: null, method: 'POST', pins: {}, inputs: [], confirmation: 'confirm', accepts_idempotency_key: false, ...o });
+const LAND = v2Action({
+  kind: 'land_change', label: 'Land change', consequence_label: `Merges change 352 of omnim-ai/factonio at ${V2_HEAD.slice(0, 7)} (squash).`,
+  endpoint: '/land-change', pins: { repo: 'omnim-ai/factonio', change_id: 352, expected_head_sha: V2_HEAD, method: 'squash', workstream: V2_WS }, confirmation: 'hold_or_sha',
+});
+
+// ===== v2 fixtures: status (Beacon, capability gate) =====
+export const V2_CAPABILITIES = [
+  'arena_evaluate', 'countersign', 'harness_approve', 'harness_audit', 'land_change', 'metrics_history', 'panel_evaluate', 'publish_change',
+  'record_decision', 'refresh_gate', 'repo_settings', 'trail_audit', 'workstream_archive', 'workstream_report', 'v2_events', 'v2_inbox',
+  'v2_insights', 'v2_meta_taxonomy', 'v2_policy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_trail_decisions', 'v2_workstreams',
+];
+export const V2_ATTENTION = {
+  need_you_count: 2, running_count: 3,
+  preview: [{ kind: 'land_change', title: 'PR #352 is ready to land' }, { kind: 'approve_harness', title: 'Harness commands changed in omnim-ai/factonio' }],
+};
+export const V2_STATUS = {
+  ok: true, repos_count: 3, counts: { running: 3, blocked: 0, triage: 0, unresolved_attention: 2 }, models: {}, cross_model_warning: null,
+  api_version: 1, capabilities: V2_CAPABILITIES, attention: V2_ATTENTION,
+};
+
+// ===== v2 fixtures: meta, events, refresh =====
+export const V2_TAXONOMY = {
+  version: '1',
+  decision_types: [{ code: 'land_change', label: 'Change landed', category: 'gate', importance: 'key', aliases: ['merge_pr'] }],
+  results: [{ code: 'merged', label: 'Merged', tone: 'ok' }, { code: 'reject', label: 'Rejected', tone: 'bad' }],
+  categories: [{ code: 'gate', label: 'Gate' }, { code: 'human', label: 'Human' }],
+  stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
+  workstream_statuses: [{ code: 'needs_you', label: 'Needs you' }, { code: 'attention', label: 'Attention' }, { code: 'in_progress', label: 'In progress' }, { code: 'waiting', label: 'Waiting' }, { code: 'done', label: 'Done' }],
+  inbox_kinds: [{ code: 'land_change', label: 'Ready to land' }, { code: 'approve_harness', label: 'Approve harness' }],
+  phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }],
+};
+export const V2_EVENTS_FIRST = { cursor: 'c1', reset: false, events: [] };
+export const V2_REFRESH = { summaries_kicked: true, gate_refresh_kicked: false };
+
+// ===== v2 fixtures: inbox (Unit 3) =====
+export const V2_INBOX = {
+  scope: 'global', summary: V2_ATTENTION, version: 'i1',
+  items: [{
+    id: 'land_change:omnim-ai-factonio:352', kind: 'land_change', needs_you: true, title: 'PR #352 is ready to land',
+    sentence: 'Every gate passed; merge policy is ask, so it waits for you.', context: 'UI-v2 W2 · PR #352 · Merge Gate', workstream: V2_WS,
+    unit_key: 'pr:352', repo: V2_REPO, card_id: 't_9c9cc2a2', created_ms: V2_NOW - 600000, deep_link: `/v2/workstreams/${V2_WS}`, actions: [LAND],
+  }, {
+    id: `approve_harness:${V2_REPO}`, kind: 'approve_harness', needs_you: true, title: 'Harness commands changed in omnim-ai/factonio',
+    sentence: 'Mechanical Verification is held until you approve the changed commands.', context: 'omnim-ai/factonio · Harness', workstream: null,
+    unit_key: null, repo: V2_REPO, card_id: null, created_ms: V2_NOW - 1200000, deep_link: `/v2/repos/${V2_REPO}/harness`, actions: [v2Action({
+      kind: 'approve_harness', label: 'Approve harness', consequence_label: 'Approves the reviewed .factonio/ command digest feedbeef00 of omnim-ai-factonio for Mechanical Verification.',
+      endpoint: `/repos/${V2_REPO}/harness/approve`, pins: { expected_digest: 'feedbeef00' }, confirmation: 'hold_or_sha',
+    })],
+  }],
+};
+
+// ===== v2 fixtures: workstreams + Unit Inspector (Unit 3) =====
+const V2_UNIT = { key: 'pr:352', title: 'v2 client foundation', state: 'gate_wait', spine: ['pass', 'pass', 'pass', 'running'] };
+const V2_SUMMARY = {
+  workstream: V2_WS, title: 'UI-v2 Wave 2: thin desktop UI', repo: V2_REPO, mode: 'feature', status: 'needs_you', status_label: 'Needs you', tone: 'warn',
+  framing: { define: 'Thin client of /v2', design: 'Fable 5.2 prototype' }, planned_units: 7, done_units: 1, running_count: 0, needs_you_count: 1,
+  latest_activity_ms: V2_NOW - 600000, created_ms: V2_NOW - 86400000, version: 'w1', units: [V2_UNIT],
+};
+export const V2_WORKSTREAMS = { scope: 'global', workstreams: [V2_SUMMARY], next_cursor: null, has_more: false, total_count: 1, counts: { needs_you: 1, attention: 0, in_progress: 0, waiting: 0, done: 0 } };
+export const V2_WORKSTREAM_DETAIL = {
+  ...V2_SUMMARY, arenas: [], actions: [],
+  units: [{
+    ...V2_UNIT, badge: 'Ready to land', tone: 'warn', change: { forge: 'github', change_id: 352, url: null, head_sha: V2_HEAD },
+    stage_flow: [
+      { stage: 'build', label: 'Build', status: 'pass', started_ms: V2_NOW - 7200000, ended_ms: V2_NOW - 5400000 },
+      { stage: 'mechanical_verification', label: 'Mechanical Verification', status: 'pass', started_ms: V2_NOW - 5400000, ended_ms: V2_NOW - 4800000 },
+      { stage: 'ai_verification', label: 'AI Verification', status: 'pass', started_ms: V2_NOW - 4800000, ended_ms: V2_NOW - 3600000 },
+      { stage: 'merge_gate', label: 'Merge Gate', status: 'running', started_ms: V2_NOW - 3600000, ended_ms: null },
+    ],
+    checks: [{ group: 'desktop', name: 'desktop-test', state: 'pass', url: null, repro_command: 'bun run desktop:test' }],
+    merge_gate: { state: 'running', method: 'squash', head_sha: V2_HEAD, cells: [{ key: 'ci', label: 'CI', state: 'ok' }], snapshot_ms: V2_NOW - 60000, stale: false },
+    rounds: [{ index: 1, started_ms: V2_NOW - 7200000, ended_ms: V2_NOW - 3600000, duration_seconds: 3600, verdicts: { 'verify-code': 'pass' }, cards: [
+      { id: 't_9c9cc2a2', phase: 'build', title: '[build] v2 client foundation', status: 'done', verdict: null, vendor: 'anthropic', model_short: 'opus', active_seconds: 3400, anchor_epoch_ms: null, panel_id: null },
+    ] }],
+    panel: null, countersign: null, actions: [LAND], active_seconds: 3400, wall_seconds: 3600, anchor_epoch_ms: null, live_anchors_ms: [],
+  }],
+};
+
+// ===== v2 fixtures: ledger (Unit 4) =====
+export const V2_TRAIL = {
+  items: [{
+    id: 'd_v2fixture0001', ts: new Date(V2_NOW - 900000).toISOString(), ts_ms: V2_NOW - 900000, code: 'land_change', canonical_code: 'land_change', label: 'Change landed',
+    category: 'gate', importance: 'key', kind: 'land_change', result: 'merged', result_label: 'Merged', result_tone: 'ok', actor: 'orchestrator', actor_kind: 'system',
+    workstream: V2_WS, repo: V2_REPO, repo_registered: true, card_id: 't_9c9cc2a2', phase: 'merge', why: 'PR #351 merged after every gate passed.',
+    evidence: { change_id: 351, head_sha: '06c2ff04' }, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [],
+  }],
+  next_cursor: null, has_more: false, total_count: 1,
+  facets: { by_category: { gate: 1 }, by_repo: { [V2_REPO]: 1 }, by_result_tone: { ok: 1 }, by_actor_kind: { system: 1 } },
+};
+
+// ===== v2 fixtures: insights (Unit 4) =====
+export const V2_INSIGHTS = {
+  range: '30d', repo: null, generated_ms: V2_NOW,
+  buckets: [{ start_ms: V2_NOW - 86400000, end_ms: V2_NOW, code_check: { pass: 4, total: 5 }, behavior_check: { pass: 3, total: 4 }, escapes: { escaped: 0, verified: 9 }, retries: { retries: 2, units: 5 }, workstreams_started: 1 }],
+  tiles: [{ key: 'code_check_pass_rate', label: 'Code Check pass rate', value: 0.8, previous: 0.75, delta: 0.05, numerator: 4, denominator: 5 }],
+  phase_durations: [{ phase: 'build', label: 'Build', median_seconds: 1800, p90_seconds: 3600, count: 5 }],
+};
+
+// ===== v2 fixtures: repositories, policy and settings (Unit 5) =====
+const V2_POLICY_DEFAULTS = {
+  merge_policy: pf('ask'), merge_method: pf('squash'), publish_policy: pf('auto'), max_retries: pf(3), gate_verify_on_ci: pf('auto'),
+  overlap_rebase_policy: pf('auto'), default_rigor: pf('standard'), design_provider: pf('hermes'), design_approval: pf('ask'),
+};
+export const V2_REPOS = {
+  defaults: V2_POLICY_DEFAULTS,
+  repos: [{
+    slug: V2_REPO, repo: 'omnim-ai/factonio', forge: 'github', host: null, url: null, default_branch: 'main', has_required_checks: true,
+    ...V2_POLICY_DEFAULTS, merge_policy: pf('auto', 'repo', 'auto'), models: {},
+    harness: { present: true, approved: true, reason: null, live_digest: 'feedbeef00', approved_digest: 'feedbeef00', approved_at: '2026-12-09T10:00:00Z', approved_by: 'tozes', commands: ['python3 tools/run_tests.py'], added_commands: [], removed_commands: [], actions: [] },
+  }],
+};
+export const V2_POLICY = {
+  defaults: V2_POLICY_DEFAULTS, phase_models: {}, precedence: ['repo', 'global', 'default'],
+  verify_panel: { source: 'global', valid: true, warning: null, advisories: [], members: [{ label: 'openai/gpt-5', vendor: 'openai', model_short: 'gpt-5' }, { label: 'google/gemini-2.5-pro', vendor: 'google', model_short: 'gemini-2.5-pro' }] },
+  watchdog: { interval_minutes: 5, stale_heartbeat_minutes: 30, initial_progress_minutes: 15 },
+  doctor: { ok: true, failing: [], warnings_count: 0, checks: [{ name: 'kanban', ok: true }] },
+};
+
+// ===== v2 router =====
+// Fixture path -> dashboard/schemas.py model (tests/test_desktop_plugin.py validates every fixture).
+export const V2_SCHEMAS = {
+  '/status': 'StatusResponse', '/v2/meta/taxonomy': 'TaxonomyResponse', '/v2/events': 'EventsResponse', '/v2/refresh': 'V2RefreshResponse',
+  '/v2/inbox': 'InboxResponse', '/v2/workstreams': 'WorkstreamListResponse', [`/v2/workstreams/${V2_WS}`]: 'WorkstreamDetailResponse',
+  '/v2/trail': 'LedgerResponse', '/v2/insights': 'InsightsResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse',
+};
+const V2_ROUTES = {
+  '/status': () => V2_STATUS, '/v2/meta/taxonomy': () => V2_TAXONOMY, '/v2/refresh': () => V2_REFRESH, '/v2/inbox': () => V2_INBOX,
+  '/v2/workstreams': () => V2_WORKSTREAMS, [`/v2/workstreams/${V2_WS}`]: () => V2_WORKSTREAM_DETAIL, '/v2/trail': () => V2_TRAIL,
+  '/v2/insights': () => V2_INSIGHTS, '/v2/repos': () => V2_REPOS, [`/v2/repos/${V2_REPO}`]: () => V2_REPOS.repos[0], '/v2/policy': () => V2_POLICY,
+};
+/** The `/status` or `/v2/*` answer for `path` (query ignored), else undefined; a long-poll never answers (an idle store). */
+export function v2Fixture(path) {
+  const [route, query = ''] = String(path).split('?');
+  if (route === '/v2/events') return query.includes('since=') ? new Promise(() => {}) : V2_EVENTS_FIRST;
+  const answer = V2_ROUTES[route];
+  return answer ? answer() : undefined;
+}
+
 export async function bootPlugin(restHandler) {
   const mod = await import('/desktop/plugin.js');
   const plugin = mod.default;
   const regs = {};
   let settingsPage = null;
   const storage = new Map();
+  // Every REST call, in order: `{at, method, path, body}` (inspect `window.__fcRestLog` in the served harness).
+  const restLog = (window.__fcRestLog = window.__fcRestLog || []);
   const ctx = {
-    rest: restHandler,
+    rest: (path, opts) => {
+      restLog.push({ at: Date.now(), method: (opts && opts.method) || 'GET', path, body: opts && opts.body !== undefined ? opts.body : null });
+      const v2 = v2Fixture(path);
+      return v2 === undefined ? restHandler(path, opts) : v2;
+    },
     storage: {
       get: (k) => storage.get(k),
       set: (k, v) => storage.set(k, v),
@@ -1072,7 +1226,6 @@ DASHBOARD_HTML = f"""<!doctype html>
       }}
       if (path === '/models') return MODELS_DATA;
       if (path === '/repos') return reposState;
-      if (path === '/status') return {{ ok: true, repos_count: 3, counts: {{ running: 2, blocked: 0, triage: 0, unresolved_attention: 0 }} }};
       if (path.startsWith('/trail')) return trailPayload(DASHBOARD_TRAIL, path, DASHBOARD_AUDIT);
       if (path.startsWith('/repos/') && path.endsWith('/harness/audit')) return {{
         ok: true, severity: 'stale', drifted: true, mode: 'advisory', present: true, head_commit: '9c4e1a27d3',
@@ -1085,12 +1238,11 @@ DASHBOARD_HTML = f"""<!doctype html>
       return {{}};
     }});
 
-    // /factonio opens on the Overview tab (KPIs, trends, phase durations) under the governance alerts.
+    // /factonio lands on its first visible tab, Insights (the v1 Overview sections until Unit 4), under the
+    // governance alerts; the status-bar Beacon is the real contribution reading GET /status.attention.
     __mount(document.getElementById('page-mount'), () => regs.page.render());
+    __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
-    // Also render status pill separately
-    const pillEl = document.getElementById('pill-mount');
-    pillEl.innerHTML = '<button type="button" class="fc-pill"><span class="fc-dot fc-dot-green"></span><span>Factonio 2 run · 0 attn</span></button>';
     window.__ready = true;
   </script>
 </body>
@@ -1703,8 +1855,8 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
   <meta charset="utf-8" />
   <title>Factonio Inline Repo Settings Demo</title>
   <style>{DESKTOP_SHELL_CSS}
-    .fc-head, .fc-gov {{ display: none !important; }}
-    .fc-wrap {{ padding: 18px 24px 28px !important; }}
+    .fc2-page-head, .fc-gov {{ display: none !important; }}
+    .fc2-wrap {{ padding: 18px 24px 28px !important; }}
     .fc-repos-sec {{ margin-top: 0 !important; }}
   </style>
   {BOOT_SNIPPET}

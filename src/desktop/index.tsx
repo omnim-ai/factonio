@@ -4,7 +4,7 @@
 //  - Factonio tab in the right sidebar (PANES_AREA, hideable, docked as a tab
 //    beside Files; `enforce` re-homes existing installs on boot/reload)
 //    + 'Show Factonio Sidebar' palette command
-//  - Running/blocked card count pill (STATUSBAR_AREAS.right)
+//  - Beacon: need-you / running counts from GET /status.attention (STATUSBAR_AREAS.right)
 //  - ::your-turn manual step card (TRANSCRIPT_DIRECTIVE_AREA)
 //  - Settings → Plugins → Factonio landing page (ctx.registerSettingsPage);
 //    Hermes Desktop folds plugin.yaml config_schema underneath as "Agent settings"
@@ -14,12 +14,12 @@ import { revealSidebar } from './api/host'
 import { PALETTE_AREA, PANES_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, STATUSBAR_AREAS, TRANSCRIPT_DIRECTIVE_AREA, host } from './api/runtime'
 import { ROUTE_PATH } from './pure/constants'
 import { STYLES } from './styles/styles'
-import { FactonioPage } from './views/dashboard/FactonioPage'
-import { StatusPill } from './views/directives/StatusPill'
+import { Beacon } from './views/ambient/Beacon'
 import { YourTurnCard } from './views/directives/YourTurnCard'
 import type { YourTurnCardProps } from './views/directives/YourTurnCard'
-import { FactonioSettingsPage } from './views/settings/FactonioSettingsPage'
-import { FactonioSidebar } from './views/sidebar/FactonioSidebar'
+import { FactonioPage } from './views/page/FactonioPage'
+import { RailPane } from './views/rail/RailPane'
+import { SettingsPage } from './views/settings/SettingsPage'
 
 // Pure helpers exposed for clean-room tests; the host only consumes the default export.
 export { replyInChat } from './api/host'
@@ -95,13 +95,13 @@ export default {
           hideOnly: true,
           dock: { pane: 'files', pos: 'center', enforce: true }
         },
-        render: () => <FactonioSidebar ctx={ctx} />
+        render: () => <RailPane ctx={ctx} />
       },
       {
         id: 'status-pill',
         area: STATUSBAR_AREAS.right,
         order: 72,
-        render: () => <StatusPill ctx={ctx} />
+        render: () => <Beacon ctx={ctx} />
       },
       {
         id: 'your-turn',
@@ -116,7 +116,7 @@ export default {
       id: 'settings',
       title: 'Factonio',
       icon: 'circuit-board',
-      render: () => <FactonioSettingsPage ctx={ctx} />
+      render: () => <SettingsPage ctx={ctx} />
     })
   }
 }

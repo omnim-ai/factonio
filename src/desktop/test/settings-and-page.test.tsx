@@ -1,6 +1,6 @@
-// Settings → Plugins → Factonio landing page, the /factonio 3-tab page (Overview · Decisions ·
-// Repositories), its governance alert bar and model routing chip, the status-bar pill, the
-// `::your-turn` Mark Done flow and tri-state (`inconclusive`) verdicts. Pure derivations that are
+// Settings → Plugins → Factonio landing page, the /factonio page shell (Insights · Ledger ·
+// Repositories & policy while Inbox / Workstreams are unshipped), its governance alert bar and model
+// routing chip, the status-bar Beacon, the `::your-turn` Mark Done flow and tri-state (`inconclusive`) verdicts. Pure derivations that are
 // not already pinned in pure/*.test.ts are pinned here too.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
@@ -10,6 +10,7 @@ import {
   mountPane, must, normText, patchHost, registerPlugin, revealCard, selectStage, text, tick,
 } from './harness'
 import { formatDecisionCountMeta } from '../pure/decisions'
+import { STYLES } from '../styles/styles'
 import { hasCustomModelSource, panelMemberVendorPill, resolvePageTab, statusPillSummary } from '../pure/formatters'
 
 type Rec = Record<string, unknown>
@@ -396,42 +397,59 @@ describe('/factonio Overview model routing', () => {
   })
 })
 
-// --- /factonio dashboard: tabs -------------------------------------------------------------------
+// --- /factonio page shell ---------------------------------------------------------------------
 
-describe('/factonio 3-tab IA', () => {
-  test('ARIA tabs with roving tabindex; only the active panel mounts or fetches', () => {
+const ORDER = [['insights', 'Insights'], ['ledger', 'Ledger 3'], ['repos', 'Repositories & policy']]
+
+describe('/factonio page shell', () => {
+  test('APG tabs in order with unshipped Inbox / Workstreams hidden; only the active panel mounts or fetches', () => {
     pageEnv()
-    const o = mountPage('overview').render()
-    const head = get(o, n => n.type === 'header' && hasCls('fc-head')(n))
-    expect(find(head, byAttr('role', 'tablist'))).not.toBeNull()
-    expect(tabsOf(o).map(x => [x.tab, x.selected, x.tabIndex, x.controls, x.id])).toEqual([
-      ['overview', 'true', 0, 'fc-panel-overview', 'fc-tab-overview'],
-      ['decisions', 'false', -1, 'fc-panel-decisions', 'fc-tab-decisions'],
-      ['repositories', 'false', -1, 'fc-panel-repositories', 'fc-tab-repositories'],
+    const m = mountArea('page')
+    const o = renderAt(m, '#/factonio')
+    const head = get(o, n => n.type === 'header' && hasCls('fc2-page-head')(n))
+    expect(find(head, byAttr('role', 'tablist'))?.node.props['aria-label']).toBe('Factonio')
+    expect(normText(get(head, n => n.type === 'h1'))).toBe('Factonio')
+    expect(tabsOf(o).map(x => [x.tab, x.text])).toEqual(ORDER)
+    expect(tabsOf(o).map(x => [x.selected, x.tabIndex, x.controls, x.id])).toEqual([
+      ['true', 0, 'fc2-panel-insights', 'fc2-tab-insights'],
+      ['false', -1, 'fc2-panel-ledger', 'fc2-tab-ledger'],
+      ['false', -1, 'fc2-panel-repos', 'fc2-tab-repos'],
     ])
-    expect(tabsOf(o)[1]?.text).toBe('Decisions 3')
-    expect(panelsOf(o)).toEqual([{ tab: 'overview', id: 'fc-panel-overview', labelledBy: 'fc-tab-overview' }])
+    expect(panelsOf(o)).toEqual([{ tab: 'insights', id: 'fc2-panel-insights', labelledBy: 'fc2-tab-insights' }])
     // Inactive panels never mount or fetch.
     expect([hasTrail(o), hasRepos(o), env.queries.some(q => JSON.stringify(q.key) === '["factonio","trail",200]')]).toEqual([false, false, false])
     // Header, then the governance bar, then the single active panel.
-    const wrap = get(o, hasCls('fc-wrap'))
-    expect(kids(wrap).map(c => c.props['role'] ?? cls(c))).toEqual(['fc-head', 'region', 'tabpanel'])
-    const repos = mountPage('repositories').render()
-    expect([panelsOf(repos).map(x => x.tab), hasRepos(repos), hasTrail(repos), find(repos, hasCls('fc-grid--6'))]).toEqual([['repositories'], true, false, null])
-    const decisions = mountPage('decisions').render()
-    expect([panelsOf(decisions).map(x => x.tab), hasTrail(decisions), hasRepos(decisions)]).toEqual([['decisions'], true, false])
+    const wrap = get(o, hasCls('fc2-wrap'))
+    expect(kids(wrap).map(c => c.props['role'] ?? cls(c))).toEqual(['fc2-page-head', 'region', 'tabpanel'])
+    const repos = mountPage('repos').render()
+    expect([panelsOf(repos).map(x => x.tab), hasRepos(repos), hasTrail(repos), find(repos, hasCls('fc-grid--6'))]).toEqual([['repos'], true, false, null])
+    const ledger = mountPage('ledger').render()
+    expect([panelsOf(ledger).map(x => x.tab), hasTrail(ledger), hasRepos(ledger)]).toEqual([['ledger'], true, false])
   })
 
-  test('no Decisions tab count when the audit is clean', () => {
-    pageEnv(ok(MODELS_OK), routeTrail(AUDIT_CLEAN))
-    expect(tabsOf(mountPage('overview').render())[1]?.text).toBe('Decisions')
-  })
-
-  test('keyboard: arrows wrap, Home/End jump, selection follows focus', () => {
+  test('canonical, legacy and workstream deep links resolve; hidden or unknown tabs land on the first visible tab', () => {
     pageEnv()
-    const m = mountPage('overview')
+    const cases: [string, string][] = [
+      ['#/factonio', 'insights'], ['#/factonio?tab=insights', 'insights'], ['#/factonio?tab=ledger', 'ledger'], ['#/factonio?tab=repos', 'repos'],
+      ['#/factonio?tab=overview', 'insights'], ['#/factonio?tab=decisions', 'ledger'], ['#/factonio?tab=repositories', 'repos'],
+      ['#/factonio?tab=%20Repositories%20', 'repos'], ['#/factonio?workstream=acme-api-i42', 'ledger'], ['#/factonio?tenant=acme-api-i42', 'ledger'],
+      ['#/factonio?tab=repos&workstream=acme', 'repos'], ['#/factonio?tab=inbox', 'insights'], ['#/factonio?tab=workstreams&workstream=acme', 'ledger'],
+      ['#/factonio?tab=bogus', 'insights'], ['#/factonio?workstream=%20%20', 'insights'],
+    ]
+    for (const [hash, want] of cases) expect([hash, activeTab(renderAt(mountArea('page'), hash))]).toEqual([hash, want])
+  })
+
+  test('no Ledger tab count when the audit is clean', () => {
+    pageEnv(ok(MODELS_OK), routeTrail(AUDIT_CLEAN))
+    expect(tabsOf(mountPage('insights').render())[1]?.text).toBe('Ledger')
+  })
+
+  test('keyboard: arrows wrap over visible tabs, Home/End jump, selection follows focus and writes the route', () => {
+    pageEnv()
+    const m = mountPage('insights')
     let tree = m.render()
     m.focusLog.length = 0
+    env.navigations.length = 0
     const press = (key: string) => {
       const r = keydown(get(tree, byAttr('role', 'tablist')), key)
       tree = m.render()
@@ -439,23 +457,26 @@ describe('/factonio 3-tab IA', () => {
     }
     const keys = ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowLeft', 'Home', 'End', 'a'].map(press)
     expect(keys).toEqual([
-      ['decisions', true], ['repositories', true], ['overview', true], ['repositories', true], ['overview', true], ['repositories', true], ['repositories', false],
+      ['ledger', true], ['repos', true], ['insights', true], ['repos', true], ['insights', true], ['repos', true], ['repos', false],
     ])
-    expect(m.focusLog).toEqual(['fc-tab-decisions', 'fc-tab-repositories', 'fc-tab-overview', 'fc-tab-repositories', 'fc-tab-overview', 'fc-tab-repositories'])
+    expect(m.focusLog).toEqual(['fc2-tab-ledger', 'fc2-tab-repos', 'fc2-tab-insights', 'fc2-tab-repos', 'fc2-tab-insights', 'fc2-tab-repos'])
+    expect(env.navigations).toEqual(['ledger', 'repos', 'insights', 'repos', 'insights', 'repos'].map(t => `/factonio?tab=${t}`))
+    fire(find(tree, byAttr('data-tab', 'ledger')))
+    expect([activeTab(m.render()), env.navigations.at(-1)]).toEqual(['ledger', '/factonio?tab=ledger'])
   })
 
-  test('the range selector lives in the Overview tab head', () => {
+  test('the range selector lives in the Insights tab head', () => {
     pageEnv()
-    const m = mountPage('overview')
+    const m = mountPage('insights')
     let tree = m.render()
-    const head = get(tree, n => n.type === 'header' && hasCls('fc-head')(n))
+    const head = get(tree, n => n.type === 'header' && hasCls('fc2-page-head')(n))
     expect(findAll(head, n => Boolean(n.props['data-range']) || n.props['className'] === 'fc-ranges')).toHaveLength(0)
     expect(readTabhead(tree)).toEqual({ title: 'Last 30 days', ranges: [['1d', 'false'], ['3d', 'false'], ['7d', 'false'], ['30d', 'true'], ['90d', 'false'], ['all', 'false']] })
     fire(find(get(tree, hasCls('fc-tabhead')), byAttr('data-range', '7d')))
     tree = m.render()
     const r7 = must(readTabhead(tree))
     expect([r7.title, r7.ranges[2]]).toEqual(['Last 7 days', ['7d', 'true']])
-    expect(readTabhead(mountPage('repositories').render())).toBeNull()
+    expect(readTabhead(mountPage('repos').render())).toBeNull()
   })
 
   test('Overview quick wins: escape KPI and Phase Durations with build display labels', () => {
@@ -516,34 +537,34 @@ describe('governance alert bar', () => {
     expect(govKinds(mountPage('overview').render())).toEqual(['model'])
   })
 
-  test('Inspect in Decisions switches tab and expands the audit list', () => {
+  test('Inspect in Ledger switches tab and expands the audit list', () => {
     pageEnv()
     const m = mountPage('overview')
     let tree = m.render()
     fire(find(get(tree, hasCls('fc-gov')), byAttr('data-action', 'inspect-audit')))
     m.render()
     tree = m.render()
-    expect(activeTab(tree)).toBe('decisions')
+    expect(activeTab(tree)).toBe('ledger')
     expect(readAudit(tree)).toEqual({ expanded: 'true', items: ['d_f012c8a47b99', 'd_9a1e4c0b2f31', 'd_6f19b3d28e45'] })
   })
 
-  test('Decisions dedups the audit row; gate loosening chips are destructive', () => {
+  test('the Ledger dedups the audit row; gate loosening chips are destructive', () => {
     pageEnv()
-    const decisions = mountPage('decisions').render()
+    const decisions = mountPage('ledger').render()
     expect(govKinds(decisions)).toEqual(['model'])
     expect(find(decisions, hasCls('fc-dh-audit'))).not.toBeNull()
-    expect(tabsOf(decisions).find(x => x.tab === 'decisions')?.text).toBe('Decisions 3')
-    for (const tab of ['overview', 'repositories']) {
+    expect(tabsOf(decisions).find(x => x.tab === 'ledger')?.text).toBe('Ledger 3')
+    for (const tab of ['insights', 'repos']) {
       const gov = must(readGov(mountPage(tab).render()))
       expect([tab, gov.map(g => g.kind)]).toEqual([tab, ['audit', 'model']])
       expect(gov[0]?.chipTones).toEqual([['gate_loosening', 'bad'], ['weak_evidence', 'warn'], ['missing_evidence', 'warn']])
     }
     pageEnv(ok({ ...MODELS_OK, cross_model_warning: null }))
-    expect(readGov(mountPage('decisions').render())).toBeNull()
+    expect(readGov(mountPage('ledger').render())).toBeNull()
     expect(govKinds(mountPage('overview').render())).toEqual(['audit'])
   })
 
-  test('a workstream-scoped Decisions deep link keeps the global audit row until it is inspected', () => {
+  test('a workstream-scoped Ledger deep link keeps the global audit row until it is inspected', () => {
     const CLEAN_T = 'clean-workstream'
     const scoped = { decisions: [], summary: { total: 0, active: 0, superseded: 0, by_workstream: {} }, filters: { workstream: CLEAN_T } }
     pageEnv(ok({ ...MODELS, cross_model_warning: null }), (o: Opts) => {
@@ -553,7 +574,7 @@ describe('governance alert bar', () => {
     const hash = `#/factonio?workstream=${CLEAN_T}`
     const m = mountArea('page')
     let tree = renderAt(m, hash)
-    expect(activeTab(tree)).toBe('decisions')
+    expect(activeTab(tree)).toBe('ledger')
     expect(govKinds(tree)).toEqual(['audit'])
     fire(find(get(tree, hasCls('fc-gov')), byAttr('data-action', 'inspect-audit')))
     tree = renderAt(m, hash)
@@ -619,31 +640,89 @@ describe('status-bar pill', () => {
     for (const c of idles) expect<unknown[]>([c, s(c)]).toEqual([c, idle])
   })
 
-  test('renders unresolved attention as a red dot; loading reads idle', () => {
-    const pill = (counts: Rec | undefined) => {
-      env.queryData = { status: counts === undefined ? LOADING : ok({ ok: true, counts }) }
-      const b = get(mountArea('status-pill').render(), n => n.type === 'button')
-      return { dot: get(b, n => n.type === 'span' && cls(n).startsWith('fc-dot')).props['className'], text: normText(b) }
+})
+
+// --- status-bar Beacon ---------------------------------------------------------------------------
+
+const CAPS = ['v2_inbox', 'v2_refresh', 'v2_workstreams']
+const preview = (n: number) => Array.from({ length: n }, (_, i) => ({ kind: 'land_change', title: `Item ${i + 1}` }))
+const attention = (need: number, running: number, previews = 0) => ({ need_you_count: need, running_count: running, preview: preview(previews) })
+const statusOf = (att: unknown, caps: string[] = CAPS) => ({ ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: caps, attention: att })
+const answerStatus = (r: QueryResult) => { env.queryData = { v2: (o: Opts) => (o.queryKey[2] === 'status' ? r : LOADING) } }
+
+function readBeacon(tree: unknown) {
+  const b = get(tree, hasCls('fc2-beacon'), 'beacon')
+  return { state: b.props['data-state'], text: normText(b), title: String(b.props['title']), live: normText(get(tree, byAttr('aria-live', 'polite'))) }
+}
+
+describe('status-bar Beacon', () => {
+  test('reads GET /status.attention: need-you and running copy', () => {
+    const copy = (need: number, running: number) => {
+      answerStatus(ok(statusOf(attention(need, running))))
+      return readBeacon(mountArea('status-pill').render()).text
     }
-    expect(pill({ running: 2, blocked: 0, triage: 0, unresolved_attention: 2 })).toEqual({ dot: 'fc-dot fc-dot-red', text: 'Factonio 2 run · 2 attn' })
-    // Unresolved rejections alone (no blocked/triage, nothing running) are not "idle".
-    expect(pill({ running: 0, blocked: 0, triage: 0, unresolved_attention: 1 })).toEqual({ dot: 'fc-dot fc-dot-red', text: 'Factonio 0 run · 1 attn' })
-    expect(pill({ running: 1, blocked: 1, triage: 1 })).toEqual({ dot: 'fc-dot fc-dot-red', text: 'Factonio 1 run · 2 attn' })
-    expect(pill({ running: 3, blocked: 0, triage: 0, unresolved_attention: 0 })).toEqual({ dot: 'fc-dot fc-dot-green', text: 'Factonio 3 run · 0 attn' })
-    const idle = { dot: 'fc-dot fc-dot-muted', text: 'Factonio idle' }
-    expect(pill({ running: 0, blocked: 0, triage: 0, unresolved_attention: 0 })).toEqual(idle)
-    expect(pill(undefined)).toEqual(idle)
+    expect([copy(2, 1), copy(1, 0), copy(0, 3), copy(0, 0)]).toEqual([
+      '2 need you · 1 running', '1 needs you · nothing running', 'Nothing needs you · 3 running', 'Nothing needs you · nothing running',
+    ])
+    const seen: Opts[] = []
+    env.queryData = { v2: (o: Opts) => { seen.push(o); return ok(statusOf(attention(0, 0))) } }
+    mountArea('status-pill').render()
+    // No v2_events: no feed, so /status falls back to a 60 s refetch (never faster).
+    expect(seen.map(o => [o.queryKey, o.refetchInterval])).toContainEqual([['factonio', 'v2', 'status'], 60000])
   })
 
-  test('a failed GET /status reads unavailable without counts and stale (red kept) with cached counts', () => {
-    const pill = (data: Rec | undefined, error: unknown) => {
-      env.queryData = { status: { data, isLoading: false, isError: true, error } as QueryResult }
-      const b = get(mountArea('status-pill').render(), n => n.type === 'button')
-      return [b.props['data-state'], get(b, n => n.type === 'span' && cls(n).startsWith('fc-dot')).props['className'], normText(b), b.props['title']]
+  test('the tooltip lists at most 5 served preview titles; shape glyphs mark need-you and running', () => {
+    answerStatus(ok(statusOf(attention(7, 2, 7))))
+    const tree = mountArea('status-pill').render()
+    expect(readBeacon(tree).title.split('\n')).toEqual(['7 need you · 2 running', ...[1, 2, 3, 4, 5].map(i => `• Item ${i}`)])
+    expect(findAll(get(tree, hasCls('fc2-beacon')), n => n.type === 'svg').map(h => h.node.props['data-glyph'])).toEqual(['dia', 'rs'])
+    answerStatus(ok(statusOf(attention(0, 0))))
+    expect(findAll(get(mountArea('status-pill').render(), hasCls('fc2-beacon')), n => n.type === 'svg')).toEqual([])
+  })
+
+  test('a polite live region announces count changes, never the first load', () => {
+    let att = attention(1, 1)
+    env.queryData = { v2: (o: Opts) => (o.queryKey[2] === 'status' ? ok(statusOf(att)) : LOADING) }
+    const m = mountArea('status-pill')
+    m.render()
+    expect(readBeacon(m.render()).live).toBe('')
+    att = attention(2, 1)
+    m.render()
+    expect(readBeacon(m.render()).live).toBe('2 need you · 1 running')
+  })
+
+  test('loading, failed, stale and older-backend states; a 24px target that reveals the rail', () => {
+    answerStatus(LOADING)
+    expect(readBeacon(mountArea('status-pill').render()).state).toBe('loading')
+    answerStatus({ data: undefined, isLoading: false, isError: true, error: new Error('503: {"detail":{"code":"store_unavailable","message":"kanban.db is unreadable."}}') } as QueryResult)
+    const failed = readBeacon(mountArea('status-pill').render())
+    expect([failed.state, failed.text, failed.title]).toEqual(['error', 'Factonio unavailable', 'Factonio status unavailable: kanban.db is unreadable.'])
+    answerStatus({ data: statusOf(attention(1, 0)), isLoading: false, isError: true, error: new TypeError('Failed to fetch') } as QueryResult)
+    const stale = readBeacon(mountArea('status-pill').render())
+    expect([stale.state, stale.text]).toEqual(['stale', '1 needs you · nothing running'])
+    for (const old of [statusOf(null), statusOf(attention(1, 0), ['v2_refresh'])]) {
+      answerStatus(ok(old))
+      const b = readBeacon(mountArea('status-pill').render())
+      expect([b.state, b.title]).toEqual(['unsupported', 'The Beacon needs a newer Factonio backend.'])
     }
-    expect(pill(undefined, new Error('503: {"detail":"down"}'))).toEqual(['error', 'fc-dot fc-dot-amber', 'Factonio unavailable', 'Factonio status unavailable: GET /status returned 503. Show Factonio sidebar'])
-    expect(pill({ ok: true, counts: { running: 1, unresolved_attention: 2 } }, new TypeError('Failed to fetch')))
-      .toEqual(['stale', 'fc-dot fc-dot-red', 'Factonio 1 run · 2 attn · stale', 'Couldn’t refresh Factonio status: GET /status could not be reached; showing the last known counts. Show Factonio sidebar'])
+    expect(STYLES).toMatch(/\.fc2-beacon \{[^}]*min-height: 24px/)
+    const reveals: unknown[] = []
+    const restore = patchHost({ revealPane: (id: unknown) => { reveals.push(id) } })
+    try { fire(find(mountArea('status-pill').render(), hasCls('fc2-beacon'))) } finally { restore() }
+    expect(reveals).toEqual(['factonio:pane'])
+  })
+
+  test('posts POST /v2/refresh {} once per session, only when v2_refresh is advertised', async () => {
+    answerStatus(ok(statusOf(attention(0, 0), ['v2_inbox'])))
+    const off = mountArea('status-pill', { rest: () => ({}) })
+    off.render()
+    off.render()
+    answerStatus(ok(statusOf(attention(0, 0))))
+    const on = mountArea('status-pill', { rest: () => ({ summaries_kicked: true, gate_refresh_kicked: false }) })
+    for (let i = 0; i < 3; i++) on.render()
+    await tick()
+    expect(off.posts()).toEqual([])
+    expect(on.posts()).toEqual([{ path: '/v2/refresh', opts: { method: 'POST', body: {} } }])
   })
 })
 

@@ -1,0 +1,28 @@
+import type { UnitSummaryV2 } from '../types/api.generated'
+import { Glyph } from './Glyph'
+import type { GlyphKind } from './Glyph'
+
+type StageState = UnitSummaryV2['spine'][number]
+
+const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; word: string }>> = {
+  pending: { glyph: 'ring', tone: 'muted', word: 'waiting' },
+  running: { glyph: 'rs', tone: 'info', word: 'running' },
+  pass: { glyph: 'dot', tone: 'ok', word: 'passed' },
+  fail: { glyph: 'x', tone: 'bad', word: 'failed' },
+  warn: { glyph: 'dia', tone: 'warn', word: 'needs attention' },
+  skipped: { glyph: 'dash', tone: 'muted', word: 'skipped' },
+}
+
+/**
+ * The micro-spine: one glyph per served stage state, oldest first. `labels` are the served stage labels
+ * (taxonomy `stages`); the whole spine is one image named "<label> <state>, …".
+ */
+export function Spine({ states, labels }: { states: readonly StageState[]; labels: readonly string[] }) {
+  const views = states.map(s => STATE_VIEW[s] ?? STATE_VIEW.pending)
+  const name = views.map((v, i) => `${labels[i] ?? `Stage ${i + 1}`} ${v.word}`).join(', ')
+  return <span className="fc2-spine" role="img" aria-label={name}>
+    {views.map((v, i) => <span key={String(i)} className="fc2-spine-step" data-tone={v.tone} data-state={states[i]}>
+      <Glyph kind={v.glyph} />
+    </span>)}
+  </span>
+}
