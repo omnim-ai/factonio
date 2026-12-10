@@ -2,16 +2,18 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { navigatePage, readRoute } from '../../api/routes'
-import { useEffect, useRef, useState } from '../../api/runtime'
+import { useEffect, useQueryClient, useState } from '../../api/runtime'
 import { getRepos, hasCapability, taxonomyOnce, v2Key } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import { dayKeyOfMs, groupBy, plural, trailMs } from '../../pure/formatters'
 import type { LedgerItem, LedgerResponse, ReposResponse, StatusResponse, TaxonomyPhase, TaxonomyResponse } from '../../types/api.generated'
-import { draftKey, isDirty, newDraft } from './draft'
-import type { ComposerMode, Draft, PostAttempt } from './draft'
+import { newDraft } from './draft'
+import type { ComposerMode, Draft } from './draft'
 import { Composer } from './Composer'
+import { ledgerComposerFor } from './composerStore'
+import type { OpenComposer } from './composerStore'
 import { DEFAULT_PRESET, OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, sameFilters, trailQuery } from './filters'
 import type { LedgerFilters, LedgerPreset } from './filters'
 import { LedgerRow } from './LedgerRow'
@@ -155,56 +157,32 @@ function NoMatch({ filters, apply }: { filters: LedgerFilters; apply: (f: Ledger
   ]
 }
 
-interface ComposerState {
-  /** Bumped on every open: a late answer to an earlier composer's post never touches this one. */
-  readonly token: number
-  readonly mode: ComposerMode
-  readonly target: LedgerItem | null
-  readonly key: string
-  readonly base: Draft
-  readonly initial: Draft
-  readonly restored: boolean
-  readonly attempt: PostAttempt | null
-}
-
-/** The open composer, its kept drafts (in memory, per header / row and mode) and whether a post is in flight. */
-function useComposer(phases: readonly TaxonomyPhase[]) {
-  const [composer, setComposer] = useState<ComposerState | null>(null)
-  const [busy, setBusy] = useState(false)
-  const draftsRef = useRef(new Map<string, Draft>())
-  // Kept with its draft: a retry after "Close & keep the draft" reuses the key of an ambiguous post.
-  const attemptsRef = useRef(new Map<string, PostAttempt>())
-  const forget = (key: string) => { draftsRef.current.delete(key); attemptsRef.current.delete(key) }
-  const activeRef = useRef(0)
-  const open = (mode: ComposerMode, target: LedgerItem | null) => {
-    const key = draftKey(mode, target)
-    const base = newDraft(mode, target, phases)
-    const kept = draftsRef.current.get(key)
-    const restored = kept !== undefined && isDirty(kept, base)
-    activeRef.current += 1
-    setBusy(false)
-    setComposer({ token: activeRef.current, mode, target, key, base, initial: restored ? kept : base, restored, attempt: attemptsRef.current.get(key) ?? null })
-  }
-  const props = (c: ComposerState, flash: (id: string) => void) => {
-    const live = () => activeRef.current === c.token
-    const close = () => { activeRef.current += 1; setBusy(false); setComposer(null) }
+/** The open composer, its kept drafts and the in-flight lock: the plugin's store, so they outlive this tab panel. */
+function useComposer(ctx: PluginContext, phases: readonly TaxonomyPhase[]) {
+  const store = ledgerComposerFor(ctx)
+  const client = useQueryClient()
+  const [, setSeen] = useState(store.version)
+  useEffect(() => {
+    const sync = () => setSeen(store.version)
+    sync()
+    return store.subscribe(sync)
+  }, [store])
+  const open = (mode: ComposerMode, target: LedgerItem | null) => store.open(mode, target, newDraft(mode, target, phases))
+  const props = (c: OpenComposer, flash: (id: string) => void) => {
+    const base = newDraft(c.mode, c.target, phases)
     return {
-      onDraft: (d: Draft) => { if (live()) draftsRef.current.set(c.key, d) },
-      onAttempt: (a: PostAttempt) => { if (live()) attemptsRef.current.set(c.key, a) },
-      onBusy: (b: boolean) => { if (live()) setBusy(b) },
-      onClose: (keep: boolean) => {
-        if (!keep) forget(c.key)
-        if (live()) close()
-      },
-      onSaved: (item: LedgerItem) => {
-        forget(c.key)
-        if (!live()) return
-        close()
-        flash(item.id)
-      },
+      base,
+      initial: store.draft(c.key) ?? base,
+      restored: c.restored,
+      busy: store.pending,
+      error: store.error(c.key),
+      onPost: (body: Record<string, unknown>) => store.post(c.token, body, client),
+      onDraft: (d: Draft) => store.keep(c.token, d),
+      onClose: (keep: boolean) => store.close(c.token, keep),
+      onSaved: (item: LedgerItem) => flash(item.id),
     }
   }
-  return { composer, busy, open, props }
+  return { composer: store.current, busy: store.pending, open, props }
 }
 
 /** Row disclosure, jump-to-row and the flash of a newly recorded row. */
@@ -263,7 +241,7 @@ function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; sta
   const [filters, apply] = useLedgerFilters(openAuditTick)
   const { page, list } = useLedgerPages(ctx, trailQuery(filters))
   const meta = useLedgerMeta(ctx, status)
-  const c = useComposer(meta.phases)
+  const c = useComposer(ctx, meta.phases)
   const compose = canCompose ? c.open : null
   const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose, c.busy)
   const open = c.composer
@@ -271,8 +249,7 @@ function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; sta
     <LedgerHead key="h" compose={compose} busy={c.busy} />
     {open === null || compose === null
       ? null
-      : <Composer key={`c-${open.token}`} ctx={ctx} mode={open.mode} target={open.target} phases={meta.phases} scope={filters.workstream}
-          base={open.base} initial={open.initial} restored={open.restored} attempt={open.attempt} {...c.props(open, rows.setFlash)} />}
+      : <Composer key={`c-${open.token}`} mode={open.mode} target={open.target} phases={meta.phases} scope={filters.workstream} {...c.props(open, rows.setFlash)} />}
     <Filters key="f" filters={filters} repos={meta.repos} apply={apply} />
     <ScreenState key="l" query={page.query} paused={page.paused} isEmpty={(d: LedgerResponse) => d.items.length === 0} empty={<NoMatch filters={filters} apply={apply} />}>
       {(data: LedgerResponse) => (list === null ? null : <LedgerContent data={data} list={list} filters={filters} state={rows} />)}

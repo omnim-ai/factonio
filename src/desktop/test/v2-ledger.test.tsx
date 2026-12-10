@@ -79,6 +79,19 @@ function mountLedger(query = '', rest?: (path: string, opts?: PluginRestOptions)
   return { ...m, at: () => withLocation(hash, () => { m.render(); return m.render() }) }
 }
 
+/** The /factonio page on the Ledger tab; `select` clicks another page tab (unmounting the Ledger panel). */
+function mountTabs(rest: (path: string, opts?: PluginRestOptions) => unknown) {
+  const m = mountArea('page', { rest })
+  let tab = 'ledger'
+  const at = () => withLocation(`#/factonio?tab=${tab}`, () => { m.render(); return m.render() })
+  const select = (next: string) => {
+    click(get(at(), n => n.props['role'] === 'tab' && n.props['data-tab'] === next, `tab ${next}`))
+    tab = next
+    at()
+  }
+  return { m, at, select }
+}
+
 const trailQs = (): RecordedQuery[] => env.queries.filter(q => q.key[1] === 'v2' && q.key[2] === 'trail')
 const lastTrail = (): RecordedQuery => must(trailQs().at(-1), 'trail query')
 
@@ -451,7 +464,7 @@ describe('Ledger composer', () => {
     expect(m.posts()).toHaveLength(1)
   })
 
-  test('while a post is in flight the composer buttons are disabled; a late answer never closes or clobbers a newer composer', async () => {
+  test('while a post is in flight every composer button is disabled and no other composer opens until it lands', async () => {
     const gate = deferred<unknown>()
     v2Env()
     const m = mountLedger('', path => (path === '/v2/trail/decisions' ? gate.promise : {}))
@@ -465,17 +478,16 @@ describe('Ledger composer', () => {
     tree = m.at()
     expect([act(tree, 'note-new'), act(tree, 'override-new'), act(tree, 'note-row'), act(tree, 'override-row')].map(b => b.props['disabled'])).toEqual([true, true, true, true])
     click(act(tree, 'override-new'))
-    change(named(m.at(), 'why'), 'Second draft')
+    click(act(m.at(), 'cancel'))
     tree = m.at()
-    expect([act(tree, 'note-new').props['disabled'], act(tree, 'save').props['disabled']]).toEqual([false, false])
+    expect([get(tree, n => n.type === 'form').props['data-mode'], named(tree, 'why').props['value'], act(tree, 'note-new').props['disabled'], act(tree, 'save').props['disabled'], m.posts().length])
+      .toEqual(['note', 'First', true, true, 1])
     gate.resolve(saved('d_first'))
     await settle()
     tree = m.at()
-    expect([get(tree, n => n.type === 'form').props['data-mode'], named(tree, 'why').props['value'], row(tree, 'd_a').props['data-flash']]).toEqual(['override', 'Second draft', 'false'])
+    expect([find(tree, n => n.type === 'form'), act(tree, 'note-new').props['disabled'], row(tree, 'd_a').props['data-flash']]).toEqual([null, false, 'false'])
     expect(env.notifications).toEqual([{ kind: 'success', message: 'Note added' }])
-    click(act(tree, 'cancel'))
-    click(act(m.at(), 'modal-stash'))
-    click(act(m.at(), 'note-new'))
+    click(act(tree, 'note-new'))
     expect(named(m.at(), 'why').props['value']).toBe('')
   })
 
@@ -616,6 +628,71 @@ describe('Ledger composer', () => {
     gate.resolve(saved('d_ok'))
     await settle()
     expect(find(m.at(), n => n.type === 'form')).toBeNull()
+  })
+
+  test('a pending post survives Ledger -> Insights -> Ledger: still one POST, locked until it lands; success while away clears it', async () => {
+    const gate = deferred<unknown>()
+    v2Env()
+    const t = mountTabs(path => (path === '/v2/trail/decisions' ? gate.promise : {}))
+    click(act(t.at(), 'note-new'))
+    change(named(t.at(), 'why'), 'Owner note')
+    change(named(t.at(), 'phase'), 'build')
+    click(act(t.at(), 'save'))
+    await settle()
+    t.select('insights')
+    t.select('ledger')
+    const tree = t.at()
+    expect([act(tree, 'note-new'), act(tree, 'override-new'), act(tree, 'save'), act(tree, 'cancel')].map(b => b.props['disabled'])).toEqual([true, true, true, true])
+    expect(named(tree, 'why').props['value']).toBe('Owner note')
+    click(act(tree, 'note-new'))
+    click(act(t.at(), 'save'))
+    await settle()
+    expect(t.m.posts()).toHaveLength(1)
+    t.select('insights')
+    gate.resolve(saved('d_new'))
+    await settle()
+    expect([env.notifications, t.m.client.invalidated]).toEqual([[{ kind: 'success', message: 'Note added' }], ['factonio/v2']])
+    t.select('ledger')
+    expect([find(t.at(), n => n.type === 'form'), act(t.at(), 'note-new').props['disabled']]).toEqual([null, false])
+    click(act(t.at(), 'note-new'))
+    expect(named(t.at(), 'why').props['value']).toBe('')
+  })
+
+  test('a post failing while away keeps the draft, the error and its key: an unchanged retry reuses it, an edit rotates it', async () => {
+    const gate = deferred<unknown>()
+    let calls = 0
+    v2Env()
+    const t = mountTabs(path => {
+      if (path !== '/v2/trail/decisions') return {}
+      calls++
+      if (calls === 1) return gate.promise
+      throw new Error('network down')
+    })
+    click(act(t.at(), 'note-new'))
+    change(named(t.at(), 'why'), 'Owner note')
+    change(named(t.at(), 'phase'), 'build')
+    click(act(t.at(), 'save'))
+    await settle()
+    t.select('insights')
+    gate.reject(new Error('503: {"detail":{"code":"store_unavailable","message":"trail.db is unavailable: the decision was not recorded."}}'))
+    await settle()
+    t.select('ledger')
+    const tree = t.at()
+    expect([named(tree, 'why').props['value'], normText(get(get(tree, n => n.type === 'form'), byAttr('role', 'alert'))), act(tree, 'save').props['disabled']])
+      .toEqual(['Owner note', 'trail.db is unavailable: the decision was not recorded.', false])
+    click(act(tree, 'save'))
+    await settle()
+    change(named(t.at(), 'why'), 'Owner note, edited')
+    click(act(t.at(), 'save'))
+    await settle()
+    const keys = bodies(t.m).map(b => b['idempotency_key'])
+    expect([keys.length, keys[1] === keys[0], keys[2] === keys[0]]).toEqual([3, true, false])
+    click(act(t.at(), 'cancel'))
+    click(act(t.at(), 'modal-discard'))
+    t.select('insights')
+    t.select('ledger')
+    click(act(t.at(), 'note-new'))
+    expect([named(t.at(), 'why').props['value'], find(t.at(), byAttr('role', 'alert'))]).toEqual(['', null])
   })
 
   test('a 2xx answer without the recorded decision fails closed: the form stays open with a notice', async () => {

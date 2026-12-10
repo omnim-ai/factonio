@@ -5052,45 +5052,6 @@ function Target({ target }) {
     ]
   });
 }
-var NO_DECISION = "Factonio answered without the recorded decision; refresh the Ledger to check it.";
-function useDecisionPost(ctx, initial, onAttempt, onBusy) {
-  const client = useQueryClient();
-  const inflightRef = useRef(false);
-  const attemptRef = useRef(initial);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const post = async (body) => {
-    if (inflightRef.current)
-      return null;
-    inflightRef.current = true;
-    const sig = JSON.stringify(body);
-    const prev = attemptRef.current;
-    const key = prev?.sig === sig ? prev.key : newIdempotencyKey();
-    attemptRef.current = { sig, key };
-    onAttempt({ sig, key });
-    setBusy(true);
-    onBusy(true);
-    setError(null);
-    try {
-      const res = await postTrailDecision(ctx, { ...body, idempotency_key: key });
-      client.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
-        return;
-      });
-      if (typeof res?.decision?.id === "string")
-        return res.decision;
-      setError(NO_DECISION);
-      return null;
-    } catch (err) {
-      setError(parseV2Error(err).message);
-      return null;
-    } finally {
-      inflightRef.current = false;
-      setBusy(false);
-      onBusy(false);
-    }
-  };
-  return { post, busy, error };
-}
 var TITLES = { note: "Add note or correction", override: "Issue override" };
 var SUBS = {
   note: "A note never changes a decision. To change a gate outcome, use Issue override instead.",
@@ -5208,19 +5169,18 @@ function GuardBar({ setGuard, onClose }) {
     ]
   });
 }
-function Composer({ ctx, mode, target, phases, scope, base, initial, restored, attempt, onAttempt, onDraft, onBusy, onClose, onSaved }) {
+function Composer({ mode, target, phases, scope, base, initial, restored, busy, error, onPost, onDraft, onClose, onSaved }) {
   const [draft, setDraft] = useState(initial);
   const [shown, setShown] = useState({});
   const [guard, setGuard] = useState(false);
-  const send = useDecisionPost(ctx, attempt, onAttempt, onBusy);
-  const locked = send.busy;
+  const locked = busy;
   const set = (patch) => setDraft((d) => {
     const next = { ...d, ...patch };
     onDraft(next);
     return next;
   });
   const requestClose = () => {
-    if (send.busy)
+    if (busy)
       return;
     if (isDirty(draft, base))
       setGuard(true);
@@ -5233,7 +5193,7 @@ function Composer({ ctx, mode, target, phases, scope, base, initial, restored, a
     setShown(errors);
     if (Object.keys(errors).length > 0)
       return;
-    const saved = await send.post(decisionBody(draft, target, scope));
+    const saved = await onPost(decisionBody(draft, target, scope));
     if (saved === null)
       return;
     host.notify({ kind: "success", message: SAVED[draft.kind] ?? "Decision recorded" });
@@ -5316,10 +5276,10 @@ function Composer({ ctx, mode, target, phases, scope, base, initial, restored, a
         disabled: locked,
         onChange: (evidence) => set({ evidence })
       }, "ev"),
-      send.error === null ? null : /* @__PURE__ */ jsx20("p", {
+      error === null ? null : /* @__PURE__ */ jsx20("p", {
         className: "fc2-err",
         role: "alert",
-        children: send.error
+        children: error
       }, "err"),
       guard ? /* @__PURE__ */ jsx20(GuardBar, {
         setGuard,
@@ -5331,8 +5291,8 @@ function Composer({ ctx, mode, target, phases, scope, base, initial, restored, a
             type: "submit",
             className: "fc2-btn fc2-btn--pri",
             "data-action": "save",
-            disabled: send.busy,
-            "aria-busy": send.busy ? "true" : "false",
+            disabled: busy,
+            "aria-busy": busy ? "true" : "false",
             onClick: (e) => {
               submit(e);
             },
@@ -5342,7 +5302,7 @@ function Composer({ ctx, mode, target, phases, scope, base, initial, restored, a
             type: "button",
             className: "fc2-btn",
             "data-action": "cancel",
-            disabled: send.busy,
+            disabled: busy,
             onClick: requestClose,
             children: "Cancel"
           }, "no")
@@ -5350,6 +5310,117 @@ function Composer({ ctx, mode, target, phases, scope, base, initial, restored, a
       }, "row")
     ]
   });
+}
+
+// src/desktop/views/ledger/composerStore.ts
+var NO_DECISION = "Factonio answered without the recorded decision; refresh the Ledger to check it.";
+
+class LedgerComposerStore {
+  ctx;
+  listeners = new Set;
+  drafts = new Map;
+  attempts = new Map;
+  errors = new Map;
+  tokens = 0;
+  version = 0;
+  pending = false;
+  current = null;
+  constructor(ctx) {
+    this.ctx = ctx;
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  emit() {
+    this.version += 1;
+    for (const listener of [...this.listeners])
+      listener();
+  }
+  forget(key) {
+    this.drafts.delete(key);
+    this.attempts.delete(key);
+    this.errors.delete(key);
+  }
+  live(token) {
+    return this.current?.token === token ? this.current : null;
+  }
+  draft(key) {
+    return this.drafts.get(key);
+  }
+  error(key) {
+    return this.errors.get(key) ?? null;
+  }
+  open(mode, target, base) {
+    if (this.pending)
+      return;
+    const key = draftKey(mode, target);
+    const kept = this.drafts.get(key);
+    const restored = kept !== undefined && isDirty(kept, base);
+    if (!restored)
+      this.drafts.delete(key);
+    this.errors.delete(key);
+    this.tokens += 1;
+    this.current = { token: this.tokens, mode, target, key, restored };
+    this.emit();
+  }
+  keep(token, draft) {
+    const c = this.live(token);
+    if (c !== null)
+      this.drafts.set(c.key, draft);
+  }
+  close(token, keep) {
+    const c = this.live(token);
+    if (c === null || this.pending)
+      return;
+    if (!keep)
+      this.forget(c.key);
+    this.current = null;
+    this.emit();
+  }
+  async post(token, body, client) {
+    const c = this.live(token);
+    if (c === null || this.pending)
+      return null;
+    this.pending = true;
+    const sig = JSON.stringify(body);
+    const prev = this.attempts.get(c.key);
+    const key = prev?.sig === sig ? prev.key : newIdempotencyKey();
+    this.attempts.set(c.key, { sig, key });
+    this.errors.delete(c.key);
+    this.emit();
+    try {
+      const res = await postTrailDecision(this.ctx, { ...body, idempotency_key: key });
+      client.invalidateQueries({ queryKey: V2_KEY }).catch(() => {
+        return;
+      });
+      if (typeof res?.decision?.id !== "string") {
+        this.errors.set(c.key, NO_DECISION);
+        return null;
+      }
+      this.forget(c.key);
+      if (this.current === c)
+        this.current = null;
+      return res.decision;
+    } catch (err) {
+      this.errors.set(c.key, parseV2Error(err).message);
+      return null;
+    } finally {
+      this.pending = false;
+      this.emit();
+    }
+  }
+}
+var stores = new WeakMap;
+function ledgerComposerFor(ctx) {
+  let store = stores.get(ctx);
+  if (store === undefined) {
+    store = new LedgerComposerStore(ctx);
+    stores.set(ctx, store);
+  }
+  return store;
 }
 
 // src/desktop/views/ledger/filters.ts
@@ -5932,61 +6003,31 @@ function NoMatch({ filters, apply }) {
     }, "b")
   ];
 }
-function useComposer(phases) {
-  const [composer, setComposer] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const draftsRef = useRef(new Map);
-  const attemptsRef = useRef(new Map);
-  const forget = (key) => {
-    draftsRef.current.delete(key);
-    attemptsRef.current.delete(key);
-  };
-  const activeRef = useRef(0);
-  const open = (mode, target) => {
-    const key = draftKey(mode, target);
-    const base = newDraft(mode, target, phases);
-    const kept = draftsRef.current.get(key);
-    const restored = kept !== undefined && isDirty(kept, base);
-    activeRef.current += 1;
-    setBusy(false);
-    setComposer({ token: activeRef.current, mode, target, key, base, initial: restored ? kept : base, restored, attempt: attemptsRef.current.get(key) ?? null });
-  };
+function useComposer(ctx, phases) {
+  const store = ledgerComposerFor(ctx);
+  const client = useQueryClient();
+  const [, setSeen] = useState(store.version);
+  useEffect(() => {
+    const sync = () => setSeen(store.version);
+    sync();
+    return store.subscribe(sync);
+  }, [store]);
+  const open = (mode, target) => store.open(mode, target, newDraft(mode, target, phases));
   const props = (c, flash) => {
-    const live = () => activeRef.current === c.token;
-    const close = () => {
-      activeRef.current += 1;
-      setBusy(false);
-      setComposer(null);
-    };
+    const base = newDraft(c.mode, c.target, phases);
     return {
-      onDraft: (d) => {
-        if (live())
-          draftsRef.current.set(c.key, d);
-      },
-      onAttempt: (a) => {
-        if (live())
-          attemptsRef.current.set(c.key, a);
-      },
-      onBusy: (b) => {
-        if (live())
-          setBusy(b);
-      },
-      onClose: (keep) => {
-        if (!keep)
-          forget(c.key);
-        if (live())
-          close();
-      },
-      onSaved: (item) => {
-        forget(c.key);
-        if (!live())
-          return;
-        close();
-        flash(item.id);
-      }
+      base,
+      initial: store.draft(c.key) ?? base,
+      restored: c.restored,
+      busy: store.pending,
+      error: store.error(c.key),
+      onPost: (body) => store.post(c.token, body, client),
+      onDraft: (d) => store.keep(c.token, d),
+      onClose: (keep) => store.close(c.token, keep),
+      onSaved: (item) => flash(item.id)
     };
   };
-  return { composer, busy, open, props };
+  return { composer: store.current, busy: store.pending, open, props };
 }
 function useRowState(rows, taxonomy, compose, busy) {
   const [open, setOpen] = useState(new Set);
@@ -6065,7 +6106,7 @@ function LedgerSurface({ ctx, status, openAuditTick }) {
   const [filters, apply] = useLedgerFilters(openAuditTick);
   const { page, list } = useLedgerPages(ctx, trailQuery(filters));
   const meta = useLedgerMeta(ctx, status);
-  const c = useComposer(meta.phases);
+  const c = useComposer(ctx, meta.phases);
   const compose = canCompose ? c.open : null;
   const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose, c.busy);
   const open = c.composer;
@@ -6077,15 +6118,10 @@ function LedgerSurface({ ctx, status, openAuditTick }) {
         busy: c.busy
       }, "h"),
       open === null || compose === null ? null : /* @__PURE__ */ jsx22(Composer, {
-        ctx,
         mode: open.mode,
         target: open.target,
         phases: meta.phases,
         scope: filters.workstream,
-        base: open.base,
-        initial: open.initial,
-        restored: open.restored,
-        attempt: open.attempt,
         ...c.props(open, rows.setFlash)
       }, `c-${open.token}`),
       /* @__PURE__ */ jsx22(Filters, {

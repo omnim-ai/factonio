@@ -1,15 +1,11 @@
-import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode } from 'react'
-import { newIdempotencyKey } from '../../api/actions'
-import { host, useQueryClient, useRef, useState } from '../../api/runtime'
-import { V2_KEY, parseV2Error, postTrailDecision } from '../../api/v2'
+import { host, useState } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
-import type { LedgerItem, TaxonomyPhase, TrailDecisionResponseV2 } from '../../types/api.generated'
+import type { LedgerItem, TaxonomyPhase } from '../../types/api.generated'
 import { WHY_MAX, decisionBody, draftErrors, isDirty, overrideCodes } from './draft'
-import type { ComposerMode, Draft, DraftErrors, EvidenceRow, PostAttempt } from './draft'
+import type { ComposerMode, Draft, DraftErrors, EvidenceRow } from './draft'
 
 export interface ComposerProps {
-  readonly ctx: PluginContext
   readonly mode: ComposerMode
   /** The row it was opened from (a correction supersedes it; an override names its code), or null. */
   readonly target: LedgerItem | null
@@ -21,12 +17,14 @@ export interface ComposerProps {
   /** The draft to start from: a kept one, or `base`. */
   readonly initial: Draft
   readonly restored: boolean
-  /** The kept draft's last post attempt, so a retry after reopening reuses its key. */
-  readonly attempt: PostAttempt | null
-  onAttempt(attempt: PostAttempt): void
+  /** A post is in flight (this composer's, possibly sent before the Ledger tab was left). */
+  readonly busy: boolean
+  /** The last post's error message. */
+  readonly error: string | null
+  /** Post the body once (single-flight, idempotent); the recorded decision, or null. */
+  onPost(body: Record<string, unknown>): Promise<LedgerItem | null>
   /** Every edit, so the Ledger can keep the draft when this composer closes. */
   onDraft(draft: Draft): void
-  onBusy(busy: boolean): void
   /** Close; `keep` false drops the kept draft. */
   onClose(keep: boolean): void
   onSaved(item: LedgerItem): void
@@ -92,44 +90,6 @@ function Target({ target }: { target: LedgerItem | null }) {
   </div>
 }
 
-const NO_DECISION = 'Factonio answered without the recorded decision; refresh the Ledger to check it.'
-
-/** The idempotent single-flight post: one key per unchanged body (a retry), rotated on any edit. */
-function useDecisionPost(ctx: PluginContext, initial: PostAttempt | null, onAttempt: (a: PostAttempt) => void, onBusy: (busy: boolean) => void) {
-  const client = useQueryClient()
-  const inflightRef = useRef(false)
-  const attemptRef = useRef<PostAttempt | null>(initial)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const post = async (body: Record<string, unknown>): Promise<LedgerItem | null> => {
-    if (inflightRef.current) return null
-    inflightRef.current = true
-    const sig = JSON.stringify(body)
-    const prev = attemptRef.current
-    const key = prev?.sig === sig ? prev.key : newIdempotencyKey()
-    attemptRef.current = { sig, key }
-    onAttempt({ sig, key })
-    setBusy(true)
-    onBusy(true)
-    setError(null)
-    try {
-      const res: Partial<TrailDecisionResponseV2> | null = await postTrailDecision(ctx, { ...body, idempotency_key: key })
-      client.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
-      if (typeof res?.decision?.id === 'string') return res.decision
-      setError(NO_DECISION)
-      return null
-    } catch (err) {
-      setError(parseV2Error(err).message)
-      return null
-    } finally {
-      inflightRef.current = false
-      setBusy(false)
-      onBusy(false)
-    }
-  }
-  return { post, busy, error }
-}
-
 const TITLES: Readonly<Record<ComposerMode, string>> = { note: 'Add note or correction', override: 'Issue override' }
 const SUBS: Readonly<Record<ComposerMode, string>> = {
   note: 'A note never changes a decision. To change a gate outcome, use Issue override instead.',
@@ -179,13 +139,12 @@ function GuardBar({ setGuard, onClose }: { setGuard: (open: boolean) => void; on
 }
 
 /** "Add note or correction" / "Issue override…": an inline form posting `POST /v2/trail/decisions`. */
-export function Composer({ ctx, mode, target, phases, scope, base, initial, restored, attempt, onAttempt, onDraft, onBusy, onClose, onSaved }: ComposerProps) {
+export function Composer({ mode, target, phases, scope, base, initial, restored, busy, error, onPost, onDraft, onClose, onSaved }: ComposerProps) {
   const [draft, setDraft] = useState<Draft>(initial)
   const [shown, setShown] = useState<DraftErrors>({})
   const [guard, setGuard] = useState(false)
-  const send = useDecisionPost(ctx, attempt, onAttempt, onBusy)
   // Edits made while a post is in flight would be lost when it succeeds and clears the draft.
-  const locked = send.busy
+  const locked = busy
   // Keeping the draft is idempotent, so a replayed updater is harmless.
   const set = (patch: Partial<Draft>) => setDraft(d => {
     const next = { ...d, ...patch }
@@ -193,7 +152,7 @@ export function Composer({ ctx, mode, target, phases, scope, base, initial, rest
     return next
   })
   const requestClose = () => {
-    if (send.busy) return
+    if (busy) return
     if (isDirty(draft, base)) setGuard(true)
     else onClose(false)
   }
@@ -202,7 +161,7 @@ export function Composer({ ctx, mode, target, phases, scope, base, initial, rest
     const errors = draftErrors(draft, phases)
     setShown(errors)
     if (Object.keys(errors).length > 0) return
-    const saved = await send.post(decisionBody(draft, target, scope))
+    const saved = await onPost(decisionBody(draft, target, scope))
     if (saved === null) return
     host.notify({ kind: 'success', message: SAVED[draft.kind] ?? 'Decision recorded' })
     onSaved(saved)
@@ -224,12 +183,12 @@ export function Composer({ ctx, mode, target, phases, scope, base, initial, rest
     <PhaseSelect key="phase" draft={draft} phases={phases} error={shown.phase} disabled={locked} set={set} />
     <OverrideFields key="ov" draft={draft} target={target} errors={shown} disabled={locked} set={set} />
     <EvidenceRows key="ev" rows={draft.evidence} error={shown.evidence} required={draft.kind === 'override'} disabled={locked} onChange={evidence => set({ evidence })} />
-    {send.error === null ? null : <p key="err" className="fc2-err" role="alert">{send.error}</p>}
+    {error === null ? null : <p key="err" className="fc2-err" role="alert">{error}</p>}
     {guard
       ? <GuardBar key="guard" setGuard={setGuard} onClose={onClose} />
       : <div key="row" className="fc2-act-row">
-          <button key="ok" type="submit" className="fc2-btn fc2-btn--pri" data-action="save" disabled={send.busy} aria-busy={send.busy ? 'true' : 'false'} onClick={(e: FormEvent) => { void submit(e) }}>{submitLabel(draft)}</button>
-          <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={send.busy} onClick={requestClose}>{'Cancel'}</button>
+          <button key="ok" type="submit" className="fc2-btn fc2-btn--pri" data-action="save" disabled={busy} aria-busy={busy ? 'true' : 'false'} onClick={(e: FormEvent) => { void submit(e) }}>{submitLabel(draft)}</button>
+          <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={busy} onClick={requestClose}>{'Cancel'}</button>
         </div>}
   </form>
 }
