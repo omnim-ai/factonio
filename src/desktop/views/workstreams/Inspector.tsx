@@ -177,7 +177,7 @@ function Header({ ctx, detail, unit }: { ctx: PluginContext; detail: WorkstreamD
       {unit === null ? null : <ChangeLink key="c" ctx={ctx} unit={unit} />}
       <span key="r" className="fc2-help">{detail.repo ?? 'No repository'}</span>
       {unit === null ? <AuditLink key="a" count={detail.audit_count} workstream={detail.workstream} /> : null}
-      {unit === null ? <WorkstreamMenu key="menu" ctx={ctx} ws={detail} inWorkstreams /> : null}
+      {unit === null ? <WorkstreamMenu key={`menu:${detail.workstream}`} ctx={ctx} ws={detail} inWorkstreams /> : null}
     </div>
   </header>
 }
@@ -235,7 +235,7 @@ function InspectorBody({ ctx, ws, route, go }: { ctx: PluginContext; ws: string;
   useEffect(() => { refreshWorkstream(ctx, statusData, ws) }, [ctx, statusData, ws])
   if (query.data === undefined && query.isError && parseV2Error(query.error).status === 404) return <NotHere title="That workstream is not here" go={go} />
   return <ScreenState query={query} paused={paused}>
-    {detail => <InspectorContent key={route.unit ?? ''} ctx={ctx} detail={detail} route={route} go={go} />}
+    {detail => <InspectorContent key={`${detail.workstream}\u0000${route.unit ?? ''}`} ctx={ctx} detail={detail} route={route} go={go} />}
   </ScreenState>
 }
 

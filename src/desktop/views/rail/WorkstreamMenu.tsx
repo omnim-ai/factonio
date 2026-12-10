@@ -15,7 +15,7 @@ export type WorkstreamRef = Pick<WorkstreamSummaryV2 | WorkstreamDetailResponse,
 export const noUnitsCopy = (framing: FramingV2): string =>
   framing.design === 'awaiting' ? 'Units appear when the design is approved.' : 'No delivery units yet.'
 
-type Menu = 'closed' | 'open' | 'confirm'
+type MenuState = 'closed' | 'open' | 'confirm'
 
 const MENU_ICON = <svg className="fc2-g" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx={3} cy={8} r={1.4} /><circle cx={8} cy={8} r={1.4} /><circle cx={13} cy={8} r={1.4} /></svg>
 
@@ -60,9 +60,14 @@ function ArchiveConfirm({ archive, ws, onDone }: { archive: Archive; ws: Workstr
   </div>
 }
 
-/** Per-workstream overflow menu: Open in Workstreams (unless `inWorkstreams`: already there), Archive (inline confirmation). */
-export function WorkstreamMenu({ ctx, ws, inWorkstreams = false }: { ctx: PluginContext; ws: WorkstreamRef; inWorkstreams?: boolean }) {
-  const [menu, setMenu] = useState<Menu>('closed')
+type MenuProps = { ctx: PluginContext; ws: WorkstreamRef; inWorkstreams?: boolean }
+
+/** Per-workstream overflow menu: Open in Workstreams (unless `inWorkstreams`: already there), Archive (inline confirmation).
+ * Keyed by workstream so an open confirmation or error never survives a switch to another workstream. */
+export const WorkstreamMenu = (p: MenuProps) => <Menu key={p.ws.workstream} {...p} />
+
+function Menu({ ctx, ws, inWorkstreams = false }: MenuProps) {
+  const [menu, setMenu] = useState<MenuState>('closed')
   const archive = useArchive(ctx, ws.workstream)
   const button = useRef<HTMLButtonElement | null>(null)
   const close = () => {
@@ -92,8 +97,12 @@ export function WorkstreamMenu({ ctx, ws, inWorkstreams = false }: { ctx: Plugin
   </div>
 }
 
-/** A quiet "Archive workstream…" (expanded Inbox items) opening the same inline confirmation as the menu. */
-export function ArchiveWorkstream({ ctx, ws }: { ctx: PluginContext; ws: WorkstreamRef }) {
+type ArchiveProps = { ctx: PluginContext; ws: WorkstreamRef }
+
+/** A quiet "Archive workstream…" (expanded Inbox items) opening the same inline confirmation as the menu, keyed by workstream. */
+export const ArchiveWorkstream = (p: ArchiveProps) => <ArchiveLink key={p.ws.workstream} {...p} />
+
+function ArchiveLink({ ctx, ws }: ArchiveProps) {
   const [confirming, setConfirming] = useState(false)
   const archive = useArchive(ctx, ws.workstream)
   if (confirming) return <ArchiveConfirm archive={archive} ws={ws} onDone={() => setConfirming(false)} />

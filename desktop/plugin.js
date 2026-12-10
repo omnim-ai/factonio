@@ -2754,7 +2754,10 @@ function ArchiveConfirm({ archive, ws, onDone }) {
     ]
   });
 }
-function WorkstreamMenu({ ctx, ws, inWorkstreams = false }) {
+var WorkstreamMenu = (p) => /* @__PURE__ */ jsx15(Menu, {
+  ...p
+}, p.ws.workstream);
+function Menu({ ctx, ws, inWorkstreams = false }) {
   const [menu, setMenu] = useState("closed");
   const archive = useArchive(ctx, ws.workstream);
   const button = useRef(null);
@@ -2826,7 +2829,10 @@ function WorkstreamMenu({ ctx, ws, inWorkstreams = false }) {
     ]
   });
 }
-function ArchiveWorkstream({ ctx, ws }) {
+var ArchiveWorkstream = (p) => /* @__PURE__ */ jsx15(ArchiveLink, {
+  ...p
+}, p.ws.workstream);
+function ArchiveLink({ ctx, ws }) {
   const [confirming, setConfirming] = useState(false);
   const archive = useArchive(ctx, ws.workstream);
   if (confirming)
@@ -7019,7 +7025,7 @@ function Header({ ctx, detail, unit }) {
             ctx,
             ws: detail,
             inWorkstreams: true
-          }, "menu") : null
+          }, `menu:${detail.workstream}`) : null
         ]
       }, "m")
     ]
@@ -7157,7 +7163,7 @@ function InspectorBody({ ctx, ws, route, go }) {
       detail,
       route,
       go
-    }, route.unit ?? "")
+    }, `${detail.workstream}\x00${route.unit ?? ""}`)
   });
 }
 function Inspector({ ctx, ws, route, go }) {

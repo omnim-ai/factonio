@@ -447,6 +447,25 @@ describe('Unit Inspector', () => {
     expect([framing.includes('No delivery units yet.'), framing.includes('Units appear when the design is approved.')]).toEqual([true, false])
   })
 
+  test('an Archive confirmation opened for one workstream never carries over to the next cached Inspector', async () => {
+    v2Env({ workstream: o => ok(detailOf({ ...summary(String(o.queryKey[3])), units: [] })), trail: ok(TRAIL), inbox: ok(INBOX) })
+    const m = mountArea('page', { rest: () => ({ ok: true }) })
+    const head = (ws: string) => get(at(m, `#/factonio?tab=workstreams&ws=${ws}`), hasCls('fc2-insp-head'))
+    head('ws-b')
+    fire(find(head('ws-a'), byAttr('data-action', 'ws-menu')))
+    fire(find(head('ws-a'), byAttr('data-action', 'ws-archive')))
+    expect(find(head('ws-a'), byAttr('data-action', 'confirm-archive'))).not.toBeNull()
+    const b = head('ws-b')
+    expect([normText(get(b, hasCls('fc2-view-title'))), find(b, byAttr('data-action', 'confirm-archive')), find(b, byAttr('role', 'menu'))]).toEqual(['Title of ws-b', null, null])
+    await tick()
+    expect(m.posts().filter(r => r.path.endsWith('/archive'))).toEqual([])
+    fire(find(head('ws-b'), byAttr('data-action', 'ws-menu')))
+    fire(find(head('ws-b'), byAttr('data-action', 'ws-archive')))
+    fire(find(head('ws-b'), byAttr('data-action', 'confirm-archive')))
+    await tick()
+    expect(m.posts().filter(r => r.path.endsWith('/archive')).map(r => r.path)).toEqual(['/workstreams/ws-b/archive'])
+  })
+
   test('unknown workstream (404) and unknown unit; loading and unsupported', () => {
     const notFound = { data: undefined, isLoading: false, isError: true, error: new Error('404: {"detail":{"code":"not_found","message":"No such workstream."}}') } as QueryResult
     env3(notFound)
