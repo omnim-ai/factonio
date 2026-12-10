@@ -835,6 +835,12 @@ export const V2_POLICY = {
   },
   verify_panel: { source: 'global', valid: true, warning: null, advisories: [], members: [{ label: 'openai/gpt-6.1', vendor: 'openai', model_short: 'gpt-6.1' }, { label: 'google/gemini-4-pro', vendor: 'google', model_short: 'gemini-4-pro' }] },
   watchdog: { interval_minutes: 5, stale_heartbeat_minutes: 30, initial_progress_minutes: 15 },
+  telemetry: {
+    otlp_export: { value: 'both', inherited: 'off', effective: 'both', source: 'global' },
+    otlp_endpoint: { value: 'http://localhost:4318', effective: 'http://localhost:4318/v1/traces', source: 'global' },
+    file_sink: 'default', sinks: ['file', 'http'], auth_header_env: ['OTEL_EXPORTER_OTLP_TRACES_HEADERS', 'OTEL_EXPORTER_OTLP_HEADERS'],
+    auth_headers_configured: 1, warnings: [],
+  },
   doctor: {
     ok: false, failing: ['GitLab CLI signed in'], warnings_count: 1,
     checks: [{ name: 'Kanban database', ok: true }, { name: 'GitHub CLI signed in', ok: true }, { name: 'GitLab CLI signed in', ok: false }, { name: 'Decision trail', ok: true }, { name: 'Worker profile', ok: true }],
