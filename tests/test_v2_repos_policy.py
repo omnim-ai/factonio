@@ -254,7 +254,8 @@ class TestPureViews(unittest.TestCase):
         field = proj.model_field(repo, "anthropic/claude-opus", "repo")
         self.assertEqual(field, {"value": "openai/gpt-5", "inherited": "anthropic/claude-opus",
                                  "effective": "openai/gpt-5", "source": "repo", "vendor": "openai",
-                                 "model_short": "gpt-5"})
+                                 "model_short": "gpt-5", "reasoning_effort": None,
+                                 "reasoning_effort_source": "default"})
         aux_info = {"source": "auxiliary.factonio_verify", "provider": "google", "model": "gemini-2.5"}
         aux = proj.model_field(aux_info, "", "global")
         self.assertEqual((aux["source"], aux["value"], aux["inherited"], aux["vendor"]),
@@ -264,10 +265,42 @@ class TestPureViews(unittest.TestCase):
                          (None, "gemini-2.5", "gemini-2.5", "global"))
         off = proj.model_field({"source": "off", "provider": None, "model": None}, None, "repo")
         self.assertEqual(off, {"value": None, "inherited": None, "effective": None, "source": "default",
-                               "vendor": None, "model_short": None})
+                               "vendor": None, "model_short": None, "reasoning_effort": None,
+                               "reasoning_effort_source": "default"})
         models = proj.phase_models({"summary": {"source": "off"}, "build": {"source": "profile:factonio",
                                                                            "model": "m"}}, "m")
         self.assertEqual((models["summary"]["inherited"], models["build"]["inherited"]), (None, "m"))
+
+    def test_model_field_effort_maps_the_resolver_source_and_never_serves_the_warning(self):
+        cases = (
+            ("xhigh", "repo:acme.models.design", ("xhigh", "repo")),
+            ("none", "auxiliary.factonio_build", ("none", "global")),
+            (None, "unset", (None, "default")),
+            (None, "invalid", (None, "invalid")),
+            ("high", "invalid", (None, "invalid")),
+            ("hgih", "auxiliary.factonio_verify", (None, "global")),
+            (True, "repo:acme.models.verify", (None, "repo")),
+            ("HIGH", None, (None, "default")),
+        )
+        for effort, source, expected in cases:
+            with self.subTest(effort=effort, source=source):
+                info = {"source": "profile:factonio", "model": "m", "reasoning_effort": effort,
+                        "reasoning_effort_source": source, "reasoning_effort_warning": "hgih at /home/u/x"}
+                field = proj.model_field(info, None, "global")
+                self.assertEqual((field["reasoning_effort"], field["reasoning_effort_source"]), expected)
+                self.assertNotIn("reasoning_effort_warning", field)
+        legacy = proj.model_field({"source": "profile:factonio", "model": "m"}, None, "global")
+        self.assertEqual((legacy["reasoning_effort"], legacy["reasoning_effort_source"]), (None, "default"))
+
+    def test_verify_panel_members_carry_only_a_known_effort(self):
+        entries = [{"label": "a", "model": "openai/gpt-5", "vendor": "openai", "reasoning_effort": "high"},
+                   {"label": "b", "model": "google/g", "vendor": "google", "reasoning_effort": "hgih"},
+                   {"label": "c", "model": "x/y", "vendor": "x", "reasoning_effort": 1},
+                   {"label": "d", "model": "z"}]
+        members = proj.verify_panel_view({"source": "settings", "valid": True, "entries": entries})["members"]
+        self.assertEqual(members[0], {"label": "a", "vendor": "openai", "model_short": "gpt-5",
+                                      "reasoning_effort": "high"})
+        self.assertEqual([m["reasoning_effort"] for m in members], ["high", None, None, None])
 
     def test_watchdog_minutes_are_integers_with_documented_defaults(self):
         self.assertEqual(proj.watchdog_view({}), {"interval_minutes": 5, "stale_heartbeat_minutes": 20,
@@ -495,6 +528,36 @@ class TestPolicyRoute(unittest.TestCase):
             self.assertEqual(doctor["failing"], [c["name"] for c in doctor["checks"] if not c["ok"]])
             self.assertNotIn(str(home), res.text)
             self.assertNotIn(str(PLUGIN_ROOT), res.text)
+
+    def test_reasoning_effort_is_served_read_only_on_policy_and_repo_models(self):
+        with _home() as (home, client, _):
+            _patch_entry(models={"design": {"reasoning_effort": "low"}, "build": "openai/gpt-5"})
+            doc = {"auxiliary": {"factonio_design": {"provider": "auto", "model": "", "reasoning_effort": "XHigh"},
+                                 "factonio_build": {"reasoning_effort": "high"},
+                                 "factonio_verify": {"reasoning_effort": "hgih"}},
+                   "plugins": {"entries": {"factonio": {"settings": {"verify_panel": [
+                       {"provider": "anthropic", "model": "claude-opus", "reasoning_effort": "max"},
+                       "openai/gpt-5"]}}}}}
+            (home / "config.yaml").write_text(json.dumps(doc), encoding="utf-8")
+            res = client.get(f"{API}/v2/policy")
+            self.assertEqual(res.status_code, 200, res.text)
+            policy = res.json()
+            effort = {p: (m["reasoning_effort"], m["reasoning_effort_source"])
+                      for p, m in policy["phase_models"].items()}
+            self.assertEqual((effort["design"], effort["build"], effort["verify"], effort["define"]),
+                             (("xhigh", "global"), ("high", "global"), (None, "invalid"), (None, "default")))
+            self.assertEqual([m["reasoning_effort"] for m in policy["verify_panel"]["members"]], ["max", None])
+            repos = client.get(f"{API}/v2/repos")
+            self.assertEqual(repos.status_code, 200, repos.text)
+            models = repos.json()["repos"][0]["models"]
+            self.assertEqual((models["design"]["reasoning_effort"], models["design"]["reasoning_effort_source"],
+                              models["design"]["source"]), ("low", "repo", "default"))
+            self.assertEqual((models["build"]["reasoning_effort"], models["build"]["reasoning_effort_source"],
+                              models["build"]["source"]), ("high", "global", "repo"))
+            self.assertEqual(client.get(f"{API}/v2/repos/{SLUG}").json()["models"], models)
+            for text in (res.text, repos.text):
+                self.assertNotIn("hgih", text)
+                self.assertNotIn("reasoning_effort_warning", text)
 
     def test_doctor_summary_is_memoized_for_60_seconds(self):
         report = {"ok": True, "checks": [{"name": "git", "ok": True, "detail": "/usr/bin/git"}], "warnings": []}

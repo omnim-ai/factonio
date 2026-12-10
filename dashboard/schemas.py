@@ -310,7 +310,8 @@ class PolicyFieldV2(BaseModel):
 
 
 class ModelFieldV2(BaseModel):
-    """One phase model: ``{value, inherited, effective, source}`` plus its vendor family and short model id."""
+    """One phase model: ``{value, inherited, effective, source}`` plus its vendor family, short model id and read-only
+    reasoning effort (a level or ``None``; ``reasoning_effort_source`` ``invalid`` when the stored value is rejected)."""
 
     model_config = _WIRE
 
@@ -320,6 +321,8 @@ class ModelFieldV2(BaseModel):
     source: PolicySource
     vendor: Optional[str]
     model_short: Optional[str]
+    reasoning_effort: Optional[str]
+    reasoning_effort_source: PolicySource
 
 
 class PolicyDefaultsV2(BaseModel):
@@ -426,6 +429,7 @@ class VerifyPanelMemberV2(BaseModel):
     label: str
     vendor: Optional[str]
     model_short: Optional[str]
+    reasoning_effort: Optional[str]
 
 
 class VerifyPanelV2(BaseModel):

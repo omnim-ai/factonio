@@ -4955,6 +4955,10 @@ function PhaseModels({ models }) {
             }, "m"),
             /* @__PURE__ */ jsx25("th", {
               scope: "col",
+              children: "Effort"
+            }, "e"),
+            /* @__PURE__ */ jsx25("th", {
+              scope: "col",
               children: "Vendor"
             }, "v"),
             /* @__PURE__ */ jsx25("th", {
@@ -4978,6 +4982,9 @@ function PhaseModels({ models }) {
                 children: m.effective ?? "Not configured"
               })
             }, "m"),
+            /* @__PURE__ */ jsx25("td", {
+              children: m.reasoning_effort_source === "invalid" ? "Invalid" : m.reasoning_effort ?? "—"
+            }, "e"),
             /* @__PURE__ */ jsx25("td", {
               children: m.vendor ?? "—"
             }, "v"),
@@ -5025,7 +5032,7 @@ function VerifyPanel({ panel }) {
             }, "l"),
             /* @__PURE__ */ jsx25("span", {
               className: "fc2-help",
-              children: [m.vendor ?? "unknown vendor", m.model_short].filter(Boolean).join(" · ")
+              children: [m.vendor ?? "unknown vendor", m.model_short, m.reasoning_effort ? `effort ${m.reasoning_effort}` : null].filter(Boolean).join(" · ")
             }, "v")
           ]
         }, `${i}:${m.label}`))

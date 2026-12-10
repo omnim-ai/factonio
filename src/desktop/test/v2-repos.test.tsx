@@ -51,8 +51,12 @@ const TELEMETRY_OFF: TelemetryPolicyV2 = {
 }
 const POLICY: PolicyResponse = {
   defaults: { ...DEFAULTS, merge_method: pf(null, 'invalid', 'zip', 'squash') }, precedence: ['repo', 'global', 'default'],
-  phase_models: { build: { value: 'anthropic/claude-x', inherited: null, effective: 'anthropic/claude-x', source: 'global', vendor: 'anthropic', model_short: 'claude-x' } },
-  verify_panel: { source: 'global', valid: false, warning: 'The panel collapses to one vendor.', advisories: ['Ignored 1 malformed entry.'], members: [{ label: 'openai/gpt-5', vendor: 'openai', model_short: 'gpt-5' }] },
+  phase_models: {
+    build: { value: 'anthropic/claude-x', inherited: null, effective: 'anthropic/claude-x', source: 'global', vendor: 'anthropic', model_short: 'claude-x', reasoning_effort: null, reasoning_effort_source: 'default' },
+    design: { value: null, inherited: 'anthropic/claude-x', effective: 'anthropic/claude-x', source: 'default', vendor: 'anthropic', model_short: 'claude-x', reasoning_effort: 'xhigh', reasoning_effort_source: 'global' },
+    verify: { value: null, inherited: 'anthropic/claude-x', effective: 'anthropic/claude-x', source: 'default', vendor: 'anthropic', model_short: 'claude-x', reasoning_effort: null, reasoning_effort_source: 'invalid' },
+  },
+  verify_panel: { source: 'global', valid: false, warning: 'The panel collapses to one vendor.', advisories: ['Ignored 1 malformed entry.'], members: [{ label: 'openai/gpt-5', vendor: 'openai', model_short: 'gpt-5', reasoning_effort: null }, { label: 'openai/o3', vendor: 'openai', model_short: 'o3', reasoning_effort: 'high' }] },
   watchdog: { interval_minutes: 5, stale_heartbeat_minutes: 30, initial_progress_minutes: 1 }, telemetry: TELEMETRY_OFF,
   doctor: { ok: false, failing: ['gh auth'], warnings_count: 2, checks: [{ name: 'kanban', ok: true }, { name: 'gh auth', ok: false }, { name: 'trail', ok: true }] },
 }
@@ -619,8 +623,13 @@ describe('Factory policy & Doctor (GET /v2/policy)', () => {
     const sec = (id: string) => get(tree, byAttr('data-section', id))
     const defaults = Object.fromEntries(findAll(sec('fc2-pg-h'), hasCls('fc2-pol-item')).map(h => [h.node.props['data-field'], normText(get(h.node, n => n.type === 'dd'))]))
     expect([defaults['merge_policy'], defaults['merge_method'], defaults['max_retries']]).toEqual(['ask set globally', 'Invalid value · using —', '3 built-in default'])
-    expect(normText(get(sec('fc2-pm-h'), n => n.type === 'tbody'))).toBe('build anthropic/claude-x anthropic claude-x')
-    expect(normText(sec('fc2-pv-h'))).toBe('Verification Panel Needs attention The panel collapses to one vendor. Ignored 1 malformed entry. openai/gpt-5 openai · gpt-5')
+    const pm = sec('fc2-pm-h')
+    expect(findAll(get(pm, n => n.type === 'thead'), n => n.type === 'th').map(h => normText(h.node))).toEqual(['Phase', 'Model', 'Effort', 'Vendor', 'Short name'])
+    expect(findAll(get(pm, n => n.type === 'tbody'), n => n.type === 'tr').map(h => normText(h.node))).toEqual([
+      'build anthropic/claude-x — anthropic claude-x', 'design anthropic/claude-x xhigh anthropic claude-x', 'verify anthropic/claude-x Invalid anthropic claude-x',
+    ])
+    expect(normText(sec('fc2-pv-h'))).toBe('Verification Panel Needs attention The panel collapses to one vendor. Ignored 1 malformed entry. openai/gpt-5 openai · gpt-5 openai/o3 openai · o3 · effort high')
+    expect(findAll(pm, n => ['select', 'input', 'textarea', 'button'].includes(String(n.type)))).toEqual([])
     expect(normText(sec('fc2-pw-h'))).toBe('Watchdog Check interval 5 minutes Stale heartbeat 30 minutes First progress within 1 minute')
     expect(normText(get(tree, hasCls('fc2-policy-lead')))).toBe('Read-only here. Precedence: Repository → Factory policy → Built-in default. Edit in Agent settings')
   })
@@ -711,6 +720,17 @@ describe('Factory policy & Doctor (GET /v2/policy)', () => {
     const { tree, sec } = traceSection()
     expect(sec).toBeNull()
     expect(['fc2-pg-h', 'fc2-pw-h', 'fc2-doctor-h'].map(id => find(tree, byAttr('data-section', id)) !== null)).toEqual([true, true, true])
+    expect(find(tree, byAttr('data-state', 'error'))).toBeNull()
+  })
+
+  test('an older backend without reasoning effort fields renders — for every Effort cell and the bare panel help', () => {
+    const legacyModels = Object.fromEntries(Object.entries(POLICY.phase_models).map(([k, { reasoning_effort: _e, reasoning_effort_source: _s, ...m }]) => [k, m]))
+    const legacyMembers = POLICY.verify_panel.members.map(({ reasoning_effort: _e, ...m }) => m)
+    answer({ policy: ok({ ...POLICY, phase_models: legacyModels, verify_panel: { ...POLICY.verify_panel, members: legacyMembers } }) })
+    const tree = mountRepos('&section=policy').tree()
+    const rows = findAll(get(get(tree, byAttr('data-section', 'fc2-pm-h')), n => n.type === 'tbody'), n => n.type === 'tr')
+    expect(rows.map(h => normText(findAll(h.node, n => n.type === 'td')[1]?.node))).toEqual(['—', '—', '—'])
+    expect(findAll(get(tree, hasCls('fc2-vp-members')), hasCls('fc2-help')).map(h => normText(h.node))).toEqual(['openai · gpt-5', 'openai · o3'])
     expect(find(tree, byAttr('data-state', 'error'))).toBeNull()
   })
 
