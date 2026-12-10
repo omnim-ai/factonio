@@ -116,7 +116,23 @@ function HoldAction({ ctx, action }: { ctx: PluginContext; action: ActionV2 }) {
   const [timer, setTimer] = useState<ReturnType<typeof setTimeout> | null>(null)
   const [sha, setSha] = useState('')
   const prefix = shaPrefix(action.pins)
-  useEffect(() => () => { if (timer !== null) clearTimeout(timer) }, [timer])
+  // An armed hold dies with focus: window blur, a hidden page, a deps change and unmount all disarm it.
+  useEffect(() => {
+    if (timer === null) return undefined
+    const doc = globalThis.document as Partial<Document> | undefined
+    const drop = () => {
+      clearTimeout(timer)
+      setTimer(null)
+    }
+    const onVisibility = () => { if (doc?.visibilityState === 'hidden') drop() }
+    globalThis.addEventListener?.('blur', drop)
+    doc?.addEventListener?.('visibilitychange', onVisibility)
+    return () => {
+      clearTimeout(timer)
+      globalThis.removeEventListener?.('blur', drop)
+      doc?.removeEventListener?.('visibilitychange', onVisibility)
+    }
+  }, [timer])
   const post = () => {
     setTimer(null)
     void r.run({})
@@ -143,7 +159,7 @@ function HoldAction({ ctx, action }: { ctx: PluginContext; action: ActionV2 }) {
   const what = typeof action.pins['expected_head_sha'] === 'string' ? 'head SHA' : 'digest'
   return <div className="fc2-act" data-kind={action.kind} data-confirmation="hold_or_sha">
     <button key="b" type="button" className="fc2-btn fc2-hold" data-action="hold" data-holding={timer !== null ? 'true' : 'false'} disabled={r.busy} aria-describedby={help}
-      onPointerDown={start} onPointerUp={cancel} onPointerLeave={cancel} onPointerCancel={cancel} onKeyDown={onKey(true)} onKeyUp={onKey(false)}>
+      onPointerDown={start} onPointerUp={cancel} onPointerLeave={cancel} onPointerCancel={cancel} onBlur={cancel} onKeyDown={onKey(true)} onKeyUp={onKey(false)}>
       {action.label}
     </button>
     <p key="h" id={help} className="fc2-help">

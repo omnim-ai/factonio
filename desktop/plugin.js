@@ -2167,6 +2167,8 @@ var BACKOFF_BASE_MS = 1000;
 var BACKOFF_CAP_MS = 30000;
 var BACKOFF_JITTER = 0.2;
 var IDLE_MIN_CYCLE_MS = 15000;
+var IDLE_WINDOW_MS = 60000;
+var IDLE_MAX_REQUESTS = 4;
 var FALLBACK_REFETCH_MS = 60000;
 var ENTITY_FAMILY = {
   inbox: "inbox",
@@ -2183,7 +2185,7 @@ function invalidationKeys(events, reset) {
   const add = (k) => keys.set(JSON.stringify(k), k);
   for (const e of events) {
     if (e.entity === "workstream") {
-      add(v2Key("workstream", e.id));
+      add(e.id === "*" || e.id === "" ? v2Key("workstream") : v2Key("workstream", e.id));
       add(v2Key("workstreams"));
     } else if (Object.hasOwn(ENTITY_FAMILY, e.entity)) {
       add(v2Key(ENTITY_FAMILY[e.entity]));
@@ -2226,6 +2228,7 @@ class LiveFeed {
   running = false;
   disposed = false;
   sleeping = null;
+  starts = [];
   constructor(deps) {
     this.deps = deps;
   }
@@ -2281,6 +2284,9 @@ class LiveFeed {
   async cycle(generation) {
     const since = this.cursor;
     const started = this.deps.now();
+    this.starts.push(started);
+    if (this.starts.length > IDLE_MAX_REQUESTS)
+      this.starts.shift();
     try {
       const page = since === null ? await getEvents(this.deps) : await getEvents(this.deps, { since, wait: EVENTS_WAIT_S }, { timeoutMs: EVENTS_TIMEOUT_MS });
       return this.alive(generation) ? this.onPage(page, since !== null, started) : 0;
@@ -2291,6 +2297,11 @@ class LiveFeed {
   idleRest(started) {
     return Math.max(0, IDLE_MIN_CYCLE_MS - (this.deps.now() - started));
   }
+  quietRest(started) {
+    const oldest = this.starts.length === IDLE_MAX_REQUESTS ? this.starts[0] : undefined;
+    const windowRest = oldest === undefined ? 0 : oldest + IDLE_WINDOW_MS - this.deps.now();
+    return Math.max(this.idleRest(started), windowRest);
+  }
   onPage(page, longPoll, started) {
     if (!isEventsResponse(page))
       return this.onError(new Error("malformed GET /v2/events page"), longPoll, started);
@@ -2299,8 +2310,8 @@ class LiveFeed {
     this.setHealth(LIVE);
     for (const key of invalidationKeys(page.events, page.reset))
       this.deps.invalidate(key);
-    const quiet = page.events.length === 0 && !page.reset;
-    return quiet ? this.idleRest(started) : 0;
+    const quiet = longPoll && page.events.length === 0 && !page.reset;
+    return quiet ? this.quietRest(started) : 0;
   }
   onError(err, longPoll, started) {
     if (longPoll && parseV2Error(err).status === 422) {

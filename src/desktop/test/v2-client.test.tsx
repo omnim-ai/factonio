@@ -291,7 +291,8 @@ describe('live feed', () => {
     const f = runFeed([...down, page('c1'), fail(new TypeError('Failed to fetch'))])
     await settle()
     const backoff = [1000, 2000, 4000, 8000, 16000, 30000, 30000]
-    expect(f.sleeps.slice(0, 9)).toEqual([...backoff, IDLE_MIN_CYCLE_MS, 1000])
+    // The bootstrap page that ends the outage is followed at once by the long poll (no idle rest).
+    expect(f.sleeps.slice(0, 8)).toEqual([...backoff, 1000])
     expect<unknown[]>(f.health).toEqual([{ state: 'live' }, ...backoff.map(retryInMs => ({ state: 'paused', retryInMs })), { state: 'live' }, { state: 'paused', retryInMs: 1000 }])
     // A malformed page is a failure too (never a hot loop).
     const bad = runFeed([() => ({ cursor: 'c' }), () => 'nope'])
@@ -304,12 +305,37 @@ describe('live feed', () => {
     expect([backoffMs(10, 0), backoffMs(10, 0.999999), backoffMs(-3, 0.5)]).toEqual([BACKOFF_CAP_MS * 0.8, BACKOFF_CAP_MS * 1.2, 1000])
   })
 
+  test('wildcard workstream event invalidates every open workstream detail query', () => {
+    // TanStack prefix match: a filter key matches every query key it is an element-wise prefix of.
+    const matches = (filter: readonly unknown[], key: readonly unknown[]) => filter.every((part, i) => part === key[i])
+    const open = ['factonio', 'v2', 'workstream', 'ws-open']
+    for (const id of ['*', '']) {
+      const keys = invalidationKeys([ev('workstream', id)], false)
+      expect(keys.map(k => k.join('/'))).toEqual(['factonio/v2/workstream', 'factonio/v2/workstreams'])
+      expect(keys.some(k => matches(k, open))).toBe(true)
+    }
+    const exact = invalidationKeys([ev('workstream', 'ws-a')], false)
+    expect([exact.some(k => matches(k, open)), exact.some(k => matches(k, ['factonio', 'v2', 'workstream', 'ws-a']))]).toEqual([false, true])
+  })
+
+  test('the first long poll starts right after the cursor bootstrap; later quiet polls keep the idle budget', async () => {
+    const f = runFeed(Array.from({ length: 12 }, (_, i) => page(`c${i + 1}`)))
+    await settle()
+    const [boot, first] = f.calls
+    expect([boot?.path, first?.path]).toEqual(['/v2/events', '/v2/events?since=c1&wait=20'])
+    expect((first?.at ?? Infinity) - (boot?.at ?? 0)).toBeLessThan(100)
+    for (const start of f.calls.map(c => c.at)) {
+      expect(f.calls.filter(c => c.at >= start && c.at < start + 60_000).length).toBeLessThanOrEqual(4)
+    }
+    expect(f.calls.slice(2).every((c, i) => c.at - (f.calls[i + 1]?.at ?? 0) >= IDLE_MIN_CYCLE_MS)).toBe(true)
+  })
+
   test('idle: at most 4 requests per minute whether the server holds wait=20 or answers at once', async () => {
     const quiet = Array.from({ length: 40 }, (_, i) => page(`c${i}`))
     for (const latency of [(p: string) => (p.includes('wait=20') ? 20_000 : 0), () => 0]) {
       const f = runFeed(quiet, { latency })
       await settle()
-      for (let start = 0; start < 300_000; start += 5_000) {
+      for (const start of [...f.calls.map(c => c.at), ...Array.from({ length: 60 }, (_, i) => i * 5_000)]) {
         expect(f.calls.filter(c => c.at >= start && c.at < start + 60_000).length).toBeLessThanOrEqual(4)
       }
       expect(f.calls.length).toBe(41)

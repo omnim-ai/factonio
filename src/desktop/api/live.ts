@@ -23,6 +23,9 @@ export const BACKOFF_CAP_MS = 30_000
 export const BACKOFF_JITTER = 0.2
 /** A long-poll that answers at once with nothing keeps the loop at <= 4 requests per minute. */
 export const IDLE_MIN_CYCLE_MS = 15_000
+/** Idle budget: at most `IDLE_MAX_REQUESTS` request starts in any `IDLE_WINDOW_MS` window. */
+export const IDLE_WINDOW_MS = 60_000
+export const IDLE_MAX_REQUESTS = 4
 /** v2 query refetch interval whenever the feed is not live. */
 export const FALLBACK_REFETCH_MS = 60_000
 
@@ -37,7 +40,8 @@ export function invalidationKeys(events: readonly ChangeEvent[], reset: boolean)
   const add = (k: QueryKey) => keys.set(JSON.stringify(k), k)
   for (const e of events) {
     if (e.entity === 'workstream') {
-      add(v2Key('workstream', e.id))
+      // `*` (gate snapshot, policy / config change) names every workstream: the prefix matches each detail key.
+      add(e.id === '*' || e.id === '' ? v2Key('workstream') : v2Key('workstream', e.id))
       add(v2Key('workstreams'))
     } else if (Object.hasOwn(ENTITY_FAMILY, e.entity)) {
       add(v2Key(ENTITY_FAMILY[e.entity]))
@@ -92,6 +96,8 @@ export class LiveFeed {
   private running = false
   private disposed = false
   private sleeping: Sleep | null = null
+  /** Start times of the last `IDLE_MAX_REQUESTS` requests, oldest first. */
+  private readonly starts: number[] = []
 
   constructor(private readonly deps: FeedDeps) {}
 
@@ -154,6 +160,8 @@ export class LiveFeed {
   private async cycle(generation: number): Promise<number> {
     const since = this.cursor
     const started = this.deps.now()
+    this.starts.push(started)
+    if (this.starts.length > IDLE_MAX_REQUESTS) this.starts.shift()
     try {
       const page: unknown = since === null
         ? await getEvents(this.deps)
@@ -168,14 +176,22 @@ export class LiveFeed {
     return Math.max(0, IDLE_MIN_CYCLE_MS - (this.deps.now() - started))
   }
 
+  /** After a quiet long poll: >= 15 s per cycle and never more than 4 request starts in any 60 s window. */
+  private quietRest(started: number): number {
+    const oldest = this.starts.length === IDLE_MAX_REQUESTS ? this.starts[0] : undefined
+    const windowRest = oldest === undefined ? 0 : oldest + IDLE_WINDOW_MS - this.deps.now()
+    return Math.max(this.idleRest(started), windowRest)
+  }
+
   private onPage(page: unknown, longPoll: boolean, started: number): number {
     if (!isEventsResponse(page)) return this.onError(new Error('malformed GET /v2/events page'), longPoll, started)
     this.cursor = page.cursor
     this.failures = 0
     this.setHealth(LIVE)
     for (const key of invalidationKeys(page.events, page.reset)) this.deps.invalidate(key)
-    const quiet = page.events.length === 0 && !page.reset
-    return quiet ? this.idleRest(started) : 0
+    // The cursor bootstrap (no `since`) is followed at once by the first long poll: listening starts on load.
+    const quiet = longPoll && page.events.length === 0 && !page.reset
+    return quiet ? this.quietRest(started) : 0
   }
 
   private onError(err: unknown, longPoll: boolean, started: number): number {

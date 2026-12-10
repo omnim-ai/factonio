@@ -251,6 +251,39 @@ describe('ActionControl', () => {
     expect(m.calls).toHaveLength(1)
   })
 
+  test('hold_or_sha: focus loss (blur, window blur, hidden page) or unmount disarms a keyboard hold; nothing posts', async () => {
+    const wait = (ms: number) => new Promise(r => { setTimeout(r, ms) })
+    const arm = (m: ReturnType<typeof mountControl>) => {
+      press(button(m.render(), 'hold'), 'onKeyDown', key(' '))
+      return button(m.render(), 'hold')
+    }
+    const viaBlur = mountControl(action({ confirmation: 'hold_or_sha' }))
+    const armed = arm(viaBlur)
+    expect(armed.props['data-holding']).toBe('true')
+    ;(armed.props['onBlur'] as ((e: unknown) => void) | undefined)?.(makeEvent())
+    expect(button(viaBlur.render(), 'hold').props['data-holding']).toBe('false')
+    const viaWindow = mountControl(action({ confirmation: 'hold_or_sha' }))
+    arm(viaWindow)
+    globalThis.dispatchEvent(new Event('blur'))
+    const page = globalThis as unknown as { document: unknown }
+    const realDoc = page.document
+    const hiddenDoc = Object.assign(new EventTarget(), { visibilityState: 'hidden' })
+    page.document = hiddenDoc
+    const viaHidden = mountControl(action({ confirmation: 'hold_or_sha' }))
+    try {
+      arm(viaHidden)
+      hiddenDoc.dispatchEvent(new Event('visibilitychange'))
+    } finally {
+      page.document = realDoc
+    }
+    const viaUnmount = mountControl(action({ confirmation: 'hold_or_sha' }))
+    arm(viaUnmount)
+    viaUnmount.unmount()
+    await wait(HOLD_MS + 150)
+    await settle()
+    expect([viaBlur.calls, viaWindow.calls, viaHidden.calls, viaUnmount.calls]).toEqual([[], [], [], []])
+  })
+
   test('hold_or_sha: typing the first 7 hex chars of expected_head_sha (else expected_digest) posts; a mismatch never does', async () => {
     const m = mountControl(action({ confirmation: 'hold_or_sha' }))
     let tree = m.render()
