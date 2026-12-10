@@ -46,7 +46,8 @@ from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import (
     ENV_RUNNER_REGISTRY, manifest_cache_env_opt_outs, pack_dep_trees, validate_runtime_config,
 )
-from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path, registered_repo_for_path
+from ..foundation.validators import effective_opt_ins
 from .approval import (
     HarnessApprovalError,
     dep_cache_identity,
@@ -197,6 +198,12 @@ def resolve_repo(repo_spec: Any) -> dict[str, Any]:
     raise ValueError(
         f"Repository {spec!r} is neither registered with Factonio nor an existing local directory."
     )
+
+
+def registered_opt_ins(root: Path) -> dict[str, str]:
+    """The `effective_opt_ins` of the Repository registered at exactly ``root`` (`registered_repo_for_path`); both
+    ``off`` when none is."""
+    return effective_opt_ins(registered_repo_for_path(root))
 
 
 def walk_files(

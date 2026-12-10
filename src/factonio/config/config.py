@@ -628,6 +628,20 @@ def get_repo(slug_or_full: str) -> Optional[dict[str, Any]]:
     return _registered_entry(repos, canonical) if canonical != needle else None
 
 
+def registered_repo_for_path(path: str | os.PathLike[str]) -> Optional[dict[str, Any]]:
+    """The one registered entry whose checkout ``path`` canonicalizes (`os.path.realpath`) to ``path`` resolved, with
+    its ``slug``. ``None`` when no entry or more than one (ambiguous) matches, or the registry is unreadable: a
+    worktree or a subdirectory of a checkout never maps to the checkout's entry."""
+    try:
+        target = str(Path(path).resolve())
+        matches = [{"slug": slug, **info} for slug, info in list_repos().items()
+                   if isinstance(info, dict) and isinstance(info.get("path"), str) and info["path"].strip()
+                   and os.path.realpath(os.path.expanduser(info["path"])) == target]
+    except (OSError, RuntimeError, ValueError):  # unreadable registry, NUL byte or symlink loop: unregistered
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
 def _registered_entry(repos: Mapping[str, Any], needle: str) -> Optional[dict[str, Any]]:
     if needle in repos:
         entry = dict(repos[needle])

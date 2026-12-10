@@ -926,9 +926,10 @@ def audit_stateful_core(root: Path, hooks: Sequence[Any], manifest: Any, gate: M
 
 
 def audit_gap_report(root: Path, info: Mapping[str, Any], gate: Mapping[str, Any], profile: Mapping[str, Any],
-                     audit: Mapping[str, Any]) -> dict[str, Any]:
+                     audit: Mapping[str, Any], *, opt_ins: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
     """The advisory `gaps.gap_report` of an ``audit`` result, gathered read-only from its discovered harness
-    ``info``, ``gate``, `detect_repo_profile` ``profile`` and ``stateful_core`` block; it never feeds ``severity``,
+    ``info``, ``gate``, `detect_repo_profile` ``profile``, ``stateful_core`` block and the Repository's
+    `effective_opt_ins` ``opt_ins``; it never feeds ``severity``,
     ``drifted``, ``warnings``, ``manifest_errors`` or ``recommendations``."""
     manifest = info["manifest"] if not info["manifest_error"] else None
     honored, unhonored = honored_gap_waivers(manifest, gate)
@@ -942,7 +943,7 @@ def audit_gap_report(root: Path, info: Mapping[str, Any], gate: Mapping[str, Any
         stateful_core=audit["stateful_core"],
         storage_advisories=audit_storage_advisories(root, manifest, bool(audit["manifest_errors"])),
         harness_present=bool(audit["present"]), manifest_schema_version=version if type(version) is int else None,
-        signals=profile_signals(profile),
+        signals=profile_signals(profile), opt_ins=opt_ins,
     )
 
 
