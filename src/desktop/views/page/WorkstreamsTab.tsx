@@ -1,8 +1,9 @@
-import type { PageTabSpec } from './tabSpec'
+import { WorkstreamsView } from '../workstreams/WorkstreamsView'
+import type { PageTabSpec, TabProps } from './tabSpec'
 
-// Unit 3 (`v2-inbox-workstreams-inspector`) ships Workstreams and the Unit Inspector here; hidden until then.
-export function WorkstreamsTab(): null {
-  return null
+/** Every live workstream, and the routed Unit Inspector (`?ws=…[&unit=…][&stage=…]`). */
+export function WorkstreamsTab({ ctx }: TabProps) {
+  return <WorkstreamsView ctx={ctx} />
 }
 
-export const WORKSTREAMS_TAB: PageTabSpec = { id: 'workstreams', label: 'Workstreams', shipped: false, Panel: WorkstreamsTab }
+export const WORKSTREAMS_TAB: PageTabSpec = { id: 'workstreams', label: 'Workstreams', shipped: true, Panel: WorkstreamsTab }

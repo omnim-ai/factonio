@@ -13,6 +13,9 @@ const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; 
   skipped: { glyph: 'dash', tone: 'muted', word: 'skipped' },
 }
 
+/** The words of one served stage state (`pass` → `passed`); unknown states read as waiting. */
+export const stageStateWord = (state: StageState): string => (STATE_VIEW[state] ?? STATE_VIEW.pending).word
+
 /**
  * The micro-spine: one glyph per served stage state, oldest first. `labels` are the served stage labels
  * (taxonomy `stages`); the whole spine is one image named "<label> <state>, …".

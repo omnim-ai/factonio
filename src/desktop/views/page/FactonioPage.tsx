@@ -23,7 +23,7 @@ const KEY_STEP: Readonly<Record<string, (i: number, n: number) => number>> = {
 }
 
 // APG tabs with roving tabindex; selection follows focus (ArrowLeft/Right wrap, Home/End jump).
-function PageTabs({ tab, onSelect, ledgerFindings }: { tab: PageTab; onSelect: (tab: PageTab) => void; ledgerFindings: number }) {
+function PageTabs({ ctx, tab, onSelect, ledgerFindings }: { ctx: PluginContext; tab: PageTab; onSelect: (tab: PageTab) => void; ledgerFindings: number }) {
   const refs = useRef<Record<string, HTMLButtonElement | null>>({})
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const step = Object.hasOwn(KEY_STEP, e.key) ? KEY_STEP[e.key] : undefined
@@ -36,6 +36,7 @@ function PageTabs({ tab, onSelect, ledgerFindings }: { tab: PageTab; onSelect: (
   return <div className="fc2-tabs" role="tablist" aria-label="Factonio" onKeyDown={onKeyDown}>
     {VISIBLE.map(t => <button key={t.id} type="button" role="tab" id={`fc2-tab-${t.id}`} ref={(el: HTMLButtonElement | null) => { refs.current[t.id] = el }} data-tab={t.id} aria-selected={tab === t.id ? 'true' : 'false'} aria-controls={`fc2-panel-${t.id}`} tabIndex={tab === t.id ? 0 : -1} className="fc2-tab" onClick={() => onSelect(t.id)}>
       {t.label}
+      {t.Badge === undefined ? null : <t.Badge key="badge" ctx={ctx} />}
       {t.id === 'ledger' && ledgerFindings > 0 ? <span key="n" className="fc2-tab-n" aria-label={plural(ledgerFindings, 'audit finding', 'audit findings')}>{String(ledgerFindings)}</span> : null}
     </button>)}
   </div>
@@ -67,7 +68,7 @@ export function FactonioPage({ ctx }: { ctx: PluginContext }) {
       <header key="head" className="fc2-page-head">
         <h1 key="t" className="fc2-title">{'Factonio'}</h1>
         <p key="s" className="fc2-sub">{'One factory, three jobs: act, watch, audit and tune.'}</p>
-        {tab === null ? null : <PageTabs key="tabs" tab={tab} onSelect={select} ledgerFindings={gov.findings} />}
+        {tab === null ? null : <PageTabs key="tabs" ctx={ctx} tab={tab} onSelect={select} ledgerFindings={gov.findings} />}
       </header>
       <GovernanceAlertBar key="gov" audit={gov.audit} warning={gov.warning} hideAudit={tab === 'ledger' && !routeWorkstream} onInspect={() => {
             setInspectedRoute(workstreamParam)

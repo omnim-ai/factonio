@@ -1,0 +1,113 @@
+import type { PluginContext } from '@hermes/plugin-sdk'
+import { prefillReply } from '../../api/host'
+import type { ReplyPlacement } from '../../api/host'
+import { inboxItemHref, pageHref } from '../../api/routes'
+import { host, useState } from '../../api/runtime'
+import { actionId } from '../../api/actions'
+import { taxonomyLabel } from '../../api/v2'
+import { ActionControl } from '../../components/ActionControl'
+import { CHEVRON } from '../../components/Disclosure'
+import { Glyph } from '../../components/Glyph'
+import { KeyValue } from '../../components/KeyValue'
+import { fmtAgo } from '../../pure/formatters'
+import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
+
+interface ItemLink { readonly label: string; readonly href: string }
+
+/**
+ * Where an item leads (spec URL scheme, `inboxItemHref`): a workstream item opens the Inspector, a harness item
+ * the repo's harness drawer, an audit finding the flagged Ledger (also offered when the finding names a workstream).
+ */
+export function itemLinks(item: InboxItemV2): ItemLink[] {
+  const links: ItemLink[] = []
+  const href = inboxItemHref(item)
+  if (item.workstream) links.push({ label: 'Open in the Inspector', href })
+  else if (item.kind === 'approve_harness' && item.repo) links.push({ label: 'Open harness', href })
+  if (item.kind === 'audit_finding') links.push({ label: 'View in the Ledger', href: pageHref({ tab: 'ledger', preset: 'flagged' }) })
+  return links
+}
+
+/** The chat reply prefilled for a `reply_blocked` item (never sent): the card, its block reason, an answer stub. */
+export function replyPrompt(item: Pick<InboxItemV2, 'card_id' | 'title' | 'context'>): string {
+  const head = `Re: Factonio card${item.card_id ? ` ${item.card_id}` : ''} (${item.title})`
+  const quote = item.context ? `> ${item.context.trim().replace(/\s*\n\s*/g, ' ')}\n` : ''
+  return `${head}\n${quote}\nMy answer: `
+}
+
+const REPLY_FEEDBACK: Readonly<Record<ReplyPlacement, string>> = {
+  composer: 'Reply started in the chat composer. Finish it there and send it.',
+  clipboard: 'No chat composer is open; the reply prompt is on your clipboard. Paste it into the thread.',
+  failed: 'No chat composer is open and the reply prompt could not be copied.',
+}
+
+function ReplyInChat({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
+  const [placed, setPlaced] = useState<ReplyPlacement | null>(null)
+  return <div className="fc2-reply">
+    <button key="b" type="button" className="fc2-btn fc2-btn--pri" data-action="reply-in-chat" onClick={() => { void prefillReply(ctx, replyPrompt(item)).then(setPlaced) }}>
+      {'Reply in chat'}
+    </button>
+    <p key="s" className={placed === 'failed' ? 'fc2-err' : 'fc2-help'} role="status" data-placed={placed ?? undefined}>{placed === null ? '' : REPLY_FEEDBACK[placed]}</p>
+  </div>
+}
+
+const createdAt = (ms: number | null): string | null => (ms === null ? null : fmtAgo(new Date(ms).toISOString()))
+
+function Chips({ item, taxonomy }: { item: InboxItemV2; taxonomy: TaxonomyResponse | undefined }) {
+  const when = createdAt(item.created_ms)
+  return <div className="fc2-item-meta">
+    <span key="k" className="fc2-chip">{taxonomyLabel(taxonomy, 'inbox_kinds', item.kind)}</span>
+    {item.repo ? <span key="r" className="fc2-chip" data-chip="repo">{item.repo}</span> : null}
+    {when ? <span key="t" className="fc2-chip-time" data-chip="time">{when}</span> : null}
+  </div>
+}
+
+function ItemDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
+  const rows: [string, string][] = []
+  if (item.workstream) rows.push(['Workstream', item.workstream])
+  if (item.unit_key) rows.push(['Unit', item.unit_key])
+  if (item.repo) rows.push(['Repository', item.repo])
+  if (item.card_id) rows.push(['Card', item.card_id])
+  if (item.created_ms !== null) rows.push(['Since', new Date(item.created_ms).toLocaleString()])
+  return <>
+    {item.context ? <p key="c" className="fc2-item-context">{item.context}</p> : null}
+    <KeyValue key="kv" rows={rows} />
+    {item.kind === 'reply_blocked' ? <ReplyInChat key="reply" ctx={ctx} item={item} /> : null}
+    <div key="links" className="fc2-links">
+      {itemLinks(item).map(l => <button key={l.label} type="button" className="fc2-link" data-action="open-link" data-href={l.href} onClick={() => host.navigate(l.href)}>{l.label}</button>)}
+    </div>
+  </>
+}
+
+const domSafe = (id: string) => id.replace(/[^A-Za-z0-9_-]+/g, '-')
+
+function ItemHead({ item, open, bodyId, onToggle }: { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void }) {
+  const needs = item.needs_you
+  return <button type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
+    <span key="g" className="fc2-tone" data-tone={needs ? 'warn' : 'muted'}>
+      <Glyph kind={needs ? 'dia' : 'ring'} label={needs ? 'Needs you' : 'Being handled'} />
+    </span>
+    <span key="t" className="fc2-item-text">
+      <span key="title" className="fc2-item-title">{item.title}</span>
+      <span key="s" className="fc2-item-sub">{item.sentence}</span>
+      {item.context && !open ? <span key="c" className="fc2-item-ctx">{item.context}</span> : null}
+    </span>
+    {CHEVRON}
+  </button>
+}
+
+/** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link. */
+export function InboxItem({ ctx, item, open, onToggle, taxonomy }: { ctx: PluginContext; item: InboxItemV2; open: boolean; onToggle: () => void; taxonomy: TaxonomyResponse | undefined }) {
+  const bodyId = `fc2-ib-${domSafe(item.id)}`
+  return <li className="fc2-item" data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-open={open ? 'true' : 'false'}>
+    <div key="main" className="fc2-item-main">
+      <div key="lead" className="fc2-item-lead">
+        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} />
+        <Chips key="chips" item={item} taxonomy={taxonomy} />
+      </div>
+      {item.actions.length > 0
+        ? <div key="act" className="fc2-item-act">{item.actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} />)}</div>
+        : null}
+    </div>
+    {open ? <div key="body" className="fc2-item-body" id={bodyId}><ItemDetail ctx={ctx} item={item} /></div> : null}
+  </li>
+}

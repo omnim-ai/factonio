@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { useState } from '../api/runtime'
 
-const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
+export const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
 
 /** A button that shows or hides `children` (rendered only while open); `id` names the controlled region. */
 export function Disclosure({ id, summary, defaultOpen = false, children }: { id: string; summary: ReactNode; defaultOpen?: boolean; children: ReactNode }) {

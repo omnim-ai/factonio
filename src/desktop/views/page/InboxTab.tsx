@@ -1,8 +1,9 @@
-import type { PageTabSpec } from './tabSpec'
+import { InboxCount, InboxView } from '../inbox/InboxView'
+import type { PageTabSpec, TabProps } from './tabSpec'
 
-// Unit 3 (`v2-inbox-workstreams-inspector`) ships the Inbox here; hidden until then.
-export function InboxTab(): null {
-  return null
+/** The landing tab: every human-only gate, with the global need-you count on the tab. */
+export function InboxTab({ ctx }: TabProps) {
+  return <InboxView ctx={ctx} />
 }
 
-export const INBOX_TAB: PageTabSpec = { id: 'inbox', label: 'Inbox', shipped: false, Panel: InboxTab }
+export const INBOX_TAB: PageTabSpec = { id: 'inbox', label: 'Inbox', shipped: true, Panel: InboxTab, Badge: InboxCount }

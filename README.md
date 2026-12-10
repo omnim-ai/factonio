@@ -45,6 +45,8 @@ A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at
 
 ![Factonio Dashboard Overview tab with governance alerts, KPI cards, the Trends strip and Phase Durations](docs/images/dashboard.png)
 
+![Factonio Inbox tab: a "Needs you" list with a ready-to-land Change expanded to its detail and Inspector link, a harness approval, and a "Being handled" rejection whose countersign waits on a retry](docs/images/inbox.png)
+
 ![Animated walkthrough of editing a registered Repository inline on the Factonio Repositories tab](docs/images/demo-repo-editor.gif)
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
