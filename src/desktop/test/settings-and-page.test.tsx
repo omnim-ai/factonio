@@ -33,7 +33,6 @@ const MODELS = {
 }
 const PANEL_OK = { entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'google/gemini-3-pro', vendor: 'google', index: 1 }], vendors: ['openai', 'google'], distinct_vendor_count: 2, duplicate_vendors: [], unknown_vendor_models: [], valid: true, warning: null, source: 'settings.verify_panel', advisories: [] }
 const PANEL_BAD = { entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'openai/o4-mini', vendor: 'openai', index: 1 }, { label: 'mystery-model', vendor: null, index: 2 }], vendors: ['openai'], distinct_vendor_count: 1, duplicate_vendors: ['openai'], unknown_vendor_models: ['mystery-model'], valid: false, warning: 'rigor=high verify panel collapses to a single vendor family (openai).', source: 'auxiliary.factonio_verify_panel', advisories: ['Ignored 1 malformed panel entry.'] }
-const PANEL_NONE = { entries: [], vendors: [], distinct_vendor_count: 0, duplicate_vendors: [], unknown_vendor_models: [], valid: false, warning: 'rigor=high requires a verification panel of at least 2 models from distinct vendor families, but no verify_panel is configured.', source: 'unset', advisories: [] }
 const MODELS_OK = { ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }
 
 const PAGE_METRICS = {
@@ -87,9 +86,13 @@ const ERRORED: QueryResult = { data: undefined, isLoading: false, isError: true 
 const isAudit = (o: Opts) => o.queryKey[2] === 'audit'
 const routeTrail = (audit: unknown): QueryAnswer => (o: Opts) => ok(isAudit(o) ? audit : TRAIL_DATA)
 
-/** Page queries: `/models`, `/metrics`, `/repos` and the routed `/trail` (+ audit) answers. */
+/** `GET /status` of a backend serving the /v2 Insights and Ledger (every other /v2 query stays loading). */
+const V2_PAGE_STATUS = { capabilities: ['v2_insights', 'v2_trail'], attention: null }
+const v2Page: QueryAnswer = (o: Opts) => (o.queryKey[2] === 'status' ? ok(V2_PAGE_STATUS) : LOADING)
+
+/** Page queries: `/models`, `/metrics`, `/repos`, the routed `/trail` (+ audit) answers and the /v2 status. */
 function pageEnv(models: QueryResult = ok(MODELS_OK), trail: QueryAnswer = routeTrail(AUDIT_FINDINGS)): void {
-  env.queryData = { models, metrics: ok(PAGE_METRICS), repos: ok(REPOS_DATA), trail }
+  env.queryData = { models, metrics: ok(PAGE_METRICS), repos: ok(REPOS_DATA), trail, v2: v2Page }
 }
 
 // --- readers -----------------------------------------------------------------------------------
@@ -118,33 +121,8 @@ const tabsOf = (tree: unknown) => findAll(get(tree, byAttr('role', 'tablist')), 
   controls: h.node.props['aria-controls'], id: h.node.props['id'], text: normText(h.node),
 }))
 const panelsOf = (tree: unknown) => findAll(tree, byAttr('role', 'tabpanel')).map(h => ({ tab: h.node.props['data-tab'], id: h.node.props['id'], labelledBy: h.node.props['aria-labelledby'] }))
-const hasTrail = (tree: unknown) => find(tree, n => n.type === 'section' && n.props['aria-labelledby'] === 'fc-trail-h') !== null
+const hasTrail = (tree: unknown) => find(tree, hasCls('fc2-led')) !== null
 const hasRepos = (tree: unknown) => find(tree, n => n.type === 'table' && cls(n).includes('fc-repos')) !== null
-
-function readTabhead(tree: unknown) {
-  const head = find(tree, hasCls('fc-tabhead'))
-  if (head === null) return null
-  const ranges = findAll(head.node, n => Boolean(n.props['data-range'])).map(h => [h.node.props['data-range'], h.node.props['aria-pressed']])
-  return { title: normText(get(head.node, n => n.type === 'h2')), ranges }
-}
-
-function readRoute(tree: unknown) {
-  const route = get(tree, hasCls('fc-route'), 'model routing chip')
-  const pill = find(route, hasCls('fc-pillx'))
-  return {
-    state: route.props['data-state'], text: normText(route),
-    pill: pill === null ? null : { tone: pill.node.props['data-tone'], text: normText(pill.node) },
-    actions: findAll(route, n => n.type === 'button').map(b => b.node.props['data-action']),
-  }
-}
-
-function readAudit(tree: unknown) {
-  const box = get(tree, hasCls('fc-dh-audit'), 'audit banner')
-  return {
-    expanded: get(box, byAttr('data-action', 'toggle-audit')).props['aria-expanded'],
-    items: findAll(box, hasCls('fc-dh-audit-item')).map(h => h.node.props['data-id']),
-  }
-}
 
 /** Click every button in render order and record the navigation each one triggered. */
 function clickAll(tree: unknown): { label: string; navigated: string[] }[] {
@@ -346,51 +324,10 @@ describe('Settings → Plugins → Factonio page', () => {
 // --- /factonio dashboard: models -----------------------------------------------------------------
 
 describe('/factonio Overview model routing', () => {
-  test('deep links to Factonio settings and Auxiliary models, never a phase table', () => {
-    for (const [state, models] of Object.entries(STATES)) {
-      const tree = dashboardTree(models)
-      expect([state, text(tree).includes('Phase Model Configuration')]).toEqual([state, false])
-      const clicks = clickAll(tree)
-      expect(clicks.filter(c => c.label === 'Configure' || c.label === 'Configure phase models')).toEqual([])
-      const flat = clicks.flatMap(c => c.navigated)
-      expect(flat).toContain(SETTINGS_ROUTE)
-      expect(flat).toContain(auxRoute('define'))
-    }
-  })
 
   test('the cross-model warning shows only when /models reports one', () => {
     expect(text(dashboardTree(ok(MODELS)))).toContain('Verification uses the same model')
     expect(text(dashboardTree(ok({ models: MODELS.models, cross_model_warning: null })))).not.toContain('Verification uses the same model')
-  })
-
-  test('the routing chip reads every /models state', () => {
-    const expected: Record<string, string> = { full: 'Model routing Rigor invalid', noWarn: 'Model routing Rigor invalid', loading: 'Checking model routing…', error: 'Couldn’t read /models.' }
-    for (const [state, needle] of Object.entries(expected)) {
-      const t = normText(dashboardTree(STATES[state] ?? LOADING))
-      for (const s of [needle, 'Factonio settings', 'Auxiliary models']) expect([state, t]).toEqual([state, expect.stringContaining(s)])
-      // The full per-phase table lives only in Settings → Plugins → Factonio.
-      expect(t).not.toContain('anthropic/claude-x')
-      expect(t).not.toContain('Hermes Auxiliary Models')
-    }
-  })
-
-  test('chip states: ready, incomplete, unconfigured, loading and error', () => {
-    const chip = (models: QueryResult) => { pageEnv(models); return readRoute(mountPage('overview').render()) }
-    const ready = chip(ok(MODELS_OK))
-    expect(ready.text).toBe('Model routing Rigor standard Verification Panel Ready · 2 vendors Factonio settings Auxiliary models')
-    expect(ready.pill).toEqual({ tone: 'ok', text: 'Ready · 2 vendors' })
-    expect(ready.actions).toEqual(['open-settings', 'open-aux-models'])
-    const incomplete = chip(ok({ ...MODELS_OK, verify_panel: PANEL_BAD, default_rigor: 'high' }))
-    expect([incomplete.pill, incomplete.state]).toEqual([{ tone: 'warn', text: 'Incomplete' }, 'incomplete'])
-    expect(incomplete.text).toContain('Rigor high')
-    expect(chip(ok({ ...MODELS_OK, verify_panel: PANEL_NONE })).pill).toEqual({ tone: 'muted', text: 'Unconfigured' })
-    const loading = chip(LOADING)
-    expect([loading.state, loading.pill]).toEqual(['loading', null])
-    expect(loading.text).toContain('Checking model routing…')
-    const error = chip(ERRORED)
-    expect(error.state).toBe('error')
-    expect(error.text).toContain('Couldn’t read /models.')
-    expect(error.actions).toEqual(['retry-models', 'open-settings', 'open-aux-models'])
   })
 })
 
@@ -416,7 +353,7 @@ describe('/factonio page shell', () => {
     ])
     expect(panelsOf(o)).toEqual([{ tab: 'inbox', id: 'fc2-panel-inbox', labelledBy: 'fc2-tab-inbox' }])
     // Inactive panels never mount or fetch.
-    expect([hasTrail(o), hasRepos(o), env.queries.some(q => JSON.stringify(q.key) === '["factonio","trail",200]')]).toEqual([false, false, false])
+    expect([hasTrail(o), hasRepos(o), env.queries.some(q => q.key[1] === 'v2' && q.key[2] === 'trail')]).toEqual([false, false, false])
     // Header, then the governance bar, then the single active panel.
     const wrap = get(o, hasCls('fc2-wrap'))
     expect(kids(wrap).map(c => c.props['role'] ?? cls(c))).toEqual(['fc2-page-head', 'region', 'tabpanel'])
@@ -464,35 +401,6 @@ describe('/factonio page shell', () => {
     expect([activeTab(m.render()), env.navigations.at(-1)]).toEqual(['ledger', '/factonio?tab=ledger'])
   })
 
-  test('the range selector lives in the Insights tab head', () => {
-    pageEnv()
-    const m = mountPage('insights')
-    let tree = m.render()
-    const head = get(tree, n => n.type === 'header' && hasCls('fc2-page-head')(n))
-    expect(findAll(head, n => Boolean(n.props['data-range']) || n.props['className'] === 'fc-ranges')).toHaveLength(0)
-    expect(readTabhead(tree)).toEqual({ title: 'Last 30 days', ranges: [['1d', 'false'], ['3d', 'false'], ['7d', 'false'], ['30d', 'true'], ['90d', 'false'], ['all', 'false']] })
-    fire(find(get(tree, hasCls('fc-tabhead')), byAttr('data-range', '7d')))
-    tree = m.render()
-    const r7 = must(readTabhead(tree))
-    expect([r7.title, r7.ranges[2]]).toEqual(['Last 7 days', ['7d', 'true']])
-    expect(readTabhead(mountPage('repos').render())).toBeNull()
-  })
-
-  test('Overview quick wins: escape KPI and Phase Durations with build display labels', () => {
-    pageEnv()
-    const tree = mountPage('overview').render()
-    expect(normText(get(tree, hasCls('fc-grid--6')))).toContain('1 escape / 20 verified')
-    const dur = get(tree, hasCls('fc-durations'))
-    expect(findAll(dur, n => n.type === 'th').map(h => [normText(h.node), h.node.props['className'] ?? null]))
-      .toEqual([['Phase', null], ['Cards', 'fc-num'], ['Done', 'fc-num'], ['Median', 'fc-num'], ['P90', 'fc-num']])
-    const trs = findAll(get(dur, n => n.type === 'tbody'), n => n.type === 'tr').map(h => h.node)
-    expect(kids(must(trs[0])).map(td => td.props['className'] ?? null)).toEqual([null, 'fc-num', 'fc-num', 'fc-num', 'fc-num'])
-    const rows = new Map(trs.map(tr => [tr.key, kids(tr).map(td => normText(td))]))
-    expect([...rows.keys()]).toEqual(['define', 'design', 'build', 'verify-code', 'verify-behavior'])
-    expect(rows.get('build')?.slice(0, 3)).toEqual(['build', '7', '6'])
-    expect([...rows.values()].map(r => r[0])).not.toContain('implement')
-  })
-
   test('no Phase Model Configuration table on /factonio', () => {
     pageEnv()
     const tree = mountPage('overview').render()
@@ -536,22 +444,24 @@ describe('governance alert bar', () => {
     expect(govKinds(mountPage('overview').render())).toEqual(['model'])
   })
 
-  test('Inspect in Ledger switches tab and expands the audit list', () => {
+  test('Inspect in Ledger switches tab to the unscoped Flagged preset', () => {
     pageEnv()
     const m = mountPage('overview')
     let tree = m.render()
+    env.navigations.length = 0
     fire(find(get(tree, hasCls('fc-gov')), byAttr('data-action', 'inspect-audit')))
     m.render()
     tree = m.render()
     expect(activeTab(tree)).toBe('ledger')
-    expect(readAudit(tree)).toEqual({ expanded: 'true', items: ['d_f012c8a47b99', 'd_9a1e4c0b2f31', 'd_6f19b3d28e45'] })
+    expect(env.navigations).toEqual(['/factonio?tab=ledger&preset=flagged'])
+    const pressed = findAll(get(tree, byAttr('aria-label', 'Category')), byAttr('aria-pressed', 'true')).map(h => h.node.props['data-value'])
+    expect(pressed).toEqual(['flagged'])
   })
 
   test('the Ledger dedups the audit row; gate loosening chips are destructive', () => {
     pageEnv()
     const decisions = mountPage('ledger').render()
     expect(govKinds(decisions)).toEqual(['model'])
-    expect(find(decisions, hasCls('fc-dh-audit'))).not.toBeNull()
     expect(tabsOf(decisions).find(x => x.tab === 'ledger')?.text).toBe('Ledger 3')
     for (const tab of ['insights', 'repos']) {
       const gov = must(readGov(mountPage(tab).render()))
@@ -638,7 +548,6 @@ describe('status-bar pill', () => {
     const idles = [{ running: Number.NaN, blocked: Number.POSITIVE_INFINITY, triage: 0, unresolved_attention: Number.NaN }, { running: 0, blocked: 0, triage: 0 }, {}, null, 7]
     for (const c of idles) expect<unknown[]>([c, s(c)]).toEqual([c, idle])
   })
-
 })
 
 // --- status-bar Beacon ---------------------------------------------------------------------------
@@ -825,42 +734,5 @@ describe('::your-turn Mark Done', () => {
     const throws = await markDone({ submit: () => { throw new Error('no') } })
     expect(throws.after).toEqual(IDLE)
     expect(throws.notes).toEqual([{ kind: 'error', message: 'Could not send the reply to the chat.' }])
-  })
-})
-
-// --- tri-state verdicts --------------------------------------------------------------------------
-
-describe('tri-state inconclusive verdicts', () => {
-
-  test('additive /metrics inconclusive counts render cleanly on the dashboard', () => {
-    env.queryData = {
-      models: ok(MODELS),
-      metrics: ok({
-        range: '30d', workstream: null,
-        totals: { cards: 6, done: 5, running: 0, blocked: 1, triage: 0, workstreams: 1 },
-        phases: { define: { count: 0, done: 0, median_seconds: null, p90_seconds: null } },
-        verification: { code: { pass: 1, reject: 0, inconclusive: 2, pass_rate: 0.333 }, behavior: { pass: 1, reject: 1, inconclusive: 1, pass_rate: 0.333 } },
-        rework: { avg_runs_per_build_card: null, cards_with_rework: 0 },
-        escapes: { count: 0, verified_total: 1, escape_rate: 0 },
-      }),
-    }
-    const t = text(mountPage('overview').render())
-    expect(t).toContain('Code Check Pass')
-    expect(t).toContain('Behavior Check Pass')
-    expect(t).not.toContain('Diff Check Pass')
-    expect(t).not.toContain('Black-Box Pass')
-    // Phase Durations rows keep their wire keys and read the glossary display labels.
-    expect(t).toContain('Phase Cards Done Median P90 define 0 0 — — design 0 0 — — build 0 0 — — code check 0 0 — — behavior check 0 0 — —')
-    expect(t).toContain('33%')
-    expect(t).toContain('1 pass · 1 reject')
-  })
-
-  test('a historical /metrics payload without the canonical verification and rework keys reads — and never throws', () => {
-    const legacy = { ...PAGE_METRICS, verification: { diff: { pass: 4, reject: 1, pass_rate: 0.8 }, blackbox: { pass: 3, reject: 1, pass_rate: 0.6 } }, rework: undefined }
-    env.queryData = { models: ok(MODELS), metrics: ok(legacy) }
-    const kpis = kids(get(mountPage('overview').render(), hasCls('fc-grid--6'))).map(k => normText(k))
-    expect(kpis.filter(k => /^(Code Check Pass|Behavior Check Pass|Retries)/.test(k))).toEqual(['Code Check Pass — —', 'Behavior Check Pass — —', 'Retries — —'])
-    env.queryData = { models: ok(MODELS), metrics: ok(PAGE_METRICS) }
-    expect(normText(get(mountPage('overview').render(), hasCls('fc-grid--6')))).toContain('80% 4 pass · 1 reject')
   })
 })

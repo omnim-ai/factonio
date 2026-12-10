@@ -43,7 +43,7 @@ Details: [docs/pipeline.md](docs/pipeline.md).
 
 A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at `/factonio` (Inbox, Workstreams, Overview, Decisions, Repositories), a docked **Factonio** sidebar tab and a Settings page ([details](docs/cli-and-tools.md#desktop-ui)):
 
-![Factonio Dashboard Overview tab with alerts, KPI cards and Trends](docs/images/dashboard.png)
+![Factonio Insights tab: Model routing, the range control, five KPI tiles with sparklines and Phase durations](docs/images/dashboard.png)
 
 ![Factonio Inbox tab: "Needs you" items with one expanded, and a "Being handled" item](docs/images/inbox.png)
 

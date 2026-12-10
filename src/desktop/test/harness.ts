@@ -159,6 +159,8 @@ export interface QueryResult {
   data?: unknown
   isLoading?: boolean
   isError?: boolean
+  error?: unknown
+  refetch?: () => unknown
   dataUpdatedAt?: number
 }
 export type QueryAnswer = QueryResult | ((opts: UseQueryOptions<unknown>) => QueryResult)

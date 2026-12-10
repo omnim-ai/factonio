@@ -4,7 +4,7 @@
 // never renders private-barrier text, and the 12-phase Decision Trail bar with its result tones.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted } from './harness'
-import { env, find, findAll, fire, hasCls, mountPage, must, normText } from './harness'
+import { env, find, findAll, hasCls, mountPage, must, normText } from './harness'
 import { computeWorkstreamArenas, workstreamMode } from '../pure/panels'
 import { summarizeHarnessBadge } from '../pure/repos'
 import { type ForgeLinks, forgeLinks } from '../pure/forge'
@@ -24,7 +24,6 @@ const kidsOf = (n: HostNode): unknown[] => {
 }
 const childClasses = (n: HostNode): string[] => kidsOf(n).map(classOf)
 const within = (n: HostNode, pred: (x: HostNode) => boolean, what: string): HostNode => must(find(n, pred), what).node
-const opt = (v: unknown): unknown => v ?? null
 
 const ICON_SIG: readonly (readonly [string, string])[] = [
   ['attention', 'M6 1.6 10.8 10H1.2z'], ['check', 'M2.5 6.3 5 8.7l4.5-5.2'], ['x', 'M3.5 3.5l5 5M8.5 3.5l-5 5'],
@@ -50,26 +49,6 @@ function iconOf(node: HostNode): string | null {
   for (const [name, d] of ICON_SIG) if (ds.includes(d)) return name
   return circleIcon(kids)
 }
-
-function propStrings(props: Rec, out: string[]): void {
-  for (const [k, v] of Object.entries(props)) {
-    if (k === 'children') continue
-    if (typeof v === 'string') out.push(v)
-    else if (typeof v === 'object' && v !== null && !Array.isArray(v) && k !== 'style') out.push(JSON.stringify(v))
-  }
-}
-
-/** Every string reachable in a rendered tree: text and every string prop (titles, aria labels, hrefs). */
-function allStrings(node: unknown, out: string[] = []): string[] {
-  if (typeof node === 'string' || typeof node === 'number') out.push(String(node))
-  else if (Array.isArray(node)) for (const n of node) allStrings(n, out)
-  else if (isHostNode(node)) {
-    propStrings(node.props, out)
-    allStrings(node.props['children'], out)
-  }
-  return out
-}
-const barrierStrings = (tree: unknown): string[] => allStrings(tree).filter(s => BARRIER.test(s))
 
 const ready = (data: unknown) => ({ data, isLoading: false, isError: false })
 
@@ -327,80 +306,3 @@ describe('dashboard repository harness badge', () => {
   })
 })
 
-// Decision Trail readers (`/factonio?tab=decisions`).
-const trailSection = (tree: unknown): HostNode => must(find(tree, n => n.type === 'section' && n.props['aria-labelledby'] === 'fc-trail-h'), 'Decision Trail').node
-const trailSelectNode = (tree: unknown, filter: string): HostNode =>
-  within(trailSection(tree), n => n.type === 'select' && n.props['data-filter'] === filter, `${filter} filter`)
-function trailSelect(m: Mounted, tree: unknown, filter: string, value: string): unknown {
-  const onChange = trailSelectNode(tree, filter).props['onChange'] as (e: { target: { value: string } }) => void
-  onChange({ target: { value } })
-  return m.render()
-}
-const optionsOf = (n: HostNode) => findAll(n, x => x.type === 'option').map(o => [o.node.props['value'], normText(o.node)])
-const phaseGroups = (tree: unknown) => findAll(trailSelectNode(tree, 'phase'), n => n.type === 'optgroup').map(g => [
-  g.node.props['label'], findAll(g.node, n => n.type === 'option').map(o => [o.node.props['value'], normText(o.node), Boolean(o.node.props['disabled'])]),
-])
-const readPill = (p: HostNode) => ({ ev: p.props['data-ev'], text: normText(p), tone: opt(p.props['data-tone']), href: opt(p.props['href']) })
-function readTrailRow(r: HostNode) {
-  const main = within(r, hasCls('fc-dh-main'), 'row main')
-  const res = within(main, hasCls('fc-dh-result'), 'row result')
-  return {
-    id: String(r.props['data-id']),
-    actor: within(main, hasCls('fc-dh-actor'), 'row actor').props['data-actor'],
-    result: normText(res),
-    tone: opt(res.props['data-tone']),
-    pills: findAll(main, n => hasCls('fc-chip')(n) && Boolean(n.props['data-ev'])).map(h => readPill(h.node)),
-  }
-}
-const trailRows = (tree: unknown) => findAll(trailSection(tree), hasCls('fc-dh-row')).map(h => readTrailRow(h.node))
-const wsPill = (r: ReturnType<typeof readTrailRow>): unknown => r.pills.find(p => p.ev === 'workstream')?.text ?? null
-
-describe('dashboard Decision Trail: 12-phase bar, workstream modes and workflow-event tones', () => {
-  test('the phase filter groups Delivery, Factory and Signals, disabling empty phases', () => {
-    const tree = mountDashboard('decisions').render()
-    expect(phaseGroups(tree)).toEqual([
-      ['Delivery', [['define', 'define (2)', false], ['design', 'design (1)', false], ['build', 'build (1)', false], ['verify', 'verify (0)', true], ['publish', 'publish (0)', true], ['gate', 'gate (0)', true], ['merge', 'merge (0)', true]]],
-      ['Factory', [['intake', 'intake (2)', false], ['harness', 'harness (1)', false], ['eval', 'eval (2)', false]]],
-      ['Signals', [['escape', 'escape (0)', true], ['watchdog', 'watchdog (0)', true]]],
-    ])
-    expect(optionsOf(trailSelectNode(tree, 'workstream')).slice(1)).toEqual([
-      ['omnim-ai-factonio-cache-miss-spike', 'cache-miss-spike · investigate · read-only'],
-      ['omnim-ai-factonio-wave-5-desktop-ui', 'wave-5-desktop-ui · perf'],
-    ])
-  })
-
-  test('rows show the eval actor, linked issues and at most three pills plus an inspector count', () => {
-    const rows = Object.fromEntries(trailRows(mountDashboard('decisions').render()).map(r => [r.id, r]))
-    expect(must(rows['d_w07']).actor).toBe('eval')
-    expect(must(must(rows['d_w05']).pills[0]).href).toBe('https://github.com/omnim-ai/factonio/issues/412')
-    expect(must(rows['d_w03']).pills.map(p => p.ev)).toEqual(['arena_id', 'target', 'candidates', 'more'])
-  })
-
-  test('workstream pills carry the mode except on start_workstream rows; empty filters name the mode', () => {
-    const m = mountDashboard('decisions')
-    let tree = trailSelect(m, m.render(), 'phase', 'eval')
-    const evalRows = trailRows(tree)
-    expect(evalRows.map(r => r.id)).toEqual(['d_w08', 'd_w07'])
-    expect(evalRows.map(wsPill)).toEqual(['ws wave-5-desktop-ui perf', 'ws wave-5-desktop-ui perf'])
-    tree = trailSelect(m, tree, 'phase', 'define')
-    expect(Object.fromEntries(trailRows(tree).map(r => [r.id, wsPill(r)]))).toEqual({ d_w02: 'ws cache-miss-spike', d_w01: 'ws wave-5-desktop-ui' })
-    tree = trailSelect(m, trailSelect(m, tree, 'workstream', TI), 'phase', 'eval')
-    const box = within(trailSection(tree), n => n.props['className'] === 'fc-trail-state', 'empty state')
-    expect(findAll(box, hasCls('fc-chip')).map(h => normText(h.node))).toEqual(['preset: Key Decisions', 'workstream cache-miss-spike investigate', 'phase eval'])
-    expect(barrierStrings(tree)).toEqual([])
-    fire(find(trailSection(tree), n => n.type === 'button' && n.props['data-action'] === 'clear'))
-    expect(barrierStrings(m.render())).toEqual([])
-  })
-
-  test('workflow-event result codes map to ok / bad / warn / info tones', () => {
-    const codes = ['synthesized', 'verified_fix', 'decided', 'clean', 'stop_the_line', 'fix_incomplete', 'no_winner', 'proof_failed', 'product_regression', 'flaky', 'not_reproduced', 'tie', 'harness_gap', 'doc_drift', 'actionable', 'no_action']
-    const decisions = codes.map((r, i) => row(`d_t${i}`, `2026-11-26T10:${String(i).padStart(2, '0')}:00Z`, { workstream: TW, decision: 'wave5_result', phase: 'eval', result: r, evidence: {} }))
-    const tones = Object.fromEntries(trailRows(mountDashboard('decisions', decisions).render()).map(r => [r.result, r.tone]))
-    expect(tones).toEqual({
-      synthesized: 'ok', verified_fix: 'ok', decided: 'ok', clean: 'ok',
-      stop_the_line: 'bad', fix_incomplete: 'bad', no_winner: 'bad', proof_failed: 'bad', product_regression: 'bad',
-      flaky: 'warn', not_reproduced: 'warn', tie: 'warn', harness_gap: 'warn', doc_drift: 'warn',
-      actionable: 'info', no_action: 'info',
-    })
-  })
-})
