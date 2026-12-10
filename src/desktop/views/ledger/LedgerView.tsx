@@ -158,7 +158,7 @@ function NoMatch({ filters, apply }: { filters: LedgerFilters; apply: (f: Ledger
 }
 
 /** The open composer, its kept drafts and the in-flight lock: the plugin's store, so they outlive this tab panel. */
-function useComposer(ctx: PluginContext, phases: readonly TaxonomyPhase[]) {
+function useComposer(ctx: PluginContext, phases: readonly TaxonomyPhase[], scope: string) {
   const store = ledgerComposerFor(ctx)
   const client = useQueryClient()
   const [, setSeen] = useState(store.version)
@@ -167,7 +167,7 @@ function useComposer(ctx: PluginContext, phases: readonly TaxonomyPhase[]) {
     sync()
     return store.subscribe(sync)
   }, [store])
-  const open = (mode: ComposerMode, target: LedgerItem | null) => store.open(mode, target, newDraft(mode, target, phases))
+  const open = (mode: ComposerMode, target: LedgerItem | null) => store.open(mode, target, scope, newDraft(mode, target, phases))
   const props = (c: OpenComposer, flash: (id: string) => void) => {
     const base = newDraft(c.mode, c.target, phases)
     return {
@@ -241,7 +241,7 @@ function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; sta
   const [filters, apply] = useLedgerFilters(openAuditTick)
   const { page, list } = useLedgerPages(ctx, trailQuery(filters))
   const meta = useLedgerMeta(ctx, status)
-  const c = useComposer(ctx, meta.phases)
+  const c = useComposer(ctx, meta.phases, filters.workstream)
   const compose = canCompose ? c.open : null
   const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose, c.busy)
   const open = c.composer
@@ -249,7 +249,7 @@ function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; sta
     <LedgerHead key="h" compose={compose} busy={c.busy} />
     {open === null || compose === null
       ? null
-      : <Composer key={`c-${open.token}`} mode={open.mode} target={open.target} phases={meta.phases} scope={filters.workstream} {...c.props(open, rows.setFlash)} />}
+      : <Composer key={`c-${open.token}`} mode={open.mode} target={open.target} phases={meta.phases} scope={open.scope} {...c.props(open, rows.setFlash)} />}
     <Filters key="f" filters={filters} repos={meta.repos} apply={apply} />
     <ScreenState key="l" query={page.query} paused={page.paused} isEmpty={(d: LedgerResponse) => d.items.length === 0} empty={<NoMatch filters={filters} apply={apply} />}>
       {(data: LedgerResponse) => (list === null ? null : <LedgerContent data={data} list={list} filters={filters} state={rows} />)}

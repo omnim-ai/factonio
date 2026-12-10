@@ -2,7 +2,7 @@ import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { host, useState } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
 import type { LedgerItem, TaxonomyPhase } from '../../types/api.generated'
-import { WHY_MAX, decisionBody, draftErrors, isDirty, overrideCodes } from './draft'
+import { WHY_MAX, decisionBody, draftErrors, isDirty, overrideCodes, withDefaultPhase } from './draft'
 import type { ComposerMode, Draft, DraftErrors, EvidenceRow } from './draft'
 
 export interface ComposerProps {
@@ -102,7 +102,7 @@ function submitLabel(draft: Draft): string {
 
 function PhaseSelect({ draft, phases, error, disabled, set }: { draft: Draft; phases: readonly TaxonomyPhase[]; error: string | undefined; disabled: boolean; set: (d: Partial<Draft>) => void }) {
   return <Field label="Phase" required error={error} id="fc2-led-phase-err">
-    <select className="fc2-in" name="phase" value={draft.phase} disabled={disabled} aria-required="true" {...invalid(error, 'fc2-led-phase-err')} onChange={(e: ChangeEvent<HTMLSelectElement>) => set({ phase: String(e.target.value) })}>
+    <select className="fc2-in" name="phase" value={draft.phase} disabled={disabled} aria-required="true" {...invalid(error, 'fc2-led-phase-err')} onChange={(e: ChangeEvent<HTMLSelectElement>) => set({ phase: String(e.target.value), phaseTouched: true })}>
       <option key="" value="">{'Choose a phase'}</option>
       {phases.map(p => <option key={p.code} value={p.code}>{p.label}</option>)}
     </select>
@@ -140,14 +140,15 @@ function GuardBar({ setGuard, onClose }: { setGuard: (open: boolean) => void; on
 
 /** "Add note or correction" / "Issue override…": an inline form posting `POST /v2/trail/decisions`. */
 export function Composer({ mode, target, phases, scope, base, initial, restored, busy, error, onPost, onDraft, onClose, onSaved }: ComposerProps) {
-  const [draft, setDraft] = useState<Draft>(initial)
+  const [edited, setDraft] = useState<Draft>(initial)
+  const draft = withDefaultPhase(edited, target, phases)
   const [shown, setShown] = useState<DraftErrors>({})
   const [guard, setGuard] = useState(false)
   // Edits made while a post is in flight would be lost when it succeeds and clears the draft.
   const locked = busy
   // Keeping the draft is idempotent, so a replayed updater is harmless.
   const set = (patch: Partial<Draft>) => setDraft(d => {
-    const next = { ...d, ...patch }
+    const next = { ...withDefaultPhase(d, target, phases), ...patch }
     onDraft(next)
     return next
   })

@@ -4845,11 +4845,18 @@ var ACCEPT_RISK = "accept_risk";
 var WHY_MAX = 4000;
 var overrideCodes = (target) => target === null ? [ACCEPT_RISK] : [`override_${target.canonical_code}`, ACCEPT_RISK];
 var defaultPhase = (target, phases) => target?.phase != null && phases.some((p) => p.code === target.phase) ? target.phase : "";
+function withDefaultPhase(draft, target, phases) {
+  if (draft.phaseTouched || phases.some((p) => p.code === draft.phase))
+    return draft;
+  const phase = defaultPhase(target, phases);
+  return phase === draft.phase ? draft : { ...draft, phase };
+}
 function newDraft(mode, target, phases) {
   return {
     kind: mode === "override" ? "override" : target === null ? "note" : "correction",
     why: "",
     phase: defaultPhase(target, phases),
+    phaseTouched: false,
     decision: mode === "override" ? overrideCodes(target)[0] ?? ACCEPT_RISK : "",
     evidence: mode === "override" ? [{ key: "", value: "" }] : [],
     ack: false
@@ -4857,7 +4864,7 @@ function newDraft(mode, target, phases) {
 }
 var filled = (r) => r.key.trim() !== "" && r.value.trim() !== "";
 var blank = (r) => r.key.trim() === "" && r.value.trim() === "";
-var draftKey = (mode, target) => `${target === null ? "header" : `row:${target.id}`}:${mode}`;
+var draftKey = (mode, target, scope) => `${target === null ? `header:${scope}` : `row:${target.id}`}:${mode}`;
 var isDirty = (draft, base) => draft.why.trim() !== "" || !draft.evidence.every(blank) || draft.ack !== base.ack || draft.kind !== base.kind || draft.phase !== base.phase || draft.decision !== base.decision;
 function evidenceError(draft) {
   if (draft.evidence.some((r) => !filled(r) && !blank(r)))
@@ -5073,7 +5080,7 @@ function PhaseSelect({ draft, phases, error, disabled, set }) {
       disabled,
       "aria-required": "true",
       ...invalid(error, "fc2-led-phase-err"),
-      onChange: (e) => set({ phase: String(e.target.value) }),
+      onChange: (e) => set({ phase: String(e.target.value), phaseTouched: true }),
       children: [
         /* @__PURE__ */ jsx20("option", {
           value: "",
@@ -5170,12 +5177,13 @@ function GuardBar({ setGuard, onClose }) {
   });
 }
 function Composer({ mode, target, phases, scope, base, initial, restored, busy, error, onPost, onDraft, onClose, onSaved }) {
-  const [draft, setDraft] = useState(initial);
+  const [edited, setDraft] = useState(initial);
+  const draft = withDefaultPhase(edited, target, phases);
   const [shown, setShown] = useState({});
   const [guard, setGuard] = useState(false);
   const locked = busy;
   const set = (patch) => setDraft((d) => {
-    const next = { ...d, ...patch };
+    const next = { ...withDefaultPhase(d, target, phases), ...patch };
     onDraft(next);
     return next;
   });
@@ -5353,17 +5361,17 @@ class LedgerComposerStore {
   error(key) {
     return this.errors.get(key) ?? null;
   }
-  open(mode, target, base) {
+  open(mode, target, scope, base) {
     if (this.pending)
       return;
-    const key = draftKey(mode, target);
+    const key = draftKey(mode, target, scope);
     const kept = this.drafts.get(key);
     const restored = kept !== undefined && isDirty(kept, base);
     if (!restored)
       this.drafts.delete(key);
     this.errors.delete(key);
     this.tokens += 1;
-    this.current = { token: this.tokens, mode, target, key, restored };
+    this.current = { token: this.tokens, mode, target, scope, key, restored };
     this.emit();
   }
   keep(token, draft) {
@@ -6003,7 +6011,7 @@ function NoMatch({ filters, apply }) {
     }, "b")
   ];
 }
-function useComposer(ctx, phases) {
+function useComposer(ctx, phases, scope) {
   const store = ledgerComposerFor(ctx);
   const client = useQueryClient();
   const [, setSeen] = useState(store.version);
@@ -6012,7 +6020,7 @@ function useComposer(ctx, phases) {
     sync();
     return store.subscribe(sync);
   }, [store]);
-  const open = (mode, target) => store.open(mode, target, newDraft(mode, target, phases));
+  const open = (mode, target) => store.open(mode, target, scope, newDraft(mode, target, phases));
   const props = (c, flash) => {
     const base = newDraft(c.mode, c.target, phases);
     return {
@@ -6106,7 +6114,7 @@ function LedgerSurface({ ctx, status, openAuditTick }) {
   const [filters, apply] = useLedgerFilters(openAuditTick);
   const { page, list } = useLedgerPages(ctx, trailQuery(filters));
   const meta = useLedgerMeta(ctx, status);
-  const c = useComposer(ctx, meta.phases);
+  const c = useComposer(ctx, meta.phases, filters.workstream);
   const compose = canCompose ? c.open : null;
   const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose, c.busy);
   const open = c.composer;
@@ -6121,7 +6129,7 @@ function LedgerSurface({ ctx, status, openAuditTick }) {
         mode: open.mode,
         target: open.target,
         phases: meta.phases,
-        scope: filters.workstream,
+        scope: open.scope,
         ...c.props(open, rows.setFlash)
       }, `c-${open.token}`),
       /* @__PURE__ */ jsx22(Filters, {

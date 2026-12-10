@@ -10,7 +10,7 @@ import { byAttr, deferred, env, find, findAll, get, makeEvent, mountArea, must, 
 import type { LedgerItem, LedgerResponse } from '../types/api.generated'
 
 const { OTHER_REPOS, filtersFromRoute, ledgerRoute, trailQuery } = await import('../views/ledger/filters')
-const { decisionBody, draftErrors, draftKey, isDirty, newDraft, overrideCodes } = await import('../views/ledger/draft')
+const { decisionBody, draftErrors, draftKey, isDirty, newDraft, overrideCodes, withDefaultPhase } = await import('../views/ledger/draft')
 const { dedupeRows, ledgerList } = await import('../views/ledger/useLedgerPages')
 const { SEARCH_DEBOUNCE_MS } = await import('../views/ledger/LedgerView')
 
@@ -92,6 +92,13 @@ function mountTabs(rest: (path: string, opts?: PluginRestOptions) => unknown) {
   return { m, at, select }
 }
 
+/** The /factonio page at a route `go` can move (a route change or a cleared filter), read on the next render. */
+function mountRoute(query: string, rest: (path: string, opts?: PluginRestOptions) => unknown) {
+  const m = mountArea('page', { rest })
+  let hash = `#/factonio?${query}`
+  return { m, at: () => withLocation(hash, () => { m.render(); return m.render() }), go: (next: string) => { hash = `#/factonio?${next}` } }
+}
+
 const trailQs = (): RecordedQuery[] => env.queries.filter(q => q.key[1] === 'v2' && q.key[2] === 'trail')
 const lastTrail = (): RecordedQuery => must(trailQs().at(-1), 'trail query')
 
@@ -133,13 +140,17 @@ describe('ledger filters, draft and pages (pure)', () => {
     expect(overrideCodes(target)).toEqual(['override_land_change', 'accept_risk'])
     const note = { ...newDraft('note', target, TAXONOMY.phases), kind: 'note' as const }
     expect([newDraft('note', target, TAXONOMY.phases).kind, newDraft('note', null, TAXONOMY.phases).kind, note.phase, note.evidence]).toEqual(['correction', 'note', 'merge', []])
-    expect([draftKey('note', null), draftKey('override', target)]).toEqual(['header:note', 'row:d_a:override'])
+    expect([draftKey('note', null, ''), draftKey('note', null, WS), draftKey('override', target, WS)]).toEqual(['header::note', `header:${WS}:note`, 'row:d_a:override'])
     const base = newDraft('override', target, TAXONOMY.phases)
     const dirty = (d: Partial<typeof base>) => isDirty({ ...base, ...d }, base)
     expect([dirty({}), dirty({ why: '  ' }), dirty({ evidence: [{ key: ' ', value: '' }] })]).toEqual([false, false, false])
     expect([dirty({ why: 'x' }), dirty({ evidence: [{ key: '', value: 'v' }] }), dirty({ ack: true }), dirty({ kind: 'note' }), dirty({ phase: 'build' }), dirty({ decision: 'accept_risk' })])
       .toEqual([true, true, true, true, true, true])
     expect(newDraft('note', { ...target, phase: 'retro' }, TAXONOMY.phases).phase).toBe('')
+    const early = newDraft('override', { ...target, phase: 'verify' }, [])
+    const late = (d: Partial<typeof early>) => withDefaultPhase({ ...early, ...d }, { phase: 'verify' }, TAXONOMY.phases).phase
+    expect([early.phase, early.phaseTouched, late({}), late({ phase: 'build' }), late({ phase: '', phaseTouched: true }), late({ phase: 'retro' })]).toEqual(['', false, 'verify', 'build', '', 'verify'])
+    expect([withDefaultPhase(early, null, TAXONOMY.phases).phase, withDefaultPhase(early, { phase: 'verify' }, []).phase]).toEqual(['', ''])
     expect(draftErrors({ ...note, phase: '' }, TAXONOMY.phases)).toEqual({ why: 'Text is required.', phase: 'Choose a phase.' })
     expect(draftErrors({ ...note, why: 'x', evidence: [{ key: 'k', value: ' ' }] }, TAXONOMY.phases)).toEqual({ evidence: 'Each evidence row needs both a key and a value.' })
     const ov = newDraft('override', target, TAXONOMY.phases)
@@ -706,4 +717,90 @@ describe('Ledger composer', () => {
     const tree = m.at()
     expect([normText(get(get(tree, n => n.type === 'form'), byAttr('role', 'alert'))), env.notifications]).toEqual(['Factonio answered without the recorded decision; refresh the Ledger to check it.', []])
   })
+  test('a header draft keeps the workstream it was opened in: Show every workstream or a route move to another workstream never retargets it', async () => {
+    const WS_B = 'omnim-ai-factonio-other'
+    v2Env()
+    const { m, at, go } = mountRoute(`tab=ledger&workstream=${WS}`, () => saved('d_n'))
+    click(act(at(), 'note-new'))
+    change(named(at(), 'why'), 'Evidence for this workstream only')
+    change(named(at(), 'phase'), 'build')
+    click(act(at(), 'clear-workstream'))
+    go('tab=ledger')
+    expect(named(at(), 'why').props['value']).toBe('Evidence for this workstream only')
+    click(act(at(), 'save'))
+    await settle()
+    go(`tab=ledger&workstream=${WS}`)
+    click(act(at(), 'note-new'))
+    change(named(at(), 'why'), 'Second note')
+    change(named(at(), 'phase'), 'build')
+    go(`tab=ledger&workstream=${WS_B}`)
+    click(act(at(), 'save'))
+    await settle()
+    expect(bodies(m).map(b => [b['why'], b['workstream']])).toEqual([['Evidence for this workstream only', WS], ['Second note', WS]])
+  })
+
+  test('header drafts are kept per workstream scope: a draft kept in one workstream never reopens, or posts, in another', async () => {
+    const WS_B = 'omnim-ai-factonio-other'
+    v2Env()
+    const { m, at, go } = mountRoute(`tab=ledger&workstream=${WS}`, () => saved('d_n'))
+    click(act(at(), 'note-new'))
+    change(named(at(), 'why'), 'Kept for A')
+    change(named(at(), 'phase'), 'build')
+    click(act(at(), 'cancel'))
+    click(act(at(), 'modal-stash'))
+    go(`tab=ledger&workstream=${WS_B}`)
+    click(act(at(), 'note-new'))
+    expect(named(at(), 'why').props['value']).toBe('')
+    click(act(at(), 'cancel'))
+    go(`tab=ledger&workstream=${WS}`)
+    click(act(at(), 'note-new'))
+    expect(named(at(), 'why').props['value']).toBe('Kept for A')
+    click(act(at(), 'save'))
+    await settle()
+    expect(bodies(m).map(b => b['workstream'])).toEqual([WS])
+  })
+
+  test('a header draft failing while away keeps its captured workstream: the unchanged retry from an unscoped Ledger posts it there with the same key', async () => {
+    let calls = 0
+    v2Env()
+    const { m, at, go } = mountRoute(`tab=ledger&workstream=${WS}`, path => {
+      if (path !== '/v2/trail/decisions') return {}
+      calls++
+      if (calls === 1) throw new Error('network down')
+      return saved('d_n')
+    })
+    click(act(at(), 'note-new'))
+    change(named(at(), 'why'), 'Scoped note')
+    change(named(at(), 'phase'), 'build')
+    click(act(at(), 'save'))
+    await settle()
+    click(get(at(), n => n.props['role'] === 'tab' && n.props['data-tab'] === 'insights', 'tab insights'))
+    go('tab=insights')
+    at()
+    go('tab=ledger')
+    click(act(at(), 'save'))
+    await settle()
+    const sent = bodies(m)
+    expect([sent.map(b => b['workstream']), sent[1]?.['idempotency_key'] === sent[0]?.['idempotency_key']]).toEqual([[WS, WS], true])
+  })
+
+  for (const [action, mode] of [['note-row', 'correction'], ['override-row', 'override']] as const) {
+    test(`a row ${mode} opened before the taxonomy loads defaults to the row's phase once it arrives, never over an owner's pick`, () => {
+      const target = item('d_v', { phase: 'verify' })
+      v2Env({ trail: () => ok(page([target])), taxonomy: LOADING })
+      const m = mountLedger()
+      click(get(row(m.at(), 'd_v'), byAttr('data-action', 'toggle-row')))
+      click(get(row(m.at(), 'd_v'), byAttr('data-action', action)))
+      expect(named(m.at(), 'phase').props['value']).toBe('')
+      v2Env({ trail: () => ok(page([target])) })
+      expect(named(m.at(), 'phase').props['value']).toBe('verify')
+      click(act(m.at(), 'cancel'))
+      if (find(m.at(), byAttr('data-action', 'modal-discard')) !== null) click(act(m.at(), 'modal-discard'))
+      v2Env({ trail: () => ok(page([target])), taxonomy: LOADING })
+      click(get(row(m.at(), 'd_v'), byAttr('data-action', action)))
+      change(named(m.at(), 'phase'), 'build')
+      v2Env({ trail: () => ok(page([target])) })
+      expect(named(m.at(), 'phase').props['value']).toBe('build')
+    })
+  }
 })

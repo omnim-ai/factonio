@@ -12,6 +12,8 @@ export interface OpenComposer {
   readonly token: number
   readonly mode: ComposerMode
   readonly target: LedgerItem | null
+  /** The `?workstream=` scope when it opened: a header draft posts there even after the list filter moves. */
+  readonly scope: string
   readonly key: string
   readonly restored: boolean
 }
@@ -62,15 +64,15 @@ export class LedgerComposerStore {
   }
 
   /** Open a composer from the header or a row (`target`), restoring its kept draft; refused while a post is in flight. */
-  open(mode: ComposerMode, target: LedgerItem | null, base: Draft): void {
+  open(mode: ComposerMode, target: LedgerItem | null, scope: string, base: Draft): void {
     if (this.pending) return
-    const key = draftKey(mode, target)
+    const key = draftKey(mode, target, scope)
     const kept = this.drafts.get(key)
     const restored = kept !== undefined && isDirty(kept, base)
     if (!restored) this.drafts.delete(key)
     this.errors.delete(key)
     this.tokens += 1
-    this.current = { token: this.tokens, mode, target, key, restored }
+    this.current = { token: this.tokens, mode, target, scope, key, restored }
     this.emit()
   }
 
