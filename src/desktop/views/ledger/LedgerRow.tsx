@@ -10,6 +10,8 @@ import type { ComposerMode } from './draft'
 export interface RowActions {
   /** Present only when the backend can record decisions (`v2_trail_decisions` + taxonomy). */
   readonly compose: ((mode: ComposerMode, target: LedgerItem | null) => void) | null
+  /** A decision post is in flight: no other composer opens until it settles. */
+  readonly busy: boolean
   /** Jump to a loaded row by id, or null when it is not in the list. */
   readonly jump: (id: string) => (() => void) | null
 }
@@ -69,11 +71,11 @@ function detailRows(item: LedgerItem, taxonomy: TaxonomyResponse | null, jump: R
   return [...rows, ...chainRows(item, jump)]
 }
 
-function RowButtons({ item, compose }: { item: LedgerItem; compose: RowActions['compose'] }) {
+function RowButtons({ item, compose, busy }: { item: LedgerItem; compose: RowActions['compose']; busy: boolean }) {
   if (compose === null) return null
   return <div className="fc2-act-row">
-    <button key="n" type="button" className="fc2-btn fc2-btn--sm" data-action="note-row" onClick={() => compose('note', item)}>{'Add note or correction'}</button>
-    <button key="o" type="button" className="fc2-btn fc2-btn--sm" data-action="override-row" onClick={() => compose('override', item)}>{'Issue override…'}</button>
+    <button key="n" type="button" className="fc2-btn fc2-btn--sm" data-action="note-row" disabled={busy} onClick={() => compose('note', item)}>{'Add note or correction'}</button>
+    <button key="o" type="button" className="fc2-btn fc2-btn--sm" data-action="override-row" disabled={busy} onClick={() => compose('override', item)}>{'Issue override…'}</button>
   </div>
 }
 
@@ -122,7 +124,7 @@ export function LedgerRow({ item, taxonomy, open, flash, focus, actions, onToggl
     {open
       ? <div key="d" id={`${id}-d`} className="fc2-led-detail">
           <KeyValue key="kv" rows={detailRows(item, taxonomy, actions.jump)} />
-          <RowButtons key="b" item={item} compose={actions.compose} />
+          <RowButtons key="b" item={item} compose={actions.compose} busy={actions.busy} />
         </div>
       : null}
   </li>

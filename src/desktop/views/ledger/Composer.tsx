@@ -1,11 +1,11 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { ChangeEvent, FormEvent, ReactNode } from 'react'
+import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { newIdempotencyKey } from '../../api/actions'
 import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { V2_KEY, parseV2Error, postTrailDecision } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import type { LedgerItem, TaxonomyPhase, TrailDecisionResponseV2 } from '../../types/api.generated'
-import { WHY_MAX, decisionBody, draftErrors, newDraft, overrideCodes } from './draft'
+import { WHY_MAX, decisionBody, draftErrors, isDirty, overrideCodes } from './draft'
 import type { ComposerMode, Draft, DraftErrors, EvidenceRow } from './draft'
 
 export interface ComposerProps {
@@ -16,7 +16,16 @@ export interface ComposerProps {
   readonly phases: readonly TaxonomyPhase[]
   /** The Ledger's `?workstream=` scope ('' when unscoped). */
   readonly scope: string
-  onClose(): void
+  /** The fresh draft for this mode and target; anything else is unsent work. */
+  readonly base: Draft
+  /** The draft to start from: a kept one, or `base`. */
+  readonly initial: Draft
+  readonly restored: boolean
+  /** Every edit, so the Ledger can keep the draft when this composer closes. */
+  onDraft(draft: Draft): void
+  onBusy(busy: boolean): void
+  /** Close; `keep` false drops the kept draft. */
+  onClose(keep: boolean): void
   onSaved(item: LedgerItem): void
 }
 
@@ -83,7 +92,7 @@ function Target({ target }: { target: LedgerItem | null }) {
 const NO_DECISION = 'Factonio answered without the recorded decision; refresh the Ledger to check it.'
 
 /** The idempotent single-flight post: one key per unchanged body (a retry), rotated on any edit. */
-function useDecisionPost(ctx: PluginContext) {
+function useDecisionPost(ctx: PluginContext, onBusy: (busy: boolean) => void) {
   const client = useQueryClient()
   const inflightRef = useRef(false)
   const [attempt, setAttempt] = useState<{ sig: string; key: string } | null>(null)
@@ -96,6 +105,7 @@ function useDecisionPost(ctx: PluginContext) {
     const key = attempt?.sig === sig ? attempt.key : newIdempotencyKey()
     setAttempt({ sig, key })
     setBusy(true)
+    onBusy(true)
     setError(null)
     try {
       const res: Partial<TrailDecisionResponseV2> | null = await postTrailDecision(ctx, { ...body, idempotency_key: key })
@@ -109,6 +119,7 @@ function useDecisionPost(ctx: PluginContext) {
     } finally {
       inflightRef.current = false
       setBusy(false)
+      onBusy(false)
     }
   }
   return { post, busy, error }
@@ -152,12 +163,33 @@ function OverrideFields({ draft, target, errors, set }: { draft: Draft; target: 
   ]
 }
 
+/** Closing unsent work asks first: keep editing, close and keep the draft, or discard it. */
+function GuardBar({ setGuard, onClose }: { setGuard: (open: boolean) => void; onClose: (keep: boolean) => void }) {
+  return <div className="fc2-act-row fc2-led-guard" role="alertdialog" aria-label="Unsaved draft">
+    <span key="t" className="fc2-led-guard-msg">{'This draft has not been sent.'}</span>
+    <button key="k" type="button" className="fc2-btn fc2-btn--sm fc2-btn--pri" data-action="modal-keep" onClick={() => setGuard(false)}>{'Keep editing'}</button>
+    <button key="s" type="button" className="fc2-btn fc2-btn--sm" data-action="modal-stash" onClick={() => onClose(true)}>{'Close & keep the draft'}</button>
+    <button key="d" type="button" className="fc2-btn fc2-btn--sm" data-action="modal-discard" onClick={() => onClose(false)}>{'Discard draft'}</button>
+  </div>
+}
+
 /** "Add note or correction" / "Issue override…": an inline form posting `POST /v2/trail/decisions`. */
-export function Composer({ ctx, mode, target, phases, scope, onClose, onSaved }: ComposerProps) {
-  const [draft, setDraft] = useState<Draft>(() => newDraft(mode, target, phases))
+export function Composer({ ctx, mode, target, phases, scope, base, initial, restored, onDraft, onBusy, onClose, onSaved }: ComposerProps) {
+  const [draft, setDraft] = useState<Draft>(initial)
   const [shown, setShown] = useState<DraftErrors>({})
-  const send = useDecisionPost(ctx)
-  const set = (patch: Partial<Draft>) => setDraft(d => ({ ...d, ...patch }))
+  const [guard, setGuard] = useState(false)
+  const send = useDecisionPost(ctx, onBusy)
+  // Keeping the draft is idempotent, so a replayed updater is harmless.
+  const set = (patch: Partial<Draft>) => setDraft(d => {
+    const next = { ...d, ...patch }
+    onDraft(next)
+    return next
+  })
+  const requestClose = () => {
+    if (send.busy) return
+    if (isDirty(draft, base)) setGuard(true)
+    else onClose(false)
+  }
   const submit = async (e?: FormEvent) => {
     e?.preventDefault?.()
     const errors = draftErrors(draft, phases)
@@ -168,9 +200,15 @@ export function Composer({ ctx, mode, target, phases, scope, onClose, onSaved }:
     host.notify({ kind: 'success', message: SAVED[draft.kind] ?? 'Decision recorded' })
     onSaved(saved)
   }
-  return <form className="fc2-led-composer" data-mode={mode} aria-labelledby="fc2-led-composer-title" noValidate onSubmit={(e: FormEvent) => { void submit(e) }}>
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape') return
+    e.preventDefault?.()
+    requestClose()
+  }
+  return <form className="fc2-led-composer" data-mode={mode} aria-labelledby="fc2-led-composer-title" noValidate onKeyDown={onKeyDown} onSubmit={(e: FormEvent) => { void submit(e) }}>
     <h3 key="h" id="fc2-led-composer-title" className="fc2-led-composer-title">{TITLES[mode]}</h3>
     <p key="s" className="fc2-help">{SUBS[mode]}</p>
+    {restored ? <p key="r" className="fc2-note fc2-led-restored" role="status">{'Draft restored from earlier.'}</p> : null}
     <Target key="t" target={target} />
     <KindPicker key="k" draft={draft} hasTarget={target !== null} set={set} />
     <Field key="why" label={draft.kind === 'override' ? 'Reason' : 'Text'} required error={shown.why} id="fc2-led-why-err">
@@ -180,9 +218,11 @@ export function Composer({ ctx, mode, target, phases, scope, onClose, onSaved }:
     <OverrideFields key="ov" draft={draft} target={target} errors={shown} set={set} />
     <EvidenceRows key="ev" rows={draft.evidence} error={shown.evidence} required={draft.kind === 'override'} onChange={evidence => set({ evidence })} />
     {send.error === null ? null : <p key="err" className="fc2-err" role="alert">{send.error}</p>}
-    <div key="row" className="fc2-act-row">
-      <button key="ok" type="submit" className="fc2-btn fc2-btn--pri" data-action="save" disabled={send.busy} aria-busy={send.busy ? 'true' : 'false'} onClick={(e: FormEvent) => { void submit(e) }}>{submitLabel(draft)}</button>
-      <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={send.busy} onClick={onClose}>{'Cancel'}</button>
-    </div>
+    {guard
+      ? <GuardBar key="guard" setGuard={setGuard} onClose={onClose} />
+      : <div key="row" className="fc2-act-row">
+          <button key="ok" type="submit" className="fc2-btn fc2-btn--pri" data-action="save" disabled={send.busy} aria-busy={send.busy ? 'true' : 'false'} onClick={(e: FormEvent) => { void submit(e) }}>{submitLabel(draft)}</button>
+          <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={send.busy} onClick={requestClose}>{'Cancel'}</button>
+        </div>}
   </form>
 }

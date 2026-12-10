@@ -1542,6 +1542,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-led-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 10px 12px; }
 .fc2-led-composer { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-led-composer[data-mode="override"] { border-color: color-mix(in srgb, var(--fc2-warn) 55%, var(--fc2-line-2)); }
+.fc2-led-guard { align-items: center; padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 55%, var(--fc2-line-2)); border-radius: var(--fc2-r2); }
+.fc2-led-guard-msg { flex: 1 1 auto; font-weight: 600; }
+.fc2-led-guard [data-action="modal-discard"] { border-color: color-mix(in srgb, var(--fc2-bad) 55%, transparent); color: var(--fc2-bad); }
 .fc2-led-target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .fc2-led-kind, .fc2-led-ev { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
 .fc2-led-kind { flex-direction: row; flex-wrap: wrap; gap: 6px 16px; }

@@ -2108,6 +2108,9 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-led-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 10px 12px; }
 .fc2-led-composer { display: flex; flex-direction: column; gap: 10px; padding: 12px 16px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-led-composer[data-mode="override"] { border-color: color-mix(in srgb, var(--fc2-warn) 55%, var(--fc2-line-2)); }
+.fc2-led-guard { align-items: center; padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 55%, var(--fc2-line-2)); border-radius: var(--fc2-r2); }
+.fc2-led-guard-msg { flex: 1 1 auto; font-weight: 600; }
+.fc2-led-guard [data-action="modal-discard"] { border-color: color-mix(in srgb, var(--fc2-bad) 55%, transparent); color: var(--fc2-bad); }
 .fc2-led-target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .fc2-led-kind, .fc2-led-ev { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; border: 0; min-width: 0; }
 .fc2-led-kind { flex-direction: row; flex-wrap: wrap; gap: 6px 16px; }
@@ -4844,7 +4847,7 @@ var overrideCodes = (target) => target === null ? [ACCEPT_RISK] : [`override_${t
 var defaultPhase = (target, phases) => target?.phase != null && phases.some((p) => p.code === target.phase) ? target.phase : "";
 function newDraft(mode, target, phases) {
   return {
-    kind: mode === "override" ? "override" : "note",
+    kind: mode === "override" ? "override" : target === null ? "note" : "correction",
     why: "",
     phase: defaultPhase(target, phases),
     decision: mode === "override" ? overrideCodes(target)[0] ?? ACCEPT_RISK : "",
@@ -4854,6 +4857,8 @@ function newDraft(mode, target, phases) {
 }
 var filled = (r) => r.key.trim() !== "" && r.value.trim() !== "";
 var blank = (r) => r.key.trim() === "" && r.value.trim() === "";
+var draftKey = (mode, target) => `${target === null ? "header" : `row:${target.id}`}:${mode}`;
+var isDirty = (draft, base) => draft.why.trim() !== "" || !draft.evidence.every(blank) || draft.ack !== base.ack || draft.kind !== base.kind || draft.phase !== base.phase || draft.decision !== base.decision;
 function evidenceError(draft) {
   if (draft.evidence.some((r) => !filled(r) && !blank(r)))
     return "Each evidence row needs both a key and a value.";
@@ -5043,7 +5048,7 @@ function Target({ target }) {
   });
 }
 var NO_DECISION = "Factonio answered without the recorded decision; refresh the Ledger to check it.";
-function useDecisionPost(ctx) {
+function useDecisionPost(ctx, onBusy) {
   const client = useQueryClient();
   const inflightRef = useRef(false);
   const [attempt, setAttempt] = useState(null);
@@ -5057,6 +5062,7 @@ function useDecisionPost(ctx) {
     const key = attempt?.sig === sig ? attempt.key : newIdempotencyKey();
     setAttempt({ sig, key });
     setBusy(true);
+    onBusy(true);
     setError(null);
     try {
       const res = await postTrailDecision(ctx, { ...body, idempotency_key: key });
@@ -5073,6 +5079,7 @@ function useDecisionPost(ctx) {
     } finally {
       inflightRef.current = false;
       setBusy(false);
+      onBusy(false);
     }
   };
   return { post, busy, error };
@@ -5157,11 +5164,58 @@ function OverrideFields({ draft, target, errors, set }) {
     }, "ack")
   ];
 }
-function Composer({ ctx, mode, target, phases, scope, onClose, onSaved }) {
-  const [draft, setDraft] = useState(() => newDraft(mode, target, phases));
+function GuardBar({ setGuard, onClose }) {
+  return /* @__PURE__ */ jsxs15("div", {
+    className: "fc2-act-row fc2-led-guard",
+    role: "alertdialog",
+    "aria-label": "Unsaved draft",
+    children: [
+      /* @__PURE__ */ jsx20("span", {
+        className: "fc2-led-guard-msg",
+        children: "This draft has not been sent."
+      }, "t"),
+      /* @__PURE__ */ jsx20("button", {
+        type: "button",
+        className: "fc2-btn fc2-btn--sm fc2-btn--pri",
+        "data-action": "modal-keep",
+        onClick: () => setGuard(false),
+        children: "Keep editing"
+      }, "k"),
+      /* @__PURE__ */ jsx20("button", {
+        type: "button",
+        className: "fc2-btn fc2-btn--sm",
+        "data-action": "modal-stash",
+        onClick: () => onClose(true),
+        children: "Close & keep the draft"
+      }, "s"),
+      /* @__PURE__ */ jsx20("button", {
+        type: "button",
+        className: "fc2-btn fc2-btn--sm",
+        "data-action": "modal-discard",
+        onClick: () => onClose(false),
+        children: "Discard draft"
+      }, "d")
+    ]
+  });
+}
+function Composer({ ctx, mode, target, phases, scope, base, initial, restored, onDraft, onBusy, onClose, onSaved }) {
+  const [draft, setDraft] = useState(initial);
   const [shown, setShown] = useState({});
-  const send = useDecisionPost(ctx);
-  const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
+  const [guard, setGuard] = useState(false);
+  const send = useDecisionPost(ctx, onBusy);
+  const set = (patch) => setDraft((d) => {
+    const next = { ...d, ...patch };
+    onDraft(next);
+    return next;
+  });
+  const requestClose = () => {
+    if (send.busy)
+      return;
+    if (isDirty(draft, base))
+      setGuard(true);
+    else
+      onClose(false);
+  };
   const submit = async (e) => {
     e?.preventDefault?.();
     const errors = draftErrors(draft, phases);
@@ -5174,11 +5228,18 @@ function Composer({ ctx, mode, target, phases, scope, onClose, onSaved }) {
     host.notify({ kind: "success", message: SAVED[draft.kind] ?? "Decision recorded" });
     onSaved(saved);
   };
+  const onKeyDown = (e) => {
+    if (e.key !== "Escape")
+      return;
+    e.preventDefault?.();
+    requestClose();
+  };
   return /* @__PURE__ */ jsxs15("form", {
     className: "fc2-led-composer",
     "data-mode": mode,
     "aria-labelledby": "fc2-led-composer-title",
     noValidate: true,
+    onKeyDown,
     onSubmit: (e) => {
       submit(e);
     },
@@ -5192,6 +5253,11 @@ function Composer({ ctx, mode, target, phases, scope, onClose, onSaved }) {
         className: "fc2-help",
         children: SUBS[mode]
       }, "s"),
+      restored ? /* @__PURE__ */ jsx20("p", {
+        className: "fc2-note fc2-led-restored",
+        role: "status",
+        children: "Draft restored from earlier."
+      }, "r") : null,
       /* @__PURE__ */ jsx20(Target, {
         target
       }, "t"),
@@ -5239,7 +5305,10 @@ function Composer({ ctx, mode, target, phases, scope, onClose, onSaved }) {
         role: "alert",
         children: send.error
       }, "err"),
-      /* @__PURE__ */ jsxs15("div", {
+      guard ? /* @__PURE__ */ jsx20(GuardBar, {
+        setGuard,
+        onClose
+      }, "guard") : /* @__PURE__ */ jsxs15("div", {
         className: "fc2-act-row",
         children: [
           /* @__PURE__ */ jsx20("button", {
@@ -5258,7 +5327,7 @@ function Composer({ ctx, mode, target, phases, scope, onClose, onSaved }) {
             className: "fc2-btn",
             "data-action": "cancel",
             disabled: send.busy,
-            onClick: onClose,
+            onClick: requestClose,
             children: "Cancel"
           }, "no")
         ]
@@ -5422,7 +5491,7 @@ function detailRows(item, taxonomy, jump) {
     rows.push(["Flags", item.flag_kinds.join(", ")]);
   return [...rows, ...chainRows(item, jump)];
 }
-function RowButtons({ item, compose }) {
+function RowButtons({ item, compose, busy }) {
   if (compose === null)
     return null;
   return /* @__PURE__ */ jsxs16("div", {
@@ -5432,6 +5501,7 @@ function RowButtons({ item, compose }) {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "note-row",
+        disabled: busy,
         onClick: () => compose("note", item),
         children: "Add note or correction"
       }, "n"),
@@ -5439,6 +5509,7 @@ function RowButtons({ item, compose }) {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "override-row",
+        disabled: busy,
         onClick: () => compose("override", item),
         children: "Issue override…"
       }, "o")
@@ -5529,7 +5600,8 @@ function LedgerRow({ item, taxonomy, open, flash, focus, actions, onToggle }) {
           }, "kv"),
           /* @__PURE__ */ jsx21(RowButtons, {
             item,
-            compose: actions.compose
+            compose: actions.compose,
+            busy: actions.busy
           }, "b")
         ]
       }, "d") : null
@@ -5844,7 +5916,54 @@ function NoMatch({ filters, apply }) {
     }, "b")
   ];
 }
-function useRowState(rows, taxonomy, compose) {
+function useComposer(phases) {
+  const [composer, setComposer] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const draftsRef = useRef(new Map);
+  const activeRef = useRef(0);
+  const open = (mode, target) => {
+    const key = draftKey(mode, target);
+    const base = newDraft(mode, target, phases);
+    const kept = draftsRef.current.get(key);
+    const restored = kept !== undefined && isDirty(kept, base);
+    activeRef.current += 1;
+    setBusy(false);
+    setComposer({ token: activeRef.current, mode, target, key, base, initial: restored ? kept : base, restored });
+  };
+  const props = (c, flash) => {
+    const live = () => activeRef.current === c.token;
+    const close = () => {
+      activeRef.current += 1;
+      setBusy(false);
+      setComposer(null);
+    };
+    return {
+      onDraft: (d) => {
+        if (live())
+          draftsRef.current.set(c.key, d);
+      },
+      onBusy: (b) => {
+        if (live())
+          setBusy(b);
+      },
+      onClose: (keep) => {
+        if (!keep)
+          draftsRef.current.delete(c.key);
+        if (live())
+          close();
+      },
+      onSaved: (item) => {
+        draftsRef.current.delete(c.key);
+        if (!live())
+          return;
+        close();
+        flash(item.id);
+      }
+    };
+  };
+  return { composer, busy, open, props };
+}
+function useRowState(rows, taxonomy, compose, busy) {
   const [open, setOpen] = useState(new Set);
   const [flash, setFlash] = useState(null);
   const [focus, setFocus] = useState(null);
@@ -5865,10 +5984,10 @@ function useRowState(rows, taxonomy, compose) {
     setFocus(id);
     setFlash(id);
   } : null;
-  return { taxonomy, open, flash, focus, actions: { compose, jump }, toggle, setFlash };
+  return { taxonomy, open, flash, focus, actions: { compose, busy, jump }, toggle, setFlash };
 }
 var EMPTY_PHASES = [];
-function LedgerHead({ compose }) {
+function LedgerHead({ compose, busy }) {
   return /* @__PURE__ */ jsxs17("header", {
     className: "fc2-led-head",
     children: [
@@ -5890,6 +6009,7 @@ function LedgerHead({ compose }) {
             type: "button",
             className: "fc2-btn",
             "data-action": "note-new",
+            disabled: busy,
             onClick: () => compose("note", null),
             children: "Add note or correction"
           }, "n"),
@@ -5897,6 +6017,7 @@ function LedgerHead({ compose }) {
             type: "button",
             className: "fc2-btn",
             "data-action": "override-new",
+            disabled: busy,
             onClick: () => compose("override", null),
             children: "Issue override…"
           }, "o")
@@ -5919,27 +6040,28 @@ function LedgerSurface({ ctx, status, openAuditTick }) {
   const [filters, apply] = useLedgerFilters(openAuditTick);
   const { page, list } = useLedgerPages(ctx, trailQuery(filters));
   const meta = useLedgerMeta(ctx, status);
-  const [composer, setComposer] = useState(null);
-  const compose = canCompose ? (mode, target) => setComposer({ mode, target }) : null;
-  const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose);
+  const c = useComposer(meta.phases);
+  const compose = canCompose ? c.open : null;
+  const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose, c.busy);
+  const open = c.composer;
   return /* @__PURE__ */ jsxs17("div", {
     className: "fc2-led",
     children: [
       /* @__PURE__ */ jsx22(LedgerHead, {
-        compose
+        compose,
+        busy: c.busy
       }, "h"),
-      composer === null || compose === null ? null : /* @__PURE__ */ jsx22(Composer, {
+      open === null || compose === null ? null : /* @__PURE__ */ jsx22(Composer, {
         ctx,
-        mode: composer.mode,
-        target: composer.target,
+        mode: open.mode,
+        target: open.target,
         phases: meta.phases,
         scope: filters.workstream,
-        onClose: () => setComposer(null),
-        onSaved: (item) => {
-          setComposer(null);
-          rows.setFlash(item.id);
-        }
-      }, `c-${composer.mode}-${composer.target?.id ?? ""}`),
+        base: open.base,
+        initial: open.initial,
+        restored: open.restored,
+        ...c.props(open, rows.setFlash)
+      }, `c-${open.token}`),
       /* @__PURE__ */ jsx22(Filters, {
         filters,
         repos: meta.repos,

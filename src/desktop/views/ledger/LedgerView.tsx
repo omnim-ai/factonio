@@ -2,14 +2,15 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { navigatePage, readRoute } from '../../api/routes'
-import { useEffect, useState } from '../../api/runtime'
+import { useEffect, useRef, useState } from '../../api/runtime'
 import { getRepos, hasCapability, taxonomyOnce, v2Key } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import { dayKeyOfMs, groupBy, plural, trailMs } from '../../pure/formatters'
-import type { LedgerItem, LedgerResponse, ReposResponse, StatusResponse, TaxonomyResponse } from '../../types/api.generated'
-import type { ComposerMode } from './draft'
+import type { LedgerItem, LedgerResponse, ReposResponse, StatusResponse, TaxonomyPhase, TaxonomyResponse } from '../../types/api.generated'
+import { draftKey, isDirty, newDraft } from './draft'
+import type { ComposerMode, Draft } from './draft'
 import { Composer } from './Composer'
 import { DEFAULT_PRESET, OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, sameFilters, trailQuery } from './filters'
 import type { LedgerFilters, LedgerPreset } from './filters'
@@ -154,10 +155,55 @@ function NoMatch({ filters, apply }: { filters: LedgerFilters; apply: (f: Ledger
   ]
 }
 
-interface ComposerState { readonly mode: ComposerMode; readonly target: LedgerItem | null }
+interface ComposerState {
+  /** Bumped on every open: a late answer to an earlier composer's post never touches this one. */
+  readonly token: number
+  readonly mode: ComposerMode
+  readonly target: LedgerItem | null
+  readonly key: string
+  readonly base: Draft
+  readonly initial: Draft
+  readonly restored: boolean
+}
+
+/** The open composer, its kept drafts (in memory, per header / row and mode) and whether a post is in flight. */
+function useComposer(phases: readonly TaxonomyPhase[]) {
+  const [composer, setComposer] = useState<ComposerState | null>(null)
+  const [busy, setBusy] = useState(false)
+  const draftsRef = useRef(new Map<string, Draft>())
+  const activeRef = useRef(0)
+  const open = (mode: ComposerMode, target: LedgerItem | null) => {
+    const key = draftKey(mode, target)
+    const base = newDraft(mode, target, phases)
+    const kept = draftsRef.current.get(key)
+    const restored = kept !== undefined && isDirty(kept, base)
+    activeRef.current += 1
+    setBusy(false)
+    setComposer({ token: activeRef.current, mode, target, key, base, initial: restored ? kept : base, restored })
+  }
+  const props = (c: ComposerState, flash: (id: string) => void) => {
+    const live = () => activeRef.current === c.token
+    const close = () => { activeRef.current += 1; setBusy(false); setComposer(null) }
+    return {
+      onDraft: (d: Draft) => { if (live()) draftsRef.current.set(c.key, d) },
+      onBusy: (b: boolean) => { if (live()) setBusy(b) },
+      onClose: (keep: boolean) => {
+        if (!keep) draftsRef.current.delete(c.key)
+        if (live()) close()
+      },
+      onSaved: (item: LedgerItem) => {
+        draftsRef.current.delete(c.key)
+        if (!live()) return
+        close()
+        flash(item.id)
+      },
+    }
+  }
+  return { composer, busy, open, props }
+}
 
 /** Row disclosure, jump-to-row and the flash of a newly recorded row. */
-function useRowState(rows: readonly LedgerItem[], taxonomy: TaxonomyResponse | null, compose: RowActions['compose']): RowState & { setFlash: (id: string) => void } {
+function useRowState(rows: readonly LedgerItem[], taxonomy: TaxonomyResponse | null, compose: RowActions['compose'], busy: boolean): RowState & { setFlash: (id: string) => void } {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set())
   const [flash, setFlash] = useState<string | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
@@ -178,20 +224,20 @@ function useRowState(rows: readonly LedgerItem[], taxonomy: TaxonomyResponse | n
         setFlash(id)
       }
     : null)
-  return { taxonomy, open, flash, focus, actions: { compose, jump }, toggle, setFlash }
+  return { taxonomy, open, flash, focus, actions: { compose, busy, jump }, toggle, setFlash }
 }
 
 const EMPTY_PHASES: TaxonomyResponse['phases'] = []
 
-function LedgerHead({ compose }: { compose: RowActions['compose'] }) {
+function LedgerHead({ compose, busy }: { compose: RowActions['compose']; busy: boolean }) {
   return <header className="fc2-led-head">
     <h2 key="t" className="fc2-led-h">{'Ledger'}</h2>
     <p key="s" className="fc2-sub">{'Every decision the factory and its owners recorded, reachable by cursor, date or search.'}</p>
     {compose === null
       ? <p key="n" className="fc2-help">{'Recording notes and overrides needs a newer Factonio backend.'}</p>
       : <div key="a" className="fc2-act-row">
-          <button key="n" type="button" className="fc2-btn" data-action="note-new" onClick={() => compose('note', null)}>{'Add note or correction'}</button>
-          <button key="o" type="button" className="fc2-btn" data-action="override-new" onClick={() => compose('override', null)}>{'Issue override…'}</button>
+          <button key="n" type="button" className="fc2-btn" data-action="note-new" disabled={busy} onClick={() => compose('note', null)}>{'Add note or correction'}</button>
+          <button key="o" type="button" className="fc2-btn" data-action="override-new" disabled={busy} onClick={() => compose('override', null)}>{'Issue override…'}</button>
         </div>}
   </header>
 }
@@ -212,15 +258,16 @@ function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; sta
   const [filters, apply] = useLedgerFilters(openAuditTick)
   const { page, list } = useLedgerPages(ctx, trailQuery(filters))
   const meta = useLedgerMeta(ctx, status)
-  const [composer, setComposer] = useState<ComposerState | null>(null)
-  const compose = canCompose ? (mode: ComposerMode, target: LedgerItem | null) => setComposer({ mode, target }) : null
-  const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose)
+  const c = useComposer(meta.phases)
+  const compose = canCompose ? c.open : null
+  const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose, c.busy)
+  const open = c.composer
   return <div className="fc2-led">
-    <LedgerHead key="h" compose={compose} />
-    {composer === null || compose === null
+    <LedgerHead key="h" compose={compose} busy={c.busy} />
+    {open === null || compose === null
       ? null
-      : <Composer key={`c-${composer.mode}-${composer.target?.id ?? ''}`} ctx={ctx} mode={composer.mode} target={composer.target} phases={meta.phases} scope={filters.workstream}
-          onClose={() => setComposer(null)} onSaved={item => { setComposer(null); rows.setFlash(item.id) }} />}
+      : <Composer key={`c-${open.token}`} ctx={ctx} mode={open.mode} target={open.target} phases={meta.phases} scope={filters.workstream}
+          base={open.base} initial={open.initial} restored={open.restored} {...c.props(open, rows.setFlash)} />}
     <Filters key="f" filters={filters} repos={meta.repos} apply={apply} />
     <ScreenState key="l" query={page.query} paused={page.paused} isEmpty={(d: LedgerResponse) => d.items.length === 0} empty={<NoMatch filters={filters} apply={apply} />}>
       {(data: LedgerResponse) => (list === null ? null : <LedgerContent data={data} list={list} filters={filters} state={rows} />)}

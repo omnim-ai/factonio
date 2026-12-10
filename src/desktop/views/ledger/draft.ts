@@ -31,9 +31,10 @@ export const overrideCodes = (target: Pick<LedgerItem, 'canonical_code'> | null)
 export const defaultPhase = (target: Pick<LedgerItem, 'phase'> | null, phases: readonly TaxonomyPhase[]): string =>
   target?.phase != null && phases.some(p => p.code === target.phase) ? target.phase : ''
 
+/** Opened from a row, "Add note or correction" starts as a correction superseding that row. */
 export function newDraft(mode: ComposerMode, target: LedgerItem | null, phases: readonly TaxonomyPhase[]): Draft {
   return {
-    kind: mode === 'override' ? 'override' : 'note',
+    kind: mode === 'override' ? 'override' : target === null ? 'note' : 'correction',
     why: '',
     phase: defaultPhase(target, phases),
     decision: mode === 'override' ? overrideCodes(target)[0] ?? ACCEPT_RISK : '',
@@ -44,6 +45,15 @@ export function newDraft(mode: ComposerMode, target: LedgerItem | null, phases: 
 
 const filled = (r: EvidenceRow) => r.key.trim() !== '' && r.value.trim() !== ''
 const blank = (r: EvidenceRow) => r.key.trim() === '' && r.value.trim() === ''
+
+/** Where a composer was opened: one kept draft per header or row, per mode. */
+export const draftKey = (mode: ComposerMode, target: Pick<LedgerItem, 'id'> | null): string =>
+  `${target === null ? 'header' : `row:${target.id}`}:${mode}`
+
+/** The owner changed something worth keeping: any text, evidence, acknowledgement or a field off its default. */
+export const isDirty = (draft: Draft, base: Draft): boolean =>
+  draft.why.trim() !== '' || !draft.evidence.every(blank) || draft.ack !== base.ack
+  || draft.kind !== base.kind || draft.phase !== base.phase || draft.decision !== base.decision
 
 function evidenceError(draft: Draft): string | undefined {
   if (draft.evidence.some(r => !filled(r) && !blank(r))) return 'Each evidence row needs both a key and a value.'
