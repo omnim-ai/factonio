@@ -6,9 +6,16 @@ import { pageHref } from '../../api/routes'
 import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { V2_KEY, parseV2Error } from '../../api/v2'
 import { plural } from '../../pure/formatters'
-import type { WorkstreamSummaryV2 } from '../../types/api.generated'
+import type { FramingV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 
-type Menu = 'closed' | 'open' | 'confirm'
+/** A summary (list, rail) or detail (Inspector) workstream; the menu reads only its id and title. */
+export type WorkstreamRef = Pick<WorkstreamSummaryV2 | WorkstreamDetailResponse, 'workstream' | 'title'>
+
+/** The zero-unit copy: units only appear after design approval while that approval is awaited (served framing). */
+export const noUnitsCopy = (framing: FramingV2): string =>
+  framing.design === 'awaiting' ? 'Units appear when the design is approved.' : 'No delivery units yet.'
+
+type MenuState = 'closed' | 'open' | 'confirm'
 
 const MENU_ICON = <svg className="fc2-g" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx={3} cy={8} r={1.4} /><circle cx={8} cy={8} r={1.4} /><circle cx={13} cy={8} r={1.4} /></svg>
 
@@ -41,7 +48,7 @@ function useArchive(ctx: PluginContext, workstream: string) {
 
 type Archive = ReturnType<typeof useArchive>
 
-function ArchiveConfirm({ archive, ws, onDone }: { archive: Archive; ws: WorkstreamSummaryV2; onDone: () => void }) {
+function ArchiveConfirm({ archive, ws, onDone }: { archive: Archive; ws: WorkstreamRef; onDone: () => void }) {
   const confirm = async () => { if (await archive.run()) onDone() }
   return <div className="fc2-confirm fc2-rws-confirm" role="group" aria-label={`Archive ${ws.title}`}>
     <p key="c" className="fc2-act-consequence">{'Archive this workstream? Its cards leave the board; Changes and branches are untouched.'}</p>
@@ -53,9 +60,14 @@ function ArchiveConfirm({ archive, ws, onDone }: { archive: Archive; ws: Workstr
   </div>
 }
 
-/** Per-workstream overflow menu: Open in Workstreams, Archive (inline confirmation). */
-export function WorkstreamMenu({ ctx, ws }: { ctx: PluginContext; ws: WorkstreamSummaryV2 }) {
-  const [menu, setMenu] = useState<Menu>('closed')
+type MenuProps = { ctx: PluginContext; ws: WorkstreamRef; inWorkstreams?: boolean }
+
+/** Per-workstream overflow menu: Open in Workstreams (unless `inWorkstreams`: already there), Archive (inline confirmation).
+ * Keyed by workstream so an open confirmation or error never survives a switch to another workstream. */
+export const WorkstreamMenu = (p: MenuProps) => <Menu key={p.ws.workstream} {...p} />
+
+function Menu({ ctx, ws, inWorkstreams = false }: MenuProps) {
+  const [menu, setMenu] = useState<MenuState>('closed')
   const archive = useArchive(ctx, ws.workstream)
   const button = useRef<HTMLButtonElement | null>(null)
   const close = () => {
@@ -77,12 +89,24 @@ export function WorkstreamMenu({ ctx, ws }: { ctx: PluginContext; ws: Workstream
       {MENU_ICON}
     </button>
     {menu === 'open' ? <div key="m" className="fc2-rws-menu" role="menu" aria-label={`Actions for ${ws.title}`}>
-        <button key="o" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-open" onClick={open}>{'Open in Workstreams'}</button>
+        {inWorkstreams ? null : <button key="o" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-open" onClick={open}>{'Open in Workstreams'}</button>}
         <button key="a" type="button" role="menuitem" className="fc2-rws-menu-item" data-action="ws-archive"
           disabled={archive.busy} onClick={() => { if (archive.busy) return; archive.reset(); setMenu('confirm') }}>{archive.busy ? 'Archiving…' : 'Archive'}</button>
       </div> : null}
     {menu === 'confirm' ? <ArchiveConfirm key="c" archive={archive} ws={ws} onDone={close} /> : null}
   </div>
+}
+
+type ArchiveProps = { ctx: PluginContext; ws: WorkstreamRef }
+
+/** A quiet "Archive workstream…" (expanded Inbox items) opening the same inline confirmation as the menu, keyed by workstream. */
+export const ArchiveWorkstream = (p: ArchiveProps) => <ArchiveLink key={p.ws.workstream} {...p} />
+
+function ArchiveLink({ ctx, ws }: ArchiveProps) {
+  const [confirming, setConfirming] = useState(false)
+  const archive = useArchive(ctx, ws.workstream)
+  if (confirming) return <ArchiveConfirm archive={archive} ws={ws} onDone={() => setConfirming(false)} />
+  return <button type="button" className="fc2-link" data-action="ws-archive" disabled={archive.busy} onClick={() => { archive.reset(); setConfirming(true) }}>{'Archive workstream…'}</button>
 }
 
 const FRAMING_WORD: Readonly<Record<string, string>> = {

@@ -4,7 +4,7 @@ import { plural } from '../../pure/formatters'
 import type { InboxItemV2, TaxonomyResponse, UnitSummaryV2, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { ACTIVE_STATUSES, unitNeed } from './railData'
 import { UnitRow } from './UnitRow'
-import { FramingLine, WorkstreamMenu } from './WorkstreamMenu'
+import { FramingLine, WorkstreamMenu, noUnitsCopy } from './WorkstreamMenu'
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
 
@@ -49,10 +49,9 @@ function Units({ ctx, ws, items, taxonomy, selection }: SectionProps) {
 }
 
 function Body(p: SectionProps) {
-  const empty = p.ws.framing.design === 'awaiting' ? 'Units appear when the design is approved.' : 'No delivery units yet.'
   return <div className="fc2-rws-body">
     <FramingLine key="f" ws={p.ws} />
-    {p.ws.units.length > 0 ? <Units key="u" {...p} /> : <p key="e" className="fc2-rws-sum">{empty}</p>}
+    {p.ws.units.length > 0 ? <Units key="u" {...p} /> : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>}
   </div>
 }
 

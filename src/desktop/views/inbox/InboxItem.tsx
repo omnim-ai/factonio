@@ -11,6 +11,7 @@ import { Glyph } from '../../components/Glyph'
 import { KeyValue } from '../../components/KeyValue'
 import { fmtAgo } from '../../pure/formatters'
 import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
+import { ArchiveWorkstream } from '../rail/WorkstreamMenu'
 
 interface ItemLink { readonly label: string; readonly href: string }
 
@@ -74,6 +75,7 @@ function ItemDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
     {item.kind === 'reply_blocked' ? <ReplyInChat key="reply" ctx={ctx} item={item} /> : null}
     <div key="links" className="fc2-links">
       {itemLinks(item).map(l => <button key={l.label} type="button" className="fc2-link" data-action="open-link" data-href={l.href} onClick={() => host.navigate(l.href)}>{l.label}</button>)}
+      {item.workstream ? <ArchiveWorkstream key="archive" ctx={ctx} ws={{ workstream: item.workstream, title: item.workstream }} /> : null}
     </div>
   </>
 }

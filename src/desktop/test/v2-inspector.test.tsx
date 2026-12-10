@@ -204,6 +204,52 @@ describe('Workstreams list', () => {
     expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams&ws=ws-a&unit=pr%3A42')
   })
 
+  test('need lines open their Inbox rows, then "N more in Inbox"; a quiet audit link; zero-unit copy follows the design gate', () => {
+    const needs = [
+      { item_id: 'land_change-0001', kind: 'land_change', title: 'PR #42 is ready', unit_key: 'pr:42' },
+      { item_id: 'approve_design-0002', kind: 'approve_design', title: 'Approve the design', unit_key: null },
+    ]
+    const taxonomy = ok({ ...TAXONOMY, inbox_kinds: entries([['land_change', 'Land change'], ['approve_design', 'Approve design']]) })
+    v2Env({ taxonomy, workstreams: ok(listOf([
+      summary('ws-a', { needs, needs_you_count: 4, audit_count: 2 }),
+      summary('ws-b', { status: 'done', status_label: 'Done', tone: 'ok', needs: [], needs_you_count: 0, audit_count: 1, framing: { define: 'done', design: 'done' }, units: [] }),
+      summary('ws-c', { needs: [needs[0]], needs_you_count: 1, audit_count: 0, units: [] }),
+    ])) })
+    const tree = at(mountArea('page'), '#/factonio?tab=workstreams')
+    const [a, b, c] = findAll(tree, hasCls('fc2-ws')).map(h => h.node)
+    const navs = (n: unknown) => findAll(n, hasCls('fc2-nav-link')).map(h => [normText(h.node), h.node.props['href']])
+    expect(navs(a)).toEqual([
+      ['Land change PR #42 is ready \u2197', '/factonio?tab=inbox&item=land_change-0001'],
+      ['Approve design Approve the design \u2197', '/factonio?tab=inbox&item=approve_design-0002'],
+      ['2 more in Inbox \u2197', '/factonio?tab=inbox'],
+      ['2 audit findings \u2197', '/factonio?tab=ledger&preset=flagged&workstream=ws-a'],
+    ])
+    expect(navs(b)).toEqual([['1 audit finding \u2197', '/factonio?tab=ledger&preset=flagged&workstream=ws-b']])
+    expect(navs(c)).toEqual([['Land change PR #42 is ready \u2197', '/factonio?tab=inbox&item=land_change-0001']])
+    // Units appear after design approval only while that approval is awaited.
+    expect([normText(get(b, hasCls('fc2-ws-pad'))), normText(get(c, hasCls('fc2-ws-pad')))]).toEqual(['No delivery units yet.', 'Units appear when the design is approved.'])
+    fire(find(a, hasCls('fc2-nav-link')))
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=inbox&item=land_change-0001')
+    // An older backend without needs / audit_count renders neither.
+    v2Env({ workstreams: ok(listOf([summary('ws-old')])) })
+    expect(findAll(at(mountArea('page'), '#/factonio?tab=workstreams'), hasCls('fc2-nav-link'))).toEqual([])
+  })
+
+  test('the card menu archives with an inline confirmation (no "Open in Workstreams"); a refusal shows the server message and refetches', async () => {
+    v2Env({ workstreams: ok(listOf([summary('ws-a')])) })
+    const refusal = { status: 409, body: { detail: { ok: false, refused: true, error: 'The workstream has running cards.', code: 'conflict', message: 'The workstream has running cards.' } } }
+    const m = mountArea('page', { rest: () => Promise.reject(refusal) })
+    const card = () => get(at(m, '#/factonio?tab=workstreams'), hasCls('fc2-ws'))
+    fire(find(card(), byAttr('data-action', 'ws-menu')))
+    expect(findAll(card(), byAttr('role', 'menuitem')).map(h => normText(h.node))).toEqual(['Archive'])
+    fire(find(card(), byAttr('data-action', 'ws-archive')))
+    expect(m.posts()).toEqual([])
+    fire(find(card(), byAttr('data-action', 'confirm-archive')))
+    await tick()
+    expect(m.posts().map(r => r.path)).toEqual(['/workstreams/ws-a/archive'])
+    expect([normText(get(card(), byAttr('role', 'alert'))), m.client.invalidated]).toEqual(['The workstream has running cards.', ['factonio/v2']])
+  })
+
   test('empty, filtered-empty, loading, error and older-backend states', () => {
     const view = (answers: Record<string, Answer>, hash = '#/factonio?tab=workstreams', caps?: string[]) => {
       v2Env(answers, caps)
@@ -358,6 +404,66 @@ describe('Unit Inspector', () => {
     const ws = bar(INSPECT)
     expect([find(ws, hasCls('fc2-actbar-text')), findAll(ws, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual([null, ['approve_design']])
     expect(normText(bar(`${INSPECT}&unit=pr%3A40`))).toBe('Nothing needed from you')
+  })
+
+  test('X6: a bad/warn unit without an action or inbox item never says "Nothing needed from you"', () => {
+    const rejected = { ...UNIT, key: 'pr:41', title: 'Rejected unit', state: 'attention', badge: 'Rejected', tone: 'bad', actions: [] }
+    const waiting = { ...rejected, key: 'pr:43', tone: 'warn' }
+    env3(ok(detailOf({ units: [UNIT, MERGED, rejected, waiting] })))
+    for (const key of ['pr%3A41', 'pr%3A43']) {
+      const tree = at(mountArea('page'), `${INSPECT}&unit=${key}`)
+      expect([find(tree, byAttr('aria-label', 'Owner action')), normText(tree).includes('Nothing needed from you')]).toEqual([null, false])
+    }
+    expect(normText(get(at(mountArea('page'), `${INSPECT}&unit=pr%3A40`), byAttr('aria-label', 'Owner action')))).toBe('Nothing needed from you')
+  })
+
+  test('the default stage is the served featured_stage; &stage= still wins; an unknown one falls back to the furthest reached', () => {
+    const selected = (unit: Rec, hash = '') => {
+      env3(ok(detailOf({ units: [{ ...UNIT, ...unit }] })))
+      return steps(at(mountArea('page'), `${INSPECT}&unit=pr%3A42${hash}`)).filter(s => s[2] === 'true').map(s => s[0])
+    }
+    expect(selected({ featured_stage: 'ai_verification' })).toEqual(['ai_verification'])
+    expect(selected({ featured_stage: 'ai_verification' }, '&stage=build')).toEqual(['build'])
+    expect(selected({ featured_stage: 'bogus' })).toEqual(['merge_gate'])
+    expect(selected({})).toEqual(['merge_gate'])
+  })
+
+  test('workstream header: a quiet audit link, the workstream menu (Archive, no "Open in Workstreams"); zero-unit copy follows the design gate', () => {
+    env3(ok(detailOf({ audit_count: 3 })))
+    const m = mountArea('page')
+    const head = () => get(at(m, INSPECT), hasCls('fc2-insp-head'))
+    const audit = get(head(), hasCls('fc2-audit-link'))
+    expect([normText(audit), audit.props['href']]).toEqual(['3 audit findings \u2197', `/factonio?tab=ledger&preset=flagged&workstream=${WS}`])
+    fire(find(head(), byAttr('data-action', 'ws-menu')))
+    expect(findAll(head(), byAttr('role', 'menuitem')).map(h => normText(h.node))).toEqual(['Archive'])
+    // A unit header carries neither; without audit findings the workstream header has no link.
+    env3()
+    const unitHead = get(at(mountArea('page'), `${INSPECT}&unit=pr%3A42`), hasCls('fc2-insp-head'))
+    expect([find(unitHead, hasCls('fc2-audit-link')), find(unitHead, byAttr('data-action', 'ws-menu'))]).toEqual([null, null])
+    expect(find(get(at(mountArea('page'), INSPECT), hasCls('fc2-insp-head')), hasCls('fc2-audit-link'))).toBeNull()
+    const empty = (framing: Rec) => { env3(ok(detailOf({ units: [], framing }))); return normText(panel(at(mountArea('page'), INSPECT))) }
+    expect(empty({ define: 'done', design: 'awaiting' })).toContain('Units appear when the design is approved.')
+    const framing = empty({ define: 'running', design: null })
+    expect([framing.includes('No delivery units yet.'), framing.includes('Units appear when the design is approved.')]).toEqual([true, false])
+  })
+
+  test('an Archive confirmation opened for one workstream never carries over to the next cached Inspector', async () => {
+    v2Env({ workstream: o => ok(detailOf({ ...summary(String(o.queryKey[3])), units: [] })), trail: ok(TRAIL), inbox: ok(INBOX) })
+    const m = mountArea('page', { rest: () => ({ ok: true }) })
+    const head = (ws: string) => get(at(m, `#/factonio?tab=workstreams&ws=${ws}`), hasCls('fc2-insp-head'))
+    head('ws-b')
+    fire(find(head('ws-a'), byAttr('data-action', 'ws-menu')))
+    fire(find(head('ws-a'), byAttr('data-action', 'ws-archive')))
+    expect(find(head('ws-a'), byAttr('data-action', 'confirm-archive'))).not.toBeNull()
+    const b = head('ws-b')
+    expect([normText(get(b, hasCls('fc2-view-title'))), find(b, byAttr('data-action', 'confirm-archive')), find(b, byAttr('role', 'menu'))]).toEqual(['Title of ws-b', null, null])
+    await tick()
+    expect(m.posts().filter(r => r.path.endsWith('/archive'))).toEqual([])
+    fire(find(head('ws-b'), byAttr('data-action', 'ws-menu')))
+    fire(find(head('ws-b'), byAttr('data-action', 'ws-archive')))
+    fire(find(head('ws-b'), byAttr('data-action', 'confirm-archive')))
+    await tick()
+    expect(m.posts().filter(r => r.path.endsWith('/archive')).map(r => r.path)).toEqual(['/workstreams/ws-b/archive'])
   })
 
   test('unknown workstream (404) and unknown unit; loading and unsupported', () => {

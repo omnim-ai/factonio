@@ -6,8 +6,11 @@ import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
+import { pageHref } from '../../api/routes'
 import { plural } from '../../pure/formatters'
 import type { TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
+import { AuditLink, NavLink } from '../rail/NavLink'
+import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
 import { listQuery, useOlderPages, useRepoOptions, useTaxonomy, useWorkstreamList } from './data'
 import type { ListFilters } from './data'
 import type { Go, WsRoute } from './route'
@@ -18,8 +21,25 @@ const ALL = 'all'
 const unitsLine = (w: Pick<WorkstreamSummaryV2, 'done_units' | 'planned_units'>): string =>
   w.planned_units === null ? `${plural(w.done_units, 'unit', 'units')} done` : `${w.done_units} of ${plural(w.planned_units, 'unit', 'units')} done`
 
-/** One workstream: title, served status badge, repo, done / planned and its unit rows; every row opens the Inspector. */
-function WorkstreamCard({ w, labels, go }: { w: WorkstreamSummaryV2; labels: readonly string[]; go: Go }) {
+/** The served gates (`needs`, at most three) as Inbox links, then "N more in Inbox ↗" up to `needs_you_count`. */
+function NeedLines({ w, taxonomy }: { w: WorkstreamSummaryV2; taxonomy: TaxonomyResponse | undefined }) {
+  const needs = w.needs as WorkstreamSummaryV2['needs'] | undefined
+  if (!Array.isArray(needs)) return null // an older backend serves no `needs`
+  const more = w.needs_you_count - needs.length
+  if (needs.length === 0 && more <= 0) return null
+  return <ul className="fc2-ws-needs" aria-label="Needs you">
+    {needs.map(n => <li key={n.item_id} data-kind={n.kind}>
+      <NavLink href={pageHref({ tab: 'inbox', item: n.item_id })}>
+        <span key="k" className="fc2-chip">{taxonomyLabel(taxonomy, 'inbox_kinds', n.kind)}</span>
+        <span key="t" className="fc2-ws-need-title">{n.title}</span>
+      </NavLink>
+    </li>)}
+    {more > 0 ? <li key="more"><NavLink href={pageHref({ tab: 'inbox' })}>{`${more} more in Inbox`}</NavLink></li> : null}
+  </ul>
+}
+
+/** One workstream: title, served status badge, menu, repo, done / planned, its gates, audit link and unit rows. */
+function WorkstreamCard({ ctx, w, taxonomy, labels, go }: { ctx: PluginContext; w: WorkstreamSummaryV2; taxonomy: TaxonomyResponse | undefined; labels: readonly string[]; go: Go }) {
   return <article className="fc2-ws" data-ws={w.workstream} data-status={w.status}>
     <header key="h" className="fc2-ws-head">
       <h3 key="t" className="fc2-ws-title">
@@ -27,10 +47,13 @@ function WorkstreamCard({ w, labels, go }: { w: WorkstreamSummaryV2; labels: rea
       </h3>
       <Badge key="b" tone={w.tone}>{w.status_label}</Badge>
       <span key="m" className="fc2-ws-meta">{[w.repo ?? 'No repository', unitsLine(w)].join(' · ')}</span>
+      <WorkstreamMenu key="menu" ctx={ctx} ws={w} inWorkstreams />
     </header>
+    <NeedLines key="n" w={w} taxonomy={taxonomy} />
+    <AuditLink key="a" count={w.audit_count} workstream={w.workstream} />
     {w.units.length > 0
       ? <ul key="u" className="fc2-units">{w.units.map(u => <UnitRow key={u.key} unit={u} labels={labels} onOpen={() => go({ ws: w.workstream, unit: u.key, stage: null })} />)}</ul>
-      : <p key="u" className="fc2-help fc2-ws-pad">{'Units appear when the design is approved.'}</p>}
+      : <p key="u" className="fc2-help fc2-ws-pad">{noUnitsCopy(w.framing)}</p>}
   </article>
 }
 
@@ -96,7 +119,7 @@ function ListBody({ ctx, route, go }: { ctx: PluginContext; route: WsRoute; go: 
     </div>
     <ScreenState key="list" query={page.query} paused={page.paused} isEmpty={d => d.workstreams.length === 0} empty={<NoMatch filtered={f.status !== null || f.repo !== null} go={go} />}>
       {() => <div className="fc2-ws-list">
-        {more.rows.map(w => <WorkstreamCard key={w.workstream} w={w} labels={labels} go={go} />)}
+        {more.rows.map(w => <WorkstreamCard key={w.workstream} ctx={ctx} w={w} taxonomy={taxonomy} labels={labels} go={go} />)}
         {more.canLoad ? <button key="more" type="button" className="fc2-btn fc2-more" data-action="load-more" disabled={more.busy} aria-busy={more.busy ? 'true' : 'false'} onClick={() => { void more.load() }}>{'Load more'}</button> : null}
         {more.error ? <p key="err" className="fc2-err" role="alert">{more.error}</p> : null}
       </div>}
