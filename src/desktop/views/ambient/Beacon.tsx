@@ -63,7 +63,7 @@ function Counts({ attention }: { attention: AttentionSummaryV2 }) {
     </span>,
     <span key="sep" className="fc2-sep" aria-hidden="true">{'·'}</span>,
     <span key="run" className="fc2-beacon-part" data-muted={attention.running_count > 0 ? 'false' : 'true'}>
-      {attention.running_count > 0 ? <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="rs" /></span> : null}
+      {attention.running_count > 0 ? <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="spin" /></span> : null}
       {runningPhrase(attention.running_count)}
     </span>,
   ]

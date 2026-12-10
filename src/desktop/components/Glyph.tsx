@@ -1,13 +1,11 @@
 import type { ReactNode } from 'react'
+import { useMemo } from '../api/runtime'
 
-// State glyphs differ by SHAPE so state survives forced colours: ring, raster scan, dot, cross, diamond, half, dash.
-export type GlyphKind = 'ring' | 'rs' | 'dot' | 'x' | 'dia' | 'half' | 'dash'
+// State glyphs differ by SHAPE so state survives forced colours: ring, spinner, dot, cross, diamond, half, dash.
+export type GlyphKind = 'ring' | 'spin' | 'dot' | 'x' | 'dia' | 'half' | 'dash'
 
-const RASTER = [0, 4, 8].flatMap(y => [0, 4, 8].map(x => <rect key={`${x}-${y}`} x={x} y={y} width={3} height={3} />))
-
-const SHAPES: Readonly<Record<GlyphKind, ReactNode>> = {
+const SHAPES: Readonly<Record<Exclude<GlyphKind, 'spin'>, ReactNode>> = {
   ring: <circle className="fc2-g-s" cx={5.5} cy={5.5} r={3.6} />,
-  rs: RASTER,
   dot: <circle cx={5.5} cy={5.5} r={4.2} />,
   x: <path className="fc2-g-s" d="M2.2 2.2l6.6 6.6M8.8 2.2 2.2 8.8" />,
   dia: <path d="M5.5.6 10.4 5.5 5.5 10.4.6 5.5Z" />,
@@ -15,10 +13,28 @@ const SHAPES: Readonly<Record<GlyphKind, ReactNode>> = {
   dash: <path className="fc2-g-s" d="M2.5 5.5h6" />,
 }
 
-/** One 11px state glyph; decorative unless `label` names it. The raster scan is the only running cue. */
+/** The `.fc2-spin` rotation period in styles.ts (1.2s); the phase lock must use the same value. */
+const SPIN_PERIOD_MS = 1200
+
+const a11y = (label: string | undefined) => ({ role: label ? 'img' : undefined, 'aria-label': label || undefined, 'aria-hidden': label ? undefined : 'true' as const })
+
+/**
+ * The stock Hermes Desktop session spinner (ring + rounded quarter arc). The negative delay, fixed at mount, puts
+ * every spinner on one shared rotation, so re-renders and late mounts never restart or desync it. Always an image
+ * named `label`, else "Running", so every running cue is announced.
+ */
+function Spinner({ label }: { label: string | undefined }) {
+  const delay = useMemo(() => `-${Math.floor((globalThis.performance?.now?.() ?? 0) % SPIN_PERIOD_MS)}ms`, [])
+  return <svg className="fc2-g fc2-spin" data-glyph="spinner" viewBox="0 0 10 10" focusable="false" style={{ animationDelay: delay }} {...a11y(label || 'Running')}>
+    <circle key="r" cx={5} cy={5} fill="none" r={4} stroke="currentColor" strokeOpacity={0.25} strokeWidth={1.6} />
+    <path key="a" d="M5 1a4 4 0 0 1 4 4" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth={1.6} />
+  </svg>
+}
+
+/** One 11px state glyph; decorative unless `label` names it (the spinner is always named). The spinner is the only running cue. */
 export function Glyph({ kind, label }: { kind: GlyphKind; label?: string }) {
-  return <svg className={kind === 'rs' ? 'fc2-g fc2-rs' : 'fc2-g'} data-glyph={kind} viewBox="0 0 11 11" focusable="false"
-    role={label ? 'img' : undefined} aria-label={label || undefined} aria-hidden={label ? undefined : 'true'}>
+  if (kind === 'spin') return <Spinner label={label} />
+  return <svg className="fc2-g" data-glyph={kind} viewBox="0 0 11 11" focusable="false" {...a11y(label)}>
     {SHAPES[kind]}
   </svg>
 }

@@ -1,3 +1,8 @@
+import { WATERMARK_MASK } from './watermark.generated'
+
+// The idle/empty states that carry the watermark (fc2:watermark); nested calm lines inside the no-session rail do not.
+const IDLE = ':is(.fc2-calm[data-empty="inbox"], .fc2-calm[data-empty="workstreams"], .fc2-rail-empty, .fc2-rail-list > .fc2-rail-calm:last-child):not(.fc2-rail-empty *)'
+
 export const STYLES = `
 /* ===================================================================================================
    v2 design system (prefix fc2-). Host theme tokens + color-mix only. Type scale 11/12/13/15/18, 24px
@@ -10,10 +15,10 @@ export const STYLES = `
   --fc2-t11: 11px; --fc2-t12: 12px; --fc2-t13: 13px; --fc2-t15: 15px; --fc2-t18: 18px;
   --fc2-r1: 4px; --fc2-r2: 6px; --fc2-r3: 10px;
   --fc2-ease: cubic-bezier(.23, 1, .32, 1); --fc2-dur: 160ms;
-  --fc2-fg-0: var(--ui-text-primary); --fc2-fg-1: var(--ui-text-secondary); --fc2-fg-2: var(--ui-text-tertiary);
+  --fc2-fg-0: var(--ui-text-primary); --fc2-fg-1: var(--ui-text-secondary); --fc2-fg-2: color-mix(in srgb, var(--ui-text-primary) 70%, transparent);
   --fc2-bg-1: var(--ui-bg-elevated, transparent); --fc2-bg-2: var(--ui-row-hover-background); --fc2-sel: var(--ui-row-active-background);
   --fc2-line: var(--ui-stroke-secondary); --fc2-line-2: var(--ui-stroke-primary); --fc2-focus: var(--ui-accent);
-  --fc2-ok: var(--ui-success);
+  --fc2-ok: var(--ui-success, var(--ui-green, var(--ui-text-secondary)));
   --fc2-bad: var(--dt-destructive);
   --fc2-warn: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success))));
   --fc2-info: var(--ui-info, var(--ui-accent));
@@ -30,11 +35,9 @@ export const STYLES = `
 .fc2-mono, .fc2-cmd code { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); font-variant-ligatures: none; }
 .fc2-g { width: 11px; height: 11px; flex: none; fill: currentColor; overflow: visible; }
 .fc2-g .fc2-g-s { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
-.fc2-rs rect { opacity: .25; animation: fc2-rs 1.26s linear infinite; }
-.fc2-rs rect:nth-child(2) { animation-delay: .14s; } .fc2-rs rect:nth-child(3) { animation-delay: .28s; } .fc2-rs rect:nth-child(4) { animation-delay: .42s; }
-.fc2-rs rect:nth-child(5) { animation-delay: .56s; } .fc2-rs rect:nth-child(6) { animation-delay: .7s; } .fc2-rs rect:nth-child(7) { animation-delay: .84s; }
-.fc2-rs rect:nth-child(8) { animation-delay: .98s; } .fc2-rs rect:nth-child(9) { animation-delay: 1.12s; }
-@keyframes fc2-rs { 0% { opacity: 1; } 35%, 100% { opacity: .25; } }
+.fc2-spin { fill: none; transform-origin: 50% 50%; animation: fc2-spin 1.2s linear infinite; }
+@keyframes fc2-spin { to { transform: rotate(360deg); } }
+:root[data-renderer-animations-paused] .fc2-spin { animation: none !important; }
 .fc2-chev { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--fc2-dur) var(--fc2-ease); }
 [aria-expanded="true"] > .fc2-chev { transform: rotate(90deg); }
 .fc2-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none; border: 1px solid color-mix(in srgb, var(--fc2-tone) 40%, transparent); border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-tone) 12%, transparent); color: color-mix(in srgb, var(--fc2-tone) 82%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 500; line-height: 16px; white-space: nowrap; }
@@ -443,8 +446,26 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-rd-stages li:last-child { border-bottom: 0; }
 .fc2-rd-label { flex: 1 1 auto; min-width: 0; }
 .fc2-rd-time { flex: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
-.fc2-rail-empty { display: flex; flex-direction: column; gap: 12px; padding: 28px 16px; }
+.fc2-rail-empty { display: flex; flex-direction: column; gap: 12px; margin: 8px; padding: 28px 16px; }
 .fc2-rail-empty .fc2-help { margin: 4px 0 0; }
+
+/* == fc2:watermark == Idle states (the empty Inbox and Workstreams, the no-session rail, an empty session list)
+   carry the faint Factonio hand-and-orb: the generated logo mask painted in the theme foreground, framed by a
+   drafting double hairline. No colour literal and no request: the mask is an inline data URI. */
+${IDLE} {
+  --fc2-wm: url("${WATERMARK_MASK}");
+  position: relative; isolation: isolate; overflow: hidden; min-height: 128px;
+  border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); outline: 1px dashed var(--fc2-line); outline-offset: -5px;
+}
+${IDLE}::after {
+  content: ""; position: absolute; z-index: -1; right: 8px; bottom: 8px; width: 112px; height: 112px; pointer-events: none;
+  background: color-mix(in srgb, var(--foreground, var(--ui-text-primary)) 10%, transparent);
+  -webkit-mask-image: var(--fc2-wm); mask-image: var(--fc2-wm);
+  -webkit-mask-size: contain; mask-size: contain; -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center;
+}
+@media (forced-colors: active) {
+  ${IDLE}::after { display: none; }
+}
 
 /* == fc2:directives == */
 .fc2-yt { display: flex; flex-direction: column; gap: 10px; max-width: 560px; padding: 12px 14px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
@@ -464,8 +485,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 }
 @media (prefers-reduced-motion: reduce) {
   :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) *, :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) *::before { transition-duration: 0ms !important; }
-  .fc2-rs rect { animation: none; opacity: .3; }
-  .fc2-rs rect:nth-child(odd) { opacity: 1; }
+  .fc2-spin { animation: none; }
   .fc2-hold[data-holding="true"]::before { transition: transform 1000ms steps(4) !important; }
 }
 `

@@ -478,9 +478,9 @@ describe('design-system primitives', () => {
   test('Badge: two sizes, five tones, shape glyphs for ok / bad / warn only', () => {
     const badge = (props: Rec) => get(renderOnce(() => h(Badge, { ...props, children: 'Label' })), n => n.type === 'span')
     const read = (n: HostNode) => [n.props['className'], n.props['data-tone'], find(n, x => x.type === 'svg')?.node.props['data-glyph'] ?? null]
-    expect([{ tone: 'ok' }, { tone: 'bad', size: 'md' }, { tone: 'warn' }, { tone: 'info' }, {}, { tone: 'ok', glyph: null }, { tone: 'info', glyph: 'rs' }].map(p => read(badge(p)))).toEqual([
+    expect([{ tone: 'ok' }, { tone: 'bad', size: 'md' }, { tone: 'warn' }, { tone: 'info' }, {}, { tone: 'ok', glyph: null }, { tone: 'info', glyph: 'spin' }].map(p => read(badge(p)))).toEqual([
       ['fc2-badge fc2-badge--sm', 'ok', 'dot'], ['fc2-badge fc2-badge--md', 'bad', 'x'], ['fc2-badge fc2-badge--sm', 'warn', 'dia'],
-      ['fc2-badge fc2-badge--sm', 'info', null], ['fc2-badge fc2-badge--sm', 'muted', null], ['fc2-badge fc2-badge--sm', 'ok', null], ['fc2-badge fc2-badge--sm', 'info', 'rs'],
+      ['fc2-badge fc2-badge--sm', 'info', null], ['fc2-badge fc2-badge--sm', 'muted', null], ['fc2-badge fc2-badge--sm', 'ok', null], ['fc2-badge fc2-badge--sm', 'info', 'spinner'],
     ])
   })
 
@@ -488,7 +488,7 @@ describe('design-system primitives', () => {
     const tree = renderOnce(() => h(Spine, { states: ['pass', 'running', 'pending', 'fail'], labels: ['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'] }))
     const spine = get(tree, byAttr('role', 'img'))
     expect(spine.props['aria-label']).toBe('Build passed, Mechanical Verification running, AI Verification waiting, Merge Gate failed')
-    expect(findAll(spine, n => n.type === 'svg').map(x => x.node.props['data-glyph'])).toEqual(['dot', 'rs', 'ring', 'x'])
+    expect(findAll(spine, n => n.type === 'svg').map(x => x.node.props['data-glyph'])).toEqual(['dot', 'spinner', 'ring', 'x'])
     expect(get(renderOnce(() => h(Spine, { states: ['warn', 'skipped'], labels: [] })), byAttr('role', 'img')).props['aria-label']).toBe('Stage 1 needs attention, Stage 2 skipped')
   })
 
