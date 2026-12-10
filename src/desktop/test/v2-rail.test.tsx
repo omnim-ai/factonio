@@ -897,6 +897,67 @@ describe('sidebar cockpit', () => {
     }
   })
 
+  test('a manual scope change (All chats, N more in other chats) cancels a reveal pending after a failed read; a remount keeps the choice', async () => {
+    const globalBox = GLOBAL_FOCUS([item('far:1', 'approve_design', true, { workstream: 'other', unit_key: null, in_session: false })])
+    const answers = cockpit({ [`workstreams/global/focus/${S}`]: { ...WORKSTREAMS, scope: 'global' }, [`inbox/global/focus/${S}`]: globalBox })
+    env.queryData = { v2: (o: Opts) => {
+      const k = (o.queryKey as QueryKey).slice(2).join('/')
+      return Object.hasOwn(answers, k) ? { ...ok(answers[k]), refetch: () => Promise.reject(new Error('offline')) } : LOADING
+    } }
+    for (const control of ['scope', 'other-chats']) {
+      const storage = makeStorage({ 'rail.scope': 'global' })
+      const m = mountArea('pane', { focused: S, storage })
+      m.render()
+      revealItem({ storage } as never, 'gone:1', 'session')
+      m.render()
+      await settle()
+      const before = m.render()
+      expect([control, (storage.data['rail.focus'] as Rec)['itemId'], storage.data['rail.scope'], segBtn(before, 'session').node.props['aria-pressed']]).toEqual([control, 'gone:1', 'session', 'true'])
+      fire(control === 'scope' ? segBtn(before, 'global') : hit(before, byAttr('data-action', 'other-chats')))
+      m.render()
+      await settle()
+      const tree = m.render()
+      expect([control, segBtn(tree, 'global').node.props['aria-pressed'], storage.data['rail.scope'], storage.data['rail.focus']]).toEqual([control, 'true', 'global', null])
+      m.unmount()
+      const again = mountArea('pane', { focused: S, storage })
+      again.render()
+      await settle()
+      expect([control, segBtn(again.render(), 'global').node.props['aria-pressed']]).toEqual([control, 'true'])
+      again.unmount()
+    }
+  })
+
+  test('a reveal pending after a failed read expires once a later settled successful read lacks the item; stale or in-flight reads keep it', async () => {
+    const storage = makeStorage()
+    const answers = cockpit()
+    let feed: Rec = {}
+    env.queryData = { v2: (o: Opts) => {
+      const k = (o.queryKey as QueryKey).slice(2).join('/')
+      if (k === `inbox/session/${S}`) return { ...ok(COCKPIT_INBOX), ...feed, refetch: () => Promise.reject(new Error('offline')) }
+      return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+    } }
+    const m = mountArea('pane', { focused: S, storage })
+    m.render()
+    revealItem({ storage } as never, 'gone:1', 'session')
+    m.render()
+    await settle()
+    const at = (storage.data['rail.focus'] as Rec)['at'] as number
+    for (const notYet of [{ isSuccess: true, dataUpdatedAt: at - 1 }, { isSuccess: true, isFetching: true, dataUpdatedAt: at + 1 }, { isSuccess: false, isError: true, dataUpdatedAt: at + 1 }]) {
+      feed = notYet
+      m.render()
+      await settle()
+      m.render()
+      expect([notYet, (storage.data['rail.focus'] as Rec)['itemId']]).toEqual([notYet, 'gone:1'])
+    }
+    feed = { isSuccess: true, isFetching: false, dataUpdatedAt: at + 1 }
+    m.render()
+    await settle()
+    m.render()
+    await settle()
+    expect([storage.data['rail.focus'], m.focusLog, segBtn(m.render(), 'session').node.props['aria-pressed']]).toEqual([null, [], 'true'])
+    m.unmount()
+  })
+
   test('↗ contract: every link in the sidebar carries ↗; scope, folds, disclosures and item toggles never navigate', () => {
     const m = mountRail({ width: 320, answers: cockpit() })
     fire(find(m.render(), byAttr('data-action', 'fold-needs')))

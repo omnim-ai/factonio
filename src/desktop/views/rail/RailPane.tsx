@@ -65,10 +65,16 @@ const confirmsAbsent = (answer: unknown, id: string): boolean => {
   })
 }
 
+/** True when a successful read that settled after the reveal (`at`) is the query's current answer. */
+const settledAfter = (q: unknown, at: number): boolean => {
+  const r = q as { isSuccess?: unknown; isFetching?: unknown; dataUpdatedAt?: unknown } | null
+  return r !== null && r.isSuccess === true && r.isFetching !== true && typeof r.dataUpdatedAt === 'number' && r.dataUpdatedAt > at
+}
+
 /**
  * A reveal starts a fresh inbox read (TanStack's `refetch` cancels one already in flight); the reveal whose fresh
- * read succeeded without its item is returned, so that request expires rather than waiting forever. A failed or
- * rejected read keeps it pending until the feed recovers.
+ * read, or any later settled successful read of the feed, lists its items without its item is returned, so that
+ * request expires rather than waiting forever. A failed or rejected read keeps it pending until the feed recovers.
  */
 function useAbsentReveal(focus: RailFocus | null, query: { refetch(): Promise<unknown> }): number | null {
   const [absent, setAbsent] = useState<number | null>(null)
@@ -83,6 +89,8 @@ function useAbsentReveal(focus: RailFocus | null, query: { refetch(): Promise<un
     q.refetch().then(answer => { if (live && confirmsAbsent(answer, id)) setAbsent(at) }, () => undefined)
     return () => { live = false }
   }, [at, id])
+  const recovered = at !== null && id !== null && settledAfter(query, at) && confirmsAbsent(query, id)
+  useEffect(() => { if (recovered) setAbsent(at) }, [recovered, at])
   return absent
 }
 
@@ -155,19 +163,33 @@ const scopeOptions = (focused: string | null, session: InboxResponse | undefined
   { value: 'global', label: 'All chats', count: status?.attention?.need_you_count ?? null, need: true },
 ]
 
-/** The persisted scope (`rail.scope`); no focused chat forces `All chats`, and a pending reveal shows (and keeps)
- * the scope that holds its item at once. */
-function useScope(ctx: PluginContext, focused: string | null, focus: RailFocus | null) {
+/**
+ * The persisted scope (`rail.scope`); no focused chat forces `All chats`. A reveal shows the scope that holds its
+ * item at once and persists it, once per reveal (`at`); a manual choice cancels the pending reveal and wins.
+ */
+function useScope(ctx: PluginContext, focused: string | null, focus: RailFocus | null, cancelReveal: () => void) {
   const [chosen, setScope] = usePersistedChoice(ctx, 'rail.scope', RAIL_SCOPES, 'session')
-  const wanted = focus === null ? chosen as RailScope : focus.scope
-  useEffect(() => { if (focused !== null && wanted !== chosen) setScope(wanted) })
-  return [focused === null ? 'global' : wanted, setScope] as const
+  const [applied, setApplied] = useState<number | null>(null)
+  const pending = focus !== null && focus.at !== applied ? focus : null
+  const at = pending?.at ?? null
+  const scope = pending?.scope ?? null
+  useEffect(() => {
+    if (at === null || scope === null) return
+    setApplied(at)
+    if (focused !== null && scope !== chosen) setScope(scope)
+  }, [at, scope, focused, chosen, setScope])
+  const choose = (next: string) => {
+    if (focus !== null) cancelReveal()
+    setScope(next)
+  }
+  const wanted = pending === null ? chosen as RailScope : pending.scope
+  return [focused === null ? 'global' : wanted, choose] as const
 }
 
 function ScopedRail({ ctx, focused, wide }: { ctx: PluginContext; focused: string | null; wide: boolean }) {
   const { status } = useStatusQuery(ctx)
   const { focus, done } = useRailFocus(ctx)
-  const [scope, setScope] = useScope(ctx, focused, focus)
+  const [scope, setScope] = useScope(ctx, focused, focus, done)
   const ws = useRailRead(ctx, 'workstreams', scope, focused)
   const inbox = useRailRead(ctx, 'inbox', scope, focused)
   const absent = useAbsentReveal(focus, inbox.query)

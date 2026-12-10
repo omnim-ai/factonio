@@ -9234,6 +9234,10 @@ var confirmsAbsent = (answer, id) => {
     return row?.id === id && row.needs_you === true;
   });
 };
+var settledAfter = (q, at) => {
+  const r = q;
+  return r !== null && r.isSuccess === true && r.isFetching !== true && typeof r.dataUpdatedAt === "number" && r.dataUpdatedAt > at;
+};
 function useAbsentReveal(focus, query) {
   const [absent, setAbsent] = useState(null);
   const queryRef = useRef(query);
@@ -9257,6 +9261,11 @@ function useAbsentReveal(focus, query) {
       live = false;
     };
   }, [at, id]);
+  const recovered = at !== null && id !== null && settledAfter(query, at) && confirmsAbsent(query, id);
+  useEffect(() => {
+    if (recovered)
+      setAbsent(at);
+  }, [recovered, at]);
   return absent;
 }
 var activeCount = (counts) => [...ACTIVE_STATUSES].reduce((n, s) => n + (counts[s] ?? 0), 0);
@@ -9362,19 +9371,31 @@ var scopeOptions = (focused, session, status) => [
   { value: "session", label: "This chat", count: focused === null ? null : session?.summary.need_you_count ?? null, need: true, disabled: focused === null },
   { value: "global", label: "All chats", count: status?.attention?.need_you_count ?? null, need: true }
 ];
-function useScope2(ctx, focused, focus) {
+function useScope2(ctx, focused, focus, cancelReveal) {
   const [chosen, setScope] = usePersistedChoice(ctx, "rail.scope", RAIL_SCOPES, "session");
-  const wanted = focus === null ? chosen : focus.scope;
+  const [applied, setApplied] = useState(null);
+  const pending = focus !== null && focus.at !== applied ? focus : null;
+  const at = pending?.at ?? null;
+  const scope = pending?.scope ?? null;
   useEffect(() => {
-    if (focused !== null && wanted !== chosen)
-      setScope(wanted);
-  });
-  return [focused === null ? "global" : wanted, setScope];
+    if (at === null || scope === null)
+      return;
+    setApplied(at);
+    if (focused !== null && scope !== chosen)
+      setScope(scope);
+  }, [at, scope, focused, chosen, setScope]);
+  const choose = (next) => {
+    if (focus !== null)
+      cancelReveal();
+    setScope(next);
+  };
+  const wanted = pending === null ? chosen : pending.scope;
+  return [focused === null ? "global" : wanted, choose];
 }
 function ScopedRail({ ctx, focused, wide }) {
   const { status } = useStatusQuery(ctx);
   const { focus, done } = useRailFocus(ctx);
-  const [scope, setScope] = useScope2(ctx, focused, focus);
+  const [scope, setScope] = useScope2(ctx, focused, focus, done);
   const ws = useRailRead(ctx, "workstreams", scope, focused);
   const inbox = useRailRead(ctx, "inbox", scope, focused);
   const absent = useAbsentReveal(focus, inbox.query);
