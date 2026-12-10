@@ -454,9 +454,11 @@ def retry_reason(round_index: int, max_retries: Any) -> str:
 
 
 def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> list[dict[str, Any]]:
-    """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge);
-    while a Build retry is queued or running it pins the previous rounds and is disabled."""
-    if unit["countersigned"]:
+    """Countersign of the unit's settled, uncountersigned failing round (`countersign_target`, whatever its badge),
+    pinned to the registered slug of the unit's repository (none when it is unregistered); while a Build retry is
+    queued or running it pins the previous rounds and is disabled."""
+    slug = unit_policy(unit, facts)[2]
+    if unit["countersigned"] or slug is None:
         return []
     retry = retry_round(unit["cards"])
     rounds = unit_rounds(unit["cards"])[:-1] if retry is not None else [unit["cards"]]
@@ -465,18 +467,19 @@ def _countersign(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -
         return []
     reason = retry_reason(retry, facts.meta.get("max_retries")) if retry is not None else None
     return [actions.countersign_action(
-        repo=str(target["repo"]), change_id=target["change_id"], expected_head_sha=target["head_sha"],
+        repo=slug, change_id=target["change_id"], expected_head_sha=target["head_sha"],
         verify_card_ids=target["verify_card_ids"], panel_id=target["panel_id"], workstream=facts.workstream,
         disabled_reason=reason)]
 
 
-def _revoke(unit: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Revoke of the unit's countersign, pinned to the Change it covers (`unit_change`: a PR number or a branch)."""
-    cid = _card_id(unit["countersign_id"])
+def _revoke(unit: Mapping[str, Any], facts: WorkstreamFacts) -> list[dict[str, Any]]:
+    """Revoke of the unit's countersign, pinned to the registered slug of its repository (none when unregistered)
+    and the Change it covers (`unit_change`: a PR number or a branch)."""
+    cid, slug = _card_id(unit["countersign_id"]), unit_policy(unit, facts)[2]
     change = unit_change(str(unit["key"]), unit["cards"]) if unit["countersigned"] else None
-    if cid is None or change is None:
+    if cid is None or change is None or slug is None:
         return []
-    return [actions.revoke_countersign_action(repo=str(change[0]), change_id=change[1], countersign_id=cid)]
+    return [actions.revoke_countersign_action(repo=slug, change_id=change[1], countersign_id=cid)]
 
 
 def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], facts: WorkstreamFacts,
@@ -485,7 +488,7 @@ def unit_actions(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], fac
     if unit["merged"]:
         return []
     return [*_land(unit, gate, facts), *_publish(unit, facts.cards, facts, panels), *_countersign(unit, facts, panels),
-            *_revoke(unit)]
+            *_revoke(unit, facts)]
 
 
 def design_actions(facts: WorkstreamFacts, trail_rows: Any) -> list[dict[str, Any]]:
@@ -537,11 +540,16 @@ def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], 
     }
 
 
+NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_change", "land_change",
+                                    "review_rejection")  # live human gates only; an audit finding is never one
+
+
 def workstream_status(summary: Mapping[str, Any], units: Sequence[Mapping[str, Any]], needs: Mapping[str, int]) -> str:
-    """5-state status, highest first: ``needs_you`` (reply, publish, land-ready, design awaiting, audit finding) >
-    ``attention`` (unresolved reject / block / inconclusive or a held unit) > ``in_progress`` (a running card or live
-    check) > ``waiting`` (CI wait, queued, planned units not spawned, defined-only) > ``done``."""
-    if any(needs.get(k) for k in ("reply_blocked", "approve_design", "publish_change", "land_change", "audit_finding")):
+    """5-state status, highest first: ``needs_you`` (a live human gate: reply, design awaiting, publish, land-ready or
+    an enabled countersign) > ``attention`` (unresolved reject / block / inconclusive or a held unit) >
+    ``in_progress`` (a running card or live check) > ``waiting`` (CI wait, queued, planned units not spawned,
+    defined-only) > ``done``."""
+    if any(needs.get(k) for k in NEEDS_YOU_KINDS):
         return "needs_you"
     if summary["state"] == "attention":
         return "attention"
@@ -593,8 +601,8 @@ def block_reason(card: Card, reasons: Mapping[str, Any], roots: Sequence[str] = 
 def attention_facts(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]], trail_rows: Any
                     ) -> dict[str, list[dict[str, Any]]]:
     """What the inbox reads beyond the detail, oldest first: the needs-input cards outside landed units (``reply``,
-    with their `block_reason`), the designs awaiting the owner (``designs``) and the open audit rows (``audit``),
-    exactly what `project_view` counts; plus the Merge Gate refresh targets ``POST /v2/refresh`` kicks
+    with their `block_reason`), the designs awaiting the owner (``designs``) and the open audit rows (``audit``,
+    served as ``audit_count``, never needs-you); plus the Merge Gate refresh targets ``POST /v2/refresh`` kicks
     (``gate_targets``)."""
     roots = facts.host_roots
     settled = {id(c) for u in unit_rows if u["merged"] for c in u["cards"]}
@@ -643,7 +651,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
                                                    arenas=facts.arenas)
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
         u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels)} for u in units]
-    needs = {**needs_you_counts(unit_rows, facts.cards, rows), "audit_finding": len(facts.audit)}
+    needs = needs_you_counts(unit_rows, facts.cards, rows)
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
     detail = {
@@ -657,6 +665,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
+        "audit_count": len(facts.audit),
         "latest_activity_ms": _ms(summary["latest_activity_at"]), "created_ms": _ms(summary["created_at"]),
         "version": facts.version,
         "arenas": [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None],
@@ -667,7 +676,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
 
 SUMMARY_KEYS: tuple[str, ...] = (
     "workstream", "title", "repo", "mode", "status", "status_label", "tone", "framing", "planned_units", "done_units",
-    "running_count", "needs_you_count", "latest_activity_ms", "created_ms", "version",
+    "running_count", "needs_you_count", "audit_count", "latest_activity_ms", "created_ms", "version",
 )
 
 

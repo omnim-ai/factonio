@@ -1,10 +1,11 @@
 """`GET /v2/inbox` and the `GET /status` ``attention`` summary: the single-source attention read model.
 
 Pure core (zero I/O): `workstream_items` turns one memoized `workstreams.project_view` pair into its reply / design /
-publish / land / review / audit items (exactly what `workstreams.project_view` counts, so a workstream's
-``needs_you_count`` equals its needs-you items), `reply_items` also serves the workstream-less needs-input cards
-(`workstreams.loose_replies`), `harness_items` reads the `repos.load_repos` harness snapshot,
-`audit_items` the `ledger.flagged_on` rows, and `build_inbox` scopes, orders and summarizes them. Thin shell:
+publish / land / review items (exactly what `workstreams.project_view` counts, so a workstream's ``needs_you_count``
+equals its needs-you items), `reply_items` also serves the workstream-less needs-input cards
+(`workstreams.loose_replies`), `harness_items` reads the `repos.load_repos` harness snapshot, and `build_inbox`
+scopes, orders and summarizes them; open audit findings (`ledger.flagged_on`) are only counted (``audit_count``),
+never items: they live in Ledger → Flagged. Thin shell:
 `load_inbox` composes those read-only loaders; nothing is written, spawned or kicked.
 """
 
@@ -76,7 +77,7 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
                roots: Sequence[str] = ()) -> list[Item]:
     """``publish_change`` (a publishable unit), ``land_change`` (an enabled land action: verified, Merge Gate green at
     head, policy ``ask``) and ``review_rejection`` (a countersign action: needs the owner only while it is enabled,
-    i.e. no Build retry runs; its disabled reason is the retry context)."""
+    i.e. no Build retry runs; while one runs, its disabled reason is the retry context and sentence)."""
     ident = (detail["workstream"], unit["key"])
     common: dict[str, Any] = {**base, "unit_key": unit["key"], "created_ms": _unit_ms(unit), "title": unit["title"], "roots": roots}
     out = []
@@ -88,9 +89,10 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
         out.append(make_item("land_change", ident, needs_you=True, context=detail["title"], actions_=land, **common))
     sign = _of_kind(unit, "countersign")
     if sign:
-        out.append(make_item("review_rejection", ident, needs_you=sign[0]["enabled"],
-                             context=sign[0]["disabled_reason"] or unit["badge"],
-                             actions_=[*sign, *_of_kind(unit, "revoke_countersign")], **common))
+        reason = sign[0]["disabled_reason"]
+        item = make_item("review_rejection", ident, needs_you=sign[0]["enabled"], context=reason or unit["badge"],
+                         actions_=[*sign, *_of_kind(unit, "revoke_countersign")], **common)
+        out.append({**item, "sentence": f"{reason.rstrip('.')}."} if reason else item)
     return out
 
 
@@ -104,8 +106,7 @@ def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (),
 
 def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[Item]:
     """Every inbox item of one workstream: replies to needs-input cards (``actions: []``, the block reason as
-    context), designs awaiting approval (with their approve / revision actions), the unit items and its open audit
-    findings."""
+    context), designs awaiting approval (with their approve / revision actions) and the unit items."""
     detail, facts = view
     name = detail["workstream"]
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
@@ -118,7 +119,7 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
                              roots=roots, **base))
     for unit in detail["units"]:
         out += unit_items(unit, detail, base, roots)
-    return out + audit_items(facts["audit"], lambda _row: True, roots)
+    return out
 
 
 def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]], bool],
@@ -167,7 +168,12 @@ def add_evidence(row: Mapping[str, Any]) -> dict[str, Any]:
 def audit_items(flagged: Iterable[Mapping[str, Any]], keep: Callable[[Mapping[str, Any]], bool],
                 roots: Sequence[str] = ()) -> list[Item]:
     """One ``audit_finding`` item per kept open `trail --audit` finding row (non-enacting ``note`` / ``correction``
-    rows never have one); its ``add_evidence`` action posts a correction superseding the row."""
+    rows never have one); its ``add_evidence`` action posts a correction superseding the row.
+
+    shortcut: `build_inbox` no longer serves these items (findings are only ``audit_count``); deleting this and
+    `add_evidence` drops this module to 3 imports and inverts SDP onto `workstreams` / `repos` (the zero-entry
+    `SDP_RATCHET` of `tests/test_architecture_invariants.py`); delete them once a new consumer or a split restores
+    the instability order."""
     out = []
     for row in flagged:
         if keep(row):
@@ -189,11 +195,12 @@ def order_items(items: Iterable[Item]) -> list[Item]:
     return sorted(items, key=lambda i: (not i["needs_you"], i["created_ms"] is None, -(i["created_ms"] or 0), i["id"]))
 
 
-def summarize(items: Sequence[Item], running_count: int) -> dict[str, Any]:
-    """``{need_you_count, running_count, preview}``: the needs-you count and the first `PREVIEW_MAX` needs-you
-    items as ``{kind, title}`` (``items`` already in `order_items` order)."""
+def summarize(items: Sequence[Item], running_count: int, audit_count: int) -> dict[str, Any]:
+    """``{need_you_count, running_count, audit_count, preview}``: the needs-you count, the open audit findings in
+    scope and the first `PREVIEW_MAX` needs-you items as ``{kind, title}`` (``items`` already in `order_items`
+    order)."""
     needs = [i for i in items if i["needs_you"]]
-    return {"need_you_count": len(needs), "running_count": running_count,
+    return {"need_you_count": len(needs), "running_count": running_count, "audit_count": audit_count,
             "preview": [{"kind": i["kind"], "title": i["title"]} for i in needs[:PREVIEW_MAX]]}
 
 
@@ -204,21 +211,20 @@ def _lower(value: Any) -> str:
 def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapping[str, Any],
                 flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = (),
                 loose: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
-    """The `GET /v2/inbox` body over in-scope ``views`` (which carry their own workstreams' audit findings) and the
-    in-scope workstream-less reply facts ``loose`` (`workstreams.loose_replies`); in
-    ``session`` scope harness items are kept only for the session's repositories and no other ``flagged`` row is,
-    in ``global`` scope every ``flagged`` row outside the views is. ``running_count`` is the scope's live running
-    card count (`metrics.scope_running_count`), and ``version`` digests the whole body."""
-    names = {d["workstream"] for d, _ in views}
+    """The `GET /v2/inbox` body over in-scope ``views`` and the in-scope workstream-less reply facts ``loose``
+    (`workstreams.loose_replies`); in ``session`` scope harness items are kept only for the session's repositories.
+    ``summary.audit_count`` counts the open audit findings in scope: the views' own in ``session`` scope, every
+    ``flagged`` row in ``global`` scope. ``running_count`` is the scope's live running card count
+    (`metrics.scope_running_count`), and ``version`` digests the whole body."""
     repo_names = {_lower(d["repo"]) for d, _ in views} - {""}
     session = scope == "session"
     items = [i for view in views for i in workstream_items(view, roots)]
     items += reply_items(loose, roots, workstream=None, repo=None, deep_link=LOOSE_LINK)
     items += harness_items(repos_payload, lambda r: not session or bool({_lower(r.get("slug")), _lower(r.get("repo"))}
                                                                        & repo_names), roots)
-    items += audit_items(flagged, lambda row: not session and _slug(row.get("workstream")) not in names, roots)
+    audits = sum(len(f["audit"]) for _, f in views) if session else sum(1 for _ in flagged)
     ordered = order_items(items)
-    summary = summarize(ordered, running_count)
+    summary = summarize(ordered, running_count, audits)
     digest = hashlib.sha256(json.dumps([summary, ordered], sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {"scope": scope, "summary": summary, "items": ordered, "version": f"i{digest}"}
 
@@ -228,7 +234,7 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
 
 def load_inbox(session_id: Optional[str] = None) -> dict[str, Any]:
     """The global (``session_id`` ``None``) or chat-session inbox from one `workstreams.load_scope` read (memoized
-    views with their audit findings, running count, workstream-less replies and every audit finding, all from one
+    views, running count, workstream-less replies and every audit finding, all from one
     `trail.db` snapshot) and the harness snapshot. `watermark.StoreUnavailableError` (never an empty body) when
     `kanban.db`, `trail.db`, `config.yaml` or `repos.json` is unreadable or corrupt."""
     read = workstreams.load_scope(session_id)

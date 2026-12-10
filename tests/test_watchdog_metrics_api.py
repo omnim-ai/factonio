@@ -2386,9 +2386,9 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
             r = client.post(f"{_CP}/workstreams/ws-b/archive", json={"confirmed": True})
             self.assertEqual(r.status_code, 409, r.text)
             detail = r.json()["detail"]
-            self.assertEqual({k: detail[k] for k in ("ok", "archived", "refused", "running_card_ids")},
-                             {"ok": False, "archived": False, "refused": True, "running_card_ids": ["t_b1"]})
-            self.assertIn("running", detail["error"])
+            self.assertEqual({k: detail[k] for k in ("ok", "archived", "refused", "running_card_ids", "code")},
+                             {"ok": False, "archived": False, "refused": True, "running_card_ids": ["t_b1"], "code": "conflict"})
+            self.assertEqual((detail["message"], "running" in detail["error"]), (detail["error"], True))
 
             r = client.post(url, json={"confirmed": True, "why": "abandoned plan"})
             self.assertEqual(r.status_code, 200, r.text)

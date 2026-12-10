@@ -1015,9 +1015,11 @@ def archive_workstream_route(workstream: str, payload: Any = Body(None), profile
     if code == 200:
         return _scrub_public(res)
     if code == 409:
+        error = res.get("error")
         detail: Any = {
             "ok": False, "archived": False, "refused": True,
-            "running_card_ids": res.get("running_card_ids") or [], "error": res.get("error"),
+            "running_card_ids": res.get("running_card_ids") or [], "error": error, "code": "conflict",
+            "message": error if isinstance(error, str) and error.strip() else "The workstream has running cards.",
         }
     elif code == 503:
         # The store error can name host paths (a directory or dangling-symlink kanban.db); never echo it.
@@ -1325,7 +1327,8 @@ def countersign_route(
     """Owner countersign of a rejected / inconclusive verification round (``actor`` is always ``human``), or a
     ``revoke`` of one. ``201`` ``{ok, countersign, reconciled}`` / ``{ok, revoked}``; ``200`` with ``replayed`` or
     ``already_countersigned``; ``403`` from a worker origin (checked first); ``422`` invalid input; ``404``
-    unregistered repo; ``409`` ``{ok: false, error, expected: {verify_card_ids, panel_id}}`` state conflict; ``502``
+    unregistered repo; ``409`` ``{ok: false, error, code: "conflict", message, expected: {verify_card_ids, panel_id}}``
+    state conflict; ``502``
     forge read failure; ``503`` `trail.db` / `repos.json` unavailable. Nothing is written on any error."""
     if _config.is_worker_profile():
         raise _forbidden(_repos.COUNTERSIGN_OWNER_ONLY_ERROR)
@@ -1344,8 +1347,9 @@ def countersign_route(
     except _repos.CountersignOwnerOnlyError as exc:
         raise _forbidden(_scrub_public(str(exc))) from exc
     except _repos.CountersignConflictError as exc:
+        message = str(exc) if str(exc).strip() else "The countersign conflicts with the Change's live state."
         raise HTTPException(status_code=409, detail=_scrub_public(
-            {"ok": False, "error": str(exc), "expected": exc.expected})) from exc
+            {"ok": False, "error": str(exc), "code": "conflict", "message": message, "expected": exc.expected})) from exc
     except _repos.CountersignForgeError as exc:
         raise HTTPException(status_code=502, detail=_scrub_public(str(exc))) from exc
     except _repos.CountersignUnavailableError as exc:

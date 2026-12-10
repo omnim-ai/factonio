@@ -6,7 +6,7 @@ both load this file by path. Regenerate the TypeScript after any edit: `python3 
 
 from typing import Any, Final, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 __all__ = [
     "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "ActionV2", "V2ErrorDetail", "V2Error",
@@ -49,12 +49,14 @@ class AttentionPreviewV2(BaseModel):
 
 
 class AttentionSummaryV2(BaseModel):
-    """What needs the owner: the needs-you item count, live running cards and the first needs-you items."""
+    """What needs the owner: the needs-you item count, live running cards, the open audit findings in scope (never
+    needs-you items) and the first needs-you items."""
 
     model_config = _WIRE
 
     need_you_count: int
     running_count: int
+    audit_count: int = Field(ge=0)
     preview: list[AttentionPreviewV2]
 
     @model_validator(mode="after")
@@ -738,6 +740,7 @@ class WorkstreamSummaryV2(BaseModel):
     done_units: int
     running_count: int
     needs_you_count: int
+    audit_count: int = Field(ge=0)  # this workstream's open audit findings (never counted in needs_you_count)
     latest_activity_ms: Optional[int]
     created_ms: Optional[int]
     version: str
@@ -944,6 +947,7 @@ class WorkstreamDetailResponse(BaseModel):
     done_units: int
     running_count: int
     needs_you_count: int
+    audit_count: int = Field(ge=0)  # this workstream's open audit findings (never counted in needs_you_count)
     latest_activity_ms: Optional[int]
     created_ms: Optional[int]
     version: str

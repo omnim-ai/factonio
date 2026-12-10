@@ -1,5 +1,5 @@
-"""`/v2` inbox and `GET /status` ``attention``: the 7 item kinds built from the memoized workstream views, the harness
-snapshot and the flagged trail rows (`projections/inbox.py`), their order / summary / scope, and the read-only routes
+"""`/v2` inbox and `GET /status` ``attention``: the 6 item kinds built from the memoized workstream views and the
+harness snapshot, the flagged trail rows only counted (`audit_count`, `projections/inbox.py`), their order / summary / scope, and the read-only routes
 (422 / 503 envelopes, zero writes and sidecars, barrier and host-path scrubbing, `/status` parity).
 
 The Hypothesis properties run where Hypothesis is installed (`tests/property_tests.py` imports the pure one for the
@@ -71,7 +71,7 @@ def _schemas() -> Any:
     return fx._schemas()
 
 
-# --- pure core: the 7 kinds ----------------------------------------------------------------------------------------
+# --- pure core: the 6 kinds ----------------------------------------------------------------------------------------
 
 
 class TestWorkstreamItems(unittest.TestCase):
@@ -143,16 +143,20 @@ class TestWorkstreamItems(unittest.TestCase):
     def test_review_rejection_needs_you_unless_a_build_retry_runs(self):
         [item] = self.assert_parity(_view(_rejected()))
         self.assertEqual((item["kind"], item["needs_you"], item["context"]), ("review_rejection", True, "Rejected"))
+        self.assertEqual(item["sentence"], inbox.SENTENCES["review_rejection"])
         [sign] = item["actions"]
         self.assertEqual((sign["kind"], sign["enabled"]), ("countersign", True))
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
         [item] = self.assert_parity(_view(retry))
-        self.assertEqual((item["kind"], item["needs_you"], item["context"]),
-                         ("review_rejection", False, "Retry 2 of 4 is running"))
+        self.assertEqual((item["kind"], item["needs_you"], item["context"], item["sentence"]),
+                         ("review_rejection", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
         [sign] = item["actions"]
         self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
-        unknown_limit = _view(retry, meta={"max_retries": None})
-        self.assertEqual(inbox.workstream_items(unknown_limit)[0]["context"], "Retry 2 is running")
+        [unknown] = inbox.workstream_items(_view(retry, meta={"max_retries": None}))
+        self.assertEqual((unknown["context"], unknown["sentence"]), ("Retry 2 is running", "Retry 2 is running."))
+
+    def test_an_unregistered_repository_has_no_review_rejection_item(self):
+        self.assertEqual(self.assert_parity(_view(_rejected(), registered_repo=None)), [])
 
     def test_review_rejection_carries_an_enabled_revoke_and_countersigned_units_have_none(self):
         unit = {"key": "acme/api#7", "title": "Unit", "state": "attention", "badge": "Rejected", "rounds": [],
@@ -226,7 +230,8 @@ class TestBuildInbox(unittest.TestCase):
         needs = [i for i in items if i["needs_you"]]
         self.assertEqual(body["summary"]["need_you_count"], len(needs))
         self.assertEqual(body["summary"]["preview"], [{"kind": i["kind"], "title": i["title"]} for i in needs[:5]])
-        self.assertEqual(body["summary"]["running_count"], 1)
+        self.assertEqual((body["summary"]["running_count"], body["summary"]["audit_count"]), (1, 6))
+        self.assertNotIn("audit_finding", _kinds(items))
         self.assertEqual(items, inbox.order_items(reversed(items)))
         dated = [i["created_ms"] for i in needs if i["created_ms"] is not None]
         self.assertEqual(dated, sorted(dated, reverse=True))
@@ -245,14 +250,15 @@ class TestBuildInbox(unittest.TestCase):
         body = inbox.build_inbox("session", views, payload, flagged, 0)
         kinds = _kinds(body["items"])
         self.assertEqual([i["repo"] for i in kinds["approve_harness"]], ["acme-api"])
-        self.assertEqual([i["actions"][0]["pins"]["supersedes_id"] for i in kinds["audit_finding"]], ["d_in"])
+        self.assertNotIn("audit_finding", kinds)
+        self.assertEqual(body["summary"]["audit_count"], 1)  # the session's own workstream finding only
         empty = inbox.build_inbox("session", [], payload, flagged, 0)
         self.assertEqual((empty["items"], empty["summary"]), ([], {"need_you_count": 0, "running_count": 0,
-                                                                   "preview": []}))
+                                                                   "audit_count": 0, "preview": []}))
         everything = inbox.build_inbox("global", [], payload, flagged, 0)
-        self.assertEqual(len(everything["items"]), 4)
-        merged = _kinds(inbox.build_inbox("global", views, payload, flagged, 0)["items"])["audit_finding"]
-        self.assertEqual(sorted(i["actions"][0]["pins"]["supersedes_id"] for i in merged), ["d_in", "d_out"])
+        self.assertEqual((len(everything["items"]), everything["summary"]["audit_count"]), (2, 2))
+        merged = inbox.build_inbox("global", views, payload, flagged, 0)
+        self.assertEqual((_kinds(merged["items"]).get("audit_finding"), merged["summary"]["audit_count"]), (None, 2))
 
     def test_workstream_less_replies_have_no_workstream_or_unit(self):
         loose = ws.loose_replies([fx._card("t_l2", "build", "triage", T0 + 9, block_kind="needs_input"),
@@ -266,11 +272,14 @@ class TestBuildInbox(unittest.TestCase):
                          [("t_l2", None, None, None, None, inbox.LOOSE_LINK, []),
                           ("t_l1", None, None, None, "Pick a region", inbox.LOOSE_LINK, [])])
 
-    def test_a_workstream_audit_finding_counts_toward_its_needs_you_and_status(self):
+    def test_a_workstream_audit_finding_is_counted_never_an_item_or_needs_you(self):
         view = _view([fx._card("t_b", "build", "done", T0, pr=fx._pr())], audit=[_flagged()])
-        [item] = inbox.workstream_items(view)
-        self.assertEqual((item["kind"], item["workstream"], view[0]["needs_you_count"], view[0]["status"]),
-                         ("audit_finding", "ws-a", 1, "needs_you"))
+        self.assertEqual(inbox.workstream_items(view), [])
+        self.assertEqual((view[0]["needs_you_count"], view[0]["status"], view[0]["audit_count"]), (0, "waiting", 1))
+        for scope in ("global", "session"):
+            body = inbox.build_inbox(scope, [view], {"repos": []}, [_flagged()], 0)
+            self.assertEqual((body["items"], body["summary"]["need_you_count"], body["summary"]["audit_count"]),
+                             ([], 0, 1))
 
 
 def _cards_and_rows() -> Any:
@@ -283,15 +292,24 @@ class TestV2InboxProperties(unittest.TestCase):
         @settings(max_examples=120, deadline=None, derandomize=True, database=None)
         @given(st.lists(_cards_and_rows(), min_size=0, max_size=4), st.integers(0, 8), st.booleans())
         def test_summary_and_workstream_parity(self, raw, flags, worker):
-            views = []
+            views, flagged = [], []
             for index, (cards, policy, merged) in enumerate(raw):
                 meta = {"merged_prs": [{"repo": "acme/api", "number": 1}] if merged else [], "change_gates": [fx._gate()]}
-                audit = [_flagged(f"a_{index}", workstream=f"ws-{index}")] if index % 2 else []
-                facts = fx._facts(fx._build_cards(cards), meta=meta, merge_policy=policy, audit=audit)
-                views.append(ws.project_view(dataclasses.replace(facts, workstream=f"ws-{index}")))
-            flagged = [_flagged(f"d_{i}", workstream=f"wsf-{i % 3}", ts_ms=i) for i in range(flags)]
-            body = inbox.build_inbox("global", views, _harness_payload(worker=worker), flagged,
-                                     sum(d["running_count"] for d, _ in views))
+                audit = [_flagged(f"a_{index}_{n}", workstream=f"ws-{index}") for n in range(index % 3)]
+                facts = dataclasses.replace(fx._facts(fx._build_cards(cards), meta=meta, merge_policy=policy),
+                                            workstream=f"ws-{index}")
+                views.append(ws.project_view(dataclasses.replace(facts, audit=audit)))
+                clean = ws.project_view(facts)[0]  # audit rows never inflate needs-you or move the status
+                self.assertEqual((views[-1][0]["needs_you_count"], views[-1][0]["status"], views[-1][0]["audit_count"]),
+                                 (clean["needs_you_count"], clean["status"], len(audit)))
+                flagged += audit
+            flagged += [_flagged(f"d_{i}", workstream=f"wsf-{i % 3}", ts_ms=i) for i in range(flags)]
+            running = sum(d["running_count"] for d, _ in views)
+            body = inbox.build_inbox("global", views, _harness_payload(worker=worker), flagged, running)
+            session = inbox.build_inbox("session", views, _harness_payload(worker=worker), flagged, running)
+            self.assertEqual((body["summary"]["audit_count"], session["summary"]["audit_count"]),
+                             (len(flagged), sum(d["audit_count"] for d, _ in views)))
+            self.assertNotIn("audit_finding", {i["kind"] for i in [*body["items"], *session["items"]]})
             needs = [i for i in body["items"] if i["needs_you"]]
             self.assertEqual(body["summary"]["need_you_count"], len(needs))
             self.assertEqual(body["summary"]["preview"], [{"kind": i["kind"], "title": i["title"]} for i in needs[:5]])
@@ -299,7 +317,7 @@ class TestV2InboxProperties(unittest.TestCase):
             for detail, _ in views:
                 mine = [i for i in needs if i["workstream"] == detail["workstream"]]
                 self.assertEqual(detail["needs_you_count"], len(mine))
-                self.assertEqual(detail["status"] == "needs_you", any(i["kind"] != "review_rejection" for i in mine))
+                self.assertEqual(detail["status"] == "needs_you", bool(mine))
 
 
 # --- routes ------------------------------------------------------------------------------------------------------
@@ -340,7 +358,7 @@ class TestV2InboxRoutes(unittest.TestCase):
             _, client = fx._client()
             body = self._get(client).json()
             self.assertEqual((body["scope"], body["items"], body["summary"]),
-                             ("global", [], {"need_you_count": 0, "running_count": 0, "preview": []}))
+                             ("global", [], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": []}))
             self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
 
     def test_items_status_attention_and_workstream_counts_agree(self):
@@ -389,7 +407,7 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertNotIn(str(home), json.dumps(body))
             self.assertNotIn("holdout", json.dumps(body).lower())
 
-    def test_a_workstream_audit_finding_matches_the_workstream_counts_until_corrected(self):
+    def test_a_workstream_audit_finding_is_only_an_audit_count_until_corrected(self):
         from factonio import trail
 
         with _home() as home:
@@ -398,23 +416,22 @@ class TestV2InboxRoutes(unittest.TestCase):
             row = trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
             _, client = fx._client()
 
-            def counts() -> tuple[int, str, int, list[dict[str, Any]]]:
+            def counts() -> tuple[Any, ...]:
                 detail = self._get(client, "/v2/workstreams/ws-a").json()
                 [summary] = self._get(client, "/v2/workstreams").json()["workstreams"]
-                mine = [i for i in self._get(client).json()["items"] if i["needs_you"] and i["workstream"] == "ws-a"]
-                self.assertEqual((summary["needs_you_count"], summary["status"]),
-                                 (detail["needs_you_count"], detail["status"]))
-                return detail["needs_you_count"], detail["status"], len(mine), mine
+                body = self._get(client).json()
+                fields = ("needs_you_count", "status", "audit_count")
+                self.assertEqual([summary[k] for k in fields], [detail[k] for k in fields])
+                self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
+                return (detail["needs_you_count"], detail["status"], detail["audit_count"], body["items"],
+                        body["summary"]["audit_count"])
 
-            count, status, items, mine = counts()
-            self.assertEqual((count, status, items, mine[0]["kind"]), (1, "needs_you", 1, "audit_finding"))
-            [act] = mine[0]["actions"]
-            res = client.post(f"{API}{act['endpoint']}", json={**act["pins"], "why": "Approved in review #7",
+            self.assertEqual(counts(), (0, "waiting", 1, [], 1))
+            fix = actions.add_evidence_action(supersedes_id=row["id"], phase="design", workstream="ws-a")
+            res = client.post(f"{API}{fix['endpoint']}", json={**fix["pins"], "why": "Approved in review #7",
                                                                 "evidence": {"change_id": 7}, "confirmed": True})
-            self.assertEqual((res.status_code, act["pins"]["supersedes_id"]), (201, row["id"]), res.text)
-            count, status, items, _ = counts()
-            self.assertEqual((count, items), (0, 0))
-            self.assertNotEqual(status, "needs_you")
+            self.assertEqual(res.status_code, 201, res.text)
+            self.assertEqual(counts(), (0, "waiting", 0, [], 0))
 
     def test_one_response_reads_every_audit_finding_from_one_trail_snapshot(self):
         from factonio import trail
@@ -430,16 +447,16 @@ class TestV2InboxRoutes(unittest.TestCase):
                 read = real(*args, **kwargs)  # a writer commits right after the projection's read
                 trail.log_decision("approve_design", workstream="ws-in", phase="design", why="Approved in #7",
                                    evidence={"decision_kind": "correction", "change_id": 7}, supersedes_id=row["id"])
-                trail.log_decision("approve_design", workstream="ws-out", phase="design", why="", evidence={})
+                for _ in range(2):
+                    trail.log_decision("approve_design", workstream="ws-out", phase="design", why="", evidence={})
                 return read
 
             _, client = fx._client()
             with mock.patch.object(inbox.workstreams, "load_scope", side_effect=then_write):
                 body = self._get(client).json()
             after = self._get(client).json()
-            found = [[i["workstream"] for i in b["items"] if i["kind"] == "audit_finding"] for b in (body, after)]
-            self.assertEqual(found, [["ws-in"], ["ws-out"]])
-            self.assertEqual(body["summary"]["need_you_count"], 1)
+            self.assertEqual([(b["summary"]["audit_count"], b["summary"]["need_you_count"], b["items"])
+                              for b in (body, after)], [(1, 0, []), (2, 0, [])])
 
     def test_running_count_includes_workstream_less_running_cards(self):
         from hermes_cli.kanban_db_connect import connect_closing
@@ -538,7 +555,7 @@ class TestV2InboxRoutes(unittest.TestCase):
                 else:
                     self.assertEqual((status.status_code, status.json()["attention"]), (200, None))
 
-    def test_harness_and_audit_items_and_correcting_the_finding(self):
+    def test_harness_item_and_audit_count_until_the_finding_is_corrected(self):
         from factonio import trail
 
         with _home() as home:
@@ -553,20 +570,20 @@ class TestV2InboxRoutes(unittest.TestCase):
             live = self._get(client, "/v2/repos/acme-svc/harness").json()["live_digest"]
             [harness] = kinds["approve_harness"]
             self.assertEqual(harness["actions"][0]["pins"], {"expected_digest": live})
-            reserved, finding = sorted(kinds["audit_finding"], key=lambda i: i["actions"][0]["enabled"])
-            self.assertEqual(reserved["actions"][0]["disabled_reason"], actions.RESERVED_TARGET_REASON)
-            [act] = finding["actions"]
-            self.assertEqual(act["pins"]["supersedes_id"], row["id"])
-            self.assertEqual((finding["workstream"], finding["card_id"]), ("ws-in", "t_q"))
+            self.assertEqual((sorted(kinds), body["summary"]["audit_count"]),
+                             (["approve_harness", "reply_blocked"], 2))  # the finding and the reserved row
+            self.assertEqual(self._get(client, "/v2/workstreams/ws-in").json()["audit_count"], 2)
             self.assertNotIn(str(repo), json.dumps(body))
-            res = client.post(f"{API}{act['endpoint']}", json={**act["pins"], "why": "Merged via #7: CI green",
+            fix = actions.add_evidence_action(supersedes_id=row["id"], phase="design", workstream="ws-in",
+                                              repo="acme-svc", card_id="t_q")
+            res = client.post(f"{API}{fix['endpoint']}", json={**fix["pins"], "why": "Merged via #7: CI green",
                                                                 "evidence": {"change_id": 7}, "confirmed": True})
             self.assertEqual(res.status_code, 201, res.text)
-            after = _kinds(self._get(client).json()["items"])
-            self.assertEqual([i["id"] for i in after["audit_finding"]], [reserved["id"]])
-            self.assertIn("approve_harness", after)
-            session = _kinds(self._get(client, scope="session", session_id="sess_other").json()["items"])
-            self.assertEqual(session, {})
+            after = self._get(client).json()
+            self.assertEqual((sorted(_kinds(after["items"])), after["summary"]["audit_count"]),
+                             (["approve_harness", "reply_blocked"], 1))
+            session = self._get(client, scope="session", session_id="sess_other").json()
+            self.assertEqual((session["items"], session["summary"]["audit_count"]), ([], 0))
 
     def test_gets_write_nothing_spawn_nothing_and_leave_no_sidecar(self):
         with _home() as home:
@@ -601,7 +618,7 @@ class TestV2InboxRoutes(unittest.TestCase):
             _, client = fx._client()
             texts = [self._get(client).text, json.dumps(self._get(client, "/status").json()["attention"])]
             body = json.loads(texts[0])
-        self.assertGreaterEqual(body["summary"]["need_you_count"], 4)
+        self.assertEqual((body["summary"]["need_you_count"], body["summary"]["audit_count"]), (3, 1))
         for text in texts:
             self.assertNotIn(str(home), text)
             self.assertNotIn("/home/", text)
