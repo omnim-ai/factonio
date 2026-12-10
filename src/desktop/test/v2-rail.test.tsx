@@ -463,7 +463,7 @@ describe('session watch rail', () => {
     }
   })
 
-  test('rollout skew: an older backend without the Wave 3 fields renders every row, spine and stage detail without crashing', () => {
+  test('rollout skew: an older backend without the newer additive fields renders every row, spine and stage detail without crashing', () => {
     const drop = (o: Rec, keys: string[]) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)))
     const SUMMARY = ['badge', 'tone', 'change', 'featured_stage']
     const legacyList = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => drop({ ...w, units: w.units.map(u => drop(u, SUMMARY)) }, ['needs', 'audit_count'])) }
