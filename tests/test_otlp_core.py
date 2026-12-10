@@ -100,7 +100,7 @@ class TestConstantsAndIds(unittest.TestCase):
                        o.WorkstreamFacts(WS), settings):
             with self.subTest(record=type(record).__name__):
                 with self.assertRaises(dataclasses.FrozenInstanceError):
-                    setattr(record, "name", "x")
+                    setattr(record, dataclasses.fields(record)[0].name, "x")
 
 
 class TestUnixNanos(unittest.TestCase):
