@@ -3,6 +3,7 @@ import { useState } from '../../api/runtime'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, TaxonomyResponse, UnitSummaryV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ScreenQuery } from '../../components/ScreenState'
+import { ScreenState } from '../../components/ScreenState'
 import { FramingRows, framingRunning } from './FramingRows'
 import { ACTIVE_STATUSES, unitItem, useWorkstreamDetail } from './railData'
 import { UnitRow } from './UnitRow'
@@ -55,13 +56,17 @@ function Units({ ctx, ws, items, taxonomy, open, wide, detail, paused }: UnitsPr
   ]
 }
 
-/** An open section: one workstream detail query (shared by its rows), framing, then the unit rows or the empty copy. */
+/**
+ * An open section: one workstream detail query (shared by its rows), framing, then the unit rows or the empty copy.
+ * With no unit rows to surface the query's loading or error state, the framing detail carries it.
+ */
 function Body(p: SectionProps) {
   const { query, paused } = useWorkstreamDetail(p.ctx, p.ws.workstream)
   const empty = framingRunning(p.ws, query.data) ? null : <p key="e" className="fc2-rws-sum">{noUnitsCopy(p.ws.framing)}</p>
+  const framing = (d: WorkstreamDetailResponse | undefined) => <FramingRows key="r" detail={d} item={unitItem(p.items, p.ws.workstream, null)} taxonomy={p.taxonomy} />
   return <div className="fc2-rws-body">
     <FramingLine key="f" ws={p.ws} />
-    <FramingRows key="r" detail={query.data} item={unitItem(p.items, p.ws.workstream, null)} taxonomy={p.taxonomy} />
+    {p.ws.units.length > 0 ? framing(query.data) : <ScreenState key="r" query={query} paused={paused}>{framing}</ScreenState>}
     {p.ws.units.length > 0 ? <Units key="u" {...p} detail={query} paused={paused} /> : empty}
   </div>
 }

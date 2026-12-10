@@ -7801,10 +7801,12 @@ var isBuild = (c) => c.phase === "build";
 var isVerify = (c) => c.phase !== null && c.phase !== "build";
 var newestCards = (u) => lastRound(u.rounds)?.cards ?? [];
 var checksOf = (u, group) => u.checks.filter((c) => c.group === group);
+var mechChecks = (u) => [...checksOf(u, "harness"), ...checksOf(u, "formal")];
 var notGreen = (rows) => rows.filter((c) => c.state !== "pass" && c.state !== "skipped");
 var decided = (c) => c.verdict !== null;
 var unitHref = (ws, unit, stage) => pageHref({ tab: "workstreams", ws, unit, stage });
-var domId2 = (...parts) => `fc2-${parts.join("-")}`.replace(/[^A-Za-z0-9_-]+/g, "-");
+var idPart = (part) => part.replace(/[^A-Za-z0-9]/gu, (ch) => `_${(ch.codePointAt(0) ?? 0).toString(16)}_`);
+var domId2 = (...parts) => ["fc2", ...parts.map(idPart)].join("-");
 var verdictTone = (taxonomy, verdict) => taxonomy?.results.find((r) => r.code === verdict)?.tone ?? "muted";
 var verdictLabel = (taxonomy, verdict) => taxonomyLabel(taxonomy, "results", verdict);
 var phaseName = (taxonomy, phase) => phaseWord(phase, taxonomy?.card_phases);
@@ -7847,6 +7849,11 @@ function LaneGlyph({ card, taxonomy }) {
     return /* @__PURE__ */ jsx40(ToneGlyph, {
       tone: verdictTone(taxonomy, card.verdict),
       label: verdictLabel(taxonomy, card.verdict)
+    });
+  if (card.status === "done")
+    return /* @__PURE__ */ jsx40(ToneGlyph, {
+      tone: "ok",
+      label: "Done"
     });
   return /* @__PURE__ */ jsx40(ToneGlyph, {
     tone: "muted",
@@ -8060,7 +8067,7 @@ function StageLive({ ctx, unit, stage, taxonomy }) {
     });
   return /* @__PURE__ */ jsx40(OpenChecks, {
     ctx,
-    checks: checksOf(unit, stage.stage === "merge_gate" ? "ci" : "harness")
+    checks: stage.stage === "merge_gate" ? checksOf(unit, "ci") : mechChecks(unit)
   });
 }
 var stageTime = (s) => s.status !== "running" && s.started_ms !== null && s.ended_ms !== null ? fmtDur((s.ended_ms - s.started_ms) / 1000) : "";
@@ -8112,12 +8119,13 @@ function BuildDetail({ unit, live, taxonomy }) {
   ];
 }
 function MechDetail({ ctx, unit, live }) {
-  const harness = checksOf(unit, "harness");
-  if (harness.length === 0)
+  const rows = mechChecks(unit);
+  if (rows.length === 0)
     return /* @__PURE__ */ jsx40(More, {
       children: "Not started. It runs the approved harness commands and the Formal Check when Build finishes."
     });
-  const open = notGreen(harness);
+  const harness = checksOf(unit, "harness");
+  const open = notGreen(rows);
   const fast = unit.fast_path ? ". Fast path earned: Code Check runs in fast-path mode" : "";
   return [
     /* @__PURE__ */ jsx40(CheckList, {
@@ -8129,9 +8137,9 @@ function MechDetail({ ctx, unit, live }) {
       command: c.repro_command ?? "",
       what: "repro command"
     }, `r/${c.name}`)),
-    /* @__PURE__ */ jsx40(More, {
+    harness.length > 0 ? /* @__PURE__ */ jsx40(More, {
       children: `${harness.filter(isPass).length} of ${plural(harness.length, "harness command", "harness commands")} passed${fast}.`
-    }, "n")
+    }, "n") : null
   ];
 }
 function PanelFacts({ unit }) {
@@ -8596,11 +8604,15 @@ function Line2(p) {
     ]
   });
 }
+function servedUnit(detail, key) {
+  const units = detail?.units;
+  return Array.isArray(units) ? units.find((u) => u.key === key) : undefined;
+}
 function UnitRow2(p) {
   const [stage, setStage] = useState(null);
   const route = useRoute();
   const key = p.unit.key;
-  const live = p.detail.data?.units.find((u) => u.key === key);
+  const live = servedUnit(p.detail.data, key);
   const bodyId = domId2("ub", p.workstream, key);
   const shown = route.tab === "workstreams" && route.ws === p.workstream && route.unit === key;
   return /* @__PURE__ */ jsxs34("li", {
@@ -8651,23 +8663,20 @@ function UnitRow2(p) {
       p.open ? /* @__PURE__ */ jsx41(ScreenState, {
         query: p.detail,
         paused: p.paused,
-        children: (d) => {
-          const unit = d.units.find((u) => u.key === key);
-          return unit === undefined ? /* @__PURE__ */ jsx41("p", {
-            className: "fc2-rail-calm",
-            children: "That unit is not in this workstream."
-          }) : /* @__PURE__ */ jsx41(UnitSpine, {
-            ctx: p.ctx,
-            workstream: p.workstream,
-            unit,
-            item: p.item,
-            taxonomy: p.taxonomy,
-            wide: p.wide,
-            stage,
-            onStage: setStage,
-            bodyId
-          });
-        }
+        children: () => live === undefined ? /* @__PURE__ */ jsx41("p", {
+          className: "fc2-rail-calm",
+          children: "That unit is not in this workstream."
+        }) : /* @__PURE__ */ jsx41(UnitSpine, {
+          ctx: p.ctx,
+          workstream: p.workstream,
+          unit: live,
+          item: p.item,
+          taxonomy: p.taxonomy,
+          wide: p.wide,
+          stage,
+          onStage: setStage,
+          bodyId
+        })
       }, "body") : null
     ]
   });
@@ -8728,16 +8737,21 @@ function Body(p) {
     className: "fc2-rws-sum",
     children: noUnitsCopy(p.ws.framing)
   }, "e");
+  const framing = (d) => /* @__PURE__ */ jsx42(FramingRows, {
+    detail: d,
+    item: unitItem(p.items, p.ws.workstream, null),
+    taxonomy: p.taxonomy
+  }, "r");
   return /* @__PURE__ */ jsxs35("div", {
     className: "fc2-rws-body",
     children: [
       /* @__PURE__ */ jsx42(FramingLine, {
         ws: p.ws
       }, "f"),
-      /* @__PURE__ */ jsx42(FramingRows, {
-        detail: query.data,
-        item: unitItem(p.items, p.ws.workstream, null),
-        taxonomy: p.taxonomy
+      p.ws.units.length > 0 ? framing(query.data) : /* @__PURE__ */ jsx42(ScreenState, {
+        query,
+        paused,
+        children: framing
       }, "r"),
       p.ws.units.length > 0 ? /* @__PURE__ */ jsx42(Units, {
         ...p,

@@ -34,11 +34,14 @@ export const isVerify = (c: CardV2) => c.phase !== null && c.phase !== 'build'
 /** The newest served round's cards. */
 export const newestCards = (u: UnitDetailV2): readonly CardV2[] => lastRound(u.rounds)?.cards ?? []
 export const checksOf = (u: UnitDetailV2, group: string) => u.checks.filter(c => c.group === group)
+/** Mechanical Verification's rows: harness commands, then the Formal outcome (a failed checkout records only that). */
+const mechChecks = (u: UnitDetailV2) => [...checksOf(u, 'harness'), ...checksOf(u, 'formal')]
 const notGreen = (rows: readonly CheckV2[]) => rows.filter(c => c.state !== 'pass' && c.state !== 'skipped')
 const decided = (c: { readonly verdict: string | null }) => c.verdict !== null
 export const unitHref = (ws: string, unit: string, stage: string) => pageHref({ tab: 'workstreams', ws, unit, stage })
-/** A DOM id from served parts (anything outside `[A-Za-z0-9_-]` becomes `-`). */
-export const domId = (...parts: string[]) => `fc2-${parts.join('-')}`.replace(/[^A-Za-z0-9_-]+/g, '-')
+const idPart = (part: string) => part.replace(/[^A-Za-z0-9]/gu, ch => `_${(ch.codePointAt(0) ?? 0).toString(16)}_`)
+/** A collision-free DOM id from served parts: each part escapes anything outside `[A-Za-z0-9]` as `_<hex>_`. */
+export const domId = (...parts: string[]) => ['fc2', ...parts.map(idPart)].join('-')
 
 const verdictTone = (taxonomy: Tax, verdict: string): Tone => taxonomy?.results.find(r => r.code === verdict)?.tone ?? 'muted'
 const verdictLabel = (taxonomy: Tax, verdict: string) => taxonomyLabel(taxonomy, 'results', verdict)
@@ -59,6 +62,7 @@ function Cell({ glyph, label, value }: { glyph: ReactNode; label: string; value?
 function LaneGlyph({ card, taxonomy }: { card: CardV2; taxonomy: Tax }) {
   if (card.status === 'running') return <span className="fc2-tone" data-tone="info"><Glyph kind="spin" label="Running" /></span>
   if (card.verdict) return <ToneGlyph tone={verdictTone(taxonomy, card.verdict)} label={verdictLabel(taxonomy, card.verdict)} />
+  if (card.status === 'done') return <ToneGlyph tone="ok" label="Done" />
   return <ToneGlyph tone="muted" label="Waiting" />
 }
 
@@ -170,7 +174,7 @@ function StageCells({ unit, stage, taxonomy }: Omit<StageProps, 'ctx'>) {
 function StageLive({ ctx, unit, stage, taxonomy }: StageProps) {
   if (stage.stage === 'build') return <Lanes cards={newestCards(unit).filter(isBuild)} taxonomy={taxonomy} />
   if (stage.stage === 'ai_verification') return <Lanes cards={newestCards(unit).filter(isVerify)} taxonomy={taxonomy} phased />
-  return <OpenChecks ctx={ctx} checks={checksOf(unit, stage.stage === 'merge_gate' ? 'ci' : 'harness')} />
+  return <OpenChecks ctx={ctx} checks={stage.stage === 'merge_gate' ? checksOf(unit, 'ci') : mechChecks(unit)} />
 }
 
 const stageTime = (s: StageV2) =>
@@ -202,14 +206,15 @@ function BuildDetail({ unit, live, taxonomy }: { unit: UnitDetailV2; live: boole
 }
 
 function MechDetail({ ctx, unit, live }: { ctx: PluginContext; unit: UnitDetailV2; live: boolean }) {
+  const rows = mechChecks(unit)
+  if (rows.length === 0) return <More>{'Not started. It runs the approved harness commands and the Formal Check when Build finishes.'}</More>
   const harness = checksOf(unit, 'harness')
-  if (harness.length === 0) return <More>{'Not started. It runs the approved harness commands and the Formal Check when Build finishes.'}</More>
-  const open = notGreen(harness)
+  const open = notGreen(rows)
   const fast = unit.fast_path ? '. Fast path earned: Code Check runs in fast-path mode' : ''
   return [
     <CheckList key="l" ctx={ctx} checks={detailChecks(open, live)} />,
     ...open.filter(c => c.repro_command).map(c => <CopyCommand key={`r/${c.name}`} ctx={ctx} command={c.repro_command ?? ''} what="repro command" />),
-    <More key="n">{`${harness.filter(isPass).length} of ${plural(harness.length, 'harness command', 'harness commands')} passed${fast}.`}</More>,
+    harness.length > 0 ? <More key="n">{`${harness.filter(isPass).length} of ${plural(harness.length, 'harness command', 'harness commands')} passed${fast}.`}</More> : null,
   ]
 }
 

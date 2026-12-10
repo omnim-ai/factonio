@@ -72,6 +72,12 @@ function Line2(p: LineProps) {
   </span>
 }
 
+/** The unit's served detail; a payload without a `units` array (outside the contract) finds none rather than throwing. */
+function servedUnit(detail: WorkstreamDetailResponse | undefined, key: string): UnitDetailV2 | undefined {
+  const units: unknown = detail?.units
+  return Array.isArray(units) ? (units as readonly UnitDetailV2[]).find(u => u.key === key) : undefined
+}
+
 export interface UnitRowProps {
   ctx: PluginContext
   workstream: string
@@ -94,7 +100,7 @@ export function UnitRow(p: UnitRowProps) {
   const [stage, setStage] = useState<StageCode | null>(null)
   const route = useRoute()
   const key = p.unit.key
-  const live = p.detail.data?.units.find(u => u.key === key)
+  const live = servedUnit(p.detail.data, key)
   const bodyId = domId('ub', p.workstream, key)
   const shown = route.tab === 'workstreams' && route.ws === p.workstream && route.unit === key
   return <li className="fc2-u" data-unit={key} data-state={p.unit.state} data-open={p.open ? 'true' : 'false'}>
@@ -110,11 +116,8 @@ export function UnitRow(p: UnitRowProps) {
         label={`Open ${p.unit.title} in the Inspector`} current={shown}>{null}</NavLink>
     </div>
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>
-      {d => {
-        const unit = d.units.find(u => u.key === key)
-        return unit === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
-          : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={unit} item={p.item} taxonomy={p.taxonomy} wide={p.wide} stage={stage} onStage={setStage} bodyId={bodyId} />
-      }}
+      {() => (live === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
+        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} taxonomy={p.taxonomy} wide={p.wide} stage={stage} onStage={setStage} bodyId={bodyId} />)}
     </ScreenState> : null}
   </li>
 }
