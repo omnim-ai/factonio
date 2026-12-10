@@ -788,13 +788,20 @@ def workstream_repos_from_trail(
 
 
 def workstream_repos_on_conn(
-    conn: sqlite3.Connection, workstreams: Iterable[str], *, fail_closed: bool = False
+    conn: sqlite3.Connection, workstreams: Iterable[str], *, fail_closed: bool = False, any_decision: bool = False
 ) -> dict[str, str]:
     """`workstream_repos_from_trail` on an open read-only ``conn`` holding a ``decisions`` table; ``sqlite3.Error``
-    (a missing column, a corrupt page) propagates instead of reading as ``{}``, even for no ``workstreams``."""
+    (a missing column, a corrupt page) propagates instead of reading as ``{}``, even for no ``workstreams``.
+    ``any_decision`` falls back to the newest slug of any decision when no ``start_workstream`` row has one."""
     wanted = _wanted_workstreams(workstreams)
-    sql = _start_repos_sql(wanted).format(ws=workstream_column(conn, "decisions"))
+    sql = (_any_repos_sql if any_decision else _start_repos_sql)(wanted).format(ws=workstream_column(conn, "decisions"))
     return _newest_repo_slugs(conn.execute(sql, wanted).fetchall(), fail_closed)
+
+
+def _any_repos_sql(wanted: list[str]) -> str:
+    return ("SELECT {ws} AS workstream, repo_slug FROM decisions "
+            f"WHERE {{ws}} IN ({','.join('?' for _ in wanted)}) "
+            "ORDER BY decision = 'start_workstream' DESC, ts DESC, rowid DESC")
 
 
 def _start_repos_sql(wanted: list[str]) -> str:
