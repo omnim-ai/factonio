@@ -45,6 +45,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import warnings
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
@@ -81,7 +82,6 @@ EXT_STACK = {".py": "python", ".go": "go", ".rs": "rust", **{e: "js_ts" for e in
 MAX_EXPRESSION_CHARS = 120
 MAX_ARGUMENT_CHARS = 4096  # an unclosed call never scans past this window
 _STRING = r"""(?:"(?:[^"\\\n\0]|\\[^\n\0])*"|'(?:[^'\\\n\0]|\\[^\n\0])*'|`(?:[^`\\\0]|\\[^\0])*`)"""
-_STRING_RE = re.compile(_STRING)
 _ARG_TOKEN_RE = re.compile(_STRING + r"|[()\[\]{},;\0]")
 _PLAIN_LITERAL_RE = re.compile(_KEY)
 
@@ -407,13 +407,6 @@ def key_argument(text: str, pos: int) -> str:
     return " ".join(text[pos:_argument_end(text, pos)].split())
 
 
-def _literal_owned(expression: str, stack: str) -> bool:
-    """Whether the string-literal path owns ``expression``: one whole string literal, never an interpolated JS/TS
-    template."""
-    return bool(_STRING_RE.fullmatch(expression)) and not (stack == "js_ts" and expression[0] == "`"
-                                                            and "${" in expression)
-
-
 def _literal_key(code: str, pos: int, stack: str) -> Optional[Tuple[str, int]]:
     """``(key, offset)`` when the key argument at ``pos`` of ``code`` is one whole `_KEY` string literal (up to
     blanked comments), never an interpolated JS/TS template; else ``None``."""
@@ -425,8 +418,7 @@ def _literal_key(code: str, pos: int, stack: str) -> Optional[Tuple[str, int]]:
 
 def key_arguments(code: str, stack: str) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int]]]:
     """``(literals, others)`` of every built-in lookup of ``stack`` in the comment-blanked ``code``: ``(key,
-    offset)`` of each whole string-literal key, ``(expression, offset)`` of each other non-empty key argument that
-    is not one whole (escaped) string literal."""
+    offset)`` of each whole string-literal key, ``(expression, offset)`` of every other non-empty key argument."""
     literals: List[Tuple[str, int]] = []
     others: List[Tuple[str, int]] = []
     for head in HEAD_LOOKUPS.get(stack, ()):
@@ -435,7 +427,7 @@ def key_arguments(code: str, stack: str) -> Tuple[List[Tuple[str, int]], List[Tu
             expression = key_argument(code, m.end())
             if literal is not None:
                 literals.append(literal)
-            elif expression and not _literal_owned(expression, stack):
+            elif expression:
                 others.append((expression, m.end()))
     return literals, others
 
@@ -447,9 +439,15 @@ def resolve_arguments(text: str, ext: str) -> Tuple[List[Tuple[str, int]], List[
     stack = EXT_STACK.get(ext, "")
     literals, arguments = key_arguments(blank_comments(text, stack), stack)
     table = constant_table(text, stack) if any(e.isidentifier() for e, _ in arguments) else {}
-    resolved = [(table[e], pos) for e, pos in arguments if e in table]  # table keys are identifiers only
-    dynamic = [(e[:MAX_EXPRESSION_CHARS], pos) for e, pos in arguments if e not in table]
-    return _lines(text, literals + resolved), _lines(text, dynamic)
+    dynamic: List[Tuple[str, int]] = []
+    for e, pos in arguments:
+        # `ast` stores NFKC-normalized identifiers; a miss keeps the source spelling for the diagnostic.
+        key = table.get(unicodedata.normalize("NFKC", e)) if e.isidentifier() else None
+        if key is None:
+            dynamic.append((e[:MAX_EXPRESSION_CHARS], pos))
+        else:
+            literals.append((key, pos))
+    return _lines(text, literals), _lines(text, dynamic)
 
 
 def find_markers(text: str) -> List[Tuple[str, str]]:

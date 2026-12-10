@@ -692,8 +692,19 @@ class TestFlagAuditCheck(_RepoCase):
         self.assertEqual((code, [(r["key"], r["file"]) for r in report["undeclared_references"]]), (0, [("a,b)c", "a.js")]))
         self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
             ("a.js", 1, "`flag,${x}`"), ("a.js", 2, "`flag)${x}`"), ("a.js", 3, ('`${"' + "x" * 125)[:120]),
-            ("a.py", 4, p), ("b.py", 1, '"new-ui" + "-x"'), ("b.py", 2, '"old" "x"'), ("c.py", 4, '"new-" "ui"'),
-            ("c.py", 6, "build_key( suffix)")])
+            ("a.js", 5, "'it\\'s'"), ("a.py", 4, p), ("b.py", 1, '"new-ui" + "-x"'), ("b.py", 2, '"old" "x"'),
+            ("c.py", 4, '"new-" "ui"'), ("c.py", 6, "build_key( suffix)")])
+
+    def test_nfkc_python_names_resolve_and_unsupported_literals_are_dynamic(self) -> None:
+        _write(self.repo, "a.py", '\u212aEY = "new-ui"\nc.get_boolean_value(\u212aEY, False)\n')
+        _write(self.repo, "b.py", 'KEY = "a"\n\u212aEY = "b"\nc.get_boolean_value(KEY)\nc.get_boolean_value(\u212aEY)\n')
+        _write(self.repo, "c.js", 'useFlag("new\\x2dui")\nuseFlag(`new\nui`)\n')
+        code, report, _ = self.audit(REGISTRY_V1, "--as-of", "2026-12-10")
+        assert report is not None
+        self.assertEqual((code, report["undeclared_references"]), (0, []))
+        self.assertEqual({f["key"]: f["references_count"] for f in report["flags"]}, {"beta": 0, "new-ui": 1, "old": 0})
+        self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
+            ("b.py", 3, "KEY"), ("b.py", 4, "\u212aEY"), ("c.js", 1, '"new\\x2dui"'), ("c.js", 2, "`new ui`")])
 
     def test_comments_never_break_literal_keys_or_python_constants(self) -> None:
         self.assertEqual(flag_check.blank_comments('a = "#x" # c\nb\n', "python"), 'a = "#x"    \nb\n')
