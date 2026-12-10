@@ -2141,7 +2141,9 @@ def _parser_trail(sub: Any) -> Any:
         "and --query-relevant decisions (scope with --repo; --workstream is excluded).",
     )
     p.add_argument("--query", default=None, help="recall: free-text request to match relevant decisions.")
-    p.add_argument("action", nargs="?", default=None, choices=["export-otlp"],
+    # No argparse ``choices``: a choices check would consume a stray value first and mask the "unrecognized
+    # arguments" error of a retired flag such as ``--tenant ws-a``; `_handle_trail` rejects any other action (exit 2).
+    p.add_argument("action", nargs="?", default=None, metavar="{export-otlp}",
                    help="export-otlp: print every matching Workstream as one OTLP/JSON trace line (read-only).")
     p.add_argument("--out", default=None, metavar="PATH",
                    help="export-otlp: atomically write the JSONL to PATH (its parent must exist) instead of stdout.")
@@ -2252,8 +2254,14 @@ def _print_trail_export(res: dict[str, Any], exports: list[WorkstreamExport], as
         print(f"Error: {res['error']}", file=sys.stderr)
 
 
+_TRAIL_ACTIONS = ("export-otlp",)
+
+
 def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    if getattr(args, "action", None) == "export-otlp":
+    action = getattr(args, "action", None)
+    if action is not None and action not in _TRAIL_ACTIONS:
+        _usage_error_exit(f"invalid trail action (choose from {', '.join(_TRAIL_ACTIONS)})", as_json)
+    if action == "export-otlp":
         _handle_trail_export(args, as_json)
         return
     if getattr(args, "out", None) is not None or getattr(args, "send", False):

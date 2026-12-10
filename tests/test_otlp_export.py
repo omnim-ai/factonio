@@ -754,8 +754,15 @@ class TestTrailExportOtlp(unittest.TestCase):
                 code, out, _ = _run("trail", "export-otlp", *argv, "--json")
                 self.assertEqual((argv, code), (argv, 2))
                 self.assertIn(argv[0], json.loads(out)["error"])
+            code, out, _ = _run("trail", "export", "--json")
+            self.assertEqual((code, json.loads(out)["error"]), (2, "invalid trail action (choose from export-otlp)"))
             self.assertFalse((home / "t.jsonl").exists())
             self.assertEqual(_run("trail", "--json")[0], 0)
+
+    def test_cli_guide_trail_row_lists_the_export_action(self):
+        guide = (PLUGIN_ROOT / "docs" / "cli-and-tools.md").read_text(encoding="utf-8")
+        (row,) = [ln for ln in guide.splitlines() if ln.startswith("| `hermes factonio trail ")]
+        self.assertIn("`hermes factonio trail [export-otlp] ", row)
 
     def test_corrupt_stores_fail_closed_with_no_partial_export(self):
         for store in ("trail", "kanban"):
