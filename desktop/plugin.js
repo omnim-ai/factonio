@@ -8612,6 +8612,11 @@ function liveChoice(spec, field) {
     return String(field.value);
   return spec.clearable === true || field.effective === null ? "" : String(field.effective);
 }
+function exactInt(v) {
+  if (!/^\d+$/.test(v) || BigInt(v) > BigInt(Number.MAX_SAFE_INTEGER))
+    return null;
+  return Number(v);
+}
 function editErrors(edits) {
   const errors = [];
   for (const f of POLICY_FIELDS) {
@@ -8620,6 +8625,8 @@ function editErrors(edits) {
       continue;
     if (f.numeric === true && !/^[1-9]\d*$/.test(v))
       errors.push(`${f.label} must be a positive integer.`);
+    else if (f.numeric === true && exactInt(v) === null)
+      errors.push(`${f.label} must be ${Number.MAX_SAFE_INTEGER} or less.`);
     else if (v === "" && f.clearable !== true)
       errors.push(`${f.label} is required.`);
   }
@@ -8631,7 +8638,7 @@ function editsBody(edits) {
     const v = edits[f.key];
     if (v === undefined)
       continue;
-    body[f.key] = v === "" && f.clearable === true ? null : f.numeric === true && /^\d+$/.test(v) ? Number(v) : v;
+    body[f.key] = v === "" && f.clearable === true ? null : f.numeric === true ? exactInt(v) ?? v : v;
   }
   return body;
 }

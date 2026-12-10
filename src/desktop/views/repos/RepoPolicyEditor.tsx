@@ -22,9 +22,15 @@ export function liveChoice(spec: PolicyFieldSpec, field: PolicyFieldV2): string 
   return spec.clearable === true || field.effective === null ? '' : String(field.effective)
 }
 
+/** `v` as a number only when it is a decimal integer JS represents exactly (never a rounded neighbour), else null. */
+function exactInt(v: string): number | null {
+  if (!/^\d+$/.test(v) || BigInt(v) > BigInt(Number.MAX_SAFE_INTEGER)) return null
+  return Number(v)
+}
+
 /**
  * Why each edit cannot be saved: a mandatory field left empty, or a numeric field that is not a whole number
- * of 1 or more. Save refuses while any is listed, so a dirty edit is never silently dropped.
+ * from 1 to Number.MAX_SAFE_INTEGER. Save refuses while any is listed, so a dirty edit is never silently dropped.
  */
 export function editErrors(edits: RepoEdits): string[] {
   const errors: string[] = []
@@ -32,18 +38,19 @@ export function editErrors(edits: RepoEdits): string[] {
     const v = edits[f.key]
     if (v === undefined) continue
     if (f.numeric === true && !/^[1-9]\d*$/.test(v)) errors.push(`${f.label} must be a positive integer.`)
+    else if (f.numeric === true && exactInt(v) === null) errors.push(`${f.label} must be ${Number.MAX_SAFE_INTEGER} or less.`)
     else if (v === '' && f.clearable !== true) errors.push(`${f.label} is required.`)
   }
   return errors
 }
 
-/** The PATCH body of `edits`: Inherit is `null` (clearable fields only), a numeric field a whole number, anything else as typed. */
+/** The PATCH body of `edits`: Inherit is `null` (clearable fields only), a numeric field an exact whole number, anything else as typed. */
 export function editsBody(edits: RepoEdits): Record<string, RepoPatchValue> {
   const body: Record<string, RepoPatchValue> = {}
   for (const f of POLICY_FIELDS) {
     const v = edits[f.key]
     if (v === undefined) continue
-    body[f.key] = v === '' && f.clearable === true ? null : f.numeric === true && /^\d+$/.test(v) ? Number(v) : v
+    body[f.key] = v === '' && f.clearable === true ? null : f.numeric === true ? exactInt(v) ?? v : v
   }
   return body
 }

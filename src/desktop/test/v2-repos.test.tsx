@@ -450,6 +450,28 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     expect(restLog(m)).toEqual([])
   })
 
+  test('max_retries above Number.MAX_SAFE_INTEGER never PATCHes a rounded number; the edit stays as typed', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    const range = `Max retries must be ${Number.MAX_SAFE_INTEGER} or less.`
+    for (const bad of ['9007199254740992', '9007199254740993', '9999999999999999999999']) {
+      choose(m.render(), 'max_retries', bad)
+      const tree = await submit(m)
+      expect([bad, normText(get(editor(tree), byAttr('role', 'alert'))), control(tree, 'max_retries').props['value'], dirtyFields(tree)]).toEqual([bad, range, bad, ['max_retries']])
+    }
+    expect(restLog(m)).toEqual([])
+    choose(m.render(), 'max_retries', String(Number.MAX_SAFE_INTEGER))
+    await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { max_retries: Number.MAX_SAFE_INTEGER, confirmed: true } }])
+  })
+
+  test('editsBody only turns max_retries into a number JS represents exactly', async () => {
+    const { editErrors, editsBody } = await import('../views/repos/RepoPolicyEditor')
+    expect([editErrors({ max_retries: '9007199254740991' }), editsBody({ max_retries: '9007199254740991' })]).toEqual([[], { max_retries: 9007199254740991 }])
+    for (const bad of ['9007199254740992', '9007199254740993', '9999999999999999999999']) {
+      expect([editErrors({ max_retries: bad }), editsBody({ max_retries: bad })]).toEqual([[`Max retries must be ${Number.MAX_SAFE_INTEGER} or less.`], { max_retries: bad }])
+    }
+  })
+
   test('max_retries takes any typed whole number, not just presets: 7 PATCHes { max_retries: 7 }', async () => {
     const m = openEditor(() => ({ ok: true }))
     // A closed <select> of presets cannot reach 7 in a real browser; the control must be a typeable number input.
