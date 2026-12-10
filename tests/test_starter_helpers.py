@@ -466,6 +466,30 @@ REGISTRY_V1 = {"schema_version": 1, "flags": [
     {"key": "old", "status": "permanent", "owner": "core", "default": "x", "expires_at": "2026-01-01"},
     {"key": "beta", "status": "stale", "default": None},
 ], "lookup_patterns": [r"isEnabled\(\"([^\"]+)\""]}
+def _attr(key: str, **value: Any) -> dict[str, Any]:
+    return {"key": key, "value": value}
+
+
+def _evaluation(key: Any = None, value: Optional[dict[str, Any]] = None, variant: Any = None,
+                **extra: dict[str, Any]) -> list[dict[str, Any]]:
+    """The OTLP ``attributes`` of one ``feature_flag.evaluation`` (``None`` arguments omitted)."""
+    attrs = [] if key is None else [_attr("feature_flag.key", stringValue=key)]
+    attrs += [] if value is None else [{"key": "feature_flag.result.value", "value": value}]
+    attrs += [] if variant is None else [_attr("feature_flag.result.variant", stringValue=variant)]
+    return attrs + [{"key": k, "value": v} for k, v in extra.items()]
+
+
+def _otlp_logs(*records: dict[str, Any]) -> dict[str, Any]:
+    return {"resourceLogs": [{"scopeLogs": [{"logRecords": list(records)}]}]}
+
+
+def _otlp_spans(*spans: dict[str, Any]) -> dict[str, Any]:
+    return {"resourceSpans": [{"scopeSpans": [{"spans": list(spans)}]}]}
+
+
+EVAL = "feature_flag.evaluation"
+
+
 LOOKUPS = {
     "src/app.py": ('c.get_boolean_value("new-ui", False)\nc.get_string_value_details(\'old\', "x")\n'
                    'c.get_integer_value("py-ghost", 1)\nc.get_float_value_details("beta", 1.0)\n'
@@ -897,6 +921,226 @@ class TestFlagAuditCheck(_RepoCase):
                               capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("nope.json", proc.stderr)
+
+    def test_runtime_otlp_takes_log_records_span_events_and_dedicated_spans(self) -> None:
+        obs = flag_check.Observation
+        logs = _otlp_logs({"eventName": EVAL, "attributes": _evaluation("a", {"boolValue": True})},
+                          {"eventName": "other", "attributes": _evaluation("ignored", {"boolValue": True})},
+                          {"eventName": EVAL, "attributes": _evaluation("a", {"stringValue": "x"},
+                                                                         **{"error.type": {"stringValue": "e"}})},
+                          {"eventName": EVAL, "attributes": _evaluation("a", {"intValue": "-12"}, "v1")},
+                          {"body": {"stringValue": "no attributes"}})
+        spans = _otlp_spans(
+            {"name": "work", "attributes": [_attr("feature_flag.key", stringValue="ignored")], "events": [
+                {"name": EVAL, "attributes": _evaluation("b", {"doubleValue": 1.5})},
+                {"name": "exception", "attributes": [{"key": "bad"}]},
+                {"name": EVAL, "attributes": _evaluation("b", {"arrayValue": {"values": []}}, "blue")}]},
+            {"name": EVAL, "attributes": _evaluation("c", {"intValue": 7}), "events": [
+                {"name": EVAL, "attributes": _evaluation("c", {}, "red")}]},
+            {"name": EVAL, "attributes": _evaluation("c", {"kvlistValue": {}}, "x", **{"error.type": {}})})
+        both = {**logs, **spans}
+        self.assertEqual(flag_check.evaluations_from_otlp([logs, spans], "t"), [
+            obs("a", True, None), obs("a", -12, "v1"), obs("b", 1.5, None), obs("b", None, "blue"),
+            obs("c", None, "red"), obs("c", 7, None)])
+        self.assertEqual(flag_check.evaluations_from_otlp([both], "t"),
+                         flag_check.evaluations_from_otlp([logs, spans], "t"))
+        self.assertEqual(flag_check.evaluations_from_otlp([{"resourceLogs": []}, {"resourceSpans": [{}]},
+                                                           _otlp_spans({"name": "x"})], "t"), [])
+        for value, expected in (({"bytesValue": "AA=="}, None), ({"intValue": 3, "x": 1}, 3),
+                                ({"doubleValue": 2}, 2), ({"stringValue": ""}, ""), ({"boolValue": False}, False)):
+            with self.subTest(value=value):
+                record = {"eventName": EVAL, "attributes": _evaluation("k", value, "v")}
+                self.assertEqual(flag_check.evaluations_from_otlp([_otlp_logs(record)], "t"),
+                                 [obs("k", expected, "v")])
+
+    def test_runtime_documents_are_one_json_document_else_jsonl(self) -> None:
+        parse = flag_check.parse_documents
+        self.assertEqual(parse('{\n "a": 1\n}\n', "t"), [{"a": 1}])
+        self.assertEqual(parse('{"a": 1}\n\n  \r\n{"b": [2]}\r\n', "t"), [{"a": 1}, {"b": [2]}])
+        self.assertEqual(parse('"x\u2028y"\n"z"\n', "t"), ["x\u2028y", "z"])  # JSONL splits on line feeds only
+        for text in ("", " \n\t\n", '{"a": 1, "a": 2}', '{"a": NaN}', '{"a": Infinity}', '{"a": 1}\n{"a": -Infinity}',
+                     '{"a": 1}\n{"b"', '{"a": 1}\n{"b": 1, "b": 1}', "[" * 100000):
+            with self.subTest(text=text[:20]), self.assertRaises(flag_check.RegistryError):
+                parse(text, "t")
+        with self.assertRaisesRegex(flag_check.RegistryError, "^t line 3 is not valid JSON"):
+            parse('{"a": 1}\n\n{"b"\n', "t")
+
+    def test_runtime_otlp_shapes_fail_closed(self) -> None:
+        good = {"eventName": EVAL, "attributes": _evaluation("k", {"boolValue": True})}
+        bad_attributes: list[Any] = [
+            {}, [1], [{"key": "", "value": {}}], [{"key": 1, "value": {}}], [{"key": "k"}],
+            [{"key": "k", "value": "v"}], [*_evaluation("k", {"boolValue": True}), _attr("feature_flag.key", stringValue="k")]]
+        cases: list[Any] = [
+            [], "x", {}, {"resource": []}, {"resourceLogs": None}, {"resourceLogs": {}}, {"resourceSpans": [1]},
+            {"resourceLogs": [{"scopeLogs": {}}]}, {"resourceLogs": [{"scopeLogs": [{"logRecords": [good, 1]}]}]},
+            {"resourceSpans": [{"scopeSpans": [1]}]}, {"resourceSpans": [{"scopeSpans": [{"spans": {}}]}]},
+            _otlp_spans({"name": "x", "events": {}}), _otlp_spans({"name": "x", "events": [None]}),
+            *(_otlp_logs({"eventName": EVAL, "attributes": a}) for a in bad_attributes),
+            _otlp_spans({"name": EVAL, "attributes": [{"key": "k", "value": {}}]})]
+        values = ({"boolValue": "true"}, {"boolValue": 1}, {"stringValue": 1}, {"intValue": True}, {"intValue": 1.5},
+                  {"intValue": "1.0"}, {"intValue": " 1"}, {"intValue": "0x1"}, {"intValue": "1" * 4301},
+                  {"doubleValue": True}, {"doubleValue": "1.5"}, {"doubleValue": 1e400}, {"doubleValue": None})
+        attrs = [_evaluation(None, {"boolValue": True}), _evaluation(" ", {"boolValue": True}),
+                 _evaluation("a\0", {"boolValue": True}), _evaluation("k"), _evaluation("k", {}),
+                 _evaluation("k", {"arrayValue": {}}), [_attr("feature_flag.key", intValue=1), *_evaluation(
+                     None, {"boolValue": True})], _evaluation("k", None, None, **{"feature_flag.result.variant": {
+                         "intValue": 1}}), *(_evaluation("k", v, "on") for v in values)]
+        cases += [_otlp_logs({"eventName": EVAL, "attributes": a}) for a in attrs]
+        for i, doc in enumerate(cases):
+            with self.subTest(i=i, doc=doc), self.assertRaises(flag_check.RegistryError):
+                flag_check.evaluations_from_otlp([doc], "t")
+
+    def test_runtime_eval_log_entries(self) -> None:
+        obs = flag_check.Observation
+        docs = [{"key": "a", "value": True}, {"key": "a", "value": 1, "variant": "v", "ts": [1]},
+                {"key": "a", "variant": ""}, {"key": "a", "value": 0.5}, {"key": "a", "value": ""}]
+        self.assertEqual(flag_check.evaluations_from_eval_log(docs, "e"), [
+            obs("a", True, None), obs("a", 1, "v"), obs("a", None, ""), obs("a", 0.5, None), obs("a", "", None)])
+        for entry in ([], "a", {"value": True}, {"key": 1, "value": True}, {"key": "", "value": True},
+                      {"key": " ", "value": True}, {"key": "a\0", "value": True}, {"key": "a"}, {"key": "a", "x": 1},
+                      {"key": "a", "value": None}, {"key": "a", "value": [1]}, {"key": "a", "value": {}},
+                      {"key": "a", "value": float("inf")}, {"key": "a", "value": float("nan")},
+                      {"key": "a", "variant": 1}, {"key": "a", "variant": None, "value": 1}):
+            with self.subTest(entry=entry), self.assertRaises(flag_check.RegistryError):
+                flag_check.evaluations_from_eval_log([{"key": "ok", "value": 1}, entry], "e")
+        with self.assertRaisesRegex(flag_check.RegistryError, "^e entry 2: "):
+            flag_check.evaluations_from_eval_log([{"key": "ok", "value": 1}, {"key": "a"}], "e")
+
+    def test_branch_proof_rules_in_precedence_order(self) -> None:
+        obs, flag = flag_check.Observation, flag_check.Flag
+        flags = {"plain": flag("plain", "active", None, None, False),
+                 "num": flag("num", "active", None, None, True, 1),
+                 "str": flag("str", "active", None, None, True, "1"),
+                 "bool": flag("bool", "active", None, None, True, False),
+                 "fd": flag("fd", "active", None, None, True, "x", "dflt")}
+
+        def proof(*observations: Any) -> dict[str, set[str]]:
+            return flag_check.branch_proof([obs(*o) for o in observations], flags)
+        self.assertEqual(proof(("plain", True, None), ("num", False, "on"), ("ghost", True, None)),
+                         {"plain": {"on"}, "num": {"off"}})
+        for word, state in (("On", "on"), (" TRUE ", "on"), ("Enabled", "on"), ("off", "off"), ("False\n", "off"),
+                            ("DISABLED", "off")):
+            with self.subTest(word=word):
+                self.assertEqual(proof(("plain", None, word)), {"plain": {state}})
+                self.assertEqual(proof(("plain", word, None)), {"plain": {state}})
+                self.assertEqual(proof(("fd", "dflt", word)), {"fd": {state}})
+        self.assertEqual(proof(("fd", "off", "dflt")), {"fd": {"off"}})  # the variant wins over the value
+        self.assertEqual(proof(("fd", None, "dflt")), {"fd": {"off"}})
+        self.assertEqual(proof(("fd", "x", "other")), {"fd": {"on"}})
+        self.assertEqual(proof(("fd", "x", None)), {"fd": {"off"}})
+        self.assertEqual(proof(("num", 1.0, None)), {"num": {"off"}})
+        self.assertEqual(proof(("num", 2, None)), {"num": {"on"}})
+        self.assertEqual(proof(("num", "1", None)), {"num": {"on"}})
+        self.assertEqual(proof(("str", 1, None)), {"str": {"on"}})
+        self.assertEqual(proof(("str", "1", None)), {"str": {"off"}})
+        self.assertEqual(proof(("bool", 0, None)), {"bool": {"on"}})
+        self.assertEqual(proof(("bool", "x", None)), {"bool": {"on"}})
+        self.assertEqual(proof(("num", None, "blue")), {})  # a variant is not comparable to a value default
+        self.assertEqual(proof(("num", None, "blue"), ("num", None, "blue")), {})
+        self.assertEqual(proof(("num", None, "blue"), ("num", None, "red")), {"num": {"on", "off"}})
+        self.assertEqual(proof(("plain", 1, None), ("plain", 1.0, None)), {})
+        self.assertEqual(proof(("plain", 1, None), ("plain", "1", None)), {"plain": {"on", "off"}})
+        self.assertEqual(proof(("plain", "a", None), ("plain", None, "a")), {"plain": {"on", "off"}})
+        self.assertEqual(proof(("plain", "a", "v"), ("plain", "b", "v")), {})
+        self.assertEqual(proof(("plain", 1, None), ("plain", True, None)), {"plain": {"on"}})
+        self.assertEqual(flag_check.combine_tested({"a": {"on"}, "b": {"off"}}, {"a": {"off"}}, False),
+                         {"a": {"on", "off"}, "b": {"off"}})
+        self.assertEqual(flag_check.combine_tested({"a": {"on"}, "b": {"off"}}, {"a": {"off"}}, True),
+                         {"a": {"off"}})
+
+    def test_registry_defaults_and_default_variants(self) -> None:
+        v1 = flag_check.parse_registry(json.dumps({"schema_version": 1, "flags": [
+            {"key": k, "status": "active", **({} if d is ... else {"default": d})}
+            for k, d in (("n", None), ("s", "x"), ("i", 1), ("f", 1.5), ("b", False), ("l", [1]), ("o", {}),
+                         ("m", ...))]}))
+        self.assertEqual({k: (f.has_default, f.default, f.default_variant) for k, f in v1.flags.items()}, {
+            "n": (False, None, None), "s": (True, "x", None), "i": (True, 1, None), "f": (True, 1.5, None),
+            "b": (True, False, None), "l": (True, None, None), "o": (True, None, None), "m": (False, None, None)})
+        of = flag_check.parse_registry(json.dumps({"flags": {"a": {"flagType": "integer", "defaultValue": 3},
+                                                             "b": {"flagType": "object", "defaultValue": {}}}}))
+        self.assertEqual({k: (f.has_default, f.default, f.default_variant) for k, f in of.flags.items()},
+                         {"a": (True, 3, None), "b": (True, None, None)})
+        flagd = flag_check.parse_registry(json.dumps({"flags": {
+            "a": {"state": "ENABLED", "variants": {"on": True, "off": False}, "defaultVariant": "off"},
+            "b": {"state": "ENABLED", "variants": {"x": None}, "defaultVariant": "x"},
+            "c": {"state": "ENABLED", "variants": {"x": "1"}, "defaultVariant": "zz"}}}))
+        self.assertEqual({k: (f.has_default, f.default, f.default_variant) for k, f in flagd.flags.items()},
+                         {"a": (True, False, "off"), "b": (False, None, "x"), "c": (False, None, "zz")})
+
+    def _evidence(self) -> None:
+        _write(self.repo, "tests/test_ui.py", "# factonio-flag: new-ui=on\n# factonio-flag: old=off\n")
+        _write(self.repo, "otel/logs.json", json.dumps(_otlp_logs(
+            {"eventName": EVAL, "attributes": _evaluation("new-ui", {"boolValue": False})})))
+        _write(self.repo, "otel/spans.jsonl", "\n".join(json.dumps(d) for d in (
+            _otlp_spans({"name": "GET /", "events": [{"name": EVAL, "attributes": _evaluation("old", {"stringValue": "y"})}]}),
+            _otlp_spans({"name": EVAL, "attributes": _evaluation("ghost", {"boolValue": True})}))) + "\n")
+        _write(self.repo, "evals.jsonl", '{"key": "beta", "variant": "a"}\n\n{"key": "beta", "variant": "b"}\n')
+
+    def test_cli_runtime_proof_ors_markers_unless_required(self) -> None:
+        self._evidence()
+        states = {}
+        args = ("--telemetry", "otel/logs.json", "--telemetry", str(self.repo / "otel/spans.jsonl"),
+                "--eval-log", "evals.jsonl", "--as-of", "2026-12-10")
+        for name, extra in (("markers", ()), ("runtime", args), ("required", (*args, "--require-runtime-proof"))):
+            code, report, err = self.audit(REGISTRY_V1, *extra, *(() if extra else ("--as-of", "2026-12-10")))
+            self.assertEqual((code, err), (0, ""), name)
+            assert report is not None
+            states[name] = {f["key"]: (f["tested_on"], f["tested_off"]) for f in report["flags"]}
+            FlagAuditReportParser().parse(json.dumps(report).encode())
+        self.assertEqual(states, {
+            "markers": {"beta": (False, False), "new-ui": (True, False), "old": (False, True)},
+            "runtime": {"beta": (True, True), "new-ui": (True, True), "old": (True, True)},
+            "required": {"beta": (True, True), "new-ui": (False, True), "old": (True, False)}})
+        outputs = []
+        for _ in range(2):
+            self.audit(None, *args, "--require-runtime-proof")
+            outputs.append((self.repo / "build/factonio/flag-audit.json").read_bytes())
+        self.assertEqual(outputs[0], outputs[1])
+        script = self.repo / ".factonio" / "flag_audit_check.py"
+        _write(self.repo, ".factonio/flag_audit_check.py", (TEMPLATES / "flag_audit_check.py").read_text())
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run([sys.executable, "-I", str(script), *args, "--require-runtime-proof", "--out", "s.json"],
+                              cwd=self.repo, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual((proc.returncode, proc.stderr, (self.repo / "s.json").read_bytes()), (0, "", outputs[0]))
+
+    def test_cli_invalid_runtime_evidence_exits_2_and_keeps_the_report(self) -> None:
+        self._evidence()
+        out = self.repo / "build/factonio/flag-audit.json"
+        self.assertEqual(self.audit(REGISTRY_V1, "--as-of", "2026-12-10")[0], 0)
+        before = out.read_bytes()
+        good = json.dumps(_otlp_logs())
+        files: dict[str, Any] = {
+            "blank.json": " \n\n", "empty.json": "", "nan.json": '{"resourceLogs": [], "x": NaN}',
+            "inf.jsonl": '{"resourceLogs": []}\n{"resourceLogs": [], "x": Infinity}\n',
+            "dup.json": '{"resourceLogs": [], "resourceLogs": []}', "latin1.json": b'{"resourceLogs": [], "x": "\xff"}',
+            "neither.json": '{"resourceMetrics": []}', "bad-attrs.json": json.dumps(_otlp_spans(
+                {"name": EVAL, "attributes": [{"key": "feature_flag.key"}]})),
+            "no-key.json": json.dumps(_otlp_logs({"eventName": EVAL, "attributes": _evaluation(None, {"boolValue": True})})),
+            "no-value.json": json.dumps(_otlp_logs({"eventName": EVAL, "attributes": _evaluation("old")})),
+            "garbage.json": good + "\nnot json\n"}
+        for rel, text in files.items():
+            (self.repo / "ev").mkdir(exist_ok=True)
+            (self.repo / "ev" / rel).write_bytes(text if isinstance(text, bytes) else text.encode())
+        (self.repo / "ev/link.json").symlink_to(self.repo / "otel/logs.json")
+        (self.repo / "ev/dir.json").mkdir()
+        os.mkfifo(self.repo / "ev/fifo.json")
+        (self.repo / "ev/big.json").write_text(good.ljust(flag_check.MAX_EVIDENCE_BYTES + 1))
+        (self.repo / "ev/edge.json").write_text(good.ljust(flag_check.MAX_EVIDENCE_BYTES))
+        cases = [("--telemetry", f"ev/{n}") for n in (*files, "link.json", "dir.json", "fifo.json", "big.json",
+                                                         "missing.json")]
+        cases += [("--eval-log", f"ev/{n}") for n in ("blank.json", "nan.json", "latin1.json", "neither.json")]
+        cases += [("--eval-log", "otel/logs.json"), ("--require-runtime-proof",)]
+        for case in cases:
+            with self.subTest(case=case):
+                code, report, err = self.audit(None, *case, "--as-of", "2026-12-11")
+                self.assertEqual((code, out.read_bytes()), (2, before))
+                self.assertTrue(err.startswith("flag_audit_check: ") and err.count("\n") == 1, err)
+                self.assertNotIn("Traceback", err)
+        self.assertEqual(self.audit(None, "--telemetry", "ev/edge.json", "--as-of", "2026-12-10")[0], 0)
+        self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["flag-audit.json"])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(flag_check.main(["--root", str(self.repo / "missing"), "--require-runtime-proof"]), 2)
+        self.assertIn("is not a directory", err.getvalue())
 
 
 depcruise = _load("depcruise_to_sarif")
