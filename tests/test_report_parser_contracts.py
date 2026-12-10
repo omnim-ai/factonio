@@ -990,6 +990,22 @@ def _xml_parsers_reject_dtds(test: unittest.TestCase, pid: str, root: str, data:
             test.assertNotIn("factonio-secret", str(ctx.exception))
 
 
+def _xml_parsers_require_strict_utf8(test: unittest.TestCase, pid: str, data: Any) -> None:
+    """``data(prolog, filename)`` parses only as NUL-free strict UTF-8: expat must not switch encodings on a
+    declaration."""
+    for prolog in ("", '<?xml version="1.0" encoding="utf-8"?>', '\ufeff<?xml version="1.0" encoding="UTF-8"?>'):
+        with test.subTest(prolog=prolog):
+            test.assertEqual(_parse(pid, data(prolog, "\xe9.c")).metrics["file_count"], 1)
+    latin, utf16 = '<?xml version="1.0" encoding="ISO-8859-1"?>', '<?xml version="1.0" encoding="UTF-16"?>'
+    for report, message in ((data(latin, "\xe9.c").decode().encode("latin-1"), "is not valid UTF-8$"),
+                            (data(utf16, "a.c").decode().encode("utf-16"), "is not valid UTF-8$"),
+                            (data(utf16, "a.c").decode().encode("utf-16-le"), "must not contain NUL$"),
+                            (data(utf16, "a.c"), "must not declare an encoding other than UTF-8$"),
+                            (data(latin, "a.c"), "must not declare an encoding other than UTF-8$")):
+        with test.subTest(report=report[:60]), test.assertRaisesRegex(ReportParseError, f"^{pid} report {message}"):
+            _parse(pid, report)
+
+
 class TestCoberturaParserMetrics(unittest.TestCase):
     def test_real_gcovr_output_merges_method_and_class_lines_and_ignores_rates(self) -> None:
         self.assertEqual(_metrics("cobertura", GCOVR_SAMPLE), SAMPLE_METRICS | {"line_count": 4,
@@ -1029,6 +1045,9 @@ class TestCoberturaParserMetrics(unittest.TestCase):
         with self.assertRaisesRegex(ReportParseError, "no per-file line data"):
             hr.mapped_report_paths(summary, ("/r1",))
         self.assertEqual(hr.mapped_report_paths(_parse("cobertura", GCOVR_SAMPLE), ("/repo",)), {"m.c"})
+
+    def test_report_must_be_nul_free_strict_utf8(self) -> None:
+        _xml_parsers_require_strict_utf8(self, "cobertura", lambda prolog, name: cobertura(f"{name}|1:1", prolog=prolog))
 
     def test_dtds_and_entities_are_rejected_before_any_expansion_or_fetch(self) -> None:
         _xml_parsers_reject_dtds(self, "cobertura", "coverage", lambda dtd: cobertura("a|1:1", prolog=dtd))
@@ -1081,6 +1100,9 @@ class TestJacocoParserMetrics(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "keys among min_line_coverage, min_branch_coverage$"):
             validate_report_config({"parser": "jacoco", "path": "j.xml", "thresholds": {
                 "min_changed_line_coverage": 80}}, hook_kind="custom")
+
+    def test_report_must_be_nul_free_strict_utf8(self) -> None:
+        _xml_parsers_require_strict_utf8(self, "jacoco", lambda prolog, name: jacoco(jpkg("p", name), prolog=prolog))
 
     def test_dtds_and_entities_are_rejected_before_any_expansion_or_fetch(self) -> None:
         _xml_parsers_reject_dtds(self, "jacoco", "report", lambda dtd: jacoco(jpkg("p", "A.java"), prolog=dtd))

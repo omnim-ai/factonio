@@ -68,8 +68,9 @@ def decode_text(data: Any, max_bytes: int, what: str) -> str:
 
 
 def _strict_expat(what: str, allowed_doctype_root: Optional[str]) -> Any:
-    """An expat parser that never reads a DTD and fails closed on every entity / notation declaration, external or
-    skipped entity reference and DOCTYPE other than ``<!DOCTYPE allowed_doctype_root ...>`` without internal subset."""
+    """A UTF-8-only expat parser that never reads a DTD and fails closed on a non-UTF-8 encoding declaration, every
+    entity / notation declaration, external or skipped entity reference and DOCTYPE other than
+    ``<!DOCTYPE allowed_doctype_root ...>`` without internal subset."""
     def reject(*_: Any) -> NoReturn:
         raise ReportParseError(f"{what} report must not declare or reference an entity or notation")
 
@@ -77,7 +78,12 @@ def _strict_expat(what: str, allowed_doctype_root: Optional[str]) -> Any:
         if allowed_doctype_root is None or name != allowed_doctype_root or has_internal_subset:
             raise ReportParseError(f"{what} report must not declare a DOCTYPE with another root or an internal subset")
 
-    parser = expat.ParserCreate()
+    def xml_decl(_version: str, encoding: Optional[str], _standalone: int) -> None:
+        if encoding is not None and encoding.upper() != "UTF-8":
+            raise ReportParseError(f"{what} report must not declare an encoding other than UTF-8")
+
+    parser = expat.ParserCreate("utf-8")  # a caller-set encoding overrides the XML declaration's
+    parser.XmlDeclHandler = xml_decl
     parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
     parser.StartDoctypeDeclHandler = doctype
     parser.EntityDeclHandler = parser.UnparsedEntityDeclHandler = parser.NotationDeclHandler = reject
@@ -90,7 +96,7 @@ def _feed(parser: Any, data: bytes, what: str) -> None:
         parser.Parse(data, True)
     except ReportParseError:
         raise
-    except (expat.ExpatError, LookupError, ValueError) as exc:  # malformed XML, unknown or multi-byte encoding
+    except expat.ExpatError as exc:
         raise ReportParseError(f"{what} report is not valid XML: {type(exc).__name__}") from None
 
 
@@ -98,15 +104,13 @@ def parse_xml_strict(data: Any, max_bytes: int, what: str, *, root: str,
                      start: Callable[[str, dict[str, str]], None], end: Callable[[str], None],
                      text: Optional[Callable[[str], None]] = None,
                      allowed_doctype_root: Optional[str] = None) -> None:
-    """Feed ``data`` (bytes, at most ``max_bytes``) to the ``start`` / ``end`` / ``text`` expat handlers, else
-    `ReportParseError` on malformed XML or a document element other than ``root``. No entity is ever declared,
-    expanded or fetched (no XXE, no billion laughs): every entity / notation declaration, external or undeclared
-    entity reference fails closed, and so does every DOCTYPE except a ``<!DOCTYPE allowed_doctype_root ...>`` without
-    an internal subset (its external DTD is never read)."""
-    if not isinstance(data, bytes):
-        raise ReportParseError(f"{what} report must be bytes")
-    if len(data) > max_bytes:
-        raise ReportParseError(f"{what} report exceeds {max_bytes} bytes")
+    """Feed ``data`` (bytes, at most ``max_bytes``, NUL-free strict UTF-8) to the ``start`` / ``end`` / ``text``
+    expat handlers, else `ReportParseError` on any other input, a non-UTF-8 encoding declaration, malformed XML or a
+    document element other than ``root``. No entity is ever declared, expanded or fetched (no XXE, no billion
+    laughs): every entity / notation declaration, external or undeclared entity reference fails closed, and so does
+    every DOCTYPE except a ``<!DOCTYPE allowed_doctype_root ...>`` without an internal subset (its external DTD is
+    never read)."""
+    decode_text(data, max_bytes, what)
 
     # Behind an unread external DTD expat silently drops an undeclared entity in an attribute value (it reports
     # only those in content as skipped), so a first pass checks every raw start tag for one.
