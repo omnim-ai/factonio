@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any, Optional
 
 from . import taxonomy
@@ -21,7 +21,7 @@ from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
 KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
-QUERY_PARAMS: tuple[str, ...] = ("scope", "session_id")
+QUERY_PARAMS: tuple[str, ...] = ("scope", "session_id", "focus_session")
 PREVIEW_MAX = 5
 NEEDS_MAX = 3  # `GET /v2/workstreams` ``needs``: a bounded preview; ``needs_you_count`` is the total
 LOOSE_LINK = "/cards"  # shortcut: a workstream-less card has no /v2 detail; link a /v2 card view once one exists
@@ -57,7 +57,7 @@ def make_item(kind: str, ident: Sequence[Any], *, needs_you: bool, title: Any, d
            "title": served_text(title, TITLE_MAX_CHARS, roots) or KIND_LABELS[kind],
            "sentence": SENTENCES[kind], "context": served_text(context, roots=roots)}
     out.update({key: refs.get(key) for key in ("workstream", "unit_key", "repo", "card_id", "created_ms")})
-    return {**out, "deep_link": deep_link, "actions": [dict(a) for a in actions_]}
+    return {**out, "deep_link": deep_link, "actions": [dict(a) for a in actions_], "in_session": None}
 
 
 def _of_kind(unit: Mapping[str, Any], kind: str) -> list[Mapping[str, Any]]:
@@ -122,9 +122,24 @@ def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[It
 def workstream_needs(view: WorkstreamView, roots: Sequence[str] = ()) -> list[dict[str, Any]]:
     """The first `NEEDS_MAX` needs-you items of one workstream in `order_items` order as ``{item_id, kind, title,
     unit_key}``: ``item_id`` is the ``id`` of the very same `GET /v2/inbox` item."""
-    needs = [i for i in order_items(workstream_items(view, roots)) if i["needs_you"]]
-    return [{"item_id": i["id"], "kind": i["kind"], "title": i["title"], "unit_key": i["unit_key"]}
-            for i in needs[:NEEDS_MAX]]
+    return workstream_refs(view, roots)["needs"]
+
+
+def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str, Any]:
+    """What a workstream summary / detail links to in `GET /v2/inbox`, from one `order_items` pass: ``needs``
+    (`workstream_needs`), ``units`` (unit key -> its first item, needs-you first: `workstreams.with_attention`) and
+    ``framing_need`` (``{item_id, kind}`` of the first needs-you item outside every unit, else ``None``)."""
+    items = order_items(workstream_items(view, roots))
+    needs = [i for i in items if i["needs_you"]]
+    units: dict[str, Item] = {}
+    for item in items:
+        if item["unit_key"] is not None:
+            units.setdefault(item["unit_key"], item)
+    framing = next((i for i in needs if i["unit_key"] is None), None)
+    return {"needs": [{"item_id": i["id"], "kind": i["kind"], "title": i["title"], "unit_key": i["unit_key"]}
+                      for i in needs[:NEEDS_MAX]],
+            "units": units, "framing_need": None if framing is None else {"item_id": framing["id"],
+                                                                           "kind": framing["kind"]}}
 
 
 def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]], bool],
@@ -150,13 +165,17 @@ def order_items(items: Iterable[Item]) -> list[Item]:
     return sorted(items, key=lambda i: (not i["needs_you"], i["created_ms"] is None, -(i["created_ms"] or 0), i["id"]))
 
 
-def summarize(items: Sequence[Item], running_count: int, audit_count: int) -> dict[str, Any]:
-    """``{need_you_count, running_count, audit_count, preview}``: the needs-you count, the open audit findings in
-    scope and the first `PREVIEW_MAX` needs-you items as ``{kind, title}`` (``items`` already in `order_items`
-    order)."""
+def summarize(items: Sequence[Item], running_count: int, audit_count: int,
+              global_need_you: Optional[int] = None) -> dict[str, Any]:
+    """``{need_you_count, running_count, audit_count, preview, outside_need_you_count}``: the needs-you count, the
+    open audit findings in scope, the first `PREVIEW_MAX` needs-you items as ``{kind, title}`` (``items`` already in
+    `order_items` order) and, given the global needs-you count, the needs-you items outside this scope (never
+    negative; ``None`` without it)."""
     needs = [i for i in items if i["needs_you"]]
+    outside = None if global_need_you is None else max(0, global_need_you - len(needs))
     return {"need_you_count": len(needs), "running_count": running_count, "audit_count": audit_count,
-            "preview": [{"kind": i["kind"], "title": i["title"]} for i in needs[:PREVIEW_MAX]]}
+            "preview": [{"kind": i["kind"], "title": i["title"]} for i in needs[:PREVIEW_MAX]],
+            "outside_need_you_count": outside}
 
 
 def _lower(value: Any) -> str:
@@ -165,12 +184,15 @@ def _lower(value: Any) -> str:
 
 def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapping[str, Any],
                 flagged: Iterable[Mapping[str, Any]], running_count: int, roots: Sequence[str] = (),
-                loose: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
+                loose: Iterable[Mapping[str, Any]] = (), *, global_need_you: Optional[int] = None,
+                focus_ids: Optional[Collection[str]] = None) -> dict[str, Any]:
     """The `GET /v2/inbox` body over in-scope ``views`` and the in-scope workstream-less reply facts ``loose``
     (`workstreams.loose_replies`); in ``session`` scope harness items are kept only for the session's repositories.
     ``summary.audit_count`` counts the open audit findings in scope: the views' own in ``session`` scope, every
     ``flagged`` row in ``global`` scope. ``running_count`` is the scope's live running card count
-    (`metrics.scope_running_count`), and ``version`` digests the whole body."""
+    (`metrics.scope_running_count`), ``global_need_you`` sets ``summary.outside_need_you_count`` (`summarize`),
+    ``focus_ids`` (the item ids of a focused session's inbox) each item's ``in_session`` (else ``None``), and
+    ``version`` digests the whole body."""
     repo_names = {_lower(d["repo"]) for d, _ in views} - {""}
     session = scope == "session"
     items = [i for view in views for i in workstream_items(view, roots)]
@@ -178,8 +200,27 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     items += harness_items(repos_payload, lambda r: not session or bool({_lower(r.get("slug")), _lower(r.get("repo"))}
                                                                        & repo_names), roots)
     audits = sum(len(f["audit"]) for _, f in views) if session else sum(1 for _ in flagged)
+    if focus_ids is not None:
+        items = [{**i, "in_session": i["id"] in focus_ids} for i in items]
     ordered = order_items(items)
-    summary = summarize(ordered, running_count, audits)
+    summary = summarize(ordered, running_count, audits, global_need_you)
     digest = hashlib.sha256(json.dumps([summary, ordered], sort_keys=True).encode("utf-8")).hexdigest()[:16]
     return {"scope": scope, "summary": summary, "items": ordered, "version": f"i{digest}"}
 
+
+def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], roots: Sequence[str] = ()
+                ) -> dict[str, Any]:
+    """The `GET /v2/inbox` body of one `workstreams.load_scope` global read: its ``focus`` session's inbox with
+    ``outside_need_you_count`` (global minus session needs-you) when ``session``; else the global inbox, each item
+    ``in_session`` iff the focused session's inbox serves it (``None`` without a focus)."""
+    def body(scope: str, part: Any, **kw: Any) -> dict[str, Any]:
+        return build_inbox(scope, part.views, repos_payload, read.flagged, part.running_count, roots,
+                           part.loose_replies, **kw)
+
+    if session and read.focus is None:
+        raise ValueError("a session inbox needs the read's focus scope")
+    if read.focus is None:
+        return body("global", read)
+    if session:
+        return body("session", read.focus, global_need_you=body("global", read)["summary"]["need_you_count"])
+    return body("global", read, focus_ids={i["id"] for i in body("session", read.focus)["items"]})

@@ -282,7 +282,12 @@ class TestListQueryAndPaging(unittest.TestCase):
         self.assertEqual((ok.scope, ok.session_id, ok.limit, ok.status, ok.repo), ("session", "s1", 200, "done",
                                                                                   "acme/api"))
         self.assertEqual(ws.parse_list_query({}, self.REGISTRY), ws.ListQuery())
-        for bad in ({"scope": "all"}, {"scope": "session"}, {"scope": "session", "session_id": " "},
+        self.assertEqual(ws.parse_list_query({"focus_session": "s1"}, self.REGISTRY).focus_session, "s1")
+        self.assertEqual(ws.parse_list_query({"scope": "global", "focus_session": "s" * 200}, self.REGISTRY),
+                         ws.ListQuery(focus_session="s" * 200))
+        for bad in ({"scope": "session", "session_id": "s1", "focus_session": "s1"}, {"focus_session": ""},
+                    {"focus_session": " "}, {"focus_session": "s" * 201}, {"focus_session": "a\x00b"},
+                    {"scope": "all"}, {"scope": "session"}, {"scope": "session", "session_id": " "},
                     {"session_id": "s1"}, {"scope": "session", "session_id": "a\x00b"}, {"limit": "0"},
                     {"limit": "201"}, {"limit": "01"}, {"limit": "1.5"}, {"status": "blocked"}, {"repo": "nope"},
                     {"before": "!!"}, {"before": ws.encode_page_cursor(5, "ws-a") + "A"},
@@ -675,9 +680,67 @@ class TestUnitEnrichments(unittest.TestCase):
         detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [_gate()]}))
         self.assertEqual(_kinds(detail["units"][0])["land_change"]["label"], "Land #7")
         [unit] = ws.summary_of(detail, [])["units"]
-        self.assertEqual(list(unit), ["key", "title", "state", "spine", "badge", "tone", "change", "featured_stage"])
-        self.assertEqual({k: unit[k] for k in ("badge", "tone", "change", "featured_stage")},
-                         {k: detail["units"][0][k] for k in ("badge", "tone", "change", "featured_stage")})
+        copied = ("badge", "tone", "change", "featured_stage", "status_line", "active_seconds", "live_anchors_ms", "need")
+        self.assertEqual(list(unit), ["key", "title", "state", "spine", *copied])
+        self.assertEqual({k: unit[k] for k in copied}, {k: detail["units"][0][k] for k in copied})
+        self.assertEqual((unit["status_line"], unit["need"]), ("Passed", None))  # no inbox item attached: the badge
+        item = {"id": "land_change-0123456789abcdef", "kind": "land_change", "needs_you": True, "context": "W"}
+        attached = ws.with_attention(detail, {unit["key"]: item})
+        [land] = ws.summary_of(attached, [])["units"]
+        self.assertEqual((land["status_line"], land["need"]), ("Land #7", {"item_id": item["id"], "kind": "land_change"}))
+        self.assertEqual({k: land[k] for k in copied}, {k: attached["units"][0][k] for k in copied})
+        self.assertEqual(ws.with_attention(detail, {"other": item}), detail)
+        need = {"item_id": item["id"], "kind": "land_change", "title": "Unit", "unit_key": unit["key"]}
+        _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(attached, [need]))
+        _schemas().WorkstreamDetailResponse.model_validate(attached)
+
+    def test_status_line_first_match(self):
+        def unit(state: str, stage: str = "build", **kw: Any) -> dict[str, Any]:
+            return {"state": state, "featured_stage": stage, "badge": "Rejected", "change": None, "checks": [],
+                    "rounds": [], **kw}
+
+        def cards(*rows: tuple[str, str]) -> list[dict[str, Any]]:
+            return [{"index": 1, "cards": [{"phase": p, "status": st_, "model_short": "opus"} for p, st_ in rows]}]
+
+        def checks(group: str, *states: str) -> list[dict[str, Any]]:
+            return [{"group": group, "state": state} for state in states]
+
+        def item(kind: str, needs_you: bool = True, context: Any = None) -> dict[str, Any]:
+            return {"id": f"{kind}-0", "kind": kind, "needs_you": needs_you, "context": context}
+
+        pr = {"forge": "github", "change_id": 352, "url": None, "head_sha": None}
+        ci = checks("ci", "pass", "pass", "pass", "pass", "pass", "fail", "running") + checks("harness", "pass")
+        cases = [
+            (unit("done", change=pr), item("land_change"), "Land #352"),
+            (unit("done", change={**pr, "change_id": "feat-x"}), item("land_change"), "Land change"),
+            (unit("needs_input"), item("reply_blocked", context="Which queue?"), "Reply to blocked card"),
+            (unit("gate_wait", checks=ci), item("publish_change"), "Publish change"),
+            (unit("attention"), item("review_rejection", False, "Retry 2 of 3 is running"), "Retry 2 of 3 is running"),
+            (unit("attention"), item("review_rejection", False), "Review rejection"),
+            (unit("gate_wait", checks=ci), None, "Waiting on CI · CI 5/7"),
+            (unit("gate_wait"), None, "Waiting on CI"),
+            (unit("running", rounds=cards(("build", "running"))), None, "Build · opus"),
+            (unit("running", rounds=cards(("verify-code", "done"))), None, "Build"),
+            (unit("running", "mechanical_verification", checks=checks("harness", "pass", "running")), None,
+             "Mechanical Verification · Harness 1/2"),
+            (unit("running", "ai_verification", rounds=cards(("build", "done"), ("verify-code", "done"),
+                                                              ("verify-code", "running"),
+                                                              ("verify-behavior", "running"))), None,
+             "AI Verification · Code 1/2 · Behavior 0/1"),
+            (unit("running", "ai_verification", rounds=cards(("verify-behavior", "done"))), None,
+             "AI Verification · Behavior 1/1"),
+            (unit("running", "merge_gate", checks=ci), None, "Merge Gate · CI 5/7"),
+            (unit("queued"), None, "Queued"),
+            (unit("merged"), None, "Merged"),
+            (unit("attention"), None, "Rejected"),
+            (unit("attention"), item("review_rejection", False, "  "), "Rejected"),
+        ]
+        for case, hit, want in cases:
+            with self.subTest(want=want):
+                self.assertEqual(ws.status_line(case, hit), want)
+        long = ws.status_line(unit("attention"), item("review_rejection", False, "x" * 300))
+        self.assertTrue(0 < len(long) <= ws.STATUS_LINE_MAX and long.startswith("x"), long)
+        self.assertEqual(ws.status_line(unit("attention", badge=" "), item("review_rejection", False, " ")), "attention")
 
     def test_framing_cards_are_the_unit_less_define_and_design_cards_oldest_first(self):
         cards = [_card("t_ds", "design", "running", T0 + 1), _card("t_df", "define", "done", T0),
@@ -690,6 +753,18 @@ class TestUnitEnrichments(unittest.TestCase):
                          (12, 1_790_000_100_000))
         self.assertEqual(detail["arenas"][0]["candidate_count"], 2)
         _schemas().WorkstreamDetailResponse.model_validate(detail)
+        need = {"item_id": "approve_design-0", "kind": "approve_design"}
+        summary = ws.summary_of(detail, [], need, True)
+        self.assertEqual((summary["framing_need"], summary["in_session"]), (need, True))
+        self.assertEqual(summary["framing_active"], {"phase": "design", "label": "Design", "vendor": None,
+                                                     "model_short": None, "active_seconds": 12,
+                                                     "anchor_epoch_ms": 1_790_000_100_000})
+        cards[0].update(status="done")
+        idle = ws.summary_of(ws.project_workstream(_facts(cards)), [])
+        self.assertEqual((idle["framing_active"], idle["framing_need"], idle["in_session"]), (None, None, None))
+        fresh = ws.summary_of(ws.project_workstream(_facts([_card("t_df", "define", "running", T0, model="a/m")])), [])
+        self.assertEqual(fresh["framing_active"], {"phase": "define", "label": "Define", "vendor": None,
+                                                   "model_short": "m", "active_seconds": 0, "anchor_epoch_ms": None})
 
     def test_summary_needs_must_be_the_first_needs_you_items(self):
         cards = _verified_pr_unit()
@@ -745,6 +820,11 @@ class TestV2WorkstreamProperties(unittest.TestCase):
                 self.assertGreater(detail["needs_you_count"], 0)
             if human and not merged:
                 self.assertEqual(detail["status"], "needs_you")
+            for unit, row in zip(detail["units"], summary["units"], strict=True):
+                for key in ("status_line", "active_seconds", "live_anchors_ms", "need"):
+                    self.assertEqual(row[key], unit[key], key)
+                self.assertTrue(unit["status_line"].strip() and len(unit["status_line"]) <= ws.STATUS_LINE_MAX)
+                self.assertGreaterEqual(unit["active_seconds"], 0)
             for unit in detail["units"]:
                 self.assertEqual(unit["spine"], [s["status"] for s in unit["stage_flow"]])
                 self.assertEqual(len(unit["spine"]), 4)
@@ -843,12 +923,22 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     detail = self._get(client, f"/v2/workstreams/{name}").json()
                     for key in ("status", "title", "version"):
                         self.assertEqual(detail[key], summary[key])
-                    self.assertEqual([(u["key"], u["state"]) for u in detail["units"]],
-                                     [(u["key"], u["state"]) for u in summary["units"]])
+                    keys = ("key", "state", "status_line", "active_seconds", "live_anchors_ms", "need")
+                    self.assertEqual([[u[k] for k in keys] for u in detail["units"]],
+                                     [[u[k] for k in keys] for u in summary["units"]])
+                    self.assertIsNone(summary["in_session"])
             session = self._get(client, "/v2/workstreams", scope="session", session_id="sess_n").json()
             self.assertEqual(session["total_count"], 2)
+            self.assertEqual({w["in_session"] for w in session["workstreams"]}, {None})
             nobody = self._get(client, "/v2/workstreams", scope="session", session_id="sess_other").json()
             self.assertEqual(nobody["workstreams"], [])
+            for focus, member in (("sess_n", True), ("sess_other", False)):
+                with self.subTest(focus=focus):
+                    marked = self._get(client, "/v2/workstreams", focus_session=focus).json()
+                    self.assertEqual({w["workstream"]: w["in_session"] for w in marked["workstreams"]},
+                                     dict.fromkeys(names, member))
+                    unmarked = [{**w, "in_session": None} for w in marked["workstreams"]]
+                    self.assertEqual(unmarked, body["workstreams"])
 
     def test_merged_pr_fixture_is_done_with_a_passing_merge_gate_stage(self):
         from factonio import trail
@@ -891,7 +981,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(sum(waiting["counts"].values()), waiting["total_count"])
             for params in ({"scope": "x"}, {"scope": "session"}, {"session_id": "sess_n"}, {"limit": "0"},
                            {"limit": "999"}, {"before": "garbage!"}, {"status": "running"}, {"repo": "unknown"},
-                           {"tenant": "x"}):
+                           {"tenant": "x"}, {"scope": "session", "session_id": "sess_n", "focus_session": "sess_n"},
+                           {"focus_session": ""}, {"focus_session": " "}, {"focus_session": "s" * 201}):
                 with self.subTest(params=params):
                     res = self._get(client, "/v2/workstreams", **params)
                     self.assertEqual(res.status_code, 422, res.text)

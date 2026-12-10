@@ -17,7 +17,7 @@ __all__ = [
     "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile", "InsightsPhaseDuration",
     "InsightsResponse",
-    "FramingV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
+    "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
     "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2",
     "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse",
     "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse",
@@ -58,6 +58,7 @@ class AttentionSummaryV2(BaseModel):
     running_count: int
     audit_count: int = Field(ge=0)
     preview: list[AttentionPreviewV2]
+    outside_need_you_count: Optional[int] = Field(ge=0)  # session scope: global needs-you minus this session's
 
     @model_validator(mode="after")
     def _bounded(self) -> "AttentionSummaryV2":
@@ -82,6 +83,12 @@ class StatusResponse(BaseModel):
     api_version: int
     capabilities: list[str]
     attention: Optional[AttentionSummaryV2]
+
+    @model_validator(mode="after")
+    def _global_attention(self) -> "StatusResponse":
+        if self.attention is not None and self.attention.outside_need_you_count is not None:
+            raise ValueError("attention is the global summary: outside_need_you_count must be null")
+        return self
 
 
 class ActionDescriptor(BaseModel):
@@ -710,6 +717,52 @@ class ChangeV2(BaseModel):
     head_sha: Optional[str]
 
 
+STATUS_LINE_MAX: Final = 80
+
+
+class UnitNeedRefV2(BaseModel):
+    """A needs-you `GET /v2/inbox` item a unit or a workstream's framing links to: ``item_id`` is that item's ``id``."""
+
+    model_config = _WIRE
+
+    item_id: str
+    kind: InboxKindV2
+
+    @field_validator("item_id")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        _non_blank(value, "item_id")
+        return value
+
+
+class FramingActiveV2(BaseModel):
+    """The running Define or Design card of a workstream (live seconds = ``active_seconds + (now - anchor) / 1000``)."""
+
+    model_config = _WIRE
+
+    phase: Literal["define", "design"]
+    label: str
+    vendor: Optional[str]
+    model_short: Optional[str]
+    active_seconds: int = Field(ge=0)
+    anchor_epoch_ms: Optional[int]
+
+
+def _check_focus(scope: str, marks: list[Optional[bool]]) -> None:
+    """``in_session`` marks: all ``null`` (no ``focus_session``; always in ``session`` scope) or all set."""
+    if (scope == "session" or None in marks) and any(m is not None for m in marks):
+        raise ValueError("in_session is set on every row with focus_session (scope=global only), else null")
+
+
+def _check_unit_line(status_line: str, active_seconds: int, live_anchors_ms: list[int]) -> None:
+    _non_blank(status_line, "status_line")
+    if len(status_line) > STATUS_LINE_MAX:
+        raise ValueError(f"status_line must be at most {STATUS_LINE_MAX} characters")
+    _non_negative(active_seconds, "active_seconds")
+    if live_anchors_ms != sorted(live_anchors_ms):
+        raise ValueError("live_anchors_ms must ascend")
+
+
 class UnitSummaryV2(BaseModel):
     """A unit row of a workstream summary: ``spine`` is its 4 stage statuses, Build .. Merge Gate; ``badge`` /
     ``tone`` / ``change`` / ``featured_stage`` are the unit detail's own."""
@@ -724,6 +777,10 @@ class UnitSummaryV2(BaseModel):
     tone: Optional[ToneV2]
     change: Optional[ChangeV2]
     featured_stage: UnitStageV2
+    status_line: str  # the served phase sentence (non-blank, <= 80 chars)
+    active_seconds: int  # the unit detail's timers: live seconds = active_seconds + sum((now - a) / 1000)
+    live_anchors_ms: list[int]
+    need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
 
     @field_validator("spine")
     @classmethod
@@ -731,6 +788,11 @@ class UnitSummaryV2(BaseModel):
         if len(value) != len(_UNIT_STAGES):
             raise ValueError("spine must hold exactly the 4 unit stages")
         return value
+
+    @model_validator(mode="after")
+    def _line(self) -> "UnitSummaryV2":
+        _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)
+        return self
 
 
 def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...]) -> None:
@@ -779,6 +841,9 @@ class WorkstreamSummaryV2(BaseModel):
     created_ms: Optional[int]
     version: str
     needs: list[WorkstreamNeedV2]  # the first min(needs_you_count, 3) needs-you inbox items, in inbox order
+    framing_need: Optional[UnitNeedRefV2]  # the first needs-you inbox item outside every unit
+    framing_active: Optional[FramingActiveV2]
+    in_session: Optional[bool]  # with `focus_session` only: the workstream is in that chat session's scope
     units: list[UnitSummaryV2]
 
     @model_validator(mode="after")
@@ -809,6 +874,7 @@ class WorkstreamListResponse(BaseModel):
             raise ValueError("counts must hold one non-negative count per workstream status")
         if self.has_more != (self.next_cursor is not None) or self.total_count < len(self.workstreams):
             raise ValueError("next_cursor is set iff has_more, and total_count covers the page")
+        _check_focus(self.scope, [w.in_session for w in self.workstreams])
         return self
 
 
@@ -960,6 +1026,8 @@ class UnitDetailV2(BaseModel):
     wall_seconds: int
     anchor_epoch_ms: Optional[int]
     live_anchors_ms: list[int]
+    status_line: str  # the served phase sentence (non-blank, <= 80 chars), the unit summary's own
+    need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
 
     @model_validator(mode="after")
     def _consistent(self) -> "UnitDetailV2":
@@ -971,6 +1039,7 @@ class UnitDetailV2(BaseModel):
         if self.live_anchors_ms != sorted(self.live_anchors_ms) or \
                 self.anchor_epoch_ms != (self.live_anchors_ms[0] if self.live_anchors_ms else None):
             raise ValueError("live_anchors_ms must ascend and anchor_epoch_ms be its first entry (else null)")
+        _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)
         return self
 
 
@@ -1037,6 +1106,7 @@ class InboxItemV2(BaseModel):
     created_ms: Optional[int]
     deep_link: str  # relative to /api/plugins/factonio
     actions: list[ActionV2]
+    in_session: Optional[bool]  # with `focus_session` only: the item is in that chat session's inbox
 
     @field_validator("id", "title", "sentence")
     @classmethod
@@ -1068,6 +1138,9 @@ class InboxResponse(BaseModel):
         first = [(i.kind, i.title) for i in needs[:INBOX_PREVIEW_MAX]]
         if [(p.kind, p.title) for p in self.summary.preview] != first:
             raise ValueError("summary.preview must list the first needs-you items in order")
+        if (self.scope == "session") != (self.summary.outside_need_you_count is not None):
+            raise ValueError("summary.outside_need_you_count is set in session scope only")
+        _check_focus(self.scope, [i.in_session for i in self.items])
         return self
 
 
