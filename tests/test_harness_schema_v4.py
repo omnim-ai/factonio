@@ -669,6 +669,7 @@ class TestAuditGapReport(unittest.TestCase):
                           "[mutation@python]: HONORED-REASON\n  toolkit: python static_check scaffold: - -> mypy, ruff\n",
                           out)
             self.assertNotIn("  planned: ", out)  # both Phase 2 kinds are delivered
+            self.assertIn("  Warning: Gate loosening", out)
             code, raw, _ = harness_cli()("harness", "audit", str(repo), "--json")
             payload = json.loads(raw)
             self.assertEqual((code, payload["severity"], payload["gap_report"]["unhonored_waivers"]),
