@@ -64,6 +64,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "foundation/vocabulary.py", "verification/panel.py", "verification/formal.py", "adapters/reports/junit.py",
     "harness/profiles.py", "trail/render.py", "adapters/reports/lcov.py", "harness/schema.py",
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
+    "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
     "harness/flags.py", "harness/o11y_starter.py", "metrics/otlp.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
