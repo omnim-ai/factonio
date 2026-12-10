@@ -744,6 +744,103 @@ class TestAuditOptInResolution(unittest.TestCase):
             self.assertNotIn("flag_audit", text.split())
 
 
+class TestInitOptInOpportunities(unittest.TestCase):
+    """`harness init` (and `factonio_bootstrap_verify` `action=init`) advertises both opt-ins; it never writes them."""
+
+    HEADER = "  Opt-in checks (owner-only, per Repository, default off):\n"
+    SIGNALS = (["opentelemetry-python"], ["openfeature", "flags.json (flagd)"])
+
+    def _repo(self, home: Path, signals: bool = True) -> Path:
+        from tests._harness_fixtures import _write
+
+        repo = _make_repo(home / "dev", "sample")
+        if signals:
+            _write(repo, "requirements.txt", "opentelemetry-sdk==1.39.1\nopenfeature-sdk==0.8\n")
+            _write(repo, "flags.json", json.dumps({"flags": {"beta": {"state": "ENABLED", "defaultVariant": "off",
+                                                                       "variants": {"on": True, "off": False}}}}))
+            _commit_all(repo, "signals")
+        return repo
+
+    def _init(self, target: str, *extra: str) -> tuple[dict[str, Any], str]:
+        run = harness_cli()
+        code, out, _ = run("harness", "init", target, "--dry-run", "--json", *extra)
+        self.assertEqual(code, 0, out)
+        text_code, text, _ = run("harness", "init", target, "--dry-run", *extra)
+        self.assertEqual(text_code, 0, text)
+        return json.loads(out), text
+
+    def _block(self, text: str) -> list[str]:
+        lines = text.splitlines(keepends=True)
+        start = next(i for i, line in enumerate(lines) if line.startswith("  Stack: "))
+        self.assertEqual(lines[start + 1], self.HEADER)
+        return [line.rstrip("\n") for line in lines[start + 2:start + 4]]
+
+    def test_unregistered_registered_off_and_on(self):
+        from factonio.repos import add_repo, update_repo
+
+        with isolated_hermes_home() as home:
+            repo = self._repo(home)
+            res, text = self._init(str(repo))
+            self.assertEqual([(e["category"], e["title"], e["setting"], e["detected"], e["signals"], e["command"])
+                              for e in res["opt_in_opportunities"]],
+                             [("o11y_check", "O11y Tracing", "off", True, self.SIGNALS[0], None),
+                              ("flag_audit", "Feature Flags", "off", True, self.SIGNALS[1], None)])
+            register = " | enable: register the Repository first (hermes factonio add)"
+            self.assertEqual(self._block(text), [
+                f"    O11y Tracing (o11y_check): off | detected: opentelemetry-python{register}",
+                f"    Feature Flags (flag_audit): off | detected: openfeature, flags.json (flagd){register}"])
+            add_repo("acme/sample", local_path=str(repo), clone=False, inspect_remote=False)
+            res, text = self._init("acme/sample")
+            commands = ["hermes factonio update acme-sample --o11y-check on",
+                        "hermes factonio update acme-sample --flag-audit on"]
+            self.assertEqual([e["command"] for e in res["opt_in_opportunities"]], commands)
+            self.assertEqual(self._block(text), [
+                f"    O11y Tracing (o11y_check): off | detected: opentelemetry-python | enable: {commands[0]}"
+                " (or Dashboard Repo Policy Settings)",
+                f"    Feature Flags (flag_audit): off | detected: openfeature, flags.json (flagd) | enable: {commands[1]}"
+                " (or Dashboard Repo Policy Settings)"])
+            update_repo("acme/sample", o11y_check="on")
+            res, text = self._init(str(repo))
+            self.assertEqual([(e["setting"], e["command"]) for e in res["opt_in_opportunities"]],
+                             [("on", None), ("off", commands[1])])
+            self.assertEqual(self._block(text)[0], "    O11y Tracing (o11y_check): on | detected: opentelemetry-python")
+            self.assertEqual(subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], check=True,
+                                            capture_output=True, text=True).stdout, "")
+
+    def test_undetected_real_and_refused_init_and_agent_tool(self):
+        from factonio.entrypoints.agent_tools import register_tools
+
+        with isolated_hermes_home() as home:
+            repo = self._repo(home, signals=False)
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            dry = json.loads(ctx.tools["factonio_bootstrap_verify"]["handler"](
+                {"action": "init", "repo": str(repo), "dry_run": True}))
+            self.assertEqual([(e["detected"], e["signals"]) for e in dry["opt_in_opportunities"]], [(False, [])] * 2)
+            run = harness_cli()
+            code, text, _ = run("harness", "init", str(repo))
+            self.assertEqual(code, 0, text)
+            self.assertIn("Wrote ", text)
+            self.assertEqual(self._block(text), [
+                "    O11y Tracing (o11y_check): off | detected: none | enable: register the Repository first"
+                " (hermes factonio add)",
+                "    Feature Flags (flag_audit): off | detected: none | enable: register the Repository first"
+                " (hermes factonio add)"])
+            for name in ("harness.json", "verify.md"):
+                written = (repo / ".factonio" / name).read_text(encoding="utf-8")
+                self.assertFalse({"opt_in", "Opt-in", "O11y Tracing", "Feature Flags"} & set(written.split()), name)
+                self.assertNotIn("opt_in_opportunities", written)
+            code, out, _ = run("harness", "init", str(repo), "--json")
+            refused = json.loads(out)
+            self.assertTrue(refused["refused"])
+            self.assertNotIn("opt_in_opportunities", refused)
+            code, text, _ = run("harness", "init", str(repo))
+            self.assertNotIn("Opt-in checks", text)
+            code, out, _ = run("harness", "init", str(repo), "--force", "--json")
+            self.assertTrue(json.loads(out)["written"])
+            self.assertEqual([e["category"] for e in json.loads(out)["opt_in_opportunities"]], ["o11y_check", "flag_audit"])
+
+
 class TestHarnessApprovalSurfaces(unittest.TestCase):
     """Owner-only `harness approve` CLI and the hardened `factonio_bootstrap_verify` agent tool."""
 

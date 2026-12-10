@@ -145,3 +145,14 @@ Tamper rules: a waiver added or widened (all stacks instead of one, or `paths` b
 
 - Schema v2/v3 Harness: `hermes factonio harness migrate <repo> --dry-run`, then `hermes factonio harness migrate <repo>` (v2/v3 -> v4; keeps every key, rewrites only `schema_version` and v2 `setup_command`).
 - After the answers are written, the owner runs `hermes factonio harness approve <repo>` and `hermes factonio harness check <repo> --run-doctor --run-hooks --json`; re-run the audit to confirm each gap is gated or waived.
+
+## 7. Opt-in Checks
+
+`factonio_bootstrap_verify(action="init", repo=<repo>, dry_run=true)` (or `hermes factonio harness init <repo> --dry-run --json`) returns `opt_in_opportunities`: always `o11y_check` (O11y Tracing) then `flag_audit` (Feature Flags), each with `setting` (`off` / `on`), `detected`, `signals` (configured tracing SDKs; flag SDK vendors, then registries as `<path> (<format>)`) and the owner `command` (`null` when `on` or unregistered). Both settings are owner-only, per Repository and default `off`.
+
+Add one question per entry still `off` to the step 3b `clarify` batch; recommended choice first: `on` when `detected`, else `off`.
+
+- "O11y Tracing (`o11y_check`) is off; detected: <signals or none>. Advise gaps for trace checks?" choices: `on` (owner runs `hermes factonio update <repo> --o11y-check on` or sets it in the `Dashboard Repo Policy Settings`), `off` (keep the audit quiet).
+- "Feature Flags (`flag_audit`) is off; detected: <signals or none>. Advise gaps for flag hygiene?" choices: `on` (`hermes factonio update <repo> --flag-audit on` or the `Dashboard Repo Policy Settings`), `off`.
+
+Respect `off`: an agent never runs those commands (owner-only; worker CLIs refuse them), never re-asks after an `off` answer in the same session, and never scaffolds an `o11y_check` / `flag_audit` starter or waiver for a category left `off`. An unregistered Repository is registered first (step 1). A setting changes only `gap_report` advice: committed `o11y_check` / `flag_audit` hooks always run.

@@ -25,8 +25,10 @@ from .profiles import (
     toolkit_metadata,
     validate_starter_name as validate_starter_template_name,
 )
+from ..config.config import registered_repo_for_path
 from ..foundation.ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
 from ..foundation.registries import FORMAL_BACKEND_REGISTRY, token_stack_ids, validate_formal_config
+from ..foundation.validators import effective_opt_ins
 from .approval import (
     compute_harness_command_digest, enforce_harness_approval, require_harness_approved, resolve_approval_key,
 )
@@ -56,6 +58,7 @@ from .o11y_starter import (
     render_o11y_starter,
     suggested_o11y_hook,
 )
+from .gaps import opt_in_opportunities
 from .storage import storage_commands, storage_repo_facts
 from .loosening import committed_text
 from .markdown import render_verify_md, update_verify_md_schema_line
@@ -681,6 +684,7 @@ def bootstrap_verify_harness(
     if hooks is None and not preserved_hooks:
         manifest["phases"] = runnable_doctor(manifest["phases"], runs)
     _require_valid_manifest(manifest)
+    registered = registered_repo_for_path(repo_path)
     result = {
         **base,
         "ok": True,
@@ -696,6 +700,8 @@ def bootstrap_verify_harness(
         "proof": unproven(),
         "storage_advisories": static_storage_advisories(
             storage_repo_facts(repo_path, storage_commands(manifest), profile["effective_cache_env"])),
+        "opt_in_opportunities": opt_in_opportunities(profile, effective_opt_ins(registered),
+                                                     str((registered or {}).get("slug") or "")),
     }
     if dry_run:
         return bootstrap_dry_run(result, repo_path, manifest, planned, prove)

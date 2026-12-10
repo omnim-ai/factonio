@@ -244,6 +244,54 @@ class TestOptIns(unittest.TestCase):
                          [("gap", ["adopt", "scaffold", "waive"]), ("gap", ["scaffold", "waive"])])
 
 
+class TestOptInOpportunities(unittest.TestCase):
+    PROFILE: dict[str, Any] = {
+        "capabilities": {"tracing_sdks": [_cap("opentelemetry-python", "python"), _cap("opentelemetry-js", "js_ts"),
+                                          _cap("opentelemetry-go", "go", configured=False),
+                                          _cap("opentelemetry-python", "python")],
+                         "linters": [_cap("ruff", "python")]},
+        "feature_flags": {"detected": True,
+                          "sdks": [{"name": "openfeature", "stack": "python"}, {"name": "launchdarkly", "stack": "js_ts"},
+                                   {"name": "openfeature", "stack": "js_ts"}, "bogus"],
+                          "registry_formats": {"z/flags.json": "factonio", "flags.json": "flagd"}},
+    }
+
+    @staticmethod
+    def _entry(category: str, title: str, setting: str, signals: list[str], command: Any) -> dict[str, Any]:
+        return {"category": category, "title": title, "setting": setting, "detected": bool(signals),
+                "signals": signals, "command": command}
+
+    def test_registered_off_detected_offers_owner_commands_in_fixed_order(self) -> None:
+        self.assertEqual(g.opt_in_opportunities(self.PROFILE, {"o11y_check": "off", "flag_audit": "off"}, "acme"), [
+            self._entry("o11y_check", "O11y Tracing", "off", ["opentelemetry-js", "opentelemetry-python"],
+                        "hermes factonio update acme --o11y-check on"),
+            self._entry("flag_audit", "Feature Flags", "off",
+                        ["launchdarkly", "openfeature", "flags.json (flagd)", "z/flags.json (factonio)"],
+                        "hermes factonio update acme --flag-audit on"),
+        ])
+
+    def test_on_has_no_command_and_only_exact_on_counts(self) -> None:
+        got = g.opt_in_opportunities(self.PROFILE, {"o11y_check": "on", "flag_audit": "ON"}, "acme")
+        self.assertEqual([(e["setting"], e["command"]) for e in got],
+                         [("on", None), ("off", "hermes factonio update acme --flag-audit on")])
+        got = g.opt_in_opportunities({}, {"flag_audit": "on", "o11y_check": " on"}, "acme")
+        self.assertEqual([(e["setting"], e["command"]) for e in got],
+                         [("off", "hermes factonio update acme --o11y-check on"), ("on", None)])
+
+    def test_unregistered_and_undetected(self) -> None:
+        for profile in ({}, {"capabilities": [], "feature_flags": []},
+                        {"capabilities": {"linters": [_cap("ruff", "python")]},
+                         "feature_flags": {"detected": False, "sdks": None, "registry_formats": ["flags.json"]}}):
+            with self.subTest(profile=profile):
+                self.assertEqual(g.opt_in_opportunities(profile, {}, ""), [
+                    self._entry("o11y_check", "O11y Tracing", "off", [], None),
+                    self._entry("flag_audit", "Feature Flags", "off", [], None),
+                ])
+        flags_only = {"feature_flags": {"registry_formats": {"flags.json": "openfeature_cli"}}}
+        self.assertEqual([(e["detected"], e["signals"]) for e in g.opt_in_opportunities(flags_only, {}, "")],
+                         [(False, []), (True, ["flags.json (openfeature_cli)"])])
+
+
 class TestWaivers(unittest.TestCase):
     def test_full_coverage(self) -> None:
         stacks = ["go", "python"]

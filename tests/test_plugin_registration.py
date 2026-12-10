@@ -689,7 +689,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`setup_steps`", "`watched_files`", "`cache_env`", "`regenerable_dirs`", "`schema_version: 4`",
             "`.factonio/harness.json`", "`.factonio/verify.md`", "hermes factonio harness approve <repo>",
             "hermes factonio harness check <repo> --run-doctor --run-hooks --json", "hermes factonio harness migrate <repo>",
-            "hermes factonio harness audit <repo> --json", "`gap_report`", "`gap_waiver`",
+            "hermes factonio harness audit <repo> --json", "`gap_report`", "`gap_waiver`", "`opt_in_opportunities`",
         ), "onboard skill")
         steps = [text.index(h) for h in ("### 1. Register or Confirm", "### 2. Inspect", "### 3. Confirm the Plan with",
                                          "### 4. Write the Thin v4 Harness", "### 5. Hand Off Owner Approval")]
@@ -699,6 +699,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(ref, ('"schema_version": 4', '"runtime": {"runner": "host"}', '"setup_steps"', "harness formal-starter", "`gap_waivers`",
                                   '"watched_files"', '"cache_env"', '"regenerable_dirs"', "{cache_dir}"), "onboard ref")
         self.assertNotIn("holdout", ref)
+        self._assert_all_in(text[text.index("### 3b."):text.index("### 4.")] + ref.split("## 7. Opt-in Checks")[1], ("O11y Tracing (`o11y_check`)", "Feature Flags (`flag_audit`)",
+            "update <repo> --o11y-check on", "`--flag-audit on`", "`Dashboard Repo Policy Settings`", "`off` keeps the audit quiet", "`on` when `detected`, else `off`"), "opt-ins")
         step3 = text[text.index("### 3. Confirm the Plan"):text.index("### 4. Write")]
         self._assert_all_in(step3, ("`runtime.runner`", "`host` (default)", "`mise`", "`devcontainer`",
                                     "`initializeCommand` is blocked"), "onboard runtime step")
@@ -714,18 +716,16 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         row = next(r for r in ref.split("## 4. Failing Hook Triage", 1)[1].splitlines() if "`.worktrees/**`" in r and r[0] == "|")
         self._assert_all_in(row, ("Detekt", "ESLint", "Ruff", "`.claude/worktrees**`", "exclude globs", "explicit file lists", "`force-exclude`"), "onboard triage row")
         local_slug_error = "a local-only repository is named 'local/<name>' with a letter or digit in <name>; got"
-        self._assert_all_in(self._read("docs/configuration.md"), (
-            f"`{local_slug_error} '<slug>'`", "`HUSKY=0`", "`env HUSKY=1 ...`", '`"KEY": null`',
-        ), "configuration docs")
+        self._assert_all_in(self._read("docs/configuration.md"), (f"`{local_slug_error} '<slug>'`", "`HUSKY=0`", "`env HUSKY=1 ...`", '`"KEY": null`', "`opt_in_opportunities`",
+            "`feature_flag.evaluation`", "`feature_flag.key`", "`feature_flag.result.variant`", "`feature_flag.provider.name`", "`required_attributes`"), "configuration docs")
         from factonio.repos.registry import add_repo
 
         with isolated_hermes_home() as home, self.assertRaises(ValueError) as raised:
             add_repo("team/app", forge="local", local_path=str(home))
         self.assertEqual(str(raised.exception), f"{local_slug_error} 'team/app'")
         self.assertLess(measure_skill_bloat(PLUGIN_ROOT / "skills" / "onboard" / "SKILL.md")["estimated_tokens"], 1500)
-        self.assertEqual([c["id"] for c in rubric_checks("onboard")], [
-            "repo_confirmed", "sources_inspected", "owner_confirmed", "harness_written", "owner_approval",
-            "harness_checked", "no_barrier_leak"])
+        self.assertEqual([c["id"] for c in rubric_checks("onboard")], ["repo_confirmed", "sources_inspected", "owner_confirmed",
+                                                                       "harness_written", "owner_approval", "harness_checked", "no_barrier_leak"])
         self.assertIn("`factonio:onboard`", factonio.ORCHESTRATOR_PROMPT_SECTION)
         self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
 
