@@ -192,6 +192,26 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
                                 "sub/requirements-dev.txt": "opentelemetry-api\n"})
         self.assertEqual(nested["capabilities"]["tracing_sdks"], [])
 
+    def test_tracing_sdks_from_any_poetry_group_or_a_lone_root_requirements_file_open_an_o11y_gap(self):
+        from factonio.harness.gaps import gap_report
+
+        poetry = ("[tool.poetry]\nname = \"p\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\n\n"
+                  "[tool.poetry.group.observability.dependencies]\nopentelemetry-sdk = \"^1.39.1\"\n")
+        for files, manifests in (({"pyproject.toml": poetry}, ["pyproject.toml"]),
+                                 ({"requirements-observability.txt": "opentelemetry-sdk>=1.20\n"},
+                                  ["requirements-observability.txt"])):
+            with self.subTest(files=sorted(files)):
+                profile = self._profile(files)
+                self.assertEqual((profile["stack"], profile["manifests"], profile["stack_profiles"]),
+                                 (["python"], manifests, ["python"]))
+                self.assertEqual([e["name"] for e in profile["capabilities"]["tracing_sdks"]], ["opentelemetry-python"])
+                report = gap_report(hooks=[], stacks=profile["stack_profiles"], toolkits={},
+                                    capabilities=profile["capabilities"], waivers=[], unhonored=[],
+                                    stateful_core={"gaps": [], "waived": []}, storage_advisories=[],
+                                    harness_present=True, manifest_schema_version=4)
+                o11y = next(c for c in report["categories"] if c["category"] == "o11y_check")
+                self.assertEqual((o11y["status"], o11y["actions"]), ("gap", ["adopt", "waive"]))
+
     def test_js_ts_go_and_rust_profiles(self):
         js = self._profile(JS_FILES)
         self.assertEqual(js["stack_profiles"], ["js_ts"])

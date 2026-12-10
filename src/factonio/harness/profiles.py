@@ -132,10 +132,11 @@ def _declares(keys: tuple[str, ...], needle: str) -> Callable[[Mapping[str, Any]
 
 def _python_dependency_tables(manifests: Mapping[str, Any]) -> list[Any]:
     pyproject = manifests.get("pyproject") or {}
+    poetry_groups = _dig(pyproject, "tool", "poetry", "group")
     groups = [*(_dig(pyproject, "project", "optional-dependencies") or {}).values(),
-              *(_dig(pyproject, "dependency-groups") or {}).values()]
-    return [_dig(pyproject, "project", "dependencies"), _dig(pyproject, "tool", "poetry", "dependencies"),
-            _dig(pyproject, "tool", "poetry", "group", "dev", "dependencies"), *groups,
+              *(_dig(pyproject, "dependency-groups") or {}).values(),
+              *(_dig(g, "dependencies") for g in (poetry_groups.values() if isinstance(poetry_groups, dict) else ()))]
+    return [_dig(pyproject, "project", "dependencies"), _dig(pyproject, "tool", "poetry", "dependencies"), *groups,
             str(manifests.get("requirements") or "").splitlines()]
 
 
