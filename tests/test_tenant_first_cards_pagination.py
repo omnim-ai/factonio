@@ -729,7 +729,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((clip_line("a\x00 \n b", 80), clip_line("   ", 80), clip_line(3, 80)), ("a b", None, None))
 
 
-# --- Countersigned Unit state (Python twin of `src/desktop/pure/countersign.test.ts`, same named cases) -----------
+# --- Countersigned Unit state ------------------------------------------------------------------------------------
 
 CS_HEAD, CS_OTHER = "a" * 40, "b" * 40
 
@@ -1669,7 +1669,7 @@ def _arena(ws: str, title: Any, **extra: Any) -> dict[str, Any]:
 
 
 class TestWorkstreamFallbackName(unittest.TestCase):
-    """Parity with desktop `workstreamFallbackTopic` (src/desktop/pure/framing.test.ts vectors)."""
+    """Workstream fallback topic vectors."""
 
     WS = "omnim-ai-factonio-sidebar-framing-inline-l"
 

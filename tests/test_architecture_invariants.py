@@ -1228,7 +1228,7 @@ LARGE_TEST_FILE_RATCHET: dict[str, int] = {
     "tests/test_watchdog_metrics_api.py": 3618,
 }
 MAX_DESKTOP_TEST_LOC = 1250
-DESKTOP_LARGE_TEST_FILE_RATCHET: dict[str, int] = {"src/desktop/pure/workstreams.test.ts": 1257}
+DESKTOP_LARGE_TEST_FILE_RATCHET: dict[str, int] = {}
 DESKTOP_PLUGIN_TEST = "tests/test_desktop_plugin.py"
 MAX_DESKTOP_PLUGIN_TEST_LOC = 250
 

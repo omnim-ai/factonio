@@ -2,15 +2,8 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import type { PageTab } from '../../api/routes'
 
-/** Page-shell state the not-yet-replaced v1 Ledger needs (global audit inspection over a `?workstream=` scope). */
-export interface LegacyPageState {
-  readonly openAuditTick: number
-  readonly routeWorkstream: string | null
-}
-
 export interface TabProps {
   readonly ctx: PluginContext
-  readonly legacy: LegacyPageState
 }
 
 /** One `/factonio` tab; a tab whose surface is not shipped yet is hidden. Each Unit owns its tab module. */

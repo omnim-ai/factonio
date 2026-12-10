@@ -1,39 +1,5 @@
 {
-  "max_pure_loc": 7427,
+  "max_pure_loc": 144,
   "schema_version": 1,
-  "violations": {
-    "src/desktop/pure/barrier.ts": {
-      "mirror-marker": 1
-    },
-    "src/desktop/pure/cardTimers.ts": {
-      "mirror-marker": 2
-    },
-    "src/desktop/pure/constants.ts": {
-      "mirror-marker": 1
-    },
-    "src/desktop/pure/countersign.ts": {
-      "mirror-marker": 1
-    },
-    "src/desktop/pure/countersignRequest.ts": {
-      "display-string-gate": 1
-    },
-    "src/desktop/pure/panels.ts": {
-      "mirror-marker": 2
-    },
-    "src/desktop/pure/rebuildCmd.ts": {
-      "mirror-marker": 1
-    },
-    "src/desktop/pure/repos.ts": {
-      "mirror-marker": 1
-    },
-    "src/desktop/pure/trail.ts": {
-      "mirror-marker": 1
-    },
-    "src/desktop/pure/vendor.ts": {
-      "mirror-marker": 1
-    },
-    "src/desktop/pure/workstreams.ts": {
-      "display-string-gate": 1
-    }
-  }
+  "violations": {}
 }

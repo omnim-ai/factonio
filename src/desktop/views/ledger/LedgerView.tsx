@@ -16,7 +16,7 @@ import { Composer } from './Composer'
 import type { PhaseFeed } from './Composer'
 import { ledgerComposerFor } from './composerStore'
 import type { OpenComposer } from './composerStore'
-import { DEFAULT_PRESET, OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, sameFilters, trailQuery } from './filters'
+import { OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, sameFilters, trailQuery } from './filters'
 import type { LedgerFilters, LedgerPreset } from './filters'
 import { LedgerRow } from './LedgerRow'
 import type { RowActions } from './LedgerRow'
@@ -26,10 +26,8 @@ import type { LedgerList } from './useLedgerPages'
 export const SEARCH_DEBOUNCE_MS = 300
 export const FLASH_MS = 2400
 
-const NO_FILTERS: LedgerFilters = { preset: DEFAULT_PRESET, q: '', repo: '', since: '', until: '', workstream: '' }
-
 /** The route filters; a later route change (back / forward, a deep link) replaces the local ones. */
-function useLedgerFilters(openAuditTick: number) {
+function useLedgerFilters() {
   const fromRoute = filtersFromRoute(readRoute())
   const routeKey = JSON.stringify(fromRoute)
   const [filters, setFilters] = useState<LedgerFilters>(fromRoute)
@@ -41,13 +39,6 @@ function useLedgerFilters(openAuditTick: number) {
     setFilters(next)
     navigatePage(ledgerRoute(next))
   }
-  // "Inspect in Ledger" from the page's governance row: every open audit finding, unscoped.
-  useEffect(() => {
-    if (openAuditTick === 0) return
-    const next = { ...NO_FILTERS, preset: 'flagged' as const }
-    setFilters(next)
-    navigatePage(ledgerRoute(next))
-  }, [openAuditTick])
   return [filters, apply] as const
 }
 
@@ -246,9 +237,9 @@ function useLedgerMeta(ctx: PluginContext, status: StatusResponse) {
   }
 }
 
-function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; status: StatusResponse; openAuditTick: number }) {
+function LedgerSurface({ ctx, status }: { ctx: PluginContext; status: StatusResponse }) {
   const canCompose = hasCapability(status, 'v2_trail_decisions') && hasCapability(status, 'v2_meta_taxonomy')
-  const [filters, apply] = useLedgerFilters(openAuditTick)
+  const [filters, apply] = useLedgerFilters()
   const { page, list } = useLedgerPages(ctx, trailQuery(filters))
   const meta = useLedgerMeta(ctx, status)
   const c = useComposer(ctx, meta.phases, filters.workstream)
@@ -268,9 +259,9 @@ function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; sta
 }
 
 /** The Decision Ledger (`GET /v2/trail`) with its note / correction / override composer. */
-export function LedgerView({ ctx, openAuditTick }: { ctx: PluginContext; openAuditTick: number }) {
+export function LedgerView({ ctx }: { ctx: PluginContext }) {
   const { status } = useStatusQuery(ctx)
   return <CapabilityGate status={status} requires={['v2_trail']} surface="The Ledger">
-    {() => <LedgerSurface ctx={ctx} status={status.data as StatusResponse} openAuditTick={openAuditTick} />}
+    {() => <LedgerSurface ctx={ctx} status={status.data as StatusResponse} />}
   </CapabilityGate>
 }

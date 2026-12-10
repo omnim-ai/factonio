@@ -179,7 +179,7 @@ export interface FakeQueryClient {
 
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
 
-/** Mutable per-test state the mocked modules read; `mountPane` resets the per-mount parts. */
+/** Mutable per-test state the mocked modules read; `mountArea` resets the per-mount parts. */
 export const env = {
   hooks: new Hooks(),
   focused: null as string | null,
@@ -187,7 +187,7 @@ export const env = {
   paneVisible: true,
   notifications: [] as unknown[],
   navigations: [] as string[],
-  /** Answers by `queryKey[1]` (`cards`, `trail`, ...); anything else stays loading. */
+  /** Answers by `queryKey[1]` (`v2`, ...); anything else stays loading. */
   queryData: {} as Record<string, QueryAnswer>,
   queries: [] as RecordedQuery[],
   client: makeClient(),
@@ -225,8 +225,7 @@ export function patchHost(over: Record<string, unknown>): () => void {
 function useQuery(opts: UseQueryOptions<unknown>): QueryResult {
   env.queries.push({ key: opts.queryKey, enabled: opts.enabled !== false, fn: opts.queryFn, interval: opts.refetchInterval })
   const name = String(opts.queryKey[1])
-  // A suite injecting only legacy `cards` keeps exercising the pre-`/workstreams` fallback path.
-  const answer = env.queryData[name] ?? (name === 'workstreams' ? env.queryData['cards'] : undefined)
+  const answer = env.queryData[name]
   if (answer === undefined) return LOADING
   return typeof answer === 'function' ? answer(opts) : answer
 }
@@ -353,14 +352,6 @@ export function text(node: unknown): string {
 
 export const normText = (node: unknown): string => text(node).replace(/\s+/g, ' ').trim()
 
-/** A node's DOM `textContent` (siblings concatenated as a browser renders them, unlike `text`). */
-export function textContent(node: unknown): string {
-  if (node === null || node === undefined || typeof node === 'boolean') return ''
-  if (Array.isArray(node)) return node.map(textContent).join('')
-  if (!isHost(node)) return String(node)
-  return textContent(node.props['children'])
-}
-
 /** First class token of a node's className. */
 export const cls = (n: HostNode): string => String(n.props['className'] ?? '')
 export const hasCls = (name: string) => (n: HostNode): boolean => cls(n).split(' ').includes(name)
@@ -471,7 +462,7 @@ export interface MountOptions {
 }
 
 function makeCtx(rests: RestCall[], regs: PluginContribution[], opts: MountOptions): PluginContext {
-  const rest = opts.rest ?? (() => ({ cards: [] }))
+  const rest = opts.rest ?? (() => ({}))
   const ctx = {
     source: 'test',
     rest: async (path: string, o?: PluginRestOptions) => {
@@ -526,9 +517,6 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
   return { rests, focusLog, client, renderCounts: hooks.renderCounts, render: () => pass(false), renderDirty: () => pass(true), unmount: () => hooks.unmount(), posts }
 }
 
-/** Register the plugin and mount its right-sidebar pane with fresh hooks, queries and client. */
-export const mountPane = (opts: MountOptions = {}): Mounted => mountArea('pane', opts)
-
 const activeTab = (tree: unknown): unknown => find(tree, byAttr('role', 'tabpanel'))?.node.props['data-tab'] ?? null
 
 function withLocation<T>(hash: string, fn: () => T): T {
@@ -550,94 +538,4 @@ export function mountPage(tab: string, opts: MountOptions = {}): Mounted {
     return activeTab(tree) === tab ? tree : m.render()
   })
   return { ...m, render }
-}
-
-// --- sidebar navigation -------------------------------------------------------------------------
-
-export const DISCLOSURES = ['toggle-ws', 'toggle-unit', 'toggle-history']
-const isCollapsedDisclosure = (n: HostNode) => DISCLOSURES.includes(String(n.props['data-action'])) && n.props['aria-expanded'] === 'false'
-const isHistoryCard = (n: HostNode) => n.props['data-action'] === 'open-history-card'
-
-/** A rendered card: a full card (`article`) or a compact round-history row. */
-export const isCardNode = (n: HostNode): boolean => n.type === 'article' || n.props['className'] === 'fc-sb-hrow'
-
-/**
- * Open every collapsed workstream, framing strip, delivery unit and round history; with `cards`,
- * also expand each compact history row into its full card.
- */
-export function expandDisclosures(m: Mounted, tree: unknown, { cards = false } = {}): unknown {
-  const pred = (n: HostNode) => isCollapsedDisclosure(n) || (cards && isHistoryCard(n))
-  for (let i = 0; i < 200; i++) {
-    const hit = find(tree, pred)
-    if (hit === null) return tree
-    fire(hit)
-    tree = m.render()
-  }
-  throw new Error('expandDisclosures did not settle')
-}
-
-const isUnit = byCls('fc-sb-unit')
-
-/** A delivery unit by key (first match) or by its index in render order (keys repeat across workstreams). */
-export function unitNode(tree: unknown, key: string | number): Hit | null {
-  if (typeof key === 'number') return findAll(tree, isUnit)[key] ?? null
-  return find(tree, n => isUnit(n) && n.props['data-unit'] === key)
-}
-
-export const unitByKey = (tree: unknown, key: string): HostNode => {
-  const hit = unitNode(tree, key)
-  if (hit === null) throw new Error(`unit ${key} not found`)
-  return hit.node
-}
-
-function stageTrigger(unit: HostNode, stage: string): Hit | null {
-  if (stage !== 'history') return find(unit, n => n.props['data-action'] === 'select-stage' && n.props['data-stage'] === stage)
-  return find(unit, byAttr('data-action', 'select-retry'))
-    ?? find(unit, byAttr('data-action', 'open-history'))
-    ?? find(unit, n => n.props['data-action'] === 'select-stage' && n.props['aria-pressed'] === 'false')
-}
-
-/** Select one spine stage of a unit (`history` via the Retry chip or `Full log`); a no-op when selected. */
-export function selectStage(m: Mounted, tree: unknown, key: string | number, stage: string): unknown {
-  for (let i = 0; i < 3; i++) {
-    const unit = unitNode(tree, key)
-    if (unit === null) return tree
-    if (find(unit.node, byCls('fc-sb-detail'))?.node.props['data-stage'] === stage) return tree
-    const hit = stageTrigger(unit.node, stage)
-    if (hit === null) return tree
-    fire(hit)
-    tree = m.render()
-  }
-  return tree
-}
-
-const STAGE_ORDER = ['build', 'checks', 'code', 'behavior', 'gate', 'history']
-const hasCard = (tree: unknown, id: string) => find(tree, n => isCardNode(n) && n.props['data-id'] === id) !== null
-
-function stagesUntilCard(m: Mounted, tree: unknown, unit: number, id: string): unknown {
-  for (const stage of STAGE_ORDER) {
-    tree = expandDisclosures(m, selectStage(m, tree, unit, stage))
-    if (hasCard(tree, id)) return tree
-  }
-  return tree
-}
-
-/** Reveal a card: open every disclosure, try each unit's stages until it renders, expand its history row. */
-export function revealCard(m: Mounted, tree: unknown, id: string): unknown {
-  tree = expandDisclosures(m, tree)
-  const count = findAll(tree, isUnit).length
-  for (let u = 0; u < count && !hasCard(tree, id); u++) tree = stagesUntilCard(m, tree, u, id)
-  const row = find(tree, n => n.props['className'] === 'fc-sb-hrow' && n.props['data-id'] === id)
-  if (row === null) return tree
-  fire(find(row.node, isHistoryCard))
-  return m.render()
-}
-
-/** Open a card's drawer, revealing the card first; a no-op when the drawer is open. */
-export function openDrawer(m: Mounted, tree: unknown, id: string): unknown {
-  tree = revealCard(m, tree, id)
-  const art = find(tree, n => n.type === 'article' && n.props['data-id'] === id)
-  if (art === null || art.node.props['data-open'] === 'true') return tree
-  fire(find(art.node, byAttr('data-action', 'toggle-card')))
-  return m.render()
 }

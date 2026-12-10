@@ -4,190 +4,14 @@
 var ROUTE_PATH = "/factonio";
 var PANE_ID = "factonio:pane";
 var LIVE_TICK_MS = 1000;
-var PHASE_ORDER = ["define", "design", "build", "verify", "watchdog", "summary"];
-var PHASE_DISPLAY = { build: "build", "verify-code": "code check", "verify-behavior": "behavior check" };
-var WIRE_PHASE_ALIASES = { implement: "build", "verify-diff": "verify-code", "verify-blackbox": "verify-behavior" };
-var PLUGIN_SETTINGS_ROUTE = "/settings?tab=plugins&plugin=factonio";
-var PAGE_TABS = ["overview", "decisions", "repositories"];
-var MERGE_METHOD_OPTIONS = ["squash", "merge", "rebase"];
-var MERGE_METHOD_HINT = {
-  squash: "Squash combines the PR into one commit on the base branch.",
-  merge: "Merge keeps every PR commit behind a merge commit.",
-  rebase: "Rebase replays each PR commit onto the base branch."
-};
-var REPO_FIELD_ORDER = ["default_branch", "merge_policy", "merge_method", "publish_policy", "max_retries", "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "generated_rebuild_command"];
-var CI_PREGATE_OPTIONS = ["auto", "always", "never"];
-var TRAIL_LIMIT = 200;
-var TRAIL_PHASE_GROUPS = [["define", "design", "build", "verify", "publish", "gate", "merge"], ["intake", "harness", "eval"], ["escape", "watchdog"]];
-var TRAIL_TONE = {
-  merged: "ok",
-  pass: "ok",
-  approved: "ok",
-  ready: "ok",
-  published: "ok",
-  synthesized: "ok",
-  verified_fix: "ok",
-  decided: "ok",
-  clean: "ok",
-  fail: "bad",
-  reject: "bad",
-  stalled: "bad",
-  dead_worker: "bad",
-  blocked: "bad",
-  refused: "bad",
-  error: "bad",
-  stop_the_line: "bad",
-  fix_incomplete: "bad",
-  no_winner: "bad",
-  proof_failed: "bad",
-  product_regression: "bad",
-  inconclusive: "warn",
-  pending: "warn",
-  pivot: "warn",
-  escape: "warn",
-  flaky: "warn",
-  not_reproduced: "warn",
-  tie: "warn",
-  harness_gap: "warn",
-  doc_drift: "warn",
-  spawned: "info",
-  recorded: "info",
-  queued: "info",
-  countersigned: "info",
-  revoked: "warn",
-  actionable: "info",
-  no_action: "info",
-  superseded: "info",
-  abandoned: "warn",
-  archived: "info"
-};
-var TRAIL_KNOWN_EVIDENCE = new Set(["change_id", "pr_number", "head_sha", "patch_id", "tests_passed", "tests_failed", "escaped_from", "side_effect_age_s", "worker_pid", "card_id", "branch", "base_branch", "draft"]);
-var ROUTINE_DECISIONS = new Set(["change_gate", "pr_gate", "bootstrap_verify"]);
-var ROUTINE_KEEP_RESULTS = new Set(["proof_failed", "product_regression", "error", "refused", "escalated"]);
-var ATTENTION_RESULTS = new Set(["fail", "reject", "blocked", "escalated", "needs_input", "inconclusive", "conflict", "proof_failed", "refused", "error", "stalled", "dead_worker", "stop_the_line", "product_regression", "changes_requested", "fix_incomplete"]);
-var ATTENTION_IMPORTANCE_RESULTS = new Set(["fail", "reject", "product_regression", "refused", "proof_failed", "stalled", "inconclusive"]);
-var AUDIT_KINDS = ["gate_loosening", "unclosed_escalation", "weak_evidence", "missing_evidence"];
-var AUDIT_KIND_LABEL = { gate_loosening: "gate loosening", missing_evidence: "missing evidence", weak_evidence: "weak evidence", unclosed_escalation: "unclosed escalation" };
-var AUDIT_SEVERITY = { gate_loosening: "high", unclosed_escalation: "medium", weak_evidence: "medium", missing_evidence: "low" };
-var HUMAN_DECISION_PHASES = ["define", "design", "build", "verify", "publish", "gate", "merge", "intake", "harness", "eval", "escape", "watchdog", "retro"];
-var TRAIL_PHASE_OPTGROUPS = [["Delivery", TRAIL_PHASE_GROUPS[0]], ["Factory", TRAIL_PHASE_GROUPS[1]], ["Signals", TRAIL_PHASE_GROUPS[2]]];
-var DECISION_PRESETS = ["approve_design", "request_design_revision", "override_gate", "accept_risk", "start_workstream"];
-var EVIDENCE_MAX_BYTES = 16 * 1024;
-var WORKSTREAM_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 var SHA_SHORT = 12;
-var QUEUED = new Set(["ready", "todo", "review"]);
-var PHASE_LABEL = { define: "define", design: "design", build: "build", "verify-code": "code check", "verify-behavior": "behavior check", other: "other", implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check" };
-var REJECT_VERDICTS = new Set(["reject", "fail", "block", "changes_requested"]);
-var STATUS_FILTERS = ["all", "active", "attention", "done"];
-var WORKSTREAM_MODES = new Set(["feature", "bug", "quick", "refactor", "perf", "investigate"]);
-var BADGED_MODES = new Set(["refactor", "perf", "investigate"]);
-var ARCHIVE_DETAIL_MAX = 160;
 
-// src/desktop/pure/barrier.ts
-var REPO_PATH = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
-var isPlainRecord = (v) => !!v && typeof v === "object" && !Array.isArray(v);
-var recordOr = (v) => v && typeof v === "object" ? v : {};
-var fieldOf = (v, k) => v == null ? undefined : v[k];
-var canonicalField = (v, key, legacy) => {
-  const r = recordOr(v);
-  return Object.hasOwn(r, key) ? r[key] : Object.hasOwn(r, legacy) ? r[legacy] : undefined;
-};
-function withCanonicalKey(r, key, legacy) {
-  const out = { ...r };
-  delete out[legacy];
-  if (Object.hasOwn(r, key) || Object.hasOwn(r, legacy))
-    out[key] = canonicalField(r, key, legacy);
-  return out;
-}
-var arrayOr = (v) => Array.isArray(v) ? v : [];
-var HOLDOUT_RE = /hold[_./\\-]*outs?|h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]/i;
-var ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-var ANSI_SEQ_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x9d[^\x07\x9c]*(?:\x07|\x9c|$)|\x1b[PX^_][^\x1b]*(?:\x1b\\|$)|[\x90\x98\x9e\x9f][^\x9c]*(?:\x9c|$)|\x1b[ -/]*[0-~]/g;
-var DROP_RE = /[\p{Cc}\p{Cf}\p{DI}]/gu;
-var DROP_KEEP_SYNTAX_RE = /(?![\x07\x1b\x90\x98\x9b-\x9f])[\p{Cc}\p{Cf}\p{DI}]/gu;
-function stripAnsi(s) {
-  let cur = "";
-  let next = s;
-  while (next !== cur) {
-    cur = next;
-    next = cur.replace(DROP_KEEP_SYNTAX_RE, "").replace(ANSI_SEQ_RE, "");
-  }
-  return cur;
-}
-var foldText = (s) => stripAnsi(stripAnsi(s).normalize("NFKC")).replace(DROP_RE, "");
-var foldPlain = (s) => s.normalize("NFKC").replace(DROP_RE, "");
-var textMentionsHoldout = (s) => HOLDOUT_RE.test(foldText(s)) || HOLDOUT_RE.test(foldPlain(s));
-function mentionsHoldout(v, depth = 0) {
-  if (v == null || typeof v === "boolean")
-    return false;
-  if (typeof v === "string" || typeof v === "number" || typeof v === "bigint")
-    return textMentionsHoldout(String(v));
-  if (depth > 6)
-    return true;
-  if (Array.isArray(v))
-    return v.some((x) => mentionsHoldout(x, depth + 1));
-  if (typeof v === "object")
-    return Object.entries(v).some(([k, x]) => mentionsHoldout(k, depth + 1) || mentionsHoldout(x, depth + 1));
-  return false;
-}
-var HOST_PATH_RE = /(?:^|[\s"'=([:,])(?:\/[\w.~-]|~\/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data/i;
-var HOST_ROOTED_START_RE = /^(?:\/|~\/|~\\|[A-Za-z]:[\\/])/;
-var HERMES_MARKER_RE = /\.hermes|hermes_home|hermes-home|plugin-data/i;
-var HOST_ROOTED_TOKEN_RE = /(?:^|[\s"'=([:,`])(?:\/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)\/|~\/|[A-Za-z]:\\)/;
-var isHostPathValue = (v) => typeof v === "string" && (HOST_ROOTED_START_RE.test(v.trim()) || HERMES_MARKER_RE.test(v) || HOST_ROOTED_TOKEN_RE.test(v));
-function stripHostPaths(v) {
-  if (Array.isArray(v))
-    return v.filter((x) => !isHostPathValue(x)).map(stripHostPaths);
-  if (!isPlainRecord(v))
-    return v;
-  const out = {};
-  for (const [k, x] of Object.entries(v))
-    if (!isHostPathValue(x))
-      Object.defineProperty(out, k, { value: stripHostPaths(x), enumerable: true, writable: true, configurable: true });
-  return out;
-}
-var safeEvidence = (e) => stripHostPaths(Object.fromEntries(Object.entries(e).filter(([k, v]) => !mentionsHoldout(k) && !mentionsHoldout(v))));
-var barrierStr = (v) => typeof v === "string" && v.trim() && !mentionsHoldout(v) ? v : null;
-function safeBasename(p) {
-  const s = barrierStr(p);
-  if (!s)
-    return null;
-  return barrierStr(s.split(/[\\/]/).filter(Boolean).pop() || "");
-}
-var isStripPassThrough = (v) => v == null || typeof v === "boolean" || typeof v === "number";
-function stripHoldoutArray(v, depth) {
-  return v.map((x) => stripHoldout(x, depth + 1)).filter((x) => x !== undefined);
-}
-function stripHoldoutObject(v, depth) {
-  const out = {};
-  for (const [k, x] of Object.entries(v)) {
-    if (mentionsHoldout(k))
-      continue;
-    const y = stripHoldout(x, depth + 1);
-    if (y !== undefined)
-      out[k] = y;
-  }
-  return out;
-}
-function stripHoldout(v, depth = 0) {
-  if (isStripPassThrough(v))
-    return v;
-  if (typeof v === "string")
-    return mentionsHoldout(v) ? undefined : v;
-  if (depth > 6)
-    return;
-  if (Array.isArray(v))
-    return stripHoldoutArray(v, depth);
-  if (typeof v === "object")
-    return stripHoldoutObject(v, depth);
-  return;
-}
-var FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-var HEX_SHA = /^[0-9a-f]{7,40}$/i;
-var stripTag = (t) => String(t || "").replace(/^(?:\s*\[[^\]]+\])+\s*/, "");
+// src/desktop/pure/formatters.ts
+var DEFAULT_AUX_MODEL_ROUTE = "/settings?tab=config:model&aux=factonio_define";
+var canonicalParam = (params, key, legacy) => (params.has(key) ? params.get(key) : params.get(legacy)) || null;
 var HTTPS_PREFIX_RE = /^https:\/\/\S+$/i;
 function safeHttpsUrl(raw) {
-  if (typeof raw !== "string" || !HTTPS_PREFIX_RE.test(raw) || mentionsHoldout(raw))
+  if (typeof raw !== "string" || !HTTPS_PREFIX_RE.test(raw))
     return null;
   let url;
   try {
@@ -195,68 +19,7 @@ function safeHttpsUrl(raw) {
   } catch {
     return null;
   }
-  const clean = url.protocol === "https:" && url.username === "" && url.password === "" && url.hostname !== "";
-  return clean && !mentionsHoldout(url.href) ? url.href : null;
-}
-var WITHHELD = "Details withheld";
-var REPLY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
-var needsInput = (c) => c?.status === "blocked" && c.block_kind === "needs_input";
-function formatReplyPrompt(card) {
-  const c = recordOr(card);
-  const id = typeof c.id === "string" && REPLY_ID_RE.test(c.id) ? c.id : null;
-  const phase = barrierStr(PHASE_LABEL[String(c.phase)] || c.phase);
-  const title = barrierStr(stripTag(c.title));
-  const ask = barrierStr(c.block_reason);
-  const head = `Re: Factonio ${phase ? `${phase} ` : ""}card${id ? ` ${id}` : ""}${title ? ` (${title.trim()})` : ""}`;
-  return `${head}
-${ask ? `> ${ask.trim().replace(/\s*\n\s*/g, " ")}
-` : ""}
-My answer: `;
-}
-
-// src/desktop/pure/formatters.ts
-function auxModelRoute(phase) {
-  return `/settings?tab=config:model&aux=factonio_${phase}`;
-}
-function normalizeWirePhase(phase) {
-  const s = typeof phase === "string" ? phase : "";
-  return Object.hasOwn(WIRE_PHASE_ALIASES, s) ? WIRE_PHASE_ALIASES[s] : s;
-}
-function phaseDisplayLabel(phase) {
-  const s = normalizeWirePhase(phase);
-  return Object.hasOwn(PHASE_DISPLAY, s) ? PHASE_DISPLAY[s] : s;
-}
-var DEFAULT_AUX_MODEL_ROUTE = auxModelRoute("define");
-var canonicalParam = (params, key, legacy) => (params.has(key) ? params.get(key) : params.get(legacy)) || null;
-function resolvePageTab(tabParam, workstreamParam) {
-  const t = typeof tabParam === "string" ? tabParam.trim().toLowerCase() : "";
-  if (PAGE_TABS.includes(t))
-    return t;
-  return typeof workstreamParam === "string" && workstreamParam.trim() ? "decisions" : "overview";
-}
-function formatPhaseModelLabel(info) {
-  const i = info || {};
-  return i.provider && i.model ? `${i.provider}/${i.model}` : i.model || "(profile default)";
-}
-var LEGACY_AUX_SLOT = { build: "auxiliary.factonio_implement" };
-function isStandardModelSource(phase, source) {
-  const s = typeof source === "string" ? source.trim() : "";
-  return !s || s === "unset" || s === "off" || s.startsWith("profile:") || s === `auxiliary.factonio_${phase}` || s === LEGACY_AUX_SLOT[phase];
-}
-function hasCustomModelSource(models) {
-  const map = recordOr(models);
-  return PHASE_ORDER.some((phase) => !isStandardModelSource(phase, fieldOf(map[phase], "source")));
-}
-function panelMemberVendorPill(entry, duplicateVendors) {
-  const vendor = entry?.vendor ? String(entry.vendor) : "";
-  if (!vendor)
-    return { text: "unknown", warn: true };
-  if ((Array.isArray(duplicateVendors) ? duplicateVendors : []).includes(vendor))
-    return { text: `${vendor} · dup`, warn: true };
-  const label = String(entry?.label ?? "").toLowerCase();
-  if (label.startsWith(`${vendor.toLowerCase()}/`))
-    return null;
-  return { text: vendor, warn: false };
+  return url.username === "" && url.password === "" ? url.href : null;
 }
 function fmtDur(seconds) {
   if (seconds == null || Number.isNaN(seconds))
@@ -296,16 +59,6 @@ function fmtAgo(ts, now = Date.now()) {
     return `${Math.floor(m / 60)}h ${m % 60}m ago`;
   return `${Math.floor(m / 1440)}d ago`;
 }
-function fmtIdle(seconds) {
-  const s = Math.max(0, Math.round(Number(seconds) || 0));
-  if (s < 60)
-    return `${s}s`;
-  if (s < 3600)
-    return `${Math.round(s / 60)}m`;
-  return `${Math.floor(s / 3600)}h ${Math.round(s % 3600 / 60)}m`;
-}
-var low = (v) => String(v ?? "").trim().toLowerCase();
-var utf8Bytes = (s) => typeof TextEncoder === "function" ? new TextEncoder().encode(String(s)).length : unescape(encodeURIComponent(String(s))).length;
 var pad2 = (n) => String(n).padStart(2, "0");
 function dayKeyOfMs(ms) {
   const t = new Date(ms);
@@ -313,7 +66,7 @@ function dayKeyOfMs(ms) {
 }
 var shortSha = (s) => String(s || "").slice(0, SHA_SHORT);
 var SPARK = { W: 240, H: 56, PX: 4, PT: 6, PB: 6 };
-var finiteOrNull = (v) => typeof v === "number" && Number.isFinite(v) ? v : null;
+var finiteOrNull = (v) => Number.isFinite(v) ? Number(v) : null;
 function sparkX(i, n) {
   return n === 1 ? SPARK.W / 2 : SPARK.PX + i * (SPARK.W - 2 * SPARK.PX) / (n - 1);
 }
@@ -340,18 +93,6 @@ function sparkPath(points) {
   }
   return d;
 }
-function verdictTone(v) {
-  const s = String(v || "").toLowerCase();
-  if (!s)
-    return null;
-  if (REJECT_VERDICTS.has(s))
-    return "reject";
-  if (s === "pass")
-    return "pass";
-  if (s === "inconclusive")
-    return "warn";
-  return null;
-}
 function groupBy(list, key) {
   const m = new Map;
   for (const x of list) {
@@ -364,16 +105,6 @@ function groupBy(list, key) {
     bucket.push(x);
   }
   return m;
-}
-var countOrNull = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
-var attentionCount = (c) => countOrNull(c.unresolved_attention) ?? (countOrNull(c.blocked) ?? 0) + (countOrNull(c.triage) ?? 0);
-var statusPillDot = (running, attention) => attention ? "red" : running ? "green" : "muted";
-function statusPillSummary(counts) {
-  const c = counts && typeof counts === "object" ? counts : {};
-  const running = countOrNull(c.running) ?? 0;
-  const attention = attentionCount(c);
-  const label = running || attention ? `Factonio ${running} run · ${attention} attn` : "Factonio idle";
-  return { running, attention, dot: statusPillDot(running, attention), label };
 }
 
 // src/desktop/api/runtime.ts
@@ -483,14 +214,6 @@ async function prefillReply(ctx, text) {
     return "composer";
   return await copyReplyPrompt(ctx, text) ? "clipboard" : "failed";
 }
-async function replyInChat(ctx, card) {
-  const placed = await prefillReply(ctx, formatReplyPrompt(card));
-  if (placed === "composer")
-    return placed;
-  const copied = placed === "clipboard";
-  host.notify(copied ? { kind: "info", message: "No chat composer is open; copied the reply prompt. Paste it into the thread." } : { kind: "error", message: "No chat composer is open and the reply prompt could not be copied." });
-  return copied ? "clipboard" : "failed";
-}
 async function markStepDone(text, sessionId) {
   const composer = host.composer;
   if (hasComposerPrefill(composer)) {
@@ -534,1296 +257,10 @@ function usePersistedChoice(ctx, key, allowed, fallback) {
 
 // src/desktop/styles/styles.ts
 var STYLES = `
-.fc-page { height: 100%; overflow: auto; background: var(--ui-chat-surface-background); color: var(--ui-text-primary); font-size: 13px; line-height: 1.45; }
-.fc-wrap { max-width: 1040px; margin: 0 auto; padding: 20px 24px 48px; }
-.fc-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 12px; border-bottom: 1px solid var(--ui-stroke-secondary); margin-bottom: 14px; }
-.fc-head-t { padding-bottom: 12px; min-width: 0; }
-.fc-title { font-size: 18px; font-weight: 600; margin: 0; }
-.fc-sub { color: var(--ui-text-secondary); font-size: 12px; margin: 2px 0 0; }
-.fc-ranges { display: inline-flex; gap: 4px; }
-.fc-btn { border: 1px solid var(--ui-stroke-secondary); background: transparent; color: var(--ui-text-primary); border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
-.fc-btn[data-active="true"] { background: var(--ui-row-active-background); border-color: var(--ui-accent); font-weight: 600; }
-.fc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 20px; }
-.fc-card { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; padding: 12px 14px; background: var(--ui-bg-elevated, transparent); }
-.fc-k { font-size: 11px; color: var(--ui-text-secondary); text-transform: uppercase; letter-spacing: 0.04em; }
-.fc-v { font-size: 20px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.fc-hint { font-size: 11px; color: var(--ui-text-secondary); margin-top: 2px; }
-.fc-sec { margin-top: 22px; }
-.fc-sec h2 { font-size: 13px; font-weight: 600; margin: 0 0 10px; color: var(--ui-text-primary); }
-.fc-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
-.fc-table th, .fc-table td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary)); }
-.fc-table th { color: var(--ui-text-secondary); font-weight: 500; }
-.fc-mono { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; }
-.fc-warn { border: 1px solid color-mix(in srgb, var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success)))) 45%, transparent); background: color-mix(in srgb, var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success)))) 9%, transparent); border-radius: 8px; padding: 10px 12px; margin-bottom: 16px; font-size: 12px; }
-.fc-pill { display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--ui-text-secondary); font-size: 11px; padding: 2px 6px; border-radius: 4px; cursor: pointer; font-variant-numeric: tabular-nums; }
-.fc-pill:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
-.fc-dot { width: 7px; height: 7px; border-radius: 999px; display: inline-block; }
-.fc-dot-green { background: var(--ui-success); }
-.fc-dot-amber { background: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success)))); }
-.fc-dot-red { background: var(--dt-destructive); }
-.fc-dot-muted { background: var(--ui-text-tertiary); }
-.fc-badge { font-size: 10px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-secondary); }
-.fc-step { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; padding: 10px 12px; margin: 8px 0; display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
-.fc-step-cmd { background: var(--ui-bg-elevated, color-mix(in srgb, var(--ui-text-secondary) 8%, transparent)); padding: 6px 8px; border-radius: 5px; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.fc-step-actions { display: flex; gap: 8px; align-items: center; }
-.fc-sec-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
-.fc-sec-head h2 { margin: 0; }
-.fc-settings { padding: 4px 0 24px; color: var(--ui-text-primary); font-size: 13px; line-height: 1.45; }
-.fc-settings-note { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--ui-text-secondary); }
-.fc-settings-err { color: var(--ui-text-secondary); font-size: 12px; margin-bottom: 10px; }
-/* Registered Repositories editor (.fc-repos*, .fc-tag*, .fc-ed*): host theme tokens, transparent, currentColor and color-mix only. */
-.fc-repos-sec { container-type: inline-size; }
-.fc-sec-sub { margin: 2px 0 0; font-size: 11.5px; color: var(--ui-text-secondary); }
-.fc-legend { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--ui-text-secondary); }
-.fc-btn:hover:not(:disabled) { background: var(--ui-row-hover-background); }
-.fc-btn:disabled { opacity: 0.5; cursor: default; }
-.fc-btn:focus-visible, .fc-input:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-.fc-repos-wrap { position: relative; max-width: 100%; border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); overflow: hidden; }
-.fc-repos-scroll { overflow-x: auto; max-width: 100%; }
-.fc-repos-wrap::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: 40px; pointer-events: none; border-radius: 0 8px 8px 0; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--ui-bg-elevated) 94%, transparent)); box-shadow: inset -1px 0 0 var(--ui-stroke-secondary); opacity: 0; transition: opacity 0.15s; }
-.fc-repos-wrap[data-more="true"]::after { opacity: 1; }
-.fc-repos { table-layout: fixed; min-width: 990px; }
-.fc-repos tbody tr:last-child > td { border-bottom: 0; }
-.fc-repos th { white-space: normal; line-height: 1.25; vertical-align: bottom; }
-.fc-repos td { vertical-align: middle; }
-.fc-repos tbody tr:hover > td { background: var(--ui-row-hover-background); }
-.fc-col-repo { width: 15%; } .fc-col-branch { width: 110px; } .fc-col-gates { width: 13%; } .fc-col-design { width: 140px; } .fc-col-rigor { width: 96px; } .fc-col-rebuild { width: 144px; }
-.fc-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; }
-.fc-cell-sep { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; color: var(--ui-text-tertiary); }
-.fc-gate { display: grid; grid-template-columns: max-content minmax(0, max-content); justify-content: start; align-items: center; gap: 2px 10px; min-width: 0; }
-.fc-gate-k { font-size: 11px; color: var(--ui-text-secondary); }
-.fc-gate-v { display: flex; align-items: center; min-width: 0; min-height: 18px; }
-.fc-gate .fc-tag { height: 18px; }
-.fc-inh { display: inline-flex; align-items: center; max-width: 100%; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-pol:not([data-pol])::before { display: none; }
-.fc-pol { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; font-family: var(--dt-font-mono); font-size: 11.5px; color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-pol::before { content: ""; flex: none; width: 6px; height: 6px; box-sizing: border-box; border-radius: 999px; border: 1.25px solid color-mix(in srgb, var(--ui-text-secondary) 58%, transparent); }
-.fc-pol[data-pol="ask"] { color: var(--ui-text-primary); font-weight: 600; }
-.fc-pol[data-pol="ask"]::before { border-color: var(--ui-accent); background: var(--ui-accent); }
-.fc-pol[data-field="gate_verify_on_ci"][data-src="set"] { color: var(--ui-text-primary); font-weight: 600; }
-.fc-pol[data-field="gate_verify_on_ci"][data-src="set"]::before { border-color: var(--ui-accent); background: var(--ui-accent); }
-.fc-pol[data-field="gate_verify_on_ci"][data-src="set"][data-pol="never"]::before { background: transparent; border-color: var(--ui-accent); }
-.fc-pol[data-field="gate_verify_on_ci"][data-src="inherit"]::before { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-secondary) 75%, transparent); }
-.fc-pol[data-field="gate_verify_on_ci"][data-src="inherit"][data-pol="never"]::before { background: transparent; border-color: color-mix(in srgb, var(--ui-text-secondary) 65%, transparent); }
-.fc-num, .fc-act { text-align: right !important; }
-.fc-repos .fc-act { text-align: left !important; }
-.fc-trunc { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc-repo-name { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--ui-text-primary); }
-.fc-repo-path { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 10.5px; color: var(--ui-text-secondary); margin-top: 1px; }
-.fc-repo-forge { font-size: 10.5px; color: var(--ui-text-secondary); margin-top: 1px; }
-.fc-repo-panel-h .fc-repo-forge { margin: 0 0 0 6px; }
-.fc-tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; box-sizing: border-box; padding: 0 7px; border-radius: 999px; border: 1px solid transparent; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
-.fc-tag[data-field="generated_rebuild_command"] { display: inline-block; line-height: 18px; }
-.fc-tag--set { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 15%, transparent); color: var(--ui-text-primary); font-weight: 600; }
-.fc-repos tr[data-editing="true"] > td { background: var(--ui-row-active-background); border-bottom-color: transparent; }
-.fc-repos tr[data-editing="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }
-.fc-ed { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 12px 14px 14px 16px; border: 0; min-width: 0; box-sizing: border-box; }
-.fc-ed-grid { display: flex; flex-direction: column; gap: 12px; border: 0; margin: 0; padding: 0; min-width: 0; }
-.fc-ed-row { display: grid; gap: 12px 16px; min-width: 0; }
-.fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.75fr); }
-.fc-ed-row--5 { grid-template-columns: minmax(0, 1.4fr) minmax(0, 0.9fr) minmax(0, 1.15fr) minmax(0, 0.9fr) minmax(0, 0.75fr); }
-.fc-ed-row--1 { grid-template-columns: minmax(0, 1fr); }
-@container (max-width: 640px) { .fc-ed-row--4, .fc-ed-row--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@container (max-width: 640px) { .fc-ed-row--3 > .fc-field[data-field="default_rigor"] { grid-column: 1 / -1; } }
-@container (max-width: 640px) { .fc-ed-row--5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .fc-ed-row--5 > .fc-field[data-field="default_branch"] { grid-column: 1 / -1; } }
-.fc-ed-msg--dirty { color: var(--fc-warn-text); }
-.fc-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.fc-field label { font-size: 11.5px; font-weight: 500; color: var(--ui-text-primary); }
-.fc-input { height: 28px; box-sizing: border-box; width: 100%; padding: 0 8px; border: 1px solid color-mix(in srgb, var(--ui-text-secondary) 32%, var(--ui-stroke-secondary)); border-radius: 6px; background: var(--ui-chat-surface-background); color: var(--ui-text-primary); font: inherit; font-size: 12px; }
-select.fc-input { padding: 0 22px 0 8px; }
-.fc-input.fc-mono { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11.5px; }
-.fc-input:focus-visible { border-color: var(--ui-accent); }
-.fc-input:disabled { opacity: 0.68; cursor: default; }
-.fc-input[aria-invalid="true"] { border-color: var(--dt-destructive); box-shadow: 0 0 0 1px color-mix(in srgb, var(--dt-destructive) 35%, transparent); }
-.fc-field-hint { font-size: 11px; color: var(--ui-text-secondary); }
-.fc-field-err, .fc-ed-msg--err { font-size: 11px; color: color-mix(in srgb, var(--dt-destructive) 80%, var(--ui-text-primary)); }
-.fc-ed-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 12px; border-top: 1px solid var(--ui-stroke-tertiary); }
-.fc-ed-msg { flex: 1 1 280px; min-width: 0; font-size: 11.5px; color: var(--ui-text-secondary); }
-.fc-alert { display: flex; align-items: flex-start; gap: 7px; padding: 7px 10px; border-radius: 6px; font-size: 12px; border: 1px solid color-mix(in srgb, var(--dt-destructive) 45%, transparent); background: color-mix(in srgb, var(--dt-destructive) 11%, transparent); color: color-mix(in srgb, var(--dt-destructive) 82%, var(--ui-text-primary)); }
-.fc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.fc-alert svg { flex: none; margin-top: 2px; }
-.fc-spin { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 1.5px solid currentColor; border-right-color: transparent; border-radius: 999px; vertical-align: -1px; animation: fc-spin .8s linear infinite; }
-@keyframes fc-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .fc-spin { animation: none; border-right-color: currentColor; opacity: .6; } }
-/* Factonio sidebar tab (.fc-sb-*): host theme tokens + translucent color-mix tints only. */
-.fc-sb {
-  --fc-sb-warn: var(--fc-warn);
-  --fc-sb-danger-text: color-mix(in srgb, var(--dt-destructive) 72%, var(--ui-text-primary));
-  --fc-sb-warn-text: color-mix(in srgb, var(--fc-sb-warn) 48%, var(--ui-text-primary));
-  --fc-sb-success-text: color-mix(in srgb, var(--ui-success) 78%, var(--ui-text-primary));
-  --fc-sb-run: var(--ui-info, var(--ui-accent));
-  --fc-sb-run-text: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary));
-  --fc-sb-seg-track: color-mix(in srgb, var(--ui-text-primary) 16%, transparent);
-  --fc-sb-settled: color-mix(in srgb, var(--fc-sb-warn) 44%, var(--ui-text-secondary));
-  --fc-sb-settled-text: color-mix(in srgb, var(--fc-sb-warn) 38%, var(--ui-text-primary));
-  --fc-mtx-dim: 0.24;
-  container: fc-sb / inline-size;
-  position: relative; height: 100%; min-width: 0; display: flex; flex-direction: column;
-  color: var(--ui-text-primary); font-size: 12px; line-height: 1.4;
-}
-.fc-sb *, .fc-sb *::before, .fc-sb *::after { box-sizing: border-box; }
-:where(.fc-sb button) { font: inherit; color: inherit; margin: 0; }
-.fc-sb :focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-.fc-sb-ico { flex: none; display: block; }
-.fc-sb-mono { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; }
-
-/* header: one compact bar with All / Active pills and Dashboard ↗ */
-.fc-sb-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; padding: 7px 10px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-btn { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; background: transparent; font-size: 11.5px; cursor: pointer; white-space: nowrap; }
-.fc-sb-btn:hover { background: var(--ui-row-hover-background); }
-.fc-sb-btn--warn { border-color: color-mix(in srgb, var(--fc-sb-warn) 55%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-sb-btn--warn:hover { background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); }
-.fc-sb-filters { display: inline-flex; gap: 2px; min-width: 0; }
-.fc-sb-pill { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11.5px; cursor: pointer; white-space: nowrap; }
-.fc-sb-pill:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
-.fc-sb-pill[aria-pressed="true"] { background: var(--ui-row-active-background); color: var(--ui-text-primary) !important; font-weight: 600; }
-.fc-sb-pill-n { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; font-weight: 400; color: var(--ui-text-tertiary); }
-.fc-sb-hot { flex: none; width: 6px; height: 6px; border-radius: 999px; background: var(--fc-sb-warn, var(--fc-warn)); }
-.fc-sb-dash { flex: none; height: 24px; padding: 0 7px; font-size: 11px; color: var(--ui-text-secondary) !important; }
-.fc-sb-dash:hover { color: var(--ui-text-primary) !important; }
-@container fc-sb (max-width: 270px) { .fc-sb-dash-l { display: none; } }
-
-/* loading line + banner */
-.fc-sb-progress { flex: none; height: 2px; overflow: hidden; background: transparent; }
-.fc-sb-progress::after { content: ""; display: block; width: 35%; height: 100%; background: var(--ui-accent); animation: fc-sb-slide 1.1s ease-in-out infinite; }
-@keyframes fc-sb-slide { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
-.fc-sb-banner { flex: none; display: flex; gap: 6px; align-items: flex-start; margin: 8px 8px 0; padding: 6px 8px; border-radius: 6px; font-size: 11px; color: var(--fc-sb-warn-text); border: 1px solid color-mix(in srgb, var(--fc-sb-warn) 40%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 10%, transparent); }
-.fc-sb-banner .fc-sb-ico { margin-top: 1px; }
-
-/* scroll body */
-.fc-sb-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 2px 0 16px; display: flex; flex-direction: column; gap: 0; scrollbar-width: thin; scrollbar-color: var(--ui-stroke-secondary) transparent; }
-.fc-sb-body::-webkit-scrollbar { width: 5px; }
-.fc-sb-body::-webkit-scrollbar-track { background: transparent; }
-.fc-sb-body::-webkit-scrollbar-thumb { background: var(--ui-stroke-secondary); border-radius: 999px; }
-
-/* workstream */
-/* Flat workstreams: hairline dividers, no tints (attention lives on badges, dots and Git icons). */
-.fc-sb-ws { position: relative; min-width: 0; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-badge { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-sb-badge[data-tone="ok"] { background: color-mix(in srgb, var(--ui-success) 16%, transparent); color: var(--fc-sb-success-text); }
-.fc-sb-badge[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); color: var(--fc-sb-warn-text); }
-.fc-sb-badge[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 15%, transparent); color: var(--fc-sb-danger-text); }
-.fc-sb-badge[data-tone="info"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary)); }
-.fc-sb-badge[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: var(--fc-sb-run-text); }
-.fc-sb-badge[data-tone="wait"] { background: color-mix(in srgb, var(--ui-text-tertiary) 13%, transparent); color: var(--ui-text-secondary); }
-.fc-sb-badge[data-tone="muted"] { background: color-mix(in srgb, var(--fc-sb-warn) 9%, var(--ui-row-active-background)); color: var(--fc-sb-settled-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fc-sb-warn) 26%, var(--ui-stroke-secondary)); }
-.fc-sb-ws-head { display: flex; align-items: flex-start; gap: 4px; min-width: 0; padding: 4px 8px 2px 4px; }
-.fc-sb-ws[data-open="false"] > .fc-sb-ws-head { padding-bottom: 5px; }
-.fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 5px; min-height: 26px; padding: 3px 4px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
-.fc-sb-ws-toggle:hover { background: var(--ui-row-hover-background); }
-.fc-sb-chev { flex: none; color: var(--ui-text-tertiary); transition: transform 120ms ease; }
-[aria-expanded="true"] > .fc-sb-chev, [aria-expanded="true"] .fc-sb-chev { transform: rotate(90deg); }
-.fc-sb-ws-r1 { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; }
-.fc-sb-ws-label { flex: 1 1 auto; min-width: 0; font-size: 12.5px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-ws-r1 > .fc-sb-mode, .fc-sb-ws-r1 > .fc-sb-badge { flex: none; }
-/* Collapsed Row 2: indented to the title's left axis; progress (or framing copy), breakdown and quiet mode. */
-.fc-sb-ws-r2 { display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 17px; }
-.fc-sb-ws-prog { flex: none; display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.fc-sb-ws-segs { flex: none; display: inline-flex; align-items: center; gap: 2px; }
-.fc-sb-ws-seg { flex: none; width: 12px; height: 4px; border-radius: 2px; background: var(--fc-sb-seg-track); }
-.fc-sb-ws-seg[data-tone="ok"], .fc-sb-ws-seg[data-tone="bad"], .fc-sb-ws-seg[data-tone="warn"], .fc-sb-ws-seg[data-tone="run"] { background: var(--fc-tone); }
-.fc-sb-ws-seg[data-tone="muted"] { background: var(--fc-sb-settled); }
-.fc-sb-ws-seg[data-tone="wait"] { background: color-mix(in srgb, var(--ui-text-tertiary) 45%, transparent); }
-.fc-sb-ws-bar-cont { flex: none; display: flex; width: 48px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--fc-sb-seg-track); }
-.fc-sb-ws-bar-fill { height: 100%; background: var(--ui-success); }
-.fc-sb-ws-frac { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-sb-ws-frac > b { font-weight: 600; color: var(--ui-text-primary); }
-.fc-sb-ws-frac[data-all-done="true"] > b { color: var(--fc-sb-success-text); }
-.fc-sb-ws-phase-note { flex: 1 1 auto; min-width: 0; font-size: 11px; font-weight: 400; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-ws-r2-right { flex: 0 1 auto; min-width: 0; overflow: hidden; margin-left: auto; display: inline-flex; align-items: center; gap: 11px; }
-.fc-sb-ws-breakdown { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; font-weight: 400; color: var(--ui-text-tertiary); white-space: nowrap; }
-@container fc-sb (max-width: 370px) { .fc-sb-ws-breakdown { display: none; } }
-.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur) { flex-shrink: 0; }
-.fc-sb-ws-dur { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; }
-@container fc-sb (max-width: 285px) { .fc-sb-ws-seg { width: 9px; } .fc-sb-ws-unit-word { display: none; } }
-.fc-sb-attn-text { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-sb-tone-done { color: var(--fc-sb-success-text); }
-.fc-sb-tone-running { color: var(--ui-accent); }
-.fc-sb-tone-queued { color: var(--fc-sb-warn-text); }
-.fc-sb-tone-attention { color: var(--fc-sb-danger-text); }
-.fc-sb-tone-pending, .fc-sb-tone-skipped { color: var(--ui-text-secondary); }
-
-@keyframes fc-sb-pulse { 50% { opacity: 0.4; } }
-
-/* card */
-.fc-sb-card { min-width: 0; display: flex; flex-direction: column; gap: 5px; padding: 7px 8px 6px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; }
-.fc-sb-card:hover { background: var(--ui-row-hover-background); }
-.fc-sb-card[data-attn="bad"] { background: color-mix(in srgb, var(--dt-destructive) 8%, transparent); }
-.fc-sb-card[data-human="true"] { background: color-mix(in srgb, var(--ui-accent) 9%, transparent); }
-.fc-sb-card[data-open="true"] { background: var(--ui-bg-elevated); box-shadow: 0 0 0 1px color-mix(in srgb, var(--ui-accent) 45%, var(--ui-stroke-secondary)); cursor: default; }
-.fc-sb-card-top { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 5px; min-width: 0; }
-.fc-sb-dot { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--ui-text-tertiary); }
-.fc-sb-dot[data-status="running"] { background: var(--ui-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-accent) 22%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
-.fc-sb-dot[data-status="blocked"], .fc-sb-dot[data-status="reject"] { background: var(--dt-destructive); }
-.fc-sb-dot[data-status="needs_input"] { background: var(--fc-sb-warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--fc-sb-warn) 22%, transparent); }
-.fc-sb-dot[data-status="triage"], .fc-sb-dot[data-status="ready"], .fc-sb-dot[data-status="todo"], .fc-sb-dot[data-status="review"] { background: var(--fc-sb-warn); }
-.fc-sb-dot[data-status="done"] { background: var(--ui-success); }
-.fc-sb-tag { flex: none; font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; white-space: nowrap; background: var(--ui-row-active-background); color: var(--ui-text-secondary); }
-.fc-sb-tag[data-tone="pass"] { background: color-mix(in srgb, var(--ui-success) 16%, transparent); color: var(--fc-sb-success-text); }
-.fc-sb-tag[data-tone="reject"] { background: color-mix(in srgb, var(--dt-destructive) 16%, transparent); color: var(--fc-sb-danger-text); }
-.fc-sb-tag[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); color: var(--fc-sb-warn-text); }
-.fc-sb-dur { margin-left: auto; flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); }
-.fc-sb-card-title { margin: 0; font-size: 12px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.fc-sb-card[data-open="true"] .fc-sb-card-title { -webkit-line-clamp: unset; display: block; }
-.fc-sb-callout { display: flex; gap: 6px; align-items: flex-start; padding: 5px 7px; border-radius: 5px; font-size: 11px; line-height: 1.35; color: var(--fc-sb-danger-text); border: 1px solid color-mix(in srgb, var(--dt-destructive) 38%, transparent); background: color-mix(in srgb, var(--dt-destructive) 11%, transparent); }
-.fc-sb-callout[data-tone="warn"] { color: var(--fc-sb-warn-text); border-color: color-mix(in srgb, var(--fc-sb-warn) 42%, transparent); background: color-mix(in srgb, var(--fc-sb-warn) 11%, transparent); }
-.fc-sb-callout .fc-sb-ico { margin-top: 2px; }
-.fc-sb-callout-body { min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.fc-sb-card[data-open="true"] .fc-sb-callout-body { -webkit-line-clamp: unset; display: block; }
-.fc-sb-kind { font-family: var(--dt-font-sans); font-size: 10.5px; font-weight: 600; padding: 0 4px; margin-right: 4px; border-radius: 3px; background: color-mix(in srgb, currentColor 12%, transparent); }
-.fc-sb-card-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; margin: 0; }
-.fc-sb-card-foot > .fc-sb-btn { height: 22px; font-size: 11px; }
-.fc-sb-pr { display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-secondary); font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-primary); text-decoration: none; white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-pr:hover { background: var(--ui-row-hover-background); border-color: var(--ui-accent); }
-.fc-sb-idbtn { display: inline-flex; align-items: center; gap: 3px; height: 20px; padding: 0 5px; border: 1px solid var(--ui-stroke-secondary); border-radius: 4px; background: transparent; font-size: 10.5px; color: var(--ui-text-secondary) !important; cursor: pointer; white-space: nowrap; }
-.fc-sb-idbtn:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
-.fc-sb-iconbtn { margin-left: auto; flex: none; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 0; border-radius: 4px; background: transparent; cursor: pointer; }
-.fc-sb-iconbtn:hover { background: var(--ui-row-hover-background); }
-.fc-sb-drawer { margin: 2px 0 0; padding: 6px 0 2px; border-top: 1px solid var(--ui-stroke-tertiary); display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 4px 8px; font-size: 11px; cursor: auto; }
-.fc-sb-drawer dt { color: var(--ui-text-secondary); }
-.fc-sb-drawer dd { margin: 0; min-width: 0; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.fc-sb-drawer .fc-sb-full { grid-column: 1 / -1; }
-.fc-sb-drawer dd > .fc-sb-tag { flex: 0 1 auto; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
-.fc-sb-summary { padding: 6px 7px; border-radius: 5px; background: var(--ui-row-hover-background); color: var(--ui-text-primary); line-height: 1.4; }
-.fc-sb-chip { font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-secondary); }
-
-/* empty + skeleton */
-.fc-sb-empty { margin: 28px 10px; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; color: var(--ui-text-secondary); font-size: 11.5px; }
-.fc-sb-empty-ico { width: 32px; height: 32px; border-radius: 999px; display: grid; place-items: center; background: var(--ui-row-active-background); color: var(--ui-text-secondary); margin-bottom: 2px; }
-.fc-sb-empty h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--ui-text-primary); }
-.fc-sb-empty p { margin: 0 0 6px; max-width: 220px; }
-.fc-sb-skel { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 7px; }
-.fc-sb-skel span { display: block; height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-secondary) 22%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
-.fc-sb-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-@media (prefers-reduced-motion: reduce) {
-  .fc-sb *, .fc-sb *::after { animation: none !important; transition: none !important; }
-}
-/* Decision Trail — dashboard (.fc-trail*): host theme tokens, transparent, currentColor and color-mix only. */
-.fc-trail {
-  --fc-trail-warn: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success))));
-  --fc-trail-ok-text: color-mix(in srgb, var(--ui-success) 78%, var(--ui-text-primary));
-  --fc-trail-bad-text: color-mix(in srgb, var(--dt-destructive) 72%, var(--ui-text-primary));
-  --fc-trail-warn-text: color-mix(in srgb, var(--fc-trail-warn) 52%, var(--ui-text-primary));
-  --fc-trail-info-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary));
-}
-.fc-trail-head-l { min-width: 0; }
-
-.fc-trail-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; margin-bottom: 8px; border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); }
-.fc-trail-bar[data-disabled="true"] { opacity: 0.58; }
-.fc-trail-sel { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.fc-trail-sel label { font-size: 11px; color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-trail-sel .fc-input { width: auto; min-width: 140px; max-width: 240px; padding-right: 4px; }
-.fc-trail-sel .fc-input[data-set="true"] { border-color: color-mix(in srgb, var(--ui-accent) 60%, transparent); }
-.fc-trail-phases button:disabled, .fc-trail-sel .fc-input:disabled { opacity: 0.55; cursor: default; }
-
-.fc-trail-phase { display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10.5px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-trail-phase[data-phase="escape"], .fc-trail-phase[data-phase="watchdog"] { box-shadow: inset 0 0 0 1px var(--ui-stroke-secondary); color: var(--ui-text-primary); }
-
-.fc-trail-pill { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; box-sizing: border-box; padding: 0 7px; border-radius: 999px; border: 1px solid var(--ui-stroke-secondary); background: transparent; font-family: var(--dt-font-mono); font-size: 11px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none; }
-.fc-trail-pill .fc-trail-k { font-family: var(--dt-font-sans); color: var(--ui-text-tertiary); }
-.fc-trail-pill[data-tone="ok"] { border-color: color-mix(in srgb, var(--ui-success) 40%, transparent); color: var(--fc-trail-ok-text); }
-.fc-trail-pill[data-tone="bad"] { border-color: color-mix(in srgb, var(--dt-destructive) 45%, transparent); color: var(--fc-trail-bad-text); }
-a.fc-trail-pill:hover, button.fc-trail-pill:hover { background: var(--ui-row-hover-background); border-color: var(--ui-accent); color: var(--ui-text-primary); }
-button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-size: 11px; cursor: pointer; }
-.fc-trail :focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-
-.fc-trail-state { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 32px 16px 34px; border: 1px dashed var(--ui-stroke-secondary); border-radius: 8px; text-align: center; color: var(--ui-text-secondary); font-size: 12px; }
-.fc-trail-state h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--ui-text-primary); }
-.fc-trail-state p { margin: 0; max-width: 46ch; line-height: 1.5; }
-.fc-trail-state-ico { width: 32px; height: 32px; border-radius: 999px; display: grid; place-items: center; background: var(--ui-row-active-background); color: var(--ui-text-secondary); margin-bottom: 2px; }
-.fc-trail-state .fc-step-cmd { margin: 6px 0 2px; color: var(--ui-text-primary); }
-.fc-trail-state .fc-btn { margin-top: 6px; }
-.fc-trail-active { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; }
-.fc-trail-alert { align-items: center; padding: 9px 10px 9px 12px; }
-.fc-trail-alert .fc-trail-alert-body { flex: 1; min-width: 0; }
-.fc-trail-alert .fc-trail-alert-body b { color: var(--ui-text-primary); }
-.fc-trail-alert .fc-btn { flex: none; display: inline-flex; align-items: center; gap: 5px; color: var(--ui-text-primary); }
-.fc-trail-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-@media (prefers-reduced-motion: reduce) {
-  .fc-trail * { animation: none !important; transition: none !important; }
-}
-
-/* Decision Trail — sidebar (.fc-sb-trail*): inside .fc-sb, reuses --fc-sb-* tone tokens. */
-.fc-sb-trail { display: flex; flex-direction: column; gap: 5px; }
-.fc-sb-trail-toggle { width: 100%; display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 7px; border: 1px dashed var(--ui-stroke-secondary); border-radius: 6px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; cursor: pointer; text-align: left; min-width: 0; }
-.fc-sb-trail-toggle:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
-.fc-sb-trail-toggle .fc-sb-trail-phases { flex: 1; min-width: 0; opacity: 0.82; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--dt-font-mono); font-size: 10px; }
-.fc-sb-trail-toggle .fc-sb-trail-flag { flex: none; display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; font-weight: 600; color: var(--fc-sb-danger-text); }
-.fc-sb-trail-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; overflow: hidden; }
-.fc-sb-trail-item { min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 6px 7px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-trail-item:last-child { border-bottom: 0; }
-.fc-sb-trail-item[data-superseded="true"] { background: color-mix(in srgb, var(--ui-text-tertiary) 6%, transparent); }
-.fc-sb-trail-item[data-superseded="true"] .fc-sb-trail-title { color: var(--ui-text-secondary); text-decoration: line-through; text-decoration-color: var(--ui-text-tertiary); }
-.fc-sb-trail-top { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; min-width: 0; }
-.fc-sb-trail-time { margin-left: auto; flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-secondary); }
-.fc-sb-trail-title { margin: 0; font-size: 11.5px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
-.fc-sb-trail-why { margin: 0; font-size: 11px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.fc-sb-trail-ev { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
-.fc-sb-trail-ev .fc-sb-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc-sb-trail-ev .fc-sb-chip[data-tone="ok"] { color: var(--fc-sb-success-text); border-color: color-mix(in srgb, var(--ui-success) 40%, transparent); }
-.fc-sb-trail-ev .fc-sb-chip[data-tone="bad"] { color: var(--fc-sb-danger-text); border-color: color-mix(in srgb, var(--dt-destructive) 45%, transparent); }
-.fc-sb-tag[data-tone="info"] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
-.fc-sb-trail-sup { flex: none; font-size: 10px; line-height: 16px; padding: 0 4px; border-radius: 4px; border: 1px dashed var(--ui-stroke-secondary); color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-sb-trail-more { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px; font-size: 10.5px; color: var(--ui-text-secondary); background: var(--ui-row-hover-background); }
-.fc-sb-trail-more button { border: 0; background: transparent; padding: 0; color: var(--ui-accent) !important; font-size: 10.5px; cursor: pointer; white-space: nowrap; }
-.fc-sb-trail-more button:hover { text-decoration: underline; }
-.fc-sb-drawer .fc-sb-trail-dt { margin-top: 3px; padding-top: 5px; border-top: 1px dashed var(--ui-stroke-tertiary); }
-.fc-sb-drawer .fc-sb-trail-dd { display: block; }
-.fc-sb-drawer .fc-sb-trail-dd .fc-sb-trail-list { margin-top: 1px; }
-.fc-sb-trail-none { color: var(--ui-text-tertiary); font-style: italic; font-size: 11px; }
-
-/* v0.2.0 polish — verification panels, rigor, trends (.fc-kpi*, .fc-trend*, .fc-spark*, .fc-vp*, .fc-sb-panel*, .fc-sb-vendor*): host tokens, transparent, currentColor and color-mix only. */
-.fc-page, .fc-settings, .fc-sb {
-  --fc-warn: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success))));
-  --fc-ok-text: color-mix(in srgb, var(--ui-success) 78%, var(--ui-text-primary));
-  --fc-bad-text: color-mix(in srgb, var(--dt-destructive) 72%, var(--ui-text-primary));
-  --fc-warn-text: color-mix(in srgb, var(--fc-warn) 52%, var(--ui-text-primary));
-  --fc-info-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary));
-}
-.fc-wrap { container-type: inline-size; }
-.fc-grid--6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-@container (max-width: 700px) { .fc-grid--6 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@container (max-width: 420px) { .fc-grid--6 { grid-template-columns: minmax(0, 1fr); } }
-.fc-kpi-vp { display: flex; flex-direction: column; min-width: 0; }
-.fc-kpi-vp[data-flag="disagree"] { border-color: color-mix(in srgb, var(--fc-warn) 55%, var(--ui-stroke-secondary)); }
-.fc-kpi-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 8px; }
-.fc-kpi-unit { font-size: 12px; font-weight: 400; color: var(--ui-text-secondary); margin-left: 4px; }
-.fc-kpi-flag { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; color: var(--fc-warn-text); background: color-mix(in srgb, var(--fc-warn) 17%, transparent); border: 1px solid color-mix(in srgb, var(--fc-warn) 45%, transparent); }
-.fc-kpi-bar { display: flex; gap: 2px; height: 4px; margin-top: 8px; border-radius: 2px; overflow: hidden; }
-.fc-kpi-bar > span { min-width: 3px; border-radius: 2px; background: var(--ui-stroke-secondary); }
-.fc-kpi-bar > [data-tone="ok"] { background: var(--ui-success); }
-.fc-kpi-bar > [data-tone="bad"] { background: var(--dt-destructive); }
-.fc-kpi-bar > [data-tone="warn"] { background: var(--fc-warn); }
-.fc-kpi-bar > [data-tone="pending"] { background: repeating-linear-gradient(135deg, var(--ui-text-secondary) 0 2px, transparent 2px 4px); opacity: .6; }
-.fc-kpi-break { display: flex; flex-wrap: wrap; gap: 2px 8px; margin-top: 5px; font-size: 11px; color: var(--ui-text-secondary); font-variant-numeric: tabular-nums; }
-.fc-kpi-break b { font-weight: 600; color: var(--ui-text-primary); }
-.fc-kpi-break [data-tone="ok"] b { color: var(--fc-ok-text); }
-.fc-kpi-break [data-tone="bad"] b { color: var(--fc-bad-text); }
-.fc-kpi-break [data-tone="warn"] b { color: var(--fc-warn-text); }
-
-.fc-trend { margin: -4px 0 20px; }
-.fc-trend-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; margin-bottom: 8px; }
-.fc-trend-head h2 { margin: 0; font-size: 13px; font-weight: 600; }
-.fc-trend-srcs { display: flex; flex-wrap: wrap; gap: 4px; }
-.fc-trend-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-@container (max-width: 700px) { .fc-trend-grid { grid-template-columns: minmax(0, 1fr); } }
-.fc-trend[data-stale="true"] .fc-trend-grid { opacity: 0.62; }
-.fc-trend > .fc-alert { margin-bottom: 8px; }
-.fc-spark { min-width: 0; display: grid; grid-template-rows: auto auto 56px 16px minmax(18px, auto); align-content: start; gap: 4px; padding: 10px 12px 9px; }
-.fc-spark-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
-.fc-spark-v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
-.fc-spark-v small { font-size: 11px; font-weight: 400; color: var(--ui-text-secondary); margin-left: 6px; }
-.fc-spark-delta { display: inline-flex; align-items: center; gap: 3px; font-family: var(--dt-font-mono); font-size: 11px; font-weight: 600; white-space: nowrap; color: var(--ui-text-secondary); }
-.fc-spark-delta[data-tone="ok"] { color: var(--fc-ok-text); }
-.fc-spark-delta[data-tone="bad"] { color: var(--fc-bad-text); }
-.fc-spark-plot { position: relative; display: block; border-radius: 4px; cursor: crosshair; touch-action: none; }
-.fc-spark-plot:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
-.fc-spark-svg { display: block; width: 100%; height: 56px; overflow: visible; }
-.fc-spark-base { stroke: var(--ui-stroke-tertiary); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.fc-spark-line { fill: none; stroke: var(--ui-accent); stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
-.fc-spark-line--2 { stroke: color-mix(in srgb, var(--ui-text-primary) 50%, var(--ui-text-secondary)); stroke-width: 1.4; stroke-dasharray: 3 3; }
-.fc-spark[data-metric="escape"] .fc-spark-line { stroke: var(--fc-warn); }
-.fc-spark-area { fill: color-mix(in srgb, var(--fc-warn) 14%, transparent); stroke: none; }
-.fc-spark-end { fill: var(--ui-bg-elevated); stroke: currentColor; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
-.fc-spark-cursor { stroke: var(--ui-stroke-primary, var(--ui-stroke-secondary)); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.fc-spark-hot { fill: currentColor; stroke: var(--ui-bg-elevated); stroke-width: 2; vector-effect: non-scaling-stroke; }
-.fc-spark-legend { display: flex; flex-wrap: nowrap; align-items: center; gap: 2px 10px; min-width: 0; overflow: hidden; white-space: nowrap; font-size: 10.5px; color: var(--ui-text-secondary); }
-.fc-spark-legend i { display: inline-block; width: 12px; height: 0; margin-right: 4px; vertical-align: middle; border-top: 2px solid var(--ui-accent); }
-.fc-spark-legend i[data-s="warn"] { border-top-color: var(--fc-warn); }
-.fc-spark-legend i[data-s="2"] { border-top: 1.5px dashed color-mix(in srgb, var(--ui-text-primary) 50%, var(--ui-text-secondary)); }
-.fc-spark-hint { color: var(--ui-text-tertiary); }
-.fc-spark-read { min-height: 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; font-size: 11px; color: var(--ui-text-secondary); font-variant-numeric: tabular-nums; }
-.fc-spark-read b { font-family: var(--dt-font-mono); font-weight: 600; color: var(--ui-text-primary); }
-.fc-spark-read .fc-trail-pill { height: 18px; font-size: 10.5px; padding: 0 6px; }
-.fc-trend-skel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-@container (max-width: 700px) { .fc-trend-skel { grid-template-columns: minmax(0, 1fr); } }
-.fc-trend-skel > div { height: 132px; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; }
-.fc-trend-skel span { display: block; height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-secondary) 20%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
-.fc-trend-skel span.fc-skel-plot { height: 56px; margin-top: auto; background: color-mix(in srgb, var(--ui-text-secondary) 10%, transparent); }
-.fc-trend-cmd { font-family: var(--dt-font-mono); font-size: 11px; padding: 2px 7px; border-radius: 5px; background: var(--ui-row-active-background); color: var(--ui-text-primary); }
-
-.fc-vp { margin-bottom: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
-.fc-vp-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
-.fc-vp-title { font-size: 12px; font-weight: 600; margin-right: 2px; }
-.fc-vp-lbl { font-size: 11px; color: var(--ui-text-secondary); }
-.fc-vp-scope { margin: 0; font-size: 11.5px; color: var(--ui-text-secondary); }
-.fc-src-label { border-bottom: 1px dotted var(--ui-text-tertiary); cursor: help; }
-.fc-vp-src { margin-left: auto; font-size: 11px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.fc-rigor { font-weight: 600; }
-.fc-rigor[data-rigor="standard"] { border-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); }
-.fc-rigor[data-rigor="high"] { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 15%, transparent); color: var(--fc-info-text); }
-.fc-ready { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 8px 0 6px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; }
-.fc-ready[data-tone="ok"] { color: var(--fc-ok-text); background: color-mix(in srgb, var(--ui-success) 15%, transparent); }
-.fc-ready[data-tone="warn"] { color: var(--fc-warn-text); background: color-mix(in srgb, var(--fc-warn) 17%, transparent); }
-.fc-ready[data-tone="muted"] { color: var(--ui-text-secondary); background: var(--ui-row-active-background); }
-.fc-vp-members { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
-.fc-vp-member { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; height: 26px; box-sizing: border-box; padding: 0 4px 0 8px; border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; background: var(--ui-chat-surface-background); }
-.fc-vp-member .fc-mono { color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.fc-vp-idx { font-family: var(--dt-font-mono); font-size: 10px; color: var(--ui-text-secondary); }
-.fc-vendor { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 18px; padding: 0 6px; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); background: var(--ui-row-active-background); white-space: nowrap; }
-.fc-vendor[data-dup="true"] { color: var(--fc-warn-text); background: color-mix(in srgb, var(--fc-warn) 17%, transparent); }
-.fc-vp-warn { display: flex; align-items: flex-start; gap: 7px; padding: 7px 10px; border-radius: 6px; font-size: 12px; color: var(--fc-warn-text); border: 1px solid color-mix(in srgb, var(--fc-warn) 45%, transparent); background: color-mix(in srgb, var(--fc-warn) 10%, transparent); }
-.fc-vp-warn svg { flex: none; margin-top: 2px; }
-.fc-vp-warn ul { margin: 3px 0 0; padding-left: 16px; color: var(--ui-text-secondary); font-size: 11.5px; }
-.fc-vp-empty { margin: 0; font-size: 11.5px; color: var(--ui-text-secondary); }
-.fc-vp-skel { height: 8px; width: 60%; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-secondary) 20%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
-
-.fc-tag--set[data-rigor="high"] svg { flex: none; }
-
-.fc-sb-dot[data-status="inconclusive"] { background: var(--fc-warn); }
-.fc-sb-card[data-attn="warn"] { background: color-mix(in srgb, var(--fc-warn) 9%, transparent); }
-.fc-sb-vendor { flex: none; display: inline-flex; align-items: center; gap: 3px; max-width: 100%; font-family: var(--dt-font-mono); font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-secondary); color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-vendor[data-verdict="pass"] { color: var(--fc-ok-text); }
-.fc-sb-vendor[data-verdict="reject"] { color: var(--fc-bad-text); border-color: color-mix(in srgb, var(--dt-destructive) 40%, var(--ui-stroke-secondary)); }
-.fc-sb-vendor[data-verdict="inconclusive"] { color: var(--fc-warn-text); }
-.fc-sb-lane { color: var(--ui-text-secondary); font-family: var(--dt-font-mono); font-size: 10.5px; }
-.fc-sb-panel { margin: 0; padding: 0; display: flex; flex-direction: column; min-width: 0; border-radius: 6px; background: color-mix(in srgb, var(--ui-text-secondary) 5%, transparent); }
-.fc-sb-panel[data-tone="reject"] { background: color-mix(in srgb, var(--dt-destructive) 7%, transparent); }
-.fc-sb-strip-bar { width: 100%; min-width: 0; display: flex; align-items: center; gap: 5px; min-height: 28px; padding: 3px 6px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
-.fc-sb-strip-bar:hover { background: var(--ui-row-hover-background); }
-.fc-sb-strip-k { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ui-text-tertiary); }
-.fc-sb-strip-sum { flex: 1 1 auto; min-width: 0; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-strip-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 0 7px 7px; }
-.fc-sb-strip-acts { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.fc-sb-vendors { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
-.fc-sb-callout[data-kind="disagree"] .fc-sb-callout-body { -webkit-line-clamp: 4; }
-.fc-sb-callout[data-kind="disagree"] .fc-sb-callout-body q { color: var(--ui-text-primary); }
-@media (prefers-reduced-motion: reduce) {
-  .fc-trend-skel span, .fc-vp-skel { animation: none !important; }
-}
-
-/* Workstream modes, /arena strip, 12-phase trail, harness badge: host tokens, transparent, currentColor and color-mix only. */
-.fc-sb-mode { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 16px; padding: 0 5px 0 4px; border: 1px solid transparent; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--ui-text-secondary); background: var(--ui-row-active-background); }
-.fc-sb-mode[data-mode="perf"] { color: var(--fc-info-text); background: color-mix(in srgb, var(--ui-accent) 14%, transparent); }
-.fc-sb-mode[data-mode="investigate"] { color: var(--fc-info-text); background: transparent; border: 1px dashed color-mix(in srgb, var(--ui-accent) 55%, transparent); }
-/* Quiet borderless mode label of the Workstream header: the status badge owns the badge channel. */
-.fc-sb-mode.fc-sb-mode--quiet, .fc-sb-mode.fc-sb-mode--quiet[data-mode] { height: auto; padding: 0; border: 0; background: transparent; color: var(--ui-text-tertiary); }
-.fc-sb-mode.fc-sb-mode--quiet[data-mode="investigate"] { color: var(--ui-text-secondary); }
-.fc-sb-arena { container-type: inline-size; }
-.fc-sb-arena-target { flex: none; font-family: var(--dt-font-mono); font-size: 10px; line-height: 14px; padding: 0 4px; border-radius: 4px; border: 1px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); }
-.fc-sb-vendor[data-run="ready"] { color: var(--fc-ok-text); }
-.fc-sb-vendor[data-run="running"] { color: var(--fc-info-text); }
-.fc-sb-vendor[data-run="no-artifact"] { color: var(--fc-warn-text); border-color: color-mix(in srgb, var(--fc-warn) 40%, var(--ui-stroke-secondary)); }
-.fc-sb-vendor[data-run="failed"] { color: var(--fc-bad-text); border-color: color-mix(in srgb, var(--dt-destructive) 40%, var(--ui-stroke-secondary)); }
-.fc-sb-vendor[data-role="judge"] { border-style: dashed; }
-.fc-sb-vendor[data-role="judge"][data-cross="true"] { border-color: color-mix(in srgb, var(--ui-accent) 50%, transparent); }
-.fc-sb-vendor[data-role="judge"][data-cross="false"] { color: var(--fc-warn-text); background: color-mix(in srgb, var(--fc-warn) 14%, transparent); }
-.fc-sb-arena-tag { flex: 0 1 auto; min-width: 0; color: var(--fc-info-text); border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); }
-/* Blocked arena callout: same 48% foreground mix as the amber callouts, so it stays legible in dark themes. */
-.fc-sb-arena .fc-sb-callout[data-kind="blocked"] { color: color-mix(in srgb, var(--dt-destructive) 48%, var(--ui-text-primary)); }
-/* Drawer Arena row: id, target and status wrap instead of crowding at 280px / 344px. */
-.fc-sb-drawer dd[data-field="arena"] { flex-wrap: wrap; row-gap: 3px; }
-.fc-sb-drawer dd[data-field="arena"] .fc-sb-mono { min-width: 0; overflow-wrap: anywhere; }
-.fc-trail-pill[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-trail-warn) 50%, transparent); color: var(--fc-trail-warn-text); }
-.fc-trail-pill[data-tone="info"] { border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); color: var(--fc-trail-info-text); }
-.fc-sb-trail-ev .fc-sb-chip[data-tone="warn"] { color: var(--fc-sb-warn-text); border-color: color-mix(in srgb, var(--fc-sb-warn) 45%, transparent); }
-.fc-sb-trail-ev .fc-sb-chip[data-tone="muted"] { color: var(--ui-text-secondary); border-style: dashed; }
-.fc-sb-trail-ev .fc-sb-chip[data-tone="info"] { color: var(--fc-info-text); border-color: color-mix(in srgb, var(--ui-accent) 45%, transparent); }
-@container (max-width: 640px) {
-  .fc-trail-sel { flex: 1 1 220px; }
-  .fc-trail-sel .fc-input { flex: 1; min-width: 0; max-width: none; }
-}
-.fc-harness { display: flex; width: fit-content; align-items: center; gap: 4px; max-width: 100%; height: 18px; margin-top: 4px; padding: 0 6px 0 5px; border-radius: 999px; border: 1px solid var(--ui-stroke-secondary); font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; box-sizing: border-box; }
-.fc-harness .fc-sb-ico { flex: none; }
-.fc-harness-k { flex: none; font-family: var(--dt-font-sans); color: var(--ui-text-tertiary); }
-.fc-harness-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.fc-harness[data-state="ok"] .fc-sb-ico { color: var(--fc-ok-text); }
-.fc-harness[data-state="error"] { color: var(--fc-warn-text); border-color: color-mix(in srgb, var(--fc-warn) 50%, transparent); background: color-mix(in srgb, var(--fc-warn) 12%, transparent); font-weight: 600; }
-.fc-harness[data-state="error"] .fc-harness-k { color: inherit; font-weight: 400; }
-.fc-harness[data-state="absent"] { border-color: var(--ui-stroke-tertiary); color: var(--ui-text-tertiary); }
-.fc-harness-chev { flex: none; font-family: var(--dt-font-sans); font-size: 11px; line-height: 1; }
-/* Decision History + control plane (DESIGN.md d_889fc8b89d65: .fc-dh*, .fc-m*, .fc-au*, .fc-md, .fc-sb-appr*, .fc-sb-reeval): host tokens, transparent, currentColor and color-mix only. */
-.fc-spacer { flex: 1 1 auto; }
-.fc-dh .fc-btn, .fc-m .fc-btn, .fc-au .fc-btn, .fc-act-btns .fc-btn { display: inline-flex; align-items: center; gap: 6px; }
-.fc-btn--s { height: 24px; padding: 0 8px; font-size: 11.5px; }
-textarea.fc-input { height: auto; padding: 6px 8px; resize: vertical; line-height: 1.45; }
-.fc-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; box-sizing: border-box; padding: 0 7px; border-radius: 5px; border: 1px solid var(--ui-stroke-tertiary); background: transparent; font-size: 11px; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-decoration: none; font-variant-numeric: tabular-nums; }
-.fc-chip code, .fc-chip b { font-family: var(--dt-font-mono); color: var(--ui-text-primary); }
-.fc-chip .fc-chip-k { color: var(--ui-text-tertiary); }
-.fc-chip[data-ev] { font-family: var(--dt-font-mono); }
-.fc-chip[data-ev] .fc-chip-k { font-family: var(--dt-font-sans); }
-.fc-chip[data-tone="ok"] { color: var(--fc-ok-text); border-color: transparent; background: color-mix(in srgb, var(--ui-success) 14%, transparent); }
-.fc-chip[data-tone="bad"] { color: var(--fc-bad-text); border-color: transparent; background: color-mix(in srgb, var(--dt-destructive) 14%, transparent); }
-.fc-chip[data-tone="warn"] { color: var(--fc-warn-text); border-color: transparent; background: color-mix(in srgb, var(--fc-warn) 16%, transparent); }
-.fc-chip[data-tone="info"] { color: var(--fc-info-text); border-color: transparent; background: color-mix(in srgb, var(--ui-accent) 14%, transparent); }
-.fc-dh-mode { margin-left: 1px; padding-left: 5px; border-left: 1px solid var(--ui-stroke-secondary); color: var(--fc-info-text); font-family: var(--dt-font-sans); }
-.fc-chip--muted { border-style: dashed; color: var(--ui-text-tertiary); }
-.fc-chip[data-tone="muted"] { border-style: dashed; color: var(--ui-text-secondary); }
-a.fc-chip, button.fc-chip { cursor: pointer; font: inherit; font-family: var(--dt-font-mono); font-size: 11px; }
-a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); }
-.fc-seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: 7px; border: 1px solid var(--ui-stroke-tertiary); background: var(--ui-row-hover-background); }
-.fc-seg button { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary); font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
-.fc-seg button:hover:not(:disabled) { color: var(--ui-text-primary); }
-.fc-seg button:disabled { opacity: 0.55; cursor: default; }
-.fc-seg button[aria-pressed="true"] { background: var(--ui-chat-surface-background); color: var(--ui-text-primary); font-weight: 600; box-shadow: 0 0 0 1px var(--ui-stroke-secondary); }
-.fc-count { min-width: 16px; height: 16px; box-sizing: border-box; padding: 0 4px; border-radius: 8px; font-size: 10px; line-height: 16px; text-align: center; font-weight: 700; font-family: var(--dt-font-mono); background: color-mix(in srgb, var(--fc-warn) 22%, transparent); color: var(--fc-warn-text); }
-.fc-chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ui-text-secondary); cursor: pointer; white-space: nowrap; }
-.fc-chk input { accent-color: var(--ui-accent); margin: 0; }
-.fc-chk--wrap { align-items: flex-start; white-space: normal; line-height: 1.45; }
-.fc-chk--wrap input { margin-top: 2px; }
-.fc-chk code, .fc-m code, .fc-au code, .fc-sb-confirm code, .fc-sb-appr code { font-family: var(--dt-font-mono); font-size: 0.92em; }
-.fc-banner { display: flex; gap: 8px; align-items: flex-start; padding: 8px 10px; border-radius: 7px; font-size: 12px; }
-.fc-banner > svg { flex: none; margin-top: 2px; }
-.fc-banner[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 11%, transparent); border: 1px solid color-mix(in srgb, var(--dt-destructive) 35%, transparent); color: var(--fc-bad-text); }
-.fc-banner[data-tone="warn"] { background: color-mix(in srgb, var(--fc-warn) 10%, transparent); border: 1px solid color-mix(in srgb, var(--fc-warn) 35%, transparent); color: var(--fc-warn-text); }
-.fc-banner[data-tone="ok"] { background: color-mix(in srgb, var(--ui-success) 10%, transparent); border: 1px solid color-mix(in srgb, var(--ui-success) 32%, transparent); color: var(--fc-ok-text); }
-.fc-banner[data-tone="info"] { background: color-mix(in srgb, var(--ui-accent) 9%, transparent); border: 1px solid color-mix(in srgb, var(--ui-accent) 30%, transparent); color: var(--fc-info-text); }
-.fc-banner b { font-weight: 600; }
-.fc-banner-body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.fc-banner-detail { display: block; margin-top: 4px; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; opacity: .9; }
-
-.fc-dh .fc-sec-head { align-items: flex-end; }
-.fc-dh-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.fc-dh-status .fc-btn { height: 28px; }
-.fc-dh-audit { margin-bottom: 8px; border: 1px solid color-mix(in srgb, var(--fc-warn) 38%, transparent); background: color-mix(in srgb, var(--fc-warn) 7%, transparent); border-radius: 8px; }
-.fc-dh-audit-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; width: 100%; padding: 8px 12px; border: 0; background: transparent; text-align: left; cursor: pointer; color: var(--fc-warn-text); font: inherit; font-size: 12px; }
-.fc-dh-audit-head b { color: var(--ui-text-primary); font-weight: 600; }
-.fc-dh-audit-cats { display: inline-flex; flex-wrap: wrap; gap: 4px; }
-.fc-dh-audit-chev { margin-left: auto; transform: rotate(0deg); transition: transform 120ms ease; }
-.fc-dh-audit-head[aria-expanded="true"] .fc-dh-audit-chev { transform: rotate(90deg); }
-.fc-dh-audit-list { list-style: none; margin: 0; padding: 0 12px 10px; display: grid; gap: 6px; }
-.fc-dh-audit-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; padding: 8px 10px; border-radius: 6px; background: var(--ui-chat-surface-background); border: 1px solid var(--ui-stroke-tertiary); }
-.fc-dh-audit-item > .fc-chip { min-width: 58px; justify-content: center; }
-.fc-dh-audit-item p { margin: 0; font-size: 12px; color: var(--ui-text-primary); overflow-wrap: anywhere; }
-.fc-dh-audit-item small { display: block; color: var(--ui-text-tertiary); font-size: 11px; }
-.fc-dh-bar { display: grid; gap: 8px; flex-wrap: nowrap; }
-.fc-dh-row1, .fc-dh-row2 { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.fc-dh-search { position: relative; flex: 1 1 220px; min-width: 160px; display: flex; align-items: center; }
-.fc-dh-search > svg { position: absolute; left: 8px; color: var(--ui-text-tertiary); pointer-events: none; }
-.fc-dh-search .fc-input { width: 100%; padding-left: 26px; padding-right: 26px; }
-.fc-dh-search button { position: absolute; right: 3px; width: 22px; height: 22px; border: 0; border-radius: 4px; background: transparent; color: var(--ui-text-tertiary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
-.fc-dh-search button:hover { color: var(--ui-text-primary); background: var(--ui-row-hover-background); }
-.fc-dh .fc-trail-sel .fc-input { min-width: 0; max-width: 220px; }
-.fc-dh-meta { margin-left: auto; font-size: 11px; color: var(--ui-text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
-/* No nested scroll box: the Decisions tab owns the page, so the ledger scrolls with it (supersedes d_889fc8b89d65). */
-.fc-dh-scroll { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); }
-.fc-dh-scroll > .fc-dh-dayblock:first-child .fc-dh-day { border-radius: 8px 8px 0 0; }
-.fc-dh-scroll > .fc-trail-state { border: 0; }
-.fc-dh-day { position: sticky; top: 0; z-index: 2; display: flex; justify-content: space-between; padding: 5px 14px; font-size: 11px; font-weight: 600; letter-spacing: 0.03em; color: var(--ui-text-secondary); background: var(--ui-bg-elevated); border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-dh-day span:last-child { font-weight: 400; color: var(--ui-text-tertiary); }
-.fc-dh-list { list-style: none; margin: 0; padding: 0; }
-.fc-dh-row { position: relative; border-bottom: 1px solid var(--ui-stroke-tertiary); scroll-margin: 40px; transition: background-color 160ms ease; }
-.fc-dh-main { display: grid; grid-template-columns: 52px 78px minmax(0, 1fr) auto; gap: 2px 12px; align-items: start; padding: 10px 14px; cursor: pointer; }
-.fc-dh-main:hover { background: var(--ui-row-hover-background); }
-.fc-dh-row[data-importance="attention"]::before, .fc-dh-row[data-human="true"]::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: var(--dt-destructive); }
-.fc-dh-row[data-accent="warn"]::before { background: var(--fc-warn); }
-.fc-dh-row[data-human="true"]::before { background: var(--ui-accent); }
-.fc-dh-row[data-importance="attention"] .fc-dh-title { font-weight: 600; }
-.fc-dh-row[data-importance="routine"] .fc-dh-title { font-weight: 400; color: var(--ui-text-secondary); }
-.fc-dh-row[data-superseded="true"] .fc-dh-title { color: var(--ui-text-secondary); text-decoration: line-through; text-decoration-color: var(--ui-text-tertiary); }
-.fc-dh-row[data-flash="true"] { background: color-mix(in srgb, var(--ui-accent) 13%, transparent); }
-.fc-dh-row[aria-expanded="true"] > .fc-dh-main { background: var(--ui-row-active-background); }
-.fc-dh-time { font-family: var(--dt-font-mono); font-size: 11.5px; color: var(--ui-text-primary); font-variant-numeric: tabular-nums; padding-top: 1px; }
-.fc-dh-time small { display: block; font-family: var(--dt-font-sans); font-size: 10.5px; color: var(--ui-text-tertiary); }
-.fc-dh-phase { display: inline-block; width: 78px; box-sizing: border-box; height: 20px; line-height: 18px; padding: 0 6px; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10.5px; text-align: center; color: var(--ui-text-secondary); background: var(--ui-row-hover-background); border: 1px solid var(--ui-stroke-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc-dh-phase[data-phase="escape"], .fc-dh-phase[data-phase="watchdog"] { color: var(--ui-text-primary); border-color: var(--ui-stroke-secondary); }
-.fc-dh-body { min-width: 0; }
-.fc-dh-title { margin: 0; font-size: 13px; font-weight: 500; color: var(--ui-text-primary); line-height: 20px; }
-.fc-dh-actor-sep { display: inline-block; width: 1px; height: 12px; margin-left: 8px; vertical-align: -1px; background: var(--ui-stroke-secondary); }
-.fc-dh-actor { display: inline-flex; align-items: center; gap: 3px; margin-left: 6px; font-weight: 400; font-size: 11.5px; color: var(--ui-text-tertiary); text-decoration: none; }
-.fc-dh-actor[data-actor="human"] { color: var(--fc-info-text); font-weight: 600; }
-.fc-ic { padding: 0 4px; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-tertiary) 14%, transparent); font-family: var(--dt-font-mono); font-size: 0.92em; overflow-wrap: anywhere; }
-.fc-dh-why { margin: 1px 0 0; font-size: 12px; color: var(--ui-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc-dh-row[aria-expanded="true"] .fc-dh-why { white-space: normal; }
-.fc-dh-ev { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; min-width: 0; }
-.fc-dh-end { display: flex; align-items: center; gap: 6px; }
-.fc-dh-result { font-family: var(--dt-font-mono); font-weight: 600; }
-.fc-dh-chev { width: 22px; height: 22px; border: 0; padding: 0; background: transparent; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; color: var(--ui-text-tertiary); }
-.fc-dh-chev:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
-.fc-dh-chev svg { transition: transform 120ms ease; }
-.fc-dh-row[aria-expanded="true"] .fc-dh-chev svg { transform: rotate(90deg); }
-.fc-dh-chain { margin: -2px 14px 10px 168px; }
-.fc-dh-chain-btn { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px; border-radius: 5px; border: 1px dashed color-mix(in srgb, var(--ui-accent) 45%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); background: transparent; color: var(--fc-info-text); font: inherit; font-size: 11.5px; cursor: pointer; }
-.fc-dh-chain-btn:hover { background: color-mix(in srgb, var(--ui-accent) 10%, transparent); }
-.fc-dh-chain-list { list-style: none; margin: 6px 0 0; padding: 0 0 0 12px; border-left: 2px solid var(--ui-stroke-secondary); display: grid; gap: 6px; }
-.fc-dh-chain-item { font-size: 12px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-dh-chain-item s { text-decoration-color: var(--ui-text-tertiary); }
-.fc-dh-chain-why, .fc-dh-chain-fix { display: block; }
-.fc-dh-chain-why { color: var(--ui-text-tertiary); }
-.fc-dh-arrow { color: var(--fc-info-text); font-family: var(--dt-font-mono); }
-.fc-dh-foldwrap { border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-dh-fold { display: grid; grid-template-columns: 52px 78px minmax(0, 1fr) auto; gap: 0 12px; align-items: center; width: 100%; padding: 6px 14px; border: 0; background: color-mix(in srgb, var(--ui-text-tertiary) 5%, transparent); color: var(--ui-text-secondary); font: inherit; font-size: 11.5px; text-align: left; cursor: pointer; }
-.fc-dh-fold:hover { color: var(--ui-text-primary); background: var(--ui-row-hover-background); }
-.fc-dh-fold-ico { display: inline-flex; justify-content: flex-end; color: var(--ui-text-tertiary); }
-.fc-dh-fold-chev { transition: transform 120ms ease; }
-.fc-dh-fold[aria-expanded="true"] .fc-dh-fold-chev { transform: rotate(90deg); }
-.fc-dh-fold .fc-dh-phase { height: 18px; line-height: 16px; font-size: 10px; }
-.fc-dh-fold-l { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc-dh-fold b { font-weight: 600; color: var(--ui-text-primary); }
-.fc-dh-fold .fc-mono { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; }
-.fc-dh-fold-x { color: var(--fc-info-text); }
-.fc-dh-foldrows { border-top: 1px solid var(--ui-stroke-tertiary); background: color-mix(in srgb, var(--ui-text-tertiary) 3%, transparent); box-shadow: inset 3px 0 0 var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-dh-foldrows > .fc-dh-row:last-child { border-bottom: 0; }
-.fc-dh-insp { margin: 0 14px 12px; border: 1px solid var(--ui-stroke-secondary); border-radius: 7px; background: var(--ui-bg-elevated); overflow: hidden; cursor: auto; }
-.fc-dh-insp-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-dh-kv { display: grid; grid-template-columns: 152px minmax(0, 1fr); margin: 0; font-size: 12px; }
-.fc-dh-kv dt, .fc-dh-kv dd { margin: 0; padding: 5px 10px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-dh-kv dt { color: var(--ui-text-secondary); font-family: var(--dt-font-mono); font-size: 11px; }
-.fc-dh-kv dd { font-family: var(--dt-font-mono); font-size: 11.5px; overflow-wrap: anywhere; }
-.fc-dh-kv .fc-dh-kv-sep { border-top: 1px solid var(--ui-stroke-secondary); }
-.fc-dh-json { margin: 0; padding: 10px; font-family: var(--dt-font-mono); font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
-.fc-dh-skel { display: grid; grid-template-columns: 52px 78px minmax(0, 1fr); gap: 12px; padding: 14px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-dh-skel span { display: block; height: 10px; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-secondary) 18%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
-.fc-dh-skel div { display: flex; flex-direction: column; gap: 8px; }
-.fc-dh-more { display: flex; justify-content: center; padding: 10px; }
-
-.fc-m-scrim { position: fixed; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; background: light-dark(color-mix(in srgb, var(--ui-text-primary) 42%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 74%, transparent)); }
-.fc-m { width: min(620px, 100%); max-height: calc(100vh - 32px); display: flex; flex-direction: column; border: 1px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-radius: 10px; background: var(--ui-bg-elevated); color: var(--ui-text-primary); font-size: 13px; line-height: 1.45; text-align: left; box-shadow: 0 18px 48px light-dark(color-mix(in srgb, var(--ui-text-primary) 26%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 68%, transparent)), 0 4px 12px light-dark(color-mix(in srgb, var(--ui-text-primary) 14%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 42%, transparent)); outline: none; }
-.fc-m[data-size="wide"] { width: min(780px, 100%); }
-.fc-m-h { display: flex; align-items: flex-start; gap: 10px; padding: 14px 16px 10px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-m-ht { flex: 1; min-width: 0; }
-.fc-m-h h2 { margin: 0; font-size: 15px; font-weight: 600; }
-.fc-m-h p { margin: 2px 0 0; font-size: 12px; color: var(--ui-text-secondary); }
-.fc-m-guard { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-.fc-m-x { width: 28px; height: 28px; flex: none; border: 0; border-radius: 6px; background: transparent; color: var(--ui-text-secondary); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
-.fc-m-x:hover:not(:disabled) { background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
-.fc-m-b { padding: 14px 16px; overflow: auto; display: grid; gap: 12px; }
-.fc-m-f { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 16px 14px; border-top: 1px solid var(--ui-stroke-tertiary); }
-.fc-m-f .fc-btn { height: 28px; }
-.fc-m-form { display: grid; gap: 12px; }
-.fc-m-grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-@media (max-width: 520px) { .fc-m-grid2 { grid-template-columns: minmax(0, 1fr); } }
-.fc-m-facts { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 6px 12px; margin: 0; padding: 10px 12px; border: 1px solid var(--ui-stroke-tertiary); border-radius: 7px; background: var(--ui-chat-surface-background); font-size: 12px; }
-.fc-m-facts dt { color: var(--ui-text-secondary); }
-.fc-m-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-.fc-m-quote { margin: 0; padding: 8px 10px; border-left: 3px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); background: var(--ui-chat-surface-background); border-radius: 0 6px 6px 0; font-size: 12px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-m-quote b { color: var(--ui-text-primary); font-weight: 600; }
-.fc-m-note { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ui-text-secondary); }
-.fc-m-shield { display: flex; gap: 6px; align-items: flex-start; margin: 0; font-size: 12px; color: var(--ui-text-primary); }
-.fc-m-shield svg { flex: none; margin-top: 3px; color: var(--fc-info-text); }
-.fc-m-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.fc-m-report { display: grid; gap: 10px; }
-.fc-m-skel { display: grid; gap: 10px; }
-.fc-m-skel span { display: block; height: 10px; border-radius: 4px; background: color-mix(in srgb, var(--ui-text-secondary) 18%, transparent); animation: fc-sb-pulse 1.6s ease-in-out infinite; }
-.fc-md { font-size: 13px; line-height: 1.6; color: var(--ui-text-primary); overflow-wrap: anywhere; }
-.fc-md h1 { font-size: 16px; line-height: 1.3; margin: 0 0 6px; }
-.fc-md h2 { font-size: 13px; margin: 14px 0 4px; }
-.fc-md h3 { font-size: 12.5px; margin: 12px 0 4px; }
-.fc-md h4 { font-size: 12px; margin: 10px 0 4px; color: var(--ui-text-secondary); }
-.fc-md > :first-child { margin-top: 0; }
-.fc-md p { margin: 0 0 10px; }
-.fc-md ul, .fc-md ol { margin: 0 0 10px; padding-left: 20px; }
-.fc-md code { font-family: var(--dt-font-mono); font-size: 0.92em; padding: 1px 3px; margin: 0; border-radius: 4px; background: var(--ui-row-hover-background); overflow-wrap: normal; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
-.fc-md pre { margin: 0 0 10px; padding: 10px; border-radius: 6px; background: var(--ui-chat-surface-background); border: 1px solid var(--ui-stroke-tertiary); overflow: auto; white-space: pre; }
-.fc-md pre code { padding: 0; background: transparent; }
-.fc-md blockquote { margin: 0 0 10px; padding: 4px 12px; border-left: 3px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-secondary); }
-.fc-md blockquote p { margin: 0; }
-.fc-md a { color: var(--fc-info-text); }
-.fc-md hr { border: 0; border-top: 1px solid var(--ui-stroke-secondary); margin: 14px 0; }
-.fc-md-table { overflow-x: auto; margin: 0 0 10px; }
-.fc-md table { border-collapse: collapse; font-size: 12px; }
-.fc-md th, .fc-md td { border: 1px solid var(--ui-stroke-secondary); padding: 4px 8px; text-align: left; vertical-align: top; }
-.fc-md th { background: var(--ui-row-hover-background); }
-
-.fc-repos td.fc-act { overflow: visible; }
-.fc-act-btns { display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between; gap: 8px; }
-.fc-act-btns .fc-harness { flex: 0 1 auto; min-width: 22px; margin: 0; }
-.fc-act-btns .fc-harness-k { display: none; }
-.fc-act-btns .fc-harness-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.fc-act-btns .fc-btn { flex: none; }
-.fc-act-btns .fc-btn { height: 24px; }
-.fc-repos tr[data-audit="true"] > td { background: var(--ui-row-active-background); border-bottom-color: transparent; }
-.fc-repos tr[data-audit="true"] > td:first-child { box-shadow: inset 2px 0 0 var(--ui-accent); }
-.fc-repo-panel { margin-top: 10px; min-width: 0; max-width: 100%; box-sizing: border-box; border: 1px solid var(--ui-stroke-secondary); border-left: 2px solid var(--ui-accent); border-radius: 8px; background: var(--ui-bg-elevated); white-space: normal; overflow-wrap: anywhere; }
-.fc-repo-panel-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; padding: 0; font-size: 12px; }
-.fc-repo-panel-k { font-weight: 600; color: var(--ui-text-secondary); }
-.fc-repo-panel-t { min-width: 0; font-family: var(--dt-font-mono); color: var(--ui-text-primary); }
-.fc-au { padding: 12px 14px 12px 16px; display: grid; gap: 10px; }
-.fc-au-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: 12px; }
-.fc-au-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
-.fc-au-grid section { border: 1px solid var(--ui-stroke-tertiary); border-radius: 6px; padding: 8px 10px; background: var(--ui-chat-surface-background); min-width: 0; }
-.fc-au-grid section.fc-au-full { grid-column: 1 / -1; }
-.fc-au-grid h4 { margin: 0 0 4px; font-size: 11px; font-weight: 600; color: var(--ui-text-secondary); text-transform: uppercase; letter-spacing: 0.04em; }
-.fc-au-grid ul { margin: 0; padding-left: 16px; font-size: 12px; overflow-wrap: anywhere; }
-.fc-au-grid li { margin: 2px 0; }
-.fc-au-pass { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; margin: 0; font-size: 11.5px; color: var(--fc-ok-text); }
-.fc-au-pass-i { display: inline-flex; align-items: center; gap: 4px; white-space: pre; }
-.fc-au-cmd { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; vertical-align: middle; }
-.fc-au-cmd code { padding: 1px 5px; border-radius: 4px; border: 1px solid var(--ui-stroke-tertiary); background: var(--ui-bg-elevated); overflow-wrap: anywhere; }
-.fc-au-cmd .fc-btn--s { height: 20px; padding: 0 6px; font-size: 11px; }
-
-.fc-sb-panel { container-type: inline-size; }
-.fc-sb-reeval { flex: none; height: 20px; padding: 0 6px; font-size: 10.5px; color: var(--ui-text-primary); }
-.fc-sb-reeval:disabled { cursor: default; opacity: 0.7; }
-.fc-sb-reeval .fc-spin { width: 9px; height: 9px; margin-right: 0; }
-/* One shared Re-evaluate rule for both strips: always text-labelled, Re-check in panes <= 380px (never icon-only). */
-.fc-sb-reeval-s { display: none; }
-@container fc-sb (max-width: 380px) { .fc-sb-reeval-l { display: none; } .fc-sb-reeval-s { display: inline; } }
-.fc-sb-strip-acts > .fc-sb-reeval { margin-left: auto; }
-.fc-sb-strip-msg { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 10.5px; color: var(--ui-text-secondary); }
-.fc-sb-strip-msg[data-tone="ok"] { color: var(--fc-ok-text); }
-.fc-sb-strip-msg[data-tone="bad"] { color: var(--fc-bad-text); }
-.fc-sb-linkbtn { border: 0; padding: 0; background: transparent; color: var(--fc-info-text) !important; cursor: pointer; font: inherit; text-decoration: underline; text-underline-offset: 2px; }
-.fc-sb-pub { height: 22px; font-size: 11px; }
-.fc-sb-appr { margin: 0 8px 6px; padding: 6px 7px; display: grid; gap: 6px; border: 1px solid color-mix(in srgb, var(--fc-warn) 38%, var(--ui-stroke-tertiary)); border-radius: 6px; background: color-mix(in srgb, var(--fc-warn) 6%, transparent); font-size: 11px; }
-.fc-sb-appr[data-state="approved"], .fc-sb-appr[data-state="revising"] { border-color: var(--ui-stroke-tertiary); background: transparent; }
-.fc-sb-appr-top { display: flex; align-items: center; gap: 4px; }
-.fc-sb-appr-a, .fc-sb-confirm-a { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
-.fc-sb-appr .fc-banner { padding: 6px 8px; font-size: 11px; }
-.fc-sb-confirm { display: grid; gap: 6px; padding: 7px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--ui-accent) 35%, var(--ui-stroke-tertiary)); background: color-mix(in srgb, var(--ui-accent) 6%, transparent); }
-.fc-sb-confirm label { display: grid; gap: 3px; font-size: 11px; color: var(--ui-text-secondary); }
-.fc-sb-confirm textarea.fc-input { font-size: 11.5px; }
-.fc-sb-confirm-note { display: flex; align-items: flex-start; gap: 4px; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-sb-confirm-note svg { flex: none; margin-top: 2px; }
-/* Owner Countersign (DESIGN.md: the inline confirm form and the settled record in the check drawer): host tokens only; every row wraps at any width. */
-.fc-sb-cs { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-top: 4px; }
-.fc-sb-cs-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; min-width: 0; padding-top: 6px; border-top: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-cs-hint { min-width: 0; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-sb-cs-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; overflow-wrap: anywhere; font-size: 10.5px; color: var(--ui-text-secondary); }
-.fc-sb-cs-fact { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
-.fc-sb-cs code { font-family: var(--dt-font-mono); font-size: 0.94em; font-variant-numeric: tabular-nums; }
-.fc-sb-cs-fact > code { min-width: 0; color: var(--ui-text-primary); font-weight: 600; overflow-wrap: anywhere; }
-.fc-sb-confirm label.fc-sb-cs-field { font-weight: 500; color: var(--ui-text-primary); }
-.fc-sb-confirm label.fc-chk { display: flex; gap: 6px; font-size: 11px; font-weight: 400; color: var(--ui-text-secondary); }
-.fc-sb-cs-record { display: flex; flex-direction: column; gap: 5px; min-width: 0; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-cs-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; min-width: 0; overflow-wrap: anywhere; }
-.fc-sb-cs-title { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; color: var(--fc-sb-settled-text); }
-.fc-sb-cs-title .fc-sb-i { color: var(--fc-sb-settled-text); }
-.fc-sb-cs-actor { min-width: 0; font-size: 10.5px; color: var(--ui-text-secondary); }
-.fc-sb-cs-why { margin: 0; min-width: 0; font-size: 11.5px; line-height: 1.45; color: var(--ui-text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
-.fc-sb-cs-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; overflow-wrap: anywhere; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); }
-.fc-sb-cs-meta code { color: var(--ui-text-primary); }
-.fc-sb-cs-landed { color: var(--fc-sb-settled-text); }
-.fc-sb-callout[data-tone="muted"] { color: color-mix(in srgb, var(--ui-text-primary) 82%, var(--ui-text-secondary)); border-color: color-mix(in srgb, var(--fc-sb-settled) 38%, transparent); background: color-mix(in srgb, var(--fc-sb-settled) 9%, transparent); }
-.fc-sb .fc-sb-btn:disabled { opacity: 0.6; cursor: default; }
-
-@container (max-width: 760px) {
-  .fc-dh-main { grid-template-columns: 44px minmax(0, 1fr) auto; }
-  .fc-dh-main .fc-dh-phase { grid-column: 2; grid-row: 1; width: auto; justify-self: start; }
-  .fc-dh-main .fc-dh-body { grid-column: 2; grid-row: 2; }
-  .fc-dh-main .fc-dh-end { grid-column: 3; grid-row: 1 / span 2; }
-  .fc-dh-fold { grid-template-columns: 44px auto minmax(0, 1fr) auto; }
-  .fc-dh-fold .fc-dh-phase { width: auto; }
-  .fc-dh-chain { margin-left: 70px; }
-  .fc-dh .fc-trail-sel .fc-input { max-width: 160px; }
-}
-@container (max-width: 640px) {
-  .fc-dh-chain { margin-left: 14px; }
-  .fc-dh-fold { grid-template-columns: auto auto minmax(0, 1fr); }
-  .fc-dh-fold-x { display: none; }
-  .fc-dh-kv { grid-template-columns: minmax(0, 1fr); }
-  .fc-dh-kv dt { border-bottom: 0; padding-bottom: 0; }
-  .fc-dh .fc-seg button { padding: 0 8px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .fc-dh *, .fc-dh-row, .fc-m *, .fc-sb-appr * { transition: none !important; }
-  .fc-dh-skel span, .fc-m-skel span { animation: none !important; }
-}
-/* Desktop UI IA (DESIGN.md d_ee55c3f65eba: .fc-tab*, .fc-gov*, .fc-route*, .fc-pillx, .fc-disc*, .fc-confirm, .fc-au-note): host tokens, transparent, currentColor and color-mix only. */
-.fc-tabs { display: flex; gap: 2px; margin-bottom: -1px; }
-.fc-tab { position: relative; height: 34px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ui-text-secondary); font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
-.fc-tab:hover { color: var(--ui-text-primary); }
-.fc-tab[aria-selected="true"] { color: var(--ui-text-primary); font-weight: 600; border-bottom-color: var(--ui-accent); }
-.fc-tab:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; border-radius: 4px 4px 0 0; }
-.fc-tab-n { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--fc-warn) 18%, transparent); color: var(--fc-warn-text); }
-.fc-tabpanel { min-width: 0; }
-.fc-tabpanel > .fc-sec:first-child { margin-top: 4px; }
-.fc-gov { display: flex; flex-direction: column; gap: 6px; margin: 0 0 14px; }
-.fc-gov-row { display: flex; align-items: center; gap: 8px; min-height: 34px; box-sizing: border-box; padding: 4px 6px 4px 10px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--fc-warn) 42%, transparent); background: color-mix(in srgb, var(--fc-warn) 9%, transparent); font-size: 12px; color: var(--fc-warn-text); }
-.fc-gov-row > svg { flex: none; }
-.fc-gov-msg { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
-.fc-gov-msg b { flex: none; color: var(--ui-text-primary); font-weight: 600; }
-.fc-gov-msg .fc-trunc { flex: 1 1 12em; min-width: 0; }
-.fc-gov-chip { flex: none; font-family: var(--dt-font-mono); font-size: 10.5px; line-height: 18px; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--fc-warn) 16%, transparent); color: var(--fc-warn-text); white-space: nowrap; }
-.fc-gov-chip[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 15%, transparent); color: var(--fc-bad-text); }
-.fc-gov-row .fc-btn { flex: none; display: inline-flex; align-items: center; gap: 5px; color: var(--ui-text-primary); white-space: nowrap; }
-.fc-settings .fc-gov-row { min-height: 32px; padding-right: 10px; }
-.fc-tabhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin: 4px 0 12px; }
-.fc-tabhead h2 { margin: 0; font-size: 13px; font-weight: 600; }
-.fc-route { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 36px; box-sizing: border-box; padding: 5px 8px 5px 12px; border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); font-size: 12px; margin-bottom: 12px; }
-.fc-route-k { color: var(--ui-text-secondary); }
-.fc-route-title { color: var(--ui-text-primary); font-weight: 500; }
-.fc-route b.fc-mono { font-size: 11.5px; font-weight: 600; }
-.fc-route-sep { flex: none; align-self: center; width: 1px; height: 14px; background: var(--ui-stroke-secondary); }
-.fc-route-acts { margin-left: auto; display: flex; flex-wrap: wrap; gap: 4px; }
-.fc-btn--ghost { border-color: transparent; color: var(--ui-text-secondary); display: inline-flex; align-items: center; gap: 5px; }
-.fc-btn--ghost:hover:not(:disabled) { color: var(--ui-text-primary); }
-.fc-pillx { display: inline-flex; align-items: center; gap: 5px; height: 20px; box-sizing: border-box; padding: 0 8px; border-radius: 999px; border: 1px solid var(--ui-stroke-secondary); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--ui-text-secondary); }
-.fc-pillx::before { content: ""; width: 6px; height: 6px; border-radius: 999px; background: var(--ui-text-tertiary); }
-.fc-pillx[data-tone="ok"] { border-color: color-mix(in srgb, var(--ui-success) 45%, transparent); color: var(--fc-ok-text); }
-.fc-pillx[data-tone="ok"]::before { background: var(--ui-success); }
-.fc-pillx[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-warn) 50%, transparent); color: var(--fc-warn-text); }
-.fc-pillx[data-tone="warn"]::before { background: var(--fc-warn); }
-.fc-tbox { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; background: var(--ui-bg-elevated); overflow-x: auto; }
-.fc-tbox .fc-table tbody tr:last-child > td { border-bottom: 0; }
-.fc-ph { display: inline-block; padding: 0 6px; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10.5px; line-height: 18px; color: var(--ui-text-secondary); background: var(--ui-row-active-background); }
-.fc-dh-main .fc-dh-phase, .fc-dh-fold .fc-dh-phase { text-align: center; }
-button.fc-chip { background: transparent; }
-button.fc-harness { margin: 0; height: 22px; padding: 0 8px 0 6px; background: transparent; font-family: var(--dt-font-mono); font-size: 10.5px; cursor: pointer; }
-button.fc-harness:hover:not(:disabled), button.fc-harness[aria-expanded="true"] { border-color: var(--ui-accent); color: var(--ui-text-primary); background: var(--ui-row-hover-background); }
-button.fc-harness:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-button.fc-harness:disabled { cursor: default; opacity: 0.7; }
-button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
-.fc-au-note { margin: 0; padding-top: 8px; border-top: 1px solid var(--ui-stroke-tertiary); font-size: 11px; color: var(--ui-text-tertiary); }
-.fc-au-note code { font-family: var(--dt-font-mono); font-size: 11px; color: var(--ui-text-primary); }
-.fc-disc { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; }
-.fc-disc > summary { list-style: none; display: flex; align-items: center; gap: 6px; padding: 7px 10px; font-size: 12px; font-weight: 500; cursor: pointer; border-radius: 8px; }
-.fc-disc > summary::-webkit-details-marker { display: none; }
-.fc-disc > summary:hover { background: var(--ui-row-hover-background); }
-.fc-disc > summary:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-.fc-disc-chev { color: var(--ui-text-tertiary); transition: transform 120ms ease; }
-.fc-disc[open] > summary .fc-disc-chev { transform: rotate(90deg); }
-.fc-disc-n { margin-left: auto; font-weight: 400; font-size: 11px; color: var(--ui-text-secondary); }
-.fc-disc-body { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; padding: 4px 10px 10px; }
-.fc-disc-body .fc-full { grid-column: 1 / -1; }
-@media (max-width: 480px) { .fc-disc-body { grid-template-columns: minmax(0, 1fr); } }
-.fc-confirm { padding: 8px 10px; border-radius: 7px; border: 1px solid var(--ui-stroke-secondary); background: var(--ui-chat-surface-background); color: var(--ui-text-primary); }
-.fc-confirm[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-warn) 50%, transparent); background: color-mix(in srgb, var(--fc-warn) 10%, transparent); }
-.fc-hd-attr { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 11.5px; color: var(--ui-text-secondary); }
-.fc-settings { display: flex; flex-direction: column; gap: 14px; max-width: 760px; }
-.fc-settings > .fc-vp { margin-bottom: 0; }
-.fc-aux-note { margin: 0; font-size: 12px; color: var(--ui-text-secondary); }
-.fc-aux-note strong { color: var(--ui-text-primary); font-weight: 600; }
-.fc-models { border: 1px solid var(--ui-stroke-secondary); border-radius: 8px; border-collapse: separate; border-spacing: 0; background: var(--ui-bg-elevated); }
-.fc-models tbody tr:last-child > td { border-bottom: 0; }
-.fc-models td[data-unset="true"] { color: var(--ui-text-secondary); }
-.fc-models-src { color: var(--ui-text-secondary); }
-.fc-models-src[data-custom="true"] { color: var(--ui-text-primary); }
-.fc-alert-body { flex: 1; min-width: 0; }
-@media (prefers-reduced-motion: reduce) {
-  .fc-disc-chev { transition: none !important; }
-}
-/* Sidebar Signal Spine (DESIGN.md: .fc-sb-frame*, .fc-sb-unit*, .fc-vf*, .fc-sb-detail*, .fc-sb-hist*, .fc-sb-hrow): host tokens, transparent, currentColor and color-mix only. */
-.fc-sb { --fc-sb-accent-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
-.fc-sb-i { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.fc-sb-i--ok { color: var(--ui-success); }
-.fc-sb-i--bad { color: var(--dt-destructive); }
-.fc-sb-i--sup { width: 9px; height: 9px; stroke-width: 1.5; color: var(--ui-text-tertiary); }
-@keyframes fc-sb-rot { to { transform: rotate(360deg); } }
-.fc-sb-ws-head > .fc-sb-ws-archive { margin-left: 0; margin-top: 2px; color: var(--ui-text-tertiary); }
-/* Archive reveals on hover / focus (still Tab-reachable), while its confirmation is open, and always on touch. */
-.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; padding: 0; margin-left: -4px; opacity: 0; overflow: hidden; transition: opacity 120ms ease; }
-.fc-sb-ws:hover > .fc-sb-ws-head > .fc-sb-ws-archive, .fc-sb-ws:focus-within > .fc-sb-ws-head > .fc-sb-ws-archive { width: 22px; margin-left: 0; opacity: 1; }
-@media (hover: none) { .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 22px; margin-left: 0; opacity: 1; } }
-.fc-sb-ws-head > .fc-sb-ws-archive:hover, .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="true"] { color: var(--ui-text-primary); }
-.fc-sb-ws-archive-confirm { margin: 0 8px 6px 23px; min-width: 0; border-color: color-mix(in srgb, var(--dt-destructive) 35%, transparent); background: color-mix(in srgb, var(--dt-destructive) 6%, var(--ui-bg-elevated, transparent)); }
-.fc-sb-ws-archive-confirm .fc-sb-confirm-q { margin: 0; font-size: 11.5px; overflow-wrap: anywhere; }
-.fc-sb-ws-archive-confirm [data-action="archive-ws-confirm"] { border-color: color-mix(in srgb, var(--dt-destructive) 55%, transparent); background: color-mix(in srgb, var(--dt-destructive) 10%, transparent); color: var(--fc-sb-danger-text); }
-.fc-sb-ws-archive-confirm [data-action="archive-ws-confirm"]:hover:not(:disabled) { background: color-mix(in srgb, var(--dt-destructive) 18%, transparent); }
-svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
-.fc-sb-ws-body { display: flex; flex-direction: column; gap: 5px; padding: 0 8px 10px 10px; min-width: 0; }
-
-/* Signal Spine (DESIGN.md sidebar addendum): one tone variable per semantic state. */
-.fc-sb [data-tone="ok"] { --fc-tone: var(--ui-success); }
-.fc-sb [data-tone="bad"] { --fc-tone: var(--dt-destructive); }
-.fc-sb [data-tone="warn"] { --fc-tone: var(--fc-sb-warn); }
-.fc-sb [data-tone="run"] { --fc-tone: var(--fc-sb-run); }
-.fc-sb [data-tone="wait"] { --fc-tone: var(--ui-text-tertiary); }
-.fc-sb [data-tone="muted"] { --fc-tone: var(--fc-sb-settled); }
-/* The running cue: a 3x3 micro-LED Raster Scan lit row by row in a serpentine order (1 2 3 6 5 4 7 8 9). */
-.fc-mtx { display: inline-grid; grid-template-columns: repeat(3, 2.2px); grid-template-rows: repeat(3, 2.2px); gap: 1.3px; width: 9.2px; height: 9.2px; flex: none; color: var(--fc-tone, var(--fc-sb-run)); }
-.fc-mtx > i { display: block; width: 2.2px; height: 2.2px; border-radius: 0.65px; background: currentColor; animation: fc-mtx-scan 1.62s ease-out infinite; }
-.fc-mtx > i:nth-child(1) { animation-delay: 0s; }
-.fc-mtx > i:nth-child(2) { animation-delay: 0.14s; }
-.fc-mtx > i:nth-child(3) { animation-delay: 0.28s; }
-.fc-mtx > i:nth-child(6) { animation-delay: 0.42s; }
-.fc-mtx > i:nth-child(5) { animation-delay: 0.56s; }
-.fc-mtx > i:nth-child(4) { animation-delay: 0.70s; }
-.fc-mtx > i:nth-child(7) { animation-delay: 0.84s; }
-.fc-mtx > i:nth-child(8) { animation-delay: 0.98s; }
-.fc-mtx > i:nth-child(9) { animation-delay: 1.12s; }
-@keyframes fc-mtx-scan { 0% { opacity: 1; } 24% { opacity: 0.5; } 46%, 100% { opacity: var(--fc-mtx-dim, 0.24); } }
-.fc-sb-git { flex: none; width: 13px; height: 13px; color: var(--fc-tone, var(--ui-text-tertiary)); }
-
-/* shared framing: Option A Unified Inline Ledger (flat hairline rows; the Arena merged into one ledger card) */
-.fc-sb-frame { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.fc-sb-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-.fc-sb-sdot, .fc-sb-detail-dot { flex: none; width: 6.5px; height: 6.5px; border-radius: 999px; background: var(--fc-tone, var(--ui-text-tertiary)); }
-[data-tone="wait"] > .fc-sb-sdot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ui-text-tertiary); }
-.fc-sb-frame-acts { padding: 0; }
-.fc-sb-frame-acts .fc-sb-appr { margin: 0; }
-.fc-sb-callout:has(> .fc-sb-callout-acts) { flex-wrap: wrap; }
-.fc-sb-callout-acts { flex: 1 0 100%; padding-left: 18px; }
-.fc-sb-ledger { min-width: 0; overflow: hidden; border: 1px solid var(--ui-stroke-secondary); border-radius: 7px; background: var(--ui-bg-card, transparent); }
-.fc-sb-ledger[data-tone="bad"] { border-color: color-mix(in srgb, var(--dt-destructive) 42%, var(--ui-stroke-secondary)); }
-.fc-sb-ledger[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-sb-warn) 44%, var(--ui-stroke-secondary)); }
-.fc-sb-ledger-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 4px 6px 4px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); background: var(--ui-bg-elevated, transparent); }
-.fc-sb-ledger-head > .fc-sb-step { min-width: 0; }
-.fc-sb-ledger-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; }
-.fc-sb-lpill { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; white-space: nowrap; background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 14%, transparent); color: var(--ui-text-secondary); }
-.fc-sb-lpill[data-tone="run"] { color: var(--fc-sb-run-text); }
-.fc-sb-lpill[data-tone="ok"] { color: var(--fc-sb-success-text); }
-.fc-sb-lpill[data-tone="warn"] { color: var(--fc-sb-warn-text); }
-.fc-sb-lpill[data-tone="bad"] { color: var(--fc-sb-danger-text); }
-/* the header's quiet ghost action (Re-check / Open report): always a text label, never icon-only */
-.fc-sb .fc-sb-btn.fc-sb-ghost { flex: none; margin-left: auto; height: 20px; gap: 4px; padding: 0 6px; border-color: transparent; border-radius: 4px; background: transparent; color: var(--ui-text-secondary); font-size: 10.5px; }
-.fc-sb .fc-sb-btn.fc-sb-ghost:hover:not(:disabled) { border-color: var(--ui-stroke-secondary); background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
-.fc-sb-ledger > .fc-sb-strip-msg { padding: 3px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-lg-item { position: relative; min-width: 0; }
-.fc-sb-lg-item + .fc-sb-lg-item { border-top: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-lg-item[data-role="judge"] { border-top: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-sb-lg-row { position: relative; width: 100%; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 28px; padding: 4px 8px; border: 0; background: transparent; color: var(--ui-text-primary); font-size: 11.5px; text-align: left; }
-button.fc-sb-lg-row { cursor: pointer; }
-button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
-.fc-sb-lg-row[aria-expanded="true"] { background: color-mix(in srgb, var(--ui-text-primary) 6%, transparent); }
-.fc-sb-lg-row[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 7%, transparent); }
-.fc-sb-lg-name { flex: none; font-weight: 600; white-space: nowrap; }
-.fc-sb-lg-name[data-mono="true"] { font-family: var(--dt-font-mono); font-size: 11px; }
-.fc-sb-lg-role { flex: none; padding: 0 4px; border: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-radius: 3px; font-family: var(--dt-font-mono); font-size: 9.5px; line-height: 14px; color: var(--ui-text-secondary); }
-.fc-sb-lg-same { flex: none; display: inline-flex; color: var(--fc-sb-warn-text); }
-.fc-sb-lg-model { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); }
-.fc-sb-lg-row > .fc-sb-dur { flex: none; margin-left: auto; color: var(--ui-text-secondary); }
-.fc-sb-lg-row > .fc-sb-dur[data-note="true"] { font-family: var(--dt-font-sans); }
-.fc-sb-lg-row[data-tone="bad"] > .fc-sb-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-sb-lg-row[data-tone="warn"] > .fc-sb-dur[data-note="true"] { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-sb-lg-item > .fc-sb-drawer { margin: 0; padding: 6px 9px 7px; grid-template-columns: minmax(46px, max-content) minmax(0, 1fr); background: var(--ui-bg-elevated, transparent); }
-.fc-sb-lg-item > .fc-sb-drawer dt { white-space: nowrap; }
-@container fc-sb (max-width: 275px) {
-  .fc-sb-lg-model { display: none; }
-  .fc-sb-lg-item > .fc-sb-drawer dt { font-size: 10.5px; }
-}
-
-/* units: folded 1-line rows and the expanded unit card */
-.fc-sb-unit { min-width: 0; border: 1px solid transparent; border-radius: 8px; background: transparent; }
-.fc-sb-unit[data-open="true"] { border-color: var(--ui-stroke-secondary); background: var(--ui-bg-elevated, transparent); }
-.fc-sb-unit-head { width: 100%; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 28px; padding: 4px 6px; border: 0; border-radius: 7px; background: transparent; text-align: left; cursor: pointer; }
-.fc-sb-unit-head:hover { background: var(--ui-row-hover-background); }
-.fc-sb-unit-main { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; }
-.fc-sb-unit-refrow { flex: 0 1 auto; min-width: 0; order: -1; max-width: 50%; display: inline-flex; align-items: center; gap: 5px; }
-.fc-sb-unit-ref { min-width: 0; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 11px; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-unit-ref.fc-sb-branch { font-weight: 500; }
-.fc-sb-unit-title { flex: 1 1 0; min-width: 0; font-size: 11.5px; font-weight: 600; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-unit[data-open="false"] .fc-sb-unit-title { color: var(--ui-text-secondary); font-weight: 400; }
-.fc-sb-unit-head > .fc-sb-badge { margin-left: auto; }
-.fc-sb-unit-body { display: flex; flex-direction: column; gap: 8px; padding: 0 8px 8px; min-width: 0; }
-@container fc-sb (max-width: 380px) {
-  .fc-sb-unit[data-open="true"] .fc-sb-unit-head { align-items: flex-start; }
-  .fc-sb-unit[data-open="true"] .fc-sb-unit-main { flex-direction: column; align-items: stretch; gap: 2px; }
-  .fc-sb-unit[data-open="true"] .fc-sb-unit-refrow { order: 0; max-width: 100%; }
-  .fc-sb-unit[data-open="true"] .fc-sb-unit-title { flex: none; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-  .fc-sb-unit[data-open="true"] .fc-sb-chev { margin-top: 3px; }
-}
-
-/* the spine: a static 1px hairline rail with one dot per stage (no glow, no pulse rings); rail and dots
-   share one geometry so every dot centre sits on the rail centre (every stage is a 1px-bordered card) */
-.fc-vf { --vf-pad: 16px; --vf-stage-bw: 1px; --vf-rail-x: 5.5px; --vf-rail-w: 1px; --vf-dot: 7px; --vf-node: 13px; --vf-head-h: 28px; position: relative; display: flex; flex-direction: column; gap: 5px; min-width: 0; padding-left: var(--vf-pad); font-family: var(--dt-font-sans); }
-.fc-vf::before { content: ""; position: absolute; left: calc(var(--vf-rail-x) - var(--vf-rail-w) / 2); top: 14px; bottom: 14px; width: var(--vf-rail-w); border-radius: 1px; background: color-mix(in srgb, var(--ui-text-primary) 28%, transparent); }
-.fc-vf-stage { position: relative; min-width: 0; }
-.fc-vf-stage::before { content: ""; position: absolute; left: calc(var(--vf-rail-x) - var(--vf-pad) - var(--vf-stage-bw) - var(--vf-dot) / 2); top: 13px; width: var(--vf-dot); height: var(--vf-dot); box-sizing: border-box; border-radius: 999px; border: 1.5px solid var(--fc-tone, var(--ui-text-tertiary)); background: var(--fc-tone, var(--ui-bg-elevated, var(--ui-bg-sidebar))); transform: translateY(-50%); }
-.fc-vf-checks::before, .fc-vf-verify::before { top: calc(var(--vf-head-h) / 2); }
-.fc-vf-stage[data-tone="wait"]::before { background: var(--ui-bg-elevated, var(--ui-bg-sidebar)); }
-.fc-vf-stage[data-tone="muted"]::before { border-color: var(--fc-sb-settled); background: var(--fc-sb-settled); }
-/* a running stage swaps its dot for the Raster Scan node, whose opaque knockout breaks the rail around it */
-.fc-vf-stage[data-running="true"]::before { display: none; }
-.fc-vf-node { position: absolute; left: calc(var(--vf-rail-x) - var(--vf-pad) - var(--vf-stage-bw) - var(--vf-node) / 2); top: 13px; width: var(--vf-node); height: var(--vf-node); border-radius: 3px; background: var(--ui-bg-elevated, var(--ui-bg-sidebar)); display: grid; place-items: center; transform: translateY(-50%); pointer-events: none; z-index: 2; }
-.fc-vf-checks > .fc-vf-node, .fc-vf-verify > .fc-vf-node { top: calc(var(--vf-head-h) / 2); }
-.fc-vf-stage { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 0 6px 0 0; border: var(--vf-stage-bw) solid var(--ui-stroke-secondary); border-radius: 6px; background: var(--ui-bg-card, transparent); }
-.fc-vf-stage[data-tone="wait"]:not(.fc-vf-checks):not(.fc-vf-verify) { border-style: dashed; border-color: color-mix(in srgb, var(--ui-text-primary) 24%, transparent); background: transparent; }
-.fc-vf-stage[data-running="true"] { border-color: color-mix(in srgb, var(--fc-tone, var(--fc-sb-run)) 36%, var(--ui-stroke-secondary)); }
-.fc-vf-stage:hover { border-color: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-vf-btn { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 4px 0 4px 8px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
-.fc-vf-stage:has(> .fc-vf-btn[aria-pressed="true"]) { background: color-mix(in srgb, var(--ui-text-primary) 5.5%, var(--ui-bg-card)); border-color: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 55%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); border-left-color: var(--fc-tone, var(--ui-text-primary)); }
-.fc-vf-l { flex: none; font-size: 11.5px; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; }
-.fc-vf-meta { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; }
-.fc-vf-sub { flex: 0 1 auto; min-width: 0; margin-left: auto; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-retry { flex: none; margin-left: auto; display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--fc-sb-warn) 30%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); color: var(--fc-sb-warn-text) !important; font-family: var(--dt-font-mono); font-size: 10.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
-.fc-vf-retry:hover, .fc-vf-retry[aria-pressed="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); }
-.fc-vf-retry[data-state="muted"] { border-color: var(--ui-stroke-secondary); background: transparent; color: var(--ui-text-secondary) !important; }
-.fc-vf-stage[data-node="gate"] .fc-sb-git { margin-right: -1px; }
-/* AI checks held by a blocked Mechanical Verification: the AI Verification dot tinted by why they wait */
-.fc-vf[data-held="fail"] .fc-vf-verify::before { border-color: color-mix(in srgb, var(--dt-destructive) 65%, transparent); }
-.fc-vf[data-held="pending"] .fc-vf-verify::before { border-color: color-mix(in srgb, var(--fc-sb-warn) 70%, transparent); }
-
-.fc-sb-i[data-icon="ring"] path { stroke-dasharray: 2 1.7; }
-
-/* Mechanical Verification: a header + status pill over a 3-column Harness · Formal · CI check group grid */
-.fc-vf-checks { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; }
-.fc-vf-checks > .fc-vf-btn { width: 100%; min-height: var(--vf-head-h); padding: 5px 8px; flex-wrap: wrap; row-gap: 3px; }
-.fc-vf-ck-pill { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; border: 1px solid color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 34%, transparent); background: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 12%, transparent); color: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 70%, var(--ui-text-primary)); }
-.fc-vf-ck-pill[data-tone="muted"] { border-color: color-mix(in srgb, var(--fc-sb-settled) 34%, transparent); background: color-mix(in srgb, var(--fc-sb-settled) 12%, transparent); color: var(--fc-sb-settled-text); }
-.fc-vf-ck-pill .fc-sb-i { width: 10px; height: 10px; }
-.fc-vf-ck-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); min-width: 0; border-top: 1px solid var(--ui-stroke-tertiary); border-radius: 0 0 5px 5px; overflow: hidden; }
-.fc-vf-ck { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 5px 7px 6px; font-size: 10.5px; }
-.fc-vf-ck + .fc-vf-ck { border-left: 1px solid var(--ui-stroke-tertiary); }
-.fc-vf-ck-k { display: flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-ck .fc-sb-i { width: 10px; height: 10px; }
-.fc-vf-ck .t { font-size: 10px; font-weight: 500; color: var(--ui-text-secondary); overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-ck > .v { padding-left: 14px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-ck[data-state="pass"] .fc-sb-i, .fc-vf-ck[data-state="fast"] .fc-sb-i { color: var(--ui-success); }
-.fc-vf-ck[data-state="fail"] { background: color-mix(in srgb, var(--dt-destructive) 8%, transparent); }
-.fc-vf-ck[data-state="fail"] .fc-sb-i { color: var(--dt-destructive); }
-.fc-vf-ck[data-state="fail"] .t, .fc-vf-ck[data-state="fail"] > .v { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-vf-ck[data-state="pending"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
-.fc-vf-ck[data-state="pending"] .fc-sb-i, .fc-vf-ck[data-state="pending"] > .v { color: var(--fc-sb-accent-text); }
-.fc-vf-ck[data-state="skipped"] .fc-sb-i, .fc-vf-ck[data-state="skipped"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
-.fc-vf-ck[data-state="running"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
-.fc-vf-ck[data-state="running"] .fc-sb-i, .fc-vf-ck[data-state="running"] > .v { color: var(--fc-sb-accent-text); }
-.fc-vf-ck[data-state="queued"] .fc-sb-i, .fc-vf-ck[data-state="queued"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
-.fc-vf-ck[data-state="running"] .fc-mtx, .fc-vf-ck[data-state="pending"] .fc-mtx { color: var(--fc-sb-run); }
-.fc-vf-ck-dur { padding-left: 14px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 9.5px; color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-vf-ck[data-state="fail"] .fc-vf-ck-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
-/* slow-running: a calm amber wash on the running check group, never on finished or queued ones */
-.fc-vf-ck[data-slow="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
-.fc-vf-ck[data-slow="true"] .fc-sb-i, .fc-vf-ck[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-ck[data-slow="true"] .t { color: var(--ui-text-primary); }
-.fc-vf-ck[data-slow="true"] .fc-mtx, .fc-vf-checks[data-slow="true"] .fc-vf-ck[data-state="running"] .fc-mtx, .fc-vf-checks[data-slow="true"] .fc-vf-ck[data-state="pending"] .fc-mtx { color: var(--fc-sb-warn); }
-.fc-sb .fc-vf-checks[data-slow="true"] { --fc-tone: var(--fc-sb-warn); }
-.fc-sb .fc-vf-checks[data-slow="true"] .fc-vf-ck-pill { --fc-tone: var(--fc-sb-run); }
-.fc-vf-checks[data-slow="true"] .fc-vf-meta { color: var(--fc-sb-warn-text); font-weight: 600; }
-/* AI Verification: the Mechanical Verification anatomy, a header + combined pill over a 2-column Code | Behavior grid */
-.fc-vf-verify { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; }
-.fc-vf-head { width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; row-gap: 3px; min-width: 0; min-height: var(--vf-head-h); padding: 5px 8px; box-sizing: border-box; }
-.fc-vf-vf-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); min-width: 0; border-top: 1px solid var(--ui-stroke-tertiary); border-radius: 0 0 5px 5px; overflow: hidden; }
-.fc-vf-cell { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 5px 7px 6px; border: 0; border-radius: 0; background: transparent; font-size: 10.5px; text-align: left; cursor: pointer; }
-.fc-vf-cell + .fc-vf-cell { border-left: 1px solid var(--ui-stroke-tertiary); }
-.fc-vf-cell-k { display: flex; align-items: center; gap: 4px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-cell .fc-sb-i { flex: none; width: 10px; height: 10px; color: var(--ui-text-tertiary); }
-.fc-vf-cell .t { font-size: 10px; font-weight: 500; color: var(--ui-text-secondary); overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-cell-m { min-width: 0; padding-left: 14px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 6px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-vf-cell-m > .v { font-weight: 600; color: var(--ui-text-primary); }
-.fc-vf-cell-dur { white-space: nowrap; color: var(--ui-text-secondary); }
-/* AI Verification lab rows: one model · mark · timer lane per row at every width (both Rigors) */
-.fc-vf-cell-m[data-lanes="true"] { padding-left: 0; width: 100%; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 2px; font-size: 10px; }
-.fc-vf-mark { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
-.fc-vf-mark-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-mark b { flex: none; font-weight: 700; color: var(--fc-tone, var(--ui-text-secondary)); }
-.fc-vf-mark[data-tone="muted"] b { color: var(--fc-sb-settled-text); }
-.fc-vf-mark > .fc-vf-cell-dur { flex: none; margin-left: auto; }
-.fc-vf-cell[data-tone="ok"] .fc-sb-i { color: var(--ui-success); }
-.fc-vf-cell[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
-.fc-vf-cell[data-tone="run"] .fc-sb-i, .fc-vf-cell[data-tone="run"] .v { color: var(--fc-sb-accent-text); }
-.fc-vf-cell[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 8%, transparent); }
-.fc-vf-cell[data-tone="bad"] .fc-sb-i { color: var(--dt-destructive); }
-.fc-vf-cell[data-tone="bad"] .t, .fc-vf-cell[data-tone="bad"] .v { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-vf-cell[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
-.fc-vf-cell[data-tone="warn"] .fc-sb-i, .fc-vf-cell[data-tone="warn"] .v { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-cell[data-tone="warn"] .t { color: var(--ui-text-primary); }
-.fc-vf-cell[data-tone="wait"] .v { color: var(--ui-text-tertiary); font-weight: 500; }
-.fc-vf-cell[data-tone="muted"] { background: color-mix(in srgb, var(--fc-sb-settled) 9%, transparent); }
-.fc-vf-cell[data-tone="muted"] .fc-sb-i, .fc-vf-cell[data-tone="muted"] .v { color: var(--fc-sb-settled-text); }
-.fc-vf-cell:hover { background: var(--ui-row-hover-background); }
-.fc-vf-cell:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
-.fc-vf-cell[aria-pressed="true"] { background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 11%, var(--ui-bg-card, transparent)); box-shadow: inset 0 -2px 0 var(--fc-tone, var(--ui-text-primary)); }
-.fc-vf-verify:has(.fc-vf-cell[aria-pressed="true"]) { border-color: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 55%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); }
-@container fc-sb (max-width: 300px) {
-  .fc-vf-checks .fc-vf-meta { font-size: 10px; }
-}
-@container fc-sb (max-width: 265px) {
-  .fc-vf-ck-k { margin-right: auto; }
-  .fc-vf-ck-dur { padding-left: 0; }
-  .fc-vf-ck-grid { grid-template-columns: minmax(0, 1fr); }
-  .fc-vf-ck { flex-direction: row; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; }
-  .fc-vf-ck + .fc-vf-ck { border-left: 0; border-top: 1px solid var(--ui-stroke-tertiary); }
-  .fc-vf-ck > .v { padding-left: 0; }
-  .fc-vf-vf-grid { grid-template-columns: minmax(0, 1fr); }
-  .fc-vf-cell { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 2px 8px; padding: 4px 8px; }
-  .fc-vf-cell + .fc-vf-cell { border-left: 0; border-top: 1px solid var(--ui-stroke-tertiary); }
-  .fc-vf-cell-k { margin-right: auto; }
-  .fc-vf-cell-m { padding-left: 0; justify-content: flex-end; }
-  .fc-vf-cell-m[data-lanes="true"] { flex: 1 0 100%; justify-content: flex-start; }
-}
-/* the Mechanical Verification breakdown inside its detail popover */
-.fc-vf-ck-detail { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.fc-vf-ck-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.fc-vf-ck-row { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 2px 0; }
-.fc-vf-ck-row + .fc-vf-ck-row { border-top: 1px solid var(--ui-stroke-tertiary); padding-top: 5px; }
-.fc-vf-ck-row-btn { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; padding: 1px 2px; border: 0; border-radius: 4px; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
-.fc-vf-ck-row-btn:hover { background: var(--ui-row-hover-background); }
-/* Name, Slow cue and value wrap as a group: on a narrow pane the timing reflows to a second line, never squeezing the check group name. */
-.fc-vf-ck-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 5px; row-gap: 2px; }
-.fc-vf-ck-row-name { flex: 0 0 auto; max-width: 100%; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-ck-row-val { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-vf-ck-row-sub { margin: 0; padding-left: 17px; font-size: 10.5px; line-height: 1.35; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-vf-ck-row[data-state="pass"] .fc-sb-i, .fc-vf-ck-row[data-state="fast"] .fc-sb-i { color: var(--ui-success); }
-.fc-vf-ck-row[data-state="fail"] .fc-sb-i { color: var(--dt-destructive); }
-.fc-vf-ck-row[data-state="fail"] .fc-vf-ck-row-val { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-vf-ck-row[data-state="pending"] .fc-sb-i, .fc-vf-ck-row[data-state="pending"] .fc-vf-ck-row-val { color: var(--fc-sb-accent-text); font-weight: 600; }
-.fc-vf-ck-row[data-state="skipped"] .fc-sb-i, .fc-vf-ck-row[data-state="queued"] .fc-sb-i { color: var(--ui-text-tertiary); }
-.fc-vf-ck-row[data-state="running"] .fc-sb-i, .fc-vf-ck-row[data-state="running"] .fc-vf-ck-row-val { color: var(--fc-sb-accent-text); font-weight: 600; }
-.fc-vf-ck-row .fc-vf-ck-dur { padding-left: 0; font-size: 10px; }
-.fc-vf-ck-sep { color: var(--ui-text-tertiary); }
-.fc-vf-ck-row[data-slow="true"] > .fc-vf-ck-row-btn { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
-.fc-vf-ck-row[data-slow="true"] .fc-sb-i, .fc-vf-ck-row[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-slow-cue { flex: none; display: inline-flex; align-items: center; height: 15px; padding: 0 5px; border-radius: 999px; font-size: 9.5px; font-weight: 600; background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); color: var(--fc-sb-warn-text); white-space: nowrap; }
-/* per-hook breakdown: a compact, read-only, scrollable list beneath the check group rows */
-.fc-vf-hooks-sec { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 6px 0 3px; border-top: 1px solid var(--ui-stroke-tertiary); }
-.fc-vf-hooks-h { margin: 0; font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ui-text-tertiary); }
-.fc-vf-hooks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; min-width: 0; max-height: 180px; overflow-y: auto; scrollbar-width: thin; }
-.fc-vf-hook { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; padding: 1px 4px; border-radius: 4px; }
-.fc-vf-hook:hover { background: var(--ui-row-hover-background); }
-.fc-vf-hook .fc-sb-i { flex: none; width: 10px; height: 10px; color: var(--ui-text-tertiary); }
-.fc-vf-hook-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); }
-.fc-vf-hook-dur { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-vf-hook[data-state="pending"] .fc-vf-hook-name { color: var(--ui-text-tertiary); }
-.fc-vf-hook[data-state="running"] .fc-vf-hook-name, .fc-vf-hook[data-state="fail"] .fc-vf-hook-name { color: var(--ui-text-primary); }
-.fc-vf-hook[data-state="running"] .fc-sb-i, .fc-vf-hook[data-state="running"] .fc-vf-hook-dur { color: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary)); }
-.fc-vf-hook[data-state="pass"] .fc-sb-i { color: var(--ui-success); }
-.fc-vf-hook[data-state="fail"] .fc-sb-i, .fc-vf-hook[data-state="fail"] .fc-vf-hook-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
-.fc-vf-hook[data-slow="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 9%, transparent); }
-.fc-vf-hook[data-slow="true"] .fc-sb-i, .fc-vf-hook[data-slow="true"] .fc-vf-hook-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-ck-held { margin-left: 17px; }
-/* calm callouts inside a detail popover: borderless with a 2px left accent (red, amber when warn) */
-.fc-sb-detail .fc-sb-callout { border: 0; border-left: 2px solid var(--dt-destructive); border-radius: 0 4px 4px 0; padding: 4px 7px; }
-.fc-sb-detail .fc-sb-callout[data-tone="warn"] { border-left-color: var(--fc-sb-warn); }
-.fc-sb-detail .fc-sb-callout[data-tone="muted"] { border-left-color: var(--fc-sb-settled); }
-.fc-vf-why { margin: 0; font-size: 11px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-vf-why b { font-weight: 600; color: var(--ui-text-primary); }
-/* Merge Gate card: the Mechanical Verification check-group anatomy (header + pill over a CI | Reviews | Branch grid) */
-.fc-vf-gate::before { top: calc(var(--vf-head-h) / 2); }
-.fc-vf-gate .fc-vf-ck > .v { white-space: normal; overflow-wrap: anywhere; }
-@container fc-sb (min-width: 266px) { .fc-vf-ck-grid[data-cols="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-/* gate cell / row states: none + unchecked (neutral); amber outdated (an earlier head), unknown (forge unreachable), warn (needs a human) */
-.fc-vf-ck[data-state="none"] .fc-sb-i, .fc-vf-ck[data-state="none"] > .v, .fc-vf-ck[data-state="unchecked"] .fc-sb-i, .fc-vf-ck[data-state="unchecked"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
-.fc-vf-ck[data-state="outdated"], .fc-vf-ck[data-state="unknown"], .fc-vf-ck[data-state="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
-.fc-vf-ck[data-state="outdated"] .fc-sb-i, .fc-vf-ck[data-state="outdated"] > .v,
-.fc-vf-ck[data-state="unknown"] .fc-sb-i, .fc-vf-ck[data-state="unknown"] > .v,
-.fc-vf-ck[data-state="warn"] .fc-sb-i, .fc-vf-ck[data-state="warn"] > .v { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-ck-row[data-state="none"] .fc-sb-i, .fc-vf-ck-row[data-state="unchecked"] .fc-sb-i { color: var(--ui-text-tertiary); }
-.fc-vf-ck-row[data-state="outdated"] .fc-sb-i, .fc-vf-ck-row[data-state="outdated"] .fc-vf-ck-row-val,
-.fc-vf-ck-row[data-state="unknown"] .fc-sb-i, .fc-vf-ck-row[data-state="unknown"] .fc-vf-ck-row-val,
-.fc-vf-ck-row[data-state="warn"] .fc-sb-i, .fc-vf-ck-row[data-state="warn"] .fc-vf-ck-row-val { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-ck-row[data-state="pass"] .fc-vf-ck-row-val { color: var(--fc-sb-success-text); }
-/* the CI check list inside the expanded CI row: the hook-row anatomy */
-.fc-vf-ck-row > .fc-vf-ci-checks { margin-left: 13px; }
-.fc-vf-hook[data-state="queued"] .fc-vf-hook-name, .fc-vf-hook[data-state="skipped"] .fc-vf-hook-name { color: var(--ui-text-tertiary); }
-.fc-vf-hook-opt { flex: none; font-size: 10px; color: var(--ui-text-tertiary); }
-/* AI checks held for CI: one row under the Code | Behavior grid that jumps to the Merge Gate (the one home of CI) */
-.fc-vf-hold { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 24px; padding: 3px 8px; border: 0; border-top: 1px solid var(--ui-stroke-tertiary); border-radius: 0 0 5px 5px; background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); color: var(--fc-sb-warn-text) !important; font-size: 10.5px; font-weight: 600; text-align: left; cursor: pointer; }
-.fc-vf-hold[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 8%, transparent); color: var(--fc-sb-danger-text) !important; }
-.fc-vf-hold:hover { background: color-mix(in srgb, var(--fc-sb-warn) 15%, transparent); }
-.fc-vf-hold[data-tone="bad"]:hover { background: color-mix(in srgb, var(--dt-destructive) 14%, transparent); }
-.fc-vf-hold:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
-.fc-vf-hold .fc-sb-i { width: 10px; height: 10px; }
-.fc-vf-hold-t { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-vf-hold-go { flex: none; font-weight: 500; color: var(--ui-text-secondary); white-space: nowrap; }
-.fc-vf-hold .fc-sb-chev { width: 10px; height: 10px; }
-.fc-vf-verify:has(.fc-vf-hold) .fc-vf-vf-grid { border-radius: 0; }
-/* freshness + Refresh in the Merge Gate detail footer; both swap labels in one grid cell so Checking… / Refreshing… never shift layout */
-.fc-sb-detail-fresh { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.fc-sb-detail-fresh[data-tone="warn"] { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-sb-btn.fc-sb-refresh { height: 22px; min-width: 88px; justify-content: center; padding: 0 7px; font-size: 11px; color: var(--ui-text-secondary); }
-.fc-sb-swap { display: inline-grid; }
-.fc-sb-swap > span { grid-area: 1 / 1; }
-.fc-sb-refresh-l > span { text-align: center; }
-.fc-sb-swap > [aria-hidden="true"] { visibility: hidden; }
-.fc-sb-btn.fc-sb-refresh:hover:not(:disabled) { color: var(--ui-text-primary); }
-.fc-sb-btn.fc-sb-refresh:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-.fc-sb .fc-sb-btn.fc-sb-refresh:disabled { opacity: 1; cursor: default; background: transparent; color: var(--ui-text-tertiary); border-style: dashed; }
-.fc-sb-btn.fc-sb-refresh[aria-busy="true"] .fc-sb-ico { animation: fc-sb-rot 1s linear infinite; }
-@media (prefers-reduced-motion: reduce) { .fc-sb-btn.fc-sb-refresh[aria-busy="true"] .fc-sb-ico { animation: none; } }
-
-/* the one contextual detail popover, inline beneath its spine stage: an upward caret, an inset accent bar */
-.fc-sb-detail { --fc-detail-edge: color-mix(in srgb, var(--fc-tone, var(--ui-stroke-primary, var(--ui-stroke-secondary))) 45%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); position: relative; overflow: visible; margin-left: 16px; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 7px 8px 7px 11px; border: 1px solid var(--fc-detail-edge); border-radius: 6px; --fc-detail-bg: linear-gradient(var(--ui-bg-card, transparent), var(--ui-bg-card, transparent)), var(--ui-bg-elevated, var(--ui-bg-sidebar)); background: var(--fc-detail-bg); font-size: 11.5px; }
-.fc-vf > .fc-sb-detail { margin: 5px 0 1px; margin-left: 0; }
-.fc-sb-detail[data-tone="wait"] { --fc-detail-edge: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
-.fc-sb-detail::before { content: ""; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2.5px; border-radius: 2px; background: transparent; }
-.fc-sb-detail[data-tone="bad"]::before, .fc-sb-detail[data-tone="warn"]::before, .fc-sb-detail[data-tone="run"]::before, .fc-sb-detail[data-tone="ok"]::before { background: var(--fc-tone); }
-.fc-sb-detail[data-tone="muted"]::before { background: var(--fc-sb-settled); }
-.fc-sb-detail::after { content: ""; position: absolute; top: -5px; left: 20px; width: 8px; height: 8px; box-sizing: border-box; transform: rotate(45deg); background: var(--fc-detail-bg); border-left: 1px solid var(--fc-detail-edge); border-top: 1px solid var(--fc-detail-edge); clip-path: polygon(0 0, 100% 0, 100% 25%, 25% 100%, 0 100%); pointer-events: none; }
-.fc-sb-detail[data-stage="code"]::after { left: calc(25% - 4px); }
-.fc-sb-detail[data-stage="behavior"]::after { left: calc(75% - 4px); }
-@container fc-sb (max-width: 265px) {
-  .fc-sb-detail[data-stage="code"]::after, .fc-sb-detail[data-stage="behavior"]::after { left: 20px; }
-}
-.fc-sb-detail-h { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.fc-sb-detail-t { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-detail-h > .fc-sb-iconbtn { width: 20px; height: 20px; color: var(--ui-text-tertiary); }
-.fc-sb-detail-b { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.fc-sb-detail-b > .fc-sb-card { padding: 4px 0; border-radius: 0; background: transparent; }
-.fc-sb-detail-b > .fc-sb-card + .fc-sb-card { border-top: 1px solid var(--ui-stroke-tertiary); padding-top: 6px; }
-.fc-sb-detail-b > .fc-sb-card[data-open="true"] { box-shadow: none; }
-.fc-sb-detail-b > .fc-sb-hist .fc-sb-hist-list { margin-left: 4px; }
-.fc-sb-detail-note { margin: 0; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-sb-detail-f { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; min-width: 0; overflow-wrap: anywhere; }
-.fc-sb-detail-f > .fc-sb-pr { margin-right: auto; }
-.fc-sb-detail-sha { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; }
-.fc-sb-detail-sha code { font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); }
-/* the flat inline panel footer: one hairline, no nested box */
-.fc-sb-panel-foot { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin-top: 2px; padding-top: 6px; border: 0; border-top: 1px solid var(--ui-stroke-tertiary); font-size: 11px; color: var(--ui-text-secondary); }
-.fc-sb-panel-foot-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 6px; min-width: 0; }
-.fc-sb-panel-foot-l { flex: 1 1 auto; min-width: 0; display: inline-flex; align-items: center; gap: 5px; color: var(--ui-text-secondary); }
-.fc-sb-panel-foot-l[data-tone="warn"], .fc-sb-panel-foot-l[data-tone="reject"] { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-sb-panel-foot-sum { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-panel-foot-acts { flex: none; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
-.fc-sb-panel-foot-acts > .fc-sb-btn { height: 22px; font-size: 11px; }
-.fc-sb-fulllog { font-size: 11px; text-decoration: none; }
-.fc-sb-quote-above { color: var(--ui-text-tertiary); }
-.fc-sb-spot-ph { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); }
-
-/* spotlight cards and the publish CTA */
-.fc-sb-dot[data-status="running"] { background: transparent; box-shadow: none; border: 1.5px solid var(--ui-accent); border-right-color: transparent; animation: fc-sb-rot 0.8s linear infinite; }
-.fc-sb-dot[data-status="running"][data-calm="true"] { animation: none; border: 0; background: var(--fc-sb-run); box-shadow: none; }
-.fc-sb-dot[data-status="superseded"] { background: transparent; box-shadow: inset 0 0 0 1.3px var(--ui-text-tertiary); }
-.fc-sb-tag[data-tone="run"] { background: color-mix(in srgb, var(--ui-accent) 14%, transparent); color: var(--fc-sb-accent-text); }
-.fc-sb-pub-note { flex: 0 1 auto; min-width: 0; margin-left: auto; font-family: var(--dt-font-mono); font-size: 10px; color: color-mix(in srgb, var(--ui-text-secondary) 72%, var(--ui-text-primary)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-/* round history */
-.fc-sb-hist { min-width: 0; }
-.fc-sb-hist-toggle { width: 100%; display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 6px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; cursor: pointer; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-hist-toggle:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
-.fc-sb-hist-list { display: flex; flex-direction: column; gap: 4px; padding: 2px 0 2px 8px; margin-left: 9px; border-left: 1px solid var(--ui-stroke-tertiary); min-width: 0; }
-.fc-sb-rgroup { min-width: 0; }
-.fc-sb-rgroup h4 { margin: 0 0 1px; font-size: 9.5px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; color: var(--ui-text-tertiary); }
-.fc-sb-rgroup ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; min-width: 0; }
-.fc-sb-hrow { min-width: 0; }
-.fc-sb-hrow-btn { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; height: 20px; padding: 0 4px; border: 0; border-radius: 4px; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
-.fc-sb-hrow-btn:hover { background: var(--ui-row-hover-background); }
-.fc-sb-hrow .fc-sb-k { flex: none; min-width: 48px; font-family: var(--dt-font-mono); font-size: 9.5px; color: var(--ui-text-secondary); }
-.fc-sb-hrow .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ui-text-secondary); }
-.fc-sb-hrow[data-superseded="true"] .t { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--ui-text-tertiary) 70%, transparent); color: var(--ui-text-tertiary); }
-.fc-sb-hrow[data-superseded="true"] .fc-sb-tag { opacity: 0.7; }
-.fc-sb-hrow .fc-sb-dur { font-size: 10px; }
-.fc-sb-hcard { min-width: 0; }
-
-/* reduced motion: static fallbacks for every sidebar animation */
-@media (prefers-reduced-motion: reduce) {
-  .fc-sb .fc-sb-dot[data-status="running"] { animation: none; border-right-color: var(--ui-accent); border-style: dotted; }
-  .fc-sb .fc-sb-chev { transition: none; }
-  .fc-sb .fc-mtx > i { animation: none; opacity: 0.85; }
-}
-/* Shared primary CTA (DESIGN.md): solid accent fill + on-accent text when enabled; muted neutral (no accent tint) when disabled. Last in the sheet so it outranks descendant .fc-btn colour resets. */
-.fc-btn.fc-btn--primary { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-on-accent, var(--ui-bg-chrome)); font-weight: 600; }
-.fc-btn.fc-btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); border-color: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); }
-.fc-btn.fc-btn--primary:active:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 78%, var(--ui-bg-chrome)); }
-.fc-btn.fc-btn--primary:disabled { opacity: 1; cursor: default; background: color-mix(in srgb, var(--ui-text-primary) 7%, transparent); border-color: color-mix(in srgb, var(--ui-text-primary) 16%, transparent); color: var(--ui-text-tertiary); }
-/* Sidebar primary CTA (Publish PR): the same solid accent fill / accent-free disabled state as .fc-btn--primary. */
-.fc-sb .fc-sb-btn.fc-sb-btn--primary { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-on-accent, var(--ui-bg-chrome)); font-weight: 600; }
-.fc-sb .fc-sb-btn.fc-sb-btn--primary:hover:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); border-color: color-mix(in srgb, var(--ui-accent) 88%, var(--ui-base, var(--ui-text-primary))); }
-.fc-sb .fc-sb-btn.fc-sb-btn--primary:active:not(:disabled) { background: color-mix(in srgb, var(--ui-accent) 78%, var(--ui-bg-chrome)); }
-.fc-sb .fc-sb-btn.fc-sb-btn--primary:disabled { opacity: 1; cursor: default; background: color-mix(in srgb, var(--ui-text-primary) 7%, transparent); border-color: color-mix(in srgb, var(--ui-text-primary) 16%, transparent); color: var(--ui-text-tertiary); }
-/* Unit 5 (DESIGN.md Overview, Settings, Modals): host tokens, transparent, currentColor and color-mix only. */
-.fc-dur-sec { max-width: 680px; }
-.fc-dur-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; margin-bottom: 10px; }
-.fc-dur-head h2 { margin: 0; }
-.fc-sec-meta { font-size: 11.5px; color: var(--ui-text-secondary); font-variant-numeric: tabular-nums; }
-.fc-durations th:first-child, .fc-durations td:first-child { width: 36%; }
-.fc-link { display: inline-flex; align-items: baseline; gap: 2px; border: 0; background: transparent; padding: 0; margin: 0; font: inherit; font-weight: 600; color: var(--fc-info-text); cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-underline-offset: 2px; }
-.fc-link:hover { text-decoration-color: currentColor; }
-.fc-link:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; border-radius: 2px; }
-.fc-ext-cue { margin-left: 3px; font-size: 0.95em; }
-.fc-link .fc-ext-cue { margin-left: 1px; }
-.fc-sha { display: inline-flex; align-items: stretch; height: 22px; box-sizing: border-box; max-width: 100%; border: 1px solid var(--ui-stroke-secondary); border-radius: 6px; overflow: hidden; background: var(--ui-chat-surface-background); }
-.fc-sha code { display: inline-flex; align-items: center; padding: 0 8px; font-family: var(--dt-font-mono); font-size: 11.5px; color: var(--ui-text-primary); }
-.fc-sha-copy { display: inline-flex; align-items: center; gap: 4px; margin: 0; padding: 0 8px; border: 0; border-left: 1px solid var(--ui-stroke-secondary); border-radius: 0; background: transparent; color: var(--ui-text-secondary); font: inherit; font-size: 11px; cursor: pointer; }
-.fc-sha-copy:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
-.fc-sha-copy:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
-.fc-sha-copy[data-tone="ok"] { color: var(--fc-ok-text); }
-.fc-m-shield span { text-wrap: pretty; }
-/* Opt-in summaries (factonio_summary): Settings Off pill, attention-only collapsed subtitles, plain-English callouts, raw diagnostics, human workstream names. Host tokens only. */
-.fc-model-off { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border-radius: 999px; border: 1px dashed var(--ui-stroke-secondary); color: var(--ui-text-secondary); font-family: var(--dt-font-sans); font-size: 11px; line-height: 1; white-space: nowrap; }
-.fc-sb-attn-sub { margin: 0 8px 6px 22px; padding: 1px 0 1px 8px; font-family: var(--dt-font-sans); font-size: 11px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; border-left: 2px solid color-mix(in srgb, var(--dt-destructive) 58%, transparent); color: var(--fc-sb-danger-text); }
-.fc-sb-attn-sub[data-tone="warn"] { border-left-color: color-mix(in srgb, var(--fc-sb-warn) 65%, transparent); color: var(--fc-sb-warn-text); }
-.fc-sb-attn-sub:hover { background: var(--ui-row-hover-background); border-radius: 0 4px 4px 0; }
-.fc-sb-unit > .fc-sb-attn-sub { margin: 0 6px 5px 22px; }
-.fc-sb-co-head { font-weight: 600; color: var(--ui-text-primary); }
-.fc-sb-co-detail { font-weight: 400; color: var(--ui-text-secondary); }
-.fc-sb-raw { width: 100%; margin-top: 2px; padding-top: 5px; border-top: 1px dashed var(--ui-stroke-tertiary); }
-.fc-sb-raw-sum { list-style: none; display: inline-flex; align-items: center; gap: 5px; padding: 2px 4px; margin-left: -4px; border-radius: 4px; font-size: 11px; font-weight: 500; color: var(--ui-text-secondary); cursor: pointer; }
-.fc-sb-raw-sum::-webkit-details-marker { display: none; }
-.fc-sb-raw-sum:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
-.fc-sb-raw-sum:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
-.fc-sb-raw[open] > .fc-sb-raw-sum .fc-sb-chev { transform: rotate(90deg); }
-.fc-sb-raw-dl { margin: 5px 0 0; padding: 6px 8px; border-radius: 5px; background: var(--ui-row-hover-background); display: flex; flex-direction: column; gap: 6px; }
-.fc-sb-raw-dl > dt { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ui-text-tertiary); }
-.fc-sb-raw-dl > dd { margin: 1px 0 0; font-family: var(--dt-font-mono); font-size: 10.5px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; white-space: pre-wrap; }
-.fc-chip[data-ev="workstream"][data-human-name="true"] { font-family: var(--dt-font-sans); color: var(--ui-text-primary); max-width: 280px; }
-.fc-chip[data-human-name="true"] > .fc-chip-k { flex: none; }
-.fc-chip-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
 /* ===================================================================================================
    v2 design system (prefix fc2-). Host theme tokens + color-mix only. Type scale 11/12/13/15/18, 24px
-   targets, shape glyphs that survive forced colours. Each surface appends only inside its own
-   "fc2:<surface>" section so parallel Units touch disjoint hunks; v1 (fc-) rules above stay until cutover.
+   targets, shape glyphs that survive forced colours. Each surface keeps its rules inside its own
+   "fc2:<surface>" section.
    =================================================================================================== */
 
 /* == fc2:base == */
@@ -1905,6 +342,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-act-reason { margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-1); }
 
 /* == fc2:shell == */
+.fc2-page { height: 100%; overflow: auto; background: var(--ui-chat-surface-background); color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 1.45; }
 .fc2-wrap { max-width: 1048px; margin: 0 auto; padding: 20px 28px 48px; container-type: inline-size; }
 .fc2-page-head { margin-bottom: 14px; }
 .fc2-title { margin: 0; font-size: var(--fc2-t18); font-weight: 600; line-height: 24px; letter-spacing: -.012em; }
@@ -2693,7 +1131,7 @@ function Glyph({ kind, label }) {
 }
 
 // src/desktop/api/routes.ts
-var PAGE_TABS2 = ["inbox", "workstreams", "insights", "ledger", "repos"];
+var PAGE_TABS = ["inbox", "workstreams", "insights", "ledger", "repos"];
 var TAB_ALIASES = { overview: "insights", decisions: "ledger", repositories: "repos" };
 var INSPECTOR_STAGES = ["framing", "build", "mechanical_verification", "ai_verification", "merge_gate"];
 var LEDGER_PRESETS = ["mine", "human", "merges", "overrides", "flagged", "all"];
@@ -2720,7 +1158,7 @@ var ROUTE_PARAMS = [
 ];
 var tabOf = (raw) => {
   const t = (raw ?? "").trim().toLowerCase();
-  if (PAGE_TABS2.includes(t))
+  if (PAGE_TABS.includes(t))
     return t;
   return Object.hasOwn(TAB_ALIASES, t) ? TAB_ALIASES[t] ?? null : null;
 };
@@ -4960,1515 +3398,7 @@ function InsightsTab({ ctx }) {
 }
 var INSIGHTS_TAB = { id: "insights", label: "Insights", shipped: true, Panel: InsightsTab };
 
-// src/desktop/pure/cards.ts
-var posInt = (n) => typeof n === "number" && Number.isInteger(n) && n > 0;
-function latestCard(cs) {
-  let best = null;
-  for (const c of cs) {
-    if (!best) {
-      best = c;
-      continue;
-    }
-    const d = (c.created_at ?? 0) - (best.created_at ?? 0);
-    if (d > 0 || d === 0 && String(c.id ?? "") > String(best.id ?? ""))
-      best = c;
-  }
-  return best;
-}
-
-// src/desktop/pure/checkTimers.ts
-var SLOW_DEFAULT_S = 60;
-var SLOW_CAP_S = 120;
-var finite2 = (v) => typeof v === "number" && Number.isFinite(v);
-var durationOrNull = (v) => finite2(v) && v >= 0 ? v : null;
-var timeoutOrNull = (v) => finite2(v) && Number.isInteger(v) && v > 0 ? v : null;
-var ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
-var isoOrNull = (v) => typeof v === "string" && ISO_DATE_TIME.test(v) && trailMs(v) !== null ? v : null;
-function elapsedSeconds(startedAt, durationS, running, nowMs) {
-  if (!running)
-    return durationOrNull(durationS);
-  const start = trailMs(isoOrNull(startedAt));
-  return start === null || !finite2(nowMs) ? null : Math.max(0, (nowMs - start) / 1000);
-}
-var slowThresholdS = (timeoutS) => finite2(timeoutS) && timeoutS > 0 ? Math.min(SLOW_CAP_S, timeoutS * 0.5) : SLOW_DEFAULT_S;
-var isSlowCheck = (running, elapsedS, timeoutS) => running === true && finite2(elapsedS) && elapsedS >= slowThresholdS(timeoutS);
-var isLiveGate = (g) => isPlainRecord(g) && g.live === true && g.status === "running";
-var repoSlug = (r) => low(r).replace(/[^a-z0-9]+/g, "-");
-var sameRepo = (a, b) => !a || !b || typeof a !== "string" || typeof b !== "string" || repoSlug(a) === repoSlug(b);
-function isMergedGate(g, mergedPrs) {
-  const n = g.pr_number;
-  if (!posInt(n))
-    return false;
-  return arrayOr(mergedPrs).some((e) => e === n || isPlainRecord(e) && e.number === n && sameRepo(e.repo, g.repo_slug || g.repo));
-}
-var workstreamMechanicalVerifications = (meta) => canonicalField(meta, "mechanical_verifications", "deterministic_gates");
-function hasLiveChecks(workstreams) {
-  if (!isPlainRecord(workstreams))
-    return false;
-  for (const ws of Object.values(workstreams)) {
-    const meta = recordOr(ws);
-    for (const g of arrayOr(workstreamMechanicalVerifications(meta))) {
-      if (isLiveGate(g) && !isMergedGate(g, meta.merged_prs))
-        return true;
-    }
-  }
-  return false;
-}
-var NO_LIVE_DETAIL = { session: null, expanded: new Set };
-var NO_TIMER = new Set(["queued", "skipped"]);
-function checkTimer(t, state, nowMs, timeoutS = null) {
-  if (NO_TIMER.has(state))
-    return { text: null, slow: false };
-  const running = state === "running";
-  const s = elapsedSeconds(t.startedAt, t.durationS, running, nowMs);
-  return { text: s === null ? null : fmtDur(s), slow: isSlowCheck(running, s, timeoutS) };
-}
-
-// src/desktop/pure/pipeline.ts
-var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "Queued", held: "Held", fast: "Covered by Harness", attention: "Rejected", needs_input: "Inconclusive", countersigned: "Countersigned" };
-var BUILD_WORD = { done: "Done", running: "Running", attention: "Blocked", needs_input: "Needs reply", queued: "Queued", pending: "Queued" };
-var CK_WORD = { pass: "Passed", fail: "Blocked", pending: "Running", skipped: "Skipped", queued: "Queued", running: "Running" };
-var CHECK_GROUP_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped", queued: "Queued", running: "Running" };
-var wordOf = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
-var GATE_SUB = { ready: "Ready", running: "Running" };
-function gateNodeView(gate) {
-  if (gate.state === "merged")
-    return { label: "Merged", icon: "merge", sub: null };
-  if (gate.state === "ready")
-    return { label: gate.label, icon: "publish", sub: "Ready" };
-  return { label: gate.label, icon: "ring", sub: wordOf(GATE_SUB, gate.state) ?? "Waiting" };
-}
-var checksWord = (checks) => checks ? checks.fastPath ? "Fast-path" : wordOf(CK_WORD, checks.status) ?? null : null;
-var VERIFY_PRIORITY = [["attention", "Rejected"], ["needs_input", "Inconclusive"], ["running", "Running"], ["held", "Held"], ["countersigned", "Countersigned"]];
-var passed = (state) => state === "done" || state === "fast";
-function verifyWord(diff, bb) {
-  for (const [state, word] of VERIFY_PRIORITY)
-    if (diff === state || bb === state)
-      return word;
-  return passed(diff) && passed(bb) ? "Passed" : "Queued";
-}
-var retryWord = (r) => r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ""}` : null;
-function flowAria(flow, checks, gatePill) {
-  const ck = checksWord(checks) ?? "Queued";
-  const g = gatePill ? { label: "Merge Gate", sub: gatePill } : gateNodeView(flow.gate);
-  return [
-    `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
-    `Mechanical Verification ${ck}`,
-    `Code Check ${wordOf(VF_WORD, flow.diff) ?? flow.diff}`,
-    `Behavior Check ${wordOf(VF_WORD, flow.bb) ?? flow.bb}`,
-    g.sub ? `${g.label} ${g.sub}` : g.label,
-    retryWord(flow.retry)
-  ].filter(Boolean).join("; ");
-}
-var checkGroupWord = (state) => wordOf(CHECK_GROUP_WORD, state) ?? state;
-var RATIO = /^(\d+)\/(\d+)$/;
-function parseRatio(n) {
-  const m = typeof n === "string" ? RATIO.exec(n) : null;
-  return m ? [Number(m[1]), Number(m[2])] : null;
-}
-function isFailingRatio(n) {
-  const r = parseRatio(n);
-  return r !== null && r[0] < r[1];
-}
-function harnessValue(h) {
-  if (h.state === "skipped" || h.state === "queued")
-    return checkGroupWord(h.state);
-  if (h.state === "fail")
-    return isFailingRatio(h.n) ? h.n : "Failed";
-  return h.n || (h.state === "fast" ? "Passed" : checkGroupWord(h.state));
-}
-function checkValues(c) {
-  return { harness: harnessValue(c.harness), formal: checkGroupWord(c.formal.state) };
-}
-var RUNNING = {
-  build: (f) => f.impl === "running",
-  checks: (_f, c) => (c?.status === "running" || c?.status === "pending") && !c.fastPath,
-  code: (f) => f.diff === "running",
-  behavior: (f) => f.bb === "running",
-  verify: (f) => f.diff === "running" || f.bb === "running",
-  gate: (f) => f.gate.state === "running"
-};
-function isStageRunning(stage, flow, checks) {
-  return Object.hasOwn(RUNNING, stage) ? RUNNING[stage](flow, checks) : false;
-}
-var ANCHOR = { build: "build", history: "build", checks: "checks", code: "split", behavior: "split", gate: "gate" };
-function detailAnchor(sel, hasChecks) {
-  const a = typeof sel === "string" && Object.hasOwn(ANCHOR, sel) ? ANCHOR[sel] : null;
-  return a === "checks" && !hasChecks ? "gate" : a;
-}
-
-// src/desktop/pure/checks.ts
-var MECHANICAL_VERIFY_DECISIONS = new Set(["mechanical_verify", "deterministic_verify"]);
-var isMechanicalVerifyDecision = (d) => MECHANICAL_VERIFY_DECISIONS.has(d);
-var MECHANICAL_ONLY_MODES = new Set(["mechanical_only", "layer_a_deterministic"]);
-var isMechanicalOnlyMode = (m) => MECHANICAL_ONLY_MODES.has(m);
-var LEGACY_WIRE_KEYS = [
-  ["mechanical_checks", "local_layer_a"],
-  ["mechanical_checks_failed", "local_layer_a_failed"],
-  ["check_groups", "pillars"],
-  ["check_group_durations", "pillar_durations"]
-];
-function canonicalWire(g) {
-  const out = { ...g };
-  for (const [key, legacy] of LEGACY_WIRE_KEYS)
-    out[key] = canonicalField(g, key, legacy);
-  return out;
-}
-var CHECK_STATUSES = new Set(["pass", "fail", "pending", "skipped"]);
-var isCheckStatus = (s) => typeof s === "string" && CHECK_STATUSES.has(s);
-var checkStatus = (s, dflt) => isCheckStatus(s) ? s : dflt;
-var LIVE_CHECK_GROUP_STATES = new Set(["queued", "running"]);
-var checkGroupStatus = (s, dflt, live) => live && LIVE_CHECK_GROUP_STATES.has(s) ? s : checkStatus(s, dflt);
-var HOOK_STATUSES = new Set(["pending", "running", "pass", "fail"]);
-var statusOf = (v) => typeof v === "string" ? v : v && typeof v === "object" ? recordOr(v).status : undefined;
-var countOf = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
-var ratio = (a, b) => b > 0 ? `${a}/${b}` : null;
-var isCiPreGate = (v) => typeof v === "string" && CI_PREGATE_OPTIONS.includes(v);
-var ciPreGateOf = (v) => isCiPreGate(v) ? v : null;
-var headShaOf = (v) => typeof v === "string" && HEX_SHA.test(v) ? v.toLowerCase() : null;
-var canonicalRepoKey = (r) => low(r).replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
-function gateMatchesUnit(g, unit, gateRepo) {
-  const want = canonicalRepoKey(unit.repo);
-  if (want && canonicalRepoKey(gateRepo) !== want)
-    return false;
-  if (unit.kind === "pr")
-    return g.target_mode === "pr" && posInt(unit.number) && g.pr_number === unit.number;
-  return unit.kind === "local" && g.target_mode === "local" && typeof g.branch === "string" && g.branch === unit.branch;
-}
-var gateRepoOf = (g, fallback) => g.repo_slug || fallback;
-function harnessCounts(g, counts) {
-  const hooks = Array.isArray(g.hook_results) ? g.hook_results : null;
-  if (hooks)
-    return { harnessPassed: hooks.filter((h) => isPlainRecord(h) && h.ok === true).length, harnessTotal: hooks.length };
-  return { harnessPassed: countOf(counts.harness_passed), harnessTotal: countOf(counts.harness_total) };
-}
-function formalFields(g, counts) {
-  const fs = isPlainRecord(g.formal_spec) ? g.formal_spec : {};
-  return {
-    formal: statusOf(g.formal_spec),
-    formalInSync: typeof g.formal_in_sync === "boolean" ? g.formal_in_sync : fs.in_sync === true,
-    formalHooks: countOf(counts.formal_hooks ?? fs.hook_count),
-    formalStale: countOf(counts.formal_stale ?? fs.stale_count)
-  };
-}
-function ciFields(g, counts) {
-  const ci = isPlainRecord(g.ci_gate) ? g.ci_gate : {};
-  return {
-    ci: ci.status,
-    ciPolicy: ciPreGateOf(ci.policy),
-    ciPassed: countOf(counts.ci_passed ?? ci.checks_passed),
-    ciFailed: countOf(counts.ci_failed ?? ci.checks_failed),
-    ciPending: countOf(counts.ci_pending ?? ci.checks_pending)
-  };
-}
-function loosenFields(g, counts) {
-  const gl = g.gate_loosening;
-  const glObj = isPlainRecord(gl) ? gl : {};
-  const loosened = typeof gl === "boolean" ? gl : !(gl && typeof gl === "object" && glObj.loosened === false);
-  const findings = Array.isArray(glObj.findings) ? glObj.findings.length : 0;
-  return { loosened, findings: countOf(counts.gate_loosening_findings ?? findings) };
-}
-var MECHANICAL_CHECK_PHRASE = {
-  harness_valid: "Harness manifest invalid",
-  doctor: "Doctor failed",
-  read_only_probes: "Read-only probe failed",
-  formal_specs_in_sync: "Formal specs out of sync",
-  scripts: "Verification scripts failed",
-  repo_clean: "Working tree changed during checks",
-  not_run: "Harness checks did not run",
-  other: "Non-hook Harness check failed"
-};
-var MECHANICAL_CHECK_ORDER = Object.keys(MECHANICAL_CHECK_PHRASE);
-var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["read_only_probes_ok", "read_only_probes"], ["cqs_ok", "read_only_probes"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
-var COMMON_FLAGS = [["scripts_ok", "scripts"], ["repo_clean", "repo_clean"]];
-var HARNESS_TOKENS = new Set(HARNESS_FLAGS.map(([, t]) => t));
-var LEGACY_TOKENS = [["cqs", "read_only_probes"]];
-var MECHANICAL_CHECK_TOKEN_MAP = Object.fromEntries([...[...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]), ...LEGACY_TOKENS]);
-var KNOWN_FLAGS = new Set(["ran", "hooks_ok", ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)]);
-var isMechanicalCheckFlag = (k) => KNOWN_FLAGS.has(k) || k.endsWith("_ok");
-var ordered = (found) => MECHANICAL_CHECK_ORDER.filter((t) => found.has(t));
-var LEGACY_TOKEN_MAP = Object.fromEntries(LEGACY_TOKENS);
-var wireToken = (v) => {
-  if (typeof v !== "string")
-    return "other";
-  if (Object.hasOwn(LEGACY_TOKEN_MAP, v))
-    return LEGACY_TOKEN_MAP[v];
-  return Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? v : "other";
-};
-function subCheckToken(v, harnessPresent) {
-  const t = typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_TOKEN_MAP, v) ? MECHANICAL_CHECK_TOKEN_MAP[v] : "other";
-  return HARNESS_TOKENS.has(t) && !harnessPresent ? "other" : t;
-}
-function subCheckTokens(la, harnessPresent) {
-  if (!Object.hasOwn(la, "failed_sub_checks"))
-    return [];
-  const extra = la.failed_sub_checks;
-  return Array.isArray(extra) ? extra.map((v) => subCheckToken(v, harnessPresent)) : ["other"];
-}
-function rawMechanicalCheckTokens(la, harnessPresent) {
-  const failed = new Set(Object.keys(la).filter((k) => isMechanicalCheckFlag(k) && la[k] !== true));
-  if (failed.has("ran"))
-    return ["not_run"];
-  const found = new Set(subCheckTokens(la, harnessPresent));
-  for (const [flag, token] of harnessPresent ? [...HARNESS_FLAGS, ...COMMON_FLAGS] : COMMON_FLAGS)
-    if (failed.has(flag))
-      found.add(token);
-  for (const k of failed)
-    if (!KNOWN_FLAGS.has(k) || k === "cqs_ok" && !harnessPresent)
-      found.add("other");
-  return ordered(found);
-}
-var historicalCqsFailed = (v) => isPlainRecord(v) && Object.hasOwn(v, "cqs_ok") && v.cqs_ok !== true;
-var mechanicalChecksStatus = (v) => {
-  const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, "failed_sub_checks") ? v.failed_sub_checks : [];
-  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 && !historicalCqsFailed(v) ? statusOf(v) : "fail";
-};
-function mechanicalCheckFailedTokens(wire) {
-  const g = canonicalWire(wire);
-  if (mechanicalChecksStatus(g.mechanical_checks) !== "fail")
-    return [];
-  const failed = g.mechanical_checks_failed;
-  if (failed != null)
-    return Array.isArray(failed) ? ordered(new Set(failed.map(wireToken))) : ["other"];
-  return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : [];
-}
-function localMechanicalFailed(g) {
-  const listed = g.mechanical_checks_failed;
-  const raw = isPlainRecord(g.mechanical_checks) && rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true).length > 0;
-  return mechanicalChecksStatus(g.mechanical_checks) === "fail" || listed != null && !(Array.isArray(listed) && listed.length === 0) || raw;
-}
-function mechanicalCheckFields(g, counts) {
-  const la = isPlainRecord(g.mechanical_checks) ? g.mechanical_checks : {};
-  const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run);
-  return { harnessFailed: mechanicalCheckFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) };
-}
-function checkGroupTiming(g, key) {
-  const p = recordOr(recordOr(g.check_groups)[key]);
-  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.check_group_durations)[key]) };
-}
-function hasControlChar(s) {
-  for (const ch of s) {
-    const code = ch.charCodeAt(0);
-    if (code < 32 || code === 127)
-      return true;
-  }
-  return false;
-}
-var publicName = (v) => {
-  const s = barrierStr(v);
-  return s && s === s.trim() && !hasControlChar(s) ? s : null;
-};
-function hookOf(h) {
-  const r = recordOr(h);
-  const name = publicName(r.name);
-  if (!isPlainRecord(h) || !name || !HOOK_STATUSES.has(r.status))
-    return null;
-  const kind = barrierStr(r.kind);
-  return { name, kind, optional: r.optional === true, status: r.status, startedAt: isoOrNull(r.started_at), durationS: durationOrNull(r.duration_s), timeoutS: timeoutOrNull(r.timeout_s) };
-}
-function hooksOf(raw) {
-  const out = [];
-  for (const h of arrayOr(raw)) {
-    const hook = hookOf(h);
-    if (hook)
-      out.push(hook);
-  }
-  return out;
-}
-function timingFields(g) {
-  return {
-    live: g.live === true && g.status === "running",
-    startedAt: isoOrNull(g.started_at),
-    durationS: durationOrNull(g.duration_s),
-    timings: { harness: checkGroupTiming(g, "harness"), formal: checkGroupTiming(g, "formal"), ci: checkGroupTiming(g, "ci") },
-    hooks: hooksOf(g.hooks)
-  };
-}
-function normalizeGate(wire, decisionId) {
-  const g = canonicalWire(wire);
-  const counts = isPlainRecord(g.counts) ? g.counts : {};
-  const loosen = loosenFields(g, counts);
-  return {
-    localFailed: loosen.loosened || localMechanicalFailed(g),
-    status: g.status,
-    ...timingFields(g),
-    harnessPresent: g.harness_present,
-    targetMode: g.target_mode,
-    harness: mechanicalChecksStatus(g.mechanical_checks),
-    ...harnessCounts(g, counts),
-    ...mechanicalCheckFields(g, counts),
-    ...formalFields(g, counts),
-    ...ciFields(g, counts),
-    ...loosen,
-    fastMode: isMechanicalOnlyMode(g.blackbox_mode),
-    headSha: headShaOf(g.head_sha),
-    ts: g.ts,
-    decisionId: typeof decisionId === "string" ? decisionId : null
-  };
-}
-var isActiveReceipt = (d) => isPlainRecord(d) && isMechanicalVerifyDecision(d.decision) && !d.is_superseded && !!d.evidence && typeof d.evidence === "object";
-var byTsDesc = (a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0);
-function trailGate(unit, trailRows) {
-  const rows = arrayOr(trailRows).filter(isActiveReceipt).filter((d) => gateMatchesUnit(d.evidence, unit, d.repo_slug || d.evidence.repo));
-  const row = rows.sort(byTsDesc)[0];
-  return row ? normalizeGate({ ...row.evidence, blackbox_mode: undefined, ts: row.ts }, row.id) : null;
-}
-function findUnitGate(unit, gates, trailRows) {
-  const g = arrayOr(gates).filter(isPlainRecord).find((x) => gateMatchesUnit(x, unit, gateRepoOf(x, x.repo)));
-  return g ? normalizeGate(g, g.decision_id) : trailGate(unit, trailRows);
-}
-var failedText = (label, n) => n ? `${label} failed (${n} checks passed)` : `${label} failed`;
-var formalFailText = (n) => n.formalInSync ? "Formal Check failed" : `Formal Check out of sync (${n.formalStale || 1} of ${n.formalHooks || 1} stale)`;
-function mechanicalCheckPhrase(t, n) {
-  const scripts = t === "scripts" && n.scriptsPassed < n.scriptsRun ? ` (${n.scriptsPassed}/${n.scriptsRun} passed)` : "";
-  return MECHANICAL_CHECK_PHRASE[t] + scripts;
-}
-var mechanicalCheckReason = (n) => n.harnessFailed.map((t) => mechanicalCheckPhrase(t, n)).join(", ");
-var allHooksPassedText = (total) => `Harness check failed (all ${total} hooks passed)`;
-function harnessFailText(n, harness) {
-  if (harness.n)
-    return failedText("Harness", harness.n);
-  if (n.harnessFailed.length > 0)
-    return mechanicalCheckReason(n);
-  return n.harnessTotal > 0 ? allHooksPassedText(n.harnessTotal) : "Harness failed";
-}
-function failReason(n, harness, formal, ci) {
-  if (n.loosened)
-    return `Gate Loosening detected (${plural(n.findings || 1, "finding", "findings")})`;
-  if (harness.state === "fail")
-    return harnessFailText(n, harness);
-  if (formal.state === "fail")
-    return formalFailText(n);
-  if (n.harnessFailed.length > 0)
-    return mechanicalCheckReason(n);
-  return ci.state === "fail" ? failedText("CI", ci.n) : "Mechanical Verification failed";
-}
-function gateReason(n, status, harness, formal, ci) {
-  if (status === "fail")
-    return ["AI checks held", failReason(n, harness, formal, ci)];
-  if (status === "pending" && ci.state !== "pending" && harness.state === "pending")
-    return ["Waiting for the Harness", null];
-  if (status === "pending")
-    return ["Waiting on CI", `${plural(n.ciPending, "check", "checks")} pending`];
-  if (status === "skipped")
-    return ["No Harness in this repository", "AI checks run directly"];
-  return [null, null];
-}
-function noHarnessStatus(status, ciState, harness) {
-  if (status !== "pass" && status !== "skipped")
-    return status;
-  if (harness === "fail")
-    return "fail";
-  return ciState === "fail" || ciState === "pending" ? ciState : "skipped";
-}
-function harnessBoundStatus(status, harness) {
-  if (status !== "pass")
-    return status;
-  const h = checkStatus(harness, "pending");
-  return h === "fail" || h === "pending" ? h : status;
-}
-function unitCheckStatus(n, ciState) {
-  if (n.live)
-    return "running";
-  const status = checkStatus(n.status, "pending");
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState, n.harness) : harnessBoundStatus(status, n.harness);
-}
-var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "pending" && !n.live || state === "fail" && n.harnessPassed >= n.harnessTotal;
-function harnessCheckGroup(n, fastPath) {
-  const noHarness = !n.live && n.harnessPresent === false;
-  let state = noHarness ? "skipped" : n.loosened ? "fail" : checkGroupStatus(n.harness, "pending", n.live);
-  if (fastPath && state === "pass")
-    state = "fast";
-  const hidden = state === "queued" || hideHarnessRatio(n, state);
-  return { state, n: hidden ? null : ratio(n.harnessPassed, n.harnessTotal), ...n.timings.harness };
-}
-function ciCheckGroup(n, state) {
-  const counted = state !== "skipped" && state !== "queued";
-  return { state, n: counted ? ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending) : null, policy: n.ciPolicy, ...n.timings.ci };
-}
-function buildAfterGate(unit, n) {
-  const gateAt = trailMs(n.ts);
-  const impl = latestCard(arrayOr(unit.cards).filter((c) => isPlainRecord(c) && normalizeWirePhase(c.phase) === "build"));
-  return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt;
-}
-function checksLead(n, status, fastPath, groups) {
-  const [lead, reason] = gateReason(n, status, ...groups);
-  if (lead)
-    return [lead, reason];
-  return fastPath ? ["Behavior Check covered by Harness", reason] : [lead, reason];
-}
-function resolveUnitMechanicalVerification(unit, gates, trailRows = null) {
-  const u = unit || {};
-  const n = findUnitGate(u, gates, trailRows);
-  if (!n || buildAfterGate(u, n))
-    return null;
-  const ciState = checkGroupStatus(n.ci, "pending", n.live);
-  const status = unitCheckStatus(n, ciState);
-  const fastPath = n.fastMode && status === "pass" && n.harness === "pass";
-  const harness = harnessCheckGroup(n, fastPath);
-  const formal = { state: checkGroupStatus(n.formal, "skipped", n.live), ...n.timings.formal };
-  const ci = ciCheckGroup(n, ciState);
-  const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci]);
-  const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks };
-  return { status, ...timing, fastPath, blocked: status === "fail" || status === "pending", localFailed: n.localFailed, harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha };
-}
-var QUEUED_TIMING = { startedAt: null, durationS: null };
-var QUEUED_CHECKS = Object.freeze({
-  status: "queued",
-  live: false,
-  fastPath: false,
-  blocked: false,
-  localFailed: false,
-  ...QUEUED_TIMING,
-  harness: { state: "queued", n: null, ...QUEUED_TIMING },
-  formal: { state: "queued", ...QUEUED_TIMING },
-  ci: { state: "queued", n: null, policy: null, ...QUEUED_TIMING },
-  hooks: [],
-  lead: null,
-  reason: null,
-  decisionId: null,
-  headSha: null
-});
-var displayUnitChecks = (checks) => checks ?? QUEUED_CHECKS;
-var CHECK_GROUP_KEYS = ["harness", "formal"];
-var checkGroupState = (c, k) => c[k].state;
-function blockingCheckGroup(c) {
-  if (!c.blocked)
-    return null;
-  return CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "fail") ?? CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "pending") ?? null;
-}
-var LOCAL_HOLD = new Set(["fail", "pending"]);
-var CHECK_GROUP_LABEL = { harness: "Harness", formal: "Formal Check" };
-var CHECK_GROUP_TONE = { pass: "ok", fast: "ok", fail: "bad", pending: "run", running: "run" };
-var checkGroupTone = (state) => Object.hasOwn(CHECK_GROUP_TONE, state) ? CHECK_GROUP_TONE[state] : "wait";
-var ofTotal = (n, what) => {
-  const [a, b] = (n || "").split("/");
-  return a && b ? `${a} of ${b} ${what} passed` : null;
-};
-var HARNESS_DETAIL = { pass: "All required hooks passed", fast: "Fast-path: Behavior Check covered by Harness", fail: "Harness failed", pending: "Waiting for the Harness", skipped: "No Harness in this repository", queued: "Waiting to start", running: "Running required hooks" };
-var FORMAL_DETAIL = { pass: "Formal specs in sync with this commit", fail: "Formal Check failed or out of sync", pending: "Waiting for the Formal Check", skipped: "No formal specs declared", queued: "Waiting to start", running: "Checking formal specs" };
-var fixed = (table, state) => Object.hasOwn(table, state) ? table[state] : "Status unknown";
-function failingHarnessDetail(c) {
-  const r = parseRatio(c.harness.n);
-  if (r && r[0] < r[1])
-    return `${r[0]} of ${r[1]} hooks passed`;
-  return c.reason || (r && r[1] > 0 ? allHooksPassedText(r[1]) : fixed(HARNESS_DETAIL, "fail"));
-}
-function harnessDetail(c) {
-  const h = c.harness;
-  if (h.state === "fast")
-    return fixed(HARNESS_DETAIL, "fast");
-  if (h.state === "fail")
-    return failingHarnessDetail(c);
-  return ofTotal(h.n, "hooks") ?? fixed(HARNESS_DETAIL, h.state);
-}
-var checkGroupDetail = (c, k) => k === "harness" ? harnessDetail(c) : fixed(FORMAL_DETAIL, c.formal.state);
-function checkGroupRows(c) {
-  const values = checkValues(c);
-  const blocking = blockingCheckGroup(c);
-  return CHECK_GROUP_KEYS.map((key) => {
-    const state = checkGroupState(c, key);
-    const held = key === blocking;
-    return { key, label: CHECK_GROUP_LABEL[key], state, value: values[key], tone: checkGroupTone(state), detail: checkGroupDetail(c, key), heldLead: held ? c.lead || "AI checks held" : null, heldReason: held ? c.reason : null };
-  });
-}
-function resolveGateVerifyOnCi(repo, defaults) {
-  const r = isPlainRecord(repo) ? repo : {};
-  const value = ciPreGateOf(r.gate_verify_on_ci);
-  let effective = value;
-  if (!effective)
-    effective = Object.hasOwn(r, "effective_gate_verify_on_ci") ? ciPreGateOf(r.effective_gate_verify_on_ci) : ciPreGateOf(recordOr(defaults).gate_verify_on_ci);
-  return { value, inherited: !value, effective };
-}
-
-// src/desktop/pure/rebuildCmd.ts
-var SAFE_TOKEN = /^[A-Za-z0-9_@%+=:,./-]+$/;
-var quote = (a) => SAFE_TOKEN.test(a) ? a : `'${a.replaceAll("'", "'\\''")}'`;
-var PY_SPACE = "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
-var PY_BLANK = new RegExp(`^${PY_SPACE}*$`);
-var PY_EDGE_SPACE = new RegExp(`^${PY_SPACE}|${PY_SPACE}$`);
-function badCodePoint(ch) {
-  const c = ch.codePointAt(0) ?? 0;
-  return c < 32 || c >= 127 && c <= 159 || c >= 55296 && c <= 57343;
-}
-function argvError(argv) {
-  if (argv.some((a) => PY_BLANK.test(a)))
-    return "Arguments can’t be blank.";
-  if (argv.some((a) => [...a].some(badCodePoint)))
-    return "Command has invalid characters.";
-  const program = argv[0] ?? "";
-  if (PY_EDGE_SPACE.test(program))
-    return "The program can’t start or end with spaces.";
-  if (program.startsWith("-"))
-    return "The program can’t start with “-”.";
-  return null;
-}
-var isArgv = (v) => Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string") && !argvError(v);
-function formatRebuildCommand(argv) {
-  return isArgv(argv) ? argv.map(quote).join(" ") : "";
-}
-function plain(t, ch) {
-  if (ch === " " || ch === "\t") {
-    if (t.open)
-      t.argv.push(t.cur);
-    t.cur = "";
-    t.open = false;
-    return;
-  }
-  t.open = true;
-  if (ch === "'" || ch === '"' || ch === "\\")
-    t.mode = ch;
-  else
-    t.cur += ch;
-}
-var STEP = {
-  "": plain,
-  "'": (t, ch) => {
-    if (ch === "'")
-      t.mode = "";
-    else
-      t.cur += ch;
-  },
-  '"': (t, ch) => {
-    if (ch === '"')
-      t.mode = "";
-    else if (ch === "\\")
-      t.mode = '"\\';
-    else
-      t.cur += ch;
-  },
-  "\\": (t, ch) => {
-    t.cur += ch;
-    t.mode = "";
-  },
-  '"\\': (t, ch) => {
-    t.cur += ch === '"' || ch === "\\" ? ch : `\\${ch}`;
-    t.mode = '"';
-  }
-};
-var UNCLOSED = {
-  "": "",
-  "'": "Unclosed single quote.",
-  '"': "Unclosed double quote.",
-  '"\\': "Unclosed double quote.",
-  "\\": "Trailing backslash."
-};
-function tokenize(s) {
-  const t = { argv: [], cur: "", open: false, mode: "" };
-  for (const ch of s)
-    STEP[t.mode](t, ch);
-  if (t.mode)
-    return { error: UNCLOSED[t.mode] };
-  plain(t, " ");
-  return { argv: t.argv };
-}
-function parseRebuildCommand(input) {
-  const s = input ?? "";
-  if (typeof s !== "string")
-    return { ok: false, error: "Command must be text." };
-  if (PY_BLANK.test(s))
-    return { ok: true, argv: null };
-  const t = tokenize(s);
-  if ("error" in t)
-    return { ok: false, error: t.error };
-  const error = argvError(t.argv);
-  return error ? { ok: false, error } : { ok: true, argv: t.argv };
-}
-function sameDraftValue(a, b) {
-  if (Array.isArray(a) && Array.isArray(b))
-    return a.length === b.length && a.every((x, i) => x === b[i]);
-  return a === b;
-}
-
-// src/desktop/pure/repos.ts
-var controlChars = (s) => [...s].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127);
-function validateRepoDraft(draft) {
-  const d = draft || {};
-  const errors = {};
-  const branch = String(d.default_branch ?? "").trim();
-  if (!branch)
-    errors.default_branch = "Branch is required.";
-  else if (/\s/.test(branch))
-    errors.default_branch = "Branch can’t contain spaces.";
-  else if (branch.includes(".."))
-    errors.default_branch = "Branch can’t contain “..”.";
-  else if (branch.startsWith("-"))
-    errors.default_branch = "Branch can’t start with “-”.";
-  else if (controlChars(branch))
-    errors.default_branch = "Branch has invalid characters.";
-  const roundsErr = validateRounds(d.max_retries);
-  if (roundsErr)
-    errors.max_retries = roundsErr;
-  const cmd = parseRebuildCommand(d.generated_rebuild_command);
-  if (!cmd.ok)
-    errors.generated_rebuild_command = cmd.error;
-  return errors;
-}
-var ROUNDS_WHOLE_MSG = "Must be a whole number, 1 or more.";
-var ROUNDS_RANGE_MSG = `Must be ${Number.MAX_SAFE_INTEGER} or less.`;
-function validateRounds(rounds) {
-  let big;
-  if (typeof rounds === "number") {
-    if (!Number.isInteger(rounds) || rounds < 1)
-      return ROUNDS_WHOLE_MSG;
-    if (!Number.isSafeInteger(rounds))
-      return ROUNDS_RANGE_MSG;
-    return null;
-  }
-  if (typeof rounds !== "string")
-    return ROUNDS_WHOLE_MSG;
-  const t = rounds.trim();
-  if (!/^[0-9]+$/.test(t))
-    return ROUNDS_WHOLE_MSG;
-  try {
-    big = BigInt(t);
-  } catch {
-    return ROUNDS_WHOLE_MSG;
-  }
-  if (big < 1n)
-    return ROUNDS_WHOLE_MSG;
-  if (big > BigInt(Number.MAX_SAFE_INTEGER))
-    return ROUNDS_RANGE_MSG;
-  return null;
-}
-var isPolicy = (v) => v === "auto" || v === "ask";
-function resolvePublishPolicy(repo, defaults) {
-  const own = repo?.publish_policy;
-  if (own !== undefined)
-    return isPolicy(own) ? own : "";
-  const global = defaults?.publish_policy;
-  if (global === undefined)
-    return "auto";
-  return isPolicy(global) ? global : "";
-}
-var isMergeMethod = (v) => typeof v === "string" && MERGE_METHOD_OPTIONS.includes(v);
-var mergeMethodOf = (v) => isMergeMethod(v) ? v : null;
-function resolveMergeMethod(repo, defaults) {
-  const r = recordOr(repo);
-  const value = mergeMethodOf(r.merge_method);
-  if (value)
-    return { value, inherited: false, effective: value };
-  const d = recordOr(defaults);
-  const source = Object.hasOwn(r, "effective_merge_method") ? r.effective_merge_method : Object.hasOwn(d, "merge_method") ? d.merge_method : "squash";
-  return { value: null, inherited: true, effective: mergeMethodOf(source) };
-}
-var inheritedMergeMethod = (repo, defaults) => resolveMergeMethod(mergeMethodOf(recordOr(repo).merge_method) ? {} : repo, defaults).effective;
-function mergeMethodHint(draft, repo, defaults) {
-  const own = mergeMethodOf(draft.merge_method);
-  const effective = own || inheritedMergeMethod(repo, defaults);
-  if (!effective)
-    return "The global merge method is invalid; pick a method for this repository.";
-  return `${MERGE_METHOD_HINT[effective]}${own ? "" : " (inherited)"}`;
-}
-var inheritsMergeMethod = (v) => v == null || ["", "inherit"].includes(String(v).trim().toLowerCase());
-function seedRepoDraft(repo, defaults) {
-  return {
-    default_branch: String(repo.default_branch ?? ""),
-    merge_policy: String(repo.merge_policy ?? "auto"),
-    merge_method: inheritsMergeMethod(repo.merge_method) ? "" : String(repo.merge_method),
-    publish_policy: resolvePublishPolicy(repo, defaults),
-    max_retries: repo.max_retries == null ? "" : String(repo.max_retries),
-    design_provider: repo.design_provider ? String(repo.design_provider) : "",
-    design_approval: repo.design_approval ? String(repo.design_approval) : "",
-    default_rigor: repo.default_rigor ? String(repo.default_rigor) : "",
-    gate_verify_on_ci: repo.gate_verify_on_ci ? String(repo.gate_verify_on_ci) : "",
-    generated_rebuild_command: formatRebuildCommand(repo.generated_rebuild_command)
-  };
-}
-var orNull = (v) => v || null;
-function normalizeRepoDraft(d) {
-  const rounds = String(d.max_retries ?? "").trim();
-  const n = /^[0-9]+$/.test(rounds) ? Number(rounds) : NaN;
-  const cmd = parseRebuildCommand(d.generated_rebuild_command);
-  return {
-    default_branch: String(d.default_branch ?? "").trim(),
-    merge_policy: String(d.merge_policy ?? ""),
-    merge_method: inheritsMergeMethod(d.merge_method) ? "inherit" : String(d.merge_method),
-    publish_policy: String(d.publish_policy ?? ""),
-    max_retries: Number.isSafeInteger(n) ? String(n) : rounds,
-    design_provider: orNull(d.design_provider),
-    design_approval: orNull(d.design_approval),
-    default_rigor: orNull(d.default_rigor),
-    gate_verify_on_ci: orNull(d.gate_verify_on_ci),
-    generated_rebuild_command: cmd.ok ? cmd.argv : String(d.generated_rebuild_command)
-  };
-}
-function repoDraftChanges(edits, repo, defaults) {
-  const own = edits || {};
-  const next = normalizeRepoDraft({ ...seedRepoDraft(repo || {}, defaults), ...own });
-  const base = normalizeRepoDraft(seedRepoDraft(repo || {}, defaults));
-  const body = {};
-  for (const k of REPO_FIELD_ORDER) {
-    if (!Object.prototype.hasOwnProperty.call(own, k) || sameDraftValue(next[k], base[k]))
-      continue;
-    body[k] = k === "max_retries" ? Number(next[k]) : next[k];
-  }
-  return body;
-}
-var REST_ERROR_RE = /(?:^|[^0-9])([1-5][0-9]{2}):\s?([\s\S]*)$/;
-function restErrorMatch(e, err) {
-  return REST_ERROR_RE.exec(String(e.message ?? err ?? ""));
-}
-function restErrorParts(err) {
-  const e = recordOr(err);
-  const status = Number(e.statusCode ?? e.status ?? fieldOf(e.response, "status"));
-  const body = e.body ?? e.data ?? fieldOf(e.response, "data");
-  const m = restErrorMatch(e, err);
-  return { status: !(status >= 100) && m ? Number(m[1]) : status, body: body == null && m ? m[2] : body };
-}
-function unwrapFastApiDetail(detail) {
-  let d = detail;
-  for (let i = 0;i < 2 && isPlainRecord(d); i++)
-    d = d.detail ?? d.error ?? d.message ?? "";
-  return d;
-}
-var validationItemText = (x) => x && typeof x === "object" ? fieldOf(x, "msg") || JSON.stringify(x) : String(x);
-function errorDetailText(body) {
-  let detail = body;
-  if (typeof detail === "string") {
-    const t = detail.trim();
-    try {
-      detail = JSON.parse(t);
-    } catch {
-      detail = t;
-    }
-  }
-  detail = unwrapFastApiDetail(detail);
-  if (Array.isArray(detail))
-    detail = detail.map(validationItemText).join("; ");
-  return String(detail ?? "").trim();
-}
-function describeSaveError(err) {
-  const { status, body } = restErrorParts(err);
-  if (!(status >= 100))
-    return { status: null, detail: "" };
-  const detail = errorDetailText(body);
-  return { status, detail: detail || `HTTP ${status}` };
-}
-function ciPreGateBase(effective, rigor) {
-  if (effective === "auto") {
-    return rigor === "high" ? "High-rigor PRs wait for CI before AI checks run — this repository is high rigor, so its PRs wait." : "High-rigor PRs wait for CI before AI checks run; this repository is standard, so automated checks run locally.";
-  }
-  if (effective === "always")
-    return "Every PR waits for CI before AI checks run.";
-  if (effective === "never")
-    return "Automated checks run locally only; CI is checked at the Merge Gate.";
-  return null;
-}
-function ciPreGateHint(draft, _repo, defaults) {
-  const own = isCiPreGate(draft.gate_verify_on_ci) ? draft.gate_verify_on_ci : null;
-  const base = ciPreGateBase(own || resolveGateVerifyOnCi({}, defaults).effective, draft.default_rigor || defaults?.default_rigor || "standard");
-  if (!base)
-    return "The global CI pre-gate setting is invalid; pick a policy for this repository.";
-  return `${base} Local branches always skip remote CI.${own ? "" : " (inherited)"}`;
-}
-var hookCount = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : 0;
-var badgeTitle = (title, sr) => ({ title: title.join(`
-`), sr });
-function presentHarnessBadge(h) {
-  const req = hookCount(h.required_hooks);
-  const opt = hookCount(h.optional_hooks);
-  const frozen = hookCount(h.frozen_visual_hooks);
-  const mode = typeof h.mode === "string" && /^[a-z_]{1,24}$/.test(h.mode) ? h.mode : "unknown";
-  const text = plural(req + opt, "hook", "hooks") + (frozen > 0 ? ` · ${frozen} frozen` : "");
-  return {
-    state: "ok",
-    key: "harness",
-    text,
-    ...badgeTitle([
-      `Harness · ${mode} mode`,
-      `${req} required + ${opt} optional hooks`,
-      `${hookCount(h.invariant_hooks)} invariant · ${hookCount(h.visual_diff_hooks)} visual_diff (${plural(frozen, "frozen baseline", "frozen baselines")})`,
-      "Read from .factonio/harness.json"
-    ], `Harness ${mode} mode: ${req} required and ${opt} optional hooks, ${hookCount(h.invariant_hooks)} invariant, ${hookCount(h.visual_diff_hooks)} visual diff, ${frozen} frozen.`)
-  };
-}
-function summarizeHarnessBadge(h) {
-  if (!isPlainRecord(h))
-    return null;
-  if (h.has_manifest_error === true) {
-    return {
-      state: "error",
-      key: "harness",
-      text: "error",
-      ...badgeTitle(["Harness manifest error", ".factonio/harness.json is malformed or uses an unsupported schema_version.", "Hook counts are not trusted until it is fixed.", "Run: hermes factonio harness check"], "Harness manifest error: .factonio/harness.json is malformed or uses an unsupported schema_version; run hermes factonio harness check.")
-    };
-  }
-  if (h.present === true && (h.mode === "verify_md_only" || h.mode === "markdown_only")) {
-    return { state: "ok", key: "harness", text: "md only", ...badgeTitle(["Harness · markdown only", ".factonio/verify.md present, no harness.json hooks"], "Harness markdown only: verify.md present, no hooks declared.") };
-  }
-  if (h.present === true)
-    return presentHarnessBadge(h);
-  return { state: "absent", key: null, text: "no harness", ...badgeTitle(["No .factonio/ harness in this repository.", "Verification falls back to repository defaults."], "No harness: verification falls back to repository defaults.") };
-}
-var AUDIT_CLASS_TONE = { clean: "ok", doc_drift: "warn", harness_gap: "bad", product_regression: "bad" };
-var AUDIT_ITEM_KEYS = ["message", "path", "file", "name", "glob", "hook"];
-function auditObjectText(x) {
-  if (typeof x.name === "string" && Array.isArray(x.changed_files))
-    return `${x.name} — ${x.changed_files.filter((f) => typeof f === "string").join(", ") || "covered files changed"}`;
-  for (const k of AUDIT_ITEM_KEYS) {
-    const v = x[k];
-    if (typeof v === "string")
-      return v;
-  }
-  try {
-    return JSON.stringify(x);
-  } catch {
-    return "";
-  }
-}
-function auditItemText(x) {
-  if (typeof x === "string")
-    return x;
-  if (x && typeof x === "object")
-    return auditObjectText(x);
-  return x == null ? "" : String(x);
-}
-var auditList = (v) => [...new Set(arrayOr(v).map(auditItemText).filter((s) => !!s && !mentionsHoldout(s)))];
-var isAuditSeverity = (v) => v === "clean" || v === "stale" || v === "missing";
-function auditSeverity(r) {
-  if (isAuditSeverity(r.severity))
-    return r.severity;
-  return r.drifted === true ? "stale" : r.drifted === false ? "clean" : "unknown";
-}
-function auditClassification(r, severity) {
-  const dc = r.drift_classification;
-  const named = typeof dc === "string" ? dc : dc && typeof dc === "object" && typeof fieldOf(dc, "classification") === "string" ? fieldOf(dc, "classification") : null;
-  return barrierStr(named) || (severity === "clean" ? "clean" : "unknown");
-}
-function auditGateLoosening(r) {
-  const gate = recordOr(r.gate_loosening);
-  const gateItems = auditList(gate.findings);
-  return gateItems.length ? gateItems : gate.loosened === true ? ["A required gate was loosened since the base."] : [];
-}
-var auditTone = (severity) => severity === "clean" ? "ok" : severity === "missing" ? "bad" : "warn";
-function formatHarnessAudit(res) {
-  const r = isPlainRecord(res) ? res : {};
-  const severity = auditSeverity(r);
-  const classification = auditClassification(r, severity);
-  return {
-    severity,
-    tone: auditTone(severity),
-    mode: barrierStr(r.mode) || (r.present === false ? "absent" : "unknown"),
-    classification,
-    classTone: AUDIT_CLASS_TONE[classification] || "warn",
-    driftedFiles: auditList([...arrayOr(r.uncovered_changed_files), ...arrayOr(r.visual_baseline_changes)]),
-    staleInvariants: auditList(r.stale_invariants),
-    gateLoosening: auditGateLoosening(r),
-    manifestErrors: auditList(r.manifest_errors),
-    recommendations: auditList(r.recommendations),
-    head: barrierStr(r.head_commit) ? String(r.head_commit).slice(0, 7) : null
-  };
-}
-
-// src/desktop/pure/forge.ts
-var FORGE_NAMES = { github: "GitHub", gitlab: "GitLab", local: "Local" };
-var forgeId = (v) => v === "github" || v === "gitlab" || v === "local" ? v : null;
-function forgeName(v) {
-  const id = forgeId(v);
-  return id && FORGE_NAMES[id];
-}
-var LINK_PATHS = { github: { change: "pull", issue: "issues" }, gitlab: { change: "-/merge_requests", issue: "-/issues" } };
-var isNumber = (n) => Number.isSafeInteger(n) && n > 0;
-var linkTo = (links, kind, n) => links && isNumber(n) ? `${links.base}/${LINK_PATHS[links.forge][kind]}/${n}` : null;
-var changeUrl = (links, n) => linkTo(links, "change", n);
-var issueUrl = (links, n) => linkTo(links, "issue", n);
-function changeLabel(links, n) {
-  if (links?.forge === "gitlab")
-    return `MR !${n}`;
-  return links?.forge === "github" ? `PR #${n}` : `Change #${n}`;
-}
-var CHANGE_URL_RE = /^https:\/\/[^/\s]+((?:\/[A-Za-z0-9_.-]+){2,}?)\/(?:pull|-\/merge_requests)\/\d+(?:[/?#]\S*)?$/i;
-function changeUrlRepo(url) {
-  const m = typeof url === "string" ? CHANGE_URL_RE.exec(url.trim()) : null;
-  return m ? m[1].slice(1) : null;
-}
-function cardChangeUrl(card) {
-  const change = card?.change;
-  return isPlainRecord(change) ? safeHttpsUrl(change.url) : null;
-}
-
-// src/desktop/pure/trail.ts
-var resultTone = (r) => TRAIL_TONE[String(r || "").toLowerCase()] || null;
-var DECISION_TITLES = {
-  change_gate: "Change gate check",
-  bootstrap_verify: "Bootstrap verify",
-  land_change: "Change landed",
-  countersign_rejection: "Rejection countersigned",
-  publish_change: "Publish change",
-  restack_change: "Change restacked",
-  close_change: "Change closed",
-  pr_gate: "Change gate check",
-  merge_pr: "Change landed",
-  publish_pr: "Publish change",
-  restack_pr: "Change restacked",
-  close_pr: "Change closed",
-  start_workstream: "Start workstream",
-  approve_design: "Design approved",
-  request_design_revision: "Design revision requested",
-  verify_code_verdict: "Code check verdict",
-  verify_behavior_verdict: "Behavior check verdict",
-  verify_diff_verdict: "Code check verdict",
-  verify_blackbox_verdict: "Behavior check verdict",
-  verify_panel_consensus: "Panel consensus",
-  escape_detected: "Escape detected",
-  harness_audit: "Harness audit",
-  spawn_verify: "Spawn verification",
-  spawn_build: "Spawn build",
-  spawn_implement: "Spawn build",
-  arena_synthesis: "Arena synthesis",
-  gate_policy_change: "Gate policy change",
-  override_gate: "Human gate override",
-  archive_workstream: "Workstream archived",
-  mechanical_verify: "Automated checks",
-  deterministic_verify: "Automated checks"
-};
-function humanDecision(code) {
-  if (Object.hasOwn(DECISION_TITLES, String(code)))
-    return DECISION_TITLES[String(code)];
-  const s = String(code || "").replace(/_/g, " ").trim();
-  return (s.charAt(0).toUpperCase() + s.slice(1)).replace(/\b(pr|Pr)\b/g, "PR");
-}
-var evidenceList = (v) => Array.isArray(v) ? v.filter((x) => x != null && x !== "") : [];
-var evidenceCount = (v) => Array.isArray(v) ? evidenceList(v).length : typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
-var isArenaDecision = (d, e) => /(^|_)arena(_|$)/.test(String(d?.decision || "")) || e.arena_id != null && e.arena_id !== "";
-var isIntakeDecision = (d) => /^issue_intake/.test(String(d?.decision || ""));
-var evHas = (e, k) => e[k] != null && e[k] !== "";
-var shortEvidence = (v) => String(v).slice(0, 32);
-var scalarEvidence = (e, k) => evHas(e, k) && typeof e[k] !== "object";
-function addPill(ctx, key, pill, keys = [key]) {
-  keys.forEach((k) => ctx.used.add(k));
-  const v = ctx.e[key];
-  ctx.out.push({ key, title: `${key} ${Array.isArray(v) ? v.join(", ") : v}`, ...pill });
-}
-function startWorkstreamPills(d, ctx) {
-  if (d?.decision !== "start_workstream")
-    return;
-  const { e, used } = ctx;
-  used.add("mode");
-  used.add("kind");
-  used.add("read_only");
-  const key = Object.hasOwn(e, "mode") ? "mode" : "kind";
-  const mode = e[key];
-  if (evHas(e, key) && typeof mode === "string")
-    addPill(ctx, key, { label: "mode", text: shortEvidence(mode), tone: "info" });
-  if (e.read_only === true)
-    addPill(ctx, "read_only", { text: "read-only", tone: "warn" });
-}
-function arenaCandidatesPill(ctx) {
-  const candidates = ctx.e.candidates;
-  if (!Array.isArray(candidates) || !candidates.length)
-    return;
-  const vendors = candidates.map((c) => c && typeof c === "object" ? fieldOf(c, "vendor") : c).filter((v) => typeof v === "string" && v !== "");
-  const text = vendors.length && vendors.length <= 3 && vendors.length === candidates.length ? vendors.join(" · ") : String(candidates.length);
-  addPill(ctx, "candidates", { label: "candidates", text: shortEvidence(text), title: `candidates ${vendors.join(", ") || candidates.length}` });
-}
-function arenaPills(d, ctx) {
-  const { e } = ctx;
-  if (!isArenaDecision(d, e))
-    return;
-  if (scalarEvidence(e, "arena_id"))
-    addPill(ctx, "arena_id", { label: "arena", text: shortEvidence(e.arena_id) });
-  if (scalarEvidence(e, "target"))
-    addPill(ctx, "target", { label: "target", text: shortEvidence(e.target) });
-  arenaCandidatesPill(ctx);
-  if (scalarEvidence(e, "judge_vendor"))
-    addPill(ctx, "judge_vendor", { label: "judge", text: shortEvidence(e.judge_vendor) });
-}
-function intakeIssuePill(ctx, links) {
-  const { e } = ctx;
-  if (!evHas(e, "issue_number"))
-    return;
-  const n = Number(e.issue_number);
-  const href = issueUrl(links, n);
-  addPill(ctx, "issue_number", href ? { text: `#${n}`, href, title: `Open ${links?.repo} issue #${n}` } : { label: "issue", text: `#${shortEvidence(e.issue_number)}` });
-}
-var intakeVerdictTone = (v) => v === "verified_fix" ? "ok" : v === "fix_incomplete" ? "bad" : undefined;
-function intakeVerdictPill(ctx) {
-  if (!scalarEvidence(ctx.e, "verdict"))
-    return;
-  const v = String(ctx.e.verdict);
-  addPill(ctx, "verdict", { label: "verdict", text: shortEvidence(v), tone: intakeVerdictTone(v) });
-}
-var INTAKE_FLAGS = [["stop_the_line", "stop the line", "bad"], ["actionable", "actionable", "info"]];
-function intakeFlagPills(ctx) {
-  for (const [key, text, tone] of INTAKE_FLAGS) {
-    ctx.used.add(key);
-    const v = ctx.e[key];
-    const n = Array.isArray(v) ? evidenceList(v).length : 0;
-    if (v === true || n)
-      addPill(ctx, key, { text: n ? `${text} ${n}` : text, tone });
-  }
-}
-var positiveCount = (x) => typeof x === "number" && Number.isSafeInteger(x) && x > 0 ? x : 0;
-function intakeCountPill(ctx) {
-  const { e } = ctx;
-  ctx.used.add("counts");
-  const issues = evidenceCount(e.issue_numbers) || (isPlainRecord(e.counts) ? Object.values(e.counts).reduce((s, x) => s + positiveCount(x), 0) : 0);
-  if (issues || evHas(e, "issue_numbers"))
-    addPill(ctx, "issue_numbers", { label: "issues", text: String(issues), title: `issues ${issues}` }, ["issue_numbers", "counts"]);
-}
-function intakePills(d, links, ctx) {
-  if (!isIntakeDecision(d))
-    return;
-  intakeIssuePill(ctx, links);
-  intakeVerdictPill(ctx);
-  intakeFlagPills(ctx);
-  intakeCountPill(ctx);
-}
-function skillEvalWinnerPill(ctx) {
-  const { e, used } = ctx;
-  const winner = evHas(e, "winner_label") ? e.winner_label : e.winner;
-  used.add("winner");
-  used.add("winner_label");
-  if (winner != null && winner !== "" && winner !== "none" && typeof winner !== "object") {
-    addPill(ctx, evHas(e, "winner_label") ? "winner_label" : "winner", { label: "winner", text: shortEvidence(winner), tone: winner === "tie" ? "warn" : "ok" }, ["winner", "winner_label"]);
-  }
-}
-function skillEvalDisqualifiedPill(ctx) {
-  const { e } = ctx;
-  const dq = Array.isArray(e.disqualified) ? evidenceList(e.disqualified).filter((x) => typeof x !== "object") : scalarEvidence(e, "disqualified") && e.disqualified !== false ? [e.disqualified] : [];
-  ctx.used.add("disqualified");
-  if (dq.length)
-    addPill(ctx, "disqualified", { label: "disqualified", text: shortEvidence(dq.join(", ")), tone: "bad" });
-}
-function skillEvalPills(d, ctx) {
-  if (d?.decision !== "skill_eval")
-    return;
-  const { e } = ctx;
-  ctx.used.add("verdict");
-  skillEvalWinnerPill(ctx);
-  skillEvalDisqualifiedPill(ctx);
-  if (scalarEvidence(e, "eval_phase"))
-    addPill(ctx, "eval_phase", { label: "eval phase", text: shortEvidence(e.eval_phase) });
-  if (scalarEvidence(e, "decided_by"))
-    addPill(ctx, "decided_by", { label: "decided by", text: shortEvidence(e.decided_by) });
-}
-function workflowEventPills(d, e, links, used) {
-  const ctx = { e, used, out: [] };
-  startWorkstreamPills(d, ctx);
-  arenaPills(d, ctx);
-  intakePills(d, links, ctx);
-  skillEvalPills(d, ctx);
-  return ctx.out;
-}
-var decisionEvidence = (d) => d?.evidence && typeof d.evidence === "object" && !Array.isArray(d.evidence) ? d.evidence : {};
-var changeIdOf = (v) => typeof v === "number" && Number.isFinite(v) || typeof v === "string" && v.trim() !== "" ? v : null;
-function changePill(e, links) {
-  const key = changeIdOf(e.change_id) != null ? "change_id" : "pr_number";
-  const v = changeIdOf(e[key]);
-  if (v == null)
-    return null;
-  if (key === "change_id" && typeof v === "string" && !/^\d+$/.test(v))
-    return { key, label: "branch", text: v.slice(0, 48), title: `${key} ${v}` };
-  const href = changeUrl(links, Number(v));
-  return { key, text: changeLabel(links, v), href, title: href ? `Open ${links?.repo}#${v}` : `${key} ${v}` };
-}
-function branchPill(e) {
-  const hasBase = scalarEvidence(e, "base_branch");
-  if (scalarEvidence(e, "branch")) {
-    return {
-      key: "branch",
-      label: "branch",
-      text: String(e.branch).slice(0, 48) + (hasBase ? ` → ${e.base_branch}` : ""),
-      title: `branch ${e.branch}` + (hasBase ? ` → base ${e.base_branch}` : "")
-    };
-  }
-  return hasBase ? { key: "base_branch", label: "base branch", text: String(e.base_branch).slice(0, 32), title: `base_branch ${e.base_branch}` } : null;
-}
-function deliveryPills(e, links, out) {
-  const change = changePill(e, links);
-  if (change)
-    out.push(change);
-  if (evHas(e, "head_sha"))
-    out.push({ key: "head_sha", text: String(e.head_sha).slice(0, 7), title: `head_sha ${e.head_sha}` });
-  const branch = branchPill(e);
-  if (branch)
-    out.push(branch);
-  if (e.draft === true)
-    out.push({ key: "draft", text: "draft", title: "draft true" });
-}
-function signalPills(e, out) {
-  if (evHas(e, "patch_id"))
-    out.push({ key: "patch_id", label: "patch-id", text: String(e.patch_id).slice(0, 7), title: `patch_id ${e.patch_id}` });
-  if (evHas(e, "tests_passed"))
-    out.push({ key: "tests_passed", text: `${e.tests_passed} pass`, tone: "ok", title: `tests_passed ${e.tests_passed}` });
-  if (evHas(e, "tests_failed") && Number(e.tests_failed) !== 0)
-    out.push({ key: "tests_failed", text: `${e.tests_failed} fail`, tone: "bad", title: `tests_failed ${e.tests_failed}` });
-  if (evHas(e, "escaped_from"))
-    out.push({ key: "escaped_from", label: "escaped from", text: String(e.escaped_from), title: `escaped_from ${e.escaped_from}` });
-  if (evHas(e, "side_effect_age_s"))
-    out.push({ key: "side_effect_age_s", label: "idle", text: fmtIdle(e.side_effect_age_s), tone: "bad", title: `side_effect_age_s ${e.side_effect_age_s}` });
-  if (evHas(e, "worker_pid"))
-    out.push({ key: "worker_pid", label: "pid", text: String(e.worker_pid), title: `worker_pid ${e.worker_pid}` });
-  if (evHas(e, "card_id"))
-    out.push({ key: "card_id", text: String(e.card_id), title: `card_id ${e.card_id}` });
-}
-function otherEvidencePills(e, used, out) {
-  for (const [k, v] of Object.entries(e)) {
-    if (TRAIL_KNOWN_EVIDENCE.has(k) || used.has(k) || v == null || v === "" || typeof v === "object")
-      continue;
-    out.push({ key: k, label: k.replace(/_/g, " "), text: String(v).slice(0, 32), title: `${k} ${v}` });
-  }
-}
-var AC_TONE = { pass: "ok", fail: "bad", pending: "warn", skipped: "muted" };
-function acTargetPill(e, links) {
-  const n = Number(changeIdOf(e.pr_number));
-  if (Number.isSafeInteger(n) && n > 0) {
-    const href = changeUrl(links, n);
-    return { key: "pr_number", text: changeLabel(links, n), href, title: href ? `Open ${links?.repo}#${n}` : changeLabel(links, n) };
-  }
-  if (typeof e.branch !== "string" || !e.branch)
-    return null;
-  const base = typeof e.base_branch === "string" && e.base_branch ? ` → ${e.base_branch}` : "";
-  return { key: "branch", text: `${e.branch.slice(0, 48)}${base}`, title: `Branch ${e.branch}${base}` };
-}
-function acStatusPill(key, label, full, v, extra = "") {
-  const s = statusOf(v);
-  return isCheckStatus(s) ? { key, label, text: s, tone: AC_TONE[s], title: `${full} ${s}${extra}` } : null;
-}
-var acCiPolicy = (e) => {
-  const policy = isPlainRecord(e.ci_gate) ? e.ci_gate.policy : undefined;
-  return statusOf(e.ci_gate) !== undefined && isCiPreGate(policy) ? ` · CI pre-gate ${policy}` : "";
-};
-function mechanicalVerifyPills(e, links) {
-  const out = [
-    acTargetPill(e, links),
-    acStatusPill("harness", "Harness", "Harness", e.mechanical_checks),
-    acStatusPill("formal", "Formal", "Formal Check", e.formal_spec),
-    acStatusPill("ci", "CI", "CI", e.ci_gate, acCiPolicy(e))
-  ].filter((p) => !!p);
-  if (isMechanicalOnlyMode(e.blackbox_mode) && statusOf(e.mechanical_checks) === "pass")
-    out.push({ key: "fast", text: "Fast-path", tone: "info", title: "Behavior Check covered by Harness" });
-  if (typeof e.head_sha === "string" && e.head_sha)
-    out.push({ key: "head_sha", text: e.head_sha.slice(0, 7), title: "Commit" });
-  return out;
-}
-function startWorkstreamModeSelected(d, e) {
-  if (d?.decision !== "start_workstream" || !Object.hasOwn(e, "mode"))
-    return e;
-  const { kind: _legacy, ...rest } = e;
-  return rest;
-}
-function evidencePills(d, links) {
-  if (isMechanicalVerifyDecision(d?.decision))
-    return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), links);
-  const e = safeEvidence(startWorkstreamModeSelected(d, decisionEvidence(d)));
-  const out = [];
-  deliveryPills(e, links, out);
-  signalPills(e, out);
-  const used = new Set;
-  out.push(...workflowEventPills(d, e, links, used));
-  otherEvidencePills(e, used, out);
-  return out;
-}
-function isRoutineDecision(d) {
-  return !!d && ROUTINE_DECISIONS.has(low(d.decision)) && low(d.actor) !== "human" && !d.supersedes_id && low(d.phase) !== "escape" && low(d.phase) !== "retro" && !ROUTINE_KEEP_RESULTS.has(low(d.result));
-}
-function isAttentionDecision(d, auditIds) {
-  if (!d || d.is_superseded)
-    return false;
-  if (auditIds?.has?.(d.id))
-    return true;
-  if (isRoutineDecision(d))
-    return false;
-  const phase = low(d.phase);
-  return phase === "escape" || phase === "watchdog" || ATTENTION_RESULTS.has(low(d.result));
-}
-function trailImportance(d, auditIds) {
-  if (!d)
-    return "key";
-  if (auditIds?.has?.(d.id) || ["escape", "watchdog"].includes(low(d.phase)) || ATTENTION_IMPORTANCE_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision)))
-    return "attention";
-  return isRoutineDecision(d) ? "routine" : "key";
-}
-function decisionMatchesQuery(d, q) {
-  const needle = String(q ?? "").trim().toLowerCase();
-  if (!needle)
-    return true;
-  if (!d || mentionsHoldout(needle))
-    return false;
-  let ev = "";
-  try {
-    ev = JSON.stringify(stripHoldout(d.evidence ?? {}));
-  } catch {
-    ev = "";
-  }
-  const fields = [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.workstream, d.repo_slug, d.id, d.phase, phaseDisplayLabel(d.phase), d.actor, ev];
-  return fields.some((v) => typeof v === "string" && !mentionsHoldout(v) && v.toLowerCase().includes(needle));
-}
-function trailDayKey(ts) {
-  const ms = trailMs(ts);
-  return ms == null ? "unknown" : dayKeyOfMs(ms);
-}
-function trailDayLabel(key, now = Date.now()) {
-  if (key === "unknown")
-    return "Unknown date";
-  const [y, m, d] = key.split("-").map(Number);
-  const short = new Date(y, m - 1, d).toLocaleDateString([], { month: "short", day: "numeric" });
-  if (key === dayKeyOfMs(now))
-    return `Today · ${short}`;
-  if (key === dayKeyOfMs(now - 86400000))
-    return `Yesterday · ${short}`;
-  return key;
-}
-function foldSummary(run) {
-  const first = run[0];
-  const passed = run.filter((d) => resultTone(d.result) === "ok").length;
-  const blocked = run.filter((d) => resultTone(d.result) === "bad").length;
-  return {
-    kind: "fold",
-    key: `fold:${first.id}`,
-    decision: low(first.decision),
-    phase: String(first.phase || ""),
-    rows: run,
-    count: run.length,
-    passed,
-    blocked,
-    other: run.length - passed - blocked,
-    from: fmtTrailClock(run[run.length - 1].ts),
-    to: fmtTrailClock(first.ts)
-  };
-}
-var isPresentDecision = (d) => Boolean(d);
-function routineRunEnd(list, i, isRoutine) {
-  const code = low(list[i].decision);
-  const day = trailDayKey(list[i].ts);
-  let j = i + 1;
-  while (j < list.length && isRoutine(list[j]) && low(list[j].decision) === code && trailDayKey(list[j].ts) === day)
-    j++;
-  return j;
-}
-function foldRoutineDecisions(rows, isRoutine = isRoutineDecision) {
-  const list = Array.isArray(rows) ? rows.filter(isPresentDecision) : [];
-  const out = [];
-  for (let i = 0;i < list.length; ) {
-    const d = list[i];
-    if (isRoutine(d)) {
-      const j = routineRunEnd(list, i, isRoutine);
-      if (j - i >= 2) {
-        out.push(foldSummary(list.slice(i, j)));
-        i = j;
-        continue;
-      }
-    }
-    out.push({ kind: "row", d });
-    i++;
-  }
-  return out;
-}
-function foldText2(f) {
-  const parts = [`${f.passed} passed`];
-  if (f.blocked)
-    parts.push(`${f.blocked} blocked`);
-  if (f.other)
-    parts.push(`${f.other} other`);
-  return { lead: `${f.count} routine ${f.decision} checks`, detail: parts.join(", "), span: f.from === f.to ? f.to : `${f.from}–${f.to}` };
-}
-function groupTrailRows(rows, now = Date.now()) {
-  const days = [];
-  for (const d of Array.isArray(rows) ? rows : []) {
-    if (!d)
-      continue;
-    const key = trailDayKey(d.ts);
-    let day = days[days.length - 1];
-    if (!day || day.key !== key) {
-      day = { key, rows: [] };
-      days.push(day);
-    }
-    day.rows.push(d);
-  }
-  return days.map((day) => ({ key: day.key, label: trailDayLabel(day.key, now), count: day.rows.length, items: foldRoutineDecisions(day.rows) }));
-}
-var supersededIds = (rows) => new Set(rows.filter(isPlainRecord).flatMap((d) => [d.is_superseded === true ? d.id : null, d.supersedes_id]).filter((id) => id != null));
-function unsupersededRows(rows) {
-  const vetoed = supersededIds(rows);
-  return rows.filter(isPlainRecord).filter((d) => !vetoed.has(d.id));
-}
-function supersessionChainOf(d, byId) {
-  const priors = [];
-  const missing = [];
-  const seen = new Set([d.id]);
-  let id = d.supersedes_id;
-  while (id && !seen.has(id) && priors.length < 50) {
-    seen.add(id);
-    const p = byId.get(id);
-    if (!p) {
-      missing.push(String(id));
-      break;
-    }
-    priors.push(p);
-    id = p.supersedes_id;
-  }
-  return { priors, missing };
-}
-function buildSupersessionChains(rows) {
-  const byId = new Map;
-  for (const d of Array.isArray(rows) ? rows : [])
-    if (d && d.id && !byId.has(d.id))
-      byId.set(d.id, d);
-  const chains = {};
-  for (const d of byId.values()) {
-    if (!d.supersedes_id)
-      continue;
-    chains[d.id] = supersessionChainOf(d, byId);
-  }
-  return chains;
-}
-var isAuditLevel = (v) => v === "high" || v === "medium" || v === "low";
-function auditFindingView(f) {
-  if (!f || typeof f !== "object")
-    return null;
-  const kind = fieldOf(f, "kind");
-  const label = AUDIT_KIND_LABEL[String(kind)];
-  if (!label)
-    return null;
-  const id = barrierStr(fieldOf(f, "decision_id"));
-  if (!id)
-    return null;
-  const severity = fieldOf(f, "severity");
-  return { kind, label, decisionId: id, message: barrierStr(fieldOf(f, "message")) || label, severity: isAuditLevel(severity) ? severity : AUDIT_SEVERITY[String(kind)], decision: barrierStr(fieldOf(f, "decision")) };
-}
-function auditFindingsById(findings) {
-  const byId = new Map;
-  for (const f of findings) {
-    let list = byId.get(f.decisionId);
-    if (!list) {
-      list = [];
-      byId.set(f.decisionId, list);
-    }
-    list.push(f);
-  }
-  return byId;
-}
-var isAuditPayload = (data, error) => !error && isPlainRecord(data) && Array.isArray(data.findings) && data.ok !== false;
-function summarizeTrailAudit(data, error) {
-  const none = { available: false, clean: false, findings: [], counts: [], inspected: null, ids: new Set, byId: new Map };
-  if (!isAuditPayload(data, error))
-    return none;
-  const findings = [];
-  for (const f of data.findings) {
-    const view = auditFindingView(f);
-    if (view)
-      findings.push(view);
-  }
-  const counts = AUDIT_KINDS.map((k) => [k, findings.filter((f) => f.kind === k).length]).filter(([, n]) => n > 0);
-  const byId = auditFindingsById(findings);
-  const inspected = typeof data.inspected === "number" && Number.isSafeInteger(data.inspected) && data.inspected >= 0 ? data.inspected : null;
-  return { available: true, clean: findings.length === 0, findings, counts, inspected, ids: new Set(byId.keys()), byId };
-}
-function trailPath({ workstream, limit = TRAIL_LIMIT, signal, q } = {}) {
-  const parts = [];
-  if (workstream)
-    parts.push(`workstream=${encodeURIComponent(workstream)}`);
-  parts.push(`limit=${limit}`);
-  if (signal && signal !== "all")
-    parts.push(`signal=${encodeURIComponent(signal)}`);
-  if (q)
-    parts.push(`q=${encodeURIComponent(q)}`);
-  return `/trail?${parts.join("&")}`;
-}
-var SCAN_ORDER = ["change_id", "pr_number", "branch", "base_branch", "head_sha"];
-var scanRank = (key) => {
-  const r = SCAN_ORDER.indexOf(key);
-  return r < 0 ? 99 : r;
-};
-function scanEvidence(d, links, max = 3) {
-  const pills = evidencePills(d, links);
-  if (isMechanicalVerifyDecision(d?.decision))
-    return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) };
-  const ranked = [...pills].sort((a, b) => scanRank(a.key) - scanRank(b.key));
-  const top = ranked.slice(0, max);
-  const covered = new Set(top.map((p) => p.key));
-  if (covered.has("branch"))
-    covered.add("base_branch");
-  const raw = safeEvidence(decisionEvidence(d));
-  const more = Object.keys(raw).filter((k) => !covered.has(k) && raw[k] != null && raw[k] !== "").length;
-  return { top, more };
-}
-function decisionCodeError(decision) {
-  if (!String(decision ?? "").trim())
-    return "A decision code is required.";
-  if (/\s/.test(String(decision).trim()))
-    return "Use a short code without spaces, e.g. override_gate.";
-  return null;
-}
-function workstreamSlugError(workstream) {
-  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes("..")) ? "Workstream must be a Workstream slug (letters, digits, . _ -)." : null;
-}
-function evidenceJsonError(ev) {
-  if (!ev)
-    return null;
-  let parsed;
-  try {
-    parsed = JSON.parse(ev);
-  } catch {
-    parsed = undefined;
-  }
-  if (parsed === undefined)
-    return "Evidence is not valid JSON.";
-  if (!isPlainRecord(parsed))
-    return "Evidence must be a JSON object.";
-  if (utf8Bytes(JSON.stringify(parsed)) > EVIDENCE_MAX_BYTES)
-    return "Evidence must be 16 KiB or less.";
-  return null;
-}
-var isHumanDecisionPhase = (v) => typeof v === "string" && HUMAN_DECISION_PHASES.includes(v);
-function validateDecisionDraft(f) {
-  const v = f || {};
-  const errors = {};
-  const decisionErr = decisionCodeError(v.decision);
-  if (decisionErr)
-    errors.decision = decisionErr;
-  if (!String(v.why ?? "").trim())
-    errors.why = "Explain why; a future reader needs it.";
-  if (!isHumanDecisionPhase(v.phase))
-    errors.phase = "Choose a phase.";
-  const workstreamErr = workstreamSlugError(String(v.workstream ?? "").trim());
-  if (workstreamErr)
-    errors.workstream = workstreamErr;
-  const evidenceErr = evidenceJsonError(String(v.evidence ?? "").trim());
-  if (evidenceErr)
-    errors.evidence = evidenceErr;
-  return errors;
-}
-var OPTIONAL_BODY_FIELDS = ["result", "repo", "workstream", "card_id"];
-function humanDecisionBody(f, target, idempotencyKey) {
-  const v = f || {};
-  const body = { decision: String(v.decision).trim(), phase: v.phase, why: String(v.why).trim(), confirmed: true };
-  for (const k of OPTIONAL_BODY_FIELDS) {
-    const s = String(v[k] ?? "").trim();
-    if (s)
-      body[k] = s;
-  }
-  if (target?.id)
-    body.supersedes_id = String(target.id);
-  const ev = String(v.evidence ?? "").trim();
-  if (ev)
-    body.evidence = JSON.parse(ev);
-  if (idempotencyKey)
-    body.idempotency_key = idempotencyKey;
-  return body;
-}
-var APPROVE_DESIGN_CODES = new Set(["approve_design", "design_approved"]);
-var REVISE_DESIGN_CODES = new Set(["request_design_revision", "design_revision_requested"]);
-function designDecisionRows(card, trailRows) {
-  return (Array.isArray(trailRows) ? trailRows : []).filter((d) => !!d && !d.is_superseded && (APPROVE_DESIGN_CODES.has(low(d.decision)) || REVISE_DESIGN_CODES.has(low(d.decision))) && (d.card_id === card.id || !d.card_id && low(d.phase) === "design"));
-}
-var isAwaitableDesign = (card) => !!card && card.phase === "design" && card.arena_role !== "candidate" && (card.status === "done" || card.status === "review");
-function designApprovalState(card, wsCards, trailRows) {
-  if (!isAwaitableDesign(card))
-    return null;
-  const newest = designDecisionRows(card, trailRows).sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0];
-  if (newest)
-    return APPROVE_DESIGN_CODES.has(low(newest.decision)) ? "approved" : "revising";
-  if ((Array.isArray(wsCards) ? wsCards : []).some((c) => c && normalizeWirePhase(c.phase) === "build" && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id))
-    return null;
-  return "awaiting";
-}
-
 // src/desktop/api/queries.ts
-var MODELS_QUERY_KEY = ["factonio", "models"];
 function retryQuery(query, queryClient, queryKey) {
   if (typeof query?.refetch === "function")
     return query.refetch();
@@ -7440,8 +4370,7 @@ function useLedgerPages(ctx, query) {
 import { jsx as jsx22, jsxs as jsxs17 } from "react/jsx-runtime";
 var SEARCH_DEBOUNCE_MS = 300;
 var FLASH_MS = 2400;
-var NO_FILTERS = { preset: DEFAULT_PRESET, q: "", repo: "", since: "", until: "", workstream: "" };
-function useLedgerFilters(openAuditTick) {
+function useLedgerFilters() {
   const fromRoute = filtersFromRoute(readRoute());
   const routeKey = JSON.stringify(fromRoute);
   const [filters, setFilters] = useState(fromRoute);
@@ -7453,13 +4382,6 @@ function useLedgerFilters(openAuditTick) {
     setFilters(next);
     navigatePage(ledgerRoute(next));
   };
-  useEffect(() => {
-    if (openAuditTick === 0)
-      return;
-    const next = { ...NO_FILTERS, preset: "flagged" };
-    setFilters(next);
-    navigatePage(ledgerRoute(next));
-  }, [openAuditTick]);
   return [filters, apply];
 }
 function SearchBox({ value, onSearch }) {
@@ -7794,9 +4716,9 @@ function useLedgerMeta(ctx, status) {
     phaseFeed
   };
 }
-function LedgerSurface({ ctx, status, openAuditTick }) {
+function LedgerSurface({ ctx, status }) {
   const canCompose = hasCapability(status, "v2_trail_decisions") && hasCapability(status, "v2_meta_taxonomy");
-  const [filters, apply] = useLedgerFilters(openAuditTick);
+  const [filters, apply] = useLedgerFilters();
   const { page, list } = useLedgerPages(ctx, trailQuery(filters));
   const meta = useLedgerMeta(ctx, status);
   const c = useComposer(ctx, meta.phases, filters.workstream);
@@ -7841,7 +4763,7 @@ function LedgerSurface({ ctx, status, openAuditTick }) {
     ]
   });
 }
-function LedgerView({ ctx, openAuditTick }) {
+function LedgerView({ ctx }) {
   const { status } = useStatusQuery(ctx);
   return /* @__PURE__ */ jsx22(CapabilityGate, {
     status,
@@ -7849,185 +4771,22 @@ function LedgerView({ ctx, openAuditTick }) {
     surface: "The Ledger",
     children: () => /* @__PURE__ */ jsx22(LedgerSurface, {
       ctx,
-      status: status.data,
-      openAuditTick
+      status: status.data
     })
   });
 }
 
 // src/desktop/views/page/LedgerTab.tsx
 import { jsx as jsx23 } from "react/jsx-runtime";
-function LedgerTab({ ctx, legacy }) {
+function LedgerTab({ ctx }) {
   return /* @__PURE__ */ jsx23(LedgerView, {
-    ctx,
-    openAuditTick: legacy.openAuditTick
+    ctx
   });
 }
 var LEDGER_TAB = { id: "ledger", label: "Ledger", shipped: true, Panel: LedgerTab };
 
-// src/desktop/components/Icons.tsx
-import { jsx as jsx24, jsxs as jsxs18 } from "react/jsx-runtime";
-var ICON = {
-  check: [["path", { d: "M2.5 6.3 5 8.7l4.5-5.2" }]],
-  x: [["path", { d: "M3.5 3.5l5 5M8.5 3.5l-5 5" }]],
-  running: [["circle", { cx: 6, cy: 6, r: 4.6 }], ["circle", { cx: 6, cy: 6, r: 1.8, fill: "currentColor", stroke: "none" }]],
-  queued: [["circle", { cx: 6, cy: 6, r: 4.6 }], ["path", { d: "M6 3.6V6l1.6 1.1" }]],
-  attention: [["path", { d: "M6 1.6 10.8 10H1.2z" }], ["path", { d: "M6 5v2.1M6 8.6v.1" }]],
-  pending: [["circle", { cx: 6, cy: 6, r: 4.2 }]],
-  skipped: [["circle", { cx: 6, cy: 6, r: 4.4, strokeDasharray: "1.6 1.9" }], ["path", { d: "M4 6h4" }]],
-  chev: [["path", { d: "M4.5 2.8 7.7 6 4.5 9.2" }]],
-  copy: [["rect", { x: 4.2, y: 4.2, width: 6, height: 6, rx: 1.2 }], ["path", { d: "M7.8 4.2V2.9c0-.6-.5-1.1-1.1-1.1H2.9c-.6 0-1.1.5-1.1 1.1v3.8c0 .6.5 1.1 1.1 1.1h1.3" }]],
-  ext: [["path", { d: "M5 2.5H2.5v7h7V7" }], ["path", { d: "M7 2.5h2.5V5M9.5 2.5 5.6 6.4" }]],
-  dash: [["rect", { x: 1.8, y: 1.8, width: 3.6, height: 4.2, rx: 0.8 }], ["rect", { x: 6.6, y: 1.8, width: 3.6, height: 2.6, rx: 0.8 }], ["rect", { x: 6.6, y: 5.6, width: 3.6, height: 4.6, rx: 0.8 }], ["rect", { x: 1.8, y: 7.2, width: 3.6, height: 3, rx: 0.8 }]],
-  thread: [["path", { d: "M2 2.5h8v5.5H5.2L3 10V8H2z" }]],
-  filter: [["path", { d: "M1.8 2.5h8.4L7 6.3v3.4L5 10.5V6.3z" }]],
-  inbox: [["path", { d: "M1.8 6.8 3.2 2.5h5.6l1.4 4.3v2.7H1.8z" }], ["path", { d: "M1.8 6.8h2.6l.6 1.2h2l.6-1.2h2.6" }]],
-  trail: [["circle", { cx: 2.6, cy: 2.8, r: 1.1 }], ["circle", { cx: 2.6, cy: 9.2, r: 1.1 }], ["path", { d: "M2.6 3.9v4.2M5.2 2.8h5M5.2 6h5M5.2 9.2h3.4" }]],
-  person: [["circle", { cx: 6, cy: 4, r: 2 }], ["path", { d: "M2.2 10.4c.4-2 1.9-3.2 3.8-3.2s3.4 1.2 3.8 3.2" }]],
-  link: [["path", { d: "M5 7 7 5" }], ["path", { d: "M4.3 5.4 3.1 6.6a1.7 1.7 0 0 0 2.4 2.4l1.2-1.2M7.7 6.6l1.2-1.2a1.7 1.7 0 0 0-2.4-2.4L5.3 4.2" }]],
-  retry: [["path", { d: "M9.6 5.2A3.8 3.8 0 1 0 9 8" }], ["path", { d: "M9.8 2.4v2.9H6.9" }]],
-  panel: [["circle", { cx: 4.4, cy: 6, r: 2.7 }], ["circle", { cx: 7.6, cy: 6, r: 2.7 }]],
-  split: [["path", { d: "M6 10.2V6M6 6 2.9 2.4M6 6l3.1-3.6" }]],
-  up: [["path", { d: "M6 9.6V2.6M3.4 5.2 6 2.6l2.6 2.6" }]],
-  down: [["path", { d: "M6 2.4v7M3.4 6.8 6 9.4l2.6-2.6" }]],
-  trend: [["path", { d: "M1.8 8.6l2.7-2.7 1.9 1.9 3.8-3.8" }], ["path", { d: "M7.6 4h2.6v2.6" }]],
-  dot: [["circle", { cx: 6, cy: 6, r: 2, fill: "currentColor", stroke: "none" }]],
-  spin: [["circle", { cx: 6, cy: 6, r: 4.2, strokeDasharray: "15 11" }]],
-  arena: [["path", { d: "M1.8 2.6 5 6 1.8 9.4" }], ["path", { d: "M10.2 2.6 7 6l3.2 3.4" }]],
-  eye: [["path", { d: "M1.2 6S3 2.8 6 2.8 10.8 6 10.8 6 9 9.2 6 9.2 1.2 6 1.2 6z" }], ["circle", { cx: 6, cy: 6, r: 1.5 }]],
-  shield: [["path", { d: "M6 1.5 9.8 3v3c0 2.2-1.6 3.8-3.8 4.5C3.8 9.8 2.2 8.2 2.2 6V3z" }]],
-  shieldOk: [["path", { d: "M6 1.5 9.8 3v3c0 2.2-1.6 3.8-3.8 4.5C3.8 9.8 2.2 8.2 2.2 6V3z" }], ["path", { d: "M4.4 6.1 5.5 7.2 7.6 4.9" }]],
-  plus: [["path", { d: "M6 2.4v7.2M2.4 6h7.2" }]],
-  search: [["circle", { cx: 5.2, cy: 5.2, r: 3.3 }], ["path", { d: "m7.7 7.7 2.5 2.5" }]],
-  doc: [["path", { d: "M3 1.6h4l2 2v6.8H3z" }], ["path", { d: "M7 1.6v2h2M4.6 6h2.8M4.6 8h2.8" }]],
-  reply: [["path", { d: "M4.6 3 1.8 5.8l2.8 2.8" }], ["path", { d: "M1.8 5.8h5.4c1.7 0 3 1.3 3 3v.6" }]],
-  archive: [["rect", { x: 1.6, y: 2, width: 8.8, height: 2.6, rx: 0.6 }], ["path", { d: "M2.6 4.6v5.2h6.8V4.6M4.9 6.7h2.2" }]]
-};
-function Icon({ name, size = 12, className = "" }) {
-  return /* @__PURE__ */ jsx24("svg", {
-    className: `fc-sb-ico ${className}`.trim(),
-    width: size,
-    height: size,
-    viewBox: "0 0 12 12",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.5,
-    strokeLinecap: "round",
-    strokeLinejoin: "round",
-    "aria-hidden": "true",
-    focusable: "false",
-    children: (ICON[String(name)] || []).map(([Tag, attrs], i) => /* @__PURE__ */ jsx24(Tag, {
-      ...attrs
-    }, i))
-  });
-}
-
-// src/desktop/components/Banner.tsx
-import { jsx as jsx25, jsxs as jsxs19 } from "react/jsx-runtime";
-function GovRow({ kind, title, message, chips, action }) {
-  return /* @__PURE__ */ jsxs19("div", {
-    className: "fc-gov-row",
-    "data-kind": kind,
-    role: "status",
-    children: [
-      /* @__PURE__ */ jsx25(Icon, {
-        name: "attention",
-        size: 13
-      }, "i"),
-      /* @__PURE__ */ jsx25("span", {
-        className: "fc-gov-msg",
-        children: [
-          /* @__PURE__ */ jsx25("b", {
-            children: title
-          }, "b"),
-          ...chips || [],
-          message ? /* @__PURE__ */ jsx25("span", {
-            className: "fc-trunc",
-            title: message,
-            children: message
-          }, "t") : null
-        ]
-      }, "m"),
-      action || null
-    ]
-  });
-}
-
-// src/desktop/views/page/legacyQueries.ts
-var useLegacyModels = (ctx) => useQuery({ queryKey: MODELS_QUERY_KEY, queryFn: () => ctx.rest("/models"), refetchInterval: 30000 });
-
-// src/desktop/views/page/LegacyGovernance.tsx
-import { jsx as jsx26, jsxs as jsxs20 } from "react/jsx-runtime";
-function useLegacyGovernance(ctx) {
-  const modelsQ = useLegacyModels(ctx);
-  const auditQ = useQuery({
-    queryKey: ["factonio", "trail", "audit", "all"],
-    queryFn: () => ctx.rest("/trail/audit"),
-    staleTime: 30000,
-    retry: false
-  });
-  const auditData = auditQ?.data;
-  const auditErr = !!auditQ?.isError;
-  const audit = useMemo(() => summarizeTrailAudit(auditData, auditErr), [auditData, auditErr]);
-  const findings = audit.available && !audit.clean ? audit.findings.length : 0;
-  return { audit, findings, warning: modelsQ.data?.cross_model_warning };
-}
-function GovernanceAlertBar({ audit, warning, hideAudit, onInspect }) {
-  const findings = !hideAudit && audit?.available && !audit.clean ? audit.findings.length : 0;
-  if (!findings && !warning)
-    return null;
-  return /* @__PURE__ */ jsxs20("div", {
-    className: "fc-gov",
-    "aria-label": "Governance alerts",
-    role: "region",
-    children: [
-      findings ? /* @__PURE__ */ jsx26(GovRow, {
-        kind: "audit",
-        title: plural(findings, "audit finding", "audit findings"),
-        chips: audit.counts.map(([k, n]) => /* @__PURE__ */ jsx26("span", {
-          className: "fc-gov-chip",
-          "data-kind": k,
-          "data-tone": k === "gate_loosening" ? "bad" : "warn",
-          children: `${AUDIT_KIND_LABEL[k]} ${n}`
-        }, k)),
-        action: /* @__PURE__ */ jsxs20("button", {
-          type: "button",
-          className: "fc-btn fc-btn--s",
-          "data-action": "inspect-audit",
-          onClick: onInspect,
-          children: [
-            "Inspect in Ledger",
-            /* @__PURE__ */ jsx26(Icon, {
-              name: "chev",
-              size: 10
-            }, "i")
-          ]
-        })
-      }, "audit") : null,
-      warning ? /* @__PURE__ */ jsx26(GovRow, {
-        kind: "model",
-        title: "Same vendor",
-        message: String(warning),
-        action: /* @__PURE__ */ jsxs20("button", {
-          type: "button",
-          className: "fc-btn fc-btn--s",
-          "data-action": "open-settings",
-          onClick: () => host.navigate(PLUGIN_SETTINGS_ROUTE),
-          children: [
-            "Factonio settings",
-            /* @__PURE__ */ jsx26(Icon, {
-              name: "ext",
-              size: 10
-            }, "i")
-          ]
-        })
-      }, "model") : null
-    ]
-  });
-}
-
 // src/desktop/views/repos/policyFields.tsx
-import { jsx as jsx27, jsxs as jsxs21 } from "react/jsx-runtime";
+import { jsx as jsx24, jsxs as jsxs18 } from "react/jsx-runtime";
 var POLICY_FIELDS = [
   { key: "merge_policy", label: "Merge policy", options: ["ask", "auto"] },
   { key: "merge_method", label: "Merge method", options: ["squash", "merge", "rebase"], clearable: true },
@@ -8046,24 +4805,24 @@ var SOURCE_TEXT = {
 };
 function PolicyValue({ field, level }) {
   if (field.source === "invalid") {
-    return /* @__PURE__ */ jsx27("span", {
+    return /* @__PURE__ */ jsx24("span", {
       className: "fc2-pol-v",
       "data-source": "invalid",
-      children: /* @__PURE__ */ jsx27(Badge, {
+      children: /* @__PURE__ */ jsx24(Badge, {
         tone: "warn",
         children: `Invalid value · using ${fmtPolicyValue(field.effective)}`
       })
     });
   }
-  return /* @__PURE__ */ jsxs21("span", {
+  return /* @__PURE__ */ jsxs18("span", {
     className: "fc2-pol-v",
     "data-source": field.source,
     children: [
-      /* @__PURE__ */ jsx27("span", {
+      /* @__PURE__ */ jsx24("span", {
         className: "fc2-pol-eff",
         children: fmtPolicyValue(field.effective)
       }, "v"),
-      /* @__PURE__ */ jsx27("span", {
+      /* @__PURE__ */ jsx24("span", {
         className: "fc2-pol-src",
         children: SOURCE_TEXT[level][field.source] ?? field.source
       }, "s")
@@ -8071,17 +4830,17 @@ function PolicyValue({ field, level }) {
   });
 }
 function PolicyList({ fields, level }) {
-  return /* @__PURE__ */ jsx27("dl", {
+  return /* @__PURE__ */ jsx24("dl", {
     className: "fc2-pol",
-    children: POLICY_FIELDS.map((f) => /* @__PURE__ */ jsxs21("div", {
+    children: POLICY_FIELDS.map((f) => /* @__PURE__ */ jsxs18("div", {
       className: "fc2-pol-item",
       "data-field": f.key,
       children: [
-        /* @__PURE__ */ jsx27("dt", {
+        /* @__PURE__ */ jsx24("dt", {
           children: f.label
         }, "t"),
-        /* @__PURE__ */ jsx27("dd", {
-          children: /* @__PURE__ */ jsx27(PolicyValue, {
+        /* @__PURE__ */ jsx24("dd", {
+          children: /* @__PURE__ */ jsx24(PolicyValue, {
             field: fields[f.key],
             level
           })
@@ -8092,20 +4851,20 @@ function PolicyList({ fields, level }) {
 }
 
 // src/desktop/views/repos/PolicySection.tsx
-import { jsx as jsx28, jsxs as jsxs22 } from "react/jsx-runtime";
+import { jsx as jsx25, jsxs as jsxs19 } from "react/jsx-runtime";
 var POLICY_KEY = v2Key("policy");
 var LEVEL_LABEL = { repo: "Repository", global: "Factory policy", default: "Built-in default" };
 var precedenceLine = (levels) => `Precedence: ${levels.map((l) => LEVEL_LABEL[l] ?? l).join(" → ")}`;
 function Section({ id, title, aside, children }) {
-  return /* @__PURE__ */ jsxs22("section", {
+  return /* @__PURE__ */ jsxs19("section", {
     className: "fc2-card",
     "aria-labelledby": id,
     "data-section": id,
     children: [
-      /* @__PURE__ */ jsxs22("div", {
+      /* @__PURE__ */ jsxs19("div", {
         className: "fc2-card-head",
         children: [
-          /* @__PURE__ */ jsx28("h3", {
+          /* @__PURE__ */ jsx25("h3", {
             id,
             className: "fc2-card-t",
             children: title
@@ -8120,53 +4879,53 @@ function Section({ id, title, aside, children }) {
 function PhaseModels({ models }) {
   const rows = Object.entries(models);
   if (rows.length === 0)
-    return /* @__PURE__ */ jsx28("p", {
+    return /* @__PURE__ */ jsx25("p", {
       className: "fc2-help",
       children: "No phase models are reported."
     });
-  return /* @__PURE__ */ jsxs22("table", {
+  return /* @__PURE__ */ jsxs19("table", {
     className: "fc2-tbl",
     children: [
-      /* @__PURE__ */ jsx28("thead", {
-        children: /* @__PURE__ */ jsxs22("tr", {
+      /* @__PURE__ */ jsx25("thead", {
+        children: /* @__PURE__ */ jsxs19("tr", {
           children: [
-            /* @__PURE__ */ jsx28("th", {
+            /* @__PURE__ */ jsx25("th", {
               scope: "col",
               children: "Phase"
             }, "p"),
-            /* @__PURE__ */ jsx28("th", {
+            /* @__PURE__ */ jsx25("th", {
               scope: "col",
               children: "Model"
             }, "m"),
-            /* @__PURE__ */ jsx28("th", {
+            /* @__PURE__ */ jsx25("th", {
               scope: "col",
               children: "Vendor"
             }, "v"),
-            /* @__PURE__ */ jsx28("th", {
+            /* @__PURE__ */ jsx25("th", {
               scope: "col",
               children: "Short name"
             }, "s")
           ]
         })
       }, "h"),
-      /* @__PURE__ */ jsx28("tbody", {
-        children: rows.map(([phase, m]) => /* @__PURE__ */ jsxs22("tr", {
+      /* @__PURE__ */ jsx25("tbody", {
+        children: rows.map(([phase, m]) => /* @__PURE__ */ jsxs19("tr", {
           "data-phase": phase,
           children: [
-            /* @__PURE__ */ jsx28("th", {
+            /* @__PURE__ */ jsx25("th", {
               scope: "row",
               children: phase
             }, "p"),
-            /* @__PURE__ */ jsx28("td", {
-              children: /* @__PURE__ */ jsx28("code", {
+            /* @__PURE__ */ jsx25("td", {
+              children: /* @__PURE__ */ jsx25("code", {
                 className: "fc2-mono",
                 children: m.effective ?? "Not configured"
               })
             }, "m"),
-            /* @__PURE__ */ jsx28("td", {
+            /* @__PURE__ */ jsx25("td", {
               children: m.vendor ?? "—"
             }, "v"),
-            /* @__PURE__ */ jsx28("td", {
+            /* @__PURE__ */ jsx25("td", {
               children: m.model_short ?? "—"
             }, "s")
           ]
@@ -8176,39 +4935,39 @@ function PhaseModels({ models }) {
   });
 }
 function VerifyPanel({ panel }) {
-  return /* @__PURE__ */ jsxs22("div", {
+  return /* @__PURE__ */ jsxs19("div", {
     className: "fc2-vp",
     "data-valid": panel.valid ? "true" : "false",
     children: [
-      panel.warning === null ? null : /* @__PURE__ */ jsxs22("p", {
+      panel.warning === null ? null : /* @__PURE__ */ jsxs19("p", {
         className: "fc2-note",
         "data-tone": "warn",
         children: [
-          /* @__PURE__ */ jsx28(Glyph, {
+          /* @__PURE__ */ jsx25(Glyph, {
             kind: "dia"
           }),
           ` ${panel.warning}`
         ]
       }, "w"),
-      panel.advisories.length === 0 ? null : /* @__PURE__ */ jsx28("ul", {
+      panel.advisories.length === 0 ? null : /* @__PURE__ */ jsx25("ul", {
         className: "fc2-vp-adv",
-        children: panel.advisories.map((a) => /* @__PURE__ */ jsx28("li", {
+        children: panel.advisories.map((a) => /* @__PURE__ */ jsx25("li", {
           children: a
         }, a))
       }, "a"),
-      panel.members.length === 0 ? /* @__PURE__ */ jsx28("p", {
+      panel.members.length === 0 ? /* @__PURE__ */ jsx25("p", {
         className: "fc2-help",
         children: "No panel members are configured."
-      }, "m") : /* @__PURE__ */ jsx28("ul", {
+      }, "m") : /* @__PURE__ */ jsx25("ul", {
         className: "fc2-vp-members",
-        children: panel.members.map((m, i) => /* @__PURE__ */ jsxs22("li", {
+        children: panel.members.map((m, i) => /* @__PURE__ */ jsxs19("li", {
           "data-vendor": m.vendor ?? "",
           children: [
-            /* @__PURE__ */ jsx28("code", {
+            /* @__PURE__ */ jsx25("code", {
               className: "fc2-mono",
               children: m.label
             }, "l"),
-            /* @__PURE__ */ jsx28("span", {
+            /* @__PURE__ */ jsx25("span", {
               className: "fc2-help",
               children: [m.vendor ?? "unknown vendor", m.model_short].filter(Boolean).join(" · ")
             }, "v")
@@ -8225,71 +4984,71 @@ var watchdogRows = (w) => [
 ];
 function Doctor({ doctor, onRecheck }) {
   const healthy = doctor.checks.filter((c) => c.ok);
-  const aside = /* @__PURE__ */ jsx28("button", {
+  const aside = /* @__PURE__ */ jsx25("button", {
     type: "button",
     className: "fc2-btn fc2-btn--sm",
     "data-action": "recheck-doctor",
     onClick: onRecheck,
     children: "Re-check"
   }, "r");
-  return /* @__PURE__ */ jsxs22(Section, {
+  return /* @__PURE__ */ jsxs19(Section, {
     id: "fc2-doctor-h",
     title: "Doctor",
     aside,
     children: [
-      /* @__PURE__ */ jsxs22("p", {
+      /* @__PURE__ */ jsxs19("p", {
         className: "fc2-doc-tally",
         children: [
-          doctor.ok ? /* @__PURE__ */ jsx28(Badge, {
+          doctor.ok ? /* @__PURE__ */ jsx25(Badge, {
             tone: "ok",
             children: "Healthy"
-          }, "s") : /* @__PURE__ */ jsx28(Badge, {
+          }, "s") : /* @__PURE__ */ jsx25(Badge, {
             tone: "bad",
             children: `${doctor.failing.length} failing`
           }, "s"),
-          /* @__PURE__ */ jsx28("span", {
+          /* @__PURE__ */ jsx25("span", {
             className: "fc2-help",
             children: plural(doctor.warnings_count, "warning", "warnings")
           }, "w")
         ]
       }, "tally"),
-      doctor.failing.length === 0 ? null : /* @__PURE__ */ jsx28("ul", {
+      doctor.failing.length === 0 ? null : /* @__PURE__ */ jsx25("ul", {
         className: "fc2-doc",
         "aria-label": "Failing checks",
-        children: doctor.failing.map((name) => /* @__PURE__ */ jsxs22("li", {
+        children: doctor.failing.map((name) => /* @__PURE__ */ jsxs19("li", {
           "data-ok": "false",
           children: [
-            /* @__PURE__ */ jsx28("span", {
+            /* @__PURE__ */ jsx25("span", {
               className: "fc2-tone",
               "data-tone": "bad",
-              children: /* @__PURE__ */ jsx28(Glyph, {
+              children: /* @__PURE__ */ jsx25(Glyph, {
                 kind: "x",
                 label: "Failing"
               })
             }, "g"),
-            /* @__PURE__ */ jsx28("span", {
+            /* @__PURE__ */ jsx25("span", {
               children: name
             }, "n")
           ]
         }, name))
       }, "f"),
-      /* @__PURE__ */ jsx28(Disclosure, {
+      /* @__PURE__ */ jsx25(Disclosure, {
         id: "fc2-doctor-ok",
         summary: plural(healthy.length, "healthy check", "healthy checks"),
-        children: /* @__PURE__ */ jsx28("ul", {
+        children: /* @__PURE__ */ jsx25("ul", {
           className: "fc2-doc",
-          children: healthy.map((c) => /* @__PURE__ */ jsxs22("li", {
+          children: healthy.map((c) => /* @__PURE__ */ jsxs19("li", {
             "data-ok": "true",
             children: [
-              /* @__PURE__ */ jsx28("span", {
+              /* @__PURE__ */ jsx25("span", {
                 className: "fc2-tone",
                 "data-tone": "ok",
-                children: /* @__PURE__ */ jsx28(Glyph, {
+                children: /* @__PURE__ */ jsx25(Glyph, {
                   kind: "dot",
                   label: "Healthy"
                 })
               }, "g"),
-              /* @__PURE__ */ jsx28("span", {
+              /* @__PURE__ */ jsx25("span", {
                 children: c.name
               }, "n")
             ]
@@ -8304,22 +5063,22 @@ function openAgentSettings(e) {
   host.navigate(DEFAULT_AUX_MODEL_ROUTE);
 }
 function PolicyView({ data, onRecheck }) {
-  const panelBadge = data.verify_panel.valid ? /* @__PURE__ */ jsx28(Badge, {
+  const panelBadge = data.verify_panel.valid ? /* @__PURE__ */ jsx25(Badge, {
     tone: "ok",
     children: "Ready"
-  }, "b") : /* @__PURE__ */ jsx28(Badge, {
+  }, "b") : /* @__PURE__ */ jsx25(Badge, {
     tone: "warn",
     children: "Needs attention"
   }, "b");
   return [
-    /* @__PURE__ */ jsxs22("div", {
+    /* @__PURE__ */ jsxs19("div", {
       className: "fc2-policy-lead",
       children: [
-        /* @__PURE__ */ jsx28("p", {
+        /* @__PURE__ */ jsx25("p", {
           className: "fc2-sub",
           children: `Read-only here. ${precedenceLine(data.precedence)}.`
         }, "p"),
-        /* @__PURE__ */ jsx28("a", {
+        /* @__PURE__ */ jsx25("a", {
           className: "fc2-btn fc2-btn--sm",
           href: DEFAULT_AUX_MODEL_ROUTE,
           "data-action": "open-agent-settings",
@@ -8328,37 +5087,37 @@ function PolicyView({ data, onRecheck }) {
         }, "a")
       ]
     }, "lead"),
-    /* @__PURE__ */ jsx28(Section, {
+    /* @__PURE__ */ jsx25(Section, {
       id: "fc2-pg-h",
       title: "Global defaults",
-      children: /* @__PURE__ */ jsx28(PolicyList, {
+      children: /* @__PURE__ */ jsx25(PolicyList, {
         fields: data.defaults,
         level: "global"
       })
     }, "defaults"),
-    /* @__PURE__ */ jsx28(Section, {
+    /* @__PURE__ */ jsx25(Section, {
       id: "fc2-pm-h",
       title: "Phase models",
-      children: /* @__PURE__ */ jsx28(PhaseModels, {
+      children: /* @__PURE__ */ jsx25(PhaseModels, {
         models: data.phase_models
       })
     }, "models"),
-    /* @__PURE__ */ jsx28(Section, {
+    /* @__PURE__ */ jsx25(Section, {
       id: "fc2-pv-h",
       title: "Verification Panel",
       aside: panelBadge,
-      children: /* @__PURE__ */ jsx28(VerifyPanel, {
+      children: /* @__PURE__ */ jsx25(VerifyPanel, {
         panel: data.verify_panel
       })
     }, "panel"),
-    /* @__PURE__ */ jsx28(Section, {
+    /* @__PURE__ */ jsx25(Section, {
       id: "fc2-pw-h",
       title: "Watchdog",
-      children: /* @__PURE__ */ jsx28(KeyValue, {
+      children: /* @__PURE__ */ jsx25(KeyValue, {
         rows: watchdogRows(data.watchdog)
       })
     }, "watchdog"),
-    /* @__PURE__ */ jsx28(Doctor, {
+    /* @__PURE__ */ jsx25(Doctor, {
       doctor: data.doctor,
       onRecheck
     }, "doctor")
@@ -8372,12 +5131,12 @@ function PolicySection({ ctx }) {
       return;
     });
   };
-  return /* @__PURE__ */ jsx28("div", {
+  return /* @__PURE__ */ jsx25("div", {
     className: "fc2-policy",
-    children: /* @__PURE__ */ jsx28(ScreenState, {
+    children: /* @__PURE__ */ jsx25(ScreenState, {
       query,
       paused,
-      children: (data) => /* @__PURE__ */ jsx28(PolicyView, {
+      children: (data) => /* @__PURE__ */ jsx25(PolicyView, {
         data,
         onRecheck: recheck
       })
@@ -8391,16 +5150,16 @@ var patchRepo = (ctx, slug, fields) => ctx.rest(`/repos/${seg2(slug)}`, { method
 var postHarnessAudit = (ctx, slug) => ctx.rest(`/repos/${seg2(slug)}/harness/audit`, { method: "POST", body: {} });
 
 // src/desktop/views/repos/HarnessDrawer.tsx
-import { jsx as jsx29, jsxs as jsxs23 } from "react/jsx-runtime";
+import { jsx as jsx26, jsxs as jsxs20 } from "react/jsx-runtime";
 var AUDIT_NOTE = "Opening this drawer changes nothing. Run audit re-checks the commands now and adds one Harness audit row to the Ledger.";
 var DIGEST_SHOWN = 12;
 function Digest({ value }) {
   if (value === null)
-    return /* @__PURE__ */ jsx29("span", {
+    return /* @__PURE__ */ jsx26("span", {
       className: "fc2-help",
       children: "None"
     });
-  return /* @__PURE__ */ jsx29("code", {
+  return /* @__PURE__ */ jsx26("code", {
     className: "fc2-mono",
     title: value,
     children: value.length > DIGEST_SHOWN ? `${value.slice(0, DIGEST_SHOWN)}…` : value
@@ -8414,14 +5173,14 @@ function approvalText(h) {
 }
 function CommandList({ commands }) {
   if (commands.length === 0)
-    return /* @__PURE__ */ jsx29("p", {
+    return /* @__PURE__ */ jsx26("p", {
       className: "fc2-help",
       children: "No harness commands."
     });
-  return /* @__PURE__ */ jsx29("ul", {
+  return /* @__PURE__ */ jsx26("ul", {
     className: "fc2-cmds",
-    children: commands.map((c) => /* @__PURE__ */ jsx29("li", {
-      children: /* @__PURE__ */ jsx29("code", {
+    children: commands.map((c) => /* @__PURE__ */ jsx26("li", {
+      children: /* @__PURE__ */ jsx26("code", {
         className: "fc2-mono",
         children: c
       })
@@ -8435,26 +5194,26 @@ function CommandDiff({ harness }) {
   ];
   if (rows.length === 0)
     return null;
-  return /* @__PURE__ */ jsxs23("div", {
+  return /* @__PURE__ */ jsxs20("div", {
     className: "fc2-diff",
     role: "group",
     "aria-label": "Harness command diff",
     children: [
-      /* @__PURE__ */ jsx29("p", {
+      /* @__PURE__ */ jsx26("p", {
         className: "fc2-diff-h",
         children: `${plural(rows.length, "command change", "command changes")} since the approval`
       }, "h"),
-      /* @__PURE__ */ jsx29("ul", {
+      /* @__PURE__ */ jsx26("ul", {
         className: "fc2-diff-l",
-        children: rows.map((r) => /* @__PURE__ */ jsxs23("li", {
+        children: rows.map((r) => /* @__PURE__ */ jsxs20("li", {
           "data-op": r.op,
           children: [
-            /* @__PURE__ */ jsx29("span", {
+            /* @__PURE__ */ jsx26("span", {
               className: "fc2-diff-sign",
               "aria-label": r.op,
               children: r.sign
             }, "s"),
-            /* @__PURE__ */ jsx29("code", {
+            /* @__PURE__ */ jsx26("code", {
               className: "fc2-mono",
               children: r.c
             }, "c")
@@ -8467,7 +5226,7 @@ function CommandDiff({ harness }) {
 function auditLine(state) {
   if (state.s === "done") {
     const text = state.result.drifted === true ? "Audit recorded in the Ledger: the harness has drifted." : "Audit recorded in the Ledger: no drift found.";
-    return /* @__PURE__ */ jsx29("p", {
+    return /* @__PURE__ */ jsx26("p", {
       className: "fc2-help",
       role: "status",
       "data-audit": "done",
@@ -8475,7 +5234,7 @@ function auditLine(state) {
     });
   }
   if (state.s === "error")
-    return /* @__PURE__ */ jsx29("p", {
+    return /* @__PURE__ */ jsx26("p", {
       className: "fc2-err",
       role: "alert",
       "data-audit": "error",
@@ -8504,13 +5263,13 @@ function RunAudit({ ctx, slug }) {
     }
   };
   const busy = locks.has(slug);
-  return /* @__PURE__ */ jsxs23("div", {
+  return /* @__PURE__ */ jsxs20("div", {
     className: "fc2-audit",
     children: [
-      /* @__PURE__ */ jsxs23("div", {
+      /* @__PURE__ */ jsxs20("div", {
         className: "fc2-audit-row",
         children: [
-          /* @__PURE__ */ jsx29("button", {
+          /* @__PURE__ */ jsx26("button", {
             type: "button",
             className: "fc2-btn fc2-btn--sm",
             "data-action": "run-audit",
@@ -8521,7 +5280,7 @@ function RunAudit({ ctx, slug }) {
             },
             children: busy ? "Auditing…" : "Run audit"
           }, "b"),
-          /* @__PURE__ */ jsx29("span", {
+          /* @__PURE__ */ jsx26("span", {
             className: "fc2-help",
             children: AUDIT_NOTE
           }, "n")
@@ -8533,19 +5292,19 @@ function RunAudit({ ctx, slug }) {
 }
 function HarnessDrawer({ ctx, repo, name, onClose }) {
   const h = repo.harness;
-  return /* @__PURE__ */ jsxs23("section", {
+  return /* @__PURE__ */ jsxs20("section", {
     className: "fc2-drawer",
     "data-drawer": "harness",
     "aria-label": `Harness status for ${name}`,
     children: [
-      /* @__PURE__ */ jsxs23("div", {
+      /* @__PURE__ */ jsxs20("div", {
         className: "fc2-drawer-head",
         children: [
-          /* @__PURE__ */ jsx29("h4", {
+          /* @__PURE__ */ jsx26("h4", {
             className: "fc2-drawer-t",
             children: "Harness status · read-only"
           }, "t"),
-          /* @__PURE__ */ jsx29("button", {
+          /* @__PURE__ */ jsx26("button", {
             type: "button",
             className: "fc2-btn fc2-btn--sm fc2-btn--ghost",
             "data-action": "close-harness",
@@ -8554,50 +5313,50 @@ function HarnessDrawer({ ctx, repo, name, onClose }) {
           }, "x")
         ]
       }, "head"),
-      h.approved || h.reason === null ? null : /* @__PURE__ */ jsxs23("p", {
+      h.approved || h.reason === null ? null : /* @__PURE__ */ jsxs20("p", {
         className: "fc2-note",
         "data-tone": "warn",
         children: [
-          /* @__PURE__ */ jsx29(Glyph, {
+          /* @__PURE__ */ jsx26(Glyph, {
             kind: "dia"
           }),
           ` ${h.reason}`
         ]
       }, "why"),
-      /* @__PURE__ */ jsx29(KeyValue, {
+      /* @__PURE__ */ jsx26(KeyValue, {
         rows: [
           ["Approval", approvalText(h)],
-          ["Live digest", /* @__PURE__ */ jsx29(Digest, {
+          ["Live digest", /* @__PURE__ */ jsx26(Digest, {
             value: h.live_digest
           }, "l")],
-          ["Approved digest", /* @__PURE__ */ jsx29(Digest, {
+          ["Approved digest", /* @__PURE__ */ jsx26(Digest, {
             value: h.approved_digest
           }, "a")]
         ]
       }, "kv"),
-      /* @__PURE__ */ jsxs23("div", {
+      /* @__PURE__ */ jsxs20("div", {
         className: "fc2-drawer-sec",
         children: [
-          /* @__PURE__ */ jsx29("h5", {
+          /* @__PURE__ */ jsx26("h5", {
             className: "fc2-drawer-sub",
             children: `Commands · ${h.commands.length}`
           }, "h"),
-          /* @__PURE__ */ jsx29(CommandList, {
+          /* @__PURE__ */ jsx26(CommandList, {
             commands: h.commands
           }, "l")
         ]
       }, "cmds"),
-      /* @__PURE__ */ jsx29(CommandDiff, {
+      /* @__PURE__ */ jsx26(CommandDiff, {
         harness: h
       }, "diff"),
-      h.actions.length === 0 ? null : /* @__PURE__ */ jsx29("div", {
+      h.actions.length === 0 ? null : /* @__PURE__ */ jsx26("div", {
         className: "fc2-drawer-acts",
-        children: h.actions.map((a) => /* @__PURE__ */ jsx29(ActionControl, {
+        children: h.actions.map((a) => /* @__PURE__ */ jsx26(ActionControl, {
           ctx,
           action: a
         }, actionId(a)))
       }, "acts"),
-      /* @__PURE__ */ jsx29(RunAudit, {
+      /* @__PURE__ */ jsx26(RunAudit, {
         ctx,
         slug: repo.slug
       }, "audit")
@@ -8606,7 +5365,7 @@ function HarnessDrawer({ ctx, repo, name, onClose }) {
 }
 
 // src/desktop/views/repos/RepoPolicyEditor.tsx
-import { jsx as jsx30, jsxs as jsxs24 } from "react/jsx-runtime";
+import { jsx as jsx27, jsxs as jsxs21 } from "react/jsx-runtime";
 function liveChoice(spec, field) {
   if ((field.source === "repo" || field.source === "invalid") && field.value !== null)
     return String(field.value);
@@ -8653,23 +5412,23 @@ function applyEdit(edits, key, value, live) {
 function FieldControl({ slug, spec, field, value, dirty, onChange }) {
   const id = `fc2-pe-${slug}-${spec.key}`;
   const extra = value !== "" && !spec.options.includes(value) ? [value] : [];
-  return /* @__PURE__ */ jsxs24("div", {
+  return /* @__PURE__ */ jsxs21("div", {
     className: "fc2-field",
     "data-field": spec.key,
     "data-dirty": dirty ? "true" : "false",
     children: [
-      /* @__PURE__ */ jsxs24("label", {
+      /* @__PURE__ */ jsxs21("label", {
         className: "fc2-label",
         htmlFor: id,
         children: [
           spec.label,
-          dirty ? /* @__PURE__ */ jsx30("span", {
+          dirty ? /* @__PURE__ */ jsx27("span", {
             className: "fc2-changed",
             children: " · changed"
           }, "c") : null
         ]
       }, "l"),
-      spec.numeric === true ? /* @__PURE__ */ jsx30("input", {
+      spec.numeric === true ? /* @__PURE__ */ jsx27("input", {
         id,
         name: spec.key,
         className: "fc2-in",
@@ -8679,28 +5438,28 @@ function FieldControl({ slug, spec, field, value, dirty, onChange }) {
         inputMode: "numeric",
         value,
         onChange: (e) => onChange(String(e.target.value))
-      }, "s") : /* @__PURE__ */ jsxs24("select", {
+      }, "s") : /* @__PURE__ */ jsxs21("select", {
         id,
         name: spec.key,
         className: "fc2-in",
         value,
         onChange: (e) => onChange(String(e.target.value)),
         children: [
-          spec.clearable === true ? /* @__PURE__ */ jsx30("option", {
+          spec.clearable === true ? /* @__PURE__ */ jsx27("option", {
             value: "",
             children: `Inherit (global: ${fmtPolicyValue(field.inherited)})`
-          }, "__inherit") : value === "" ? /* @__PURE__ */ jsx30("option", {
+          }, "__inherit") : value === "" ? /* @__PURE__ */ jsx27("option", {
             value: "",
             disabled: true,
             children: "—"
           }, "__unset") : null,
-          [...spec.options, ...extra].map((o) => /* @__PURE__ */ jsx30("option", {
+          [...spec.options, ...extra].map((o) => /* @__PURE__ */ jsx27("option", {
             value: o,
             children: o
           }, o))
         ]
       }, "s"),
-      field.source === "invalid" ? /* @__PURE__ */ jsx30("span", {
+      field.source === "invalid" ? /* @__PURE__ */ jsx27("span", {
         className: "fc2-err",
         children: `Invalid value · using ${fmtPolicyValue(field.effective)}`
       }, "w") : null
@@ -8708,24 +5467,24 @@ function FieldControl({ slug, spec, field, value, dirty, onChange }) {
   });
 }
 function GuardBar2({ count, onKeep, onDiscard }) {
-  return /* @__PURE__ */ jsxs24("div", {
+  return /* @__PURE__ */ jsxs21("div", {
     className: "fc2-savebar",
     role: "alertdialog",
     "aria-label": "Discard changes?",
     "data-guard": "true",
     children: [
-      /* @__PURE__ */ jsx30("span", {
+      /* @__PURE__ */ jsx27("span", {
         className: "fc2-savebar-t",
         children: `Discard ${plural(count, "unsaved change", "unsaved changes")}?`
       }, "t"),
-      /* @__PURE__ */ jsx30("button", {
+      /* @__PURE__ */ jsx27("button", {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "keep-editing",
         onClick: onKeep,
         children: "Keep editing"
       }, "k"),
-      /* @__PURE__ */ jsx30("button", {
+      /* @__PURE__ */ jsx27("button", {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "discard",
@@ -8736,15 +5495,15 @@ function GuardBar2({ count, onKeep, onDiscard }) {
   });
 }
 function SaveBar({ count, saving, onClose }) {
-  return /* @__PURE__ */ jsxs24("div", {
+  return /* @__PURE__ */ jsxs21("div", {
     className: "fc2-savebar",
     children: [
-      /* @__PURE__ */ jsx30("span", {
+      /* @__PURE__ */ jsx27("span", {
         className: "fc2-savebar-t",
         "aria-live": "polite",
         children: count > 0 ? plural(count, "unsaved change", "unsaved changes") : "No changes yet"
       }, "t"),
-      /* @__PURE__ */ jsx30("button", {
+      /* @__PURE__ */ jsx27("button", {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "close-editor",
@@ -8752,7 +5511,7 @@ function SaveBar({ count, saving, onClose }) {
         onClick: onClose,
         children: count > 0 ? "Cancel" : "Close"
       }, "c"),
-      /* @__PURE__ */ jsx30("button", {
+      /* @__PURE__ */ jsx27("button", {
         type: "submit",
         className: "fc2-btn fc2-btn--sm fc2-btn--pri",
         "data-action": "save-policy",
@@ -8813,7 +5572,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
     e.stopPropagation();
     close();
   };
-  return /* @__PURE__ */ jsxs24("form", {
+  return /* @__PURE__ */ jsxs21("form", {
     className: "fc2-drawer fc2-editor",
     "data-editor": repo.slug,
     "aria-label": `Edit policy for ${name}`,
@@ -8824,14 +5583,14 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
     },
     onKeyDown,
     children: [
-      /* @__PURE__ */ jsx30("fieldset", {
+      /* @__PURE__ */ jsx27("fieldset", {
         className: "fc2-form-grid",
         disabled: saving,
         children: POLICY_FIELDS.map((spec) => {
           const field = repo[spec.key];
           const live = liveChoice(spec, field);
           const value = edits[spec.key] ?? live;
-          return /* @__PURE__ */ jsx30(FieldControl, {
+          return /* @__PURE__ */ jsx27(FieldControl, {
             slug: repo.slug,
             spec,
             field,
@@ -8844,12 +5603,12 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
           }, spec.key);
         })
       }, "f"),
-      error === null ? null : /* @__PURE__ */ jsx30("p", {
+      error === null ? null : /* @__PURE__ */ jsx27("p", {
         className: "fc2-err",
         role: "alert",
         children: error
       }, "e"),
-      guard && count > 0 ? /* @__PURE__ */ jsx30(GuardBar2, {
+      guard && count > 0 ? /* @__PURE__ */ jsx27(GuardBar2, {
         count,
         onKeep: () => setGuard(false),
         onDiscard: () => {
@@ -8857,7 +5616,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
           setGuard(false);
           onClose();
         }
-      }, "bar") : /* @__PURE__ */ jsx30(SaveBar, {
+      }, "bar") : /* @__PURE__ */ jsx27(SaveBar, {
         count,
         saving,
         onClose: close
@@ -8867,7 +5626,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
 }
 
 // src/desktop/views/repos/ReposList.tsx
-import { jsx as jsx31, jsxs as jsxs25 } from "react/jsx-runtime";
+import { jsx as jsx28, jsxs as jsxs22 } from "react/jsx-runtime";
 var REPOS_KEY = v2Key("repos");
 var ADD_REPO_COMMAND = "hermes factonio add owner/repo";
 var FORGE_LABEL = { github: "GitHub", gitlab: "GitLab", local: "Local" };
@@ -8879,18 +5638,18 @@ function repoMeta(repo) {
 }
 function HarnessBadge({ repo }) {
   const h = repo.harness;
-  return /* @__PURE__ */ jsxs25("span", {
+  return /* @__PURE__ */ jsxs22("span", {
     className: "fc2-repo-trust",
     "data-approved": h.approved ? "true" : "false",
     children: [
-      h.approved ? /* @__PURE__ */ jsx31(Badge, {
+      h.approved ? /* @__PURE__ */ jsx28(Badge, {
         tone: "ok",
         children: "Harness approved"
-      }, "b") : /* @__PURE__ */ jsx31(Badge, {
+      }, "b") : /* @__PURE__ */ jsx28(Badge, {
         tone: "warn",
         children: "Harness not approved"
       }, "b"),
-      h.approved || h.reason === null ? null : /* @__PURE__ */ jsx31("span", {
+      h.approved || h.reason === null ? null : /* @__PURE__ */ jsx28("span", {
         className: "fc2-help",
         children: h.reason
       }, "r")
@@ -8901,36 +5660,36 @@ function RepoCard({ ctx, repo, drawerOpen, onDrawer }) {
   const [editing, setEditing] = useState(false);
   const name = repoName(repo);
   const head = `fc2-repo-h-${repo.slug}`;
-  return /* @__PURE__ */ jsxs25("article", {
+  return /* @__PURE__ */ jsxs22("article", {
     className: "fc2-repo",
     "data-slug": repo.slug,
     "aria-labelledby": head,
     children: [
-      /* @__PURE__ */ jsxs25("header", {
+      /* @__PURE__ */ jsxs22("header", {
         className: "fc2-repo-head",
         children: [
-          /* @__PURE__ */ jsxs25("div", {
+          /* @__PURE__ */ jsxs22("div", {
             className: "fc2-repo-id",
             children: [
-              /* @__PURE__ */ jsx31("h3", {
+              /* @__PURE__ */ jsx28("h3", {
                 id: head,
                 className: "fc2-repo-t",
                 children: name
               }, "t"),
-              /* @__PURE__ */ jsx31("p", {
+              /* @__PURE__ */ jsx28("p", {
                 className: "fc2-help",
                 "data-field": "meta",
                 children: repoMeta(repo)
               }, "m")
             ]
           }, "id"),
-          /* @__PURE__ */ jsx31(HarnessBadge, {
+          /* @__PURE__ */ jsx28(HarnessBadge, {
             repo
           }, "trust"),
-          /* @__PURE__ */ jsxs25("div", {
+          /* @__PURE__ */ jsxs22("div", {
             className: "fc2-repo-acts",
             children: [
-              /* @__PURE__ */ jsx31("button", {
+              /* @__PURE__ */ jsx28("button", {
                 type: "button",
                 className: "fc2-btn fc2-btn--sm",
                 "data-action": "harness-open",
@@ -8938,7 +5697,7 @@ function RepoCard({ ctx, repo, drawerOpen, onDrawer }) {
                 onClick: () => onDrawer(!drawerOpen),
                 children: "Harness status"
               }, "h"),
-              /* @__PURE__ */ jsx31("button", {
+              /* @__PURE__ */ jsx28("button", {
                 type: "button",
                 className: "fc2-btn fc2-btn--sm",
                 "data-action": "edit-policy",
@@ -8951,16 +5710,16 @@ function RepoCard({ ctx, repo, drawerOpen, onDrawer }) {
           }, "acts")
         ]
       }, "head"),
-      editing ? /* @__PURE__ */ jsx31(RepoPolicyEditor, {
+      editing ? /* @__PURE__ */ jsx28(RepoPolicyEditor, {
         ctx,
         repo,
         name,
         onClose: () => setEditing(false)
-      }, "body") : /* @__PURE__ */ jsx31(PolicyList, {
+      }, "body") : /* @__PURE__ */ jsx28(PolicyList, {
         fields: repo,
         level: "repo"
       }, "body"),
-      drawerOpen ? /* @__PURE__ */ jsx31(HarnessDrawer, {
+      drawerOpen ? /* @__PURE__ */ jsx28(HarnessDrawer, {
         ctx,
         repo,
         name,
@@ -8971,10 +5730,10 @@ function RepoCard({ ctx, repo, drawerOpen, onDrawer }) {
 }
 function AddRepo({ ctx }) {
   const [open, setOpen] = useState(false);
-  return /* @__PURE__ */ jsxs25("div", {
+  return /* @__PURE__ */ jsxs22("div", {
     className: "fc2-add-repo",
     children: [
-      /* @__PURE__ */ jsx31("button", {
+      /* @__PURE__ */ jsx28("button", {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "add-repo",
@@ -8982,14 +5741,14 @@ function AddRepo({ ctx }) {
         onClick: () => setOpen((o) => !o),
         children: "Add a repository"
       }, "b"),
-      open ? /* @__PURE__ */ jsxs25("div", {
+      open ? /* @__PURE__ */ jsxs22("div", {
         className: "fc2-add-repo-body",
         children: [
-          /* @__PURE__ */ jsx31("p", {
+          /* @__PURE__ */ jsx28("p", {
             className: "fc2-help",
             children: "Repositories are registered from the command line, because Factonio has to read the checkout. Run this, and the repository appears here when it finishes."
           }, "p"),
-          /* @__PURE__ */ jsx31(CopyCommand, {
+          /* @__PURE__ */ jsx28(CopyCommand, {
             ctx,
             command: ADD_REPO_COMMAND,
             what: "registration command"
@@ -9001,11 +5760,11 @@ function AddRepo({ ctx }) {
 }
 function DefaultsLine({ data, onPolicy }) {
   const parts = POLICY_FIELDS.slice(0, 4).map((f) => `${f.label.toLowerCase()} ${fmtPolicyValue(data.defaults[f.key].effective)}`);
-  return /* @__PURE__ */ jsxs25("p", {
+  return /* @__PURE__ */ jsxs22("p", {
     className: "fc2-sub fc2-repos-defaults",
     children: [
       `Global defaults: ${parts.join(" · ")} · `,
-      /* @__PURE__ */ jsx31("button", {
+      /* @__PURE__ */ jsx28("button", {
         type: "button",
         className: "fc2-link",
         "data-action": "open-policy",
@@ -9017,20 +5776,20 @@ function DefaultsLine({ data, onPolicy }) {
 }
 function ReposList({ ctx, drawer, onDrawer, onPolicy }) {
   const { query, paused } = useV2Query(ctx, { queryKey: REPOS_KEY, queryFn: () => getRepos(ctx) });
-  return /* @__PURE__ */ jsxs25("div", {
+  return /* @__PURE__ */ jsxs22("div", {
     className: "fc2-repos",
     children: [
-      /* @__PURE__ */ jsx31(ScreenState, {
+      /* @__PURE__ */ jsx28(ScreenState, {
         query,
         paused,
         isEmpty: (d) => d.repos.length === 0,
         empty: "No repositories are registered yet.",
         children: (data) => [
-          /* @__PURE__ */ jsx31(DefaultsLine, {
+          /* @__PURE__ */ jsx28(DefaultsLine, {
             data,
             onPolicy
           }, "defaults"),
-          ...data.repos.map((r) => /* @__PURE__ */ jsx31(RepoCard, {
+          ...data.repos.map((r) => /* @__PURE__ */ jsx28(RepoCard, {
             ctx,
             repo: r,
             drawerOpen: drawer === r.slug,
@@ -9038,7 +5797,7 @@ function ReposList({ ctx, drawer, onDrawer, onPolicy }) {
           }, r.slug))
         ]
       }, "list"),
-      /* @__PURE__ */ jsx31(AddRepo, {
+      /* @__PURE__ */ jsx28(AddRepo, {
         ctx
       }, "add")
     ]
@@ -9046,7 +5805,7 @@ function ReposList({ ctx, drawer, onDrawer, onPolicy }) {
 }
 
 // src/desktop/views/page/ReposTab.tsx
-import { jsx as jsx32, jsxs as jsxs26 } from "react/jsx-runtime";
+import { jsx as jsx29, jsxs as jsxs23 } from "react/jsx-runtime";
 var SECTIONS = [{ value: "list", label: "Repositories" }, { value: "policy", label: "Factory policy & Doctor" }];
 function ReposTab({ ctx }) {
   const route = readRoute();
@@ -9068,40 +5827,40 @@ function ReposTab({ ctx }) {
     setDrawer(slug);
     navigatePage(slug === null ? { tab: "repos" } : { tab: "repos", repo: slug, harness: "1" });
   };
-  return /* @__PURE__ */ jsxs26("div", {
+  return /* @__PURE__ */ jsxs23("div", {
     className: "fc2-repos-tab",
     "data-section": section,
     children: [
-      /* @__PURE__ */ jsxs26("div", {
+      /* @__PURE__ */ jsxs23("div", {
         className: "fc2-repos-nav",
         children: [
-          /* @__PURE__ */ jsx32(Seg, {
+          /* @__PURE__ */ jsx29(Seg, {
             label: "Section",
             options: SECTIONS,
             value: section,
             onChange: (v) => go(v === "policy" ? "policy" : "list")
           }, "seg"),
-          /* @__PURE__ */ jsx32("p", {
+          /* @__PURE__ */ jsx29("p", {
             className: "fc2-sub",
             children: section === "list" ? "Per-repository policy and harness trust." : "Global defaults, models, the Verification Panel, the watchdog and environment health in one place."
           }, "sub")
         ]
       }, "nav"),
-      section === "list" ? /* @__PURE__ */ jsx32(CapabilityGate, {
+      section === "list" ? /* @__PURE__ */ jsx29(CapabilityGate, {
         status,
         requires: ["v2_repos"],
         surface: "Repositories",
-        children: () => /* @__PURE__ */ jsx32(ReposList, {
+        children: () => /* @__PURE__ */ jsx29(ReposList, {
           ctx,
           drawer,
           onDrawer: openDrawer,
           onPolicy: () => go("policy")
         })
-      }, "list") : /* @__PURE__ */ jsx32(CapabilityGate, {
+      }, "list") : /* @__PURE__ */ jsx29(CapabilityGate, {
         status,
         requires: ["v2_policy"],
         surface: "Factory policy & Doctor",
-        children: () => /* @__PURE__ */ jsx32(PolicySection, {
+        children: () => /* @__PURE__ */ jsx29(PolicySection, {
           ctx
         })
       }, "policy")
@@ -9155,13 +5914,13 @@ function useCardClock(active) {
 }
 
 // src/desktop/views/workstreams/Rounds.tsx
-import { jsx as jsx33, jsxs as jsxs27 } from "react/jsx-runtime";
+import { jsx as jsx30, jsxs as jsxs24 } from "react/jsx-runtime";
 function CardTime({ active, anchor }) {
   const now = useCardClock(anchor !== null);
   if (active === null && anchor === null)
     return null;
   const live = anchor === null ? 0 : Math.max(0, (now - anchor) / 1000);
-  return /* @__PURE__ */ jsx33("span", {
+  return /* @__PURE__ */ jsx30("span", {
     className: "fc2-timer",
     "data-live": anchor === null ? "false" : "true",
     children: fmtDur((active ?? 0) + live)
@@ -9169,37 +5928,37 @@ function CardTime({ active, anchor }) {
 }
 function VendorChip({ vendor, model }) {
   const text = [vendor, model].filter((s) => typeof s === "string" && s !== "").join(" · ");
-  return text === "" ? null : /* @__PURE__ */ jsx33("span", {
+  return text === "" ? null : /* @__PURE__ */ jsx30("span", {
     className: "fc2-chip",
     "data-chip": "vendor",
     children: text
   });
 }
 function CardRow({ card }) {
-  return /* @__PURE__ */ jsxs27("li", {
+  return /* @__PURE__ */ jsxs24("li", {
     className: "fc2-card",
     "data-id": card.id,
     "data-status": card.status,
     "data-phase": card.phase ?? undefined,
     children: [
-      /* @__PURE__ */ jsx33("span", {
+      /* @__PURE__ */ jsx30("span", {
         className: "fc2-card-status",
         children: card.status
       }, "s"),
-      /* @__PURE__ */ jsx33("span", {
+      /* @__PURE__ */ jsx30("span", {
         className: "fc2-card-title",
         children: card.title
       }, "t"),
-      /* @__PURE__ */ jsx33(VendorChip, {
+      /* @__PURE__ */ jsx30(VendorChip, {
         vendor: card.vendor,
         model: card.model_short
       }, "v"),
-      card.verdict ? /* @__PURE__ */ jsx33("span", {
+      card.verdict ? /* @__PURE__ */ jsx30("span", {
         className: "fc2-chip",
         "data-chip": "verdict",
         children: card.verdict
       }, "vd") : null,
-      /* @__PURE__ */ jsx33(CardTime, {
+      /* @__PURE__ */ jsx30(CardTime, {
         active: card.active_seconds,
         anchor: card.anchor_epoch_ms
       }, "time")
@@ -9207,18 +5966,18 @@ function CardRow({ card }) {
   });
 }
 function RoundHead({ round }) {
-  return /* @__PURE__ */ jsxs27("div", {
+  return /* @__PURE__ */ jsxs24("div", {
     className: "fc2-round-head",
     children: [
-      /* @__PURE__ */ jsx33("span", {
+      /* @__PURE__ */ jsx30("span", {
         className: "fc2-round-name",
         children: `Round ${round.index}`
       }, "n"),
-      round.duration_seconds === null ? null : /* @__PURE__ */ jsx33("span", {
+      round.duration_seconds === null ? null : /* @__PURE__ */ jsx30("span", {
         className: "fc2-help",
         children: fmtDur(round.duration_seconds)
       }, "d"),
-      Object.entries(round.verdicts).map(([phase, verdict]) => /* @__PURE__ */ jsx33(Badge, {
+      Object.entries(round.verdicts).map(([phase, verdict]) => /* @__PURE__ */ jsx30(Badge, {
         tone: "muted",
         children: `${phase}: ${verdict}`
       }, phase))
@@ -9226,18 +5985,18 @@ function RoundHead({ round }) {
   });
 }
 function RoundList({ rounds, keep = () => true }) {
-  return /* @__PURE__ */ jsx33("ol", {
+  return /* @__PURE__ */ jsx30("ol", {
     className: "fc2-rounds",
-    children: rounds.map((r) => /* @__PURE__ */ jsxs27("li", {
+    children: rounds.map((r) => /* @__PURE__ */ jsxs24("li", {
       className: "fc2-round",
       "data-round": String(r.index),
       children: [
-        /* @__PURE__ */ jsx33(RoundHead, {
+        /* @__PURE__ */ jsx30(RoundHead, {
           round: r
         }, "h"),
-        /* @__PURE__ */ jsx33("ul", {
+        /* @__PURE__ */ jsx30("ul", {
           className: "fc2-cards",
-          children: r.cards.filter(keep).map((c) => /* @__PURE__ */ jsx33(CardRow, {
+          children: r.cards.filter(keep).map((c) => /* @__PURE__ */ jsx30(CardRow, {
             card: c
           }, c.id))
         }, "c")
@@ -9246,27 +6005,27 @@ function RoundList({ rounds, keep = () => true }) {
   });
 }
 function RoundsHistory({ rounds }) {
-  return /* @__PURE__ */ jsxs27("section", {
+  return /* @__PURE__ */ jsxs24("section", {
     className: "fc2-sec",
     "aria-labelledby": "fc2-hist-h",
     "data-section": "history",
     children: [
-      /* @__PURE__ */ jsxs27("div", {
+      /* @__PURE__ */ jsxs24("div", {
         className: "fc2-sec-head",
         children: [
-          /* @__PURE__ */ jsx33("h3", {
+          /* @__PURE__ */ jsx30("h3", {
             id: "fc2-hist-h",
             children: "History"
           }, "t"),
-          /* @__PURE__ */ jsx33("span", {
+          /* @__PURE__ */ jsx30("span", {
             className: "fc2-sec-note",
             children: `${plural(rounds.length, "round", "rounds")}, oldest to newest`
           }, "m")
         ]
       }, "h"),
-      rounds.length > 0 ? /* @__PURE__ */ jsx33(RoundList, {
+      rounds.length > 0 ? /* @__PURE__ */ jsx30(RoundList, {
         rounds
-      }, "r") : /* @__PURE__ */ jsx33("p", {
+      }, "r") : /* @__PURE__ */ jsx30("p", {
         className: "fc2-help",
         children: "No cards yet. Cards appear when Build starts."
       }, "r")
@@ -9275,29 +6034,29 @@ function RoundsHistory({ rounds }) {
 }
 
 // src/desktop/views/workstreams/UnitRow.tsx
-import { jsx as jsx34, jsxs as jsxs28 } from "react/jsx-runtime";
+import { jsx as jsx31, jsxs as jsxs25 } from "react/jsx-runtime";
 var unitStageLabels = (taxonomy) => INSPECTOR_STAGES.slice(1).map((code) => taxonomyLabel(taxonomy, "stages", code));
 var stateWords = (state) => state.replace(/_/g, " ");
 function UnitRow({ unit, labels, onOpen }) {
-  return /* @__PURE__ */ jsx34("li", {
+  return /* @__PURE__ */ jsx31("li", {
     className: "fc2-unit",
     "data-unit": unit.key,
     "data-state": unit.state,
-    children: /* @__PURE__ */ jsxs28("button", {
+    children: /* @__PURE__ */ jsxs25("button", {
       type: "button",
       className: "fc2-unit-row",
       "data-action": "open-unit",
       onClick: onOpen,
       children: [
-        /* @__PURE__ */ jsx34(Spine, {
+        /* @__PURE__ */ jsx31(Spine, {
           states: unit.spine,
           labels
         }, "s"),
-        /* @__PURE__ */ jsx34("span", {
+        /* @__PURE__ */ jsx31("span", {
           className: "fc2-unit-title",
           children: unit.title
         }, "t"),
-        /* @__PURE__ */ jsx34("span", {
+        /* @__PURE__ */ jsx31("span", {
           className: "fc2-unit-state",
           children: stateWords(unit.state)
         }, "st")
@@ -9307,19 +6066,19 @@ function UnitRow({ unit, labels, onOpen }) {
 }
 
 // src/desktop/views/workstreams/StagePanels.tsx
-import { jsx as jsx35, jsxs as jsxs29, Fragment as Fragment3 } from "react/jsx-runtime";
+import { jsx as jsx32, jsxs as jsxs26, Fragment as Fragment3 } from "react/jsx-runtime";
 var FRAMING_WORDS = { awaiting: "awaiting your approval", attention: "needs attention" };
 var framingWord = (code) => code === null ? "not started" : FRAMING_WORDS[code] ?? stateWords(code);
 var FRAMING_GLYPH = { done: "pass", running: "running", awaiting: "warn", attention: "fail", skipped: "skipped" };
 var framingGlyph = (code) => code === null ? "pending" : FRAMING_GLYPH[code] ?? "pending";
-var Actions = ({ ctx, actions }) => /* @__PURE__ */ jsx35("div", {
+var Actions = ({ ctx, actions }) => /* @__PURE__ */ jsx32("div", {
   className: "fc2-acts",
-  children: actions.map((a) => /* @__PURE__ */ jsx35(ActionControl, {
+  children: actions.map((a) => /* @__PURE__ */ jsx32(ActionControl, {
     ctx,
     action: a
   }, actionId(a)))
 });
-var NotStarted = ({ children }) => /* @__PURE__ */ jsx35("p", {
+var NotStarted = ({ children }) => /* @__PURE__ */ jsx32("p", {
   className: "fc2-help",
   "data-empty": "stage",
   children
@@ -9333,12 +6092,12 @@ function FramingPanel({ ctx, detail }) {
   const rows = [["Define", framingWord(detail.framing.define)], ["Design", framingWord(detail.framing.design)]];
   if (detail.mode)
     rows.push(["Mode", detail.mode]);
-  return /* @__PURE__ */ jsxs29(Fragment3, {
+  return /* @__PURE__ */ jsxs26(Fragment3, {
     children: [
-      /* @__PURE__ */ jsx35(KeyValue, {
+      /* @__PURE__ */ jsx32(KeyValue, {
         rows
       }, "kv"),
-      detail.actions.length > 0 ? /* @__PURE__ */ jsx35(Actions, {
+      detail.actions.length > 0 ? /* @__PURE__ */ jsx32(Actions, {
         ctx,
         actions: detail.actions
       }, "a") : null
@@ -9348,44 +6107,44 @@ function FramingPanel({ ctx, detail }) {
 function BuildPanel({ unit }) {
   const isBuild = (c) => c.phase === "build";
   const rounds = unit.rounds.filter((r) => r.cards.some(isBuild));
-  return rounds.length > 0 ? /* @__PURE__ */ jsx35(RoundList, {
+  return rounds.length > 0 ? /* @__PURE__ */ jsx32(RoundList, {
     rounds,
     keep: isBuild
-  }) : /* @__PURE__ */ jsx35(NotStarted, {
+  }) : /* @__PURE__ */ jsx32(NotStarted, {
     children: "Not started. Build begins when the unit is planned."
   });
 }
 function CheckRow({ ctx, check }) {
-  return /* @__PURE__ */ jsxs29("li", {
+  return /* @__PURE__ */ jsxs26("li", {
     className: "fc2-check",
     "data-state": check.state,
     "data-name": check.name,
     children: [
-      /* @__PURE__ */ jsx35(Spine, {
+      /* @__PURE__ */ jsx32(Spine, {
         states: [check.state],
         labels: [check.name]
       }, "g"),
-      /* @__PURE__ */ jsxs29("span", {
+      /* @__PURE__ */ jsxs26("span", {
         className: "fc2-check-name",
         children: [
-          /* @__PURE__ */ jsx35("span", {
+          /* @__PURE__ */ jsx32("span", {
             className: "fc2-help",
             children: check.group
           }, "g"),
-          /* @__PURE__ */ jsx35("code", {
+          /* @__PURE__ */ jsx32("code", {
             className: "fc2-mono",
             children: check.name
           }, "c")
         ]
       }, "n"),
-      check.url ? /* @__PURE__ */ jsx35("button", {
+      check.url ? /* @__PURE__ */ jsx32("button", {
         type: "button",
         className: "fc2-link",
         "data-action": "open-run",
         onClick: () => openExternalUrl(ctx, check.url ?? ""),
         children: "Open the run"
       }, "u") : null,
-      check.repro_command ? /* @__PURE__ */ jsx35(CopyCommand, {
+      check.repro_command ? /* @__PURE__ */ jsx32(CopyCommand, {
         ctx,
         command: check.repro_command,
         what: "repro command"
@@ -9395,12 +6154,12 @@ function CheckRow({ ctx, check }) {
 }
 function MechanicalPanel({ ctx, unit }) {
   if (unit.checks.length === 0)
-    return /* @__PURE__ */ jsx35(NotStarted, {
+    return /* @__PURE__ */ jsx32(NotStarted, {
       children: "Not started. It runs the approved harness commands and the Formal Check when Build finishes."
     });
-  return /* @__PURE__ */ jsx35("ul", {
+  return /* @__PURE__ */ jsx32("ul", {
     className: "fc2-checks",
-    children: unit.checks.map((c) => /* @__PURE__ */ jsx35(CheckRow, {
+    children: unit.checks.map((c) => /* @__PURE__ */ jsx32(CheckRow, {
       ctx,
       check: c
     }, `${c.group}/${c.name}`))
@@ -9410,28 +6169,28 @@ function PanelLanes({ panel }) {
   const rows = [["Consensus", panel.consensus]];
   if (panel.has_disagreement)
     rows.push(["Dissent", panel.dissent_lead ?? "A lane disagrees."]);
-  return /* @__PURE__ */ jsxs29(Fragment3, {
+  return /* @__PURE__ */ jsxs26(Fragment3, {
     children: [
-      /* @__PURE__ */ jsx35(KeyValue, {
+      /* @__PURE__ */ jsx32(KeyValue, {
         rows
       }, "kv"),
-      /* @__PURE__ */ jsx35("ul", {
+      /* @__PURE__ */ jsx32("ul", {
         className: "fc2-cards",
         "aria-label": "Verification Panel lanes",
-        children: panel.lanes.map((l) => /* @__PURE__ */ jsxs29("li", {
+        children: panel.lanes.map((l) => /* @__PURE__ */ jsxs26("li", {
           className: "fc2-card",
           "data-id": l.card_id,
           "data-status": l.status,
           children: [
-            /* @__PURE__ */ jsx35("span", {
+            /* @__PURE__ */ jsx32("span", {
               className: "fc2-card-status",
               children: l.phase ?? l.status
             }, "p"),
-            /* @__PURE__ */ jsx35(VendorChip, {
+            /* @__PURE__ */ jsx32(VendorChip, {
               vendor: l.vendor,
               model: l.model_short
             }, "v"),
-            /* @__PURE__ */ jsx35("span", {
+            /* @__PURE__ */ jsx32("span", {
               className: "fc2-card-title",
               children: l.verdict ?? l.status
             }, "vd")
@@ -9444,18 +6203,18 @@ function PanelLanes({ panel }) {
 function AiPanel({ unit }) {
   const isVerify = (c) => c.phase !== null && c.phase !== "build";
   const rounds = unit.rounds.filter((r) => r.cards.some(isVerify));
-  const body = unit.panel !== null ? /* @__PURE__ */ jsx35(PanelLanes, {
+  const body = unit.panel !== null ? /* @__PURE__ */ jsx32(PanelLanes, {
     panel: unit.panel
-  }, "p") : rounds.length > 0 ? /* @__PURE__ */ jsx35(RoundList, {
+  }, "p") : rounds.length > 0 ? /* @__PURE__ */ jsx32(RoundList, {
     rounds,
     keep: isVerify
-  }, "r") : /* @__PURE__ */ jsx35(NotStarted, {
+  }, "r") : /* @__PURE__ */ jsx32(NotStarted, {
     children: "Not started. Code Check and Behavior Check run after Mechanical Verification."
   }, "n");
-  return /* @__PURE__ */ jsxs29(Fragment3, {
+  return /* @__PURE__ */ jsxs26(Fragment3, {
     children: [
       body,
-      unit.countersign ? /* @__PURE__ */ jsx35("p", {
+      unit.countersign ? /* @__PURE__ */ jsx32("p", {
         className: "fc2-note",
         "data-countersign": unit.countersign.id,
         children: `Countersigned by the owner · record ${unit.countersign.id}${unit.countersign.panel_id ? ` · panel ${unit.countersign.panel_id}` : ""}`
@@ -9465,35 +6224,35 @@ function AiPanel({ unit }) {
 }
 function GateFacts({ gate }) {
   const rows = [["State", stageStateWord(gate.state)], ["Method", gate.method ?? "—"]];
-  rows.push(["Head", gate.head_sha ? /* @__PURE__ */ jsx35("code", {
+  rows.push(["Head", gate.head_sha ? /* @__PURE__ */ jsx32("code", {
     className: "fc2-mono",
     children: shortSha(gate.head_sha)
   }, "sha") : "—"]);
   rows.push(["Checked", msAgo(gate.snapshot_ms)]);
-  return /* @__PURE__ */ jsx35(KeyValue, {
+  return /* @__PURE__ */ jsx32(KeyValue, {
     rows
   });
 }
 function GatePanel({ unit }) {
   const gate = unit.merge_gate;
   if (gate === null)
-    return /* @__PURE__ */ jsx35(NotStarted, {
+    return /* @__PURE__ */ jsx32(NotStarted, {
       children: "Not started. CI, reviews and branch freshness are checked after AI Verification."
     });
-  return /* @__PURE__ */ jsxs29(Fragment3, {
+  return /* @__PURE__ */ jsxs26(Fragment3, {
     children: [
-      gate.stale ? /* @__PURE__ */ jsx35("p", {
+      gate.stale ? /* @__PURE__ */ jsx32("p", {
         className: "fc2-note",
         "data-tone": "warn",
         role: "status",
         children: "This Merge Gate snapshot is stale; a refresh is under way."
       }, "stale") : null,
-      /* @__PURE__ */ jsx35(GateFacts, {
+      /* @__PURE__ */ jsx32(GateFacts, {
         gate
       }, "f"),
-      /* @__PURE__ */ jsx35("div", {
+      /* @__PURE__ */ jsx32("div", {
         className: "fc2-cells",
-        children: gate.cells.map((c) => /* @__PURE__ */ jsx35(Badge, {
+        children: gate.cells.map((c) => /* @__PURE__ */ jsx32(Badge, {
           tone: c.state,
           children: c.label
         }, c.key))
@@ -9509,21 +6268,21 @@ var PANELS = {
 };
 function StagePanel({ stage, title, ...p }) {
   const Panel = p.unit === null ? undefined : PANELS[stage];
-  return /* @__PURE__ */ jsxs29("section", {
+  return /* @__PURE__ */ jsxs26("section", {
     className: "fc2-stage-panel",
     id: "fc2-stage-panel",
     role: "tabpanel",
     "aria-labelledby": `fc2-step-${stage}`,
     "data-stage": stage,
     children: [
-      /* @__PURE__ */ jsx35("h3", {
+      /* @__PURE__ */ jsx32("h3", {
         className: "fc2-stage-title",
         children: title
       }, "h"),
-      Panel === undefined || p.unit === null ? /* @__PURE__ */ jsx35(FramingPanel, {
+      Panel === undefined || p.unit === null ? /* @__PURE__ */ jsx32(FramingPanel, {
         ctx: p.ctx,
         detail: p.detail
-      }, "b") : /* @__PURE__ */ jsx35(Panel, {
+      }, "b") : /* @__PURE__ */ jsx32(Panel, {
         ...p,
         unit: p.unit
       }, "b")
@@ -9532,7 +6291,7 @@ function StagePanel({ stage, title, ...p }) {
 }
 
 // src/desktop/views/workstreams/Inspector.tsx
-import { jsx as jsx36, jsxs as jsxs30, Fragment as Fragment4 } from "react/jsx-runtime";
+import { jsx as jsx33, jsxs as jsxs27, Fragment as Fragment4 } from "react/jsx-runtime";
 var FRAMING = "framing";
 function stepsOf(detail, unit) {
   const { define, design } = detail.framing;
@@ -9558,12 +6317,12 @@ function Stepper({ steps, stage, go }) {
       globalThis.document?.getElementById?.(`fc2-step-${next.stage}`)?.focus?.();
     } catch {}
   };
-  return /* @__PURE__ */ jsx36("div", {
+  return /* @__PURE__ */ jsx33("div", {
     className: "fc2-stepper",
     role: "tablist",
     "aria-label": "Stages, oldest to newest",
     onKeyDown,
-    children: steps.map((s) => /* @__PURE__ */ jsxs30("button", {
+    children: steps.map((s) => /* @__PURE__ */ jsxs27("button", {
       type: "button",
       role: "tab",
       id: `fc2-step-${s.stage}`,
@@ -9574,15 +6333,15 @@ function Stepper({ steps, stage, go }) {
       tabIndex: s.stage === stage ? 0 : -1,
       onClick: () => go({ stage: s.stage }),
       children: [
-        /* @__PURE__ */ jsx36(Spine, {
+        /* @__PURE__ */ jsx33(Spine, {
           states: [s.state],
           labels: [s.label]
         }, "g"),
-        /* @__PURE__ */ jsx36("span", {
+        /* @__PURE__ */ jsx33("span", {
           className: "fc2-step-name",
           children: s.label
         }, "n"),
-        /* @__PURE__ */ jsx36("span", {
+        /* @__PURE__ */ jsx33("span", {
           className: "fc2-step-sub",
           children: s.sub
         }, "s")
@@ -9595,45 +6354,45 @@ function ChangeLink({ ctx, unit }) {
   if (change === null)
     return null;
   const label = `#${String(change.change_id)}`;
-  return change.url ? /* @__PURE__ */ jsx36("button", {
+  return change.url ? /* @__PURE__ */ jsx33("button", {
     type: "button",
     className: "fc2-link",
     "data-action": "open-change",
     onClick: () => openExternalUrl(ctx, change.url ?? ""),
     children: label
-  }) : /* @__PURE__ */ jsx36("code", {
+  }) : /* @__PURE__ */ jsx33("code", {
     className: "fc2-mono",
     children: label
   });
 }
 function Recap({ ctx, unit, open, toggle }) {
   const sha = unit.merge_gate?.head_sha ?? unit.change?.head_sha ?? null;
-  return /* @__PURE__ */ jsxs30("section", {
+  return /* @__PURE__ */ jsxs27("section", {
     className: "fc2-recap",
     "aria-label": "Merge recap",
     children: [
-      /* @__PURE__ */ jsx36(Badge, {
+      /* @__PURE__ */ jsx33(Badge, {
         tone: "ok",
         size: "md",
         children: unit.badge
       }, "b"),
-      /* @__PURE__ */ jsxs30("span", {
+      /* @__PURE__ */ jsxs27("span", {
         className: "fc2-recap-text",
         children: [
-          /* @__PURE__ */ jsx36(ChangeLink, {
+          /* @__PURE__ */ jsx33(ChangeLink, {
             ctx,
             unit
           }, "c"),
-          unit.merge_gate?.method ? /* @__PURE__ */ jsx36("span", {
+          unit.merge_gate?.method ? /* @__PURE__ */ jsx33("span", {
             children: ` · ${unit.merge_gate.method}`
           }, "m") : null,
-          sha ? /* @__PURE__ */ jsx36("code", {
+          sha ? /* @__PURE__ */ jsx33("code", {
             className: "fc2-mono",
             children: ` ${shortSha(sha)}`
           }, "s") : null
         ]
       }, "t"),
-      /* @__PURE__ */ jsx36("button", {
+      /* @__PURE__ */ jsx33("button", {
         type: "button",
         className: "fc2-btn fc2-btn--sm",
         "data-action": "show-stages",
@@ -9652,29 +6411,29 @@ function unitRows(unit, scanned) {
   return [...byId.values()].sort((a, b) => (a.ts_ms ?? 0) - (b.ts_ms ?? 0));
 }
 function DecisionList({ rows }) {
-  return /* @__PURE__ */ jsx36("ul", {
+  return /* @__PURE__ */ jsx33("ul", {
     className: "fc2-decisions",
-    children: rows.map((d) => /* @__PURE__ */ jsxs30("li", {
+    children: rows.map((d) => /* @__PURE__ */ jsxs27("li", {
       className: "fc2-decision",
       "data-id": d.id,
       children: [
-        /* @__PURE__ */ jsx36("span", {
+        /* @__PURE__ */ jsx33("span", {
           className: "fc2-help",
           children: fmtAgo(d.ts)
         }, "w"),
-        /* @__PURE__ */ jsx36("span", {
+        /* @__PURE__ */ jsx33("span", {
           className: "fc2-decision-label",
           children: d.label
         }, "l"),
-        /* @__PURE__ */ jsx36(Badge, {
+        /* @__PURE__ */ jsx33(Badge, {
           tone: d.result_tone,
           children: d.result_label
         }, "r"),
-        /* @__PURE__ */ jsx36("span", {
+        /* @__PURE__ */ jsx33("span", {
           className: "fc2-help",
           children: d.actor
         }, "a"),
-        d.why ? /* @__PURE__ */ jsx36("span", {
+        d.why ? /* @__PURE__ */ jsx33("span", {
           className: "fc2-decision-why",
           children: d.why
         }, "y") : null
@@ -9686,21 +6445,21 @@ function DecisionsBody({ ctx, ws, unit }) {
   const { query, paused, older } = useWorkstreamDecisions(ctx, ws);
   const scanned = older.pages.flatMap((p) => p.items);
   const rows = unitRows(unit, scanned);
-  return /* @__PURE__ */ jsx36(ScreenState, {
+  return /* @__PURE__ */ jsx33(ScreenState, {
     query,
     paused,
     isEmpty: () => rows.length === 0 && !older.canLoad,
     empty: NO_DECISIONS,
-    children: () => /* @__PURE__ */ jsxs30(Fragment4, {
+    children: () => /* @__PURE__ */ jsxs27(Fragment4, {
       children: [
-        rows.length === 0 ? /* @__PURE__ */ jsx36("p", {
+        rows.length === 0 ? /* @__PURE__ */ jsx33("p", {
           className: "fc2-help",
           "data-empty": "window",
           children: `No decisions in the newest ${plural(scanned.length, "workstream row", "workstream rows")}.`
-        }, "l") : /* @__PURE__ */ jsx36(DecisionList, {
+        }, "l") : /* @__PURE__ */ jsx33(DecisionList, {
           rows
         }, "l"),
-        older.canLoad ? /* @__PURE__ */ jsx36("button", {
+        older.canLoad ? /* @__PURE__ */ jsx33("button", {
           type: "button",
           className: "fc2-btn fc2-more",
           "data-action": "load-older-decisions",
@@ -9711,7 +6470,7 @@ function DecisionsBody({ ctx, ws, unit }) {
           },
           children: "Load older decisions"
         }, "more") : null,
-        older.error ? /* @__PURE__ */ jsx36("p", {
+        older.error ? /* @__PURE__ */ jsx33("p", {
           className: "fc2-err",
           role: "alert",
           children: older.error
@@ -9722,29 +6481,29 @@ function DecisionsBody({ ctx, ws, unit }) {
 }
 function UnitDecisions({ ctx, ws, unit }) {
   const { status } = useStatusQuery(ctx);
-  return /* @__PURE__ */ jsxs30("section", {
+  return /* @__PURE__ */ jsxs27("section", {
     className: "fc2-sec",
     "aria-labelledby": "fc2-dec-h",
     "data-section": "decisions",
     children: [
-      /* @__PURE__ */ jsxs30("div", {
+      /* @__PURE__ */ jsxs27("div", {
         className: "fc2-sec-head",
         children: [
-          /* @__PURE__ */ jsx36("h3", {
+          /* @__PURE__ */ jsx33("h3", {
             id: "fc2-dec-h",
             children: "Decisions on this unit"
           }, "t"),
-          /* @__PURE__ */ jsx36("span", {
+          /* @__PURE__ */ jsx33("span", {
             className: "fc2-sec-note",
             children: "by people, oldest to newest"
           }, "m")
         ]
       }, "h"),
-      /* @__PURE__ */ jsx36(CapabilityGate, {
+      /* @__PURE__ */ jsx33(CapabilityGate, {
         status,
         requires: ["v2_trail"],
         surface: "Unit decisions",
-        children: () => /* @__PURE__ */ jsx36(DecisionsBody, {
+        children: () => /* @__PURE__ */ jsx33(DecisionsBody, {
           ctx,
           ws,
           unit
@@ -9755,16 +6514,16 @@ function UnitDecisions({ ctx, ws, unit }) {
 }
 function ActionBar({ ctx, actions, item }) {
   const text = item ? [item.sentence, item.context].filter(Boolean).join(" ") : actions.length === 0 ? "Nothing needed from you" : "";
-  return /* @__PURE__ */ jsxs30("div", {
+  return /* @__PURE__ */ jsxs27("div", {
     className: "fc2-actbar",
     role: "region",
     "aria-label": "Owner action",
     children: [
-      text ? /* @__PURE__ */ jsx36("p", {
+      text ? /* @__PURE__ */ jsx33("p", {
         className: "fc2-actbar-text",
         children: text
       }, "t") : null,
-      actions.length > 0 ? /* @__PURE__ */ jsx36(Actions, {
+      actions.length > 0 ? /* @__PURE__ */ jsx33(Actions, {
         ctx,
         actions
       }, "a") : null
@@ -9772,16 +6531,16 @@ function ActionBar({ ctx, actions, item }) {
   });
 }
 function NotHere({ title, go }) {
-  return /* @__PURE__ */ jsxs30("div", {
+  return /* @__PURE__ */ jsxs27("div", {
     className: "fc2-calm",
     "data-empty": "not-found",
     role: "status",
     children: [
-      /* @__PURE__ */ jsx36("h3", {
+      /* @__PURE__ */ jsx33("h3", {
         className: "fc2-calm-title",
         children: title
       }, "h"),
-      /* @__PURE__ */ jsx36("button", {
+      /* @__PURE__ */ jsx33("button", {
         type: "button",
         className: "fc2-link",
         "data-action": "back-to-workstreams",
@@ -9792,37 +6551,37 @@ function NotHere({ title, go }) {
   });
 }
 function Breadcrumb({ detail, unit, go }) {
-  return /* @__PURE__ */ jsxs30("nav", {
+  return /* @__PURE__ */ jsxs27("nav", {
     className: "fc2-bc",
     "aria-label": "Breadcrumb",
     children: [
-      /* @__PURE__ */ jsx36("button", {
+      /* @__PURE__ */ jsx33("button", {
         type: "button",
         className: "fc2-link",
         "data-action": "crumb-workstreams",
         onClick: () => go({ ws: null, unit: null, stage: null }),
         children: "Workstreams"
       }, "w"),
-      /* @__PURE__ */ jsx36("span", {
+      /* @__PURE__ */ jsx33("span", {
         "aria-hidden": "true",
         children: "/"
       }, "s1"),
-      unit === null ? /* @__PURE__ */ jsx36("span", {
+      unit === null ? /* @__PURE__ */ jsx33("span", {
         "aria-current": "page",
         children: detail.title
       }, "t") : [
-        /* @__PURE__ */ jsx36("button", {
+        /* @__PURE__ */ jsx33("button", {
           type: "button",
           className: "fc2-link",
           "data-action": "crumb-ws",
           onClick: () => go({ unit: null, stage: null }),
           children: detail.title
         }, "t"),
-        /* @__PURE__ */ jsx36("span", {
+        /* @__PURE__ */ jsx33("span", {
           "aria-hidden": "true",
           children: "/"
         }, "s2"),
-        /* @__PURE__ */ jsx36("span", {
+        /* @__PURE__ */ jsx33("span", {
           "aria-current": "page",
           children: unit.title
         }, "u")
@@ -9831,28 +6590,28 @@ function Breadcrumb({ detail, unit, go }) {
   });
 }
 function Header({ ctx, detail, unit }) {
-  return /* @__PURE__ */ jsxs30("header", {
+  return /* @__PURE__ */ jsxs27("header", {
     className: "fc2-view-head fc2-insp-head",
     children: [
-      /* @__PURE__ */ jsx36("h2", {
+      /* @__PURE__ */ jsx33("h2", {
         className: "fc2-view-title",
         children: unit?.title ?? detail.title
       }, "t"),
-      /* @__PURE__ */ jsxs30("div", {
+      /* @__PURE__ */ jsxs27("div", {
         className: "fc2-insp-meta",
         children: [
-          unit === null ? /* @__PURE__ */ jsx36(Badge, {
+          unit === null ? /* @__PURE__ */ jsx33(Badge, {
             tone: detail.tone,
             children: detail.status_label
-          }, "b") : /* @__PURE__ */ jsx36(Badge, {
+          }, "b") : /* @__PURE__ */ jsx33(Badge, {
             tone: unit.tone ?? "muted",
             children: unit.badge
           }, "b"),
-          unit === null ? null : /* @__PURE__ */ jsx36(ChangeLink, {
+          unit === null ? null : /* @__PURE__ */ jsx33(ChangeLink, {
             ctx,
             unit
           }, "c"),
-          /* @__PURE__ */ jsx36("span", {
+          /* @__PURE__ */ jsx33("span", {
             className: "fc2-help",
             children: detail.repo ?? "No repository"
           }, "r")
@@ -9863,23 +6622,23 @@ function Header({ ctx, detail, unit }) {
 }
 function UnitsSection({ detail, go, labels }) {
   if (detail.units.length === 0)
-    return /* @__PURE__ */ jsx36("p", {
+    return /* @__PURE__ */ jsx33("p", {
       className: "fc2-help",
       children: "Units appear when the design is approved."
     });
-  return /* @__PURE__ */ jsxs30("section", {
+  return /* @__PURE__ */ jsxs27("section", {
     className: "fc2-sec",
     "aria-labelledby": "fc2-units-h",
     "data-section": "units",
     children: [
-      /* @__PURE__ */ jsx36("h3", {
+      /* @__PURE__ */ jsx33("h3", {
         id: "fc2-units-h",
         className: "fc2-sec-head",
         children: "Units"
       }, "h"),
-      /* @__PURE__ */ jsx36("ul", {
+      /* @__PURE__ */ jsx33("ul", {
         className: "fc2-units",
-        children: detail.units.map((u) => /* @__PURE__ */ jsx36(UnitRow, {
+        children: detail.units.map((u) => /* @__PURE__ */ jsx33(UnitRow, {
           unit: u,
           labels,
           onOpen: () => go({ unit: u.key, stage: null })
@@ -9893,7 +6652,7 @@ function Stages({ ctx, detail, unit, route, go }) {
   const steps = stepsOf(detail, unit);
   const stage = selectedStage(steps, route.stage);
   const merged = unit !== null && unit.state === "merged";
-  const recap = merged ? /* @__PURE__ */ jsx36(Recap, {
+  const recap = merged ? /* @__PURE__ */ jsx33(Recap, {
     ctx,
     unit,
     open: showStages,
@@ -9901,15 +6660,15 @@ function Stages({ ctx, detail, unit, route, go }) {
   }, "recap") : null;
   if (merged && !showStages)
     return recap;
-  return /* @__PURE__ */ jsxs30(Fragment4, {
+  return /* @__PURE__ */ jsxs27(Fragment4, {
     children: [
       recap,
-      /* @__PURE__ */ jsx36(Stepper, {
+      /* @__PURE__ */ jsx33(Stepper, {
         steps,
         stage,
         go
       }, "steps"),
-      /* @__PURE__ */ jsx36(StagePanel, {
+      /* @__PURE__ */ jsx33(StagePanel, {
         ctx,
         detail,
         unit,
@@ -9920,12 +6679,12 @@ function Stages({ ctx, detail, unit, route, go }) {
   });
 }
 function UnitSections({ ctx, detail, unit }) {
-  return /* @__PURE__ */ jsxs30(Fragment4, {
+  return /* @__PURE__ */ jsxs27(Fragment4, {
     children: [
-      /* @__PURE__ */ jsx36(RoundsHistory, {
+      /* @__PURE__ */ jsx33(RoundsHistory, {
         rounds: unit.rounds
       }, "hist"),
-      /* @__PURE__ */ jsx36(UnitDecisions, {
+      /* @__PURE__ */ jsx33(UnitDecisions, {
         ctx,
         ws: detail.workstream,
         unit
@@ -9938,40 +6697,40 @@ function InspectorContent({ ctx, detail, route, go }) {
   const taxonomy = useTaxonomy2(ctx);
   const inbox = useGlobalInbox(ctx).inbox.data;
   if (route.unit !== null && unit === null)
-    return /* @__PURE__ */ jsx36(NotHere, {
+    return /* @__PURE__ */ jsx33(NotHere, {
       title: "That unit is not in this workstream",
       go
     });
   const item = inbox?.items.find((i) => i.workstream === detail.workstream && i.unit_key === (unit?.key ?? null));
-  return /* @__PURE__ */ jsxs30(Fragment4, {
+  return /* @__PURE__ */ jsxs27(Fragment4, {
     children: [
-      /* @__PURE__ */ jsx36(Breadcrumb, {
+      /* @__PURE__ */ jsx33(Breadcrumb, {
         detail,
         unit,
         go
       }, "bc"),
-      /* @__PURE__ */ jsx36(Header, {
+      /* @__PURE__ */ jsx33(Header, {
         ctx,
         detail,
         unit
       }, "h"),
-      /* @__PURE__ */ jsx36(Stages, {
+      /* @__PURE__ */ jsx33(Stages, {
         ctx,
         detail,
         unit,
         route,
         go
       }, "stages"),
-      unit === null ? /* @__PURE__ */ jsx36(UnitsSection, {
+      unit === null ? /* @__PURE__ */ jsx33(UnitsSection, {
         detail,
         go,
         labels: unitStageLabels(taxonomy)
-      }, "units") : /* @__PURE__ */ jsx36(UnitSections, {
+      }, "units") : /* @__PURE__ */ jsx33(UnitSections, {
         ctx,
         detail,
         unit
       }, "unit"),
-      /* @__PURE__ */ jsx36(ActionBar, {
+      /* @__PURE__ */ jsx33(ActionBar, {
         ctx,
         actions: unit?.actions ?? detail.actions,
         item
@@ -9987,14 +6746,14 @@ function InspectorBody({ ctx, ws, route, go }) {
     refreshWorkstream(ctx, statusData, ws);
   }, [ctx, statusData, ws]);
   if (query.data === undefined && query.isError && parseV2Error(query.error).status === 404)
-    return /* @__PURE__ */ jsx36(NotHere, {
+    return /* @__PURE__ */ jsx33(NotHere, {
       title: "That workstream is not here",
       go
     });
-  return /* @__PURE__ */ jsx36(ScreenState, {
+  return /* @__PURE__ */ jsx33(ScreenState, {
     query,
     paused,
-    children: (detail) => /* @__PURE__ */ jsx36(InspectorContent, {
+    children: (detail) => /* @__PURE__ */ jsx33(InspectorContent, {
       ctx,
       detail,
       route,
@@ -10004,14 +6763,14 @@ function InspectorBody({ ctx, ws, route, go }) {
 }
 function Inspector({ ctx, ws, route, go }) {
   const { status } = useStatusQuery(ctx);
-  return /* @__PURE__ */ jsx36("div", {
+  return /* @__PURE__ */ jsx33("div", {
     className: "fc2-inspector",
     "data-ws": ws,
-    children: /* @__PURE__ */ jsx36(CapabilityGate, {
+    children: /* @__PURE__ */ jsx33(CapabilityGate, {
       status,
       requires: ["v2_workstreams"],
       surface: "The Unit Inspector",
-      children: () => /* @__PURE__ */ jsx36(InspectorBody, {
+      children: () => /* @__PURE__ */ jsx33(InspectorBody, {
         ctx,
         ws,
         route,
@@ -10040,21 +6799,21 @@ function useWorkstreamsRoute() {
 }
 
 // src/desktop/views/workstreams/WorkstreamsList.tsx
-import { jsx as jsx37, jsxs as jsxs31, Fragment as Fragment5 } from "react/jsx-runtime";
+import { jsx as jsx34, jsxs as jsxs28, Fragment as Fragment5 } from "react/jsx-runtime";
 var ALL = "all";
 var unitsLine = (w) => w.planned_units === null ? `${plural(w.done_units, "unit", "units")} done` : `${w.done_units} of ${plural(w.planned_units, "unit", "units")} done`;
 function WorkstreamCard({ w, labels, go }) {
-  return /* @__PURE__ */ jsxs31("article", {
+  return /* @__PURE__ */ jsxs28("article", {
     className: "fc2-ws",
     "data-ws": w.workstream,
     "data-status": w.status,
     children: [
-      /* @__PURE__ */ jsxs31("header", {
+      /* @__PURE__ */ jsxs28("header", {
         className: "fc2-ws-head",
         children: [
-          /* @__PURE__ */ jsx37("h3", {
+          /* @__PURE__ */ jsx34("h3", {
             className: "fc2-ws-title",
-            children: /* @__PURE__ */ jsx37("button", {
+            children: /* @__PURE__ */ jsx34("button", {
               type: "button",
               className: "fc2-link",
               "data-action": "open-ws",
@@ -10062,24 +6821,24 @@ function WorkstreamCard({ w, labels, go }) {
               children: w.title
             })
           }, "t"),
-          /* @__PURE__ */ jsx37(Badge, {
+          /* @__PURE__ */ jsx34(Badge, {
             tone: w.tone,
             children: w.status_label
           }, "b"),
-          /* @__PURE__ */ jsx37("span", {
+          /* @__PURE__ */ jsx34("span", {
             className: "fc2-ws-meta",
             children: [w.repo ?? "No repository", unitsLine(w)].join(" · ")
           }, "m")
         ]
       }, "h"),
-      w.units.length > 0 ? /* @__PURE__ */ jsx37("ul", {
+      w.units.length > 0 ? /* @__PURE__ */ jsx34("ul", {
         className: "fc2-units",
-        children: w.units.map((u) => /* @__PURE__ */ jsx37(UnitRow, {
+        children: w.units.map((u) => /* @__PURE__ */ jsx34(UnitRow, {
           unit: u,
           labels,
           onOpen: () => go({ ws: w.workstream, unit: u.key, stage: null })
         }, u.key))
-      }, "u") : /* @__PURE__ */ jsx37("p", {
+      }, "u") : /* @__PURE__ */ jsx34("p", {
         className: "fc2-help fc2-ws-pad",
         children: "Units appear when the design is approved."
       }, "u")
@@ -10104,7 +6863,7 @@ function StatusSeg({ taxonomy, counts, value, onChange }) {
     { value: ALL, label: "All", count: counts?.total_count ?? null },
     ...codes.map((code) => ({ value: code, label: taxonomyLabel(taxonomy, "workstream_statuses", code), count: counts?.counts[code] ?? null }))
   ];
-  return /* @__PURE__ */ jsx37(Seg, {
+  return /* @__PURE__ */ jsx34(Seg, {
     label: "Status",
     options,
     value: value ?? ALL,
@@ -10116,24 +6875,24 @@ function RepoSelect3({ ctx, value, onChange }) {
   const repos = useRepoOptions(ctx);
   if (repos.length === 0)
     return null;
-  return /* @__PURE__ */ jsxs31("label", {
+  return /* @__PURE__ */ jsxs28("label", {
     className: "fc2-field fc2-field--inline",
     children: [
-      /* @__PURE__ */ jsx37("span", {
+      /* @__PURE__ */ jsx34("span", {
         className: "fc2-label",
         children: "Repository"
       }, "l"),
-      /* @__PURE__ */ jsxs31("select", {
+      /* @__PURE__ */ jsxs28("select", {
         className: "fc2-in",
         "data-filter": "repo",
         value: value ?? "",
         onChange: (e) => onChange(e.target.value === "" ? null : String(e.target.value)),
         children: [
-          /* @__PURE__ */ jsx37("option", {
+          /* @__PURE__ */ jsx34("option", {
             value: "",
             children: "All repositories"
           }, ""),
-          repos.map((r) => /* @__PURE__ */ jsx37("option", {
+          repos.map((r) => /* @__PURE__ */ jsx34("option", {
             value: r.slug,
             children: r.repo ?? r.slug
           }, r.slug))
@@ -10143,21 +6902,21 @@ function RepoSelect3({ ctx, value, onChange }) {
   });
 }
 function NoMatch2({ filtered, go }) {
-  return /* @__PURE__ */ jsxs31("div", {
+  return /* @__PURE__ */ jsxs28("div", {
     className: "fc2-calm",
     "data-empty": "workstreams",
     children: [
-      /* @__PURE__ */ jsx37("h3", {
+      /* @__PURE__ */ jsx34("h3", {
         className: "fc2-calm-title",
         children: filtered ? "No workstreams match" : "No workstreams yet"
       }, "h"),
-      filtered ? /* @__PURE__ */ jsx37("button", {
+      filtered ? /* @__PURE__ */ jsx34("button", {
         type: "button",
         className: "fc2-link",
         "data-action": "clear-filters",
         onClick: () => go({ status: null, repo: null }),
         children: "Clear filters"
-      }, "b") : /* @__PURE__ */ jsx37("p", {
+      }, "b") : /* @__PURE__ */ jsx34("p", {
         className: "fc2-help",
         children: "Start one from a chat; it appears here at once."
       }, "p")
@@ -10171,45 +6930,45 @@ function ListBody({ ctx, route, go }) {
   const { page, counts } = useWorkstreamList(ctx, f);
   const more = useLoadMore(ctx, f, page.query.data);
   const labels = unitStageLabels(taxonomy);
-  return /* @__PURE__ */ jsxs31(Fragment5, {
+  return /* @__PURE__ */ jsxs28(Fragment5, {
     children: [
-      /* @__PURE__ */ jsxs31("div", {
+      /* @__PURE__ */ jsxs28("div", {
         className: "fc2-filters",
         children: [
-          /* @__PURE__ */ jsx37(StatusSeg, {
+          /* @__PURE__ */ jsx34(StatusSeg, {
             taxonomy,
             counts,
             value: f.status,
             onChange: (status) => go({ status })
           }, "seg"),
-          /* @__PURE__ */ jsx37(RepoSelect3, {
+          /* @__PURE__ */ jsx34(RepoSelect3, {
             ctx,
             value: f.repo,
             onChange: (repo) => go({ repo })
           }, "repo"),
-          page.query.data ? /* @__PURE__ */ jsx37("span", {
+          page.query.data ? /* @__PURE__ */ jsx34("span", {
             className: "fc2-help fc2-spacer",
             children: plural(page.query.data.total_count, "workstream", "workstreams")
           }, "n") : null
         ]
       }, "f"),
-      /* @__PURE__ */ jsx37(ScreenState, {
+      /* @__PURE__ */ jsx34(ScreenState, {
         query: page.query,
         paused: page.paused,
         isEmpty: (d) => d.workstreams.length === 0,
-        empty: /* @__PURE__ */ jsx37(NoMatch2, {
+        empty: /* @__PURE__ */ jsx34(NoMatch2, {
           filtered: f.status !== null || f.repo !== null,
           go
         }),
-        children: () => /* @__PURE__ */ jsxs31("div", {
+        children: () => /* @__PURE__ */ jsxs28("div", {
           className: "fc2-ws-list",
           children: [
-            more.rows.map((w) => /* @__PURE__ */ jsx37(WorkstreamCard, {
+            more.rows.map((w) => /* @__PURE__ */ jsx34(WorkstreamCard, {
               w,
               labels,
               go
             }, w.workstream)),
-            more.canLoad ? /* @__PURE__ */ jsx37("button", {
+            more.canLoad ? /* @__PURE__ */ jsx34("button", {
               type: "button",
               className: "fc2-btn fc2-more",
               "data-action": "load-more",
@@ -10220,7 +6979,7 @@ function ListBody({ ctx, route, go }) {
               },
               children: "Load more"
             }, "more") : null,
-            more.error ? /* @__PURE__ */ jsx37("p", {
+            more.error ? /* @__PURE__ */ jsx34("p", {
               className: "fc2-err",
               role: "alert",
               children: more.error
@@ -10233,27 +6992,27 @@ function ListBody({ ctx, route, go }) {
 }
 function WorkstreamsList({ ctx, route, go }) {
   const { status } = useStatusQuery(ctx);
-  return /* @__PURE__ */ jsxs31("div", {
+  return /* @__PURE__ */ jsxs28("div", {
     className: "fc2-workstreams",
     children: [
-      /* @__PURE__ */ jsxs31("header", {
+      /* @__PURE__ */ jsxs28("header", {
         className: "fc2-view-head",
         children: [
-          /* @__PURE__ */ jsx37("h2", {
+          /* @__PURE__ */ jsx34("h2", {
             className: "fc2-view-title",
             children: "Workstreams"
           }, "t"),
-          /* @__PURE__ */ jsx37("p", {
+          /* @__PURE__ */ jsx34("p", {
             className: "fc2-sub",
             children: "Every workstream in every session and repository. The rail shows only the focused session."
           }, "s")
         ]
       }, "h"),
-      /* @__PURE__ */ jsx37(CapabilityGate, {
+      /* @__PURE__ */ jsx34(CapabilityGate, {
         status,
         requires: ["v2_workstreams"],
         surface: "Workstreams",
-        children: () => /* @__PURE__ */ jsx37(ListBody, {
+        children: () => /* @__PURE__ */ jsx34(ListBody, {
           ctx,
           route,
           go
@@ -10264,14 +7023,14 @@ function WorkstreamsList({ ctx, route, go }) {
 }
 
 // src/desktop/views/workstreams/WorkstreamsView.tsx
-import { jsx as jsx38 } from "react/jsx-runtime";
+import { jsx as jsx35 } from "react/jsx-runtime";
 function WorkstreamsView({ ctx }) {
   const [route, go] = useWorkstreamsRoute();
-  return route.ws === null ? /* @__PURE__ */ jsx38(WorkstreamsList, {
+  return route.ws === null ? /* @__PURE__ */ jsx35(WorkstreamsList, {
     ctx,
     route,
     go
-  }) : /* @__PURE__ */ jsx38(Inspector, {
+  }) : /* @__PURE__ */ jsx35(Inspector, {
     ctx,
     ws: route.ws,
     route,
@@ -10280,16 +7039,16 @@ function WorkstreamsView({ ctx }) {
 }
 
 // src/desktop/views/page/WorkstreamsTab.tsx
-import { jsx as jsx39 } from "react/jsx-runtime";
+import { jsx as jsx36 } from "react/jsx-runtime";
 function WorkstreamsTab({ ctx }) {
-  return /* @__PURE__ */ jsx39(WorkstreamsView, {
+  return /* @__PURE__ */ jsx36(WorkstreamsView, {
     ctx
   });
 }
 var WORKSTREAMS_TAB = { id: "workstreams", label: "Workstreams", shipped: true, Panel: WorkstreamsTab };
 
 // src/desktop/views/page/FactonioPage.tsx
-import { jsx as jsx40, jsxs as jsxs32 } from "react/jsx-runtime";
+import { jsx as jsx37, jsxs as jsxs29 } from "react/jsx-runtime";
 var TABS = [INBOX_TAB, WORKSTREAMS_TAB, INSIGHTS_TAB, LEDGER_TAB, REPOS_TAB];
 var VISIBLE = TABS.filter((t) => t.shipped);
 var VISIBLE_IDS = VISIBLE.map((t) => t.id);
@@ -10299,7 +7058,7 @@ var KEY_STEP = {
   Home: () => 0,
   End: (_i, n) => n - 1
 };
-function PageTabs({ ctx, tab, onSelect, ledgerFindings }) {
+function PageTabs({ ctx, tab, onSelect }) {
   const refs = useRef({});
   const onKeyDown = (e) => {
     const step = Object.hasOwn(KEY_STEP, e.key) ? KEY_STEP[e.key] : undefined;
@@ -10312,12 +7071,12 @@ function PageTabs({ ctx, tab, onSelect, ledgerFindings }) {
       refs.current[next]?.focus();
     } catch {}
   };
-  return /* @__PURE__ */ jsx40("div", {
+  return /* @__PURE__ */ jsx37("div", {
     className: "fc2-tabs",
     role: "tablist",
     "aria-label": "Factonio",
     onKeyDown,
-    children: VISIBLE.map((t) => /* @__PURE__ */ jsxs32("button", {
+    children: VISIBLE.map((t) => /* @__PURE__ */ jsxs29("button", {
       type: "button",
       role: "tab",
       id: `fc2-tab-${t.id}`,
@@ -10332,14 +7091,9 @@ function PageTabs({ ctx, tab, onSelect, ledgerFindings }) {
       onClick: () => onSelect(t.id),
       children: [
         t.label,
-        t.Badge === undefined ? null : /* @__PURE__ */ jsx40(t.Badge, {
+        t.Badge === undefined ? null : /* @__PURE__ */ jsx37(t.Badge, {
           ctx
-        }, "badge"),
-        t.id === "ledger" && ledgerFindings > 0 ? /* @__PURE__ */ jsx40("span", {
-          className: "fc2-tab-n",
-          "aria-label": plural(ledgerFindings, "audit finding", "audit findings"),
-          children: String(ledgerFindings)
-        }, "n") : null
+        }, "badge")
       ]
     }, t.id))
   });
@@ -10348,63 +7102,45 @@ function FactonioPage({ ctx }) {
   const tabParam = routeQueryParam("tab");
   const workstreamParam = routeQueryParam("workstream", "tenant");
   const [tab, setTab] = useState(() => resolveTab(tabParam, workstreamParam, VISIBLE_IDS));
-  const [openAuditTick, setOpenAuditTick] = useState(0);
-  const [inspectedRoute, setInspectedRoute] = useState(undefined);
-  const routeWorkstream = inspectedRoute === workstreamParam ? null : workstreamParam;
   useEffect(() => {
     setTab(resolveTab(tabParam, workstreamParam, VISIBLE_IDS));
-    setInspectedRoute(undefined);
-    setOpenAuditTick(0);
   }, [tabParam, workstreamParam]);
-  const gov = useLegacyGovernance(ctx);
   const select = (next) => {
     setTab(next);
     navigatePage({ tab: next });
   };
   const active = VISIBLE.find((t) => t.id === tab);
-  return /* @__PURE__ */ jsx40("div", {
-    className: "fc-page fc2-page",
-    children: /* @__PURE__ */ jsxs32("div", {
+  return /* @__PURE__ */ jsx37("div", {
+    className: "fc2-page",
+    children: /* @__PURE__ */ jsxs29("div", {
       className: "fc2-wrap",
       children: [
-        /* @__PURE__ */ jsxs32("header", {
+        /* @__PURE__ */ jsxs29("header", {
           className: "fc2-page-head",
           children: [
-            /* @__PURE__ */ jsx40("h1", {
+            /* @__PURE__ */ jsx37("h1", {
               className: "fc2-title",
               children: "Factonio"
             }, "t"),
-            /* @__PURE__ */ jsx40("p", {
+            /* @__PURE__ */ jsx37("p", {
               className: "fc2-sub",
               children: "One factory, three jobs: act, watch, audit and tune."
             }, "s"),
-            tab === null ? null : /* @__PURE__ */ jsx40(PageTabs, {
+            tab === null ? null : /* @__PURE__ */ jsx37(PageTabs, {
               ctx,
               tab,
-              onSelect: select,
-              ledgerFindings: gov.findings
+              onSelect: select
             }, "tabs")
           ]
         }, "head"),
-        /* @__PURE__ */ jsx40(GovernanceAlertBar, {
-          audit: gov.audit,
-          warning: gov.warning,
-          hideAudit: tab === "ledger" && !routeWorkstream,
-          onInspect: () => {
-            setInspectedRoute(workstreamParam);
-            setTab("ledger");
-            setOpenAuditTick((n) => n + 1);
-          }
-        }, "gov"),
-        active === undefined ? null : /* @__PURE__ */ jsx40("section", {
+        active === undefined ? null : /* @__PURE__ */ jsx37("section", {
           className: "fc2-panel",
           role: "tabpanel",
           id: `fc2-panel-${active.id}`,
           "aria-labelledby": `fc2-tab-${active.id}`,
           "data-tab": active.id,
-          children: /* @__PURE__ */ jsx40(active.Panel, {
-            ctx,
-            legacy: { openAuditTick, routeWorkstream }
+          children: /* @__PURE__ */ jsx37(active.Panel, {
+            ctx
           })
         }, `panel-${active.id}`)
       ]
@@ -10413,7 +7149,7 @@ function FactonioPage({ ctx }) {
 }
 
 // src/desktop/views/rail/RailDetail.tsx
-import { jsx as jsx41, jsxs as jsxs33 } from "react/jsx-runtime";
+import { jsx as jsx38, jsxs as jsxs30 } from "react/jsx-runtime";
 function stageTime(s) {
   if (s.started_ms === null)
     return "";
@@ -10422,21 +7158,21 @@ function stageTime(s) {
   return fmtDur((s.ended_ms - s.started_ms) / 1000);
 }
 function Stages2({ stages }) {
-  return /* @__PURE__ */ jsx41("ol", {
+  return /* @__PURE__ */ jsx38("ol", {
     className: "fc2-rd-stages",
     "aria-label": "Stages, oldest to newest",
-    children: stages.map((s) => /* @__PURE__ */ jsxs33("li", {
+    children: stages.map((s) => /* @__PURE__ */ jsxs30("li", {
       "data-stage": s.stage,
       children: [
-        /* @__PURE__ */ jsx41(Spine, {
+        /* @__PURE__ */ jsx38(Spine, {
           states: [s.status],
           labels: [s.label]
         }, "g"),
-        /* @__PURE__ */ jsx41("span", {
+        /* @__PURE__ */ jsx38("span", {
           className: "fc2-rd-label",
           children: s.label
         }, "l"),
-        /* @__PURE__ */ jsx41("span", {
+        /* @__PURE__ */ jsx38("span", {
           className: "fc2-rd-time",
           children: stageTime(s)
         }, "t")
@@ -10446,14 +7182,14 @@ function Stages2({ stages }) {
 }
 function RailDetail({ ctx, target, need, taxonomy }) {
   if (target === null)
-    return /* @__PURE__ */ jsx41("div", {
+    return /* @__PURE__ */ jsx38("div", {
       className: "fc2-rd",
-      children: /* @__PURE__ */ jsx41("p", {
+      children: /* @__PURE__ */ jsx38("p", {
         className: "fc2-rail-calm",
         children: "No units in this session yet."
       })
     });
-  return /* @__PURE__ */ jsx41(DetailBody, {
+  return /* @__PURE__ */ jsx38(DetailBody, {
     ctx,
     target,
     need,
@@ -10462,42 +7198,42 @@ function RailDetail({ ctx, target, need, taxonomy }) {
 }
 function DetailBody({ ctx, target, need, taxonomy }) {
   const { query, paused } = useWorkstreamDetail(ctx, target.workstream);
-  return /* @__PURE__ */ jsx41("div", {
+  return /* @__PURE__ */ jsx38("div", {
     className: "fc2-rd",
     "aria-label": "Selected unit",
-    children: /* @__PURE__ */ jsx41(ScreenState, {
+    children: /* @__PURE__ */ jsx38(ScreenState, {
       query,
       paused,
       children: (ws) => {
         const unit = ws.units.find((u) => u.key === target.unitKey);
         if (unit === undefined)
-          return /* @__PURE__ */ jsx41("p", {
+          return /* @__PURE__ */ jsx38("p", {
             className: "fc2-rail-calm",
             children: "That unit is not in this workstream."
           });
         return [
-          /* @__PURE__ */ jsxs33("div", {
+          /* @__PURE__ */ jsxs30("div", {
             className: "fc2-rd-head",
             children: [
-              /* @__PURE__ */ jsx41("p", {
+              /* @__PURE__ */ jsx38("p", {
                 className: "fc2-rd-ws",
                 children: ws.title
               }, "w"),
-              /* @__PURE__ */ jsx41("h3", {
+              /* @__PURE__ */ jsx38("h3", {
                 className: "fc2-rd-title",
                 children: unit.title
               }, "t")
             ]
           }, "h"),
-          /* @__PURE__ */ jsx41(Stages2, {
+          /* @__PURE__ */ jsx38(Stages2, {
             stages: unit.stage_flow
           }, "s"),
-          need === undefined ? null : /* @__PURE__ */ jsx41(NavLink, {
+          need === undefined ? null : /* @__PURE__ */ jsx38(NavLink, {
             className: "fc2-btn fc2-btn--pri",
             href: pageHref({ tab: "inbox", item: need.id }),
             children: `${kindLabel(taxonomy, need.kind)} in Inbox`
           }, "n"),
-          /* @__PURE__ */ jsx41(NavLink, {
+          /* @__PURE__ */ jsx38(NavLink, {
             className: "fc2-btn",
             href: pageHref({ tab: "workstreams", ws: ws.workstream, unit: unit.key }),
             children: "Open in Inspector"
@@ -10509,36 +7245,36 @@ function DetailBody({ ctx, target, need, taxonomy }) {
 }
 
 // src/desktop/views/rail/UnitRow.tsx
-import { jsx as jsx42, jsxs as jsxs34 } from "react/jsx-runtime";
+import { jsx as jsx39, jsxs as jsxs31 } from "react/jsx-runtime";
 function UnitElapsed({ ctx, workstream, unitKey }) {
   const unit = useWorkstreamDetail(ctx, workstream).query.data?.units.find((u) => u.key === unitKey);
   const nowMs = useCardClock(unit !== undefined && unit.live_anchors_ms.length > 0);
   if (unit === undefined)
     return null;
-  return /* @__PURE__ */ jsx42("span", {
+  return /* @__PURE__ */ jsx39("span", {
     className: "fc2-urow-time",
     children: fmtDur(liveSeconds(unit, nowMs))
   });
 }
 function UnitRight({ ctx, workstream, unit, need, taxonomy }) {
   if (need !== undefined)
-    return /* @__PURE__ */ jsx42(Badge, {
+    return /* @__PURE__ */ jsx39(Badge, {
       tone: "warn",
       children: kindLabel(taxonomy, need.kind)
     });
   if (unit.state === "running") {
-    return /* @__PURE__ */ jsxs34("span", {
+    return /* @__PURE__ */ jsxs31("span", {
       className: "fc2-urow-run",
       children: [
-        /* @__PURE__ */ jsx42("span", {
+        /* @__PURE__ */ jsx39("span", {
           className: "fc2-tone",
           "data-tone": "info",
-          children: /* @__PURE__ */ jsx42(Glyph, {
+          children: /* @__PURE__ */ jsx39(Glyph, {
             kind: "rs",
             label: "Running"
           })
         }, "g"),
-        /* @__PURE__ */ jsx42(UnitElapsed, {
+        /* @__PURE__ */ jsx39(UnitElapsed, {
           ctx,
           workstream,
           unitKey: unit.key
@@ -10546,15 +7282,15 @@ function UnitRight({ ctx, workstream, unit, need, taxonomy }) {
       ]
     });
   }
-  return unit.state === "merged" ? /* @__PURE__ */ jsx42("span", {
+  return unit.state === "merged" ? /* @__PURE__ */ jsx39("span", {
     className: "fc2-urow-muted",
     children: "Merged"
   }) : null;
 }
 function UnitRow2(p) {
-  return /* @__PURE__ */ jsx42("li", {
+  return /* @__PURE__ */ jsx39("li", {
     className: "fc2-urow-li",
-    children: /* @__PURE__ */ jsxs34("button", {
+    children: /* @__PURE__ */ jsxs31("button", {
       type: "button",
       className: "fc2-urow",
       "data-action": "open-unit",
@@ -10563,15 +7299,15 @@ function UnitRow2(p) {
       "aria-current": p.selected ? "true" : undefined,
       onClick: () => p.onOpen(p.unit),
       children: [
-        /* @__PURE__ */ jsx42(Spine, {
+        /* @__PURE__ */ jsx39(Spine, {
           states: p.unit.spine,
           labels: stageLabels(p.taxonomy)
         }, "s"),
-        /* @__PURE__ */ jsx42("span", {
+        /* @__PURE__ */ jsx39("span", {
           className: "fc2-urow-title",
           children: p.unit.title
         }, "t"),
-        /* @__PURE__ */ jsx42(UnitRight, {
+        /* @__PURE__ */ jsx39(UnitRight, {
           ctx: p.ctx,
           workstream: p.workstream,
           unit: p.unit,
@@ -10584,24 +7320,24 @@ function UnitRow2(p) {
 }
 
 // src/desktop/views/rail/WorkstreamMenu.tsx
-import { jsx as jsx43, jsxs as jsxs35 } from "react/jsx-runtime";
-var MENU_ICON = /* @__PURE__ */ jsxs35("svg", {
+import { jsx as jsx40, jsxs as jsxs32 } from "react/jsx-runtime";
+var MENU_ICON = /* @__PURE__ */ jsxs32("svg", {
   className: "fc2-g",
   viewBox: "0 0 16 16",
   "aria-hidden": "true",
   focusable: "false",
   children: [
-    /* @__PURE__ */ jsx43("circle", {
+    /* @__PURE__ */ jsx40("circle", {
       cx: 3,
       cy: 8,
       r: 1.4
     }),
-    /* @__PURE__ */ jsx43("circle", {
+    /* @__PURE__ */ jsx40("circle", {
       cx: 8,
       cy: 8,
       r: 1.4
     }),
-    /* @__PURE__ */ jsx43("circle", {
+    /* @__PURE__ */ jsx40("circle", {
       cx: 13,
       cy: 8,
       r: 1.4
@@ -10638,19 +7374,19 @@ function ArchiveConfirm({ archive, ws, onDone }) {
     if (await archive.run())
       onDone();
   };
-  return /* @__PURE__ */ jsxs35("div", {
+  return /* @__PURE__ */ jsxs32("div", {
     className: "fc2-confirm fc2-rws-confirm",
     role: "group",
     "aria-label": `Archive ${ws.title}`,
     children: [
-      /* @__PURE__ */ jsx43("p", {
+      /* @__PURE__ */ jsx40("p", {
         className: "fc2-act-consequence",
         children: "Archive this workstream? Its cards leave the board; Changes and branches are untouched."
       }, "c"),
-      /* @__PURE__ */ jsxs35("div", {
+      /* @__PURE__ */ jsxs32("div", {
         className: "fc2-act-row",
         children: [
-          /* @__PURE__ */ jsx43("button", {
+          /* @__PURE__ */ jsx40("button", {
             type: "button",
             className: "fc2-btn fc2-btn--sm fc2-btn--pri",
             "data-action": "confirm-archive",
@@ -10660,7 +7396,7 @@ function ArchiveConfirm({ archive, ws, onDone }) {
             },
             children: archive.busy ? "Archiving…" : "Archive"
           }, "ok"),
-          /* @__PURE__ */ jsx43("button", {
+          /* @__PURE__ */ jsx40("button", {
             type: "button",
             className: "fc2-btn fc2-btn--sm",
             "data-action": "cancel-archive",
@@ -10669,7 +7405,7 @@ function ArchiveConfirm({ archive, ws, onDone }) {
           }, "no")
         ]
       }, "row"),
-      archive.error ? /* @__PURE__ */ jsx43("p", {
+      archive.error ? /* @__PURE__ */ jsx40("p", {
         className: "fc2-err",
         role: "alert",
         children: archive.error
@@ -10697,11 +7433,11 @@ function WorkstreamMenu({ ctx, ws }) {
     setMenu("closed");
     host.navigate(pageHref({ tab: "workstreams", ws: ws.workstream }));
   };
-  return /* @__PURE__ */ jsxs35("div", {
+  return /* @__PURE__ */ jsxs32("div", {
     className: "fc2-rws-menu-wrap",
     onKeyDown,
     children: [
-      /* @__PURE__ */ jsx43("button", {
+      /* @__PURE__ */ jsx40("button", {
         ref: button,
         type: "button",
         className: "fc2-btn fc2-btn--sm fc2-btn--ghost fc2-rws-menu-btn",
@@ -10712,12 +7448,12 @@ function WorkstreamMenu({ ctx, ws }) {
         onClick: () => setMenu((m) => m === "open" ? "closed" : "open"),
         children: MENU_ICON
       }, "b"),
-      menu === "open" ? /* @__PURE__ */ jsxs35("div", {
+      menu === "open" ? /* @__PURE__ */ jsxs32("div", {
         className: "fc2-rws-menu",
         role: "menu",
         "aria-label": `Actions for ${ws.title}`,
         children: [
-          /* @__PURE__ */ jsx43("button", {
+          /* @__PURE__ */ jsx40("button", {
             type: "button",
             role: "menuitem",
             className: "fc2-rws-menu-item",
@@ -10725,7 +7461,7 @@ function WorkstreamMenu({ ctx, ws }) {
             onClick: open,
             children: "Open in Workstreams"
           }, "o"),
-          /* @__PURE__ */ jsx43("button", {
+          /* @__PURE__ */ jsx40("button", {
             type: "button",
             role: "menuitem",
             className: "fc2-rws-menu-item",
@@ -10741,7 +7477,7 @@ function WorkstreamMenu({ ctx, ws }) {
           }, "a")
         ]
       }, "m") : null,
-      menu === "confirm" ? /* @__PURE__ */ jsx43(ArchiveConfirm, {
+      menu === "confirm" ? /* @__PURE__ */ jsx40(ArchiveConfirm, {
         archive,
         ws,
         onDone: close
@@ -10767,23 +7503,23 @@ function FramingLine({ ws }) {
   const units = ws.planned_units ?? ws.units.length;
   if (units > 0)
     steps.push(plural(units, "unit", "units"));
-  return /* @__PURE__ */ jsx43("ol", {
+  return /* @__PURE__ */ jsx40("ol", {
     className: "fc2-frame",
     "aria-label": "Stages, oldest to newest",
-    children: steps.map((s) => /* @__PURE__ */ jsx43("li", {
+    children: steps.map((s) => /* @__PURE__ */ jsx40("li", {
       children: s
     }, s))
   });
 }
 
 // src/desktop/views/rail/RailWorkstream.tsx
-import { jsx as jsx44, jsxs as jsxs36 } from "react/jsx-runtime";
-var CHEVRON2 = /* @__PURE__ */ jsx44("svg", {
+import { jsx as jsx41, jsxs as jsxs33 } from "react/jsx-runtime";
+var CHEVRON2 = /* @__PURE__ */ jsx41("svg", {
   className: "fc2-chev",
   viewBox: "0 0 16 16",
   "aria-hidden": "true",
   focusable: "false",
-  children: /* @__PURE__ */ jsx44("path", {
+  children: /* @__PURE__ */ jsx41("path", {
     d: "m6 3.5 4.5 4.5L6 12.5"
   })
 });
@@ -10797,7 +7533,7 @@ function Units({ ctx, ws, items, taxonomy, selection }) {
   const folded = canFold && !unfolded;
   const shown = folded ? ws.units.filter((u) => u.state !== "merged") : ws.units;
   return [
-    canFold ? /* @__PURE__ */ jsxs36("button", {
+    canFold ? /* @__PURE__ */ jsxs33("button", {
       type: "button",
       className: "fc2-rws-fold",
       "data-action": "fold-merged",
@@ -10808,9 +7544,9 @@ function Units({ ctx, ws, items, taxonomy, selection }) {
         `${merged.length} merged units`
       ]
     }, "fold") : null,
-    /* @__PURE__ */ jsx44("ul", {
+    /* @__PURE__ */ jsx41("ul", {
       className: "fc2-rws-units",
-      children: shown.map((u) => /* @__PURE__ */ jsx44(UnitRow2, {
+      children: shown.map((u) => /* @__PURE__ */ jsx41(UnitRow2, {
         ctx,
         workstream: ws.workstream,
         unit: u,
@@ -10824,15 +7560,15 @@ function Units({ ctx, ws, items, taxonomy, selection }) {
 }
 function Body(p) {
   const empty = p.ws.framing.design === "awaiting" ? "Units appear when the design is approved." : "No delivery units yet.";
-  return /* @__PURE__ */ jsxs36("div", {
+  return /* @__PURE__ */ jsxs33("div", {
     className: "fc2-rws-body",
     children: [
-      /* @__PURE__ */ jsx44(FramingLine, {
+      /* @__PURE__ */ jsx41(FramingLine, {
         ws: p.ws
       }, "f"),
-      p.ws.units.length > 0 ? /* @__PURE__ */ jsx44(Units, {
+      p.ws.units.length > 0 ? /* @__PURE__ */ jsx41(Units, {
         ...p
-      }, "u") : /* @__PURE__ */ jsx44("p", {
+      }, "u") : /* @__PURE__ */ jsx41("p", {
         className: "fc2-rws-sum",
         children: empty
       }, "e")
@@ -10841,17 +7577,17 @@ function Body(p) {
 }
 function RailWorkstream(p) {
   const [open, setOpen] = useState(() => ACTIVE_STATUSES.has(p.ws.status));
-  return /* @__PURE__ */ jsxs36("section", {
+  return /* @__PURE__ */ jsxs33("section", {
     className: "fc2-rws",
     "data-ws": p.ws.workstream,
     "data-status": p.ws.status,
     children: [
-      /* @__PURE__ */ jsxs36("div", {
+      /* @__PURE__ */ jsxs33("div", {
         className: "fc2-rws-head",
         children: [
-          /* @__PURE__ */ jsx44("h3", {
+          /* @__PURE__ */ jsx41("h3", {
             className: "fc2-rws-title",
-            children: /* @__PURE__ */ jsxs36("button", {
+            children: /* @__PURE__ */ jsxs33("button", {
               type: "button",
               className: "fc2-rws-toggle",
               "data-action": "toggle-ws",
@@ -10859,22 +7595,22 @@ function RailWorkstream(p) {
               onClick: () => setOpen((o) => !o),
               children: [
                 CHEVRON2,
-                /* @__PURE__ */ jsx44("span", {
+                /* @__PURE__ */ jsx41("span", {
                   className: "fc2-rws-name",
                   children: p.ws.title
                 }, "t")
               ]
             })
           }, "t"),
-          /* @__PURE__ */ jsx44(WorkstreamMenu, {
+          /* @__PURE__ */ jsx41(WorkstreamMenu, {
             ctx: p.ctx,
             ws: p.ws
           }, "m")
         ]
       }, "h"),
-      open ? /* @__PURE__ */ jsx44(Body, {
+      open ? /* @__PURE__ */ jsx41(Body, {
         ...p
-      }, "b") : /* @__PURE__ */ jsx44("p", {
+      }, "b") : /* @__PURE__ */ jsx41("p", {
         className: "fc2-rws-sum",
         children: collapsedSummary(p.ws)
       }, "s")
@@ -10883,7 +7619,7 @@ function RailWorkstream(p) {
 }
 
 // src/desktop/views/rail/RailPane.tsx
-import { jsx as jsx45, jsxs as jsxs37 } from "react/jsx-runtime";
+import { jsx as jsx42, jsxs as jsxs34 } from "react/jsx-runtime";
 var WIDE_MIN_PX = 560;
 var RAIL_REQUIRES = ["v2_workstreams", "v2_inbox"];
 var FILTERS = ["active", "all"];
@@ -10910,40 +7646,40 @@ function usePaneWidth() {
   return { ref: el, width };
 }
 function NeedsYou({ items, outside, taxonomy }) {
-  const more = outside > 0 ? /* @__PURE__ */ jsx45(NavLink, {
+  const more = outside > 0 ? /* @__PURE__ */ jsx42(NavLink, {
     className: "fc2-nav-link fc2-needs-more",
     href: pageHref({ tab: "inbox" }),
     children: `${outside} more outside this session`
   }, "more") : null;
   if (items.length === 0)
-    return /* @__PURE__ */ jsxs37("p", {
+    return /* @__PURE__ */ jsxs34("p", {
       className: "fc2-rail-calm",
       children: [
         "Nothing needs you in this session. ",
         more
       ]
     });
-  return /* @__PURE__ */ jsxs37("section", {
+  return /* @__PURE__ */ jsxs34("section", {
     className: "fc2-needs",
     "aria-labelledby": "fc2-needs-h",
     children: [
-      /* @__PURE__ */ jsx45("h3", {
+      /* @__PURE__ */ jsx42("h3", {
         id: "fc2-needs-h",
         className: "fc2-needs-h",
         children: "Needs you"
       }, "h"),
-      /* @__PURE__ */ jsx45("ul", {
+      /* @__PURE__ */ jsx42("ul", {
         className: "fc2-needs-list",
-        children: items.map((i) => /* @__PURE__ */ jsx45("li", {
-          children: /* @__PURE__ */ jsxs37(NavLink, {
+        children: items.map((i) => /* @__PURE__ */ jsx42("li", {
+          children: /* @__PURE__ */ jsxs34(NavLink, {
             className: "fc2-nav-row",
             href: pageHref({ tab: "inbox", item: i.id }),
             children: [
-              /* @__PURE__ */ jsx45(Badge, {
+              /* @__PURE__ */ jsx42(Badge, {
                 tone: "warn",
                 children: kindLabel(taxonomy, i.kind)
               }, "b"),
-              /* @__PURE__ */ jsx45("span", {
+              /* @__PURE__ */ jsx42("span", {
                 className: "fc2-nav-title",
                 children: i.title
               }, "t")
@@ -10975,36 +7711,36 @@ function SessionList({ ctx, data, inbox, status, taxonomy, filter, wide }) {
       host.navigate(pageHref({ tab: "workstreams", ws: ws.workstream, unit: unit.key }));
   };
   const selection = { selectedKey: target === null ? null : `${target.workstream}\x00${target.unitKey}`, onOpen };
-  return /* @__PURE__ */ jsxs37("div", {
+  return /* @__PURE__ */ jsxs34("div", {
     className: "fc2-rail-body",
     children: [
-      /* @__PURE__ */ jsxs37("div", {
+      /* @__PURE__ */ jsxs34("div", {
         className: "fc2-rail-list",
         children: [
-          /* @__PURE__ */ jsx45(NeedsYou, {
+          /* @__PURE__ */ jsx42(NeedsYou, {
             items: inbox.items.filter((i) => i.needs_you),
             outside: outsideCount(status, inbox),
             taxonomy
           }, "needs"),
-          list.length === 0 ? /* @__PURE__ */ jsx45("p", {
+          list.length === 0 ? /* @__PURE__ */ jsx42("p", {
             className: "fc2-rail-calm",
             children: EMPTY[filter] ?? EMPTY["all"]
           }, "none") : null,
-          list.map((ws) => /* @__PURE__ */ jsx45(RailWorkstream, {
+          list.map((ws) => /* @__PURE__ */ jsx42(RailWorkstream, {
             ctx,
             ws,
             items: inbox.items,
             taxonomy,
             selection
           }, ws.workstream)),
-          data.has_more ? /* @__PURE__ */ jsx45(NavLink, {
+          data.has_more ? /* @__PURE__ */ jsx42(NavLink, {
             className: "fc2-nav-link fc2-rail-more",
             href: pageHref({ tab: "workstreams" }),
             children: "More in Workstreams"
           }, "more") : null
         ]
       }, "list"),
-      wide ? /* @__PURE__ */ jsx45(RailDetail, {
+      wide ? /* @__PURE__ */ jsx42(RailDetail, {
         ctx,
         target,
         need: target === null ? undefined : unitNeed(inbox.items, target.workstream, target.unitKey),
@@ -11026,29 +7762,29 @@ function SessionRail({ ctx, session, wide }) {
     { value: "all", label: "All", count: loaded?.total_count ?? null }
   ];
   return [
-    /* @__PURE__ */ jsxs37("header", {
+    /* @__PURE__ */ jsxs34("header", {
       className: "fc2-rail-head",
       children: [
-        /* @__PURE__ */ jsxs37("div", {
+        /* @__PURE__ */ jsxs34("div", {
           className: "fc2-rail-title",
           children: [
-            /* @__PURE__ */ jsx45("h2", {
+            /* @__PURE__ */ jsx42("h2", {
               className: "fc2-rail-h",
               children: "Factonio"
             }, "h"),
-            /* @__PURE__ */ jsx45("span", {
+            /* @__PURE__ */ jsx42("span", {
               className: "fc2-rail-session",
               title: session,
               children: `· ${session}`
             }, "s"),
-            /* @__PURE__ */ jsx45(NavLink, {
+            /* @__PURE__ */ jsx42(NavLink, {
               className: "fc2-nav-link fc2-rail-all",
               href: pageHref({ tab: "workstreams" }),
               children: "All workstreams"
             }, "a")
           ]
         }, "t"),
-        /* @__PURE__ */ jsx45(Seg, {
+        /* @__PURE__ */ jsx42(Seg, {
           label: "Workstreams in this session",
           options,
           value: filter,
@@ -11056,12 +7792,12 @@ function SessionRail({ ctx, session, wide }) {
         }, "seg")
       ]
     }, "head"),
-    /* @__PURE__ */ jsx45(ScreenState, {
+    /* @__PURE__ */ jsx42(ScreenState, {
       query: ws.query,
       paused: ws.paused || inbox.paused,
-      children: (data) => /* @__PURE__ */ jsx45(ScreenState, {
+      children: (data) => /* @__PURE__ */ jsx42(ScreenState, {
         query: inbox.query,
-        children: (box) => /* @__PURE__ */ jsx45(SessionList, {
+        children: (box) => /* @__PURE__ */ jsx42(SessionList, {
           ctx,
           data,
           inbox: box,
@@ -11079,44 +7815,44 @@ function NoSessionRail({ ctx }) {
     queryKey: v2Key("workstreams", "global", "needs_you"),
     queryFn: () => getWorkstreams(ctx, { scope: "global", status: "needs_you" })
   });
-  return /* @__PURE__ */ jsxs37("div", {
+  return /* @__PURE__ */ jsxs34("div", {
     className: "fc2-rail-empty",
     children: [
-      /* @__PURE__ */ jsxs37("div", {
+      /* @__PURE__ */ jsxs34("div", {
         children: [
-          /* @__PURE__ */ jsx45("h2", {
+          /* @__PURE__ */ jsx42("h2", {
             className: "fc2-rail-h",
             children: "No session focused"
           }, "t"),
-          /* @__PURE__ */ jsx45("p", {
+          /* @__PURE__ */ jsx42("p", {
             className: "fc2-help",
             children: "The rail follows the chat session you are in. Nothing is hidden: the Inbox and Workstreams cover every session."
           }, "s")
         ]
       }, "h"),
-      /* @__PURE__ */ jsx45(ScreenState, {
+      /* @__PURE__ */ jsx42(ScreenState, {
         query,
         paused,
-        children: (data) => data.workstreams.length === 0 ? /* @__PURE__ */ jsx45("p", {
+        children: (data) => data.workstreams.length === 0 ? /* @__PURE__ */ jsx42("p", {
           className: "fc2-rail-calm",
           children: "Nothing needs you in any session."
         }) : [
-          /* @__PURE__ */ jsx45(NavLink, {
+          /* @__PURE__ */ jsx42(NavLink, {
             href: pageHref({ tab: "inbox" }),
             children: `${plural(data.total_count, "workstream in another session needs", "workstreams in other sessions need")} you`
           }, "l"),
-          /* @__PURE__ */ jsx45("ul", {
+          /* @__PURE__ */ jsx42("ul", {
             className: "fc2-needs-list",
-            children: data.workstreams.map((w) => /* @__PURE__ */ jsx45("li", {
-              children: /* @__PURE__ */ jsxs37(NavLink, {
+            children: data.workstreams.map((w) => /* @__PURE__ */ jsx42("li", {
+              children: /* @__PURE__ */ jsxs34(NavLink, {
                 className: "fc2-nav-row",
                 href: pageHref({ tab: "workstreams", ws: w.workstream }),
                 children: [
-                  /* @__PURE__ */ jsx45("span", {
+                  /* @__PURE__ */ jsx42("span", {
                     className: "fc2-nav-title",
                     children: w.title
                   }, "t"),
-                  /* @__PURE__ */ jsx45(Badge, {
+                  /* @__PURE__ */ jsx42(Badge, {
                     tone: "warn",
                     children: w.status_label
                   }, "b")
@@ -11126,8 +7862,8 @@ function NoSessionRail({ ctx }) {
           }, "u")
         ]
       }, "list"),
-      /* @__PURE__ */ jsx45("div", {
-        children: /* @__PURE__ */ jsx45(NavLink, {
+      /* @__PURE__ */ jsx42("div", {
+        children: /* @__PURE__ */ jsx42(NavLink, {
           className: "fc2-btn",
           href: pageHref({ tab: "workstreams" }),
           children: "Browse all workstreams"
@@ -11142,17 +7878,17 @@ function RailPane({ ctx }) {
   const pane = usePaneWidth();
   const wide = pane.width >= WIDE_MIN_PX;
   const focused = typeof session === "string" && session.trim() !== "" ? session : null;
-  return /* @__PURE__ */ jsx45("div", {
+  return /* @__PURE__ */ jsx42("div", {
     ref: pane.ref,
     className: "fc2-root fc2-rail",
     "data-wide": wide ? "true" : "false",
-    children: /* @__PURE__ */ jsx45(CapabilityGate, {
+    children: /* @__PURE__ */ jsx42(CapabilityGate, {
       status,
       requires: RAIL_REQUIRES,
       surface: "The Factonio rail",
-      children: () => focused === null ? /* @__PURE__ */ jsx45(NoSessionRail, {
+      children: () => focused === null ? /* @__PURE__ */ jsx42(NoSessionRail, {
         ctx
-      }) : /* @__PURE__ */ jsx45(SessionRail, {
+      }) : /* @__PURE__ */ jsx42(SessionRail, {
         ctx,
         session: focused,
         wide
@@ -11162,29 +7898,29 @@ function RailPane({ ctx }) {
 }
 
 // src/desktop/views/settings/SettingsPage.tsx
-import { jsx as jsx46, jsxs as jsxs38 } from "react/jsx-runtime";
+import { jsx as jsx43, jsxs as jsxs35 } from "react/jsx-runtime";
 var POLICY_ROUTE = { tab: "repos", section: "policy" };
 function openPolicy(e) {
   e.preventDefault();
   navigatePage(POLICY_ROUTE);
 }
 function SettingsPage(_props) {
-  return /* @__PURE__ */ jsx46("div", {
+  return /* @__PURE__ */ jsx43("div", {
     className: "fc2-root fc2-settings",
-    children: /* @__PURE__ */ jsxs38("section", {
+    children: /* @__PURE__ */ jsxs35("section", {
       className: "fc2-card fc2-settings-card",
       "aria-labelledby": "fc2-settings-h",
       children: [
-        /* @__PURE__ */ jsx46("h3", {
+        /* @__PURE__ */ jsx43("h3", {
           id: "fc2-settings-h",
           className: "fc2-card-t",
           children: "Factonio is configured in one place"
         }, "t"),
-        /* @__PURE__ */ jsx46("p", {
+        /* @__PURE__ */ jsx43("p", {
           className: "fc2-sub",
           children: "Global defaults, phase models, the Verification Panel, watchdog timings and environment health live on the Factory policy page, beside each repository’s own policy."
         }, "p"),
-        /* @__PURE__ */ jsx46("a", {
+        /* @__PURE__ */ jsx43("a", {
           className: "fc2-btn fc2-btn--pri",
           href: pageHref(POLICY_ROUTE),
           "data-action": "open-policy",
@@ -11195,2085 +7931,9 @@ function SettingsPage(_props) {
     })
   });
 }
-// src/desktop/pure/markdown.ts
-var MD_LIST_RE = /^\s*([-*+]|\d+[.)])\s+/;
-var MD_TABLE_SEP_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-var MD_INLINE_RE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\s][^*\n]*\*)|(\[[^\]\n]+\]\([^)\s]+\))/g;
-function safeMarkdownHref(raw) {
-  const s = String(raw ?? "").trim();
-  return /["'<>\\`]/.test(s) ? null : safeHttpsUrl(s);
-}
-function inlineToken(m) {
-  const t = m[0];
-  if (m[1])
-    return { type: "code", text: t.slice(1, -1) };
-  if (m[2])
-    return { type: "strong", text: t.slice(2, -2) };
-  if (m[3])
-    return { type: "em", text: t.slice(1, -1) };
-  const lm = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(t);
-  const href = lm ? safeMarkdownHref(lm[2]) : null;
-  return href ? { type: "link", text: lm[1], href } : { type: "text", text: t };
-}
-function parseInlineMarkdown(text) {
-  const s = String(text ?? "");
-  const re = new RegExp(MD_INLINE_RE.source, "g");
-  const out = [];
-  let last = 0;
-  let m;
-  while (m = re.exec(s)) {
-    if (m.index > last)
-      out.push({ type: "text", text: s.slice(last, m.index) });
-    out.push(inlineToken(m));
-    last = re.lastIndex;
-  }
-  if (last < s.length)
-    out.push({ type: "text", text: s.slice(last) });
-  return out;
-}
-function mdTableCells(row) {
-  let t = row.trim();
-  if (t.startsWith("|"))
-    t = t.slice(1);
-  if (t.endsWith("|"))
-    t = t.slice(0, -1);
-  return t.split("|").map((c) => c.trim());
-}
-var mdTableAt = (lines, i) => lines[i].includes("|") && i + 1 < lines.length && lines[i + 1].includes("|") && lines[i + 1].includes("-") && MD_TABLE_SEP_RE.test(lines[i + 1]);
-var mdStartsBlock = (lines, i) => /^\s*(```|~~~|#{1,6}\s|>)/.test(lines[i]) || MD_LIST_RE.test(lines[i]) || mdTableAt(lines, i);
-function mdFenceBlock(lines, start, fence) {
-  const buf = [];
-  let i = start + 1;
-  while (i < lines.length && !lines[i].trim().startsWith(fence[1]))
-    buf.push(lines[i++]);
-  i++;
-  return { block: { type: "code", lang: fence[2] || null, text: buf.join(`
-`) }, next: i };
-}
-function mdQuoteBlock(lines, start) {
-  const buf = [];
-  let i = start;
-  while (i < lines.length && /^\s*>/.test(lines[i]))
-    buf.push(lines[i++].replace(/^\s*>\s?/, ""));
-  return { block: { type: "quote", text: buf.join(" ").trim() }, next: i };
-}
-function mdListBlock(lines, start) {
-  const ordered = /^\s*\d/.test(lines[start]);
-  const items = [];
-  let i = start;
-  while (i < lines.length && MD_LIST_RE.test(lines[i]) && /^\s*\d/.test(lines[i]) === ordered)
-    items.push(lines[i++].replace(MD_LIST_RE, ""));
-  return { block: { type: "list", ordered, items }, next: i };
-}
-function mdTableBlock(lines, start) {
-  const head = mdTableCells(lines[start]);
-  let i = start + 2;
-  const rows = [];
-  while (i < lines.length && lines[i].trim() && lines[i].includes("|"))
-    rows.push(mdTableCells(lines[i++]));
-  return { block: { type: "table", head, rows }, next: i };
-}
-function mdParagraphBlock(lines, start) {
-  const buf = [lines[start].trim()];
-  let i = start + 1;
-  while (i < lines.length && lines[i].trim() && !mdStartsBlock(lines, i))
-    buf.push(lines[i++].trim());
-  return { block: { type: "paragraph", text: buf.join(" ") }, next: i };
-}
-function mdBlockAt(lines, i) {
-  const l = lines[i];
-  const fence = /^\s*(```|~~~)\s*([A-Za-z0-9_+-]*)/.exec(l);
-  if (fence)
-    return mdFenceBlock(lines, i, fence);
-  const h = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(l);
-  if (h)
-    return { block: { type: "heading", level: Math.min(h[1].length, 4), text: h[2] }, next: i + 1 };
-  if (/^\s*>/.test(l))
-    return mdQuoteBlock(lines, i);
-  if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l))
-    return { block: { type: "rule" }, next: i + 1 };
-  if (MD_LIST_RE.test(l))
-    return mdListBlock(lines, i);
-  if (mdTableAt(lines, i))
-    return mdTableBlock(lines, i);
-  return mdParagraphBlock(lines, i);
-}
-function parseMarkdownBlocks(src) {
-  const lines = String(src ?? "").replace(/\r\n?/g, `
-`).split(`
-`);
-  const blocks = [];
-  let i = 0;
-  while (i < lines.length) {
-    if (!lines[i].trim()) {
-      i++;
-      continue;
-    }
-    const { block, next } = mdBlockAt(lines, i);
-    blocks.push(block);
-    i = next;
-  }
-  return blocks;
-}
-function reportView(data) {
-  const r = isPlainRecord(data) ? data : {};
-  const content = r.content;
-  if (r.exists !== true || typeof content !== "string")
-    return { exists: false };
-  let redacted = r.redacted === true;
-  const lines = content.split(`
-`).map((line) => {
-    if (!mentionsHoldout(line))
-      return line;
-    redacted = true;
-    return "[redacted]";
-  });
-  const size = typeof r.size_bytes === "number" && Number.isFinite(r.size_bytes) && r.size_bytes >= 0 ? r.size_bytes : utf8Bytes(content);
-  return {
-    exists: true,
-    content: lines.join(`
-`),
-    truncated: r.truncated === true,
-    redacted,
-    sizeBytes: size,
-    shownBytes: utf8Bytes(lines.join(`
-`)),
-    updated: typeof r.updated_at === "string" ? fmtTrailClock(r.updated_at) : null
-  };
-}
-// src/desktop/pure/cardTimers.ts
-var finiteNumber = (v) => Number.isFinite(v);
-var validAnchor = (v) => finiteNumber(v) && v > 0;
-var positiveTs = (v) => validAnchor(v) ? v : null;
-var UNSTARTED = new Set(["ready", "todo"]);
-function startedDurationSeconds(status, active, elapsed) {
-  if (active == null && UNSTARTED.has(String(status)))
-    return null;
-  return durationOrNull(active ?? elapsed);
-}
-var MAX_WHOLE = BigInt(Number.MAX_VALUE);
-
-// src/desktop/pure/vendor.ts
-var FAMILIES = {
-  anthropic: "anthropic claude",
-  openai: "openai gpt chatgpt codex o1 o3 o4 azure",
-  google: "google gemini gemma palm",
-  meta: "meta llama",
-  mistral: "mistral mistralai mixtral codestral devstral magistral ministral pixtral",
-  xai: "xai x-ai grok",
-  deepseek: "deepseek",
-  qwen: "qwen qwq alibaba dashscope",
-  moonshot: "moonshot moonshotai kimi",
-  zhipu: "zai z-ai zhipu glm",
-  cohere: "cohere command",
-  amazon: "amazon nova",
-  nous: "nous nousresearch hermes",
-  minimax: "minimax",
-  microsoft: "microsoft phi",
-  xiaomi: "xiaomi mimo",
-  tencent: "tencent hunyuan hy3 hy4",
-  stepfun: "stepfun step",
-  nvidia: "nvidia nemotron",
-  sakana: "sakana fugu",
-  upstage: "upstage solar",
-  arcee: "arcee trinity"
-};
-var VENDOR_ALIASES = new Map(Object.entries(FAMILIES).flatMap(([family, aliases]) => aliases.split(" ").map((a) => [a, family])));
-var ROUTER_PROVIDERS = new Set([
-  "nous",
-  "nous-portal",
-  "openrouter",
-  "vertex",
-  "vertex-ai",
-  "vertexai",
-  "google-vertex",
-  "bedrock",
-  "aws-bedrock",
-  "azure-foundry",
-  "together",
-  "fireworks",
-  "groq",
-  "deepinfra",
-  "huggingface",
-  "nebius",
-  "nvidia",
-  "kilocode",
-  "gmi",
-  "novita",
-  "opencode-go",
-  "opencode-zen",
-  "chutes",
-  "cerebras",
-  "sambanova",
-  "siliconflow",
-  "portkey",
-  "ollama",
-  "lmstudio",
-  "litellm",
-  "requesty",
-  "copilot",
-  "github-copilot",
-  "ai-gateway",
-  "vercel",
-  "custom"
-]);
-var PREFIXES = [...VENDOR_ALIASES.keys()].filter((a) => a.length >= 4).sort((a, b) => b.length - a.length);
-var PLACEHOLDERS = new Set(["unknown", "none"]);
-var PROFILE_DEFAULT = "(profile default)";
-var isAbsentModel = (raw) => typeof raw !== "string" || !raw.trim() || raw.trim().toLowerCase() === PROFILE_DEFAULT;
-var taintedProvider = (raw) => typeof raw === "string" && !!raw.trim() && !barrierStr(raw.trim());
-function shortModelName(raw) {
-  if (isAbsentModel(raw))
-    return null;
-  const clean = barrierStr(String(raw).trim());
-  if (!clean)
-    return null;
-  const leaf = clean.slice(clean.lastIndexOf("/") + 1).trim();
-  return leaf.toLowerCase() === PROFILE_DEFAULT ? null : barrierStr(leaf);
-}
-function resolveCardModel(card) {
-  const provider = fieldOf(card, "provider");
-  const model = fieldOf(card, "model");
-  const short = shortModelName(model);
-  if (!short)
-    return null;
-  const cleanModel = barrierStr(String(model).trim());
-  if (!cleanModel)
-    return null;
-  if (typeof provider !== "string" || !provider.trim())
-    return { short, full: cleanModel };
-  const cleanProv = barrierStr(provider.trim());
-  if (!cleanProv)
-    return null;
-  const full = barrierStr(cleanModel.startsWith(`${cleanProv}/`) ? cleanModel : `${cleanProv}/${cleanModel}`);
-  return full ? { short, full } : null;
-}
-function panelLaneModel(card) {
-  if (!isAbsentModel(fieldOf(card, "model")))
-    return resolveCardModel(card)?.full ?? "unknown";
-  return taintedProvider(fieldOf(card, "provider")) ? "unknown" : PROFILE_DEFAULT;
-}
-
-// src/desktop/pure/panels.ts
-var PANEL_NODE = { reject: "attention", inconclusive: "needs_input", pass: "done", pending: "pending" };
-var PANEL_SEVERITY = { reject: 3, inconclusive: 2, pending: 1, pass: 0 };
-var PASS_VERDICTS = new Set(["pass"]);
-var DECIDED_BUCKETS = ["pass", "reject", "inconclusive"];
-var knownVendor = (v) => {
-  const s = String(v || "").trim().toLowerCase();
-  return s && s !== "unknown" && s !== "none" ? s : null;
-};
-function laneBucket(verdict) {
-  const s = String(verdict ?? "").trim().toLowerCase();
-  if (!s)
-    return null;
-  if (REJECT_VERDICTS.has(s))
-    return "reject";
-  if (PASS_VERDICTS.has(s))
-    return "pass";
-  return "inconclusive";
-}
-function bucketPanelLanes(lanes) {
-  const buckets = { pass: [], reject: [], inconclusive: [], pending: [] };
-  const vendors = [];
-  let incomplete = false;
-  for (const lane of lanes) {
-    const v = knownVendor(lane.vendor);
-    if (v && !vendors.includes(v))
-      vendors.push(v);
-    const complete = lane.status === "done" && lane.bucket != null;
-    if (!complete)
-      incomplete = true;
-    if (lane.bucket != null && (complete || lane.bucket !== "pass"))
-      buckets[lane.bucket].push(lane);
-    else
-      buckets.pending.push(lane);
-  }
-  return { buckets, vendors, incomplete };
-}
-function liveConsensus(buckets, incomplete, laneCount, vendorCount) {
-  if (buckets.reject.length)
-    return "reject";
-  if (buckets.inconclusive.length)
-    return "inconclusive";
-  if (incomplete)
-    return "pending";
-  if (laneCount >= 2 && vendorCount >= 2)
-    return "pass";
-  return "inconclusive";
-}
-function aggregatePanelLanes(lanes) {
-  const { buckets, vendors, incomplete } = bucketPanelLanes(lanes);
-  const consensus = liveConsensus(buckets, incomplete, lanes.length, vendors.length);
-  const decided = DECIDED_BUCKETS.filter((b) => buckets[b].length);
-  return { consensus, buckets, vendors, hasDisagreement: decided.length > 1 };
-}
-function panelDissent(buckets) {
-  const worst = buckets.reject.length ? "reject" : "inconclusive";
-  const dissent = buckets[worst];
-  const others = DECIDED_BUCKETS.filter((b) => b !== worst && buckets[b].length);
-  if (!dissent.length || !others.length)
-    return null;
-  const names = (ls) => [...new Set(ls.map((l) => l.vendor || "unknown"))].join(", ");
-  const vs = others.map((b) => `${names(buckets[b])} ${b}`).join(", ");
-  const quote = dissent.map((l) => l.summary).find(Boolean);
-  return { lead: `${names(dissent)} ${worst} vs ${vs}`, quote: quote ? String(quote) : null };
-}
-var laneIdOf = (l) => {
-  const id = Array.isArray(l) ? l[0] : l && typeof l === "object" ? fieldOf(l, "task_id") ?? fieldOf(l, "id") : l;
-  return id == null || id === "" ? null : String(id);
-};
-var laneIdList = (v) => Array.isArray(v) ? v.map(laneIdOf).filter((id) => Boolean(id)) : [];
-var laneCount = (v) => typeof v === "number" && Number.isInteger(v) && v > 0 ? v : 0;
-var SPAWN_LANE_KEYS = ["verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id", "verify_blackbox_task_id", "task_id"];
-function addSpawnLanes(ev, ids) {
-  for (const l of arrayOr(ev.panel_lanes)) {
-    if (!l || typeof l !== "object")
-      continue;
-    for (const k of SPAWN_LANE_KEYS) {
-      const id = fieldOf(l, k);
-      if (id)
-        ids.add(String(id));
-    }
-  }
-  for (const id of [...laneIdList(ev.expected_lane_ids), ...laneIdList(ev.lanes)])
-    ids.add(id);
-  return laneCount(ev.expected_lane_count);
-}
-function addRecordedLanes(ev, ids) {
-  const own = [...laneIdList(ev.lanes), ...laneIdList(ev.lane_fingerprint)];
-  const recordedIds = own.length ? new Set(own) : null;
-  for (const id of [...own, ...laneIdList(ev.expected_lane_ids), ...laneIdList(ev.missing_lane_ids)])
-    ids.add(id);
-  return { recordedIds, count: Math.max(laneCount(ev.expected_lane_count), laneCount(ev.lane_count)) };
-}
-var hasEvidence = (d) => {
-  const ev = fieldOf(d, "evidence");
-  return !!d && !!ev && typeof ev === "object";
-};
-function expectedPanelLanes(spawnRows, row) {
-  const ids = new Set;
-  let count = 0;
-  for (const d of spawnRows)
-    count = Math.max(count, addSpawnLanes(d.evidence, ids));
-  let recordedIds = null;
-  if (row) {
-    const rec = addRecordedLanes(row.evidence, ids);
-    recordedIds = rec.recordedIds;
-    count = Math.max(count, rec.count);
-  }
-  return { ids: [...ids], count: Math.max(count, ids.size), recordedIds };
-}
-var byCreated = (a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.id).localeCompare(String(b.id));
-var byTrailTsDesc = (a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0);
-function panelLaneOf(c) {
-  return {
-    cardId: c.id,
-    vendor: c.panel_vendor ? String(c.panel_vendor) : "unknown",
-    model: panelLaneModel(c),
-    phase: c.phase,
-    status: c.status,
-    verdict: c.verdict ? String(c.verdict).toLowerCase() : null,
-    bucket: laneBucket(c.verdict),
-    summary: c.summary || null,
-    durationSeconds: startedDurationSeconds(c.status, c.active_duration_seconds, c.elapsed_seconds),
-    activeDurationSeconds: durationOrNull(c.active_duration_seconds),
-    elapsedSeconds: durationOrNull(c.elapsed_seconds),
-    startedAt: positiveTs(c.started_at)
-  };
-}
-function recordedConsensus(row) {
-  const r = row?.result;
-  return r != null && Object.hasOwn(PANEL_SEVERITY, String(r)) && r !== "pending" ? r : null;
-}
-function isStaleRecording(recorded, recordedIds, liveIds) {
-  if (recorded !== "pass" || !recordedIds)
-    return false;
-  return recordedIds.size !== liveIds.size || [...liveIds].some((x) => !recordedIds.has(x));
-}
-function combinedConsensus(live, recorded, stale) {
-  const consensus = live === "pass" && (!recorded || stale) ? "pending" : live;
-  return recorded && PANEL_SEVERITY[recorded] > PANEL_SEVERITY[consensus] ? recorded : consensus;
-}
-function shortfallReason(missingLaneIds, expectedCount, liveCount) {
-  if (!missingLaneIds.length && !(expectedCount > liveCount))
-    return null;
-  const n = missingLaneIds.length || expectedCount - liveCount;
-  return `${n} expected lane(s) missing${missingLaneIds.length ? `: ${missingLaneIds.join(", ")}` : ""}`;
-}
-function dissentOf(hasDisagreement, row, buckets) {
-  if (!hasDisagreement)
-    return null;
-  const summary = row?.evidence?.disagreement_summary;
-  return summary ? { lead: String(summary), quote: null } : panelDissent(buckets);
-}
-function buildPanel(id, cards, rows) {
-  const ordered = [...cards].sort(byCreated);
-  const lanes = ordered.map(panelLaneOf);
-  const live = aggregatePanelLanes(lanes);
-  const row = rows.consensusRows.filter((d) => d.evidence.panel_id === id).sort(byTrailTsDesc)[0] || null;
-  const recorded = recordedConsensus(row);
-  const expected = expectedPanelLanes(rows.spawnRows.filter((d) => String(d.evidence.panel_id ?? "") === id), row);
-  const liveIds = new Set(lanes.map((l) => String(l.cardId)));
-  const missingLaneIds = expected.ids.filter((x) => !liveIds.has(x));
-  const consensus = combinedConsensus(live.consensus, recorded, isStaleRecording(recorded, expected.recordedIds, liveIds));
-  const shortfall = shortfallReason(missingLaneIds, expected.count, lanes.length);
-  const reason = shortfall && consensus !== "reject" ? shortfall : null;
-  const hasDisagreement = live.hasDisagreement || !!row?.evidence?.has_disagreement;
-  return {
-    id,
-    consensus: reason ? "inconclusive" : consensus,
-    recorded,
-    lanes,
-    decided: lanes.filter((l) => l.verdict).length,
-    vendors: live.vendors,
-    hasDisagreement,
-    dissent: dissentOf(hasDisagreement, row, live.buckets),
-    missingLaneIds,
-    expectedLaneCount: expected.count || null,
-    reason,
-    createdAt: Math.max(0, ...ordered.map((c) => c.created_at || 0))
-  };
-}
-function computeWorkstreamPanels(wsCards, trailDecisions) {
-  const groups = groupBy((wsCards || []).filter((c) => !!c && !!c.panel_id), (c) => String(c.panel_id));
-  const rows = arrayOr(trailDecisions).filter(hasEvidence);
-  const panelRows = {
-    consensusRows: rows.filter((d) => d.decision === "verify_panel_consensus" && !d.is_superseded),
-    spawnRows: rows.filter((d) => d.decision === "spawn_verify")
-  };
-  const out = [...groups].map(([id, cards]) => buildPanel(id, cards, panelRows));
-  return out.sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
-}
-var isCompactPanel = (p) => !!p && p.consensus === "pass" && !p.hasDisagreement && !(p.missingLaneIds || []).length && !p.reason;
-var isCompactArena = (a) => !!a && !a.legacy && a.status === "synthesized" && !(a.advisories || []).length && a.judge?.cross_vendor === true;
-var isWsMode = (m) => typeof m === "string" && WORKSTREAM_MODES.has(m);
-var newestFirst = (a, b) => (b.created_at || 0) - (a.created_at || 0) || String(b.id || "").localeCompare(String(a.id || ""));
-function apiModeSource(t, workstreams) {
-  const ws = t && isPlainRecord(workstreams) ? workstreams[t] : null;
-  if (!ws || typeof ws !== "object")
-    return null;
-  const mode = canonicalField(ws, "mode", "kind");
-  if (!isWsMode(mode))
-    return null;
-  return { mode, readOnly: fieldOf(ws, "read_only") === true, reportPath: fieldOf(ws, "report_path"), reportExists: fieldOf(ws, "report_exists") === true };
-}
-var cardMode = (c) => canonicalField(c, "workstream_mode", "workstream_kind");
-function cardModeSource(wsCards) {
-  const card = (Array.isArray(wsCards) ? wsCards : []).filter((c) => !!c && isWsMode(cardMode(c))).sort(newestFirst)[0];
-  return card ? { mode: String(cardMode(card)), readOnly: false, reportPath: null, reportExists: false } : null;
-}
-var evidenceMode = (d) => canonicalField(d.evidence, "mode", "kind");
-var isStartRow = (d, t) => !!d && d.decision === "start_workstream" && (!t || !d.workstream || d.workstream === t) && isWsMode(evidenceMode(d));
-function trailModeSource(trailRows, t) {
-  const row = (Array.isArray(trailRows) ? trailRows : []).filter((d) => isStartRow(d, t)).sort(byTrailTsDesc)[0];
-  return row ? { mode: String(evidenceMode(row)), readOnly: fieldOf(row.evidence, "read_only") === true, reportPath: null, reportExists: false } : null;
-}
-var NO_MODE = { mode: null, readOnly: false, reportPath: null, reportExists: false };
-function workstreamMode(workstream, workstreams, wsCards, trailRows) {
-  const t = String(workstream || "");
-  const src = apiModeSource(t, workstreams) ?? cardModeSource(wsCards) ?? trailModeSource(trailRows, t) ?? NO_MODE;
-  const investigate = src.mode === "investigate";
-  return { mode: src.mode, readOnly: src.readOnly || investigate, reportName: investigate ? safeBasename(src.reportPath) : null, reportExists: investigate && src.reportExists };
-}
-var ARENA_FAILED = new Set(["blocked", "failed", "error"]);
-var arenaStr = barrierStr;
-var isArenaObj = (v) => !!v && typeof v === "object";
-var optBool = (v) => typeof v === "boolean" ? v : null;
-function arenaCandidateOf(c) {
-  return {
-    slot: arenaStr(c.slot),
-    vendor: arenaStr(c.vendor),
-    model: arenaStr(c.model),
-    task_id: arenaStr(c.task_id),
-    status: arenaStr(c.status),
-    artifact_ready: optBool(c.artifact_ready)
-  };
-}
-function arenaJudgeOf(j) {
-  return {
-    task_id: arenaStr(j.task_id),
-    status: arenaStr(j.status),
-    vendor: arenaStr(j.vendor),
-    model: arenaStr(j.model),
-    cross_vendor: optBool(j.cross_vendor)
-  };
-}
-var arenaCandidate = (c) => isArenaObj(c) ? arenaCandidateOf(c) : null;
-var arenaJudge = (j) => isArenaObj(j) ? arenaJudgeOf(j) : null;
-function apiArena(a, t) {
-  return {
-    arena_id: String(a.arena_id),
-    workstream: t,
-    title: arenaStr(a.title),
-    target: arenaStr(a.target),
-    status: arenaStr(a.status),
-    legacy: false,
-    created_at: typeof a.created_at === "number" && Number.isFinite(a.created_at) ? a.created_at : null,
-    candidates: arrayOr(a.candidates).map(arenaCandidate).filter((c) => Boolean(c)),
-    judge: arenaJudge(a.judge),
-    advisories: arrayOr(a.advisories).filter((x) => Boolean(arenaStr(x)))
-  };
-}
-function legacyArena(id, cards, t) {
-  const ordered = [...cards].sort(byCreated);
-  const judgeCard = ordered.filter((c) => c.arena_role === "judge").sort(newestFirst)[0];
-  return {
-    arena_id: id,
-    workstream: t,
-    title: null,
-    target: arenaStr(ordered.find((c) => arenaStr(c.arena_target))?.arena_target),
-    status: null,
-    legacy: true,
-    created_at: Math.max(0, ...ordered.map((c) => c.created_at || 0)),
-    candidates: ordered.filter((c) => c.arena_role === "candidate").map((c) => arenaCandidateOf({ slot: c.arena_slot, vendor: c.arena_vendor, model: formatPhaseModelLabel(c), task_id: c.id, status: c.status })),
-    judge: judgeCard ? arenaJudgeOf({ task_id: judgeCard.id, status: judgeCard.status, vendor: judgeCard.arena_vendor, model: formatPhaseModelLabel(judgeCard) }) : null,
-    advisories: []
-  };
-}
-var isArenaTagged = (c) => !!c && !!arenaStr(c.arena_id) && (c.arena_role === "candidate" || c.arena_role === "judge");
-function computeWorkstreamArenas(workstream, wsCards, apiArenas) {
-  const t = String(workstream || "");
-  if (!t)
-    return [];
-  if (Array.isArray(apiArenas)) {
-    return arrayOr(apiArenas).filter((a) => isArenaObj(a) && canonicalField(a, "workstream", "tenant") === t && !!arenaStr(a.arena_id)).map((a) => apiArena(a, t));
-  }
-  const tagged = (Array.isArray(wsCards) ? wsCards : []).filter(isArenaTagged);
-  const out = [...groupBy(tagged, (c) => String(c.arena_id))].map(([id, cards]) => legacyArena(id, cards, t));
-  return out.sort((a, b) => (b.created_at ?? 0) - (a.created_at ?? 0) || b.arena_id.localeCompare(a.arena_id));
-}
-// src/desktop/pure/publish.ts
-var isVerifyPhase = (phase) => {
-  const p = normalizeWirePhase(phase);
-  return p === "verify-code" || p === "verify-behavior";
-};
-function isLocalLaneFor(c, target, sha, repo) {
-  if (!c)
-    return false;
-  const lt = c.local_target;
-  if (!lt || !isVerifyPhase(c.phase))
-    return false;
-  return lt.branch === target.branch && low(lt.head_sha) === sha && (!repo || !lt.repo || low(lt.repo) === repo);
-}
-var BLOCKING_TONES = ["reject", "warn"];
-function panelVerification(panelIds, panels, lanes) {
-  const p = (Array.isArray(panels) ? panels : []).find((x) => panelIds.has(x.id));
-  if (p && p.consensus === "pass")
-    return { verified: true, mode: "panel", label: `Panel PASS · ${plural(Array.isArray(p.vendors) ? p.vendors.length : p.lanes.length, "vendor", "vendors")}`, reason: "", lanes, panelId: p.id };
-  return { verified: false, mode: "panel", label: `Panel ${p?.consensus || "pending"}`, reason: "The verification panel has not reached a pass consensus.", lanes };
-}
-function standardVerification(standard, lanes) {
-  const passed = (ph) => standard.some((c) => normalizeWirePhase(c.phase) === ph && c.status === "done" && verdictTone(c.verdict) === "pass");
-  const allDone = standard.every((c) => c.status === "done" && verdictTone(c.verdict) === "pass");
-  if (passed("verify-code") && passed("verify-behavior") && allDone)
-    return { verified: true, mode: "standard", label: "Code Check PASS · Behavior Check PASS", reason: "", lanes };
-  return { verified: false, mode: "standard", label: "verifying", reason: "Code Check and Behavior Check must both pass at this head.", lanes };
-}
-function localVerification(target, wsCards, panels) {
-  const sha = low(target?.head_sha);
-  const repo = low(target?.repo);
-  const lanes = (Array.isArray(wsCards) ? wsCards : []).filter((c) => isLocalLaneFor(c, target, sha, repo));
-  if (!lanes.length)
-    return { verified: false, mode: "none", label: "not verified", reason: "No local verification at this head yet.", lanes: [] };
-  const standard = lanes.filter((c) => !c.panel_id);
-  const blockers = standard.filter((c) => BLOCKING_TONES.includes(verdictTone(c.verdict)));
-  if (blockers.length)
-    return { verified: false, mode: "standard", label: "rejected", reason: `${plural(blockers.length, "verification card", "verification cards")} rejected or inconclusive at this head.`, lanes };
-  const panelIds = new Set(lanes.filter((c) => c.panel_id).map((c) => String(c.panel_id)));
-  if (panelIds.size)
-    return panelVerification(panelIds, panels, lanes);
-  return standardVerification(standard, lanes);
-}
-function publishTargetOf(t) {
-  const branch = barrierStr(t.branch);
-  const sha = low(t.head_sha);
-  const repo = barrierStr(t.repo);
-  if (!branch || !FULL_SHA_RE.test(sha))
-    return null;
-  return {
-    repo: repo && REPO_PATH.test(repo) ? repo : null,
-    branch,
-    base_branch: barrierStr(t.base_branch),
-    head_sha: sha,
-    pr_title: barrierStr(t.pr_title),
-    pr_body: barrierStr(t.pr_body)
-  };
-}
-function publishEligibility(card, wsCards, panels) {
-  if (!card || !isPlainRecord(card.local_target))
-    return { eligible: false, reason: "no-local-target" };
-  if (card.pr)
-    return { eligible: false, reason: "has-pr" };
-  if (isVerifyPhase(card.phase))
-    return { eligible: false, reason: "verify-card" };
-  const target = publishTargetOf(card.local_target);
-  if (!target)
-    return { eligible: false, reason: "invalid-target" };
-  if (!target.repo)
-    return { eligible: false, reason: "unknown-repo", target };
-  const verification = localVerification(target, wsCards, panels);
-  return verification.verified ? { eligible: true, reason: null, target, verification } : { eligible: false, reason: "unverified", target, verification };
-}
-function addPublishText(body, target, form) {
-  const text = String(form?.body ?? "").trim();
-  if (text)
-    body.body = text;
-  if (target.base_branch)
-    body.base_branch = target.base_branch;
-}
-function addPublishScope(body, card) {
-  if (typeof card?.workstream === "string" && WORKSTREAM_SLUG_RE.test(card.workstream))
-    body.workstream = card.workstream;
-  if (typeof card?.id === "string" && card.id)
-    body.card_id = card.id;
-}
-function publishRequestBody(target, form, card) {
-  const body = {
-    repo: target.repo,
-    branch: target.branch,
-    expected_head_sha: target.head_sha,
-    title: String(form?.title ?? "").trim(),
-    draft: !!form?.draft,
-    confirmed: true
-  };
-  addPublishText(body, target, form);
-  addPublishScope(body, card);
-  return body;
-}
-// src/desktop/pure/ci.ts
-var WITHHELD_CHECK = "Check name withheld";
-var fullSha = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
-function sanitizeCheckName(v) {
-  const s = barrierStr(v);
-  return s && s === s.trim() && s.length <= 200 && !/\p{Cc}/u.test(s) && !HOST_PATH_RE.test(s) ? s : WITHHELD_CHECK;
-}
-var CHECK_RANK = { fail: 0, running: 1, queued: 2, pass: 3, skipped: 4 };
-function checkRow(raw) {
-  const r = recordOr(raw);
-  const status = typeof r.status === "string" && Object.hasOwn(CHECK_RANK, r.status) ? r.status : null;
-  return isPlainRecord(raw) && status ? { name: sanitizeCheckName(r.name), status, optional: r.optional === true, durationS: durationOrNull(r.duration_s) } : null;
-}
-function sortGateChecks(raw) {
-  const rows = [];
-  for (const x of arrayOr(raw)) {
-    const row = checkRow(x);
-    if (row)
-      rows.push(row);
-  }
-  return rows.sort((a, b) => CHECK_RANK[a.status] - CHECK_RANK[b.status]);
-}
-var isBuild = (c) => isPlainRecord(c) && normalizeWirePhase(c.phase) === "build";
-function unitHeadSha(cards) {
-  let best = null;
-  for (const c of arrayOr(cards)) {
-    const sha = isPlainRecord(c) ? fullSha(recordOr(c.pr).head_sha) : null;
-    const at = Number(recordOr(c).created_at) || 0;
-    if (sha && (!best || at >= best.at))
-      best = { at, sha };
-  }
-  return best ? best.sha : null;
-}
-function latestBuildAt(cards) {
-  let at = null;
-  for (const c of arrayOr(cards)) {
-    const t = isBuild(c) ? Number(c.started_at ?? c.created_at) : NaN;
-    if (Number.isFinite(t) && (at === null || t > at))
-      at = t;
-  }
-  return at;
-}
-function isSnapshotOutdated(snap, head, buildAt) {
-  const snapHead = fullSha(snap.head_sha);
-  const unitHead = fullSha(head);
-  const checkedMs = trailMs(snap.checked_at);
-  if (!snapHead || !unitHead || snapHead !== unitHead)
-    return true;
-  return buildAt !== null && (checkedMs === null || buildAt * 1000 > checkedMs);
-}
-var cell = (key, state, value, extra = {}) => ({ key, label: key === "ci" ? "CI" : key === "reviews" ? "Reviews" : "Branch", state, value, detail: value, sub: null, durationS: null, ...extra });
-var unknownCell = (key) => cell(key, "unknown", "Unknown");
-var countOf2 = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
-var ROLLUP_WAITING = new Set(["EXPECTED", "PENDING"]);
-function longest(rows) {
-  let max = null;
-  for (const r of rows)
-    if (r.durationS !== null && (max === null || r.durationS > max))
-      max = r.durationS;
-  return max;
-}
-function emptyCiCell(snap, ref) {
-  if (snap.has_required_checks === false)
-    return cell("ci", "none", "No checks", { sub: `This repository reports no CI checks for ${ref}. The gate does not wait on CI.` });
-  return cell("ci", "pending", "Waiting", { sub: "Required checks have not reported for this head yet." });
-}
-function deriveCiCell(snap, rows, ref) {
-  const counted = rows.filter((r) => r.status !== "skipped");
-  const truncated = recordOr(snap.ci).checks_truncated === true;
-  if (!counted.length && !truncated)
-    return emptyCiCell(snap, ref);
-  const n = (s) => counted.filter((r) => r.status === s).length;
-  const failed = counted.filter((r) => r.status === "fail" && !r.optional).length;
-  const ratio = `${n("pass")}/${counted.length}`;
-  const durationS = longest(counted);
-  if (failed)
-    return cell("ci", "fail", `${failed} failed`, { detail: `${failed} of ${counted.length} failed`, durationS });
-  if (truncated)
-    return cell("ci", "unknown", "Incomplete", { sub: "The forge reported more checks than were kept; the rest are unknown, so CI cannot read as passed.", durationS });
-  if (n("running"))
-    return cell("ci", "running", `Running ${ratio}`, { durationS });
-  if (n("queued") || ROLLUP_WAITING.has(recordOr(snap.ci).head_rollup_state))
-    return cell("ci", "pending", `Waiting ${ratio}`, { durationS });
-  return cell("ci", "pass", `Passed ${ratio}`, { durationS });
-}
-function deriveReviewsCell(raw) {
-  const r = recordOr(raw);
-  const open = countOf2(r.unresolved_threads);
-  if (open)
-    return cell("reviews", "fail", plural(open, "open thread", "open threads"));
-  if (arrayOr(r.approval_gates).length || r.approved === false)
-    return cell("reviews", "warn", "Approval needed");
-  if (r.approved === true && open === 0 && r.threads_truncated !== true)
-    return cell("reviews", "pass", "Approved", { sub: "Approved; no unresolved review threads." });
-  if (r.clear_confirmed === true)
-    return cell("reviews", "pass", "Clear", { sub: "No unresolved review threads; no approval required." });
-  return cell("reviews", "unchecked", "Not checked");
-}
-function deriveBranchCell(raw) {
-  const b = recordOr(raw);
-  if (b.conflicts === true || b.mergeable === false)
-    return cell("branch", "fail", "Conflicts");
-  if (b.draft === true)
-    return cell("branch", "warn", "Draft");
-  if (b.behind === true)
-    return cell("branch", "warn", "Behind");
-  if (b.mergeable !== true)
-    return cell("branch", "unchecked", "Not checked");
-  return b.behind === false ? cell("branch", "pass", "Up to date", { sub: "No conflicts with the base branch." }) : cell("branch", "pass", "No conflicts");
-}
-var CI_CLEAR = new Set(["pass", "none"]);
-var NOT_READY = new Set(["fail", "warn", "unknown", "pending", "running", "outdated"]);
-var AI_PASSED = new Set(["done", "fast"]);
-var WARN_TONE = new Set(["outdated", "unknown", "warn"]);
-function deriveGatePill(cells, flow, snap) {
-  const states = cells.map((c) => c.state);
-  if (states.includes("fail"))
-    return { pill: "Blocked", tone: "bad" };
-  if (isReady(states, flow, snap))
-    return { pill: "Ready", tone: "ok" };
-  if (states.some((s) => WARN_TONE.has(s)))
-    return { pill: "Waiting", tone: "warn" };
-  return { pill: "Waiting", tone: states[0] === "running" ? "run" : "wait" };
-}
-function isReady(states, flow, snap) {
-  const cellsClear = CI_CLEAR.has(states[0]) && !states.some((s) => NOT_READY.has(s));
-  return cellsClear && AI_PASSED.has(flow.diff) && AI_PASSED.has(flow.bb) && snap?.ready_to_merge === true && snap.blocker_category == null;
-}
-function errorFitsHead(snap, unitHead) {
-  if (snap.head_sha === null || snap.head_sha === undefined)
-    return true;
-  const head = fullSha(snap.head_sha);
-  return head !== null && (unitHead === null || head === unitHead);
-}
-var REMOTE_FORGES = new Set(["github", "gitlab"]);
-function snapshotFor(raw, u) {
-  const s = recordOr(raw);
-  const same = canonicalRepoKey(s.repo_slug || s.repo) === canonicalRepoKey(u.repo);
-  return isPlainRecord(raw) && REMOTE_FORGES.has(s.forge) && s.change_id === u.number && same && isoOrNull(s.checked_at) ? raw : null;
-}
-function pickSnapshot(snapshots, u) {
-  const head = unitHeadSha(u.cards);
-  let best = null;
-  for (const raw of arrayOr(snapshots)) {
-    const s = snapshotFor(raw, u);
-    if (s && (s.ok === true || errorFitsHead(s, head)) && (!best || trailMs(s.checked_at) > trailMs(best.checked_at)))
-      best = s;
-  }
-  return best;
-}
-function unitForge(cards) {
-  for (const c of cards) {
-    const f = forgeId(recordOr(c.change).forge);
-    if (f)
-      return f;
-  }
-  return null;
-}
-var changeRefOf = (forge, n, ref) => typeof ref === "string" && /^[#!][1-9]\d*$/.test(ref) && ref.slice(1) === String(n) ? ref : `${forge === "gitlab" ? "!" : "#"}${n}`;
-var NOT_CHECKED = { reviews: cell("reviews", "unchecked", "Not checked"), branch: cell("branch", "unchecked", "Not checked") };
-var RECEIPT_CI = { pass: ["pass", "Passed"], fail: ["fail", "Failed"] };
-function receiptCells(checks, head) {
-  const pinned = !!checks && head !== null && checks.headSha === head && Object.hasOwn(RECEIPT_CI, checks.ci.state);
-  const [state, word] = pinned ? RECEIPT_CI[checks.ci.state] : ["pending", "Waiting"];
-  const value = pinned && checks.ci.n ? `${word} ${checks.ci.n}` : word;
-  return { ci: cell("ci", state, value), ...NOT_CHECKED, checks: [] };
-}
-function snapshotCells(snap, head, buildAt, ref) {
-  if (snap.ok !== true)
-    return { ci: unknownCell("ci"), reviews: unknownCell("reviews"), branch: unknownCell("branch"), checks: [] };
-  if (isSnapshotOutdated(snap, head, buildAt)) {
-    const sub = head ? `No CI results for head ${head.slice(0, 7)} yet; earlier results no longer count.` : "No CI results for the current Build yet; earlier results no longer count.";
-    return { ci: cell("ci", "outdated", "Outdated", { sub }), ...NOT_CHECKED, checks: [] };
-  }
-  const checks = sortGateChecks(recordOr(snap.ci).checks);
-  return { ci: deriveCiCell(snap, checks, ref), reviews: deriveReviewsCell(snap.reviews), branch: deriveBranchCell(snap.branch), checks };
-}
-function gateCells(snap, u, legacy, pin) {
-  if (snap)
-    return snapshotCells(snap, pin.head, pin.buildAt, pin.ref);
-  return legacy ? receiptCells(u.checks, pin.head) : { ci: cell("ci", "pending", "Waiting"), ...NOT_CHECKED, checks: [] };
-}
-function resolveUnitMergeGate(u, snapshots, legacy = false) {
-  const forge = unitForge(u.cards);
-  if (u.kind !== "pr" || u.merged || !posInt(u.number) || forge === "local")
-    return null;
-  const snap = pickSnapshot(snapshots, u);
-  return SETTLED.has(snap?.state) ? null : liveGate(u, u.number, snap, forgeId(snap?.forge) ?? forge, legacy);
-}
-var SETTLED = new Set(["merged", "closed"]);
-function liveGate(u, changeId, snap, forge, legacy) {
-  const head = unitHeadSha(u.cards);
-  const buildAt = latestBuildAt(u.cards);
-  const changeRef = changeRefOf(forge, changeId, snap?.change_ref);
-  const cells = gateCells(snap, u, legacy, { head, buildAt, ref: changeRef });
-  const { pill, tone } = deriveGatePill([cells.ci, cells.reviews, cells.branch], u.flow, snap);
-  return { forge, forgeLabel: forgeName(forge) ?? "the forge", changeRef, url: safeHttpsUrl(snap?.url) ?? u.url, repoSlug: barrierStr(snap?.repo_slug), changeId, head, buildAt, pill, tone, ...cells, ...snapshotMeta(snap) };
-}
-function snapshotMeta(snap) {
-  if (!snap)
-    return { truncated: false, unreachable: false, checkedAt: null, lastOkAt: null, snapshot: false };
-  return { truncated: recordOr(snap.ci).checks_truncated === true, unreachable: snap.ok !== true, checkedAt: isoOrNull(snap.checked_at), lastOkAt: isoOrNull(snap.last_ok_at), snapshot: true };
-}
-var isLegacyGateMeta = (meta) => !(isPlainRecord(meta) && Object.hasOwn(meta, "change_gates"));
-
-// src/desktop/pure/audit.ts
-var AUDIT_CODE_LABELS = {
-  doc_drift: "Doc drift",
-  harness_gap: "Harness gap",
-  product_regression: "Product regression",
-  harness_audit: "Harness audit",
-  verify_md_only: "Verify notes only",
-  markdown_only: "Verify notes only",
-  gate_loosening: "Gate loosening"
-};
-function humanizeAuditCode(code) {
-  if (typeof code !== "string")
-    return "Unknown";
-  const s = code.trim();
-  if (Object.hasOwn(AUDIT_CODE_LABELS, s))
-    return AUDIT_CODE_LABELS[s];
-  const words = s.replace(/[_\s]+/g, " ").trim();
-  return words ? words.charAt(0).toUpperCase() + words.slice(1) : "Unknown";
-}
-function pushSpan(out, code, text) {
-  if (code ? !text.trim() : !text)
-    return;
-  const last = out[out.length - 1];
-  if (!code && last && !last.code)
-    last.text += text;
-  else
-    out.push({ code, text: code ? text.trim() : text });
-}
-function parseInlineCodeSpans(text) {
-  const parts = typeof text === "string" ? text.split("`") : [];
-  const lastClosed = parts.length % 2 === 1 ? parts.length : parts.length - 1;
-  const out = [];
-  parts.forEach((part, i) => pushSpan(out, i % 2 === 1 && i < lastClosed, part));
-  return out;
-}
-var AUDIT_CATEGORIES = [
-  ["drifted", "drifted files", "driftedFiles"],
-  ["stale", "stale invariants", "staleInvariants"],
-  ["gate", "gate loosening", "gateLoosening"],
-  ["manifest", "manifest errors", "manifestErrors"]
-];
-var capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1);
-function auditSections(view) {
-  const passed = [];
-  const sections = [];
-  for (const [key, name, field] of AUDIT_CATEGORIES) {
-    const items = view[field];
-    if (items.length)
-      sections.push({ key, title: capitalize(name), items });
-    else
-      passed.push(`No ${name}`);
-  }
-  if (view.recommendations.length)
-    sections.push({ key: "recs", title: "Recommendations", items: view.recommendations });
-  return { passed, sections };
-}
-
-// src/desktop/pure/labels.ts
-function humanizeSnapshotSource(source) {
-  if (typeof source !== "string")
-    return "unknown";
-  return source.replace(/[_\s]+/g, " ").trim() || "unknown";
-}
-var CHECK_BADGES = [{ key: "code", text: "Code Check" }, { key: "behavior", text: "Behavior Check" }];
-function splitVerificationBadges(v) {
-  if (!v || v.verified !== true)
-    return [];
-  const badges = CHECK_BADGES.map((b) => ({ ...b }));
-  return v.mode === "panel" ? [...badges, { key: "panel", text: "Verification Panel" }] : badges;
-}
-var GLOSSARY_TITLES = {
-  change_gate: "Merge Gate check",
-  pr_gate: "Merge Gate check",
-  panel_consensus: "Panel consensus",
-  ci_pre_gate: "CI pre-gate",
-  verify_diff_verdict: "Code Check verdict",
-  verify_blackbox_verdict: "Behavior Check verdict",
-  verify_diff: "Code Check",
-  verify_blackbox: "Behavior Check",
-  harness_drift: "Harness drift"
-};
-function rewriteFixRound(text) {
-  return text.replace(/\b([Ff])ix rounds\b/g, (_m, f) => f === "F" ? "Retries" : "retries").replace(/\b([Ff])ix round\b/g, (_m, f) => f === "F" ? "Retry" : "retry");
-}
-var ID_SPLIT = /((?<![A-Za-z0-9])[td]_[0-9a-f]{6,}(?![A-Za-z0-9]))/;
-var LEADING_ID = /^[td]_[0-9a-f]{6,}(?![A-Za-z0-9])/;
-var GLOSSARY_PHRASES = { ...GLOSSARY_TITLES, change_gate: "Merge Gate", pr_gate: "Merge Gate" };
-var GLOSSARY_RE = new RegExp(`(?<![A-Za-z0-9])(${Object.keys(GLOSSARY_PHRASES).join("|")})(?![A-Za-z0-9])`, "g");
-var ACRONYM_RE = /(?<![A-Za-z0-9])(?:pr|ci|ui|api|sha|cli)(?![A-Za-z0-9])/gi;
-var humanizeWords = (s) => s.replace(GLOSSARY_RE, (m) => GLOSSARY_PHRASES[m]).replace(/[_\s]+/g, " ").replace(ACRONYM_RE, (m) => m.toUpperCase());
-var humanizeLabel = (s) => rewriteFixRound(s.split(ID_SPLIT).map((p, i) => i % 2 ? p : humanizeWords(p)).join(""));
-function tableTitle(code) {
-  const t = humanDecision(code);
-  return t === humanDecision(`${code} `) ? null : t;
-}
-var prose = (text) => text ? [{ code: false, text }] : [];
-var spanText = (spans) => spans.map((s) => s.text).join("");
-var renderedMentionsHoldout = (v) => typeof v === "string" && mentionsHoldout(spanText(parseInlineCodeSpans(v)));
-function finishTitle(spans) {
-  const out = spans.map((s, i) => s.code ? s : { code: false, text: i === 0 ? s.text.trimStart() : s.text });
-  const last = out[out.length - 1];
-  if (last && !last.code)
-    last.text = last.text.trimEnd();
-  const first = out[0];
-  if (first && !first.code && !LEADING_ID.test(first.text))
-    first.text = first.text.charAt(0).toUpperCase() + first.text.slice(1);
-  return out.filter((s) => s.text);
-}
-function decisionTitleSpans(code) {
-  if (typeof code !== "string")
-    return prose(rewriteFixRound(humanDecision(code)));
-  if (mentionsHoldout(code))
-    return prose(WITHHELD);
-  const fixed = Object.hasOwn(GLOSSARY_TITLES, code) ? GLOSSARY_TITLES[code] : tableTitle(code);
-  if (fixed !== null)
-    return prose(rewriteFixRound(fixed));
-  const spans = finishTitle(parseInlineCodeSpans(code).map((s) => s.code ? s : { code: false, text: humanizeLabel(s.text) }));
-  return mentionsHoldout(spanText(spans)) ? prose(WITHHELD) : spans;
-}
-function decisionTitle(code) {
-  return spanText(decisionTitleSpans(code));
-}
-function decisionTooltip(code) {
-  const tip = barrierStr(code)?.replace(/`/g, "").replace(/\s+/g, " ").trim();
-  return tip && !mentionsHoldout(tip) ? tip : undefined;
-}
-function inlineTextSpans(text) {
-  if (barrierStr(text) === null)
-    return [];
-  const spans = parseInlineCodeSpans(text);
-  return mentionsHoldout(spanText(spans)) ? [] : spans;
-}
-function humanizeEvidencePill(p) {
-  return p.label === undefined ? { ...p } : { ...p, label: rewriteFixRound(p.label) };
-}
-function trailEvidencePills(d, links) {
-  return evidencePills(d, links).map(humanizeEvidencePill);
-}
-function trailScanEvidence(d, links, max = 3) {
-  const scan = scanEvidence(d, links, max);
-  return { top: scan.top.map(humanizeEvidencePill), more: scan.more };
-}
-function retryPillPhrases(d) {
-  const out = [];
-  for (const p of evidencePills(d, null)) {
-    if (p.label === undefined)
-      continue;
-    const label = rewriteFixRound(p.label);
-    if (label !== p.label)
-      out.push(`${p.label} ${p.text}`, `${label} ${p.text}`);
-  }
-  return out;
-}
-var routineFoldLabel = (code) => decisionTitle(code).replace(/ check$/, "");
-function routineFoldText(f) {
-  return { ...foldText2(f), lead: `${f.count} routine ${routineFoldLabel(f.decision)} checks` };
-}
-function matchesTrailQuery(d, q) {
-  if (d && [d.decision, d.why, d.result].some(renderedMentionsHoldout))
-    return !String(q ?? "").trim();
-  if (decisionMatchesQuery(d, q))
-    return true;
-  const needle = String(q).trim().toLowerCase();
-  if (!d || mentionsHoldout(needle))
-    return false;
-  return [decisionTitle(d.decision), ...retryPillPhrases(d)].some((v) => !mentionsHoldout(v) && v.toLowerCase().includes(needle));
-}
-
-// src/desktop/pure/countersign.ts
-var COUNTERSIGN_DECISION = "countersign_rejection";
-var COUNTERSIGN_ACTORS = new Set(["cli", "human"]);
-var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v) && !v.split("/").some((s) => s === "." || s === ".." || s.startsWith("-")) && !!barrierStr(v);
-var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
-var sameChange = (a, b) => typeof a === typeof b && a === b && (typeof a === "string" ? a !== "" : Number.isInteger(a) && a !== 0);
-var sameRepo2 = (a, b) => isRepoPath(a) && isRepoPath(b) && low(a) === low(b);
-var supportedSchema = (ev) => !Object.hasOwn(ev, "schema_version") || ev.schema_version === 1;
-var isActive = (d) => d.decision === COUNTERSIGN_DECISION && d.result === "countersigned" && d.is_superseded === false && COUNTERSIGN_ACTORS.has(d.actor);
-var pinnedTo = (t, head) => (t.cardIds.length > 0 || t.panelId !== null) && t.heads.every((h) => h === head);
-function activeEvidence(row) {
-  if (!isPlainRecord(row) || !isActive(row))
-    return null;
-  const ev = row.evidence;
-  return isPlainRecord(ev) && supportedSchema(ev) && Array.isArray(ev.verify_card_ids) ? ev : null;
-}
-function countersignCovers(row, t) {
-  const ev = activeEvidence(row);
-  const head = fullSha2(ev?.head_sha);
-  if (!ev || !head || !pinnedTo(t, head))
-    return false;
-  const named = new Set(arrayOr(ev.verify_card_ids).filter((x) => typeof x === "string"));
-  return sameRepo2(ev.repo, t.repo) && sameChange(ev.change_id, t.changeId) && t.cardIds.every((id) => named.has(id)) && (t.panelId === null || ev.panel_id === t.panelId);
-}
-function countersignRows(wsMeta, wsTrail) {
-  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].filter((d) => isPlainRecord(d) && d.decision === COUNTERSIGN_DECISION);
-}
-function countersignForUnit(target, rows) {
-  if (!target)
-    return null;
-  let best = null;
-  for (const d of rows) {
-    if (countersignCovers(d, target) && (!best || (trailMs(d.ts) ?? 0) > (trailMs(best.ts) ?? 0)))
-      best = d;
-  }
-  return best;
-}
-function countersignedCardIds(units) {
-  const out = new Map;
-  for (const u of units) {
-    if (!u.countersign)
-      continue;
-    for (const c of u.covered)
-      if (c)
-        out.set(String(c.id), u.countersign);
-  }
-  return out;
-}
-
-// src/desktop/pure/workstreams.ts
-var isCardObj = (c) => !!c && typeof c === "object";
-function isUnresolvedVerdict(c, wsCards, tone, wsMeta, wsTrail) {
-  if (verdictTone(c?.verdict) !== tone || countersignCoverage(wsCards, wsMeta, wsTrail).byCard.has(String(c?.id)))
-    return false;
-  return !isSupersededVerdict(c, unitCardsOf(c, wsCards, wsMeta, wsTrail));
-}
-var isUnresolvedReject = (c, wsCards, wsMeta, wsTrail) => isUnresolvedVerdict(c, wsCards, "reject", wsMeta, wsTrail);
-var isUnresolvedInconclusive = (c, wsCards, wsMeta, wsTrail) => isUnresolvedVerdict(c, wsCards, "warn", wsMeta, wsTrail);
-var isHardBlock = (c) => isCardObj(c) && (c.status === "blocked" && !needsInput(c) || c.status === "triage");
-function isSupersededBlock(card, unitCards) {
-  return isHardBlock(card) && isUnitCard(card) && arrayOr(unitCards).some((o) => supersedes(o, card));
-}
-var isBlockPeerSlug = (peer, mine, unlinked) => unlinked ? mine !== null && peer === mine : peer === null || mine === null || peer === mine;
-function blockPeersOf(c, wsCards, wsMeta, wsTrail) {
-  const mine = unitSlug(c);
-  const unlinked = unitKeyOf(c, wsCards, wsMeta, wsTrail) === "unlinked";
-  return unitCardsOf(c, wsCards, wsMeta, wsTrail).filter((o) => isCardObj(o) && isBlockPeerSlug(unitSlug(o), mine, unlinked));
-}
-function isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) {
-  return needsInput(c) || isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards, wsMeta, wsTrail));
-}
-var isAttention = (c, wsCards, wsMeta, wsTrail) => isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) || isUnresolvedReject(c, wsCards, wsMeta, wsTrail) || isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail);
-var UNIT_PHASES = new Set(["build", "verify-code", "verify-behavior"]);
-var phaseOf = (c) => normalizeWirePhase(c?.phase);
-var byChrono = (a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? "").localeCompare(String(b.id ?? ""));
-function cardIndex(cards) {
-  const m = new Map;
-  for (const c of arrayOr(cards))
-    if (isCardObj(c) && c.id != null)
-      m.set(String(c.id), c);
-  return m;
-}
-function prUnitKey(pr) {
-  if (!pr || typeof pr !== "object" || !posInt(pr.number))
-    return null;
-  return `pr:${low(barrierStr(pr.repo) || "")}#${pr.number}`;
-}
-var isUnitCard = (card) => !!card && typeof card === "object" && UNIT_PHASES.has(phaseOf(card));
-function targetUnitKey(card) {
-  const pr = prUnitKey(card.pr);
-  if (pr)
-    return pr;
-  const lt = card.local_target;
-  const branch = lt && typeof lt === "object" ? barrierStr(lt.branch) : null;
-  return branch ? `local:${branch}` : null;
-}
-var asCardIndex = (cardsById) => cardsById instanceof Map ? cardsById : cardIndex(Object.values(cardsById || {}));
-function unitSlug(card) {
-  const s = barrierStr(card.unit);
-  return s ? low(s) : null;
-}
-function canInheritParent(node, parent, active) {
-  const parentUnit = unitSlug(parent);
-  if (active && parentUnit && active !== parentUnit)
-    return false;
-  if (phaseOf(node) !== "build" || phaseOf(parent) !== "build")
-    return true;
-  if (active || parentUnit)
-    return active === parentUnit;
-  return targetUnitKey(parent) === null;
-}
-var isMergedPrKey = (key, merge) => !!merge && isUnitMerged(prRefFromUnitKey(key), merge.wsMeta, merge.wsTrail);
-var canUseInheritedKey = (card, key, merge) => key !== "unlinked" && !(phaseOf(card) === "build" && isMergedPrKey(key, merge));
-function parentUnitKey(card, byId, seen, active, merge) {
-  for (const p of Array.isArray(card.parents) ? card.parents : []) {
-    const parent = byId.get(String(p));
-    if (!isUnitCard(parent) || seen.has(String(parent.id)) || !canInheritParent(card, parent, active))
-      continue;
-    const k = resolveUnitKey(parent, byId, seen, active ?? unitSlug(parent), merge);
-    if (canUseInheritedKey(card, k, merge))
-      return k;
-  }
-  return null;
-}
-function resolveUnitKey(card, byId, seen, active, merge) {
-  const target = targetUnitKey(card);
-  if (target)
-    return target;
-  seen.add(String(card.id));
-  const inherited = parentUnitKey(card, byId, seen, active, merge);
-  if (inherited)
-    return inherited;
-  return phaseOf(card) === "build" ? `card:${card.id}` : "unlinked";
-}
-function deliveryUnitKey(card, cardsById, seen = new Set, merge) {
-  if (!isUnitCard(card))
-    return null;
-  return resolveUnitKey(card, asCardIndex(cardsById), seen, unitSlug(card), merge);
-}
-var UNIT_KEYS = new WeakMap;
-var MERGE_UNIT_KEYS = new WeakMap;
-function computeUnitKeys(wsCards, merge) {
-  const byId = cardIndex(wsCards);
-  return new Map(wsCards.filter(isCardObj).map((c) => [c, deliveryUnitKey(c, byId, new Set, merge)]));
-}
-function mergeUnitKeysOf(wsCards, wsMeta, wsTrail) {
-  const hit = MERGE_UNIT_KEYS.get(wsCards);
-  if (hit && hit.merge.wsMeta === wsMeta && hit.merge.wsTrail === wsTrail)
-    return hit.keys;
-  const merge = { wsMeta, wsTrail };
-  const keys = computeUnitKeys(wsCards, merge);
-  MERGE_UNIT_KEYS.set(wsCards, { merge, keys });
-  return keys;
-}
-function unitKeysOf(wsCards, wsMeta, wsTrail) {
-  if (!Array.isArray(wsCards))
-    return new Map;
-  if (wsMeta != null || wsTrail != null)
-    return mergeUnitKeysOf(wsCards, wsMeta, wsTrail);
-  let keys = UNIT_KEYS.get(wsCards);
-  if (!keys) {
-    keys = computeUnitKeys(wsCards);
-    UNIT_KEYS.set(wsCards, keys);
-  }
-  return keys;
-}
-function keyIn(keys, c, list, wsMeta, wsTrail) {
-  return keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list), new Set, { wsMeta, wsTrail });
-}
-function unitKeyOf(c, wsCards, wsMeta, wsTrail) {
-  const list = Array.isArray(wsCards) ? wsCards : [];
-  return keyIn(unitKeysOf(list, wsMeta, wsTrail), c, list, wsMeta, wsTrail);
-}
-function unitCardsOf(c, wsCards, wsMeta, wsTrail) {
-  const list = Array.isArray(wsCards) ? wsCards : [];
-  const keys = unitKeysOf(list, wsMeta, wsTrail);
-  const k = keyIn(keys, c, list, wsMeta, wsTrail);
-  return list.filter((o) => keys.get(o) === k);
-}
-function supersedes(o, card) {
-  return isCardObj(o) && o !== card && o.id !== card.id && (phaseOf(o) === "build" || phaseOf(o) === phaseOf(card)) && byChrono(o, card) > 0 && !(card.panel_id && o.panel_id === card.panel_id);
-}
-function isSupersededVerdict(card, unitCards) {
-  if (!card)
-    return false;
-  const tone = verdictTone(card.verdict);
-  if (tone !== "reject" && tone !== "warn")
-    return false;
-  return arrayOr(unitCards).some((o) => supersedes(o, card));
-}
-function mergeRowRepos(d, ev) {
-  const out = [];
-  if (typeof ev.repo === "string" && REPO_PATH.test(ev.repo.trim()))
-    out.push(low(ev.repo));
-  const urlRepo = changeUrlRepo(ev.url);
-  if (urlRepo)
-    out.push(low(urlRepo));
-  if (typeof d.repo_slug === "string" && d.repo_slug.trim())
-    out.push(low(d.repo_slug));
-  return out;
-}
-var repoSpellings = (repo) => repo ? [repo, repo.replaceAll("/", "-")] : [];
-function metaMergesPr(wsMeta, n, repo) {
-  const sameRepo = (r) => !repo || typeof r !== "string" || !r || low(r) === repo;
-  return arrayOr(recordOr(wsMeta).merged_prs).some((e) => e === n || !!e && typeof e === "object" && fieldOf(e, "number") === n && sameRepo(fieldOf(e, "repo")));
-}
-function mergedChangeId(decision, ev) {
-  if (decision === "land_change")
-    return ev.change_id;
-  const id = decision === "merge_pr" ? canonicalField(ev, "change_id", "pr_number") : undefined;
-  return posInt(id) ? id : undefined;
-}
-function trailMergesPr(d, n, mine) {
-  const ev = fieldOf(d, "evidence");
-  if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== "merged" || d.is_superseded)
-    return false;
-  const id = mergedChangeId(d.decision, ev);
-  if (id !== n && id !== String(n))
-    return false;
-  return mergeRowRepos(d, ev).every((r) => mine.includes(r));
-}
-function isUnitMerged(unit, wsMeta, wsTrail) {
-  const n = unit?.number;
-  if (!unit || !posInt(n))
-    return false;
-  const repo = low(unit.repo);
-  if (metaMergesPr(wsMeta, n, repo))
-    return true;
-  const mine = repoSpellings(repo);
-  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some((d) => trailMergesPr(d, n, mine));
-}
-function landedLocalMatches(e, t) {
-  if (!isPlainRecord(e) || e.number != null || e.change_id !== t.branch || low(e.head_sha) !== low(t.head_sha))
-    return false;
-  const repo = low(t.repo);
-  return (!repo || low(e.repo) === repo) && (!t.base_branch || e.base_branch === t.base_branch);
-}
-function localTargetLanded(card, wsMeta) {
-  const t = card?.local_target;
-  if (!isPlainRecord(t) || !barrierStr(t.branch) || !FULL_SHA_RE.test(low(t.head_sha)))
-    return false;
-  return arrayOr(recordOr(wsMeta).merged_prs).some((e) => landedLocalMatches(e, t));
-}
-function publishedChangeIdOf(decision, ev) {
-  const id = decision === "publish_change" ? ev.change_id : decision === "publish_pr" ? canonicalField(ev, "change_id", "pr_number") : undefined;
-  return posInt(id) ? id : null;
-}
-var BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u;
-var isBranchName = (v) => !!barrierStr(v) && !BAD_BRANCH_RE.test(v);
-var sameBase = (a, b) => a == null || b == null || typeof a === "string" && a === b;
-function publishRowMatches(d, t) {
-  const ev = fieldOf(d, "evidence");
-  if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== "published" || d.is_superseded || publishedChangeIdOf(d.decision, ev) == null)
-    return false;
-  return isRepoPath(ev.repo) && ev.repo.toLowerCase() === t.repo && ev.branch === t.branch && fullSha2(ev.head_sha) === t.sha && sameBase(ev.base_branch, t.base);
-}
-function localTargetPublished(card, wsMeta, wsTrail) {
-  const t = card?.local_target;
-  const sha = fullSha2(fieldOf(t, "head_sha"));
-  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !isBranchName(t.branch) || !sha)
-    return false;
-  const target = { repo: t.repo.toLowerCase(), branch: t.branch, base: t.base_branch, sha };
-  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some((d) => publishRowMatches(d, target));
-}
-var targetDelivered = (c, wsMeta, wsTrail) => localTargetLanded(c, wsMeta) || localTargetPublished(c, wsMeta, wsTrail);
-function localRoundLanded(cards, wsMeta) {
-  let current = null;
-  let later = [];
-  const heads = new Set;
-  for (const c of cards.filter(isCardObj).sort(byChrono)) {
-    const t = c.local_target;
-    if (!isPlainRecord(t))
-      later.push(c);
-    else if (!heads.has(`${t.branch}\x00${t.base_branch}\x00${low(t.head_sha)}`)) {
-      heads.add(`${t.branch}\x00${t.base_branch}\x00${low(t.head_sha)}`);
-      current = c;
-      later = [];
-    }
-  }
-  return !!current && localTargetLanded(current, wsMeta) && later.every((c) => c.status === "done");
-}
-function roundIndexOf(c, roundOf, impls) {
-  const linked = (Array.isArray(c.parents) ? c.parents : []).map((p) => roundOf.get(String(p))).filter((i) => i != null);
-  let i = linked.length ? Math.max(...linked) : 0;
-  if (!linked.length)
-    impls.forEach((impl, j) => {
-      if ((impl.created_at || 0) <= (c.created_at || 0))
-        i = j;
-    });
-  return i;
-}
-function computeUnitRounds(unitCards) {
-  const cards = (Array.isArray(unitCards) ? unitCards : []).filter(isCardObj).sort(byChrono);
-  const impls = cards.filter((c) => phaseOf(c) === "build");
-  if (!impls.length)
-    return cards.length ? [{ index: 0, label: "Round 1", implCard: null, verifyCards: cards, cards }] : [];
-  const rounds = impls.map((implCard, index) => ({ index, label: index === 0 ? "Round 1" : `Retry ${index}`, implCard, verifyCards: [], cards: [implCard] }));
-  const roundOf = new Map(impls.map((c, i) => [String(c.id), i]));
-  for (const c of cards) {
-    if (phaseOf(c) === "build")
-      continue;
-    const i = roundIndexOf(c, roundOf, impls);
-    rounds[i].verifyCards.push(c);
-    rounds[i].cards.push(c);
-  }
-  return rounds;
-}
-function phaseLanes(cs) {
-  const last = latestCard(cs);
-  if (!last)
-    return [];
-  return last.panel_id ? cs.filter((c) => c.panel_id === last.panel_id) : [last];
-}
-function activeVerifyLanes(round) {
-  const vc = arrayOr(fieldOf(round, "verifyCards")).filter(isCardObj);
-  const lanesOf = (ph) => phaseLanes(vc.filter((c) => phaseOf(c) === ph));
-  return { "verify-code": lanesOf("verify-code"), "verify-behavior": lanesOf("verify-behavior") };
-}
-var lanesPanelId = (lanes) => lanes.length && lanes[0].panel_id ? String(lanes[0].panel_id) : null;
-function activePanelIds(rounds) {
-  const cur = Array.isArray(rounds) && rounds.length ? rounds[rounds.length - 1] : null;
-  return [...new Set(Object.values(activeVerifyLanes(cur)).map(lanesPanelId).filter((id) => Boolean(id)))];
-}
-var ownValue = (table, key) => Object.hasOwn(table, String(key)) ? table[String(key)] : undefined;
-function laneActivity(lanes, unitCards) {
-  const open = (tone) => lanes.some((c) => verdictTone(c.verdict) === tone && !isSupersededVerdict(c, unitCards));
-  if (lanes.some(needsInput))
-    return "needs_input";
-  if (lanes.some((c) => c.status === "blocked" || c.status === "triage") || open("reject"))
-    return "attention";
-  if (open("warn"))
-    return "needs_input";
-  if (lanes.some((c) => c.status === "running"))
-    return "running";
-  if (lanes.some((c) => c.status !== "done"))
-    return "queued";
-  return null;
-}
-function panelNodeState(lanes, panels) {
-  const id = lanesPanelId(lanes);
-  if (!id)
-    return "done";
-  const panel = (Array.isArray(panels) ? panels : []).find((p) => p && p.id === id);
-  return panel && ownValue(PANEL_NODE, panel.consensus) || "pending";
-}
-function flowNodeState(lanes, unitCards, panels) {
-  if (!lanes.length)
-    return "pending";
-  return laneActivity(lanes, unitCards) ?? panelNodeState(lanes, panels);
-}
-function mergedVerifyFallback(rounds, phase, panels) {
-  const rs = arrayOr(rounds);
-  for (let i = rs.length - 2;i >= 0; i--) {
-    const r = rs[i];
-    const lanes = activeVerifyLanes(r)[phase];
-    if (!lanes.length)
-      continue;
-    const state = flowNodeState(lanes, arrayOr(fieldOf(r, "cards")), panels);
-    const passed = !!lanesPanelId(lanes) || lanes.every((c) => verdictTone(c.verdict) === "pass");
-    return state === "done" && passed ? "done" : "pending";
-  }
-  return "pending";
-}
-function unitGate(unit, isMerged, panelHeld, ck) {
-  if (unit?.kind === "local" && !isMerged)
-    return { label: "Publish", state: unit.publishReady && !panelHeld && !ck?.blocked ? "ready" : "pending" };
-  return isMerged ? { label: "Merged", state: "merged" } : { label: "Merge Gate", state: "pending" };
-}
-function fixLoopOf(count, maxFixRounds, complete) {
-  return { count, max: posInt(maxFixRounds) ? maxFixRounds : null, state: count === 0 ? "hidden" : complete ? "muted" : "active" };
-}
-function retryOf(loop, rounds, ck) {
-  if (!loop.count)
-    return null;
-  const prev = rounds.length > 1 ? rounds[rounds.length - 2] : null;
-  const from = (prev?.verifyCards || []).length || !ck ? "verify" : "checks";
-  return { n: loop.count, max: loop.max, state: loop.state, from };
-}
-var countersignedNode = (state, countersign) => countersign && (state === "attention" || state === "needs_input") ? "countersigned" : state;
-function verifyNodeState(ph, x) {
-  if (x.active[ph].length)
-    return countersignedNode(flowNodeState(x.active[ph], x.cards, x.panels), x.countersign);
-  if (x.isMerged)
-    return mergedVerifyFallback(x.rounds, ph, x.panels);
-  if (x.ck?.blocked)
-    return "held";
-  return x.ck?.fastPath && ph === "verify-behavior" ? "fast" : "pending";
-}
-function flowCards(unit) {
-  const cards = Array.isArray(unit?.cards) ? unit.cards : [];
-  return { cards, rounds: Array.isArray(unit?.rounds) ? unit.rounds : computeUnitRounds(cards) };
-}
-function buildNodeState(impls, cards, panels) {
-  const latestImpl = latestCard(impls);
-  return latestImpl ? flowNodeState([latestImpl], cards, panels) : "pending";
-}
-function computeUnitFlow(unit, panels, isMerged, maxFixRounds, checks = null) {
-  const { cards, rounds } = flowCards(unit);
-  const active = activeVerifyLanes(rounds[rounds.length - 1]);
-  const impls = cards.filter((c) => !!c && phaseOf(c) === "build");
-  const ck = checks && typeof checks === "object" ? checks : null;
-  const x = { countersign: unit?.countersign, active, cards, rounds, panels, isMerged, ck };
-  const diff = verifyNodeState("verify-code", x);
-  const bb = verifyNodeState("verify-behavior", x);
-  const panelHeld = [["verify-code", diff], ["verify-behavior", bb]].some(([ph, s]) => s !== "done" && lanesPanelId(active[ph]));
-  const fixLoop = fixLoopOf(Math.max(0, impls.length - 1), maxFixRounds, !!isMerged || !!unit?.isComplete);
-  return {
-    impl: buildNodeState(impls, cards, panels),
-    diff,
-    bb,
-    gate: unitGate(unit, isMerged, panelHeld, ck),
-    fixLoop,
-    checks: ck ? ck.status : null,
-    retry: retryOf(fixLoop, rounds, ck)
-  };
-}
-var PANEL_HOLD_RANK = { reject: 3, inconclusive: 2, pending: 1 };
-function panelHoldOf(panels, id) {
-  const panel = (Array.isArray(panels) ? panels : []).find((x) => x && x.id === id);
-  const consensus = panel?.consensus;
-  if (consensus === "pass")
-    return null;
-  return consensus != null && Object.hasOwn(PANEL_HOLD_RANK, String(consensus)) ? consensus : "pending";
-}
-function unitPanelHold(rounds, panels) {
-  let hold = null;
-  for (const id of activePanelIds(rounds)) {
-    const h = panelHoldOf(panels, id);
-    if (h && (!hold || PANEL_HOLD_RANK[h] > PANEL_HOLD_RANK[hold]))
-      hold = h;
-  }
-  return hold;
-}
-var cardHeads = (c) => [fullSha2(fieldOf(c.pr, "head_sha")), fullSha2(fieldOf(c.local_target, "head_sha"))].filter((h) => !!h);
-function unitChange(key, cards) {
-  const kind = unitKindOf(key);
-  if (kind === "pr") {
-    const pr = unitPr(key, cards);
-    return pr.number !== null && pr.repo ? { repo: pr.repo, changeId: pr.number } : null;
-  }
-  const repo = cards.map((c) => barrierStr(fieldOf(c.local_target, "repo"))).find(Boolean);
-  return kind === "local" && repo ? { repo, changeId: key.slice("local:".length) } : null;
-}
-var isOpenVerdict = (c) => verdictTone(c.verdict) === "reject" || verdictTone(c.verdict) === "warn";
-function failingSet(cards, rounds, panels) {
-  if ((rounds[rounds.length - 1]?.verifyCards ?? []).some((c) => c.status !== "done"))
-    return null;
-  const holds = activePanelIds(rounds).map((id) => [id, panelHoldOf(panels, id)]);
-  const failing = holds.filter(([, h]) => h).map(([id]) => id);
-  if (holds.some(([, h]) => h === "pending") || failing.length > 1)
-    return null;
-  const panelId = failing[0] ?? null;
-  const inPanel = (c) => panelId !== null && c.panel_id === panelId;
-  const open = cards.filter((c) => !inPanel(c) && isOpenVerdict(c) && !isSupersededVerdict(c, cards));
-  if (!open.length && panelId === null)
-    return null;
-  return { cardIds: open.map((c) => String(c.id)).sort(), panelId, covered: [...open, ...cards.filter(inPanel)] };
-}
-function failingTarget(key, cards, panels) {
-  const change = unitChange(key, cards);
-  const failing = failingSet(cards, computeUnitRounds(cards), panels);
-  if (!change || !failing)
-    return null;
-  return { target: { ...change, cardIds: failing.cardIds, panelId: failing.panelId, heads: [...new Set(failing.covered.flatMap(cardHeads))] }, covered: failing.covered };
-}
-function unitCountersign(key, cards, rows, panels) {
-  const f = failingTarget(key, cards, panels);
-  return f ? { key, covered: f.covered, countersign: countersignForUnit(f.target, rows) } : { key, covered: [], countersign: null };
-}
-var NO_COVERAGE = { byUnit: new Map, byCard: new Map };
-var COVERAGE = new WeakMap;
-function computeCoverage(wsCards, wsMeta, wsTrail) {
-  const all = countersignRows(wsMeta, wsTrail);
-  const vetoed = supersededIds(all);
-  const rows = all.filter((d) => !vetoed.has(d.id));
-  if (!rows.length)
-    return NO_COVERAGE;
-  const keys = unitKeysOf(wsCards, wsMeta, wsTrail);
-  const panels = computeWorkstreamPanels(wsCards, [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]);
-  const groups = groupBy(wsCards.filter(isCardObj).filter((c) => keys.get(c) != null).sort(byChrono), (c) => String(keys.get(c)));
-  const units = [...groups].map(([key, cards]) => unitCountersign(key, cards, rows, panels));
-  return { byUnit: new Map(units.flatMap((u) => u.countersign ? [[u.key, u.countersign]] : [])), byCard: countersignedCardIds(units) };
-}
-function countersignCoverage(wsCards, wsMeta, wsTrail) {
-  if (!Array.isArray(wsCards) || wsMeta == null && wsTrail == null)
-    return NO_COVERAGE;
-  const hit = COVERAGE.get(wsCards);
-  if (hit && hit.wsMeta === wsMeta && hit.wsTrail === wsTrail)
-    return hit.cov;
-  const cov = computeCoverage(wsCards, wsMeta, wsTrail);
-  COVERAGE.set(wsCards, { wsMeta, wsTrail, cov });
-  return cov;
-}
-function attentionStatus(cards, wsCards, wsMeta, wsTrail) {
-  if (cards.some((c) => isUnresolvedReject(c, wsCards, wsMeta, wsTrail)))
-    return { state: "attention", tone: "bad", badge: "Rejected", word: "rejected" };
-  if (cards.some((c) => isUnresolvedBlock(c, wsCards, wsMeta, wsTrail)))
-    return { state: "attention", tone: "bad", badge: "Blocked", word: "blocked" };
-  if (cards.some((c) => isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail)))
-    return { state: "attention", tone: "warn", badge: "Inconclusive", word: "inconclusive" };
-  return null;
-}
-function runningStatus(running) {
-  const impl = phaseOf(running) === "build";
-  return { state: "running", tone: "info", badge: impl ? "Building" : "Verifying", word: impl ? "building" : "verifying" };
-}
-function checksHoldStatus(checks) {
-  if (checks === "fail")
-    return { state: "attention", tone: "bad", badge: "Blocked", word: "mechanical verification blocked" };
-  if (checks === "pending")
-    return { state: "gate_wait", tone: "warn", badge: "Waiting on CI", word: "waiting on CI" };
-  return null;
-}
-var VERIFYING = { state: "running", tone: "info", badge: "Verifying", word: "running mechanical verification" };
-var COUNTERSIGNED = { state: "countersigned", tone: "muted", badge: "Countersigned", word: "countersigned" };
-function settledStatus(cards, f) {
-  const held = checksHoldStatus(f.checks);
-  if (held)
-    return held;
-  if (f.panelHold === "reject")
-    return { state: "attention", tone: "bad", badge: "Rejected", word: "panel rejected" };
-  if (f.panelHold === "inconclusive")
-    return { state: "attention", tone: "warn", badge: "Inconclusive", word: "panel inconclusive" };
-  const running = latestCard(cards.filter((c) => c.status === "running"));
-  return running ? runningStatus(running) : idleStatus(f);
-}
-function idleStatus(f) {
-  if (f.checksRunning)
-    return VERIFYING;
-  if (f.countersigned)
-    return COUNTERSIGNED;
-  if (f.panelHold)
-    return { state: "queued", tone: undefined, badge: "Pending", word: "panel consensus pending" };
-  if (f.allDone && f.verified)
-    return { state: "done", tone: "ok", badge: "Passed", word: "passed" };
-  return { state: "queued", tone: undefined, badge: "Queued", word: f.allDone ? "awaiting verify" : "queued" };
-}
-function unitStatus(cards, wsCards, f, wsMeta, wsTrail) {
-  if (f.human)
-    return { state: "human", tone: "info", badge: "Ready", word: "ready to publish" };
-  if (f.merged)
-    return f.countersigned ? { state: "merged", tone: "muted", badge: "Countersigned", word: "merged, countersigned" } : { state: "merged", tone: "ok", badge: "Merged", word: "merged" };
-  if (cards.some(needsInput))
-    return { state: "needs_input", tone: "warn", badge: "Needs reply", word: "needs your reply" };
-  return attentionStatus(cards, wsCards, wsMeta, wsTrail) ?? settledStatus(cards, f);
-}
-var unitKindOf = (key) => key.includes(":") ? key.slice(0, key.indexOf(":")) : key;
-function unitPr(key, cards) {
-  const prCards = cards.filter((c) => prUnitKey(c.pr) === key);
-  const pr = prCards.length ? prCards[0].pr : null;
-  return {
-    number: pr && posInt(pr.number) ? pr.number : null,
-    repo: pr ? barrierStr(pr.repo) || "" : "",
-    url: prCards.map(cardChangeUrl).find(Boolean) || null
-  };
-}
-var unitPublishIds = (merged, cards, wsCards, o) => merged ? [] : cards.filter((c) => publishEligibility(c, wsCards, o.panels).eligible && !targetDelivered(c, o.wsMeta, o.trailRows)).map((c) => c.id);
-var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && status.state !== "countersigned" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
-function checkFacts(rounds, merged, checks) {
-  return {
-    checks: !merged && checks?.blocked ? checks.status : null,
-    verified: (rounds[rounds.length - 1]?.verifyCards.length ?? 0) > 0,
-    checksRunning: !merged && checks?.live === true && checks.status === "running"
-  };
-}
-var CI_CLEAR2 = new Set(["pass", "none"]);
-function gateStatus(status, gate) {
-  if (!gate?.snapshot || status.state !== "done" && status.state !== "countersigned")
-    return status;
-  if (gate.unreachable)
-    return { state: "attention", tone: "warn", badge: "CI unavailable", word: "CI unavailable" };
-  if (gate.ci.state === "fail")
-    return { state: "attention", tone: "bad", badge: "Blocked", word: "CI failed" };
-  return CI_CLEAR2.has(gate.ci.state) ? status : { state: "gate_wait", tone: "warn", badge: "Waiting on CI", word: "waiting on CI" };
-}
-function withMergeGate(unit, flow, wsMeta) {
-  const mergeGate = resolveUnitMergeGate({ ...unit, flow }, recordOr(wsMeta).change_gates, isLegacyGateMeta(wsMeta));
-  const preGate = { state: unit.state, tone: unit.tone, badge: unit.badge, word: unit.word, isComplete: unit.isComplete };
-  return withUnitGate({ ...unit, flow, preGate }, mergeGate);
-}
-function withUnitGate(unit, gate) {
-  const core = unit.preGate ?? unit;
-  const status = gateStatus(core, gate);
-  const held = status.state !== core.state;
-  return { ...unit, state: status.state, tone: status.tone, badge: status.badge, word: status.word, isComplete: core.isComplete && !held, mergeGate: gate };
-}
-function buildUnit(key, cards, wsCards, o) {
-  const kind = unitKindOf(key);
-  const pr = unitPr(key, cards);
-  const impls = cards.filter((c) => phaseOf(c) === "build");
-  const titleCard = impls[0] || cards[0];
-  const rounds = computeUnitRounds(cards);
-  const merged = kind === "pr" ? isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows) : localRoundLanded(cards, o.wsMeta);
-  const publishIds = unitPublishIds(merged, cards, wsCards, o);
-  const human = publishIds.length > 0;
-  const allDone = cards.every((c) => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === "done");
-  const countersign = countersignCoverage(wsCards, o.wsMeta, o.trailRows).byUnit.get(key) ?? null;
-  const panelHold = merged || countersign ? null : unitPanelHold(rounds, o.panels);
-  const branch = kind === "local" ? key.slice("local:".length) : null;
-  const checks = resolveUnitMechanicalVerification({ kind, number: pr.number, repo: pr.repo, branch, cards }, workstreamMechanicalVerifications(o.wsMeta), o.trailRows);
-  const facts = { human, merged, allDone, panelHold, countersigned: !!countersign, ...checkFacts(rounds, merged, checks) };
-  const status = unitStatus(cards, wsCards, facts, o.wsMeta, o.trailRows);
-  const unit = {
-    key,
-    kind,
-    number: pr.number,
-    repo: pr.repo,
-    url: pr.url,
-    branch,
-    title: barrierStr(stripTag(titleCard?.title)) || "",
-    cards,
-    visible: cards.filter((c) => o.visibleSet.has(c)),
-    rounds,
-    fixRounds: Math.max(0, impls.length - 1),
-    maxFixRounds: o.maxFixRounds,
-    merged,
-    countersigned: !!countersign,
-    countersign,
-    publishReady: human,
-    publishIds,
-    panelHold,
-    activePanelIds: activePanelIds(rounds),
-    checks,
-    ...status,
-    isComplete: unitIsComplete(status, facts),
-    firstAt: cards[0]
-  };
-  return withMergeGate(unit, computeUnitFlow(unit, o.panels, merged, o.maxFixRounds, checks), o.wsMeta);
-}
-var STEP_WORD = { done: "done", running: "running", queued: "queued", attention: "needs action", awaiting: "awaiting", skipped: "skipped" };
-function sharedStep(cs, wsCards) {
-  const last = latestCard(cs);
-  if (!last)
-    return null;
-  if (isAttention(last, wsCards))
-    return "attention";
-  if (last.status === "running")
-    return "running";
-  return last.status === "done" ? "done" : "queued";
-}
-function framingSteps(shared, wsCards, trailRows, hasUnits) {
-  const designCards = shared.filter((c) => c.phase === "design");
-  let design = sharedStep(designCards, wsCards);
-  if (trailRows && designCards.some((c) => designApprovalState(c, wsCards, trailRows) === "awaiting"))
-    design = "awaiting";
-  const define = sharedStep(shared.filter((c) => c.phase === "define"), wsCards);
-  if (!designCards.length)
-    design = hasUnits && define ? "skipped" : null;
-  return { define, design };
-}
-var defineTone = (define) => define === "done" ? "done" : define === "attention" ? "attention" : undefined;
-function framingSummary(framing) {
-  if (framing.design === "awaiting")
-    return [{ text: "Design awaiting", tone: "warn" }];
-  if (!framing.define)
-    return [];
-  return [{ text: `Define ${STEP_WORD[framing.define]}`, tone: defineTone(framing.define) }];
-}
-function unitCounts(units) {
-  const count = (pred) => units.filter(pred).length;
-  return {
-    prs: count((u) => u.kind === "pr"),
-    merged: count((u) => u.merged),
-    local: count((u) => u.kind === "local"),
-    pre: count((u) => u.kind === "card" || u.kind === "unlinked"),
-    active: count((u) => u.state === "running" || u.state === "queued" || u.state === "gate_wait"),
-    need: count((u) => u.state === "attention" || u.state === "needs_input"),
-    ready: count((u) => u.state === "human")
-  };
-}
-var localText = (local, total) => local === 1 && total === 1 ? "1 local branch" : `${local} local`;
-var readyText = (ready, total) => ready === total ? "verified" : `${ready} ready`;
-function unitSummary(units, framing) {
-  if (!units.length)
-    return framingSummary(framing);
-  const n = unitCounts(units);
-  const out = [];
-  if (n.prs)
-    out.push({ text: plural(n.prs, "PR", "PRs") });
-  if (n.merged)
-    out.push({ text: `${n.merged} merged`, tone: "done" });
-  if (n.local)
-    out.push({ text: localText(n.local, units.length) });
-  if (n.pre)
-    out.push({ text: `${n.pre} pre-PR` });
-  if (n.active)
-    out.push({ text: `${n.active} active` });
-  if (n.need)
-    out.push({ text: `${n.need} need action`, tone: "attention" });
-  if (n.ready)
-    out.push({ text: readyText(n.ready, units.length) });
-  return out;
-}
-var PR_CHIP_WORDS = { merged: "merged", running: "running", reject: "rejected", countersigned: "countersigned", open: "open" };
-function prChipState(u) {
-  if (u.merged)
-    return "merged";
-  if (u.cards.some((c) => c.status === "running"))
-    return "running";
-  if (u.state === "countersigned")
-    return "countersigned";
-  return u.state === "attention" && u.badge === "Rejected" ? "reject" : "open";
-}
-function prChip(u) {
-  const state = prChipState(u);
-  const fix = u.fixRounds ? ` · Retry ${u.fixRounds}` : "";
-  const words = state === "merged" && u.countersigned ? "merged · countersigned" : PR_CHIP_WORDS[state];
-  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${words}${fix}` };
-}
-var metaMaxFixRounds = (wsMeta) => {
-  const meta = recordOr(wsMeta);
-  const m = Object.hasOwn(meta, "max_retries") ? meta.max_retries : meta.max_fix_rounds;
-  return posInt(m) ? m : null;
-};
-function partitionWorkstreamUnits(wsCards, visibleCards, wsMeta, wsTrail, panels) {
-  const all = (Array.isArray(wsCards) ? wsCards : []).filter(isCardObj);
-  const trailRows = Array.isArray(wsTrail) ? wsTrail : null;
-  const keys = unitKeysOf(Array.isArray(wsCards) ? wsCards : all, wsMeta, trailRows);
-  const visibleSet = new Set(Array.isArray(visibleCards) ? visibleCards : all);
-  const sharedCards = all.filter((c) => keys.get(c) == null);
-  const maxFixRounds = metaMaxFixRounds(wsMeta);
-  const o = { wsMeta, trailRows, panels, maxFixRounds, visibleSet };
-  const groups = groupBy(all.filter((c) => keys.get(c) != null).sort(byChrono), (c) => String(keys.get(c)));
-  const units = [...groups].map(([key, cards]) => buildUnit(key, cards, wsCards, o)).reverse();
-  const prs = units.filter((u) => u.kind === "pr").sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.repo.localeCompare(b.repo)).map(prChip);
-  const framing = framingSteps(sharedCards, wsCards, trailRows, units.length > 0);
-  const summary = unitSummary(units, framing);
-  return {
-    sharedCards,
-    sharedVisible: sharedCards.filter((c) => visibleSet.has(c)),
-    framing,
-    units,
-    prs,
-    summary,
-    summaryText: summary.map((s) => s.text).join(" · "),
-    maxFixRounds
-  };
-}
-function prRefFromUnitKey(key) {
-  const m = typeof key === "string" ? /^pr:(.*)#(\d+)$/.exec(key) : null;
-  return m ? { number: Number(m[2]), repo: m[1] } : null;
-}
-function isCardInMergedUnit(c, wsCards, wsMeta, wsTrail) {
-  const key = unitKeyOf(c, wsCards, wsMeta, wsTrail);
-  if (key?.startsWith("local:"))
-    return localRoundLanded(unitCardsOf(c, wsCards, wsMeta, wsTrail), wsMeta);
-  return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail);
-}
-function wsState(wsCards, wsMeta, wsTrail) {
-  const buckets = wsCards.map((c) => statusBucket(c, wsCards, wsMeta, wsTrail));
-  if (buckets.includes("attention"))
-    return "attention";
-  if (buckets.includes("active"))
-    return "active";
-  return "completed";
-}
-function statusBucket(c, wsCards, wsMeta, wsTrail) {
-  if (isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
-    return "done";
-  if (isAttention(c, wsCards, wsMeta, wsTrail))
-    return "attention";
-  if (c.status === "done" || isHardBlock(c))
-    return "done";
-  return "active";
-}
-function matchStatus(c, f, wsCards, wsMeta, wsTrail) {
-  return f === "all" || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards, wsMeta, wsTrail) === f;
-}
-function matchPhase(c, f) {
-  if (f === "all")
-    return true;
-  const p = phaseOf(c);
-  if (f === "verify")
-    return p === "verify-code" || p === "verify-behavior";
-  return p === normalizeWirePhase(f);
-}
-function scopedBucket(c, byWorkstream, workstreams, trailByWorkstream) {
-  const t = c.workstream || "";
-  return statusBucket(c, byWorkstream.get(t) || [], recordOr(workstreams)[t], trailByWorkstream?.get(t));
-}
-function statusCounts(scoped, byWorkstream, workstreams, trailByWorkstream) {
-  const n = { all: scoped.length, active: 0, attention: 0, done: 0 };
-  for (const c of scoped)
-    n[scopedBucket(c, byWorkstream, workstreams, trailByWorkstream)]++;
-  return n;
-}
-function filterCards(scoped, byWorkstream, status, phase) {
-  return scoped.filter((c) => matchStatus(c, status, byWorkstream.get(c.workstream || "") || []) && matchPhase(c, phase));
-}
-var VERIFY_SPOTLIGHT_LABEL = { "verify-code": "Code Check", "verify-behavior": "Behavior Check" };
-var PANEL_SUFFIX = /\s*\[panel:[^\]]+\]\s*$/i;
-var verifySpotLabel = (phase) => {
-  const p = normalizeWirePhase(phase);
-  return Object.hasOwn(VERIFY_SPOTLIGHT_LABEL, p) ? VERIFY_SPOTLIGHT_LABEL[p] ?? null : null;
-};
-var phaseSpotLabel = (phase) => (typeof phase === "string" && Object.hasOwn(PHASE_LABEL, phase) ? PHASE_LABEL[phase] : null) || "task";
-function addPrRefs(refs, repo, n) {
-  if (!posInt(n))
-    return;
-  const r = low(barrierStr(repo) || "");
-  if (r)
-    refs.add(`${r}#${n}`);
-  refs.add(`#${n}`).add(`pr #${n}`);
-}
-function addBranchRefs(refs, repo, branch) {
-  const b = low(barrierStr(branch) || "");
-  if (!b)
-    return;
-  const r = low(barrierStr(repo) || "");
-  if (r)
-    refs.add(`${r}@${b}`);
-  refs.add(`@${b}`).add(b);
-}
-function unitTargetRefs(unit, card) {
-  const refs = new Set;
-  if (unit && typeof unit === "object") {
-    const kind = fieldOf(unit, "kind");
-    if (kind === "pr")
-      addPrRefs(refs, fieldOf(unit, "repo"), fieldOf(unit, "number"));
-    if (kind === "local")
-      addBranchRefs(refs, fieldOf(unit, "repo"), fieldOf(unit, "branch"));
-  }
-  if (card.pr && typeof card.pr === "object")
-    addPrRefs(refs, card.pr.repo, card.pr.number);
-  if (card.local_target && typeof card.local_target === "object")
-    addBranchRefs(refs, card.local_target.repo, card.local_target.branch);
-  return refs;
-}
-function hasVerifyTwin(c, cleaned, spotCards) {
-  const same = low(cleaned);
-  return arrayOr(spotCards).some((o) => isCardObj(o) && o !== c && !!verifySpotLabel(o.phase) && phaseOf(o) !== phaseOf(c) && low(barrierStr(stripTag(o.title)) || "") === same);
-}
-function spotlightCardTitle(card, unit, spotCards) {
-  const c = card && typeof card === "object" ? card : {};
-  const cleaned = barrierStr(stripTag(c.title));
-  if (!cleaned)
-    return phaseSpotLabel(c.phase);
-  const label = verifySpotLabel(c.phase);
-  if (!label)
-    return cleaned;
-  if (unitTargetRefs(unit, c).has(low(cleaned.replace(PANEL_SUFFIX, ""))))
-    return label;
-  return hasVerifyTwin(c, cleaned, spotCards) ? `${label} · ${cleaned}` : cleaned;
-}
-function idleCards(cards) {
-  return Array.isArray(cards) && cards.length > 0 && !cards.some((c) => !c || fieldOf(c, "status") === "running");
-}
-function canArchiveWorkstream(ws) {
-  if (!ws || typeof ws !== "object")
-    return false;
-  const workstream = fieldOf(ws, "workstream");
-  if (typeof workstream !== "string" || !WORKSTREAM_SLUG_RE.test(workstream))
-    return false;
-  if (Number(fieldOf(ws, "running")) > 0)
-    return false;
-  return idleCards(fieldOf(ws, "wsCards"));
-}
-function archiveErrorText(err) {
-  if (!err?.status)
-    return "Network error. Try again.";
-  if (err.status === 409)
-    return "A card in this workstream started running. Try again once it finishes.";
-  if (err.status === 404)
-    return "No Factonio cards were found for this workstream.";
-  const detail = barrierStr(String(err.detail ?? "").replace(ANSI_RE, "").trim());
-  return `${err.status}: ${detail ? detail.slice(0, ARCHIVE_DETAIL_MAX) : "Request failed."}`;
-}
-function unitHold(u) {
-  if (fieldOf(u, "merged") === true)
-    return null;
-  const checks = fieldOf(u, "checks");
-  return fieldOf(u, "panelHold") || (fieldOf(checks, "blocked") === true ? fieldOf(checks, "status") : null);
-}
-var hasLiveRun = (u) => fieldOf(u, "merged") !== true && fieldOf(fieldOf(u, "checks"), "live") === true;
-var isAttentionUnit = (u) => fieldOf(u, "state") === "attention" || fieldOf(u, "state") === "needs_input";
-var isOpenUnit = (u) => fieldOf(u, "isComplete") === false && fieldOf(u, "state") !== "human";
-function initiativeState(state, units) {
-  if (state !== "completed")
-    return state;
-  const all = arrayOr(units);
-  const holds = all.map(unitHold).filter(Boolean);
-  if (holds.some((h) => h !== "pending") || all.some(isAttentionUnit))
-    return "attention";
-  return holds.length || all.some(hasLiveRun) || all.some(isOpenUnit) ? "active" : state;
-}
-
-// src/desktop/pure/summaries.ts
-var VERIFY_PHASES = new Set(["verify-code", "verify-behavior", "verify-formal"]);
-var UNIT_PHASES2 = new Set(["build", "verify-code", "verify-behavior"]);
-var ATTENTION_UNIT_STATES = new Set(["attention", "needs_input"]);
-var OPEN_PANEL_CONSENSUS = new Set(["reject", "inconclusive"]);
-var VERDICT_FALLBACK = new Set(["reject", "warn"]);
-
-// src/desktop/pure/sidebar.ts
-var own = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
-var CHECKS_TONE = { pass: "ok", fail: "bad", pending: "run", running: "run", queued: "wait" };
-var checksTone = (status, fastPath) => fastPath === true ? "ok" : own(CHECKS_TONE, status) ?? "wait";
-var GATE_TONE = { merged: "ok", ready: "warn", running: "run" };
-var gateTone = (gate) => own(GATE_TONE, gate?.state) ?? "wait";
-var WORD_ONLY_CELLS = new Set(["queued", "pending", "held", "fast"]);
-var isFramingRunning = (items) => items.some((i) => i.tone === "run");
-var norm = (v) => typeof v === "string" ? v.trim() : "";
-function shouldShowPanelQuote(panel, spotCards) {
-  const quote = norm(fieldOf(fieldOf(panel, "dissent"), "quote"));
-  if (!quote)
-    return false;
-  const id = String(fieldOf(panel, "id") ?? "");
-  if (!id)
-    return true;
-  return !arrayOr(spotCards).some((c) => String(fieldOf(c, "panel_id") ?? "") === id && REJECT_VERDICTS.has(norm(fieldOf(c, "verdict")).toLowerCase()) && norm(fieldOf(c, "summary")) === quote);
-}
-var UNFOCUSED_CARDS = { enabled: false, queryKey: ["factonio", "cards", "__unfocused__"], path: null };
-var sessionOf = (sessionId) => typeof sessionId === "string" ? sessionId.trim() : "";
-function sidebarCardsRequest(sessionId) {
-  const id = sessionOf(sessionId);
-  if (!id)
-    return UNFOCUSED_CARDS;
-  return { enabled: true, queryKey: ["factonio", "cards", id], path: `/cards?session_id=${encodeURIComponent(id)}` };
-}
-var capitalize2 = (text) => text.charAt(0).toUpperCase() + text.slice(1);
-function shouldInlinePanelFooter(panel, renderedCards) {
-  if (!panel || !panel.lanes.length || panel.reason || panel.missingLaneIds?.length)
-    return false;
-  const ids = new Set(renderedCards.map((c) => c.id));
-  return panel.lanes.every((l) => ids.has(l.cardId));
-}
-var repoLow = (r) => typeof r === "string" ? r.trim().toLowerCase() : "";
-function shouldHideCardPrLink(cardPr, unit) {
-  if (unit?.kind !== "pr" || !posInt(unit.number))
-    return false;
-  const n = cardPr?.number;
-  if (!posInt(n) || n !== unit.number)
-    return false;
-  const a = repoLow(cardPr?.repo);
-  const b = repoLow(unit.repo);
-  return !a || !b || a === b;
-}
-var VERDICT_LABEL = {
-  pass: "Passed",
-  passed: "Passed",
-  reject: "Rejected",
-  rejected: "Rejected",
-  changes_requested: "Rejected",
-  inconclusive: "Inconclusive",
-  pending: "Pending",
-  blocked: "Blocked",
-  held: "Held",
-  queued: "Queued",
-  running: "Running",
-  waiting: "Waiting",
-  skipped: "Skipped",
-  done: "Done"
-};
-var firstUpper = (v) => typeof v === "string" ? capitalize2(v.trim()) : "";
-var verdictLabel = (verdict) => own(VERDICT_LABEL, typeof verdict === "string" ? verdict.trim().toLowerCase() : verdict) ?? firstUpper(verdict);
-var KIND_LABEL = {
-  rejected: "Rejected",
-  "needs input": "Needs reply",
-  needs_input: "Needs reply",
-  held: "Held",
-  error: "Error",
-  blocked: "Blocked",
-  triage: "Triage",
-  missing: "Missing",
-  disagree: "Disagree",
-  finding: "Original finding"
-};
-var calloutKindLabel = (kind) => own(KIND_LABEL, typeof kind === "string" ? kind.trim().toLowerCase() : kind) ?? firstUpper(kind);
-// src/desktop/pure/decisions.ts
-var titleCase = (s) => s.replace(/\b\w/g, (ch) => ch.toUpperCase());
-var HUMAN_PHASE_OPTIONS = HUMAN_DECISION_PHASES.map((p) => [p, titleCase(phaseDisplayLabel(p))]);
-var DECISION_PRESET_LABELS = {
-  approve_design: "Approve design",
-  request_design_revision: "Request design revision",
-  override_gate: "Override merge gate",
-  accept_risk: "Accept risk",
-  start_workstream: "Start workstream"
-};
-var decisionPresetOptions = () => DECISION_PRESETS.map((code) => ({ code, label: DECISION_PRESET_LABELS[code] ?? code }));
-var isRiskyDecision = (code) => typeof code === "string" && (code.trim().startsWith("override_") || code.trim() === "accept_risk");
-var trimmed = (v) => typeof v === "string" ? v.trim() : "";
-function decisionAttribution(form) {
-  const scope = [trimmed(form.repo), trimmed(form.workstream)].filter(Boolean).join(" / ");
-  return `Logging as human · ${scope || "no repository or workstream"}`;
-}
-function groupRepoFilterOptions(options, registered) {
-  const reg = new Set(registered);
-  return { registered: options.filter((o) => reg.has(o)), other: options.filter((o) => !reg.has(o)) };
-}
-var countOrZero = (v) => typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
-function formatDecisionCountMeta({ shown, routineHidden, supersededHidden } = {}) {
-  const hidden = [[routineHidden, "routine"], [supersededHidden, "superseded"]].filter(([n]) => countOrZero(n)).map(([n, label]) => `${countOrZero(n)} ${label}`);
-  return `${countOrZero(shown)} shown${hidden.length ? ` · ${hidden.join(", ")} hidden` : ""}`;
-}
-var sendable = (v) => barrierStr(v) ?? "";
-var facetParam = (key, v) => sendable(v) ? [`${key}=${encodeURIComponent(sendable(v))}`] : [];
-function trailFilterPath({ workstream, repo, phase, limit, signal, q } = {}) {
-  const base = trailPath({ workstream: sendable(workstream), limit, signal, q: sendable(q) });
-  return [base, ...facetParam("repo", repo), ...facetParam("phase", phase)].join("&");
-}
-var orBlank = (v) => v || "";
-function planFilter({ scoped, workstream, repo, phase, q }) {
-  return { workstream: orBlank(workstream) || orBlank(scoped), repo: orBlank(repo), phase: orBlank(phase), q: orBlank(q) };
-}
-function trailQueryPlan(input = {}) {
-  const { scoped, limit = TRAIL_LIMIT } = input;
-  const signal = orBlank(input.preset) || "all";
-  const filter = planFilter(input);
-  const signalOn = signal !== "all" || [filter.repo, filter.phase, filter.q].some(Boolean) || filter.workstream !== orBlank(scoped);
-  return {
-    basePath: trailPath({ workstream: scoped, limit }),
-    signalOn,
-    signalPath: trailFilterPath({ ...filter, limit, signal }),
-    signalKey: [signal, ...Object.entries(filter).flatMap(([k, v]) => v ? [k, v] : [])],
-    auditPath: scoped ? `/trail/audit?workstream=${encodeURIComponent(scoped)}` : "/trail/audit"
-  };
-}
-var INSPECTOR_META = [
-  ["id", "Decision ID"],
-  ["decision", "Decision"],
-  ["actor", "Actor"],
-  ["card_id", "Card ID"],
-  ["repo_slug", "Repository"],
-  ["workstream", "Workstream"],
-  ["ts", "Timestamp"],
-  ["supersedes_id", "Supersedes"]
-];
-var isBlank = (v) => v == null || typeof v === "string" && !v.trim();
-var evidenceValue = (v) => typeof v === "object" ? JSON.stringify(v) : String(v);
-function inspectorRows(d) {
-  const ev = isPlainRecord(d.evidence) ? safeEvidence(d.evidence) : {};
-  return {
-    evidence: Object.entries(ev).filter(([, v]) => !isBlank(v)).map(([k, v]) => ({ key: `evidence.${k}`, label: `evidence.${k}`, value: evidenceValue(v) })),
-    meta: INSPECTOR_META.filter(([k]) => !isBlank(d[k])).map(([k, label]) => ({ key: k, label, value: mentionsHoldout(d[k]) ? "[redacted]" : String(d[k]) }))
-  };
-}
-// src/desktop/pure/repoCells.ts
-var retriesText = (n) => posInt(n) ? String(n) : "—";
-function retriesView(repo, defaults) {
-  const own = repo.max_retries;
-  const global = defaults?.max_retries;
-  if (!posInt(own))
-    return { text: retriesText(global), source: "inherit" };
-  return { text: retriesText(own), source: own === global ? "inherit" : "set" };
-}
-function designOffSource(repo, defaults) {
-  const provider = repo.effective_design_provider ?? defaults?.design_provider;
-  if (provider !== "off")
-    return null;
-  return repo.design_provider ? "set" : "inherit";
-}
-function rebuildCommandView(repo) {
-  const text = formatRebuildCommand(repo.generated_rebuild_command);
-  if (!text)
-    return { configured: false, text: "—", title: "No generated rebuild command configured" };
-  return { configured: true, text, title: `Generated rebuild command (run without a shell): ${text}` };
-}
 
 // src/desktop/index.tsx
-import { jsx as jsx47 } from "react/jsx-runtime";
+import { jsx as jsx44 } from "react/jsx-runtime";
 var desktop_default = {
   id: "factonio",
   name: "Factonio",
@@ -13287,7 +7947,7 @@ var desktop_default = {
         id: "page",
         area: ROUTES_AREA,
         data: { path: ROUTE_PATH },
-        render: () => /* @__PURE__ */ jsx47(FactonioPage, {
+        render: () => /* @__PURE__ */ jsx44(FactonioPage, {
           ctx
         })
       },
@@ -13328,7 +7988,7 @@ var desktop_default = {
           hideOnly: true,
           dock: { pane: "files", pos: "center", enforce: true }
         },
-        render: () => /* @__PURE__ */ jsx47(RailPane, {
+        render: () => /* @__PURE__ */ jsx44(RailPane, {
           ctx
         })
       },
@@ -13336,14 +7996,14 @@ var desktop_default = {
         id: "status-pill",
         area: STATUSBAR_AREAS.right,
         order: 72,
-        render: () => /* @__PURE__ */ jsx47(Beacon, {
+        render: () => /* @__PURE__ */ jsx44(Beacon, {
           ctx
         })
       },
       {
         id: "your-turn",
         area: TRANSCRIPT_DIRECTIVE_AREA,
-        data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx47(YourTurnCard, {
+        data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx44(YourTurnCard, {
           ...props,
           ctx
         }) }
@@ -13353,132 +8013,12 @@ var desktop_default = {
       id: "settings",
       title: "Factonio",
       icon: "circuit-board",
-      render: () => /* @__PURE__ */ jsx47(SettingsPage, {
+      render: () => /* @__PURE__ */ jsx44(SettingsPage, {
         ctx
       })
     });
   }
 };
 export {
-  BUILD_WORD,
-  CHECK_GROUP_WORD,
-  CK_WORD,
-  VF_WORD,
-  activeVerifyLanes,
-  archiveErrorText,
-  auditSections,
-  blockingCheckGroup,
-  buildSupersessionChains,
-  calloutKindLabel,
-  canArchiveWorkstream,
-  checkGroupRows,
-  checkTimer,
-  checkValues,
-  checksTone,
-  checksWord,
-  ciPreGateHint,
-  computeUnitFlow,
-  computeUnitRounds,
-  computeWorkstreamArenas,
-  computeWorkstreamPanels,
-  decisionAttribution,
-  matchesTrailQuery as decisionMatchesQuery,
-  decisionPresetOptions,
-  decisionTitle,
-  decisionTitleSpans,
-  decisionTooltip,
-  desktop_default as default,
-  deliveryUnitKey,
-  describeSaveError,
-  designApprovalState,
-  designOffSource,
-  detailAnchor,
-  displayUnitChecks,
-  elapsedSeconds,
-  trailEvidencePills as evidencePills,
-  filterCards,
-  flowAria,
-  foldRoutineDecisions,
-  formatDecisionCountMeta,
-  formatHarnessAudit,
-  formatRebuildCommand,
-  formatReplyPrompt,
-  gateNodeView,
-  gateTone,
-  groupRepoFilterOptions,
-  groupTrailRows,
-  hasCustomModelSource,
-  hasLiveChecks,
-  headShaOf,
-  humanDecisionBody,
-  humanizeAuditCode,
-  humanizeSnapshotSource,
-  inheritedMergeMethod,
-  initiativeState,
-  inlineTextSpans,
-  inspectorRows,
-  isAttentionDecision,
-  isCompactArena,
-  isCompactPanel,
-  isFramingRunning,
-  isRiskyDecision,
-  isRoutineDecision,
-  isSlowCheck,
-  isStageRunning,
-  isSupersededVerdict,
-  isUnitMerged,
-  isUnresolvedVerdict,
-  localVerification,
-  matchStatus,
-  mergeMethodHint,
-  mergedVerifyFallback,
-  normalizeWirePhase,
-  panelMemberVendorPill,
-  parseInlineCodeSpans,
-  parseInlineMarkdown,
-  parseMarkdownBlocks,
-  parseRebuildCommand,
-  partitionWorkstreamUnits,
-  phaseDisplayLabel,
-  publishEligibility,
-  publishRequestBody,
-  rebuildCommandView,
-  replyInChat,
-  repoDraftChanges,
-  reportView,
-  resolveGateVerifyOnCi,
-  resolveMergeMethod,
-  resolvePageTab,
-  resolveUnitMechanicalVerification,
-  retriesView,
-  routineFoldText,
-  safeMarkdownHref,
-  trailScanEvidence as scanEvidence,
-  seedRepoDraft,
-  shouldHideCardPrLink,
-  shouldInlinePanelFooter,
-  shouldShowPanelQuote,
-  sidebarCardsRequest,
-  slowThresholdS,
-  sparkPath,
-  sparkPoints,
-  splitVerificationBadges,
-  spotlightCardTitle,
-  statusBucket,
-  statusCounts,
-  statusPillSummary,
-  stripHoldout,
-  summarizeHarnessBadge,
-  summarizeTrailAudit,
-  trailFilterPath,
-  trailImportance,
-  trailFilterPath as trailPath,
-  trailQueryPlan,
-  validateDecisionDraft,
-  validateRepoDraft,
-  verdictLabel,
-  verdictTone,
-  verifyWord,
-  workstreamMode,
-  wsState
+  desktop_default as default
 };

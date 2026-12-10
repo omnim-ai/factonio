@@ -1,18 +1,12 @@
 import type { HostComposer, PluginContext, ReadableAtom } from '@hermes/plugin-sdk'
-import { formatReplyPrompt, safeHttpsUrl } from '../pure/barrier'
-import { canonicalParam } from '../pure/formatters'
+import { canonicalParam, safeHttpsUrl } from '../pure/formatters'
 import { PANE_ID, ROUTE_PATH } from '../pure/constants'
-import type { Card } from '../types/domain'
 import { host, useState } from './runtime'
 
 const NO_FOCUSED_SESSION: ReadableAtom<string | null> = { get: () => null, subscribe: () => () => undefined }
 
 // The focused stored session atom; an older or minimal host without `host.state` reads as unfocused.
 export const focusedSessionAtom = (): ReadableAtom<string | null> => host.state?.focusedStoredSessionId ?? NO_FOCUSED_SESSION
-
-export const prefersReducedMotion = () => {
-  try { return !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches } catch { return false }
-}
 
 // `?workstream=` from the hash route (`#/factonio?workstream=…`) or the plain search string; a deep link
 // naming only the historical `legacy` key (`?tenant=`) still resolves.
@@ -27,12 +21,7 @@ export function routeQueryParam(name: string, legacy: string = name) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Factonio sidebar tab (right sidebar, docked in the Files tab strip).
-// Pure derivation helpers are ported 1:1 from the approved Design
-// (design/preview.html) and reuse fmtDur / formatPhaseModelLabel above.
-// ---------------------------------------------------------------------------
-
+// Factonio right-sidebar tab (docked in the Files tab strip); older hosts open the page instead.
 export function revealSidebar() {
   if (typeof host.revealPane === 'function') host.revealPane(PANE_ID)
   else host.navigate(ROUTE_PATH)
@@ -78,8 +67,6 @@ export async function copyText(ctx: PluginContext, text: string, what: string) {
   return ok
 }
 
-export const copyCardId = (ctx: PluginContext, id: string) => copyText(ctx, id, 'card ID')
-
 type MaybeComposer = Partial<HostComposer> | null | undefined
 
 // insertText first, then setDraft; a throw from either leaves the prompt unplaced.
@@ -124,22 +111,10 @@ export async function prefillReply(ctx: PluginContext, text: string): Promise<Re
   return (await copyReplyPrompt(ctx, text)) ? 'clipboard' : 'failed'
 }
 
-// Prefill + focus the active composer (never submits). Falls back to the clipboard with a
-// clear notice when this host has no composer draft API or no composer is mounted.
-export async function replyInChat(ctx: PluginContext, card: Card) {
-  const placed = await prefillReply(ctx, formatReplyPrompt(card))
-  if (placed === 'composer') return placed
-  const copied = placed === 'clipboard'
-  host.notify(copied
-    ? { kind: 'info', message: 'No chat composer is open; copied the reply prompt. Paste it into the thread.' }
-    : { kind: 'error', message: 'No chat composer is open and the reply prompt could not be copied.' })
-  return copied ? 'clipboard' : 'failed'
-}
-
 export type MarkStepDoneResult = 'composer' | 'clipboard' | 'submitted' | 'failed'
 
 // `::your-turn` Mark Done: on hosts with a draft API, prefill + focus the composer (never sends) like
-// replyInChat, copying to the clipboard when no composer is open; direct submit only on older hosts.
+// prefillReply, copying to the clipboard when no composer is open; direct submit only on older hosts.
 export async function markStepDone(text: string, sessionId: string | null | undefined): Promise<MarkStepDoneResult> {
   const composer: MaybeComposer = host.composer
   if (hasComposerPrefill(composer)) {

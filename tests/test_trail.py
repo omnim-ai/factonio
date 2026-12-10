@@ -1917,7 +1917,7 @@ class TestSingleSnapshotAndUnwindowedReads(unittest.TestCase):
                 trail.query_decisions_by_name("spawn_verify")
 
 
-# Shared host-path fixture (mirrored by `src/desktop/pure/barrier.test.ts`): (evidence value, is a host path).
+# Shared host-path fixture: (evidence value, is a host path).
 HOST_PATH_CASES: tuple[tuple[str, bool], ...] = (
     ("/home/u/.hermes/plugin-data/x.md", True), ("/", True), ("~/a", True), ("~\\a", True), ("C:\\x", True),
     ("d:/x", True), (" /tmp/a", True), ("see /Users/a/b", True), ("x (/var/y)", True), ("a=~/q", True),

@@ -79,7 +79,7 @@ out.memoRuns = counts
 const mock = await import('mock-data')
 out.v2 = Object.fromEntries(Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]))
 const { ctx } = await mock.bootPlugin(() => 'scene')
-out.restLog = [await ctx.rest('/repos'), await ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r])]
+out.restLog = [await ctx.rest('/repos/acme/harness/audit', { method: 'POST', body: {} }), await ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r])]
 process.stdout.write(JSON.stringify(out))
 """
 
@@ -242,7 +242,7 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
         for path, (model, payload) in _shim_probe()["v2"].items():
             with self.subTest(path=path):
                 getattr(schemas, model).model_validate(payload)
-        log = [["number", {"method": "GET", "path": "/repos", "body": None}], ["number", {"method": "POST", "path": "/v2/refresh", "body": {}}]]
+        log = [["number", {"method": "POST", "path": "/repos/acme/harness/audit", "body": {}}], ["number", {"method": "POST", "path": "/v2/refresh", "body": {}}]]
         self.assertEqual(_shim_probe()["restLog"], ["scene", {"summaries_kicked": True, "gate_refresh_kicked": False}, log])
 
 

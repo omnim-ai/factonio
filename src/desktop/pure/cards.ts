@@ -1,4 +1,8 @@
-import type { Card } from '../types/domain'
+/** The card fields `latestCard` orders by. */
+export interface Card {
+  id: string
+  created_at?: number | null
+}
 
 export const posInt = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0
 
