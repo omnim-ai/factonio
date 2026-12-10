@@ -9,7 +9,6 @@ base64 child; protobuf-JSON omissions mean their defaults. Anything malformed fa
 from __future__ import annotations
 
 import base64
-import binascii
 import json
 import re
 from typing import Any, Iterator, NamedTuple, Optional
@@ -41,7 +40,7 @@ def _raw_id(text: str, size: int) -> Optional[bytes]:
         return None
     try:
         raw = base64.b64decode(text)
-    except binascii.Error:
+    except ValueError:  # binascii.Error, or a non-ASCII str
         return None
     return raw if len(raw) == size and base64.b64encode(raw).decode("ascii") == text else None
 

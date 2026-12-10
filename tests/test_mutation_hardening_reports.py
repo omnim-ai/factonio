@@ -392,6 +392,9 @@ class TestOtelTracesMutationHardening(unittest.TestCase):
         for span_id in ("A" * 12, "AAAAAAAAAAB=", SPAN[:-1], "0" * 16, "AAAAAAAAAAA="):
             with self.subTest(span_id=span_id), self.assertRaisesRegex(ReportParseError, "spanId"):
                 OTEL.parse(otel(span(span_id)))
+        for key, bad in (("traceId", "é" * 24), ("spanId", "é" * 12), ("parentSpanId", "é" * 12)):
+            with self.subTest(key=key), self.assertRaisesRegex(ReportParseError, key):
+                OTEL.parse(otel({**span(), key: bad}))
 
     def test_timestamp_bounds_and_order(self) -> None:
         top = 2**64 - 1

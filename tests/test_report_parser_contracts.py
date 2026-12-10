@@ -1017,7 +1017,8 @@ class TestOtelTracesParserContract(ReportContractTests, unittest.TestCase):
         *(_dump(otel(otel_span(**{key: value}))) for key, value in (
             ("trace", "0" * 32), ("trace", "1" * 31), ("trace", "g" * 32), ("trace", b64("0" * 32)), ("trace", 1),
             ("span_id", "0" * 16), ("span_id", " " + "1" * 15), ("span_id", S1 + "00"), ("span_id", b64(T1)),
-            ("parentSpanId", "0" * 16), ("parentSpanId", None), ("start", "-1"), ("start", -1), ("start", 1.5),
+            ("parentSpanId", "0" * 16), ("parentSpanId", None), ("trace", "é" * 24), ("span_id", "é" * 12),
+            ("parentSpanId", "é" * 12), ("start", "-1"), ("start", -1), ("start", 1.5),
             ("start", "1e3"), ("start", "+1"), ("start", " 1"), ("end", str(2**64)), ("end", 2**64), ("end", "999"),
             ("start", True), ("status", {"code": 3}), ("status", {"code": "ERROR"}), ("status", {"code": True}),
             ("status", {"code": None}), ("status", {"code": 2.0}), ("status", []), ("status", None),
