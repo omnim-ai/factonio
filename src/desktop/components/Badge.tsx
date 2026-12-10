@@ -5,7 +5,8 @@ import type { GlyphKind } from './Glyph'
 /** The five server-projected tones (`ok | bad | warn | info | muted`). */
 export type Tone = 'ok' | 'bad' | 'warn' | 'info' | 'muted'
 
-const TONE_GLYPH: Readonly<Partial<Record<Tone, GlyphKind>>> = { ok: 'dot', bad: 'x', warn: 'dia' }
+/** The shape of a served tone: ok dot, bad cross, warn diamond; the others carry no glyph. */
+export const TONE_GLYPH: Readonly<Partial<Record<Tone, GlyphKind>>> = { ok: 'dot', bad: 'x', warn: 'dia' }
 
 /** The single pill primitive: `sm` (20px) or `md` (24px), tone from the server, a shape glyph for ok/bad/warn. */
 export function Badge({ tone = 'muted', size = 'sm', glyph, children }: { tone?: Tone; size?: 'sm' | 'md'; glyph?: GlyphKind | null; children: ReactNode }) {

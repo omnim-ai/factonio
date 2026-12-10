@@ -190,3 +190,25 @@ export function usePersistedChoice<F extends string | null>(ctx: PluginContext, 
   }
   return [value, update] as const
 }
+
+/** The stored id list under `key`: non-blank strings only, the `cap` most recent; anything else reads as empty. */
+function readIds(storage: PluginContext['storage'] | undefined, key: string, cap: number): readonly string[] {
+  try {
+    const v: unknown = typeof storage?.get === 'function' ? storage.get<unknown>(key, []) : []
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '').slice(-cap) : []
+  } catch { return [] }
+}
+
+/** A set of ids persisted through the same ctx.storage door (the `cap` most recently opened kept), read at mount. */
+export function usePersistedSet(ctx: PluginContext, key: string, cap: number) {
+  const storage = ctx?.storage
+  const [ids, setIds] = useState<readonly string[]>(() => readIds(storage, key, cap))
+  const toggle = (id: string) => {
+    const next = ids.includes(id) ? ids.filter(x => x !== id) : [...ids, id].slice(-cap)
+    setIds(next)
+    try {
+      if (typeof storage?.set === 'function') storage.set(key, next)
+    } catch { /* storage is best-effort */ }
+  }
+  return { has: (id: string) => ids.includes(id), toggle }
+}

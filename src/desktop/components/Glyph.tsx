@@ -32,7 +32,7 @@ function Spinner({ label }: { label: string | undefined }) {
 }
 
 /** One 11px state glyph; decorative unless `label` names it (the spinner is always named). The spinner is the only running cue. */
-export function Glyph({ kind, label }: { kind: GlyphKind; label?: string }) {
+export function Glyph({ kind, label }: { kind: GlyphKind; label?: string | undefined }) {
   if (kind === 'spin') return <Spinner label={label} />
   return <svg className="fc2-g" data-glyph={kind} viewBox="0 0 11 11" focusable="false" {...a11y(label)}>
     {SHAPES[kind]}

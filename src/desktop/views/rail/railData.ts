@@ -36,9 +36,12 @@ export const useWorkstreamDetail = (ctx: PluginContext, workstream: string) => u
   queryFn: () => getWorkstream(ctx, workstream),
 })
 
-/** The need-you item of one unit row (same workstream and unit key), if the inbox serves one. */
-export const unitNeed = (items: readonly InboxItemV2[], workstream: string, unitKey: string): InboxItemV2 | undefined =>
-  items.find(i => i.needs_you && i.workstream === workstream && i.unit_key === unitKey)
+/** The inbox item of one unit row (same workstream and unit key; `null` = the workstream itself): the one that
+ * needs you, else a being-handled one, if the inbox serves either. */
+export function unitItem(items: readonly InboxItemV2[], workstream: string, unitKey: string | null): InboxItemV2 | undefined {
+  const mine = items.filter(i => i.workstream === workstream && i.unit_key === unitKey)
+  return mine.find(i => i.needs_you) ?? mine[0]
+}
 
 /** Served live active seconds: `active_seconds + sum(now - anchor)` over the open runs (parallel lanes each count). */
 export function liveSeconds(unit: Pick<UnitDetailV2, 'active_seconds' | 'live_anchors_ms'>, nowMs: number): number {

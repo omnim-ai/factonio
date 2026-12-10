@@ -113,11 +113,11 @@ function ConfirmAction({ ctx, action }: { ctx: PluginContext; action: ActionV2 }
 
 const isHoldKey = (e: KeyboardEvent) => e.key === ' ' || e.key === 'Enter'
 
-function HoldAction({ ctx, action }: { ctx: PluginContext; action: ActionV2 }) {
+function HoldAction({ ctx, action, holdOnly }: { ctx: PluginContext; action: ActionV2; holdOnly: boolean }) {
   const r = useActionRun(ctx, action)
   const [timer, setTimer] = useState<ReturnType<typeof setTimeout> | null>(null)
   const [sha, setSha] = useState('')
-  const prefix = shaPrefix(action.pins)
+  const prefix = holdOnly ? null : shaPrefix(action.pins)
   // An armed hold dies with focus: window blur, a hidden page, a deps change and unmount all disarm it.
   useEffect(() => {
     if (timer === null) return undefined
@@ -179,11 +179,12 @@ function HoldAction({ ctx, action }: { ctx: PluginContext; action: ActionV2 }) {
 /**
  * One server-served `ActionV2`: label and consequence from the descriptor; `none` posts on click, `confirm`
  * opens an inline confirm step with its `inputs[]`, `hold_or_sha` posts after a 1 s hold or a typed SHA
- * prefix. A disabled action shows its server `disabled_reason`; any unknown confirmation confirms.
+ * prefix (`holdOnly`: the hold alone, no text field, for the input-free rail). A disabled action shows its server
+ * `disabled_reason`; any unknown confirmation confirms.
  */
-export function ActionControl({ ctx, action }: { ctx: PluginContext; action: ActionV2 }) {
+export function ActionControl({ ctx, action, holdOnly = false }: { ctx: PluginContext; action: ActionV2; holdOnly?: boolean }) {
   if (!action.enabled) return <DisabledAction action={action} />
   if (action.confirmation === 'none') return <PlainAction ctx={ctx} action={action} />
-  if (action.confirmation === 'hold_or_sha') return <HoldAction ctx={ctx} action={action} />
+  if (action.confirmation === 'hold_or_sha') return <HoldAction ctx={ctx} action={action} holdOnly={holdOnly} />
   return <ConfirmAction ctx={ctx} action={action} />
 }
