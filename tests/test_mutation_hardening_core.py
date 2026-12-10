@@ -529,11 +529,11 @@ class TestHarnessProfilesHelpersHardening(unittest.TestCase):
         }
         expected = {"requests", "click", "hypothesis", "pytest", "flask", "black", "@scope/pkg", "fast-check",
                     "serde", "proptest", "tokio", "django", "numpy", "rapid", "lib"}
-        self.assertEqual(hp._dependency_names(manifests), expected)
+        self.assertEqual(hp.dependency_names(manifests), expected)
 
     def test_dependency_names_empty(self) -> None:
-        self.assertEqual(hp._dependency_names({}), set())
-        self.assertEqual(hp._dependency_names({"go_mod": "module x go 1.21", "requirements": None}), set())
+        self.assertEqual(hp.dependency_names({}), set())
+        self.assertEqual(hp.dependency_names({"go_mod": "module x go 1.21", "requirements": None}), set())
 
     def test_dataclasses_frozen(self) -> None:
         targets: list[Any] = [hp.STACK_PROFILES[0], hp.CAPABILITY_SPECS[0]]

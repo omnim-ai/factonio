@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequenc
 from ..foundation.git_cli import run_git_ro
 from ..foundation.registries import STACK_PACK_REGISTRY, token_stack_ids
 from ..foundation.vocabulary import DEPRECATED_HOOK_KINDS, is_v3_plus_manifest
-from .gaps import gap_report
+from .gaps import gap_report, profile_signals
 from .markdown import effective_hooks_and_phases, split_sections
 from .profiles import storage_advisories
 from .reports import report_loosening
@@ -942,6 +942,7 @@ def audit_gap_report(root: Path, info: Mapping[str, Any], gate: Mapping[str, Any
         stateful_core=audit["stateful_core"],
         storage_advisories=audit_storage_advisories(root, manifest, bool(audit["manifest_errors"])),
         harness_present=bool(audit["present"]), manifest_schema_version=version if type(version) is int else None,
+        signals=profile_signals(profile),
     )
 
 

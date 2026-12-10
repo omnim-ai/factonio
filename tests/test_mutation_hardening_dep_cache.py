@@ -11,13 +11,14 @@ import sys
 import unittest
 from typing import Any
 from collections import deque
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.foundation import validators as v
+from factonio.foundation import registries, validators as v
 from factonio.foundation.ports import StackDepTree, StackToolkitEntry
 from factonio.foundation.registries import (
     STACK_PACK_REGISTRY, pack_dep_trees, token_stack_ids, validate_stack_pack,
@@ -145,11 +146,15 @@ class TestStackPackToolkit(unittest.TestCase):
               StackToolkitEntry("x" * 64, "custom", None), StackToolkitEntry("mypy", "static_check", None))
         item = dataclasses.replace(pack, toolkit=ok)
         self.assertIs(validate_stack_pack(item), item)
-        delivered = dataclasses.replace(pack, toolkit=(StackToolkitEntry("ruff", "o11y_check", None),))
-        self.assertIs(validate_stack_pack(delivered), delivered)  # o11y_check is delivered, no longer reserved
+        for kind in ("o11y_check", "flag_audit"):  # both Phase 2 kinds are delivered, no longer reserved
+            delivered = dataclasses.replace(pack, toolkit=(StackToolkitEntry("ruff", kind, None),))
+            self.assertIs(validate_stack_pack(delivered), delivered)
         what = "^stack pack 'jvm' toolkit "
+        with mock.patch.object(registries, "RESERVED_HOOK_KINDS", frozenset({"flag_audit"})):  # a future reserved kind
+            with self.assertRaisesRegex(ValueError, what + "kind must be a non-reserved hook kind$"):
+                validate_stack_pack(dataclasses.replace(pack, toolkit=(StackToolkitEntry("ruff", "flag_audit", None),)))
         tools: tuple[Any, ...] = (1, None, "", "Ruff", "-x", "x" * 65, "é")
-        kinds: tuple[Any, ...] = (1, None, "lint", "flag_audit", "invariant")
+        kinds: tuple[Any, ...] = (1, None, "lint", "invariant")
         hooks: tuple[Any, ...] = (1, False, "", "Lint", "a_b")
         cases: list[tuple[Any, str]] = [
             (list(ok), "must be a tuple of StackToolkitEntry records$"),

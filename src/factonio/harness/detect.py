@@ -37,7 +37,8 @@ from .profiles import (
     stack_commands,
     stack_packs,
 )
-from .runtime import facade, list_repo_files, load_json, load_toml, path_is_file, read_text
+from .flags import MAX_FLAG_REGISTRY_BYTES, detect_feature_flags
+from .runtime import facade, list_repo_files, load_json, load_toml, path_is_file, read_confined_file, read_text
 from .schema import (
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
@@ -642,6 +643,25 @@ def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, An
     }
 
 
+# Flag registry candidates: `.factonio/` is in `SKIP_DIRS`, so its registry is read whether listed or not.
+FLAG_REGISTRY_PATHS: tuple[str, ...] = (f"{HARNESS_DIR_NAME}/flags.json", "flags.json")
+
+
+def flag_registry_texts(root: Path, file_set: set[str]) -> dict[str, str]:
+    """UTF-8 text of each `FLAG_REGISTRY_PATHS` file (the root one only when listed) that is a regular,
+    non-symlink file of at most `MAX_FLAG_REGISTRY_BYTES` below ``root``, read confined and read-only."""
+    out: dict[str, str] = {}
+    for rel in FLAG_REGISTRY_PATHS:
+        if rel.startswith(f"{HARNESS_DIR_NAME}/") or rel in file_set:
+            try:
+                data = read_confined_file(root, rel, MAX_FLAG_REGISTRY_BYTES + 1)
+                if len(data) <= MAX_FLAG_REGISTRY_BYTES:
+                    out[rel] = data.decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+    return out
+
+
 def without_regenerable(files: list[str], regenerable_dirs: list[str]) -> list[str]:
     pruned = pruned_path_filter((), regenerable_dirs)
     return [f for f in files if not pruned(f)]
@@ -712,7 +732,8 @@ def profile_repo_files(root: Path, files: list[str], truncated: bool, manifest: 
     profile_entrypoint_files(files, entrypoints)
     stack_profiles = detect_stack_profiles(stack, file_set)
     effective = merge_stack_pack_metadata(stack_profiles, manifest)
-    capabilities = detect_capabilities(file_set, manifests=capability_manifests(root, file_set, pyproject),
+    cap_manifests = capability_manifests(root, file_set, pyproject)
+    capabilities = detect_capabilities(file_set, manifests=cap_manifests,
                                        stack_profiles=stack_profiles, which=facade().shutil.which,
                                        local_installs=[p for p in LOCAL_INSTALL_PATHS if path_is_file(root / p)])
 
@@ -734,6 +755,7 @@ def profile_repo_files(root: Path, files: list[str], truncated: bool, manifest: 
         "truncated": truncated,
         "stack_profiles": stack_profiles,
         "capabilities": capabilities,
+        "feature_flags": detect_feature_flags(cap_manifests, stack_profiles, flag_registry_texts(root, file_set)),
         "workspaces": workspaces,
         "polyglot_subdirs": polyglot,
         "effective_cache_env": effective["cache_env"],
