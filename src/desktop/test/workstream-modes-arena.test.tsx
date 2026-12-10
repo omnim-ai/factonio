@@ -17,38 +17,7 @@ const BARRIER = /holdout/i
 // --- tree readers ---------------------------------------------------------------------------------
 
 const isHostNode = (v: unknown): v is HostNode => typeof v === 'object' && v !== null && !Array.isArray(v) && 'props' in v
-const classOf = (n: unknown): string => (isHostNode(n) ? String(n.props['className'] ?? '') : '')
-const kidsOf = (n: HostNode): unknown[] => {
-  const c = n.props['children']
-  return (Array.isArray(c) ? c : [c]).filter(Boolean)
-}
-const childClasses = (n: HostNode): string[] => kidsOf(n).map(classOf)
 const within = (n: HostNode, pred: (x: HostNode) => boolean, what: string): HostNode => must(find(n, pred), what).node
-
-const ICON_SIG: readonly (readonly [string, string])[] = [
-  ['attention', 'M6 1.6 10.8 10H1.2z'], ['check', 'M2.5 6.3 5 8.7l4.5-5.2'], ['x', 'M3.5 3.5l5 5M8.5 3.5l-5 5'],
-  ['queued', 'M6 3.6V6l1.6 1.1'], ['trend', 'M1.8 8.6l2.7-2.7 1.9 1.9 3.8-3.8'], ['retry', 'M9.6 5.2A3.8 3.8 0 1 0 9 8'],
-  ['eye', 'M1.2 6S3 2.8 6 2.8 10.8 6 10.8 6 9 9.2 6 9.2 1.2 6 1.2 6z'], ['arena', 'M1.8 2.6 5 6 1.8 9.4'],
-  ['shieldOk', 'M4.4 6.1 5.5 7.2 7.6 4.9'], ['shield', 'M6 1.5 9.8 3v3c0 2.2-1.6 3.8-3.8 4.5C3.8 9.8 2.2 8.2 2.2 6V3z'],
-  ['doc', 'M3 1.6h4l2 2v6.8H3z'],
-]
-
-function circleIcon(kids: readonly HostNode[]): string {
-  const circle = kids.find(k => k.type === 'circle')
-  if (circle?.props['strokeDasharray'] === '15 11') return 'spin'
-  if (circle !== undefined && kids.length === 1 && circle.props['r'] === 4.2) return 'pending'
-  return 'other'
-}
-
-/** The named glyph inside `node` (matched by its path signature), or null without an svg. */
-function iconOf(node: HostNode): string | null {
-  const svg = node.type === 'svg' ? node : find(node, n => n.type === 'svg')?.node
-  if (svg === undefined) return null
-  const kids = kidsOf(svg).filter(isHostNode)
-  const ds = kids.map(k => k.props['d'])
-  for (const [name, d] of ICON_SIG) if (ds.includes(d)) return name
-  return circleIcon(kids)
-}
 
 const ready = (data: unknown) => ({ data, isLoading: false, isError: false })
 

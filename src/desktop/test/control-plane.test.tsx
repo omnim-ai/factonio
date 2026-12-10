@@ -4,8 +4,7 @@
 // former Python smoke suite; broader pure contracts live in pure/*.test.ts.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { Hit } from './harness'
-import { byAttr, env, find, must, text, tick } from './harness'
+import { env, tick } from './harness'
 import { stripHoldout } from '../pure/barrier'
 import { trailFilterPath as trailPath } from '../pure/decisions'
 import { parseInlineMarkdown, parseMarkdownBlocks, reportView, safeMarkdownHref } from '../pure/markdown'
@@ -248,7 +247,6 @@ function makeOs(): FakeOs {
 }
 
 afterEach(() => { env.queryData = {} })
-const action = (node: unknown, a: string): Hit => must(find(node, byAttr('data-action', a)), a)
 
 describe('investigation report viewer', () => {
 
