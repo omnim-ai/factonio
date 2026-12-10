@@ -862,7 +862,8 @@ class TestHarnessProfilesScaffoldHardening(unittest.TestCase):
         self.assertEqual(json.loads(baseline_text)["pure_core_io"], {"core": ["subprocess"]})
         self.assertEqual(baseline_text, json.dumps(hp.compute_python_architecture_baseline(sources), indent=2,
                                                    sort_keys=True) + "\n")
-        self.assertEqual(hooks[0]["command"], "python3 .factonio/architecture_check.py")
+        self.assertEqual(hooks[0]["command"], "mkdir -p build/factonio && python3 .factonio/architecture_check.py "
+                         "--sarif build/factonio/architecture-python.sarif")
         self.assertIs(hooks[0]["optional"], False)
 
     def test_python_property_files(self) -> None:

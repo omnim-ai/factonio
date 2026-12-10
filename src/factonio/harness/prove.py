@@ -16,6 +16,7 @@ from typing import Any, Callable, Optional
 from .profiles import (
     ARCHITECTURE_BASELINE,
     ARCHITECTURE_CHECK,
+    ARCHITECTURE_COMMAND,
     ARCHITECTURE_TEST,
     STACK_STARTERS,
     manifest_stack,
@@ -492,13 +493,14 @@ def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any
 def dry_run_proof_manifest(manifest: dict[str, Any], planned: dict[str, str], repo_path: Path,
                             scratch: Path) -> dict[str, Any]:
     """``manifest`` with the planned files materialized under ``scratch`` (never the repo): the scaffolded
-    architecture hook runs the planned checker against ``repo_path`` with the planned baseline."""
+    architecture hook runs the planned checker against ``repo_path`` with the planned baseline, without its SARIF
+    report (writing it would touch the repo)."""
     for rel, content in planned.items():
         atomic_write(scratch / rel, content)
-    planned_cmd = f"python3 {ARCHITECTURE_CHECK}"
     proof_cmd = ["python3", str(scratch / ARCHITECTURE_CHECK), "--root", str(repo_path),
                  "--baseline", str(scratch / ARCHITECTURE_BASELINE)]
-    hooks = [{**h, "command": proof_cmd} if planned and h["command"] == planned_cmd else h for h in manifest["hooks"]]
+    hooks = [{**{k: v for k, v in h.items() if k != "report"}, "command": proof_cmd}
+             if planned and h["command"] == ARCHITECTURE_COMMAND else h for h in manifest["hooks"]]
     return {**manifest, "hooks": hooks}
 
 
