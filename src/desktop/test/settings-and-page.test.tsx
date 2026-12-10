@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
-import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, mountPage, must, normText, patchHost, registerPlugin, text, tick } from './harness'
+import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, mountArea, mountPage, must, normText, patchHost, registerPlugin, text, tick } from './harness'
 import { formatDecisionCountMeta } from '../pure/decisions'
 import { STYLES } from '../styles/styles'
 import { hasCustomModelSource, panelMemberVendorPill, resolvePageTab, statusPillSummary } from '../pure/formatters'
@@ -15,7 +15,6 @@ type Opts = UseQueryOptions<unknown>
 
 // --- fixtures ----------------------------------------------------------------------------------
 
-const auxRoute = (phase: string) => `/settings?tab=config:model&aux=factonio_${phase}`
 const SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
 const WARNING = 'Verification uses the same model as Implementation!'
 
@@ -30,7 +29,6 @@ const MODELS = {
   cross_model_warning: WARNING,
 }
 const PANEL_OK = { entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'google/gemini-3-pro', vendor: 'google', index: 1 }], vendors: ['openai', 'google'], distinct_vendor_count: 2, duplicate_vendors: [], unknown_vendor_models: [], valid: true, warning: null, source: 'settings.verify_panel', advisories: [] }
-const PANEL_BAD = { entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'openai/o4-mini', vendor: 'openai', index: 1 }, { label: 'mystery-model', vendor: null, index: 2 }], vendors: ['openai'], distinct_vendor_count: 1, duplicate_vendors: ['openai'], unknown_vendor_models: ['mystery-model'], valid: false, warning: 'rigor=high verify panel collapses to a single vendor family (openai).', source: 'auxiliary.factonio_verify_panel', advisories: ['Ignored 1 malformed panel entry.'] }
 const MODELS_OK = { ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }
 
 const PAGE_METRICS = {
@@ -122,28 +120,7 @@ const panelsOf = (tree: unknown) => findAll(tree, byAttr('role', 'tabpanel')).ma
 const hasTrail = (tree: unknown) => find(tree, hasCls('fc2-led')) !== null
 const hasRepos = (tree: unknown) => find(tree, hasCls('fc2-repos-tab')) !== null
 
-/** Click every button in render order and record the navigation each one triggered. */
-function clickAll(tree: unknown): { label: string; navigated: string[] }[] {
-  return findAll(tree, n => n.type === 'button').map(h => {
-    env.navigations.length = 0
-    const onClick = h.node.props['onClick']
-    if (typeof onClick === 'function') (onClick as (e: unknown) => unknown)(makeEvent())
-    return { label: text(h.node).trim(), navigated: [...env.navigations] }
-  })
-}
-
-
-
-
 // --- mounts ------------------------------------------------------------------------------------
-
-const STATES: Record<string, QueryResult> = {
-  full: ok(MODELS),
-  noWarn: ok({ models: MODELS.models, cross_model_warning: null }),
-  loading: LOADING,
-  error: ERRORED,
-}
-
 
 function dashboardTree(models: QueryResult): unknown {
   env.queryData = { models }

@@ -1,8 +1,6 @@
-// The v1 repository draft helpers (`pure/repos.ts`, `pure/rebuildCmd.ts`, `pure/repoCells.ts`) and the Decision
-// Trail publish rows. The Repositories & policy surface itself is covered by v2-repos.test.tsx.
-import { afterEach, describe, expect, test } from 'bun:test'
-import type { HostNode, QueryResult } from './harness'
-import { env, find, findAll, get, mountPage, must, normText } from './harness'
+// The v1 repository draft helpers (`pure/repos.ts`, `pure/rebuildCmd.ts`, `pure/repoCells.ts`). The
+// Repositories & policy surface itself is covered by v2-repos.test.tsx.
+import { describe, expect, test } from 'bun:test'
 import { formatRebuildCommand, parseRebuildCommand } from '../pure/rebuildCmd'
 import { rebuildCommandView } from '../pure/repoCells'
 import { describeSaveError, repoDraftChanges, seedRepoDraft, validateRepoDraft } from '../pure/repos'
@@ -12,7 +10,6 @@ type Rec = Record<string, unknown>
 
 // --- fixtures ------------------------------------------------------------------------------------
 
-const REPO_DEFAULTS: Rec = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
 const R0: Rec = { slug: 'tozes-factonio', repo: 'tozes/factonio', forge: 'github', host: null, url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
 const R1: Rec = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', forge: 'github', host: null, url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
 const R2: Rec = { slug: 'acme-cli-tools', repo: 'acme/cli-tools', forge: 'github', host: null, url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_retries: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} }
@@ -26,16 +23,6 @@ const RANGE = 'Must be 9007199254740991 or less.'
 const asRepo = (r: Rec) => r as Partial<Repo>
 const asDefaults = (d: Rec) => d as RepoDefaults
 const asDraft = (d: Rec) => d as LooseRepoDraft
-
-afterEach(() => {
-  env.queryData = {}
-  env.notifications.length = 0
-})
-
-const clsOf = (n: HostNode): string => String(n.props['className'] ?? '')
-const hasC = (c: string) => (n: HostNode): boolean => clsOf(n).split(/\s+/).includes(c)
-const isNode = (v: unknown): v is HostNode => typeof v === 'object' && v !== null && 'props' in v
-const pv = (n: HostNode | null, k: string): unknown => n?.props[k] ?? null
 
 // --- pure contracts (exact SMOKE case tables) ------------------------------------------------------
 

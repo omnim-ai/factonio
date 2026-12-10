@@ -1,10 +1,8 @@
-// Workstream modes and Arena on the Desktop UI: workstream modes (perf / refactor / investigate + read-only report),
-// the `/arena` strip, arena card tags and drawer rows, Decision Trail evidence pills, the
-// Repositories harness badge, older backends without `workstreams` / `arenas`, a sidebar that
-// never renders private-barrier text, and the 12-phase Decision Trail bar with its result tones.
+// Workstream modes and Arena pure helpers: workstream modes (perf / refactor / investigate + read-only report),
+// arena card tags and drawer rows, Decision Trail evidence pills for workstream-mode, arena, intake and eval
+// decisions, and the Repositories harness badge summary; none ever leak private-barrier text.
 import { describe, expect, test } from 'bun:test'
-import type { HostNode, Mounted } from './harness'
-import { env, find, findAll, hasCls, mountPage, must, normText } from './harness'
+import { must } from './harness'
 import { computeWorkstreamArenas, workstreamMode } from '../pure/panels'
 import { summarizeHarnessBadge } from '../pure/repos'
 import { type ForgeLinks, forgeLinks } from '../pure/forge'
@@ -14,18 +12,9 @@ type Rec = Record<string, unknown>
 const J = (v: unknown): unknown => JSON.parse(JSON.stringify(v))
 const BARRIER = /holdout/i
 
-// --- tree readers ---------------------------------------------------------------------------------
-
-const isHostNode = (v: unknown): v is HostNode => typeof v === 'object' && v !== null && !Array.isArray(v) && 'props' in v
-const within = (n: HostNode, pred: (x: HostNode) => boolean, what: string): HostNode => must(find(n, pred), what).node
-
-const ready = (data: unknown) => ({ data, isLoading: false, isError: false })
-
 // --- fixtures -------------------------------------------------------------------------------------
 
 const TN = 'omnim-ai-factonio-wave-5-ui'
-const PERF = 'omnim-ai-factonio-wave-5-desktop-ui'
-const INV = 'omnim-ai-factonio-cache-miss-spike'
 const GH = 'omnim-ai/factonio'
 const GH_LINKS = forgeLinks({ forge: 'github', repo: GH, url: `https://github.com/${GH}` })
 const NO_MODE = { mode: null, readOnly: false, reportName: null, reportExists: false }
@@ -204,38 +193,3 @@ describe('summarizeHarnessBadge', () => {
     expect(summarizeHarnessBadge(null)).toBeNull()
   })
 })
-
-// --- dashboard ------------------------------------------------------------------------------------
-
-const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
-const REPO_A = { slug: 'tozes-factonio', repo: 'tozes/factonio', forge: 'github', host: null, url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
-const REPO_B = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', forge: 'github', host: null, url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
-const FULL_HARNESS = { present: true, mode: 'full', required_hooks: 4, optional_hooks: 1, invariant_hooks: 2, visual_diff_hooks: 2, frozen_visual_hooks: 1, has_manifest_error: false }
-const REPOS = [
-  { ...REPO_A, slug: 'omnim-ai-factonio', repo: GH, url: `https://github.com/${GH}`, harness: FULL_HARNESS },
-  { ...REPO_B, slug: 'acme-api', repo: 'acme/api', url: 'https://github.com/acme/api', harness: { ...FULL_HARNESS, mode: 'verify_md_only', required_hooks: 0, optional_hooks: 0, frozen_visual_hooks: 0 } },
-  { ...REPO_A, slug: 'acme-web', repo: 'acme/web', harness: { ...FULL_HARNESS, has_manifest_error: true } },
-  { ...REPO_B, slug: 'acme-cli', repo: 'acme/cli', harness: { present: false, mode: 'absent', required_hooks: 0, optional_hooks: 0, invariant_hooks: 0, visual_diff_hooks: 0, frozen_visual_hooks: 0, has_manifest_error: false } },
-  { ...REPO_A, slug: 'acme-old', repo: 'acme/old' },
-]
-const TW = PERF
-const TI = INV
-const row = (id: string, ts: string, o: Rec): Rec => ({ id, ts, actor: 'orchestrator', repo_slug: 'omnim-ai-factonio', why: '', result: 'recorded', is_superseded: false, superseded_by: [], supersedes_id: null, card_id: null, ...o })
-const DECISIONS = [
-  row('d_w01', '2026-11-27T10:00:00.000000+00:00', { workstream: TW, decision: 'start_workstream', phase: 'define', result: 'spawned', evidence: { mode: 'perf', read_only: false } }),
-  row('d_w02', '2026-11-27T10:05:00.000000+00:00', { workstream: TI, decision: 'start_workstream', phase: 'define', result: 'spawned', evidence: { mode: 'investigate', read_only: true } }),
-  row('d_w03', '2026-11-27T10:10:00.000000+00:00', { workstream: TW, decision: 'arena_synthesis', phase: 'design', result: 'synthesized', evidence: { arena_id: 'ar_7f2c9a10', target: 'design', candidates: [{ vendor: 'anthropic' }, { vendor: 'openai' }], judge_vendor: 'google', holdout_files: 3 } }),
-  row('d_w04', '2026-11-27T10:15:00.000000+00:00', { workstream: TW, decision: 'issue_intake_triage', phase: 'intake', result: 'stop_the_line', evidence: { repo: GH, issue_numbers: [412, 413], counts: { stop_the_line: 1 }, stop_the_line: [412], actionable: [] } }),
-  row('d_w05', '2026-11-27T10:20:00.000000+00:00', { workstream: TW, decision: 'issue_intake_verify_fix', phase: 'intake', result: 'verified_fix', evidence: { issue_number: 412, verdict: 'verified_fix', note: 'see holdout/s1' } }),
-  row('d_w06', '2026-11-27T10:25:00.000000+00:00', { workstream: TW, decision: 'harness_audit', phase: 'harness', result: 'doc_drift', evidence: { drifted: true } }),
-  row('d_w07', '2026-11-27T10:30:00.000000+00:00', { workstream: TW, decision: 'skill_eval', phase: 'eval', actor: 'eval', result: 'decided', evidence: { eval_phase: 'define', winner: 'B', winner_label: 'define-v3', verdict: 'B', decided_by: 'judge', disqualified: [] } }),
-  row('d_w08', '2026-11-27T10:35:00.000000+00:00', { workstream: TW, decision: 'skill_eval', phase: 'eval', actor: 'eval', result: 'no_winner', evidence: { eval_phase: 'verify', winner: 'none', disqualified: ['A', 'B'] } }),
-  row('d_w09', '2026-11-27T10:40:00.000000+00:00', { workstream: TI, decision: 'spawn_implement', phase: 'implement', result: 'flaky', evidence: {} }),
-]
-
-function mountDashboard(tab: string, decisions: readonly Rec[] = DECISIONS): Mounted {
-  const summary = { total: decisions.length, active: decisions.length, superseded: 0, by_workstream: { [TW]: 7, [TI]: 2 } }
-  env.queryData = { repos: ready({ repos: REPOS, defaults: REPO_DEFAULTS }), trail: ready({ decisions, summary }) }
-  return mountPage(tab)
-}
-

@@ -1,119 +1,14 @@
-// The Settings Verification Panel status, sparkline geometry, and the sidebar's verification panels
-// (fail-closed consensus, panel strip and footer, vendor badges, inconclusive tones, card drawer rows,
-// missing expected lanes).
-import { afterEach, describe, expect, test } from 'bun:test'
-import type { Hit, HostNode, QueryAnswer, QueryResult } from './harness'
-import { cls, env, find, findAll, get, mountArea, mountPage, must, normText } from './harness'
+// Sparkline geometry and verdictTone, and the sidebar's verification panels (fail-closed consensus,
+// panel strip and footer, vendor badges, inconclusive tones, card drawer rows, missing expected lanes).
+import { describe, expect, test } from 'bun:test'
+import { must } from './harness'
 import { sparkPath, sparkPoints, verdictTone } from '../pure/formatters'
 import { computeWorkstreamPanels } from '../pure/panels'
 
 type Rec = Record<string, unknown>
 
-afterEach(() => {
-  env.queryData = {}
-})
-
-// --- tree readers -------------------------------------------------------------------------------
-
-const clsIs = (c: string) => (n: HostNode): boolean => n.props['className'] === c
-const clsStarts = (c: string) => (n: HostNode): boolean => cls(n).startsWith(c)
-const prop = (n: HostNode, k: string): unknown => n.props[k] ?? null
-const opt = <T,>(hit: Hit | null, f: (n: HostNode) => T): T | null => (hit === null ? null : f(hit.node))
-const textOf = (tree: unknown, pred: (n: HostNode) => boolean): string | null => opt(find(tree, pred), normText)
-
-function readMember(m: HostNode) {
-  const vendor = find(m, clsIs('fc-vendor'))
-  return {
-    idx: normText(get(m, clsIs('fc-vp-idx'))),
-    label: normText(get(m, clsIs('fc-mono'))),
-    vendor: opt(vendor, normText),
-    dup: opt(vendor, n => prop(n, 'data-dup')),
-  }
-}
-
-const readWarn = (w: HostNode) => ({ role: prop(w, 'role'), text: normText(w), advisories: findAll(w, n => n.type === 'li').map(h => normText(h.node)) })
-
-function readVpParts(v: HostNode) {
-  return {
-    rigor: opt(find(v, clsStarts('fc-tag fc-rigor')), n => ({ rigor: prop(n, 'data-rigor'), text: normText(n) })),
-    ready: opt(find(v, clsIs('fc-ready')), n => ({ tone: prop(n, 'data-tone'), text: normText(n) })),
-    src: opt(find(v, clsStarts('fc-vp-src')), n => ({ text: normText(n), source: prop(n, 'data-source'), title: prop(n, 'title') })),
-    scope: textOf(v, clsIs('fc-vp-scope')),
-    emptyTip: opt(find(v, clsIs('fc-src-label')), n => prop(n, 'title')),
-    warn: opt(find(v, clsIs('fc-vp-warn')), readWarn),
-    empty: textOf(v, clsIs('fc-vp-empty')),
-  }
-}
-
-function readVp(tree: unknown) {
-  const v = find(tree, clsStarts('fc-card fc-vp'))
-  if (v === null) return null
-  return {
-    state: prop(v.node, 'data-state'),
-    busy: prop(v.node, 'aria-busy'),
-    label: prop(v.node, 'aria-label'),
-    skel: find(v.node, clsIs('fc-vp-skel')) !== null,
-    text: normText(v.node),
-    members: findAll(v.node, clsIs('fc-vp-member')).map(h => readMember(h.node)),
-    ...readVpParts(v.node),
-  }
-}
-
 // The code pass-rate series the sparkline geometry tests draw.
 const DIFF = [0.78, 0.8, 0.79, 0.82, 0.83, 0.81, 0.84, 0.85, 0.84, 0.86, 0.87, 0.86, 0.88, 0.88]
-
-// --- Settings fixtures ---------------------------------------------------------------------------
-
-const MODELS = {
-  models: {
-    define: { provider: 'anthropic', model: 'claude-x', source: 'auxiliary.factonio_define' },
-    design: { provider: 'anthropic', model: 'claude-design-m', source: 'auxiliary.factonio_design' },
-    build: { provider: 'openai', model: 'gpt-y', source: 'auxiliary.factonio_build' },
-    verify: { provider: '', model: 'solo-model', source: 'auxiliary.factonio_verify' },
-    watchdog: {},
-  },
-  cross_model_warning: 'Verification uses the same model as Implementation!',
-}
-const PANEL_OK = {
-  entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'google/gemini-3-pro', vendor: 'google', index: 1 }],
-  vendors: ['openai', 'google'], distinct_vendor_count: 2, duplicate_vendors: [], unknown_vendor_models: [], valid: true, warning: null,
-  source: 'settings.verify_panel', advisories: [],
-}
-const PANEL_BAD = {
-  entries: [{ label: 'openai/gpt-5.4', vendor: 'openai', index: 0 }, { label: 'openai/o4-mini', vendor: 'openai', index: 1 }, { label: 'mystery-model', vendor: null, index: 2 }],
-  vendors: ['openai'], distinct_vendor_count: 1, duplicate_vendors: ['openai'], unknown_vendor_models: ['mystery-model'], valid: false,
-  warning: 'rigor=high verify panel collapses to a single vendor family (openai).', source: 'auxiliary.factonio_verify_panel',
-  advisories: ['Ignored 1 malformed panel entry.'],
-}
-const PANEL_NONE = {
-  entries: [], vendors: [], distinct_vendor_count: 0, duplicate_vendors: [], unknown_vendor_models: [], valid: false,
-  warning: 'rigor=high requires a verification panel of at least 2 models from distinct vendor families, but no verify_panel is configured.',
-  source: 'unset', advisories: [],
-}
-// The harness `QueryResult` omits `error`; the views read it off the real query object.
-const q = (o: Rec): QueryResult => o as QueryResult
-const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
-const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
-
-interface DashRun { tree: unknown; settings: unknown }
-
-/** Settings → Plugins → Factonio and the `/factonio` Insights tab, both reading one `/models` fixture. */
-function dash(models: QueryAnswer): DashRun {
-  env.queryData = { models }
-  const settings = mountArea('settings').render()
-  return { tree: mountPage('insights').render(), settings }
-}
-
-const read = (r: DashRun) => ({ vp: readVp(r.settings) })
-const populatedDash = () => dash(ok({ ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }))
-const singleDash = () => dash(ok({ ...MODELS, verify_panel: PANEL_BAD, default_rigor: 'high' }))
-const emptyDash = () => dash(ok({ ...MODELS, verify_panel: PANEL_NONE, default_rigor: 'standard' }))
-const loadingDash = () => dash(LOADING)
-const errorNoDataDash = () => dash(q({ data: undefined, isLoading: false, isError: true, error: new Error('500') }))
-const errorStaleDash = () => dash(ok({ ...MODELS }))
-const partialDash = () => dash(ok({ ...MODELS, verify_panel: null }))
-
-// --- Settings: Verification Panel status --------------------------------------------------------
 
 // --- Trends strip (/metrics/history) ----------------------------------------------------------
 
