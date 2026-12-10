@@ -56,8 +56,9 @@ export function applyEdit(edits: RepoEdits, key: PolicyKey, value: string, live:
   return next
 }
 
-function FieldControl({ spec, field, value, dirty, onChange }: { spec: PolicyFieldSpec; field: PolicyFieldV2; value: string; dirty: boolean; onChange: (v: string) => void }) {
-  const id = `fc2-pe-${spec.key}`
+function FieldControl({ slug, spec, field, value, dirty, onChange }: { slug: string; spec: PolicyFieldSpec; field: PolicyFieldV2; value: string; dirty: boolean; onChange: (v: string) => void }) {
+  // Several repository editors can be open at once, so ids carry the slug (as the card heading id does).
+  const id = `fc2-pe-${slug}-${spec.key}`
   const extra = value !== '' && !spec.options.includes(value) ? [value] : []
   return <div className="fc2-field" data-field={spec.key} data-dirty={dirty ? 'true' : 'false'}>
     <label key="l" className="fc2-label" htmlFor={id}>
@@ -146,7 +147,7 @@ export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginCont
         const field = repo[spec.key]
         const live = liveChoice(spec, field)
         const value = edits[spec.key] ?? live
-        return <FieldControl key={spec.key} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {
+        return <FieldControl key={spec.key} slug={repo.slug} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {
           setEdits(prev => applyEdit(prev, spec.key, v, live))
           setGuard(false)
         }} />

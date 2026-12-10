@@ -512,6 +512,22 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     keydown(editor(m.render()), 'Escape')
     expect(find(m.render(), n => n.type === 'form')).toBeNull()
   })
+
+  test('two open editors share no ids; every label targets a control in its own form', () => {
+    const m = openEditor()
+    let tree = m.render()
+    click(tree, get(card(tree, 'grp-web'), byAttr('data-action', 'edit-policy')))
+    tree = m.render()
+    const forms = findAll(tree, n => n.type === 'form')
+    expect(forms.map(f => f.node.props['data-editor'])).toEqual(['acme-api', 'grp-web'])
+    const ids = findAll(tree, n => typeof n.props['id'] === 'string').map(h => String(h.node.props['id']))
+    expect(ids.filter((id, i) => ids.indexOf(id) !== i)).toEqual([])
+    for (const f of forms) {
+      const own = findAll(f.node, n => n.type === 'select' || n.type === 'input').map(h => h.node.props['id'])
+      const fors = findAll(f.node, n => n.type === 'label').map(h => h.node.props['htmlFor'])
+      expect([f.node.props['data-editor'], fors.length, fors]).toEqual([f.node.props['data-editor'], 9, own])
+    }
+  })
 })
 
 // --- Factory policy & Doctor -----------------------------------------------------------------------------

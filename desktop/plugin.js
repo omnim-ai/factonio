@@ -8643,8 +8643,8 @@ function applyEdit(edits, key, value, live) {
     next[key] = value;
   return next;
 }
-function FieldControl({ spec, field, value, dirty, onChange }) {
-  const id = `fc2-pe-${spec.key}`;
+function FieldControl({ slug, spec, field, value, dirty, onChange }) {
+  const id = `fc2-pe-${slug}-${spec.key}`;
   const extra = value !== "" && !spec.options.includes(value) ? [value] : [];
   return /* @__PURE__ */ jsxs24("div", {
     className: "fc2-field",
@@ -8825,6 +8825,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
           const live = liveChoice(spec, field);
           const value = edits[spec.key] ?? live;
           return /* @__PURE__ */ jsx30(FieldControl, {
+            slug: repo.slug,
             spec,
             field,
             value,
