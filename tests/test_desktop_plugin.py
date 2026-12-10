@@ -79,7 +79,7 @@ out.memoRuns = counts
 const mock = await import('mock-data')
 out.v2 = Object.fromEntries(Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]))
 const { ctx } = await mock.bootPlugin(() => 'scene')
-out.restLog = [ctx.rest('/repos'), ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r])]
+out.restLog = [await ctx.rest('/repos'), await ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r])]
 process.stdout.write(JSON.stringify(out))
 """
 
@@ -136,7 +136,8 @@ class TestDesktopBundle(unittest.TestCase):
 
     def test_bundle_speaks_canonical_change_routes_and_never_synthesizes_forge_urls(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        self.assertRegex(source, r"[\"']/publish-change[\"']")
+        for route in ("/v2/inbox", "/v2/events"):
+            self.assertIn(f'"{route}"', source)
         # Change / issue / repository links come only from forge-provided `url` DTOs: no hardcoded host.
         self.assertNotIn("github.com", source)
         for retired in ("pr_gate", "merge_pr", "publish_pr", "close_pr", "restack_pr"):
@@ -148,11 +149,8 @@ class TestDesktopBundle(unittest.TestCase):
                 if re.search(rf"[\"']{retired}[\"']", line):
                     self.assertRegex(line, rf"ROUTINE_DECISIONS = new Set\(|decision === \"{retired}\"", line)
 
-    def test_owner_countersign_posts_its_route_with_the_design_word_list(self):
+    def test_bundle_never_offers_banned_override_wording(self):
         source = PLUGIN_JS.read_text(encoding="utf-8")
-        self.assertRegex(source, r"ctx\.rest\(\"/countersign\", \{ method: \"POST\"")
-        for word in ("Confirm countersign", "Retry countersign", "Rationale (required)", "Update Factonio to countersign here."):
-            self.assertIn(word, source)
         for banned in ("Override check", "Accept failure", "Force merge", "Countersign rejection"):
             self.assertNotIn(banned, source)
 
@@ -194,10 +192,12 @@ class TestCaptureStaticTargets(unittest.TestCase):
             ("http://h/__harness/settings.html", "settings.png", 980, 680, 2),
         ])
 
-    def test_sidebar_mock_renders_a_countersigned_unit(self):
-        html = _capture_module("capture_readme_media_countersign").SIDEBAR_HTML
-        self.assertIn("decision: 'countersign_rejection', phase: 'merge', result: 'countersigned', actor: 'human'", html)
-        self.assertIn("governing_trail: [COUNTERSIGN]", html)
+    def test_sidebar_and_workflow_scenes_render_the_v2_rail_without_v1_card_fixtures(self):
+        mod = _capture_module("capture_readme_media_rail")
+        self.assertIn("regs['your-turn'].data.render", mod.SIDEBAR_HTML)
+        for scene in (mod.SIDEBAR_HTML, mod.WORKFLOW_DEMO_HTML, mod.SHARED_MOCK_DATA_JS):
+            self.assertIn("__fcV2Scene", scene)
+            self.assertNotIn("/cards", scene)
 
     def test_unrequested_targets_are_skipped_and_qa_dir_adds_architecture_preview(self):
         self.assertEqual(self._run(["repo-editor"]), [])

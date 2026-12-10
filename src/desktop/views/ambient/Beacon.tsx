@@ -1,10 +1,10 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { revealSidebar } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
-import { useEffect, useState } from '../../api/runtime'
+import { useEffect, useRef, useState } from '../../api/runtime'
 import { hasCapability, parseV2Error, refreshOnOpen } from '../../api/v2'
 import { Glyph } from '../../components/Glyph'
 import type { AttentionSummaryV2 } from '../../types/api.generated'
+import { BeaconPopover } from './BeaconPopover'
 
 export const PREVIEW_MAX = 5
 
@@ -16,7 +16,8 @@ export const beaconLabel = (a: Pick<AttentionSummaryV2, 'need_you_count' | 'runn
 
 /** The tooltip: the two numbers, then up to 5 served preview titles; never "click to open". */
 export function beaconTitle(a: AttentionSummaryV2): string {
-  const titles = a.preview.slice(0, PREVIEW_MAX).map(p => `• ${p.title}`)
+  const preview = Array.isArray(a.preview) ? a.preview : []
+  const titles = preview.slice(0, PREVIEW_MAX).map(p => `• ${p.title}`)
   return [beaconLabel(a), ...titles].join('\n')
 }
 
@@ -31,8 +32,12 @@ function useBeaconView(ctx: PluginContext): BeaconView {
     if (!status.isError) return { state: 'loading', text: 'Factonio', title: 'Loading Factonio status…', attention: null }
     return { state: 'error', text: 'Factonio unavailable', title: `Factonio status unavailable: ${parseV2Error(status.error).message}`, attention: null }
   }
-  if (attention === null || !hasCapability(data, 'v2_inbox')) {
+  if (!hasCapability(data, 'v2_inbox')) {
     return { state: 'unsupported', text: 'Factonio', title: 'The Beacon needs a newer Factonio backend.', attention: null }
+  }
+  // An advertised `v2_inbox` with no summary: the store could not be read for this snapshot.
+  if (attention === null || typeof attention !== 'object') {
+    return { state: 'unavailable', text: 'Factonio', title: 'Factonio counts are temporarily unavailable; retrying.', attention: null }
   }
   const stale = status.isError ? '\nCouldn’t refresh; showing the last known counts.' : ''
   return { state: status.isError ? 'stale' : 'ready', text: beaconLabel(attention), title: `${beaconTitle(attention)}${stale}`, attention }
@@ -64,14 +69,51 @@ function Counts({ attention }: { attention: AttentionSummaryV2 }) {
   ]
 }
 
-/** The status-bar Beacon: what needs you and what is running; a click reveals the Factonio rail. */
+const focusOf = (ref: { current: HTMLElement | null }) => {
+  try { ref.current?.focus() } catch { /* focus is best-effort */ }
+}
+
+/** Open/close of the global Inbox popover: Escape or a pointer outside closes it and focuses the Beacon again. */
+function usePopover() {
+  const [open, setOpen] = useState(false)
+  const button = useRef<HTMLButtonElement | null>(null)
+  const wrap = useRef<HTMLSpanElement | null>(null)
+  const pop = useRef<HTMLDivElement | null>(null)
+  const close = (refocus: boolean) => {
+    setOpen(false)
+    if (refocus) focusOf(button)
+  }
+  useEffect(() => {
+    if (!open) return undefined
+    focusOf(pop)
+    const doc = globalThis.document as Partial<Document> | undefined
+    const dismiss = () => {
+      setOpen(false)
+      focusOf(button)
+    }
+    const onPointer = (e: Event) => { if (wrap.current?.contains?.(e.target as Node | null) !== true) dismiss() }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') dismiss() }
+    doc?.addEventListener?.('pointerdown', onPointer, true)
+    doc?.addEventListener?.('keydown', onKey)
+    return () => {
+      doc?.removeEventListener?.('pointerdown', onPointer, true)
+      doc?.removeEventListener?.('keydown', onKey)
+    }
+  }, [open])
+  return { open, toggle: () => setOpen(o => !o), close, button, wrap, pop }
+}
+
+/** The status-bar Beacon: what needs you and what is running; a click opens the global Inbox popover. */
 export function Beacon({ ctx }: { ctx: PluginContext }) {
   const v = useBeaconView(ctx)
   const announce = useAnnouncement(v.attention ? v.text : null)
-  return <span className="fc2-beacon-wrap">
-    <button key="b" type="button" className="fc2-beacon" data-state={v.state} title={v.title} aria-label={`Factonio: ${v.text}. Show Factonio sidebar`} onClick={revealSidebar}>
+  const p = usePopover()
+  return <span ref={p.wrap} className="fc2-beacon-wrap">
+    <button key="b" ref={p.button} type="button" className="fc2-beacon" data-state={v.state} title={v.title} aria-label={`Factonio: ${v.text}. Open the global inbox`}
+      aria-haspopup="dialog" aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? 'fc2-beacon-pop' : undefined} onClick={p.toggle}>
       {v.attention ? <Counts attention={v.attention} /> : v.text}
     </button>
     <span key="live" className="fc2-sr-only" aria-live="polite">{announce}</span>
+    {p.open ? <BeaconPopover key="pop" ctx={ctx} popRef={p.pop} onClose={() => p.close(true)} onNavigate={() => p.close(false)} /> : null}
   </span>
 }

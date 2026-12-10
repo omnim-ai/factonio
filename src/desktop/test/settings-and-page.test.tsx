@@ -5,10 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryAnswer, QueryResult } from './harness'
-import {
-  Hooks, byAttr, env, expand, expandDisclosures, find, findAll, fire, get, hasCls, isCardNode, keydown, makeEvent, mountArea, mountPage,
-  mountPane, must, normText, patchHost, registerPlugin, revealCard, selectStage, text, tick,
-} from './harness'
+import { Hooks, byAttr, env, expand, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, mountPage, must, normText, patchHost, registerPlugin, text, tick } from './harness'
 import { formatDecisionCountMeta } from '../pure/decisions'
 import { STYLES } from '../styles/styles'
 import { hasCustomModelSource, panelMemberVendorPill, resolvePageTab, statusPillSummary } from '../pure/formatters'
@@ -693,7 +690,7 @@ describe('status-bar Beacon', () => {
     expect(readBeacon(m.render()).live).toBe('2 need you · 1 running')
   })
 
-  test('loading, failed, stale and older-backend states; a 24px target that reveals the rail', () => {
+  test('loading, failed, stale, unavailable and older-backend states; a 24px target that opens the global inbox', () => {
     answerStatus(LOADING)
     expect(readBeacon(mountArea('status-pill').render()).state).toBe('loading')
     answerStatus({ data: undefined, isLoading: false, isError: true, error: new Error('503: {"detail":{"code":"store_unavailable","message":"kanban.db is unreadable."}}') } as QueryResult)
@@ -702,16 +699,21 @@ describe('status-bar Beacon', () => {
     answerStatus({ data: statusOf(attention(1, 0)), isLoading: false, isError: true, error: new TypeError('Failed to fetch') } as QueryResult)
     const stale = readBeacon(mountArea('status-pill').render())
     expect([stale.state, stale.text]).toEqual(['stale', '1 needs you · nothing running'])
-    for (const old of [statusOf(null), statusOf(attention(1, 0), ['v2_refresh'])]) {
+    for (const old of [statusOf(null, ['v2_refresh']), statusOf(attention(1, 0), ['v2_refresh'])]) {
       answerStatus(ok(old))
       const b = readBeacon(mountArea('status-pill').render())
       expect([b.state, b.title]).toEqual(['unsupported', 'The Beacon needs a newer Factonio backend.'])
     }
+    // `v2_inbox` advertised but no summary: the store is unreadable for now, not an older backend.
+    answerStatus(ok(statusOf(null)))
+    const gone = readBeacon(mountArea('status-pill').render())
+    expect([gone.state, gone.title]).toEqual(['unavailable', 'Factonio counts are temporarily unavailable; retrying.'])
     expect(STYLES).toMatch(/\.fc2-beacon \{[^}]*min-height: 24px/)
     const reveals: unknown[] = []
     const restore = patchHost({ revealPane: (id: unknown) => { reveals.push(id) } })
-    try { fire(find(mountArea('status-pill').render(), hasCls('fc2-beacon'))) } finally { restore() }
-    expect(reveals).toEqual(['factonio:pane'])
+    const m = mountArea('status-pill')
+    try { fire(find(m.render(), hasCls('fc2-beacon'))) } finally { restore() }
+    expect([reveals, get(m.render(), hasCls('fc2-beacon')).props['aria-expanded']]).toEqual([[], 'true'])
   })
 
   test('posts POST /v2/refresh {} once per session, only when v2_refresh is advertised', async () => {
@@ -829,9 +831,6 @@ describe('::your-turn Mark Done', () => {
 // --- tri-state verdicts --------------------------------------------------------------------------
 
 describe('tri-state inconclusive verdicts', () => {
-  const TRI = 'acme-api-tri-state'
-  const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
-  const card = (o: Rec): Rec => ({ ...base, workstream: TRI, status: 'done', ...o })
 
   test('additive /metrics inconclusive counts render cleanly on the dashboard', () => {
     env.queryData = {
@@ -863,35 +862,5 @@ describe('tri-state inconclusive verdicts', () => {
     expect(kpis.filter(k => /^(Code Check Pass|Behavior Check Pass|Retries)/.test(k))).toEqual(['Code Check Pass — —', 'Behavior Check Pass — —', 'Retries — —'])
     env.queryData = { models: ok(MODELS), metrics: ok(PAGE_METRICS) }
     expect(normText(get(mountPage('overview').render(), hasCls('fc-grid--6')))).toContain('80% 4 pass · 1 reject')
-  })
-
-  test('a /cards inconclusive verdict renders as a neutral, never pass-toned, tag', () => {
-    const cards = [
-      card({ id: 't_tri_imp', phase: 'implement', title: '[implement] i', created_at: 100 }),
-      card({ id: 't_tri_d', phase: 'verify-diff', verdict: 'pass', title: '[verify:diff] d', created_at: 200 }),
-      card({ id: 't_tri_b', phase: 'verify-blackbox', verdict: 'inconclusive', title: '[verify:blackbox] b', summary: 'No browser available', created_at: 200 }),
-    ]
-    const counts = { running: 0, blocked: 0, triage: 0, ready: 0, done: 3, todo: 0, review: 0, rejected: 0, inconclusive: 1, attention: 1, total: 3 }
-    env.queryData = { cards: ok({ cards, counts }) }
-    const m = mountPane({ focused: 'sess_demo' })
-    // Nothing auto-opens: click the Behavior stage open to show the inconclusive card.
-    let tree = selectStage(m, expandDisclosures(m, m.render(), { cards: true }), 0, 'behavior')
-    const sections = findAll(tree, n => n.type === 'section')
-    expect(sections).toHaveLength(1)
-    expect(findAll(must(sections[0]).node, isCardNode).map(h => h.node.props['data-id'])).toContain('t_tri_b')
-    const tags = new Map<unknown, { tone: unknown; text: string }>()
-    const collect = (t: unknown) => {
-      for (const h of findAll(t, n => Boolean(n.props['data-verdict']))) {
-        const v = h.node.props['data-verdict']
-        if (!tags.has(v)) tags.set(v, { tone: h.node.props['data-tone'] ?? null, text: text(h.node).trim() })
-      }
-    }
-    collect(tree)
-    tree = revealCard(m, tree, 't_tri_d')
-    collect(tree)
-    const inconclusive = must(tags.get('inconclusive'), 'inconclusive tag')
-    expect(inconclusive.text).toBe('Inconclusive')
-    expect(inconclusive.tone).not.toBe('pass')
-    expect(tags.get('pass')?.tone).toBe('pass')
   })
 })

@@ -1392,6 +1392,19 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-beacon[data-state="error"] { color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
 .fc2-beacon-part { display: inline-flex; align-items: center; gap: 6px; }
 .fc2-sep { color: var(--fc2-fg-2); }
+.fc2-beacon[aria-expanded="true"] { background: var(--fc2-bg-2); }
+.fc2-pop { position: fixed; right: 8px; bottom: 38px; z-index: 40; display: flex; flex-direction: column; width: min(420px, calc(100vw - 16px)); max-height: min(560px, calc(100vh - 120px)); overflow: auto; padding: 4px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; text-align: left; white-space: normal; box-shadow: 0 18px 48px light-dark(color-mix(in srgb, var(--ui-text-primary) 26%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 68%, transparent)); }
+.fc2-pop:focus { outline: none; }
+.fc2-pop-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px; }
+.fc2-pop-title { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-pop-head .fc2-pop-sub { flex: 1 1 auto; }
+.fc2-pop-h { margin: 0; padding: 10px 8px 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
+.fc2-pop-list { margin: 0; padding: 0; list-style: none; }
+.fc2-pop-row { align-items: flex-start; }
+.fc2-pop-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
+.fc2-pop-sub { color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; }
+.fc2-pop-more { margin: 0; padding: 4px 8px 8px; }
+.fc2-pop .fc2-state { padding: 16px 8px; }
 
 /* == fc2:inbox == */
 .fc2-view-head { margin: 8px 0 16px; }
@@ -1509,7 +1522,78 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 /* Unit 5 (v2-repos-policy-settings) appends Repositories, policy and Settings rules here. */
 
 /* == fc2:rail == */
-/* Unit 6 (v2-rail-beacon-directives) appends rail, Beacon popover and directive rules here. */
+.fc2-nav-link { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; color: var(--ui-accent); font-size: var(--fc2-t12); font-weight: 500; text-decoration: none; }
+.fc2-nav-link:hover { text-decoration: underline; }
+.fc2-nav-arrow { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.fc2-nav-row { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 4px 8px; border-radius: var(--fc2-r2); color: var(--fc2-fg-0); font-size: var(--fc2-t13); text-decoration: none; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-nav-row:hover { background: var(--fc2-bg-2); }
+.fc2-nav-row > .fc2-nav-arrow { margin-left: auto; color: var(--fc2-fg-2); }
+.fc2-nav-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
+:is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-fold, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+.fc2-rail { height: 100%; overflow: auto; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
+.fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
+.fc2-rail-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.fc2-rail-h { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-rail-session { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fc2-fg-2); font-size: var(--fc2-t12); }
+.fc2-rail-all { flex: none; }
+.fc2-rail-body { display: grid; grid-template-columns: minmax(0, 1fr); }
+.fc2-rail[data-wide="true"] .fc2-rail-body { grid-template-columns: minmax(0, 264px) minmax(0, 1fr); }
+.fc2-rail-list { min-width: 0; padding: 8px 4px 24px; }
+.fc2-rail-calm { margin: 0 4px 8px; padding: 8px 12px; color: var(--fc2-fg-1); }
+.fc2-rail-more { margin: 4px 12px; }
+.fc2-rail .fc2-state { padding: 24px 12px; }
+.fc2-needs { margin: 0 4px 8px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); }
+.fc2-needs-h { margin: 0; padding: 4px 8px 2px; color: color-mix(in srgb, var(--fc2-warn) 72%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
+.fc2-needs-list { margin: 0; padding: 0; list-style: none; }
+.fc2-needs-more { padding: 2px 8px; }
+.fc2-rws { padding: 2px 0; }
+.fc2-rws + .fc2-rws { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--fc2-line); }
+.fc2-rws-head { display: flex; align-items: flex-start; gap: 2px; padding: 0 4px; }
+.fc2-rws-title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: var(--fc2-t13); }
+.fc2-rws-toggle { display: flex; align-items: flex-start; gap: 6px; width: 100%; min-height: 28px; padding: 4px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-weight: 600; line-height: 20px; text-align: left; cursor: pointer; }
+.fc2-rws-toggle:hover { background: var(--fc2-bg-2); }
+.fc2-rws-toggle > .fc2-chev { margin-top: 3px; color: var(--fc2-fg-2); }
+.fc2-rws-name { min-width: 0; overflow-wrap: anywhere; }
+.fc2-rws-menu-wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; flex: none; }
+.fc2-rws-menu-wrap:has(> .fc2-rws-confirm) { flex: 1 1 100%; }
+.fc2-rws-menu-btn { min-width: 28px; padding: 1px 4px; color: var(--fc2-fg-2); }
+.fc2-rws-menu { position: absolute; top: 28px; right: 0; z-index: 5; display: flex; flex-direction: column; min-width: 200px; padding: 4px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); box-shadow: 0 4px 12px light-dark(color-mix(in srgb, var(--ui-text-primary) 14%, transparent), color-mix(in srgb, var(--ui-bg-sidebar, var(--ui-bg-chrome)) 42%, transparent)); }
+.fc2-rws-menu-item { min-height: 28px; padding: 4px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; }
+.fc2-rws-menu-item:hover { background: var(--fc2-bg-2); }
+.fc2-rws-head:has(.fc2-rws-confirm) { flex-wrap: wrap; }
+.fc2-rws-confirm { align-self: stretch; margin: 4px 0; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-rws-sum { margin: 0; padding: 0 8px 4px 34px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-frame { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 0; padding: 0 8px 4px 34px; list-style: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-frame li + li::before { content: "\\2192"; margin-right: 6px; }
+.fc2-rws-fold { display: flex; align-items: center; gap: 6px; width: calc(100% - 8px); min-height: 28px; margin: 0 4px; padding: 4px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-2); font: inherit; font-size: var(--fc2-t12); text-align: left; cursor: pointer; }
+.fc2-rws-fold:hover { background: var(--fc2-bg-2); }
+.fc2-rws-units { margin: 0; padding: 0 4px; list-style: none; }
+.fc2-urow { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 32px; padding: 4px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-urow:hover { background: var(--fc2-bg-2); }
+.fc2-urow[aria-current="true"] { background: var(--fc2-sel); }
+.fc2-urow-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc2-urow-run { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.fc2-urow-time, .fc2-urow-muted { flex: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
+.fc2-rd { position: sticky; top: 0; display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 12px 16px; border-left: 1px solid var(--fc2-line); }
+.fc2-rd-head { display: flex; flex-direction: column; gap: 2px; }
+.fc2-rd-ws { margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-rd-title { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
+.fc2-rd-stages { margin: 0; padding: 0; list-style: none; }
+.fc2-rd-stages li { display: flex; align-items: center; gap: 8px; min-height: 28px; border-bottom: 1px solid var(--fc2-line); }
+.fc2-rd-stages li:last-child { border-bottom: 0; }
+.fc2-rd-label { flex: 1 1 auto; min-width: 0; }
+.fc2-rd-time { flex: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
+.fc2-rail-empty { display: flex; flex-direction: column; gap: 12px; padding: 28px 16px; }
+.fc2-rail-empty .fc2-help { margin: 4px 0 0; }
+
+/* == fc2:directives == */
+.fc2-yt { display: flex; flex-direction: column; gap: 10px; max-width: 560px; padding: 12px 14px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3); background: var(--ui-bg-elevated, var(--ui-chat-surface-background)); color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
+.fc2-yt-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.fc2-yt-h { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-yt-step { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; overflow-wrap: anywhere; }
+.fc2-yt-items { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--fc2-line); padding-top: 6px; }
+.fc2-yt .fc2-state { padding: 8px 0 0; text-align: left; }
 
 /* == fc2:a11y == */
 @media (forced-colors: active) {

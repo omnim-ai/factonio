@@ -1,0 +1,340 @@
+// Unit 6 (`v2-rail-beacon-directives`): the session watch rail (`/v2/workstreams` + `/v2/inbox` scoped to the
+// focused session), its master–detail from 560px and no-session state, the Beacon's global Inbox popover and the
+// `::your-turn` card kept in step with the Inbox. No JSX: views load after ./harness mocks the jsx-runtime.
+import { afterEach, describe, expect, test } from 'bun:test'
+import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
+import type { HostNode, Mounted, QueryResult } from './harness'
+import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, registerPlugin, Hooks, expand, tick } from './harness'
+
+const { beaconTitle } = await import('../views/ambient/Beacon')
+const { liveSeconds } = await import('../views/rail/railData')
+
+type Rec = Record<string, unknown>
+type Opts = UseQueryOptions<unknown>
+
+const S = 'sess_rail'
+const CAPS = ['v2_events', 'v2_inbox', 'v2_workstreams', 'v2_refresh']
+const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
+const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
+
+const TAXONOMY = {
+  version: '1', decision_types: [], results: [], categories: [], phases: [], workstream_statuses: [],
+  stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
+  inbox_kinds: [{ code: 'land_change', label: 'Ready to land' }, { code: 'approve_design', label: 'Approve design' }],
+}
+const unit = (key: string, state: string, title = `Unit ${key}`) => ({ key, title, state, spine: ['pass', 'pass', state === 'running' ? 'running' : 'pending', 'pending'] })
+const ws = (workstream: string, status: string, units: Rec[], o: Rec = {}) => ({
+  workstream, title: `WS ${workstream}`, repo: 'acme', mode: 'feature', status, status_label: status === 'needs_you' ? 'Needs you' : status, tone: 'warn',
+  framing: { define: 'done', design: 'done' }, planned_units: units.length, done_units: 0, running_count: 0, needs_you_count: 0,
+  latest_activity_ms: 1, created_ms: 1, version: 'v', units, ...o,
+})
+const MERGED = [unit('m1', 'merged'), unit('m2', 'merged'), unit('m3', 'merged')]
+const WORKSTREAMS = {
+  scope: 'session', next_cursor: null, has_more: false, total_count: 3, counts: { needs_you: 1, attention: 0, in_progress: 1, waiting: 0, done: 1 },
+  workstreams: [
+    ws('alpha', 'needs_you', [unit('pr:1', 'gate_wait', 'Land me'), unit('pr:2', 'running', 'Busy one')]),
+    ws('beta', 'in_progress', [...MERGED, unit('pr:9', 'queued')]),
+    ws('gamma', 'done', [unit('m4', 'merged'), unit('m5', 'merged')]),
+  ],
+}
+const item = (id: string, kind: string, needs: boolean, o: Rec = {}) => ({
+  id, kind, needs_you: needs, title: `Item ${id}`, sentence: 's', context: `ctx ${id}`, workstream: 'alpha', unit_key: 'pr:1', repo: 'acme',
+  card_id: null, created_ms: 1, deep_link: '/v2/workstreams/alpha', actions: [], ...o,
+})
+const SESSION_INBOX = { scope: 'session', version: 'i', summary: { need_you_count: 2, running_count: 1, preview: [] }, items: [item('land:1', 'land_change', true), item('design:a', 'approve_design', true, { unit_key: null }), item('fyi:1', 'land_change', false)] }
+const status = (attention: unknown, caps: string[] = CAPS) => ({ ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: caps, attention })
+const ATT = (need: number) => ({ need_you_count: need, running_count: 1, preview: [] })
+const DETAIL = (anchorMs: number) => ({
+  ...ws('alpha', 'needs_you', []), arenas: [], actions: [],
+  units: [
+    { ...unit('pr:1', 'gate_wait', 'Land me'), badge: 'Ready', tone: 'warn', change: null, checks: [], merge_gate: null, rounds: [], panel: null, countersign: null, actions: [], active_seconds: 10, wall_seconds: 10, anchor_epoch_ms: null, live_anchors_ms: [],
+      stage_flow: [{ stage: 'build', label: 'Build', status: 'pass', started_ms: 0, ended_ms: 90_000 }, { stage: 'merge_gate', label: 'Merge Gate', status: 'running', started_ms: 90_000, ended_ms: null }] },
+    { ...unit('pr:2', 'running', 'Busy one'), badge: 'Running', tone: 'info', change: null, checks: [], merge_gate: null, rounds: [], panel: null, countersign: null, actions: [], active_seconds: 3600, wall_seconds: 3600, anchor_epoch_ms: anchorMs, live_anchors_ms: [anchorMs], stage_flow: [] },
+  ],
+})
+
+interface Answers { [key: string]: unknown }
+
+/** Answer `['factonio','v2',...rest]` queries by `rest.join('/')`; anything unlisted stays loading. */
+function serve(answers: Answers) {
+  env.queryData = { v2: (o: Opts) => {
+    const k = (o.queryKey as QueryKey).slice(2).join('/')
+    return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+  } }
+}
+const sessionAnswers = (o: Answers = {}): Answers => ({
+  status: status(ATT(5)), 'meta/taxonomy': TAXONOMY, [`workstreams/session/${S}`]: WORKSTREAMS, [`inbox/session/${S}`]: SESSION_INBOX,
+  'workstream/alpha': DETAIL(Date.now() - 30_000), ...o,
+})
+
+afterEach(() => {
+  env.queryData = {}
+  env.navigations.length = 0
+  Reflect.deleteProperty(globalThis, 'ResizeObserver')
+})
+
+function withWidth(width: number) {
+  ;(globalThis as Rec)['ResizeObserver'] = class {
+    constructor(private readonly cb: (e: unknown[]) => void) {}
+    observe() { this.cb([{ contentRect: { width } }]) }
+    disconnect() { /* nothing to release */ }
+  }
+}
+
+function mountRail(opts: { focused?: string | null; width?: number; answers?: Answers; rest?: (p: string, o?: unknown) => unknown } = {}): Mounted {
+  if (opts.width !== undefined) withWidth(opts.width)
+  serve(opts.answers ?? sessionAnswers())
+  return mountArea('pane', { focused: opts.focused === undefined ? S : opts.focused, storage: makeStorage(), ...(opts.rest ? { rest: opts.rest } : {}) })
+}
+
+const sections = (tree: unknown) => findAll(tree, n => n.type === 'section' && typeof n.props['data-ws'] === 'string').map(h => h.node)
+const wsIds = (tree: unknown) => sections(tree).map(n => n.props['data-ws'])
+const section = (tree: unknown, id: string) => get(tree, n => n.type === 'section' && n.props['data-ws'] === id, `workstream ${id}`)
+const rows = (n: unknown) => findAll(n, byAttr('data-action', 'open-unit')).map(h => h.node.props['data-unit'])
+const link = (tree: unknown, text: string) => get(tree, n => n.type === 'a' && normText(n).startsWith(text), `link ${text}`)
+const hit = (tree: unknown, pred: (n: HostNode) => boolean) => must(find(tree, pred), 'target')
+const segBtn = (tree: unknown, v: string) => hit(tree, n => n.props['className'] === 'fc2-seg-btn' && n.props['data-value'] === v)
+
+describe('session watch rail', () => {
+  test('header, scoped reads, Active · All with served counts, and the filter persists', async () => {
+    const m = mountRail()
+    let tree = m.render()
+    expect(normText(get(tree, hasCls('fc2-rail-title')))).toBe('Factonio · sess_rail All workstreams')
+    expect(link(tree, 'All workstreams').props['href']).toBe('/factonio?tab=workstreams')
+    expect(['active', 'all'].map(v => normText(segBtn(tree, v).node))).toEqual(['Active 2', 'All 3'])
+    expect(wsIds(tree)).toEqual(['alpha', 'beta'])
+    fire(segBtn(tree, 'all'))
+    tree = m.render()
+    expect([wsIds(tree), segBtn(tree, 'all').node.props['aria-pressed']]).toEqual([['alpha', 'beta', 'gamma'], 'true'])
+    // The request paths: only the documented session parameters.
+    for (const q of env.queries.filter(r => ['workstreams', 'inbox'].includes(String(r.key[2])))) await q.fn?.({} as never)
+    await tick()
+    expect(m.rests.map(r => r.path)).toEqual(expect.arrayContaining([`/v2/workstreams?scope=session&session_id=${S}`, `/v2/inbox?scope=session&session_id=${S}`]))
+  })
+
+  test('pinned Needs you: taxonomy kind badges linking to the Inbox item, plus "K more outside this session"', () => {
+    const m = mountRail()
+    const tree = m.render()
+    const needs = get(tree, hasCls('fc2-needs'))
+    expect(findAll(needs, n => n.type === 'li').map(h => normText(h.node))).toEqual(['Ready to land Item land:1', 'Approve design Item design:a'])
+    expect(link(needs, 'Ready to land').props['href']).toBe('/factonio?tab=inbox&item=land%3A1')
+    fire(find(needs, n => n.type === 'a' && normText(n).startsWith('Approve design')))
+    expect(env.navigations).toEqual(['/factonio?tab=inbox&item=design%3Aa'])
+    // Global 5 need you, this session 2: three more elsewhere, linking to the global Inbox.
+    expect(link(tree, '3 more outside this session').props['href']).toBe('/factonio?tab=inbox')
+    serve(sessionAnswers({ status: status(ATT(2)) }))
+    expect(find(m.render(), n => normText(n).includes('outside this session'))).toBeNull()
+  })
+
+  test('one-line unit rows: spine, need badge, Raster Scan and live elapsed only while running', () => {
+    const tree = mountRail().render()
+    const alpha = section(tree, 'alpha')
+    const row = (key: string) => get(alpha, n => n.props['data-action'] === 'open-unit' && n.props['data-unit'] === key)
+    expect(get(row('pr:1'), byAttr('role', 'img')).props['aria-label']).toBe('Build passed, Mechanical Verification passed, AI Verification waiting, Merge Gate waiting')
+    expect(normText(row('pr:1'))).toBe('Land me Ready to land')
+    expect(normText(row('pr:2'))).toBe('Busy one 1h 0m')
+    expect(findAll(row('pr:2'), byAttr('data-glyph', 'rs')).length).toBeGreaterThan(0)
+    expect(find(get(row('pr:1'), n => n.type === 'span' && n.props['className'] === 'fc2-badge fc2-badge--sm'), byAttr('data-glyph', 'rs'))).toBeNull()
+    expect(normText(get(alpha, hasCls('fc2-frame')))).toBe('Define · done Design · done 2 units')
+    expect(liveSeconds({ active_seconds: 10, live_anchors_ms: [1_000, 3_000] }, 5_000)).toBe(16)
+  })
+
+
+  test('more than two merged units fold behind "N merged units"; two never fold', () => {
+    const m = mountRail()
+    let tree = m.render()
+    fire(segBtn(tree, 'all'))
+    tree = m.render()
+    const fold = get(section(tree, 'beta'), byAttr('data-action', 'fold-merged'))
+    expect([normText(fold), fold.props['aria-expanded'], rows(section(tree, 'beta'))]).toEqual(['3 merged units', 'false', ['pr:9']])
+    fire(find(section(tree, 'beta'), byAttr('data-action', 'fold-merged')))
+    tree = m.render()
+    expect(rows(section(tree, 'beta'))).toEqual(['m1', 'm2', 'm3', 'pr:9'])
+    // gamma is done (collapsed by default): open it; its two merged units stay listed.
+    fire(find(section(tree, 'gamma'), byAttr('data-action', 'toggle-ws')))
+    tree = m.render()
+    expect([find(section(tree, 'gamma'), byAttr('data-action', 'fold-merged')), rows(section(tree, 'gamma'))]).toEqual([null, ['m4', 'm5']])
+  })
+
+  test('the overflow menu opens the workstream or archives it after an inline confirmation', async () => {
+    const m = mountRail({ rest: () => ({ ok: true, archived: true }) })
+    const menu = (t: unknown) => get(section(t, 'alpha'), byAttr('data-action', 'ws-menu'))
+    let tree = m.render()
+    fire(find(section(tree, 'alpha'), byAttr('data-action', 'ws-menu')))
+    tree = m.render()
+    expect([menu(tree).props['aria-expanded'], findAll(section(tree, 'alpha'), byAttr('role', 'menuitem')).map(h => normText(h.node))]).toEqual(['true', ['Open in Workstreams', 'Archive']])
+    fire(find(section(tree, 'alpha'), byAttr('data-action', 'ws-open')))
+    expect(env.navigations).toEqual(['/factonio?tab=workstreams&ws=alpha'])
+    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-menu')))
+    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-archive')))
+    tree = m.render()
+    expect(m.posts()).toEqual([])
+    fire(find(section(tree, 'alpha'), byAttr('data-action', 'confirm-archive')))
+    await tick()
+    expect(m.posts()).toEqual([{ path: '/workstreams/alpha/archive', opts: { method: 'POST', body: { confirmed: true } } }])
+    expect([m.client.invalidated, env.notifications.at(-1)]).toEqual([['factonio/v2'], { kind: 'success', message: 'Workstream archived' }])
+    // Escape closes an open menu and hands focus back to its button.
+    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-menu')))
+    keydown(get(section(m.render(), 'alpha'), hasCls('fc2-rws-menu-wrap')), 'Escape')
+    expect([menu(m.render()).props['aria-expanded'], m.focusLog.at(-1)]).toEqual(['false', 'Actions for WS alpha'])
+  })
+
+  test('a refused archive shows the server message inline and posts nothing else', async () => {
+    const m = mountRail({ rest: () => Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'A card is running.' } } }) })
+    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-menu')))
+    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-archive')))
+    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'confirm-archive')))
+    await tick()
+    expect(normText(get(section(m.render(), 'alpha'), byAttr('role', 'alert')))).toBe('A card is running.')
+    expect([m.posts().length, m.client.invalidated]).toEqual([1, []])
+  })
+
+  test('from 560px a master–detail pane shows the selected unit; narrower, a row opens the Inspector', () => {
+    const wide = mountRail({ width: 600 })
+    wide.render()
+    let tree = wide.render()
+    const detail = get(tree, hasCls('fc2-rd'))
+    // Default selection: the unit that needs you.
+    expect(normText(get(detail, hasCls('fc2-rd-title')))).toBe('Land me')
+    expect(findAll(detail, n => n.props['data-stage'] !== undefined && n.type === 'li').map(h => normText(h.node))).toEqual(['Build 1m 30s', 'Merge Gate running'])
+    expect(link(detail, 'Open in Inspector').props['href']).toBe('/factonio?tab=workstreams&ws=alpha&unit=pr%3A1')
+    expect(link(detail, 'Ready to land in Inbox').props['href']).toBe('/factonio?tab=inbox&item=land%3A1')
+    fire(find(section(tree, 'alpha'), n => n.props['data-unit'] === 'pr:2'))
+    tree = wide.render()
+    expect([env.navigations, normText(get(get(tree, hasCls('fc2-rd')), hasCls('fc2-rd-title')))]).toEqual([[], 'Busy one'])
+    expect(get(section(tree, 'alpha'), n => n.props['data-unit'] === 'pr:2').props['aria-current']).toBe('true')
+    Reflect.deleteProperty(globalThis, 'ResizeObserver')
+    const narrow = mountRail({ width: 320 })
+    narrow.render()
+    tree = narrow.render()
+    expect(find(tree, hasCls('fc2-rd'))).toBeNull()
+    fire(find(section(tree, 'alpha'), n => n.props['data-unit'] === 'pr:2'))
+    expect(env.navigations).toEqual(['/factonio?tab=workstreams&ws=alpha&unit=pr%3A2'])
+  })
+
+  test('no focused session: other sessions\' need-you workstreams and Browse all workstreams, never the v1 empty state', () => {
+    const list = { ...WORKSTREAMS, scope: 'global', total_count: 1, workstreams: [ws('other', 'needs_you', [], { status_label: 'Needs you' })] }
+    for (const focused of [null, '   ']) {
+      const tree = mountRail({ focused, answers: { status: status(ATT(1)), 'workstreams/global/needs_you': list } }).render()
+      const text = normText(tree)
+      expect(text).toContain('No session focused')
+      expect(text).not.toContain('No Factonio cards yet')
+      expect(link(tree, '1 workstream in another session needs you').props['href']).toBe('/factonio?tab=inbox')
+      expect(link(tree, 'WS other').props['href']).toBe('/factonio?tab=workstreams&ws=other')
+      expect(link(tree, 'Browse all workstreams').props['href']).toBe('/factonio?tab=workstreams')
+    }
+    const calm = mountRail({ focused: null, answers: { status: status(ATT(0)), 'workstreams/global/needs_you': { ...list, total_count: 0, workstreams: [] } } }).render()
+    expect(normText(calm)).toContain('Nothing needs you in any session.')
+  })
+
+  test('an older backend gets the per-surface notice instead of the rail', () => {
+    const tree = mountRail({ answers: { status: status(ATT(0), ['v2_inbox']) } }).render()
+    expect(get(tree, byAttr('data-state', 'unsupported')).props['data-missing']).toBe('v2_workstreams')
+    expect(normText(tree)).toContain('The Factonio rail needs a newer Factonio backend.')
+  })
+})
+
+// --- Beacon popover ---------------------------------------------------------------------------------
+
+const GLOBAL_INBOX = { scope: 'global', version: 'g', summary: { need_you_count: 2, running_count: 9, preview: [] }, items: [
+  item('land:1', 'land_change', true), item('harness:acme', 'approve_harness', true, { workstream: null, unit_key: null }), item('fyi:2', 'land_change', false, { context: null }),
+] }
+const RUNNING = { scope: 'global', next_cursor: null, has_more: false, total_count: 2, counts: {}, workstreams: [
+  ws('r1', 'in_progress', Array.from({ length: 6 }, (_, i) => unit(`a${i}`, 'running')).concat([unit('q', 'queued')])),
+  ws('r2', 'in_progress', Array.from({ length: 3 }, (_, i) => unit(`b${i}`, 'running'))),
+] }
+const beaconAnswers = (o: Answers = {}): Answers => ({ status: status(ATT(2)), 'meta/taxonomy': TAXONOMY, 'inbox/global': GLOBAL_INBOX, 'workstreams/global/in_progress': RUNNING, ...o })
+const beaconBtn = (tree: unknown) => get(tree, hasCls('fc2-beacon'))
+
+function openBeacon(answers: Answers = beaconAnswers()) {
+  serve(answers)
+  const m = mountArea('status-pill')
+  fire(find(m.render(), hasCls('fc2-beacon')))
+  return { m, tree: m.render() }
+}
+
+describe('Beacon global Inbox popover', () => {
+  test('need-you rows, Being handled and Running · N (at most 8) with their deep links', () => {
+    const { tree } = openBeacon()
+    const pop = get(tree, byAttr('role', 'dialog'))
+    expect([beaconBtn(tree).props['aria-expanded'], beaconBtn(tree).props['aria-haspopup']]).toEqual(['true', 'dialog'])
+    expect(findAll(pop, n => n.type === 'h2' || n.type === 'h3').map(h => normText(h.node))).toEqual(['2 need you', 'Being handled · nothing needed from you', 'Running · 9'])
+    const hrefs = findAll(pop, n => n.type === 'a' && String(n.props['className']).includes('fc2-pop-row')).map(h => h.node.props['href'])
+    expect(hrefs.slice(0, 3)).toEqual(['/factonio?tab=workstreams&ws=alpha&unit=pr%3A1', '/factonio?tab=repos&repo=acme&harness=1', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'])
+    expect(hrefs.length).toBe(3 + 8)
+    expect(normText(pop)).toContain('and 1 more in Workstreams')
+    expect(normText(pop)).toContain('Ready to land Item land:1 ctx land:1')
+  })
+
+  test('a row navigates and closes; Escape and an outside pointer close and restore focus to the Beacon', () => {
+    let { m, tree } = openBeacon()
+    fire(find(tree, n => n.type === 'a' && normText(n).startsWith('approve_harness')))
+    tree = m.render()
+    expect([env.navigations, find(tree, byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=repos&repo=acme&harness=1'], null])
+    ;({ m, tree } = openBeacon())
+    expect(m.focusLog.at(-1)).toBe('dialog')
+    keydown(get(tree, byAttr('role', 'dialog')), 'Escape')
+    tree = m.render()
+    expect([find(tree, byAttr('role', 'dialog')), m.focusLog.at(-1)]).toEqual([null, 'Factonio: 2 need you · 1 running. Open the global inbox'])
+    const listeners: Record<string, (e: unknown) => void> = {}
+    const doc = globalThis.document as unknown as Rec
+    doc['addEventListener'] = (type: string, fn: (e: unknown) => void) => { listeners[type] = fn }
+    doc['removeEventListener'] = (type: string) => { Reflect.deleteProperty(listeners, type) }
+    try {
+      ;({ m, tree } = openBeacon())
+      must(listeners['pointerdown'], 'pointerdown listener')({ target: {} })
+      tree = m.render()
+      expect([find(tree, byAttr('role', 'dialog')), m.focusLog.at(-1), Object.keys(listeners)]).toEqual([null, 'Factonio: 2 need you · 1 running. Open the global inbox', []])
+    } finally {
+      Reflect.deleteProperty(doc, 'addEventListener')
+      Reflect.deleteProperty(doc, 'removeEventListener')
+    }
+  })
+
+  test('attention: null with v2_inbox is a temporarily unavailable store, not an older backend; previews are guarded', () => {
+    serve({ status: status(null) })
+    const gone = beaconBtn(mountArea('status-pill').render())
+    expect([gone.props['data-state'], gone.props['title']]).toEqual(['unavailable', 'Factonio counts are temporarily unavailable; retrying.'])
+    serve({ status: status(ATT(1), ['v2_refresh']) })
+    const old = beaconBtn(mountArea('status-pill').render())
+    expect([old.props['data-state'], old.props['title']]).toEqual(['unsupported', 'The Beacon needs a newer Factonio backend.'])
+    expect(beaconTitle({ need_you_count: 1, running_count: 0, preview: null as never })).toBe('1 needs you · nothing running')
+    // The popover of an older backend names what is missing instead of probing.
+    const { tree } = openBeacon({ status: status(ATT(1), ['v2_inbox']) })
+    expect(normText(get(tree, byAttr('role', 'dialog')))).toContain('The global Inbox needs a newer Factonio backend.')
+  })
+})
+
+// --- ::your-turn ---------------------------------------------------------------------------------------
+
+function renderYourTurn(props: Rec, ctx: Rec = {}) {
+  const yt = must(registerPlugin({ ctx }).regs.find(r => r.id === 'your-turn'))
+  const hooks = new Hooks()
+  const render = () => { env.hooks = hooks; const t = expand((yt.data as { render: (p: unknown) => unknown }).render(props)); hooks.flush(); return t }
+  return render
+}
+
+describe('::your-turn card', () => {
+  test('step, where and command (host clipboard door) plus this session\'s inbox items linking to the Inbox', async () => {
+    serve({ status: status(ATT(2)), 'meta/taxonomy': TAXONOMY, [`inbox/session/${S}`]: SESSION_INBOX })
+    const copied: string[] = []
+    const render = renderYourTurn({ attrs: { do: 'Rotate key', where: 'terminal', cmd: 'vault rotate' }, sessionId: S }, { os: { writeClipboard: async (t: string) => { copied.push(t); return true } } })
+    const tree = render()
+    expect(normText(get(tree, hasCls('fc2-yt-head')))).toBe('Your turn kept in step with the Inbox')
+    expect(normText(get(tree, hasCls('fc2-yt-step')))).toBe('Rotate key terminal')
+    const copy = fire(find(tree, byAttr('data-action', 'copy')))
+    await Promise.all(copy.results)
+    await tick()
+    expect([copied, env.notifications.at(-1)]).toEqual([['vault rotate'], { kind: 'info', message: 'Copied command' }])
+    const items = findAll(get(tree, hasCls('fc2-yt-items')), n => n.type === 'a')
+    expect(items.map(h => [normText(h.node), h.node.props['href']])).toEqual([
+      ['Ready to land Item land:1', '/factonio?tab=inbox&item=land%3A1'], ['Approve design Item design:a', '/factonio?tab=inbox&item=design%3Aa'], ['Item fyi:1', '/factonio?tab=inbox&item=fyi%3A1'],
+    ])
+    serve({ status: status(ATT(0)), [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [] } })
+    expect(normText(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toContain('Nothing is waiting on you in this session.')
+    // No v2_inbox: the step card still works, without the list.
+    serve({ status: status(ATT(0), []) })
+    const old = renderYourTurn({ attrs: { do: 'x' }, sessionId: S })()
+    expect([find(old, hasCls('fc2-yt-items')), find(old, byAttr('data-action', 'mark-done')) !== null]).toEqual([null, true])
+  })
+})

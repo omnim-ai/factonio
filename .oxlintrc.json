@@ -20,9 +20,7 @@
     {
       // Fixed-length child arrays rendered positionally; adding keys would change the VDOM.
       "files": [
-        "src/desktop/views/dashboard/AuditDrawer.tsx",
-        "src/desktop/views/sidebar/CardRow.tsx",
-        "src/desktop/views/sidebar/PublishModal.tsx"
+        "src/desktop/views/dashboard/AuditDrawer.tsx"
       ],
       "rules": { "react/jsx-key": "off" }
     },
@@ -33,8 +31,7 @@
         "src/desktop/components/ConfirmModal.tsx",
         "src/desktop/views/dashboard/ReposSection.tsx",
         "src/desktop/views/dashboard/TrailLedger.tsx",
-        "src/desktop/views/dashboard/TrailSection.tsx",
-        "src/desktop/views/sidebar/Workstream.tsx"
+        "src/desktop/views/dashboard/TrailSection.tsx"
       ],
       "rules": { "react/immutability": "off", "react/refs": "off", "react/purity": "off" }
     }

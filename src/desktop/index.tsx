@@ -4,7 +4,7 @@
 //  - Factonio tab in the right sidebar (PANES_AREA, hideable, docked as a tab
 //    beside Files; `enforce` re-homes existing installs on boot/reload)
 //    + 'Show Factonio Sidebar' palette command
-//  - Beacon: need-you / running counts from GET /status.attention (STATUSBAR_AREAS.right)
+//  - Beacon: need-you / running counts from GET /status.attention; opens the global Inbox popover (STATUSBAR_AREAS.right)
 //  - ::your-turn manual step card (TRANSCRIPT_DIRECTIVE_AREA)
 //  - Settings → Plugins → Factonio landing page (ctx.registerSettingsPage);
 //    Hermes Desktop folds plugin.yaml config_schema underneath as "Agent settings"
@@ -106,7 +106,7 @@ export default {
       {
         id: 'your-turn',
         area: TRANSCRIPT_DIRECTIVE_AREA,
-        data: { name: 'your-turn', render: (props: YourTurnCardProps) => <YourTurnCard {...props} /> }
+        data: { name: 'your-turn', render: (props: YourTurnCardProps) => <YourTurnCard {...props} ctx={ctx} /> }
       }
     ])
 
