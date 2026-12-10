@@ -134,7 +134,7 @@ class TestFileSink(unittest.TestCase):
 
     def test_every_missing_parent_is_0700_under_umask_022_and_existing_ancestors_untouched(self):
         with isolated_hermes_home() as home:
-            os.chmod(home, 0o755)
+            os.chmod(home, 0o750)
             old = os.umask(0o022)
             try:
                 self.assertTrue(sinks.append_line(str(home / "deep" / "nested" / "traces.jsonl"), "{}"))
@@ -142,7 +142,7 @@ class TestFileSink(unittest.TestCase):
                 os.umask(old)
             modes = {p: stat.S_IMODE(os.stat(home / p).st_mode) for p in ("deep", "deep/nested", "deep/nested/traces.jsonl")}
             self.assertEqual(modes, {"deep": 0o700, "deep/nested": 0o700, "deep/nested/traces.jsonl": 0o600})
-            self.assertEqual(stat.S_IMODE(os.stat(home).st_mode), 0o755)
+            self.assertEqual(stat.S_IMODE(os.stat(home).st_mode), 0o750)
 
     def test_refuses_symlink_non_regular_and_multiline_targets(self):
         with isolated_hermes_home() as home:
@@ -337,6 +337,15 @@ class TestHttpSink(unittest.TestCase):
                          (f"Bearer {SECRET}", "traces", "acme"))
         self.assertNotIn("content-encoding", headers)
         self.assertNotIn(SECRET, "\n".join(logs.output))
+
+    def test_non_ascii_header_values_reach_the_collector_as_exact_utf8_bytes(self):
+        env = _env(OTEL_EXPORTER_OTLP_TRACES_HEADERS="X-Team=%E6%9D%B1%E4%BA%AC,X-Note=caf%C3%A9")
+        with _collector() as server, env:
+            self.assertTrue(sinks.post_request(server.url, b"{}", timeout=2))
+            _, headers, _ = server.requests[0]
+        # http.server decodes header bytes as Latin-1, so re-encoding recovers the exact wire bytes.
+        self.assertEqual(headers["x-team"].encode("latin-1"), "東京".encode("utf-8"))
+        self.assertEqual(headers["x-note"].encode("latin-1"), "café".encode("utf-8"))
 
     def test_gzip_compression(self):
         with _collector() as server, _env(OTEL_EXPORTER_OTLP_COMPRESSION="gzip"):

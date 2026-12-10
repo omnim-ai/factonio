@@ -258,8 +258,10 @@ def post_request(url: str, body: bytes, *, timeout: float) -> bool:
         else:
             encoding = {}
         with closing(conn):
+            # bytes values bypass http.client's implicit Latin-1 str encoding, which rejects non-Latin-1 UTF-8.
+            wire: dict[str, str | bytes] = {name: value.encode("utf-8") for name, value in headers}
             conn.request("POST", target, body=body,
-                         headers={**dict(headers), "Content-Type": "application/json", **encoding})
+                         headers={**wire, "Content-Type": "application/json", **encoding})
             response = conn.getresponse()
             status = response.status
             response.read(65536)
