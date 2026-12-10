@@ -318,6 +318,26 @@ class TestReportHookGate(unittest.TestCase):
             self.assertEqual((res["ok"], res["results"][0]["report"]["as_of"]), (True, today.isoformat()))
             self.assertEqual(json.loads((repo / seen).read_text()), ["pkg.F"])
 
+    def test_devcontainer_forwards_the_quarantine_payload_as_json_data_not_as_a_path(self):
+        from factonio.adapters.runners.devcontainer import container_env
+        from factonio.harness.runtime import hook_env
+
+        ids = ["pkg.test_path[foo/../bar]", 'pkg.A, "b" [x y]', "../up", "/abs/../x", "pkg.u[\u00e9]"]
+        payload = hook_env({"kind": "property_test"}, None, ids)["FACTONIO_QUARANTINED_TESTS"]
+        self.assertEqual(container_env({"FACTONIO_QUARANTINED_TESTS": payload}), {"FACTONIO_QUARANTINED_TESTS": payload})
+        self.assertEqual(json.loads(container_env({"FACTONIO_QUARANTINED_TESTS": payload})["FACTONIO_QUARANTINED_TESTS"]),
+                         ids)
+        self.assertEqual(container_env({"FACTONIO_QUARANTINED_TESTS": "[]"}), {"FACTONIO_QUARANTINED_TESTS": "[]"})
+        rejected = ['["a\\u0000b"]', '["a\\nb"]', '["a\\rb"]', '["a\\u007fb"]', '["a"]\n', '["a\x00"]', "[1]",
+                    '"pkg.A"', '{"a": "b"}', "pkg.A", "", '["a"', "null", '[["a"]]', '["a", null]']
+        for value in rejected:
+            with self.subTest(value=value):
+                self.assertEqual(container_env({"FACTONIO_QUARANTINED_TESTS": value, "CI": "1"}), {"CI": "1"})
+        for key in ("FACTONIO_REPORT", "FACTONIO_QUARANTINED_TESTSX", "XFACTONIO_QUARANTINED_TESTS", "CI"):
+            with self.subTest(key=key):
+                self.assertEqual(container_env({key: '["pkg.test_path[foo/../bar]"]'}), {})
+                self.assertEqual(container_env({key: "a/../b"}), {})
+
     def test_otel_traces_report_gates_an_o11y_check_hook_with_required_attributes(self):
         from tests.test_report_parser_contracts import CHILD_SPAN, ROOT_SPAN, otel, otel_span
 

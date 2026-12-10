@@ -42,7 +42,7 @@ from ..foundation.git_cli import (
     run_process_captured,
 )
 from .profiles import detect_stack_profiles, merge_stack_pack_metadata, stack_packs
-from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
+from ..foundation.ports import QUARANTINED_TESTS_ENV, EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import (
     ENV_RUNNER_REGISTRY, manifest_cache_env_opt_outs, pack_dep_trees, validate_runtime_config,
 )
@@ -1098,9 +1098,6 @@ HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
     "mutation": (("manifest_path", "FACTONIO_MUTATION_MANIFEST"), ("min_kill_rate", "FACTONIO_MIN_KILL_RATE"),
                  ("max_mutants", "FACTONIO_MAX_MUTANTS")),
 }
-
-
-QUARANTINED_TESTS_ENV = "FACTONIO_QUARANTINED_TESTS"
 
 
 def hook_env(hook: dict[str, Any], base_ref: Optional[str],

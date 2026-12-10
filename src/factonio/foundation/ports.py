@@ -668,6 +668,8 @@ class RequiredEvent:
 
 
 MAX_QUARANTINED_TESTS = 64
+# The JSON array of active quarantined test ids handed to a hook's command (see `harness.runtime.hook_env`).
+QUARANTINED_TESTS_ENV = "FACTONIO_QUARANTINED_TESTS"
 MAX_QUARANTINE_HORIZON_DAYS = 90
 _ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
