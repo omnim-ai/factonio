@@ -64,7 +64,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "foundation/vocabulary.py", "verification/panel.py", "verification/formal.py", "adapters/reports/junit.py",
     "harness/profiles.py", "trail/render.py", "adapters/reports/lcov.py", "harness/schema.py",
     "adapters/reports/coverage_py.py", "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py",
-    "harness/reports.py")]
+    "harness/reports.py", "harness/gaps.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
 _DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
@@ -1013,7 +1013,8 @@ class TestMutationManifestWiring(unittest.TestCase):
         dep, reports = ["tests.test_mutation_hardening_dep_cache"], ["tests.test_mutation_hardening_reports"]
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
                          {p: dep if p.endswith("dep_policy.py") else reports if "/reports" in p else
-                          ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else [
+                          ["tests.test_v2_taxonomy"] if p.endswith("projections/taxonomy.py") else
+                          ["tests.test_harness_gap_report"] if p.endswith("harness/gaps.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]

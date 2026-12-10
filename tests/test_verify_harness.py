@@ -1948,7 +1948,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
               "audit", "approval", "reports", "work_root", "dep_policy", "dep_snapshot", "storage",
-              "stateful_core", "formal_starter")
+              "stateful_core", "formal_starter", "gaps")
 
 
 PUBLIC = (
@@ -1957,7 +1957,7 @@ PUBLIC = (
     "HOOK_META_KEYS", "MECHANICAL_CHECKS_MAX_ENTRIES", "MAX_DEPTH", "MAX_FILE_BYTES", "MAX_OUTPUT_CHARS", "MAX_SCAN_FILES",
     "MUTATION_META_KEYS", "MUTATION_PROOF_KEYS", "PHASE_KEYS", "REQUIRED_SECTIONS", "SCAN_EXTS",
     "SCHEMA_MIGRATION_HINT", "SENSITIVITY_PROBE_KEYS", "SKIP_DIRS", "SOURCE_EXTS", "VERIFY_MD_NAME",
-    "VISUAL_META_KEYS", "audit_harness", "audit_stateful_core", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
+    "VISUAL_META_KEYS", "audit_harness", "audit_stateful_core", "gap_report", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
     "classify_harness_drift", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
     "render_verify_md", "resolve_holdout_scope", "resolve_parallel_hooks", "run_mechanical_checks", "run_read_only_probes",
