@@ -1284,4 +1284,145 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-chip[data-ev="workstream"][data-human-name="true"] { font-family: var(--dt-font-sans); color: var(--ui-text-primary); max-width: 280px; }
 .fc-chip[data-human-name="true"] > .fc-chip-k { flex: none; }
 .fc-chip-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ===================================================================================================
+   v2 design system (prefix fc2-). Host theme tokens + color-mix only. Type scale 11/12/13/15/18, 24px
+   targets, shape glyphs that survive forced colours. Each surface appends only inside its own
+   "fc2:<surface>" section so parallel Units touch disjoint hunks; v1 (fc-) rules above stay until cutover.
+   =================================================================================================== */
+
+/* == fc2:base == */
+.fc2-page, .fc2-beacon-wrap, .fc2-root {
+  --fc2-t11: 11px; --fc2-t12: 12px; --fc2-t13: 13px; --fc2-t15: 15px; --fc2-t18: 18px;
+  --fc2-r1: 4px; --fc2-r2: 6px; --fc2-r3: 10px;
+  --fc2-ease: cubic-bezier(.23, 1, .32, 1); --fc2-dur: 160ms;
+  --fc2-fg-0: var(--ui-text-primary); --fc2-fg-1: var(--ui-text-secondary); --fc2-fg-2: var(--ui-text-tertiary);
+  --fc2-bg-1: var(--ui-bg-elevated, transparent); --fc2-bg-2: var(--ui-row-hover-background); --fc2-sel: var(--ui-row-active-background);
+  --fc2-line: var(--ui-stroke-secondary); --fc2-line-2: var(--ui-stroke-primary); --fc2-focus: var(--ui-accent);
+  --fc2-ok: var(--ui-success);
+  --fc2-bad: var(--dt-destructive);
+  --fc2-warn: var(--ui-warning, var(--ui-yellow, color-mix(in srgb, var(--dt-destructive) 55%, var(--ui-success))));
+  --fc2-info: var(--ui-info, var(--ui-accent));
+  --fc2-muted: var(--ui-text-secondary);
+  --fc2-tone: var(--fc2-muted);
+}
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="ok"] { --fc2-tone: var(--fc2-ok); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="bad"] { --fc2-tone: var(--fc2-bad); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="warn"] { --fc2-tone: var(--fc2-warn); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="info"] { --fc2-tone: var(--fc2-info); }
+:is(.fc2-badge, .fc2-tone, .fc2-spine-step, .fc2-note)[data-tone="muted"] { --fc2-tone: var(--fc2-muted); }
+.fc2-tone, .fc2-spine-step { display: inline-flex; align-items: center; color: color-mix(in srgb, var(--fc2-tone) 82%, var(--fc2-fg-0)); }
+.fc2-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.fc2-mono, .fc2-cmd code { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: var(--fc2-t12); font-variant-ligatures: none; }
+.fc2-g { width: 11px; height: 11px; flex: none; fill: currentColor; overflow: visible; }
+.fc2-g .fc2-g-s { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+.fc2-rs rect { opacity: .25; animation: fc2-rs 1.26s linear infinite; }
+.fc2-rs rect:nth-child(2) { animation-delay: .14s; } .fc2-rs rect:nth-child(3) { animation-delay: .28s; } .fc2-rs rect:nth-child(4) { animation-delay: .42s; }
+.fc2-rs rect:nth-child(5) { animation-delay: .56s; } .fc2-rs rect:nth-child(6) { animation-delay: .7s; } .fc2-rs rect:nth-child(7) { animation-delay: .84s; }
+.fc2-rs rect:nth-child(8) { animation-delay: .98s; } .fc2-rs rect:nth-child(9) { animation-delay: 1.12s; }
+@keyframes fc2-rs { 0% { opacity: 1; } 35%, 100% { opacity: .25; } }
+.fc2-chev { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--fc2-dur) var(--fc2-ease); }
+[aria-expanded="true"] > .fc2-chev { transform: rotate(90deg); }
+.fc2-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; flex: none; border: 1px solid color-mix(in srgb, var(--fc2-tone) 40%, transparent); border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-tone) 12%, transparent); color: color-mix(in srgb, var(--fc2-tone) 82%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-weight: 500; line-height: 16px; white-space: nowrap; }
+.fc2-badge--md { height: 24px; padding: 0 8px; font-size: var(--fc2-t12); }
+.fc2-spine { display: inline-flex; align-items: center; gap: 3px; flex: none; }
+.fc2-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; min-width: 28px; padding: 3px 10px; flex: none; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); font-weight: 500; line-height: 20px; white-space: nowrap; cursor: pointer; user-select: none; transition: background-color var(--fc2-dur) var(--fc2-ease), border-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-btn:hover:not(:disabled) { background: var(--fc2-bg-2); }
+.fc2-btn:disabled { opacity: .55; cursor: default; }
+.fc2-btn--pri { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
+.fc2-btn--pri:hover:not(:disabled) { background: var(--fc2-fg-0); opacity: .9; }
+.fc2-btn--sm { min-height: 24px; min-width: 24px; padding: 1px 8px; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-btn--ghost { border-color: transparent; background: none; }
+:is(.fc2-btn, .fc2-tab, .fc2-seg-btn, .fc2-disc-btn, .fc2-beacon, .fc2-in):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: 2px; }
+.fc2-hold { position: relative; overflow: hidden; touch-action: none; }
+.fc2-hold::before { content: ""; position: absolute; inset: 0; background: currentColor; opacity: .2; transform: scaleX(0); transform-origin: left; pointer-events: none; }
+.fc2-hold[data-holding="true"]::before { transform: scaleX(1); transition: transform 1000ms linear; }
+.fc2-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.fc2-label { font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; color: var(--fc2-fg-1); }
+.fc2-req { font-weight: 400; color: var(--fc2-fg-2); }
+.fc2-in { min-height: 30px; max-width: 100%; padding: 4px 8px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--ui-chat-surface-background); color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); line-height: 20px; }
+textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
+.fc2-in[aria-invalid="true"] { border: 2px solid var(--fc2-bad); padding: 3px 7px; }
+.fc2-help { font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
+.fc2-err { display: flex; align-items: center; gap: 4px; margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: color-mix(in srgb, var(--fc2-bad) 72%, var(--fc2-fg-0)); }
+.fc2-seg { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); }
+.fc2-seg-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; min-width: 24px; padding: 0 8px; border: 0; border-radius: var(--fc2-r1); background: none; color: var(--fc2-fg-2); font: inherit; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; white-space: nowrap; cursor: pointer; }
+.fc2-seg-btn:hover { color: var(--fc2-fg-0); }
+.fc2-seg-btn[aria-pressed="true"] { background: var(--fc2-sel); color: var(--fc2-fg-0); }
+.fc2-seg-n { font-variant-numeric: tabular-nums; color: var(--fc2-fg-2); }
+.fc2-disc-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 4px; border: 0; border-radius: var(--fc2-r1); background: none; color: inherit; font: inherit; cursor: pointer; }
+.fc2-disc-btn:hover { background: var(--fc2-bg-2); }
+.fc2-disc-body { padding: 6px 0 0 20px; }
+.fc2-state { padding: 32px 16px; text-align: center; color: var(--fc2-fg-1); font-size: var(--fc2-t13); }
+.fc2-state[data-state="error"] .fc2-state-msg { color: color-mix(in srgb, var(--fc2-bad) 72%, var(--fc2-fg-0)); }
+.fc2-state-msg { margin: 0 0 4px; font-weight: 500; }
+.fc2-empty { color: var(--fc2-fg-1); }
+.fc2-note { margin: 0 0 8px; padding: 6px 12px; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r2); background: var(--fc2-bg-2); color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; margin: 0; }
+.fc2-kv dt { color: var(--fc2-fg-2); }
+.fc2-kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.fc2-cmd { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 2px 2px 2px 8px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--ui-chat-surface-background); }
+.fc2-cmd code { overflow-x: auto; white-space: nowrap; }
+.fc2-act { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; }
+.fc2-confirm { gap: 10px; padding: 10px 12px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r2); background: var(--fc2-bg-1); }
+.fc2-act-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.fc2-act-consequence { margin: 0; color: var(--fc2-fg-0); }
+.fc2-act-reason { margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-1); }
+
+/* == fc2:shell == */
+.fc2-wrap { max-width: 1048px; margin: 0 auto; padding: 20px 28px 48px; container-type: inline-size; }
+.fc2-page-head { margin-bottom: 14px; }
+.fc2-title { margin: 0; font-size: var(--fc2-t18); font-weight: 600; line-height: 24px; letter-spacing: -.012em; }
+.fc2-sub { margin: 2px 0 0; font-size: var(--fc2-t13); color: var(--fc2-fg-1); }
+.fc2-tabs { display: flex; gap: 2px; margin-top: 12px; border-bottom: 1px solid var(--fc2-line); overflow-x: auto; }
+.fc2-tab { position: relative; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 10px; flex: none; border: 0; background: none; color: var(--fc2-fg-2); font: inherit; font-size: var(--fc2-t13); font-weight: 500; line-height: 20px; white-space: nowrap; cursor: pointer; }
+.fc2-tab:hover { color: var(--fc2-fg-0); }
+.fc2-tab[aria-selected="true"] { color: var(--fc2-fg-0); font-weight: 600; }
+.fc2-tab[aria-selected="true"]::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: 0; height: 2px; background: var(--fc2-fg-0); }
+.fc2-tab:focus-visible { outline-offset: -2px; }
+.fc2-tab-n { display: inline-flex; align-items: center; height: 18px; padding: 0 5px; border-radius: var(--fc2-r1); background: color-mix(in srgb, var(--fc2-warn) 16%, transparent); color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); font-size: var(--fc2-t11); font-variant-numeric: tabular-nums; }
+.fc2-panel { padding-top: 4px; }
+@container (max-width: 640px) { .fc2-wrap { padding: 16px 16px 40px; } }
+
+/* == fc2:beacon == */
+.fc2-beacon-wrap { display: inline-flex; align-items: center; }
+.fc2-beacon { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--fc2-r1); background: none; color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t12); font-weight: 500; line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+.fc2-beacon:hover { background: var(--fc2-bg-2); }
+.fc2-beacon[data-state="loading"], .fc2-beacon[data-state="unsupported"], .fc2-beacon-part[data-muted="true"] { color: var(--fc2-fg-2); }
+.fc2-beacon[data-state="error"] { color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
+.fc2-beacon-part { display: inline-flex; align-items: center; gap: 6px; }
+.fc2-sep { color: var(--fc2-fg-2); }
+
+/* == fc2:inbox == */
+/* Unit 3 (v2-inbox-workstreams-inspector) appends Inbox rules here. */
+
+/* == fc2:workstreams == */
+/* Unit 3 appends Workstreams and Unit Inspector rules here. */
+
+/* == fc2:ledger == */
+/* Unit 4 (v2-ledger-insights) appends Ledger rules here. */
+
+/* == fc2:insights == */
+/* Unit 4 appends Insights rules here. */
+
+/* == fc2:repos == */
+/* Unit 5 (v2-repos-policy-settings) appends Repositories, policy and Settings rules here. */
+
+/* == fc2:rail == */
+/* Unit 6 (v2-rail-beacon-directives) appends rail, Beacon popover and directive rules here. */
+
+/* == fc2:a11y == */
+@media (forced-colors: active) {
+  .fc2-page, .fc2-beacon-wrap, .fc2-root { --fc2-ok: CanvasText; --fc2-bad: CanvasText; --fc2-warn: CanvasText; --fc2-info: CanvasText; --fc2-muted: CanvasText; --fc2-focus: Highlight; }
+  .fc2-badge, .fc2-seg, .fc2-note, .fc2-cmd, .fc2-confirm { border-color: CanvasText; background: Canvas; color: CanvasText; }
+  .fc2-seg-btn[aria-pressed="true"], .fc2-tab[aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
+  .fc2-hold::before { background: Highlight; }
+  .fc2-btn:disabled { color: GrayText; border-color: GrayText; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) *, :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) *::before { transition-duration: 0ms !important; }
+  .fc2-rs rect { animation: none; opacity: .3; }
+  .fc2-rs rect:nth-child(odd) { opacity: 1; }
+  .fc2-hold[data-holding="true"]::before { transition: transform 1000ms steps(4) !important; }
+}
 `

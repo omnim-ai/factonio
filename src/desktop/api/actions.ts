@@ -1,0 +1,117 @@
+// The generic `ActionV2` executor: every server-served action posts `{...pins, ...inputs, confirmed: true}`
+// (plus `idempotency_key` only where the descriptor accepts one) to its own endpoint. Single-flight per
+// action; the idempotency key is reused while a retried body is unchanged and rotated on any edit.
+import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
+import type { ActionV2 } from '../types/api.generated'
+import { host } from './runtime'
+import { V2_KEY, parseV2Error } from './v2'
+import type { V2ClientError } from './v2'
+
+export type InputValues = Readonly<Record<string, string>>
+
+export type ActionOutcome =
+  | { readonly ok: true; readonly result: unknown }
+  | { readonly ok: false; readonly error: V2ClientError; readonly fields?: Readonly<Record<string, string>> }
+  /** Refused at once: the same action already has a request in flight. */
+  | { readonly ok: false; readonly skipped: true }
+
+const valueOf = (values: InputValues, name: string): string => {
+  const v = Object.hasOwn(values, name) ? values[name] : undefined
+  return typeof v === 'string' ? v.trim() : ''
+}
+
+/** Inline errors per input name: a `required` input left blank, or a value over its `max_length`. */
+export function inputErrors(action: Pick<ActionV2, 'inputs'>, values: InputValues): Record<string, string> {
+  const errors: Record<string, string> = {}
+  for (const input of action.inputs) {
+    const v = valueOf(values, input.name)
+    if (input.required && v === '') errors[input.name] = `${input.label} is required.`
+    else if (v.length > input.max_length) errors[input.name] = `${input.label} must be at most ${input.max_length} characters.`
+  }
+  return errors
+}
+
+/** `{...pins, ...inputs, confirmed: true}`: only declared inputs, trimmed, blanks omitted; `idempotency_key` iff accepted. */
+export function actionBody(action: Pick<ActionV2, 'pins' | 'inputs' | 'accepts_idempotency_key'>, values: InputValues, key: string | null): Record<string, unknown> {
+  const body: Record<string, unknown> = { ...action.pins }
+  for (const input of action.inputs) {
+    const v = valueOf(values, input.name)
+    if (v !== '') body[input.name] = v
+  }
+  body['confirmed'] = true
+  if (action.accepts_idempotency_key === true && key !== null) body['idempotency_key'] = key
+  return body
+}
+
+/** A server-relative route (`/…`): never another origin, a scheme, whitespace or a `..` segment. */
+export function isSafeEndpoint(endpoint: unknown): endpoint is string {
+  return typeof endpoint === 'string' && /^\/[^/\\\s]/.test(endpoint) && !/[\s\\]|:\/\/|(^|\/)\.\.(\/|$)/.test(endpoint)
+}
+
+/** One action's identity: the same served descriptor from two surfaces is one in-flight action. */
+export const actionId = (action: Pick<ActionV2, 'kind' | 'method' | 'endpoint' | 'pins'>): string =>
+  `${action.method} ${action.endpoint} ${action.kind} ${JSON.stringify(action.pins)}`
+
+/** A fresh per-attempt key (ASCII, no whitespace, <= 128 chars). */
+export function newIdempotencyKey(): string {
+  const uuid = globalThis.crypto?.randomUUID?.()
+  return uuid ? `ak_${uuid}` : `ak_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`
+}
+
+const UNAVAILABLE = 'This action is not available right now.'
+
+export class ActionExecutor {
+  private readonly inflight = new Set<string>()
+  private readonly attempts = new Map<string, { sig: string; key: string }>()
+
+  constructor(private readonly ctx: Pick<PluginContext, 'rest'>, private readonly makeKey: () => string = newIdempotencyKey) {}
+
+  busy(action: ActionV2): boolean {
+    return this.inflight.has(actionId(action))
+  }
+
+  private keyFor(id: string, sig: string): string {
+    const prev = this.attempts.get(id)
+    if (prev !== undefined && prev.sig === sig) return prev.key
+    const key = this.makeKey()
+    this.attempts.set(id, { sig, key })
+    return key
+  }
+
+  /** Validate, then post once; success notifies and invalidates every `/v2` query. Never throws. */
+  async run(action: ActionV2, values: InputValues, client: Pick<QueryClient, 'invalidateQueries'> | null): Promise<ActionOutcome> {
+    if (!action.enabled) return { ok: false, error: { status: null, code: 'disabled', message: action.disabled_reason ?? UNAVAILABLE } }
+    if (!isSafeEndpoint(action.endpoint)) return { ok: false, error: { status: null, code: 'invalid_action', message: UNAVAILABLE } }
+    const fields = inputErrors(action, values)
+    const first = Object.values(fields)[0]
+    if (first !== undefined) return { ok: false, error: { status: null, code: 'invalid_request', message: first }, fields }
+    const id = actionId(action)
+    if (this.inflight.has(id)) return { ok: false, skipped: true }
+    this.inflight.add(id)
+    const base = actionBody(action, values, null)
+    const key = action.accepts_idempotency_key === true ? this.keyFor(id, JSON.stringify(base)) : null
+    try {
+      const result = await this.ctx.rest<unknown>(action.endpoint, { method: action.method, body: actionBody(action, values, key) })
+      this.attempts.delete(id)
+      host.notify({ kind: 'success', message: `${action.label} · done` })
+      client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
+      return { ok: true, result }
+    } catch (err) {
+      return { ok: false, error: parseV2Error(err) }
+    } finally {
+      this.inflight.delete(id)
+    }
+  }
+}
+
+const executors = new WeakMap<object, ActionExecutor>()
+
+/** The one executor of this `register(ctx)`, so single-flight spans every surface showing the action. */
+export function actionExecutorFor(ctx: Pick<PluginContext, 'rest'>): ActionExecutor {
+  let ex = executors.get(ctx)
+  if (ex === undefined) {
+    ex = new ActionExecutor(ctx)
+    executors.set(ctx, ex)
+  }
+  return ex
+}

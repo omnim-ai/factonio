@@ -117,7 +117,7 @@ function mountDash(rest?: RestHandler): Dash {
   const at = (hash: string) => withLoc(hash, () => m.render())
   const render = () => withLoc(DEFAULT_HASH, () => {
     const tree = m.render()
-    return activeTab(tree) === 'decisions' ? tree : m.render()
+    return activeTab(tree) === 'ledger' ? tree : m.render()
   })
   return { ...m, render, at }
 }
@@ -582,12 +582,12 @@ describe('global audit inspection', () => {
     const m = mountScoped()
     const hash = `#/factonio?tab=overview&workstream=${CLEAN_T}`
     let tree = m.at(hash)
-    expect([activeTab(tree), find(tree, hasCls('fc-gov')) !== null]).toEqual(['overview', true])
+    expect([activeTab(tree), find(tree, hasCls('fc-gov')) !== null]).toEqual(['insights', true])
     GOV_INSPECT(tree)
     tree = renderAt(m, hash, 2)
-    expect(await snapTrail(m, tree)).toEqual({ active: 'decisions', ...UNSCOPED })
+    expect(await snapTrail(m, tree)).toEqual({ active: 'ledger', ...UNSCOPED })
     tree = renderAt(m, hash, 2)
-    expect(await snapTrail(m, tree)).toEqual({ active: 'decisions', ...UNSCOPED })
+    expect(await snapTrail(m, tree)).toEqual({ active: 'ledger', ...UNSCOPED })
   })
 
   test('a workstream deep link still scopes until a global inspect; a route change re-scopes', async () => {
@@ -595,7 +595,7 @@ describe('global audit inspection', () => {
     const clean = `#/factonio?workstream=${CLEAN_T}`
     let tree = renderAt(m, clean, 2)
     // A clean scoped audit shows no findings list.
-    expect(await snapTrail(m, tree)).toMatchObject({ active: 'decisions', ...CLEAN_SCOPED })
+    expect(await snapTrail(m, tree)).toMatchObject({ active: 'ledger', ...CLEAN_SCOPED })
     GOV_INSPECT(tree)
     tree = renderAt(m, clean, 2)
     expect(await snapTrail(m, tree)).toMatchObject(UNSCOPED)
@@ -612,13 +612,13 @@ describe('global audit inspection', () => {
     renderAt(m, clean, 2)
     renderAt(m, `#/factonio?workstream=${encodeURIComponent(ACME_T)}`, 2)
     tree = renderAt(m, `#/factonio?tab=overview&workstream=${encodeURIComponent(ACME_T)}`, 2)
-    expect({ active: activeTab(tree), trail: dhOf(tree) !== null }).toEqual({ active: 'overview', trail: false })
+    expect({ active: activeTab(tree), trail: dhOf(tree) !== null }).toEqual({ active: 'insights', trail: false })
     trailQs.length = 0
     tree = renderAt(m, clean, 3)
-    expect(await snapTrail(m, tree)).toEqual({ active: 'decisions', expanded: null, ...CLEAN_SCOPED })
+    expect(await snapTrail(m, tree)).toEqual({ active: 'ledger', expanded: null, ...CLEAN_SCOPED })
     GOV_INSPECT(tree)
     tree = renderAt(m, clean, 2)
-    expect(await snapTrail(m, tree)).toEqual({ active: 'decisions', ...UNSCOPED })
+    expect(await snapTrail(m, tree)).toEqual({ active: 'ledger', ...UNSCOPED })
   })
 })
 

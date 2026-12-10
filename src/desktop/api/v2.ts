@@ -1,0 +1,213 @@
+// The typed `/v2` client: one fetch wrapper per documented route (`types/api.generated.ts` shapes), the one
+// error parser for both rejection shapes, the documented-query-parameter allowlists, the `GET /status`
+// capability gate, the session taxonomy cache and the throttled `POST /v2/refresh`.
+import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-sdk'
+import type {
+  EventsResponse, InboxResponse, InsightsResponse, LedgerResponse, PolicyResponse, RepoHarnessV2, RepoV2, ReposResponse,
+  StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkstreamDetailResponse, WorkstreamListResponse,
+} from '../types/api.generated'
+
+// --- query keys --------------------------------------------------------------------------------
+
+/** Every `/v2` query lives under this prefix; a feed `reset` (or a successful action) invalidates it whole. */
+export const V2_KEY: QueryKey = ['factonio', 'v2']
+
+export const v2Key = (...parts: readonly unknown[]): QueryKey => [...V2_KEY, ...parts]
+
+export const STATUS_KEY = v2Key('status')
+
+// --- errors ------------------------------------------------------------------------------------
+
+/** A failed request: `status` is null for a network failure (the request never got an HTTP answer). */
+export interface V2ClientError {
+  readonly status: number | null
+  readonly code: string
+  readonly message: string
+}
+
+const STATUS_CODES: Readonly<Record<number, string>> = { 403: 'forbidden', 404: 'not_found', 409: 'conflict', 422: 'invalid_request', 503: 'store_unavailable' }
+
+const statusCode = (status: number): string => STATUS_CODES[status] ?? (status >= 500 ? 'server_error' : 'http_error')
+
+const NETWORK: V2ClientError = { status: null, code: 'network', message: 'Factonio could not be reached. Check that Hermes is running.' }
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+
+const nonBlank = (v: unknown): v is string => typeof v === 'string' && v.trim() !== ''
+
+const isHttpStatus = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599
+
+function parseJson(text: string): unknown {
+  try { return JSON.parse(text) } catch { return undefined }
+}
+
+/** `{status, code, message}` from one HTTP status and its (already decoded) body. */
+function fromBody(status: number, body: unknown): V2ClientError {
+  const detail = isRecord(body) ? body['detail'] : undefined
+  if (isRecord(detail) && nonBlank(detail['message'])) {
+    return { status, code: nonBlank(detail['code']) ? detail['code'] : statusCode(status), message: detail['message'] }
+  }
+  // A v1 route answers `{detail: "<text>"}`.
+  if (nonBlank(detail)) return { status, code: statusCode(status), message: detail }
+  return { status, code: statusCode(status), message: `Factonio answered HTTP ${status}.` }
+}
+
+const HOST_MESSAGE_RE = /^(\d{3}):\s?([\s\S]*)$/
+
+/**
+ * The one parser for a rejected request: the host `ctx.rest` `Error` (`.statusCode` + `"<status>: <body>"`)
+ * and the `{status, body}` rejection of the capture and Bun render harnesses. Anything without an HTTP
+ * status is a network failure (`status: null`).
+ */
+export function parseV2Error(err: unknown): V2ClientError {
+  if (!isRecord(err)) return NETWORK
+  return isHttpStatus(err['status']) ? harnessRejection(err['status'], err['body']) : hostError(err)
+}
+
+/** `{status, body}`: `body` is the decoded JSON (or its text). */
+function harnessRejection(status: number, raw: unknown): V2ClientError {
+  const body = typeof raw === 'string' ? parseJson(raw) ?? raw : raw
+  return fromBody(status, isRecord(body) ? body : { detail: body })
+}
+
+/** The host `Error`: `.statusCode` and/or a `"<status>: <body text>"` message; neither means a network failure. */
+function hostError(err: Record<string, unknown>): V2ClientError {
+  const match = typeof err['message'] === 'string' ? HOST_MESSAGE_RE.exec(err['message']) : null
+  const fromMessage = match ? Number(match[1]) : null
+  const status = isHttpStatus(err['statusCode']) ? err['statusCode'] : fromMessage
+  if (!isHttpStatus(status)) return NETWORK
+  return fromBody(status, match ? parseJson(match[2] ?? '') : undefined)
+}
+
+// --- documented query parameters -----------------------------------------------------------------
+
+export interface WorkstreamsQuery { scope?: 'global' | 'session'; session_id?: string; limit?: number; before?: string; status?: string; repo?: string }
+export interface InboxQuery { scope?: 'global' | 'session'; session_id?: string }
+export interface TrailQuery { limit?: number; before?: string; preset?: string; since?: string; until?: string; repo?: string; repo_scope?: string; workstream?: string; q?: string }
+export interface InsightsQuery { range?: '7d' | '30d' | 'all'; repo?: string }
+export interface EventsQuery { since?: string; wait?: number }
+
+/** The only query parameters each `/v2` route documents; anything else is dropped before the request. */
+export const QUERY_PARAMS = {
+  events: ['since', 'wait'],
+  workstreams: ['scope', 'session_id', 'limit', 'before', 'status', 'repo'],
+  inbox: ['scope', 'session_id'],
+  trail: ['limit', 'before', 'preset', 'since', 'until', 'repo', 'repo_scope', 'workstream', 'q'],
+  insights: ['range', 'repo'],
+} as const satisfies Record<string, readonly string[]>
+
+const paramValue = (v: unknown): string | null => {
+  if (typeof v === 'number') return Number.isSafeInteger(v) && v >= 0 ? String(v) : null
+  return nonBlank(v) ? v : null
+}
+
+/** `path` plus the allowlisted, non-blank parameters of `query` in allowlist order. */
+export function withQuery(path: string, allowed: readonly string[], query: object | undefined): string {
+  const params = new URLSearchParams()
+  const rec = (query ?? {}) as Record<string, unknown>
+  for (const key of allowed) {
+    const v = Object.hasOwn(rec, key) ? paramValue(rec[key]) : null
+    if (v !== null) params.set(key, v)
+  }
+  const qs = params.toString()
+  return qs ? `${path}?${qs}` : path
+}
+
+const seg = (s: string) => encodeURIComponent(s)
+
+// --- typed fetch wrappers ------------------------------------------------------------------------
+
+type Rest = Pick<PluginContext, 'rest'>
+
+export const getStatus = (ctx: Rest) => ctx.rest<StatusResponse>('/status')
+export const getTaxonomy = (ctx: Rest) => ctx.rest<TaxonomyResponse>('/v2/meta/taxonomy')
+export const getEvents = (ctx: Rest, query?: EventsQuery, opts?: PluginRestOptions) =>
+  ctx.rest<EventsResponse>(withQuery('/v2/events', QUERY_PARAMS.events, query), opts)
+export const getWorkstreams = (ctx: Rest, query?: WorkstreamsQuery) =>
+  ctx.rest<WorkstreamListResponse>(withQuery('/v2/workstreams', QUERY_PARAMS.workstreams, query))
+export const getWorkstream = (ctx: Rest, workstream: string) => ctx.rest<WorkstreamDetailResponse>(`/v2/workstreams/${seg(workstream)}`)
+export const getInbox = (ctx: Rest, query?: InboxQuery) => ctx.rest<InboxResponse>(withQuery('/v2/inbox', QUERY_PARAMS.inbox, query))
+export const getTrail = (ctx: Rest, query?: TrailQuery) => ctx.rest<LedgerResponse>(withQuery('/v2/trail', QUERY_PARAMS.trail, query))
+export const postTrailDecision = (ctx: Rest, body: Record<string, unknown>) =>
+  ctx.rest<TrailDecisionResponseV2>('/v2/trail/decisions', { method: 'POST', body })
+export const getRepos = (ctx: Rest) => ctx.rest<ReposResponse>('/v2/repos')
+export const getRepo = (ctx: Rest, slug: string) => ctx.rest<RepoV2>(`/v2/repos/${seg(slug)}`)
+export const getRepoHarness = (ctx: Rest, slug: string) => ctx.rest<RepoHarnessV2>(`/v2/repos/${seg(slug)}/harness`)
+export const getPolicy = (ctx: Rest) => ctx.rest<PolicyResponse>('/v2/policy')
+export const getInsights = (ctx: Rest, query?: InsightsQuery) => ctx.rest<InsightsResponse>(withQuery('/v2/insights', QUERY_PARAMS.insights, query))
+/** `{}` (app open) or `{workstream}`; the route rejects an empty or `null` body. */
+export const postRefresh = (ctx: Rest, workstream?: string) =>
+  ctx.rest<V2RefreshResponse>('/v2/refresh', { method: 'POST', body: workstream === undefined ? {} : { workstream } })
+
+// --- capability gate -----------------------------------------------------------------------------
+
+/** True only when a loaded `GET /status` advertises `capability` (an older backend never does). */
+export function hasCapability(status: Pick<StatusResponse, 'capabilities'> | null | undefined, capability: string): boolean {
+  const caps = status?.capabilities
+  return Array.isArray(caps) && caps.includes(capability)
+}
+
+/** The `required` capabilities a loaded `GET /status` does not advertise, in order. */
+export const missingCapabilities = (status: Pick<StatusResponse, 'capabilities'> | null | undefined, required: readonly string[]): string[] =>
+  required.filter(c => !hasCapability(status, c))
+
+// --- taxonomy cache --------------------------------------------------------------------------------
+
+const taxonomies = new WeakMap<object, Promise<TaxonomyResponse>>()
+
+/** `GET /v2/meta/taxonomy` once per plugin session; a failed fetch is forgotten so a retry refetches. */
+export function taxonomyOnce(ctx: Rest): Promise<TaxonomyResponse> {
+  const cached = taxonomies.get(ctx)
+  if (cached !== undefined) return cached
+  const p = getTaxonomy(ctx)
+  taxonomies.set(ctx, p)
+  p.catch(() => { if (taxonomies.get(ctx) === p) taxonomies.delete(ctx) })
+  return p
+}
+
+export type TaxonomyGroup = 'decision_types' | 'results' | 'categories' | 'stages' | 'workstream_statuses' | 'inbox_kinds' | 'phases'
+
+/** The served label of `code` in `group`; an unknown code (or no taxonomy yet) renders the raw code. */
+export function taxonomyLabel(taxonomy: TaxonomyResponse | null | undefined, group: TaxonomyGroup, code: string): string {
+  const entries: readonly { code: string; label: string }[] = taxonomy?.[group] ?? []
+  return entries.find(e => e.code === code)?.label ?? code
+}
+
+// --- throttled POST /v2/refresh ------------------------------------------------------------------
+
+export const REFRESH_WORKSTREAM_MS = 60_000
+
+interface RefreshState { opened: boolean; last: Map<string, number> }
+
+const refreshes = new WeakMap<object, RefreshState>()
+
+function refreshState(ctx: Rest): RefreshState {
+  let s = refreshes.get(ctx)
+  if (s === undefined) {
+    s = { opened: false, last: new Map() }
+    refreshes.set(ctx, s)
+  }
+  return s
+}
+
+const quietly = (p: Promise<unknown>) => { p.catch(() => undefined) }
+
+/** `POST /v2/refresh {}` at most once per plugin session, only when `v2_refresh` is advertised. */
+export function refreshOnOpen(ctx: Rest, status: Pick<StatusResponse, 'capabilities'> | null | undefined): boolean {
+  const s = refreshState(ctx)
+  if (s.opened || !hasCapability(status, 'v2_refresh')) return false
+  s.opened = true
+  quietly(postRefresh(ctx))
+  return true
+}
+
+/** `POST /v2/refresh {workstream}` at most once per 60 s per workstream, only when `v2_refresh` is advertised. */
+export function refreshWorkstream(ctx: Rest, status: Pick<StatusResponse, 'capabilities'> | null | undefined, workstream: string, nowMs: number = Date.now()): boolean {
+  if (!nonBlank(workstream) || !hasCapability(status, 'v2_refresh')) return false
+  const s = refreshState(ctx)
+  const last = s.last.get(workstream)
+  if (last !== undefined && nowMs - last < REFRESH_WORKSTREAM_MS) return false
+  s.last.set(workstream, nowMs)
+  quietly(postRefresh(ctx, workstream))
+  return true
+}

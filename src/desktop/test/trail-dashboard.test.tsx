@@ -157,7 +157,7 @@ function mountDash(hash = DECISIONS_HASH): Dash {
     // A routed tab applies in an effect (like React): render once more to show it.
     render: () => withLocation(m.hash, () => {
       const tree = pass()
-      return activeTab(tree) === 'decisions' ? tree : pass()
+      return activeTab(tree) === 'ledger' ? tree : pass()
     }),
   }
   return m
