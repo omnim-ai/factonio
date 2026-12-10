@@ -239,14 +239,14 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         "default_max_retries": {"type": "int", "default": 3},
         "design_provider": {"type": "str", "choices": ["hermes", "claude-design", "off"], "default": "hermes"},
         "design_approval": {"type": "str", "choices": ["ask", "auto"], "default": "ask"},
-        "watchdog_interval_minutes": {"type": "int", "default": 5},
-        "stale_heartbeat_minutes": {"type": "int", "default": 20},
+        "watchdog_interval_minutes": {"type": "int", "default": 5}, "stale_heartbeat_minutes": {"type": "int", "default": 20},
         "initial_progress_minutes": {"type": "int", "default": 10},
         "blocked_reminder_minutes": {"type": "int", "default": 45},
         "default_rigor": {"type": "str", "choices": ["standard", "high"], "default": "standard"},
         "default_gate_verify_on_ci": {"type": "str", "choices": ["auto", "always", "never"], "default": "auto"},
         "default_overlap_rebase_policy": {"type": "str", "choices": ["strict", "conflicts_only"], "default": "strict"},
         "verify_panel": {"type": "list", "default": []},
+        "otlp_export": {"type": "str", "choices": ["off", "file", "http", "both"], "default": "off"}, "otlp_endpoint": {"type": "str", "default": ""}, "otlp_file_path": {"type": "str", "default": ""},
         "repos": {"type": "dict", "default": {}},
     }
     # Retired internal / non-glossary phrasing that must not reappear in user-facing copy.
@@ -1828,7 +1828,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.entrypoints.commands import COMMAND_SPECS
 
         readme = readme_and_guides()
-        self.assertEqual(len(COMMAND_SPECS), 26)
+        self.assertEqual(len(COMMAND_SPECS), 27)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]

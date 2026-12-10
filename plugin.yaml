@@ -134,6 +134,22 @@ config_schema:
     default: []
     label: "High-rigor Verification Panel"
     description: "Verification Panel models for rigor=high, as 'provider/model' strings or {provider, model, label} objects; needs >= 2 models from distinct vendor families. Overridden by auxiliary.factonio_verify_panel and repos.<slug>.models.verify_panel."
+  otlp_export:
+    type: str
+    choices: ["off", file, http, both]
+    default: "off"
+    label: "OTLP trace export"
+    description: "off (default) exports nothing; file appends one OTLP/JSON line per factory event to otlp_file_path, http POSTs it to otlp_endpoint, both does both. Best effort: an export failure never changes a command's result."
+  otlp_endpoint:
+    type: str
+    default: ""
+    label: "OTLP collector endpoint"
+    description: "http:// or https:// OTLP/HTTP collector base URL (no credentials, query or fragment); /v1/traces is appended. Auth headers come only from OTEL_EXPORTER_OTLP_TRACES_HEADERS / OTEL_EXPORTER_OTLP_HEADERS."
+  otlp_file_path:
+    type: str
+    default: ""
+    label: "OTLP trace file"
+    description: "Absolute JSONL file path for the file sink; empty uses plugin-data/factonio/traces/factory-traces.jsonl under the root Hermes home."
   repos:
     type: dict
     default: {}

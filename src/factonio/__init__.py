@@ -30,7 +30,14 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
         on_task_completed,
         on_worker_exited,
     )
+    from .runtime.otlp_sinks import (
+        on_decision_written,
+        on_otlp_task_blocked,
+        on_otlp_task_completed,
+        on_otlp_worker_exited,
+    )
     from .runtime.watchdog import run_watchdog_tick
+    from .trail import add_written_listener
     from .adapters import register_builtin_adapters
 
     register_builtin_adapters()
@@ -237,6 +244,14 @@ def _register_summary_hooks(ctx: Any) -> None:
     add_evaluate_listener(on_arena_evaluated)
 
 
+def _register_otlp_hooks(ctx: Any) -> None:
+    """Best-effort live OTLP trace export (no-op while `otlp_export` is `off`)."""
+    add_written_listener(on_decision_written)
+    ctx.register_hook("kanban_task_completed", on_otlp_task_completed)
+    ctx.register_hook("kanban_task_blocked", on_otlp_task_blocked)
+    ctx.register_hook("on_kanban_worker_exited", on_otlp_worker_exited)
+
+
 def _register_blueprints(ctx: Any) -> None:
     """Automation Blueprints; a host without blueprint support skips them individually."""
     for spec in _BLUEPRINT_SPECS:
@@ -276,7 +291,7 @@ def _register_unsupported_platform(ctx: Any, message: str) -> None:
 
 def register(ctx: Any) -> None:
     """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
-    and blueprints."""
+    live OTLP export hooks and blueprints."""
     if UNSUPPORTED_PLATFORM_ERROR is not None:
         _register_unsupported_platform(ctx, UNSUPPORTED_PLATFORM_ERROR)
         return
@@ -290,4 +305,5 @@ def register(ctx: Any) -> None:
     register_cli(ctx, PLUGIN_DIR)
     _register_watchdog(ctx)
     _register_summary_hooks(ctx)
+    _register_otlp_hooks(ctx)
     _register_blueprints(ctx)

@@ -22,6 +22,7 @@ flowchart LR
   factonio -->|Worktrees, .factonio/ Harness| repo[(Target Repositories)]
   hermes -->|model calls| llm[LLM Providers]
   factonio -.->|design_provider: claude-design only| claude[claude CLI]
+  factonio -.->|otlp_export: http / both only| otlp[OTLP Collector]
 ```
 
 | External system | Role | Constraint |
@@ -32,6 +33,7 @@ flowchart LR
 | LLM Providers | Phase models for workers, Verification Panels and summaries | Reached only through Hermes model routing; CI never holds model credentials |
 | Env Runner toolchains (optional: `mise`, `devcontainer` CLI with `docker` / `podman`) | Opt-in execution environments for deterministic Harness commands | Spawned only as explicit argv through `git_cli.run_process_captured` by [adapters/runners/](../src/factonio/adapters/runners/__init__.py); a `devcontainer.json` declaring the host-side `initializeCommand` is refused before anything spawns, and session containers are removed in `finally` |
 | `claude` CLI (optional) | Interactive Claude Design for the Design Phase | Probed on `PATH` only when `design_provider: claude-design`; vendor credential stores are never read |
+| OTLP collector (optional) | Receives Factonio's own pipeline traces (OTLP/HTTP `http/json`) | Contacted only when the owner sets `otlp_export: http` or `both` with a validated `otlp_endpoint`; best-effort POSTs from [runtime/otlp_sinks.py](../src/factonio/runtime/otlp_sinks.py) (2 s timeout, no redirects, auth headers only from `OTEL_EXPORTER_OTLP_*HEADERS` env) |
 
 ## Containers, Processes & Ownership (C4 Level 2)
 
@@ -76,6 +78,7 @@ flowchart TB
 | `repos.json` and `config.yaml` | Plugin data / root Hermes home | [config.py](../src/factonio/config/config.py) atomic writes | Every layer through `config` |
 | `runs/` | `<HERMES_HOME>/plugin-data/factonio/runs/<workstream>/` | Orchestrator and Define/Design workers (`spec.md`, `holdout/`, `design/`) | Workers within their Information Barrier |
 | `pr-gates/` | `<HERMES_HOME>/plugin-data/factonio/pr-gates/` | [trail/gate_snapshots.py](../src/factonio/trail/gate_snapshots.py) atomic per-Change files, captured by every remote Merge Gate inspection and [`repos/gate_refresh.py`](../src/factonio/repos/gate_refresh.py) | `GET /cards` (`change_gates`), read-only; `GET /v2/events` `os.stat` fingerprints only |
+| `traces/factory-traces.jsonl` (live OTLP file sink, opt-in) | `<root HERMES_HOME>/plugin-data/factonio/traces/` (`0700`, file `0600`) or the owner's `otlp_file_path` | [runtime/otlp_sinks.py](../src/factonio/runtime/otlp_sinks.py): one `flock`ed `O_APPEND` JSON line per written decision / Card run event, only when `otlp_export` is `file` or `both`; never written through a symlink | The owner's OTLP tooling |
 | Repository checkouts and Worktrees | `<repos_root>/<owner>/<name>` and its Worktrees | [`repos/`](../src/factonio/repos/__init__.py) operations and Build workers | Mechanical Verification copies at `head_sha` |
 | `work/` (throwaway checkouts) | `<root HERMES_HOME>/plugin-data/factonio/work/` (`0700`; system temp fallback unless it and `plugin-data/factonio/` are both owned, writable, real directories, `work/` with no group/other bits and `plugin-data/factonio/` with no group/other write bits) | [harness/work_root.py](../src/factonio/harness/work_root.py): one owner-`flock`ed `prove-*` run dir per `prove-red` run (and `mv-*` when no slot is usable), removed when it ends; dead owners' dirs swept on the next run; Mechanical Verification reuses a `flock`-held `mv-slots/<sha256(approval_key)[:16]>/slot-<n>/` (lowest free of 8), emptied before use and before its lock is released, never swept; [harness/storage.py](../src/factonio/harness/storage.py) `harness check` diagnostics only `lstat` it and clone one `.factonio-cow-probe-*` file into it, removed at once | That run's setup, hooks and read-only probes only; `harness check` `storage` |
 | `caches/<id>/` (persistent Repository caches) | `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval_key)[:16]>/` (`{cache_dir}`; `harness check` `storage` compares its filesystem with the checkout's and `work/`'s and may clone one probe file from it) | [harness/runtime.py](../src/factonio/harness/runtime.py): `cache_root_scope` holds a shared `flock` on `.inuse.lock` while setup, hooks and read-only probes use the `cache_env` tool caches and `slot-<n>.lock` slots; [`repos/cache_gc.py`](../src/factonio/repos/cache_gc.py): read-only `cache status` and owner-only `cache prune` (exclusive non-blocking locks, busy entries kept, rename to `caches/.trash-*` / `work/.trash-*`, symlink-safe removal; refuses a symlinked or foreign `caches/` / `work/`) | Runs of the same approval key; `cache status` |

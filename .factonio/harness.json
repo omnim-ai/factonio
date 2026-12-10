@@ -276,6 +276,7 @@
         "src/factonio/trail/**",
         "src/factonio/metrics/**",
         "src/factonio/runtime/__init__.py",
+        "src/factonio/runtime/otlp_sinks.py",
         "src/factonio/runtime/watchdog.py"
       ],
       "commands": [
@@ -684,6 +685,7 @@
       "restack-change",
       "start",
       "status",
+      "telemetry",
       "trail",
       "update",
       "verify",

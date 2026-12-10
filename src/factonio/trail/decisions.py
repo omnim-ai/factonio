@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -250,7 +251,30 @@ def _append_decision(
                 raise
             return row, status
 
-    return with_retry(_append)
+    row, status = with_retry(_append)
+    if status == "written":
+        _notify_written(row)
+    return row, status
+
+
+# Observers of every committed new decision row (e.g. the live OTLP exporter), notified after the commit with a deep
+# copy of the enriched row; replays and existing rows never notify, and an observer failure never affects the trail.
+WrittenListener = Callable[[dict[str, Any]], None]
+_WRITTEN_LISTENERS: list[WrittenListener] = []
+
+
+def add_written_listener(listener: WrittenListener) -> None:
+    """Register ``listener`` once for every decision row actually written (status ``written``)."""
+    if listener not in _WRITTEN_LISTENERS:
+        _WRITTEN_LISTENERS.append(listener)
+
+
+def _notify_written(row: Mapping[str, Any]) -> None:
+    for listener in list(_WRITTEN_LISTENERS):
+        try:
+            listener(copy.deepcopy(dict(row)))
+        except Exception as exc:
+            logger.debug("trail written listener %r failed: %s", listener, exc)
 
 
 _APPEND_SQL = (
