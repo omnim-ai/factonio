@@ -155,13 +155,21 @@ describe('session watch rail', () => {
     expect(m.rests.map(r => r.path)).toEqual(expect.arrayContaining([`/v2/workstreams?scope=session&session_id=${S}`, `/v2/inbox?scope=session&session_id=${S}`]))
   })
 
-  test('pinned Needs you at 320px: each item is its title, repository cue and served actions inline; nothing navigates', () => {
+  test('pinned Needs you at 320px: each item is its title and served actions inline; nothing navigates', () => {
     const m = mountRail({ width: 320 })
     const tree = m.render()
     const needs = get(tree, hasCls('fc2-needs'))
     const items = findAll(needs, n => n.type === 'li' && n.props['data-variant'] === 'rail').map(h => h.node)
-    // V1: collapsed, the head is the title and the repository (the sentence and context open with the item).
-    expect(items.map(n => normText(get(n, byAttr('data-action', 'toggle-item'))))).toEqual(['Item land:1 acme', 'Item design:a acme'])
+    // V1: collapsed, the head is the title alone; the repository shows nowhere in the item until it opens.
+    expect(items.map(n => normText(get(n, byAttr('data-action', 'toggle-item'))))).toEqual(['Item land:1', 'Item design:a'])
+    expect(items.map(n => normText(n).includes('acme'))).toEqual([false, false])
+    // Expanded, the body carries sentence, context, kind · repository · age and the way out; the repository once.
+    fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'toggle-item')))
+    const open = stackItem(m.render(), 'land:1')
+    expect([normText(get(open, byAttr('data-action', 'toggle-item'))), normText(open).split('acme').length - 1]).toEqual(['Item land:1', 1])
+    expect(normText(get(open, hasCls('fc2-item-body')))).toContain('ctx land:1')
+    expect(normText(get(open, hasCls('fc2-item-body')))).toContain('Open in Work')
+    expect(normText(get(open, byAttr('data-chip', 'repo')))).toBe('acme')
     expect(get(items[0], byAttr('data-action', 'hold')).props['aria-label']).toBe('Land #41: Item land:1')
     // V2: the typed SHA hides behind "Type SHA instead": one button high, no text field yet.
     expect([normText(get(items[0], byAttr('data-action', 'type-sha'))), findAll(needs, n => n.type === 'input' || n.type === 'textarea').length]).toEqual(['Type SHA instead', 0])

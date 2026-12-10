@@ -89,16 +89,16 @@ const domSafe = (id: string) => id.replace(/[^A-Za-z0-9_-]+/g, '-')
 
 interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean; focus: unknown; headRef: RefObject<HTMLButtonElement | null> | undefined }
 
-/** Under the title: the repository cue (rail needs-you head), else the served sentence. */
-const headSub = (item: InboxItemV2, rail: boolean) => (rail && item.needs_you ? item.repo : item.sentence)
+/** Under the title: the served sentence; none on a rail needs-you head (V1: title + actions only). */
+const headSub = (item: InboxItemV2, rail: boolean) => (rail && item.needs_you ? null : item.sentence)
 
 /** The served context under a closed page item (the rail shows it in the expanded body). */
 const headCtx = (item: InboxItemV2, open: boolean, rail: boolean) => (open || rail ? null : item.context)
 
 /** The toggle row; an opened (routed) item scrolls into view and takes focus on its head, once per opening (or per
  * `focus`, a reveal of an item without an action control). In the
- * rail a needs-you head is the title and its repository cue (V1: the sentence moves into the expanded body); a
- * being-handled head keeps its served sentence. */
+ * rail a needs-you head is the title alone (V1: sentence, context and kind · repository · age open with the item);
+ * a being-handled head keeps its served sentence. */
 function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }: HeadProps) {
   const needs = item.needs_you
   const ref = useFocusWhen<HTMLButtonElement>(open, focus)

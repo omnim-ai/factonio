@@ -3268,7 +3268,7 @@ function ItemDetail({ ctx, item }) {
   });
 }
 var domSafe = (id) => id.replace(/[^A-Za-z0-9_-]+/g, "-");
-var headSub = (item, rail) => rail && item.needs_you ? item.repo : item.sentence;
+var headSub = (item, rail) => rail && item.needs_you ? null : item.sentence;
 var headCtx = (item, open, rail) => open || rail ? null : item.context;
 function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }) {
   const needs = item.needs_you;
