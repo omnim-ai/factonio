@@ -1,5 +1,5 @@
-"""Feature-flag signals: the pure `harness/flags.py` core, its read-only `detect.py` shell (`profile.feature_flags`)
-and the signal-gated `flag_audit` `gap_report` status end to end."""
+"""Feature flags: the pure `harness/flags.py` core, its read-only `detect.py` shell (`profile.feature_flags`), the
+signal-gated `flag_audit` `gap_report` status and the `harness flag-starter` kit end to end."""
 
 from __future__ import annotations
 
@@ -325,9 +325,9 @@ class TestGapReportEndToEnd(unittest.TestCase):
             _write(repo, ".factonio/flags.json", REGISTRY)
             _commit_all(repo, "registry")
             flag = flag_category(repo)
-            self.assertEqual((flag["status"], flag["actions"], flag["phase"]), ("gap", ["waive"], 2))
+            self.assertEqual((flag["status"], flag["actions"], flag["phase"]), ("gap", ["scaffold", "waive"], 2))
             code, out, _ = harness_cli()("harness", "audit", str(repo))
-            self.assertIn("  gap: flag_audit (actions: waive)\n", out)
+            self.assertIn("  gap: flag_audit (actions: scaffold, waive)\n", out)
             self.assertNotIn("  planned: ", out)
 
     def test_renamed_cargo_dependency_signal_follows_package(self) -> None:
@@ -364,6 +364,200 @@ class TestGapReportEndToEnd(unittest.TestCase):
                     report = audit_harness(str(repo), record_trail=False)["gap_report"]
                     flag = next(c for c in report["categories"] if c["category"] == "flag_audit")
                     self.assertEqual(flag["status"], status)
+
+
+HARNESS_TEMPLATES = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
+STARTER_PATHS = [".factonio/flag_audit_check.py", ".factonio/flags.json"]
+
+
+def _starter_templates() -> dict[str, str]:
+    return {name: (HARNESS_TEMPLATES / name).read_text(encoding="utf-8") for name in ("flag_audit_check.py",
+                                                                                     "flags.json")}
+
+
+class TestFlagStarterCore(unittest.TestCase):
+    def test_constants_and_verbatim_render(self) -> None:
+        self.assertEqual((ff.FLAG_STARTER_STACKS, ff.FLAG_STARTER_DIR, ff.FLAG_AUDIT_REPORT_PATH,
+                          ff.FLAG_STARTER_HOOK_NAME), (("python", "js_ts", "go", "rust"), ".factonio",
+                                                       "build/factonio/flag-audit.json", "flag-audit"))
+        templates = _starter_templates()
+        self.assertEqual(templates["flags.json"], '{"schema_version": 1, "flags": [], "lookup_patterns": []}\n')
+        self.assertEqual(ff.render_flag_starter({**templates, "other": "x"}), [
+            {"path": ".factonio/flag_audit_check.py", "role": "script", "content": templates["flag_audit_check.py"]},
+            {"path": ".factonio/flags.json", "role": "registry", "content": templates["flags.json"]}])
+        self.assertEqual(ff.flag_registry_format(templates["flags.json"]), "factonio")
+        for missing in ("flag_audit_check.py", "flags.json"):
+            for broken in ({k: v for k, v in templates.items() if k != missing}, {**templates, missing: None}):
+                with self.subTest(missing=missing), self.assertRaisesRegex(
+                        ValueError, f"^missing flag starter template {missing}$"):
+                    ff.render_flag_starter(broken)
+
+    def test_run_command_hook_and_next_steps(self) -> None:
+        from factonio.harness.schema import validate_hooks
+
+        self.assertEqual(ff.flag_starter_run_command(), "python3 .factonio/flag_audit_check.py")
+        hook = ff.flag_starter_hook()
+        self.assertEqual(hook, {
+            "name": "flag-audit", "kind": "flag_audit",
+            "command": "python3 .factonio/flag_audit_check.py --out build/factonio/flag-audit.json",
+            "optional": False,
+            "description": "Gate feature-flag lifecycle hygiene: undeclared, stale, ownerless and default-less flags.",
+            "report": {"parser": "flag_audit", "path": "build/factonio/flag-audit.json"}})
+        [valid] = validate_hooks([hook])
+        self.assertEqual((valid["kind"], valid["optional"], valid["report"]["parser"]), ("flag_audit", False,
+                                                                                         "flag_audit"))
+        self.assertEqual(ff.flag_starter_next_steps("/tmp/my repo"), [
+            "Declare every flag in .factonio/flags.json (key, status, owner, default, optional expires_at) and any "
+            "custom lookup_patterns (one capture group: the key), or pass an OpenFeature CLI / flagd flags.json via "
+            "--registry.",
+            "From the repository root write the report: python3 .factonio/flag_audit_check.py "
+            "(-> build/factonio/flag-audit.json)",
+            "Mark tests covering both branches with `factonio-flag: <key>=on` and `factonio-flag: <key>=off` comments.",
+            "Ask the owner to declare the hook in a schema-v4 .factonio/harness.json and approve it; then hermes "
+            "factonio harness check '/tmp/my repo' --run-hooks gates the report."])
+        self.assertIn("harness check /tmp/repo --run-hooks", ff.flag_starter_next_steps("/tmp/repo")[3])
+
+
+class TestScaffoldFlagStarter(unittest.TestCase):
+    """`prove.scaffold_flag_starter`: the shared non-clobbering, all-or-nothing starter writer."""
+
+    def setUp(self) -> None:
+        from tests.test_formal_starters import _git_repo
+
+        self._home = isolated_hermes_home()
+        self.home = self._home.__enter__()
+        self.addCleanup(self._home.__exit__, None, None, None)
+        self.repo = _git_repo(self.home)
+
+    def _tree(self) -> Any:
+        from tests.test_formal_starters import _tree
+
+        return _tree(self.repo)
+
+    def test_writes_both_files_and_reports_the_contract(self) -> None:
+        from factonio.harness import prove
+
+        harness = self.repo / ".factonio" / "harness.json"
+        _write(self.repo, ".factonio/harness.json", '{"schema_version": 4}\n')
+        res = prove.scaffold_flag_starter(str(self.repo))
+        root = str(self.repo.resolve())
+        files = [{"path": STARTER_PATHS[0], "role": "script"}, {"path": STARTER_PATHS[1], "role": "registry"}]
+        self.assertEqual(res, {"ok": True, "written": True, "dry_run": False, "repo": res["repo"], "repo_path": root,
+                               "files": files,
+                               "run_audit": ff.flag_starter_run_command(), "hook": ff.flag_starter_hook(),
+                               "next_steps": ff.flag_starter_next_steps(root)})
+        for name, text in _starter_templates().items():
+            self.assertEqual((self.repo / ".factonio" / name).read_text(encoding="utf-8"), text)
+        self.assertEqual(harness.read_text(encoding="utf-8"), '{"schema_version": 4}\n')
+
+    def test_dry_run_returns_the_content_and_writes_nothing(self) -> None:
+        from factonio.harness import prove
+
+        before = self._tree()
+        res = prove.scaffold_flag_starter(str(self.repo), dry_run=True)
+        self.assertEqual((res["ok"], res["written"], res["dry_run"]), (True, False, True))
+        self.assertEqual(res["files"], ff.render_flag_starter(_starter_templates()))
+        self.assertEqual(self._tree(), before)
+
+    def test_any_existing_target_or_bad_factonio_dir_is_refused_with_nothing_written(self) -> None:
+        import shutil
+
+        from factonio.harness import prove
+
+        outside = self.home / "outside"
+        outside.mkdir()
+        cases: list[tuple[str, Any, list[str], str]] = [
+            *((rel, lambda p: p.write_text("mine", encoding="utf-8"), [rel], "would overwrite existing path(s)")
+              for rel in STARTER_PATHS),
+            (STARTER_PATHS[1], lambda p: p.symlink_to(self.home / "missing"), [STARTER_PATHS[1]],
+             "would overwrite existing path(s)"),
+            (".factonio", lambda p: (p.rmdir(), p.symlink_to(outside, target_is_directory=True)), [".factonio"],
+             ".factonio is a symlink or not a directory"),
+            (".factonio", lambda p: (p.rmdir(), p.write_text("x", encoding="utf-8")), [".factonio"],
+             ".factonio is a symlink or not a directory"),
+        ]
+        for rel, make, existing, why in cases:
+            with self.subTest(rel=rel, why=why):
+                target = self.repo / ".factonio"
+                if target.is_symlink() or target.is_file():
+                    target.unlink()
+                shutil.rmtree(target, ignore_errors=True)
+                target.mkdir()
+                make(self.repo / rel)
+                before = self._tree()
+                for dry_run in (False, True):
+                    res = prove.scaffold_flag_starter(str(self.repo), dry_run=dry_run)
+                    self.assertEqual((res["ok"], res["written"], res["refused"], res["existing"], res["error"]),
+                                     (False, False, True, existing, f"{why}: {', '.join(existing)}"))
+                self.assertEqual((self._tree(), list(outside.iterdir())), (before, []))
+        shutil.rmtree(self.repo / ".factonio", ignore_errors=True)
+        (self.repo / ".factonio").unlink(missing_ok=True)
+        _write(self.repo, STARTER_PATHS[0], "mine")
+        _write(self.repo, STARTER_PATHS[1], "{}")
+        res = prove.scaffold_flag_starter(str(self.repo))
+        self.assertEqual((res["existing"], res["error"]), (STARTER_PATHS, "would overwrite existing path(s): "
+                                                                          + ", ".join(STARTER_PATHS)))
+
+    def test_a_failed_second_write_rolls_back_the_first_file_and_the_dir(self) -> None:
+        from unittest import mock
+
+        from factonio.harness import prove
+
+        real = prove._write_new
+        calls: list[str] = []
+
+        def flaky(dir_fd: int, name: str, content: str, created: list[str]) -> None:
+            calls.append(name)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            real(dir_fd, name, content, created)
+
+        before = self._tree()
+        with mock.patch.object(prove, "_write_new", flaky), self.assertRaisesRegex(OSError, "disk full"):
+            prove.scaffold_flag_starter(str(self.repo))
+        self.assertEqual((calls, self._tree()), (["flag_audit_check.py", "flags.json"], before))
+
+
+class TestFlagStarterEndToEnd(unittest.TestCase):
+    """Scaffolded script -> `flag_audit` parser -> `check_harness(run_hooks=True)` on an owner-approved v4 harness."""
+
+    def test_the_suggested_hook_passes_a_clean_repo_and_fails_flag_debt(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness, scaffold_flag_starter
+        from tests._harness_fixtures import approve_test_repo
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
+            res = scaffold_flag_starter(str(repo))
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 4)
+            path.write_text(json.dumps({**manifest, "hooks": [res["hook"]]}, indent=2), encoding="utf-8")
+            _commit_all(repo, "flag audit hook")
+            approve_test_repo(repo)
+
+            def gate() -> tuple[bool, dict[str, Any]]:
+                chk = check_harness(str(repo), run_hooks=True)
+                [result] = chk["hook_results"]["results"]
+                return chk["valid"], result["report"]
+
+            valid, report = gate()
+            self.assertEqual((valid, report["ok"], report["metrics"]["flag_count"], report["violations"]),
+                             (True, True, 0, []))
+            _write(repo, "svc/flags.py", 'client.get_boolean_value("ghost", False)\n')
+            valid, report = gate()
+            self.assertEqual((valid, report["violations"]), (False, ["undeclared 1 exceeds max_undeclared 0"]))
+            _write(repo, ".factonio/flags.json", json.dumps({"schema_version": 1, "flags": [
+                {"key": "ghost", "status": "active", "owner": "web", "default": False, "expires_at": "2000-01-01"},
+                {"key": "lonely", "status": "permanent"}]}))
+            valid, report = gate()
+            self.assertEqual((valid, sorted(report["violations"])), (False, [
+                "missing_default 1 exceeds max_missing_default 0", "missing_owner 1 exceeds max_missing_owner 0",
+                "stale 1 exceeds max_stale 0"]))
+            _write(repo, ".factonio/flags.json", json.dumps({"schema_version": 1, "flags": [
+                {"key": "ghost", "status": "active", "owner": "web", "default": False}]}))
+            valid, report = gate()
+            self.assertEqual((valid, report["ok"], report["metrics"]["untested_branches"]), (True, True, 1))
 
 
 if __name__ == "__main__":

@@ -120,6 +120,7 @@ from .prove import (
     prove_probe_sensitivity as prove_probe_sensitivity,
     prove_red_before_green as prove_red_before_green,
     scaffold_formal_starter as scaffold_formal_starter,
+    scaffold_flag_starter as scaffold_flag_starter,
     scaffold_o11y_starter as scaffold_o11y_starter,
     verify_formal_trace as verify_formal_trace,
 )
@@ -294,6 +295,7 @@ __all__ = [
     "run_harness_hooks",
     "run_setup_steps",
     "scaffold_formal_starter",
+    "scaffold_flag_starter",
     "scaffold_o11y_starter",
     "setup_with_dep_cache",
     "show_harness",

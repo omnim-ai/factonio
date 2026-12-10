@@ -51,6 +51,7 @@ from ..harness import (
     prove_probe_sensitivity,
     prove_red_before_green,
     run_mechanical_checks,
+    scaffold_flag_starter,
     scaffold_formal_starter,
     scaffold_o11y_starter,
     show_harness,
@@ -548,6 +549,22 @@ def _print_harness_o11y_starter(res: dict[str, Any]) -> None:
         print(f"\n--- {item['path']} ---\n{item['content']}", end="")
 
 
+def _print_harness_flag_starter(res: dict[str, Any]) -> None:
+    if res.get("refused"):
+        print(f"REFUSED: {res['repo']} flag starter: {res.get('error')} (nothing written)")
+        return
+    verb = "WOULD WRITE" if res.get("dry_run") else "WROTE"
+    print(f"{verb}: {res['repo']} flag starter ({len(res['files'])} files)")
+    for item in res["files"]:
+        print(f"  {item['role']}: {item['path']}")
+    print(f"  run audit: {res['run_audit']}")
+    for step in res["next_steps"]:
+        print(f"  next: {step}")
+    print(f"  hook: {json.dumps(res['hook'])}")
+    for item in res["files"] if res.get("dry_run") else []:
+        print(f"\n--- {item['path']} ---\n{item['content']}", end="")
+
+
 _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "init": _print_harness_init,
     "show": _print_harness_show,
@@ -563,6 +580,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "setup": _print_harness_setup,
     "formal-starter": _print_harness_formal_starter,
     "o11y-starter": _print_harness_o11y_starter,
+    "flag-starter": _print_harness_flag_starter,
 }
 
 
@@ -2183,12 +2201,13 @@ def _parser_harness(sub: Any) -> Any:
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
         "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
         "the owner-approved cache environment and setup of a Worktree, scaffold a non-clobbering formal starter kit "
-        "(formal-starter) or OTLP/JSON span capture (o11y-starter), or (owner only) approve the exact "
+        "(formal-starter), OTLP/JSON span capture (o11y-starter) or feature-flag audit script and registry "
+        "(flag-starter), or (owner only) approve the exact "
         "auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
                                       "verify-trace", "run-mechanical-checks", "approve", "migrate", "env", "setup",
-                                      "formal-starter", "o11y-starter"],
+                                      "formal-starter", "o11y-starter", "flag-starter"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path (env / setup: the registered "
                    "checkout or one of its linked Worktrees).")
@@ -2330,6 +2349,18 @@ def _run_harness_o11y_starter(args: Any) -> dict[str, Any]:
         raise ValueError(f"harness o11y-starter could not write the capture (nothing kept): {exc}") from exc
 
 
+def _run_harness_flag_starter(args: Any) -> dict[str, Any]:
+    for flag, set_ in (("--force", getattr(args, "force", False)), ("--stack", getattr(args, "stack", None) is not None),
+                       ("--name", getattr(args, "name", None) is not None)):
+        if set_:
+            raise ValueError(f"harness flag-starter writes two fixed files and never overwrites; {flag} is not "
+                             "supported")
+    try:
+        return scaffold_flag_starter(args.repo, dry_run=bool(getattr(args, "dry_run", False)))
+    except OSError as exc:  # the partial write is already rolled back
+        raise ValueError(f"harness flag-starter could not write the kit (nothing kept): {exc}") from exc
+
+
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
@@ -2342,6 +2373,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "setup": lambda args: harness_setup(args.repo, timeout=getattr(args, "timeout", None)),
     "formal-starter": _run_harness_formal_starter,
     "o11y-starter": _run_harness_o11y_starter,
+    "flag-starter": _run_harness_flag_starter,
 }
 
 

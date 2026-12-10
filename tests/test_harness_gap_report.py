@@ -383,6 +383,26 @@ class TestActions(unittest.TestCase):
         self.assertEqual(g.category_actions("mutation", "gap", optional=[], configured_tool=False, toolkit=[],
                                             declared=set(), stateful_core={}, stacks=("rust",)), ["waive"])
 
+    def test_flag_audit_scaffold_needs_a_starter_stack_and_never_adopts(self) -> None:
+        optional = [_hook("f", "flag_audit", optional=True)]
+        cases: dict[str, tuple[dict[str, Any], list[str]]] = {
+            "signal on a starter stack": ({"stacks": ["python"], "signals": ["flag_audit"]}, ["scaffold", "waive"]),
+            "signal on one of several stacks": ({"stacks": ["jvm", "go"], "signals": ["flag_audit"]},
+                                                ["scaffold", "waive"]),
+            "optional_only on a starter stack": ({"stacks": ["rust"], "hooks": optional}, ["adopt", "scaffold", "waive"]),
+            "signal without a starter stack": ({"stacks": ["ruby"], "signals": ["flag_audit"]}, ["waive"]),
+            "signal without stacks": ({"signals": ["flag_audit"]}, ["waive"]),
+            "gated": ({"stacks": ["js_ts"], "hooks": [_hook("f", "flag_audit")]}, []),
+            "not_applicable": ({"stacks": ["js_ts"]}, []),
+        }
+        for label, (kw, actions) in cases.items():
+            with self.subTest(label):
+                self.assertEqual(_cat(_report(**kw), "flag_audit")["actions"], actions)
+        for stack in ("python", "js_ts", "go", "rust"):
+            self.assertEqual(g.category_actions("flag_audit", "gap", optional=[], configured_tool=False, toolkit=[],
+                                                declared=set(), stateful_core={}, stacks=(stack,)),
+                             ["scaffold", "waive"])
+
 
 class TestReportShape(unittest.TestCase):
     def test_top_level_keys_and_summary(self) -> None:
