@@ -132,6 +132,18 @@ class TestFileSink(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
             self.assertEqual(stat.S_IMODE(os.stat(home / "a" / "b").st_mode) & 0o077, 0)
 
+    def test_every_missing_parent_is_0700_under_umask_022_and_existing_ancestors_untouched(self):
+        with isolated_hermes_home() as home:
+            os.chmod(home, 0o755)
+            old = os.umask(0o022)
+            try:
+                self.assertTrue(sinks.append_line(str(home / "deep" / "nested" / "traces.jsonl"), "{}"))
+            finally:
+                os.umask(old)
+            modes = {p: stat.S_IMODE(os.stat(home / p).st_mode) for p in ("deep", "deep/nested", "deep/nested/traces.jsonl")}
+            self.assertEqual(modes, {"deep": 0o700, "deep/nested": 0o700, "deep/nested/traces.jsonl": 0o600})
+            self.assertEqual(stat.S_IMODE(os.stat(home).st_mode), 0o755)
+
     def test_refuses_symlink_non_regular_and_multiline_targets(self):
         with isolated_hermes_home() as home:
             victim = home / "victim.txt"
@@ -277,6 +289,29 @@ class TestKanbanListeners(unittest.TestCase):
             self.assertNotIn("Token bucket", "".join(lines))
             self.assertEqual(_parse("\n".join(lines) + "\n")["orphan_spans"], 0)
 
+    def test_blocking_a_ready_card_without_a_run_emits_one_span_per_block(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with isolated_hermes_home() as home:
+            _write_settings(home, otlp_export="file")
+            tid = _card(claim=False)
+            for n in range(2):  # the re-block after an unblock is a distinct event (it routes to triage)
+                with connect_closing() as conn:
+                    self.assertTrue(not n or kb.unblock_task(conn, tid))
+                    self.assertTrue(kb.block_task(conn, tid))
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (tid,))
+                                     .fetchone()[0], 0)
+                    event_id = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ?",
+                                            (tid,)).fetchone()[0]
+                sinks.on_otlp_task_blocked(task_id=tid, assignee="factonio", run_id=None, board=None)
+                (span,) = _spans(_lines(home)[-1])
+                self.assertEqual(span["spanId"], o.span_id_for(WS, "live", "card", tid, f"event-{event_id}", "blocked"))
+                attrs = {a["key"]: a["value"] for a in span["attributes"]}
+                self.assertEqual(attrs["cicd.pipeline.task.run.id"], {"stringValue": f"{tid}/event-{event_id}"})
+            metrics = _parse("\n".join(_lines(home)) + "\n")
+            self.assertEqual((metrics["spans"], metrics["orphan_spans"]), (2, 0))
+
     def test_kanban_handlers_swallow_every_error(self):
         with isolated_hermes_home() as home:
             _write_settings(home, otlp_export="file")
@@ -370,10 +405,15 @@ class TestTelemetryCli(unittest.TestCase):
         with isolated_hermes_home() as home, _env(OTEL_EXPORTER_OTLP_HEADERS=f"a={SECRET},b=2"):
             code, out, _ = self._run("telemetry", "--json")
             res = json.loads(out)
-            self.assertEqual((code, res["ok"], res["otlp_export"], res["export_source"], res["sinks"]),
-                             (0, True, "off", "default", []))
-            self.assertEqual((res["otlp_file_path"], res["auth_header_count"], res["updated"]),
-                             (str(_traces(home)), 2, []))
+            self.assertEqual(set(res), {"ok", "updated", "otlp_export", "otlp_endpoint", "otlp_file", "sinks",
+                                        "auth_header_env", "auth_headers_configured", "compression", "warnings",
+                                        "otlp_spec_version"})
+            self.assertEqual((code, res["ok"], res["otlp_export"], res["sinks"]),
+                             (0, True, {"value": None, "effective": "off", "source": "default"},
+                              {"file": False, "http": False}))
+            self.assertEqual((res["otlp_endpoint"], res["otlp_file"], res["auth_headers_configured"], res["updated"]),
+                             ({"value": None, "traces_url": None, "source": "default"},
+                              {"path": str(_traces(home)), "source": "default"}, 2, []))
             self.assertNotIn(SECRET, out)
             code, out, _ = self._run("telemetry")
             self.assertEqual(code, 0)
@@ -387,12 +427,15 @@ class TestTelemetryCli(unittest.TestCase):
                                      "--file-path", target, "--json")
             res = json.loads(out)
             self.assertEqual((code, res["updated"]), (0, ["otlp_endpoint", "otlp_export", "otlp_file_path"]))
-            self.assertEqual((res["traces_url"], res["otlp_file_path"], res["sinks"]),
-                             ("https://otel.example:4318/base/v1/traces", target, ["file", "http"]))
+            self.assertEqual((res["otlp_export"], res["otlp_endpoint"], res["otlp_file"], res["sinks"]),
+                             ({"value": "both", "effective": "both", "source": "global"},
+                              {"value": "https://otel.example:4318/base",
+                               "traces_url": "https://otel.example:4318/base/v1/traces", "source": "global"},
+                              {"path": target, "source": "custom"}, {"file": True, "http": True}))
             code, out, _ = self._run("--json", "telemetry", "--clear-endpoint", "--clear-file-path")
             res = json.loads(out)
-            self.assertEqual((code, res["endpoint_source"], res["file_source"], res["sinks"]),
-                             (0, "default", "default", ["file"]))
+            self.assertEqual((code, res["otlp_endpoint"]["source"], res["otlp_file"]["source"], res["sinks"]),
+                             (0, "default", "default", {"file": True, "http": False}))
             self.assertIn("otlp_export needs otlp_endpoint for HTTP trace export", res["warnings"])
             code, out, _ = self._run("telemetry", "--export", "off")
             self.assertEqual(code, 0)
@@ -425,7 +468,7 @@ class TestTelemetryCli(unittest.TestCase):
                 self.assertNotIn(SECRET, out)
             self.assertFalse((home / "config.yaml").exists())
             code, out, _ = self._run("telemetry", "--json")
-            self.assertEqual((code, json.loads(out)["otlp_export"]), (0, "off"))
+            self.assertEqual((code, json.loads(out)["otlp_export"]["effective"]), (0, "off"))
 
 
 if __name__ == "__main__":

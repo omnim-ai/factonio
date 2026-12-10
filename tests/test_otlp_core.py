@@ -296,13 +296,21 @@ class TestSettings(unittest.TestCase):
         self.assertIsNone(o.telemetry_view(self._resolve())["otlp_export"]["value"])
         self.assertIsNone(o.telemetry_view(self._resolve(otlp_export="bad"))["otlp_export"]["value"])
         self.assertEqual(o.settings_payload(s, header_count=2, compression="gzip"), {
-            "otlp_export": "both", "export_source": "global", "otlp_endpoint": "https://c.example/otlp",
-            "traces_url": "https://c.example/otlp/v1/traces", "endpoint_source": "global",
-            "otlp_file_path": self.DEFAULT, "file_source": "default", "sinks": ["file", "http"],
-            "auth_header_env": list(o.AUTH_HEADER_ENV_VARS), "auth_header_count": 2, "compression": "gzip",
+            "otlp_export": {"value": "both", "effective": "both", "source": "global"},
+            "otlp_endpoint": {"value": "https://c.example/otlp", "traces_url": "https://c.example/otlp/v1/traces",
+                              "source": "global"},
+            "otlp_file": {"path": self.DEFAULT, "source": "default"}, "sinks": {"file": True, "http": True},
+            "auth_header_env": list(o.AUTH_HEADER_ENV_VARS), "auth_headers_configured": 2, "compression": "gzip",
             "warnings": [], "otlp_spec_version": "1.12.0",
         })
-        self.assertEqual(o.settings_payload(s, header_count=0, compression="none")["auth_header_count"], 0)
+        self.assertEqual(o.settings_payload(s, header_count=0, compression="none")["auth_headers_configured"], 0)
+        bad = o.settings_payload(self._resolve(otlp_export="bad", otlp_endpoint="http://u:p@h"), header_count=0,
+                                 compression="none")
+        self.assertEqual((bad["otlp_export"], bad["otlp_endpoint"], bad["sinks"]),
+                         ({"value": None, "effective": "off", "source": "invalid"},
+                          {"value": None, "traces_url": None, "source": "invalid"}, {"file": False, "http": False}))
+        self.assertEqual(o.settings_payload(self._resolve(), header_count=0, compression="none")["otlp_export"],
+                         {"value": None, "effective": "off", "source": "default"})
         for kw in ({"header_count": -1, "compression": "none"}, {"header_count": True, "compression": "none"},
                    {"header_count": "1", "compression": "none"}, {"header_count": 1, "compression": "br"}):
             with self.subTest(kw=kw):

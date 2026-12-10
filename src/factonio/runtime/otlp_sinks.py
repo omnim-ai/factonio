@@ -63,6 +63,7 @@ _OFF = OtlpSettings("off", "invalid", None, None, "default", None, "default", Fa
 _VERSION_RE = re.compile(r"^version:\s*[\"']?([0-9A-Za-z.+-]+)[\"']?\s*$", re.MULTILINE)
 _TASK_COLUMNS = ("id", "title", "status", "workstream", "assignee", "skills", "body", "model_override",
                  "provider_override", "created_at", "started_at", "completed_at")
+_BLOCK_EVENT_KINDS = ("blocked", "dependency_wait", "block_loop_detected")
 
 _LOCK = threading.Lock()
 _MEMO: list[tuple[tuple[Any, ...], OtlpSettings]] = []
@@ -184,6 +185,27 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
+def _make_private_dirs(directory: str) -> None:
+    """Create each missing component of ``directory`` top-down as ``0700`` whatever the umask; existing ancestors and
+    components a concurrent writer created first are never touched (``os.makedirs`` applies ``mode`` to the leaf only).
+    """
+    missing: list[str] = []
+    current = os.path.abspath(directory)
+    while not os.path.lexists(current) and os.path.dirname(current) != current:
+        missing.append(current)
+        current = os.path.dirname(current)
+    for component in reversed(missing):
+        try:
+            os.mkdir(component, 0o700)
+        except FileExistsError:
+            continue
+        fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
+
+
 def append_line(path: str, line: str) -> bool:
     """Append ``line`` + ``\\n`` to ``path`` under an exclusive ``flock`` (``O_APPEND``); missing parents are created
     ``0700`` and the file ``0600``. A symlinked or non-regular final component is refused (skipped, warned), never
@@ -192,7 +214,7 @@ def append_line(path: str, line: str) -> bool:
         _warn("file", "refused a multi-line OTLP payload")
         return False
     try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        _make_private_dirs(os.path.dirname(path))
         fd = os.open(path, _OPEN_FLAGS, 0o600)
     except OSError as exc:
         _warn("file", f"cannot open the OTLP trace file ({type(exc).__name__}: {exc.strerror or 'error'}); skipped")
@@ -354,7 +376,8 @@ def on_decision_written(row: Mapping[str, Any]) -> None:
         _warn("listener", f"live decision export skipped ({type(exc).__name__})")
 
 
-def _load_card(task_id: str, board: Optional[str]) -> Optional[tuple[dict[str, Any], list[dict[str, Any]]]]:
+def _load_card(task_id: str, board: Optional[str]) -> Optional[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]]:
+    """The Card row, its runs and a run stand-in for its latest run-less block event (``{}`` when none)."""
     conn = open_kanban_ro(resolve_kanban_db_path(board))
     if conn is None:
         return None
@@ -363,7 +386,20 @@ def _load_card(task_id: str, board: Optional[str]) -> Optional[tuple[dict[str, A
         row = conn.execute(f"SELECT {cols} FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             return None
-        return dict(row), load_runs_by_task(conn, [task_id]).get(task_id, [])
+        block = conn.execute(
+            "SELECT id, created_at FROM task_events WHERE task_id = ? AND run_id IS NULL AND kind IN "
+            f"({', '.join('?' * len(_BLOCK_EVENT_KINDS))}) ORDER BY id DESC LIMIT 1",
+            (task_id, *_BLOCK_EVENT_KINDS)).fetchone()
+        return dict(row), load_runs_by_task(conn, [task_id]).get(task_id, []), _block_event_run(block)
+
+
+def _block_event_run(event: Any) -> dict[str, Any]:
+    """A deterministic run stand-in for a block with no run (Hermes blocks a ``ready`` Card without synthesizing
+    one): its id is the block event's id, so each such block is its own live span."""
+    if event is None:
+        return {}
+    return {"id": f"event-{event['id']}", "started_at": event["created_at"], "ended_at": event["created_at"],
+            "status": "blocked", "outcome": "blocked"}
 
 
 def card_facts(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> CardFacts:
@@ -400,9 +436,11 @@ def _card_event(kwargs: Mapping[str, Any], event: str) -> None:
     loaded = _load_card(task_id, kwargs.get("board"))
     if loaded is None or loaded[0].get("assignee") not in (None, WORKER_PROFILE):
         return
-    task, runs = loaded
+    task, runs, block_run = loaded
+    run_id = kwargs.get("run_id")
+    run = block_run if event == "blocked" and run_id is None else _run_for(runs, run_id)
     if task_workstream(task):
-        emit(live_card_run_spans(card_facts(task, runs), _run_for(runs, kwargs.get("run_id")), event), settings)
+        emit(live_card_run_spans(card_facts(task, runs), run, event), settings)
 
 
 def _guarded(kwargs: Mapping[str, Any], event: str) -> None:

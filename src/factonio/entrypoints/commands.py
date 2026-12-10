@@ -2568,11 +2568,12 @@ def _handle_telemetry(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _print_telemetry(res: dict[str, Any]) -> None:
     if res["updated"]:
         print(f"Updated {', '.join(res['updated'])}")
-    print(f"OTLP trace export: {res['otlp_export']} ({res['export_source']})")
-    print(f"  Endpoint: {res['traces_url'] or 'not set'} ({res['endpoint_source']})")
-    print(f"  File sink: {res['otlp_file_path'] or 'disabled'} ({res['file_source']})")
-    print(f"  Active sinks: {', '.join(res['sinks']) or 'none'}")
-    print(f"  Auth headers: {res['auth_header_count']} from {' / '.join(res['auth_header_env'])}; "
+    export, endpoint, file = res["otlp_export"], res["otlp_endpoint"], res["otlp_file"]
+    print(f"OTLP trace export: {export['effective']} ({export['source']})")
+    print(f"  Endpoint: {endpoint['traces_url'] or 'not set'} ({endpoint['source']})")
+    print(f"  File sink: {file['path'] or 'disabled'} ({file['source']})")
+    print(f"  Active sinks: {', '.join(k for k, on in res['sinks'].items() if on) or 'none'}")
+    print(f"  Auth headers: {res['auth_headers_configured']} from {' / '.join(res['auth_header_env'])}; "
           f"compression: {res['compression']}")
     for warning in res["warnings"]:
         print(f"  Warning: {warning}")
