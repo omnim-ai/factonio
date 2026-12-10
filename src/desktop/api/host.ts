@@ -1,7 +1,7 @@
 import type { HostComposer, PluginContext, ReadableAtom } from '@hermes/plugin-sdk'
 import { canonicalParam, safeHttpsUrl } from '../pure/formatters'
 import { PANE_ID, ROUTE_PATH } from '../pure/constants'
-import { host, useState } from './runtime'
+import { host, useEffect, useRef, useState } from './runtime'
 
 const NO_FOCUSED_SESSION: ReadableAtom<string | null> = { get: () => null, subscribe: () => () => undefined }
 
@@ -60,6 +60,73 @@ export function routeQueryParam(name: string, legacy: string = name) {
 export function revealSidebar() {
   if (typeof host.revealPane === 'function') host.revealPane(PANE_ID)
   else host.navigate(ROUTE_PATH)
+}
+
+/** The sidebar's scope: the focused chat, or every chat. */
+export const RAIL_SCOPES = ['session', 'global'] as const
+export type RailScope = (typeof RAIL_SCOPES)[number]
+
+/** A pending "reveal this item in the sidebar" request (`ctx.storage` key `rail.focus`), consumed once by the rail. */
+export interface RailFocus { readonly itemId: string; readonly scope: RailScope; readonly at: number }
+export const RAIL_FOCUS_KEY = 'rail.focus'
+
+const railFocusListeners = new Set<() => void>()
+
+function isRailFocus(v: unknown): v is RailFocus {
+  if (typeof v !== 'object' || v === null) return false
+  const { itemId, scope, at } = v as Record<string, unknown>
+  return typeof itemId === 'string' && itemId.trim() !== '' && RAIL_SCOPES.includes(scope as RailScope) && typeof at === 'number' && Number.isFinite(at)
+}
+
+/** The stored focus request, or null when absent or malformed. */
+export function readRailFocus(ctx: PluginContext): RailFocus | null {
+  try {
+    const v: unknown = typeof ctx?.storage?.get === 'function' ? ctx.storage.get<unknown>(RAIL_FOCUS_KEY, null) : null
+    return isRailFocus(v) ? { itemId: v.itemId, scope: v.scope, at: v.at } : null
+  } catch { return null }
+}
+
+export function clearRailFocus(ctx: PluginContext): void {
+  try {
+    if (typeof ctx?.storage?.set === 'function') ctx.storage.set(RAIL_FOCUS_KEY, null)
+  } catch { /* storage is best-effort */ }
+}
+
+/** Called whenever `revealItem` stores a new request (a mounted rail reads it at once). */
+export function onRailFocus(listener: () => void): () => void {
+  railFocusListeners.add(listener)
+  return () => { railFocusListeners.delete(listener) }
+}
+
+/**
+ * Reveal one inbox item in the Factonio sidebar: store `{itemId, scope, at}` under `rail.focus`, then reveal the
+ * pane; the rail switches scope, scrolls the item into view and focuses its first action. A host that cannot
+ * reveal panes opens the item on the page instead.
+ */
+export function revealItem(ctx: PluginContext, itemId: string, scope: RailScope): 'revealed' | 'navigated' {
+  if (typeof host.revealPane !== 'function') {
+    host.navigate(`${ROUTE_PATH}?${new URLSearchParams({ tab: 'inbox', item: itemId }).toString()}`)
+    return 'navigated'
+  }
+  try {
+    if (typeof ctx?.storage?.set === 'function') ctx.storage.set(RAIL_FOCUS_KEY, { itemId, scope, at: Date.now() })
+  } catch { /* storage is best-effort */ }
+  for (const listener of [...railFocusListeners]) listener()
+  host.revealPane(PANE_ID)
+  return 'revealed'
+}
+
+/** A ref whose element scrolls into view and takes focus each time `trigger` changes to a truthy value. */
+export function useFocusWhen<T extends { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOptions) => void }>(trigger: unknown) {
+  const ref = useRef<T | null>(null)
+  useEffect(() => {
+    if (!trigger) return
+    try {
+      ref.current?.scrollIntoView?.({ block: 'nearest' })
+      ref.current?.focus?.()
+    } catch { /* focus is best-effort */ }
+  }, [trigger])
+  return ref
 }
 
 // Only a barrier-clean `https:` URL (`safeHttpsUrl`) is ever opened; anything else is dropped silently.

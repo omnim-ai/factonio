@@ -1,8 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { prefillReply } from '../../api/host'
+import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
-import { inboxItemHref, pageHref } from '../../api/routes'
-import { host, useEffect, useRef, useState } from '../../api/runtime'
+import { inboxItemHref, itemHref, pageHref } from '../../api/routes'
+import { host, useState } from '../../api/runtime'
 import { actionId } from '../../api/actions'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
@@ -11,6 +11,7 @@ import { Glyph } from '../../components/Glyph'
 import { KeyValue } from '../../components/KeyValue'
 import { fmtAgo } from '../../pure/formatters'
 import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
+import { NavLink } from '../rail/NavLink'
 import { ArchiveWorkstream } from '../rail/WorkstreamMenu'
 
 interface ItemLink { readonly label: string; readonly href: string }
@@ -41,10 +42,13 @@ const REPLY_FEEDBACK: Readonly<Record<ReplyPlacement, string>> = {
   failed: 'No chat composer is open and the reply prompt could not be copied.',
 }
 
-function ReplyInChat({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
+/** `Reply in chat`: prefills (never sends) the chat composer beside the pane and keeps the owner in the chat. */
+export function ReplyInChat({ ctx, item, compact = false, focus }: { ctx: PluginContext; item: InboxItemV2; compact?: boolean; focus?: unknown }) {
   const [placed, setPlaced] = useState<ReplyPlacement | null>(null)
+  const ref = useFocusWhen<HTMLButtonElement>(focus)
   return <div className="fc2-reply">
-    <button key="b" type="button" className="fc2-btn fc2-btn--pri" data-action="reply-in-chat" onClick={() => { void prefillReply(ctx, replyPrompt(item)).then(setPlaced) }}>
+    <button key="b" ref={ref} type="button" className={compact ? 'fc2-btn fc2-btn--sm' : 'fc2-btn fc2-btn--pri'} data-action="reply-in-chat" aria-label={compact ? `Reply in chat: ${item.title}` : undefined}
+      onClick={() => { void prefillReply(ctx, replyPrompt(item)).then(setPlaced) }}>
       {'Reply in chat'}
     </button>
     <p key="s" className={placed === 'failed' ? 'fc2-err' : 'fc2-help'} role="status" data-placed={placed ?? undefined}>{placed === null ? '' : REPLY_FEEDBACK[placed]}</p>
@@ -82,48 +86,83 @@ function ItemDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
 
 const domSafe = (id: string) => id.replace(/[^A-Za-z0-9_-]+/g, '-')
 
-/** An opened (routed) item scrolls into view and takes focus on its head, once per opening. */
-function useOpenFocus(open: boolean) {
-  const ref = useRef<HTMLButtonElement | null>(null)
-  useEffect(() => {
-    if (!open) return
-    try {
-      ref.current?.scrollIntoView?.({ block: 'nearest' })
-      ref.current?.focus?.()
-    } catch { /* scrolling is best-effort */ }
-  }, [open])
-  return ref
-}
+interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean }
 
-function ItemHead({ item, open, bodyId, onToggle }: { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void }) {
+/** Under the title: the repository cue (rail needs-you head), else the served sentence. */
+const headSub = (item: InboxItemV2, rail: boolean) => (rail && item.needs_you ? item.repo : item.sentence)
+
+/** The served context under a closed page item (the rail shows it in the expanded body). */
+const headCtx = (item: InboxItemV2, open: boolean, rail: boolean) => (open || rail ? null : item.context)
+
+/** The toggle row; an opened (routed) item scrolls into view and takes focus on its head, once per opening. In the
+ * rail a needs-you head is the title and its repository cue (V1: the sentence moves into the expanded body); a
+ * being-handled head keeps its served sentence. */
+function ItemHead({ item, open, bodyId, onToggle, rail }: HeadProps) {
   const needs = item.needs_you
-  const ref = useOpenFocus(open)
+  const ref = useFocusWhen<HTMLButtonElement>(open)
+  const sub = headSub(item, rail)
+  const ctx = headCtx(item, open, rail)
   return <button ref={ref} type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
     <span key="g" className="fc2-tone" data-tone={needs ? 'warn' : 'muted'}>
       <Glyph kind={needs ? 'dia' : 'ring'} label={needs ? 'Needs you' : 'Being handled'} />
     </span>
     <span key="t" className="fc2-item-text">
       <span key="title" className="fc2-item-title">{item.title}</span>
-      <span key="s" className="fc2-item-sub">{item.sentence}</span>
-      {item.context && !open ? <span key="c" className="fc2-item-ctx">{item.context}</span> : null}
+      {sub ? <span key="s" className="fc2-item-sub">{sub}</span> : null}
+      {ctx ? <span key="c" className="fc2-item-ctx">{ctx}</span> : null}
     </span>
     {CHEVRON}
   </button>
 }
 
+/** The rail item's expanded body: the served sentence and context, its chips, and the one way out (`↗`). */
+function RailDetail({ item, taxonomy }: { item: InboxItemV2; taxonomy: TaxonomyResponse | undefined }) {
+  return <>
+    {item.needs_you ? <p key="s" className="fc2-item-context">{item.sentence}</p> : null}
+    {item.context && item.context !== item.sentence ? <p key="c" className="fc2-item-context">{item.context}</p> : null}
+    <Chips key="chips" item={item} taxonomy={taxonomy} />
+    <div key="links" className="fc2-links">
+      <NavLink key="open" href={itemHref(item)}>{item.needs_you ? 'Open in Work' : 'Open in Inspector'}</NavLink>
+    </div>
+  </>
+}
+
+/** The served actions (plus `Reply in chat` for a blocked card); in the rail compact, the first takes `focus`. */
+function ItemActions({ ctx, item, rail, focus }: { ctx: PluginContext; item: InboxItemV2; rail: boolean; focus: unknown }) {
+  const reply = rail && item.kind === 'reply_blocked'
+  if (item.actions.length === 0 && !reply) return null
+  const density = rail ? 'compact' : 'regular'
+  const target = rail ? item.title : undefined
+  return <div className="fc2-item-act">
+    {item.actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
+    {reply ? <ReplyInChat key="reply" ctx={ctx} item={item} compact focus={item.actions.length === 0 ? focus : undefined} /> : null}
+  </div>
+}
+
+export interface InboxItemProps {
+  ctx: PluginContext
+  item: InboxItemV2
+  open: boolean
+  onToggle: () => void
+  taxonomy: TaxonomyResponse | undefined
+  /** `rail`: the sidebar's flat item (compact actions inline under the title; only needs-you items act). */
+  variant?: 'page' | 'rail'
+  /** Truthy (and changed): the item's first action scrolls into view and takes focus (a sidebar reveal). */
+  focus?: unknown
+}
+
 /** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link. */
-export function InboxItem({ ctx, item, open, onToggle, taxonomy }: { ctx: PluginContext; item: InboxItemV2; open: boolean; onToggle: () => void; taxonomy: TaxonomyResponse | undefined }) {
+export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus }: InboxItemProps) {
   const bodyId = `fc2-ib-${domSafe(item.id)}`
-  return <li className="fc2-item" data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-open={open ? 'true' : 'false'}>
+  const rail = variant === 'rail'
+  return <li className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-open={open ? 'true' : 'false'}>
     <div key="main" className="fc2-item-main">
       <div key="lead" className="fc2-item-lead">
-        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} />
-        <Chips key="chips" item={item} taxonomy={taxonomy} />
+        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} />
+        {rail ? null : <Chips key="chips" item={item} taxonomy={taxonomy} />}
       </div>
-      {item.actions.length > 0
-        ? <div key="act" className="fc2-item-act">{item.actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} />)}</div>
-        : null}
+      {rail && !item.needs_you ? null : <ItemActions key="act" ctx={ctx} item={item} rail={rail} focus={focus} />}
     </div>
-    {open ? <div key="body" className="fc2-item-body" id={bodyId}><ItemDetail ctx={ctx} item={item} /></div> : null}
+    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail item={item} taxonomy={taxonomy} /> : <ItemDetail ctx={ctx} item={item} />}</div> : null}
   </li>
 }
