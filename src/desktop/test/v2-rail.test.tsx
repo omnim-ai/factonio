@@ -1,14 +1,13 @@
 // The session watch rail (`/v2/workstreams` + `/v2/inbox` scoped to the focused session): unit disclosure rows that
-// open their Signal Spine in place (two columns from 560px), live framing and the no-session state; the Beacon's
-// global Inbox popover and the `::your-turn` card kept in step with the Inbox. No JSX: views load after ./harness
-// mocks the jsx-runtime.
+// open their Signal Spine in place (two columns from 560px), live framing and the no-session state; the sidebar
+// cockpit. The Beacon and `::your-turn` live in v2-ambient.test.tsx. No JSX: views load after ./harness mocks the
+// jsx-runtime.
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, patchHost, registerPlugin, setLocation, Hooks, expand, tick } from './harness'
+import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, patchHost, setLocation, tick } from './harness'
 
-const { beaconTitle } = await import('../views/ambient/Beacon')
 const { liveSeconds } = await import('../views/rail/railData')
 const { readRailFocus, revealItem } = await import('../api/host')
 const { focusInside } = await import('../views/rail/NeedsStack')
@@ -1037,157 +1036,5 @@ describe('sidebar cockpit', () => {
     const anchors = findAll(tree, n => n.type === 'a').map(h => normText(h.node))
     expect(anchors.length).toBeGreaterThan(5)
     expect(anchors.filter(t => !t.endsWith('↗'))).toEqual([])
-  })
-})
-
-// --- Beacon popover ---------------------------------------------------------------------------------
-
-const GLOBAL_INBOX = { scope: 'global', version: 'g', summary: { need_you_count: 2, running_count: 9, preview: [] }, items: [
-  item('land:1', 'land_change', true), item('harness:acme', 'approve_harness', true, { workstream: null, unit_key: null }), item('fyi:2', 'land_change', false, { context: null }),
-] }
-const RUNNING = { scope: 'global', next_cursor: null, has_more: false, total_count: 2, counts: {}, workstreams: [
-  ws('r1', 'in_progress', Array.from({ length: 6 }, (_, i) => unit(`a${i}`, 'running')).concat([unit('q', 'queued')])),
-  ws('r2', 'in_progress', Array.from({ length: 3 }, (_, i) => unit(`b${i}`, 'running'))),
-] }
-const BEACON_ATT = { need_you_count: 2, running_count: 9, preview: [] }
-const BEACON_LABEL = 'Factonio: 2 need you · 9 running. Open the global inbox'
-const beaconAnswers = (o: Answers = {}): Answers => ({ status: status(BEACON_ATT), 'meta/taxonomy': TAXONOMY, 'inbox/global': GLOBAL_INBOX, 'workstreams/global/in_progress': RUNNING, ...o })
-const beaconBtn = (tree: unknown) => get(tree, hasCls('fc2-beacon'))
-
-function openBeacon(answers: Answers = beaconAnswers()) {
-  serve(answers)
-  const m = mountArea('status-pill')
-  fire(find(m.render(), hasCls('fc2-beacon')))
-  return { m, tree: m.render() }
-}
-
-describe('Beacon global Inbox popover', () => {
-  test('need-you rows, Being handled and Running · N (at most 8) with their deep links', () => {
-    const { tree } = openBeacon()
-    const pop = get(tree, byAttr('role', 'dialog'))
-    expect([beaconBtn(tree).props['aria-expanded'], beaconBtn(tree).props['aria-haspopup']]).toEqual(['true', 'dialog'])
-    expect(findAll(pop, n => n.type === 'h2' || n.type === 'h3').map(h => normText(h.node))).toEqual(['2 need you', 'Being handled · nothing needed from you', 'Running · 9'])
-    const hrefs = findAll(pop, n => n.type === 'a' && String(n.props['className']).includes('fc2-pop-row')).map(h => h.node.props['href'])
-    // K6: a needs-you row opens its Inbox row; a being-handled row opens where it is watched (the Inspector).
-    expect(hrefs.slice(0, 3)).toEqual(['/factonio?tab=inbox&item=land%3A1', '/factonio?tab=inbox&item=harness%3Aacme', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'])
-    expect(hrefs.length).toBe(3 + 8)
-    // S1: a running unit's spine names the four unit stages, never the framing stage.
-    expect(String(findAll(pop, hasCls('fc2-spine'))[0]?.node.props['aria-label'])).toMatch(/^Build \w+, Mechanical Verification \w+, AI Verification \w+, Merge Gate \w+$/)
-    expect(normText(pop)).toContain('and 1 more in Workstreams')
-    expect(normText(pop)).toContain('Ready to land Item land:1 ctx land:1')
-  })
-
-  test('Running · N is the served /status running_count, never page 1 of the paginated list', () => {
-    const page = { ...RUNNING, has_more: true, next_cursor: 'c50', total_count: 65, workstreams: Array.from({ length: 50 }, (_, i) => ws(`w${i}`, 'in_progress', [unit(`u${i}`, 'running')])) }
-    const { tree } = openBeacon(beaconAnswers({ status: status({ ...BEACON_ATT, running_count: 65 }), 'workstreams/global/in_progress': page }))
-    const pop = get(tree, byAttr('role', 'dialog'))
-    expect(findAll(pop, n => n.type === 'h3').map(h => normText(h.node))).toContain('Running · 65')
-    expect(link(pop, 'and 57 more in Workstreams').props['href']).toBe('/factonio?tab=workstreams&status=in_progress')
-    // A stale count lower than what is listed still points at the rest while the server says has_more.
-    const stale = openBeacon(beaconAnswers({ status: status({ ...BEACON_ATT, running_count: 3 }), 'workstreams/global/in_progress': page })).tree
-    expect(link(get(stale, byAttr('role', 'dialog')), 'More in Workstreams').props['href']).toBe('/factonio?tab=workstreams&status=in_progress')
-  })
-
-  test('a row navigates and closes; Escape and an outside pointer close and restore focus to the Beacon', async () => {
-    let { m, tree } = openBeacon()
-    fire(find(tree, n => n.type === 'a' && normText(n).startsWith('approve_harness')))
-    tree = m.render()
-    expect([env.navigations, find(tree, byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=inbox&item=harness%3Aacme'], null])
-    ;({ m, tree } = openBeacon())
-    expect(m.focusLog.at(-1)).toBe('dialog')
-    keydown(get(tree, byAttr('role', 'dialog')), 'Escape')
-    tree = m.render()
-    expect([find(tree, byAttr('role', 'dialog')), m.focusLog.at(-1)]).toEqual([null, BEACON_LABEL])
-    const listeners: Record<string, (e: unknown) => void> = {}
-    const doc = globalThis.document as unknown as Rec
-    const body = { tag: 'BODY' }
-    doc['body'] = body
-    doc['addEventListener'] = (type: string, fn: (e: unknown) => void) => { listeners[type] = fn }
-    doc['removeEventListener'] = (type: string) => { Reflect.deleteProperty(listeners, type) }
-    // A pointer on non-focusable chat text: the browser's own mousedown then drops focus to BODY.
-    const outside = (activeAfter: unknown, label: string) => {
-      must(listeners['pointerdown'], 'pointerdown listener')({ target: {} })
-      doc['activeElement'] = activeAfter
-      m.focusLog.push(label)
-    }
-    try {
-      ;({ m, tree } = openBeacon())
-      outside(body, 'BODY')
-      await tick()
-      tree = m.render()
-      expect([find(tree, byAttr('role', 'dialog')), m.focusLog.at(-1), Object.keys(listeners)]).toEqual([null, BEACON_LABEL, []])
-      // A pointer onto another focusable control keeps that focus.
-      ;({ m, tree } = openBeacon())
-      outside({ tag: 'INPUT' }, 'composer')
-      await tick()
-      expect([find(m.render(), byAttr('role', 'dialog')), m.focusLog.at(-1)]).toEqual([null, 'composer'])
-    } finally {
-      for (const k of ['addEventListener', 'removeEventListener', 'activeElement', 'body']) Reflect.deleteProperty(doc, k)
-    }
-  })
-
-  test('attention: null with v2_inbox is a temporarily unavailable store, not an older backend; previews are guarded', () => {
-    serve({ status: status(null) })
-    const gone = beaconBtn(mountArea('status-pill').render())
-    expect([gone.props['data-state'], gone.props['title']]).toEqual(['unavailable', 'Factonio counts are temporarily unavailable; retrying.'])
-    serve({ status: status(ATT(1), ['v2_refresh']) })
-    const old = beaconBtn(mountArea('status-pill').render())
-    expect([old.props['data-state'], old.props['title']]).toEqual(['unsupported', 'The Beacon needs a newer Factonio backend.'])
-    expect(beaconTitle({ need_you_count: 1, running_count: 0, audit_count: 0, preview: null as never, outside_need_you_count: null })).toBe('1 needs you · nothing running')
-    // The popover of an older backend names what is missing instead of probing.
-    const { tree } = openBeacon({ status: status(ATT(1), ['v2_inbox']) })
-    expect(normText(get(tree, byAttr('role', 'dialog')))).toContain('The global Inbox needs a newer Factonio backend.')
-  })
-})
-
-// --- ::your-turn ---------------------------------------------------------------------------------------
-
-function renderYourTurn(props: Rec, ctx: Rec = {}) {
-  const yt = must(registerPlugin({ ctx }).regs.find(r => r.id === 'your-turn'))
-  const hooks = new Hooks()
-  const render = () => { env.hooks = hooks; const t = expand((yt.data as { render: (p: unknown) => unknown }).render(props)); hooks.flush(); return t }
-  return render
-}
-
-describe('::your-turn card', () => {
-  test('step, where and command (host clipboard door) plus this session\'s items: needs-you to the Inbox, the rest to the Inspector', async () => {
-    serve({ status: status(ATT(2)), 'meta/taxonomy': TAXONOMY, [`inbox/session/${S}`]: SESSION_INBOX })
-    const copied: string[] = []
-    const render = renderYourTurn({ attrs: { do: 'Rotate key', where: 'terminal', cmd: 'vault rotate' }, sessionId: S }, { os: { writeClipboard: async (t: string) => { copied.push(t); return true } } })
-    const tree = render()
-    expect(normText(get(tree, hasCls('fc2-yt-head')))).toBe('Your turn kept in step with the Inbox')
-    expect(normText(get(tree, hasCls('fc2-yt-step')))).toBe('Rotate key terminal')
-    const copy = fire(find(tree, byAttr('data-action', 'copy')))
-    await Promise.all(copy.results)
-    await tick()
-    expect([copied, env.notifications.at(-1)]).toEqual([['vault rotate'], { kind: 'info', message: 'Copied command' }])
-    const items = findAll(get(tree, hasCls('fc2-yt-items')), n => n.type === 'a')
-    expect(items.map(h => [normText(h.node), h.node.props['href']])).toEqual([
-      ['Ready to land Item land:1 ↗', '/factonio?tab=inbox&item=land%3A1'], ['Approve design Item design:a ↗', '/factonio?tab=inbox&item=design%3Aa'], ['Item fyi:1 ↗', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'],
-    ])
-    serve({ status: status(ATT(0)), [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [] } })
-    expect(normText(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toContain('Nothing is waiting on you in this session.')
-    // No v2_inbox: the step card still works, without the list.
-    serve({ status: status(ATT(0), []) })
-    const old = renderYourTurn({ attrs: { do: 'x' }, sessionId: S })()
-    expect([find(old, hasCls('fc2-yt-items')), find(old, byAttr('data-action', 'mark-done')) !== null]).toEqual([null, true])
-  })
-
-  test('a failed, loading or older-backend /status is surfaced, never collapsed into an empty card', () => {
-    const states = (tree: unknown) => findAll(tree, n => typeof n.props['data-state'] === 'string' && hasCls('fc2-state')(n)).map(h => h.node.props['data-state'])
-    env.queryData = { v2: (o: Opts) => ((o.queryKey as QueryKey).slice(2).join('/') === 'status'
-      ? { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'unavailable', message: 'Factonio is restarting.' } } } }
-      : LOADING) }
-    const down = renderYourTurn({ attrs: { do: 'x' }, sessionId: S })()
-    expect([states(down), normText(get(down, byAttr('role', 'alert')))]).toEqual([['error'], 'Factonio is restarting.'])
-    expect(find(down, byAttr('data-action', 'mark-done'))).not.toBeNull()
-    serve({})
-    expect(states(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toEqual(['loading'])
-    for (const caps of [[], ['v2_workstreams']]) {
-      serve({ status: status(ATT(0), caps) })
-      const old = renderYourTurn({ attrs: { do: 'x' }, sessionId: S })()
-      expect([states(old), get(old, byAttr('data-state', 'unsupported')).props['data-missing']]).toEqual([['unsupported'], 'v2_inbox'])
-      expect(normText(old)).toContain('This session\'s Inbox list needs a newer Factonio backend.')
-    }
   })
 })

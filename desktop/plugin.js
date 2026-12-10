@@ -193,6 +193,20 @@ function onRailFocus(listener) {
     railFocusListeners.delete(listener);
   };
 }
+function revealItem(ctx, itemId, scope) {
+  if (typeof host.revealPane !== "function") {
+    host.navigate(`${ROUTE_PATH}?${new URLSearchParams({ tab: "inbox", item: itemId }).toString()}`);
+    return "navigated";
+  }
+  try {
+    if (typeof ctx?.storage?.set === "function")
+      ctx.storage.set(RAIL_FOCUS_KEY, { itemId, scope, at: Date.now() });
+  } catch {}
+  for (const listener of [...railFocusListeners])
+    listener();
+  host.revealPane(PANE_ID);
+  return "revealed";
+}
 function useFocusWhen(trigger, also) {
   const ref = useRef(null);
   const take = (on) => {
@@ -479,6 +493,8 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pop-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
 .fc2-pop-sub { color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; overflow-wrap: anywhere; }
 .fc2-pop-more { margin: 0; padding: 4px 8px 8px; }
+/* A long served context (a block reason) stays two lines; the sidebar item has the full text. */
+.fc2-pop-row .fc2-pop-sub { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .fc2-pop .fc2-state { padding: 16px 8px; }
 
 /* == fc2:inbox == */
@@ -752,6 +768,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-nav-link:hover { text-decoration: underline; }
 .fc2-nav-arrow { flex: none; font-size: var(--fc2-t12); line-height: 1; }
 .fc2-nav-row { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 4px 8px; border-radius: var(--fc2-r2); color: var(--fc2-fg-0); font-size: var(--fc2-t13); text-decoration: none; transition: background-color var(--fc2-dur) var(--fc2-ease); }
+button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; }
 .fc2-nav-row:hover { background: var(--fc2-bg-2); }
 .fc2-nav-row > .fc2-nav-arrow { margin-left: auto; color: var(--fc2-fg-2); }
 .fc2-nav-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1716,35 +1733,61 @@ import { jsx as jsx8, jsxs as jsxs7 } from "react/jsx-runtime";
 var RUNNING_MAX = 8;
 var POPOVER_REQUIRES = ["v2_inbox", "v2_workstreams"];
 var needPhrase = (n) => n > 0 ? `${n} ${n === 1 ? "needs" : "need"} you` : "Nothing needs you";
-function ItemRow({ item, taxonomy, onNavigate }) {
+function RowText({ item }) {
+  return /* @__PURE__ */ jsxs7("span", {
+    className: "fc2-pop-text",
+    children: [
+      /* @__PURE__ */ jsx8("span", {
+        className: "fc2-nav-title",
+        children: item.title
+      }, "t"),
+      item.context ? /* @__PURE__ */ jsx8("span", {
+        className: "fc2-pop-sub",
+        children: item.context
+      }, "c") : null
+    ]
+  });
+}
+function ItemRow({ item, onNavigate }) {
   return /* @__PURE__ */ jsx8("li", {
     children: /* @__PURE__ */ jsxs7(NavLink, {
       className: "fc2-nav-row fc2-pop-row",
       href: itemHref(item),
       onNavigate,
       children: [
-        item.needs_you ? /* @__PURE__ */ jsx8(Badge, {
-          tone: "warn",
-          children: kindLabel(taxonomy, item.kind)
-        }, "b") : /* @__PURE__ */ jsx8("span", {
+        /* @__PURE__ */ jsx8("span", {
           className: "fc2-tone",
           "data-tone": "muted",
           children: /* @__PURE__ */ jsx8(Glyph, {
             kind: "ring"
           })
         }, "b"),
-        /* @__PURE__ */ jsxs7("span", {
-          className: "fc2-pop-text",
-          children: [
-            /* @__PURE__ */ jsx8("span", {
-              className: "fc2-nav-title",
-              children: item.title
-            }, "t"),
-            item.context ? /* @__PURE__ */ jsx8("span", {
-              className: "fc2-pop-sub",
-              children: item.context
-            }, "c") : null
-          ]
+        /* @__PURE__ */ jsx8(RowText, {
+          item
+        }, "t")
+      ]
+    })
+  });
+}
+function NeedRow({ ctx, item, taxonomy, onReveal }) {
+  const reveal = () => {
+    onReveal();
+    revealItem(ctx, item.id, item.in_session === true ? "session" : "global");
+  };
+  return /* @__PURE__ */ jsx8("li", {
+    children: /* @__PURE__ */ jsxs7("button", {
+      type: "button",
+      className: "fc2-nav-row fc2-pop-row",
+      "data-action": "reveal-item",
+      "data-id": item.id,
+      onClick: reveal,
+      children: [
+        /* @__PURE__ */ jsx8(Badge, {
+          tone: "warn",
+          children: kindLabel(taxonomy, item.kind)
+        }, "b"),
+        /* @__PURE__ */ jsx8(RowText, {
+          item
         }, "t")
       ]
     })
@@ -1817,7 +1860,7 @@ function Running({ ctx, taxonomy, total, onNavigate }) {
     }
   });
 }
-function InboxRows({ inbox, taxonomy, onNavigate }) {
+function InboxRows({ ctx, inbox, taxonomy, onNavigate }) {
   const need = inbox.items.filter((i) => i.needs_you);
   const handled = inbox.items.filter((i) => !i.needs_you);
   return [
@@ -1835,16 +1878,17 @@ function InboxRows({ inbox, taxonomy, onNavigate }) {
         /* @__PURE__ */ jsx8(NavLink, {
           href: pageHref({ tab: "inbox" }),
           onNavigate,
-          children: "Open Inbox"
+          children: "Open page"
         }, "o")
       ]
     }, "head"),
     need.length > 0 ? /* @__PURE__ */ jsx8("ul", {
       className: "fc2-pop-list",
-      children: need.map((i) => /* @__PURE__ */ jsx8(ItemRow, {
+      children: need.map((i) => /* @__PURE__ */ jsx8(NeedRow, {
+        ctx,
         item: i,
         taxonomy,
-        onNavigate
+        onReveal: onNavigate
       }, i.id))
     }, "need") : null,
     handled.length > 0 ? /* @__PURE__ */ jsx8("h3", {
@@ -1855,7 +1899,6 @@ function InboxRows({ inbox, taxonomy, onNavigate }) {
       className: "fc2-pop-list",
       children: handled.map((i) => /* @__PURE__ */ jsx8(ItemRow, {
         item: i,
-        taxonomy,
         onNavigate
       }, i.id))
     }, "handled") : null
@@ -1869,6 +1912,7 @@ function PopoverContent({ ctx, total, onNavigate }) {
       query,
       paused,
       children: (data) => /* @__PURE__ */ jsx8(InboxRows, {
+        ctx,
         inbox: data,
         taxonomy,
         onNavigate
@@ -2112,7 +2156,7 @@ function yourTurnFields(attrs) {
   };
 }
 var MARK_DONE_LABEL = { pending: "Mark Done", composer: "Prefilled", clipboard: "Copied", submitted: "Done" };
-function SessionItems({ ctx, session }) {
+function SessionItems({ ctx, session, focused }) {
   const taxonomy = useTaxonomy(ctx);
   const { query, paused } = useSessionInbox(ctx, session);
   return /* @__PURE__ */ jsx11(ScreenState, {
@@ -2123,14 +2167,29 @@ function SessionItems({ ctx, session }) {
     children: (data) => /* @__PURE__ */ jsx11("ul", {
       className: "fc2-yt-items",
       children: data.items.map((i) => /* @__PURE__ */ jsx11("li", {
-        children: /* @__PURE__ */ jsxs10(NavLink, {
+        children: i.needs_you ? /* @__PURE__ */ jsxs10("button", {
+          type: "button",
+          className: "fc2-nav-row",
+          "data-action": "reveal-item",
+          "data-id": i.id,
+          onClick: () => {
+            revealItem(ctx, i.id, focused ? "session" : "global");
+          },
+          children: [
+            /* @__PURE__ */ jsx11(Badge, {
+              tone: "warn",
+              children: kindLabel(taxonomy, i.kind)
+            }, "b"),
+            /* @__PURE__ */ jsx11("span", {
+              className: "fc2-nav-title",
+              children: i.title
+            }, "t")
+          ]
+        }) : /* @__PURE__ */ jsxs10(NavLink, {
           className: "fc2-nav-row",
           href: itemHref(i),
           children: [
-            i.needs_you ? /* @__PURE__ */ jsx11(Badge, {
-              tone: "warn",
-              children: kindLabel(taxonomy, i.kind)
-            }, "b") : /* @__PURE__ */ jsx11("span", {
+            /* @__PURE__ */ jsx11("span", {
               className: "fc2-tone",
               "data-tone": "muted",
               children: /* @__PURE__ */ jsx11(Glyph, {
@@ -2160,7 +2219,8 @@ function InboxSection({ ctx, sessionId }) {
     surface: "This session's Inbox list",
     children: () => /* @__PURE__ */ jsx11(SessionItems, {
       ctx,
-      session
+      session,
+      focused: session === focused
     })
   });
 }

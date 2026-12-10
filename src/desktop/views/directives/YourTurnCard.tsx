@@ -1,5 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { focusedSessionAtom, markStepDone } from '../../api/host'
+import { focusedSessionAtom, markStepDone, revealItem } from '../../api/host'
 import type { MarkStepDoneResult } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
 import { itemHref } from '../../api/routes'
@@ -33,17 +33,23 @@ type MarkState = 'pending' | Exclude<MarkStepDoneResult, 'failed'>
 
 const MARK_DONE_LABEL: Readonly<Record<MarkState, string>> = { pending: 'Mark Done', composer: 'Prefilled', clipboard: 'Copied', submitted: 'Done' }
 
-/** This session's inbox items (`GET /v2/inbox?scope=session`): a needs-you item opens its Inbox row, the rest the Inspector. */
-function SessionItems({ ctx, session }: { ctx: PluginContext; session: string }) {
+/** This session's inbox items (`GET /v2/inbox?scope=session`): a needs-you item is revealed in the sidebar (`This
+ *  chat` when the card's session is the focused one, else `All chats`); the rest open the Inspector (`↗`). */
+function SessionItems({ ctx, session, focused }: { ctx: PluginContext; session: string; focused: boolean }) {
   const taxonomy = useTaxonomy(ctx)
   const { query, paused } = useSessionInbox(ctx, session)
   return <ScreenState query={query} paused={paused} isEmpty={d => d.items.length === 0} empty="Nothing is waiting on you in this session.">
     {data => <ul className="fc2-yt-items">
       {data.items.map(i => <li key={i.id}>
-        <NavLink className="fc2-nav-row" href={itemHref(i)}>
-          {i.needs_you ? <Badge key="b" tone="warn">{kindLabel(taxonomy, i.kind)}</Badge> : <span key="b" className="fc2-tone" data-tone="muted"><Glyph kind="ring" /></span>}
-          <span key="t" className="fc2-nav-title">{i.title}</span>
-        </NavLink>
+        {i.needs_you
+          ? <button type="button" className="fc2-nav-row" data-action="reveal-item" data-id={i.id} onClick={() => { revealItem(ctx, i.id, focused ? 'session' : 'global') }}>
+            <Badge key="b" tone="warn">{kindLabel(taxonomy, i.kind)}</Badge>
+            <span key="t" className="fc2-nav-title">{i.title}</span>
+          </button>
+          : <NavLink className="fc2-nav-row" href={itemHref(i)}>
+            <span key="b" className="fc2-tone" data-tone="muted"><Glyph kind="ring" /></span>
+            <span key="t" className="fc2-nav-title">{i.title}</span>
+          </NavLink>}
       </li>)}
     </ul>}
   </ScreenState>
@@ -59,7 +65,7 @@ function InboxSection({ ctx, sessionId }: { ctx: PluginContext; sessionId: strin
   const session = [sessionId, focused].find((s): s is string => typeof s === 'string' && s.trim() !== '')
   if (session === undefined) return null
   return <CapabilityGate status={status} requires={INBOX_REQUIRES} surface="This session's Inbox list">
-    {() => <SessionItems ctx={ctx} session={session} />}
+    {() => <SessionItems ctx={ctx} session={session} focused={session === focused} />}
   </CapabilityGate>
 }
 
