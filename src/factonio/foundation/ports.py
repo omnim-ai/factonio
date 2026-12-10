@@ -582,11 +582,41 @@ def _frozen_attribute_presence(values: Any) -> Optional[Mapping[str, int]]:
 
 
 @dataclass(frozen=True)
+class EventPresence:
+    """One span event name's tally in a report: ``count`` (positive) occurrences and the read-only ``attributes``
+    (event attribute key -> number of those occurrences carrying it, each ``0..count``)."""
+
+    count: int
+    attributes: Mapping[str, int] = field(hash=False)  # MappingProxyType is unhashable
+
+    def __post_init__(self) -> None:
+        if type(self.count) is not int or self.count < 1:
+            raise ValueError("event presence count must be a positive integer")
+        ok = isinstance(self.attributes, Mapping) and all(
+            isinstance(k, str) and k and type(v) is int and 0 <= v <= self.count for k, v in self.attributes.items())
+        if not ok:
+            raise ValueError("event presence attributes must map non-empty keys to integers from 0 to count")
+        object.__setattr__(self, "attributes", MappingProxyType(dict(self.attributes)))
+
+
+def _frozen_event_presence(values: Any) -> Optional[Mapping[str, EventPresence]]:
+    """``None``, or ``values`` as a read-only ``{non-empty str: EventPresence}`` mapping."""
+    if values is None:
+        return None
+    ok = isinstance(values, Mapping) and all(
+        isinstance(k, str) and k and isinstance(v, EventPresence) for k, v in values.items())
+    if not ok:
+        raise ValueError("report event_presence must map non-empty event names to EventPresence")
+    return MappingProxyType(dict(values))
+
+
+@dataclass(frozen=True)
 class ReportSummary:
     """A parsed report: read-only ``metrics`` (``None`` when undefined, e.g. a score over zero mutants), at most
     `MAX_REPORT_FINDINGS` ``findings`` and ``finding_count``, the true number of actionable items; a coverage parser
     also sets the read-only per-file ``line_coverage`` and an attribute-aware parser the read-only
-    ``attribute_presence`` (attribute key -> number of items carrying it); both are ``None`` for every other parser."""
+    ``attribute_presence`` (attribute key -> number of items carrying it) and ``event_presence`` (span event name ->
+    `EventPresence`); all three are ``None`` for every other parser."""
 
     parser: str
     metrics: Mapping[str, Optional[float]] = field(hash=False)  # MappingProxyType is unhashable
@@ -594,6 +624,7 @@ class ReportSummary:
     finding_count: int
     line_coverage: Optional[Mapping[str, FileLineCoverage]] = field(default=None, hash=False)
     attribute_presence: Optional[Mapping[str, int]] = field(default=None, hash=False)
+    event_presence: Optional[Mapping[str, EventPresence]] = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         _require_text(self.parser, "report parser")
@@ -605,34 +636,62 @@ class ReportSummary:
             raise ValueError("report finding_count must be an integer of at least the number of findings")
         object.__setattr__(self, "line_coverage", _frozen_line_coverage(self.line_coverage))
         object.__setattr__(self, "attribute_presence", _frozen_attribute_presence(self.attribute_presence))
+        object.__setattr__(self, "event_presence", _frozen_event_presence(self.event_presence))
+
+
+def _require_sorted_keys(values: tuple[str, ...], what: str) -> None:
+    _require_tuple_of(values, str, what)
+    if list(values) != sorted(set(values)) or "" in values:
+        raise ValueError(f"{what} must be sorted, distinct and non-empty")
+
+
+@dataclass(frozen=True)
+class RequiredEvent:
+    """One ``required_events`` entry: a span event ``name`` the report must contain and the sorted, distinct
+    ``attributes`` every occurrence of it must carry."""
+
+    name: str
+    attributes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _require_text(self.name, "report required event name")
+        _require_sorted_keys(self.attributes, "report required event attributes")
 
 
 @dataclass(frozen=True)
 class ReportConfig:
     """A validated hook ``report`` (build it with `registries.validate_report_config`): the parser id, the
     repository-relative report path, the effective, read-only thresholds (parser defaults filled in; ``None``
-    unbounds one) and the sorted, distinct ``required_attributes`` (empty unless declared)."""
+    unbounds one), the sorted, distinct ``required_attributes`` and the ``required_events`` sorted by distinct name
+    (both empty unless declared)."""
 
     parser: str
     path: str
     thresholds: Mapping[str, Optional[float]] = field(default_factory=dict, hash=False)
     required_attributes: tuple[str, ...] = ()
+    required_events: tuple[RequiredEvent, ...] = ()
 
     def __post_init__(self) -> None:
         _require_text(self.parser, "report parser")
         _require_text(self.path, "report path")
         object.__setattr__(self, "thresholds", _frozen_bounds(self.thresholds, "report threshold"))
-        _require_tuple_of(self.required_attributes, str, "report required_attributes")
-        if list(self.required_attributes) != sorted(set(self.required_attributes)) or "" in self.required_attributes:
-            raise ValueError("report required_attributes must be sorted, distinct and non-empty")
+        _require_sorted_keys(self.required_attributes, "report required_attributes")
+        _require_tuple_of(self.required_events, RequiredEvent, "report required_events")
+        names = [event.name for event in self.required_events]
+        if names != sorted(set(names)):
+            raise ValueError("report required_events must be sorted by distinct name")
 
     def to_dict(self) -> dict[str, Any]:
         """The canonical ``report`` object with key-sorted thresholds, as plain mutable JSON values;
-        ``required_attributes`` appears only when declared, so every other report keeps its canonical bytes."""
+        ``required_attributes`` and ``required_events`` (``[{"attributes": [...], "name": ...}]``) appear only when
+        declared, so every other report keeps its canonical bytes."""
         out: dict[str, Any] = {"parser": self.parser, "path": self.path,
                                "thresholds": dict(sorted(self.thresholds.items()))}
         if self.required_attributes:
             out["required_attributes"] = list(self.required_attributes)
+        if self.required_events:
+            out["required_events"] = [{"attributes": list(event.attributes), "name": event.name}
+                                      for event in self.required_events]
         return out
 
 

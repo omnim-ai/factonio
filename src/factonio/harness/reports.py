@@ -21,8 +21,8 @@ from typing import Any, Collection, Iterable, Mapping, Optional, Union
 
 from ..foundation.git_cli import clean_git_env, run_git_ro
 from ..foundation.ports import (
-    MAX_REPORT_FINDINGS, FileLineCoverage, ReportConfig, ReportFinding, ReportParseError, ReportSummary,
-    ReportThreshold,
+    MAX_REPORT_FINDINGS, EventPresence, FileLineCoverage, ReportConfig, ReportFinding, ReportParseError,
+    ReportSummary, ReportThreshold, RequiredEvent,
 )
 # `scrub_public` comes through `registries` (its documented re-export) so this module keeps the Stable Dependencies
 # balance with `runtime` after adding `git_cli` for `changed_lines`.
@@ -91,11 +91,35 @@ def _attribute_violations(config: ReportConfig, summary: ReportSummary) -> list[
     return [f"required attribute `{report_text(key)}` is missing on {m} of {spans} spans" for key, m in missing if m > 0]
 
 
+def _missing_event_attributes(event: RequiredEvent, seen: EventPresence) -> list[str]:
+    missing = ((key, seen.count - seen.attributes.get(key, 0)) for key in event.attributes)
+    return [f"required span event `{report_text(event.name)}` attribute `{report_text(key)}` is missing on {m} of "
+            f"{seen.count} events" for key, m in missing if m > 0]
+
+
+def _event_violations(config: ReportConfig, summary: ReportSummary) -> list[str]:
+    """One violation per ``required_events`` name absent from the summary and per listed attribute missing on some of
+    that event's occurrences; a summary without ``event_presence`` fails closed."""
+    if not config.required_events:
+        return []
+    if summary.event_presence is None:
+        return [f"report parser {config.parser!r} reports no span events"]
+    violations: list[str] = []
+    for event in config.required_events:
+        seen = summary.event_presence.get(event.name)
+        if seen is None:
+            violations.append(f"required span event `{report_text(event.name)}` is absent from the report")
+        else:
+            violations += _missing_event_attributes(event, seen)
+    return violations
+
+
 def evaluate_report(config: ReportConfig, summary: ReportSummary) -> dict[str, Any]:
     """``{ok, violations, metrics, thresholds, finding_count, findings}`` of ``summary`` against every effective
-    threshold of ``config`` (the parser's ``max`` / ``min`` direction) and its ``required_attributes``. ``ok`` only
-    without violations: a summary of another parser, an unpublished bounded threshold, a bounded metric that is
-    ``None`` or required attributes without attribute data fail closed. At most `ports.MAX_REPORT_FINDINGS` scrubbed
+    threshold of ``config`` (the parser's ``max`` / ``min`` direction), its ``required_attributes`` and its
+    ``required_events``. ``ok`` only without violations: a summary of another parser, an unpublished bounded
+    threshold, a bounded metric that is ``None``, required attributes without attribute data or required events
+    without span-event data fail closed. At most `ports.MAX_REPORT_FINDINGS` scrubbed
     findings are kept; ``finding_count`` stays the true total."""
     published = _published(config.parser)
     violations = [] if summary.parser == config.parser else [
@@ -104,7 +128,7 @@ def evaluate_report(config: ReportConfig, summary: ReportSummary) -> dict[str, A
         why = _violation(published.get(key), key, limit, summary.metrics)
         if why is not None:
             violations.append(why)
-    violations += _attribute_violations(config, summary)
+    violations += _attribute_violations(config, summary) + _event_violations(config, summary)
     return {"ok": not violations, "violations": violations,
             "metrics": {key: summary.metrics[key] for key in sorted(summary.metrics)},
             "thresholds": dict(sorted(config.thresholds.items())), "finding_count": summary.finding_count,
@@ -169,6 +193,19 @@ def _identical(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
+def _dropped_events(base: Mapping[str, Any], live: Mapping[str, Any]) -> list[str]:
+    kept = {event["name"]: event["attributes"] for event in live.get("required_events", [])}
+    reasons: list[str] = []
+    for event in base.get("required_events", []):
+        name = event["name"]
+        if name not in kept:
+            reasons.append(f"drops its committed report required event `{name}`")
+            continue
+        reasons += [f"drops its committed report required event `{name}` attribute `{key}`"
+                    for key in event["attributes"] if key not in kept[name]]
+    return reasons
+
+
 def _report_reasons(base_hook: Mapping[str, Any], live_hook: Mapping[str, Any]) -> list[str]:
     if "report" not in live_hook:
         return ["removes its committed `report`"]
@@ -182,6 +219,7 @@ def _report_reasons(base_hook: Mapping[str, Any], live_hook: Mapping[str, Any]) 
     kept = live.get("required_attributes", [])
     dropped = [f"drops its committed report required attribute `{key}`"
                for key in base.get("required_attributes", []) if key not in kept]
+    dropped += _dropped_events(base, live)
     return reasons or _threshold_loosening(base["thresholds"], live["thresholds"]) + dropped
 
 
@@ -198,8 +236,9 @@ def report_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> li
     """``[{name, reason}]``: every way a live hook (matched by name) weakens the ``report`` of the committed hook:
     removing it, changing its ``parser`` or ``path``, replacing it with an invalid one, raising / unbounding a
     ``max_*`` or lowering / unbounding a ``min_*`` effective threshold (parser defaults filled on both sides), or
-    dropping a committed ``required_attributes`` key. Adding a ``report``, tightening a threshold or adding a required
-    attribute is no finding; a removed hook is reported elsewhere."""
+    dropping a committed ``required_attributes`` key, ``required_events`` name or attribute of a committed required
+    event. Adding a ``report``, tightening a threshold or adding a required attribute, event or event attribute is no
+    finding; a removed hook is reported elsewhere."""
     live = _by_name(live_hooks)
     out: list[dict[str, Any]] = []
     for name, hook in _by_name(base_hooks).items():

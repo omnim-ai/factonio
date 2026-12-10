@@ -7,7 +7,7 @@ import json
 from typing import Any, Optional
 
 from ...foundation.ports import (
-    MAX_REPORT_FINDINGS, FileLineCoverage, ReportFinding, ReportParseError, ReportSummary, is_finite_number,
+    MAX_REPORT_FINDINGS, EventPresence, FileLineCoverage, ReportFinding, ReportParseError, ReportSummary, is_finite_number,
 )
 from ...foundation.validators import single_line
 from ...foundation.vocabulary import scrub_public
@@ -142,5 +142,7 @@ class Findings:
                                             None if path is None else clean_text(path), line))
 
     def summary(self, parser: str, metrics: dict[str, Optional[float]],
-                attribute_presence: Optional[dict[str, int]] = None) -> ReportSummary:
-        return ReportSummary(parser, metrics, tuple(self._kept), self.count, attribute_presence=attribute_presence)
+                attribute_presence: Optional[dict[str, int]] = None,
+                event_presence: Optional[dict[str, EventPresence]] = None) -> ReportSummary:
+        return ReportSummary(parser, metrics, tuple(self._kept), self.count, attribute_presence=attribute_presence,
+                             event_presence=event_presence)
