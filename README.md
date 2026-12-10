@@ -15,9 +15,9 @@ Define, optional UI Design, parallel git-Worktree Build, and mutually isolated C
 
 **[Quick Start](#quick-start)** · **[How It Works](#how-it-works)** · **[Desktop UI](#desktop-ui)** · **[Stack Support](#stack-support-matrix)** · **[Guides](#guides)** · **[Develop & Contribute](#developing-and-contributing)**
 
-![Animated walkthrough of Factonio taking an issue from Define and Design through parallel Build, an isolated Behavior Check catch, a bounded Retry, a Verify pass and PR merge](docs/images/demo-workflow.gif)
+![Animated walkthrough: live Define, inline Design approval, parallel Build, a Behavior Check catch, a bounded Retry, Verify pass and Land in the sidebar](docs/images/demo-workflow.gif)
 
-*End-to-end Factonio Workstream in Hermes Desktop: Define → Design → Build → isolated Code Check + Behavior Check Verify → bounded Retry → exact-HEAD Merge Gate.*
+*End-to-end Factonio Workstream in the Hermes Desktop sidebar: Define → Design → Build → isolated Code Check + Behavior Check Verify → bounded Retry → exact-HEAD Merge Gate → Land.*
 
 ## Choose your starting point
 
@@ -41,17 +41,17 @@ Details: [docs/pipeline.md](docs/pipeline.md).
 
 ## Desktop UI
 
-A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at `/factonio` (Inbox, Workstreams, Overview, Decisions, Repositories), a docked **Factonio** sidebar tab and a Settings page ([details](docs/cli-and-tools.md#desktop-ui)):
+A zero-build Hermes Desktop UI (`desktop/plugin.js`) docks a **Factonio** sidebar where you land, approve and reply without leaving the chat, adds a `/factonio` page (Work · Ledger · Insights · Settings) and a Settings page ([details](docs/cli-and-tools.md#desktop-ui)):
 
-![Factonio Workstreams tab: cards list gates that need you with Inbox links, an audit-findings link and the Archive menu](docs/images/dashboard.png)
-
-![Factonio Inbox tab: "Needs you" items, one expanded, a "Being handled" item and the audit-findings link](docs/images/inbox.png)
-
-![Animated walkthrough of the Repositories & policy tab: policy sources, harness drawer and policy editor](docs/images/demo-repo-editor.gif)
-
-| Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
+| Docked Factonio sidebar | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio sidebar tab: two Units open in place on four-stage Signal Spines, one ready to land, beside folded Units](docs/images/sidebar.png) | ![Settings Plugins Factonio page: one card linking to Factory policy and Doctor, then Agent settings](docs/images/settings.png) |
+| ![Factonio sidebar: This chat / All chats switch, Needs you with inline Land, Approve design and Reply in chat, a unit's Signal Spine open in place, workstream Decisions](docs/images/sidebar.png) | ![Settings, Plugins, Factonio: Factory policy and Doctor above Agent settings](docs/images/settings.png) |
+
+![Work tab: Needs you, Being handled and workstreams beside the selected unit's Inspector](docs/images/dashboard.png)
+
+![Work tab with a needs-you gate selected and its Land action](docs/images/inbox.png)
+
+![Animated walkthrough of Settings, Repositories: policy sources, harness status and the policy editor](docs/images/demo-repo-editor.gif)
 
 ## Quick start
 
