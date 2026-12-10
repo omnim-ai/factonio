@@ -1,7 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { focusedSessionAtom, usePersistedChoice } from '../../api/host'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { pageHref } from '../../api/routes'
+import { itemHref, pageHref } from '../../api/routes'
 import { host, useEffect, useRef, useState, useValue } from '../../api/runtime'
 import { getWorkstreams, v2Key } from '../../api/v2'
 import { Badge } from '../../components/Badge'
@@ -51,7 +51,7 @@ function NeedsYou({ items, outside, taxonomy }: { items: readonly InboxItemV2[];
     <h3 key="h" id="fc2-needs-h" className="fc2-needs-h">{'Needs you'}</h3>
     <ul key="l" className="fc2-needs-list">
       {items.map(i => <li key={i.id}>
-        <NavLink className="fc2-nav-row" href={pageHref({ tab: 'inbox', item: i.id })}>
+        <NavLink className="fc2-nav-row" href={itemHref(i)}>
           <Badge key="b" tone="warn">{kindLabel(taxonomy, i.kind)}</Badge>
           <span key="t" className="fc2-nav-title">{i.title}</span>
         </NavLink>

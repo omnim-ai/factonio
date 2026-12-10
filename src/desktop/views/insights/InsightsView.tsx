@@ -1,8 +1,8 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { INSIGHT_RANGES, navigatePage, readRoute } from '../../api/routes'
-import { useEffect, useState } from '../../api/runtime'
+import { INSIGHT_RANGES, navigatePage, useRoute } from '../../api/routes'
+import { useState } from '../../api/runtime'
 import { getInsights, getPolicy, getRepos, hasCapability, v2Key } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
@@ -24,20 +24,11 @@ const rangeLabel = (r: InsightRange) => RANGE_OPTIONS.find(o => o.value === r)?.
 
 interface Scope { readonly range: InsightRange; readonly repo: string }
 
-/** `?range=&repo=` (route state); a later route change replaces the local scope. */
+/** `?range=&repo=` (route state): a change writes the route and the view re-renders from it. */
 function useScope() {
-  const route = readRoute()
-  const fromRoute: Scope = { range: route.range ?? DEFAULT_RANGE, repo: (route.repo ?? '').trim() }
-  const routeKey = JSON.stringify(fromRoute)
-  const [scope, setScope] = useState<Scope>(fromRoute)
-  useEffect(() => {
-    const next = JSON.parse(routeKey) as Scope
-    setScope(prev => (prev.range === next.range && prev.repo === next.repo ? prev : next))
-  }, [routeKey])
-  const apply = (next: Scope) => {
-    setScope(next)
-    navigatePage({ tab: 'insights', range: next.range, repo: next.repo })
-  }
+  const route = useRoute()
+  const scope: Scope = { range: route.range ?? DEFAULT_RANGE, repo: (route.repo ?? '').trim() }
+  const apply = (next: Scope) => navigatePage({ tab: 'insights', range: next.range, repo: next.repo })
   return [scope, apply] as const
 }
 

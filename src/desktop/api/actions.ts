@@ -61,6 +61,16 @@ export function newIdempotencyKey(): string {
 
 const UNAVAILABLE = 'This action is not available right now.'
 
+/** A 404 or 409: the served action no longer matches the store. */
+export const isStaleState = (error: Pick<V2ClientError, 'status'>): boolean => error.status === 404 || error.status === 409
+
+/** Refetch every `/v2` query after a stale-state refusal; the message also goes to a notice, so it stays
+ *  visible when the refetch removes the row that showed it inline. */
+export function refreshStale(client: Pick<QueryClient, 'invalidateQueries'> | null, message: string): void {
+  host.notify({ kind: 'error', message })
+  client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
+}
+
 export class ActionExecutor {
   private readonly inflight = new PendingLocks()
   private readonly attempts = new Map<string, { sig: string; key: string }>()
@@ -102,7 +112,9 @@ export class ActionExecutor {
       client?.invalidateQueries({ queryKey: V2_KEY }).catch(() => undefined)
       return { ok: true, result }
     } catch (err) {
-      return { ok: false, error: parseV2Error(err) }
+      const error = parseV2Error(err)
+      if (isStaleState(error)) refreshStale(client, error.message)
+      return { ok: false, error }
     } finally {
       this.inflight.release(id)
     }

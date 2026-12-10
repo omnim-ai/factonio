@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult, RestHandler } from './harness'
-import { byAttr, deferred, env, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, must, normText, tick } from './harness'
+import { byAttr, deferred, env, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, must, normText, setLocation, tick } from './harness'
 import type { ActionV2, PolicyFieldV2, PolicyResponse, RepoV2, ReposResponse, TelemetryPolicyV2 } from '../types/api.generated'
 
 // --- fixtures ------------------------------------------------------------------------------------------
@@ -71,19 +71,11 @@ function answer(over: Readonly<Record<string, QueryResult>> = {}, caps: readonly
   env.queryData = { v2: (o: UseQueryOptions<unknown>) => table[String(o.queryKey[2])] ?? LOADING }
 }
 
-function withHash<T>(hash: string, fn: () => T): T {
-  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
-  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
-  try { return fn() } finally {
-    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
-    else Object.defineProperty(globalThis, 'location', prev)
-  }
-}
-
-/** The /factonio page at `#/factonio?tab=repos<query>`; `render()` re-renders under the same route. */
+/** The /factonio page at `#/factonio?tab=repos<query>`; `render()` re-renders under the live route. */
 function mountRepos(query = '', rest?: RestHandler): Mounted & { tree: () => unknown } {
   const m = mountArea('page', rest === undefined ? {} : { rest })
-  const render = () => withHash(`#/factonio?tab=repos${query}`, () => { m.render(); return m.render() })
+  setLocation(`#/factonio?tab=repos${query}`)
+  const render = () => { m.render(); return m.render() }
   return { ...m, render, tree: render }
 }
 

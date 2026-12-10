@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, mountArea, normText, tick } from './harness'
+import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, mountArea, normText, tick } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -97,17 +97,11 @@ function v2Env(answers: Record<string, Answer>, caps: string[] = CAPS): void {
   }
 }
 
-function at(m: Mounted, hash: string): unknown {
-  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
-  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
-  try {
-    m.render()
-    return m.render()
-  } finally {
-    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
-    else Object.defineProperty(globalThis, 'location', prev)
-  }
-}
+/** Re-render under the live route (twice, so effects settle). */
+const again = (m: Mounted): unknown => { m.render(); return m.render() }
+
+/** Move to `hash`, then render. */
+const at = (m: Mounted, hash: string): unknown => atLocation(hash, () => again(m))
 
 const INSPECT = `#/factonio?tab=workstreams&ws=${WS}`
 const NO_DECISIONS = 'No one has had to decide anything on this unit.'
@@ -140,7 +134,7 @@ describe('Workstreams list', () => {
     expect(await queryPath(m, o => o.queryKey[2] === 'workstreams' && o.enabled !== false)).toEqual(['/v2/workstreams?scope=global'])
     fire(find(get(tree, byAttr('aria-label', 'Status')), byAttr('data-value', 'in_progress')))
     seen.length = 0
-    tree = at(m, '#/factonio?tab=workstreams')
+    tree = again(m)
     expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams&status=in_progress')
     // Filtered: the list asks for the status; the counts come from one status-less response (All = its total).
     expect(segOf(tree)[0]).toEqual(['all', 'All 1', 'false'])
@@ -163,7 +157,7 @@ describe('Workstreams list', () => {
     expect(findAll(select, n => n.type === 'option').map(h => [h.node.props['value'], normText(h.node)])).toEqual([['', 'All repositories'], ['acme-api', 'acme/api'], ['acme-web', 'acme-web']])
     expect(findAll(panel(tree), n => n.type === 'input')).toEqual([])
     ;(select.props['onChange'] as (e: unknown) => void)({ target: { value: 'acme-web' } })
-    at(m, '#/factonio?tab=workstreams')
+    again(m)
     expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams&repo=acme-web')
     expect(await queryPath(m, o => o.queryKey[4] === '' && o.queryKey[5] === 'acme-web')).toEqual(['/v2/workstreams?scope=global&repo=acme-web'])
   })
@@ -242,19 +236,27 @@ describe('Unit Inspector', () => {
     ])
     expect(stagePanel(tree).props['data-stage']).toBe('merge_gate')
     fire(find(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), byAttr('data-stage', 'build')))
-    tree = at(m, `${INSPECT}&unit=pr%3A42`)
+    tree = again(m)
     expect([env.navigations.at(-1), stagePanel(tree).props['data-stage']]).toEqual([`/factonio?tab=workstreams&ws=${WS}&unit=pr%3A42&stage=build`, 'build'])
     // Arrow keys move along the stepper (wrapping) and route the stage.
     const stepper = get(tree, byAttr('aria-label', 'Stages, oldest to newest'))
     expect([keydown(stepper, 'ArrowLeft').prevented, keydown(stepper, 'a').prevented]).toEqual([true, false])
-    tree = at(m, `${INSPECT}&unit=pr%3A42`)
+    tree = again(m)
     expect([stagePanel(tree).props['data-stage'], env.navigations.at(-1)]).toEqual(['framing', `/factonio?tab=workstreams&ws=${WS}&unit=pr%3A42&stage=framing`])
     keydown(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), 'ArrowLeft')
-    expect(stagePanel(at(m, `${INSPECT}&unit=pr%3A42`)).props['data-stage']).toBe('merge_gate')
+    tree = again(m)
+    expect(stagePanel(tree).props['data-stage']).toBe('merge_gate')
     fire(find(get(tree, byAttr('aria-label', 'Breadcrumb')), byAttr('data-action', 'crumb-ws')))
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=workstreams&ws=${WS}`)
+    tree = again(m)
+    expect(normText(get(tree, byAttr('aria-label', 'Breadcrumb')))).toBe(`Workstreams / Title of ${WS}`)
     fire(find(get(tree, byAttr('aria-label', 'Breadcrumb')), byAttr('data-action', 'crumb-workstreams')))
     expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams')
+    expect([find(again(m), hasCls('fc2-inspector')), find(again(m), byAttr('aria-label', 'Status')) !== null]).toEqual([null, true])
+    // The Workstreams tab from inside the Inspector shows the list too (R3).
+    tree = at(m, `${INSPECT}&unit=pr%3A42`)
+    fire(find(tree, n => n.props['role'] === 'tab' && n.props['data-tab'] === 'workstreams'))
+    expect([env.navigations.at(-1), find(again(m), hasCls('fc2-inspector'))]).toEqual(['/factonio?tab=workstreams', null])
     // Workstream level: only Define/Design, its units, and a stage param that does not exist falls back.
     const ws = at(mountArea('page'), `${INSPECT}&stage=build`)
     expect(normText(get(ws, byAttr('aria-label', 'Breadcrumb')))).toBe(`Workstreams / Title of ${WS}`)
@@ -293,16 +295,17 @@ describe('Unit Inspector', () => {
     return tick().then(() => expect(opened).toEqual(['https://ci.example/run/7']))
   })
 
-  test('merged unit: recap collapsed with Show stages; history oldest → newest; unit decisions', async () => {
+  test('merged unit: a recap line above the same stepper, &stage= honored; history oldest → newest; unit decisions', async () => {
     env3()
     const m = mountArea('page')
     let tree = at(m, `${INSPECT}&unit=pr%3A40`)
     const recap = get(tree, byAttr('aria-label', 'Merge recap'))
-    expect(normText(recap)).toBe('Merged #42 · squash abcdef012345 Show stages')
-    expect([find(tree, n => n.props['aria-label'] === 'Stages, oldest to newest'), find(tree, byAttr('id', 'fc2-stage-panel'))]).toEqual([null, null])
-    fire(find(recap, byAttr('data-action', 'show-stages')))
-    tree = at(m, `${INSPECT}&unit=pr%3A40`)
-    expect([get(tree, byAttr('data-action', 'show-stages')).props['aria-expanded'], normText(get(tree, byAttr('data-action', 'show-stages'))), steps(tree).length]).toEqual(['true', 'Hide stages', 5])
+    expect(normText(recap)).toBe('Merged #42 · squash abcdef012345')
+    expect(find(tree, byAttr('data-action', 'show-stages'))).toBeNull()
+    expect([steps(tree).length, stagePanel(tree).props['data-stage']]).toEqual([5, 'merge_gate'])
+    expect(stagePanel(at(m, `${INSPECT}&unit=pr%3A40&stage=build`)).props['data-stage']).toBe('build')
+    fire(find(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), byAttr('data-stage', 'ai_verification')))
+    expect(stagePanel(again(m)).props['data-stage']).toBe('ai_verification')
     tree = at(mountArea('page'), `${INSPECT}&unit=pr%3A42`)
     const hist = get(tree, byAttr('data-section', 'history'))
     expect(findAll(hist, hasCls('fc2-round')).map(h => normText(get(h.node, hasCls('fc2-round-head'))))).toEqual(['Round 1 15m 0s verify-code: reject', 'Round 2'])
@@ -325,7 +328,7 @@ describe('Unit Inspector', () => {
     expect(normText(dec)).not.toContain(NO_DECISIONS)
     fire(find(dec, byAttr('data-action', 'load-older-decisions')))
     await tick()
-    dec = get(at(m, `${INSPECT}&unit=pr%3A42`), byAttr('data-section', 'decisions'))
+    dec = get(again(m), byAttr('data-section', 'decisions'))
     expect(m.rests.map(r => r.path).filter(p => p.startsWith('/v2/trail'))).toEqual(Object.keys(pages))
     expect(findAll(dec, hasCls('fc2-decision')).map(h => h.node.props['data-id'])).toEqual(['d_old'])
     expect([find(dec, byAttr('data-action', 'load-older-decisions')), normText(dec).includes(NO_DECISIONS)]).toEqual([null, false])

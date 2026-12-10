@@ -1,7 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { navigatePage, readRoute } from '../../api/routes'
+import { navigatePage, useRoute } from '../../api/routes'
 import { retryQuery } from '../../api/queries'
 import { useEffect, useQueryClient, useState } from '../../api/runtime'
 import { getRepos, hasCapability, parseV2Error, taxonomyOnce, v2Key } from '../../api/v2'
@@ -16,7 +16,7 @@ import { Composer } from './Composer'
 import type { PhaseFeed } from './Composer'
 import { ledgerComposerFor } from './composerStore'
 import type { OpenComposer } from './composerStore'
-import { OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, sameFilters, trailQuery } from './filters'
+import { OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, trailQuery } from './filters'
 import type { LedgerFilters, LedgerPreset } from './filters'
 import { LedgerRow } from './LedgerRow'
 import type { RowActions } from './LedgerRow'
@@ -26,19 +26,10 @@ import type { LedgerList } from './useLedgerPages'
 export const SEARCH_DEBOUNCE_MS = 300
 export const FLASH_MS = 2400
 
-/** The route filters; a later route change (back / forward, a deep link) replaces the local ones. */
+/** The route filters: a change writes the route and the view re-renders from it (Back / Forward included). */
 function useLedgerFilters() {
-  const fromRoute = filtersFromRoute(readRoute())
-  const routeKey = JSON.stringify(fromRoute)
-  const [filters, setFilters] = useState<LedgerFilters>(fromRoute)
-  useEffect(() => {
-    const next = JSON.parse(routeKey) as LedgerFilters
-    setFilters(prev => (sameFilters(prev, next) ? prev : next))
-  }, [routeKey])
-  const apply = (next: LedgerFilters) => {
-    setFilters(next)
-    navigatePage(ledgerRoute(next))
-  }
+  const filters = filtersFromRoute(useRoute())
+  const apply = (next: LedgerFilters) => navigatePage(ledgerRoute(next))
   return [filters, apply] as const
 }
 

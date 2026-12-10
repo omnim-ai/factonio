@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, patchHost, tick } from './harness'
+import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, mountArea, normText, patchHost, tick } from './harness'
 
 type Opts = UseQueryOptions<unknown>
 type Rec = Record<string, unknown>
@@ -61,17 +61,11 @@ function v2Env(inbox: QueryResult, { caps = CAPS }: { caps?: string[] } = {}): v
   env.queryData = { v2: (o: Opts) => { seen.push(o); return answers[String(o.queryKey[2])] ?? LOADING } }
 }
 
-function at(m: Mounted, hash: string): unknown {
-  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
-  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
-  try {
-    m.render()
-    return m.render()
-  } finally {
-    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
-    else Object.defineProperty(globalThis, 'location', prev)
-  }
-}
+/** Re-render under the live route (twice, so effects settle). */
+const again = (m: Mounted): unknown => { m.render(); return m.render() }
+
+/** Move to `hash`, then render. */
+const at = (m: Mounted, hash: string): unknown => atLocation(hash, () => again(m))
 
 const panel = (tree: unknown): HostNode => get(tree, byAttr('role', 'tabpanel'), 'tab panel')
 const items = (tree: unknown) => findAll(tree, hasCls('fc2-item')).map(h => h.node)
@@ -145,7 +139,7 @@ describe('Inbox tab', () => {
     expect(find(tree, hasCls('fc2-item-body'))).toBeNull()
     const head = (id: string) => find(itemById(tree, id), byAttr('data-action', 'toggle-item'))
     fire(head(LAND.id))
-    tree = at(m, '#/factonio?tab=inbox')
+    tree = again(m)
     const land = itemById(tree, LAND.id)
     expect([land.props['data-open'], get(land, byAttr('data-action', 'toggle-item')).props['aria-expanded']]).toEqual(['true', 'true'])
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=inbox&item=${LAND.id}`)
@@ -156,13 +150,27 @@ describe('Inbox tab', () => {
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=workstreams&ws=${WS}&unit=pr%3A42`)
     // Toggling again collapses and clears `item`.
     fire(head(LAND.id))
-    tree = at(m, '#/factonio?tab=inbox')
+    tree = again(m)
     expect([find(tree, hasCls('fc2-item-body')), env.navigations.at(-1)]).toEqual([null, '/factonio?tab=inbox'])
     // Deep links: harness → Open harness, audit → View in the Ledger (plus the Inspector when it names a workstream).
     const open = (id: string) => links(get(itemById(at(mountArea('page'), `#/factonio?tab=inbox&item=${id}`), id), hasCls('fc2-item-body')))
     expect(open(HARNESS.id)).toEqual([['Open harness', '/factonio?tab=repos&repo=acme-api&harness=1']])
     expect(open(AUDIT.id)).toEqual([['Open in the Inspector', `/factonio?tab=workstreams&ws=${WS}`], ['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
     expect(open(AUDIT_LOOSE.id)).toEqual([['View in the Ledger', '/factonio?tab=ledger&preset=flagged']])
+  })
+
+  test('a routed item (?item=) scrolls into view and focuses its head once; a later toggle focuses the newly opened head', () => {
+    v2Env(ok(inboxOf([LAND, HARNESS, AUDIT])))
+    env.scrolls.length = 0
+    const m = mountArea('page')
+    const headName = (tree: unknown, id: string) => normText(get(itemById(tree, id), byAttr('data-action', 'toggle-item')))
+    let tree = at(m, `#/factonio?tab=inbox&item=${HARNESS.id}`)
+    expect([m.focusLog, env.scrolls]).toEqual([[headName(tree, HARNESS.id)], [headName(tree, HARNESS.id)]])
+    tree = again(m)
+    expect(m.focusLog.length).toBe(1)
+    fire(find(itemById(tree, AUDIT.id), byAttr('data-action', 'toggle-item')))
+    tree = again(m)
+    expect([m.focusLog.at(-1), env.scrolls.at(-1), itemById(tree, HARNESS.id).props['data-open']]).toEqual([headName(tree, AUDIT.id), headName(tree, AUDIT.id), 'false'])
   })
 
   test('reply_blocked offers Reply in chat: composer prefill (never sent), else clipboard, with feedback', async () => {

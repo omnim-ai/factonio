@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { PluginRestOptions, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult, RecordedQuery } from './harness'
-import { byAttr, deferred, env, find, findAll, get, makeEvent, mountArea, must, normText, tick } from './harness'
+import { byAttr, deferred, env, find, findAll, get, makeEvent, mountArea, must, normText, setLocation, tick } from './harness'
 import type { LedgerItem, LedgerResponse } from '../types/api.generated'
 
 const { OTHER_REPOS, filtersFromRoute, ledgerRoute, trailQuery } = await import('../views/ledger/filters')
@@ -60,33 +60,21 @@ function v2Env({ caps = ALL_CAPS, trail = () => ok(page(ROWS)), taxonomy = ok(TA
   env.queryData = { v2: (o: Opts) => answers[String(o.queryKey[2])]?.(o) ?? LOADING }
 }
 
-function withLocation<T>(hash: string, fn: () => T): T {
-  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
-  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
-  try {
-    return fn()
-  } finally {
-    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
-    else Object.defineProperty(globalThis, 'location', prev)
-  }
-}
-
 interface Ledger extends Mounted { at: () => unknown }
 
 function mountLedger(query = '', rest?: (path: string, opts?: PluginRestOptions) => unknown): Ledger {
   const m = mountArea('page', rest === undefined ? {} : { rest })
-  const hash = `#/factonio?tab=ledger${query}`
-  return { ...m, at: () => withLocation(hash, () => { m.render(); return m.render() }) }
+  setLocation(`#/factonio?tab=ledger${query}`)
+  return { ...m, at: () => { m.render(); return m.render() } }
 }
 
 /** The /factonio page on the Ledger tab; `select` clicks another page tab (unmounting the Ledger panel). */
 function mountTabs(rest: (path: string, opts?: PluginRestOptions) => unknown) {
   const m = mountArea('page', { rest })
-  let tab = 'ledger'
-  const at = () => withLocation(`#/factonio?tab=${tab}`, () => { m.render(); return m.render() })
+  setLocation('#/factonio?tab=ledger')
+  const at = () => { m.render(); return m.render() }
   const select = (next: string) => {
     click(get(at(), n => n.props['role'] === 'tab' && n.props['data-tab'] === next, `tab ${next}`))
-    tab = next
     at()
   }
   return { m, at, select }
@@ -95,8 +83,8 @@ function mountTabs(rest: (path: string, opts?: PluginRestOptions) => unknown) {
 /** The /factonio page at a route `go` can move (a route change or a cleared filter), read on the next render. */
 function mountRoute(query: string, rest: (path: string, opts?: PluginRestOptions) => unknown) {
   const m = mountArea('page', { rest })
-  let hash = `#/factonio?${query}`
-  return { m, at: () => withLocation(hash, () => { m.render(); return m.render() }), go: (next: string) => { hash = `#/factonio?${next}` } }
+  setLocation(`#/factonio?${query}`)
+  return { m, at: () => { m.render(); return m.render() }, go: (next: string) => { setLocation(`#/factonio?${next}`) } }
 }
 
 const trailQs = (): RecordedQuery[] => env.queries.filter(q => q.key[1] === 'v2' && q.key[2] === 'trail')

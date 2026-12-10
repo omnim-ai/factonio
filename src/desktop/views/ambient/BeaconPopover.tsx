@@ -1,7 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { inboxItemHref, pageHref } from '../../api/routes'
+import { itemHref, pageHref } from '../../api/routes'
 import { getInbox, getWorkstreams, v2Key } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
@@ -20,7 +20,7 @@ const needPhrase = (n: number) => (n > 0 ? `${n} ${n === 1 ? 'needs' : 'need'} y
 
 function ItemRow({ item, taxonomy, onNavigate }: { item: InboxItemV2; taxonomy: TaxonomyResponse | null; onNavigate: () => void }) {
   return <li>
-    <NavLink className="fc2-nav-row fc2-pop-row" href={inboxItemHref(item)} onNavigate={onNavigate}>
+    <NavLink className="fc2-nav-row fc2-pop-row" href={itemHref(item)} onNavigate={onNavigate}>
       {item.needs_you ? <Badge key="b" tone="warn">{kindLabel(taxonomy, item.kind)}</Badge> : <span key="b" className="fc2-tone" data-tone="muted"><Glyph kind="ring" /></span>}
       <span key="t" className="fc2-pop-text">
         <span key="t" className="fc2-nav-title">{item.title}</span>

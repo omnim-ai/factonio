@@ -70,7 +70,4 @@ export function ledgerRoute(filters: LedgerFilters): RouteParams {
   return { tab: 'ledger', ...trailQuery(filters) }
 }
 
-export const sameFilters = (a: LedgerFilters, b: LedgerFilters): boolean =>
-  a.preset === b.preset && a.q === b.q && a.repo === b.repo && a.since === b.since && a.until === b.until && a.workstream === b.workstream
-
 export const presetLabel = (preset: LedgerPreset): string => PRESET_OPTIONS.find(p => p.value === preset)?.label ?? preset

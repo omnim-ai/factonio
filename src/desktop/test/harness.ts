@@ -187,6 +187,8 @@ export const env = {
   paneVisible: true,
   notifications: [] as unknown[],
   navigations: [] as string[],
+  /** Accessible names of the elements `scrollIntoView` was called on. */
+  scrolls: [] as string[],
   /** Answers by `queryKey[1]` (`v2`, ...); anything else stays loading. */
   queryData: {} as Record<string, QueryAnswer>,
   queries: [] as RecordedQuery[],
@@ -200,9 +202,18 @@ export function makeClient(): FakeQueryClient {
 
 const atom = <T>(get: () => T) => ({ get, subscribe: () => () => undefined })
 
-/** The mocked `host`; patch fields for one test with `patchHost`. */
+/** Set the page location (`#/factonio?…`) and fire `hashchange`, like a link, Back or Forward. */
+export function setLocation(hash: string, search = ''): void {
+  Object.defineProperty(globalThis, 'location', { value: { hash, search }, configurable: true, writable: true })
+  globalThis.dispatchEvent(new Event('hashchange'))
+}
+
+/** The mocked `host`; `navigate` moves the hash like the host does. Patch fields for one test with `patchHost`. */
 export const host: Record<string, unknown> = {
-  navigate: (p: string) => { env.navigations.push(p) },
+  navigate: (p: string) => {
+    env.navigations.push(p)
+    setLocation(`#${p.startsWith('#') ? p.slice(1) : p}`)
+  },
   notify: (n: unknown) => { env.notifications.push(n); return 'n' },
   composer: { submit: () => true },
   revealPane: () => undefined,
@@ -230,8 +241,22 @@ function useQuery(opts: UseQueryOptions<unknown>): QueryResult {
   return typeof answer === 'function' ? answer(opts) : answer
 }
 
-const isAtom = (v: unknown): v is { get: () => unknown } =>
+interface Atom { get: () => unknown; listen?: (l: () => void) => () => void; subscribe?: (l: () => void) => () => void }
+
+const isAtom = (v: unknown): v is Atom =>
   typeof v === 'object' && v !== null && typeof (v as { get?: unknown }).get === 'function'
+
+/** The host's `useValue`: read the atom, and mark the reader dirty when it changes (`listen`, else `subscribe`). */
+function useValue(v: unknown): unknown {
+  if (!isAtom(v)) return v
+  const [, bump] = env.hooks.useState<number>(0)
+  env.hooks.useEffect(() => {
+    const on = () => { bump(n => n + 1) }
+    if (typeof v.listen === 'function') return v.listen(on)
+    return typeof v.subscribe === 'function' ? v.subscribe(on) : undefined
+  }, [v])
+  return v.get()
+}
 
 const jsx = (type: string | Component, props: Props | null, key?: unknown): Element =>
   ({ type, props: props ?? {}, key: key === undefined || key === null ? null : String(key) })
@@ -255,7 +280,7 @@ mock.module('@hermes/plugin-sdk', () => ({
   host,
   useQuery,
   useQueryClient: () => env.client,
-  useValue: (v: unknown) => (isAtom(v) ? v.get() : v),
+  useValue,
 }))
 
 Object.defineProperty(globalThis, 'document', {
@@ -417,7 +442,7 @@ export function attachRefs(tree: unknown, focusLog: string[]): void {
     const ref = n.props['ref']
     if (ref === undefined || ref === null) return
     const name = n.props['role'] === 'dialog' ? 'dialog' : String(n.props['id'] ?? n.props['aria-label'] ?? text(n).trim())
-    const el = { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => undefined }
+    const el = { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => { env.scrolls.push(name) } }
     if (typeof ref === 'function') ref(el)
     else (ref as { current: unknown }).current = el
   })
@@ -500,6 +525,7 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
   afterAll(() => { hooks.unmount() })
   const client = makeClient()
   const focusLog: string[] = []
+  Object.defineProperty(globalThis, 'location', { value: { hash: '', search: '' }, configurable: true, writable: true })
   const pass = (dirtyOnly: boolean) => {
     env.hooks = hooks
     env.client = client
@@ -517,25 +543,16 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
   return { rests, focusLog, client, renderCounts: hooks.renderCounts, render: () => pass(false), renderDirty: () => pass(true), unmount: () => hooks.unmount(), posts }
 }
 
-const activeTab = (tree: unknown): unknown => find(tree, byAttr('role', 'tabpanel'))?.node.props['data-tab'] ?? null
 
-function withLocation<T>(hash: string, fn: () => T): T {
-  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
-  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
-  try {
-    return fn()
-  } finally {
-    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
-    else Object.defineProperty(globalThis, 'location', prev)
-  }
+/** Move to `hash` (firing `hashchange`), then run `fn`: the route stays until the next navigation. */
+export function atLocation<T>(hash: string, fn: () => T): T {
+  setLocation(hash)
+  return fn()
 }
 
-/** Mount the `/factonio` page routed to `tab`; a routed tab applies in an effect, so render twice if needed. */
+/** Mount the `/factonio` page routed to `tab`; later renders follow every navigation (the route is live). */
 export function mountPage(tab: string, opts: MountOptions = {}): Mounted {
   const m = mountArea('page', opts)
-  const render = () => withLocation(`#/factonio?tab=${tab}`, () => {
-    const tree = m.render()
-    return activeTab(tree) === tab ? tree : m.render()
-  })
-  return { ...m, render }
+  setLocation(`#/factonio?tab=${tab}`)
+  return m
 }

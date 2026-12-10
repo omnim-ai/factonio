@@ -2,17 +2,10 @@
 // with its status counts, one workstream's detail and its Ledger rows. Every key lives under ['factonio','v2'].
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { useEffect, useQuery, useState } from '../../api/runtime'
+import { useQuery, useState } from '../../api/runtime'
 import { getRepos, getTrail, getWorkstream, getWorkstreams, hasCapability, parseV2Error, taxonomyOnce, v2Key } from '../../api/v2'
 import type { WorkstreamsQuery } from '../../api/v2'
 import type { LedgerResponse, ReposResponse, TaxonomyResponse, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
-
-/** A route-owned value mirrored in state so a click shows at once; a later route change wins. */
-export function useRouted<T extends string | null>(routeValue: T): [T, (next: T) => void] {
-  const [value, setValue] = useState<T>(routeValue)
-  useEffect(() => { setValue(routeValue) }, [routeValue])
-  return [value, setValue]
-}
 
 /** `GET /v2/meta/taxonomy` once per session (`taxonomyOnce`), only when advertised. */
 export function useTaxonomy(ctx: PluginContext): TaxonomyResponse | undefined {

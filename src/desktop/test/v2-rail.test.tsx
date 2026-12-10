@@ -21,7 +21,8 @@ const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false 
 
 const TAXONOMY = {
   version: '1', decision_types: [], results: [], categories: [], phases: [], workstream_statuses: [],
-  stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
+  // Served like the backend: the framing stage first, then the four unit stages a spine names (S1).
+  stages: [{ code: 'framing', label: 'Define / Design' }, { code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
   inbox_kinds: [{ code: 'land_change', label: 'Ready to land' }, { code: 'approve_design', label: 'Approve design' }],
 }
 const unit = (key: string, state: string, title = `Unit ${key}`) => ({ key, title, state, spine: ['pass', 'pass', state === 'running' ? 'running' : 'pending', 'pending'] })
@@ -101,7 +102,7 @@ describe('session watch rail', () => {
   test('header, scoped reads, Active · All with served counts, and the filter persists', async () => {
     const m = mountRail()
     let tree = m.render()
-    expect(normText(get(tree, hasCls('fc2-rail-title')))).toBe('Factonio · sess_rail All workstreams')
+    expect(normText(get(tree, hasCls('fc2-rail-title')))).toBe('Factonio · sess_rail All workstreams ↗')
     expect(link(tree, 'All workstreams').props['href']).toBe('/factonio?tab=workstreams')
     expect(['active', 'all'].map(v => normText(segBtn(tree, v).node))).toEqual(['Active 2', 'All 3'])
     expect(wsIds(tree)).toEqual(['alpha', 'beta'])
@@ -118,7 +119,7 @@ describe('session watch rail', () => {
     const m = mountRail()
     const tree = m.render()
     const needs = get(tree, hasCls('fc2-needs'))
-    expect(findAll(needs, n => n.type === 'li').map(h => normText(h.node))).toEqual(['Ready to land Item land:1', 'Approve design Item design:a'])
+    expect(findAll(needs, n => n.type === 'li').map(h => normText(h.node))).toEqual(['Ready to land Item land:1 ↗', 'Approve design Item design:a ↗'])
     expect(link(needs, 'Ready to land').props['href']).toBe('/factonio?tab=inbox&item=land%3A1')
     fire(find(needs, n => n.type === 'a' && normText(n).startsWith('Approve design')))
     expect(env.navigations).toEqual(['/factonio?tab=inbox&item=design%3Aa'])
@@ -214,14 +215,26 @@ describe('session watch rail', () => {
     expect([menu(m.render()).props['aria-expanded'], m.focusLog.at(-1)]).toEqual(['false', 'Actions for WS alpha'])
   })
 
-  test('a refused archive shows the server message inline and posts nothing else', async () => {
-    const m = mountRail({ rest: () => Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'A card is running.' } } }) })
-    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-menu')))
-    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-archive')))
-    fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'confirm-archive')))
-    await tick()
-    expect(normText(get(section(m.render(), 'alpha'), byAttr('role', 'alert')))).toBe('A card is running.')
-    expect([m.posts().length, m.client.invalidated]).toEqual([1, []])
+  test('a refused archive shows the server message inline and posts nothing else; a 404/409 refetches /v2', async () => {
+    const refuse = (status: number, detail: unknown) => {
+      const m = mountRail({ rest: () => Promise.reject({ status, body: { detail } }) })
+      fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-menu')))
+      fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-archive')))
+      fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'confirm-archive')))
+      return m
+    }
+    for (const [status, detail, msg, refetch] of [
+      [409, { code: 'conflict', message: 'A card is running.' }, 'A card is running.', true],
+      [409, { ok: false, refused: true, error: 'The workstream has running cards.' }, 'The workstream has running cards.', true],
+      [404, 'Unknown workstream.', 'Unknown workstream.', true],
+      [503, { code: 'unavailable', message: 'trail.db is unreadable.' }, 'trail.db is unreadable.', false],
+    ] as const) {
+      env.notifications.length = 0
+      const m = refuse(status, detail)
+      await tick()
+      expect([status, normText(get(section(m.render(), 'alpha'), byAttr('role', 'alert')))]).toEqual([status, msg])
+      expect([status, m.posts().length, m.client.invalidated, env.notifications]).toEqual([status, 1, refetch ? ['factonio/v2'] : [], refetch ? [{ kind: 'error', message: msg }] : []])
+    }
   })
 
   test('an in-flight archive stays single-flight across Cancel and reopening the menu', async () => {
@@ -347,8 +360,11 @@ describe('Beacon global Inbox popover', () => {
     expect([beaconBtn(tree).props['aria-expanded'], beaconBtn(tree).props['aria-haspopup']]).toEqual(['true', 'dialog'])
     expect(findAll(pop, n => n.type === 'h2' || n.type === 'h3').map(h => normText(h.node))).toEqual(['2 need you', 'Being handled · nothing needed from you', 'Running · 9'])
     const hrefs = findAll(pop, n => n.type === 'a' && String(n.props['className']).includes('fc2-pop-row')).map(h => h.node.props['href'])
-    expect(hrefs.slice(0, 3)).toEqual(['/factonio?tab=workstreams&ws=alpha&unit=pr%3A1', '/factonio?tab=repos&repo=acme&harness=1', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'])
+    // K6: a needs-you row opens its Inbox row; a being-handled row opens where it is watched (the Inspector).
+    expect(hrefs.slice(0, 3)).toEqual(['/factonio?tab=inbox&item=land%3A1', '/factonio?tab=inbox&item=harness%3Aacme', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'])
     expect(hrefs.length).toBe(3 + 8)
+    // S1: a running unit's spine names the four unit stages, never the framing stage.
+    expect(String(findAll(pop, hasCls('fc2-spine'))[0]?.node.props['aria-label'])).toMatch(/^Build \w+, Mechanical Verification \w+, AI Verification \w+, Merge Gate \w+$/)
     expect(normText(pop)).toContain('and 1 more in Workstreams')
     expect(normText(pop)).toContain('Ready to land Item land:1 ctx land:1')
   })
@@ -368,7 +384,7 @@ describe('Beacon global Inbox popover', () => {
     let { m, tree } = openBeacon()
     fire(find(tree, n => n.type === 'a' && normText(n).startsWith('approve_harness')))
     tree = m.render()
-    expect([env.navigations, find(tree, byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=repos&repo=acme&harness=1'], null])
+    expect([env.navigations, find(tree, byAttr('role', 'dialog'))]).toEqual([['/factonio?tab=inbox&item=harness%3Aacme'], null])
     ;({ m, tree } = openBeacon())
     expect(m.focusLog.at(-1)).toBe('dialog')
     keydown(get(tree, byAttr('role', 'dialog')), 'Escape')
@@ -426,7 +442,7 @@ function renderYourTurn(props: Rec, ctx: Rec = {}) {
 }
 
 describe('::your-turn card', () => {
-  test('step, where and command (host clipboard door) plus this session\'s inbox items linking to the Inbox', async () => {
+  test('step, where and command (host clipboard door) plus this session\'s items: needs-you to the Inbox, the rest to the Inspector', async () => {
     serve({ status: status(ATT(2)), 'meta/taxonomy': TAXONOMY, [`inbox/session/${S}`]: SESSION_INBOX })
     const copied: string[] = []
     const render = renderYourTurn({ attrs: { do: 'Rotate key', where: 'terminal', cmd: 'vault rotate' }, sessionId: S }, { os: { writeClipboard: async (t: string) => { copied.push(t); return true } } })
@@ -439,7 +455,7 @@ describe('::your-turn card', () => {
     expect([copied, env.notifications.at(-1)]).toEqual([['vault rotate'], { kind: 'info', message: 'Copied command' }])
     const items = findAll(get(tree, hasCls('fc2-yt-items')), n => n.type === 'a')
     expect(items.map(h => [normText(h.node), h.node.props['href']])).toEqual([
-      ['Ready to land Item land:1', '/factonio?tab=inbox&item=land%3A1'], ['Approve design Item design:a', '/factonio?tab=inbox&item=design%3Aa'], ['Item fyi:1', '/factonio?tab=inbox&item=fyi%3A1'],
+      ['Ready to land Item land:1 ↗', '/factonio?tab=inbox&item=land%3A1'], ['Approve design Item design:a ↗', '/factonio?tab=inbox&item=design%3Aa'], ['Item fyi:1 ↗', '/factonio?tab=workstreams&ws=alpha&unit=pr%3A1'],
     ])
     serve({ status: status(ATT(0)), [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [] } })
     expect(normText(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toContain('Nothing is waiting on you in this session.')

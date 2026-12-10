@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult, RecordedQuery } from './harness'
-import { byAttr, env, find, findAll, get, makeEvent, mountArea, must, normText } from './harness'
+import { byAttr, env, find, findAll, get, makeEvent, mountArea, must, normText, setLocation } from './harness'
 import type { InsightsBucket, InsightsResponse, InsightsTile, PolicyResponse } from '../types/api.generated'
 
 const { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tileValue } = await import('../views/insights/tiles')
@@ -56,22 +56,12 @@ function v2Env(caps = CAPS, insights: QueryResult = ok(INSIGHTS), policy: QueryR
   env.queryData = { v2: (o: Opts) => answers[String(o.queryKey[2])]?.() ?? LOADING }
 }
 
-function withLocation<T>(hash: string, fn: () => T): T {
-  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
-  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
-  try {
-    return fn()
-  } finally {
-    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
-    else Object.defineProperty(globalThis, 'location', prev)
-  }
-}
-
 interface Page extends Mounted { at: () => unknown }
 
 function mountInsights(query = ''): Page {
   const m = mountArea('page')
-  return { ...m, at: () => withLocation(`#/factonio?tab=insights${query}`, () => { m.render(); return m.render() }) }
+  setLocation(`#/factonio?tab=insights${query}`)
+  return { ...m, at: () => { m.render(); return m.render() } }
 }
 
 const lastInsights = (): RecordedQuery => must(env.queries.filter(q => q.key[1] === 'v2' && q.key[2] === 'insights').at(-1), 'insights query')
