@@ -1,6 +1,7 @@
 """Python architecture checker template (`.factonio/architecture_check.py`): `layers` / `module_layers` /
-`fail_on_unmapped` / `forbidden_edges` rules, their baselined violation arrays, fail-closed rule validation and
-rule-preserving `--write-baseline`, over real temp source trees."""
+`fail_on_unmapped` / `forbidden_edges` rules, their baselined violation arrays, fail-closed rule validation,
+rule-preserving `--write-baseline`, the `--base` shrink-only ratchet (real temp git repos) and `--sarif` output
+(checked with the `sarif` Report Parser and `reports.gate_report`), over real temp source trees."""
 
 from __future__ import annotations
 
@@ -8,18 +9,24 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import stat
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
+from tests._harness_fixtures import _commit_all, _git
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.adapters.reports.sarif import SarifReportParser
+from factonio.harness import reports
 from factonio.harness.profiles import compute_python_architecture_baseline
 
 
@@ -64,9 +71,13 @@ class _Repo:
     def set_baseline(self, data: Any) -> None:
         self.baseline.write_text(json.dumps(data), encoding="utf-8")
 
-    def run(self, *extra: str) -> tuple[int, str, str]:
+    def run(self, *extra: str, base_env: Optional[str] = None) -> tuple[int, str, str]:
+        """Runs the CLI with ``FACTONIO_BASE_REF`` unset (or set to ``base_env``) so the caller's env never leaks."""
+        env = {k: v for k, v in os.environ.items() if k != "FACTONIO_BASE_REF"}
+        env.update({} if base_env is None else {"FACTONIO_BASE_REF": base_env})
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
             code = arch.main(["--root", str(self.root), "--baseline", str(self.baseline), *extra])
         return code, out.getvalue(), err.getvalue()
 
@@ -240,6 +251,318 @@ class TestFailClosedRules(unittest.TestCase):
         empty = arch.parse_rules({})
         self.assertEqual((empty.layers, empty.forbidden_edges), (None, None))
         self.assertEqual(arch.rule_violations({"a": {"b"}, "b": set()}, empty), {})
+
+
+class _GitRepo(_Repo):
+    """A committed source tree with the baseline at ``baseline.json`` (``HEAD`` is the ratchet base)."""
+
+    def __init__(self, test: unittest.TestCase, sources: dict[str, str], baseline: Any = None) -> None:
+        super().__init__(test, sources)
+        _git(self.root, "init", "-q")
+        if baseline is not None:
+            self.set_baseline(baseline)
+        _commit_all(self.root, "base")
+
+    def sarif(self, *extra: str) -> tuple[int, str, Optional[dict[str, Any]]]:
+        code, out, err = self.run("--sarif", str(self.root / "out.sarif"), *extra)
+        path = self.root / "out.sarif"
+        return code, out + err, json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+RECORDED: dict[str, Any] = {
+    "schema_version": 1, "cycles": [["a", "b", "c"]], "auto_discover_pure_core": True,
+    "pure_core_modules": ["app.domain", "app.core.x"], "pure_core_io": {"app.domain": ["socket"]},
+    "enforce_sdp": True, "sdp_violations": [["a", "b"]], "layers": ["low", "mid", "high"],
+    "module_layers": {"app.domain": "low", "app.web": "high"}, "fail_on_unmapped": True,
+    "forbidden_edges": [{"from": "app.domain", "to": "app.web", "reason": "pure"}],
+    "layer_violations": [["app.x", None]], "forbidden_edge_violations": [["app.domain.m", "app.web"]],
+}
+MODULES = {"a", "b", "c", "app.domain", "app.core.x", "app.core.y", "app.web"}
+
+
+class TestRatchetCore(unittest.TestCase):
+    GROWTH = [
+        ({"cycles": [["a", "b", "d"]]}, "cycles grew: a -> b -> d"),
+        ({"pure_core_io": {"app.domain": ["socket", "ssl"]}}, "pure_core_io grew: app.domain: ssl"),
+        ({"pure_core_io": {"app.core.x": ["socket"]}}, "pure_core_io grew: app.core.x: socket"),
+        ({"sdp_violations": [["a", "b"], ["b", "c"]]}, 'sdp_violations grew: ["b", "c"]'),
+        ({"layer_violations": [["app.x", None], ["app.y", None]]}, 'layer_violations grew: ["app.y", null]'),
+        ({"forbidden_edge_violations": [["app.domain.m", "app.web"], ["app.domain.n", "app.web"]]},
+         'forbidden_edge_violations grew: ["app.domain.n", "app.web"]'),
+    ]
+    WEAKENING = [
+        ({"enforce_sdp": False}, "enforce_sdp weakened from true to false"),
+        ({"fail_on_unmapped": False}, "fail_on_unmapped weakened from true to false"),
+        ({"auto_discover_pure_core": False}, "auto_discover_pure_core turned off, dropping covered module app.core.y"),
+        ({"pure_core_modules": ["app.domain"]}, "pure_core_modules dropped app.core.x, which still exists"),
+        ({"layers": ["low", "high"]}, 'layers dropped or reordered: ["low", "mid", "high"] -> ["low", "high"]'),
+        ({"layers": ["mid", "low", "high"]}, "layers dropped or reordered"),
+        ({"module_layers": {"app.domain": "low"}}, "module_layers entry app.web removed or re-pointed from high"),
+        ({"module_layers": {"app.domain": "mid", "app.web": "high"}}, "module_layers entry app.domain removed"),
+        ({"forbidden_edges": [{"from": "app.domain", "to": "app.web"}]},
+         'forbidden_edges rule removed: {"from": "app.domain", "reason": "pure", "to": "app.web"}'),
+    ]
+
+    def test_unchanged_shrunk_or_strengthened_baseline_passes(self):
+        self.assertEqual(arch.ratchet_failures(RECORDED, RECORDED, MODULES), [])
+        shrunk = {**RECORDED, "cycles": [["a", "b"]], "pure_core_io": {}, "sdp_violations": [], "layer_violations": [],
+                  "forbidden_edge_violations": [], "layers": ["base", "low", "mid", "top", "high"],
+                  "module_layers": {**RECORDED["module_layers"], "app.core": "mid"},
+                  "forbidden_edges": [*RECORDED["forbidden_edges"], {"from": "a", "to": "b"}],
+                  "pure_core_modules": ["app.domain", "app.core.x", "app.core.y"]}
+        self.assertEqual(arch.ratchet_failures(RECORDED, shrunk, MODULES), [])
+        gone = {**RECORDED, "pure_core_modules": ["app.domain"]}
+        self.assertEqual(arch.ratchet_failures(RECORDED, gone, MODULES - {"app.core.x"}), [])
+        pinned = {**RECORDED, "auto_discover_pure_core": False, "pure_core_modules": sorted(MODULES & {
+            "app.domain", "app.core.x", "app.core.y"})}
+        self.assertEqual(arch.ratchet_failures(RECORDED, pinned, MODULES), [])
+
+    def test_growth_and_weakening_each_fail(self):
+        for change, message in self.GROWTH + self.WEAKENING:
+            with self.subTest(change=change):
+                failures = arch.ratchet_failures(RECORDED, {**RECORDED, **change}, MODULES)
+                self.assertEqual(len(failures), 1, failures)
+                self.assertTrue(failures[0].startswith(f"baseline ratchet: {message}"), failures)
+
+    def test_absent_base_passes_and_deleted_live_fails(self):
+        self.assertEqual(arch.ratchet_failures(None, RECORDED, MODULES), [])
+        self.assertEqual(arch.ratchet_failures(None, None, MODULES), [])
+        self.assertEqual(arch.ratchet_failures(RECORDED, None, MODULES),
+                         ["baseline ratchet: the live baseline was deleted"])
+        removed = {k: v for k, v in RECORDED.items() if k not in ("layers", "module_layers", "fail_on_unmapped")}
+        self.assertEqual(len(arch.ratchet_failures(RECORDED, removed, MODULES)), 4)
+
+    def test_parse_baseline_fails_closed(self):
+        for text, pattern in [("{", "not valid JSON"), ("[]", "must be a JSON object"), ('{"a": NaN}', "NaN"),
+                              ('{"cycles": [[1]]}', "cycles must be"), ('{"cycles": null}', "cycles must be"),
+                              ('{"pure_core_io": {"m": "socket"}}', "pure_core_io must"),
+                              ('{"pure_core_modules": [""]}', "pure_core_modules must"),
+                              ('{"sdp_violations": [["a"]]}', "sdp_violations must"), ('{"layers": 1}', "layers")]:
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, f"^label.*{pattern}"):
+                arch.parse_baseline(text, "label")
+        self.assertEqual(arch.parse_baseline(json.dumps(RECORDED), "label"), RECORDED)
+
+
+class TestRatchetCli(unittest.TestCase):
+    def setUp(self):
+        self.repo = _GitRepo(self, SOURCES, {})
+        self.repo.recorded()
+        _commit_all(self.repo.root, "baseline")
+        self.data = json.loads(self.repo.baseline.read_text(encoding="utf-8"))
+        self.grown = {**self.data, "cycles": [*self.data["cycles"], ["x", "y"]]}
+
+    def test_skipped_without_base_and_with_no_base(self):
+        self.repo.set_baseline(self.grown)
+        self.assertEqual(self.repo.run()[0], 0)
+        self.assertEqual(self.repo.run("--no-base", base_env="HEAD")[0], 0)
+        self.assertEqual(self.repo.run("--no-base", "--base", "HEAD")[0], 0)
+        self.assertEqual(self.repo.run(base_env="")[0], 0)
+
+    def test_env_default_and_explicit_base_detect_growth(self):
+        self.repo.set_baseline(self.grown)
+        expected = (1, "baseline ratchet: cycles grew: x -> y\n", "")
+        self.assertEqual(self.repo.run(base_env="HEAD"), expected)
+        self.assertEqual(self.repo.run("--base", "HEAD"), expected)
+        code, out, _ = self.repo.run("--base", "HEAD", "--json")
+        self.assertEqual((code, json.loads(out)["violations"]), (1, ["baseline ratchet: cycles grew: x -> y"]))
+
+    def test_unchanged_new_and_merge_base_baselines_pass(self):
+        self.assertEqual(self.repo.run("--base", "HEAD"), (0, "architecture_check: no new violations\n", ""))
+        _git(self.repo.root, "rm", "-q", "baseline.json")
+        _commit_all(self.repo.root, "drop")
+        self.repo.set_baseline(self.grown)
+        self.assertEqual(self.repo.run("--base", "HEAD")[0], 0, "absent at the merge-base: a new baseline")
+        self.repo.baseline.unlink()
+        _git(self.repo.root, "checkout", "-q", "-b", "feature", "HEAD~1")
+        self.repo.set_baseline(self.grown)
+        _commit_all(self.repo.root, "feature")
+        code, out, _ = self.repo.run("--base", "main")
+        self.assertEqual((code, out), (1, "baseline ratchet: cycles grew: x -> y\n"), "compared at the merge-base")
+
+    def test_deleted_live_baseline_fails(self):
+        self.repo.baseline.unlink()
+        code, out, _ = self.repo.run("--base", "HEAD")
+        self.assertEqual(code, 1)
+        self.assertIn("baseline ratchet: the live baseline was deleted", out.splitlines())
+
+    def test_weakened_rule_fails(self):
+        self.repo.set_baseline({**self.data, **LAYERS})
+        self.repo.recorded()
+        _commit_all(self.repo.root, "layers")
+        self.assertEqual(self.repo.run("--base", "HEAD")[0], 0)
+        self.repo.set_baseline({**json.loads(self.repo.baseline.read_text(encoding="utf-8")), "layers": ["domain"],
+                                "module_layers": {"app.domain": "domain"}})
+        code, out, _ = self.repo.run("--base", "HEAD")
+        self.assertEqual(code, 1)
+        self.assertEqual(out.splitlines(), [
+            'baseline ratchet: layers dropped or reordered: ["domain", "adapters"] -> ["domain"]',
+            "baseline ratchet: module_layers entry app.adapters removed or re-pointed from adapters"])
+
+    def test_errors_exit_2_without_sarif(self):
+        outside = tempfile.TemporaryDirectory(prefix="arch-outside-")
+        self.addCleanup(outside.cleanup)
+        link = self.repo.root / "link.json"
+        link.symlink_to(self.repo.baseline)
+        cases = [(("--base", "no-such-ref"), "merge-base no-such-ref HEAD failed"),
+                 (("--base=-x",), "must be non-empty and not start with '-'"), (("--base", ""), "must be non-empty"),
+                 (("--base", "HEAD", "--baseline", str(Path(outside.name) / "b.json")), "outside the root"),
+                 (("--base", "HEAD", "--baseline", str(link)), "Errno"),
+                 (("--base", "HEAD", "--baseline", str(self.repo.root / "app")), "must be a regular file")]
+        for extra, pattern in cases:
+            with self.subTest(extra=extra):
+                code, out, err = self.repo.run("--sarif", str(self.repo.root / "out.sarif"), *extra)
+                self.assertEqual((code, out), (2, ""), err)
+                self.assertRegex(err, f"^architecture_check: .*{pattern}")
+                self.assertFalse((self.repo.root / "out.sarif").exists())
+
+    def test_unparseable_base_copy_exits_2(self):
+        self.repo.baseline.write_text("{", encoding="utf-8")
+        _commit_all(self.repo.root, "broken")
+        self.repo.set_baseline(self.data)
+        code, _, err = self.repo.run("--base", "HEAD")
+        self.assertEqual(code, 2)
+        self.assertIn("baseline.json at HEAD is not valid JSON", err)
+
+    def test_write_baseline_never_runs_the_ratchet(self):
+        tree = _Repo(self, SOURCES)
+        self.assertEqual(tree.run("--write-baseline", base_env="HEAD")[0], 0)
+        self.assertEqual(tree.run(base_env="HEAD")[0], 2, "not a git repository")
+
+
+def _parsed(log: dict[str, Any]) -> dict[str, Any]:
+    return dict(SarifReportParser().parse(json.dumps(log).encode()).metrics)
+
+
+class TestSarifOutput(unittest.TestCase):
+    def test_new_and_baselined_violations_with_suppressions(self):
+        repo = _GitRepo(self, SOURCES)
+        data = {**repo.recorded(), **LAYERS, "forbidden_edges": [{"from": "app.adapters.web", "to": "app.cli"}]}
+        repo.set_baseline({**data, "layer_violations": [["app.domain.model", "app.adapters.db"]]})
+        repo.write("app/domain/extra.py", "import app.adapters.web\n")
+        code, out, log = repo.sarif()
+        assert log is not None
+        self.assertEqual(code, 1, out)
+        run = log["runs"][0]
+        self.assertEqual((log["version"], len(log["runs"]), run["tool"]["driver"]["name"]),
+                         ("2.1.0", 1, "factonio-architecture-check"))
+        ids = [rule["id"] for rule in run["tool"]["driver"]["rules"]]
+        self.assertEqual(ids, sorted(["adp-cycle", "pure-core-io", "sdp", "layer-upward-import",
+                                      "layer-unmapped-module", "forbidden-edge", "baseline-ratchet"]))
+        rows = [(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                 r["locations"][0]["physicalLocation"]["region"]["startLine"], "suppressions" in r)
+                for r in run["results"]]
+        self.assertEqual(rows, [("adp-cycle", "app/adapters/db.py", 2, True),
+                                ("forbidden-edge", "app/adapters/web.py", 2, False),
+                                ("layer-upward-import", "app/domain/extra.py", 1, False),
+                                ("layer-upward-import", "app/domain/model.py", 5, True)])
+        self.assertTrue(all(ids[r["ruleIndex"]] == r["ruleId"] and r["level"] == "error" for r in run["results"]))
+        self.assertEqual(run["results"][0]["suppressions"], [{"justification": "recorded in the architecture baseline",
+                                                               "kind": "external", "status": "accepted"}])
+        self.assertEqual(len(out.splitlines()), 2)
+        metrics = _parsed(log)
+        self.assertEqual((metrics["error_count"], metrics["suppressed_count"]), (2, 2))
+
+    def test_ratchet_failures_are_errors_at_the_baseline_path(self):
+        repo = _GitRepo(self, SOURCES, {})
+        repo.recorded()
+        _commit_all(repo.root, "baseline")
+        data = json.loads(repo.baseline.read_text(encoding="utf-8"))
+        repo.set_baseline({**data, "cycles": [*data["cycles"], ["x", "y"]], "sdp_violations": [["x", "y"]]})
+        code, _, log = repo.sarif("--base", "HEAD")
+        assert log is not None
+        self.assertEqual(code, 1)
+        ratchet = [r for r in log["runs"][0]["results"] if r["ruleId"] == "baseline-ratchet"]
+        self.assertEqual([(r["message"]["text"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                           r["locations"][0]["physicalLocation"]["region"]["startLine"]) for r in ratchet],
+                         [("baseline ratchet: cycles grew: x -> y", "baseline.json", 1),
+                          ('baseline ratchet: sdp_violations grew: ["x", "y"]', "baseline.json", 1)])
+        self.assertEqual((_parsed(log)["error_count"], _parsed(log)["suppressed_count"]), (2, 1))
+
+    def test_cycle_and_sdp_locations(self):
+        repo = _Repo(self, {"a.py": "\nimport b\n", "b.py": "import a\nimport c\n", "c.py": "", "d.py": "import a\n",
+                            "e.py": "import a\n"})
+        repo.set_baseline({"enforce_sdp": True})
+        code, out, _ = repo.run("--sarif", str(repo.root / "out.sarif"))
+        log = json.loads((repo.root / "out.sarif").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        rows = [(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                 r["locations"][0]["physicalLocation"]["region"]["startLine"], r["message"]["text"])
+                for r in log["runs"][0]["results"]]
+        self.assertEqual(rows, [("adp-cycle", "a.py", 2, "new import cycle: a -> b"),
+                                ("sdp", "a.py", 2, "new SDP violation: a -> b (depends on a less stable module)")])
+        self.assertEqual(out.splitlines(), [m for *_, m in rows])
+
+    def test_uri_encoding_keeps_messages_readable(self):
+        name = "app/domain/we ird#1%?.py"
+        repo = _Repo(self, {"app/__init__.py": "", "app/domain/__init__.py": "", name: "\nimport socket\n"})
+        repo.set_baseline({"layers": ["x"], "fail_on_unmapped": True})
+        code, out, _ = repo.run("--sarif", str(repo.root / "out.sarif"))
+        log = json.loads((repo.root / "out.sarif").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        found = {(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                  r["locations"][0]["physicalLocation"]["region"]["startLine"], r["message"]["text"])
+                 for r in log["runs"][0]["results"]}
+        self.assertIn(("pure-core-io", "app/domain/we%20ird%231%25%3F.py", 2,
+                       "new I/O import in pure-core module app.domain.we ird#1%?: socket"), found)
+        self.assertIn(("layer-unmapped-module", "app/domain/we%20ird%231%25%3F.py", 1,
+                       "new unmapped module: app.domain.we ird#1%? matches no module_layers entry"), found)
+        self.assertIn(("layer-unmapped-module", "app/__init__.py", 1,
+                       "new unmapped module: app matches no module_layers entry"), found)
+        self.assertEqual(_parsed(log)["error_count"], len(out.splitlines()))
+
+    def test_deterministic_private_atomic_write_and_report_gate(self):
+        repo = _GitRepo(self, SOURCES)
+        repo.recorded()
+        (repo.root / "build" / "factonio").mkdir(parents=True)
+        rel = "build/factonio/architecture-python.sarif"
+        target = repo.root / rel
+        first = repo.run("--sarif", str(target), "--base", "HEAD")
+        data = target.read_bytes()
+        target.chmod(0o644)
+        self.assertEqual(repo.run("--sarif", str(target), "--base", "HEAD"), first)
+        self.assertEqual((first[0], target.read_bytes()), (0, data))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertTrue(data.endswith(b"}\n"))
+        self.assertEqual(json.loads(data), json.loads(json.dumps(json.loads(data), sort_keys=True)))
+        self.assertEqual(sorted(os.listdir(target.parent)), ["architecture-python.sarif"])
+        config = reports.report_config({"kind": "architecture", "report": {"parser": "sarif", "path": rel}})
+        assert config is not None
+        gated = reports.gate_report(repo.root, config, timed_out=False)
+        self.assertTrue(gated["ok"], gated)
+        self.assertEqual((gated["metrics"]["error_count"], gated["metrics"]["suppressed_count"]), (0, 1))
+
+    def test_unsafe_sarif_paths_exit_2_writing_nothing(self):
+        repo = _Repo(self, SOURCES)
+        outside = tempfile.TemporaryDirectory(prefix="arch-outside-")
+        self.addCleanup(outside.cleanup)
+        (repo.root / "out").mkdir()
+        (repo.root / "dirlink").symlink_to(repo.root / "out")
+        (repo.root / "escape").symlink_to(outside.name)
+        victim = repo.root / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        (repo.root / "out" / "link.sarif").symlink_to(victim)
+        cases = [(str(Path(outside.name) / "x.sarif"), "outside the root"),
+                 (str(repo.root / "escape" / "x.sarif"), "outside the root"),
+                 (str(repo.root / "dirlink" / "x.sarif"), "Errno"),
+                 (str(repo.root / "missing" / "x.sarif"), "Errno"),
+                 (str(repo.root / "out" / "link.sarif"), "not a regular file"),
+                 (str(repo.root / "out"), "not a regular file")]
+        for path, pattern in cases:
+            with self.subTest(path=path):
+                code, out, err = repo.run("--sarif", path)
+                self.assertEqual((code, out), (2, ""))
+                self.assertRegex(err, f"^architecture_check: .*{pattern}")
+        with mock.patch.object(arch.os, "replace", side_effect=OSError("replace failed")):
+            code, _, err = repo.run("--sarif", str(repo.root / "out" / "x.sarif"))
+        self.assertEqual((code, err), (2, "architecture_check: replace failed\n"), "the temp file is removed")
+        self.assertEqual(sorted(os.listdir(repo.root / "out")), ["link.sarif"])
+        self.assertEqual((os.listdir(outside.name), victim.read_text(encoding="utf-8")), ([], "keep"))
+
+    def test_malformed_rules_write_no_sarif(self):
+        repo = _Repo(self, SOURCES)
+        repo.set_baseline({"layers": "x"})
+        self.assertEqual(repo.run("--sarif", str(repo.root / "out.sarif"))[0], 2)
+        self.assertFalse((repo.root / "out.sarif").exists())
 
 
 if __name__ == "__main__":
