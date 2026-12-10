@@ -16,6 +16,7 @@ const pf = (effective: string | number | null, source: PolicyFieldV2['source'] =
 const DEFAULTS = {
   merge_policy: pf('ask', 'global', 'ask'), merge_method: pf('squash'), publish_policy: pf('ask'), max_retries: pf(3),
   gate_verify_on_ci: pf('auto'), overlap_rebase_policy: pf('strict'), default_rigor: pf('standard'), design_provider: pf('hermes'), design_approval: pf('ask'),
+  o11y_check: pf('off'), flag_audit: pf('off'),
 }
 const repoDefaults = { ...DEFAULTS, merge_policy: pf('ask', 'global', null, 'ask') }
 const act = (o: Partial<ActionV2>): ActionV2 => ({
