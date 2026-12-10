@@ -2216,7 +2216,9 @@ def _collect_trail_export(args: Any) -> tuple[list[WorkstreamExport], Optional[s
 
 
 def _handle_trail_export(args: Any, as_json: bool) -> None:
-    rejected = [flag for dest, flag in _NOT_EXPORT_FLAGS if getattr(args, dest, None) not in (None, False)]
+    # Identity, not equality: `--limit 0` == False must still be rejected.
+    rejected = [flag for dest, flag in _NOT_EXPORT_FLAGS
+                if getattr(args, dest, None) is not None and getattr(args, dest) is not False]
     if rejected:
         _usage_error_exit(f"trail export-otlp does not accept {', '.join(rejected)}", as_json)
     if args.send:

@@ -750,9 +750,10 @@ class TestTrailExportOtlp(unittest.TestCase):
                 self.assertEqual((argv, code), (argv, 2))
                 self.assertIn("require `hermes factonio trail export-otlp`", err)
             for argv in (("--audit",), ("--recall",), ("--query", "q"), ("--phase", "build"), ("--card", "t_1"),
-                         ("--limit", "5"), ("--markdown",)):
+                         ("--limit", "5"), ("--limit", "0"), ("--limit", "0", "--out", str(home / "t.jsonl")),
+                         ("--markdown",)):
                 code, out, _ = _run("trail", "export-otlp", *argv, "--json")
-                self.assertEqual((argv, code), (argv, 2))
+                self.assertEqual((argv, code, json.loads(out)["ok"]), (argv, 2, False))
                 self.assertIn(argv[0], json.loads(out)["error"])
             code, out, _ = _run("trail", "export", "--json")
             self.assertEqual((code, json.loads(out)["error"]), (2, "invalid trail action (choose from export-otlp)"))
