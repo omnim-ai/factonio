@@ -22,6 +22,8 @@ PY_TOOLKIT = (T("ruff", "static_check", "lint-python"), T("mypy", "static_check"
 JS_TOOLKIT = (T("oxlint", "static_check", "lint-js"), T("tsrs", "static_check", "typecheck-js"),
               T("stryker", "mutation", "mutation"))
 STATEFUL_NONE: dict[str, Any] = {"gaps": [], "waived": []}
+O11Y_ON: dict[str, Any] = {"opt_ins": {"o11y_check": "on"}}
+FLAG_ON: dict[str, Any] = {"opt_ins": {"flag_audit": "on"}}
 
 
 def _hook(name: str, kind: str, **extra: Any) -> dict[str, Any]:
@@ -129,16 +131,23 @@ class TestStatus(unittest.TestCase):
         cases: dict[str, tuple[dict[str, Any], str, list[str]]] = {
             "required hook": ({"hooks": [_hook("o", "o11y_check")], "capabilities": sdk, "waivers": waiver},
                               "gated", []),
+            "required hook, opted in": ({"hooks": [_hook("o", "o11y_check")], "capabilities": sdk, **O11Y_ON},
+                                        "gated", []),
             "waived": ({"hooks": [_hook("o", "o11y_check", optional=True)], "capabilities": sdk, "waivers": waiver},
                        "waived", []),
             "optional hook": ({"hooks": [_hook("o", "o11y_check", optional=True)]}, "optional_only", ["adopt", "waive"]),
-            "configured sdk": ({"capabilities": sdk}, "gap", ["adopt", "waive"]),
-            "external signal": ({"signals": ["o11y_check"]}, "gap", ["waive"]),
+            "configured sdk": ({"capabilities": sdk, **O11Y_ON}, "gap", ["adopt", "waive"]),
+            "configured sdk, off": ({"capabilities": sdk}, "not_applicable", []),
+            "configured sdk, explicit off": ({"capabilities": sdk, "opt_ins": {"o11y_check": "off"}},
+                                             "not_applicable", []),
+            "configured sdk, other opt-in": ({"capabilities": sdk, **FLAG_ON}, "not_applicable", []),
+            "external signal": ({"signals": ["o11y_check"], **O11Y_ON}, "gap", ["waive"]),
+            "external signal, off": ({"signals": ["o11y_check"]}, "not_applicable", []),
             "unconfigured sdk": ({"capabilities": {"tracing_sdks": [_cap("opentelemetry-go", "go", False)]}},
                                  "not_applicable", []),
             "other capability": ({"capabilities": {"linters": [_cap("ruff", "python")]}}, "not_applicable", []),
-            "other signal": ({"signals": ["flag_audit"]}, "not_applicable", []),
-            "no signal": ({}, "not_applicable", []),
+            "other signal": ({"signals": ["flag_audit"], **O11Y_ON}, "not_applicable", []),
+            "no signal": ({**O11Y_ON}, "not_applicable", []),
         }
         for label, (kw, status, actions) in cases.items():
             with self.subTest(label):
@@ -181,17 +190,58 @@ class TestFlagAuditSignal(unittest.TestCase):
                                **sig), "waived", []),
             "optional_only": (_report(hooks=[_hook("o", "flag_audit", optional=True)], **sig), "optional_only",
                               ["adopt", "waive"]),
-            "gap": (_report(**sig), "gap", ["waive"]),
-            "no signal": (_report(), "not_applicable", []),
-            "other signal": (_report(signals=("o11y_check",)), "not_applicable", []),
+            "gap": (_report(**sig, **FLAG_ON), "gap", ["waive"]),
+            "off": (_report(**sig), "not_applicable", []),
+            "other opt-in": (_report(**sig, **O11Y_ON), "not_applicable", []),
+            "no signal": (_report(**FLAG_ON), "not_applicable", []),
+            "other signal": (_report(signals=("o11y_check",), **FLAG_ON), "not_applicable", []),
         }
         for label, (report, status, actions) in cases.items():
             with self.subTest(label):
                 flag = _cat(report, "flag_audit")
                 self.assertEqual((flag["status"], flag["actions"], flag["phase"]), (status, actions, 2))
-        gap = _report(**sig)
+        gap = _report(**sig, **FLAG_ON)
         self.assertEqual((gap["summary"]["gap"], gap["summary"]["planned"]), (7, 0))
         self.assertEqual(_cat(gap, "o11y_check")["status"], "not_applicable")
+        off = _report(**sig)
+        self.assertEqual((off["summary"]["gap"], off["summary"]["not_applicable"]), (6, 4))
+
+
+class TestOptIns(unittest.TestCase):
+    def test_opted_in_signal_gates_only_phase_2_categories(self) -> None:
+        on = {"o11y_check": "on", "flag_audit": "on"}
+        cases = (("mutation", True, {}, True), ("mutation", False, on, False), ("visual_diff", True, {}, True),
+                 ("o11y_check", True, on, True), ("o11y_check", True, {"o11y_check": "off"}, False),
+                 ("o11y_check", True, {"flag_audit": "on"}, False), ("o11y_check", False, on, False),
+                 ("flag_audit", True, {"flag_audit": "on"}, True), ("flag_audit", True, {}, False),
+                 ("flag_audit", True, {"flag_audit": "ON"}, False), ("flag_audit", False, on, False))
+        for category, detected, opt_ins, want in cases:
+            with self.subTest(category=category, detected=detected, opt_ins=opt_ins):
+                self.assertIs(g.opted_in_signal(category, detected, opt_ins), want)
+
+    def test_opt_ins_block_echoes_only_exact_on(self) -> None:
+        self.assertEqual(_report()["opt_ins"], {"o11y_check": "off", "flag_audit": "off"})
+        self.assertEqual(_report(opt_ins=None)["opt_ins"], {"o11y_check": "off", "flag_audit": "off"})
+        self.assertEqual(_report(opt_ins={"o11y_check": "on", "flag_audit": "ON", "mutation": "on"})["opt_ins"],
+                         {"o11y_check": "on", "flag_audit": "off"})
+        self.assertEqual(_report(opt_ins={"flag_audit": "on", "o11y_check": " on"})["opt_ins"],
+                         {"o11y_check": "off", "flag_audit": "on"})
+
+    def test_off_keeps_detected_signals_not_applicable_and_required_hooks_gated(self) -> None:
+        detected = {"capabilities": {"tracing_sdks": [_cap("opentelemetry-python", "python")]},
+                    "signals": ("flag_audit",), "stacks": ["python"]}
+        hooks = [_hook("o", "o11y_check"), _hook("f", "flag_audit")]
+        for opt_ins, want in ((None, ("not_applicable", [])), ({"o11y_check": "off", "flag_audit": "off"},
+                                                               ("not_applicable", []))):
+            with self.subTest(opt_ins=opt_ins):
+                report = _report(**detected, opt_ins=opt_ins)
+                for category in ("o11y_check", "flag_audit"):
+                    self.assertEqual((_cat(report, category)["status"], _cat(report, category)["actions"]), want)
+                gated = _report(**detected, hooks=hooks, opt_ins=opt_ins)
+                self.assertEqual([_cat(gated, c)["status"] for c in ("o11y_check", "flag_audit")], ["gated"] * 2)
+        both_on = _report(**detected, opt_ins={"o11y_check": "on", "flag_audit": "on"})
+        self.assertEqual([(_cat(both_on, c)["status"], _cat(both_on, c)["actions"]) for c in ("o11y_check", "flag_audit")],
+                         [("gap", ["adopt", "scaffold", "waive"]), ("gap", ["scaffold", "waive"])])
 
 
 class TestWaivers(unittest.TestCase):
@@ -364,14 +414,17 @@ class TestActions(unittest.TestCase):
         sdk = {"tracing_sdks": [_cap("opentelemetry-go", "go")]}
         optional = [_hook("o", "o11y_check", optional=True)]
         cases: dict[str, tuple[dict[str, Any], list[str]]] = {
-            "gap on a starter stack": ({"stacks": ["go"], "capabilities": sdk}, ["adopt", "scaffold", "waive"]),
-            "gap on one of several stacks": ({"stacks": ["jvm", "rust"], "capabilities": sdk},
+            "gap on a starter stack": ({"stacks": ["go"], "capabilities": sdk, **O11Y_ON},
+                                       ["adopt", "scaffold", "waive"]),
+            "off on a starter stack": ({"stacks": ["go"], "capabilities": sdk}, []),
+            "gap on one of several stacks": ({"stacks": ["jvm", "rust"], "capabilities": sdk, **O11Y_ON},
                                              ["adopt", "scaffold", "waive"]),
             "optional_only on a starter stack": ({"stacks": ["js_ts"], "hooks": optional}, ["adopt", "scaffold", "waive"]),
-            "external signal on a starter stack": ({"stacks": ["python"], "signals": ["o11y_check"]},
+            "external signal on a starter stack": ({"stacks": ["python"], "signals": ["o11y_check"], **O11Y_ON},
                                                    ["scaffold", "waive"]),
-            "no starter stack": ({"stacks": ["jvm", "ruby"], "capabilities": sdk}, ["adopt", "waive"]),
-            "no stacks": ({"capabilities": sdk}, ["adopt", "waive"]),
+            "external signal off": ({"stacks": ["python"], "signals": ["o11y_check"]}, []),
+            "no starter stack": ({"stacks": ["jvm", "ruby"], "capabilities": sdk, **O11Y_ON}, ["adopt", "waive"]),
+            "no stacks": ({"capabilities": sdk, **O11Y_ON}, ["adopt", "waive"]),
             "gated": ({"stacks": ["go"], "hooks": [_hook("o", "o11y_check")]}, []),
             "not_applicable": ({"stacks": ["go"]}, []),
         }
@@ -397,7 +450,10 @@ class TestActions(unittest.TestCase):
         }
         for label, (kw, actions) in cases.items():
             with self.subTest(label):
-                self.assertEqual(_cat(_report(**kw), "flag_audit")["actions"], actions)
+                self.assertEqual(_cat(_report(**kw, opt_ins={"flag_audit": "on"}), "flag_audit")["actions"], actions)
+                if "signals" in kw:
+                    off = _cat(_report(**kw, opt_ins={"flag_audit": "off"}), "flag_audit")
+                    self.assertEqual((off["status"], off["actions"]), ("not_applicable", []))
         for stack in ("python", "js_ts", "go", "rust"):
             self.assertEqual(g.category_actions("flag_audit", "gap", optional=[], configured_tool=False, toolkit=[],
                                                 declared=set(), stateful_core={}, stacks=(stack,)),
@@ -411,7 +467,7 @@ class TestReportShape(unittest.TestCase):
                                                               _hook("cov", "custom", optional=True)])
         self.assertEqual(list(report), ["schema_version", "severity", "blocking", "harness_present",
                                         "manifest_schema_version", "stacks", "summary", "categories", "toolkit",
-                                        "storage_advisories", "unhonored_waivers"])
+                                        "storage_advisories", "unhonored_waivers", "opt_ins"])
         self.assertEqual((report["schema_version"], report["severity"], report["blocking"], report["harness_present"],
                           report["manifest_schema_version"], report["stacks"], report["storage_advisories"]),
                          (1, "advisory", False, False, None, ["go", "python"], ["go_cache_opt_in"]))

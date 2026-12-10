@@ -282,6 +282,13 @@ class TestDetectShell(unittest.TestCase):
             self.assertEqual(_flags(repo), {"detected": False, "sdks": [], "registries": [], "registry_formats": {}})
 
 
+def _register_flag_audit(repo: Path, setting: str) -> None:
+    """Register ``repo`` (checkout path) with the owner-only `flag_audit` opt-in ``setting``."""
+    from factonio.repos import add_repo
+
+    add_repo(f"acme/{repo.name}", local_path=str(repo), clone=False, inspect_remote=False, flag_audit=setting)
+
+
 class TestGapReportEndToEnd(unittest.TestCase):
     def test_init_dry_run_reports_signals_and_writes_no_flag_key(self) -> None:
         from factonio.harness import bootstrap_verify_harness
@@ -324,17 +331,24 @@ class TestGapReportEndToEnd(unittest.TestCase):
             self.assertEqual((flag_category(repo)["status"], flag_category(repo)["actions"]), ("not_applicable", []))
             _write(repo, ".factonio/flags.json", REGISTRY)
             _commit_all(repo, "registry")
+            self.assertEqual((flag_category(repo)["status"], flag_category(repo)["actions"]), ("not_applicable", []))
+            code, off_out, _ = harness_cli()("harness", "audit", str(repo))
+            self.assertNotIn("flag_audit", off_out)
+            _register_flag_audit(repo, "on")
             flag = flag_category(repo)
             self.assertEqual((flag["status"], flag["actions"], flag["phase"]), ("gap", ["scaffold", "waive"], 2))
             code, out, _ = harness_cli()("harness", "audit", str(repo))
             self.assertIn("  gap: flag_audit (actions: scaffold, waive)\n", out)
             self.assertNotIn("  planned: ", out)
+            _register_flag_audit(repo, "off")
+            self.assertEqual((flag_category(repo)["status"], flag_category(repo)["actions"]), ("not_applicable", []))
 
     def test_renamed_cargo_dependency_signal_follows_package(self) -> None:
         from factonio.harness import audit_harness
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
+            _register_flag_audit(repo, "on")
             for dep, detected, status in (
                     ('flag_client = { package = "open-feature", version = "0.2" }', True, "gap"),
                     ('open-feature = { package = "serde", version = "1" }', False, "not_applicable")):
@@ -352,6 +366,7 @@ class TestGapReportEndToEnd(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
+            _register_flag_audit(repo, "on")
             for go_mod, detected, status in (
                     ("module x\n\n// Removed SDK: github.com/open-feature/go-sdk\n", False, "not_applicable"),
                     ('module x\n\nrequire "github.com/open-feature/go-sdk" v1.0.0\n', True, "gap"),

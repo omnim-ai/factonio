@@ -25,6 +25,7 @@ from .runtime import (
     head_commit,
     invariant_files,
     is_git_repo_path,
+    registered_opt_ins,
     resolve_repo,
     verify_md_hook_errors,
 )
@@ -246,7 +247,7 @@ def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, A
         recs.append(f"Drift classification `{classification['classification']}`: {classification['recommended_action']}")
     result["stateful_core"] = audit_stateful_core(root, info["hooks"], _readable_manifest(info), gate)
     recs.extend(stateful_core_recommendation(result["stateful_core"]))
-    result["gap_report"] = audit_gap_report(root, info, gate, profile, result)
+    result["gap_report"] = audit_gap_report(root, info, gate, profile, result, opt_ins=registered_opt_ins(root))
     return result
 
 
@@ -282,7 +283,7 @@ def audit_missing_harness(result: dict[str, Any], root: Path, base_ref: Optional
     result["drift_classification"] = classify_harness_drift(result)
     result["stateful_core"] = audit_stateful_core(root, info["hooks"], _readable_manifest(info), gate)
     recs.extend(stateful_core_recommendation(result["stateful_core"]))
-    result["gap_report"] = audit_gap_report(root, info, gate, profile, result)
+    result["gap_report"] = audit_gap_report(root, info, gate, profile, result, opt_ins=registered_opt_ins(root))
     return result
 
 

@@ -652,6 +652,98 @@ class TestRepoOptIns(unittest.TestCase):
             self.assertEqual((detail["o11y_check"], detail["flag_audit"]), ("on", "off"))
 
 
+class TestAuditOptInResolution(unittest.TestCase):
+    """`harness audit` reads `o11y_check` / `flag_audit` from the entry registered at exactly the audited root."""
+
+    PHASE_2 = ("o11y_check", "flag_audit")
+
+    @staticmethod
+    def _repo(home: Path) -> Path:
+        from tests._harness_fixtures import _write
+
+        repo = _make_repo(home / "dev", "sample")
+        _write(repo, "requirements.txt", "opentelemetry-sdk==1.39.1\nopenfeature-sdk==0.8\n")
+        _commit_all(repo, "signals")
+        return repo
+
+    def _audit(self, target: str) -> tuple[int, dict[str, Any], str]:
+        run = harness_cli()
+        code, out, _ = run("--json", "harness", "audit", target)
+        text_code, text, _ = run("harness", "audit", target)
+        self.assertEqual(code, text_code)
+        return code, json.loads(out), text
+
+    def _statuses(self, report: dict[str, Any]) -> dict[str, tuple[str, list[str]]]:
+        return {c["category"]: (c["status"], c["actions"]) for c in report["categories"] if c["category"] in self.PHASE_2}
+
+    def test_canonical_path_match_for_every_spelling_and_off_elsewhere(self):
+        from factonio.config.config import registered_repo_for_path
+        from factonio.repos import add_repo
+
+        on = {"o11y_check": ("gap", ["adopt", "scaffold", "waive"]), "flag_audit": ("gap", ["scaffold", "waive"])}
+        off = dict.fromkeys(self.PHASE_2, ("not_applicable", []))
+        with isolated_hermes_home() as home:
+            repo = self._repo(home)
+            code, unregistered, text = self._audit(str(repo))
+            self.assertEqual((unregistered["gap_report"]["opt_ins"], self._statuses(unregistered["gap_report"])),
+                             (dict.fromkeys(self.PHASE_2, "off"), off))
+            self.assertFalse({"o11y_check", "flag_audit"} & set(text.split()))
+            add_repo("acme/sample", local_path=str(repo), clone=False, inspect_remote=False, o11y_check="on",
+                     flag_audit="on")
+            os.symlink(repo, home / "link")
+            for target in ("acme-sample", "acme/sample", str(repo), str(home / "link")):
+                with self.subTest(target=target):
+                    on_code, res, on_text = self._audit(target)
+                    self.assertEqual((res["gap_report"]["opt_ins"], self._statuses(res["gap_report"])),
+                                     (dict.fromkeys(self.PHASE_2, "on"), on))
+                    self.assertIn("  gap: o11y_check (actions: adopt, scaffold, waive)\n", on_text)
+                    self.assertIn("  gap: flag_audit (actions: scaffold, waive)\n", on_text)
+                    keep = ("severity", "drifted", "drift_classification", "warnings", "manifest_errors")
+                    self.assertEqual((on_code, {k: res[k] for k in keep}), (code, {k: unregistered[k] for k in keep}))
+            self.assertEqual(registered_repo_for_path(home / "link")["slug"], "acme-sample")
+            (repo / ".git" / "info").mkdir(exist_ok=True)
+            (repo / ".git" / "info" / "exclude").write_text(".worktrees/\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(repo / ".worktrees" / "t_x")],
+                           check=True, capture_output=True)
+            store = home / "plugin-data" / "factonio" / "repos.json"
+            for label, target in (("worktree", repo / ".worktrees" / "t_x"), ("subdirectory", repo / "svc")):
+                with self.subTest(label):
+                    self.assertIsNone(registered_repo_for_path(target))
+                    self.assertEqual(self._statuses(self._audit(str(target))[1]["gap_report"]), off)
+            entries = json.loads(store.read_text(encoding="utf-8"))
+            for label, body in (("ambiguous", json.dumps({**entries, "dup": {**entries["acme-sample"], "slug": "dup",
+                                                                              "path": str(home / "link")}})),
+                                ("corrupt", "{not json"), ("not an object", "[]")):
+                with self.subTest(label):
+                    store.write_text(body, encoding="utf-8")
+                    self.assertIsNone(registered_repo_for_path(repo))
+                    code, res, text = self._audit(str(repo))
+                    self.assertEqual((res["gap_report"]["opt_ins"], self._statuses(res["gap_report"])),
+                                     (dict.fromkeys(self.PHASE_2, "off"), off))
+                    self.assertFalse({"o11y_check", "flag_audit"} & set(text.split()))
+            self.assertIsNone(registered_repo_for_path("bad\x00path"))
+            status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], check=True,
+                                    capture_output=True, text=True).stdout
+            self.assertEqual(status, "")
+
+    def test_off_keeps_a_committed_required_hook_gated(self):
+        from factonio.repos import add_repo
+        from tests._harness_fixtures import approve_test_repo
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._repo(home)
+            res = bootstrap_verify_harness(str(repo), hooks=[{"name": "obs", "kind": "o11y_check", "command": "true"}])
+            self.assertTrue(res["written"], res)
+            _commit_all(repo, "harness")
+            approve_test_repo(repo)
+            add_repo("acme/sample", local_path=str(repo), clone=False, inspect_remote=False)
+            _, report, text = self._audit("acme/sample")
+            self.assertEqual(self._statuses(report["gap_report"]),
+                             {"o11y_check": ("gated", []), "flag_audit": ("not_applicable", [])})
+            self.assertNotIn("flag_audit", text.split())
+
+
 class TestHarnessApprovalSurfaces(unittest.TestCase):
     """Owner-only `harness approve` CLI and the hardened `factonio_bootstrap_verify` agent tool."""
 

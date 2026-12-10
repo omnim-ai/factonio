@@ -207,15 +207,16 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
                                  (["python"], manifests, ["python"]))
                 self.assertEqual([e["name"] for e in profile["capabilities"]["tracing_sdks"]], ["opentelemetry-python"])
                 self.assertEqual(self._o11y(profile), ("gap", ["adopt", "scaffold", "waive"]))
+                self.assertEqual(self._o11y(profile, "off"), ("not_applicable", []))
 
     @staticmethod
-    def _o11y(profile: dict[str, Any]) -> tuple[str, list[str]]:
+    def _o11y(profile: dict[str, Any], o11y_check: str = "on") -> tuple[str, list[str]]:
         from factonio.harness.gaps import gap_report
 
         report = gap_report(hooks=[], stacks=profile["stack_profiles"], toolkits={},
                             capabilities=profile["capabilities"], waivers=[], unhonored=[],
                             stateful_core={"gaps": [], "waived": []}, storage_advisories=[],
-                            harness_present=True, manifest_schema_version=4)
+                            harness_present=True, manifest_schema_version=4, opt_ins={"o11y_check": o11y_check})
         o11y = next(c for c in report["categories"] if c["category"] == "o11y_check")
         return o11y["status"], o11y["actions"]
 

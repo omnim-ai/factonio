@@ -116,6 +116,11 @@ def profile_signals(profile: Mapping[str, Any]) -> tuple[str, ...]:
     return ("flag_audit",) if isinstance(flags, Mapping) and flags.get("detected") is True else ()
 
 
+def opted_in_signal(category: str, detected: bool, opt_ins: Mapping[str, str]) -> bool:
+    """A detected signal of ``category`` counts only outside `PHASE_2_CATEGORIES` or when its opt-in is ``on``."""
+    return detected and (category not in PHASE_2_CATEGORIES or opt_ins.get(category) == "on")
+
+
 def _default_status(category: str, stateful_core: Mapping[str, Any], signals: bool) -> str:
     if category in RESERVED_HOOK_KINDS:
         return "planned"
@@ -246,19 +251,22 @@ def gap_report(
     capabilities: Mapping[str, Any], waivers: Sequence[Mapping[str, Any]], unhonored: Sequence[str],
     stateful_core: Mapping[str, Any], storage_advisories: Sequence[str], harness_present: bool,
     manifest_schema_version: Optional[int], signals: Collection[str] = (),
+    opt_ins: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """The advisory, non-blocking `gap_report` schema-v1 block: the ten `GAP_CATEGORIES` with their status, hooks,
     honored waivers (``reason`` echoed only for these) and actions, the Top-4 toolkit opportunities, the storage
     advisory codes and the unhonored waiver labels (never their ``reason``). A category has a signal when named in
     ``signals`` (the detected `SIGNAL_CATEGORIES`, `profile_signals`) or when a configured capability of its
-    `CATEGORY_CAPABILITIES` is detected."""
+    `CATEGORY_CAPABILITIES` is detected; a `PHASE_2_CATEGORIES` signal counts only when its ``opt_ins`` setting is
+    ``on`` (`opted_in_signal`), so an ``off`` (or absent) setting keeps it ``not_applicable``."""
+    settings: Mapping[str, str] = opt_ins or {}
     index = _hook_index(hooks)
     declared = _declared(hooks)
     configured = _configured(capabilities)
     signal_set = set(signals)
     statuses = {c: category_status(c, *index[c], fully_waived(c, waivers, stacks), stateful_core,
-                                   c in signal_set or any(cap in CATEGORY_CAPABILITIES.get(c, ())
-                                                          for cap, _, _ in configured))
+                                   opted_in_signal(c, c in signal_set or any(cap in CATEGORY_CAPABILITIES.get(c, ())
+                                                                             for cap, _, _ in configured), settings))
                 for c in GAP_CATEGORIES}
     toolkit = toolkit_entries(stacks, toolkits, declared, configured, statuses)
     categories = []
@@ -289,4 +297,5 @@ def gap_report(
         "toolkit": toolkit,
         "storage_advisories": list(storage_advisories),
         "unhonored_waivers": sorted(set(unhonored)),
+        "opt_ins": {c: "on" if settings.get(c) == "on" else "off" for c in PHASE_2_CATEGORIES},
     }
