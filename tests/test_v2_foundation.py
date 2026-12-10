@@ -124,6 +124,15 @@ class TestActions(unittest.TestCase):
                 self.assertIn(("POST", path), routes)
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
+                self.assertIs(act["accepts_idempotency_key"], "idempotency_key" in allowed[act["endpoint"]])
+        self.assertEqual([a["accepts_idempotency_key"] for a in built],
+                         [False, False, True, True, True, True, False, False, True])
+        self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions"})
+        for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
+                                  ("/land-change", False), ("/publish-change", False), ("/trail/decisions/x", False),
+                                  ("/v2/trail", False), ("/repos/acme/harness/audit", False), ("/countersign/", False)):
+            with self.subTest(endpoint=endpoint):
+                self.assertIs(actions.action("k", "K", "c", endpoint, pins={})["accepts_idempotency_key"], accepts)
         land = built[0]
         self.assertEqual(land["pins"], {"repo": "acme", "change_id": 7, "expected_head_sha": SHA, "method": "squash",
                                         "workstream": "ws-a"})
@@ -178,6 +187,26 @@ class TestActions(unittest.TestCase):
                          ("correction", "correction", design["id"], "ws-a"))
         self.assertEqual(fix["evidence"], {"decision_kind": "correction"})
 
+    def test_an_accepting_action_replays_one_row_for_a_repeated_idempotency_key(self):
+        with isolated_hermes_home():
+            _, client = _client()
+            from factonio import trail
+
+            def post_twice(act: dict[str, Any], key: str) -> list[Any]:
+                self.assertTrue(act["accepts_idempotency_key"])
+                body = {**act["pins"], "why": "Looks right", "confirmed": True, "idempotency_key": key}
+                return [client.post(f"{API}{act['endpoint']}", json=body) for _ in range(2)]
+
+            first, again = post_twice(actions.approve_design_action(workstream="ws-a"), "k-design")
+            self.assertEqual((first.status_code, again.status_code, again.json()["replayed"]), (201, 200, True))
+            self.assertEqual(again.json()["decision"]["id"], first.json()["decision"]["id"])
+            fixes = post_twice(actions.add_evidence_action(supersedes_id=first.json()["decision"]["id"], phase="design",
+                                                           workstream="ws-a"), "k-fix")
+            self.assertEqual([(r.status_code, r.json()["replayed"]) for r in fixes], [(201, False), (200, True)])
+            self.assertEqual(fixes[0].json()["decision"]["id"], fixes[1].json()["decision"]["id"])
+            rows = trail.query_decisions(workstream="ws-a", limit=10)
+        self.assertEqual(sorted(r["decision"] for r in rows), ["approve_design", "correction"])
+
 
 class TestV2Schemas(unittest.TestCase):
     def test_strict_models_reject_inconsistent_payloads(self):
@@ -199,6 +228,9 @@ class TestV2Schemas(unittest.TestCase):
             {**good, "inputs": [{**actions.text_input("why", "W"), "max_length": 0}]},
             {**good, "inputs": [{**actions.text_input("why", "W"), "required": 1}]},
             {**good, "label": " "},
+            {k: v for k, v in good.items() if k != "accepts_idempotency_key"},
+            {**good, "accepts_idempotency_key": 0},
+            {**good, "accepts_idempotency_key": "false"},
         ]
         for payload in bad:
             with self.subTest(payload=payload), self.assertRaises(ValidationError):
@@ -217,10 +249,12 @@ class TestV2Schemas(unittest.TestCase):
             s.TaxonomyResponse.model_validate(clash)
         with self.assertRaises(ValidationError):
             s.V2Error.model_validate({"detail": {"code": "teapot", "message": "x"}})
-        for name in ("ActionV2", "ActionInputV2", "V2Error", "TaxonomyResponse", "EventsResponse", "ChangeEvent"):
+        for name in ("ActionV2", "ActionInputV2", "V2Error", "TaxonomyResponse", "TaxonomyPhase", "EventsResponse",
+                     "ChangeEvent", "V2RefreshResponse"):
             self.assertIn(name, s.__all__)
         generated = (PLUGIN_ROOT / "src/desktop/types/api.generated.ts").read_text(encoding="utf-8")
-        for name in ("ActionV2", "ActionInputV2", "V2Error", "TaxonomyResponse", "EventsResponse"):
+        for name in ("ActionV2", "ActionInputV2", "V2Error", "TaxonomyResponse", "TaxonomyPhase", "EventsResponse",
+                     "V2RefreshResponse"):
             self.assertIn(f"export interface {name} {{", generated)
 
 
@@ -727,6 +761,132 @@ class TestV2Routes(unittest.TestCase):
             self.assertIn("plugin-data/factonio/trail.db", after)
             self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
             boom.assert_not_called()
+
+
+# --- POST /v2/refresh -----------------------------------------------------------------------------------------
+
+
+class TestV2Refresh(unittest.TestCase):
+    URL = f"{API}/v2/refresh"
+
+    def _seeded(self, home: Path) -> None:
+        from tests._mechanical_verify import _register
+        from tests.test_mechanical_verify_dashboard import _seed_change_cards
+
+        _register(home)
+        _seed_change_cards(home)
+
+    def test_bare_refresh_kicks_only_the_summary_drainer(self):
+        with isolated_hermes_home():
+            api, client = _client()
+            with mock.patch.object(api._repos, "kick_gate_refresh_if_due") as gate:
+                res = client.post(self.URL, json={})
+                self.assertEqual((res.status_code, res.json()), (202, {"summaries_kicked": False,
+                                                                        "gate_refresh_kicked": False}))
+                with mock.patch.object(api._summaries, "kick_drainer_if_pending", return_value=object()):
+                    self.assertEqual(client.post(self.URL, json={}).json()["summaries_kicked"], True)
+                with mock.patch.object(api._summaries, "kick_drainer_if_pending", side_effect=RuntimeError("no")):
+                    self.assertEqual(client.post(self.URL, json={}).json()["summaries_kicked"], False)
+            gate.assert_not_called()
+            api._schemas.V2RefreshResponse.model_validate(res.json())
+
+    def test_workstream_refresh_kicks_its_open_unmerged_remote_changes(self):
+        from factonio import trail
+        from tests.test_mechanical_verify_dashboard import GATE_HEAD
+
+        with isolated_hermes_home() as home:
+            self._seeded(home)
+            trail.log_decision("land_change", workstream="ws-ci", repo_slug="acme-sample", phase="merge",
+                               why="merged", evidence={"change_id": 8, "repo": "acme/sample"}, result="merged")
+            api, client = _client()
+            for started, kicked in ((object(), True), (None, False)):
+                with self.subTest(started=started), \
+                        mock.patch.object(api._repos, "kick_gate_refresh_if_due", return_value=started) as gate:
+                    res = client.post(self.URL, json={"workstream": "ws-ci"})
+                    self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, kicked))
+                    gate.assert_called_once()
+                    targets = {t["change_id"]: t for t in gate.call_args.args[0]}
+            self.assertEqual(sorted(targets), [7, 8])
+            self.assertEqual((targets[7]["forge"], targets[7]["repo_slug"], targets[7]["head_sha"],
+                              targets[7]["merged"], targets[8]["merged"]),
+                             ("github", "acme-sample", GATE_HEAD, False, True))
+
+    def test_returns_at_once_while_the_forge_is_slow_and_writes_nothing(self):
+        import importlib
+
+        with isolated_hermes_home() as home:
+            self._seeded(home)
+            api, client = _client()
+            refresher = importlib.import_module(api._repos.kick_gate_refresh_if_due.__module__)
+            release = threading.Event()
+            slow = mock.Mock(side_effect=lambda *a, **k: release.wait(10))
+            before = _snapshot(home)
+            boom = mock.Mock(side_effect=AssertionError("synchronous spawn"))
+            try:
+                with mock.patch.object(refresher, "refresh_change_gate", slow), mock.patch("subprocess.Popen", boom):
+                    start = time.monotonic()
+                    res = client.post(self.URL, json={"workstream": "ws-ci"})
+                    elapsed = time.monotonic() - start
+                    after = _snapshot(home)
+                    worker = refresher._WORKER["thread"]
+                    self.assertTrue(slow.called or (worker is not None and worker.is_alive()))
+            finally:
+                release.set()
+                if refresher._WORKER["thread"] is not None:
+                    refresher._WORKER["thread"].join(10)
+        self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, True))
+        self.assertLess(elapsed, 1.0)
+        boom.assert_not_called()
+        self.assertEqual({k for k in set(before) | set(after) if before.get(k) != after.get(k)
+                          and not k.endswith(("-wal", "-shm"))}, set())
+
+    def test_invalid_bodies_are_v2_422s(self):
+        with isolated_hermes_home():
+            api, client = _client()
+            raw = [(b"{", "application/json"), (b"\xff\xfe", "application/json"), (b"", "application/json"),
+                   (b"{}", "text/plain"), (b"null", "application/json")]
+            bodies: list[Any] = [[], "x", 1, True, {"workstream": "ws", "extra": 1}, {"workstreams": "ws"},
+                                 {"workstream": ""}, {"workstream": " "}, {"workstream": 1}, {"workstream": None},
+                                 {"workstream": ["ws"]}, {"workstream": "a/b"}, {"workstream": "../x"},
+                                 {"workstream": "has space"}, {"workstream": "x" * 200}, {"workstream": "a\x00b"},
+                                 {"workstream": "-ws"}]
+            with mock.patch.object(api._repos, "kick_gate_refresh_if_due") as gate:
+                responses = [client.post(self.URL, content=b, headers={"Content-Type": t}) for b, t in raw]
+                responses += [client.post(self.URL, json=b) for b in bodies]
+                responses.append(client.post(self.URL, json={}, params={"x": "1"}))
+            gate.assert_not_called()
+            for res in responses:
+                with self.subTest(body=res.request.content):
+                    self.assertEqual(res.status_code, 422, res.text)
+                    self.assertEqual(res.json()["detail"]["code"], "invalid_request")
+                    api._schemas.V2Error.model_validate(res.json())
+                    self.assertNotIn("has space", res.text)
+
+    def test_unknown_or_archived_workstream_is_404_and_a_bad_store_is_503(self):
+        with isolated_hermes_home() as home:
+            api, client = _client()
+            _card(home, "t_live", "ws-live")
+            _card(home, "t_gone", "ws-gone")
+            with _kanban(home) as conn:
+                conn.execute("UPDATE tasks SET status = 'archived' WHERE id = 't_gone'")
+            with mock.patch.object(api._repos, "kick_gate_refresh_if_due", return_value=None) as gate:
+                self.assertEqual(client.post(self.URL, json={"workstream": "ws-live"}).status_code, 202)
+                for name in ("ws-gone", "ws-none"):
+                    with self.subTest(workstream=name):
+                        res = client.post(self.URL, json={"workstream": name})
+                        self.assertEqual((res.status_code, res.json()["detail"]["code"]), (404, "not_found"))
+                repos = home / "plugin-data" / "factonio" / "repos.json"
+                repos.parent.mkdir(parents=True, exist_ok=True)
+                repos.write_text("{not json", encoding="utf-8")
+                res = client.post(self.URL, json={"workstream": "ws-live"})
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                repos.unlink()
+                (home / "kanban.db").write_bytes(b"\x00garbage" * 512)
+                res = client.post(self.URL, json={"workstream": "ws-live"})
+                self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
+                self.assertNotIn(str(home), res.text)
+                self.assertEqual(client.post(self.URL, json={}).status_code, 202)
+            self.assertEqual(gate.call_count, 1)
 
 
 if __name__ == "__main__":

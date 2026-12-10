@@ -1,4 +1,5 @@
-"""Canonical decision / result / stage / status / inbox-kind taxonomy served by `GET /v2/meta/taxonomy` (pure, zero I/O).
+"""Canonical decision / result / stage / status / inbox-kind / phase taxonomy served by `GET /v2/meta/taxonomy`
+(pure, zero I/O).
 
 The single source of every trail code's label, category and importance: legacy (pre-rename) codes are aliases that
 resolve to exactly one canonical entry, and unknown codes get a humanized label instead of an error.
@@ -10,6 +11,8 @@ import hashlib
 import json
 from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
+
+from ..foundation.vocabulary import TRAIL_PHASES
 
 CATEGORIES: tuple[tuple[str, str], ...] = (
     ("human", "Human"), ("gate", "Gate"), ("lifecycle", "Lifecycle"), ("verification", "Verification"),
@@ -94,6 +97,8 @@ WORKSTREAM_STATUSES: tuple[tuple[str, str], ...] = (
     ("needs_you", "Needs you"), ("attention", "Attention"), ("in_progress", "In progress"), ("waiting", "Waiting"),
     ("done", "Done"),
 )
+# The phases `POST /v2/trail/decisions` accepts (`TRAIL_PHASES`), Title Case labelled.
+PHASES: tuple[tuple[str, str], ...] = tuple((code, code.title()) for code in TRAIL_PHASES)
 INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("land_change", "Land change"), ("approve_design", "Approve design"), ("approve_harness", "Approve harness"),
     ("reply_blocked", "Reply to blocked card"), ("review_rejection", "Review rejection"),
@@ -191,6 +196,7 @@ def _payload_body() -> dict[str, Any]:
         "stages": _labelled(STAGES),
         "workstream_statuses": _labelled(WORKSTREAM_STATUSES),
         "inbox_kinds": _labelled(INBOX_KINDS),
+        "phases": _labelled(PHASES),
     }
 
 

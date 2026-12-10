@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator, mod
 
 __all__ = [
     "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "ActionV2", "V2ErrorDetail", "V2Error",
-    "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyResponse", "ChangeEvent", "EventsResponse",
+    "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyPhase", "TaxonomyResponse", "ChangeEvent",
+    "EventsResponse",
     "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse", "VerifyPanelMemberV2",
     "VerifyPanelV2", "WatchdogPolicyV2", "DoctorCheckV2", "DoctorSummaryV2", "PolicyResponse",
     "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
@@ -19,7 +20,7 @@ __all__ = [
     "FramingV2", "UnitSummaryV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
     "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2",
     "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse",
-    "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2", "InboxResponse",
+    "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -156,7 +157,8 @@ class ActionInputV2(BaseModel):
 
 
 class ActionV2(BaseModel):
-    """A server-decided `/v2` action: POST ``{**pins, **inputs, "confirmed": true}`` to ``endpoint``."""
+    """A server-decided `/v2` action: POST ``{**pins, **inputs, "confirmed": true}`` to ``endpoint``, plus an
+    ``idempotency_key`` iff ``accepts_idempotency_key``."""
 
     model_config = _WIRE
 
@@ -170,6 +172,7 @@ class ActionV2(BaseModel):
     pins: dict[str, str | int | bool | list[str] | None]
     inputs: list[ActionInputV2]
     confirmation: Literal["none", "hold_or_sha", "confirm"]
+    accepts_idempotency_key: bool
 
     @field_validator("kind", "label", "consequence_label")
     @classmethod
@@ -231,6 +234,13 @@ class TaxonomyEntry(BaseModel):
     label: str
 
 
+class TaxonomyPhase(BaseModel):
+    model_config = _WIRE
+
+    code: str
+    label: str
+
+
 class TaxonomyResponse(BaseModel):
     """`GET /v2/meta/taxonomy`: every label, category and tone clients render (never hardcoded client-side)."""
 
@@ -243,6 +253,7 @@ class TaxonomyResponse(BaseModel):
     stages: list[TaxonomyEntry]
     workstream_statuses: list[TaxonomyEntry]
     inbox_kinds: list[TaxonomyEntry]
+    phases: list[TaxonomyPhase]  # exactly the phases `POST /v2/trail/decisions` accepts
 
     @model_validator(mode="after")
     def _aliases_disjoint(self) -> "TaxonomyResponse":
@@ -485,6 +496,7 @@ class LedgerItem(BaseModel):
     repo: Optional[str]
     repo_registered: bool
     card_id: Optional[str]
+    phase: Optional[str]  # the stored row phase (historical codes such as ``implement`` included)
     why: str
     evidence: dict[str, Any]
     supersedes_id: Optional[str]
@@ -961,3 +973,13 @@ class InboxResponse(BaseModel):
         if [(p.kind, p.title) for p in self.summary.preview] != first:
             raise ValueError("summary.preview must list the first needs-you items in order")
         return self
+
+
+class V2RefreshResponse(BaseModel):
+    """`POST /v2/refresh` (``202``): which background refreshers this request started (``false``: none was due, one
+    is already running, or no ``workstream`` was given for the Merge Gate refresher)."""
+
+    model_config = _WIRE
+
+    summaries_kicked: bool
+    gate_refresh_kicked: bool

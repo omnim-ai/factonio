@@ -145,7 +145,7 @@ class TestTaxonomy(unittest.TestCase):
     def test_payload_closed_lists_and_content_version(self):
         payload = taxonomy.taxonomy_payload()
         self.assertEqual(list(payload), ["version", "decision_types", "results", "categories", "stages",
-                                         "workstream_statuses", "inbox_kinds"])
+                                         "workstream_statuses", "inbox_kinds", "phases"])
 
         def pairs(key: str) -> list[tuple[str, str]]:
             return [(e["code"], e["label"]) for e in payload[key]]
@@ -160,6 +160,10 @@ class TestTaxonomy(unittest.TestCase):
             "land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection", "publish_change",
             "audit_finding"])
         self.assertEqual(pairs("categories"), list(taxonomy.CATEGORIES))
+        self.assertEqual(pairs("phases"), [
+            ("define", "Define"), ("design", "Design"), ("build", "Build"), ("verify", "Verify"), ("publish", "Publish"),
+            ("gate", "Gate"), ("merge", "Merge"), ("intake", "Intake"), ("harness", "Harness"), ("eval", "Eval"),
+            ("escape", "Escape"), ("watchdog", "Watchdog"), ("retro", "Retro")])
         self.assertEqual(payload["decision_types"][0], {"code": "change_gate", "label": "Merge Gate check",
                                                         "category": "gate", "importance": "routine",
                                                         "aliases": ["pr_gate"]})

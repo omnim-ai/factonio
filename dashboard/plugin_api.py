@@ -284,6 +284,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "v2_insights": ("GET", "/v2/insights"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
     "v2_policy": ("GET", "/v2/policy"),
+    "v2_refresh": ("POST", "/v2/refresh"),
     "v2_repos": ("GET", "/v2/repos"),
     "v2_trail": ("GET", "/v2/trail"),
     "v2_trail_decisions": ("POST", "/v2/trail/decisions"),
@@ -606,12 +607,8 @@ def _kick_gate_refresh(result: dict[str, Any], workstream: str, targets: list[di
     `GET /cards?workstream=` fetch, never from `GET /workstreams`); ``targets`` span the complete workstream (the
     `change_gates` scope), never just the card page. Never raises."""
     entry = (result.get("workstreams") or {}).get(workstream)
-    if not isinstance(entry, dict) or entry.get("closed") is True:
-        return
-    merged = {(str(m.get("repo") or "").lower(), m.get("number")) for m in entry.get("merged_prs") or []
-              if isinstance(m, dict)}
-    _repos.kick_gate_refresh_if_due([{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged}
-                                     for t in targets])
+    if isinstance(entry, dict):
+        _repos.kick_gate_refresh_if_due(_metrics.open_gate_targets(entry, targets))
 
 
 def _apply_forge_change(card: dict[str, Any], entries: dict[str, Any]) -> None:
@@ -690,12 +687,13 @@ def _recheck_card_summaries(card: Any) -> None:
             card[field] = None
 
 
-def _kick_summary_drainer() -> None:
-    """Start the summary drainer only when due `pending` rows exist (read-only probe; never creates the DB)."""
+def _kick_summary_drainer() -> bool:
+    """Start the summary drainer only when due `pending` rows exist (read-only probe; never creates the DB); whether
+    a drainer thread was started."""
     try:
-        _summaries.kick_drainer_if_pending()
+        return _summaries.kick_drainer_if_pending() is not None
     except (OSError, sqlite3.Error, RuntimeError):  # RuntimeError: thread start refused; reads still succeed
-        pass
+        return False
 
 
 def _workstream_names() -> dict[str, str]:
@@ -1446,7 +1444,8 @@ def _v2_public(model: Any, payload: Any) -> dict[str, Any]:
 
 @router.get("/v2/meta/taxonomy")
 def v2_meta_taxonomy(request: Request):
-    """Canonical decision types (with legacy aliases), results, categories, stages, statuses and inbox kinds."""
+    """Canonical decision types (with legacy aliases), results, categories, stages, statuses, inbox kinds and the
+    phases `POST /v2/trail/decisions` accepts."""
     _v2_query(request, ())
     return _v2_public(_schemas.TaxonomyResponse, _projection_taxonomy.taxonomy_payload())
 
@@ -1712,6 +1711,37 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
         raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
     response.status_code = 200 if replayed else 201
     return _v2_public(_schemas.TrailDecisionResponseV2, {"ok": True, "decision": item, "replayed": replayed})
+
+
+_V2_REFRESH_FIELDS = ("workstream",)
+
+
+def _v2_refresh_workstream(payload: Any) -> Optional[str]:
+    """The optional ``workstream`` of a strictly validated `POST /v2/refresh` JSON object body (an empty body or
+    ``null`` is not one)."""
+    with _as_v2_error():
+        body = _require_json_object(payload)
+        if any(k not in _V2_REFRESH_FIELDS for k in body):
+            raise _unprocessable(f"Unknown field; allowed: {', '.join(_V2_REFRESH_FIELDS)}.")
+        return _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
+
+
+@router.post("/v2/refresh", status_code=202)
+def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
+    """Kick the summary drainer and, with ``workstream``, the TTL-throttled Merge Gate refresher for its open,
+    unmerged remote Changes (v1 `GET /cards?workstream=` semantics). Never waits on the forge and never writes a store
+    itself; ``404`` when the workstream has no live card, ``503`` when a store is unreadable.
+    ``202 {summaries_kicked, gate_refresh_kicked}``."""
+    _v2_query(request, ())
+    workstream = _v2_refresh_workstream(payload)
+    gate_kicked = False
+    if workstream is not None:
+        found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
+        if not found:
+            raise _v2_error(404, "not_found", "No live workstream with that name.")
+        gate_kicked = _repos.kick_gate_refresh_if_due(found[0][1]["gate_targets"]) is not None
+    return _v2_public(_schemas.V2RefreshResponse,
+                      {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
 
 
 @router.get("/v2/insights")
