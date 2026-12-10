@@ -266,6 +266,36 @@ def _print_stateful_core_gaps(res: dict[str, Any]) -> None:
         print(f"  stateful_core_gaps: {gap['path']} ({gap['stack']}): " + ", ".join(s["signal"] for s in gap["signals"]))
 
 
+def _print_gap_report(res: dict[str, Any]) -> None:
+    report = res.get("gap_report")
+    if not report:
+        return
+    n = report["summary"]
+    print(f"  gap_report: {n['gap']} gap(s), {n['optional_only']} optional-only, {n['waived']} waived, "
+          f"{n['gated']} gated, {n['planned']} planned (advisory, non-blocking)")
+    for cat in report["categories"]:
+        _print_gap_category(cat)
+    for entry in report["toolkit"]:
+        if entry["action"] is not None:
+            have = {"adopt": entry["adopted"], "migrate": entry["non_canonical"]}.get(entry["action"]) or []
+            print(f"  toolkit: {entry['stack']} {entry['category']} {entry['action']}: "
+                  f"{', '.join(have) or '-'} -> {', '.join(entry['canonical'])}")
+    planned = [c["category"] for c in report["categories"] if c["status"] == "planned"]
+    if planned:
+        print(f"  planned: {', '.join(planned)} (Phase 2 seams)")
+
+
+def _print_gap_category(cat: dict[str, Any]) -> None:
+    actions = f"(actions: {', '.join(cat['actions']) or '-'})"
+    if cat["status"] == "gap":
+        print(f"  gap: {cat['category']} {actions}")
+    elif cat["status"] == "optional_only":
+        print(f"  optional_only: {cat['category']} [{', '.join(cat['optional_hooks'])}] {actions}")
+    elif cat["status"] == "waived" and cat["waivers"]:
+        print(f"  waived: {cat['category']} [{', '.join(w['label'] for w in cat['waivers'])}]: "
+              + "; ".join(str(w["reason"]) for w in cat["waivers"]))
+
+
 def _print_storage_advisories(codes: Any) -> None:
     for code in codes or []:
         print(f"  advisory: {code} ({STORAGE_ADVISORY_TEXT.get(code, '')})")
@@ -431,6 +461,7 @@ def _print_harness_audit(res: dict[str, Any]) -> None:
     classification = (res.get("drift_classification") or {}).get("classification")
     if classification and classification != "clean":
         print(f"  classification: {classification}")
+    _print_gap_report(res)
     for warn in res.get("warnings") or []:
         print(f"  Warning: {warn}")
     for rec in res.get("recommendations") or []:

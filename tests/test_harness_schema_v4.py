@@ -631,5 +631,140 @@ class TestGapWaiverGateLoosening(unittest.TestCase):
                         self.assertFalse([line for line in [*chk["errors"], *recs] if stack in line])
 
 
+def _tree(repo: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(repo)): p.read_bytes() for p in sorted(repo.rglob("*")) if p.is_file()}
+
+
+class TestAuditGapReport(unittest.TestCase):
+    """`harness audit`'s advisory `gap_report` end to end (the pure rules live in `tests/test_harness_gap_report.py`)."""
+
+    def test_honored_and_unhonored_waivers_text_json_and_read_only(self):
+        from factonio.harness import audit_harness
+
+        honored = {"gap": "mutation", "reason": "HONORED-REASON", "stack": "python"}
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _save(repo, {**_load(repo), "gap_waivers": [honored]})
+            _commit_all(repo, "waiver")
+            approve_test_repo(repo)
+            clean = audit_harness(str(repo), record_trail=False)
+            report = clean["gap_report"]
+            self.assertEqual((clean["severity"], report["harness_present"], report["manifest_schema_version"],
+                              report["stacks"], report["unhonored_waivers"]), ("clean", True, 4, ["python"], []))
+            by_cat = {c["category"]: c for c in report["categories"]}
+            self.assertEqual((by_cat["architecture"]["status"], by_cat["architecture"]["hooks"]), ("gated", ["arch"]))
+            self.assertEqual(by_cat["mutation"]["waivers"], [{"label": "mutation@python", "gap": "mutation",
+                                                             "stack": "python", "paths": None,
+                                                             "reason": "HONORED-REASON"}])
+            self.assertEqual((by_cat["mutation"]["status"], by_cat["tests"]["status"]), ("waived", "gap"))
+            self.assertEqual(audit_harness(str(repo), record_trail=False)["gap_report"], report)
+
+            _save(repo, {**_load(repo), "gap_waivers": [honored, {"gap": "code_health", "reason": SECRET_REASON}]})
+            before = (_tree(repo), _git(repo, "status", "--porcelain", "--ignored"))
+            code, out, _ = harness_cli()("harness", "audit", str(repo))
+            self.assertEqual(code, 1)
+            self.assertIn("  gap_report: 3 gap(s), 0 optional-only, 1 waived, 2 gated, 2 planned (advisory, "
+                          "non-blocking)\n  gap: static_check (actions: scaffold, waive)\n  gap: tests (actions: "
+                          "scaffold)\n  gap: code_health (actions: scaffold, waive)\n  waived: mutation "
+                          "[mutation@python]: HONORED-REASON\n  toolkit: python static_check scaffold: - -> mypy, ruff\n",
+                          out)
+            self.assertIn("  planned: o11y_check, flag_audit (Phase 2 seams)\n  Warning: Gate loosening", out)
+            code, raw, _ = harness_cli()("harness", "audit", str(repo), "--json")
+            payload = json.loads(raw)
+            self.assertEqual((code, payload["severity"], payload["gap_report"]["unhonored_waivers"]),
+                             (1, "stale", ["code_health"]))
+            self.assertEqual((before[0], before[1]), (_tree(repo), _git(repo, "status", "--porcelain", "--ignored")))
+            for text in (out, raw):
+                self.assertNotIn(SECRET_REASON, text)
+
+    def test_missing_and_malformed_harnesses_still_carry_the_report(self):
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            missing = audit_harness(str(repo), record_trail=False)
+            report = missing["gap_report"]
+            self.assertEqual((missing["severity"], report["harness_present"], report["manifest_schema_version"],
+                              report["stacks"], report["summary"]["gap"]), ("missing", False, None, ["python"], 6))
+            (repo / "package.json").write_text('{"devDependencies": {"playwright": "1"}}', encoding="utf-8")
+            with mock.patch("factonio.harness.storage.probe_cow", side_effect=AssertionError("no CoW probe")):
+                advisories = audit_harness(str(repo), record_trail=False)["gap_report"]["storage_advisories"]
+            self.assertEqual(advisories, ["playwright_browsers_cache_opt_in"])
+            harnessed = _harnessed_repo(home / "h")
+            _manifest_path(harnessed).write_text("{not json", encoding="utf-8")
+            broken = audit_harness(str(harnessed), record_trail=False)
+            self.assertTrue(broken["manifest_errors"])
+            self.assertEqual((broken["gap_report"]["harness_present"], broken["gap_report"]["manifest_schema_version"],
+                              broken["gap_report"]["unhonored_waivers"]), (True, None, []))
+            v3 = _harnessed_repo(home / "v3")
+            _save(v3, {**_load(v3), "schema_version": 3})
+            self.assertEqual(audit_harness(str(v3), record_trail=False)["gap_report"]["manifest_schema_version"], 3)
+
+    def test_a_configured_stack_agnostic_tool_is_a_migration_opportunity(self):
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            (repo / ".jscpd.json").write_text("{}", encoding="utf-8")
+            report = audit_harness(str(repo), record_trail=False)["gap_report"]
+            health = next(e for e in report["toolkit"] if (e["stack"], e["category"]) == ("python", "code_health"))
+            self.assertEqual((health["status"], health["non_canonical"], health["action"]),
+                             ("non_canonical", ["jscpd"], "migrate"))
+            self.assertIn("migrate", next(c for c in report["categories"] if c["category"] == "code_health")["actions"])
+
+    def test_malformed_carried_stack_metadata_still_returns_the_report(self):
+        from factonio.harness import audit_harness
+
+        bad_values = ({"cache_env": []}, {"cache_env": "NOT_A_DICT"}, {"regenerable_dirs": "bad"},
+                      {"regenerable_dirs": ["../escape"]})
+        with isolated_hermes_home() as home:
+            for i, (bad, with_md) in enumerate(itertools.product(bad_values, (True, False))):
+                with self.subTest(bad=bad, verify_md=with_md):
+                    repo = _harnessed_repo(home / str(i))
+                    _save(repo, {**_load(repo), **bad})
+                    if not with_md:
+                        (repo / ".factonio" / "verify.md").unlink()
+                    result = audit_harness(str(repo), record_trail=False)
+                    self.assertEqual((result["gap_report"]["harness_present"], result["gap_report"]["stacks"]),
+                                     (with_md, ["python"]))
+                    self.assertEqual((bool(result["manifest_errors"]), result["severity"]),
+                                     (True, "stale") if with_md else (False, "missing"))
+
+    def test_a_canonical_tool_configured_under_another_capability_is_adoptable(self):
+        from factonio.harness import audit_harness
+
+        fixtures = {"python": {"ruff.toml": ""},
+                    "js_ts": {"package.json": '{"name": "w"}', "index.ts": "export {}\n", ".oxlintrc.json": "{}"},
+                    "rust": {"Cargo.toml": '[package]\nname = "r"\n', "src/main.rs": "fn main() {}\n",
+                             "clippy.toml": ""}}
+        with isolated_hermes_home() as home:
+            for stack, files in fixtures.items():
+                with self.subTest(stack=stack):
+                    repo = _make_repo(home, stack) if stack == "python" else home / stack
+                    for rel, text in files.items():
+                        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                        (repo / rel).write_text(text, encoding="utf-8")
+                    report = audit_harness(str(repo), record_trail=False)["gap_report"]
+                    health = next(e for e in report["toolkit"] if (e["stack"], e["category"]) == (stack, "code_health"))
+                    self.assertEqual((health["status"], health["action"]), ("canonical", "adopt"))
+                    category = next(c for c in report["categories"] if c["category"] == "code_health")
+                    self.assertIn("adopt", category["actions"])
+
+    def test_a_hook_omitting_kind_gates_tests_as_the_custom_starter(self):
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _save(repo, {**_load(repo), "hooks": [*_load(repo)["hooks"], {"name": "tests-python", "command": "true"}]})
+            self.assertEqual(hs.validate_hooks(_load(repo)["hooks"])[-1]["kind"], "custom")
+            result = audit_harness(str(repo), record_trail=False)
+            self.assertEqual(result["manifest_errors"], [])
+            report = result["gap_report"]
+            tests = next(c for c in report["categories"] if c["category"] == "tests")
+            self.assertEqual((tests["status"], tests["hooks"]), ("gated", ["tests-python"]))
+            toolkit = next(e for e in report["toolkit"] if (e["stack"], e["category"]) == ("python", "tests"))
+            self.assertEqual((toolkit["status"], toolkit["action"]), ("starter", None))
+
+
 if __name__ == "__main__":
     unittest.main()

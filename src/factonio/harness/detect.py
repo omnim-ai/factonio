@@ -54,11 +54,23 @@ from .schema import (
 STACK_METADATA_KEYS: tuple[str, ...] = ("cache_env", "regenerable_dirs")
 
 
-def harness_stack_metadata(root: Path) -> dict[str, Any]:
+def harness_stack_metadata(root: Path, *, ignore_invalid: bool = False) -> dict[str, Any]:
     """The ``cache_env`` / ``regenerable_dirs`` keys a readable ``.factonio/harness.json`` declares (else ``{}``);
-    their values are validated later by `merge_stack_pack_metadata`, so an invalid declaration fails closed."""
+    their values are validated later by `merge_stack_pack_metadata`, so an invalid declaration fails closed.
+    ``ignore_invalid`` drops each key `merge_stack_pack_metadata` rejects instead (read-only audits, which report
+    the invalid declaration through `validate_manifest`)."""
     manifest = load_json(root / HARNESS_DIR_NAME / HARNESS_JSON_NAME)
-    return {key: manifest[key] for key in STACK_METADATA_KEYS if key in manifest}
+    declared = {key: manifest[key] for key in STACK_METADATA_KEYS if key in manifest}
+    return {key: value for key, value in declared.items()
+            if not ignore_invalid or _valid_stack_metadata(key, value)}
+
+
+def _valid_stack_metadata(key: str, value: Any) -> bool:
+    try:
+        merge_stack_pack_metadata([], {key: value})
+    except ValueError:
+        return False
+    return True
 
 
 HTTP_VERBS = "get|post|put|patch|delete|head|options"
@@ -630,14 +642,15 @@ def without_regenerable(files: list[str], regenerable_dirs: list[str]) -> list[s
     return [f for f in files if not pruned(f)]
 
 
-def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
+def detect_repo_profile(repo_path: str | Path, *, ignore_invalid_harness_metadata: bool = False) -> dict[str, Any]:
     """Detect stack, manifests, entrypoints, CI commands, HTTP routes and CLI commands (stdlib only), plus the
     matched `stack_profiles` and verification `capabilities` (`harness_profiles`; `shutil.which`, no
-    subprocess). No reported file lies under an ``effective_regenerable_dirs`` entry."""
+    subprocess). No reported file lies under an ``effective_regenerable_dirs`` entry. An invalid carried
+    ``cache_env`` / ``regenerable_dirs`` raises ``ValueError`` unless ``ignore_invalid_harness_metadata`` drops it."""
     root = Path(repo_path).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Repository path {root} is not a directory")
-    manifest = harness_stack_metadata(root)
+    manifest = harness_stack_metadata(root, ignore_invalid=ignore_invalid_harness_metadata)
     declared = merge_stack_pack_metadata([], manifest)["regenerable_dirs"]
     files, truncated = list_repo_files(root, regenerable_dirs=declared)
     # Prune the dirs of the stacks the manifests and source extensions match before reading any source; a stack

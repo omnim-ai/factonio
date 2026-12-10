@@ -13,7 +13,7 @@ This package is the public facade over `schema` and `markdown` (pure core: const
 matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `read_only_probes`,
 `loosening`, `check`, `mechanical_checks`, `mechanical_verify`, `prove`, `audit`, `approval` (owner approval of the
 auto-executed `.factonio/` commands, pinned by a SHA-256 digest), `stateful_core` (pure core of the advisory
-stateful-core `formal_spec` gap detection), `reports` (the opt-in host-only hook report gate) and
+stateful-core `formal_spec` gap detection), `gaps` (pure core of the advisory audit `gap_report`), `reports` (the opt-in host-only hook report gate) and
 `dep_policy` / `dep_snapshot` (lockfile-keyed copy-on-write `dep_cache` snapshots of setup dependency trees). It
 is also the single home of every patchable seam: the
 submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
@@ -127,6 +127,7 @@ from .audit import (
     classify_harness_drift as classify_harness_drift,
 )
 from .loosening import audit_stateful_core as audit_stateful_core
+from .gaps import gap_report as gap_report
 from .approval import (
     HarnessApprovalError as HarnessApprovalError,
     approve_harness as approve_harness,
@@ -218,6 +219,7 @@ __all__ = [
     "cache_root_path",
     "effective_stack_metadata",
     "fchmod_nofollow",
+    "gap_report",
     "remove_temp_dir",
     "CODE_HEALTH_META_KEYS",
     "DEFAULT_HOOK_TIMEOUT",

@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence, TypeGuard
 
 from ..foundation.git_cli import run_git_ro
-from ..foundation.registries import token_stack_ids
+from ..foundation.registries import STACK_PACK_REGISTRY, token_stack_ids
 from ..foundation.vocabulary import DEPRECATED_HOOK_KINDS, is_v3_plus_manifest
+from .gaps import gap_report
 from .markdown import effective_hooks_and_phases, split_sections
+from .profiles import storage_advisories
 from .reports import report_loosening
 from ..foundation.validators import validate_dep_cache
 from .runtime import (
@@ -78,6 +80,7 @@ from .stateful_core import (
     stateful_core_report,
     stateful_stack,
 )
+from .storage import storage_commands, storage_repo_facts, warm_cache_facts
 
 
 def merge_gate(gate: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
@@ -829,21 +832,43 @@ def _is_formal_label(label: str) -> bool:
     return label == STATEFUL_GAP or label.startswith(f"{STATEFUL_GAP}@")
 
 
-def honored_formal_waivers(manifest: Any, gate: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """``(honored, unhonored)``: the live ``formal_spec`` gap waivers honored (a valid schema-v4 list, label not in
-    ``gate`` ``loosened_gap_waivers``) and the unhonored labels (``gap_waivers`` for an invalid or unattributable
-    list)."""
+def _attributable_gap_waivers(manifest: Any) -> Optional[list[dict[str, Any]]]:
+    """The `canonical_gap_waivers` of ``manifest`` (``[]`` when absent), or ``None`` for an invalid list or a
+    non-empty one outside schema v4."""
     canon = canonical_gap_waivers(manifest)
-    if isinstance(canon, list) and canon and manifest.get("schema_version") != V4_SCHEMA_VERSION:
-        canon = ("invalid", "")
-    if isinstance(canon, tuple):
+    if isinstance(canon, tuple) or (canon and manifest.get("schema_version") != V4_SCHEMA_VERSION):
+        return None
+    return canon
+
+
+def honored_gap_waivers(manifest: Any, gate: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(honored, unhonored)``: the live gap waivers honored (a valid schema-v4 list, label not in ``gate``
+    ``loosened_gap_waivers``) as their validated ``{gap, reason, stack?, paths?}`` objects in canonical order, and
+    the sorted unhonored labels (``gap_waivers`` for an invalid or unattributable list)."""
+    canon = _attributable_gap_waivers(manifest)
+    if canon is None:
         return [], ["gap_waivers"]
-    formal = [w for w in canon if w["gap"] == STATEFUL_GAP]
     loosened = str_list(gate.get("loosened_gap_waivers"))
     if "gap_waivers" in loosened:
-        return [], ["gap_waivers"] if formal else []
-    honored = [w for w in formal if gap_waiver_label(w) not in loosened]
-    return honored, sorted({label for label in loosened if _is_formal_label(label)})
+        return [], ["gap_waivers"] if canon else []
+    if not canon:
+        return [], []
+    live = {gap_waiver_label(w): w for w in validate_gap_waivers(manifest["gap_waivers"],
+                                                                 token_stack_ids(str_list(manifest.get("stack"))))}
+    honored = [live[gap_waiver_label(w)] for w in canon if gap_waiver_label(w) not in loosened]
+    return honored, sorted(set(loosened))
+
+
+def honored_formal_waivers(manifest: Any, gate: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """The ``formal_spec`` subset of `honored_gap_waivers`, without ``reason``; a whole-list ``gap_waivers``
+    verdict counts only when the list is invalid or waives ``formal_spec``."""
+    honored, unhonored = honored_gap_waivers(manifest, gate)
+    if unhonored == ["gap_waivers"]:
+        canon = _attributable_gap_waivers(manifest)
+        formal = canon is None or any(w["gap"] == STATEFUL_GAP for w in canon)
+        return [], unhonored if formal else []
+    return ([{k: v for k, v in w.items() if k != "reason"} for w in honored if w["gap"] == STATEFUL_GAP],
+            [label for label in unhonored if _is_formal_label(label)])
 
 
 def _walk_stateful_eligible(root: Path, skip_dirs: frozenset[str], regenerable: Sequence[str]) -> Iterator[str]:
@@ -898,6 +923,44 @@ def audit_stateful_core(root: Path, hooks: Sequence[Any], manifest: Any, gate: M
         texts, formal_hooks=formal, waivers=honored, unhonored=unhonored, scanned=len(texts),
         truncated=listing_truncated or next(regular, None) is not None, regenerable_dirs=regenerable,
     )
+
+
+def audit_gap_report(root: Path, info: Mapping[str, Any], gate: Mapping[str, Any], profile: Mapping[str, Any],
+                     audit: Mapping[str, Any]) -> dict[str, Any]:
+    """The advisory `gaps.gap_report` of an ``audit`` result, gathered read-only from its discovered harness
+    ``info``, ``gate``, `detect_repo_profile` ``profile`` and ``stateful_core`` block; it never feeds ``severity``,
+    ``drifted``, ``warnings``, ``manifest_errors`` or ``recommendations``."""
+    manifest = info["manifest"] if not info["manifest_error"] else None
+    honored, unhonored = honored_gap_waivers(manifest, gate)
+    stack = manifest.get("stack") if isinstance(manifest, dict) else None
+    stacks = token_stack_ids(str_list(stack)) if is_str_list(stack) else list(profile["stack_profiles"])
+    version = manifest.get("schema_version") if isinstance(manifest, dict) else None
+    return gap_report(
+        hooks=info["hooks"], stacks=stacks,
+        toolkits={s: STACK_PACK_REGISTRY.get(s).toolkit for s in stacks if STACK_PACK_REGISTRY.has(s)},
+        capabilities=profile["capabilities"], waivers=honored, unhonored=unhonored,
+        stateful_core=audit["stateful_core"],
+        storage_advisories=audit_storage_advisories(root, manifest, bool(audit["manifest_errors"])),
+        harness_present=bool(audit["present"]), manifest_schema_version=version if type(version) is int else None,
+    )
+
+
+def audit_storage_advisories(root: Path, manifest: Any, schema_invalid: bool) -> list[str]:
+    """The `profiles.storage_advisories` decidable from Repository files and ``manifest`` alone (no copy-on-write or
+    filesystem probe); an invalid effective Stack Pack metadata (or ``schema_invalid``) leaves the warm-cache facts
+    unknown."""
+    try:
+        effective: Optional[dict[str, Any]] = effective_stack_metadata(manifest)
+    except ValueError:
+        effective = None
+    try:
+        warm = None if schema_invalid or effective is None else {**effective,
+                                                                 "pack_trees": effective_pack_dep_trees(manifest)}
+    except ValueError:
+        warm = None
+    cache_env = effective["cache_env"] if effective is not None else {}
+    return storage_advisories({**storage_repo_facts(root, storage_commands(manifest), cache_env),
+                               **warm_cache_facts(root, manifest, warm)})
 
 
 def canonical_runtime(manifest: Any) -> Any:
