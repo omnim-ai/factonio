@@ -43,15 +43,15 @@ Details: [docs/pipeline.md](docs/pipeline.md).
 
 A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at `/factonio` (Inbox, Workstreams, Overview, Decisions, Repositories), a docked **Factonio** sidebar tab and a Settings page ([details](docs/cli-and-tools.md#desktop-ui)):
 
-![Factonio Insights tab: Model routing, the range control, five KPI tiles with sparklines and Phase durations](docs/images/dashboard.png)
+![Factonio Workstreams tab: each card lists the gates that need you with Inbox links, a quiet audit-findings link and the Archive menu](docs/images/dashboard.png)
 
-![Factonio Inbox tab: "Needs you" items with one expanded, and a "Being handled" item](docs/images/inbox.png)
+![Factonio Inbox tab: "Needs you" items with one expanded, a "Being handled" item and the audit-findings link](docs/images/inbox.png)
 
 ![Animated walkthrough of the Repositories & policy tab: policy sources, harness drawer and policy editor](docs/images/demo-repo-editor.gif)
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio sidebar tab showing delivery Units on a signal spine, with folded blocked and rejected Units](docs/images/sidebar.png) | ![Settings Plugins Factonio page: one card linking to Factory policy and Doctor, then Agent settings](docs/images/settings.png) |
+| ![Factonio sidebar tab: two Units opened in place on their four-stage Signal Spine, one ready to land by hold, beside folded Units](docs/images/sidebar.png) | ![Settings Plugins Factonio page: one card linking to Factory policy and Doctor, then Agent settings](docs/images/settings.png) |
 
 ## Quick start
 
