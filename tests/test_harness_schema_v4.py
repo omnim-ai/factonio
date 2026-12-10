@@ -712,6 +712,44 @@ class TestAuditGapReport(unittest.TestCase):
                              ("non_canonical", ["jscpd"], "migrate"))
             self.assertIn("migrate", next(c for c in report["categories"] if c["category"] == "code_health")["actions"])
 
+    def test_malformed_carried_stack_metadata_still_returns_the_report(self):
+        from factonio.harness import audit_harness
+
+        bad_values = ({"cache_env": []}, {"cache_env": "NOT_A_DICT"}, {"regenerable_dirs": "bad"},
+                      {"regenerable_dirs": ["../escape"]})
+        with isolated_hermes_home() as home:
+            for i, (bad, with_md) in enumerate(itertools.product(bad_values, (True, False))):
+                with self.subTest(bad=bad, verify_md=with_md):
+                    repo = _harnessed_repo(home / str(i))
+                    _save(repo, {**_load(repo), **bad})
+                    if not with_md:
+                        (repo / ".factonio" / "verify.md").unlink()
+                    result = audit_harness(str(repo), record_trail=False)
+                    self.assertEqual((result["gap_report"]["harness_present"], result["gap_report"]["stacks"]),
+                                     (with_md, ["python"]))
+                    self.assertEqual((bool(result["manifest_errors"]), result["severity"]),
+                                     (True, "stale") if with_md else (False, "missing"))
+
+    def test_a_canonical_tool_configured_under_another_capability_is_adoptable(self):
+        from factonio.harness import audit_harness
+
+        fixtures = {"python": {"ruff.toml": ""},
+                    "js_ts": {"package.json": '{"name": "w"}', "index.ts": "export {}\n", ".oxlintrc.json": "{}"},
+                    "rust": {"Cargo.toml": '[package]\nname = "r"\n', "src/main.rs": "fn main() {}\n",
+                             "clippy.toml": ""}}
+        with isolated_hermes_home() as home:
+            for stack, files in fixtures.items():
+                with self.subTest(stack=stack):
+                    repo = _make_repo(home, stack) if stack == "python" else home / stack
+                    for rel, text in files.items():
+                        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                        (repo / rel).write_text(text, encoding="utf-8")
+                    report = audit_harness(str(repo), record_trail=False)["gap_report"]
+                    health = next(e for e in report["toolkit"] if (e["stack"], e["category"]) == (stack, "code_health"))
+                    self.assertEqual((health["status"], health["action"]), ("canonical", "adopt"))
+                    category = next(c for c in report["categories"] if c["category"] == "code_health")
+                    self.assertIn("adopt", category["actions"])
+
 
 if __name__ == "__main__":
     unittest.main()

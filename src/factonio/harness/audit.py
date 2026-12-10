@@ -136,7 +136,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
         "gate_loosening": unchecked_gate(base_ref),
         "watched_file_changes": [],
     }
-    profile = detect_repo_profile(root)
+    profile = detect_repo_profile(root, ignore_invalid_harness_metadata=True)
     if not info["present"]:
         return audit_missing_harness(result, root, base_ref, target["repo"], info, profile)
 
