@@ -93,16 +93,11 @@ def _hook_index(hooks: Sequence[Any]) -> dict[str, tuple[list[str], list[str]]]:
 
 def embedded_architecture_hooks(index: Mapping[str, tuple[list[str], list[str]]],
                                 configured: Sequence[tuple[str, str, str]]) -> tuple[list[str], list[str]]:
-    """The ``architecture`` (required, optional) hook names: the declared ones, else, with none declared, the
-    hooks of the categories that run a configured `EMBEDDED_ARCHITECTURE_LINTERS` tool (in `GAP_CATEGORIES`
-    order, without repeats)."""
-    declared_required, declared_optional = index["architecture"]
-    if declared_required or declared_optional:
-        return list(declared_required), list(declared_optional)
+    """The ``architecture`` (required, optional) hook names: the declared ones, then the hooks of the categories
+    that run a configured `EMBEDDED_ARCHITECTURE_LINTERS` tool (in `GAP_CATEGORIES` order), each without repeats."""
     covering = {EMBEDDED_ARCHITECTURE_LINTERS[name] for cap, name, _ in configured
                 if cap == "architecture_linters" and name in EMBEDDED_ARCHITECTURE_LINTERS}
-    required: list[str] = []
-    optional: list[str] = []
+    required, optional = (list(names) for names in index["architecture"])
     for category in (c for c in GAP_CATEGORIES if c in covering):
         found_required, found_optional = index[category]
         required += [n for n in found_required if n not in required]

@@ -155,16 +155,28 @@ class TestEmbeddedArchitectureLinters(unittest.TestCase):
         self.assertEqual(self._arch(hooks, ("archunit", "jvm", True), waivers=[{"gap": "architecture"}])[:2],
                          ("gated", ["tests"]))
 
-    def test_a_declared_architecture_hook_wins(self) -> None:
-        hooks = [_hook("tests", "custom"), _hook("arch", "architecture", optional=True)]
-        self.assertEqual(self._arch(hooks, ("archunit", "jvm", True)),
-                         ("optional_only", [], ["arch"], ["adopt", "waive"]))
-        index = {"architecture": (["a"], []), "tests": (["t"], ["o"]), "static_check": ([], [])}
-        self.assertEqual(g.embedded_architecture_hooks(index, [("architecture_linters", "archunit", "jvm")]),
-                         (["a"], []))
+    def test_declared_architecture_hooks_combine_with_embedded_covering_hooks(self) -> None:
+        placeholder = _hook("architecture", "architecture", optional=True)
+        archunit = ("archunit", "jvm", True)
+        self.assertEqual(self._arch([_hook("tests-jvm", "custom"), placeholder], archunit),
+                         ("gated", ["tests-jvm"], ["architecture"], []))
+        self.assertEqual(self._arch([_hook("tests-jvm", "custom", optional=True), placeholder], archunit),
+                         ("optional_only", [], ["architecture", "tests-jvm"], ["adopt", "waive"]))
+        self.assertEqual(self._arch([placeholder, _hook("tests-jvm", "custom", optional=True)], archunit,
+                                    ("konsist", "jvm", True)),
+                         ("optional_only", [], ["architecture", "tests-jvm"], ["adopt", "waive"]))
+        both = [_hook("arch", "architecture"), _hook("arch", "architecture", report={"parser": "junit"}),
+                _hook("tests-jvm", "custom")]
+        self.assertEqual(self._arch(both, archunit), ("gated", ["arch", "tests-jvm"], [], []))
+        self.assertEqual(self._arch([_hook("tests-jvm", "custom"), placeholder]),
+                         ("optional_only", [], ["architecture"], ["adopt", "waive"]))
+        index = {"architecture": (["a", "t"], ["p"]), "tests": (["t", "u"], ["p", "o"]), "static_check": ([], [])}
+        linters = [("architecture_linters", "archunit", "jvm")]
+        self.assertEqual(g.embedded_architecture_hooks(index, linters), (["a", "t", "u"], ["p", "o"]))
+        self.assertEqual(g.embedded_architecture_hooks(index, []), (["a", "t"], ["p"]))
+        self.assertEqual(index["architecture"], (["a", "t"], ["p"]))
         index["architecture"] = ([], [])
-        self.assertEqual(g.embedded_architecture_hooks(index, [("architecture_linters", "archunit", "jvm")]),
-                         (["t"], ["o"]))
+        self.assertEqual(g.embedded_architecture_hooks(index, linters), (["t", "u"], ["p", "o"]))
         self.assertEqual(g.embedded_architecture_hooks(index, []), ([], []))
 
 
