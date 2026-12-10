@@ -116,16 +116,18 @@ export function revealItem(ctx: PluginContext, itemId: string, scope: RailScope)
   return 'revealed'
 }
 
-/** A ref whose element scrolls into view and takes focus each time `trigger` changes to a truthy value. */
-export function useFocusWhen<T extends { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOptions) => void }>(trigger: unknown) {
+/** A ref whose element scrolls into view and takes focus each time `trigger` (or `also`) changes to a truthy value. */
+export function useFocusWhen<T extends { focus?: () => void; scrollIntoView?: (o?: ScrollIntoViewOptions) => void }>(trigger: unknown, also?: unknown) {
   const ref = useRef<T | null>(null)
-  useEffect(() => {
-    if (!trigger) return
+  const take = (on: unknown) => {
+    if (!on) return
     try {
       ref.current?.scrollIntoView?.({ block: 'nearest' })
       ref.current?.focus?.()
     } catch { /* focus is best-effort */ }
-  }, [trigger])
+  }
+  useEffect(() => { take(trigger) }, [trigger])
+  useEffect(() => { take(also) }, [also])
   return ref
 }
 

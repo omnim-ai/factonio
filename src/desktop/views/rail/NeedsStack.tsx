@@ -2,6 +2,7 @@
 // rail variant, every served action inline (V1: title + actions; the sentence and context open with the item).
 // Membership (`in_session`) and counts are served; the rail only groups and folds them.
 import type { PluginContext } from '@hermes/plugin-sdk'
+import type { RefObject } from 'react'
 import type { RailFocus, RailScope } from '../../api/host'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { Disclosure } from '../../components/Disclosure'
@@ -35,9 +36,13 @@ interface ItemsProps {
   taxonomy: TaxonomyResponse | null
   /** A pending sidebar reveal: its item is unfolded, scrolled into view and its first action focused. */
   reveal: RailFocus | null
+  /** The revealed item's row and head, so its consumption can check where focus landed. */
+  revealRefs: RevealRefs
 }
 
-function GroupRows({ ctx, taxonomy, reveal, group, open }: ItemsProps & { group: Group; open: ReturnType<typeof useOpenIds> }) {
+interface RevealRefs { readonly row: RefObject<HTMLLIElement | null>; readonly head: RefObject<HTMLButtonElement | null> }
+
+function GroupRows({ ctx, taxonomy, reveal, revealRefs, group, open }: ItemsProps & { group: Group; open: ReturnType<typeof useOpenIds> }) {
   const [unfolded, setUnfolded] = useState(false)
   const all = group.items
   const revealAt = reveal === null ? -1 : all.findIndex(i => i.id === reveal.itemId)
@@ -48,7 +53,7 @@ function GroupRows({ ctx, taxonomy, reveal, group, open }: ItemsProps & { group:
   return <>
     {group.label === null ? null : <li key="h" className="fc2-rail-group" role="presentation">{group.label}</li>}
     {shown.map(i => <InboxItem key={i.id} ctx={ctx} item={i} variant="rail" open={open.has(i.id)} onToggle={() => open.toggle(i.id)} taxonomy={taxonomy ?? undefined}
-      focus={i.id === reveal?.itemId ? reveal.at : undefined} />)}
+      {...(i.id === reveal?.itemId ? { focus: reveal.at, rowRef: revealRefs.row, headRef: revealRefs.head } : {})} />)}
     {all.length > NEEDS_FOLD ? <li key="fold" className="fc2-needs-fold">
         <button type="button" className="fc2-link" data-action="fold-needs" aria-expanded={showAll ? 'true' : 'false'} onClick={() => setUnfolded(!showAll)}>
           {showAll ? 'Show fewer' : `${all.length - NEEDS_FOLD} more`}
@@ -57,7 +62,7 @@ function GroupRows({ ctx, taxonomy, reveal, group, open }: ItemsProps & { group:
   </>
 }
 
-interface StackProps extends ItemsProps {
+interface StackProps extends Omit<ItemsProps, 'revealRefs'> {
   items: readonly InboxItemV2[]
   scope: RailScope
   /** Served `summary.outside_need_you_count` (session scope): `N more in other chats` switches scope in place. */
@@ -76,26 +81,42 @@ export function OtherChats({ outside, onOtherChats }: { outside: number | null; 
 }
 
 /**
- * Consume a reveal once its item is in `items` (so rendered, unfolded, scrolled and focused by its own effects) or
- * confirmed absent; a stale list without the item keeps it pending. Consumed a task later, after those effects ran
- * (effect order across components is not relied upon).
+ * Real DOM focus inside the revealed row: kept when one of its controls already holds it (its own effect focused it),
+ * else moved to the row's head (a disabled or missing action control cannot take it), so a reveal never leaves focus
+ * outside the item.
  */
-function useConsumeReveal(reveal: RailFocus | null, items: readonly InboxItemV2[], absent: number | null, onRevealed: () => void) {
+export function focusInside(row: { contains?: (other: Node | null) => boolean } | null, head: { focus?: () => void } | null, active: Node | null | undefined): void {
+  if (typeof row?.contains !== 'function' || row.contains(active ?? null)) return
+  head?.focus?.()
+}
+
+/**
+ * Consume a reveal once its item is in `items` (so rendered, unfolded, scrolled and focused by its own effects, real
+ * focus then checked inside its row) or confirmed absent; a stale list without the item keeps it pending. Consumed a
+ * task later, after those effects ran (effect order across components is not relied upon).
+ */
+function useConsumeReveal(reveal: RailFocus | null, items: readonly InboxItemV2[], absent: number | null, onRevealed: () => void): RevealRefs {
   const consumeRef = useRef(onRevealed)
+  const row = useRef<HTMLLIElement | null>(null)
+  const head = useRef<HTMLButtonElement | null>(null)
   useEffect(() => { consumeRef.current = onRevealed })
   const at = reveal?.at ?? null
   const found = reveal !== null && items.some(i => i.id === reveal.itemId)
   useEffect(() => {
     if (at === null || !(found || absent === at)) return undefined
-    const t = setTimeout(() => { consumeRef.current() }, 0)
+    const t = setTimeout(() => {
+      if (found) focusInside(row.current, head.current, globalThis.document?.activeElement)
+      consumeRef.current()
+    }, 0)
     return () => { clearTimeout(t) }
   }, [at, found, absent])
+  return { row, head }
 }
 
 /** The pinned `Needs you` stack (first block of the sidebar at every width), or its calm line. */
 export function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }: StackProps) {
   const open = useOpenIds()
-  useConsumeReveal(rest.reveal, items, absent, onRevealed)
+  const revealRefs = useConsumeReveal(rest.reveal, items, absent, onRevealed)
   const more = scope === 'session' ? <OtherChats key="o" outside={outside} onOtherChats={onOtherChats} /> : null
   if (items.length === 0) {
     return <p className="fc2-rail-calm" data-note="needs">{scope === 'session' ? 'Nothing needs you in this chat. ' : 'Nothing needs you in any chat. '}{more}</p>
@@ -103,7 +124,7 @@ export function NeedsStack({ items, scope, outside, onOtherChats, absent, onReve
   return <section className="fc2-needs" aria-labelledby="fc2-needs-h" data-note="needs">
     <h3 key="h" id="fc2-needs-h" className="fc2-needs-h">{'Needs you'}</h3>
     <ul key="l" className="fc2-items">
-      {groupsOf(items, scope === 'global' && isMarked(items)).map(g => <GroupRows key={g.key} {...rest} group={g} open={open} />)}
+      {groupsOf(items, scope === 'global' && isMarked(items)).map(g => <GroupRows key={g.key} {...rest} revealRefs={revealRefs} group={g} open={open} />)}
     </ul>
     {more === null || outside === null || outside <= 0 ? null : <div key="o" className="fc2-needs-fold">{more}</div>}
   </section>

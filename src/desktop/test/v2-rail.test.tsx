@@ -11,6 +11,7 @@ import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mo
 const { beaconTitle } = await import('../views/ambient/Beacon')
 const { liveSeconds } = await import('../views/rail/railData')
 const { readRailFocus, revealItem } = await import('../api/host')
+const { focusInside } = await import('../views/rail/NeedsStack')
 const { STYLES } = await import('../styles/styles')
 const { WATERMARK_MASK } = await import('../styles/watermark.generated')
 
@@ -786,6 +787,61 @@ describe('sidebar cockpit', () => {
       expect(revealItem({ storage } as never, 'land:5', 'global')).toBe('navigated')
     } finally { old() }
     expect([env.navigations, storage.data['rail.focus']]).toEqual([['/factonio?tab=inbox&item=land%3A5'], null])
+  })
+
+  test('reveal of an item whose form is open: focus leaves the composer for its first field (else Confirm; no action: its head), typed text and form kept; consumed after', async () => {
+    const BARE = { ...APPROVE, label: 'Approve plain', inputs: [] }
+    // The action-less item sits past the fold: the reveal unfolds it.
+    const inbox = { ...COCKPIT_INBOX, items: [item('bare:1', 'approve_design', true, { unit_key: null, actions: [BARE] }), ...COCKPIT_INBOX.items, item('quiet:1', 'approve_design', true, { unit_key: null, title: 'Nothing to press' })] }
+    // [variant, item, open its form, where focus lands, the typed text kept, the open form's marker]
+    const variants: [string, string, (m: Mounted) => void, string | RegExp, string | null, string | null][] = [
+      ['why', 'design:a', m => {
+        fire(find(stackItem(m.render(), 'design:a'), byAttr('data-action', 'open-confirm')))
+        act(get(stackItem(m.render(), 'design:a'), byAttr('name', 'reason')), 'onChange', { target: { value: 'Ship it' } })
+      }, /^fc2-act-.*approve.*-in-reason$/, 'Ship it', 'confirm'],
+      ['sha', 'land:1', m => {
+        fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'type-sha')))
+        act(get(stackItem(m.render(), 'land:1'), byAttr('data-action', 'sha')), 'onChange', { target: { value: 'abc' } })
+      }, /^fc2-act-.*-sha$/, 'abc', 'sha'],
+      ['zero-input', 'bare:1', m => { fire(find(stackItem(m.render(), 'bare:1'), byAttr('data-action', 'open-confirm'))) }, 'Confirm', null, 'confirm'],
+      ['no action', 'quiet:1', m => { m.focusLog.push('elsewhere') }, /Nothing to press/, null, null],
+    ]
+    for (const [how, id, open, target, typed, marker] of variants) {
+      const storage = makeStorage()
+      const consumed: string[][] = []
+      const set = storage.set
+      storage.set = (k, v) => { if (k === 'rail.focus' && v === null) consumed.push([...m.focusLog]); set(k, v) }
+      const m = mountRail({ width: 320, storage, answers: cockpit({ [`inbox/session/${S}`]: inbox }) })
+      m.render()
+      open(m)
+      m.render()
+      // The owner moves on to the chat composer; an opened form's opener is unmounted, its ref null.
+      m.focusLog.push('composer')
+      revealItem({ storage } as never, id, 'session')
+      m.render()
+      m.render()
+      await settle()
+      const tree = m.render()
+      const field = typed === null ? null : get(stackItem(tree, id), n => n.type === 'textarea' || n.type === 'input').props['value']
+      const form = marker === null ? null : find(stackItem(tree, id), byAttr('data-action', marker)) !== null
+      expect([how, m.focusLog.at(-1), field, form]).toEqual([how, expect.stringMatching(target), typed, marker === null ? null : true])
+      expect([how, storage.data['rail.focus'], consumed.length, consumed[0]?.at(-1)]).toEqual([how, null, 1, expect.stringMatching(target)])
+      m.unmount()
+    }
+  })
+
+  test('focusInside: a reveal keeps focus already inside its row, else hands it to the row\'s head', () => {
+    const focused: unknown[] = []
+    const inside = {} as Node
+    const row = { contains: (o: Node | null) => o === inside }
+    const head = { focus: () => { focused.push('head') } }
+    focusInside(row, head, inside)
+    focusInside(null, head, null)
+    focusInside({}, head, null)
+    expect(focused).toEqual([])
+    focusInside(row, head, {} as Node)
+    focusInside(row, null, {} as Node)
+    expect(focused).toEqual(['head'])
   })
 
   test('reveal of an item a cached inbox lacks: pending until the fresh read serves it (in the top 3 or past the fold), then unfolded, focused and consumed', async () => {

@@ -1,4 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import type { RefObject } from 'react'
 import { prefillReply, useFocusWhen } from '../../api/host'
 import type { ReplyPlacement } from '../../api/host'
 import { inboxItemHref, itemHref, pageHref } from '../../api/routes'
@@ -86,7 +87,7 @@ function ItemDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
 
 const domSafe = (id: string) => id.replace(/[^A-Za-z0-9_-]+/g, '-')
 
-interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean }
+interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean; focus: unknown; headRef: RefObject<HTMLButtonElement | null> | undefined }
 
 /** Under the title: the repository cue (rail needs-you head), else the served sentence. */
 const headSub = (item: InboxItemV2, rail: boolean) => (rail && item.needs_you ? item.repo : item.sentence)
@@ -94,15 +95,20 @@ const headSub = (item: InboxItemV2, rail: boolean) => (rail && item.needs_you ? 
 /** The served context under a closed page item (the rail shows it in the expanded body). */
 const headCtx = (item: InboxItemV2, open: boolean, rail: boolean) => (open || rail ? null : item.context)
 
-/** The toggle row; an opened (routed) item scrolls into view and takes focus on its head, once per opening. In the
+/** The toggle row; an opened (routed) item scrolls into view and takes focus on its head, once per opening (or per
+ * `focus`, a reveal of an item without an action control). In the
  * rail a needs-you head is the title and its repository cue (V1: the sentence moves into the expanded body); a
  * being-handled head keeps its served sentence. */
-function ItemHead({ item, open, bodyId, onToggle, rail }: HeadProps) {
+function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }: HeadProps) {
   const needs = item.needs_you
-  const ref = useFocusWhen<HTMLButtonElement>(open)
+  const ref = useFocusWhen<HTMLButtonElement>(open, focus)
+  const attach = (el: HTMLButtonElement | null) => {
+    ref.current = el
+    if (headRef) headRef.current = el
+  }
   const sub = headSub(item, rail)
   const ctx = headCtx(item, open, rail)
-  return <button ref={ref} type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
+  return <button ref={attach} type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
     <span key="g" className="fc2-tone" data-tone={needs ? 'warn' : 'muted'}>
       <Glyph kind={needs ? 'dia' : 'ring'} label={needs ? 'Needs you' : 'Being handled'} />
     </span>
@@ -127,10 +133,17 @@ function RailDetail({ item, taxonomy }: { item: InboxItemV2; taxonomy: TaxonomyR
   </>
 }
 
+/** Whether a rail `Reply in chat` shows; with any served action, the item has an action control to focus. */
+const railReply = (item: InboxItemV2, rail: boolean) => rail && item.kind === 'reply_blocked'
+const hasActionControl = (item: InboxItemV2, rail: boolean) => item.actions.length > 0 || railReply(item, rail)
+/** A rail being-handled item shows no actions; a reveal of an item with no action control focuses its head. */
+const showsActions = (item: InboxItemV2, rail: boolean) => !rail || item.needs_you
+const headTakesReveal = (item: InboxItemV2, rail: boolean) => !(showsActions(item, rail) && hasActionControl(item, rail))
+
 /** The served actions (plus `Reply in chat` for a blocked card); in the rail compact, the first takes `focus`. */
 function ItemActions({ ctx, item, rail, focus }: { ctx: PluginContext; item: InboxItemV2; rail: boolean; focus: unknown }) {
-  const reply = rail && item.kind === 'reply_blocked'
-  if (item.actions.length === 0 && !reply) return null
+  const reply = railReply(item, rail)
+  if (!hasActionControl(item, rail)) return null
   const density = rail ? 'compact' : 'regular'
   const target = rail ? item.title : undefined
   return <div className="fc2-item-act">
@@ -147,21 +160,24 @@ export interface InboxItemProps {
   taxonomy: TaxonomyResponse | undefined
   /** `rail`: the sidebar's flat item (compact actions inline under the title; only needs-you items act). */
   variant?: 'page' | 'rail'
-  /** Truthy (and changed): the item's first action scrolls into view and takes focus (a sidebar reveal). */
+  /** Truthy (and changed): the item's first action (else its head) scrolls into view and takes focus (a sidebar reveal). */
   focus?: unknown
+  /** A sidebar reveal's handles on this row and its head, to check where focus landed. */
+  rowRef?: RefObject<HTMLLIElement | null>
+  headRef?: RefObject<HTMLButtonElement | null>
 }
 
 /** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link. */
-export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus }: InboxItemProps) {
+export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus, rowRef, headRef }: InboxItemProps) {
   const bodyId = `fc2-ib-${domSafe(item.id)}`
   const rail = variant === 'rail'
-  return <li className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-open={open ? 'true' : 'false'}>
+  return <li ref={rowRef} className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-open={open ? 'true' : 'false'}>
     <div key="main" className="fc2-item-main">
       <div key="lead" className="fc2-item-lead">
-        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} />
+        <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} focus={headTakesReveal(item, rail) ? focus : undefined} headRef={headRef} />
         {rail ? null : <Chips key="chips" item={item} taxonomy={taxonomy} />}
       </div>
-      {rail && !item.needs_you ? null : <ItemActions key="act" ctx={ctx} item={item} rail={rail} focus={focus} />}
+      {showsActions(item, rail) ? <ItemActions key="act" ctx={ctx} item={item} rail={rail} focus={focus} /> : null}
     </div>
     {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail item={item} taxonomy={taxonomy} /> : <ItemDetail ctx={ctx} item={item} />}</div> : null}
   </li>

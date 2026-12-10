@@ -193,16 +193,22 @@ function onRailFocus(listener) {
     railFocusListeners.delete(listener);
   };
 }
-function useFocusWhen(trigger) {
+function useFocusWhen(trigger, also) {
   const ref = useRef(null);
-  useEffect(() => {
-    if (!trigger)
+  const take = (on) => {
+    if (!on)
       return;
     try {
       ref.current?.scrollIntoView?.({ block: "nearest" });
       ref.current?.focus?.();
     } catch {}
+  };
+  useEffect(() => {
+    take(trigger);
   }, [trigger]);
+  useEffect(() => {
+    take(also);
+  }, [also]);
   return ref;
 }
 function openExternalUrl(ctx, raw) {
@@ -2496,10 +2502,9 @@ var ErrorLine = ({ error }) => error ? /* @__PURE__ */ jsx12("p", {
 }) : null;
 var btn = (compact, extra = "") => `fc2-btn${compact ? " fc2-btn--sm" : ""}${extra}`;
 var density = (compact) => compact ? "compact" : undefined;
-function InputField({ id, input, value, error, onChange, focus }) {
-  const ref = useFocusWhen(focus);
+function InputField({ id, input, value, error, onChange, inputRef }) {
   const common = {
-    ref,
+    ref: inputRef,
     id,
     className: "fc2-in",
     name: input.name,
@@ -2595,7 +2600,8 @@ function ConfirmAction({ ctx, action, compact, name, focus }) {
   const [values, setValues] = useState({});
   const [fieldFocus, setFieldFocus] = useState(0);
   const r = useActionRun(ctx, action);
-  const ref = useFocusWhen(focus);
+  const ref = useFocusWhen(focus, fieldFocus);
+  const first = action.inputs.length > 0;
   if (!open) {
     return /* @__PURE__ */ jsx12("div", {
       className: "fc2-act",
@@ -2642,13 +2648,14 @@ function ConfirmAction({ ctx, action, compact, name, focus }) {
         input,
         value: values[input.name] ?? "",
         error: r.fields[input.name],
-        focus: i === 0 ? fieldFocus : 0,
+        inputRef: i === 0 ? ref : undefined,
         onChange: (v) => setValues((prev) => ({ ...prev, [input.name]: v }))
       }, input.name)),
       /* @__PURE__ */ jsxs11("div", {
         className: "fc2-act-row",
         children: [
           /* @__PURE__ */ jsx12("button", {
+            ref: first ? undefined : ref,
             type: "button",
             className: btn(compact, " fc2-btn--pri"),
             "data-action": "confirm",
@@ -2721,9 +2728,8 @@ function useHold(post, busy) {
   };
   return { holding: timer !== null, start, cancel, onKey };
 }
-function ShaField({ action, what, onMatch, focus }) {
+function ShaField({ action, what, onMatch, inputRef }) {
   const [sha, setSha] = useState("");
-  const ref = useFocusWhen(focus);
   const prefix = shaPrefix(action.pins);
   const matches = (typed) => prefix !== null && typed.trim().length >= SHA_PREFIX_LEN && typedPrefix(typed) === prefix;
   const onSha = (typed) => {
@@ -2740,7 +2746,7 @@ function ShaField({ action, what, onMatch, focus }) {
         children: `First ${SHA_PREFIX_LEN} characters of the ${what}`
       }, "l"),
       /* @__PURE__ */ jsx12("input", {
-        ref,
+        ref: inputRef,
         id: domId(action, "sha"),
         type: "text",
         className: "fc2-in fc2-mono",
@@ -2772,19 +2778,23 @@ function TypeInstead({ what, onOpen }) {
 }
 var pinWhat = (pins) => typeof pins["expected_head_sha"] === "string" ? "head SHA" : "digest";
 var holdHelp = (action, what, offerTyping) => `${action.consequence_label} Press and hold for 1 second${offerTyping ? `, or type the first ${SHA_PREFIX_LEN} characters of the ${what}.` : "."}`;
+function holdLayout(action, compact, typing) {
+  const typed = shaPrefix(action.pins) !== null;
+  const showField = typed && (!compact || typing);
+  return { typed, showField, fieldOpen: showField && compact && typing };
+}
 function HoldAction({ ctx, action, compact, name, focus }) {
   const r = useActionRun(ctx, action);
   const hold = useHold(() => {
     r.run({});
   }, r.busy);
   const [typing, setTyping] = useState(false);
-  const ref = useFocusWhen(focus);
-  const typed = shaPrefix(action.pins) !== null;
-  const showField = typed && (!compact || typing);
+  const { typed, showField, fieldOpen } = holdLayout(action, compact, typing);
+  const ref = useFocusWhen(focus, fieldOpen);
   const help = domId(action, "help");
   const what = pinWhat(action.pins);
   const holdButton = /* @__PURE__ */ jsx12("button", {
-    ref,
+    ref: fieldOpen ? undefined : ref,
     type: "button",
     className: btn(compact, " fc2-hold"),
     "data-action": "hold",
@@ -2828,7 +2838,7 @@ function HoldAction({ ctx, action, compact, name, focus }) {
         onMatch: () => {
           r.run({});
         },
-        focus: compact && typing
+        inputRef: fieldOpen ? ref : undefined
       }, "s") : null,
       /* @__PURE__ */ jsx12(ErrorLine, {
         error: r.error
@@ -3260,13 +3270,18 @@ function ItemDetail({ ctx, item }) {
 var domSafe = (id) => id.replace(/[^A-Za-z0-9_-]+/g, "-");
 var headSub = (item, rail) => rail && item.needs_you ? item.repo : item.sentence;
 var headCtx = (item, open, rail) => open || rail ? null : item.context;
-function ItemHead({ item, open, bodyId, onToggle, rail }) {
+function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }) {
   const needs = item.needs_you;
-  const ref = useFocusWhen(open);
+  const ref = useFocusWhen(open, focus);
+  const attach = (el) => {
+    ref.current = el;
+    if (headRef)
+      headRef.current = el;
+  };
   const sub = headSub(item, rail);
   const ctx = headCtx(item, open, rail);
   return /* @__PURE__ */ jsxs14("button", {
-    ref,
+    ref: attach,
     type: "button",
     className: "fc2-item-head",
     "data-action": "toggle-item",
@@ -3328,9 +3343,13 @@ function RailDetail({ item, taxonomy }) {
     ]
   });
 }
+var railReply = (item, rail) => rail && item.kind === "reply_blocked";
+var hasActionControl = (item, rail) => item.actions.length > 0 || railReply(item, rail);
+var showsActions = (item, rail) => !rail || item.needs_you;
+var headTakesReveal = (item, rail) => !(showsActions(item, rail) && hasActionControl(item, rail));
 function ItemActions({ ctx, item, rail, focus }) {
-  const reply = rail && item.kind === "reply_blocked";
-  if (item.actions.length === 0 && !reply)
+  const reply = railReply(item, rail);
+  if (!hasActionControl(item, rail))
     return null;
   const density = rail ? "compact" : "regular";
   const target = rail ? item.title : undefined;
@@ -3353,10 +3372,11 @@ function ItemActions({ ctx, item, rail, focus }) {
     ]
   });
 }
-function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focus }) {
+function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focus, rowRef, headRef }) {
   const bodyId = `fc2-ib-${domSafe(item.id)}`;
   const rail = variant === "rail";
   return /* @__PURE__ */ jsxs14("li", {
+    ref: rowRef,
     className: "fc2-item",
     "data-variant": variant,
     "data-id": item.id,
@@ -3375,7 +3395,9 @@ function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focu
                 open,
                 bodyId,
                 onToggle,
-                rail
+                rail,
+                focus: headTakesReveal(item, rail) ? focus : undefined,
+                headRef
               }, "head"),
               rail ? null : /* @__PURE__ */ jsx16(Chips, {
                 item,
@@ -3383,12 +3405,12 @@ function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = "page", focu
               }, "chips")
             ]
           }, "lead"),
-          rail && !item.needs_you ? null : /* @__PURE__ */ jsx16(ItemActions, {
+          showsActions(item, rail) ? /* @__PURE__ */ jsx16(ItemActions, {
             ctx,
             item,
             rail,
             focus
-          }, "act")
+          }, "act") : null
         ]
       }, "main"),
       open ? /* @__PURE__ */ jsx16("div", {
@@ -7926,7 +7948,7 @@ function useOpenIds() {
   const [ids, setIds] = useState([]);
   return { has: (id) => ids.includes(id), toggle: (id) => setIds((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]) };
 }
-function GroupRows({ ctx, taxonomy, reveal, group, open }) {
+function GroupRows({ ctx, taxonomy, reveal, revealRefs, group, open }) {
   const [unfolded, setUnfolded] = useState(false);
   const all = group.items;
   const revealAt = reveal === null ? -1 : all.findIndex((i) => i.id === reveal.itemId);
@@ -7950,7 +7972,7 @@ function GroupRows({ ctx, taxonomy, reveal, group, open }) {
         open: open.has(i.id),
         onToggle: () => open.toggle(i.id),
         taxonomy: taxonomy ?? undefined,
-        focus: i.id === reveal?.itemId ? reveal.at : undefined
+        ...i.id === reveal?.itemId ? { focus: reveal.at, rowRef: revealRefs.row, headRef: revealRefs.head } : {}
       }, i.id)),
       all.length > NEEDS_FOLD ? /* @__PURE__ */ jsx39("li", {
         className: "fc2-needs-fold",
@@ -7977,8 +7999,15 @@ function OtherChats({ outside, onOtherChats }) {
     children: `${outside} more in other chats`
   });
 }
+function focusInside(row, head, active) {
+  if (typeof row?.contains !== "function" || row.contains(active ?? null))
+    return;
+  head?.focus?.();
+}
 function useConsumeReveal(reveal, items, absent, onRevealed) {
   const consumeRef = useRef(onRevealed);
+  const row = useRef(null);
+  const head = useRef(null);
   useEffect(() => {
     consumeRef.current = onRevealed;
   });
@@ -7988,16 +8017,19 @@ function useConsumeReveal(reveal, items, absent, onRevealed) {
     if (at === null || !(found || absent === at))
       return;
     const t = setTimeout(() => {
+      if (found)
+        focusInside(row.current, head.current, globalThis.document?.activeElement);
       consumeRef.current();
     }, 0);
     return () => {
       clearTimeout(t);
     };
   }, [at, found, absent]);
+  return { row, head };
 }
 function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }) {
   const open = useOpenIds();
-  useConsumeReveal(rest.reveal, items, absent, onRevealed);
+  const revealRefs = useConsumeReveal(rest.reveal, items, absent, onRevealed);
   const more = scope === "session" ? /* @__PURE__ */ jsx39(OtherChats, {
     outside,
     onOtherChats
@@ -8026,6 +8058,7 @@ function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, .
         className: "fc2-items",
         children: groupsOf(items, scope === "global" && isMarked(items)).map((g) => /* @__PURE__ */ jsx39(GroupRows, {
           ...rest,
+          revealRefs,
           group: g,
           open
         }, g.key))

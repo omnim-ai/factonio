@@ -1,5 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { ChangeEvent, KeyboardEvent } from 'react'
+import type { ChangeEvent, KeyboardEvent, RefObject } from 'react'
 import { actionExecutorFor, actionId } from '../api/actions'
 import { useFocusWhen } from '../api/host'
 import type { InputValues } from '../api/actions'
@@ -61,17 +61,20 @@ interface Shared {
   compact: boolean
   /** The accessible name of the main button: the action and what it acts on (unset: its label). */
   name: string | undefined
-  /** Truthy (and changed): the main button scrolls into view and takes focus. */
+  /** Truthy (and changed): the control now in front takes focus: the main button, or an open form's first field. */
   focus: unknown
 }
+
+/** One ref fits whichever control takes focus: an opener, a Confirm button, or a form's first field. */
+type Focusable = HTMLButtonElement & HTMLInputElement & HTMLTextAreaElement
+type FocusRef = RefObject<Focusable | null>
 
 const btn = (compact: boolean, extra = '') => `fc2-btn${compact ? ' fc2-btn--sm' : ''}${extra}`
 const density = (compact: boolean) => (compact ? 'compact' : undefined)
 
-function InputField({ id, input, value, error, onChange, focus }: { id: string; input: ActionInputV2; value: string; error: string | undefined; onChange: (v: string) => void; focus: unknown }) {
-  const ref = useFocusWhen<HTMLInputElement & HTMLTextAreaElement>(focus)
+function InputField({ id, input, value, error, onChange, inputRef }: { id: string; input: ActionInputV2; value: string; error: string | undefined; onChange: (v: string) => void; inputRef: FocusRef | undefined }) {
   const common = {
-    ref, id, className: 'fc2-in', name: input.name, value, maxLength: input.max_length, required: input.required,
+    ref: inputRef, id, className: 'fc2-in', name: input.name, value, maxLength: input.max_length, required: input.required,
     'aria-invalid': error ? 'true' as const : 'false' as const,
     onChange: (e: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => onChange(String(e.target.value)),
   }
@@ -111,7 +114,9 @@ function ConfirmAction({ ctx, action, compact, name, focus }: Shared) {
   // Bumped when the form opens or a Confirm is refused by validation: the first field takes focus.
   const [fieldFocus, setFieldFocus] = useState(0)
   const r = useActionRun(ctx, action)
-  const ref = useFocusWhen<HTMLButtonElement>(focus)
+  // Closed: the opener. Open: the first field, else Confirm, so a reveal reaches the open form and keeps its values.
+  const ref = useFocusWhen<Focusable>(focus, fieldFocus)
+  const first = action.inputs.length > 0
   if (!open) {
     return <div className="fc2-act" data-kind={action.kind} data-confirmation="confirm" data-density={density(compact)}>
       <button ref={ref} type="button" className={btn(compact)} data-action="open-confirm" aria-label={name} aria-expanded="false" onClick={() => { setOpen(true); setFieldFocus(n => n + 1) }}>{action.label}</button>
@@ -127,10 +132,10 @@ function ConfirmAction({ ctx, action, compact, name, focus }: Shared) {
   }
   return <div className="fc2-act fc2-confirm" data-kind={action.kind} data-confirmation="confirm" data-density={density(compact)} role="group" aria-label={name ?? action.label}>
     <p key="c" className="fc2-act-consequence">{action.consequence_label}</p>
-    {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={values[input.name] ?? ''} error={r.fields[input.name]} focus={i === 0 ? fieldFocus : 0}
+    {action.inputs.map((input, i) => <InputField key={input.name} id={domId(action, `in-${input.name}`)} input={input} value={values[input.name] ?? ''} error={r.fields[input.name]} inputRef={i === 0 ? ref : undefined}
       onChange={v => setValues(prev => ({ ...prev, [input.name]: v }))} />)}
     <div key="row" className="fc2-act-row">
-      <button key="ok" type="button" className={btn(compact, ' fc2-btn--pri')} data-action="confirm" disabled={r.busy} onClick={() => { void confirm() }}>{'Confirm'}</button>
+      <button key="ok" ref={first ? undefined : ref} type="button" className={btn(compact, ' fc2-btn--pri')} data-action="confirm" disabled={r.busy} onClick={() => { void confirm() }}>{'Confirm'}</button>
       <button key="no" type="button" className={btn(compact)} data-action="cancel" onClick={() => setOpen(false)}>{'Cancel'}</button>
     </div>
     <ErrorLine key="e" error={r.error} />
@@ -177,9 +182,8 @@ function useHold(post: () => void, busy: boolean) {
   return { holding: timer !== null, start, cancel, onKey }
 }
 
-function ShaField({ action, what, onMatch, focus }: { action: ActionV2; what: string; onMatch: () => void; focus: unknown }) {
+function ShaField({ action, what, onMatch, inputRef }: { action: ActionV2; what: string; onMatch: () => void; inputRef: FocusRef | undefined }) {
   const [sha, setSha] = useState('')
-  const ref = useFocusWhen<HTMLInputElement>(focus)
   const prefix = shaPrefix(action.pins)
   const matches = (typed: string) => prefix !== null && typed.trim().length >= SHA_PREFIX_LEN && typedPrefix(typed) === prefix
   const onSha = (typed: string) => {
@@ -189,7 +193,7 @@ function ShaField({ action, what, onMatch, focus }: { action: ActionV2; what: st
   const mismatch = sha.trim().length >= SHA_PREFIX_LEN && !matches(sha)
   return <label className="fc2-field">
     <span key="l" className="fc2-label">{`First ${SHA_PREFIX_LEN} characters of the ${what}`}</span>
-    <input key="i" ref={ref} id={domId(action, 'sha')} type="text" className="fc2-in fc2-mono" data-action="sha" value={sha} maxLength={64} spellCheck={false} autoComplete="off" aria-invalid={mismatch ? 'true' : 'false'} onChange={e => onSha(String(e.target.value))} />
+    <input key="i" ref={inputRef} id={domId(action, 'sha')} type="text" className="fc2-in fc2-mono" data-action="sha" value={sha} maxLength={64} spellCheck={false} autoComplete="off" aria-invalid={mismatch ? 'true' : 'false'} onChange={e => onSha(String(e.target.value))} />
     {mismatch ? <span key="e" className="fc2-err" role="alert">{SHA_MISMATCH}</span> : null}
   </label>
 }
@@ -204,24 +208,31 @@ const pinWhat = (pins: ActionV2['pins']) => (typeof pins['expected_head_sha'] ==
 const holdHelp = (action: ActionV2, what: string, offerTyping: boolean) =>
   `${action.consequence_label} Press and hold for 1 second${offerTyping ? `, or type the first ${SHA_PREFIX_LEN} characters of the ${what}.` : '.'}`
 
+/** Whether a SHA can be typed, the field shows, and it is an expanded compact field (which takes focus on opening
+ * and on a reveal, its typed text kept; otherwise the hold button does). */
+function holdLayout(action: ActionV2, compact: boolean, typing: boolean) {
+  const typed = shaPrefix(action.pins) !== null
+  const showField = typed && (!compact || typing)
+  return { typed, showField, fieldOpen: showField && compact && typing }
+}
+
 function HoldAction({ ctx, action, compact, name, focus }: Shared) {
   const r = useActionRun(ctx, action)
   const hold = useHold(() => { void r.run({}) }, r.busy)
   // Compact: the typed alternative sits behind "Type SHA instead" so the row stays one button high.
   const [typing, setTyping] = useState(false)
-  const ref = useFocusWhen<HTMLButtonElement>(focus)
-  const typed = shaPrefix(action.pins) !== null
-  const showField = typed && (!compact || typing)
+  const { typed, showField, fieldOpen } = holdLayout(action, compact, typing)
+  const ref = useFocusWhen<Focusable>(focus, fieldOpen)
   const help = domId(action, 'help')
   const what = pinWhat(action.pins)
-  const holdButton = <button key="b" ref={ref} type="button" className={btn(compact, ' fc2-hold')} data-action="hold" data-holding={hold.holding ? 'true' : 'false'} disabled={r.busy} aria-label={name} aria-describedby={help}
+  const holdButton = <button key="b" ref={fieldOpen ? undefined : ref} type="button" className={btn(compact, ' fc2-hold')} data-action="hold" data-holding={hold.holding ? 'true' : 'false'} disabled={r.busy} aria-label={name} aria-describedby={help}
     onPointerDown={hold.start} onPointerUp={hold.cancel} onPointerLeave={hold.cancel} onPointerCancel={hold.cancel} onBlur={hold.cancel} onKeyDown={hold.onKey(true)} onKeyUp={hold.onKey(false)}>
     {action.label}
   </button>
   return <div className="fc2-act" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)}>
     {compact ? <div key="row" className="fc2-act-row">{holdButton}{typed && !typing ? <TypeInstead key="alt" what={what} onOpen={() => setTyping(true)} /> : null}</div> : holdButton}
     <p key="h" id={help} className="fc2-help">{holdHelp(action, what, showField && !compact)}</p>
-    {showField ? <ShaField key="s" action={action} what={what} onMatch={() => { void r.run({}) }} focus={compact && typing} /> : null}
+    {showField ? <ShaField key="s" action={action} what={what} onMatch={() => { void r.run({}) }} inputRef={fieldOpen ? ref : undefined} /> : null}
     <ErrorLine key="e" error={r.error} />
   </div>
 }
@@ -231,7 +242,8 @@ function HoldAction({ ctx, action, compact, name, focus }: Shared) {
  * opens an inline confirm step with its `inputs[]`, `hold_or_sha` posts after a 1 s hold or a typed SHA
  * prefix (`density="compact"`: small buttons, the typed field behind a `Type SHA instead` toggle). A disabled
  * action shows its server `disabled_reason`; any unknown confirmation confirms. `target` names what the action
- * acts on in the main button's accessible name; a changed truthy `focus` focuses that button.
+ * acts on in the main button's accessible name; a changed truthy `focus` focuses that button (an open form: its
+ * first field, else Confirm).
  */
 export function ActionControl({ ctx, action, density: d = 'regular', target, focus }: { ctx: PluginContext; action: ActionV2; density?: ActionDensity; target?: string | undefined; focus?: unknown }) {
   const shared: Shared = { ctx, action, compact: d === 'compact', name: target ? `${action.label}: ${target}` : undefined, focus }
