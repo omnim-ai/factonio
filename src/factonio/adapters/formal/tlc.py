@@ -1,6 +1,6 @@
 """The opt-in ``tlc`` Formal Backend: TLA+ specs run by the TLA+ tools in ``$FACTONIO_TLA2TOOLS_JAR`` with ``java`` on
-``PATH`` (SANY parse -> bounded TLC simulation -> one TLC replay run per JSONL trace), staged in a throwaway
-``factonio-tlc-*`` temp dir. Config validation, TLA+ literals, the replay modules and the ``.cfg`` files are pure; an
+``PATH`` (SANY parse -> bounded TLC simulation, or exhaustive TLC BFS with ``mode: "check"`` -> one TLC replay run per
+JSONL trace), staged in a throwaway ``factonio-tlc-*`` temp dir. Config validation, TLA+ literals, the replay modules and the ``.cfg`` files are pure; an
 invalid trace (schema or literal) is rejected before the jar is checked or any process starts."""
 
 from __future__ import annotations
@@ -31,7 +31,9 @@ INVALID_TRACE = "invalid trace: "
 INT32 = (-(2 ** 31), 2 ** 31 - 1)  # TLC's integer range
 
 CONFIG_KEYS = frozenset({"schema_version", "spec_path", "module", "init", "next", "invariants", "state_vars",
-                         "set_vars", "event_actions", "max_samples", "max_steps", "seed"})
+                         "set_vars", "event_actions", "max_samples", "max_steps", "seed", "mode", "specification",
+                         "properties", "check_deadlock"})
+MODES = ("simulate", "check")
 _REQUIRED = ("spec_path", "module", "invariants", "state_vars", "event_actions")
 _TLA_IDENT_RE = re.compile(r"[A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_]*", re.ASCII)
 # TLA+ keywords, TLC `.cfg` keywords and built-in constants.
@@ -151,7 +153,29 @@ def validate_tlc_config(raw: Any) -> dict[str, Any]:
         "max_samples": _bound(raw, "max_samples", DEFAULT_MAX_SAMPLES, 1),
         "max_steps": _bound(raw, "max_steps", DEFAULT_MAX_STEPS, 1),
         "seed": _bound(raw, "seed", DEFAULT_SEED, 0),
+        **_model_check_options(raw),
     }
+
+
+def _model_check_options(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """The non-default ``mode`` / ``specification`` / ``properties`` / ``check_deadlock`` options (defaults are
+    omitted so configs without them stay byte-identical); temporal ``properties`` need exhaustive ``mode: "check"``."""
+    mode = raw.get("mode", "simulate")
+    if not isinstance(mode, str) or mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}; got {mode!r}")
+    out: dict[str, Any] = {"mode": mode} if mode != "simulate" else {}
+    if "specification" in raw:
+        out["specification"] = _ident(raw["specification"], "specification")
+    if "properties" in raw:
+        if mode != "check":
+            raise ValueError('properties (temporal) need mode "check"; simulation does not verify them')
+        out["properties"] = _ident_list(raw["properties"], "properties")
+    deadlock = raw.get("check_deadlock", True)
+    if type(deadlock) is not bool:
+        raise ValueError(f"check_deadlock must be a boolean; got {deadlock!r}")
+    if not deadlock:
+        out["check_deadlock"] = False
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +259,18 @@ def tla_cfg(init: str, next_: str, invariants: Sequence[str]) -> str:
     return f"INIT {init}\nNEXT {next_}\n" + "".join(f"INVARIANT {inv}\n" for inv in invariants)
 
 
+def tlc_model_cfg(config: Mapping[str, Any]) -> str:
+    """The model-check `SIM_CFG`: `tla_cfg` of ``init`` / ``next``, or ``SPECIFICATION`` (never both) plus the
+    invariants, one ``PROPERTY`` line per property and ``CHECK_DEADLOCK FALSE`` when deadlock checking is off. Replay
+    ``.cfg`` files never get these: a diverging replay step must stay a TLC deadlock."""
+    if "specification" not in config:
+        cfg = tla_cfg(config["init"], config["next"], config["invariants"])
+    else:
+        cfg = f"SPECIFICATION {config['specification']}\n" + "".join(f"INVARIANT {i}\n" for i in config["invariants"])
+    cfg += "".join(f"PROPERTY {prop}\n" for prop in config.get("properties", ()))
+    return cfg + ("CHECK_DEADLOCK FALSE\n" if config.get("check_deadlock") is False else "")
+
+
 def tlc_replay_files(text: str, config: Mapping[str, Any]) -> tuple[dict[str, str], list[int], tuple[int, int]]:
     """``(file name -> text, record count per replay run, (trace_count, record_count))`` of every replay module and
     ``.cfg`` for the JSONL ``text``; ``ValueError`` on an invalid trace or an unsupported literal."""
@@ -250,10 +286,13 @@ def tlc_replay_files(text: str, config: Mapping[str, Any]) -> tuple[dict[str, st
 
 
 def tlc_argv(jar: str, step: str, target: str, config: Mapping[str, Any]) -> list[str]:
-    """The ``java -cp <jar>`` argv of a ``sany`` / ``tlc`` (bounded simulation) / ``replay`` step on ``target``."""
+    """The ``java -cp <jar>`` argv of a ``sany`` / ``tlc`` (bounded simulation, or exhaustive BFS with ``mode:
+    "check"``, judged by its exit code alone) / ``replay`` step on ``target``."""
     if step == "sany":
         return ["java", "-cp", jar, "tla2sany.SANY", target]
     base = ["java", "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup"]
+    if step == "tlc" and config.get("mode") == "check":
+        return [*base, "-config", SIM_CFG, target]
     if step == "tlc":
         return [*base, "-simulate", f"num={config['max_samples']}", "-depth", str(config["max_steps"]), "-seed",
                 str(config["seed"]), "-config", SIM_CFG, target]
@@ -335,7 +374,7 @@ class TlcFormalBackend:
             except ValueError as exc:
                 return self._result((), counts, (f"{INVALID_TRACE}{exc}",), trace_ok=False)
         if request.model_check:
-            files[SIM_CFG] = tla_cfg(config["init"], config["next"], config["invariants"])
+            files[SIM_CFG] = tlc_model_cfg(config)
         clash = sorted(set(files) & set(request.sources))
         if clash:
             return self._result((), counts, (f"staged sources {clash!r} clash with generated files",))
