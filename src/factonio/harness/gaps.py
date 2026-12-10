@@ -189,7 +189,7 @@ def category_actions(category: str, status: str, *, optional: Sequence[str], con
     else:
         scaffold = any((h, kind) not in declared for e in mine for h in e["starter_hooks"])
     wanted = {
-        "adopt": bool(optional) or configured_tool,
+        "adopt": bool(optional) or configured_tool or any(e["adopted"] for e in mine),
         "scaffold": scaffold,
         "migrate": any(e["action"] == "migrate" for e in mine),
         "waive": category != "tests",

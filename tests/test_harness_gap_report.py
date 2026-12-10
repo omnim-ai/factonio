@@ -241,6 +241,20 @@ class TestActions(unittest.TestCase):
         self.assertEqual(_cat(configured, "tests")["actions"], ["adopt"])
         self.assertEqual(_cat(configured, "static_check")["actions"], ["waive"])
 
+    def test_adopt_from_a_canonical_tool_configured_under_another_capability(self) -> None:
+        rust = (T("cargo-clippy", "static_check", "lint-rust"), T("cargo-clippy", "code_health", "code-health-rust"))
+        for stack, toolkit, caps in (("python", PY_TOOLKIT, {"linters": [_cap("ruff", "python")]}),
+                                     ("js_ts", JS_TOOLKIT + (T("oxlint", "code_health", "code-health-js"),),
+                                      {"linters": [_cap("oxlint", "js_ts")]}),
+                                     ("rust", rust, {"typecheckers": [_cap("cargo-clippy", "rust")]})):
+            with self.subTest(stack=stack):
+                report = _report(stacks=[stack], toolkits={stack: toolkit}, capabilities=caps)
+                self.assertEqual(_tk(report, stack, "code_health")["action"], "adopt")
+                self.assertEqual(_cat(report, "code_health")["actions"], ["adopt", "scaffold", "waive"])
+        unconfigured = _report(stacks=["python"], toolkits={"python": PY_TOOLKIT},
+                               capabilities={"linters": [_cap("ruff", "python", configured=False)]})
+        self.assertEqual(_cat(unconfigured, "code_health")["actions"], ["scaffold", "waive"])
+
     def test_scaffold_needs_an_undeclared_starter_of_that_kind(self) -> None:
         tk = {"python": PY_TOOLKIT}
         undeclared = _report(stacks=["python"], toolkits=tk)
