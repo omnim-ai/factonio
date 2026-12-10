@@ -1,15 +1,14 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent } from 'react'
 import { useStatusQuery } from '../../api/live'
-import { useState } from '../../api/runtime'
-import { getWorkstreams, parseV2Error, taxonomyLabel } from '../../api/v2'
+import { getWorkstreams, taxonomyLabel } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import { plural } from '../../pure/formatters'
 import type { TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
-import { listQuery, useRepoOptions, useTaxonomy, useWorkstreamList } from './data'
+import { listQuery, useOlderPages, useRepoOptions, useTaxonomy, useWorkstreamList } from './data'
 import type { ListFilters } from './data'
 import type { Go, WsRoute } from './route'
 import { UnitRow, unitStageLabels } from './UnitRow'
@@ -35,39 +34,17 @@ function WorkstreamCard({ w, labels, go }: { w: WorkstreamSummaryV2; labels: rea
   </article>
 }
 
-interface More { readonly sig: string; readonly after: string; readonly pages: readonly WorkstreamListResponse[] }
-
 /** Page 1 plus loaded pages, deduped by workstream, while the next-cursor chain from page 1 still holds. */
 function useLoadMore(ctx: PluginContext, f: ListFilters, first: WorkstreamListResponse | undefined) {
-  const sig = JSON.stringify([f.status, f.repo])
-  const [more, setMore] = useState<More | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const pages = more !== null && more.sig === sig && more.after === first?.next_cursor ? more.pages : []
-  const last = pages.at(-1) ?? first
-  const cursor = last?.has_more === true ? last.next_cursor : null
+  const more = useOlderPages(JSON.stringify([f.status, f.repo]), first, before => getWorkstreams(ctx, listQuery(f, { before })))
   const seen = new Set<string>()
   const rows: WorkstreamSummaryV2[] = []
-  for (const w of [first, ...pages].flatMap(p => p?.workstreams ?? [])) {
+  for (const w of more.pages.flatMap(p => p.workstreams)) {
     if (seen.has(w.workstream)) continue
     seen.add(w.workstream)
     rows.push(w)
   }
-  const load = async () => {
-    if (cursor === null || busy || first?.next_cursor == null) return
-    const after = first.next_cursor
-    setBusy(true)
-    setError(null)
-    try {
-      const page = await getWorkstreams(ctx, listQuery(f, { before: cursor }))
-      setMore({ sig, after, pages: [...pages, page] })
-    } catch (err) {
-      setError(parseV2Error(err).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  return { rows, canLoad: cursor !== null, busy, error, load }
+  return { ...more, rows }
 }
 
 function StatusSeg({ taxonomy, counts, value, onChange }: { taxonomy: TaxonomyResponse | undefined; counts: WorkstreamListResponse | undefined; value: string | null; onChange: (v: string | null) => void }) {

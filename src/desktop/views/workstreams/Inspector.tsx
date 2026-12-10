@@ -10,7 +10,7 @@ import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Spine } from '../../components/Spine'
-import { fmtAgo, shortSha } from '../../pure/formatters'
+import { fmtAgo, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, LedgerItem, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
 import { useTaxonomy, useWorkstreamDecisions, useWorkstreamDetail } from './data'
@@ -82,23 +82,56 @@ function Recap({ ctx, unit, open, toggle }: { ctx: PluginContext; unit: UnitDeta
   </section>
 }
 
-function UnitDecisions({ unit, ledger }: { unit: UnitDetailV2; ledger: readonly LedgerItem[] }) {
+const NO_DECISIONS = 'No one has had to decide anything on this unit.'
+
+/** This unit's rows of the loaded Ledger pages (deduped by id), oldest first. */
+function unitRows(unit: UnitDetailV2, scanned: readonly LedgerItem[]): LedgerItem[] {
   const ids = new Set(unit.rounds.flatMap(r => r.cards.map(c => c.id)))
-  const rows = ledger.filter(d => d.card_id !== null && ids.has(d.card_id)).sort((a, b) => (a.ts_ms ?? 0) - (b.ts_ms ?? 0))
+  const byId = new Map(scanned.filter(d => d.card_id !== null && ids.has(d.card_id)).map(d => [d.id, d]))
+  return [...byId.values()].sort((a, b) => (a.ts_ms ?? 0) - (b.ts_ms ?? 0))
+}
+
+function DecisionList({ rows }: { rows: readonly LedgerItem[] }) {
+  return <ul className="fc2-decisions">{rows.map(d => <li key={d.id} className="fc2-decision" data-id={d.id}>
+    <span key="w" className="fc2-help">{fmtAgo(d.ts)}</span>
+    <span key="l" className="fc2-decision-label">{d.label}</span>
+    <Badge key="r" tone={d.result_tone}>{d.result_label}</Badge>
+    <span key="a" className="fc2-help">{d.actor}</span>
+    {d.why ? <span key="y" className="fc2-decision-why">{d.why}</span> : null}
+  </li>)}</ul>
+}
+
+/**
+ * The unit's decisions from the workstream's human Ledger rows, keyset-paged: while older rows remain it never claims
+ * there are none, it says how many rows were searched and offers "Load older decisions".
+ */
+function DecisionsBody({ ctx, ws, unit }: { ctx: PluginContext; ws: string; unit: UnitDetailV2 }) {
+  const { query, paused, older } = useWorkstreamDecisions(ctx, ws)
+  const scanned = older.pages.flatMap(p => p.items)
+  const rows = unitRows(unit, scanned)
+  return <ScreenState query={query} paused={paused} isEmpty={() => rows.length === 0 && !older.canLoad} empty={NO_DECISIONS}>
+    {() => <>
+      {rows.length === 0
+        ? <p key="l" className="fc2-help" data-empty="window">{`No decisions in the newest ${plural(scanned.length, 'workstream row', 'workstream rows')}.`}</p>
+        : <DecisionList key="l" rows={rows} />}
+      {older.canLoad
+        ? <button key="more" type="button" className="fc2-btn fc2-more" data-action="load-older-decisions" disabled={older.busy} aria-busy={older.busy ? 'true' : 'false'} onClick={() => { void older.load() }}>{'Load older decisions'}</button>
+        : null}
+      {older.error ? <p key="err" className="fc2-err" role="alert">{older.error}</p> : null}
+    </>}
+  </ScreenState>
+}
+
+function UnitDecisions({ ctx, ws, unit }: { ctx: PluginContext; ws: string; unit: UnitDetailV2 }) {
+  const { status } = useStatusQuery(ctx)
   return <section className="fc2-sec" aria-labelledby="fc2-dec-h" data-section="decisions">
     <div key="h" className="fc2-sec-head">
       <h3 key="t" id="fc2-dec-h">{'Decisions on this unit'}</h3>
       <span key="m" className="fc2-sec-note">{'by people, oldest to newest'}</span>
     </div>
-    {rows.length === 0
-      ? <p key="l" className="fc2-help">{'No one has had to decide anything on this unit.'}</p>
-      : <ul key="l" className="fc2-decisions">{rows.map(d => <li key={d.id} className="fc2-decision" data-id={d.id}>
-          <span key="w" className="fc2-help">{fmtAgo(d.ts)}</span>
-          <span key="l" className="fc2-decision-label">{d.label}</span>
-          <Badge key="r" tone={d.result_tone}>{d.result_label}</Badge>
-          <span key="a" className="fc2-help">{d.actor}</span>
-          {d.why ? <span key="y" className="fc2-decision-why">{d.why}</span> : null}
-        </li>)}</ul>}
+    <CapabilityGate key="g" status={status} requires={['v2_trail']} surface="Unit decisions">
+      {() => <DecisionsBody ctx={ctx} ws={ws} unit={unit} />}
+    </CapabilityGate>
   </section>
 }
 
@@ -166,10 +199,9 @@ function Stages({ ctx, detail, unit, route, go }: Omit<ContentProps, 'route'> & 
 }
 
 function UnitSections({ ctx, detail, unit }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 }) {
-  const ledger = useWorkstreamDecisions(ctx, detail.workstream, true)
   return <>
     <RoundsHistory key="hist" rounds={unit.rounds} />
-    <UnitDecisions key="dec" unit={unit} ledger={ledger?.items ?? []} />
+    <UnitDecisions key="dec" ctx={ctx} ws={detail.workstream} unit={unit} />
   </>
 }
 

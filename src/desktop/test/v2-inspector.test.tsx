@@ -110,6 +110,7 @@ function at(m: Mounted, hash: string): unknown {
 }
 
 const INSPECT = `#/factonio?tab=workstreams&ws=${WS}`
+const NO_DECISIONS = 'No one has had to decide anything on this unit.'
 const panel = (tree: unknown): HostNode => get(tree, byAttr('role', 'tabpanel'), 'tab panel')
 const segOf = (tree: unknown) => findAll(get(tree, byAttr('aria-label', 'Status')), n => n.type === 'button').map(h => [h.node.props['data-value'], normText(h.node), h.node.props['aria-pressed']])
 const cardIds = (tree: unknown) => findAll(tree, hasCls('fc2-ws')).map(h => h.node.props['data-ws'])
@@ -312,6 +313,38 @@ describe('Unit Inspector', () => {
     at(m2, `${INSPECT}&unit=pr%3A42`)
     expect(await queryPath(m2, o => o.queryKey[2] === 'trail')).toEqual([`/v2/trail?limit=200&preset=human&workstream=${WS}`])
     expect(await queryPath(m2, o => o.queryKey[2] === 'workstream')).toEqual([`/v2/workstreams/${WS}`])
+  })
+
+  test('unit decisions follow the Ledger keyset past 200 newer rows of other cards; never "none" while older rows remain', async () => {
+    const newer = Array.from({ length: 200 }, (_, i) => ledgerItem(`d_n${i}`, 't_elsewhere', NOW - i))
+    v2Env({ workstream: ok(detailOf()), inbox: ok(INBOX), trail: ok({ ...TRAIL, items: newer, has_more: true, next_cursor: 'older', total_count: 201 }) })
+    const pages: Record<string, unknown> = { [`/v2/trail?limit=200&before=older&preset=human&workstream=${WS}`]: { ...TRAIL, items: [ledgerItem('d_old', 't_code1', NOW - 99_000)] } }
+    const m = mountArea('page', { rest: path => pages[path] ?? {} })
+    let dec = get(at(m, `${INSPECT}&unit=pr%3A42`), byAttr('data-section', 'decisions'))
+    expect(normText(get(dec, byAttr('data-empty', 'window')))).toBe('No decisions in the newest 200 workstream rows.')
+    expect(normText(dec)).not.toContain(NO_DECISIONS)
+    fire(find(dec, byAttr('data-action', 'load-older-decisions')))
+    await tick()
+    dec = get(at(m, `${INSPECT}&unit=pr%3A42`), byAttr('data-section', 'decisions'))
+    expect(m.rests.map(r => r.path).filter(p => p.startsWith('/v2/trail'))).toEqual(Object.keys(pages))
+    expect(findAll(dec, hasCls('fc2-decision')).map(h => h.node.props['data-id'])).toEqual(['d_old'])
+    expect([find(dec, byAttr('data-action', 'load-older-decisions')), normText(dec).includes(NO_DECISIONS)]).toEqual([null, false])
+  })
+
+  test('unit decisions: loading, server error, empty success, cached refresh failure and an older backend', () => {
+    const dec = (trail: QueryResult, caps?: string[]) => {
+      v2Env({ workstream: ok(detailOf()), inbox: ok(INBOX), trail }, caps)
+      return get(at(mountArea('page'), `${INSPECT}&unit=pr%3A42`), byAttr('data-section', 'decisions'))
+    }
+    expect(get(dec(LOADING), hasCls('fc2-state')).props['data-state']).toBe('loading')
+    const down = { status: 503, body: { detail: { code: 'store_unavailable', message: 'Decision store offline' } } }
+    const failed = dec({ data: undefined, isLoading: false, isError: true, error: down } as QueryResult)
+    expect([normText(get(failed, byAttr('data-state', 'error'))), normText(failed).includes(NO_DECISIONS)]).toEqual(['Decision store offline', false])
+    expect(normText(get(dec(ok({ ...TRAIL, items: [], total_count: 0 })), byAttr('data-state', 'empty')))).toBe(NO_DECISIONS)
+    const stale = dec({ data: TRAIL, isLoading: false, isError: true, error: down } as QueryResult)
+    expect(findAll(stale, hasCls('fc2-decision')).map(h => h.node.props['data-id'])).toEqual(['d_1', 'd_3'])
+    expect(normText(get(stale, hasCls('fc2-note')))).toBe('Live updates paused · retrying')
+    expect(normText(get(dec(ok(TRAIL), CAPS.filter(c => c !== 'v2_trail')), byAttr('data-state', 'unsupported')))).toStartWith('Unit decisions needs a newer Factonio backend.')
   })
 
   test('sticky owner bar: served actions + the matching inbox item, else "Nothing needed from you"', () => {

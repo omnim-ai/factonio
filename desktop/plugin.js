@@ -2941,14 +2941,35 @@ function useWorkstreamList(ctx, f) {
 }
 var useWorkstreamDetail = (ctx, ws) => useV2Query(ctx, { queryKey: v2Key("workstream", ws), queryFn: () => getWorkstream(ctx, ws) });
 var UNIT_DECISIONS_LIMIT = 200;
-function useWorkstreamDecisions(ctx, ws, wanted) {
-  const { status } = useStatusQuery(ctx);
-  const enabled = wanted && hasCapability(status.data, "v2_trail");
-  return useV2Query(ctx, {
-    queryKey: v2Key("trail", "workstream", ws),
-    queryFn: () => getTrail(ctx, { workstream: ws, preset: "human", limit: UNIT_DECISIONS_LIMIT }),
-    enabled
-  }).query.data;
+function useOlderPages(sig, first, fetchPage) {
+  const [older, setOlder] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const pages = older !== null && older.sig === sig && older.after === first?.next_cursor ? older.pages : [];
+  const last = pages.at(-1) ?? first;
+  const cursor = last?.has_more === true ? last.next_cursor : null;
+  const load = async () => {
+    if (cursor === null || busy || first?.next_cursor == null)
+      return;
+    const after = first.next_cursor;
+    setBusy(true);
+    setError(null);
+    try {
+      const page = await fetchPage(cursor);
+      setOlder({ sig, after, pages: [...pages, page] });
+    } catch (err) {
+      setError(parseV2Error(err).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { pages: first === undefined ? [] : [first, ...pages], canLoad: cursor !== null, busy, error, load };
+}
+var decisionsQuery = (ws, before) => ({ workstream: ws, preset: "human", limit: UNIT_DECISIONS_LIMIT, ...before === undefined ? {} : { before } });
+function useWorkstreamDecisions(ctx, ws) {
+  const { query, paused } = useV2Query(ctx, { queryKey: v2Key("trail", "workstream", ws), queryFn: () => getTrail(ctx, decisionsQuery(ws)) });
+  const older = useOlderPages(ws, query.data, (before) => getTrail(ctx, decisionsQuery(ws, before)));
+  return { query, paused, older };
 }
 
 // src/desktop/views/inbox/data.ts
@@ -13417,9 +13438,83 @@ function Recap({ ctx, unit, open, toggle }) {
     ]
   });
 }
-function UnitDecisions({ unit, ledger }) {
+var NO_DECISIONS = "No one has had to decide anything on this unit.";
+function unitRows(unit, scanned) {
   const ids = new Set(unit.rounds.flatMap((r) => r.cards.map((c) => c.id)));
-  const rows = ledger.filter((d) => d.card_id !== null && ids.has(d.card_id)).sort((a, b) => (a.ts_ms ?? 0) - (b.ts_ms ?? 0));
+  const byId = new Map(scanned.filter((d) => d.card_id !== null && ids.has(d.card_id)).map((d) => [d.id, d]));
+  return [...byId.values()].sort((a, b) => (a.ts_ms ?? 0) - (b.ts_ms ?? 0));
+}
+function DecisionList({ rows }) {
+  return /* @__PURE__ */ jsx41("ul", {
+    className: "fc2-decisions",
+    children: rows.map((d) => /* @__PURE__ */ jsxs33("li", {
+      className: "fc2-decision",
+      "data-id": d.id,
+      children: [
+        /* @__PURE__ */ jsx41("span", {
+          className: "fc2-help",
+          children: fmtAgo(d.ts)
+        }, "w"),
+        /* @__PURE__ */ jsx41("span", {
+          className: "fc2-decision-label",
+          children: d.label
+        }, "l"),
+        /* @__PURE__ */ jsx41(Badge, {
+          tone: d.result_tone,
+          children: d.result_label
+        }, "r"),
+        /* @__PURE__ */ jsx41("span", {
+          className: "fc2-help",
+          children: d.actor
+        }, "a"),
+        d.why ? /* @__PURE__ */ jsx41("span", {
+          className: "fc2-decision-why",
+          children: d.why
+        }, "y") : null
+      ]
+    }, d.id))
+  });
+}
+function DecisionsBody({ ctx, ws, unit }) {
+  const { query, paused, older } = useWorkstreamDecisions(ctx, ws);
+  const scanned = older.pages.flatMap((p) => p.items);
+  const rows = unitRows(unit, scanned);
+  return /* @__PURE__ */ jsx41(ScreenState, {
+    query,
+    paused,
+    isEmpty: () => rows.length === 0 && !older.canLoad,
+    empty: NO_DECISIONS,
+    children: () => /* @__PURE__ */ jsxs33(Fragment4, {
+      children: [
+        rows.length === 0 ? /* @__PURE__ */ jsx41("p", {
+          className: "fc2-help",
+          "data-empty": "window",
+          children: `No decisions in the newest ${plural(scanned.length, "workstream row", "workstream rows")}.`
+        }, "l") : /* @__PURE__ */ jsx41(DecisionList, {
+          rows
+        }, "l"),
+        older.canLoad ? /* @__PURE__ */ jsx41("button", {
+          type: "button",
+          className: "fc2-btn fc2-more",
+          "data-action": "load-older-decisions",
+          disabled: older.busy,
+          "aria-busy": older.busy ? "true" : "false",
+          onClick: () => {
+            older.load();
+          },
+          children: "Load older decisions"
+        }, "more") : null,
+        older.error ? /* @__PURE__ */ jsx41("p", {
+          className: "fc2-err",
+          role: "alert",
+          children: older.error
+        }, "err") : null
+      ]
+    })
+  });
+}
+function UnitDecisions({ ctx, ws, unit }) {
+  const { status } = useStatusQuery(ctx);
   return /* @__PURE__ */ jsxs33("section", {
     className: "fc2-sec",
     "aria-labelledby": "fc2-dec-h",
@@ -13438,38 +13533,16 @@ function UnitDecisions({ unit, ledger }) {
           }, "m")
         ]
       }, "h"),
-      rows.length === 0 ? /* @__PURE__ */ jsx41("p", {
-        className: "fc2-help",
-        children: "No one has had to decide anything on this unit."
-      }, "l") : /* @__PURE__ */ jsx41("ul", {
-        className: "fc2-decisions",
-        children: rows.map((d) => /* @__PURE__ */ jsxs33("li", {
-          className: "fc2-decision",
-          "data-id": d.id,
-          children: [
-            /* @__PURE__ */ jsx41("span", {
-              className: "fc2-help",
-              children: fmtAgo(d.ts)
-            }, "w"),
-            /* @__PURE__ */ jsx41("span", {
-              className: "fc2-decision-label",
-              children: d.label
-            }, "l"),
-            /* @__PURE__ */ jsx41(Badge, {
-              tone: d.result_tone,
-              children: d.result_label
-            }, "r"),
-            /* @__PURE__ */ jsx41("span", {
-              className: "fc2-help",
-              children: d.actor
-            }, "a"),
-            d.why ? /* @__PURE__ */ jsx41("span", {
-              className: "fc2-decision-why",
-              children: d.why
-            }, "y") : null
-          ]
-        }, d.id))
-      }, "l")
+      /* @__PURE__ */ jsx41(CapabilityGate, {
+        status,
+        requires: ["v2_trail"],
+        surface: "Unit decisions",
+        children: () => /* @__PURE__ */ jsx41(DecisionsBody, {
+          ctx,
+          ws,
+          unit
+        })
+      }, "g")
     ]
   });
 }
@@ -13640,15 +13713,15 @@ function Stages({ ctx, detail, unit, route, go }) {
   });
 }
 function UnitSections({ ctx, detail, unit }) {
-  const ledger = useWorkstreamDecisions(ctx, detail.workstream, true);
   return /* @__PURE__ */ jsxs33(Fragment4, {
     children: [
       /* @__PURE__ */ jsx41(RoundsHistory, {
         rounds: unit.rounds
       }, "hist"),
       /* @__PURE__ */ jsx41(UnitDecisions, {
-        unit,
-        ledger: ledger?.items ?? []
+        ctx,
+        ws: detail.workstream,
+        unit
       }, "dec")
     ]
   });
@@ -13831,37 +13904,16 @@ function WorkstreamCard({ w, labels, go }) {
   });
 }
 function useLoadMore(ctx, f, first) {
-  const sig = JSON.stringify([f.status, f.repo]);
-  const [more, setMore] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const pages = more !== null && more.sig === sig && more.after === first?.next_cursor ? more.pages : [];
-  const last = pages.at(-1) ?? first;
-  const cursor = last?.has_more === true ? last.next_cursor : null;
+  const more = useOlderPages(JSON.stringify([f.status, f.repo]), first, (before) => getWorkstreams(ctx, listQuery(f, { before })));
   const seen = new Set;
   const rows = [];
-  for (const w of [first, ...pages].flatMap((p) => p?.workstreams ?? [])) {
+  for (const w of more.pages.flatMap((p) => p.workstreams)) {
     if (seen.has(w.workstream))
       continue;
     seen.add(w.workstream);
     rows.push(w);
   }
-  const load = async () => {
-    if (cursor === null || busy || first?.next_cursor == null)
-      return;
-    const after = first.next_cursor;
-    setBusy(true);
-    setError(null);
-    try {
-      const page = await getWorkstreams(ctx, listQuery(f, { before: cursor }));
-      setMore({ sig, after, pages: [...pages, page] });
-    } catch (err) {
-      setError(parseV2Error(err).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-  return { rows, canLoad: cursor !== null, busy, error, load };
+  return { ...more, rows };
 }
 function StatusSeg({ taxonomy, counts, value, onChange }) {
   const codes = statusCodes(taxonomy, counts);
