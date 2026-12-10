@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from '../../api/runtime'
 import { Disclosure } from '../../components/Disclosure'
 import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
 import { InboxItem } from '../inbox/InboxItem'
+import type { ShowUnit } from '../inbox/InboxItem'
 
 /** Items shown per group before `N more` folds the rest. */
 export const NEEDS_FOLD = 3
@@ -38,11 +39,13 @@ interface ItemsProps {
   reveal: RailFocus | null
   /** The revealed item's row and head, so its consumption can check where focus landed. */
   revealRefs: RevealRefs
+  /** `Show unit`: opens the item's unit in place. */
+  onShowUnit: ShowUnit
 }
 
 interface RevealRefs { readonly row: RefObject<HTMLLIElement | null>; readonly head: RefObject<HTMLButtonElement | null> }
 
-function GroupRows({ ctx, taxonomy, reveal, revealRefs, group, open }: ItemsProps & { group: Group; open: ReturnType<typeof useOpenIds> }) {
+function GroupRows({ ctx, taxonomy, reveal, revealRefs, onShowUnit, group, open }: ItemsProps & { group: Group; open: ReturnType<typeof useOpenIds> }) {
   const [unfolded, setUnfolded] = useState(false)
   const all = group.items
   const revealAt = reveal === null ? -1 : all.findIndex(i => i.id === reveal.itemId)
@@ -52,7 +55,7 @@ function GroupRows({ ctx, taxonomy, reveal, revealRefs, group, open }: ItemsProp
   const shown = showAll ? all : all.slice(0, NEEDS_FOLD)
   return <>
     {group.label === null ? null : <li key="h" className="fc2-rail-group" role="presentation">{group.label}</li>}
-    {shown.map(i => <InboxItem key={i.id} ctx={ctx} item={i} variant="rail" open={open.has(i.id)} onToggle={() => open.toggle(i.id)} taxonomy={taxonomy ?? undefined}
+    {shown.map(i => <InboxItem key={i.id} ctx={ctx} item={i} variant="rail" open={open.has(i.id)} onToggle={() => open.toggle(i.id)} taxonomy={taxonomy ?? undefined} onShowUnit={onShowUnit}
       {...(i.id === reveal?.itemId ? { focus: reveal.at, rowRef: revealRefs.row, headRef: revealRefs.head } : {})} />)}
     {all.length > NEEDS_FOLD ? <li key="fold" className="fc2-needs-fold">
         <button type="button" className="fc2-link" data-action="fold-needs" aria-expanded={showAll ? 'true' : 'false'} onClick={() => setUnfolded(!showAll)}>
@@ -130,14 +133,14 @@ export function NeedsStack({ items, scope, outside, onOtherChats, absent, onReve
   </section>
 }
 
-/** `Being handled · N`: closed by default; each row its served sentence and no action. */
-export function BeingHandled({ ctx, items, taxonomy }: { ctx: PluginContext; items: readonly InboxItemV2[]; taxonomy: TaxonomyResponse | null }) {
+/** `Being handled · N`: closed by default; each row its served sentence and no action (`Show unit` opens its unit). */
+export function BeingHandled({ ctx, items, taxonomy, onShowUnit }: { ctx: PluginContext; items: readonly InboxItemV2[]; taxonomy: TaxonomyResponse | null; onShowUnit: ShowUnit }) {
   const open = useOpenIds()
   if (items.length === 0) return null
   return <div className="fc2-handled" data-note="handled">
     <Disclosure id="fc2-handled-list" summary={`Being handled · ${items.length}`}>
       <ul className="fc2-items fc2-handled-list">
-        {items.map(i => <InboxItem key={i.id} ctx={ctx} item={i} variant="rail" open={open.has(i.id)} onToggle={() => open.toggle(i.id)} taxonomy={taxonomy ?? undefined} />)}
+        {items.map(i => <InboxItem key={i.id} ctx={ctx} item={i} variant="rail" open={open.has(i.id)} onToggle={() => open.toggle(i.id)} taxonomy={taxonomy ?? undefined} onShowUnit={onShowUnit} />)}
       </ul>
     </Disclosure>
   </div>

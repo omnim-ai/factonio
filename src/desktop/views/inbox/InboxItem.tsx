@@ -121,13 +121,20 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }: HeadPr
   </button>
 }
 
-/** The rail item's expanded body: the served sentence and context, its chips, and the one way out (`↗`). */
-function RailDetail({ item, taxonomy }: { item: InboxItemV2; taxonomy: TaxonomyResponse | undefined }) {
+/** Opens an item's unit in the sidebar (its Signal Spine, scrolled into view); never navigates. */
+export type ShowUnit = (workstream: string, unitKey: string) => void
+
+/** The rail item's expanded body: the served sentence and context, its chips, `Show unit` and the one way out (`↗`). */
+function RailDetail({ item, taxonomy, onShowUnit }: { item: InboxItemV2; taxonomy: TaxonomyResponse | undefined; onShowUnit: ShowUnit | undefined }) {
+  const { workstream, unit_key: unitKey } = item
   return <>
     {item.needs_you ? <p key="s" className="fc2-item-context">{item.sentence}</p> : null}
     {item.context && item.context !== item.sentence ? <p key="c" className="fc2-item-context">{item.context}</p> : null}
     <Chips key="chips" item={item} taxonomy={taxonomy} />
     <div key="links" className="fc2-links">
+      {onShowUnit && workstream && unitKey
+        ? <button key="unit" type="button" className="fc2-link" data-action="show-unit" onClick={() => onShowUnit(workstream, unitKey)}>{'Show unit'}</button>
+        : null}
       <NavLink key="open" href={itemHref(item)}>{item.needs_you ? 'Open in Work' : 'Open in Inspector'}</NavLink>
     </div>
   </>
@@ -141,7 +148,7 @@ const showsActions = (item: InboxItemV2, rail: boolean) => !rail || item.needs_y
 const headTakesReveal = (item: InboxItemV2, rail: boolean) => !(showsActions(item, rail) && hasActionControl(item, rail))
 
 /** The served actions (plus `Reply in chat` for a blocked card); in the rail compact, the first takes `focus`. */
-function ItemActions({ ctx, item, rail, focus }: { ctx: PluginContext; item: InboxItemV2; rail: boolean; focus: unknown }) {
+export function ItemActions({ ctx, item, rail, focus }: { ctx: PluginContext; item: InboxItemV2; rail: boolean; focus: unknown }) {
   const reply = railReply(item, rail)
   if (!hasActionControl(item, rail)) return null
   const density = rail ? 'compact' : 'regular'
@@ -165,10 +172,12 @@ export interface InboxItemProps {
   /** A sidebar reveal's handles on this row and its head, to check where focus landed. */
   rowRef?: RefObject<HTMLLIElement | null>
   headRef?: RefObject<HTMLButtonElement | null>
+  /** Rail only: `Show unit` in the expanded body of an item that names a unit. */
+  onShowUnit?: ShowUnit
 }
 
 /** One inbox row: title, sentence, context, chips and its served `actions[]`; expanding shows the detail and its link. */
-export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus, rowRef, headRef }: InboxItemProps) {
+export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus, rowRef, headRef, onShowUnit }: InboxItemProps) {
   const bodyId = `fc2-ib-${domSafe(item.id)}`
   const rail = variant === 'rail'
   return <li ref={rowRef} className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-open={open ? 'true' : 'false'}>
@@ -179,6 +188,6 @@ export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page
       </div>
       {showsActions(item, rail) ? <ItemActions key="act" ctx={ctx} item={item} rail={rail} focus={focus} /> : null}
     </div>
-    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail item={item} taxonomy={taxonomy} /> : <ItemDetail ctx={ctx} item={item} />}</div> : null}
+    {open ? <div key="body" className="fc2-item-body" id={bodyId}>{rail ? <RailDetail item={item} taxonomy={taxonomy} onShowUnit={onShowUnit} /> : <ItemDetail ctx={ctx} item={item} />}</div> : null}
   </li>
 }

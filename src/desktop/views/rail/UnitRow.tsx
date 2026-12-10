@@ -1,76 +1,69 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useCardClock } from '../../api/clock'
+import { useFocusWhen, usePersistedEntry } from '../../api/host'
 import { pageHref, useRoute } from '../../api/routes'
-import { useState } from '../../api/runtime'
-import { taxonomyLabel } from '../../api/v2'
 import { Badge } from '../../components/Badge'
 import { Glyph } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
 import { ScreenState } from '../../components/ScreenState'
 import { Spine } from '../../components/Spine'
 import { fmtDur } from '../../pure/formatters'
-import { byPhase, isPass, phaseWord, tally } from '../../pure/unitView'
 import type { InboxItemV2, TaxonomyResponse, UnitDetailV2, UnitSummaryV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { NavLink } from './NavLink'
-import { kindLabel, liveSeconds, stageLabels } from './railData'
-import { checksOf, domId, isBuild, isVerify, newestCards, UnitSpine } from './UnitSpine'
+import { liveSeconds, stageLabels } from './railData'
+import { domId, UnitSpine } from './UnitSpine'
 import type { StageCode } from './UnitSpine'
+
+/** Each unit's chosen stage detail, remembered across reloads (`ctx.storage` `rail.stage`, most recent kept). */
+const STAGE_MAX = 24
+const STAGES: readonly StageCode[] = ['build', 'mechanical_verification', 'ai_verification', 'merge_gate']
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
 
 /** Queued and merged rows are one line: the spine appears only where it carries information. */
 const isQuiet = (u: UnitSummaryV2) => u.state === 'queued' || u.state === 'merged'
 
-function UnitTime({ unit }: { unit: UnitDetailV2 }) {
+const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
+
+/** The served status line; a backend without `status_line` falls back to the served badge word (else nothing). */
+const lineOf = (u: UnitSummaryV2): string => text(u.status_line) || text(u.badge)
+
+/** Served timers present (a backend without them shows no timer). */
+const hasTimer = (u: UnitSummaryV2) => typeof u.active_seconds === 'number' && Array.isArray(u.live_anchors_ms)
+
+function UnitTime({ unit }: { unit: UnitSummaryV2 }) {
   const text = fmtDur(liveSeconds(unit, useCardClock(unit.live_anchors_ms.length > 0)))
   return <span className="fc2-urow-time" title="Active time">{text}</span>
 }
 
-/** Running: the spinner and the live active time (once the detail loads); queued or merged: the served badge. */
-function RightSlot({ unit, live }: { unit: UnitSummaryV2; live: UnitDetailV2 | undefined }) {
+/** Running: the spinner and the served live active time; a served need: `Needs you`; else the muted served badge
+ * word when the status line does not already say it. */
+function RightSlot({ unit }: { unit: UnitSummaryV2 }) {
   if (unit.state === 'running') {
     return <span className="fc2-urow-run">
       <span key="g" className="fc2-tone" data-tone="info"><Glyph kind="spin" label="Running" /></span>
-      {live === undefined ? null : <UnitTime key="t" unit={live} />}
+      {hasTimer(unit) ? <UnitTime key="t" unit={unit} /> : null}
     </span>
   }
-  return isQuiet(unit) ? <span className="fc2-urow-muted">{unit.badge}</span> : null
+  if (unit.need) return <Badge tone="warn">{'Needs you'}</Badge>
+  const badge = text(unit.badge)
+  return badge !== '' && (isQuiet(unit) || !lineOf(unit).includes(badge)) ? <span className="fc2-urow-muted">{badge}</span> : null
 }
 
-const checkTally = (name: string, rows: readonly { state: string }[]) => (rows.length > 0 ? `${name} ${tally(rows, isPass)}` : null)
-
-/** The served tally of the stage the unit is at: the Build model, `Harness n/m`, `Code n/m · …` or `CI n/m`. */
-function featuredTally(u: UnitDetailV2, taxonomy: TaxonomyResponse | null): string | null {
-  const cards = newestCards(u)
-  if (u.featured_stage === 'build') return cards.find(isBuild)?.model_short ?? null
-  if (u.featured_stage === 'mechanical_verification') return checkTally('Harness', checksOf(u, 'harness'))
-  if (u.featured_stage === 'merge_gate') return checkTally('CI', checksOf(u, 'ci'))
-  if (u.featured_stage !== 'ai_verification') return null
-  const phases = byPhase(cards.filter(isVerify)).map(([p, cs]) => `${phaseWord(p, taxonomy?.card_phases)} ${tally(cs, c => c.verdict !== null)}`)
-  return phases.length > 0 ? phases.join(' · ') : null
-}
-
-interface LineProps { unit: UnitSummaryV2; live: UnitDetailV2 | undefined; item: InboxItemV2 | undefined; taxonomy: TaxonomyResponse | null }
-
-/** The phase line: the need-you verb; else the stage it is at (running) or its served badge, then the context or tally. */
-function PhaseLine({ unit, live, item, taxonomy }: LineProps) {
-  if (item?.needs_you === true) return <Badge tone="warn">{kindLabel(taxonomy, item.kind)}</Badge>
-  const lead = unit.state === 'running' ? taxonomyLabel(taxonomy, 'stages', unit.featured_stage) : <span className="fc2-tone" data-tone={unit.tone ?? 'muted'}>{unit.badge}</span>
-  const detail = item?.context ?? (live === undefined ? null : featuredTally(live, taxonomy))
-  return <span className="fc2-urow-phase">
-    {lead}
-    {detail === null ? null : ` · ${detail}`}
-  </span>
-}
-
-/** Line 2: the four-stage spine, the phase line and the change number. */
-function Line2(p: LineProps) {
+/** Line 2: the four-stage spine, the served status line and the change number. */
+function Line2({ unit, taxonomy }: { unit: UnitSummaryV2; taxonomy: TaxonomyResponse | null }) {
+  const line = lineOf(unit)
   return <span className="fc2-urow-sub">
-    <Spine key="s" states={p.unit.spine} labels={stageLabels(p.taxonomy)} />
-    <PhaseLine key="p" {...p} />
-    {p.unit.change ? <span key="c" className="fc2-mono fc2-urow-pr">{`#${p.unit.change.change_id}`}</span> : null}
+    <Spine key="s" states={unit.spine} labels={stageLabels(taxonomy)} />
+    <span key="p" className="fc2-urow-phase" title={line}>{line}</span>
+    {unit.change ? <span key="c" className="fc2-mono fc2-urow-pr">{`#${unit.change.change_id}`}</span> : null}
   </span>
 }
+
+type Route = ReturnType<typeof useRoute>
+
+/** True while the Inspector shows this unit. */
+const inInspector = (route: Route, workstream: string, key: string) => route.tab === 'workstreams' && route.ws === workstream && route.unit === key
 
 /** The unit's served detail; a payload without a `units` array (outside the contract) finds none rather than throwing. */
 function servedUnit(detail: WorkstreamDetailResponse | undefined, key: string): UnitDetailV2 | undefined {
@@ -82,42 +75,54 @@ export interface UnitRowProps {
   ctx: PluginContext
   workstream: string
   unit: UnitSummaryV2
-  /** The section's one workstream detail query (never one per row). */
+  /** The unit's rail identity (`unitId`): keys its open state and its remembered stage detail. */
+  id: string
+  /** The section's one workstream detail query (never one per row; enabled only while one of its units is open). */
   detail: ScreenQuery<WorkstreamDetailResponse>
   paused: boolean
+  /** The unit's needs-you inbox item (served `need.item_id`), when the inbox in scope serves it. */
   item: InboxItemV2 | undefined
   taxonomy: TaxonomyResponse | null
   open: boolean
   onToggle: () => void
   wide: boolean
+  /** Changed and truthy (a `Show unit`): the row scrolls into view and takes focus. */
+  focus: unknown
 }
 
 /**
- * A unit disclosure row: a click opens or closes its Signal Spine in place and never navigates, at any width. Only
- * the `↗` (and "Open in Inspector ↗" inside the spine) changes the main canvas, always naming ws, unit and stage.
+ * A unit disclosure row rendered from the list summary alone: a click opens or closes its Signal Spine in place and
+ * never navigates, at any width. Only the `↗` (and "Open in Inspector ↗" inside the spine) changes the main canvas.
  */
 export function UnitRow(p: UnitRowProps) {
-  const [stage, setStage] = useState<StageCode | null>(null)
+  // `undefined`: the served featured stage's detail is open; `null`: the owner closed it. Closing the unit forgets it.
+  const [stage, setStage] = usePersistedEntry(p.ctx, 'rail.stage', p.id, STAGE_MAX, STAGES)
+  const toggle = () => {
+    if (p.open && stage !== undefined) setStage(undefined)
+    p.onToggle()
+  }
   const route = useRoute()
+  const ref = useFocusWhen<HTMLButtonElement>(p.focus)
   const key = p.unit.key
-  const live = servedUnit(p.detail.data, key)
   const bodyId = domId('ub', p.workstream, key)
-  const shown = route.tab === 'workstreams' && route.ws === p.workstream && route.unit === key
+  const shown = inInspector(route, p.workstream, key)
+  const current = stage === undefined ? p.unit.featured_stage : stage
+  const live = p.open ? servedUnit(p.detail.data, key) : undefined
   return <li className="fc2-u" data-unit={key} data-state={p.unit.state} data-open={p.open ? 'true' : 'false'}>
     <div key="top" className="fc2-u-top">
-      <button key="row" type="button" className="fc2-urow" data-action="toggle-unit" data-unit={key} data-state={p.unit.state}
-        aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={p.onToggle}>
+      <button key="row" ref={ref} type="button" className="fc2-urow" data-action="toggle-unit" data-unit={key} data-state={p.unit.state}
+        aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={toggle}>
         {CHEVRON}
         <span key="t" className="fc2-urow-title">{p.unit.title}</span>
-        <RightSlot key="r" unit={p.unit} live={live} />
-        {isQuiet(p.unit) ? null : <Line2 key="l2" unit={p.unit} live={live} item={p.item} taxonomy={p.taxonomy} />}
+        <RightSlot key="r" unit={p.unit} />
+        {isQuiet(p.unit) ? null : <Line2 key="l2" unit={p.unit} taxonomy={p.taxonomy} />}
       </button>
-      <NavLink key="open" className="fc2-u-open" href={pageHref({ tab: 'workstreams', ws: p.workstream, unit: key, stage: stage ?? p.unit.featured_stage })}
+      <NavLink key="open" className="fc2-u-open" href={pageHref({ tab: 'workstreams', ws: p.workstream, unit: key, stage: current ?? p.unit.featured_stage })}
         label={`Open ${p.unit.title} in the Inspector`} current={shown}>{null}</NavLink>
     </div>
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>
       {() => (live === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
-        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} taxonomy={p.taxonomy} wide={p.wide} stage={stage} onStage={setStage} bodyId={bodyId} />)}
+        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} taxonomy={p.taxonomy} wide={p.wide} stage={current} onStage={setStage} bodyId={bodyId} />)}
     </ScreenState> : null}
   </li>
 }

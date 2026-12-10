@@ -10,7 +10,8 @@ import { Seg } from '../../components/Seg'
 import type { InboxResponse, TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { NavLink } from './NavLink'
 import { BeingHandled, NeedsStack, isMarked } from './NeedsStack'
-import { RailWorkstream } from './RailWorkstream'
+import { RailWorkstream, unitId } from './RailWorkstream'
+import type { OpenUnits, ShownUnit } from './RailWorkstream'
 import { ACTIVE_STATUSES, useRailRead, useSessionInbox, useTaxonomy } from './railData'
 
 /** From this pane width an open unit shows two columns (placement only; the open/selected state is the same). */
@@ -104,13 +105,15 @@ interface ListProps {
   wide: boolean
 }
 
-/** `Workstreams` with its `Active | All` filter; grouped `In this chat` / `Other chats` when the server marked them. */
-function Workstreams({ ctx, scope, data, taxonomy, wide, items }: ListProps & { items: InboxResponse['items'] }) {
-  const open = usePersistedSet(ctx, 'rail.open', OPEN_MAX)
+interface WorkstreamsProps extends ListProps { items: InboxResponse['items']; open: OpenUnits; shown: ShownUnit | null }
+
+/** `Workstreams` with its `Active | All` filter (a shown unit's workstream always listed); grouped `In this chat` /
+ * `Other chats` when the server marked them. */
+function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }: WorkstreamsProps) {
   const [filter, setFilter] = usePersistedChoice(ctx, 'rail.filter', FILTERS, 'active')
-  const list = data.workstreams.filter(ws => filter === 'all' || ACTIVE_STATUSES.has(ws.status))
+  const list = data.workstreams.filter(ws => filter === 'all' || ACTIVE_STATUSES.has(ws.status) || ws.workstream === shown?.workstream)
   const options = [{ value: 'active', label: 'Active', count: activeCount(data.counts) }, { value: 'all', label: 'All', count: data.total_count }]
-  const section = (ws: WorkstreamSummaryV2) => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={items} taxonomy={taxonomy} open={open} wide={wide} />
+  const section = (ws: WorkstreamSummaryV2) => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={items} taxonomy={taxonomy} open={open} wide={wide} shown={shown} />
   const group = (label: string, rows: readonly WorkstreamSummaryV2[]) => (rows.length === 0 ? [] : [<h4 key={label} className="fc2-rail-group">{label}</h4>, ...rows.map(section)])
   const body = scope === 'global' && isMarked(list)
     ? [...group('In this chat', list.filter(w => w.in_session === true)), ...group('Other chats', list.filter(w => w.in_session !== true))]
@@ -134,11 +137,24 @@ interface CockpitProps extends ListProps {
   onOtherChats: () => void
 }
 
+/** The persisted open units (`rail.open`) and the latest `Show unit`, which opens that unit in place. */
+function useUnits(ctx: PluginContext) {
+  const open = usePersistedSet(ctx, 'rail.open', OPEN_MAX)
+  const [shown, setShown] = useState<ShownUnit | null>(null)
+  const show = (workstream: string, unitKey: string) => {
+    const id = unitId(workstream, unitKey)
+    open.add(id)
+    setShown({ workstream, id, at: Date.now() })
+  }
+  return { open, shown, show }
+}
+
 /** The scoped body: `Needs you`, `Being handled · N`, then the workstreams; an empty scope is the idle card. */
 function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }: CockpitProps) {
+  const units = useUnits(list.ctx)
   const outside = list.scope === 'session' ? box.summary.outside_need_you_count ?? null : null
   const stack = <NeedsStack key="needs" ctx={list.ctx} items={box.items.filter(i => i.needs_you)} scope={list.scope} outside={outside} onOtherChats={onOtherChats}
-    taxonomy={list.taxonomy} reveal={reveal} absent={absent} onRevealed={onRevealed} />
+    taxonomy={list.taxonomy} reveal={reveal} absent={absent} onRevealed={onRevealed} onShowUnit={units.show} />
   if (list.data.total_count === 0 && box.items.length === 0) {
     return <div className="fc2-rail-list">
       {stack}
@@ -150,8 +166,8 @@ function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }: Coc
   }
   return <div className="fc2-rail-list">
     {stack}
-    <BeingHandled key="handled" ctx={list.ctx} items={box.items.filter(i => !i.needs_you)} taxonomy={list.taxonomy} />
-    <Workstreams key="ws" {...list} items={box.items} />
+    <BeingHandled key="handled" ctx={list.ctx} items={box.items.filter(i => !i.needs_you)} taxonomy={list.taxonomy} onShowUnit={units.show} />
+    <Workstreams key="ws" {...list} items={box.items} open={units.open} shown={units.shown} />
   </div>
 }
 

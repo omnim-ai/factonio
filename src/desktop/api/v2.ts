@@ -86,7 +86,8 @@ function hostError(err: Record<string, unknown>): V2ClientError {
 /** `focus_session` (global scope only): the server marks each row's `in_session` for that chat. */
 export interface WorkstreamsQuery { scope?: 'global' | 'session'; session_id?: string; focus_session?: string; limit?: number; before?: string; status?: string; repo?: string }
 export interface InboxQuery { scope?: 'global' | 'session'; session_id?: string; focus_session?: string }
-export interface TrailQuery { limit?: number; before?: string; preset?: string; since?: string; until?: string; repo?: string; repo_scope?: string; workstream?: string; q?: string }
+/** `unit` (with `workstream`): only that unit's rows. */
+export interface TrailQuery { limit?: number; before?: string; preset?: string; since?: string; until?: string; repo?: string; repo_scope?: string; workstream?: string; unit?: string; q?: string }
 export interface InsightsQuery { range?: '7d' | '30d' | 'all'; repo?: string }
 export interface EventsQuery { since?: string; wait?: number }
 
@@ -95,7 +96,7 @@ export const QUERY_PARAMS = {
   events: ['since', 'wait'],
   workstreams: ['scope', 'session_id', 'focus_session', 'limit', 'before', 'status', 'repo'],
   inbox: ['scope', 'session_id', 'focus_session'],
-  trail: ['limit', 'before', 'preset', 'since', 'until', 'repo', 'repo_scope', 'workstream', 'q'],
+  trail: ['limit', 'before', 'preset', 'since', 'until', 'repo', 'repo_scope', 'workstream', 'unit', 'q'],
   insights: ['range', 'repo'],
 } as const satisfies Record<string, readonly string[]>
 

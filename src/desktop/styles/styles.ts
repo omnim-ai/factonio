@@ -502,7 +502,11 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 2px 4px 8px; }
 .fc2-u-need { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0 2px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r2); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-need > p { margin: 0; }
-.fc2-u-need[data-needs="false"] { flex-direction: row; align-items: center; gap: 6px; border-color: var(--fc2-line); background: none; color: var(--fc2-fg-1); }
+.fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 34px; }
+.fc2-dots { display: inline-flex; align-items: center; gap: 2px; }
+.fc2-u-dec { padding: 0 4px 0 24px; font-size: var(--fc2-t12); }
+.fc2-rws-dec { padding: 2px 8px 4px 28px; font-size: var(--fc2-t12); }
+.fc2-u-dec .fc2-decisions, .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
