@@ -384,14 +384,20 @@ _PARENS = r"\((?:[^()]|\([^()]*\))*\)"  # a parenthesised list with at most one 
 _DESTRUCTURE = r"\{(?:[^{};]|\{[^{};]*\})*\}|\[(?:[^\[\];]|\[[^\[\];]*\])*\]"  # at most one nesting level
 _COMMENTS = r"[ \t]*(?:/\*[^\n]*?\*/[ \t]*)*"
 _JS_NOT_PARAMS = r"(?!(?:if|while|switch|return|typeof|await|new|in|of|else|do|case|void|delete|throw|yield)\b)"
-# Per stack: the literal declaration (groups ``name`` and ``lit``) and every binding form (group ``names``).
+_JS_TYPE = r"(?:<[^<>;\n]*>|[^=;,<\n])+"  # a type annotation: commas only inside one level of angle brackets
+_JS_DECLARATOR_RE = re.compile(r"\s*(?P<name>" + _JS_NAME + r")\s*(?:(?::" + _JS_TYPE + r")?=(?![=>])\s*)?")
+_JS_TOKEN_RE = re.compile(_STRING + r"|[()\[\]{},;\n]")
+# A next line that continues the expression before its line break (no automatic semicolon insertion).
+_JS_CONTINUES_RE = re.compile(r"\s*(?:[-+*/%.\[(?:&|^~=!<>`,]|(?:in|instanceof|as|satisfies)\b)")
+# Per stack: the literal declaration (groups ``name`` and ``lit``; JS/TS: the declaration keyword) and every
+# binding form (group ``names``).
 REGEX_CONSTANTS: Dict[str, Tuple["re.Pattern[str]", Tuple["re.Pattern[str]", ...]]] = {
-    "js_ts": (re.compile(r"\b(?:const|let|var)\s+(?P<name>" + _JS_NAME + r")\s*(?::[^=;\n]+)?=\s*"
-                         r"""(?P<lit>"[^"\n]*"|'[^'\n]*'|`[^`\n]*`)""" + _COMMENTS + r"(?:;|//|$)", re.M),
+    "js_ts": (re.compile(r"\b(?:const|let|var)\b"),  # a declaration list: see `_js_declarators`
               (re.compile(r"\b(?:const|let|var|class)\s+(?P<names>" + _JS_NAME + ")"),
                re.compile(r"\bfunction\b\s*\*?\s*(?P<names>" + _JS_NAME + ")"),
                re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?="
                           r"(?![=>])"),
+               re.compile(r",\s*(?P<names>" + _JS_NAME + r")\s*:" + _JS_TYPE + r"=(?![=>])"),  # annotated declarator
                re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*(?:\+\+|--)"),
                re.compile(r"(?:\+\+|--)\s*(?P<names>" + _JS_NAME + ")"),
                re.compile(r"(?<![\w$.])" + _JS_NOT_PARAMS + _JS_NAME + r"\s*(?:<[^<>()]*>\s*)?(?P<names>" + _PARENS
@@ -420,6 +426,51 @@ REGEX_CONSTANTS: Dict[str, Tuple["re.Pattern[str]", Tuple["re.Pattern[str]", ...
               re.compile(r"\buse\b(?P<names>[^;]*);"),
               re.compile(r"^[ \t]*(?P<names>[^\n{}=;]*)=>", re.M))),  # match arm patterns
 }
+
+
+def _ends_initializer(code: str, token: "re.Match[str]") -> bool:
+    """Whether the depth-0 ``token`` ends a JS/TS initializer: ``,``, ``;``, an unmatched closing bracket or a line
+    break whose next line cannot continue the expression."""
+    char = token[0][0]
+    return char in ",;)]}" or (char == "\n" and not _JS_CONTINUES_RE.match(code, token.end()))
+
+
+def _initializer_end(code: str, pos: int) -> int:
+    """The end offset of the JS/TS initializer starting at ``pos`` of the comment-blanked ``code``."""
+    depth = 0
+    for token in _JS_TOKEN_RE.finditer(code, pos):
+        char = token[0][0]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}" and depth:
+            depth -= 1
+        elif depth == 0 and _ends_initializer(code, token):
+            return token.start()
+    return len(code)
+
+
+def _js_declarators(code: str, pos: int) -> List[Tuple[str, str]]:
+    """``(name, initializer source)`` of each declarator of the ``const`` / ``let`` / ``var`` list at ``pos`` of the
+    comment-blanked ``code``, up to its end or the first declarator that is no plain identifier."""
+    found: List[Tuple[str, str]] = []
+    while True:
+        m = _JS_DECLARATOR_RE.match(code, pos)
+        if not m:
+            return found
+        end = _initializer_end(code, m.end())
+        found.append((m["name"], code[m.end():end].strip()))
+        if code[end:end + 1] != ",":
+            return found
+        pos = end + 1
+
+
+def _literal_declarations(code: str, blanked: str, stack: str) -> Dict[str, str]:
+    """``{name: initializer source}`` of the literal declarations of ``stack`` in the comment-blanked ``code``
+    (``blanked``: also string-blanked, so JS/TS declaration keywords inside strings never match)."""
+    literal = REGEX_CONSTANTS[stack][0]
+    if stack == "js_ts":
+        return dict(d for m in literal.finditer(blanked) for d in _js_declarators(code, m.end()))
+    return {m["name"]: m["lit"] for m in literal.finditer(code)}
 
 
 def _flat_go_block(m: "re.Match[str]") -> str:
@@ -452,9 +503,9 @@ def constant_table(text: str, stack: str) -> Dict[str, str]:
     if stack not in REGEX_CONSTANTS:
         return {}
     flat = _flatten_go_blocks if stack == "go" else str
-    literal, bindings = REGEX_CONSTANTS[stack]
-    counts = _binding_counts(flat(blank_comments(text, stack, strings=True)), bindings)
-    return _single_literals(counts, {m["name"]: m["lit"] for m in literal.finditer(flat(blank_comments(text, stack)))})
+    blanked = flat(blank_comments(text, stack, strings=True))
+    counts = _binding_counts(blanked, REGEX_CONSTANTS[stack][1])
+    return _single_literals(counts, _literal_declarations(flat(blank_comments(text, stack)), blanked, stack))
 
 
 # --- pure core: key arguments ----------------------------------------------------------------------------------

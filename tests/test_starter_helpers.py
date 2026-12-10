@@ -783,6 +783,35 @@ class TestFlagAuditCheck(_RepoCase):
         self.assertEqual(report["dynamic_references"], [{"file": f"{name}.js", "line": 2, "expression": "KEY"}
                                                         for name in ("destructure", "for-in", "for-of")])
 
+    def test_js_initializers_continue_across_lines_and_every_declarator_of_a_list_resolves(self) -> None:
+        table = flag_check.constant_table
+        for cont in ('+ "-new"', "[0]", ".trim()", "(x)", "? a : b", "instanceof X", "as const", "satisfies T", "?? y",
+                     "`t`", "&& y"):
+            self.assertEqual(table(f'const KEY = "old"\n  {cont};\n', "js_ts"), {}, cont)
+        for tail in ("", ";", "\nfoo()", "\n}", "\nconst L = 1", " // c\n  ;", " /* c */\n"):
+            self.assertEqual(table(f'const KEY = "old"{tail}\n', "js_ts"), {"KEY": "old"}, tail)
+        self.assertEqual(table('const A = "a",\n  B = "b"\nlet C, D = "d"\nconst f = () => { return 1; }, E = "e";\n'
+                               'const M: Map<string, string> = new Map(), F = "f"\nlet G: string, H: string = "h"\n'
+                               'f("const Z = \'z\'")\n', "js_ts"),
+                         {"A": "a", "B": "b", "D": "d", "E": "e", "F": "f", "H": "h"})
+        self.assertEqual(table('const K = "k"\nlet G: string, K: Map<A, B> = x\n', "js_ts"), {})
+        self.assertEqual(table('const K = "a" +\n  "b"\n', "go"), {})
+        self.assertEqual(table('const K: &str = "a"\n  .trim();\n', "rust"), {})
+        cases = {f"cont{n}.js": f'const KEY = "old"\n  {c};\nuseFlag(KEY);\n'
+                 for n, c in enumerate(('+ "-new"', "[0]", ".trim()"))}
+        cases["list.js"] = 'const FIRST = "new-ui", KEY = "old";\nuseFlag(FIRST);\nuseFlag(KEY);\n'
+        cases["mixed.js"] = 'const A = "new-ui", B = "b" + x, C = "beta";\nuseFlag(A);\nuseFlag(B);\nuseFlag(C);\n'
+        cases["tail.js"] = 'const A = "new-ui", A2 = "a2"\n  + "x";\nuseFlag(A);\nuseFlag(A2);\n'
+        for rel, text in cases.items():
+            _write(self.repo, rel, text)
+        code, report, _ = self.audit(REGISTRY_V1, "--as-of", "2026-12-10")
+        assert report is not None
+        self.assertEqual((code, report["undeclared_references"]), (0, []))
+        self.assertEqual({f["key"]: f["references_count"] for f in report["flags"]}, {"beta": 1, "new-ui": 3, "old": 1})
+        self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
+            ("cont0.js", 3, "KEY"), ("cont1.js", 3, "KEY"), ("cont2.js", 3, "KEY"), ("mixed.js", 3, "B"),
+            ("tail.js", 4, "A2")])
+
     def test_symlinked_parent_directories_are_never_followed(self) -> None:
         lookup = 'c.get_boolean_value("{}")\n'
         _write(self.repo, "src/app.py", lookup.format("inside"))
