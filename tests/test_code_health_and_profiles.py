@@ -206,7 +206,7 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
                 self.assertEqual((profile["stack"], profile["manifests"], profile["stack_profiles"]),
                                  (["python"], manifests, ["python"]))
                 self.assertEqual([e["name"] for e in profile["capabilities"]["tracing_sdks"]], ["opentelemetry-python"])
-                self.assertEqual(self._o11y(profile), ("gap", ["adopt", "waive"]))
+                self.assertEqual(self._o11y(profile), ("gap", ["adopt", "scaffold", "waive"]))
 
     @staticmethod
     def _o11y(profile: dict[str, Any]) -> tuple[str, list[str]]:
@@ -231,7 +231,7 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
             with self.subTest(files=files):
                 profile = self._profile(files)
                 self.assertEqual([e["name"] for e in profile["capabilities"]["tracing_sdks"]], ["opentelemetry-python"])
-                self.assertEqual(self._o11y(profile), ("gap", ["adopt", "waive"]))
+                self.assertEqual(self._o11y(profile), ("gap", ["adopt", "scaffold", "waive"]))
         exporter = self._profile({"requirements.txt": "OpenTelemetry_Exporter.OTLP==1\n"})
         self.assertEqual((exporter["capabilities"]["tracing_sdks"], self._o11y(exporter)), ([], ("not_applicable", [])))
 
@@ -249,7 +249,7 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
                 self.assertEqual([e["name"] for e in profile["capabilities"]["tracing_sdks"]],
                                  ["opentelemetry-rust"] if detected else [])
                 self.assertEqual(self._o11y(profile),
-                                 ("gap", ["adopt", "waive"]) if detected else ("not_applicable", []))
+                                 ("gap", ["adopt", "scaffold", "waive"]) if detected else ("not_applicable", []))
 
     def test_js_ts_go_and_rust_profiles(self):
         js = self._profile(JS_FILES)
