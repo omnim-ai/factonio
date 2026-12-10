@@ -686,6 +686,10 @@ class TestAuditGapReport(unittest.TestCase):
             report = missing["gap_report"]
             self.assertEqual((missing["severity"], report["harness_present"], report["manifest_schema_version"],
                               report["stacks"], report["summary"]["gap"]), ("missing", False, None, ["python"], 6))
+            (repo / "package.json").write_text('{"devDependencies": {"playwright": "1"}}', encoding="utf-8")
+            with mock.patch("factonio.harness.storage.probe_cow", side_effect=AssertionError("no CoW probe")):
+                advisories = audit_harness(str(repo), record_trail=False)["gap_report"]["storage_advisories"]
+            self.assertEqual(advisories, ["playwright_browsers_cache_opt_in"])
             harnessed = _harnessed_repo(home / "h")
             _manifest_path(harnessed).write_text("{not json", encoding="utf-8")
             broken = audit_harness(str(harnessed), record_trail=False)
