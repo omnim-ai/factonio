@@ -4,7 +4,7 @@ Humble Object. The pure core (`project_workstream`, `summary_of`, `page_summarie
 workstream's already-loaded live cards, `GET /cards` meta, governing trail rows, run timers and registry facts into
 the detail payload; the list summary is a slice of that same detail, so list and detail agree by construction. Unit
 states, holds, panels, countersigns, receipts and publish eligibility come from `metrics.workstream_summary` (never
-re-decided here). `load_workstreams` is the thin shell: ONE `mode=ro` `kanban.db` connection and ONE `trail.db`
+re-decided here). `load_scope` is the thin shell: ONE `mode=ro` `kanban.db` connection and ONE `trail.db`
 connection, each inside one read snapshot, serve the watermark, scope, versions, run timers, ``start_workstream``
 titles and the batched `thread_cards` read of the workstreams whose version is not memoized yet.
 """
@@ -80,7 +80,7 @@ STATUS_TONES: dict[str, str] = {"needs_you": "warn", "attention": "bad", "in_pro
 UNIT_STAGES: tuple[tuple[str, str], ...] = taxonomy.STAGES[1:]  # build .. merge_gate (Define/Design is framing)
 STAGE_STATES: tuple[str, ...] = ("pending", "running", "pass", "fail", "warn", "skipped")
 SCOPES: tuple[str, ...] = ("global", "session")
-LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo")
+LIST_PARAMS: tuple[str, ...] = ("scope", "session_id", "limit", "before", "status", "repo", "focus_session")
 LIMIT_DEFAULT, LIMIT_MAX = 50, 200
 READ_ATTEMPTS = 3  # an idle store checkpointed under an immutable read is re-read, then fails closed (503)
 _CURSOR_MAX_CHARS = 512
@@ -93,6 +93,12 @@ _CARD_STAGE = {"running": "running", "done": "pass", "blocked": "fail", "triage"
 _CHECK_STAGE = {"pass": "pass", "fail": "fail", "pending": "pending", "skipped": "skipped", "running": "running",
                 "queued": "running"}
 _DONE_STATES = frozenset({"done", "merged", "countersigned"})
+STATUS_LINE_MAX = 80
+_KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
+_STAGE_LABELS: dict[str, str] = dict(UNIT_STAGES)
+_FRAMING_LABELS: dict[str, str] = {code: label for code, label in taxonomy.CARD_PHASES_LABELS
+                                   if code in ("define", "design")}
+_AI_TALLIES: tuple[tuple[str, str], ...] = (("verify-code", "Code"), ("verify-behavior", "Behavior"))
 
 
 # --- pure helpers ---------------------------------------------------------------------------------------------
@@ -650,11 +656,76 @@ def _arena_view(arena: Mapping[str, Any], roots: Sequence[str] = ()) -> Optional
             if isinstance(candidates, list) else 0}
 
 
+def _tally(states: Sequence[Any], done: str) -> Optional[str]:
+    """``n/m``: ``n`` of the ``m`` served rows in state ``done``; ``None`` without rows."""
+    return f"{sum(1 for s in states if s == done)}/{len(states)}" if states else None
+
+
+def _last_round(unit: Mapping[str, Any], phase: str) -> list[Mapping[str, Any]]:
+    """The served cards of one phase in the unit's latest round."""
+    rounds = unit["rounds"]
+    return [c for c in rounds[-1]["cards"] if c["phase"] == phase] if rounds else []
+
+
+def _stage_tally(unit: Mapping[str, Any]) -> list[str]:
+    """The tally parts of the featured stage: the Build card's ``model_short``, ``Harness n/m`` (passed harness
+    checks), ``Code n/m · Behavior n/m`` (finished lanes of the latest round) or ``CI n/m`` (passed CI checks)."""
+    stage = unit["featured_stage"]
+    if stage == "build":
+        builds = _last_round(unit, "build")
+        return [builds[-1]["model_short"]] if builds and builds[-1]["model_short"] else []
+    if stage == "ai_verification":
+        return [f"{word} {t}" for phase, word in _AI_TALLIES
+                if (t := _tally([c["status"] for c in _last_round(unit, phase)], "done"))]
+    group, word = ("harness", "Harness") if stage == "mechanical_verification" else ("ci", "CI")
+    tally = _tally([c["state"] for c in unit["checks"] if c["group"] == group], "pass")
+    return [f"{word} {tally}"] if tally else []
+
+
+def _need_label(unit: Mapping[str, Any], kind: str) -> str:
+    """The inbox-kind label of a needs-you item; a land item names its Change number (``Land #352``)."""
+    change = unit["change"]
+    if kind == "land_change" and change is not None and type(change["change_id"]) is int:
+        return f"Land #{change['change_id']}"
+    return _KIND_LABELS.get(kind, unit["badge"])
+
+
+def status_line(unit: Mapping[str, Any], item: Optional[Mapping[str, Any]] = None) -> str:
+    """The served phase sentence of a unit detail (non-blank, at most `STATUS_LINE_MAX` chars), first match: its
+    needs-you inbox ``item`` -> the kind label; a being-handled ``item`` -> its ``context``; ``gate_wait`` ->
+    ``Waiting on CI · CI n/m``; ``running`` -> ``<featured stage label> · <tally>`` (`_stage_tally`); ``queued`` /
+    ``merged``; else the unit ``badge``."""
+    state = unit["state"]
+    if item is not None:
+        line = _need_label(unit, item["kind"]) if item["needs_you"] else item["context"] or _KIND_LABELS[item["kind"]]
+    elif state == "gate_wait":
+        line = " · ".join(["Waiting on CI", *_stage_tally({**unit, "featured_stage": "merge_gate"})])
+    elif state == "running":
+        line = " · ".join([_STAGE_LABELS[unit["featured_stage"]], *_stage_tally(unit)])
+    else:
+        line = {"queued": "Queued", "merged": "Merged"}.get(state, unit["badge"])
+    return served_text(line, STATUS_LINE_MAX) or served_text(unit["badge"], STATUS_LINE_MAX) or state
+
+
+def unit_need(item: Optional[Mapping[str, Any]]) -> Optional[dict[str, str]]:
+    """``{item_id, kind}`` of a needs-you inbox item, else ``None``."""
+    return {"item_id": item["id"], "kind": item["kind"]} if item is not None and item["needs_you"] else None
+
+
+def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """``detail`` with each unit's ``need`` and `status_line` decided by its first inbox item in ``unit_items``
+    (unit key -> item, needs-you first: `inbox.workstream_refs`, which the caller builds; this module never imports
+    `inbox`); a unit without one keeps its own."""
+    return {**detail, "units": [u if (item := unit_items.get(u["key"])) is None else
+                                {**u, "need": unit_need(item), "status_line": status_line(u, item)}
+                                for u in detail["units"]]}
+
+
 def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> dict[str, Any]:
     gate = unit_gate_snapshot(unit, facts.meta.get("change_gates"))
     flow, roots = stage_flow(unit, gate), facts.host_roots
     key = served_text(unit["key"], roots=roots)
-    return {
+    detail = {
         "key": key or "unit", "title": served_text(unit["title"], TITLE_MAX_CHARS, roots) or key or "Unit",
         "state": unit["state"], "spine": [s["status"] for s in flow], "badge": unit["badge"], "tone": unit["tone"],
         "change": change_view(unit, facts), "featured_stage": featured_stage(flow),
@@ -665,8 +736,9 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -
         "rounds": rounds_view(unit["cards"], facts.timers, roots), "panel": panel_view(unit, panels, roots),
         "countersign": {"id": _card_id(unit["countersign_id"]) or "unknown", "panel_id": unit["covered_panel_id"]}
         if unit["countersigned"] else None,
-        "actions": unit["actions"], **unit_timers(unit["cards"], facts.timers),
+        "actions": unit["actions"], **unit_timers(unit["cards"], facts.timers), "need": None,
     }
+    return {**detail, "status_line": status_line(detail)}
 
 
 def block_reason(card: Card, reasons: Mapping[str, Any], roots: Sequence[str] = ()) -> Optional[str]:
@@ -766,14 +838,31 @@ SUMMARY_KEYS: tuple[str, ...] = (
 )
 
 
-UNIT_SUMMARY_KEYS: tuple[str, ...] = ("key", "title", "state", "spine", "badge", "tone", "change", "featured_stage")
+UNIT_SUMMARY_KEYS: tuple[str, ...] = ("key", "title", "state", "spine", "badge", "tone", "change", "featured_stage",
+                                      "status_line", "active_seconds", "live_anchors_ms", "need")
 
 
-def summary_of(detail: Mapping[str, Any], needs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def framing_active(cards: Sequence[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """The newest running Define / Design card of the served ``framing_cards`` as ``{phase, label, vendor,
+    model_short, active_seconds, anchor_epoch_ms}``, else ``None``."""
+    running = [c for c in cards if c["status"] == "running" and c["phase"] in _FRAMING_LABELS]
+    if not running:
+        return None
+    card = running[-1]
+    return {"phase": card["phase"], "label": _FRAMING_LABELS[card["phase"]], "vendor": card["vendor"],
+            "model_short": card["model_short"], "active_seconds": card["active_seconds"] or 0,
+            "anchor_epoch_ms": card["anchor_epoch_ms"]}
+
+
+def summary_of(detail: Mapping[str, Any], needs: Sequence[Mapping[str, Any]],
+               framing_need: Optional[Mapping[str, Any]] = None, in_session: Optional[bool] = None) -> dict[str, Any]:
     """The list summary: the detail's summary fields with units cut to `UNIT_SUMMARY_KEYS`, plus ``needs`` (the
-    first needs-you inbox items, `inbox.workstream_needs`, which the caller builds: this module never imports
-    `inbox`)."""
+    first needs-you inbox items) and ``framing_need`` (the first needs-you item outside every unit), both from
+    `inbox.workstream_refs`, which the caller builds: this module never imports `inbox`; `framing_active` and the
+    caller's ``in_session`` (``None`` without a focused session)."""
     return {**{k: detail[k] for k in SUMMARY_KEYS}, "needs": [dict(n) for n in needs],
+            "framing_need": dict(framing_need) if framing_need is not None else None,
+            "framing_active": framing_active(detail["framing_cards"]), "in_session": in_session,
             "units": [{k: u[k] for k in UNIT_SUMMARY_KEYS} for u in detail["units"]]}
 
 
@@ -788,6 +877,7 @@ class ListQuery:
     before: Optional[tuple[int, str]] = None
     status: Optional[str] = None
     repo: Optional[str] = None  # registered repository full name (``owner/name``), lowercase
+    focus_session: Optional[str] = None  # chat session whose workstreams are marked ``in_session`` (global only)
 
 
 def _clean_param(value: str, name: str) -> str:
@@ -827,6 +917,15 @@ def parse_scope(params: Mapping[str, str]) -> tuple[str, Optional[str]]:
     return scope, session
 
 
+def parse_focus(params: Mapping[str, str], scope: str) -> Optional[str]:
+    """The optional ``focus_session``: a non-blank chat session id, allowed only with ``scope=global``."""
+    if "focus_session" not in params:
+        return None
+    if scope != "global":
+        raise ValueError("focus_session is allowed only with scope=global.")
+    return _clean_param(params["focus_session"], "focus_session")
+
+
 def parse_list_query(params: Mapping[str, str], registry: Mapping[str, Any]) -> ListQuery:
     """`GET /v2/workstreams` query (already restricted to `LIST_PARAMS`); ``ValueError`` names the bad parameter."""
     scope, session = parse_scope(params)
@@ -837,7 +936,8 @@ def parse_list_query(params: Mapping[str, str], registry: Mapping[str, Any]) -> 
     if status is not None and status not in STATUSES:
         raise ValueError(f"status must be one of {', '.join(STATUSES)}.")
     return ListQuery(scope, session, int(limit), decode_page_cursor(params["before"]) if "before" in params else None,
-                     status, _registered_full_name(params["repo"], registry) if "repo" in params else None)
+                     status, _registered_full_name(params["repo"], registry) if "repo" in params else None,
+                     parse_focus(params, scope))
 
 
 def _registered_full_name(slug: str, registry: Mapping[str, Any]) -> str:
@@ -1042,14 +1142,18 @@ def _registry() -> Mapping[str, Any]:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def load_workstreams(session_id: Optional[str] = None, only: Optional[str] = None) -> list[dict[str, Any]]:
-    """Detail payloads of every in-scope workstream (`load_views`)."""
-    return [detail for detail, _ in load_views(session_id, only)]
-
-
 def load_views(session_id: Optional[str] = None, only: Optional[str] = None) -> list[WorkstreamView]:
     """`project_view` pairs of every in-scope workstream (`load_scope`)."""
     return load_scope(session_id, only).views
+
+
+class FocusRead(NamedTuple):
+    """The chat-session part of a `ScopeRead` (`ScopeRead` field names, so either feeds `inbox.build_inbox`)."""
+
+    names: frozenset[str]  # `metrics.scope_workstream_ids` of the session
+    views: list[WorkstreamView]
+    running_count: int
+    loose_replies: list[dict[str, Any]]
 
 
 class ScopeRead(NamedTuple):
@@ -1057,12 +1161,15 @@ class ScopeRead(NamedTuple):
     running_count: int  # `metrics.scope_running_count`: workstream-less running cards included
     loose_replies: list[dict[str, Any]]  # `loose_replies` of the scope's workstream-less cards (none with ``only``)
     flagged: list[dict[str, Any]]  # every open `trail --audit` row (`ledger.flagged_on`), the views' audits included
+    focus: Optional[FocusRead] = None  # chat ``focus_session``'s scope from the same read, when one is given
 
 
-def load_scope(session_id: Optional[str] = None, only: Optional[str] = None) -> ScopeRead:
+def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
+               focus_session: Optional[str] = None) -> ScopeRead:
     """`project_view` pairs of every in-scope workstream with a live card (all, or chat ``session_id``'s; just
     ``only`` when given), memoized per workstream, plus the scope's running card count, the reply facts of its
-    workstream-less needs-input cards (`loose_replies`, unmemoized) and every open audit row, all from one read.
+    workstream-less needs-input cards (`loose_replies`, unmemoized) and every open audit row, all from one read;
+    with ``focus_session`` the same read also serves that chat session's scope (`FocusRead`).
     `StoreUnavailableError` (never an empty or partial result) when `kanban.db`, `trail.db` or `repos.json` is
     unreadable, including any ``sqlite3.Error`` mid-read.
 
@@ -1083,16 +1190,31 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None) -> 
     change; add them to the watermark if they must be live."""
     for _ in range(READ_ATTEMPTS - 1):
         try:
-            return _load_once(session_id, only)
+            return _load_once(session_id, only, focus_session)
         except StoreChangedError:
             continue
     try:
-        return _load_once(session_id, only)
+        return _load_once(session_id, only, focus_session)
     except StoreChangedError as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
 
 
-def _load_once(session_id: Optional[str], only: Optional[str]) -> ScopeRead:
+def _scope_names(kconn: Optional[sqlite3.Connection], session_id: Optional[str], only: Optional[str]) -> list[str]:
+    names = _slugs(metrics.scope_workstream_ids(kconn, session_id)) if kconn is not None else []
+    return [n for n in names if only is None or n == only]
+
+
+def _scope_extras(kconn: Optional[sqlite3.Connection], session_id: Optional[str], only: Optional[str],
+                  roots: tuple[str, ...]) -> tuple[int, list[dict[str, Any]]]:
+    """``(running card count, workstream-less reply facts)`` of one scope (no replies with ``only``)."""
+    if kconn is None:
+        return 0, []
+    held = metrics.scope_loose_held_cards(kconn, session_id) if only is None else []
+    loose = loose_replies(held, _block_reasons(kconn, held), roots) if held else []
+    return metrics.scope_running_count(kconn, session_id), loose
+
+
+def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None) -> ScopeRead:
     paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
     try:
         identities = store_identities()
@@ -1103,29 +1225,31 @@ def _load_once(session_id: Optional[str], only: Optional[str]) -> ScopeRead:
             fp, lin = mark.fingerprints(), mark.lineage()
             extra = (fp["c"], fp["g"], fp["r"], _stat_token(summaries.summaries_db_path()), lin["ki"], lin["ti"],
                      paths, roots)
-            names = _slugs(metrics.scope_workstream_ids(kconn, session_id)) if kconn is not None else []
-            names = [n for n in names if only is None or n == only]
-            maxima = workstream_maxima(kconn, names, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
-            versions = {n: format_version(*maxima[n]) for n in names}
-            live = metrics.read_live_check_progress(names)
+            names = _scope_names(kconn, session_id, only)
+            focused = _scope_names(kconn, focus_session, only) if focus_session is not None else None
+            names_all = sorted({*names, *(focused or ())})
+            maxima = workstream_maxima(kconn, names_all, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
+            versions = {n: format_version(*maxima[n]) for n in names_all}
+            live = metrics.read_live_check_progress(names_all)
             flagged = ledger.flagged_on(tconn, registry)
             audits = audit_by_workstream(flagged)
             keys = {n: (("v2_workstream", n), (versions[n], kanban_anchor(kconn, maxima[n][0]),
                                                trail_anchor(tconn, maxima[n][1] or 0), extra,
                                                json.dumps(live.get(n, []), sort_keys=True),
                                                json.dumps(audits.get(n, []), sort_keys=True, default=str)))
-                    for n in names}
-            cached = {n: hit[1] for n in names if (hit := memo.peek(*keys[n]))[0]}
-            misses = [n for n in names if n not in cached]
+                    for n in names_all}
+            cached = {n: hit[1] for n in names_all if (hit := memo.peek(*keys[n]))[0]}
+            misses = [n for n in names_all if n not in cached]
             batch = _project_batch(misses, registry, versions, roots, kconn, tconn, live, audits) \
                 if misses and kconn is not None else {}
-            running = metrics.scope_running_count(kconn, session_id) if kconn is not None else 0
-            held = metrics.scope_loose_held_cards(kconn, session_id) if kconn is not None and only is None else []
-            loose = loose_replies(held, _block_reasons(kconn, held), roots) if kconn is not None and held else []
+            running, loose = _scope_extras(kconn, session_id, only, roots)
+            focus_extras = _scope_extras(kconn, focus_session, only, roots) if focused is not None else None
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     for name in batch:
         cached[name] = memo.get_or_compute(*keys[name], partial(batch.__getitem__, name))
-    return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged)
+    focus = None if focused is None or focus_extras is None else \
+        FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
+    return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus)

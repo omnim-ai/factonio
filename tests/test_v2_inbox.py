@@ -236,7 +236,8 @@ class TestBuildInbox(unittest.TestCase):
         self.assertEqual(body["summary"]["audit_count"], 1)  # the session's own workstream finding only
         empty = inbox.build_inbox("session", [], payload, flagged, 0)
         self.assertEqual((empty["items"], empty["summary"]), ([], {"need_you_count": 0, "running_count": 0,
-                                                                   "audit_count": 0, "preview": []}))
+                                                                   "audit_count": 0, "preview": [],
+                                                                   "outside_need_you_count": None}))
         everything = inbox.build_inbox("global", [], payload, flagged, 0)
         self.assertEqual((len(everything["items"]), everything["summary"]["audit_count"]), (2, 2))
         merged = inbox.build_inbox("global", views, payload, flagged, 0)
@@ -304,6 +305,25 @@ class TestV2InboxProperties(unittest.TestCase):
                 summary = ws.summary_of(detail, inbox.workstream_needs(view))  # the same items, ids included
                 self.assertEqual(summary["needs"], [{"item_id": i["id"], "kind": i["kind"], "title": i["title"],
                                                      "unit_key": i["unit_key"]} for i in mine[:3]])
+                refs = inbox.workstream_refs(view)
+                attached = ws.with_attention(detail, refs["units"])
+                for unit in attached["units"]:  # each unit `need` is its first needs-you inbox item, ids included
+                    first = next((i for i in mine if i["unit_key"] == unit["key"]), None)
+                    self.assertEqual(unit["need"], None if first is None else {"item_id": first["id"],
+                                                                               "kind": first["kind"]})
+                    self.assertTrue(unit["status_line"].strip() and len(unit["status_line"]) <= ws.STATUS_LINE_MAX)
+                framing = next((i for i in mine if i["unit_key"] is None), None)
+                self.assertEqual(refs["framing_need"], None if framing is None else {"item_id": framing["id"],
+                                                                                     "kind": framing["kind"]})
+            focus = ws.FocusRead(frozenset(), views[::2], running, [])
+            read = ws.ScopeRead(views, running, [], flagged, focus)
+            mine = inbox.scope_inbox(read, True, _harness_payload(worker=worker))
+            marked = inbox.scope_inbox(read, False, _harness_payload(worker=worker))
+            self.assertEqual((body["summary"]["outside_need_you_count"], marked["summary"]), (None, body["summary"]))
+            self.assertEqual(mine["summary"]["outside_need_you_count"],
+                             body["summary"]["need_you_count"] - mine["summary"]["need_you_count"])
+            self.assertEqual({i["id"] for i in marked["items"] if i["in_session"]}, {i["id"] for i in mine["items"]})
+            self.assertEqual([{**i, "in_session": None} for i in marked["items"]], body["items"])
 
 
 # --- routes ------------------------------------------------------------------------------------------------------
@@ -344,7 +364,8 @@ class TestV2InboxRoutes(unittest.TestCase):
             _, client = fx._client()
             body = self._get(client).json()
             self.assertEqual((body["scope"], body["items"], body["summary"]),
-                             ("global", [], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": []}))
+                             ("global", [], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
+                                             "outside_need_you_count": None}))
             self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
 
     def test_items_status_attention_and_workstream_counts_agree(self):
@@ -508,12 +529,60 @@ class TestV2InboxRoutes(unittest.TestCase):
                     self.assertEqual(sorted(i["card_id"] for i in scoped["items"] if i["kind"] == "reply_blocked"),
                                      ids)
 
+    def test_session_outside_count_and_global_focus_marks(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with _home() as home:
+            _seed_mixed(home)
+            _insert(home, "ws-alien", [_blocked("t_alien", reason="Other chat", offset=3)])
+            with connect_closing(db_path=home / "kanban.db") as conn:
+                conn.execute("UPDATE tasks SET session_id = 'sess_other' WHERE id = 't_alien'")
+                conn.commit()
+            api, client = fx._client()
+            body = self._get(client).json()
+            self.assertEqual((body["summary"]["need_you_count"], body["summary"]["outside_need_you_count"]), (3, None))
+            self.assertEqual({i["in_session"] for i in body["items"]}, {None})
+            self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
+            for session, need in (("sess_repro", 2), ("sess_other", 1), ("sess_none", 0)):
+                with self.subTest(session=session):
+                    mine = self._get(client, scope="session", session_id=session).json()
+                    api._schemas.InboxResponse.model_validate(mine)
+                    self.assertEqual((mine["summary"]["need_you_count"], mine["summary"]["outside_need_you_count"]),
+                                     (need, 3 - need))
+                    self.assertEqual({i["in_session"] for i in mine["items"]} - {None}, set())
+                    marked = self._get(client, scope="global", focus_session=session).json()
+                    self.assertEqual({i["id"] for i in marked["items"] if i["in_session"] is True},
+                                     {i["id"] for i in mine["items"]})
+                    self.assertEqual([{**i, "in_session": None} for i in marked["items"]], body["items"])
+                    self.assertEqual(marked["summary"], body["summary"])
+            listing = self._get(client, "/v2/workstreams").json()
+            ids = {i["id"]: i for i in body["items"]}
+            for summary in listing["workstreams"]:
+                detail = self._get(client, f"/v2/workstreams/{summary['workstream']}").json()
+                for unit, row in zip(detail["units"], summary["units"], strict=True):
+                    self.assertEqual((unit["need"], unit["status_line"]), (row["need"], row["status_line"]))
+                    if row["need"] is not None:
+                        item = ids[row["need"]["item_id"]]
+                        self.assertEqual((item["kind"], item["unit_key"], item["workstream"], item["needs_you"]),
+                                         (row["need"]["kind"], row["key"], summary["workstream"], True))
+            reply = next(i for i in body["items"] if i["card_id"] == "t_q")
+            [in_unit] = [u for w in listing["workstreams"] for u in w["units"]
+                         if w["workstream"] == "ws-in" and u["need"] is not None]
+            self.assertEqual((in_unit["need"], in_unit["status_line"]),
+                             ({"item_id": reply["id"], "kind": "reply_blocked"}, "Reply to blocked card"))
+            framing = {w["workstream"]: w["framing_need"] for w in listing["workstreams"]}
+            design = next(i for i in body["items"] if i["kind"] == "approve_design")
+            self.assertEqual(framing, {"ws-in": {"item_id": design["id"], "kind": "approve_design"}, "ws-run": None,
+                                       "ws-alien": None})
+
     def test_invalid_queries_are_422_envelopes(self):
         with _home():
             api, client = fx._client()
             for params in ({"scope": "x"}, {"scope": "session"}, {"scope": "session", "session_id": "  "},
                            {"session_id": "s"}, {"scope": "global", "session_id": ""}, {"limit": "1"},
-                           {"scope": "session", "session_id": "a\x01b"}):
+                           {"scope": "session", "session_id": "a\x01b"},
+                           {"scope": "session", "session_id": "s", "focus_session": "s"}, {"focus_session": ""},
+                           {"focus_session": "  "}, {"focus_session": "s" * 201}, {"focus_session": "a\x01b"}):
                 with self.subTest(params=params):
                     res = self._get(client, **params)
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (422, "invalid_request"))

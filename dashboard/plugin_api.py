@@ -1764,45 +1764,57 @@ def v2_insights(request: Request):
     return _v2_public(_schemas.InsightsResponse, payload)
 
 
+def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(detail with unit needs and status lines, inbox refs)`` of one `workstreams.project_view` pair."""
+    refs = _projection_inbox.workstream_refs(view, roots)
+    return _projection_workstreams.with_attention(view[0], refs["units"]), refs
+
+
 @router.get("/v2/workstreams")
 def v2_workstreams(request: Request):
     """Keyset page of workstream summaries (no cards, no rounds): ``scope=global|session`` (+ ``session_id``),
-    ``limit`` 1..200, ``before`` cursor, ``status`` (5-state) and ``repo`` (registered slug) filters."""
+    ``limit`` 1..200, ``before`` cursor, ``status`` (5-state) and ``repo`` (registered slug) filters; with
+    ``scope=global``, ``focus_session`` marks each summary ``in_session``."""
     query = _v2_query(request, _projection_workstreams.LIST_PARAMS)
     registry = _v2_registry()
     try:
         parsed = _projection_workstreams.parse_list_query(query, registry)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    views = _v2_store(lambda: _projection_workstreams.load_views(parsed.session_id))
+    read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id,
+                                                                focus_session=parsed.focus_session))
     roots = _projection_workstreams.host_roots(registry)
-    page = _projection_workstreams.page_summaries([_projection_workstreams.summary_of(
-        view[0], _projection_inbox.workstream_needs(view, roots)) for view in views], parsed)
-    return _v2_public(_schemas.WorkstreamListResponse, page)
+    summaries = []
+    for view in read.views:
+        detail, refs = _v2_attention_view(view, roots)
+        member = None if read.focus is None else detail["workstream"] in read.focus.names
+        summaries.append(_projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member))
+    return _v2_public(_schemas.WorkstreamListResponse, _projection_workstreams.page_summaries(summaries, parsed))
 
 
 @router.get("/v2/inbox")
 def v2_inbox(request: Request):
     """Every attention item in scope (``scope=global|session`` + ``session_id``), needs-you first, with its summary
-    (``summary`` equals ``GET /status`` ``attention`` for the global scope); ``503`` when a store is unreadable."""
+    (``summary`` equals ``GET /status`` ``attention`` for the global scope); with ``scope=global``,
+    ``focus_session`` marks each item ``in_session``; ``503`` when a store is unreadable."""
     query = _v2_query(request, _projection_inbox.QUERY_PARAMS)
     try:
-        _, session_id = _projection_workstreams.parse_scope(query)
+        scope, session_id = _projection_workstreams.parse_scope(query)
+        focus = _projection_workstreams.parse_focus(query, scope)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    return _v2_public(_schemas.InboxResponse, _v2_store(lambda: _load_inbox(session_id)))
+    return _v2_public(_schemas.InboxResponse, _v2_store(lambda: _load_inbox(session_id, focus)))
 
 
-def _load_inbox(session_id: Optional[str]) -> dict[str, Any]:
-    """The global (``session_id`` ``None``) or chat-session inbox from one `workstreams.load_scope` read (memoized
-    views, running count, workstream-less replies and every audit finding, all from one `trail.db` snapshot) and the
-    harness snapshot. `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`,
-    `config.yaml` or `repos.json` is unreadable or corrupt."""
-    read = _projection_workstreams.load_scope(session_id)
+def _load_inbox(session_id: Optional[str], focus_session: Optional[str] = None) -> dict[str, Any]:
+    """The global (``session_id`` ``None``, optionally marking ``focus_session``'s items) or chat-session inbox
+    from one global `workstreams.load_scope` read (memoized views, running counts, workstream-less replies and every
+    audit finding, all from one `trail.db` snapshot; a session is its focus) and the harness snapshot.
+    `watermark.StoreUnavailableError` (never an empty body) when `kanban.db`, `trail.db`, `config.yaml` or
+    `repos.json` is unreadable or corrupt."""
+    read = _projection_workstreams.load_scope(None, focus_session=session_id or focus_session)
     roots = _projection_workstreams.host_roots(_projection_repos.read_registry())
-    return _projection_inbox.build_inbox("global" if session_id is None else "session", read.views,
-                                         _projection_repos.load_repos(), read.flagged, read.running_count, roots,
-                                         read.loose_replies)
+    return _projection_inbox.scope_inbox(read, session_id is not None, _projection_repos.load_repos(), roots)
 
 
 @router.get("/v2/workstreams/{workstream}")
@@ -1814,7 +1826,8 @@ def v2_workstream_detail(workstream: str, request: Request):
         _validators.validate_workstream_slug(workstream)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
-    found = _v2_store(lambda: _projection_workstreams.load_workstreams(only=workstream))
+    found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
     if not found:
         raise _v2_error(404, "not_found", "No live workstream with that name.")
-    return _v2_public(_schemas.WorkstreamDetailResponse, found[0])
+    roots = _projection_workstreams.host_roots(_v2_registry())
+    return _v2_public(_schemas.WorkstreamDetailResponse, _v2_attention_view(found[0], roots)[0])

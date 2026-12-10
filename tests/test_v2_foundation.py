@@ -252,12 +252,52 @@ class TestV2Schemas(unittest.TestCase):
         with self.assertRaises(ValidationError):
             s.V2Error.model_validate({"detail": {"code": "teapot", "message": "x"}})
         for name in ("ActionV2", "ActionInputV2", "V2Error", "TaxonomyResponse", "TaxonomyPhase", "EventsResponse",
-                     "ChangeEvent", "V2RefreshResponse"):
+                     "ChangeEvent", "V2RefreshResponse", "UnitNeedRefV2", "FramingActiveV2"):
             self.assertIn(name, s.__all__)
         generated = (PLUGIN_ROOT / "src/desktop/types/api.generated.ts").read_text(encoding="utf-8")
         for name in ("ActionV2", "ActionInputV2", "V2Error", "TaxonomyResponse", "TaxonomyPhase", "EventsResponse",
-                     "V2RefreshResponse"):
+                     "V2RefreshResponse", "UnitNeedRefV2", "FramingActiveV2"):
             self.assertIn(f"export interface {name} {{", generated)
+
+    def test_rail_fields_are_validated_fail_closed(self):
+        from pydantic import ValidationError
+
+        s = _schemas()
+        unit = {"key": "pr:1", "title": "U", "state": "queued", "spine": ["pending"] * 4, "badge": "Queued", "tone": None,
+                "change": None, "featured_stage": "build", "status_line": "Queued", "active_seconds": 0,
+                "live_anchors_ms": [], "need": {"item_id": "land_change-0", "kind": "land_change"}}
+        s.UnitSummaryV2.model_validate(unit)
+        for bad in ({"status_line": ""}, {"status_line": " "}, {"status_line": "x" * 81}, {"status_line": "a\x00b"},
+                    {"active_seconds": -1}, {"active_seconds": 1.5}, {"live_anchors_ms": [2, 1]},
+                    {"need": {"item_id": " ", "kind": "land_change"}}, {"need": {"item_id": "x", "kind": "nope"}}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                s.UnitSummaryV2.model_validate({**unit, **bad})
+        active = {"phase": "define", "label": "Define", "vendor": None, "model_short": None, "active_seconds": 0,
+                  "anchor_epoch_ms": None}
+        s.FramingActiveV2.model_validate(active)
+        for bad in ({"active_seconds": -1}, {"phase": "build"}, {"active_seconds": None}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                s.FramingActiveV2.model_validate({**active, **bad})
+        summary = {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
+                   "outside_need_you_count": None}
+        item = {"id": "land_change-0", "kind": "land_change", "needs_you": False, "title": "T", "sentence": "S",
+                "context": None, "workstream": None, "unit_key": None, "repo": None, "card_id": None,
+                "created_ms": None, "deep_link": "/v2/inbox", "actions": [], "in_session": None}
+        inbox = {"scope": "global", "summary": summary, "items": [item, item], "version": "i0"}
+        session = {**inbox, "scope": "session", "summary": {**summary, "outside_need_you_count": 2}}
+        for good in (inbox, session, {**inbox, "items": [{**item, "in_session": True}, {**item, "in_session": False}]}):
+            s.InboxResponse.model_validate(good)
+        for bad in ({**inbox, "summary": {**summary, "outside_need_you_count": 0}},
+                    {**session, "summary": summary}, {**session, "summary": {**summary, "outside_need_you_count": -1}},
+                    {**inbox, "items": [item, {**item, "in_session": True}]},
+                    {**session, "items": [{**item, "in_session": True}, {**item, "in_session": True}]}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                s.InboxResponse.model_validate(bad)
+        status = {"ok": True, "repos_count": 0, "counts": {}, "models": {}, "cross_model_warning": None,
+                  "api_version": 1, "capabilities": [], "attention": summary}
+        s.StatusResponse.model_validate(status)
+        with self.assertRaises(ValidationError):
+            s.StatusResponse.model_validate({**status, "attention": {**summary, "outside_need_you_count": 0}})
 
 
 # --- watermark, cursor codec, memo ----------------------------------------------------------------------------

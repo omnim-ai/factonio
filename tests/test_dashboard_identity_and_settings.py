@@ -793,7 +793,8 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
         body = res.json()
         self.assertEqual(set(body), {"ok", "repos_count", "counts", "models", "cross_model_warning", "api_version",
                                      "capabilities", "attention"})
-        self.assertEqual(body["attention"], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": []})
+        self.assertEqual(body["attention"], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
+                                             "outside_need_you_count": None})
         self.assertEqual((body["ok"], body["repos_count"], body["cross_model_warning"], body["api_version"]),
                          (True, 0, None, 1))
         self.assertEqual((body["counts"]["total"], body["models"]["build"]["phase"]), (0, "build"))
