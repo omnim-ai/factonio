@@ -555,6 +555,33 @@ class TestFlagAuditCheck(_RepoCase):
         self.assertEqual([r["key"] for r in report["undeclared_references"]],
                          ["edge", "ignored.py", "tracked", "untracked"])
 
+    def test_interpolated_js_templates_are_no_keys_but_static_templates_and_quotes_are(self) -> None:
+        _write(self.repo, "web/t.ts", "client.getBooleanValue(`flag-${user.id}`, false)\nuseFlag(`flag-${env}`)\n"
+                                      "useBooleanFlagValue(`flag-${env}`, false)\nclient.getBooleanValue(`flag-fixed`)\n"
+                                      'useFlag("dq-${x}")\nuseFlag(\'sq-${x}\')\n')
+        _write(self.repo, "cmd/t.go", "c.BooleanValue(ctx, `go-${raw}`, false, ec)\n")
+        code, report, _ = self.audit({"schema_version": 1, "flags": []}, "--as-of", "2026-12-10")
+        self.assertEqual((code, report and [(r["key"], r["file"], r["line"]) for r in report["undeclared_references"]]),
+                         (0, [("dq-${x}", "web/t.ts", 5), ("flag-fixed", "web/t.ts", 4), ("go-${raw}", "cmd/t.go", 1),
+                              ("sq-${x}", "web/t.ts", 6)]))
+
+    def test_symlinked_parent_directories_are_never_followed(self) -> None:
+        lookup = 'c.get_boolean_value("{}")\n'
+        _write(self.repo, "src/app.py", lookup.format("inside"))
+        _write(self.repo, "pkg/sub/deep.py", lookup.format("deep"))
+        _commit_all(self.repo, "sources")
+        outside = self.tmp / "outside"
+        _write(outside, "app.py", lookup.format("outside-only"))
+        shutil.rmtree(self.repo / "src")
+        (self.repo / "src").symlink_to(outside, target_is_directory=True)  # src/app.py stays in the git index
+        code, report, err = self.audit({"schema_version": 1, "flags": []}, "--as-of", "2026-12-10")
+        self.assertEqual((code, err, report and [r["key"] for r in report["undeclared_references"]]), (0, "", ["deep"]))
+        root_fd = os.open(self.repo, os.O_RDONLY)
+        self.addCleanup(os.close, root_fd)
+        self.assertEqual([flag_check._read_beneath(root_fd, rel) for rel in ("pkg/../pkg/sub/deep.py", "src/app.py")],
+                         [None, None])
+        self.assertEqual(flag_check._read_beneath(root_fd, "pkg/sub/deep.py"), lookup.format("deep").encode())
+
     def test_report_is_byte_identical_and_read_only_towards_git(self) -> None:
         for rel, text in LOOKUPS.items():
             _write(self.repo, rel, text)

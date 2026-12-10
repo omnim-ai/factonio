@@ -15,9 +15,10 @@ Relative ``--registry`` / ``--out`` paths resolve against ``--root``. The regist
 ``defaultVariant``); OpenFeature CLI / flagd flags are ``active`` and have no owner.
 
 The scan covers git-tracked plus untracked non-ignored files (a directory walk outside git) with a source
-extension, skipping vendored / build directories, symlinks and files over 1 MiB. Each OpenFeature lookup with a
-string-literal key (Python, JS/TS incl. React hooks, Go, Rust) or registry ``lookup_patterns`` match (exactly one
-capture group: the key) is one reference; test files only count towards ``tested_on`` / ``tested_off`` through
+extension, skipping vendored / build directories, symlinks (also as parent directories) and files over 1 MiB. Each
+OpenFeature lookup with a string-literal key (Python, JS/TS incl. React hooks, Go, Rust; never an interpolated
+``${...}`` template) or registry ``lookup_patterns`` match (exactly one capture group: the key) is one reference;
+test files only count towards ``tested_on`` / ``tested_off`` through
 ``factonio-flag: <key>=on|off`` markers and towards ``undeclared_references``.
 
 ``as_of`` is ``--as-of``, else ``SOURCE_DATE_EPOCH`` (UTC date), else today (UTC). Output is sorted and
@@ -228,8 +229,10 @@ def find_references(text: str, ext: str, patterns: Sequence["re.Pattern[str]"]) 
     """``(key, line)`` for every built-in lookup of ``ext``'s stack and every ``patterns`` match in ``text``."""
     starts = [0] + [m.end() for m in re.finditer("\n", text)]
     found: List[Tuple[str, int]] = []
-    for pattern in BUILTIN_LOOKUPS.get(EXT_STACK.get(ext, ""), ()):
-        found.extend((m["key"], m.start("key")) for m in pattern.finditer(text))
+    stack = EXT_STACK.get(ext, "")
+    for pattern in BUILTIN_LOOKUPS.get(stack, ()):
+        found.extend((m["key"], m.start("key")) for m in pattern.finditer(text)
+                     if not (stack == "js_ts" and m["q"] == "`" and "${" in m["key"]))  # interpolated: no fixed key
     for pattern in patterns:
         found.extend((m[1], m.start(1)) for m in pattern.finditer(text) if m[1] and m[1].strip() and "\0" not in m[1])
     return [(key, bisect.bisect_right(starts, pos)) for key, pos in found]
@@ -325,6 +328,18 @@ def _wanted(rel: str) -> bool:
 
 
 _OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_DIRECTORY", 0)
+
+
+def _read_fd(fd: int) -> Optional[bytes]:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+        return None
+    chunks: List[bytes] = []
+    while chunk := os.read(fd, MAX_FILE_BYTES + 1):
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    return data if len(data) <= MAX_FILE_BYTES else None
 
 
 def _read_regular(path: str) -> Optional[bytes]:
@@ -335,14 +350,31 @@ def _read_regular(path: str) -> Optional[bytes]:
     except OSError:
         return None
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-            return None
-        chunks: List[bytes] = []
-        while chunk := os.read(fd, MAX_FILE_BYTES + 1):
-            chunks.append(chunk)
-        data = b"".join(chunks)
-        return data if len(data) <= MAX_FILE_BYTES else None
+        return _read_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_beneath(root_fd: int, rel: str) -> Optional[bytes]:
+    """Like `_read_regular` for the root-relative ``rel``, opened component by component from ``root_fd`` so no
+    symlinked (or ``..``) parent directory can lead outside the root."""
+    *dirs, name = rel.split("/")
+    if any(part in ("", ".", "..") for part in (*dirs, name)):
+        return None
+    opened: List[int] = []
+    try:
+        dir_fd = root_fd
+        for part in dirs:
+            dir_fd = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
+            opened.append(dir_fd)
+        fd = os.open(name, _OPEN_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        return None
+    finally:
+        for parent_fd in opened:
+            os.close(parent_fd)
+    try:
+        return _read_fd(fd)
     finally:
         os.close(fd)
 
@@ -351,10 +383,14 @@ def source_files(root: str) -> List[Tuple[str, str]]:
     listed = _git_files(root)
     rels = listed if listed is not None else _walk_files(root)
     out: List[Tuple[str, str]] = []
-    for rel in filter(_wanted, rels):
-        data = _read_regular(os.path.join(root, rel))
-        if data is not None:
-            out.append((rel, data.decode("utf-8", "replace")))
+    root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        for rel in filter(_wanted, rels):
+            data = _read_beneath(root_fd, rel)
+            if data is not None:
+                out.append((rel, data.decode("utf-8", "replace")))
+    finally:
+        os.close(root_fd)
     return out
 
 
