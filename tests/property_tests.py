@@ -22,6 +22,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.parse
 from pathlib import Path
 from typing import Any, Optional
 
@@ -2413,6 +2414,106 @@ class TestReportParserProperties(unittest.TestCase):
             self.assertEqual(m["duration_ms"], max(r["duration"] for r in records) / 1e6)
         else:
             self.assertEqual((m["duration_ms"], m["p95_duration_ms"]), (None, None))
+
+
+otlp = _load("metrics.otlp")
+_OTLP_WS = st.sampled_from(["ws-a", "omnim-ai-factonio-ws-10", "é-ws"])
+_OTLP_ID = st.sampled_from(["t_1", "t_2", "t_3", "", " ", "holdout/x"])
+_OTLP_TS = st.one_of(st.none(), st.integers(-5, 2_000_000_000), st.floats(allow_nan=True, allow_infinity=True),
+                     st.sampled_from(["2026-12-10T07:15:03Z", "1970-01-01T00:00:01.5Z", "bad", "2026-12-10T07:15:03"]))
+_OTLP_TEXT = st.one_of(st.sampled_from(["build", "verify-code", "merge", "done", "archived", "running", "reject",
+                                        "inconclusive", "timed_out", "mechanical_verify", "workstream_completed",
+                                        "archive_workstream", "pass", "fail", "skipped", "holdout/s1"]),
+                       st.text(max_size=12))
+_OTLP_HOOK = st.tuples(st.one_of(st.text(max_size=8), st.none()), st.one_of(st.booleans(), st.none()),
+                       st.one_of(st.none(), st.floats(-1, 1e4)))
+
+
+@st.composite
+def _otlp_card(draw: Any, workstream: str) -> Any:
+    return otlp.CardFacts(draw(_OTLP_ID), workstream, phase=draw(_OTLP_TEXT), status=draw(_OTLP_TEXT),
+                          verdict=draw(_OTLP_TEXT), unit=draw(_OTLP_TEXT), provider=draw(_OTLP_TEXT),
+                          model=draw(_OTLP_TEXT), rigor=draw(st.sampled_from(["high", "standard", "x"])),
+                          change_id=draw(st.one_of(st.none(), st.integers(-3, 10**20), st.text(max_size=4))),
+                          head_sha=draw(st.sampled_from([None, "ab" * 20, "AB" * 20])), created_at=draw(_OTLP_TS),
+                          started_at=draw(_OTLP_TS), completed_at=draw(_OTLP_TS), last_run_ended_at=draw(_OTLP_TS),
+                          last_run_outcome=draw(_OTLP_TEXT))
+
+
+@st.composite
+def _otlp_decision(draw: Any, workstream: str) -> Any:
+    return otlp.DecisionFacts(draw(st.sampled_from(["d_1", "d_2", "d_3", "d_4", ""])), workstream, draw(_OTLP_TEXT),
+                              draw(_OTLP_TS), phase=draw(_OTLP_TEXT), result=draw(_OTLP_TEXT), card_id=draw(_OTLP_ID),
+                              duration_s=draw(st.one_of(st.none(), st.floats(-1, 1e5))),
+                              hook_results=tuple(draw(st.lists(_OTLP_HOOK, max_size=3))))
+
+
+@st.composite
+def _otlp_workstream(draw: Any) -> Any:
+    ws = draw(_OTLP_WS)
+    return otlp.WorkstreamFacts(ws, repo=draw(st.sampled_from(["", "o/r", "bad repo", "holdout/r", "o/holdout",
+                                                                "o/hold_out"])),
+                                mode=draw(_OTLP_TEXT),
+                                repo_url=draw(st.sampled_from([None, "https://h/o/r.git", "http://u:p@h/x",
+                                                               "https://h/o/holdout.git", "https://holdout/o/r"])),
+                                cards=tuple(draw(st.lists(_otlp_card(ws), max_size=4))),
+                                decisions=tuple(draw(st.lists(_otlp_decision(ws), max_size=5))))
+
+
+class TestOtlpEncoderProperties(unittest.TestCase):
+    def _check_lines(self, lines: list[str], spans: int) -> None:
+        metrics = _report_parser("otel_traces").parse(("\n".join(lines) + "\n").encode()).metrics
+        self.assertEqual((metrics["spans"], metrics["orphan_spans"]), (spans, 0))
+        for line in lines:
+            for span in json.loads(line)["resourceSpans"][0]["scopeSpans"][0]["spans"]:
+                self.assertRegex(span["traceId"] + span["spanId"], r"\A[0-9a-f]{48}\Z")
+                self.assertNotIn(span["spanId"], ("0" * 16,))
+                start, end = span["startTimeUnixNano"], span["endTimeUnixNano"]
+                self.assertTrue(isinstance(start, str) and start.isdigit() and end.isdigit() and int(end) >= int(start))
+                self.assertTrue(all(isinstance(e["timeUnixNano"], str) for e in span["events"]))
+            self.assertNotIn("gen_ai.system", line)
+            self.assertFalse(vocabulary.contains_holdout_reference(line), line)
+
+    @BOUNDED
+    @given(facts=_otlp_workstream(), version=st.one_of(st.none(), st.text(max_size=6)))
+    def test_random_facts_encode_to_parseable_orphan_free_requests(self, facts: Any, version: Any) -> None:
+        spans = otlp.project_workstream(facts)
+        line = otlp.encode_line(otlp.encode_export_request(spans, service_version=version))
+        self.assertEqual(line, otlp.encode_line(otlp.encode_export_request(otlp.project_workstream(facts),
+                                                                           service_version=version)))
+        self.assertEqual(sum(s.parent_span_id is None for s in spans), 1)
+        live = [otlp.live_decision_spans(d) for d in {d.decision_id: d for d in facts.decisions}.values()]
+        live += [otlp.live_card_run_spans(c, {"id": i, "started_at": c.started_at, "outcome": c.last_run_outcome}, e)
+                 for i, c in enumerate({c.card_id: c for c in facts.cards}.values())
+                 for e in otlp.LIVE_CARD_EVENTS]
+        live_lines = [otlp.encode_line(otlp.encode_export_request(s, service_version=None)) for s in live if s]
+        self._check_lines([line, *live_lines], len(spans) + sum(len(s) for s in live))
+
+    @BOUNDED
+    @given(traces=st.one_of(st.none(), st.text(max_size=40)), generic=st.one_of(st.none(), st.text(max_size=40)))
+    def test_parsed_headers_are_injection_free_and_warnings_never_carry_values(self, traces: Any, generic: Any
+                                                                              ) -> None:
+        headers, warnings = otlp.parse_otlp_headers(traces, generic)
+        self.assertEqual([k.lower() for k, _ in headers], sorted({k.lower() for k, _ in headers}))
+        for key, value in headers:
+            self.assertNotIn(key.lower(), otlp.RESERVED_HEADERS)
+            self.assertFalse(any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in key + value))
+        for warning in warnings:
+            self.assertNotIn("=", warning)
+
+    @BOUNDED
+    @given(value=st.one_of(st.text(max_size=40), st.from_regex(
+        r"https?://([a-z@:]{1,8}|\[[0-9a-g:.%]{0,10}\])(:[0-9]{1,6})?(/[a-z0-9%?#/ ]{0,4}){0,3}", fullmatch=True)))
+    def test_endpoint_errors_never_echo_and_urls_stay_single_slashed(self, value: str) -> None:
+        try:
+            endpoint = otlp.validate_otlp_endpoint(value)
+        except ValueError as exc:
+            self.assertEqual(str(exc), otlp._ENDPOINT_ERROR)
+            return
+        url = otlp.otlp_traces_url(endpoint)
+        self.assertTrue(url.endswith("/v1/traces") and "//v1" not in url and "?" not in url and "#" not in url)
+        self.assertNotIn("@", url.split("/")[2])
+        self.assertIsNotNone(urllib.parse.urlsplit(url).hostname)
 
 
 tlc = _load("adapters.formal.tlc")

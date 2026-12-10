@@ -27,6 +27,7 @@
     {"path": "src/factonio/harness/reports.py", "tests": ["tests.test_mutation_hardening_reports"]},
     {"path": "src/factonio/harness/gaps.py", "tests": ["tests.test_harness_gap_report"]},
     {"path": "src/factonio/harness/flags.py", "tests": ["tests.test_feature_flags"]},
-    {"path": "src/factonio/harness/o11y_starter.py", "tests": ["tests.test_o11y_starters"]}
+    {"path": "src/factonio/harness/o11y_starter.py", "tests": ["tests.test_o11y_starters"]},
+    {"path": "src/factonio/metrics/otlp.py", "tests": ["tests.test_otlp_core"]}
   ]
 }

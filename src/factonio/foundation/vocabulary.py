@@ -49,6 +49,8 @@ MECHANICAL_VERIFY_DECISION = "mechanical_verify"
 # Every decision name a reader accepts: the canonical one, then the historical pre-rename `trail.db` name.
 MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "deterministic_verify")
 WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
+# Global `otlp_export` setting: which live pipeline-trace sinks run (`off` is the default).
+OTLP_EXPORT_MODES: tuple[str, ...] = ("off", "file", "http", "both")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")
 HOOK_KINDS: tuple[str, ...] = (
     "static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec", "visual_diff",

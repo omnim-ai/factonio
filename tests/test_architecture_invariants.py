@@ -731,6 +731,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness.gaps": frozenset(),
     "harness.flags": frozenset(),
     "harness.o11y_starter": frozenset(),
+    "metrics.otlp": frozenset(),
 }
 
 
@@ -843,6 +844,13 @@ class TestPureCore(unittest.TestCase):
 
     def test_summaries_core_imports_only_vocabulary(self):
         self.assertEqual(set(SCANS["summaries.core"].top) | set(SCANS["summaries.core"].lazy), {"foundation.vocabulary"})
+
+    def test_otlp_core_imports_only_foundation_and_pure_stdlib(self):
+        deps = set(SCANS["metrics.otlp"].top) | set(SCANS["metrics.otlp"].lazy)
+        self.assertTrue(deps and all(d.startswith("foundation.") for d in deps), deps)
+        self.assertLessEqual(_all_imports(_source("metrics.otlp")),
+                             {"__future__", "hashlib", "ipaddress", "json", "re", "dataclasses", "datetime",
+                              "typing"})
 
     def test_io_scanner_sees_lazy_and_dotted_imports(self):
         src = "import os\nfrom urllib import parse\n\ndef f():\n    import subprocess.x\n    from .sqlite3 import y\n"
@@ -1196,7 +1204,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
-              "tenant_first_cards_pagination", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api"),
+              "tenant_first_cards_pagination", "otlp_core", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness", "watchdog_metrics_api"),
     **_domain("orchestrator", "define_executable_tests", "mechanical_verify_gate", "orchestrator_and_repos",
               "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes"),
     **_domain("plugin", "plugin_registration"),
