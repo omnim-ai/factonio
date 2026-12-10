@@ -102,6 +102,8 @@ def _all_actions(**disabled: Any) -> list[dict[str, Any]]:
         actions.approve_harness_action(slug="acme", expected_digest="f" * 64, **disabled),
         actions.revoke_harness_action(slug="acme", **disabled),
         actions.add_evidence_action(supersedes_id="d_9", phase="build", **disabled),
+        actions.refresh_gate_action(slug="acme", change_id=7, expected_head_sha=SHA, workstream="ws-a", **disabled),
+        actions.recheck_panel_action(panel_id="vp_0123abcdef", workstream="ws-a", **disabled),
     ]
 
 
@@ -112,7 +114,8 @@ class TestActions(unittest.TestCase):
         allowed = {"/land-change": api._LAND_FIELDS, "/publish-change": api._PUBLISH_FIELDS,
                    "/countersign": api._COUNTERSIGN_FIELDS, "/trail/decisions": api._HUMAN_DECISION_FIELDS,
                    "/v2/trail/decisions": api._V2_DECISION_FIELDS,
-                   "/repos/acme/harness/approve": ("confirmed", "expected_digest", "revoke")}
+                   "/repos/acme/harness/approve": ("confirmed", "expected_digest", "revoke"),
+                   "/changes/acme/7/refresh-gate": api._REFRESH_GATE_FIELDS, "/panels/evaluate": api._PANEL_EVALUATE_FIELDS}
         built = _all_actions()
         self.assertEqual([a["kind"] for a in built], list(actions.ACTION_KINDS))
         for act in built:
@@ -120,7 +123,8 @@ class TestActions(unittest.TestCase):
                 _schemas().ActionV2.model_validate(act)
                 self.assertEqual((act["enabled"], act["disabled_reason"], act["method"]), (True, None, "POST"))
                 self.assertIn(act["confirmation"], actions.CONFIRMATIONS)
-                path = act["endpoint"].replace("/repos/acme/", "/repos/{slug}/")
+                path = act["endpoint"].replace("/repos/acme/", "/repos/{slug}/").replace(
+                    "/changes/acme/7/", "/changes/{slug}/{change_id}/")
                 self.assertIn(("POST", path), routes)
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
@@ -128,7 +132,7 @@ class TestActions(unittest.TestCase):
         for land in (built[0], _all_actions(disabled_reason="Not yet.")[0]):  # enabled or not, it names its Change
             self.assertEqual(land["label"], "Land #7")
         self.assertEqual([a["accepts_idempotency_key"] for a in built],
-                         [False, False, True, True, True, True, False, False, True])
+                         [False, False, True, True, True, True, False, False, True, False, False])
         self.assertEqual(actions.IDEMPOTENT_ENDPOINTS, {"/trail/decisions", "/countersign", "/v2/trail/decisions"})
         for endpoint, accepts in (("/trail/decisions", True), ("/countersign", True), ("/v2/trail/decisions", True),
                                   ("/land-change", False), ("/publish-change", False), ("/trail/decisions/x", False),
@@ -148,6 +152,13 @@ class TestActions(unittest.TestCase):
         self.assertEqual(built[7]["pins"], {"revoke": True})
         self.assertEqual(built[8]["pins"], {"kind": "correction", "phase": "build", "supersedes_id": "d_9"})
         self.assertEqual(built[8]["endpoint"], "/v2/trail/decisions")
+        self.assertEqual((built[9]["endpoint"], built[9]["pins"], built[9]["confirmation"], built[9]["label"]),
+                         ("/changes/acme/7/refresh-gate", {"expected_head_sha": SHA, "workstream": "ws-a"}, "none",
+                          "Refresh gate"))
+        self.assertEqual((built[10]["endpoint"], built[10]["pins"], built[10]["confirmation"], built[10]["label"]),
+                         ("/panels/evaluate", {"panel_id": "vp_0123abcdef", "workstream": "ws-a"}, "none",
+                          "Re-check panel"))
+        self.assertEqual(api.PANEL_ID_RE, actions.PANEL_ID_RE)
 
     def test_disabled_actions_carry_a_reason_and_bad_facts_fail(self):
         for act in _all_actions(disabled_reason="Retry 2 of 4 is running"):
@@ -167,6 +178,11 @@ class TestActions(unittest.TestCase):
         for slug in ("../etc", "a/b", "", ".hidden", "a..b", "x" * 200, None):
             with self.subTest(slug=slug), self.assertRaises(ValueError):
                 actions.approve_harness_action(slug=slug, expected_digest="f" * 64)  # type: ignore[arg-type]
+            with self.subTest(slug=slug), self.assertRaises(ValueError):
+                actions.refresh_gate_action(slug=slug, change_id=7)  # type: ignore[arg-type]
+        for pid in ("vp_ABCDEF", "vp_12345", "vp_" + "a" * 33, "xp_123456", " vp_123456", "vp_123456\n", "", None):
+            with self.subTest(panel_id=pid), self.assertRaisesRegex(ValueError, "panel_id"):
+                actions.recheck_panel_action(panel_id=pid)  # type: ignore[arg-type]
 
     def test_approve_design_and_add_evidence_actions_post_as_built(self):
         with isolated_hermes_home():
@@ -188,6 +204,28 @@ class TestActions(unittest.TestCase):
         self.assertEqual((fix["code"], fix["kind"], fix["supersedes_id"], fix["workstream"]),
                          ("correction", "correction", design["id"], "ws-a"))
         self.assertEqual(fix["evidence"], {"decision_kind": "correction"})
+
+    def test_refresh_gate_and_panel_evaluate_accept_only_a_true_confirmed(self):
+        """Both routes take the executor's ``confirmed: true`` (and bodies without it) past validation to the same
+        ``404`` an empty store gives today; any other ``confirmed`` is a ``422`` before any lookup."""
+        gate, panel = "/changes/acme/12/refresh-gate", "/panels/evaluate"
+        with isolated_hermes_home() as home:
+            _, client = _client()
+            before = _snapshot(home)
+            for path, body in ((gate, None), (gate, {}), (gate, {"confirmed": True}),
+                               (gate, {"workstream": "ws-a", "expected_head_sha": SHA, "confirmed": True}),
+                               (panel, {"workstream": "w1"}), (panel, {"workstream": "w1", "confirmed": True}),
+                               (panel, {"panel_id": "vp_0123abcdef", "workstream": "ws-a", "confirmed": True})):
+                with self.subTest(path=path, body=body):
+                    res = client.post(f"{API}{path}", json=body) if body is not None else client.post(f"{API}{path}")
+                    self.assertEqual(res.status_code, 404, res.text)
+            for path, extra in ((gate, {}), (panel, {"workstream": "w1"})):
+                for bad in (False, None, 1, "true", [True]):
+                    with self.subTest(path=path, confirmed=bad):
+                        res = client.post(f"{API}{path}", json={**extra, "confirmed": bad})
+                        self.assertEqual(res.status_code, 422, res.text)
+                        self.assertIn("confirmed, when sent, must be the JSON boolean true", res.text)
+            self.assertEqual(_snapshot(home), before)
 
     def test_an_accepting_action_replays_one_row_for_a_repeated_idempotency_key(self):
         with isolated_hermes_home():

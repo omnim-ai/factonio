@@ -179,6 +179,12 @@ def _reject_unknown_keys(payload: dict[str, Any], allowed: tuple[str, ...]) -> N
         raise _unprocessable(f"Unknown field(s): {', '.join(unknown)}. Allowed fields: {', '.join(allowed)}")
 
 
+def _optional_confirmed(payload: dict[str, Any]) -> None:
+    """A ``confirmed`` key (what the generic `ActionV2` executor always sends) may only be the JSON boolean true."""
+    if "confirmed" in payload and payload["confirmed"] is not True:
+        raise _unprocessable("confirmed, when sent, must be the JSON boolean true.")
+
+
 def _require_clean_str(
     payload: dict[str, Any],
     key: str,
@@ -1210,7 +1216,7 @@ def _require_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
     return change_id
 
 
-_REFRESH_GATE_FIELDS = ("expected_head_sha", "workstream")
+_REFRESH_GATE_FIELDS = ("expected_head_sha", "workstream", "confirmed")
 _CHANGE_NUMBER_RE = re.compile(r"[1-9][0-9]{0,9}")
 
 
@@ -1219,14 +1225,15 @@ def refresh_change_gate_route(slug: str, change_id: str, payload: Any = Body(Non
                               profile: Optional[str] = Query(None)):
     """Bounded, deduplicated live Merge Gate refresh of one numbered remote Change (GitHub PR / GitLab MR).
 
-    Optional JSON body ``{expected_head_sha?, workstream?}``. ``200`` ``{ok: true, snapshot, head_sha_matches}`` on
-    success; ``502`` ``{ok: false, error, snapshot, head_sha_matches}`` (the error snapshot, or the last stored one)
-    when the forge query fails or times out; ``422`` for an invalid ``change_id`` / body or a local-forge / local-only
-    repository; ``404`` for an unregistered ``slug``; ``503`` when ``repos.json`` is unreadable. Barrier-scrubbed and
-    never echoes raw forge output.
+    Optional JSON body ``{expected_head_sha?, workstream?, confirmed?: true}``. ``200`` ``{ok: true, snapshot,
+    head_sha_matches}`` on success; ``502`` ``{ok: false, error, snapshot, head_sha_matches}`` (the error snapshot,
+    or the last stored one) when the forge query fails or times out; ``422`` for an invalid ``change_id`` / body or a
+    local-forge / local-only repository; ``404`` for an unregistered ``slug``; ``503`` when ``repos.json`` is
+    unreadable. Barrier-scrubbed and never echoes raw forge output.
     """
     body = _require_json_object(payload, optional=True)
     _reject_unknown_keys(body, _REFRESH_GATE_FIELDS)
+    _optional_confirmed(body)
     if not _CHANGE_NUMBER_RE.fullmatch(change_id):
         raise _unprocessable("change_id must be a positive integer change number.")
     expected = _require_clean_str(body, "expected_head_sha")
@@ -1361,14 +1368,18 @@ def countersign_route(
     return _scrub_public({k: _scrub_host_paths(v) if k in ("countersign", "revoked") else v for k, v in res.items()})
 
 
-PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")
+PANEL_ID_RE = _projection_workstreams.actions.PANEL_ID_RE
+
+
+_PANEL_EVALUATE_FIELDS = ("panel_id", "workstream", "pr_number", "branch", "confirmed")
 
 
 @router.post("/panels/evaluate")
 def evaluate_panel(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Re-aggregate a verification panel from read-only `kanban.db`; logs a terminal consensus once."""
     body = _require_json_object(payload)
-    _reject_unknown_keys(body, ("panel_id", "workstream", "pr_number", "branch"))
+    _reject_unknown_keys(body, _PANEL_EVALUATE_FIELDS)
+    _optional_confirmed(body)
     panel_id = _require_clean_str(body, "panel_id")
     if panel_id is not None and not PANEL_ID_RE.fullmatch(panel_id):
         raise _unprocessable("panel_id must look like vp_<6-32 lowercase hex>.")
@@ -1567,12 +1578,17 @@ def _v2_registry() -> dict[str, dict[str, Any]]:
 def v2_trail(request: Request):
     """Keyset decision ledger ``{items, next_cursor, has_more, total_count, facets}``, newest first (``ts DESC, id
     DESC``): ``limit`` 1..200, ``before=<next_cursor>``, ``preset``, ``since`` / ``until``, ``repo``, ``repo_scope``,
-    ``workstream``, ``q``. Page, count and facets come from one `trail.db` read snapshot."""
+    ``workstream``, ``q``, ``unit`` (with ``workstream``: its rows by card or ``evidence.unit``). Page, count and
+    facets come from one `trail.db` read snapshot."""
     params = _v2_query(request, _projection_ledger.QUERY_PARAMS)
     try:
         query = _projection_ledger.parse_query(params)
     except ValueError as exc:
         raise _v2_error(422, "invalid_request", str(exc)) from None
+    if query.unit is not None and (ws := query.workstream) is not None:
+        views = _v2_store(lambda: _projection_workstreams.load_views(only=ws))
+        card_ids = _projection_workstreams.unit_card_ids(views[0][0], query.unit) if views else frozenset()
+        query = _projection_ledger.with_unit_cards(query, card_ids)
     registered = _v2_registry()
     try:
         body = _projection_ledger.load_ledger(query, registered)

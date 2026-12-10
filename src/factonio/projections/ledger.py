@@ -38,7 +38,8 @@ MAX_TEXT_CHARS = 200
 FLAGGED_PRESET = "flagged"  # the rows with an open `trail --audit` finding (`flagged_on`)
 PRESETS: tuple[str, ...] = ("all", "mine", "human", "merges", "overrides", FLAGGED_PRESET)
 REPO_SCOPES: tuple[str, ...] = ("all", "registered", "other")
-QUERY_PARAMS: tuple[str, ...] = ("limit", "before", "preset", "since", "until", "repo", "repo_scope", "workstream", "q")
+QUERY_PARAMS: tuple[str, ...] = ("limit", "before", "preset", "since", "until", "repo", "repo_scope", "workstream", "q",
+                                 "unit")
 DECISION_KINDS: tuple[str, ...] = ("note", "correction", "override")
 # Legacy rows written before `evidence.decision_kind` existed that still belong to the `overrides` preset.
 LEGACY_OVERRIDE_CODES = frozenset({"accept_risk", "countersign_rejection", "escaped_regression"})
@@ -103,6 +104,8 @@ class LedgerQuery:
     repo_scope: str = "all"
     workstream: Optional[str] = None
     q: Optional[str] = None
+    unit: Optional[str] = None  # a served unit key; rows citing it as ``evidence.unit`` or on one of ``unit_cards``
+    unit_cards: frozenset[str] = frozenset()  # the unit's card ids (`with_unit_cards`)
 
 
 def _epoch_ms(dt: datetime) -> int:
@@ -151,6 +154,8 @@ def parse_query(params: Mapping[str, str]) -> LedgerQuery:
     workstream = params.get("workstream")
     if workstream is not None:
         validate_workstream_slug(workstream)
+    if "unit" in params and workstream is None:
+        raise ValueError("unit requires workstream.")
     return LedgerQuery(
         limit=int(raw_limit) if raw_limit is not None else DEFAULT_LIMIT,
         before=decode_cursor(params["before"]) if "before" in params else None,
@@ -158,7 +163,13 @@ def parse_query(params: Mapping[str, str]) -> LedgerQuery:
         repo=_clean_text("repo", params["repo"]) if "repo" in params else None,
         repo_scope=scope, workstream=workstream,
         q=_clean_text("q", params["q"]) if "q" in params else None,
+        unit=_clean_text("unit", params["unit"]) if "unit" in params else None,
     )
+
+
+def with_unit_cards(query: LedgerQuery, card_ids: Iterable[str]) -> LedgerQuery:
+    """``query`` with the card ids of its ``unit`` (resolved by the caller from the workstream projection)."""
+    return replace(query, unit_cards=frozenset(card_ids))
 
 
 # --- classification (pure) --------------------------------------------------------------------------------------
@@ -279,7 +290,11 @@ def _in_window(stamp: Optional[int], query: LedgerQuery) -> bool:
 def _in_scope(item: Mapping[str, Any], query: LedgerQuery) -> bool:
     return ((query.repo is None or item["repo"] == query.repo)
             and (query.repo_scope == "all" or item["repo_registered"] == (query.repo_scope == "registered"))
-            and (query.workstream is None or item["workstream"] == query.workstream))
+            and (query.workstream is None or item["workstream"] == query.workstream) and _in_unit(item, query))
+
+
+def _in_unit(item: Mapping[str, Any], query: LedgerQuery) -> bool:
+    return query.unit is None or item["card_id"] in query.unit_cards or item["evidence"].get("unit") == query.unit
 
 
 def _matches_text(item: Mapping[str, Any], q: Optional[str]) -> bool:

@@ -13,7 +13,7 @@ from typing import Any, Optional
 CONFIRMATIONS: tuple[str, ...] = ("none", "hold_or_sha", "confirm")
 ACTION_KINDS: tuple[str, ...] = (
     "land_change", "publish_change", "countersign", "revoke_countersign", "approve_design", "request_design_revision",
-    "approve_harness", "revoke_harness", "add_evidence",
+    "approve_harness", "revoke_harness", "add_evidence", "refresh_gate", "recheck_panel",
 )
 WHY_MAX_LENGTH = 4000
 OVERRIDE_TARGET_REASON = "An override cannot be corrected; record a new override instead."
@@ -21,6 +21,7 @@ RESERVED_TARGET_REASON = "A reserved system decision cannot be corrected; record
 # The only action endpoints whose body accepts ``idempotency_key`` (every other route rejects unknown keys).
 IDEMPOTENT_ENDPOINTS: frozenset[str] = frozenset({"/trail/decisions", "/countersign", "/v2/trail/decisions"})
 _PATH_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")  # what `POST /panels/evaluate` accepts as ``panel_id``
 
 Pin = Any  # str | int | bool | list[str]; None-valued pins are dropped
 
@@ -149,6 +150,30 @@ def revoke_harness_action(*, slug: str, disabled_reason: Optional[str] = None) -
         "revoke_harness", "Revoke harness approval",
         f"Revokes the harness approval of {slug}; Mechanical Verification stops until it is re-approved.",
         f"/repos/{_path_slug(slug)}/harness/approve", pins={"revoke": True}, disabled_reason=disabled_reason,
+    )
+
+
+def refresh_gate_action(*, slug: str, change_id: int, expected_head_sha: Optional[str] = None,
+                        workstream: Optional[str] = None, disabled_reason: Optional[str] = None) -> dict[str, Any]:
+    """A live Merge Gate refresh of remote Change ``change_id`` of registered repository ``slug`` (idempotent)."""
+    return action(
+        "refresh_gate", "Refresh gate", f"Re-reads the CI and review state of change {change_id} from the forge.",
+        f"/changes/{_path_slug(slug)}/{change_id}/refresh-gate",
+        pins={"expected_head_sha": expected_head_sha, "workstream": workstream}, confirmation="none",
+        disabled_reason=disabled_reason,
+    )
+
+
+def recheck_panel_action(*, panel_id: str, workstream: Optional[str] = None, disabled_reason: Optional[str] = None
+                         ) -> dict[str, Any]:
+    """A re-aggregation of Verification Panel ``panel_id`` from its lanes (idempotent; spawns nothing); ``ValueError``
+    unless ``panel_id`` matches `PANEL_ID_RE`."""
+    if not isinstance(panel_id, str) or not PANEL_ID_RE.fullmatch(panel_id):
+        raise ValueError("panel_id must look like vp_<6-32 lowercase hex>")
+    return action(
+        "recheck_panel", "Re-check panel", "Re-aggregates the verification panel from its lanes' current verdicts.",
+        "/panels/evaluate", pins={"panel_id": panel_id, "workstream": workstream}, confirmation="none",
+        disabled_reason=disabled_reason,
     )
 
 
