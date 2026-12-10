@@ -7978,7 +7978,7 @@ var POLICY_FIELDS = [
   { key: "merge_policy", label: "Merge policy", options: ["ask", "auto"] },
   { key: "merge_method", label: "Merge method", options: ["squash", "merge", "rebase"], clearable: true },
   { key: "publish_policy", label: "Publish policy", options: ["ask", "auto"] },
-  { key: "max_retries", label: "Max retries", options: ["1", "2", "3", "4", "5", "6", "8", "10"], numeric: true },
+  { key: "max_retries", label: "Max retries", options: [], numeric: true },
   { key: "gate_verify_on_ci", label: "CI pre-gate", options: ["auto", "always", "never"], clearable: true },
   { key: "overlap_rebase_policy", label: "Overlap-rebase policy", options: ["strict", "conflicts_only"], clearable: true },
   { key: "default_rigor", label: "Rigor", options: ["standard", "high"], clearable: true },
@@ -8577,7 +8577,7 @@ function applyEdit(edits, key, value, live) {
     next[key] = value;
   return next;
 }
-function FieldSelect({ spec, field, value, dirty, onChange }) {
+function FieldControl({ spec, field, value, dirty, onChange }) {
   const id = `fc2-pe-${spec.key}`;
   const extra = value !== "" && !spec.options.includes(value) ? [value] : [];
   return /* @__PURE__ */ jsxs24("div", {
@@ -8596,7 +8596,17 @@ function FieldSelect({ spec, field, value, dirty, onChange }) {
           }, "c") : null
         ]
       }, "l"),
-      /* @__PURE__ */ jsxs24("select", {
+      spec.numeric === true ? /* @__PURE__ */ jsx30("input", {
+        id,
+        name: spec.key,
+        className: "fc2-in",
+        type: "number",
+        min: 1,
+        step: 1,
+        inputMode: "numeric",
+        value,
+        onChange: (e) => onChange(String(e.target.value))
+      }, "s") : /* @__PURE__ */ jsxs24("select", {
         id,
         name: spec.key,
         className: "fc2-in",
@@ -8744,7 +8754,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
           const field = repo[spec.key];
           const live = liveChoice(spec, field);
           const value = edits[spec.key] ?? live;
-          return /* @__PURE__ */ jsx30(FieldSelect, {
+          return /* @__PURE__ */ jsx30(FieldControl, {
             spec,
             field,
             value,

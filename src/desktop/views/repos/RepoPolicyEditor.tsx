@@ -43,7 +43,7 @@ export function applyEdit(edits: RepoEdits, key: PolicyKey, value: string, live:
   return next
 }
 
-function FieldSelect({ spec, field, value, dirty, onChange }: { spec: PolicyFieldSpec; field: PolicyFieldV2; value: string; dirty: boolean; onChange: (v: string) => void }) {
+function FieldControl({ spec, field, value, dirty, onChange }: { spec: PolicyFieldSpec; field: PolicyFieldV2; value: string; dirty: boolean; onChange: (v: string) => void }) {
   const id = `fc2-pe-${spec.key}`
   const extra = value !== '' && !spec.options.includes(value) ? [value] : []
   return <div className="fc2-field" data-field={spec.key} data-dirty={dirty ? 'true' : 'false'}>
@@ -51,12 +51,14 @@ function FieldSelect({ spec, field, value, dirty, onChange }: { spec: PolicyFiel
       {spec.label}
       {dirty ? <span key="c" className="fc2-changed">{' · changed'}</span> : null}
     </label>
-    <select key="s" id={id} name={spec.key} className="fc2-in" value={value} onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(String(e.target.value))}>
-      {spec.clearable === true
-        ? <option key="__inherit" value="">{`Inherit (global: ${fmtPolicyValue(field.inherited)})`}</option>
-        : value === '' ? <option key="__unset" value="" disabled>{'—'}</option> : null}
-      {[...spec.options, ...extra].map(o => <option key={o} value={o}>{o}</option>)}
-    </select>
+    {spec.numeric === true
+      ? <input key="s" id={id} name={spec.key} className="fc2-in" type="number" min={1} step={1} inputMode="numeric" value={value} onChange={(e: ChangeEvent<HTMLInputElement>) => onChange(String(e.target.value))} />
+      : <select key="s" id={id} name={spec.key} className="fc2-in" value={value} onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(String(e.target.value))}>
+        {spec.clearable === true
+          ? <option key="__inherit" value="">{`Inherit (global: ${fmtPolicyValue(field.inherited)})`}</option>
+          : value === '' ? <option key="__unset" value="" disabled>{'—'}</option> : null}
+        {[...spec.options, ...extra].map(o => <option key={o} value={o}>{o}</option>)}
+      </select>}
     {field.source === 'invalid' ? <span key="w" className="fc2-err">{`Invalid value · using ${fmtPolicyValue(field.effective)}`}</span> : null}
   </div>
 }
@@ -128,7 +130,7 @@ export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginCont
         const field = repo[spec.key]
         const live = liveChoice(spec, field)
         const value = edits[spec.key] ?? live
-        return <FieldSelect key={spec.key} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {
+        return <FieldControl key={spec.key} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {
           setEdits(prev => applyEdit(prev, spec.key, v, live))
           setGuard(false)
         }} />

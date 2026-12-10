@@ -88,7 +88,7 @@ const click = (tree: unknown, node: HostNode) => fire(must(find(tree, n => n ===
 const polText = (tree: unknown, slug: string) => Object.fromEntries(findAll(card(tree, slug), hasCls('fc2-pol-item')).map(h => [h.node.props['data-field'], normText(get(h.node, n => n.type === 'dd'))]))
 const drawerOf = (tree: unknown): HostNode | null => find(tree, byAttr('data-drawer', 'harness'))?.node ?? null
 const editor = (tree: unknown): HostNode => get(tree, n => n.type === 'form' && n.props['data-editor'] !== undefined, 'editor')
-const control = (tree: unknown, name: string): HostNode => get(editor(tree), n => n.type === 'select' && n.props['name'] === name, name)
+const control = (tree: unknown, name: string): HostNode => get(editor(tree), n => (n.type === 'select' || n.type === 'input') && n.props['name'] === name, name)
 const restLog = (m: Mounted) => m.rests.map(r => ({ path: r.path, method: r.opts?.method ?? 'GET', body: r.opts?.body ?? null }))
 
 function choose(tree: unknown, name: string, value: string): void {
@@ -252,10 +252,11 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     for (const k of CLEARABLE) expect([k, optionsOf(control(tree, k))[0]]).toEqual([k, ['', `Inherit (global: ${String(DEFAULTS[k].inherited)})`]])
     expect(optionsOf(control(tree, 'merge_policy'))).toEqual([['ask', 'ask'], ['auto', 'auto']])
     expect(optionsOf(control(tree, 'publish_policy'))).toEqual([['ask', 'ask'], ['auto', 'auto'], ['sometimes', 'sometimes']])
-    expect(optionsOf(control(tree, 'max_retries'))).toEqual(['1', '2', '3', '4', '5', '6', '8', '10'].map(v => [v, v]))
+    const retries = control(tree, 'max_retries')
+    expect([retries.type, retries.props['type'], retries.props['min'], retries.props['step'], retries.props['value'], optionsOf(retries)]).toEqual(['input', 'number', 1, 1, '5', []])
     expect(findAll(editor(tree), n => n.type === 'option' && normText(n).startsWith('Inherit')).length).toBe(CLEARABLE.length)
     expect(findAll(editor(tree), n => n.type === 'select').map(h => [h.node.props['name'], h.node.props['value']])).toEqual([
-      ['merge_policy', 'ask'], ['merge_method', 'rebase'], ['publish_policy', 'sometimes'], ['max_retries', '5'], ['gate_verify_on_ci', ''],
+      ['merge_policy', 'ask'], ['merge_method', 'rebase'], ['publish_policy', 'sometimes'], ['gate_verify_on_ci', ''],
       ['overlap_rebase_policy', ''], ['default_rigor', ''], ['design_provider', ''], ['design_approval', ''],
     ])
     expect(normText(get(get(editor(tree), byAttr('data-field', 'publish_policy')), hasCls('fc2-err')))).toBe('Invalid value · using ask')
@@ -282,6 +283,25 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     choose(m.render(), 'default_rigor', 'high')
     await submit(m)
     expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { default_rigor: 'high', confirmed: true } }])
+  })
+
+  test('max_retries takes any typed whole number, not just presets: 7 PATCHes { max_retries: 7 }', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    // A closed <select> of presets cannot reach 7 in a real browser; the control must be a typeable number input.
+    expect([control(m.render(), 'max_retries').type, control(m.render(), 'max_retries').props['type']]).toEqual(['input', 'number'])
+    choose(m.render(), 'max_retries', '7')
+    const tree = m.render()
+    expect([control(tree, 'max_retries').props['value'], dirtyFields(tree)]).toEqual(['7', ['max_retries']])
+    await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { max_retries: 7, confirmed: true } }])
+  })
+
+  test('an out-of-range max_retries (0) is sent as typed and the server text shows inline', async () => {
+    const m = openEditor(() => Promise.reject({ status: 422, body: { detail: 'max_retries must be a positive integer.' } }))
+    choose(m.render(), 'max_retries', '0')
+    const tree = await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { max_retries: 0, confirmed: true } }])
+    expect([normText(get(editor(tree), byAttr('role', 'alert'))), control(tree, 'max_retries').props['value']]).toEqual(['max_retries must be a positive integer.', '0'])
   })
 
   test('only changed fields are PATCHed (Inherit is null, retries a number); dirty fields survive a background refresh', async () => {
