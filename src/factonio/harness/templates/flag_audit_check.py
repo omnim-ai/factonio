@@ -17,10 +17,11 @@ Relative ``--registry`` / ``--out`` paths resolve against ``--root``. The regist
 The scan covers git-tracked plus untracked non-ignored files (a directory walk outside git) with a source
 extension, skipping vendored / build directories, symlinks (also as parent directories) and files over 1 MiB. Each
 OpenFeature lookup whose whole key argument is a string literal (Python, JS/TS incl. React hooks, Go, Rust; never an
-interpolated ``${...}`` template), with a bare identifier bound exactly once in the same file to a plain string literal, or a
-registry ``lookup_patterns`` match (exactly one capture group: the key) is one reference; every other non-empty
-built-in key argument in a non-test file (an interpolated template, a dotted name, a call, a concatenation, an
-ambiguous or unknown name) is a sorted ``dynamic_references`` entry. Test files only count towards ``tested_on`` /
+interpolated ``${...}`` template) or, in Python only, a bare identifier bound exactly once in the same module to a
+plain string literal, or a registry ``lookup_patterns`` match (exactly one capture group: the key) is one reference;
+every other non-empty built-in key argument in a non-test file (an interpolated template, a dotted name, a call, a
+concatenation, any JS/TS, Go or Rust identifier, an ambiguous or unknown Python name) is a sorted
+``dynamic_references`` entry. Test files only count towards ``tested_on`` /
 ``tested_off`` through ``factonio-flag: <key>=on|off`` markers and towards ``undeclared_references``.
 
 ``as_of`` is ``--as-of``, else ``SOURCE_DATE_EPOCH`` (UTC date), else today (UTC). Output is sorted and
@@ -79,8 +80,6 @@ HEAD_LOOKUPS: Dict[str, Tuple["re.Pattern[str]", ...]] = {
 EXT_STACK = {".py": "python", ".go": "go", ".rs": "rust", **{e: "js_ts" for e in EXTENSIONS[1:9]}}
 MAX_EXPRESSION_CHARS = 120
 MAX_ARGUMENT_CHARS = 4096  # an unclosed call never scans past this window
-IDENT_RE = {"js_ts": re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")}
-_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _STRING = r"""(?:"(?:[^"\\\n\0]|\\[^\n\0])*"|'(?:[^'\\\n\0]|\\[^\n\0])*'|`(?:[^`\\\0]|\\[^\0])*`)"""
 _STRING_RE = re.compile(_STRING)
 _ARG_TOKEN_RE = re.compile(_STRING + r"|[()\[\]{},;\0]")
@@ -258,15 +257,11 @@ def _spaces(raw: str) -> str:
     return re.sub(r"[^\n]", " ", raw)
 
 
-def blank_comments(text: str, stack: str, strings: bool = False) -> str:
-    """``text`` with every comment of ``stack``'s language (and, with ``strings``, every string literal's contents)
-    replaced by spaces: line breaks and offsets stay exact; the other string literals stay untouched."""
-    def blank(m: "re.Match[str]") -> str:
-        if m["comment"] is not None:
-            return _spaces(m[0])
-        return m[0][0] + _spaces(m[0][1:-1]) + m[0][-1] if strings else m[0]
+def blank_comments(text: str, stack: str) -> str:
+    """``text`` with every comment of ``stack``'s language replaced by spaces: line breaks, offsets and string
+    literals stay exact."""
     lexemes = _LEXEMES.get(stack)
-    return lexemes.sub(blank, text) if lexemes else text
+    return lexemes.sub(lambda m: m[0] if m["comment"] is None else _spaces(m[0]), text) if lexemes else text
 
 
 def _lines(text: str, found: Sequence[Tuple[str, int]]) -> List[Tuple[str, int]]:
@@ -380,136 +375,10 @@ def python_constants(text: str) -> Dict[str, str]:
     return _single_literals(counts, literals)
 
 
-_JS_NAME = r"[A-Za-z_$][\w$]*"
-_GO_NAMES = r"[A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*"
-_GO_BLOCK_RE = re.compile(r"\b(?P<kw>const|var)[ \t]*\((?:(?P<body>[ \t]*(?://[^\n]*)?\n.*?)^[ \t]*\)|"
-                          r"(?P<line>[^\n]*?)\))", re.S | re.M)
-_PARENS = r"\((?:[^()]|\([^()]*\))*\)"  # a parenthesised list with at most one nesting level
-_DESTRUCTURE = r"\{(?:[^{};]|\{[^{};]*\})*\}|\[(?:[^\[\];]|\[[^\[\];]*\])*\]"  # at most one nesting level
-_COMMENTS = r"[ \t]*(?:/\*[^\n]*?\*/[ \t]*)*"
-_JS_NOT_PARAMS = r"(?!(?:if|while|switch|return|typeof|await|new|in|of|else|do|case|void|delete|throw|yield)\b)"
-_JS_TYPE = r"(?:<[^<>;\n]*>|[^=;,<\n])+"  # a type annotation: commas only inside one level of angle brackets
-_JS_DECLARATOR_RE = re.compile(r"\s*(?P<name>" + _JS_NAME + r")\s*(?:(?::" + _JS_TYPE + r")?=(?![=>])\s*)?")
-_JS_TOKEN_RE = re.compile(_STRING + r"|[()\[\]{},;\n]")
-# A next line that continues the expression before its line break (no automatic semicolon insertion).
-_JS_CONTINUES_RE = re.compile(r"\s*(?:[-+*/%.\[(?:&|^~=!<>`,]|(?:in|instanceof|as|satisfies)\b)")
-# Per stack: the literal declaration (groups ``name`` and ``lit``; JS/TS: the declaration keyword) and every
-# binding form (group ``names``).
-REGEX_CONSTANTS: Dict[str, Tuple["re.Pattern[str]", Tuple["re.Pattern[str]", ...]]] = {
-    "js_ts": (re.compile(r"\b(?:const|let|var)\b"),  # a declaration list: see `_js_declarators`
-              (re.compile(r"\b(?:const|let|var|class)\s+(?P<names>" + _JS_NAME + ")"),
-               re.compile(r"\bfunction\b\s*\*?\s*(?P<names>" + _JS_NAME + ")"),
-               re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?="
-                          r"(?![=>])"),
-               re.compile(r",\s*(?P<names>" + _JS_NAME + r")\s*:" + _JS_TYPE + r"=(?![=>])"),  # annotated declarator
-               re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*(?:\+\+|--)"),
-               re.compile(r"(?:\+\+|--)\s*(?P<names>" + _JS_NAME + ")"),
-               re.compile(r"(?<![\w$.])" + _JS_NOT_PARAMS + _JS_NAME + r"\s*(?:<[^<>()]*>\s*)?(?P<names>" + _PARENS
-                          + r")\s*(?::[^{};=()]*)?\{"),  # function, method and catch parameters
-               re.compile(r"(?P<names>" + _PARENS + r")\s*(?::[^{};=()]*)?=>"),
-               re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*=>"),
-               re.compile(r"\b(?:const|let|var)\s*(?P<names>[{\[][^;]*?[}\]])\s*(?::[^=;\n]*)?(?:=(?![=>])|\bof\b|\bin\b)"),
-               re.compile(r"(?:^|(?<=[(;,{}=]))\s*(?P<names>" + _DESTRUCTURE + r")\s*=(?![=>])", re.M),  # reassignment
-               re.compile(r"\bfor\s*(?:await\s*)?\(\s*(?P<names>" + _JS_NAME + "|" + _DESTRUCTURE
-                          + r")\s*(?<![\w$])(?:of|in)\b"),  # non-declaration for-of / for-in targets
-               re.compile(r"\bimport\b(?P<names>[^;'\"`]*?)\bfrom\b"))),
-    "go": (re.compile(r"\bconst[ \t]+(?P<name>[A-Za-z_]\w*)(?:[ \t]+string)?[ \t]*=[ \t]*"
-                      r"(?P<lit>\"[^\"\n]*\"|`[^`\n]*`)" + _COMMENTS + r"(?://[^\n]*)?$", re.M),
-           (re.compile(r"\b(?:const|var)[ \t]+(?P<names>" + _GO_NAMES + ")"),
-            re.compile(r"\b(?P<names>" + _GO_NAMES + r")[ \t]*:="),
-            re.compile(r"\bfor[ \t]+(?P<names>" + _GO_NAMES + r")[ \t]*=[ \t]*range\b"),
-            re.compile(r"\bfunc\b(?P<names>(?:[^{}()\n]|" + _PARENS + ")*)"),  # receiver, name, parameters, results
-            re.compile(r"(?:^|\bimport\b)[ \t]*(?P<names>[A-Za-z_]\w*)[ \t]+\"", re.M))),
-    "rust": (re.compile(r"\b(?:const|static)\s+(?P<name>[A-Za-z_]\w*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*"
-                        r"(?P<lit>\"[^\"\n]*\")\s*;"),
-             (re.compile(r"\b(?:const|static)\s+(?:mut\s+)?(?P<names>[A-Za-z_]\w*)"),
-              re.compile(r"\blet\b(?P<names>[^=;]*)"),
-              re.compile(r"\bfn\b(?P<names>(?:[^{};()]|" + _PARENS + ")*)"),
-              re.compile(r"\|(?P<names>[^|\n]*)\|"),  # closure parameters
-              re.compile(r"\bfor\b(?P<names>[^{;]*?)\bin\b"),
-              re.compile(r"\buse\b(?P<names>[^;]*);"),
-              re.compile(r"^[ \t]*(?P<names>[^\n{}=;]*)=>", re.M))),  # match arm patterns
-}
-
-
-def _ends_initializer(code: str, token: "re.Match[str]") -> bool:
-    """Whether the depth-0 ``token`` ends a JS/TS initializer: ``,``, ``;``, an unmatched closing bracket or a line
-    break whose next line cannot continue the expression."""
-    char = token[0][0]
-    return char in ",;)]}" or (char == "\n" and not _JS_CONTINUES_RE.match(code, token.end()))
-
-
-def _initializer_end(code: str, pos: int) -> int:
-    """The end offset of the JS/TS initializer starting at ``pos`` of the comment-blanked ``code``."""
-    depth = 0
-    for token in _JS_TOKEN_RE.finditer(code, pos):
-        char = token[0][0]
-        if char in "([{":
-            depth += 1
-        elif char in ")]}" and depth:
-            depth -= 1
-        elif depth == 0 and _ends_initializer(code, token):
-            return token.start()
-    return len(code)
-
-
-def _js_declarators(code: str, pos: int) -> List[Tuple[str, str]]:
-    """``(name, initializer source)`` of each declarator of the ``const`` / ``let`` / ``var`` list at ``pos`` of the
-    comment-blanked ``code``, up to its end or the first declarator that is no plain identifier."""
-    found: List[Tuple[str, str]] = []
-    while True:
-        m = _JS_DECLARATOR_RE.match(code, pos)
-        if not m:
-            return found
-        end = _initializer_end(code, m.end())
-        found.append((m["name"], code[m.end():end].strip()))
-        if code[end:end + 1] != ",":
-            return found
-        pos = end + 1
-
-
-def _literal_declarations(code: str, blanked: str, stack: str) -> Dict[str, str]:
-    """``{name: initializer source}`` of the literal declarations of ``stack`` in the comment-blanked ``code``
-    (``blanked``: also string-blanked, so JS/TS declaration keywords inside strings never match)."""
-    literal = REGEX_CONSTANTS[stack][0]
-    if stack == "js_ts":
-        return dict(d for m in literal.finditer(blanked) for d in _js_declarators(code, m.end()))
-    return {m["name"]: m["lit"] for m in literal.finditer(code)}
-
-
-def _flat_go_block(m: "re.Match[str]") -> str:
-    """One ``const`` / ``var`` line per non-blank line of a multiline block, per ``;``-part of a compact one."""
-    parts = m["body"].splitlines() if m["body"] is not None else m["line"].split(";")
-    return "".join(f"{m['kw']} {part.strip()}\n" for part in parts if part.strip())
-
-
-def _flatten_go_blocks(text: str) -> str:
-    """``text`` with every multiline or single-line ``const ( ... )`` / ``var ( ... )`` block flattened."""
-    return _GO_BLOCK_RE.sub(_flat_go_block, text)
-
-
-def _binding_counts(text: str, patterns: Sequence["re.Pattern[str]"]) -> Dict[str, int]:
-    """How often each name is bound by ``patterns`` (one binding per distinct name position)."""
-    seen: Set[Tuple[str, int]] = set()
-    for pattern in patterns:
-        for m in pattern.finditer(text):
-            seen.update((name[0], m.start("names") + name.start()) for name in re.finditer(_JS_NAME, m["names"]))
-    counts: Dict[str, int] = {}
-    for name, _ in seen:
-        counts[name] = counts.get(name, 0) + 1
-    return counts
-
-
 def constant_table(text: str, stack: str) -> Dict[str, str]:
-    """``{name: key}`` for every name bound exactly once in ``text``, to a plain string literal."""
-    if stack == "python":
-        return python_constants(text)
-    if stack not in REGEX_CONSTANTS:
-        return {}
-    flat = _flatten_go_blocks if stack == "go" else str
-    blanked = flat(blank_comments(text, stack, strings=True))
-    counts = _binding_counts(blanked, REGEX_CONSTANTS[stack][1])
-    return _single_literals(counts, _literal_declarations(flat(blank_comments(text, stack)), blanked, stack))
+    """``{name: key}`` for every Python name bound exactly once in ``text`` to a plain string literal; ``{}`` for
+    every other stack (their identifier keys stay dynamic)."""
+    return python_constants(text) if stack == "python" else {}
 
 
 # --- pure core: key arguments ----------------------------------------------------------------------------------
@@ -571,20 +440,13 @@ def key_arguments(code: str, stack: str) -> Tuple[List[Tuple[str, int]], List[Tu
     return literals, others
 
 
-def _identifier(expression: str, stack: str) -> bool:
-    """Whether ``expression`` is one identifier of ``stack`` (Python: any ``str.isidentifier`` name, non-ASCII too)."""
-    if stack == "python":
-        return expression.isidentifier()
-    return bool(IDENT_RE.get(stack, _IDENT).fullmatch(expression))
-
-
 def resolve_arguments(text: str, ext: str) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int]]]:
     """``(references, dynamic)`` of ``text``'s live built-in lookups, classified in one pass over the comment-blanked
-    text: ``(key, line)`` of each string-literal key and of each identifier bound once in the file to a plain string
-    literal, ``(expression, line)`` of every other key argument."""
+    text: ``(key, line)`` of each string-literal key and of each `constant_table` identifier, ``(expression, line)``
+    of every other key argument."""
     stack = EXT_STACK.get(ext, "")
     literals, arguments = key_arguments(blank_comments(text, stack), stack)
-    table = constant_table(text, stack) if any(_identifier(e, stack) for e, _ in arguments) else {}
+    table = constant_table(text, stack) if any(e.isidentifier() for e, _ in arguments) else {}
     resolved = [(table[e], pos) for e, pos in arguments if e in table]  # table keys are identifiers only
     dynamic = [(e[:MAX_EXPRESSION_CHARS], pos) for e, pos in arguments if e not in table]
     return _lines(text, literals + resolved), _lines(text, dynamic)
