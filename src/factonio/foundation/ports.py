@@ -10,8 +10,10 @@ make no policy decisions. A Change is a GitHub pull request, a GitLab merge requ
 from __future__ import annotations
 
 import math
+import re
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
@@ -665,18 +667,63 @@ class RequiredEvent:
         _require_sorted_keys(self.attributes, "report required event attributes")
 
 
+MAX_QUARANTINED_TESTS = 64
+MAX_QUARANTINE_HORIZON_DAYS = 90
+_ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _is_single_line(value: Any, max_chars: int) -> bool:
+    """A printable (no control character, NUL or line break) string of ``1..max_chars`` characters with no
+    surrounding whitespace."""
+    return isinstance(value, str) and 0 < len(value) <= max_chars and value.isprintable() and value == value.strip()
+
+
+def parse_iso_date(value: Any) -> Optional[date]:
+    """The calendar `date` of an exact ``YYYY-MM-DD`` string (ASCII digits, a real calendar day), else ``None``."""
+    if not isinstance(value, str) or _ISO_DATE_RE.fullmatch(value) is None:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class QuarantinedTest:
+    """One owner-approved ``quarantined_tests`` entry of a ``junit`` report: the exact canonical ``test`` id (no
+    ``classname.name`` fallback), its ``owner``, the UTC ``expires_at`` day (``YYYY-MM-DD``) and the ``reason``."""
+
+    test: str
+    owner: str
+    expires_at: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        for name, limit in (("test", 256), ("owner", 128), ("reason", 256)):
+            if not _is_single_line(getattr(self, name), limit):
+                raise ValueError(f"quarantined test {name} must be a printable single-line string of 1 to {limit} "
+                                 "characters without surrounding whitespace")
+        if parse_iso_date(self.expires_at) is None:
+            raise ValueError("quarantined test expires_at must be a calendar date YYYY-MM-DD")
+
+    def expires_on(self) -> date:
+        """``expires_at`` as a `date` (the last UTC day the quarantine is active)."""
+        return date.fromisoformat(self.expires_at)
+
+
 @dataclass(frozen=True)
 class ReportConfig:
     """A validated hook ``report`` (build it with `registries.validate_report_config`): the parser id, the
     repository-relative report path, the effective, read-only thresholds (parser defaults filled in; ``None``
     unbounds one), the sorted, distinct ``required_attributes`` and the ``required_events`` sorted by distinct name
-    (both empty unless declared)."""
+    (both empty unless declared) and the ``quarantined_tests`` sorted by distinct ``test`` id (``junit`` only)."""
 
     parser: str
     path: str
     thresholds: Mapping[str, Optional[float]] = field(default_factory=dict, hash=False)
     required_attributes: tuple[str, ...] = ()
     required_events: tuple[RequiredEvent, ...] = ()
+    quarantined_tests: tuple[QuarantinedTest, ...] = ()
 
     def __post_init__(self) -> None:
         _require_text(self.parser, "report parser")
@@ -687,11 +734,17 @@ class ReportConfig:
         names = [event.name for event in self.required_events]
         if names != sorted(set(names)):
             raise ValueError("report required_events must be sorted by distinct name")
+        _require_tuple_of(self.quarantined_tests, QuarantinedTest, "report quarantined_tests")
+        tests = [entry.test for entry in self.quarantined_tests]
+        if tests != sorted(set(tests)) or len(tests) > MAX_QUARANTINED_TESTS:
+            raise ValueError(f"report quarantined_tests must be at most {MAX_QUARANTINED_TESTS} entries sorted by "
+                             "distinct test")
 
     def to_dict(self) -> dict[str, Any]:
         """The canonical ``report`` object with key-sorted thresholds, as plain mutable JSON values;
         ``required_attributes`` and ``required_events`` (``[{"attributes": [...], "name": ...}]``) appear only when
-        declared, so every other report keeps its canonical bytes."""
+        declared, as does ``quarantined_tests`` (``[{"expires_at", "owner", "reason", "test"}]``), so every other
+        report keeps its canonical bytes."""
         out: dict[str, Any] = {"parser": self.parser, "path": self.path,
                                "thresholds": dict(sorted(self.thresholds.items()))}
         if self.required_attributes:
@@ -699,6 +752,9 @@ class ReportConfig:
         if self.required_events:
             out["required_events"] = [{"attributes": list(event.attributes), "name": event.name}
                                       for event in self.required_events]
+        if self.quarantined_tests:
+            out["quarantined_tests"] = [{"expires_at": q.expires_at, "owner": q.owner, "reason": q.reason,
+                                         "test": q.test} for q in self.quarantined_tests]
         return out
 
 

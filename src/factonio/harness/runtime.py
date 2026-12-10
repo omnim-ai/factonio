@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, NamedTuple, Optional, Sequence
@@ -57,7 +57,7 @@ from .approval import (
     resolve_approval_key,
 )
 from .markdown import effective_hooks_and_phases, split_sections
-from .reports import check_preexisting_report, gate_report, report_config
+from .reports import active_quarantined_tests, check_preexisting_report, gate_report, report_config
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
     DEFAULT_SETUP_TIMEOUT,
@@ -1100,9 +1100,16 @@ HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 
-def hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> dict[str, str]:
-    """The hook's minimal environment: declared thresholds reach the committed command as `FACTONIO_*` variables."""
+QUARANTINED_TESTS_ENV = "FACTONIO_QUARANTINED_TESTS"
+
+
+def hook_env(hook: dict[str, Any], base_ref: Optional[str],
+             quarantined_tests: Optional[Sequence[str]] = None) -> dict[str, str]:
+    """The hook's minimal environment: declared thresholds reach the committed command as `FACTONIO_*` variables,
+    and the active ``quarantined_tests`` ids of a hook declaring any as the JSON array `QUARANTINED_TESTS_ENV`."""
     extra: dict[str, str] = {}
+    if quarantined_tests is not None:
+        extra[QUARANTINED_TESTS_ENV] = json.dumps(list(quarantined_tests))
     if "max_diff" in hook:
         extra["FACTONIO_MAX_DIFF"] = repr(hook["max_diff"])
     if base_ref is not None:
@@ -1829,8 +1836,10 @@ def harness_setup(path: str | Path, timeout: Optional[int | float] = None) -> di
 
 def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   caches: tuple[str, Optional[str], Optional[Mapping[str, str]], Optional[Collection[str]]],
-                  session: Optional[EnvSession], opt_outs: Collection[str] = ()) -> dict[str, Any]:
-    """The command result of ``hook`` run in ``session`` with its own throwaway `hook_cache_env` below
+                  session: Optional[EnvSession], opt_outs: Collection[str] = (),
+                  quarantined_tests: Optional[Sequence[str]] = None) -> dict[str, Any]:
+    """The command result of ``hook`` run in ``session`` (`hook_env`, ``quarantined_tests`` exported) with its own
+    throwaway `hook_cache_env` below
     ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
     ``(scratch_dir, cache_root, cache_env, slotted)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
     that never ran when those cannot resolve."""
@@ -1842,27 +1851,32 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
             return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
                     "stderr": f"hook did not run: {exc}"}
         scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
-        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref), scratch), **cache_vars}, opt_outs)
+        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests), scratch), **cache_vars},
+                               opt_outs)
         return session_command(session, hook["command"], root, hook_timeout, env, opt_outs)
 
 
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   cache_dirs: tuple[str, Optional[str]], progress_cb: Optional[ProgressCallback],
                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None,
-                  opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None) -> dict[str, Any]:
+                  opt_outs: Collection[str] = (), slotted: Optional[Collection[str]] = None,
+                  as_of: Optional[date] = None) -> dict[str, Any]:
     """One hook's result. A hook declaring ``report`` is gated on the host around its command: an entry already at
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
-    the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise)."""
+    the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise). A
+    report declaring ``quarantined_tests`` hands the ids active on the host UTC day ``as_of`` to the command
+    (`hook_env`) and is gated on that same day; the exit code stays authoritative."""
     public = _hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
     config = report_config(hook)
+    quarantined = active_quarantined_tests(config, as_of) if config is not None and config.quarantined_tests else None
     blocked = check_preexisting_report(root, config) if config is not None else None
     started = time.monotonic()
     res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
-                        opt_outs) if blocked is None else {
+                        opt_outs, quarantined) if blocked is None else {
         "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
     report = blocked if blocked is not None or config is None else gate_report(
-        root, config, timed_out=res["timed_out"] is True, base_ref=base_ref)
+        root, config, timed_out=res["timed_out"] is True, base_ref=base_ref, as_of=as_of)
     duration = round(time.monotonic() - started, 3)
     entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
              "timeout_s": hook_timeout, "duration_s": duration}
@@ -1915,6 +1929,7 @@ def run_harness_hooks(
     (+ ``ok`` / ``duration_s``), never commands or output."""
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
+    as_of = datetime.now(timezone.utc).date()  # the one host UTC day every quarantine of this run is judged on
     manifest = discover_harness(root)["manifest"]
     if cache_env is None and hooks is None:
         effective = effective_stack_metadata(manifest)
@@ -1945,7 +1960,7 @@ def run_harness_hooks(
                 try:
                     entry = _execute_hook(hook, root, hook_timeout, base_ref,
                                           (os.path.join(caches, str(index)), shared_root), progress_cb,
-                                          cache_env, session, opt_outs, slotted_cache_env)
+                                          cache_env, session, opt_outs, slotted_cache_env, as_of)
                 except EnvRunnerError:
                     aborted.set()
                     raise

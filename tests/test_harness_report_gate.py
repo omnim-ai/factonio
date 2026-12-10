@@ -46,6 +46,10 @@ def _v3_repo(home: Path) -> Path:
     return repo
 
 
+def _quarantine(test: str, expires_at: str) -> dict[str, str]:
+    return {"test": test, "owner": "team-core", "expires_at": expires_at, "reason": "flaky on CI"}
+
+
 def _write_hook(rel: str, text: str, *, exit_code: int = 0, sleep: float = 0) -> list[str]:
     """An argv hook that writes ``text`` to ``rel`` (parents created), optionally sleeps, then exits ``exit_code``."""
     code = (f"import os, sys, time; p = {rel!r}; os.makedirs(os.path.dirname(p) or '.', exist_ok=True); "
@@ -254,6 +258,65 @@ class TestReportHookGate(unittest.TestCase):
             res = self._run(repo, {**hook, "command": _write_hook(rel, dtd)})
             self.assertEqual((res["ok"], res["results"][0]["report"]["error_code"]), (False, "invalid"))
             self.assertFalse((repo / rel).exists())
+
+    def test_junit_quarantine_hands_active_ids_to_the_hook_on_the_host_utc_day_and_exit_stays_authoritative(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        from factonio.harness import runtime
+
+        now = datetime(2027, 1, 1, 23, 30, tzinfo=timezone.utc)
+
+        class _Clock(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> Any:  # local time is already 2027-01-02: only a UTC read gets Jan 1
+                return now.astimezone(tz) if tz is not None else now.astimezone(timezone(timedelta(hours=2)))
+
+        rel, seen = "out/junit.xml", "out/quarantine.env"
+        xml = "<testsuite><testcase name='a'/></testsuite>"
+        code = (f"import os, sys; os.makedirs('out', exist_ok=True); open({seen!r}, 'w').write(os.environ.get("
+                f"'FACTONIO_QUARANTINED_TESTS', '<unset>')); open({rel!r}, 'w').write({xml!r}); "
+                "sys.exit(int(sys.argv[1]))")
+
+        def hook(*entries: dict[str, str], exit_code: int = 0) -> dict[str, Any]:
+            report: dict[str, Any] = {"parser": "junit", "path": rel}
+            if entries:
+                report["quarantined_tests"] = list(entries)
+            return {"name": "props", "kind": "property_test", "command": [sys.executable, "-c", code, str(exit_code)],
+                    "report": report}
+
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {"FACTONIO_QUARANTINED_TESTS": '["leak"]',
+                                                                          "SOURCE_DATE_EPOCH": "0"}):
+            repo = _v3_repo(home)
+            active = (_quarantine("pkg.B", "2027-04-01"), _quarantine('pkg.A, "b" [x]', "2027-01-01"))
+            with mock.patch.object(runtime, "datetime", _Clock):
+                res = self._run(repo, hook(*active))
+                entry, report = res["results"][0], res["results"][0]["report"]
+                self.assertEqual(json.loads((repo / seen).read_text()), ['pkg.A, "b" [x]', "pkg.B"])
+                self.assertEqual((res["ok"], entry["ok"], report["ok"], report["violations"]), (True, True, True, []))
+                self.assertEqual((report["as_of"], report["quarantined_tests"]),
+                                 ("2027-01-01", ['pkg.A, "b" [x]', "pkg.B"]))
+                failing = self._run(repo, hook(*active, exit_code=1))
+                self.assertEqual((failing["ok"], failing["results"][0]["ok"], failing["results"][0]["report"]["ok"]),
+                                 (False, False, True))
+                stale = (_quarantine("pkg.C", "2026-12-31"), _quarantine("pkg.D", "2027-04-02"),
+                         _quarantine("pkg.E", "9999-12-31"))
+                res = self._run(repo, hook(active[0], *stale))
+                report = res["results"][0]["report"]
+                self.assertEqual(json.loads((repo / seen).read_text()), ["pkg.B"])
+                self.assertEqual((res["ok"], report["ok"], report["quarantined_tests"]),
+                                 (False, False, ["pkg.B", "pkg.C", "pkg.D", "pkg.E"]))
+                self.assertEqual([v.split(":")[0] for v in report["violations"]],
+                                 ["expired_quarantine", "quarantine_horizon_exceeded", "quarantine_horizon_exceeded"])
+                bare = self._run(repo, hook())
+                self.assertEqual((repo / seen).read_text(), "<unset>")
+                self.assertTrue(bare["ok"])
+                self.assertNotIn("as_of", bare["results"][0]["report"])
+                self.assertNotIn("quarantined_tests", bare["results"][0]["report"])
+            today = datetime.now(timezone.utc).date()
+            res = self._run(repo, hook(_quarantine("pkg.F", (today + timedelta(days=1)).isoformat())))
+            self.assertEqual((res["ok"], res["results"][0]["report"]["as_of"]), (True, today.isoformat()))
+            self.assertEqual(json.loads((repo / seen).read_text()), ["pkg.F"])
 
     def test_otel_traces_report_gates_an_o11y_check_hook_with_required_attributes(self):
         from tests.test_report_parser_contracts import CHILD_SPAN, ROOT_SPAN, otel, otel_span
@@ -634,6 +697,43 @@ class TestEvaluateReport(unittest.TestCase):
                 self.assertEqual(res["thresholds"], {"min_changed_line_coverage": None,
                                                      "min_line_coverage": None if bound is None else float(bound)})
 
+    def test_quarantined_tests_need_a_utc_day_and_fail_expired_or_over_horizon_entries(self):
+        from datetime import date, datetime
+
+        from factonio.foundation.ports import ReportSummary
+        from factonio.foundation.registries import validate_report_config
+        from factonio.harness.reports import active_quarantined_tests, evaluate_report, quarantine_state
+
+        day = date(2027, 1, 1)
+        raw = {"parser": "junit", "path": "j.xml", "quarantined_tests": [
+            _quarantine("t.today", "2027-01-01"), _quarantine("t.edge", "2027-04-01"),
+            _quarantine("t.old", "2026-12-31"), _quarantine("t.far", "2027-04-02"), _quarantine("t.max", "9999-12-31")]}
+        config = validate_report_config(raw, hook_kind="property_test")
+        summary = ReportSummary("junit", {"tests": 1, "passed": 1, "failures": 0, "errors": 0, "skipped": 0}, (), 0)
+        for bad in (None, "2027-01-01", datetime(2027, 1, 1), 20270101):
+            with self.subTest(as_of=bad), self.assertRaisesRegex(ValueError, "needs the host UTC as_of date"):
+                evaluate_report(config, summary, bad)  # type: ignore[arg-type]  # fail-closed probe
+            with self.subTest(as_of=bad), self.assertRaises(ValueError):
+                active_quarantined_tests(config, bad)  # type: ignore[arg-type]  # fail-closed probe
+        res = evaluate_report(config, summary, day)
+        self.assertEqual((res["ok"], res["as_of"], res["quarantined_tests"]),
+                         (False, "2027-01-01", ["t.edge", "t.far", "t.max", "t.old", "t.today"]))
+        self.assertEqual(res["violations"], [
+            "quarantine_horizon_exceeded: quarantined test `t.far` expires on 2027-04-02, more than 90 days after "
+            "2027-01-01",
+            "quarantine_horizon_exceeded: quarantined test `t.max` expires on 9999-12-31, more than 90 days after "
+            "2027-01-01",
+            "expired_quarantine: quarantined test `t.old` expired on 2026-12-31 (as of 2027-01-01)"])
+        self.assertEqual(active_quarantined_tests(config, day), ["t.edge", "t.today"])
+        self.assertEqual([quarantine_state(date(2027, 1, 1), d) for d in (date(2026, 10, 3), date(2026, 10, 2),
+                                                                         date(2027, 1, 1), date(2027, 1, 2))],
+                         [None, "quarantine_horizon_exceeded", None, "expired_quarantine"])
+        clean = validate_report_config({**raw, "quarantined_tests": raw["quarantined_tests"][:2]}, hook_kind="custom")
+        self.assertEqual(evaluate_report(clean, summary, day)["violations"], [])
+        bare = validate_report_config({"parser": "junit", "path": "j.xml"}, hook_kind="custom")
+        self.assertEqual(list(evaluate_report(bare, summary, day)),
+                         ["ok", "violations", "metrics", "thresholds", "finding_count", "findings"])
+
     def test_findings_are_rescrubbed_single_lined_capped_and_counted(self):
         from factonio.harness.reports import MAX_REPORT_TEXT, evaluate_report, report_text
         from factonio.foundation.ports import ReportFinding
@@ -892,6 +992,39 @@ class TestReportGateLoosening(unittest.TestCase):
         self.assertEqual(report_loosening([_rh(SARIF)], [_rh(SARIF, name="other")]), [])  # removal: required-hook
         self.assertEqual(report_loosening([_rh(SARIF), "junk", {"name": " "}], [{"name": "lint"}, None]),
                          [{"name": "lint", "reason": "removes its committed `report`"}])
+
+    def test_new_or_extended_quarantines_loosen_even_on_a_hook_committed_without_a_report(self):
+        props = dict(kind="property_test", name="props")
+        a, b = _quarantine("pkg.A", "2027-02-01"), _quarantine("pkg.B", "2027-03-01")
+        quarantined = {**JUNIT, "quarantined_tests": [a, b]}
+        new_a = "quarantines test `pkg.A` (until 2027-02-01) that its committed report does not quarantine"
+        new_b = "quarantines test `pkg.B` (until 2027-03-01) that its committed report does not quarantine"
+        cases = [
+            (_rh(JUNIT, **props), _rh(quarantined, **props), [new_a, new_b]),
+            (_rh(**props), _rh(quarantined, **props), [new_a, new_b]),
+            (_rh(**props), _rh({**JUNIT, "quarantined_tests": [a, a]}, **props),
+             ["adds a `report` declaring (invalid) `quarantined_tests`"]),
+            (_rh({**JUNIT, "quarantined_tests": [a]}, **props),
+             _rh({**JUNIT, "quarantined_tests": [{**a, "expires_at": "2027-02-02"}, b]}, **props),
+             ["extends its committed quarantine of test `pkg.A` from 2027-02-01 to 2027-02-02", new_b]),
+            (_rh({**JUNIT, "quarantined_tests": [a]}, **props),
+             _rh({**JUNIT, "path": "out/other.xml", "quarantined_tests": [a, b]}, **props),
+             [new_b, "changes its committed report `path` from 'out/junit.xml' to 'out/other.xml'"]),
+        ]
+        for base, live, reasons in cases:
+            with self.subTest(base=base.get("report"), live=live.get("report")):
+                self.assertEqual(self._reasons(base, live), reasons)
+        tightened = [
+            (_rh(quarantined, **props), _rh({**JUNIT, "quarantined_tests": [b]}, **props)),
+            (_rh(quarantined, **props), _rh(JUNIT, **props)),
+            (_rh(quarantined, **props), _rh({**JUNIT, "quarantined_tests": [{**a, "expires_at": "2027-01-31"}, b]},
+                                            **props)),
+            (_rh(quarantined, **props), _rh({**JUNIT, "quarantined_tests": [{**b, "owner": "x"}, a]}, **props)),
+            (_rh(**props), _rh({**JUNIT, "path": "x"}, **props)),
+        ]
+        for base, live in tightened:
+            with self.subTest(base=base.get("report"), live=live.get("report")):
+                self.assertEqual(self._reasons(base, live), [])
 
     def test_check_and_audit_flag_a_loosened_committed_report(self):
         from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness

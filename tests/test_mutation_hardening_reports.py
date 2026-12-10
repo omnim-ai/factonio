@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Optional
@@ -36,7 +37,8 @@ from factonio.adapters.reports.lcov import LcovReportParser
 from factonio.adapters.reports.otel_traces import OtelTracesReportParser
 from factonio.foundation.git_cli import use_runner
 from factonio.foundation.ports import (
-    EventPresence, FileLineCoverage, ReportConfig, ReportFinding, ReportParseError, ReportSummary, RequiredEvent,
+    EventPresence, FileLineCoverage, QuarantinedTest, ReportConfig, ReportFinding, ReportParseError, ReportSummary,
+    RequiredEvent, parse_iso_date,
 )
 from factonio.foundation.registries import _PERCENT_METRIC_RE, validate_report_config, validate_report_parser
 from factonio.harness import reports as hr
@@ -846,7 +848,7 @@ class TestRequiredEventsHardening(unittest.TestCase):
         legacy.supports_required_events = True  # type: ignore[attr-defined]  # a bool opt-in passes metadata checks
         self.assertIs(validate_report_parser(legacy), legacy)
         with self.assertRaisesRegex(ValueError, "^report must be a mapping with parser, path and optional thresholds / "
-                                                "required_attributes / required_events keys$"):
+                                                "required_attributes / required_events / quarantined_tests keys$"):
             validate_report_config({**self.RAW, "extra": 1}, hook_kind="o11y_check")
 
     def test_presence_value_types(self) -> None:
@@ -1082,6 +1084,124 @@ class TestChangedLineShellHardening(unittest.TestCase):
 
         with use_runner(timeout), self.assertRaisesRegex(RuntimeError, "merge-base failed \\(exit 128\\)"):
             hr.changed_lines(self.repo, None, ())
+
+
+def _q(test: str = "t", expires_at: str = "2027-01-31", **fields: Any) -> dict[str, Any]:
+    return {"test": test, "owner": "o", "expires_at": expires_at, "reason": "r", **fields}
+
+
+class TestJunitQuarantineMutationHardening(unittest.TestCase):
+    """`ports.QuarantinedTest` / ``ReportConfig.quarantined_tests``, `registries._quarantined_tests` and the
+    quarantine gate, hand-off and loosening of `harness/reports.py`."""
+
+    JUNIT = {"parser": "junit", "path": "out/j.xml"}
+    DAY = date(2027, 1, 1)
+
+    def _config(self, *entries: dict[str, Any]) -> ReportConfig:
+        raw = {**self.JUNIT, "quarantined_tests": list(entries)} if entries else dict(self.JUNIT)
+        return validate_report_config(raw, hook_kind="custom")
+
+    def test_field_bounds_and_strict_dates(self) -> None:
+        for name, limit in (("test", 256), ("owner", 128), ("reason", 256)):
+            self.assertEqual(len(getattr(QuarantinedTest(**_q(**{name: "x" * limit})), name)), limit)
+            for bad in ("x" * (limit + 1), "", " x", "x ", "a\tb", 1):
+                with self.subTest(name=name, bad=bad), self.assertRaisesRegex(ValueError, f"^quarantined test {name} "):
+                    QuarantinedTest(**_q(**{name: bad}))
+        self.assertEqual(QuarantinedTest(**_q(test="a b")).test, "a b")
+        self.assertEqual(parse_iso_date("2024-02-29"), date(2024, 2, 29))
+        for bad in ("2023-02-29", "2024-2-29", "20240229", "2024-02-29 ", 20240229, None, "\u0662024-02-29"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(parse_iso_date(bad))
+        self.assertEqual(QuarantinedTest(**_q(expires_at="2024-02-29")).expires_on(), date(2024, 2, 29))
+        with self.assertRaisesRegex(ValueError, "^quarantined test expires_at must be a calendar date YYYY-MM-DD$"):
+            QuarantinedTest(**_q(expires_at="2024-02-30"))
+
+    def test_config_order_cap_and_canonical_bytes(self) -> None:
+        self.assertEqual(self._config().to_dict(), {**self.JUNIT, "thresholds": {
+            "max_errors": 0.0, "max_failures": 0.0, "min_tests": 1.0}})
+        config = self._config(_q("b"), _q("a", owner="p"))
+        self.assertEqual(config.to_dict()["quarantined_tests"], [
+            {"expires_at": "2027-01-31", "owner": "p", "reason": "r", "test": "a"},
+            {"expires_at": "2027-01-31", "owner": "o", "reason": "r", "test": "b"}])
+        many = [_q(f"t{i:02}") for i in range(64)]
+        self.assertEqual(len(self._config(*many).quarantined_tests), 64)
+        for entries in ([*many, _q("u")], []):
+            with self.subTest(n=len(entries)), self.assertRaisesRegex(ValueError, "list of 1 to 64"):
+                validate_report_config({**self.JUNIT, "quarantined_tests": entries}, hook_kind="custom")
+        with self.assertRaisesRegex(ValueError, "test ids must be unique"):
+            self._config(_q("a"), _q("a", owner="p"))
+        for keys in ({"test", "owner", "expires_at"}, {"test", "owner", "expires_at", "reason", "x"}):
+            with self.subTest(keys=keys), self.assertRaisesRegex(ValueError, r"\[0\] must be an object"):
+                self._config({k: _q(x="1")[k] for k in keys})
+        items = tuple(QuarantinedTest(**_q(f"t{i:02}")) for i in range(65))
+        self.assertEqual(len(ReportConfig("junit", "j.xml", {}, (), (), items[:64]).quarantined_tests), 64)
+        for bad in (items, items[1::-1], (items[0], items[0])):
+            with self.subTest(n=len(bad)), self.assertRaisesRegex(ValueError, "sorted by distinct test"):
+                ReportConfig("junit", "j.xml", {}, (), (), bad)
+        self.assertIs(PARSER.supports_quarantined_tests, True)
+        self.assertFalse(hasattr(OTEL, "supports_quarantined_tests"))
+        legacy = JunitReportParser()
+        legacy.supports_quarantined_tests = 1  # type: ignore[misc]  # non-bool opt-in probe
+        with self.assertRaisesRegex(ValueError, "supports_quarantined_tests must be a boolean$"):
+            validate_report_parser(legacy)
+        with self.assertRaisesRegex(ValueError, "^report parser 'otel_traces' does not support quarantined_tests$"):
+            validate_report_config({"parser": "otel_traces", "path": "s.json", "quarantined_tests": [_q()]},
+                                   hook_kind="o11y_check")
+
+    def test_state_active_ids_and_evaluation(self) -> None:
+        day = self.DAY
+        self.assertEqual([hr.quarantine_state(e, day) for e in (date(2026, 12, 31), day, date(2027, 4, 1),
+                                                                date(2027, 4, 2))],
+                         [hr.EXPIRED_QUARANTINE, None, None, hr.QUARANTINE_HORIZON_EXCEEDED])
+        config = self._config(_q("b", "2027-01-01"), _q("a", "2026-12-31"), _q("c", "2027-04-02"), _q("d", "2027-04-01"))
+        self.assertEqual(hr.active_quarantined_tests(config, day), ["b", "d"])
+        for bad in (None, datetime(2027, 1, 1), "2027-01-01"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "as_of"):
+                hr.active_quarantined_tests(config, bad)  # type: ignore[arg-type]  # fail-closed probe
+        summary = ReportSummary("junit", {"tests": 1.0, "failures": 0.0, "errors": 0.0}, (), 0)
+        res = hr.evaluate_report(config, summary, day)
+        self.assertEqual((res["ok"], res["as_of"], res["quarantined_tests"]), (False, "2027-01-01", ["a", "b", "c", "d"]))
+        self.assertEqual([v.split(":")[0] for v in res["violations"]], [hr.EXPIRED_QUARANTINE,
+                                                                       hr.QUARANTINE_HORIZON_EXCEEDED])
+        self.assertIn("more than 90 days after 2027-01-01", res["violations"][1])
+        self.assertTrue(hr.evaluate_report(self._config(_q("b", "2027-01-01")), summary, day)["ok"])
+        plain = hr.evaluate_report(self._config(), summary, None)
+        self.assertEqual((plain["ok"], "as_of" in plain, "quarantined_tests" in plain), (True, False, False))
+        with tempfile.TemporaryDirectory() as tmp:
+            for entries, ok in (((_q("b", "2027-01-01"),), True), ((_q("a", "2026-12-31"),), False), ((), True)):
+                (Path(tmp) / "out").mkdir(exist_ok=True)
+                (Path(tmp) / "out" / "j.xml").write_text("<testsuite><testcase name='x'/></testsuite>")
+                with self.subTest(entries=entries):
+                    gated = hr.gate_report(Path(tmp), self._config(*entries), timed_out=False, as_of=day)
+                    self.assertEqual((gated["ok"], gated.get("as_of"), gated.get("quarantined_tests")),
+                                     (ok, "2027-01-01" if entries else None,
+                                      [e["test"] for e in entries] if entries else None))
+
+    def test_loosening(self) -> None:
+        def hook(report: Any = None) -> dict[str, Any]:
+            base = {"name": "p", "kind": "custom", "command": "true"}
+            return base if report is None else {**base, "report": report}
+
+        def reasons(base: Any, live: Any) -> list[str]:
+            return [f["reason"] for f in hr.report_loosening([hook(base)], [hook(live)])]
+
+        a, later = _q("a", "2027-01-31"), _q("a", "2027-02-01")
+        with_a = {**self.JUNIT, "quarantined_tests": [a]}
+        self.assertEqual(len(reasons(self.JUNIT, with_a)), 1)
+        self.assertEqual(len(reasons(None, with_a)), 1)
+        self.assertEqual(reasons(None, self.JUNIT), [])
+        self.assertEqual(reasons(None, None), [])
+        self.assertEqual(reasons(None, {**self.JUNIT, "path": "x"}), [])
+        self.assertEqual(reasons(None, {**self.JUNIT, "path": "x", "quarantined_tests": []}),
+                         ["adds a `report` declaring (invalid) `quarantined_tests`"])
+        self.assertEqual(reasons(with_a, {**self.JUNIT, "quarantined_tests": [later]}),
+                         ["extends its committed quarantine of test `a` from 2027-01-31 to 2027-02-01"])
+        self.assertEqual(reasons({**self.JUNIT, "quarantined_tests": [later]}, with_a), [])
+        self.assertEqual(reasons(with_a, with_a), [])
+        self.assertEqual(reasons(with_a, self.JUNIT), [])
+        moved = reasons(self.JUNIT, {**with_a, "path": "out/k.xml"})
+        self.assertEqual((len(moved), moved[0].startswith("quarantines test `a`")), (2, True))
+        self.assertEqual(hr.report_loosening([hook()], [{**hook(with_a), "name": "q"}]), [])
 
 
 if __name__ == "__main__":
