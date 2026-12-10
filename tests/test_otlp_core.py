@@ -493,6 +493,8 @@ class TestExportProjection(unittest.TestCase):
         self.assertEqual(dict(root.events[2].attributes), {"factonio.decision.id": "d_b",
                                                            "factonio.decision.result": "ok_merged"})
         self.assertEqual(o._token("__a b__"), "a_b")
+        with self.assertRaises(ValueError):
+            o._decision_ns(_decision(ts="bad"))
 
     def test_cards_are_unique_sorted_and_bounded(self):
         cards = (_card("t_b", created_at=T0 + 10, started_at=T0 + 5), _card("t_a", completed_at=T0 + 20),
