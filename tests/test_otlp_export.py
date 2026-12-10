@@ -134,15 +134,18 @@ class TestFileSink(unittest.TestCase):
 
     def test_every_missing_parent_is_0700_under_umask_022_and_existing_ancestors_untouched(self):
         with isolated_hermes_home() as home:
-            os.chmod(home, 0o750)
+            existing = home / "existing"
             old = os.umask(0o022)
             try:
-                self.assertTrue(sinks.append_line(str(home / "deep" / "nested" / "traces.jsonl"), "{}"))
+                existing.mkdir()
+                before_mode = stat.S_IMODE(existing.stat().st_mode)
+                self.assertTrue(sinks.append_line(str(existing / "deep" / "nested" / "traces.jsonl"), "{}"))
             finally:
                 os.umask(old)
-            modes = {p: stat.S_IMODE(os.stat(home / p).st_mode) for p in ("deep", "deep/nested", "deep/nested/traces.jsonl")}
+            modes = {p: stat.S_IMODE(os.stat(existing / p).st_mode)
+                     for p in ("deep", "deep/nested", "deep/nested/traces.jsonl")}
             self.assertEqual(modes, {"deep": 0o700, "deep/nested": 0o700, "deep/nested/traces.jsonl": 0o600})
-            self.assertEqual(stat.S_IMODE(os.stat(home).st_mode), 0o750)
+            self.assertEqual((before_mode, stat.S_IMODE(existing.stat().st_mode)), (0o755, 0o755))
 
     def test_refuses_symlink_non_regular_and_multiline_targets(self):
         with isolated_hermes_home() as home:
@@ -200,6 +203,22 @@ class TestSettingsAndListeners(unittest.TestCase):
             _write_settings(home, otlp_export="file")
             self.assertTrue(sinks.current_settings().file_enabled)
             self.assertEqual(sinks.current_settings().file_path, str(_traces(home)))
+
+    def test_stored_tilde_file_path_expands_under_home_and_unknown_user_fails_closed(self):
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {"HOME": str(home)}):
+            _write_settings(home, otlp_export="file", otlp_file_path="~/traces/factory.jsonl")
+            settings = sinks.current_settings()
+            target = home / "traces" / "factory.jsonl"
+            self.assertEqual((settings.file_enabled, settings.file_path, settings.file_source),
+                             (True, str(target), "custom"))
+            trail.log_decision("note", workstream=WS, why="w")
+            self.assertEqual(len(target.read_text(encoding="utf-8").splitlines()), 1)
+            raw = {"otlp_file_path": "~/t.jsonl"}
+            self.assertEqual(sinks._expand_otlp_file_path(raw)["otlp_file_path"], str(home / "t.jsonl"))
+            self.assertEqual(raw, {"otlp_file_path": "~/t.jsonl"})
+            _write_settings(home, otlp_export="file", otlp_file_path="~nonexistentuser_factonio/t.jsonl")
+            settings = sinks.current_settings()
+            self.assertEqual((settings.file_enabled, settings.file_source), (False, "invalid"))
 
     def test_written_decisions_emit_once_and_replays_never_double_emit(self):
         with isolated_hermes_home() as home:
@@ -450,6 +469,18 @@ class TestTelemetryCli(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("Updated otlp_export", out)
             self.assertEqual(sinks.current_settings().export, "off")
+
+    def test_quoted_tilde_file_path_validates_under_home_and_unknown_user_is_refused(self):
+        with isolated_hermes_home() as home, _env(HOME=str(home)):
+            code, out, _ = self._run("telemetry", "--export", "file", "--file-path", "~/traces/cli.jsonl", "--json")
+            res = json.loads(out)
+            self.assertEqual((code, res["updated"], res["otlp_file"], res["sinks"]["file"]),
+                             (0, ["otlp_export", "otlp_file_path"],
+                              {"path": str(home / "traces" / "cli.jsonl"), "source": "custom"}, True))
+            before = (home / "config.yaml").read_bytes()
+            code, out, _ = self._run("telemetry", "--file-path", "~nonexistentuser_factonio/t.jsonl", "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertEqual((home / "config.yaml").read_bytes(), before)
 
     def test_invalid_values_exit_1_and_write_nothing(self):
         with isolated_hermes_home() as home:

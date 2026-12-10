@@ -105,9 +105,22 @@ def _stat_token(path: Path) -> Optional[tuple[Any, ...]]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _expand_otlp_file_path(settings: Mapping[str, Any]) -> Mapping[str, Any]:
+    """A copy of ``settings`` with a leading ``~`` in ``otlp_file_path`` expanded: the shell-side expansion the pure
+    absolute-only `resolve_otlp_settings` requires. An unresolvable ``~user`` (or NUL) stays raw so the core fails it
+    closed as invalid; ``settings`` itself is never mutated."""
+    raw = settings.get("otlp_file_path") if isinstance(settings, Mapping) else None
+    if not (isinstance(raw, str) and raw.strip().startswith("~")):
+        return settings
+    try:
+        return {**settings, "otlp_file_path": str(Path(raw.strip()).expanduser())}
+    except (RuntimeError, ValueError):
+        return settings
+
+
 def _resolve(path: Path, default: str) -> OtlpSettings:
     raw = read_plugin_settings_strict(path)
-    return _OFF if raw is None else resolve_otlp_settings(raw, default_file_path=default)
+    return _OFF if raw is None else resolve_otlp_settings(_expand_otlp_file_path(raw), default_file_path=default)
 
 
 def current_settings() -> OtlpSettings:
@@ -158,7 +171,7 @@ def telemetry_updates(*, export: Optional[str] = None, endpoint: Optional[str] =
     raw = read_plugin_settings_strict(config_path())
     if raw is None:
         raise ValueError(f"{_UNREADABLE}; nothing written")
-    resolved = resolve_otlp_settings({**raw, **updates}, default_file_path=default_file_path())
+    resolved = resolve_otlp_settings(_expand_otlp_file_path({**raw, **updates}), default_file_path=default_file_path())
     if "otlp_export" in updates and resolved.export_source == "invalid":
         raise ValueError("--export must be one of off, file, http, both")
     if "otlp_endpoint" in updates and resolved.endpoint_source == "invalid":
