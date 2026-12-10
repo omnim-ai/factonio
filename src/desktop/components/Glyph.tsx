@@ -20,17 +20,18 @@ const a11y = (label: string | undefined) => ({ role: label ? 'img' : undefined, 
 
 /**
  * The stock Hermes Desktop session spinner (ring + rounded quarter arc). The negative delay, fixed at mount, puts
- * every spinner on one shared rotation, so re-renders and late mounts never restart or desync it.
+ * every spinner on one shared rotation, so re-renders and late mounts never restart or desync it. Always an image
+ * named `label`, else "Running", so every running cue is announced.
  */
 function Spinner({ label }: { label: string | undefined }) {
   const delay = useMemo(() => `-${Math.floor((globalThis.performance?.now?.() ?? 0) % SPIN_PERIOD_MS)}ms`, [])
-  return <svg className="fc2-g fc2-spin" data-glyph="spinner" viewBox="0 0 10 10" focusable="false" style={{ animationDelay: delay }} {...a11y(label)}>
+  return <svg className="fc2-g fc2-spin" data-glyph="spinner" viewBox="0 0 10 10" focusable="false" style={{ animationDelay: delay }} {...a11y(label || 'Running')}>
     <circle key="r" cx={5} cy={5} fill="none" r={4} stroke="currentColor" strokeOpacity={0.25} strokeWidth={1.6} />
     <path key="a" d="M5 1a4 4 0 0 1 4 4" fill="none" stroke="currentColor" strokeLinecap="round" strokeWidth={1.6} />
   </svg>
 }
 
-/** One 11px state glyph; decorative unless `label` names it. The spinner is the only running cue. */
+/** One 11px state glyph; decorative unless `label` names it (the spinner is always named). The spinner is the only running cue. */
 export function Glyph({ kind, label }: { kind: GlyphKind; label?: string }) {
   if (kind === 'spin') return <Spinner label={label} />
   return <svg className="fc2-g" data-glyph={kind} viewBox="0 0 11 11" focusable="false" {...a11y(label)}>

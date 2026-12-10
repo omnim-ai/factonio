@@ -137,9 +137,10 @@ describe('session watch rail', () => {
     expect(get(row('pr:1'), byAttr('role', 'img')).props['aria-label']).toBe('Build passed, Mechanical Verification passed, AI Verification waiting, Merge Gate waiting')
     expect(normText(row('pr:1'))).toBe('Land me Ready to land')
     expect(normText(row('pr:2'))).toBe('Busy one 1h 0m')
-    // The spine's running step is decorative; the right slot's spinner is named "Running".
-    expect(findAll(row('pr:2'), byAttr('data-glyph', 'spinner')).map(h => [h.node.props['aria-hidden'], h.node.props['aria-label']])).toEqual([['true', undefined], [undefined, 'Running']])
-    const spin = get(row('pr:2'), byAttr('aria-label', 'Running'))
+    // Every spinner (the spine's running step and the right slot) is an image named "Running"; the spine keeps its aggregate name.
+    expect(findAll(tree, byAttr('data-glyph', 'spinner')).map(h => [h.node.props['role'], h.node.props['aria-label'], h.node.props['aria-hidden']])).toEqual(Array(2).fill(['img', 'Running', undefined]))
+    expect(get(row('pr:2'), hasCls('fc2-spine')).props['aria-label']).toContain('running')
+    const spin = findAll(row('pr:2'), byAttr('aria-label', 'Running'))[1]!.node
     expect([spin.props['className'], spin.props['viewBox'], spin.props['role'], spin.props['style']]).toEqual(['fc2-g fc2-spin', '0 0 10 10', 'img', { animationDelay: '-100ms' }])
     expect(findAll(spin, n => n.type === 'circle' || n.type === 'path').map(h => h.node.props)).toEqual([
       { cx: 5, cy: 5, fill: 'none', r: 4, stroke: 'currentColor', strokeOpacity: 0.25, strokeWidth: 1.6, children: null },

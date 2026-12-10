@@ -1139,7 +1139,7 @@ function Spinner({ label }) {
     viewBox: "0 0 10 10",
     focusable: "false",
     style: { animationDelay: delay },
-    ...a11y(label),
+    ...a11y(label || "Running"),
     children: [
       /* @__PURE__ */ jsx("circle", {
         cx: 5,
