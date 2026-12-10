@@ -953,37 +953,6 @@ export const DASHBOARD_AUDIT = trailAudit(DASHBOARD_TRAIL, [
   { kind: 'weak_evidence', severity: 'medium', decision_id: 'd_c4f08e2a91b7', decision: 'verify_carryover', message: 'Carryover pass cites a patch-id match but records no rerun of the touched files.' },
 ]);
 
-const SB_WS = 'omnim-ai-factonio-sidebar-ia-v2';
-const SB_META = 'omnim-ai-factonio-cards-enrichment';
-export const SIDEBAR_TRAIL = [
-  d({ id: 'd_5b10c2e4a801', ts: trailIso(310), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'define', card_id: 't_7c21a9e4', decision: 'start_workstream', why: 'Started Sidebar IA v2 as two delivery units (PR #63, PR #65).', evidence: { card_id: 't_7c21a9e4', units: 2 }, result: 'spawned' }),
-  d({ id: 'd_5b10c2e4a802', ts: trailIso(276), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_7c21aa10', actor: 'human', decision: 'approve_design', why: 'Approved the unit lanes and flow chart in both themes at 280px and 320px.', evidence: { card_id: 't_7c21aa10', design_provider: 'claude-design' }, result: 'approved' }),
-  d({ id: 'd_5b10c2e4a803', ts: trailIso(132), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'gate', card_id: 't_63f2i', decision: 'change_gate', why: 'Both checks passed on the exact head after fix round 2.', evidence: { change_id: 63, head_sha: '7c1e9a04d2', checks_passed: 6 }, result: 'ready' }),
-  d({ id: 'd_5b10c2e4a804', ts: trailIso(130), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'merge', card_id: 't_63f2i', decision: 'land_change', why: 'PR #63 squash-merged.', evidence: { change_id: 63, head_sha: '7c1e9a04d2', method: 'squash' }, result: 'merged' }),
-  d({ id: 'd_5b10c2e4a805', ts: trailIso(22), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'build', card_id: 't_65f2i', decision: 'spawn_fix_round', why: 'Fix round 2 of 3 for PR #65: token-only arc stroke.', evidence: { pr_number: 65, fix_round: 2 }, result: 'spawned' }),
-  d({ id: 'd_7d21c0e5a901', ts: trailIso(95), workstream: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'build', card_id: 't_a1b2c3d4', actor: 'worker', decision: 'spawn_build', why: 'Enrich /cards metadata.', evidence: { card_id: 't_a1b2c3d4' }, result: 'spawned' }),
-  d({ id: 'd_7d21c0e5a902', ts: trailIso(12), workstream: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_a1b2c3d4', decision: 'spawn_verify', why: 'publish_policy is ask: verifying feat/cards-enrichment locally before any push.', evidence: { branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c' }, result: 'spawned' }),
-];
-
-// Workflow demo ledger: each entry appears from `step` onward (index into WORKFLOW_DEMO_HTML STEPS).
-const WF = 'acme-payments-api-rate-limit-i42';
-const wf = (step, mins, o) => ({ step, ...d({ workstream: WF, repo_slug: 'acme-payments-api', ts: trailIso(mins), ...o }) });
-const WORKFLOW_TRAIL = [
-  wf(0, 40, { id: 'd_a42e00000001', phase: 'define', card_id: 't_def42', decision: 'start_workstream', why: 'Issue #42: token-bucket rate limiting.', evidence: { card_id: 't_def42' }, result: 'spawned' }),
-  wf(1, 36, { id: 'd_a42e00000002', phase: 'design', card_id: 't_des42', decision: 'spawn_design', why: 'has_ui=true; Claude Design previews.', evidence: { design_provider: 'claude-design' }, result: 'spawned' }),
-  wf(2, 31, { id: 'd_a42e00000003', phase: 'design', card_id: 't_des42', actor: 'human', decision: 'design_approved', why: 'Quota badge states approved.', evidence: {}, result: 'approved' }),
-  wf(2, 30, { id: 'd_a42e00000004', phase: 'build', card_id: 't_imp42a', decision: 'spawn_build', why: 'Two parallel worktree units.', evidence: { units: 2 }, result: 'spawned' }),
-  wf(3, 24, { id: 'd_a42e00000005', phase: 'verify', card_id: 't_imp42a', decision: 'spawn_verify', why: 'PR #42 opened at 9c4e1a2.', evidence: { pr_number: 42, head_sha: '9c4e1a2f60' }, result: 'spawned' }),
-  wf(4, 20, { id: 'd_a42e00000006', phase: 'verify', card_id: 't_vd42', decision: 'verify_code_verdict', why: 'Diff matches spec.md.', evidence: { pr_number: 42, head_sha: '9c4e1a2f60', tests_passed: 48 }, result: 'pass' }),
-  wf(4, 19, { id: 'd_a42e00000007', phase: 'verify', card_id: 't_vb42', decision: 'verify_behavior_verdict', why: 'Concurrent burst overshoots quota by +1; Retry-After: 0.', evidence: { pr_number: 42, head_sha: '9c4e1a2f60', tests_passed: 3, tests_failed: 1 }, result: 'reject' }),
-  wf(5, 15, { id: 'd_a42e00000008', phase: 'build', card_id: 't_imp42fix', decision: 'spawn_fix_round', why: 'Fix Round 1 of 3: atomic debit.', evidence: { pr_number: 42, fix_round: 1 }, result: 'spawned' }),
-  wf(6, 8, { id: 'd_a42e00000009', phase: 'verify', card_id: 't_vd42r2', decision: 'verify_carryover', why: 'patch-id matched unchanged hunks; reran the touched files only.', evidence: { pr_number: 42, head_sha: 'f8b30d9a11', patch_id: '3be0c1d9a4f2', tests_passed: 52 }, result: 'pass' }),
-  wf(6, 6, { id: 'd_a42e0000000a', phase: 'verify', card_id: 't_vb42r2', decision: 'verify_behavior_verdict', why: 'All 4 holdout checks pass, including the 32-way concurrent burst.', evidence: { pr_number: 42, head_sha: 'f8b30d9a11', tests_passed: 4, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_a42e00000007' }),
-  wf(6, 4, { id: 'd_a42e0000000b', phase: 'gate', card_id: 't_imp42fix', decision: 'change_gate', why: 'All merge gate tiers clear on the exact head.', evidence: { change_id: 42, head_sha: 'f8b30d9a11', checks_passed: 6 }, result: 'ready' }),
-  wf(6, 3, { id: 'd_a42e0000000c', phase: 'merge', card_id: 't_imp42fix', decision: 'land_change', why: 'PR #42 merged.', evidence: { change_id: 42, head_sha: 'f8b30d9a11', method: 'squash' }, result: 'merged' }),
-];
-export const workflowTrail = step => WORKFLOW_TRAIL.filter(x => x.step <= step).map(({ step: _s, ...rest }) => rest);
-
 // ---------------------------------------------------------------------------
 // /v2 fixtures (shapes of dashboard/schemas.py, checked by tests/test_desktop_plugin.py). One section per
 // surface: each Unit edits only its own section. `bootPlugin` answers `/status` and `/v2/*` from here.
@@ -1131,12 +1100,124 @@ export const V2_POLICY = {
   doctor: { ok: true, failing: [], warnings_count: 0, checks: [{ name: 'kanban', ok: true }] },
 };
 
+// ===== v2 fixtures: rail, Beacon popover and ::your-turn (Unit 6) =====
+// The focused session `sess_demo` watches four workstreams (the done one hides under Active). A scene may answer
+// any `/status` or `/v2/*` read itself through `window.__fcV2Scene(route, query)` (sidebar and workflow scenes).
+export const RAIL_SESSION = 'sess_demo';
+const RAIL_LABEL = { needs_you: 'Needs you', attention: 'Attention', in_progress: 'In progress', waiting: 'Waiting', done: 'Done' };
+const RAIL_TONE = { needs_you: 'warn', attention: 'bad', in_progress: 'info', waiting: 'muted', done: 'ok' };
+const RAIL_STAGES = [['build', 'Build'], ['mechanical_verification', 'Mechanical Verification'], ['ai_verification', 'AI Verification'], ['merge_gate', 'Merge Gate']];
+export const RAIL_TAXONOMY = {
+  ...V2_TAXONOMY,
+  inbox_kinds: [['land_change', 'Land change'], ['approve_design', 'Approve design'], ['approve_harness', 'Approve harness'], ['reply_blocked', 'Reply to blocked card'],
+    ['review_rejection', 'Review rejection'], ['publish_change', 'Publish change'], ['audit_finding', 'Audit finding']].map(([code, label]) => ({ code, label })),
+};
+export const railUnit = (key, title, state, spine) => ({ key, title, state, spine });
+export const railWs = (workstream, title, status, units, o = {}) => ({
+  workstream, title, repo: V2_REPO, mode: 'feature', status, status_label: RAIL_LABEL[status], tone: RAIL_TONE[status],
+  framing: { define: 'done', design: 'done' }, planned_units: units.length, done_units: units.filter(u => u.state === 'merged').length,
+  running_count: units.filter(u => u.state === 'running').length, needs_you_count: 0, latest_activity_ms: V2_NOW - 60000,
+  created_ms: V2_NOW - 86400000, version: `rw-${workstream}`, units, ...o,
+});
+/** `{scope, workstreams, counts}` with served per-status counts of the whole list. */
+export const railList = (scope, workstreams) => ({
+  scope, workstreams, next_cursor: null, has_more: false, total_count: workstreams.length,
+  counts: Object.fromEntries(Object.keys(RAIL_LABEL).map(s => [s, workstreams.filter(w => w.status === s).length])),
+});
+/** A detail payload: each unit's 4 stages from its spine (`mins` ago per stage start), live anchors while running. */
+export function railDetail(summary, timing = {}) {
+  return {
+    ...summary, arenas: [], actions: [],
+    units: summary.units.map(u => {
+      const t = timing[u.key] || {};
+      const starts = t.starts || [140, 110, 80, 40];
+      const anchors = u.state === 'running' ? [V2_NOW - (t.liveSecs ?? 252) * 1000] : [];
+      return { ...u, badge: RAIL_LABEL.in_progress, tone: 'info', change: null,
+        stage_flow: RAIL_STAGES.map(([stage, label], i) => ({ stage, label, status: u.spine[i],
+          started_ms: u.spine[i] === 'pending' ? null : V2_NOW - starts[i] * 60000,
+          ended_ms: ['pending', 'running'].includes(u.spine[i]) ? null : V2_NOW - (starts[i + 1] ?? 4) * 60000 })),
+        checks: [], merge_gate: null, rounds: [], panel: null, countersign: null, actions: [], active_seconds: t.active ?? 1800, wall_seconds: t.wall ?? 2400,
+        anchor_epoch_ms: anchors[0] ?? null, live_anchors_ms: anchors };
+    }),
+  };
+}
+export const railItem = (id, kind, needs, title, o = {}) => ({
+  id, kind, needs_you: needs, title, sentence: o.sentence || title, context: o.context ?? null, workstream: o.workstream ?? null, unit_key: o.unit_key ?? null,
+  repo: o.repo ?? V2_REPO, card_id: null, created_ms: V2_NOW - (o.ago ?? 10) * 60000, deep_link: o.workstream ? `/v2/workstreams/${o.workstream}` : '/v2/inbox', actions: [],
+});
+export const railInbox = (scope, items) => {
+  const need = items.filter(i => i.needs_you);
+  return { scope, version: `ri-${items.length}`, items, summary: { need_you_count: need.length, running_count: 0, preview: need.slice(0, 5).map(i => ({ kind: i.kind, title: i.title })) } };
+};
+const RW_UI = 'omnim-ai-factonio-ui-v2-w2';
+const RW_CHK = 'omnim-ai-factonio-checkout-retry';
+const RW_TRAIL = 'omnim-ai-factonio-trail-keyset';
+const RW_CACHE = 'omnim-ai-factonio-cache-miss-spike';
+const P = 'pass';
+export const RAIL_WORKSTREAMS = railList('session', [
+  railWs(RW_UI, 'UI-v2 Wave 2: thin desktop UI', 'needs_you', [
+    railUnit('pr:352', 'Client foundation: live feed and executor', 'gate_wait', [P, P, P, 'warn']),
+    railUnit('pr:354', 'Session watch rail and Beacon popover', 'running', [P, P, 'running', 'pending']),
+    railUnit('pr:355', 'Ledger and Insights', 'running', ['running', 'pending', 'pending', 'pending']),
+    railUnit('branch:repos', 'Repositories and policy', 'queued', ['pending', 'pending', 'pending', 'pending']),
+  ], { needs_you_count: 1 }),
+  railWs(RW_CHK, 'Idempotent checkout retries', 'attention', [
+    railUnit('pr:68', 'Retry declined card captures', 'attention', [P, P, 'fail', 'pending']),
+    railUnit('branch:idem', 'Idempotency keys for capture retries', 'needs_input', ['warn', 'pending', 'pending', 'pending']),
+  ], { needs_you_count: 1 }),
+  railWs(RW_TRAIL, 'Trail keyset pagination', 'in_progress', [
+    railUnit('pr:47', 'Keyset cursor for the trail', 'merged', [P, P, P, P]),
+    railUnit('pr:49', 'Decision type registry', 'merged', [P, P, P, P]),
+    railUnit('pr:51', 'Server facets', 'merged', [P, P, P, P]),
+    railUnit('pr:53', 'Change feed cursor', 'running', [P, 'running', 'pending', 'pending']),
+  ]),
+  railWs(RW_CACHE, 'Cache-miss spike investigation', 'done', [], { mode: 'investigate', framing: { define: 'done', design: null }, planned_units: 0 }),
+]);
+export const RAIL_INBOX = railInbox('session', [
+  railItem(`land_change:${V2_REPO}:352`, 'land_change', true, 'PR #352 is ready to land', { workstream: RW_UI, unit_key: 'pr:352', context: 'UI-v2 W2 · PR #352 · Merge Gate' }),
+  railItem(`reply_blocked:${V2_REPO}:idem`, 'reply_blocked', true, 'Choose where idempotency keys are stored', { workstream: RW_CHK, unit_key: 'branch:idem', context: 'Checkout retries · Build' }),
+  railItem(`review_rejection:${V2_REPO}:68`, 'review_rejection', false, 'Code Check rejected PR #68; Retry 1 is queued', { workstream: RW_CHK, unit_key: 'pr:68', context: 'Checkout retries · AI Verification' }),
+]);
+export const RAIL_GLOBAL_INBOX = railInbox('global', [
+  ...RAIL_INBOX.items.slice(0, 2),
+  railItem(`approve_harness:${V2_REPO}`, 'approve_harness', true, 'Harness commands changed in omnim-ai/factonio', { context: 'omnim-ai/factonio · Harness', ago: 20 }),
+  RAIL_INBOX.items[2],
+].map(i => ({ ...i })));
+// `GET /v2/workstreams?scope=global&status=in_progress`: this session's in-progress workstream plus another session's.
+export const RAIL_RUNNING = railList('global', [
+  railWs('acme-payments-api-rate-limit-i42', 'Token-bucket rate limiting for /v1/events', 'in_progress', [
+    railUnit('pr:42', 'Token-bucket middleware and Retry-After', 'running', [P, P, 'running', 'pending']),
+    railUnit('branch:quota-badge', 'Live quota badge component', 'running', ['running', 'pending', 'pending', 'pending']),
+  ], { repo: 'acme-payments-api' }),
+  ...RAIL_WORKSTREAMS.workstreams.filter(w => w.status === 'in_progress'),
+]);
+export const RAIL_DETAILS = Object.fromEntries(RAIL_WORKSTREAMS.workstreams.map(w => [`/v2/workstreams/${w.workstream}`, railDetail(w, {
+  'pr:354': { liveSecs: 252, active: 1500 }, 'pr:355': { liveSecs: 610, active: 0 }, 'pr:53': { liveSecs: 95, active: 2100 },
+})]));
+export const RAIL_STATUS = { ...V2_STATUS, attention: { ...V2_ATTENTION, need_you_count: 3, running_count: 4, preview: RAIL_GLOBAL_INBOX.summary.preview } };
+export const V2_RAIL_SCHEMAS = {
+  [`/v2/workstreams?scope=session&session_id=${RAIL_SESSION}`]: 'WorkstreamListResponse', [`/v2/inbox?scope=session&session_id=${RAIL_SESSION}`]: 'InboxResponse',
+  '/v2/workstreams?scope=global&status=in_progress': 'WorkstreamListResponse',
+  ...Object.fromEntries(Object.keys(RAIL_DETAILS).map(p => [p, 'WorkstreamDetailResponse'])),
+};
+/** Unit 6 answers: the scene override first, then the session-scoped and running reads and their details. */
+export function v2RailFixture(route, query) {
+  const scene = typeof globalThis.__fcV2Scene === 'function' ? globalThis.__fcV2Scene(route, query) : undefined;
+  if (scene !== undefined) return scene;
+  const q = new URLSearchParams(query);
+  if (route === '/v2/workstreams' && q.get('scope') === 'session') return RAIL_WORKSTREAMS;
+  if (route === '/v2/inbox' && q.get('scope') === 'session') return RAIL_INBOX;
+  if (route === '/v2/workstreams' && q.get('status') === 'in_progress') return RAIL_RUNNING;
+  return RAIL_DETAILS[route];
+}
+
 // ===== v2 router =====
 // Fixture path -> dashboard/schemas.py model (tests/test_desktop_plugin.py validates every fixture).
 export const V2_SCHEMAS = {
   '/status': 'StatusResponse', '/v2/meta/taxonomy': 'TaxonomyResponse', '/v2/events': 'EventsResponse', '/v2/refresh': 'V2RefreshResponse',
   '/v2/inbox': 'InboxResponse', '/v2/workstreams': 'WorkstreamListResponse', [`/v2/workstreams/${V2_WS}`]: 'WorkstreamDetailResponse',
   '/v2/trail': 'LedgerResponse', '/v2/insights': 'InsightsResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse',
+  ...V2_RAIL_SCHEMAS,
 };
 const V2_ROUTES = {
   '/status': () => V2_STATUS, '/v2/meta/taxonomy': () => V2_TAXONOMY, '/v2/refresh': () => V2_REFRESH, '/v2/inbox': () => V2_INBOX,
@@ -1147,6 +1228,8 @@ const V2_ROUTES = {
 export function v2Fixture(path) {
   const [route, query = ''] = String(path).split('?');
   if (route === '/v2/events') return query.includes('since=') ? new Promise(() => {}) : V2_EVENTS_FIRST;
+  const rail = v2RailFixture(route, query);
+  if (rail !== undefined) return rail;
   const answer = V2_ROUTES[route];
   return answer ? answer() : undefined;
 }
@@ -1163,7 +1246,8 @@ export async function bootPlugin(restHandler) {
     rest: (path, opts) => {
       restLog.push({ at: Date.now(), method: (opts && opts.method) || 'GET', path, body: opts && opts.body !== undefined ? opts.body : null });
       const v2 = v2Fixture(path);
-      return v2 === undefined ? restHandler(path, opts) : v2;
+      // The SDK's `rest` always answers with a promise.
+      return Promise.resolve(v2 === undefined ? restHandler(path, opts) : v2);
     },
     storage: {
       get: (k) => storage.get(k),
@@ -1278,7 +1362,9 @@ SIDEBAR_HTML = f"""<!doctype html>
 <head>
   <meta charset="utf-8" />
   <title>Factonio Right Sidebar</title>
-  <style>{DESKTOP_SHELL_CSS}</style>
+  <style>{DESKTOP_SHELL_CSS}
+    .hd-yt {{ max-width: 560px; }}
+  </style>
   {BOOT_SNIPPET}
 </head>
 <body>
@@ -1294,20 +1380,17 @@ SIDEBAR_HTML = f"""<!doctype html>
       <div class="hd-chat">
         <div class="hd-msg">
           <div class="hd-msg-user">
-            Ship Sidebar IA v2: one lane per PR, a live flow chart per unit, and fold the noise.
+            Ship UI-v2 Wave 2: a thin desktop client of the /v2 projections, with a calm watch rail.
           </div>
         </div>
         <div class="hd-msg">
           <div class="hd-msg-role">Hermes · factonio:orchestrator</div>
           <div class="hd-msg-bot">
-            <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · 2 units</div>
-            <div>Definition and the approved Phase 1b design are shared by both units. <strong>PR #63</strong> merged after two bounded retries, so its lane folds to one line.</div>
-            <div class="hd-tool-chip"><span class="dot run"></span>PR #65 · Retry 2 of 3 · Code Check PASS · Behavior Check running</div>
-            <div>Each lane draws <code>Build → Checks (Code | Behavior) → Gate</code> with the retry loop underneath, filling the pane at any width. Superseded round-1 rejects fold into the round history.</div>
-            <div style="border:1px solid var(--ui-stroke-secondary);border-radius:8px;padding:10px 12px;background:var(--ui-bg-elevated);font-size:12px;">
-              <div style="font-weight:600;margin-bottom:4px;">Your turn · checkout-retry</div>
-              <div style="color:var(--ui-text-primary);">PR #68's Code Check panel disagrees, and <code>feat/idempotency-key</code> is waiting on a storage question. <code>feat/cards-enrichment</code> is verified locally and ready to publish.</div>
-            </div>
+            <div class="hd-tool-chip"><span class="dot"></span>factonio_start · repo=omnim-ai/factonio · 4 units</div>
+            <div>Definition and the approved design are shared by every unit. <strong>PR #352</strong> passed every gate and waits for you to land it; two more units are building.</div>
+            <div class="hd-tool-chip"><span class="dot run"></span>PR #354 · AI Verification running · PR #355 · Build running</div>
+            <div>The rail follows this session only. The Beacon below counts what needs you in every session.</div>
+            <div class="hd-yt" id="yt-mount"></div>
           </div>
         </div>
       </div>
@@ -1324,171 +1407,55 @@ SIDEBAR_HTML = f"""<!doctype html>
         <span>omnim-ai/factonio</span>
         <span>model: anthropic/claude-sonnet-4-5</span>
       </div>
-      <div class="hd-statusbar-right">
-        <button type="button" class="fc-pill"><span class="fc-dot fc-dot-red"></span><span>Factonio 1 run · 2 attn</span></button>
-      </div>
+      <div class="hd-statusbar-right" id="pill-mount"></div>
     </div>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, trailPayload, SIDEBAR_TRAIL }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, RAIL_GLOBAL_INBOX, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
-    const NOW = Math.floor(Date.now() / 1000);
-    const T = s => NOW - s;
-    const IA = 'omnim-ai-factonio-sidebar-ia-v2';
-    const META = 'omnim-ai-factonio-cards-enrichment';
-    const CHK = 'omnim-ai-factonio-checkout-retry';
-    const INV = 'omnim-ai-factonio-cache-miss-spike';
-    const LOCAL = {{ repo: 'omnim-ai/factonio', branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c3f5a2e8d61b0c9f47a3e2d1b5c8a90', source: 'metadata', pr_title: 'feat(metrics): enrich /cards metadata', pr_body: 'Adds additive card fields. Verified locally: Code Check PASS · Behavior Check PASS.' }};
-    const IDEM = {{ repo: 'omnim-ai/factonio', branch: 'feat/idempotency-key', base_branch: 'main', head_sha: null, source: 'metadata' }};
-    // GET /cards `pr.head_sha`: the newest run's full head commit per PR.
-    const HEADS = {{ 63: '7c1e9a04d2b3f5a6c7d8e9f0a1b2c3d4e5f6a7b8', 65: '5b7c1d9e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c', 66: '8f312d409c1a77e3b6f1a2d4c8e90b312d409c1a', 68: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', 70: 'e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3' }};
-    const pr = n => ({{ repo: 'omnim-ai/factonio', number: n, url: `https://github.com/omnim-ai/factonio/pull/${{n}}`, head_sha: HEADS[n] ?? null }});
-    const base = {{
-      provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [],
-      block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null,
-      last_outcome: 'completed', last_error: null, summary: null, completed_at: null, session_id: 'sess_demo',
+    // Global reads of this scene: 3 need you across sessions (2 here), with the real inbox-kind labels.
+    window.__fcV2Scene = (route, query) => {{
+      if (route === '/status') return RAIL_STATUS;
+      if (route === '/v2/meta/taxonomy') return RAIL_TAXONOMY;
+      if (route === '/v2/inbox' && !query.includes('scope=session')) return RAIL_GLOBAL_INBOX;
+      return undefined;
     }};
-    // Mirrors GET /cards `_apply_forge_change`: a numbered target carries its canonical `change`.
-    const c = o => ({{ ...base, ...o, change: o.pr ? {{ forge: 'github', change_id: o.pr.number, url: o.pr.url }} : null }});
-    const done = (secs, dur) => ({{ status: 'done', created_at: T(secs), started_at: T(secs - 10), completed_at: T(secs - dur - 10), elapsed_seconds: dur, active_duration_seconds: Math.round(dur * 0.8) }});
-    const gpt = {{ model: 'gpt-6.1-sol', provider: 'openai' }};
-    // One delivery unit: Build + Code/Behavior checks per round; `rounds` are [implTitle, diffVerdict, bbVerdict, diffTitle, bbTitle].
-    function unit(prefix, workstream, target, rounds, start) {{
-      const out = [];
-      let parent = null;
-      rounds.forEach(([impl, dv, bv, dt, bt], i) => {{
-        const t0 = start - i * 2400;
-        const id = `${{prefix}}${{i ? `f${{i}}` : 'r1'}}`;
-        out.push(c({{ id: `${{id}}i`, workstream, phase: 'build', title: `[implement] ${{impl}}`, parents: parent ? [parent] : [], ...target, ...done(t0, 1500) }}));
-        const vd = c({{ id: `${{id}}d`, workstream, phase: 'verify-code', verdict: dv, title: `[verify-diff] ${{dt || 'Code Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 420) }});
-        const vb = c({{ id: `${{id}}b`, workstream, phase: 'verify-behavior', verdict: bv, title: `[verify-blackbox] ${{bt || 'Behavior Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 720) }});
-        out.push(vd, vb);
-        parent = dv === 'reject' ? vd.id : vb.id;
-      }});
-      return out;
-    }}
-    const U63 = unit('t_63', IA, {{ pr: pr(63) }}, [
-      ['Settings tab & repos table', 'pass', 'reject', null, 'Repos table overflows at 1024px'],
-      ['Fix table overflow', 'reject', 'pass', 'Settings save skips validation'],
-      ['Validate on save', 'pass', 'pass'],
-    ], 21000);
-    const U65 = unit('t_65', IA, {{ pr: pr(65) }}, [
-      ['Multi-PR delivery units & live cues', 'pass', 'reject', null, 'Fix arc clips at 280px'],
-      ['Responsive viewBox', 'reject', 'pass', 'Hardcoded hex in arc stroke'],
-      ['Token-only arc stroke', 'pass', null],
-    ], 9000);
-    // PR #66: the owner countersigned its rejected Code Check (calm, settled, Merge Gate still open).
-    const U66 = unit('t_66', IA, {{ pr: pr(66) }}, [['Pin idle socket reaper', 'reject', 'pass', 'Idle socket reaper timing']], 8000);
-    U66[1].summary = 'Fallback timer can hold one idle socket open for 15s during rapid half-open flips.';
-    const COUNTERSIGN = {{ id: 'd_7c41e9a0b312', ts: new Date((NOW - 600) * 1000).toISOString(), workstream: IA, decision: 'countersign_rejection', phase: 'merge', result: 'countersigned', actor: 'human', is_superseded: false,
-      why: 'The pool reaper closes idle sockets at 15s; accepted until the v2 pool rewrite.', evidence: {{ change_id: 66, repo: 'omnim-ai/factonio', head_sha: HEADS[66], verify_card_ids: ['t_66r1d'], panel_id: null }} }};
-    // Fix round 2 is mid-verification: Behavior Check still running.
-    Object.assign(U65[U65.length - 1], {{ status: 'running', completed_at: null, verdict: null, title: '[verify-blackbox] Behavior Check: unit lanes at 280px & 320px', elapsed_seconds: 252, active_duration_seconds: 252 }});
-    const U68 = [
-      c({{ id: 't_68i', workstream: CHK, phase: 'build', title: '[implement] Retry declined captures', pr: pr(68), ...done(5200, 2280) }}),
-      c({{ id: 't_68da', workstream: CHK, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Code Check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
-      c({{ id: 't_68do', workstream: CHK, phase: 'verify-code', verdict: 'reject', title: '[verify-diff] Code Check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
-      c({{ id: 't_68b', workstream: CHK, phase: 'verify-behavior', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
-      // PR #70: Mechanical Verification held the first Build (Formal Check out of sync), so the Retry came from them.
-      c({{ id: 't_70i', workstream: CHK, phase: 'build', title: '[implement] Ledger rows for declined captures', pr: pr(70), ...done(4600, 1500) }}),
-      c({{ id: 't_70f', workstream: CHK, phase: 'build', title: '[implement] Ledger rows for declined captures', pr: pr(70), parents: ['t_70i'], ...done(2200, 1100) }}),
-      c({{ id: 't_idem', workstream: CHK, phase: 'build', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM,
-        // Opt-in factonio_summary fields (GET /cards): a plain-English name and attention summary; raw text stays in the drawer.
-        display_title: 'Idempotency keys for capture retries',
-        attention_summary: {{ kind: 'card_attention', headline: 'Choose where idempotency keys are stored', detail: 'The Build is paused on a storage decision: Redis with a 24h TTL, or Postgres beside the payment row. Reply in chat to continue.' }}, created_at: T(1500), started_at: T(1490), elapsed_seconds: 1490, active_duration_seconds: 1080 }}),
-    ];
-    const CARDS = [
-      c({{ id: 't_7c21a9e4', workstream: IA, phase: 'define', title: '[define] Spec: Sidebar IA v2 multi-PR delivery units', model: 'claude-opus-5-5', ...done(26000, 840) }}),
-      c({{ id: 't_7c21aa10', workstream: IA, phase: 'design', title: '[design] DESIGN.md + preview.html for unit lanes & flow chart', parents: ['t_7c21a9e4'], ...done(24500, 1320) }}),
-      ...U63, ...U66, ...U65,
-      c({{ id: 't_a1b2c3d0', workstream: META, phase: 'define', title: '[define] Spec: refresh /cards metadata', ...done(6200, 290) }}),
-      c({{ id: 't_a1b2c3d4', workstream: META, phase: 'build', title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_a1b2c3d0'], local_target: LOCAL, summary: 'Added additive card fields and updated unit tests.', ...done(5100, 1980) }}),
-      c({{ id: 't_a1b2c3e0', workstream: META, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Review feat/cards-enrichment against spec.md', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 200) }}),
-      c({{ id: 't_a1b2c3e1', workstream: META, phase: 'verify-behavior', verdict: 'pass', title: '[verify-blackbox] API contract run for /cards', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 210) }}),
-      c({{ id: 't_4f80aa02', workstream: CHK, phase: 'define', title: '[define] Spec: idempotent checkout retries', ...done(7400, 720) }}),
-      ...U68,
-      c({{ id: 't_c4e11a01', workstream: INV, phase: 'define', title: '[define] [investigate] Why do /cards cache misses spike after 0.3.0?', ...done(3400, 1620) }}),
-    ];
-    // GET /cards `mechanical_verifications`: newest Mechanical Verification summary per PR / local branch (counts only).
-    const iso = secsAgo => new Date((NOW - secsAgo) * 1000).toISOString();
-    const counts = o => ({{ harness_passed: 4, harness_total: 4, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o }});
-    const gate = o => ({{ decision_id: 'd_0a1b2c3d4e5f', ts: iso(60), repo: 'omnim-ai-factonio', target_mode: 'pr', branch: null, base_branch: 'main', head_sha: '7c1e9a04d2b3f5a6c7d8e9f0a1b2c3d4e5f6a7b8', status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'pass', ci_gate: {{ policy: 'auto', required: false, status: 'skipped' }}, gate_loosening: false, formal_in_sync: true, counts: counts({{}}), blackbox_mode: null, live: false, duration_s: 138.4, check_group_durations: {{ harness: 96.2, formal: 42.1, ci: null }}, hooks: [], ...o }});
-    // Public per-hook timings (names, kinds, statuses, durations only) as GET /cards exposes them.
-    const hook = (name, kind, status, duration_s, timeout_s = 600) => ({{ name, kind, optional: false, status, duration_s, timeout_s }});
-    const HOOKS70 = [hook('compileall', 'static_check', 'pass', 4.2), hook('ruff-static', 'static_check', 'pass', 6.8), hook('mypy-core', 'static_check', 'pass', 38.5), hook('architecture-invariants', 'architecture', 'pass', 11.3), hook('fast-path-formal', 'formal_spec', 'fail', 42.1)];
-    const GATES = {{
-      [IA]: [gate({{ pr_number: 65, ts: iso(4000), ci_gate: {{ policy: 'always', required: true, status: 'pass' }}, counts: counts({{ ci_passed: 6 }}) }}), gate({{ pr_number: 66, ts: iso(6000), head_sha: HEADS[66] }}), gate({{ pr_number: 63, ts: iso(16000) }})],
-      [META]: [gate({{ target_mode: 'local', pr_number: null, branch: 'feat/cards-enrichment', ts: iso(4800), formal_spec: 'skipped', counts: counts({{ formal_hooks: 0 }}) }})],
-      [CHK]: [gate({{ pr_number: 68, ts: iso(3000), duration_s: 96.7, check_group_durations: {{ harness: 71.4, formal: 25.3, ci: null }} }}), gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}), hooks: HOOKS70 }})],
-    }};
-    // GET /cards `change_gates`: the stored, barrier-scrubbed Merge Gate snapshot of each open remote Change.
-    const ck = (name, status, duration_s, optional = false) => ({{ name, status, optional, duration_s }});
-    const cg = (n, o) => ({{ schema_version: 1, repo: 'omnim-ai/factonio', repo_slug: 'omnim-ai-factonio', forge: 'github', forge_label: 'GitHub', change_id: n, change_ref: `#${{n}}`, url: pr(n).url, state: 'open', head_sha: HEADS[n], base_branch: 'main', ok: true, error_kind: null, has_required_checks: true,
-      ci: {{ checks: [], checks_truncated: false, head_rollup_state: null }}, reviews: {{ approved: null, review_decision: null, unresolved_threads: 0, threads_truncated: false, approval_gates: [], clear_confirmed: true }},
-      branch: {{ mergeable: true, merge_state_status: 'CLEAN', conflicts: false, behind: false, draft: false }}, blocker_category: null, ready_to_merge: false, checked_at: iso(40), last_ok_at: iso(40), source: 'background_refresh', ...o }});
-    const CI_RUN = [ck('e2e:desktop', 'running', 192), ck('test:integration', 'running', 170), ck('pages:preview', 'queued', null, true), ck('lint', 'pass', 41), ck('test:unit', 'pass', 130), ck('build:image', 'pass', 115), ck('sast', 'pass', 62)];
-    const CI_PASS = [ck('ruff', 'pass', 18), ck('mypy', 'pass', 52), ck('unit tests (py3.12)', 'pass', 161), ck('unit tests (py3.14)', 'pass', 158), ck('desktop-typecheck', 'pass', 70), ck('desktop-lint', 'pass', 34)];
-    const CHANGE_GATES = {{
-      [IA]: [cg(65, {{ ci: {{ checks: CI_RUN }} }})],
-      [CHK]: [cg(68, {{ ci: {{ checks: CI_PASS }}, checked_at: iso(70), last_ok_at: iso(70) }}), cg(70, {{ head_sha: '0c4f8a1b2c3d4e5f60718293a4b5c6d7e8f90123', ci: {{ checks: CI_PASS }}, checked_at: iso(2400), last_ok_at: iso(2400) }})],
-    }};
-    // GET /cards additive context: modes, max_retries, planned_units, merged_prs, mechanical_verifications and change_gates per workstream.
-    // Opt-in factonio_summary enrichment: human-readable workstream / unit names and panel summaries.
-    const WORKSTREAMS = {{
-      [IA]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA], change_gates: CHANGE_GATES[IA], governing_trail: [COUNTERSIGN],
-        display_name: 'Sidebar IA v2: multi-PR delivery units', unit_names: {{ 'card:t_63r1i': 'Settings tab and repositories table', 'card:t_66r1i': 'Idle socket reaper', 'card:t_65r1i': 'Delivery units with live cues' }} }},
-      [META]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], change_gates: [], display_name: 'Richer /cards metadata' }},
-      [CHK]: {{ mode: 'refactor', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK], change_gates: CHANGE_GATES[CHK],
-        display_name: 'Idempotent checkout retries', unit_names: {{ 'card:t_68i': 'Retry declined card captures', 'card:t_70i': 'Ledger rows for declined captures', 'card:t_idem': 'Idempotency keys for capture retries' }},
-        panel_summaries: {{ vp_3c19e0: {{ headline: 'Vendors split on capture idempotency', detail: 'Anthropic passed while OpenAI found the retry loop re-captures without the idempotency key. Fix the retry path and re-check the panel.' }} }} }},
-      [INV]: {{ mode: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_retries: null, merged_prs: [] }},
-    }};
-
-    window.__fcMock = {{ sessionId: 'sess_demo', visible: true, __version: 1 }};
+    window.__fcMock = {{ sessionId: RAIL_SESSION, visible: true, __version: 1 }};
     const {{ regs }} = await bootPlugin((path) => {{
-      if (path.startsWith('/cards')) return {{ cards: CARDS, counts: {{}}, workstreams: WORKSTREAMS, arenas: [] }};
-      if (path.startsWith('/trail')) return trailPayload(SIDEBAR_TRAIL, path);
-      if (path === `/workstreams/${{INV}}/report`) return {{
-        ok: true, exists: true, workstream: INV, filename: 'investigation.md', size_bytes: 1184, truncated: false, redacted: false,
-        content: '# Cache-miss spike\\n\\nThe `/cards` cache key omits `session_id`.\\n',
-      }};
       if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
-      if (path.endsWith('/refresh-gate')) {{
-        const n = Number(path.split('/')[3]);
-        const fresh = Object.values(CHANGE_GATES).flat().find(g => g.change_id === n);
-        return {{ ok: true, snapshot: {{ ...fresh, checked_at: new Date().toISOString() }}, head_sha_matches: true }};
-      }}
       return {{}};
     }});
 
-    // QA-only: `?pane=260|280|480|560` render narrow and wide panes (the registered default is 320px);
-    // `?archive=1` opens the first workstream's inline Archive confirmation strip.
+    // QA-only: `?pane=260|280|480|560` render narrow and wide panes (the registered default is 320px; 560 is
+    // master–detail); `?archive=1` opens the first workstream's Archive confirmation; `?popover=1` opens the Beacon.
     const qs = new URLSearchParams(location.search);
     const paneW = Number(qs.get('pane'));
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
-    await new Promise(r => setTimeout(r, 60));
-    // Framing: fold the Richer /cards Workstream plus the #68, blocked #70 and paused idempotency-key units so every
-    // collapsed Workstream status (including the investigation's `Done` / `Report ready`) and the countersigned #66
-    // drawer stay in frame.
-    const fold = el => {{ if (el?.getAttribute('aria-expanded') === 'true') el.click(); return new Promise(r => setTimeout(r, 40)); }};
-    await fold([...document.querySelectorAll('[data-action="toggle-ws"]')].find(t => t.textContent.includes('Richer /cards')));
-    for (const ref of ['#68', '#70', 'feat/idempotency-key']) {{
-      await fold([...document.querySelectorAll('[data-action="toggle-unit"]')].find(u => u.textContent.includes(ref)));
-    }}
+    __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
+    const yt = {{ do: 'Rotate the staging signing key', where: 'terminal', cmd: 'vault rotate --env staging' }};
+    __mount(document.getElementById('yt-mount'), () => regs['your-turn'].data.render({{ attrs: yt, sessionId: RAIL_SESSION }}));
+    const settle = (ms = 60) => new Promise(r => setTimeout(r, ms));
+    await settle(120);
     if (qs.get('archive') === '1') {{
-      document.querySelector('[data-action="archive-ws"]')?.click();
-      await new Promise(r => setTimeout(r, 60));
+      document.querySelector('[data-action="ws-menu"]')?.click();
+      await settle();
+      document.querySelector('[data-action="ws-archive"]')?.click();
+      await settle();
     }}
-    // Buttons clipped by the pane edge, or a horizontally scrolling body, land in data-qa-overflow.
-    const sbBody = document.querySelector('.fc-sb-body');
-    const edge = sbBody?.getBoundingClientRect();
-    const clipped = edge ? [...document.querySelectorAll('.fc-sb button')].filter(b => {{
+    if (qs.get('popover') === '1') {{
+      document.querySelector('.fc2-beacon')?.click();
+      await settle(120);
+    }}
+    // Controls clipped by the pane edge, or a horizontally scrolling rail, land in data-qa-overflow.
+    const rail = document.querySelector('.fc2-rail');
+    const edge = rail?.getBoundingClientRect();
+    const clipped = edge ? [...rail.querySelectorAll('button, a')].filter(b => {{
       const r = b.getBoundingClientRect();
       return r.width > 0 && (r.left < edge.left - 0.5 || r.right > edge.right + 0.5);
     }}).map(b => b.dataset.action || b.textContent.trim()) : [];
-    if (sbBody && sbBody.scrollWidth > sbBody.clientWidth + 1) clipped.push('fc-sb-body:scroll-x');
+    if (rail && rail.scrollWidth > rail.clientWidth + 1) clipped.push('fc2-rail:scroll-x');
     document.body.dataset.qaOverflow = clipped.join(',');
     window.__ready = true;
   </script>
@@ -1605,255 +1572,129 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount, __rerender }} from 'react';
-    import {{ bootPlugin, trailPayload, workflowTrail }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, railDetail, railInbox, railItem, railList, railUnit, railWs, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
-    const NOW = Math.floor(Date.now() / 1000);
-    const T = s => NOW - s;
-    const WORKSTREAM = 'acme-payments-api-rate-limit-i42';
-    const PR = {{ repo: 'acme/payments-api', number: 42, url: 'https://github.com/acme/payments-api/pull/42', head_sha: 'f8b30d9a1c2e4f5061728394a5b6c7d8e9f0a1b2' }};
-    const base = {{
-      workstream: WORKSTREAM, session_id: 'sess_demo',
-      provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [],
-      block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null,
-      last_outcome: 'completed', last_error: null, summary: null, completed_at: null,
-    }};
-    // Mirrors GET /cards `_apply_forge_change`: a numbered target carries its canonical `change`.
-    const c = o => ({{ ...base, ...o, change: o.pr ? {{ forge: 'github', change_id: o.pr.number, url: o.pr.url }} : null }});
-
+    const SESSION = 'sess_demo';
+    const WS = 'acme-payments-api-rate-limit-i42';
+    const TITLE = 'Token-bucket rate limiting for /v1/events';
+    const P = 'pass', W = 'pending', R = 'running';
+    const UNIT = 'Token-bucket middleware & UI quota badge';
+    // One step per frame: the chat, then the served /v2 state of the session's one workstream.
     const STEPS = [
-      {{
-        badge: 'STEP 1 / 8',
-        caption: 'Phase 1 · Definition explores the repo, writes spec.md + hidden holdout/ checks',
-        pill: {{ dot: 'fc-dot-green', text: 'Factonio 1 run · 0 attn' }},
-        chat: `
+      {{ badge: 'STEP 1 / 8', caption: 'Phase 1 · Definition explores the repo, writes spec.md + hidden holdout/ checks', chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_start · repo=acme/payments-api · mode=feature · issue=#42</div>
             <div>Spawned <strong>Phase 1 Definition</strong> on the headless <code>factonio</code> worker profile (<code>claude-opus-4-1</code>).</div>
             <div style="color:var(--ui-text-secondary);">Authoring <code>spec.md</code> (acceptance criteria + parallel task DAG) and private behavior checks under <code>holdout/</code>.</div>
           </div></div>`,
-        cards: [
-          c({{ id: 't_def42', phase: 'define', status: 'running', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(180), started_at: T(175), elapsed_seconds: 175, active_duration_seconds: 142 }}),
-        ],
-      }},
-      {{
-        badge: 'STEP 2 / 8',
-        caption: 'Phase 1b · Design generates UI prototypes (Claude Design or pure-Hermes) without seeing holdout/',
-        pill: {{ dot: 'fc-dot-green', text: 'Factonio 1 run · 0 attn' }},
-        chat: `
+        status: 'in_progress', framing: {{ define: 'running', design: null }}, units: [] }},
+      {{ badge: 'STEP 2 / 8', caption: 'Phase 1b · Design generates UI prototypes (Claude Design or pure-Hermes) without seeing holdout/', chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>Definition complete · spec.md + private holdout/ ready · has_ui=true</div>
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_design · provider=claude-design</div>
             <div>Generating <code>DESIGN.md</code> and interactive HTML previews for the quota badge. <code>holdout/</code> remains strictly hidden.</div>
           </div></div>`,
-        cards: [
-          c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(600), started_at: T(595), completed_at: T(410), elapsed_seconds: 185, active_duration_seconds: 185, summary: 'Wrote spec.md (2 parallel units) and 4 holdout checks.' }}),
-          c({{ id: 't_des42', phase: 'design', status: 'running', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(400), started_at: T(395), elapsed_seconds: 210, active_duration_seconds: 168 }}),
-        ],
-      }},
-      {{
-        badge: 'STEP 3 / 8',
-        caption: 'Phase 2 · Parallel Build runs in isolated git worktrees and opens PR #42',
-        pill: {{ dot: 'fc-dot-green', text: 'Factonio 2 run · 0 attn' }},
-        chat: `
+        status: 'in_progress', framing: {{ define: 'done', design: 'running' }}, units: [] }},
+      {{ badge: 'STEP 3 / 8', caption: 'Phase 2 · Parallel Build runs in isolated git worktrees and opens PR #42', chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>Design approved · attached design/DESIGN.md</div>
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_build × 2 (parallel git worktrees)</div>
             <div>Two scoped units are building concurrently from <code>spec.md</code> and <code>design/</code> — zero access to <code>holdout/</code>.</div>
-          </div></div>`,
-        cards: [
-          c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(900), started_at: T(895), completed_at: T(710), elapsed_seconds: 185, active_duration_seconds: 185 }}),
-          c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(700), started_at: T(695), completed_at: T(450), elapsed_seconds: 245, active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'running', parents: ['t_def42'], pr: PR, title: '[build] Token-bucket middleware & Retry-After headers', created_at: T(440), started_at: T(435), elapsed_seconds: 290, active_duration_seconds: 245 }}),
-          c({{ id: 't_imp42b', phase: 'build', status: 'running', parents: ['t_des42'], title: '[build] Live quota badge component & unit tests', created_at: T(440), started_at: T(432), elapsed_seconds: 280, active_duration_seconds: 198 }}),
-        ],
-      }},
-      {{
-        badge: 'STEP 4 / 8',
-        caption: 'Phase 3 · Isolated Parallel Verification launches Code Check and Behavior Check on a separate model',
-        pill: {{ dot: 'fc-dot-green', text: 'Factonio 2 run · 0 attn' }},
-        chat: `
+          </div></div>`, status: 'in_progress', units: [
+        railUnit('pr:42', 'Token-bucket middleware & Retry-After headers', 'running', [R, W, W, W]),
+        railUnit('branch:quota-badge', 'Live quota badge component', 'running', [R, W, W, W]),
+      ] }},
+      {{ badge: 'STEP 4 / 8', caption: 'Phase 3 · Isolated Parallel Verification launches Code Check and Behavior Check on a separate model', chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>PR #42 opened · unit tests green (head 9c4e1a2)</div>
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_verify · cross-model openai/gpt-5</div>
             <div><strong>Information Barrier active:</strong><br/>• <code>verify-code</code> inspects <code>spec.md</code> + <code>git diff</code> (blind to <code>holdout/</code>)<br/>• <code>verify-behavior</code> runs the live server + <code>holdout/</code> (blind to <code>git diff</code>)</div>
-          </div></div>`,
-        cards: [
-          c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1400), started_at: T(1395), completed_at: T(1210), active_duration_seconds: 185 }}),
-          c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1200), started_at: T(1195), completed_at: T(950), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[build] Token-bucket middleware & UI quota badge', created_at: T(940), started_at: T(935), completed_at: T(300), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-code', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:code] Review PR #42 against spec.md', created_at: T(290), started_at: T(285), active_duration_seconds: 84 }}),
-          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:behavior] Run holdout/ suite against live build', created_at: T(290), started_at: T(285), active_duration_seconds: 102 }}),
-        ],
-      }},
-      {{
-        badge: 'STEP 5 / 8',
-        caption: 'Information Barrier in action: Code Check PASSES, while Behavior Check catches a burst-concurrency bug!',
-        pill: {{ dot: 'fc-dot-red', text: 'Factonio 0 run · 1 attn' }},
-        selectStage: 'behavior',
-        chat: `
+          </div></div>`, status: 'in_progress', units: [railUnit('pr:42', UNIT, 'running', [P, P, R, W])] }},
+      {{ badge: 'STEP 5 / 8', caption: 'Information Barrier in action: Code Check PASSES, while Behavior Check catches a burst-concurrency bug!', chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>verify-code · PASS (PR #42)</div>
             <div class="hd-tool-chip"><span class="dot err"></span>verify-behavior · REJECT (observable failure on concurrent burst)</div>
             <div>Behavior Check caught a race condition under simultaneous requests: two burst calls both received <code>200 OK</code> when only 1 token remained, and <code>Retry-After</code> was <code>0</code>.</div>
             <div style="color:var(--ui-text-secondary);">Dispatching bounded Retry 1 (reporting observable symptom only — never leaking <code>holdout/</code>).</div>
-          </div></div>`,
-        cards: [
-          c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1700), active_duration_seconds: 185 }}),
-          c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1500), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[build] Token-bucket middleware & UI quota badge', created_at: T(1200), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:code] Review PR #42 against spec.md', created_at: T(600), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:behavior] Run holdout/ suite against live build', created_at: T(600), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
-        ],
-      }},
-      {{
-        badge: 'STEP 6 / 8',
-        caption: 'Bounded Retry 1 fixes the atomic token debit on PR #42 and pushes a new HEAD',
-        pill: {{ dot: 'fc-dot-green', text: 'Factonio 1 run · 0 attn' }},
-        chat: `
+          </div></div>`, status: 'attention', popover: true,
+        units: [railUnit('pr:42', UNIT, 'attention', [P, P, 'fail', W])],
+        items: [railItem('review_rejection:acme-payments-api:42', 'review_rejection', false, 'Behavior Check rejected PR #42; Retry 1 is queued', {{ workstream: WS, unit_key: 'pr:42', repo: 'acme-payments-api', context: 'Rate limiting · AI Verification' }})] }},
+      {{ badge: 'STEP 6 / 8', caption: 'Bounded Retry 1 fixes the atomic token debit on PR #42 and pushes a new HEAD', chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot run"></span>factonio_spawn_build · Retry 1 / 3 · PR #42</div>
             <div>Worker is patching token consumption with an atomic lock + regression test for concurrent burst requests and clamping <code>Retry-After &gt;= 1</code>.</div>
-          </div></div>`,
-        cards: [
-          c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1900), active_duration_seconds: 185 }}),
-          c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1700), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[build] Token-bucket middleware & UI quota badge', created_at: T(1400), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:code] Review PR #42 (round 1)', created_at: T(800), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:behavior] Holdout acceptance (round 1)', created_at: T(800), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
-          c({{ id: 't_imp42fix', phase: 'build', status: 'running', runs: 2, parents: ['t_vb42'], pr: PR, title: '[build] Retry 1: atomic debit & Retry-After clamp', created_at: T(300), started_at: T(295), active_duration_seconds: 145 }}),
-        ],
-      }},
-      {{
-        badge: 'STEP 7 / 8',
-        caption: 'Re-Verify: Both Code Check and Behavior Check PASS on exact HEAD → CI green → Auto squash-merged!',
-        pill: {{ dot: 'fc-dot-muted', text: 'Factonio idle' }},
-        chat: `
+          </div></div>`, status: 'in_progress', units: [railUnit('pr:42', UNIT, 'running', [R, W, W, W])] }},
+      {{ badge: 'STEP 7 / 8', caption: 'Re-Verify: Both Code Check and Behavior Check PASS on exact HEAD → CI green → Auto squash-merged!', chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>verify-code PASS + verify-behavior PASS (round 2 · head f8b30d9)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_change_gate → ready_to_merge: true (CI green, exact HEAD match)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_land_change → squash-merged acme/payments-api#42</div>
             <div><strong>Shipped!</strong> PR #42 passed CI, independent Code Check, and hidden Behavior Check on commit <code>f8b30d9</code> and was squash-merged to <code>main</code>.</div>
-          </div></div>`,
-        cards: [
-          c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(2400), active_duration_seconds: 185 }}),
-          c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(2200), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[build] Token-bucket middleware & UI quota badge', created_at: T(1900), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:code] Review PR #42 (round 1)', created_at: T(1300), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify:behavior] Holdout acceptance (round 1)', created_at: T(1300), active_duration_seconds: 214 }}),
-          c({{ id: 't_imp42fix', phase: 'build', status: 'done', runs: 2, parents: ['t_vb42'], pr: PR, title: '[build] Retry 1: atomic debit & Retry-After clamp', created_at: T(800), active_duration_seconds: 192, summary: 'Serialized bucket debit + added concurrency test.' }}),
-          c({{ id: 't_vd42r2', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify:code] Re-check PR #42 (head f8b30d9)', created_at: T(400), active_duration_seconds: 94, summary: 'Clean minimal diff; lock scope and headers match spec.md.' }}),
-          c({{ id: 't_vb42r2', phase: 'verify-behavior', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify:behavior] Holdout acceptance (round 2)', created_at: T(400), started_at: T(392), completed_at: T(206), elapsed_seconds: 186, active_duration_seconds: 186, summary: 'All 4 holdout checks pass, including 32-way concurrent burst.' }}),
-        ],
-      }},
-      {{
-        badge: 'STEP 8 / 8',
-        caption: 'Inspect every card’s PR link, cross-model verdict, runs, duration & summary in the sidebar drawer',
-        pill: {{ dot: 'fc-dot-muted', text: 'Factonio idle' }},
-        expandCompleted: true,
-        openCardId: 't_vb42r2',
-        chat: `
+          </div></div>`, status: 'done', all: true, units: [railUnit('pr:42', UNIT, 'merged', [P, P, P, P])] }},
+      {{ badge: 'STEP 8 / 8', caption: 'Widen the rail to inspect a unit’s stages and timings, or open it in the Inspector', chat: `
           <div class="hd-msg"><div class="hd-msg-user">Add token-bucket rate limiting to <code>POST /v1/events</code> with a status header and UI quota badge (issue #42).</div></div>
           <div class="hd-msg"><div class="hd-msg-role">Hermes · factonio:orchestrator</div><div class="hd-msg-bot">
             <div class="hd-tool-chip"><span class="dot"></span>verify-code PASS + verify-behavior PASS (round 2 · head f8b30d9)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_change_gate → ready_to_merge: true (CI green, exact HEAD match)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_land_change → squash-merged acme/payments-api#42</div>
-            <div><strong>Shipped!</strong> Click any card in the Factonio sidebar to inspect its full phase history, verification verdict, active duration, and direct PR link.</div>
-          </div></div>`,
-        cards: null, // reuses step 7 cards
-      }},
+            <div><strong>Shipped!</strong> Widen the Factonio rail to see any unit’s stages and timings beside the list, or open it in the Inspector for the full history.</div>
+          </div></div>`, status: 'done', all: true, wide: true, units: [railUnit('pr:42', UNIT, 'merged', [P, P, P, P])] }},
     ];
-    STEPS[7].cards = STEPS[6].cards;
 
-    let currentCards = STEPS[0].cards;
-    let currentStep = 0;
-    window.__fcMock = {{ sessionId: 'sess_demo', visible: true, __version: 1 }};
-
-    const {{ regs }} = await bootPlugin((path) => {{
-      // Additive IA v2 context: the fix-round budget, and PR #42 merged from step 7 on.
-      const merged = currentStep >= 6 ? [{{ repo: 'acme/payments-api', number: 42 }}] : [];
-      // Mechanical Verification receipt for PR #42 per step (seconds ago); step 6's Retry Build is newer, so it resets to Queued.
-      const gateAgo = {{ 3: 280, 4: 900, 5: 1100, 6: 600, 7: 600 }}[currentStep];
-      const gates = gateAgo == null ? [] : [{{ decision_id: 'd_42c0ffee0001', live: false, ts: new Date(T(gateAgo) * 1000).toISOString(), repo: 'acme/payments-api', repo_slug: 'acme-payments-api', target_mode: 'pr', pr_number: 42, branch: null, base_branch: 'main', head_sha: 'f8b30d9a1c2e', status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'skipped', ci_gate: {{ policy: 'auto', required: false, status: 'pass' }}, gate_loosening: false, formal_in_sync: true, counts: {{ harness_passed: 5, harness_total: 5, formal_hooks: 0, formal_stale: 0, ci_passed: 4, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0 }}, blackbox_mode: null, duration_s: 84.6, check_group_durations: {{ harness: 52.3, formal: null, ci: 31.9 }}, hooks: [] }}];
-      // Merge Gate snapshot for PR #42 per step: [checked secs ago, check statuses]; step 6's Retry Build makes it Outdated.
-      const snapAt = {{ 2: [20, ['running', 'running', 'queued', 'queued']], 3: [40, ['pass', 'pass', 'running', 'pass']], 4: [60, ['pass', 'pass', 'pass', 'pass']], 5: [900, ['pass', 'pass', 'pass', 'pass']] }}[currentStep];
-      const ciNames = ['lint', 'unit', 'integration', 'build'];
-      const changeGates = snapAt == null ? [] : [{{ schema_version: 1, repo: 'acme/payments-api', repo_slug: 'acme-payments-api', forge: 'github', forge_label: 'GitHub', change_id: 42, change_ref: '#42', url: PR.url, state: 'open', head_sha: PR.head_sha, base_branch: 'main', ok: true, error_kind: null, has_required_checks: true,
-        ci: {{ checks: snapAt[1].map((status, i) => ({{ name: ciNames[i], status, optional: false, duration_s: status === 'queued' ? null : 40 + i * 25 }})), checks_truncated: false, head_rollup_state: null }},
-        reviews: {{ approved: null, review_decision: null, unresolved_threads: 0, threads_truncated: false, approval_gates: [], clear_confirmed: true }},
-        branch: {{ mergeable: true, merge_state_status: 'CLEAN', conflicts: false, behind: false, draft: false }}, blocker_category: null, ready_to_merge: false,
-        checked_at: new Date(T(snapAt[0]) * 1000).toISOString(), last_ok_at: new Date(T(snapAt[0]) * 1000).toISOString(), source: 'background_refresh' }}];
-      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [WORKSTREAM]: {{ mode: 'feature', read_only: false, max_retries: 3, merged_prs: merged, mechanical_verifications: gates, change_gates: changeGates }} }} }};
-      if (path.startsWith('/trail')) return trailPayload(workflowTrail(currentStep), path);
-      return {{}};
-    }});
-
+    let current = STEPS[0];
+    const wsOf = step => railWs(WS, TITLE, step.status, step.units, {{ repo: 'acme-payments-api', framing: step.framing || {{ define: 'done', design: 'done' }},
+      planned_units: step.units.length || null }});
+    const runningOf = step => step.units.filter(u => u.state === 'running').length;
+    // This scene answers every `/status` and `/v2/*` read from the current step.
+    window.__fcV2Scene = (route, query) => {{
+      const ws = wsOf(current);
+      const items = current.items || [];
+      if (route === '/status') return {{ ok: true, repos_count: 1, counts: {{}}, models: {{}}, cross_model_warning: null, api_version: 1,
+        capabilities: ['v2_events', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_workstreams'],
+        attention: {{ need_you_count: 0, running_count: runningOf(current), preview: [] }} }};
+      if (route === '/v2/meta/taxonomy') return RAIL_TAXONOMY;
+      if (route === '/v2/inbox') return railInbox(query.includes('scope=session') ? 'session' : 'global', items);
+      if (route === '/v2/workstreams') {{
+        if (query.includes('scope=session')) return railList('session', [ws]);
+        return railList('global', ws.status === 'in_progress' ? [ws] : []);
+      }}
+      if (route === `/v2/workstreams/${{WS}}`) return railDetail(ws, {{ 'pr:42': {{ starts: [38, 24, 18, 6], liveSecs: 145, active: 512 }}, 'branch:quota-badge': {{ liveSecs: 280, active: 0 }} }});
+      return undefined;
+    }};
+    window.__fcMock = {{ sessionId: SESSION, visible: true, __version: 1 }};
+    const {{ regs }} = await bootPlugin(() => ({{}}));
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
+    __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
 
     const badgeOverride = new URLSearchParams(location.search).get('badge');
+    const settle = (ms = 60) => new Promise(r => setTimeout(r, ms));
 
-    function renderChatAndPill(step) {{
+    function renderChat(step) {{
       const chat = document.getElementById('chat-area');
-      const badge = badgeOverride || step.badge;
-      chat.innerHTML = step.chat + `<div class="hd-step-banner"><span>${{step.caption}}</span><span class="hd-step-badge">${{badge}}</span></div>`;
-      const pill = document.getElementById('pill-mount');
-      pill.innerHTML = `<button type="button" class="fc-pill"><span class="fc-dot ${{step.pill.dot}}"></span><span>${{step.pill.text}}</span></button>`;
+      chat.innerHTML = step.chat + `<div class="hd-step-banner"><span>${{step.caption}}</span><span class="hd-step-badge">${{badgeOverride || step.badge}}</span></div>`;
     }}
 
     window.__demo = {{
       count: STEPS.length,
       async setStep(i) {{
-        const step = STEPS[i];
-        currentCards = step.cards;
-        currentStep = i;
+        current = STEPS[i];
         window.__fcMock.__version++;
-        renderChatAndPill(step);
+        document.documentElement.style.setProperty('--hd-pane-w', current.wide ? '600px' : '320px');
+        renderChat(current);
         __rerender();
-        await new Promise(r => setTimeout(r, 40));
-        if (step.expandCompleted) {{
-          // Open the completed workstream and its folded merged unit so the spine is in frame.
-          const wsToggle = document.querySelector('[data-action="toggle-ws"]');
-          if (wsToggle && wsToggle.getAttribute('aria-expanded') === 'false') wsToggle.click();
-          await new Promise(r => setTimeout(r, 50));
-          for (const btn of document.querySelectorAll('[data-action="toggle-unit"][aria-expanded="false"]')) btn.click();
-          await new Promise(r => setTimeout(r, 50));
-        }}
-        if (step.selectStage) {{
-          // Stage details never open by themselves: click the stage this frame narrates, as the owner would.
-          const btn = document.querySelector(`.fc-vf [data-action="select-stage"][data-stage="${{step.selectStage}}"]`);
-          if (btn && btn.getAttribute('aria-pressed') !== 'true') btn.click();
-          await new Promise(r => setTimeout(r, 40));
-        }}
-        if (step.openCardId) {{
-          // A card lives in one spine stage's detail strip (or round history): select stages until it shows.
-          const shown = () => document.querySelector(`article[data-id="${{step.openCardId}}"], li.fc-sb-hrow[data-id="${{step.openCardId}}"]`);
-          for (const sel of ['[data-stage="behavior"]', '[data-stage="code"]', '[data-stage="build"]', '[data-action="select-retry"]']) {{
-            if (shown()) break;
-            const btn = document.querySelector(`.fc-vf ${{sel}}`);
-            if (btn && btn.getAttribute('aria-pressed') !== 'true') btn.click();
-            await new Promise(r => setTimeout(r, 40));
-            for (const h of document.querySelectorAll('[data-action="toggle-history"][aria-expanded="false"]')) h.click();
-            await new Promise(r => setTimeout(r, 30));
-          }}
-          // Completed history rows expand into their full card first, then its drawer.
-          document.querySelector(`li.fc-sb-hrow[data-id="${{step.openCardId}}"] button`)?.click();
-          await new Promise(r => setTimeout(r, 40));
-          const cardEl = document.querySelector(`article[data-id="${{step.openCardId}}"]`);
-          const toggleBtn = cardEl?.querySelector('button[data-action="toggle-card"]');
-          if (toggleBtn && toggleBtn.getAttribute('aria-expanded') !== 'true') toggleBtn.click();
-          await new Promise(r => setTimeout(r, 80));
-          // Pin the opened card to the top so its whole drawer (incl. Decisions) is in frame.
-          const sbBody = document.querySelector('.fc-sb-body');
-          const opened = document.querySelector(`article[data-id="${{step.openCardId}}"]`);
-          if (sbBody && opened) sbBody.scrollTop = Math.max(0, opened.offsetTop - sbBody.offsetTop - 6);
-        }}
-        await new Promise(r => setTimeout(r, 30));
+        await settle();
+        // A merged workstream leaves the Active filter: show All, as the owner would.
+        const all = document.querySelector('.fc2-seg-btn[data-value="all"]');
+        if (current.all && all?.getAttribute('aria-pressed') === 'false') all.click();
+        if (current.popover) document.querySelector('.fc2-beacon[aria-expanded="false"]')?.click();
+        await settle(80);
       }}
     }};
 

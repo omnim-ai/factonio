@@ -4,7 +4,7 @@
 // with GLOSSARY copy only. The Dashboard HTTP API half stays in tests/test_mechanical_verify_dashboard.py.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode } from './harness'
-import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, makeStorage, mountPage, mountPane, must, normText, selectStage } from './harness'
+import { byAttr, byCls, env, find, findAll, fire, get, mountPage, must, normText } from './harness'
 import { checkGroupRows, resolveGateVerifyOnCi, resolveUnitMechanicalVerification } from '../pure/checks'
 import { trailEvidencePills, trailScanEvidence } from '../pure/labels'
 import { forgeLinks } from '../pure/forge'
@@ -294,10 +294,6 @@ describe('Decision Trail pills', () => {
   })
 })
 
-// --- rendered sidebar pipeline ---------------------------------------------------------------------
-
-const classes = (n: HostNode): string[] => String(n.props['className'] ?? '').split(' ')
-
 function propStrings(props: Record<string, unknown>, out: string[]): void {
   for (const [k, v] of Object.entries(props)) {
     if (k === 'children') strings(v, out)
@@ -312,143 +308,6 @@ function strings(node: unknown, out: string[] = []): string[] {
   else if (node !== null && node !== undefined && typeof node !== 'boolean') out.push(String(node))
   return out
 }
-
-function checksOf(u: HostNode, f: HostNode) {
-  const checks = find(f, n => classes(n).includes('fc-vf-checks'))?.node
-  if (checks === undefined) return null
-  // The blocking check group's inline `Held` callout, else the calm lead note.
-  const why = find(u, n => classes(n).includes('fc-vf-ck-held')) ?? find(u, byCls('fc-vf-why'))
-  const sha = find(u, byCls('fc-sb-detail-sha'))
-  return {
-    status: checks.props['data-status'], fast: checks.props['data-fast'] ?? null,
-    rows: findAll(checks, byCls('fc-vf-ck')).map(x => [x.node.props['data-check'], x.node.props['data-state'], normText(x.node)]),
-    why: why === null ? null : [normText(why.node), why.node.props['role'] ?? null],
-    word: normText(get(checks, byCls('fc-vf-ck-pill'))),
-    breakdown: findAll(u, byCls('fc-vf-ck-row')).map(x => [
-      x.node.props['data-check'], x.node.props['data-state'],
-      get(x.node, byAttr('data-action', 'toggle-check-group')).props['aria-expanded'], normText(get(x.node, byCls('fc-vf-ck-row-btn'))),
-    ]),
-    sha: sha === null ? null : normText(sha.node),
-  }
-}
-
-function readUnit(u: HostNode) {
-  const f = find(u, byCls('fc-vf'))?.node
-  return {
-    state: u.props['data-state'], open: u.props['data-open'], badge: normText(get(u, byCls('fc-sb-badge'))),
-    held: f?.props['data-held'] ?? null, aria: String(f?.props['aria-label'] ?? ''),
-    nodes: f ? findAll(f, n => typeof n.props['data-node'] === 'string').map(x => [x.node.props['data-node'], x.node.props['data-state'] ?? null]) : [],
-    checks: f ? checksOf(u, f) : null,
-    spinners: findAll(u, n => ['fc-vf-spin', 'fc-sb-spin'].includes(String(n.props['className']))).length,
-    sweeps: findAll(u, n => /sweep/.test(String(n.props['className'] ?? ''))).length,
-    // Where each Raster Scan sits: the stage wearing a spine node, or the data-node / data-check of its cell.
-    scans: findAll(u, byCls('fc-mtx')).map(h => {
-      const host = h.anc.at(-1)
-      if (host?.props['className'] === 'fc-vf-node') return `node:${h.anc.at(-2)?.props['data-node']}`
-      return String(h.anc.findLast(a => typeof a.props['data-check'] === 'string' || typeof a.props['data-node'] === 'string')?.props['data-check'] ?? h.anc.findLast(a => typeof a.props['data-node'] === 'string')?.props['data-node'])
-    }),
-  }
-}
-
-describe('rendered sidebar pipeline', () => {
-  const cards = [
-    c({ id: 'a1', phase: 'implement', title: '[implement] blocked', pr: pr(85), at: 1 }),
-    c({ id: 'b1', phase: 'implement', title: '[implement] waiting', pr: pr(88), at: 2 }),
-    c({ id: 'f1', phase: 'implement', title: '[implement] fast', pr: pr(84), at: 3 }),
-    c({ id: 'f2', phase: 'verify-diff', status: 'running', title: '[verify-diff] fast', pr: pr(84), parents: ['f1'], at: 4 }),
-  ]
-  const gates = [
-    gate({ pr_number: 85, status: 'fail', mechanical_checks: 'fail', counts: counts({ harness_passed: 2 }) }),
-    gate({ pr_number: 88, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }),
-    gate({ pr_number: 84, blackbox_mode: 'mechanical_only' }),
-  ]
-  // A pre-rename backend: `deterministic_gates` entries with `local_layer_a` and `layer_a_deterministic`.
-  const legacyGates = gates.map(({ mechanical_checks, blackbox_mode, ...g }) => ({ ...g, local_layer_a: mechanical_checks, blackbox_mode: blackbox_mode === 'mechanical_only' ? 'layer_a_deterministic' : blackbox_mode }))
-  const render = (meta: Rec = { mechanical_verifications: gates }) => {
-    env.queryData = {
-      cards: { data: { cards, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], ...meta } } }, isLoading: false, isError: false },
-      trail: { data: { decisions: [] }, isLoading: false, isError: false },
-    }
-    const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
-    let tree = expandDisclosures(m, m.render())
-    // The Mechanical Verification breakdown lives in the stage's detail strip: select it on each unit.
-    const n = findAll(tree, byCls('fc-sb-unit')).length
-    for (let i = 0; i < n; i++) tree = selectStage(m, tree, i, 'checks')
-    return { tree, units: Object.fromEntries(findAll(tree, byCls('fc-sb-unit')).map(h => [String(h.node.props['data-unit']), readUnit(h.node)])) }
-  }
-
-  test('a failing receipt blocks the unit and holds both AI checks', () => {
-    const b = must(render().units['pr:acme/api#85'])
-    const bc = must(b.checks)
-    expect([b.state, b.badge, b.open, b.held]).toEqual(['attention', 'Blocked', 'true', 'fail'])
-    // The Signal Spine puts the Mechanical Verification stage (status in `data-status`) between Build and the split.
-    expect(b.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'held'], ['behavior', 'held'], ['gate', 'pending']])
-    // Mechanical Verification is local-only: Harness and Formal, never a CI cell or row.
-    expect(bc.rows).toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed']])
-    // The inline breakdown: the blocking check group starts expanded and carries the `Held` callout.
-    expect(bc.breakdown).toEqual([['harness', 'fail', 'true', 'Harness 2/3'], ['formal', 'pass', 'false', 'Formal Check Passed']])
-    expect(bc.why).toEqual(['Held AI checks held · Harness failed (2/3 checks passed)', 'status'])
-    expect([bc.word, bc.sha]).toEqual(['Blocked', 'Head aaaaaaa'])
-    expect(b.aria).toContain('Mechanical Verification Blocked; Code Check Held; Behavior Check Held; Merge Gate Waiting')
-  })
-
-  test('a CI pre-gate hold lives on AI Verification: local checks read Passed, one calm hold row, no CI counts', () => {
-    const r = render()
-    const w = must(r.units['pr:acme/api#88'])
-    const wc = must(w.checks)
-    expect([w.state, w.badge, w.held, wc.word]).toEqual(['gate_wait', 'Waiting on CI', 'pending', 'Passed'])
-    expect(wc.rows).toEqual([['harness', 'pass', 'Harness 3/3 : passed'], ['formal', 'pass', 'Formal Passed : passed']])
-    expect(wc.breakdown.map(b => b[0])).toEqual(['harness', 'formal'])
-    expect(wc.why).toBeNull()
-    const unit = must(find(r.tree, n => n.props['data-unit'] === 'pr:acme/api#88')).node
-    const hold = findAll(unit, byCls('fc-vf-hold'))
-    expect(hold.map(h => [h.node.props['data-tone'], h.node.props['data-stage'], normText(h.node)])).toEqual([['warn', 'gate', 'Held until CI passes Merge Gate']])
-    expect([w.sweeps, w.scans]).toEqual([0, []])
-  })
-
-  test('an earned fast-path covers Behavior and the running Verify card and Code cell are the only live cues', () => {
-    const f = must(render().units['pr:acme/api#84'])
-    const fc = must(f.checks)
-    expect([f.state, f.held, fc.fast, fc.word]).toEqual(['running', null, 'true', 'Fast-path'])
-    expect(f.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'running'], ['behavior', 'fast'], ['gate', 'pending']])
-    expect(fc.why).toEqual(['Behavior Check covered by Harness', null])
-    expect([f.spinners, f.sweeps, f.scans]).toEqual([0, 0, ['code', 'node:verify']])
-  })
-
-  test('a null / invalid Harness status inside a passing mechanical-only receipt fails closed', () => {
-    for (const mechanical_checks of [null, 'bogus', { status: 7 }]) {
-      const bad = gates.map(g => (g['pr_number'] === 84 ? { ...g, mechanical_checks, local_layer_a: 'pass', ci_gate: { policy: 'auto', required: false, status: 'pass' } } : g))
-      const f = must(render({ mechanical_verifications: bad }).units['pr:acme/api#84'])
-      const fc = must(f.checks)
-      expect([f.held, fc.fast, fc.word]).toEqual(['pending', null, 'Running'])
-      expect(f.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'running'], ['behavior', 'held'], ['gate', 'pending']])
-      expect(fc.rows[0]).toEqual(['harness', 'pending', 'Harness Waiting : waiting'])
-      // The pending Harness fallback scans in its cell and on the running Mechanical Verification spine node.
-      expect([f.sweeps, f.scans]).toEqual([0, ['harness', 'node:checks', 'code', 'node:verify']])
-      expect(fc.breakdown[0]).toEqual(['harness', 'pending', 'true', 'Harness Waiting'])
-      expect(fc.why).toEqual(['Held Waiting for the Harness', 'status'])
-      const node = must(findAll(render({ mechanical_verifications: bad }).tree, byCls('fc-sb-unit')).find(h => h.node.props['data-unit'] === 'pr:acme/api#84')).node
-      const text = strings(node).join('\n')
-      expect(text).not.toContain('3/3')
-      expect(text).not.toContain('Fast-path')
-      expect(text).not.toContain('Covered by Harness')
-      expect(text).not.toContain('covered by Harness')
-    }
-  })
-
-  test('a historical deterministic_gates payload renders exactly like the canonical one', () => {
-    const want = render().units
-    expect(Object.keys(want)).toHaveLength(3)
-    expect(render({ deterministic_gates: legacyGates }).units).toEqual(want)
-    expect(render({ mechanical_verifications: [], deterministic_gates: legacyGates }).units).not.toEqual(want)
-  })
-
-  test('rendered copy has no internal jargon or raw ids', () => {
-    const all = strings(render().tree)
-    expect(all.filter(s => FORBIDDEN_COPY.test(s))).toEqual([])
-    expect(all.filter(s => /\b[td]_[0-9a-f]{6,}\b/.test(s))).toEqual([])
-  })
-})
 
 describe('Repositories CI pre-gate', () => {
   const repo = (slug: string, own: string | null, eff: string | null, rigor: string | null = null) => ({

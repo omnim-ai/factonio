@@ -1,0 +1,46 @@
+// Rail, Beacon popover and `::your-turn` reads: the session-scoped `/v2` queries, the taxonomy cache and the
+// served live-timer arithmetic. Keys sit under the feed's invalidation prefixes (`inbox`, `workstreams`,
+// `workstream/<ws>`), so a change event refetches exactly these.
+import type { PluginContext } from '@hermes/plugin-sdk'
+import { useV2Query } from '../../api/live'
+import { useQuery } from '../../api/runtime'
+import { getInbox, getWorkstream, getWorkstreams, taxonomyOnce, taxonomyLabel, v2Key } from '../../api/v2'
+import type { InboxItemV2, InboxResponse, TaxonomyResponse, UnitDetailV2, WorkstreamDetailResponse, WorkstreamListResponse } from '../../types/api.generated'
+
+/** The rail's `Active` filter: the served statuses that still move or wait on you. */
+export const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['needs_you', 'attention', 'in_progress'])
+
+export function useTaxonomy(ctx: PluginContext): TaxonomyResponse | null {
+  return useQuery<TaxonomyResponse>({ queryKey: v2Key('meta', 'taxonomy'), queryFn: () => taxonomyOnce(ctx) }).data ?? null
+}
+
+/** The served inbox-kind label (raw code until the taxonomy loads or for an unknown kind). */
+export const kindLabel = (taxonomy: TaxonomyResponse | null, kind: string) => taxonomyLabel(taxonomy, 'inbox_kinds', kind)
+
+export const stageLabels = (taxonomy: TaxonomyResponse | null): string[] => (taxonomy?.stages ?? []).map(s => s.label)
+
+export const useSessionWorkstreams = (ctx: PluginContext, session: string) => useV2Query<WorkstreamListResponse>(ctx, {
+  queryKey: v2Key('workstreams', 'session', session),
+  queryFn: () => getWorkstreams(ctx, { scope: 'session', session_id: session }),
+})
+
+export const useSessionInbox = (ctx: PluginContext, session: string) => useV2Query<InboxResponse>(ctx, {
+  queryKey: v2Key('inbox', 'session', session),
+  queryFn: () => getInbox(ctx, { scope: 'session', session_id: session }),
+})
+
+export const useWorkstreamDetail = (ctx: PluginContext, workstream: string) => useV2Query<WorkstreamDetailResponse>(ctx, {
+  queryKey: v2Key('workstream', workstream),
+  queryFn: () => getWorkstream(ctx, workstream),
+})
+
+/** The need-you item of one unit row (same workstream and unit key), if the inbox serves one. */
+export const unitNeed = (items: readonly InboxItemV2[], workstream: string, unitKey: string): InboxItemV2 | undefined =>
+  items.find(i => i.needs_you && i.workstream === workstream && i.unit_key === unitKey)
+
+/** Served live active seconds: `active_seconds + sum(now - anchor)` over the open runs (parallel lanes each count). */
+export function liveSeconds(unit: Pick<UnitDetailV2, 'active_seconds' | 'live_anchors_ms'>, nowMs: number): number {
+  let ms = 0
+  for (const a of unit.live_anchors_ms) ms += Math.max(0, nowMs - a)
+  return unit.active_seconds + Math.floor(ms / 1000)
+}

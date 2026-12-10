@@ -1,6 +1,16 @@
-import { markStepDone } from '../../api/host'
+import type { PluginContext } from '@hermes/plugin-sdk'
+import { focusedSessionAtom, markStepDone } from '../../api/host'
 import type { MarkStepDoneResult } from '../../api/host'
-import { host, useState } from '../../api/runtime'
+import { useStatusQuery } from '../../api/live'
+import { pageHref } from '../../api/routes'
+import { useState, useValue } from '../../api/runtime'
+import { Badge } from '../../components/Badge'
+import { CapabilityGate } from '../../components/Capability'
+import { CopyCommand } from '../../components/CopyCommand'
+import { Glyph } from '../../components/Glyph'
+import { ScreenState } from '../../components/ScreenState'
+import { NavLink } from '../rail/NavLink'
+import { kindLabel, useSessionInbox, useTaxonomy } from '../rail/railData'
 
 /** `::your-turn{do="…" where="…" cmd="…"}` directive attributes, as parsed by the transcript. */
 export type YourTurnAttrs = Readonly<Record<string, string | undefined>>
@@ -23,17 +33,41 @@ type MarkState = 'pending' | Exclude<MarkStepDoneResult, 'failed'>
 
 const MARK_DONE_LABEL: Readonly<Record<MarkState, string>> = { pending: 'Mark Done', composer: 'Prefilled', clipboard: 'Copied', submitted: 'Done' }
 
-export function YourTurnCard({ attrs, sessionId }: YourTurnCardProps) {
+/** This session's inbox items (`GET /v2/inbox?scope=session`), each linking to its Inbox row. */
+function SessionItems({ ctx, session }: { ctx: PluginContext; session: string }) {
+  const taxonomy = useTaxonomy(ctx)
+  const { query, paused } = useSessionInbox(ctx, session)
+  return <ScreenState query={query} paused={paused} isEmpty={d => d.items.length === 0} empty="Nothing is waiting on you in this session.">
+    {data => <ul className="fc2-yt-items">
+      {data.items.map(i => <li key={i.id}>
+        <NavLink className="fc2-nav-row" href={pageHref({ tab: 'inbox', item: i.id })}>
+          {i.needs_you ? <Badge key="b" tone="warn">{kindLabel(taxonomy, i.kind)}</Badge> : <span key="b" className="fc2-tone" data-tone="muted"><Glyph kind="ring" /></span>}
+          <span key="t" className="fc2-nav-title">{i.title}</span>
+        </NavLink>
+      </li>)}
+    </ul>}
+  </ScreenState>
+}
+
+const INBOX_REQUIRES = ['v2_inbox'] as const
+
+/** The session's items (the directive's own session, else the focused one); a loading or failed `/status` or a
+ *  missing `v2_inbox` shows its own state. Only a card with no session at all has no list. */
+function InboxSection({ ctx, sessionId }: { ctx: PluginContext; sessionId: string | null | undefined }) {
+  const focused = useValue(focusedSessionAtom())
+  const { status } = useStatusQuery(ctx)
+  const session = [sessionId, focused].find((s): s is string => typeof s === 'string' && s.trim() !== '')
+  if (session === undefined) return null
+  return <CapabilityGate status={status} requires={INBOX_REQUIRES} surface="This session's Inbox list">
+    {() => <SessionItems ctx={ctx} session={session} />}
+  </CapabilityGate>
+}
+
+/** The in-chat manual step: step, where and command (copied through the host clipboard door), Mark Done, and
+ *  this session's inbox items so the card stays in step with the Inbox. */
+export function YourTurnCard({ ctx, attrs, sessionId }: YourTurnCardProps & { ctx: PluginContext }) {
   const [mark, setMark] = useState<MarkState | null>(null)
   const { step, where, cmd } = yourTurnFields(attrs)
-
-  const copyCmd = () => {
-    if (!cmd) return
-    navigator.clipboard.writeText(cmd).then(
-      () => host.notify({ kind: 'info', message: 'Copied command' }),
-      () => host.notify({ kind: 'error', message: 'Failed to copy command' })
-    )
-  }
 
   const markDone = async () => {
     setMark('pending')
@@ -41,15 +75,19 @@ export function YourTurnCard({ attrs, sessionId }: YourTurnCardProps) {
     setMark(result === 'failed' ? null : result)
   }
 
-  return <div className="fc-step">
-    <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
-      <strong>{step}</strong>
-      {where ? <span className="fc-badge">{where}</span> : null}
+  return <section className="fc2-root fc2-yt" aria-label="Your turn">
+    <div key="h" className="fc2-yt-head">
+      <h3 key="t" className="fc2-yt-h">{'Your turn'}</h3>
+      <span key="s" className="fc2-help">{'kept in step with the Inbox'}</span>
     </div>
-    {cmd ? <pre className="fc-step-cmd">{cmd}</pre> : null}
-    <div className="fc-step-actions">
-      {cmd ? <button type="button" className="fc-btn" onClick={copyCmd}>{'Copy'}</button> : null}
-      <button type="button" className="fc-btn" data-action="mark-done" data-state={mark || 'idle'} disabled={mark !== null} onClick={markDone}>{mark ? MARK_DONE_LABEL[mark] : 'Mark Done'}</button>
+    <div key="step" className="fc2-yt-step">
+      <strong key="s">{step}</strong>
+      {where ? <Badge key="w" tone="muted">{where}</Badge> : null}
     </div>
-  </div>
+    {cmd ? <CopyCommand key="cmd" ctx={ctx} command={cmd} /> : null}
+    <div key="act" className="fc2-act-row">
+      <button type="button" className="fc2-btn fc2-btn--sm" data-action="mark-done" data-state={mark || 'idle'} disabled={mark !== null} onClick={markDone}>{mark ? MARK_DONE_LABEL[mark] : 'Mark Done'}</button>
+    </div>
+    <InboxSection key="inbox" ctx={ctx} sessionId={sessionId} />
+  </section>
 }
