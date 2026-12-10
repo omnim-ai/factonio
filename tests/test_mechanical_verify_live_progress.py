@@ -984,7 +984,8 @@ class TestGateSnapshotCore(unittest.TestCase):
         self.assertEqual(url("https://ci.example.com/r/1?a=b"), "https://ci.example.com/r/1?a=b")
         for bad in (None, 7, "", " ", "https://", "http://ci/1", "javascript:alert(1)", "HTTPS://ci/1",
                     " https://ci/1", "https://ci/1 x", "https://ci/\x1b1", "https://ci/\u20281", "https://ci/a\x00",
-                    "https://ci/holdout/s1.py", "https://ci/" + "a" * 500):
+                    "https://ci/holdout/s1.py", "https://ci/" + "a" * 500,
+                    "https://ci.example/?path=/home/alice/.hermes/logs/ci.log", "https://ci.example/r?log=~/ci.log"):
             self.assertIsNone(url(bad), bad)
 
     def test_checks_cap_at_200_with_explicit_truncation(self):

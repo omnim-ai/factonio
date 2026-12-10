@@ -33,6 +33,7 @@ from ..foundation.vocabulary import (
     duration_or_none,
     forge_display_name,
     format_change_ref,
+    is_host_path_value,
     is_utf8_text,
     scrub_public,
 )
@@ -167,10 +168,10 @@ def _opt_count(value: Any) -> Optional[int]:
 
 
 def public_check_url(value: Any) -> Optional[str]:
-    """A forge check run link when it is a clean ``https://`` URL without whitespace, else ``None`` (the check row
-    stays; only the link is dropped)."""
+    """A forge check run link when it is a clean ``https://`` URL without whitespace or an embedded host path, else
+    ``None`` (the check row stays; only the link is dropped)."""
     ok = (_clean_text(value) and value.startswith("https://") and len(value) > len("https://")
-          and not any(c.isspace() for c in value))
+          and not any(c.isspace() for c in value) and not is_host_path_value(value))
     return value if ok else None
 
 

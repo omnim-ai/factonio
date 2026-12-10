@@ -245,10 +245,13 @@ def _receipt(unit: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _mv_times(receipt: Mapping[str, Any]) -> tuple[Optional[int], Optional[int]]:
     """``(started_ms, ended_ms)`` of a recorded receipt: its recorded time, minus its wall ``duration_s`` when that is
-    a finite number >= 0; a live progress entry is not a recorded receipt (both ``None``)."""
+    a finite number >= 0 shorter than ``ended`` in milliseconds (a huge ``1e308`` leaves ``started_ms`` ``None``);
+    a live progress entry is not a recorded receipt (both ``None``)."""
     ended = None if receipt.get("live") is True else _ms(receipt.get("ts"))
     duration = duration_or_none(receipt.get("duration_s"))
-    return (ended - round(duration * 1000) if ended is not None and duration is not None else None), ended
+    if ended is None or duration is None or duration * 1000 >= ended:
+        return None, ended
+    return ended - round(duration * 1000), ended
 
 
 def _gate_ended(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], status: str) -> Optional[int]:
@@ -299,6 +302,7 @@ def _gate_cells(snap: Mapping[str, Any], ci: str) -> list[dict[str, Optional[str
     reviews, branch = _mapping(snap.get("reviews")), _mapping(snap.get("branch"))
     ci_tone, ci_word = _CI_CELL.get(ci, ("warn", None))
     review_tone, review_word = ("ok", "Approved") if reviews.get("clear_confirmed") is True else \
+        ("warn", "Pending") if reviews.get("review_decision") == "REVIEW_REQUIRED" else \
         ("bad", "Changes requested") if reviews.get("approved") is False else ("warn", "Pending")
     branch_tone, branch_word = ("bad", "Conflicts") if branch.get("conflicts") is True else \
         ("warn", "Behind") if branch.get("behind") is True else \

@@ -584,7 +584,7 @@ class TestUnitEnrichments(unittest.TestCase):
 
         end = 1_798_761_600_000  # 2027-01-01T00:00:00Z
         self.assertEqual((mv(duration_s=68.4)["started_ms"], mv(duration_s=68.4)["ended_ms"]), (end - 68_400, end))
-        for bad in (None, -1, float("nan"), float("inf"), True, "68"):
+        for bad in (None, -1, float("nan"), float("inf"), True, "68", 1e308, end / 1000):
             with self.subTest(duration=bad):
                 self.assertEqual((mv(duration_s=bad)["started_ms"], mv(duration_s=bad)["ended_ms"]), (None, end))
         self.assertEqual(mv(duration_s=68.4, ts="bogus")["started_ms"], None)
@@ -627,6 +627,11 @@ class TestUnitEnrichments(unittest.TestCase):
             cells = ws._gate_cells({"reviews": snap, "branch": words}, "none")
             self.assertEqual([c["value"] for c in cells], ["No checks", *(("Approved", "Up to date") if snap else
                                                                           ("Pending", None))])
+        for reviews, word in (({"approved": False, "review_decision": "REVIEW_REQUIRED"}, "Pending"),
+                              ({"approved": False, "review_decision": "CHANGES_REQUESTED"}, "Changes requested"),
+                              ({"approved": False, "review_decision": None}, "Changes requested"),
+                              ({"approved": True, "review_decision": "APPROVED", "clear_confirmed": True}, "Approved")):
+            self.assertEqual(ws._gate_cells({"reviews": reviews}, "pass")[1]["value"], word, reviews)
         self.assertEqual([ws._gate_cells({"branch": {"conflicts": True}}, ci)[0]["value"] for ci in
                           ("pass", "running", "pending", "weird")], ["Passed", "Running", "Running", None])
         self.assertEqual(ws._gate_cells({"branch": {"conflicts": True}}, "pass")[2]["value"], "Conflicts")
