@@ -1,4 +1,5 @@
-"""Mutation-hardening tests for the pure Report Parsers under `adapters/reports/` (`junit`, `lcov`, `coverage_py`),
+"""Mutation-hardening tests for the pure Report Parsers under `adapters/reports/` (`junit`, `lcov`, `coverage_py`,
+`flag_audit`),
 the line-coverage port seam they share (`ports.FileLineCoverage`, `ReportSummary.line_coverage`,
 `registries._PERCENT_METRIC_RE`) and the report gate's changed-line coverage (`harness/reports.py`).
 
@@ -25,6 +26,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.adapters.reports.coverage_py import CoveragePyReportParser
+from factonio.adapters.reports.flag_audit import FlagAuditReportParser
 from factonio.adapters.reports.junit import JunitReportParser
 from factonio.adapters.reports.lcov import LcovReportParser
 from factonio.foundation.git_cli import use_runner
@@ -33,7 +35,7 @@ from factonio.foundation.registries import _PERCENT_METRIC_RE, validate_report_c
 from factonio.harness import reports as hr
 
 PARSER = JunitReportParser()
-LCOV, COVERAGE_PY = LcovReportParser(), CoveragePyReportParser()
+LCOV, COVERAGE_PY, FLAG_AUDIT = LcovReportParser(), CoveragePyReportParser(), FlagAuditReportParser()
 
 
 def parse(xml: str) -> tuple[dict[str, float | None], tuple[ReportFinding, ...], int]:
@@ -239,6 +241,121 @@ class TestCoveragePyMutationHardening(unittest.TestCase):
 
 def cov(covered: set[int], missed: set[int]) -> FileLineCoverage:
     return FileLineCoverage(frozenset(covered), frozenset(missed))
+
+
+def _flag(key: str = "f", status: str = "active", **fields: Any) -> dict[str, Any]:
+    return {"key": key, "status": status, "owner": "o", "has_default": True, "tested_on": True, "tested_off": True,
+            **fields}
+
+
+def _audit(*flags: dict[str, Any], undeclared: Any = (), **extra: Any) -> ReportSummary:
+    doc = {"schema_version": 1, "flags": list(flags), "undeclared_references": list(undeclared), **extra}
+    return FLAG_AUDIT.parse(json.dumps(doc).encode())
+
+
+def _flag_metrics(*flags: dict[str, Any], **extra: Any) -> dict[str, Optional[float]]:
+    return dict(_audit(*flags, **extra).metrics)
+
+
+class TestFlagAuditMutationHardening(unittest.TestCase):
+    def assert_rejects(self, pattern: str, *flags: dict[str, Any], **extra: Any) -> None:
+        with self.assertRaisesRegex(ReportParseError, pattern):
+            _audit(*flags, **extra)
+
+    def test_schema_version_and_required_lists(self) -> None:
+        self.assertEqual(_flag_metrics()["flag_count"], 0)
+        for version in (0, 2, True):
+            with self.subTest(version=version):
+                self.assert_rejects("schema_version", schema_version=version)
+        self.assert_rejects("flags must be", flags=None)
+        self.assert_rejects("undeclared_references must be", undeclared_references={})
+
+    def test_report_must_be_strict_utf8(self) -> None:
+        clean = json.dumps({"schema_version": 1, "flags": [], "undeclared_references": []})
+        self.assertEqual(FLAG_AUDIT.parse(clean.encode("utf-8")).metrics["flag_count"], 0)
+        for encoding in ("utf-16", "utf-32"):
+            with self.subTest(encoding=encoding), self.assertRaisesRegex(ReportParseError,
+                                                                         "^flag_audit report is not valid UTF-8$"):
+                FLAG_AUDIT.parse(clean.encode(encoding))
+        with self.assertRaisesRegex(ReportParseError, "^flag_audit report is not valid UTF-8$"):
+            FLAG_AUDIT.parse(clean.replace("[]}", '[{"key": "\xe9", "file": "a.py"}]}').encode("latin-1"))
+
+    def test_text_fields_reject_blank_nul_and_non_strings_but_owner_may_be_blank(self) -> None:
+        for key in ("", "  ", "a\0", 7):
+            with self.subTest(key=key):
+                self.assert_rejects("flag.key must be a non-blank string without NUL", _flag(key))
+                self.assert_rejects("undeclared reference key must be a non-blank", undeclared=[
+                    {"key": key, "file": "a.py"}])
+        self.assertEqual(_flag_metrics(_flag(" k "))["flag_count"], 1)
+        self.assert_rejects("flag.owner must not contain NUL", _flag(owner="a\0b"))
+        for owner, missing in (("", 1), ("\t", 1), ("x", 0), (" x ", 0)):
+            with self.subTest(owner=owner):
+                self.assertEqual(_flag_metrics(_flag(owner=owner))["missing_owner"], missing)
+        self.assertEqual(_flag_metrics({k: v for k, v in _flag().items() if k != "owner"})["missing_owner"], 1)
+
+    def test_status_and_duplicate_keys(self) -> None:
+        for status in ("active", "permanent", "stale", "expired"):
+            self.assertEqual(_flag_metrics(_flag(status=status))["flag_count"], 1)
+        self.assert_rejects("status must be one of active, permanent, stale, expired", _flag(status="Active"))
+        self.assert_rejects("must not repeat a key", _flag("a"), _flag("b"), _flag("a"))
+        self.assertEqual(_flag_metrics(_flag("a"), _flag("A"))["flag_count"], 2)
+
+    def test_references_count_boundary(self) -> None:
+        self.assertEqual(_flag_metrics(_flag(status="stale", references_count=0))["stale"], 0)
+        self.assertEqual(_flag_metrics(_flag(status="stale", references_count=1))["stale"], 1)
+        self.assert_rejects("references_count must be a non-negative integer", _flag(references_count=-1))
+
+    def test_dates_are_strict_calendar_dates(self) -> None:
+        for good in ("2026-12-10", "2024-02-29", "0001-01-01"):
+            with self.subTest(good=good):
+                self.assertEqual(_flag_metrics(_flag(expires_at=good), as_of="2026-12-10")["flag_count"], 1)
+        for bad in ("2026-12-1", "2026-12-100", "x2026-12-10", "2026-12-10x", "2026/12/10", "20261210"):
+            with self.subTest(bad=bad):
+                self.assert_rejects("must be a YYYY-MM-DD date", _flag(expires_at=bad), as_of="2026-12-10")
+                self.assert_rejects("as_of must be a YYYY-MM-DD date", as_of=bad)
+        for bad in ("2025-02-29", "2026-00-10", "2026-12-32"):
+            with self.subTest(bad=bad):
+                self.assert_rejects("must be a valid calendar date", _flag(expires_at=bad), as_of="2026-12-10")
+
+    def test_as_of_is_required_only_with_an_expiry(self) -> None:
+        self.assert_rejects("as_of is required when a flag declares expires_at", _flag("a"),
+                            _flag("b", expires_at="2026-01-01"))
+        self.assertEqual(_flag_metrics(_flag(), as_of="2026-12-10")["stale"], 0)
+        self.assertEqual(_flag_metrics(_flag())["stale"], 0)
+
+    def test_stale_boundaries(self) -> None:
+        cases = ((_flag(expires_at="2026-12-09"), 1), (_flag(expires_at="2026-12-10"), 0),
+                 (_flag(expires_at="2026-12-11"), 0), (_flag(expires_at="2026-12-09", references_count=0), 0),
+                 (_flag(status="expired"), 1), (_flag(status="permanent", expires_at="2026-12-11"), 0))
+        for entry, stale in cases:
+            with self.subTest(entry=entry):
+                self.assertEqual(_flag_metrics(entry, as_of="2026-12-10")["stale"], stale)
+                self.assertEqual(_flag_metrics(entry, _flag("z"), as_of="2026-12-10")["stale"], stale)
+
+    def test_missing_default_and_untested_branches(self) -> None:
+        for value, missing in ((True, 0), (False, 1)):
+            self.assertEqual(_flag_metrics(_flag(has_default=value))["missing_default"], missing)
+        self.assertEqual(_flag_metrics({k: v for k, v in _flag().items() if k != "has_default"})["missing_default"], 1)
+        for status, on, off, untested in (("active", True, True, 0), ("active", True, False, 1),
+                                          ("permanent", False, True, 1), ("stale", False, False, 0),
+                                          ("expired", True, False, 0)):
+            with self.subTest(status=status, on=on, off=off):
+                self.assertEqual(_flag_metrics(_flag(status=status, tested_on=on, tested_off=off))["untested_branches"],
+                                 untested)
+
+    def test_findings_order_levels_and_true_count(self) -> None:
+        summary = _audit(_flag("a", status="stale", owner="", has_default=False, tested_on=False),
+                         _flag("b", tested_off=False), undeclared=[{"key": "u", "file": "x.py", "line": 2}])
+        self.assertEqual([(f.rule, f.level, f.path, f.line) for f in summary.findings], [
+            ("undeclared_flag", "error", "x.py", 2), ("stale_flag", "error", None, None),
+            ("missing_owner", "error", None, None), ("missing_default", "error", None, None),
+            ("untested_branch", "warning", None, None)])
+        self.assertEqual(summary.findings[-1].message, "flag b is not tested both on and off")
+        self.assertEqual((summary.finding_count, dict(summary.metrics)), (5, {
+            "flag_count": 2, "undeclared": 1, "stale": 1, "missing_owner": 1, "missing_default": 1,
+            "untested_branches": 1}))
+        many = _audit(*(_flag(f"k{i}", owner="") for i in range(60)))
+        self.assertEqual((many.finding_count, many.metrics["missing_owner"]), (60, 60))
 
 
 class TestChangedLineCoreHardening(unittest.TestCase):

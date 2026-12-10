@@ -110,7 +110,7 @@ renders the matching wrapper instructions into Build and Behavior Check Cards fo
 Parsers ([adapters/reports/](../src/factonio/adapters/reports/__init__.py)) and Formal Backends
 ([adapters/formal/](../src/factonio/adapters/formal/__init__.py)) are registered the same way into
 `registries.REPORT_PARSER_REGISTRY` and `registries.FORMAL_BACKEND_REGISTRY` behind the `ports.ReportParser` and
-`ports.FormalBackend` protocols; the built-in parsers are `sarif`, `mutation_v2`, `code_health`, `junit`, `lcov` and `coverage_py`. A parser is pure and zero-I/O (bytes in, an immutable `ports.ReportSummary` out, whose
+`ports.FormalBackend` protocols; the built-in parsers are `sarif`, `mutation_v2`, `code_health`, `junit`, `lcov`, `coverage_py` and `flag_audit`. A parser is pure and zero-I/O (bytes in, an immutable `ports.ReportSummary` out, whose
 read-only `line_coverage` maps each file to its `ports.FileLineCoverage` covered / missed line sets for the coverage parsers,
 `ports.ReportParseError` on any malformed, oversized or non-finite input); a hook `report` object becomes an
 immutable `ports.ReportConfig` with every published threshold default filled in only through
