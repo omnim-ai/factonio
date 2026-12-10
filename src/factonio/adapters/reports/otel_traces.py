@@ -33,13 +33,14 @@ class _Span(NamedTuple):
 
 
 def _raw_id(text: str, size: int) -> Optional[bytes]:
-    """The ``size`` raw bytes of a hex (``2 * size`` chars, any case) or canonical base64 id, else ``None``."""
+    """The ``size`` raw bytes of a hex (``2 * size`` chars, any case) or canonical base64 id (re-encoding must give
+    ``text`` back, so stray characters and non-zero padding bits never pass), else ``None``."""
     if len(text) == 2 * size and _HEX_ID.fullmatch(text):
         return bytes.fromhex(text)
     if len(text) != 4 * ((size + 2) // 3):
         return None
     try:
-        raw = base64.b64decode(text, validate=True)
+        raw = base64.b64decode(text)
     except binascii.Error:
         return None
     return raw if len(raw) == size and base64.b64encode(raw).decode("ascii") == text else None

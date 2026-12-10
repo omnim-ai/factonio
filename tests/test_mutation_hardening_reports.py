@@ -499,8 +499,9 @@ class TestRequiredAttributesHardening(unittest.TestCase):
                 ReportConfig("p", "x", {}, bad)
 
     def test_summary_attribute_presence(self) -> None:
-        self.assertEqual(dict(ReportSummary("p", {}, (), 0, attribute_presence={"a": 0}).attribute_presence or {}),
-                         {"a": 0})
+        summary = ReportSummary("p", {}, (), 0, attribute_presence={"a": 0})
+        self.assertEqual(dict(summary.attribute_presence or {}), {"a": 0})
+        self.assertEqual(hash(summary), hash(ReportSummary("p", {}, (), 0)))
         for bad in ({"a": -1}, {"a": False}, {"": 0}, {"a": 1.0}, ["a"]):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "attribute_presence"):
                 ReportSummary("p", {}, (), 0, attribute_presence=bad)  # type: ignore[arg-type]  # fail-closed probe
