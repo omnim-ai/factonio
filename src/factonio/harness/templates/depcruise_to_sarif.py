@@ -10,7 +10,8 @@ Usage:
 Both paths are relative to ``--root`` (default ``.``) and must stay inside it; no path component may be a symlink.
 Each ``summary.violations`` entry becomes one result: ``error`` / ``warn`` / ``info`` map to SARIF ``error`` /
 ``warning`` / ``note``; ``ignore`` (a known violation under ``--ignore-known``) becomes a suppressed ``accepted``
-result. ``depcruise --output-type json`` exits 0 even with error violations, so this converter is the gate.
+result. Locations are percent-encoded relative URI references; messages keep the raw paths.
+``depcruise --output-type json`` exits 0 even with error violations, so this converter is the gate.
 
 Exit 0 when no ``error`` violation remains, 1 when one does (the SARIF is still written), 2 on an unreadable,
 invalid, duplicate-key or ``NaN`` input, an unknown severity, a missing ``summary.violations`` array, or an output
@@ -25,6 +26,7 @@ import json
 import os
 import stat
 import sys
+import urllib.parse
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 MAX_INPUT_BYTES = 64 * 1024 * 1024
@@ -117,7 +119,7 @@ def _result(violation: Any, comments: Dict[str, str]) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "ruleId": name, "level": LEVELS[severity],
         "message": {"text": _message(violation, origin, comments.get(name))},
-        "locations": [{"physicalLocation": {"artifactLocation": {"uri": origin}}}]}
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": urllib.parse.quote(origin, safe="/")}}}]}
     if severity == "ignore":
         result["suppressions"] = [{"kind": "external", "status": "accepted",
                                    "justification": "known violation (dependency-cruiser --ignore-known)"}]

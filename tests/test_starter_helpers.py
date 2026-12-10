@@ -17,6 +17,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.parse
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from unittest import mock
@@ -792,6 +793,21 @@ class TestDepcruiseToSarif(_RepoCase):
         self.assertEqual({k: summary.metrics[k] for k in ("error_count", "warning_count", "note_count",
                                                           "suppressed_count")},
                          {"error_count": 2, "warning_count": 1, "note_count": 1, "suppressed_count": 1})
+
+    def test_artifact_uris_are_percent_encoded_and_messages_keep_raw_paths(self) -> None:
+        paths = ["src/a#b.js", "src/a%20b.js", "src/a?b.js", "src/a b.js", "src/é.js"]
+        doc = {"summary": {"violations": [_violation("r", "error", p, p, type="module") for p in paths]}}
+        report = depcruise.render(depcruise.to_sarif(doc)[0])
+        results = json.loads(report)["runs"][0]["results"]
+        decoded = {}
+        for result in results:
+            uri = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            split = urllib.parse.urlsplit(uri)
+            self.assertEqual((split.scheme, split.netloc, split.query, split.fragment), ("", "", "", ""), uri)
+            self.assertNotIn(" ", uri)
+            decoded[urllib.parse.unquote(split.path)] = result["message"]["text"]
+        self.assertEqual(decoded, {p: p for p in paths})
+        self.assertEqual(SarifReportParser().parse(report).metrics["error_count"], len(paths))
 
     def test_exit_codes_mode_and_byte_identical_output(self) -> None:
         clean = {"summary": {"violations": [DEPCRUISE["summary"]["violations"][i] for i in (2, 4)]}}
