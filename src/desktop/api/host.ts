@@ -116,12 +116,20 @@ async function copyReplyPrompt(ctx: PluginContext, text: string) {
   } catch { return false }
 }
 
+export type ReplyPlacement = 'composer' | 'clipboard' | 'failed'
+
+/** Prefill + focus the active composer with `text` (never submits), else copy it to the clipboard. */
+export async function prefillReply(ctx: PluginContext, text: string): Promise<ReplyPlacement> {
+  if (await prefillComposer(host.composer, text)) return 'composer'
+  return (await copyReplyPrompt(ctx, text)) ? 'clipboard' : 'failed'
+}
+
 // Prefill + focus the active composer (never submits). Falls back to the clipboard with a
 // clear notice when this host has no composer draft API or no composer is mounted.
 export async function replyInChat(ctx: PluginContext, card: Card) {
-  const text = formatReplyPrompt(card)
-  if (await prefillComposer(host.composer, text)) return 'composer'
-  const copied = await copyReplyPrompt(ctx, text)
+  const placed = await prefillReply(ctx, formatReplyPrompt(card))
+  if (placed === 'composer') return placed
+  const copied = placed === 'clipboard'
   host.notify(copied
     ? { kind: 'info', message: 'No chat composer is open; copied the reply prompt. Paste it into the thread.' }
     : { kind: 'error', message: 'No chat composer is open and the reply prompt could not be copied.' })

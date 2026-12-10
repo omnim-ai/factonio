@@ -159,7 +159,8 @@ const taxonomies = new WeakMap<object, Promise<TaxonomyResponse>>()
 export function taxonomyOnce(ctx: Rest): Promise<TaxonomyResponse> {
   const cached = taxonomies.get(ctx)
   if (cached !== undefined) return cached
-  const p = getTaxonomy(ctx)
+  // `Promise.resolve`: a harness `rest` may answer synchronously; the cache always holds a promise.
+  const p = Promise.resolve(getTaxonomy(ctx))
   taxonomies.set(ctx, p)
   p.catch(() => { if (taxonomies.get(ctx) === p) taxonomies.delete(ctx) })
   return p

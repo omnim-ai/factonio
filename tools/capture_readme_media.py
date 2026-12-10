@@ -1022,25 +1022,35 @@ export const V2_TAXONOMY = {
   categories: [{ code: 'gate', label: 'Gate' }, { code: 'human', label: 'Human' }],
   stages: [{ code: 'build', label: 'Build' }, { code: 'mechanical_verification', label: 'Mechanical Verification' }, { code: 'ai_verification', label: 'AI Verification' }, { code: 'merge_gate', label: 'Merge Gate' }],
   workstream_statuses: [{ code: 'needs_you', label: 'Needs you' }, { code: 'attention', label: 'Attention' }, { code: 'in_progress', label: 'In progress' }, { code: 'waiting', label: 'Waiting' }, { code: 'done', label: 'Done' }],
-  inbox_kinds: [{ code: 'land_change', label: 'Ready to land' }, { code: 'approve_harness', label: 'Approve harness' }],
+  inbox_kinds: [{ code: 'land_change', label: 'Land change' }, { code: 'approve_harness', label: 'Approve harness' }, { code: 'review_rejection', label: 'Review rejection' }],
   phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }],
 };
 export const V2_EVENTS_FIRST = { cursor: 'c1', reset: false, events: [] };
 export const V2_REFRESH = { summaries_kicked: true, gate_refresh_kicked: false };
 
 // ===== v2 fixtures: inbox (Unit 3) =====
+// Two needs-you items (the V2_ATTENTION previews) and one being-handled rejection whose countersign waits on a retry.
+const V2_LAND_ID = 'land_change-3f9a1c2b7d4e5f60';
+const V2_HARNESS_ID = 'approve_harness-8c1d0e7a2b9f4a63';
 export const V2_INBOX = {
   scope: 'global', summary: V2_ATTENTION, version: 'i1',
   items: [{
-    id: 'land_change:omnim-ai-factonio:352', kind: 'land_change', needs_you: true, title: 'PR #352 is ready to land',
-    sentence: 'Every gate passed; merge policy is ask, so it waits for you.', context: 'UI-v2 W2 · PR #352 · Merge Gate', workstream: V2_WS,
+    id: V2_LAND_ID, kind: 'land_change', needs_you: true, title: 'PR #352 is ready to land',
+    sentence: 'A verified Change with a green Merge Gate waits for you to land it.', context: 'UI-v2 Wave 2: thin desktop UI', workstream: V2_WS,
     unit_key: 'pr:352', repo: V2_REPO, card_id: 't_9c9cc2a2', created_ms: V2_NOW - 600000, deep_link: `/v2/workstreams/${V2_WS}`, actions: [LAND],
   }, {
-    id: `approve_harness:${V2_REPO}`, kind: 'approve_harness', needs_you: true, title: 'Harness commands changed in omnim-ai/factonio',
-    sentence: 'Mechanical Verification is held until you approve the changed commands.', context: 'omnim-ai/factonio · Harness', workstream: null,
+    id: V2_HARNESS_ID, kind: 'approve_harness', needs_you: true, title: 'Harness commands changed in omnim-ai/factonio',
+    sentence: 'The live .factonio/ harness is not approved; Mechanical Verification waits for you.', context: 'Two commands were added since the last approval.', workstream: null,
     unit_key: null, repo: V2_REPO, card_id: null, created_ms: V2_NOW - 1200000, deep_link: `/v2/repos/${V2_REPO}/harness`, actions: [v2Action({
       kind: 'approve_harness', label: 'Approve harness', consequence_label: 'Approves the reviewed .factonio/ command digest feedbeef00 of omnim-ai-factonio for Mechanical Verification.',
       endpoint: `/repos/${V2_REPO}/harness/approve`, pins: { expected_digest: 'feedbeef00' }, confirmation: 'hold_or_sha',
+    })],
+  }, {
+    id: 'review_rejection-51b7e09c3a2d8f14', kind: 'review_rejection', needs_you: false, title: 'Rail, Beacon popover and ::your-turn',
+    sentence: 'Verification did not pass this unit; countersign the round to accept it.', context: 'Build Retry 2 of 5 is running; countersign opens when it ends.',
+    workstream: V2_WS, unit_key: 'pr:356', repo: V2_REPO, card_id: 't_6e2a90b1', created_ms: V2_NOW - 2400000, deep_link: `/v2/workstreams/${V2_WS}`, actions: [v2Action({
+      kind: 'countersign', label: 'Countersign', consequence_label: 'Accepts the rejected round of change 356 at 51b7e09 and sends it to the Merge Gate.',
+      endpoint: '/countersign', enabled: false, disabled_reason: 'A Build retry is running; countersign opens when it ends.', accepts_idempotency_key: true,
     })],
   }],
 };
@@ -1049,13 +1059,21 @@ export const V2_INBOX = {
 const V2_UNIT = { key: 'pr:352', title: 'v2 client foundation', state: 'gate_wait', spine: ['pass', 'pass', 'pass', 'running'] };
 const V2_SUMMARY = {
   workstream: V2_WS, title: 'UI-v2 Wave 2: thin desktop UI', repo: V2_REPO, mode: 'feature', status: 'needs_you', status_label: 'Needs you', tone: 'warn',
-  framing: { define: 'Thin client of /v2', design: 'Fable 5.2 prototype' }, planned_units: 7, done_units: 1, running_count: 0, needs_you_count: 1,
-  latest_activity_ms: V2_NOW - 600000, created_ms: V2_NOW - 86400000, version: 'w1', units: [V2_UNIT],
+  framing: { define: 'done', design: 'done' }, planned_units: 7, done_units: 1, running_count: 1, needs_you_count: 1,
+  latest_activity_ms: V2_NOW - 600000, created_ms: V2_NOW - 86400000, version: 'w1',
+  units: [V2_UNIT, { key: 'pr:356', title: 'Rail, Beacon popover and ::your-turn', state: 'running', spine: ['running', 'pending', 'fail', 'pending'] }],
 };
-export const V2_WORKSTREAMS = { scope: 'global', workstreams: [V2_SUMMARY], next_cursor: null, has_more: false, total_count: 1, counts: { needs_you: 1, attention: 0, in_progress: 0, waiting: 0, done: 0 } };
+const V2_SUMMARY_DONE = {
+  ...V2_SUMMARY, workstream: 'omnim-ai-factonio-ws6-stack-matrix', title: 'WS-6: stack support matrix', status: 'done', status_label: 'Done', tone: 'ok',
+  planned_units: 3, done_units: 3, running_count: 0, needs_you_count: 0, created_ms: V2_NOW - 172800000, version: 'w2',
+  units: [{ key: 'pr:350', title: 'README stack support matrix', state: 'merged', spine: ['pass', 'pass', 'pass', 'pass'] }],
+};
+export const V2_WORKSTREAMS = {
+  scope: 'global', workstreams: [V2_SUMMARY, V2_SUMMARY_DONE], next_cursor: null, has_more: false, total_count: 2,
+  counts: { needs_you: 1, attention: 0, in_progress: 0, waiting: 0, done: 1 },
+};
 export const V2_WORKSTREAM_DETAIL = {
-  ...V2_SUMMARY, arenas: [], actions: [],
-  units: [{
+  ...V2_SUMMARY, arenas: [], actions: [], units: [{
     ...V2_UNIT, badge: 'Ready to land', tone: 'warn', change: { forge: 'github', change_id: 352, url: null, head_sha: V2_HEAD },
     stage_flow: [
       { stage: 'build', label: 'Build', status: 'pass', started_ms: V2_NOW - 7200000, ended_ms: V2_NOW - 5400000 },
@@ -1064,11 +1082,12 @@ export const V2_WORKSTREAM_DETAIL = {
       { stage: 'merge_gate', label: 'Merge Gate', status: 'running', started_ms: V2_NOW - 3600000, ended_ms: null },
     ],
     checks: [{ group: 'desktop', name: 'desktop-test', state: 'pass', url: null, repro_command: 'bun run desktop:test' }],
-    merge_gate: { state: 'running', method: 'squash', head_sha: V2_HEAD, cells: [{ key: 'ci', label: 'CI', state: 'ok' }], snapshot_ms: V2_NOW - 60000, stale: false },
-    rounds: [{ index: 1, started_ms: V2_NOW - 7200000, ended_ms: V2_NOW - 3600000, duration_seconds: 3600, verdicts: { 'verify-code': 'pass' }, cards: [
+    merge_gate: { state: 'running', method: 'squash', head_sha: V2_HEAD, cells: [{ key: 'ci', label: 'CI', state: 'ok' }, { key: 'reviews', label: 'Reviews', state: 'ok' }], snapshot_ms: V2_NOW - 60000, stale: false },
+    rounds: [{ index: 1, started_ms: V2_NOW - 7200000, ended_ms: V2_NOW - 3600000, duration_seconds: 3600, verdicts: { 'verify-code': 'pass', 'verify-behavior': 'pass' }, cards: [
       { id: 't_9c9cc2a2', phase: 'build', title: '[build] v2 client foundation', status: 'done', verdict: null, vendor: 'anthropic', model_short: 'opus', active_seconds: 3400, anchor_epoch_ms: null, panel_id: null },
+      { id: 't_53ba982e', phase: 'verify-code', title: '[verify:code] #352', status: 'done', verdict: 'pass', vendor: 'openai', model_short: 'gpt-5', active_seconds: 900, anchor_epoch_ms: null, panel_id: null },
     ] }],
-    panel: null, countersign: null, actions: [LAND], active_seconds: 3400, wall_seconds: 3600, anchor_epoch_ms: null, live_anchors_ms: [],
+    panel: null, countersign: null, actions: [LAND], active_seconds: 4300, wall_seconds: 3600, anchor_epoch_ms: null, live_anchors_ms: [],
   }],
 };
 
@@ -1238,8 +1257,9 @@ DASHBOARD_HTML = f"""<!doctype html>
       return {{}};
     }});
 
-    // /factonio lands on its first visible tab, Insights (the v1 Overview sections until Unit 4), under the
-    // governance alerts; the status-bar Beacon is the real contribution reading GET /status.attention.
+    // /factonio lands on the Inbox; dashboard.png stays on Insights (the v1 Overview sections until Unit 4) unless
+    // the URL names a tab (`?tab=inbox` is inbox.png). The status-bar Beacon reads GET /status.attention.
+    if (!new URLSearchParams(location.search).has('tab')) history.replaceState(null, '', location.pathname + '?tab=insights');
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
@@ -2104,8 +2124,8 @@ def serve(port: int) -> None:
         httpd.serve_forever()
 
 
-VALID_TARGETS = ("dashboard", "sidebar", "settings", "workflow", "repo-editor", "architecture")
-DEFAULT_CAPTURE_TARGETS = ("dashboard", "sidebar", "settings", "workflow", "repo-editor")
+VALID_TARGETS = ("dashboard", "inbox", "sidebar", "settings", "workflow", "repo-editor", "architecture")
+DEFAULT_CAPTURE_TARGETS = ("dashboard", "inbox", "sidebar", "settings", "workflow", "repo-editor")
 GIF_TARGETS = frozenset({"workflow", "repo-editor"})
 
 
@@ -2253,6 +2273,7 @@ def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scal
 # target -> (harness page, viewport width, viewport height) for the static PNG captures.
 STATIC_CAPTURES = {
     "dashboard": ("dashboard.html", 1240, 1080),
+    "inbox": ("dashboard.html?tab=inbox&item=land_change-3f9a1c2b7d4e5f60", 1240, 1080),
     "sidebar": ("sidebar.html", 1100, 1560),
     "settings": ("settings.html", 980, 680),
 }
@@ -2428,7 +2449,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--only",
         action="append",
         default=None,
-        help="Comma-separated target(s) for --capture: all, dashboard, sidebar, settings, workflow, repo-editor, architecture.",
+        help="Comma-separated target(s) for --capture: all, dashboard, inbox, sidebar, settings, workflow, repo-editor, architecture.",
     )
     parser.add_argument(
         "--qa-dir",

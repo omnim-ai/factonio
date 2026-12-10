@@ -19,4 +19,6 @@ export interface PageTabSpec {
   readonly label: string
   readonly shipped: boolean
   readonly Panel: (props: TabProps) => ReactNode
+  /** A served count rendered inside the tab (e.g. the Inbox need-you badge); absent renders nothing. */
+  readonly Badge?: (props: { readonly ctx: PluginContext }) => ReactNode
 }

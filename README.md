@@ -30,7 +30,7 @@ Define, optional UI Design, parallel git-Worktree Build, and mutually isolated C
 
 Factonio runs software delivery on a dedicated headless `factonio` worker profile across four Phases:
 
-![Factonio pipeline: Define, optional Design, parallel Build, isolated Code Check and Behavior Check behind an Information Barrier, then the exact-HEAD Merge Gate](docs/images/architecture.svg)
+![Factonio pipeline: Define, optional Design, parallel Build, isolated Code and Behavior Checks, then the exact-HEAD Merge Gate](docs/images/architecture.svg)
 
 1. **Define** writes `spec.md`, the Acceptance Contract `acceptance.md` and hidden prose Holdouts.
 2. **Design** (optional, UI only) builds pure-Hermes previews, or opts in to Claude Design.
@@ -41,15 +41,17 @@ Details: [docs/pipeline.md](docs/pipeline.md).
 
 ## Desktop UI
 
-A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at `/factonio` (Overview, Decisions, Repositories), an inline Repository settings editor, a docked **Factonio** sidebar tab and a Settings page ([details](docs/cli-and-tools.md#desktop-ui)):
+A zero-build Hermes Desktop UI (`desktop/plugin.js`) adds a Metrics Dashboard at `/factonio` (Inbox, Workstreams, Overview, Decisions, Repositories), a docked **Factonio** sidebar tab and a Settings page ([details](docs/cli-and-tools.md#desktop-ui)):
 
-![Factonio Dashboard Overview tab with governance alerts, KPI cards, the Trends strip and Phase Durations](docs/images/dashboard.png)
+![Factonio Dashboard Overview tab with alerts, KPI cards and Trends](docs/images/dashboard.png)
 
-![Animated walkthrough of editing a registered Repository inline on the Factonio Repositories tab](docs/images/demo-repo-editor.gif)
+![Factonio Inbox tab: "Needs you" items with one expanded, and a "Being handled" item](docs/images/inbox.png)
+
+![Animated walkthrough of editing a Repository inline on the Repositories tab](docs/images/demo-repo-editor.gif)
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio sidebar tab beside Files showing delivery Units on a signal spine, a Unit waiting on a reply, and folded blocked and rejected Units with one-line attention summaries](docs/images/sidebar.png) | ![Settings Plugins Factonio page showing the Verification Panel status, Phase Models and Agent settings](docs/images/settings.png) |
+| ![Factonio sidebar tab showing delivery Units on a signal spine, with folded blocked and rejected Units](docs/images/sidebar.png) | ![Settings Plugins Factonio page with Panel status and Phase Models](docs/images/settings.png) |
 
 ## Quick start
 

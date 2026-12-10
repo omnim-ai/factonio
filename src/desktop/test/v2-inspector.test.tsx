@@ -1,0 +1,395 @@
+// The Workstreams tab and the routed Unit Inspector (Unit 3): the 5-status seg (taxonomy labels, served counts), repo
+// select and keyset "Load more" without duplicates; workstream cards with unit spines; the Inspector's breadcrumb,
+// header, stepper, all five stage panels, merged recap, rounds history, unit decisions, sticky owner bar, not-found
+// states and the throttled POST /v2/refresh {workstream}.
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import type { UseQueryOptions } from '@hermes/plugin-sdk'
+import type { HostNode, Mounted, QueryResult } from './harness'
+import { byAttr, env, find, findAll, fire, get, hasCls, keydown, mountArea, normText, tick } from './harness'
+
+type Opts = UseQueryOptions<unknown>
+type Rec = Record<string, unknown>
+
+const WS = 'acme-api-i42'
+const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
+const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
+const CAPS = ['v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_repos', 'v2_trail', 'v2_workstreams']
+const statusOf = (caps: string[] = CAPS) => ({ ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: caps, attention: null })
+const STATUSES = [['needs_you', 'Needs you'], ['attention', 'Attention'], ['in_progress', 'In progress'], ['waiting', 'Waiting'], ['done', 'Done']]
+const STAGES = [['define_design', 'Define/Design'], ['build', 'Build'], ['mechanical_verification', 'Mechanical Verification'], ['ai_verification', 'AI Verification'], ['merge_gate', 'Merge Gate']]
+const entries = (xs: string[][]) => xs.map(([code, label]) => ({ code, label }))
+const TAXONOMY = {
+  version: '1', decision_types: [], results: [], categories: [], inbox_kinds: [], phases: [],
+  stages: entries(STAGES), workstream_statuses: entries(STATUSES),
+}
+const REPOS = { defaults: {}, repos: [{ slug: 'acme-api', repo: 'acme/api' }, { slug: 'acme-web', repo: null }] }
+
+const summary = (ws: string, over: Rec = {}) => ({
+  workstream: ws, title: `Title of ${ws}`, repo: 'acme/api', mode: 'feature', status: 'needs_you', status_label: 'Needs you', tone: 'warn',
+  framing: { define: 'done', design: 'awaiting' }, planned_units: 3, done_units: 1, running_count: 0, needs_you_count: 1,
+  latest_activity_ms: null, created_ms: null, version: 'v1',
+  units: [{ key: 'pr:42', title: 'Retry budget', state: 'gate_wait', spine: ['pass', 'pass', 'pass', 'running'] }], ...over,
+})
+const listOf = (workstreams: unknown[], over: Rec = {}) => ({
+  scope: 'global', workstreams, next_cursor: null, has_more: false, total_count: workstreams.length,
+  counts: { needs_you: 2, attention: 0, in_progress: 5, waiting: 1, done: 3 }, ...over,
+})
+
+const action = (over: Rec = {}) => ({
+  kind: 'land_change', label: 'Land change', consequence_label: 'Merges change 42.', enabled: true, disabled_reason: null, endpoint: '/land-change',
+  method: 'POST', pins: { change_id: 42 }, inputs: [], confirmation: 'none', accepts_idempotency_key: false, ...over,
+})
+const NOW = Date.now()
+const card = (id: string, phase: string, over: Rec = {}) => ({
+  id, phase, title: `[${phase}] ${id}`, status: 'done', verdict: null, vendor: 'anthropic', model_short: 'opus', active_seconds: 600, anchor_epoch_ms: null, panel_id: null, ...over,
+})
+const stage = (s: string, label: string, status: string, started: number | null = null, ended: number | null = null) => ({ stage: s, label, status, started_ms: started, ended_ms: ended })
+const UNIT = {
+  key: 'pr:42', title: 'Retry budget', state: 'gate_wait', spine: ['pass', 'pass', 'pass', 'running'], badge: 'Ready to land', tone: 'warn',
+  change: { forge: 'github', change_id: 42, url: 'https://forge.example/acme/api/pull/42', head_sha: 'abcdef0123456789abcdef' },
+  stage_flow: [
+    stage('build', 'Build', 'pass', NOW - 3_600_000, NOW - 1_800_000), stage('mechanical_verification', 'Mechanical Verification', 'pass'),
+    stage('ai_verification', 'AI Verification', 'pass'), stage('merge_gate', 'Merge Gate', 'running'),
+  ],
+  checks: [
+    { group: 'python', name: 'tests', state: 'fail', url: 'https://ci.example/run/7', repro_command: 'python3 tools/run_tests.py' },
+    { group: 'desktop', name: 'lint', state: 'pass', url: null, repro_command: null },
+  ],
+  merge_gate: { state: 'running', method: 'squash', head_sha: 'abcdef0123456789abcdef', cells: [{ key: 'ci', label: 'CI', state: 'ok' }, { key: 'reviews', label: 'Reviews', state: 'warn' }], snapshot_ms: null, stale: true },
+  rounds: [
+    { index: 1, started_ms: null, ended_ms: null, duration_seconds: 900, verdicts: { 'verify-code': 'reject' }, cards: [card('t_build1', 'build'), card('t_code1', 'verify-code', { verdict: 'reject', vendor: 'openai', model_short: 'gpt-5' })] },
+    { index: 2, started_ms: null, ended_ms: null, duration_seconds: null, verdicts: {}, cards: [card('t_build2', 'build', { status: 'running', active_seconds: 60, anchor_epoch_ms: NOW - 120_000 })] },
+  ],
+  panel: { id: 'p_1', consensus: 'pass', has_disagreement: true, dissent_lead: 'Behavior lane saw a flaky retry.', lanes: [
+    { card_id: 't_code1', phase: 'verify-code', status: 'done', verdict: 'pass', vendor: 'openai', model_short: 'gpt-5' },
+    { card_id: 't_beh1', phase: 'verify-behavior', status: 'done', verdict: 'reject', vendor: 'google', model_short: 'gemini' },
+  ] },
+  countersign: { id: 't_cs1', panel_id: 'p_1' },
+  actions: [action()], active_seconds: 660, wall_seconds: 900, anchor_epoch_ms: null, live_anchors_ms: [],
+}
+const MERGED = { ...UNIT, key: 'pr:40', title: 'Old unit', state: 'merged', badge: 'Merged', tone: 'ok', actions: [] }
+const DESIGN = action({ kind: 'approve_design', label: 'Approve design', endpoint: '/trail/decisions', pins: { workstream: WS, card_id: 't_design' } })
+const detailOf = (over: Rec = {}) => ({ ...summary(WS), arenas: [], actions: [DESIGN], units: [UNIT, MERGED], ...over })
+const ledgerItem = (id: string, cardId: string | null, ts: number, over: Rec = {}) => ({
+  id, ts: new Date(ts).toISOString(), ts_ms: ts, code: 'accept_risk', canonical_code: 'accept_risk', label: 'Accepted risk', category: 'human', importance: 'key',
+  kind: 'accept_risk', result: null, result_label: 'Recorded', result_tone: 'info', actor: 'tozes', actor_kind: 'human', workstream: WS, repo: 'acme/api',
+  repo_registered: true, card_id: cardId, phase: 'gate', why: `why ${id}`, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [], ...over,
+})
+const TRAIL = { items: [ledgerItem('d_3', 't_build2', NOW - 1000), ledgerItem('d_other', 't_elsewhere', NOW - 500), ledgerItem('d_1', 't_code1', NOW - 9000)], next_cursor: null, has_more: false, total_count: 3, facets: {} }
+const INBOX = { scope: 'global', version: 'i', summary: { need_you_count: 1, running_count: 0, preview: [] }, items: [{
+  id: 'land_change-1', kind: 'land_change', needs_you: true, title: 'PR #42', sentence: 'A verified Change waits for you to land it.', context: 'Acme retries',
+  workstream: WS, unit_key: 'pr:42', repo: 'acme-api', card_id: null, created_ms: null, deep_link: '', actions: [],
+}] }
+
+let seen: Opts[] = []
+type Answer = QueryResult | ((o: Opts) => QueryResult)
+
+/** Answer `/v2` queries by family (`queryKey[2]`); unanswered families stay loading. */
+function v2Env(answers: Record<string, Answer>, caps: string[] = CAPS): void {
+  seen = []
+  const all: Record<string, Answer> = { status: ok(statusOf(caps)), taxonomy: ok(TAXONOMY), repos: ok(REPOS), ...answers }
+  env.queryData = {
+    v2: (o: Opts) => {
+      seen.push(o)
+      const a = all[String(o.queryKey[2])]
+      return a === undefined ? LOADING : typeof a === 'function' ? a(o) : a
+    },
+  }
+}
+
+function at(m: Mounted, hash: string): unknown {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  Object.defineProperty(globalThis, 'location', { value: { hash, search: '' }, configurable: true, writable: true })
+  try {
+    m.render()
+    return m.render()
+  } finally {
+    if (prev === undefined) Reflect.deleteProperty(globalThis, 'location')
+    else Object.defineProperty(globalThis, 'location', prev)
+  }
+}
+
+const INSPECT = `#/factonio?tab=workstreams&ws=${WS}`
+const NO_DECISIONS = 'No one has had to decide anything on this unit.'
+const panel = (tree: unknown): HostNode => get(tree, byAttr('role', 'tabpanel'), 'tab panel')
+const segOf = (tree: unknown) => findAll(get(tree, byAttr('aria-label', 'Status')), n => n.type === 'button').map(h => [h.node.props['data-value'], normText(h.node), h.node.props['aria-pressed']])
+const cardIds = (tree: unknown) => findAll(tree, hasCls('fc2-ws')).map(h => h.node.props['data-ws'])
+const steps = (tree: unknown) => findAll(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), byAttr('role', 'tab')).map(h => [h.node.props['data-stage'], normText(h.node), h.node.props['aria-selected']])
+const stagePanel = (tree: unknown) => get(tree, n => n.props['id'] === 'fc2-stage-panel', 'stage panel')
+const queryPath = async (m: Mounted, pred: (o: Opts) => boolean) => {
+  m.rests.length = 0
+  await seen.filter(pred).at(-1)?.queryFn({} as never)
+  return m.rests.map(r => r.path)
+}
+
+beforeEach(() => {
+  env.navigations.length = 0
+  env.notifications.length = 0
+})
+afterEach(() => { env.queryData = {} })
+
+describe('Workstreams list', () => {
+  test('status seg: All + the 5 taxonomy labels with served counts; filters write the route and the query', async () => {
+    v2Env({ workstreams: o => ok(listOf([summary('ws-a')], o.queryKey[4] === 'counts' ? {} : { total_count: 11 })) })
+    const m = mountArea('page')
+    let tree = at(m, '#/factonio?tab=workstreams')
+    expect(segOf(tree)).toEqual([
+      ['all', 'All 11', 'true'], ['needs_you', 'Needs you 2', 'false'], ['attention', 'Attention 0', 'false'],
+      ['in_progress', 'In progress 5', 'false'], ['waiting', 'Waiting 1', 'false'], ['done', 'Done 3', 'false'],
+    ])
+    expect(await queryPath(m, o => o.queryKey[2] === 'workstreams' && o.enabled !== false)).toEqual(['/v2/workstreams?scope=global'])
+    fire(find(get(tree, byAttr('aria-label', 'Status')), byAttr('data-value', 'in_progress')))
+    seen.length = 0
+    tree = at(m, '#/factonio?tab=workstreams')
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams&status=in_progress')
+    // Filtered: the list asks for the status; the counts come from one status-less response (All = its total).
+    expect(segOf(tree)[0]).toEqual(['all', 'All 1', 'false'])
+    expect(segOf(tree)[3]?.[2]).toBe('true')
+    const keys = seen.filter(o => o.queryKey[2] === 'workstreams').map(o => [JSON.stringify(o.queryKey), o.enabled !== false])
+    expect(new Set(keys.map(k => k.join(' ')))).toEqual(new Set(['["factonio","v2","workstreams","global","in_progress",""] true', '["factonio","v2","workstreams","global","counts",""] true']))
+    expect(await queryPath(m, o => o.queryKey[4] === 'counts')).toEqual(['/v2/workstreams?scope=global&limit=1'])
+    expect(await queryPath(m, o => o.queryKey[4] === 'in_progress')).toEqual(['/v2/workstreams?scope=global&status=in_progress'])
+    // An unknown ?status= is ignored (never sent).
+    v2Env({ workstreams: ok(listOf([])) })
+    at(mountArea('page'), '#/factonio?tab=workstreams&status=bogus')
+    expect(seen.filter(o => o.queryKey[2] === 'workstreams' && o.enabled !== false).map(o => o.queryKey[4])).not.toContain('bogus')
+  })
+
+  test('repo select lists registered repos and filters by slug; there is no text search', async () => {
+    v2Env({ workstreams: ok(listOf([summary('ws-a')])) })
+    const m = mountArea('page')
+    const tree = at(m, '#/factonio?tab=workstreams')
+    const select = get(tree, byAttr('data-filter', 'repo'))
+    expect(findAll(select, n => n.type === 'option').map(h => [h.node.props['value'], normText(h.node)])).toEqual([['', 'All repositories'], ['acme-api', 'acme/api'], ['acme-web', 'acme-web']])
+    expect(findAll(panel(tree), n => n.type === 'input')).toEqual([])
+    ;(select.props['onChange'] as (e: unknown) => void)({ target: { value: 'acme-web' } })
+    at(m, '#/factonio?tab=workstreams')
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams&repo=acme-web')
+    expect(await queryPath(m, o => o.queryKey[4] === '' && o.queryKey[5] === 'acme-web')).toEqual(['/v2/workstreams?scope=global&repo=acme-web'])
+  })
+
+  test('keyset Load more appends the next page without duplicates; a broken cursor chain collapses to page 1', async () => {
+    let first = listOf([summary('ws-a'), summary('ws-b')], { has_more: true, next_cursor: 'c1', total_count: 4 })
+    v2Env({ workstreams: () => ok(first) })
+    const pages: Record<string, unknown> = {
+      '/v2/workstreams?scope=global&before=c1': listOf([summary('ws-b'), summary('ws-c')], { has_more: true, next_cursor: 'c2' }),
+      '/v2/workstreams?scope=global&before=c2': listOf([summary('ws-d')]),
+    }
+    const m = mountArea('page', { rest: path => pages[path] ?? {} })
+    let tree = at(m, '#/factonio?tab=workstreams')
+    expect(cardIds(tree)).toEqual(['ws-a', 'ws-b'])
+    for (const want of [['ws-a', 'ws-b', 'ws-c'], ['ws-a', 'ws-b', 'ws-c', 'ws-d']]) {
+      fire(find(tree, byAttr('data-action', 'load-more')))
+      await tick()
+      tree = at(m, '#/factonio?tab=workstreams')
+      expect(cardIds(tree)).toEqual(want)
+    }
+    expect(m.rests.map(r => r.path)).toEqual(['/v2/workstreams?scope=global&before=c1', '/v2/workstreams?scope=global&before=c2'])
+    expect(find(tree, byAttr('data-action', 'load-more'))).toBeNull()
+    // A feed refresh whose page 1 has another next cursor drops the loaded pages.
+    first = listOf([summary('ws-z'), summary('ws-a')], { has_more: true, next_cursor: 'c9' })
+    tree = at(m, '#/factonio?tab=workstreams')
+    expect([cardIds(tree), find(tree, byAttr('data-action', 'load-more')) !== null]).toEqual([['ws-z', 'ws-a'], true])
+  })
+
+  test('one card per workstream: title, status badge, repo, done/planned and unit spines that open the Inspector', () => {
+    v2Env({ workstreams: ok(listOf([summary('ws-a'), summary('ws-b', { status: 'done', status_label: 'Done', tone: 'ok', planned_units: null, done_units: 2, repo: null, units: [] })])) })
+    const m = mountArea('page')
+    const tree = at(m, '#/factonio?tab=workstreams')
+    const [a, b] = findAll(tree, hasCls('fc2-ws')).map(h => h.node)
+    expect(normText(get(a, hasCls('fc2-ws-head')))).toBe('Title of ws-a Needs you acme/api · 1 of 3 units done')
+    expect(get(a, hasCls('fc2-badge')).props['data-tone']).toBe('warn')
+    const spine = get(a, hasCls('fc2-spine'))
+    expect([spine.props['aria-label'], findAll(spine, hasCls('fc2-spine-step')).length]).toEqual(['Build passed, Mechanical Verification passed, AI Verification passed, Merge Gate running', 4])
+    expect(normText(get(a, hasCls('fc2-unit')))).toBe('Retry budget gate wait')
+    expect(normText(get(b, hasCls('fc2-ws-head')))).toBe('Title of ws-b Done No repository · 2 units done')
+    expect(normText(b)).toContain('Units appear when the design is approved.')
+    fire(find(a, byAttr('data-action', 'open-ws')))
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams&ws=ws-a')
+    fire(find(a, byAttr('data-action', 'open-unit')))
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams&ws=ws-a&unit=pr%3A42')
+  })
+
+  test('empty, filtered-empty, loading, error and older-backend states', () => {
+    const view = (answers: Record<string, Answer>, hash = '#/factonio?tab=workstreams', caps?: string[]) => {
+      v2Env(answers, caps)
+      return panel(at(mountArea('page'), hash))
+    }
+    expect(normText(get(view({ workstreams: ok(listOf([])) }), byAttr('data-empty', 'workstreams')))).toBe('No workstreams yet Start one from a chat; it appears here at once.')
+    const filtered = view({ workstreams: ok(listOf([])) }, '#/factonio?tab=workstreams&status=done')
+    fire(find(filtered, byAttr('data-action', 'clear-filters')))
+    expect([normText(get(filtered, hasCls('fc2-calm-title'))), env.navigations.at(-1)]).toEqual(['No workstreams match', '/factonio?tab=workstreams'])
+    expect(get(view({}), hasCls('fc2-state')).props['data-state']).toBe('loading')
+    const err = { data: undefined, isLoading: false, isError: true, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'trail.db is unreadable.' } } } } as QueryResult
+    expect(normText(get(view({ workstreams: err }), byAttr('data-state', 'error')))).toBe('trail.db is unreadable.')
+    expect(normText(get(view({ workstreams: ok(listOf([])) }, undefined, ['v2_inbox']), byAttr('data-state', 'unsupported')))).toStartWith('Workstreams needs a newer Factonio backend.')
+  })
+})
+
+describe('Unit Inspector', () => {
+  const env3 = (detail: QueryResult = ok(detailOf()), caps?: string[]) => v2Env({ workstream: detail, trail: ok(TRAIL), inbox: ok(INBOX) }, caps)
+
+  test('breadcrumb, header and the stepper: Define/Design + stage_flow oldest → newest, routable via &stage=', () => {
+    env3()
+    const m = mountArea('page')
+    let tree = at(m, `${INSPECT}&unit=pr%3A42`)
+    expect(normText(get(tree, byAttr('aria-label', 'Breadcrumb')))).toBe(`Workstreams / Title of ${WS} / Retry budget`)
+    expect(normText(get(tree, hasCls('fc2-insp-head')))).toBe('Retry budget Ready to land #42 acme/api')
+    expect(steps(tree)).toEqual([
+      ['framing', 'Define / Design Define done · Design awaiting your approval', 'false'], ['build', 'Build passed · 30m 0s', 'false'],
+      ['mechanical_verification', 'Mechanical Verification passed', 'false'], ['ai_verification', 'AI Verification passed', 'false'],
+      ['merge_gate', 'Merge Gate running', 'true'],
+    ])
+    expect(stagePanel(tree).props['data-stage']).toBe('merge_gate')
+    fire(find(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), byAttr('data-stage', 'build')))
+    tree = at(m, `${INSPECT}&unit=pr%3A42`)
+    expect([env.navigations.at(-1), stagePanel(tree).props['data-stage']]).toEqual([`/factonio?tab=workstreams&ws=${WS}&unit=pr%3A42&stage=build`, 'build'])
+    // Arrow keys move along the stepper (wrapping) and route the stage.
+    const stepper = get(tree, byAttr('aria-label', 'Stages, oldest to newest'))
+    expect([keydown(stepper, 'ArrowLeft').prevented, keydown(stepper, 'a').prevented]).toEqual([true, false])
+    tree = at(m, `${INSPECT}&unit=pr%3A42`)
+    expect([stagePanel(tree).props['data-stage'], env.navigations.at(-1)]).toEqual(['framing', `/factonio?tab=workstreams&ws=${WS}&unit=pr%3A42&stage=framing`])
+    keydown(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), 'ArrowLeft')
+    expect(stagePanel(at(m, `${INSPECT}&unit=pr%3A42`)).props['data-stage']).toBe('merge_gate')
+    fire(find(get(tree, byAttr('aria-label', 'Breadcrumb')), byAttr('data-action', 'crumb-ws')))
+    expect(env.navigations.at(-1)).toBe(`/factonio?tab=workstreams&ws=${WS}`)
+    fire(find(get(tree, byAttr('aria-label', 'Breadcrumb')), byAttr('data-action', 'crumb-workstreams')))
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams')
+    // Workstream level: only Define/Design, its units, and a stage param that does not exist falls back.
+    const ws = at(mountArea('page'), `${INSPECT}&stage=build`)
+    expect(normText(get(ws, byAttr('aria-label', 'Breadcrumb')))).toBe(`Workstreams / Title of ${WS}`)
+    expect(steps(ws).map(s => s[0])).toEqual(['framing'])
+    expect(findAll(get(ws, byAttr('data-section', 'units')), hasCls('fc2-unit')).map(h => h.node.props['data-unit'])).toEqual(['pr:42', 'pr:40'])
+  })
+
+  test('stage panels: Define/Design, Build, Mechanical Verification, AI Verification, Merge Gate', () => {
+    env3()
+    const opened: string[] = []
+    const m = mountArea('page', { ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
+    const show = (s: string) => stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=${s}`))
+    const framing = show('framing')
+    expect(normText(framing)).toContain('Define done Design awaiting your approval Mode feature')
+    expect(findAll(framing, hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['approve_design'])
+    const build = show('build')
+    expect(findAll(build, hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_build1', 't_build2'])
+    const live = findAll(build, hasCls('fc2-timer')).map(h => [h.node.props['data-live'], normText(h.node)])
+    expect(live[0]).toEqual(['false', '10m 0s'])
+    expect(live[1]?.[0]).toBe('true')
+    expect(live[1]?.[1]).toMatch(/^3m [0-2]s$/)
+    expect(normText(get(build, byAttr('data-chip', 'vendor')))).toBe('anthropic · opus')
+    const mech = show('mechanical_verification')
+    const checks = findAll(mech, hasCls('fc2-check')).map(h => h.node)
+    expect(checks.map(c => [c.props['data-name'], find(c, byAttr('data-action', 'open-run')) !== null, find(c, hasCls('fc2-cmd')) === null ? null : normText(get(c, n => n.type === 'code' && !hasCls('fc2-mono')(n)))]))
+      .toEqual([['tests', true, 'python3 tools/run_tests.py'], ['lint', false, null]])
+    fire(find(must0(checks), byAttr('data-action', 'open-run')))
+    const ai = show('ai_verification')
+    expect(normText(ai)).toContain('Consensus pass Dissent Behavior lane saw a flaky retry.')
+    expect(findAll(ai, hasCls('fc2-card')).map(h => [h.node.props['data-id'], normText(h.node)])).toEqual([['t_code1', 'verify-code openai · gpt-5 pass'], ['t_beh1', 'verify-behavior google · gemini reject']])
+    expect(get(ai, byAttr('data-countersign', 't_cs1')).props['className']).toBe('fc2-note')
+    const gate = show('merge_gate')
+    expect(normText(get(gate, byAttr('role', 'status')))).toBe('This Merge Gate snapshot is stale; a refresh is under way.')
+    expect(normText(gate)).toContain('State running Method squash Head abcdef012345')
+    expect(findAll(gate, hasCls('fc2-badge')).map(h => [normText(h.node), h.node.props['data-tone']])).toEqual([['CI', 'ok'], ['Reviews', 'warn']])
+    return tick().then(() => expect(opened).toEqual(['https://ci.example/run/7']))
+  })
+
+  test('merged unit: recap collapsed with Show stages; history oldest → newest; unit decisions', async () => {
+    env3()
+    const m = mountArea('page')
+    let tree = at(m, `${INSPECT}&unit=pr%3A40`)
+    const recap = get(tree, byAttr('aria-label', 'Merge recap'))
+    expect(normText(recap)).toBe('Merged #42 · squash abcdef012345 Show stages')
+    expect([find(tree, n => n.props['aria-label'] === 'Stages, oldest to newest'), find(tree, byAttr('id', 'fc2-stage-panel'))]).toEqual([null, null])
+    fire(find(recap, byAttr('data-action', 'show-stages')))
+    tree = at(m, `${INSPECT}&unit=pr%3A40`)
+    expect([get(tree, byAttr('data-action', 'show-stages')).props['aria-expanded'], normText(get(tree, byAttr('data-action', 'show-stages'))), steps(tree).length]).toEqual(['true', 'Hide stages', 5])
+    tree = at(mountArea('page'), `${INSPECT}&unit=pr%3A42`)
+    const hist = get(tree, byAttr('data-section', 'history'))
+    expect(findAll(hist, hasCls('fc2-round')).map(h => normText(get(h.node, hasCls('fc2-round-head'))))).toEqual(['Round 1 15m 0s verify-code: reject', 'Round 2'])
+    expect(findAll(hist, hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_build1', 't_code1', 't_build2'])
+    // Decisions: Ledger rows of this unit's cards only, oldest first.
+    expect(findAll(get(tree, byAttr('data-section', 'decisions')), hasCls('fc2-decision')).map(h => h.node.props['data-id'])).toEqual(['d_1', 'd_3'])
+    const m2 = mountArea('page')
+    at(m2, `${INSPECT}&unit=pr%3A42`)
+    expect(await queryPath(m2, o => o.queryKey[2] === 'trail')).toEqual([`/v2/trail?limit=200&preset=human&workstream=${WS}`])
+    expect(await queryPath(m2, o => o.queryKey[2] === 'workstream')).toEqual([`/v2/workstreams/${WS}`])
+  })
+
+  test('unit decisions follow the Ledger keyset past 200 newer rows of other cards; never "none" while older rows remain', async () => {
+    const newer = Array.from({ length: 200 }, (_, i) => ledgerItem(`d_n${i}`, 't_elsewhere', NOW - i))
+    v2Env({ workstream: ok(detailOf()), inbox: ok(INBOX), trail: ok({ ...TRAIL, items: newer, has_more: true, next_cursor: 'older', total_count: 201 }) })
+    const pages: Record<string, unknown> = { [`/v2/trail?limit=200&before=older&preset=human&workstream=${WS}`]: { ...TRAIL, items: [ledgerItem('d_old', 't_code1', NOW - 99_000)] } }
+    const m = mountArea('page', { rest: path => pages[path] ?? {} })
+    let dec = get(at(m, `${INSPECT}&unit=pr%3A42`), byAttr('data-section', 'decisions'))
+    expect(normText(get(dec, byAttr('data-empty', 'window')))).toBe('No decisions in the newest 200 workstream rows.')
+    expect(normText(dec)).not.toContain(NO_DECISIONS)
+    fire(find(dec, byAttr('data-action', 'load-older-decisions')))
+    await tick()
+    dec = get(at(m, `${INSPECT}&unit=pr%3A42`), byAttr('data-section', 'decisions'))
+    expect(m.rests.map(r => r.path).filter(p => p.startsWith('/v2/trail'))).toEqual(Object.keys(pages))
+    expect(findAll(dec, hasCls('fc2-decision')).map(h => h.node.props['data-id'])).toEqual(['d_old'])
+    expect([find(dec, byAttr('data-action', 'load-older-decisions')), normText(dec).includes(NO_DECISIONS)]).toEqual([null, false])
+  })
+
+  test('unit decisions: loading, server error, empty success, cached refresh failure and an older backend', () => {
+    const dec = (trail: QueryResult, caps?: string[]) => {
+      v2Env({ workstream: ok(detailOf()), inbox: ok(INBOX), trail }, caps)
+      return get(at(mountArea('page'), `${INSPECT}&unit=pr%3A42`), byAttr('data-section', 'decisions'))
+    }
+    expect(get(dec(LOADING), hasCls('fc2-state')).props['data-state']).toBe('loading')
+    const down = { status: 503, body: { detail: { code: 'store_unavailable', message: 'Decision store offline' } } }
+    const failed = dec({ data: undefined, isLoading: false, isError: true, error: down } as QueryResult)
+    expect([normText(get(failed, byAttr('data-state', 'error'))), normText(failed).includes(NO_DECISIONS)]).toEqual(['Decision store offline', false])
+    expect(normText(get(dec(ok({ ...TRAIL, items: [], total_count: 0 })), byAttr('data-state', 'empty')))).toBe(NO_DECISIONS)
+    const stale = dec({ data: TRAIL, isLoading: false, isError: true, error: down } as QueryResult)
+    expect(findAll(stale, hasCls('fc2-decision')).map(h => h.node.props['data-id'])).toEqual(['d_1', 'd_3'])
+    expect(normText(get(stale, hasCls('fc2-note')))).toBe('Live updates paused · retrying')
+    expect(normText(get(dec(ok(TRAIL), CAPS.filter(c => c !== 'v2_trail')), byAttr('data-state', 'unsupported')))).toStartWith('Unit decisions needs a newer Factonio backend.')
+  })
+
+  test('sticky owner bar: served actions + the matching inbox item, else "Nothing needed from you"', () => {
+    env3()
+    const bar = (hash: string) => get(at(mountArea('page'), hash), byAttr('aria-label', 'Owner action'))
+    const unit = bar(`${INSPECT}&unit=pr%3A42`)
+    expect([normText(get(unit, hasCls('fc2-actbar-text'))), findAll(unit, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['A verified Change waits for you to land it. Acme retries', ['land_change']])
+    const ws = bar(INSPECT)
+    expect([find(ws, hasCls('fc2-actbar-text')), findAll(ws, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual([null, ['approve_design']])
+    expect(normText(bar(`${INSPECT}&unit=pr%3A40`))).toBe('Nothing needed from you')
+  })
+
+  test('unknown workstream (404) and unknown unit; loading and unsupported', () => {
+    const notFound = { data: undefined, isLoading: false, isError: true, error: new Error('404: {"detail":{"code":"not_found","message":"No such workstream."}}') } as QueryResult
+    env3(notFound)
+    const m = mountArea('page')
+    const tree = at(m, INSPECT)
+    expect(normText(get(tree, byAttr('data-empty', 'not-found')))).toBe('That workstream is not here Back to Workstreams')
+    fire(find(tree, byAttr('data-action', 'back-to-workstreams')))
+    expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams')
+    env3()
+    expect(normText(get(at(mountArea('page'), `${INSPECT}&unit=pr%3A99`), byAttr('data-empty', 'not-found')))).toBe('That unit is not in this workstream Back to Workstreams')
+    env3(LOADING)
+    expect(get(panel(at(mountArea('page'), INSPECT)), hasCls('fc2-state')).props['data-state']).toBe('loading')
+    env3(ok(detailOf()), ['v2_inbox'])
+    expect(normText(get(at(mountArea('page'), INSPECT), byAttr('data-state', 'unsupported')))).toStartWith('The Unit Inspector needs a newer Factonio backend.')
+  })
+
+  test('opening the Inspector posts POST /v2/refresh {workstream} once per 60 s, only when v2_refresh is served', async () => {
+    env3()
+    const m = mountArea('page', { rest: () => ({ summaries_kicked: true, gate_refresh_kicked: true }) })
+    for (let i = 0; i < 3; i++) at(m, `${INSPECT}&unit=pr%3A42`)
+    at(m, INSPECT)
+    await tick()
+    expect(m.posts()).toEqual([{ path: '/v2/refresh', opts: { method: 'POST', body: { workstream: WS } } }])
+    env3(ok(detailOf()), CAPS.filter(c => c !== 'v2_refresh'))
+    const off = mountArea('page', { rest: () => ({}) })
+    at(off, INSPECT)
+    await tick()
+    expect(off.posts()).toEqual([])
+  })
+})
+
+function must0<T>(xs: readonly T[]): T {
+  const x = xs[0]
+  if (x === undefined) throw new Error('empty')
+  return x
+}
