@@ -3554,6 +3554,56 @@ function useGlobalInbox(ctx) {
   return { status, inbox: query, paused, enabled };
 }
 
+// src/desktop/api/locks.ts
+class PendingLocks {
+  pending = new Set;
+  listeners = new Set;
+  has(key) {
+    return this.pending.has(key);
+  }
+  claim(key) {
+    if (this.pending.has(key))
+      return false;
+    this.pending.add(key);
+    this.emit();
+    return true;
+  }
+  release(key) {
+    this.pending.delete(key);
+    this.emit();
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  emit() {
+    for (const listener of [...this.listeners])
+      listener();
+  }
+}
+var registry = new WeakMap;
+function pendingLocksFor(ctx, kind) {
+  let kinds = registry.get(ctx);
+  if (kinds === undefined) {
+    kinds = new Map;
+    registry.set(ctx, kinds);
+  }
+  let locks = kinds.get(kind);
+  if (locks === undefined) {
+    locks = new PendingLocks;
+    kinds.set(kind, locks);
+  }
+  return locks;
+}
+function usePendingLocks(ctx, kind) {
+  const locks = pendingLocksFor(ctx, kind);
+  const [, setVersion] = useState(0);
+  useEffect(() => locks.subscribe(() => setVersion((v) => v + 1)), [locks]);
+  return locks;
+}
+
 // src/desktop/api/actions.ts
 var valueOf = (values, name) => {
   const v = Object.hasOwn(values, name) ? values[name] : undefined;
@@ -3595,7 +3645,7 @@ var UNAVAILABLE = "This action is not available right now.";
 class ActionExecutor {
   ctx;
   makeKey;
-  inflight = new Set;
+  inflight = new PendingLocks;
   attempts = new Map;
   constructor(ctx, makeKey = newIdempotencyKey) {
     this.ctx = ctx;
@@ -3603,6 +3653,9 @@ class ActionExecutor {
   }
   busy(action) {
     return this.inflight.has(actionId(action));
+  }
+  subscribe(listener) {
+    return this.inflight.subscribe(listener);
   }
   keyFor(id, sig) {
     const prev = this.attempts.get(id);
@@ -3622,9 +3675,8 @@ class ActionExecutor {
     if (first !== undefined)
       return { ok: false, error: { status: null, code: "invalid_request", message: first }, fields };
     const id = actionId(action);
-    if (this.inflight.has(id))
+    if (!this.inflight.claim(id))
       return { ok: false, skipped: true };
-    this.inflight.add(id);
     const base = actionBody(action, values, null);
     const key = action.accepts_idempotency_key === true ? this.keyFor(id, JSON.stringify(base)) : null;
     try {
@@ -3638,7 +3690,7 @@ class ActionExecutor {
     } catch (err) {
       return { ok: false, error: parseV2Error(err) };
     } finally {
-      this.inflight.delete(id);
+      this.inflight.release(id);
     }
   }
 }
@@ -3672,6 +3724,8 @@ function useActionRun(ctx, action) {
   const [error, setError] = useState(null);
   const [fields, setFields] = useState({});
   const executor = actionExecutorFor(ctx);
+  const [, setVersion] = useState(0);
+  useEffect(() => executor.subscribe(() => setVersion((v) => v + 1)), [executor]);
   const run = async (values) => {
     setBusy(true);
     setError(null);
@@ -8431,13 +8485,12 @@ function auditLine(state) {
 }
 function RunAudit({ ctx, slug }) {
   const client = useQueryClient();
+  const locks = usePendingLocks(ctx, "harness-audit");
   const [state, setState] = useState({ s: "idle" });
-  const inflightRef = useRef(false);
   const run = async () => {
-    if (inflightRef.current)
+    if (!locks.claim(slug))
       return;
-    inflightRef.current = true;
-    setState({ s: "busy" });
+    setState({ s: "idle" });
     try {
       const result = await postHarnessAudit(ctx, slug);
       setState({ s: "done", result: result ?? {} });
@@ -8447,10 +8500,10 @@ function RunAudit({ ctx, slug }) {
     } catch (err) {
       setState({ s: "error", message: parseV2Error(err).message });
     } finally {
-      inflightRef.current = false;
+      locks.release(slug);
     }
   };
-  const busy = state.s === "busy";
+  const busy = locks.has(slug);
   return /* @__PURE__ */ jsxs23("div", {
     className: "fc2-audit",
     children: [
@@ -8707,12 +8760,12 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
   const client = useQueryClient();
   const [edits, setEdits] = useState({});
   const [guard, setGuard] = useState(false);
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
-  const inflightRef = useRef(false);
+  const locks = usePendingLocks(ctx, "repo-policy");
+  const saving = locks.has(repo.slug);
   const count = Object.keys(edits).length;
   const close = () => {
-    if (inflightRef.current)
+    if (saving)
       return;
     if (count > 0)
       setGuard(true);
@@ -8721,15 +8774,15 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
   };
   const save = async (e) => {
     e.preventDefault();
-    if (inflightRef.current || count === 0)
+    if (count === 0)
       return;
     const invalid = editErrors(edits);
     if (invalid.length > 0) {
       setError(invalid.join(" "));
       return;
     }
-    inflightRef.current = true;
-    setSaving(true);
+    if (!locks.claim(repo.slug))
+      return;
     setError(null);
     try {
       await patchRepo(ctx, repo.slug, editsBody(edits));
@@ -8737,8 +8790,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
       setError(parseV2Error(err).message);
       return;
     } finally {
-      inflightRef.current = false;
-      setSaving(false);
+      locks.release(repo.slug);
     }
     client.invalidateQueries({ queryKey: v2Key("repos") }).catch(() => {
       return;
@@ -10549,49 +10601,9 @@ var MENU_ICON = /* @__PURE__ */ jsxs35("svg", {
   ]
 });
 var archivePath = (workstream) => `/workstreams/${encodeURIComponent(workstream)}/archive`;
-
-class ArchiveLocks {
-  pending = new Set;
-  listeners = new Set;
-  has(workstream) {
-    return this.pending.has(workstream);
-  }
-  claim(workstream) {
-    if (this.pending.has(workstream))
-      return false;
-    this.pending.add(workstream);
-    this.emit();
-    return true;
-  }
-  release(workstream) {
-    this.pending.delete(workstream);
-    this.emit();
-  }
-  subscribe(listener) {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  }
-  emit() {
-    for (const listener of [...this.listeners])
-      listener();
-  }
-}
-var archiveLocks = new WeakMap;
-function archiveLocksFor(ctx) {
-  let locks = archiveLocks.get(ctx);
-  if (locks === undefined) {
-    locks = new ArchiveLocks;
-    archiveLocks.set(ctx, locks);
-  }
-  return locks;
-}
 function useArchive(ctx, workstream) {
   const client = useQueryClient();
-  const locks = archiveLocksFor(ctx);
-  const [, setVersion] = useState(0);
-  useEffect(() => locks.subscribe(() => setVersion((v) => v + 1)), [locks]);
+  const locks = usePendingLocks(ctx, "archive");
   const [error, setError] = useState(null);
   const run = async () => {
     if (!locks.claim(workstream))

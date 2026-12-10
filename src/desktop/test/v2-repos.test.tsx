@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult, RestHandler } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, must, normText, tick } from './harness'
+import { byAttr, deferred, env, find, findAll, fire, get, hasCls, keydown, makeEvent, mountArea, must, normText, tick } from './harness'
 import type { ActionV2, PolicyFieldV2, PolicyResponse, RepoV2, ReposResponse } from '../types/api.generated'
 
 // --- fixtures ------------------------------------------------------------------------------------------
@@ -227,6 +227,144 @@ describe('read-only harness drawer', () => {
     await tick()
     tree = m.render()
     expect(normText(get(tree, byAttr('data-audit', 'error')))).toBe('Local checkout for acme-api is missing.')
+  })
+})
+
+// --- single-flight across remounts ------------------------------------------------------------------------
+
+const tabBtn = (tree: unknown, tab: string): HostNode => get(tree, n => n.props['role'] === 'tab' && n.props['data-tab'] === tab, `tab ${tab}`)
+
+/** Switches to another tab (unmounting Repositories), then back to Repositories. */
+function viaTab(m: { render: () => unknown }, tab: string): unknown {
+  let tree = m.render()
+  click(tree, tabBtn(tree, tab))
+  tree = m.render()
+  expect([tabBtn(tree, tab).props['aria-selected'], find(tree, n => n.type === 'article' && n.props['data-slug'] === 'acme-api')]).toEqual(['true', null])
+  click(tree, tabBtn(tree, 'repos'))
+  return m.render()
+}
+
+const openDrawer = (m: { render: () => unknown }): unknown => {
+  const tree = m.render()
+  click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'harness-open')))
+  return m.render()
+}
+
+const auditState = (tree: unknown) => {
+  const b = btn(tree, 'run-audit')
+  return { disabled: b.props['disabled'], busy: b.props['aria-busy'], text: normText(b) }
+}
+
+describe('pending repository mutations stay single-flight across drawer, editor and tab remounts', () => {
+  const BUSY = { disabled: true, busy: 'true', text: 'Auditing…' }
+  const IDLE = { disabled: false, busy: 'false', text: 'Run audit' }
+  const AUDIT = { path: '/repos/acme-api/harness/audit', method: 'POST', body: {} }
+
+  for (const [how, away] of [
+    ['closing and reopening the drawer', (m: { render: () => unknown }) => { const t = m.render(); click(t, btn(t, 'close-harness')); expect(drawerOf(m.render())).toBeNull() }],
+    ['switching Repos → Workstreams → Repos', (m: { render: () => unknown }) => { viaTab(m, 'workstreams') }],
+    ['switching Repos → Inbox → Repos', (m: { render: () => unknown }) => { viaTab(m, 'inbox') }],
+  ] as const) {
+    test(`a pending Run audit survives ${how}: still busy, a click posts nothing, settling re-enables it`, async () => {
+      answer()
+      const gate = deferred<unknown>()
+      const m = mountRepos('', () => gate.promise)
+      let tree = openDrawer(m)
+      click(tree, btn(tree, 'run-audit'))
+      expect(auditState(m.render())).toEqual(BUSY)
+      away(m)
+      tree = drawerOf(m.render()) === null ? openDrawer(m) : m.render()
+      expect(auditState(tree)).toEqual(BUSY)
+      click(tree, btn(tree, 'run-audit'))
+      expect(restLog(m)).toEqual([AUDIT])
+      gate.resolve({ ok: true, drifted: false })
+      await tick()
+      await tick()
+      tree = m.render()
+      expect(auditState(tree)).toEqual(IDLE)
+      click(tree, btn(tree, 'run-audit'))
+      expect(restLog(m)).toEqual([AUDIT, AUDIT])
+    })
+  }
+
+  test('a pending Approve survives closing and reopening the drawer: disabled, a retyped SHA posts nothing, a failure re-enables it', async () => {
+    answer()
+    const gate = deferred<unknown>()
+    const m = mountRepos('', () => gate.promise)
+    const typeSha = (tree: unknown) => { (get(must(drawerOf(tree)), byAttr('data-action', 'sha')).props['onChange'] as (e: unknown) => void)({ target: { value: DIGEST.slice(0, 7) } }) }
+    const hold = () => btn(must(drawerOf(m.render())), 'hold').props['disabled']
+    typeSha(openDrawer(m))
+    expect(hold()).toBe(true)
+    const tree = m.render()
+    click(tree, btn(tree, 'close-harness'))
+    typeSha(openDrawer(m))
+    expect(hold()).toBe(true)
+    const APPROVE_POST = { path: '/repos/acme-api/harness/approve', method: 'POST', body: { expected_digest: DIGEST, confirmed: true } }
+    expect(restLog(m)).toEqual([APPROVE_POST])
+    gate.reject({ status: 409, body: { detail: 'digest moved' } })
+    await tick()
+    await tick()
+    expect([hold(), restLog(m)]).toEqual([false, [APPROVE_POST]])
+  })
+
+  test('a failed audit releases the lock for a remounted drawer too', async () => {
+    answer()
+    const gate = deferred<unknown>()
+    const m = mountRepos('', () => gate.promise)
+    let tree = openDrawer(m)
+    click(tree, btn(tree, 'run-audit'))
+    viaTab(m, 'inbox')
+    if (drawerOf(m.render()) === null) openDrawer(m)
+    gate.reject({ status: 503, body: { detail: 'busy' } })
+    await tick()
+    await tick()
+    expect(auditState(m.render())).toEqual(IDLE)
+  })
+
+  test('the audit lock is per repository: another repository audits while acme-api is pending', () => {
+    answer()
+    const m = mountRepos('', () => deferred<unknown>().promise)
+    let tree = openDrawer(m)
+    click(tree, btn(tree, 'run-audit'))
+    tree = m.render()
+    click(tree, get(card(tree, 'grp-web'), byAttr('data-action', 'harness-open')))
+    tree = m.render()
+    expect(drawerOf(tree)?.props['aria-label']).toBe('Harness status for grp/web')
+    expect(auditState(tree)).toEqual(IDLE)
+    click(tree, btn(tree, 'run-audit'))
+    expect(restLog(m).map(r => r.path)).toEqual(['/repos/acme-api/harness/audit', '/repos/grp-web/harness/audit'])
+  })
+
+  test('a pending policy Save survives a tab switch: the reopened editor is locked and a second submit PATCHes nothing', async () => {
+    const gate = deferred<unknown>()
+    const m = openEditor(() => gate.promise)
+    choose(m.render(), 'merge_policy', 'auto')
+    let tree = await submit(m)
+    expect(get(editor(tree), n => n.type === 'fieldset').props['disabled']).toBe(true)
+    viaTab(m, 'workstreams')
+    tree = m.render()
+    click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'edit-policy')))
+    tree = m.render()
+    const locked = () => {
+      const t = m.render()
+      return { fieldset: get(editor(t), n => n.type === 'fieldset').props['disabled'], save: btn(t, 'save-policy').props['disabled'], busy: editor(t).props['aria-busy'] }
+    }
+    expect(locked()).toEqual({ fieldset: true, save: true, busy: 'true' })
+    choose(tree, 'design_provider', 'off')
+    await submit(m)
+    keydown(editor(m.render()), 'Escape')
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { merge_policy: 'auto', confirmed: true } }])
+    expect(find(m.render(), n => n.type === 'form')).not.toBeNull()
+    gate.resolve({ ok: true })
+    await tick()
+    await tick()
+    tree = m.render()
+    // The first editor's onClose may target the remounted card in this path-keyed harness; React drops it.
+    if (find(tree, n => n.type === 'form') === null) click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'edit-policy')))
+    choose(m.render(), 'design_provider', 'off')
+    expect(locked()).toEqual({ fieldset: false, save: false, busy: 'false' })
+    await submit(m)
+    expect(restLog(m).map(r => r.body)).toEqual([{ merge_policy: 'auto', confirmed: true }, { design_provider: 'off', confirmed: true }])
   })
 })
 

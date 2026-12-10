@@ -2,7 +2,8 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, FormEvent, KeyboardEvent } from 'react'
 import { patchRepo } from '../../api/repos'
 import type { RepoPatchValue } from '../../api/repos'
-import { host, useQueryClient, useRef, useState } from '../../api/runtime'
+import { usePendingLocks } from '../../api/locks'
+import { host, useQueryClient, useState } from '../../api/runtime'
 import { parseV2Error, v2Key } from '../../api/v2'
 import { plural } from '../../pure/formatters'
 import type { PolicyFieldV2, RepoV2 } from '../../types/api.generated'
@@ -101,25 +102,24 @@ export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginCont
   const client = useQueryClient()
   const [edits, setEdits] = useState<RepoEdits>({})
   const [guard, setGuard] = useState(false)
-  const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const inflightRef = useRef(false)
+  const locks = usePendingLocks(ctx, 'repo-policy')
+  const saving = locks.has(repo.slug)
   const count = Object.keys(edits).length
   const close = () => {
-    if (inflightRef.current) return
+    if (saving) return
     if (count > 0) setGuard(true)
     else onClose()
   }
   const save = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
-    if (inflightRef.current || count === 0) return
+    if (count === 0) return
     const invalid = editErrors(edits)
     if (invalid.length > 0) {
       setError(invalid.join(' '))
       return
     }
-    inflightRef.current = true
-    setSaving(true)
+    if (!locks.claim(repo.slug)) return
     setError(null)
     try {
       await patchRepo(ctx, repo.slug, editsBody(edits))
@@ -127,8 +127,7 @@ export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginCont
       setError(parseV2Error(err).message)
       return
     } finally {
-      inflightRef.current = false
-      setSaving(false)
+      locks.release(repo.slug)
     }
     client.invalidateQueries({ queryKey: v2Key('repos') }).catch(() => undefined)
     host.notify({ kind: 'success', message: `Saved policy for ${name}` })

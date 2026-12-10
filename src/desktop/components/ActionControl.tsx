@@ -28,6 +28,8 @@ function useActionRun(ctx: PluginContext, action: ActionV2) {
   const [error, setError] = useState<V2ClientError | null>(null)
   const [fields, setFields] = useState<Readonly<Record<string, string>>>({})
   const executor = actionExecutorFor(ctx)
+  const [, setVersion] = useState(0)
+  useEffect(() => executor.subscribe(() => setVersion(v => v + 1)), [executor])
   const run = async (values: InputValues): Promise<boolean> => {
     setBusy(true)
     setError(null)

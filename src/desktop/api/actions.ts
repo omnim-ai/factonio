@@ -3,6 +3,7 @@
 // action; the idempotency key is reused while a retried body is unchanged and rotated on any edit.
 import type { PluginContext, QueryClient } from '@hermes/plugin-sdk'
 import type { ActionV2 } from '../types/api.generated'
+import { PendingLocks } from './locks'
 import { host } from './runtime'
 import { V2_KEY, parseV2Error } from './v2'
 import type { V2ClientError } from './v2'
@@ -61,13 +62,18 @@ export function newIdempotencyKey(): string {
 const UNAVAILABLE = 'This action is not available right now.'
 
 export class ActionExecutor {
-  private readonly inflight = new Set<string>()
+  private readonly inflight = new PendingLocks()
   private readonly attempts = new Map<string, { sig: string; key: string }>()
 
   constructor(private readonly ctx: Pick<PluginContext, 'rest'>, private readonly makeKey: () => string = newIdempotencyKey) {}
 
   busy(action: ActionV2): boolean {
     return this.inflight.has(actionId(action))
+  }
+
+  /** Called whenever any action of this executor starts or settles, so a remounted control re-renders. */
+  subscribe(listener: () => void): () => void {
+    return this.inflight.subscribe(listener)
   }
 
   private keyFor(id: string, sig: string): string {
@@ -86,8 +92,7 @@ export class ActionExecutor {
     const first = Object.values(fields)[0]
     if (first !== undefined) return { ok: false, error: { status: null, code: 'invalid_request', message: first }, fields }
     const id = actionId(action)
-    if (this.inflight.has(id)) return { ok: false, skipped: true }
-    this.inflight.add(id)
+    if (!this.inflight.claim(id)) return { ok: false, skipped: true }
     const base = actionBody(action, values, null)
     const key = action.accepts_idempotency_key === true ? this.keyFor(id, JSON.stringify(base)) : null
     try {
@@ -99,7 +104,7 @@ export class ActionExecutor {
     } catch (err) {
       return { ok: false, error: parseV2Error(err) }
     } finally {
-      this.inflight.delete(id)
+      this.inflight.release(id)
     }
   }
 }

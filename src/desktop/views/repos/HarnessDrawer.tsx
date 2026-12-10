@@ -2,7 +2,8 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import { actionId } from '../../api/actions'
 import { postHarnessAudit } from '../../api/repos'
 import type { HarnessAuditResult } from '../../api/repos'
-import { useQueryClient, useRef, useState } from '../../api/runtime'
+import { usePendingLocks } from '../../api/locks'
+import { useQueryClient, useState } from '../../api/runtime'
 import { parseV2Error, v2Key } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
 import { Glyph } from '../../components/Glyph'
@@ -48,7 +49,7 @@ function CommandDiff({ harness }: { harness: RepoHarnessV2 }) {
   </div>
 }
 
-type AuditState = { s: 'idle' } | { s: 'busy' } | { s: 'done'; result: HarnessAuditResult } | { s: 'error'; message: string }
+type AuditState = { s: 'idle' } | { s: 'done'; result: HarnessAuditResult } | { s: 'error'; message: string }
 
 function auditLine(state: AuditState) {
   if (state.s === 'done') {
@@ -59,15 +60,14 @@ function auditLine(state: AuditState) {
   return null
 }
 
-/** "Run audit": the only request this drawer makes, posted once per click (single-flight). */
+/** "Run audit": the only request this drawer makes, single-flight per repository across drawer close / reopen and tabs. */
 function RunAudit({ ctx, slug }: { ctx: PluginContext; slug: string }) {
   const client = useQueryClient()
+  const locks = usePendingLocks(ctx, 'harness-audit')
   const [state, setState] = useState<AuditState>({ s: 'idle' })
-  const inflightRef = useRef(false)
   const run = async () => {
-    if (inflightRef.current) return
-    inflightRef.current = true
-    setState({ s: 'busy' })
+    if (!locks.claim(slug)) return
+    setState({ s: 'idle' })
     try {
       const result = await postHarnessAudit(ctx, slug)
       setState({ s: 'done', result: result ?? {} })
@@ -75,10 +75,10 @@ function RunAudit({ ctx, slug }: { ctx: PluginContext; slug: string }) {
     } catch (err) {
       setState({ s: 'error', message: parseV2Error(err).message })
     } finally {
-      inflightRef.current = false
+      locks.release(slug)
     }
   }
-  const busy = state.s === 'busy'
+  const busy = locks.has(slug)
   return <div className="fc2-audit">
     <div key="row" className="fc2-audit-row">
       <button key="b" type="button" className="fc2-btn fc2-btn--sm" data-action="run-audit" disabled={busy} aria-busy={busy ? 'true' : 'false'} onClick={() => { void run() }}>

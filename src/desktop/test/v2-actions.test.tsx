@@ -104,6 +104,23 @@ describe('ActionV2 executor', () => {
     ])
     expect(calls).toHaveLength(1)
   })
+
+  test('subscribers hear an action start and settle (success or failure); a skipped duplicate or unsubscribed listener hears nothing', async () => {
+    const gate = deferred<unknown>()
+    const { ctx } = fakeCtx(() => gate.promise)
+    const ex = new ActionExecutor(ctx)
+    const a = action()
+    const heard: boolean[] = []
+    const off = ex.subscribe(() => { heard.push(ex.busy(a)) })
+    const first = ex.run(a, {}, null)
+    await ex.run(a, {}, null)
+    gate.reject(new Error('500: boom'))
+    await first
+    expect(heard).toEqual([true, false])
+    off()
+    await ex.run(a, {}, null)
+    expect(heard).toEqual([true, false])
+  })
 })
 
 // --- ActionControl ------------------------------------------------------------------------------
