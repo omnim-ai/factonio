@@ -750,6 +750,21 @@ class TestAuditGapReport(unittest.TestCase):
                     category = next(c for c in report["categories"] if c["category"] == "code_health")
                     self.assertIn("adopt", category["actions"])
 
+    def test_a_hook_omitting_kind_gates_tests_as_the_custom_starter(self):
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _save(repo, {**_load(repo), "hooks": [*_load(repo)["hooks"], {"name": "tests-python", "command": "true"}]})
+            self.assertEqual(hs.validate_hooks(_load(repo)["hooks"])[-1]["kind"], "custom")
+            result = audit_harness(str(repo), record_trail=False)
+            self.assertEqual(result["manifest_errors"], [])
+            report = result["gap_report"]
+            tests = next(c for c in report["categories"] if c["category"] == "tests")
+            self.assertEqual((tests["status"], tests["hooks"]), ("gated", ["tests-python"]))
+            toolkit = next(e for e in report["toolkit"] if (e["stack"], e["category"]) == ("python", "tests"))
+            self.assertEqual((toolkit["status"], toolkit["action"]), ("starter", None))
+
 
 if __name__ == "__main__":
     unittest.main()

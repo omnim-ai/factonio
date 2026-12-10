@@ -42,10 +42,21 @@ def kind_category(kind: str) -> str:
     return "tests" if kind == "custom" else kind
 
 
+def hook_kind(hook: Mapping[str, Any]) -> Any:
+    """A raw hook's ``kind`` with the schema default (`schema.validate_hook_kind`): ``custom`` when omitted or
+    falsy; any other value is kept as is, so an unknown or non-string kind never becomes ``custom``."""
+    return hook.get("kind") or "custom"
+
+
+def hook_name(hook: Mapping[str, Any]) -> str:
+    """A raw hook's ``name`` normalized as `schema._validate_single_hook` does (stripped; ``""`` when missing)."""
+    return str(hook.get("name") or "").strip()
+
+
 def hook_categories(hook: Mapping[str, Any]) -> list[str]:
     """The gap categories a hook counts toward: its own ``kind`` (``custom`` has none), plus ``tests`` when its
     ``kind`` is ``custom`` or its ``report`` ``parser`` is a test report parser."""
-    kind = hook.get("kind")
+    kind = hook_kind(hook)
     report = hook.get("report")
     parser = report.get("parser") if isinstance(report, Mapping) else None
     out = [kind] if kind in GAP_CATEGORIES and kind != "tests" else []
@@ -58,9 +69,9 @@ def _hook_index(hooks: Sequence[Any]) -> dict[str, tuple[list[str], list[str]]]:
     """Category -> (required hook names, optional hook names), each in declaration order without repeats."""
     index: dict[str, tuple[list[str], list[str]]] = {c: ([], []) for c in GAP_CATEGORIES}
     for hook in hooks:
-        if not isinstance(hook, Mapping):
+        name = hook_name(hook) if isinstance(hook, Mapping) else ""
+        if not name:  # a nameless hook is invalid (`schema`) and gates nothing
             continue
-        name = str(hook.get("name") or "")
         for category in hook_categories(hook):
             names = index[category][1 if hook.get("optional") is True else 0]
             if name not in names:
@@ -69,7 +80,7 @@ def _hook_index(hooks: Sequence[Any]) -> dict[str, tuple[list[str], list[str]]]:
 
 
 def _declared(hooks: Sequence[Any]) -> set[tuple[str, str]]:
-    return {(str(h.get("name") or ""), str(h.get("kind"))) for h in hooks if isinstance(h, Mapping)}
+    return {(hook_name(h), str(hook_kind(h))) for h in hooks if isinstance(h, Mapping)}
 
 
 def _waiver_entry(waiver: Mapping[str, Any]) -> dict[str, Any]:

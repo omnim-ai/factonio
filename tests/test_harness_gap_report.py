@@ -73,7 +73,13 @@ class TestHookCategories(unittest.TestCase):
             "custom with report": (_hook("a", "custom", report={"parser": "lcov"}), ["tests"]),
             "sarif": (_hook("a", "static_check", report={"parser": "sarif"}), ["static_check"]),
             "report not a mapping": (_hook("a", "mutation", report="junit"), ["mutation"]),
+            "omitted kind is custom": ({"name": "a"}, ["tests"]),
+            "null kind is custom": ({"name": "a", "kind": None}, ["tests"]),
+            "empty kind is custom": ({"name": "a", "kind": ""}, ["tests"]),
+            "omitted kind with report": ({"name": "a", "report": {"parser": "junit"}}, ["tests"]),
             "unknown kind": (_hook("a", "invariant"), []),
+            "padded kind": (_hook("a", " custom"), []),
+            "non-string kind": ({"name": "a", "kind": 7}, []),
             "tests is no kind": (_hook("a", "tests"), []),
             "phase 2": (_hook("a", "o11y_check"), ["o11y_check"]),
         }
@@ -84,11 +90,12 @@ class TestHookCategories(unittest.TestCase):
     def test_hook_index_splits_required_and_optional(self) -> None:
         hooks = [_hook("lint", "static_check"), _hook("lint", "static_check"), _hook("opt", "static_check",
                  optional=True), _hook("str-opt", "static_check", optional="true"), "not-a-hook",
-                 {"kind": "mutation"}, _hook("cov", "code_health", optional=True, report={"parser": "lcov"})]
+                 {"kind": "mutation"}, _hook("  ", "mutation"), _hook(" lint ", "static_check"),
+                 _hook("cov", "code_health", optional=True, report={"parser": "lcov"})]
         report = _report(hooks=hooks)
         static = _cat(report, "static_check")
         self.assertEqual((static["hooks"], static["optional_hooks"]), (["lint", "str-opt"], ["opt"]))
-        self.assertEqual(_cat(report, "mutation")["hooks"], [""])
+        self.assertEqual((_cat(report, "mutation")["hooks"], _cat(report, "mutation")["status"]), ([], "gap"))
         self.assertEqual((_cat(report, "tests")["hooks"], _cat(report, "tests")["optional_hooks"]), ([], ["cov"]))
         self.assertEqual(_cat(report, "code_health")["status"], "optional_only")
 
@@ -200,6 +207,16 @@ class TestToolkit(unittest.TestCase):
         prop = _tk(report, "python", "property_test")
         self.assertEqual((prop["status"], prop["adopted"], prop["action"]), ("missing", [], "scaffold"))
         self.assertEqual(_cat(report, "mutation")["actions"], ["adopt", "scaffold", "migrate", "waive"])
+
+    def test_a_starter_hook_omitting_kind_is_a_custom_starter(self) -> None:
+        hooks = [{"name": " tests-python ", "command": "pytest"}, _hook("lint-python", "invariant")]
+        report = _report(stacks=["python"], toolkits={"python": PY_TOOLKIT}, hooks=hooks)
+        self.assertEqual((_cat(report, "tests")["status"], _cat(report, "tests")["hooks"]),
+                         ("gated", ["tests-python"]))
+        self.assertEqual((_tk(report, "python", "tests")["status"], _tk(report, "python", "tests")["action"]),
+                         ("starter", None))
+        self.assertEqual((_tk(report, "python", "static_check")["status"], _cat(report, "static_check")["actions"]),
+                         ("missing", ["scaffold", "waive"]))
 
     def test_stack_agnostic_configured_tools_count_for_every_stack(self) -> None:
         caps = {"code_health_tools": [_cap("jscpd", "any")], "linters": [_cap("oxlint", "js_ts")]}
