@@ -70,6 +70,8 @@ A schema-v3 hook may declare `report` when its command already writes a machine-
 | `junit` (JUnit XML; no DOCTYPE / entities) | `property_test`, `custom` | `.xml` | `max_failures: 0`, `max_errors: 0`, `min_tests: 1` |
 | `lcov` (LCOV tracefile) | `code_health`, `property_test`, `custom` | `.info` / `.lcov` | `min_line_coverage`, `min_changed_line_coverage` unbounded |
 | `coverage_py` (`coverage json`, format 2 / 3) | `code_health`, `property_test`, `custom` | `.json` | `min_line_coverage`, `min_changed_line_coverage` unbounded |
+| `flag_audit` (feature-flag audit JSON, `schema_version: 1`) | `flag_audit` (schema v4 only) | `.json` | `max_undeclared: 0`, `max_stale: 0`, `max_missing_owner: 0`, `max_missing_default: 0` (`max_untested_branches` unbounded) |
+| `otel_traces` (OTLP/JSON or JSONL traces; optional `required_attributes`) | `o11y_check` (schema v4 only) | `.json` / `.jsonl` | `min_spans: 1`, `max_error_spans: 0`, `max_orphan_spans: 0` |
 
 - `thresholds` keys are the parser's `max_<metric>` / `min_<metric>`; an explicit `null` unbounds one, and a bounded metric that is `null` fails closed. Unknown keys, negative / non-finite / boolean values, a score above 100 and a parser on the wrong hook kind are schema errors.
 - `path` is a Repository-relative file (no absolute path, `..`, globs, whitespace or Information Barrier directories; never under `.git/` or `.factonio/`) unique across hooks, with the parser's suffix.

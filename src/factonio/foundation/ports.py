@@ -570,17 +570,30 @@ def _frozen_line_coverage(values: Any) -> Optional[Mapping[str, FileLineCoverage
     return MappingProxyType(dict(values))
 
 
+def _frozen_attribute_presence(values: Any) -> Optional[Mapping[str, int]]:
+    """``None``, or ``values`` as a read-only ``{non-empty str: non-negative int}`` mapping (never a ``bool``)."""
+    if values is None:
+        return None
+    ok = isinstance(values, Mapping) and all(
+        isinstance(k, str) and k and type(v) is int and v >= 0 for k, v in values.items())
+    if not ok:
+        raise ValueError("report attribute_presence must map non-empty keys to non-negative integers")
+    return MappingProxyType(dict(values))
+
+
 @dataclass(frozen=True)
 class ReportSummary:
     """A parsed report: read-only ``metrics`` (``None`` when undefined, e.g. a score over zero mutants), at most
     `MAX_REPORT_FINDINGS` ``findings`` and ``finding_count``, the true number of actionable items; a coverage parser
-    also sets the read-only per-file ``line_coverage`` (``None`` for every other parser)."""
+    also sets the read-only per-file ``line_coverage`` and an attribute-aware parser the read-only
+    ``attribute_presence`` (attribute key -> number of items carrying it); both are ``None`` for every other parser."""
 
     parser: str
     metrics: Mapping[str, Optional[float]] = field(hash=False)  # MappingProxyType is unhashable
     findings: tuple[ReportFinding, ...]
     finding_count: int
     line_coverage: Optional[Mapping[str, FileLineCoverage]] = field(default=None, hash=False)
+    attribute_presence: Optional[Mapping[str, int]] = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         _require_text(self.parser, "report parser")
@@ -591,26 +604,36 @@ class ReportSummary:
         if type(self.finding_count) is not int or self.finding_count < len(self.findings):
             raise ValueError("report finding_count must be an integer of at least the number of findings")
         object.__setattr__(self, "line_coverage", _frozen_line_coverage(self.line_coverage))
+        object.__setattr__(self, "attribute_presence", _frozen_attribute_presence(self.attribute_presence))
 
 
 @dataclass(frozen=True)
 class ReportConfig:
     """A validated hook ``report`` (build it with `registries.validate_report_config`): the parser id, the
-    repository-relative report path and the effective, read-only thresholds (parser defaults filled in; ``None``
-    unbounds one)."""
+    repository-relative report path, the effective, read-only thresholds (parser defaults filled in; ``None``
+    unbounds one) and the sorted, distinct ``required_attributes`` (empty unless declared)."""
 
     parser: str
     path: str
     thresholds: Mapping[str, Optional[float]] = field(default_factory=dict, hash=False)
+    required_attributes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require_text(self.parser, "report parser")
         _require_text(self.path, "report path")
         object.__setattr__(self, "thresholds", _frozen_bounds(self.thresholds, "report threshold"))
+        _require_tuple_of(self.required_attributes, str, "report required_attributes")
+        if list(self.required_attributes) != sorted(set(self.required_attributes)) or "" in self.required_attributes:
+            raise ValueError("report required_attributes must be sorted, distinct and non-empty")
 
     def to_dict(self) -> dict[str, Any]:
-        """The canonical ``report`` object with key-sorted thresholds, as plain mutable JSON values."""
-        return {"parser": self.parser, "path": self.path, "thresholds": dict(sorted(self.thresholds.items()))}
+        """The canonical ``report`` object with key-sorted thresholds, as plain mutable JSON values;
+        ``required_attributes`` appears only when declared, so every other report keeps its canonical bytes."""
+        out: dict[str, Any] = {"parser": self.parser, "path": self.path,
+                               "thresholds": dict(sorted(self.thresholds.items()))}
+        if self.required_attributes:
+            out["required_attributes"] = list(self.required_attributes)
+        return out
 
 
 @runtime_checkable

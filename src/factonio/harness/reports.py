@@ -1,7 +1,7 @@
 """Opt-in hook report gate: a hook declaring ``report`` passes only when its command passes and the report it wrote
 meets every effective threshold.
 
-Pure core: `evaluate_report` (thresholds against parsed metrics), `canonical_report` and `report_loosening` (a
+Pure core: `evaluate_report` (thresholds and required attributes against parsed metrics), `canonical_report` and `report_loosening` (a
 committed report config weakened by the live one), and the changed-line coverage core (`report_rel_path`,
 `hunk_added_lines`, `apply_changed_line_coverage`). Thin host-only shell: `check_preexisting_report` before the hook
 command, `gate_report` after it and `changed_lines`, the git diff a bounded ``min_changed_line_coverage`` needs. Both walk the report path from the real Repository root one component at a
@@ -78,11 +78,25 @@ def _finding(finding: ReportFinding) -> dict[str, Any]:
             "path": None if finding.path is None else report_text(finding.path), "line": finding.line}
 
 
+def _attribute_violations(config: ReportConfig, summary: ReportSummary) -> list[str]:
+    """One violation per ``required_attributes`` key missing on some of the summary's ``spans``; a summary without
+    ``attribute_presence`` or a ``spans`` count fails closed."""
+    if not config.required_attributes:
+        return []
+    total = summary.metrics.get("spans")
+    if summary.attribute_presence is None or total is None:
+        return [f"report parser {config.parser!r} reports no span attributes"]
+    spans = int(total)
+    missing = ((key, spans - summary.attribute_presence.get(key, 0)) for key in config.required_attributes)
+    return [f"required attribute `{report_text(key)}` is missing on {m} of {spans} spans" for key, m in missing if m > 0]
+
+
 def evaluate_report(config: ReportConfig, summary: ReportSummary) -> dict[str, Any]:
     """``{ok, violations, metrics, thresholds, finding_count, findings}`` of ``summary`` against every effective
-    threshold of ``config`` (the parser's ``max`` / ``min`` direction). ``ok`` only without violations: a summary of
-    another parser, an unpublished bounded threshold or a bounded metric that is ``None`` fails closed. At most
-    `ports.MAX_REPORT_FINDINGS` scrubbed findings are kept; ``finding_count`` stays the true total."""
+    threshold of ``config`` (the parser's ``max`` / ``min`` direction) and its ``required_attributes``. ``ok`` only
+    without violations: a summary of another parser, an unpublished bounded threshold, a bounded metric that is
+    ``None`` or required attributes without attribute data fail closed. At most `ports.MAX_REPORT_FINDINGS` scrubbed
+    findings are kept; ``finding_count`` stays the true total."""
     published = _published(config.parser)
     violations = [] if summary.parser == config.parser else [
         f"report was parsed by {report_text(summary.parser)!r}, not {config.parser!r}"]
@@ -90,6 +104,7 @@ def evaluate_report(config: ReportConfig, summary: ReportSummary) -> dict[str, A
         why = _violation(published.get(key), key, limit, summary.metrics)
         if why is not None:
             violations.append(why)
+    violations += _attribute_violations(config, summary)
     return {"ok": not violations, "violations": violations,
             "metrics": {key: summary.metrics[key] for key in sorted(summary.metrics)},
             "thresholds": dict(sorted(config.thresholds.items())), "finding_count": summary.finding_count,
@@ -164,7 +179,10 @@ def _report_reasons(base_hook: Mapping[str, Any], live_hook: Mapping[str, Any]) 
         return ["replaces its committed `report` with an invalid one"]
     reasons = [f"changes its committed report `{key}` from {base[key]!r} to {live[key]!r}"
                for key in ("parser", "path") if live[key] != base[key]]
-    return reasons or _threshold_loosening(base["thresholds"], live["thresholds"])
+    kept = live.get("required_attributes", [])
+    dropped = [f"drops its committed report required attribute `{key}`"
+               for key in base.get("required_attributes", []) if key not in kept]
+    return reasons or _threshold_loosening(base["thresholds"], live["thresholds"]) + dropped
 
 
 def _by_name(hooks: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
@@ -178,9 +196,10 @@ def _by_name(hooks: Iterable[Any]) -> dict[str, Mapping[str, Any]]:
 
 def report_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> list[dict[str, Any]]:
     """``[{name, reason}]``: every way a live hook (matched by name) weakens the ``report`` of the committed hook:
-    removing it, changing its ``parser`` or ``path``, replacing it with an invalid one, or raising / unbounding a
-    ``max_*`` or lowering / unbounding a ``min_*`` effective threshold (parser defaults filled on both sides).
-    Adding a ``report`` or tightening a threshold is no finding; a removed hook is reported elsewhere."""
+    removing it, changing its ``parser`` or ``path``, replacing it with an invalid one, raising / unbounding a
+    ``max_*`` or lowering / unbounding a ``min_*`` effective threshold (parser defaults filled on both sides), or
+    dropping a committed ``required_attributes`` key. Adding a ``report``, tightening a threshold or adding a required
+    attribute is no finding; a removed hook is reported elsewhere."""
     live = _by_name(live_hooks)
     out: list[dict[str, Any]] = []
     for name, hook in _by_name(base_hooks).items():

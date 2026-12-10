@@ -10,12 +10,13 @@ from .flag_audit import FlagAuditReportParser
 from .junit import JunitReportParser
 from .lcov import LcovReportParser
 from .mutation_v2 import MutationV2ReportParser
+from .otel_traces import OtelTracesReportParser
 from .sarif import SarifReportParser
 
 
 def register_builtin_report_parsers() -> None:
-    """Register ``sarif``, ``mutation_v2``, ``code_health``, ``junit``, ``lcov``, ``coverage_py`` and ``flag_audit``
-    once, in that order; repeating it is a no-op."""
+    """Register ``sarif``, ``mutation_v2``, ``code_health``, ``junit``, ``lcov``, ``coverage_py``, ``flag_audit`` and
+    ``otel_traces`` once, in that order; repeating it is a no-op."""
     for parser in (SarifReportParser(), MutationV2ReportParser(), CodeHealthReportParser(), JunitReportParser(),
-                   LcovReportParser(), CoveragePyReportParser(), FlagAuditReportParser()):
+                   LcovReportParser(), CoveragePyReportParser(), FlagAuditReportParser(), OtelTracesReportParser()):
         REPORT_PARSER_REGISTRY.register_once(parser.id, validate_report_parser(parser))

@@ -255,6 +255,31 @@ class TestReportHookGate(unittest.TestCase):
             self.assertEqual((res["ok"], res["results"][0]["report"]["error_code"]), (False, "invalid"))
             self.assertFalse((repo / rel).exists())
 
+    def test_otel_traces_report_gates_an_o11y_check_hook_with_required_attributes(self):
+        from tests.test_report_parser_contracts import CHILD_SPAN, ROOT_SPAN, otel, otel_span
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _write(repo, ".factonio/harness.json", json.dumps({"schema_version": 4, "hooks": []}))
+            rel = "build/o11y/spans.jsonl"
+            report = {"parser": "otel_traces", "path": rel, "required_attributes": ["service.name", "http.route"]}
+            hook = {"name": "traces", "kind": "o11y_check", "report": report}
+            lost = otel_span("0" * 15 + "3", parentSpanId="f" * 16, status={"code": 2})
+            cases = ((otel(ROOT_SPAN, CHILD_SPAN, resource=("service.name", "http.route")), True, []),
+                     (otel(ROOT_SPAN, CHILD_SPAN), False, ["required attribute `http.route` is missing on 1 of 2 spans"]),
+                     (otel(ROOT_SPAN, lost, resource=("service.name", "http.route")), False,
+                      ["error_spans 1 exceeds max_error_spans 0", "orphan_spans 1 exceeds max_orphan_spans 0"]),
+                     ({"resourceSpans": []}, False, ["spans 0 is below min_spans 1"]))
+            for doc, ok, violations in cases:
+                with self.subTest(violations=violations):
+                    res = self._run(repo, {**hook, "command": _write_hook(rel, json.dumps(doc) + "\n")})
+                    got = res["results"][0]["report"]
+                    self.assertEqual((res["ok"], got["ok"], got["error_code"], got["violations"]), (ok, ok, None,
+                                                                                                violations))
+            res = self._run(repo, {**hook, "command": _write_hook(rel, json.dumps(otel(ROOT_SPAN))[:-2])})
+            self.assertEqual((res["ok"], res["results"][0]["report"]["error_code"]), (False, "invalid"))
+            self.assertFalse((repo / rel).exists())
+
     def test_coverage_reports_gate_min_line_coverage_and_a_truncated_lcov_fails_closed(self):
         lcov = "TN:\nSF:src/a.py\nDA:1,1\nDA:2,1\nDA:3,1\nDA:4,0\nLF:4\nLH:4\nend_of_record\n"
         cov = json.dumps({"meta": {"format": 3}, "files": {"src/a.py": {"executed_lines": [1, 2, 3],
@@ -482,6 +507,33 @@ class TestEvaluateReport(unittest.TestCase):
                          ["pending_count is undefined (null) but max_pending_count is 0",
                           "mutation_score is undefined (null) but min_mutation_score is 80"])
 
+    def test_required_attributes_name_each_key_missing_on_some_spans_and_fail_closed_without_data(self):
+        from factonio.foundation.ports import ReportSummary
+        from factonio.foundation.registries import validate_report_config
+        from factonio.harness.reports import evaluate_report
+
+        raw = {"parser": "otel_traces", "path": "s.json", "thresholds": {"min_spans": 0}}
+        config = validate_report_config({**raw, "required_attributes": ["service.name", "a", "b"]},
+                                        hook_kind="o11y_check")
+        metrics = {"spans": 4, "traces": 1, "error_spans": 0, "orphan_spans": 0, "duration_ms": 1.0,
+                   "p95_duration_ms": 1.0}
+
+        def run(presence: Any, **extra: Any) -> tuple[bool, list[str]]:
+            res = evaluate_report(config, ReportSummary("otel_traces", {**metrics, **extra}, (), 0,
+                                                        attribute_presence=presence))
+            return res["ok"], res["violations"]
+
+        self.assertEqual(run({"service.name": 4, "a": 4, "b": 4, "c": 0}), (True, []))
+        self.assertEqual(run({"service.name": 3, "b": 4}), (False, [
+            "required attribute `a` is missing on 4 of 4 spans",
+            "required attribute `service.name` is missing on 1 of 4 spans"]))
+        self.assertEqual(run({}, spans=0), (True, []))
+        no_data = "report parser 'otel_traces' reports no span attributes"
+        self.assertEqual(run(None), (False, [no_data]))
+        self.assertEqual(run({"a": 4}, spans=None), (False, ["spans is undefined (null) but min_spans is 0", no_data]))
+        bare = validate_report_config(raw, hook_kind="o11y_check")
+        self.assertTrue(evaluate_report(bare, ReportSummary("otel_traces", metrics, (), 0))["ok"])
+
     def test_code_health_dry_is_unbounded_unless_max_dry_failed_is_declared(self):
         from factonio.foundation.registries import REPORT_PARSER_REGISTRY, validate_report_config
         from factonio.harness.reports import evaluate_report
@@ -605,6 +657,7 @@ LCOV = {"parser": "lcov", "path": "out/cov.info"}
 COVERAGE_PY = {"parser": "coverage_py", "path": "out/cov.json"}
 FLAGS = {"parser": "flag_audit", "path": "build/factonio/flag-audit.json"}
 FLAG_THRESHOLDS = ("max_undeclared", "max_stale", "max_missing_owner", "max_missing_default")
+OTEL = {"parser": "otel_traces", "path": "out/spans.json", "required_attributes": ["service.name", "http.route"]}
 
 
 def _rh(report: Any = None, *, name: str = "lint", kind: str = "static_check", **extra: Any) -> dict[str, Any]:
@@ -624,7 +677,7 @@ class TestReportGateLoosening(unittest.TestCase):
 
     def test_weakening_a_committed_report_is_a_finding(self):
         mut, health = dict(kind="mutation", name="mut"), dict(kind="code_health", name="health")
-        props = dict(kind="property_test", name="props")
+        props, o11y = dict(kind="property_test", name="props"), dict(kind="o11y_check", name="traces")
         cases = [
             (_rh(SARIF), _rh(), ["removes its committed `report`"]),
             (_rh(SARIF), _rh({**SARIF, "parser": "sarif", "path": "out/b.sarif"}),
@@ -704,6 +757,30 @@ class TestReportGateLoosening(unittest.TestCase):
              _rh({**SARIF, "thresholds": {"max_error_count": 0.0}}), ["changes its committed (invalid) `report`"]),
             (_rh([SARIF]), _rh([{**SARIF, "path": "b.sarif"}]), ["changes its committed (invalid) `report`"]),
             (_rh([SARIF]), _rh([SARIF, SARIF]), ["changes its committed (invalid) `report`"]),
+            (_rh(OTEL, **o11y), _rh({**OTEL, "required_attributes": ["http.route"]}, **o11y),
+             ["drops its committed report required attribute `service.name`"]),
+            (_rh(OTEL, **o11y), _rh({**OTEL, "required_attributes": ["db.system", "service.name"]}, **o11y),
+             ["drops its committed report required attribute `http.route`"]),
+            (_rh(OTEL, **o11y), _rh({k: v for k, v in OTEL.items() if k != "required_attributes"}, **o11y),
+             ["drops its committed report required attribute `http.route`",
+              "drops its committed report required attribute `service.name`"]),
+            (_rh(OTEL, **o11y), _rh({**OTEL, "required_attributes": [], "thresholds": {"min_spans": 2}}, **o11y),
+             ["replaces its committed `report` with an invalid one"]),
+            (_rh(OTEL, **o11y), _rh({**OTEL, "thresholds": {"min_spans": 0, "max_error_spans": None,
+                                                           "max_orphan_spans": 2}}, **o11y),
+             ["unbounds its committed report threshold `max_error_spans` (was 0)",
+              "loosens its committed report threshold `max_orphan_spans` from 0 to 2",
+              "loosens its committed report threshold `min_spans` from 1 to 0"]),
+            (_rh({**OTEL, "thresholds": {"max_p95_duration_ms": 50, "max_duration_ms": 100}}, **o11y),
+             _rh({**OTEL, "required_attributes": ["http.route"], "thresholds": {"max_p95_duration_ms": 51}}, **o11y),
+             ["unbounds its committed report threshold `max_duration_ms` (was 100)",
+              "loosens its committed report threshold `max_p95_duration_ms` from 50 to 51",
+              "drops its committed report required attribute `service.name`"]),
+            (_rh(OTEL, **o11y), _rh({**OTEL, "path": "out/spans.jsonl", "required_attributes": ["a"]}, **o11y),
+             ["changes its committed report `path` from 'out/spans.json' to 'out/spans.jsonl'"]),
+            (_rh(OTEL, **o11y), _rh({**OTEL, "required_attributes": ["http.route", "service.name"]}, kind="custom",
+                                   name="traces"),
+             ["replaces its committed `report` with an invalid one"]),
         ]
         for base, live, want in cases:
             with self.subTest(base=base.get("report"), live=live.get("report")):
@@ -711,7 +788,7 @@ class TestReportGateLoosening(unittest.TestCase):
 
     def test_adding_tightening_or_keeping_a_report_is_no_finding(self):
         mut, health = dict(kind="mutation", name="mut"), dict(kind="code_health", name="health")
-        props = dict(kind="property_test", name="props")
+        props, o11y = dict(kind="property_test", name="props"), dict(kind="o11y_check", name="traces")
         cases = [
             (_rh(HEALTH, **health), _rh(HEALTH, **health)),
             (_rh(HEALTH, **health), _rh({**HEALTH, "thresholds": {"max_dry_failed": None}}, **health)),
@@ -740,6 +817,11 @@ class TestReportGateLoosening(unittest.TestCase):
             (_rh({**SARIF, "thresholds": {"max_error_count": True}}),
              _rh({**SARIF, "thresholds": {"max_error_count": True}})),
             (_rh([SARIF]), _rh([SARIF])),
+            (_rh(OTEL, **o11y), _rh({**OTEL, "required_attributes": ["http.route", "service.name"]}, **o11y)),
+            (_rh(OTEL, **o11y), _rh({**OTEL, "required_attributes": ["a", "service.name", "http.route"],
+                                     "thresholds": {"min_spans": 5, "max_p95_duration_ms": 10}}, **o11y)),
+            (_rh({k: v for k, v in OTEL.items() if k != "required_attributes"}, **o11y), _rh(OTEL, **o11y)),
+            (_rh(**o11y), _rh(OTEL, **o11y)),
         ]
         for base, live in cases:
             with self.subTest(base=base.get("report"), live=live.get("report")):
@@ -857,6 +939,32 @@ class TestReportGateLoosening(unittest.TestCase):
                     for res in (check_harness(str(repo), base_ref=base), audit_harness(str(repo), base_ref=base)):
                         self.assertEqual(res["gate_loosening"]["findings"],
                                          [f"Gate loosening: hook 'health' {want} (vs {base[:12]})"])
+
+    def test_v4_check_accepts_an_otel_traces_o11y_hook_and_flags_a_dropped_required_attribute(self):
+        from tests._harness_fixtures import _harnessed_repo
+
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 4)
+            manifest["hooks"].append(_rh(dict(OTEL), name="traces", kind="o11y_check"))
+            _rewrite_manifest(repo, **manifest)
+            base = _commit_all(repo, "o11y hook")
+            code, out, err = run("harness", "check", str(repo), "--base", base, "--json")
+            self.assertEqual(code, 0, out + err)
+            self.assertEqual(json.loads(out)["gate_loosening"]["loosened_report_hooks"], [])
+            manifest["hooks"][-1]["report"]["required_attributes"] = ["http.route"]
+            _rewrite_manifest(repo, **manifest)
+            code, out, err = run("harness", "check", str(repo), "--base", base)
+            self.assertEqual(code, 1)
+            self.assertIn(f"Error: Gate loosening: hook 'traces' drops its committed report required attribute "
+                          f"`service.name` (vs {base[:12]})", out + err)
+            manifest["hooks"][-1]["kind"] = "custom"
+            _rewrite_manifest(repo, **manifest)
+            code, out, err = run("harness", "check", str(repo))
+            self.assertEqual(code, 1)
+            self.assertIn("report parser 'otel_traces' supports only o11y_check hooks", out + err)
 
     def test_json_string_hooks_flag_a_loosened_report_like_list_hooks(self):
         from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness

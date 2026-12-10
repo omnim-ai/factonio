@@ -5,6 +5,7 @@ in-test fake JSON parser (and shown to catch a parser that accepts non-finite nu
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 import sys
@@ -966,10 +967,234 @@ class TestLineCoverageThresholds(unittest.TestCase):
         self.assertIsNone(_parse("mutation_v2", mutation("Killed")).line_coverage)
 
 
+T1, T2 = "0" * 31 + "1", "ab" * 16
+S1, S2, S3 = "0" * 15 + "1", "0" * 15 + "2", "cd" * 8
+
+
+def b64(hex_id: str) -> str:
+    return base64.b64encode(bytes.fromhex(hex_id)).decode()
+
+
+def attr(key: str) -> dict[str, Any]:
+    return {"key": key, "value": {"stringValue": "v"}}
+
+
+def otel_span(span_id: str = S1, trace: str = T1, start: Any = "1000000", end: Any = "6000000",
+              **extra: Any) -> dict[str, Any]:
+    """One OTLP/JSON span (default: 5 ms, root, UNSET status)."""
+    return {"traceId": trace, "spanId": span_id, "name": f"span-{span_id[-2:]}", "startTimeUnixNano": start,
+            "endTimeUnixNano": end, **extra}
+
+
+def otel(*spans: Any, resource: tuple[str, ...] = ("service.name",)) -> dict[str, Any]:
+    """One ``ExportTraceServiceRequest`` with a single resource (its attribute keys) and scope."""
+    return {"resourceSpans": [{"resource": {"attributes": [attr(k) for k in resource]},
+                               "scopeSpans": [{"scope": {"name": "demo"}, "spans": list(spans)}]}]}
+
+
+def jsonl(*docs: Any) -> bytes:
+    return "\n".join(json.dumps(doc) for doc in docs).encode() + b"\n"
+
+
+ROOT_SPAN = otel_span(attributes=[attr("http.route")])
+CHILD_SPAN = otel_span(S2, start=2000000, end=4000000, parentSpanId=S1)
+OTEL_DEMO = _dump(otel(ROOT_SPAN, CHILD_SPAN))
+
+
+class TestOtelTracesParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "otel_traces"
+    valid_reports = (
+        OTEL_DEMO, _dump({"resourceSpans": []}), json.dumps(otel(ROOT_SPAN), indent=2).encode(),
+        jsonl(otel(CHILD_SPAN), otel(ROOT_SPAN)), _dump({"resourceSpans": [{}], "unknown": [1]}),
+    )
+    malformed_reports = (
+        _dump({"resourceSpans": None}), _dump({"resourceSpans": {}}), _dump({"resourceSpans": [1]}),
+        _dump({"resourceSpans": [{"instrumentationLibrarySpans": []}]}), jsonl(otel(ROOT_SPAN), [1]),
+        json.dumps(otel(ROOT_SPAN), indent=2).encode()[:-3], b"\x00" + OTEL_DEMO,
+        *(_dump(otel(span)) for span in (
+            {k: v for k, v in ROOT_SPAN.items() if k != key}
+            for key in ("traceId", "spanId", "startTimeUnixNano", "endTimeUnixNano"))),
+        *(_dump(otel(otel_span(**{key: value}))) for key, value in (
+            ("trace", "0" * 32), ("trace", "1" * 31), ("trace", "g" * 32), ("trace", b64("0" * 32)), ("trace", 1),
+            ("span_id", "0" * 16), ("span_id", " " + "1" * 15), ("span_id", S1 + "00"), ("span_id", b64(T1)),
+            ("parentSpanId", "0" * 16), ("parentSpanId", None), ("trace", "é" * 24), ("span_id", "é" * 12),
+            ("parentSpanId", "é" * 12), ("start", "-1"), ("start", -1), ("start", 1.5),
+            ("start", "1e3"), ("start", "+1"), ("start", " 1"), ("end", str(2**64)), ("end", 2**64), ("end", "999"),
+            ("start", True), ("status", {"code": 3}), ("status", {"code": "ERROR"}), ("status", {"code": True}),
+            ("status", {"code": None}), ("status", {"code": 2.0}), ("status", []), ("status", None),
+            ("attributes", [{"key": "", "value": {}}]), ("attributes", [{"key": 1, "value": {}}]),
+            ("attributes", [{"value": {}}]), ("attributes", [{"key": "k"}]), ("attributes", [{"key": "k", "value": 1}]),
+            ("attributes", ["k"]), ("attributes", {}), ("name", 7))),
+        _dump(otel(ROOT_SPAN, ROOT_SPAN)), jsonl(otel(ROOT_SPAN), otel(otel_span(S1.upper(), end="9000000"))),
+        _dump(otel(ROOT_SPAN, otel_span(b64(S1)))),
+        _dump({"resourceSpans": [{"resource": {"attributes": [{"key": "", "value": {}}]}}]}),
+        _dump({"resourceSpans": [{"scopeSpans": [{"spans": None}]}]}), _dump({"resourceSpans": [{"scopeSpans": [1]}]}),
+    )
+
+
+def _otel(data: bytes) -> ReportSummary:
+    return _parse("otel_traces", data)
+
+
+class TestOtelTracesParserMetrics(unittest.TestCase):
+    def test_both_framings_measure_the_whole_report(self) -> None:
+        want = {"spans": 2, "traces": 1, "error_spans": 0, "orphan_spans": 0, "duration_ms": 5.0,
+                "p95_duration_ms": 5.0}
+        child_first = jsonl(otel(CHILD_SPAN), {"resourceSpans": []}, otel(ROOT_SPAN))
+        for data in (OTEL_DEMO, json.dumps(otel(ROOT_SPAN, CHILD_SPAN), indent=1).encode(), child_first,
+                     b"\r\n\n  " + child_first.replace(b"\n", b"\r\n") + b"\n\n"):
+            with self.subTest(data=data[:40]):
+                summary = _otel(data)
+                self.assertEqual((dict(summary.metrics), summary.findings, summary.finding_count), (want, (), 0))
+
+    def test_hex_and_base64_ids_name_the_same_span_case_insensitively(self) -> None:
+        hex_parent = otel_span(S3.upper(), trace=T2.upper())
+        b64_child = otel_span(b64(S1), trace=b64(T2), parentSpanId=b64(S3), status={"code": "STATUS_CODE_OK"})
+        summary = _otel(jsonl(otel(b64_child), otel(hex_parent)))
+        self.assertEqual((summary.metrics["traces"], summary.metrics["orphan_spans"]), (1, 0))
+        with self.assertRaisesRegex(ReportParseError, "repeats a"):
+            _otel(_dump(otel(otel_span(S3, trace=T2), otel_span(b64(S3), trace=b64(T2)))))
+
+    def test_orphans_errors_and_findings(self) -> None:
+        spans = (otel_span(S1, name="ok"), otel_span(S2, parentSpanId=S3, name="lost holdout/x", status={"code": 2}),
+                 otel_span(S3, trace=T2, name="other trace"), otel_span("0" * 15 + "4", parentSpanId="",
+                                                                       status={"code": "STATUS_CODE_ERROR"}))
+        summary = _otel(_dump(otel(*spans)))
+        self.assertEqual({k: summary.metrics[k] for k in ("spans", "traces", "error_spans", "orphan_spans")},
+                         {"spans": 4, "traces": 2, "error_spans": 2, "orphan_spans": 1})
+        self.assertEqual([(f.rule, f.level, f.message, f.path, f.line) for f in summary.findings],
+                         [("error_span", "error", "[redacted]", None, None), ("orphan_span", "error", "[redacted]",
+                                                                             None, None),
+                          ("error_span", "error", "span-04", None, None)])
+        self.assertEqual(summary.finding_count, 3)
+        many = _otel(_dump(otel(*(otel_span(f"{i:016x}", status={"code": 2}, parentSpanId="f" * 16)
+                                  for i in range(1, 16)))))
+        self.assertEqual((many.finding_count, len(many.findings)), (30, MAX_REPORT_FINDINGS))
+
+    def test_nearest_rank_p95_and_max_duration(self) -> None:
+        for n, p95 in ((1, 1), (19, 19), (20, 19), (21, 20), (40, 38), (100, 95), (101, 96)):
+            spans = [otel_span(f"{i:016x}", start=0, end=i * 1_000_000) for i in range(1, n + 1)]
+            with self.subTest(n=n):
+                metrics = _otel(_dump(otel(*reversed(spans)))).metrics
+                self.assertEqual((metrics["p95_duration_ms"], metrics["duration_ms"]), (p95, n))
+        empty = _otel(_dump({"resourceSpans": []})).metrics
+        self.assertEqual(dict(empty), {"spans": 0, "traces": 0, "error_spans": 0, "orphan_spans": 0,
+                                       "duration_ms": None, "p95_duration_ms": None})
+        top = _otel(_dump(otel(otel_span(start=0, end=2**64 - 1), otel_span(S2, start=5, end=5)))).metrics
+        self.assertEqual((top["duration_ms"], top["p95_duration_ms"]), ((2**64 - 1) / 1e6, (2**64 - 1) / 1e6))
+
+    def test_protobuf_json_omissions_take_their_defaults(self) -> None:
+        bare = {"traceId": T1, "spanId": S1, "startTimeUnixNano": 1, "endTimeUnixNano": "1"}
+        docs = ({"resourceSpans": [{"scopeSpans": [{"spans": [bare]}]}, {"scopeSpans": [{}]}, {}]},
+                {"resourceSpans": [{"resource": {}, "scopeSpans": [{"spans": [{**bare, "status": {}}]}],
+                                    "instrumentationLibrarySpans": [{"spans": [bare]}]}]})
+        for doc in docs:
+            with self.subTest(doc=doc):
+                summary = _otel(_dump(doc))
+                self.assertEqual((summary.metrics["spans"], summary.metrics["error_spans"], summary.metrics[
+                    "duration_ms"]), (1, 0, 0.0))
+                self.assertEqual(summary.attribute_presence, {})
+        for code in (0, 1, "STATUS_CODE_UNSET", "STATUS_CODE_OK"):
+            self.assertEqual(_otel(_dump(otel(otel_span(status={"code": code})))).metrics["error_spans"], 0)
+
+    def test_attribute_presence_counts_spans_carrying_a_key_on_the_span_or_its_resource(self) -> None:
+        doc = {"resourceSpans": [*otel(otel_span(attributes=[attr("a"), attr("service.name")]),
+                                       otel_span(S2, attributes=[attr("a"), attr("a")]))["resourceSpans"],
+                                 *otel(otel_span(S3), resource=("b",))["resourceSpans"]]}
+        summary = _otel(_dump(doc))
+        self.assertEqual(dict(summary.attribute_presence or {}), {"a": 2, "service.name": 2, "b": 1})
+        with self.assertRaises(TypeError):
+            summary.attribute_presence["a"] = 0  # type: ignore[index]  # read-only mapping proxy
+        self.assertIsNone(_parse("junit", junit(case())).attribute_presence)
+
+    def test_each_malformed_shape_names_its_rule(self) -> None:
+        cases = {
+            "empty": b" \n\t", "UTF-8": b"\xc3(", "NUL": OTEL_DEMO[:-1] + b'"\x00"}',
+            "line 2 is not valid JSON": jsonl(otel(ROOT_SPAN)) + b"{\n",
+            "resourceSpans must be a JSON list": _dump({"resourceSpans": "x"}),
+            "legacy instrumentationLibrarySpans": _dump({"resourceSpans": [{"instrumentationLibrarySpans": []}]}),
+            "document must be a JSON dict": jsonl(otel(ROOT_SPAN), "x"),
+            "traceId must be a JSON str": _dump(otel({**ROOT_SPAN, "traceId": None})),
+            "spanId must be 16 hex or base64 of 8 bytes": _dump(otel(otel_span("x" * 16))),
+            "parentSpanId must not be all zero": _dump(otel(otel_span(parentSpanId=b64("0" * 16)))),
+            "startTimeUnixNano must be an integer from 0 to 2\\*\\*64 - 1": _dump(otel(otel_span(start="1" * 21))),
+            "must not precede": _dump(otel(otel_span(start=5, end=4))),
+            "status.code must be one of": _dump(otel(otel_span(status={"code": -1}))),
+            "attribute key must be a non-empty string": _dump(otel(otel_span(attributes=[{"key": "", "value": {}}]))),
+            "attribute value must be a JSON dict": _dump(otel(otel_span(attributes=[{"key": "k", "value": []}]))),
+            "repeats a \\(traceId, spanId\\)": jsonl(otel(ROOT_SPAN), otel(ROOT_SPAN)),
+            "non-finite": jsonl(otel(ROOT_SPAN)) + b'{"x": NaN}\n',
+            "not valid JSON: ValueError": b'{"resourceSpans": [], "x": ' + b"9" * 5000 + b"}",
+        }
+        for message, data in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ReportParseError, message):
+                _otel(data)
+        # The C decoder's nesting limit is platform-dependent, so force the RecursionError deterministically.
+        with mock.patch("factonio.adapters.reports.otel_traces.strict_json", side_effect=RecursionError), \
+                self.assertRaisesRegex(ReportParseError, "^otel_traces report is not valid JSON: RecursionError$"):
+            _otel(jsonl(otel(ROOT_SPAN)))
+
+
+class TestRequiredAttributesConfig(unittest.TestCase):
+    RAW = {"parser": "otel_traces", "path": "build/o11y/spans.json"}
+
+    def test_only_an_opted_in_parser_takes_sorted_distinct_printable_keys(self) -> None:
+        config = validate_report_config({**self.RAW, "required_attributes": ["service.name", "a b", "Z"]},
+                                        hook_kind="o11y_check")
+        self.assertEqual(config.required_attributes, ("Z", "a b", "service.name"))
+        self.assertEqual(config.to_dict()["required_attributes"], ["Z", "a b", "service.name"])
+        self.assertEqual(list(config.to_dict()), ["parser", "path", "thresholds", "required_attributes"])
+        bare = validate_report_config(self.RAW, hook_kind="o11y_check")
+        self.assertEqual((bare.required_attributes, list(bare.to_dict())), ((), ["parser", "path", "thresholds"]))
+        keys = [f"k{i:02}" for i in range(32)]
+        self.assertEqual(validate_report_config({**self.RAW, "required_attributes": [*reversed(keys)]},
+                                                hook_kind="o11y_check").required_attributes, tuple(keys))
+        self.assertEqual(validate_report_config({**self.RAW, "required_attributes": ["x" * 128]},
+                                                hook_kind="o11y_check").required_attributes, ("x" * 128,))
+
+    def test_invalid_required_attributes_fail_closed(self) -> None:
+        for value in ([], ["a", "a"], [""], [1], [None], ["a\x1b"], ["a\nb"], ["\x7f"], ["x" * 129],
+                      [f"k{i}" for i in range(33)], "a", None, {"a": 1}, [["a"]], ("a",)):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "^report.required_attributes must be"):
+                validate_report_config({**self.RAW, "required_attributes": value}, hook_kind="o11y_check")
+        for raw, kind in (({"parser": "sarif", "path": "a.sarif"}, "custom"),
+                          ({"parser": "junit", "path": "a.xml"}, "custom"),
+                          ({"parser": "flag_audit", "path": "a.json"}, "flag_audit")):
+            with self.subTest(parser=raw["parser"]), self.assertRaisesRegex(
+                    ValueError, f"^report parser '{raw['parser']}' does not support required_attributes$"):
+                validate_report_config({**raw, "required_attributes": ["a"]}, hook_kind=kind)
+        with self.assertRaisesRegex(ValueError, "supports only o11y_check hooks"):
+            validate_report_config(self.RAW, hook_kind="custom")
+        for bad in (("b", "a"), ("a", "a"), ("",), ["a"], (1,)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ReportConfig("otel_traces", "a.json", {}, bad)  # type: ignore[arg-type]  # fail-closed probe
+
+    def test_opt_in_is_a_boolean_class_attribute(self) -> None:
+        install_parsers(self, _parser(supports_required_attributes=True))
+        raw = {"parser": "fake_json", "path": "r.fake.json", "required_attributes": ["k"]}
+        self.assertEqual(validate_report_config(raw, hook_kind="custom").required_attributes, ("k",))
+        for flag in (False, 1, "yes", None):
+            install_parsers(self, _parser(supports_required_attributes=flag))
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                validate_report_config(raw, hook_kind="custom")
+        for flag in (1, "yes", None):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "must be a boolean"):
+                validate_report_parser(_parser(supports_required_attributes=flag))
+
+    def test_summary_attribute_presence_is_validated_and_read_only(self) -> None:
+        summary = ReportSummary("p", {}, (), 0, attribute_presence={"a": 0, "b": 3})
+        self.assertEqual(dict(summary.attribute_presence or {}), {"a": 0, "b": 3})
+        self.assertIsNone(ReportSummary("p", {}, (), 0).attribute_presence)
+        for bad in ({"a": -1}, {"a": True}, {"a": 1.0}, {"": 1}, {1: 1}, [("a", 1)], {"a": None}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "attribute_presence"):
+                ReportSummary("p", {}, (), 0, attribute_presence=bad)  # type: ignore[arg-type]  # fail-closed probe
+
+
 class TestBuiltinReportParsers(unittest.TestCase):
     def test_registered_in_order_with_published_metadata(self) -> None:
         self.assertEqual(registries.REPORT_PARSER_REGISTRY.ids(),
-                         ("sarif", "mutation_v2", "code_health", "junit", "lcov", "coverage_py", "flag_audit"))
+                         ("sarif", "mutation_v2", "code_health", "junit", "lcov", "coverage_py", "flag_audit",
+                          "otel_traces"))
         expected = {
             "sarif": ((".sarif", ".sarif.json"), ("static_check", "architecture", "code_health", "custom",
                                                   "property_test"),
@@ -987,6 +1212,9 @@ class TestBuiltinReportParsers(unittest.TestCase):
                             {"min_line_coverage": None, "min_changed_line_coverage": None}),
             "flag_audit": ((".json",), ("flag_audit",), {"max_undeclared": 0.0, "max_stale": 0.0, "max_missing_owner": 0.0,
                                                          "max_missing_default": 0.0, "max_untested_branches": None}),
+            "otel_traces": ((".json", ".jsonl"), ("o11y_check",),
+                            {"min_spans": 1.0, "max_error_spans": 0.0, "max_orphan_spans": 0.0,
+                             "max_p95_duration_ms": None, "max_duration_ms": None}),
         }
         for pid, (suffixes, kinds, thresholds) in expected.items():
             parser = registries.REPORT_PARSER_REGISTRY.get(pid)
@@ -994,6 +1222,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
                 self.assertEqual((parser.suffixes, parser.hook_kinds, parser.max_bytes),
                                  (suffixes, kinds, 16 * 1024 * 1024))
                 self.assertEqual({t.key: t.default for t in parser.thresholds}, thresholds)
+                self.assertIs(getattr(parser, "supports_required_attributes", False), pid == "otel_traces")
 
     def test_findings_are_capped_with_the_true_count(self) -> None:
         cases = {
