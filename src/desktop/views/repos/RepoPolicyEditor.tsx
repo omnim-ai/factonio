@@ -22,15 +22,27 @@ export function liveChoice(spec: PolicyFieldSpec, field: PolicyFieldV2): string 
 }
 
 /**
- * The PATCH body of `edits`: Inherit is `null` (clearable fields only; a mandatory field never sends `null`),
- * a numeric field a whole number, anything else its option code.
+ * Why each edit cannot be saved: a mandatory field left empty, or a numeric field that is not a whole number
+ * of 1 or more. Save refuses while any is listed, so a dirty edit is never silently dropped.
  */
+export function editErrors(edits: RepoEdits): string[] {
+  const errors: string[] = []
+  for (const f of POLICY_FIELDS) {
+    const v = edits[f.key]
+    if (v === undefined) continue
+    if (f.numeric === true && !/^[1-9]\d*$/.test(v)) errors.push(`${f.label} must be a positive integer.`)
+    else if (v === '' && f.clearable !== true) errors.push(`${f.label} is required.`)
+  }
+  return errors
+}
+
+/** The PATCH body of `edits`: Inherit is `null` (clearable fields only), a numeric field a whole number, anything else as typed. */
 export function editsBody(edits: RepoEdits): Record<string, RepoPatchValue> {
   const body: Record<string, RepoPatchValue> = {}
   for (const f of POLICY_FIELDS) {
     const v = edits[f.key]
-    if (v === undefined || (v === '' && f.clearable !== true)) continue
-    body[f.key] = v === '' ? null : f.numeric === true && /^\d+$/.test(v) ? Number(v) : v
+    if (v === undefined) continue
+    body[f.key] = v === '' && f.clearable === true ? null : f.numeric === true && /^\d+$/.test(v) ? Number(v) : v
   }
   return body
 }
@@ -101,6 +113,11 @@ export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginCont
   const save = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     if (inflightRef.current || count === 0) return
+    const invalid = editErrors(edits)
+    if (invalid.length > 0) {
+      setError(invalid.join(' '))
+      return
+    }
     inflightRef.current = true
     setSaving(true)
     setError(null)

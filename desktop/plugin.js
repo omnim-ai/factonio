@@ -8559,13 +8559,26 @@ function liveChoice(spec, field) {
     return String(field.value);
   return spec.clearable === true || field.effective === null ? "" : String(field.effective);
 }
+function editErrors(edits) {
+  const errors = [];
+  for (const f of POLICY_FIELDS) {
+    const v = edits[f.key];
+    if (v === undefined)
+      continue;
+    if (f.numeric === true && !/^[1-9]\d*$/.test(v))
+      errors.push(`${f.label} must be a positive integer.`);
+    else if (v === "" && f.clearable !== true)
+      errors.push(`${f.label} is required.`);
+  }
+  return errors;
+}
 function editsBody(edits) {
   const body = {};
   for (const f of POLICY_FIELDS) {
     const v = edits[f.key];
-    if (v === undefined || v === "" && f.clearable !== true)
+    if (v === undefined)
       continue;
-    body[f.key] = v === "" ? null : f.numeric === true && /^\d+$/.test(v) ? Number(v) : v;
+    body[f.key] = v === "" && f.clearable === true ? null : f.numeric === true && /^\d+$/.test(v) ? Number(v) : v;
   }
   return body;
 }
@@ -8710,6 +8723,11 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
     e.preventDefault();
     if (inflightRef.current || count === 0)
       return;
+    const invalid = editErrors(edits);
+    if (invalid.length > 0) {
+      setError(invalid.join(" "));
+      return;
+    }
     inflightRef.current = true;
     setSaving(true);
     setError(null);

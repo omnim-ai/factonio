@@ -277,12 +277,39 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     } }])
   })
 
-  test('a mandatory field never sends null, even for an empty selection', async () => {
+  test('an emptied mandatory field blocks Save: no PATCH, the error names it, the editor and every edit stay', async () => {
     const m = openEditor(() => ({ ok: true }))
     for (const k of MANDATORY) choose(m.render(), k, '')
     choose(m.render(), 'default_rigor', 'high')
-    await submit(m)
-    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { default_rigor: 'high', confirmed: true } }])
+    const tree = await submit(m)
+    expect([restLog(m), env.notifications]).toEqual([[], []])
+    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('Merge policy is required. Publish policy is required. Max retries must be a positive integer.')
+    expect(dirtyFields(tree)).toEqual(['merge_policy', 'publish_policy', 'max_retries', 'default_rigor'])
+  })
+
+  test('clearing max_retries alongside a valid edit blocks Save until a whole number is typed, then PATCHes both', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    choose(m.render(), 'merge_method', 'merge')
+    choose(m.render(), 'max_retries', '')
+    let tree = await submit(m)
+    expect([restLog(m), env.notifications, m.client.invalidated]).toEqual([[], [], []])
+    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('Max retries must be a positive integer.')
+    expect(['merge_method', 'max_retries'].map(k => control(tree, k).props['value'])).toEqual(['merge', ''])
+    expect(dirtyFields(tree)).toEqual(['merge_method', 'max_retries'])
+    choose(m.render(), 'max_retries', '7')
+    tree = await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { merge_method: 'merge', max_retries: 7, confirmed: true } }])
+    expect(find(tree, n => n.type === 'form')).toBeNull()
+  })
+
+  test('0, -1, 2.5 and abc for max_retries never PATCH; the edit stays as typed', async () => {
+    const m = openEditor(() => ({ ok: true }))
+    for (const bad of ['0', '-1', '2.5', 'abc', ' 3']) {
+      choose(m.render(), 'max_retries', bad)
+      const tree = await submit(m)
+      expect([bad, normText(get(editor(tree), byAttr('role', 'alert'))), control(tree, 'max_retries').props['value']]).toEqual([bad, 'Max retries must be a positive integer.', bad])
+    }
+    expect(restLog(m)).toEqual([])
   })
 
   test('max_retries takes any typed whole number, not just presets: 7 PATCHes { max_retries: 7 }', async () => {
@@ -294,14 +321,6 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     expect([control(tree, 'max_retries').props['value'], dirtyFields(tree)]).toEqual(['7', ['max_retries']])
     await submit(m)
     expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { max_retries: 7, confirmed: true } }])
-  })
-
-  test('an out-of-range max_retries (0) is sent as typed and the server text shows inline', async () => {
-    const m = openEditor(() => Promise.reject({ status: 422, body: { detail: 'max_retries must be a positive integer.' } }))
-    choose(m.render(), 'max_retries', '0')
-    const tree = await submit(m)
-    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { max_retries: 0, confirmed: true } }])
-    expect([normText(get(editor(tree), byAttr('role', 'alert'))), control(tree, 'max_retries').props['value']]).toEqual(['max_retries must be a positive integer.', '0'])
   })
 
   test('only changed fields are PATCHed (Inherit is null, retries a number); dirty fields survive a background refresh', async () => {
