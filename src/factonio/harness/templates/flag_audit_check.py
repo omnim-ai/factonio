@@ -17,9 +17,11 @@ Relative ``--registry`` / ``--out`` paths resolve against ``--root``. The regist
 The scan covers git-tracked plus untracked non-ignored files (a directory walk outside git) with a source
 extension, skipping vendored / build directories, symlinks (also as parent directories) and files over 1 MiB. Each
 OpenFeature lookup with a string-literal key (Python, JS/TS incl. React hooks, Go, Rust; never an interpolated
-``${...}`` template) or registry ``lookup_patterns`` match (exactly one capture group: the key) is one reference;
-test files only count towards ``tested_on`` / ``tested_off`` through
-``factonio-flag: <key>=on|off`` markers and towards ``undeclared_references``.
+``${...}`` template), with a bare identifier bound exactly once in the same file to a plain string literal, or a
+registry ``lookup_patterns`` match (exactly one capture group: the key) is one reference; every other non-empty
+built-in key argument in a non-test file (an interpolated template, a dotted name, a call, a concatenation, an
+ambiguous or unknown name) is a sorted ``dynamic_references`` entry. Test files only count towards ``tested_on`` /
+``tested_off`` through ``factonio-flag: <key>=on|off`` markers and towards ``undeclared_references``.
 
 ``as_of`` is ``--as-of``, else ``SOURCE_DATE_EPOCH`` (UTC date), else today (UTC). Output is sorted and
 byte-identical across runs, written atomically (parent directories created).
@@ -32,6 +34,7 @@ written and a message on stderr for a usage error or an invalid registry. Read-o
 from __future__ import annotations
 
 import argparse
+import ast
 import bisect
 import datetime
 import json
@@ -41,6 +44,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import warnings
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 SCHEMA_VERSION = 1
@@ -60,15 +64,24 @@ _TEST_NAME_RE = re.compile(r"(test_.*\.py|.*_test\.(py|go)|.*\.(test|spec)\.[^.]
 MARKER_RE = re.compile(r"factonio-flag:\s*([^\s=]+)=(on|off)\b")
 
 _KEY = r"""(?P<q>["'`])(?P<key>[^"'`\\\r\n]+)(?P=q)"""
-BUILTIN_LOOKUPS: Dict[str, Tuple["re.Pattern[str]", ...]] = {
-    "python": (re.compile(r"\.get_(?:boolean|string|integer|float|object)_value(?:_details)?\(\s*" + _KEY),),
-    "js_ts": (re.compile(r"\.get(?:Boolean|String|Number|Object)Value(?:Details)?\(\s*" + _KEY),
-              re.compile(r"\buse(?:Boolean|String|Number|Object)FlagValue\(\s*" + _KEY),
-              re.compile(r"\buseFlag\(\s*" + _KEY)),
-    "go": (re.compile(r"\.(?:Boolean|String|Int|Float|Object)Value(?:Details)?\(\s*[^,;\n]*?,\s*" + _KEY),),
-    "rust": (re.compile(r"\.get_(?:bool|string|int|float|struct)_value(?:_details)?\(\s*" + _KEY),),
+# Each call head ends right before the key argument; `BUILTIN_LOOKUPS` appends the string-literal key to it.
+CALL_HEADS: Dict[str, Tuple[str, ...]] = {
+    "python": (r"\.get_(?:boolean|string|integer|float|object)_value(?:_details)?\(\s*",),
+    "js_ts": (r"\.get(?:Boolean|String|Number|Object)Value(?:Details)?\(\s*",
+              r"\buse(?:Boolean|String|Number|Object)FlagValue\(\s*", r"\buseFlag\(\s*"),
+    "go": (r"\.(?:Boolean|String|Int|Float|Object)Value(?:Details)?\(\s*[^,;\n]*?,\s*",),
+    "rust": (r"\.get_(?:bool|string|int|float|struct)_value(?:_details)?\(\s*",),
 }
+BUILTIN_LOOKUPS: Dict[str, Tuple["re.Pattern[str]", ...]] = {
+    stack: tuple(re.compile(head + _KEY) for head in heads) for stack, heads in CALL_HEADS.items()}
+HEAD_LOOKUPS: Dict[str, Tuple["re.Pattern[str]", ...]] = {
+    stack: tuple(map(re.compile, heads)) for stack, heads in CALL_HEADS.items()}
 EXT_STACK = {".py": "python", ".go": "go", ".rs": "rust", **{e: "js_ts" for e in EXTENSIONS[1:9]}}
+MAX_EXPRESSION_CHARS = 120
+IDENT_RE = {"js_ts": re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")}
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ARG_TOKEN_RE = re.compile(r"[()\[\]{},\n\0]")
+_PLAIN_LITERAL_RE = re.compile(_KEY)
 
 
 class RegistryError(ValueError):
@@ -225,9 +238,14 @@ def is_test_file(rel: str) -> bool:
     return bool(TEST_DIRS.intersection(dirs)) or bool(_TEST_NAME_RE.fullmatch(name))
 
 
+def _lines(text: str, found: Sequence[Tuple[str, int]]) -> List[Tuple[str, int]]:
+    """``found`` with each character offset replaced by its 1-based line number."""
+    starts = [0] + [m.end() for m in re.finditer("\n", text)]
+    return [(item, bisect.bisect_right(starts, pos)) for item, pos in found]
+
+
 def find_references(text: str, ext: str, patterns: Sequence["re.Pattern[str]"]) -> List[Tuple[str, int]]:
     """``(key, line)`` for every built-in lookup of ``ext``'s stack and every ``patterns`` match in ``text``."""
-    starts = [0] + [m.end() for m in re.finditer("\n", text)]
     found: List[Tuple[str, int]] = []
     stack = EXT_STACK.get(ext, "")
     for pattern in BUILTIN_LOOKUPS.get(stack, ()):
@@ -235,7 +253,177 @@ def find_references(text: str, ext: str, patterns: Sequence["re.Pattern[str]"]) 
                      if not (stack == "js_ts" and m["q"] == "`" and "${" in m["key"]))  # interpolated: no fixed key
     for pattern in patterns:
         found.extend((m[1], m.start(1)) for m in pattern.finditer(text) if m[1] and m[1].strip() and "\0" not in m[1])
-    return [(key, bisect.bisect_right(starts, pos)) for key, pos in found]
+    return _lines(text, found)
+
+
+# --- pure core: same-file string constants ---------------------------------------------------------------------
+
+def plain_literal(raw: str) -> Optional[str]:
+    """The value of the quoted source literal ``raw`` when it is plain: non-blank, without a backslash, NUL, line
+    break or quote character, and no interpolated ``${...}`` template; else ``None``."""
+    m = _PLAIN_LITERAL_RE.fullmatch(raw)
+    if not m or not m["key"].strip() or "\0" in m["key"] or (m["q"] == "`" and "${" in m["key"]):
+        return None
+    return m["key"]
+
+
+def _single_literals(counts: Dict[str, int], literals: Dict[str, str]) -> Dict[str, str]:
+    """The plain value of every literal declaration whose name is bound exactly once in the file."""
+    values = {name: plain_literal(raw) for name, raw in literals.items() if counts.get(name) == 1}
+    return {name: value for name, value in values.items() if value is not None}
+
+
+def _py_bound_names(node: ast.AST) -> List[str]:
+    """The names ``node`` binds: store/del targets, arguments, import aliases, ``global`` / ``nonlocal`` names and
+    `_py_named_fields`."""
+    if isinstance(node, ast.Name):
+        return [] if isinstance(node.ctx, ast.Load) else [node.id]
+    if isinstance(node, ast.arg):
+        return [node.arg]
+    if isinstance(node, ast.alias):
+        return [node.asname or node.name.split(".")[0]]
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return list(node.names)
+    return _py_named_fields(node)
+
+
+def _py_named_fields(node: ast.AST) -> List[str]:
+    """The string ``name`` / ``rest`` of definitions, ``except`` handlers, ``match`` captures and type parameters."""
+    return [name for name in (getattr(node, "name", None), getattr(node, "rest", None)) if isinstance(name, str)]
+
+
+def _py_assignment(node: ast.AST) -> Tuple[Optional[ast.expr], Optional[ast.expr]]:
+    """``(target, value)`` of a single-target assignment or an annotated assignment, else ``(None, None)``."""
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        return node.targets[0], node.value
+    if isinstance(node, ast.AnnAssign):
+        return node.target, node.value
+    return None, None
+
+
+def _py_literal(node: ast.AST, text: str) -> Optional[Tuple[str, str]]:
+    """``(name, raw literal source)`` of a ``NAME = "lit"`` / ``NAME: T = "lit"`` statement, else ``None``."""
+    target, value = _py_assignment(node)
+    if not isinstance(target, ast.Name) or not isinstance(value, ast.Constant):
+        return None
+    return target.id, ast.get_source_segment(text, value) or ""
+
+
+def python_constants(text: str) -> Dict[str, str]:
+    """The module-wide single-binding string constants of the Python source ``text`` (``{}`` when unparsable)."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # e.g. SyntaxWarning for an invalid escape: never on stderr
+            tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return {}
+    counts: Dict[str, int] = {}
+    literals: Dict[str, str] = {}
+    for node in ast.walk(tree):
+        for name in _py_bound_names(node):
+            counts[name] = counts.get(name, 0) + 1
+        declaration = _py_literal(node, text)
+        if declaration is not None:
+            literals[declaration[0]] = declaration[1]
+    return _single_literals(counts, literals)
+
+
+_JS_NAME = r"[A-Za-z_$][\w$]*"
+_GO_NAMES = r"[A-Za-z_]\w*(?:[ \t]*,[ \t]*[A-Za-z_]\w*)*"
+_GO_BLOCK_RE = re.compile(r"\b(?P<kw>const|var)[ \t]*\((?P<body>[ \t]*\n.*?)^[ \t]*\)", re.S | re.M)
+# Per stack: the literal declaration (groups ``name`` and ``lit``) and every binding form (group ``names``).
+REGEX_CONSTANTS: Dict[str, Tuple["re.Pattern[str]", Tuple["re.Pattern[str]", ...]]] = {
+    "js_ts": (re.compile(r"\b(?:const|let|var)\s+(?P<name>" + _JS_NAME + r")\s*(?::[^=;\n]+)?=\s*"
+                         r"""(?P<lit>"[^"\n]*"|'[^'\n]*'|`[^`\n]*`)[ \t]*(?:;|$)""", re.M),
+              (re.compile(r"\b(?:const|let|var|class)\s+(?P<names>" + _JS_NAME + ")"),
+               re.compile(r"\bfunction\b\s*\*?\s*(?P<names>" + _JS_NAME + ")"),
+               re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*/%&|^])?="
+                          r"(?![=>])"),
+               re.compile(r"(?<![\w$.])(?P<names>" + _JS_NAME + r")\s*(?:\+\+|--)"),
+               re.compile(r"(?:\+\+|--)\s*(?P<names>" + _JS_NAME + ")"))),
+    "go": (re.compile(r"\bconst[ \t]+(?P<name>[A-Za-z_]\w*)(?:[ \t]+string)?[ \t]*=[ \t]*"
+                      r"(?P<lit>\"[^\"\n]*\"|`[^`\n]*`)[ \t]*(?://[^\n]*)?$", re.M),
+           (re.compile(r"\b(?:const|var)[ \t]+(?P<names>" + _GO_NAMES + ")"),
+            re.compile(r"\b(?P<names>" + _GO_NAMES + r")[ \t]*:=")),),
+    "rust": (re.compile(r"\b(?:const|static)\s+(?P<name>[A-Za-z_]\w*)\s*:\s*&\s*(?:'static\s+)?str\s*=\s*"
+                        r"(?P<lit>\"[^\"\n]*\")\s*;"),
+             (re.compile(r"\b(?:const|static)\s+(?:mut\s+)?(?P<names>[A-Za-z_]\w*)"),
+              re.compile(r"\blet\s+(?:mut\s+)?(?P<names>[A-Za-z_]\w*)"))),
+}
+
+
+def _flatten_go_blocks(text: str) -> str:
+    """``text`` with every ``const ( ... )`` / ``var ( ... )`` block rewritten as one ``const`` / ``var`` line per
+    non-blank block line."""
+    return _GO_BLOCK_RE.sub(lambda m: "".join(f"{m['kw']} {line.strip()}\n" for line in m["body"].splitlines()
+                                              if line.strip()), text)
+
+
+def _binding_counts(text: str, patterns: Sequence["re.Pattern[str]"]) -> Dict[str, int]:
+    """How often each name is bound by ``patterns`` (one binding per distinct name position)."""
+    seen: Set[Tuple[str, int]] = set()
+    for pattern in patterns:
+        for m in pattern.finditer(text):
+            seen.update((name[0], m.start("names") + name.start()) for name in re.finditer(_JS_NAME, m["names"]))
+    counts: Dict[str, int] = {}
+    for name, _ in seen:
+        counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def constant_table(text: str, stack: str) -> Dict[str, str]:
+    """``{name: key}`` for every name bound exactly once in ``text``, to a plain string literal."""
+    if stack == "python":
+        return python_constants(text)
+    if stack not in REGEX_CONSTANTS:
+        return {}
+    source = _flatten_go_blocks(text) if stack == "go" else text
+    literal, bindings = REGEX_CONSTANTS[stack]
+    return _single_literals(_binding_counts(source, bindings), {m["name"]: m["lit"] for m in literal.finditer(source)})
+
+
+# --- pure core: key arguments ----------------------------------------------------------------------------------
+
+def key_argument(text: str, pos: int) -> str:
+    """The key argument starting at ``pos``: up to the first ``,`` or unmatched closing bracket at bracket depth 0, or
+    the end of the line; whitespace runs collapsed, trimmed, truncated to `MAX_EXPRESSION_CHARS`."""
+    depth, end = 0, len(text)
+    for token in _ARG_TOKEN_RE.finditer(text, pos):
+        if token[0] in "([{":
+            depth += 1
+        elif depth == 0 or token[0] in "\n\0":
+            end = token.start()
+            break
+        elif token[0] in ")]}":
+            depth -= 1
+    return " ".join(text[pos:end].split())[:MAX_EXPRESSION_CHARS]
+
+
+def _literal_owned(expression: str, stack: str) -> bool:
+    """Whether the string-literal path owns ``expression`` (a quoted key, never an interpolated JS/TS template)."""
+    return expression[0] in "\"'`" and not (stack == "js_ts" and expression[0] == "`" and "${" in expression)
+
+
+def key_arguments(text: str, stack: str) -> List[Tuple[str, int]]:
+    """``(expression, offset)`` of the non-empty, non-literal key argument of every built-in lookup of ``stack``."""
+    found = []
+    for head in HEAD_LOOKUPS.get(stack, ()):
+        for m in head.finditer(text):
+            expression = key_argument(text, m.end())
+            if expression and not _literal_owned(expression, stack):
+                found.append((expression, m.end()))
+    return found
+
+
+def resolve_arguments(text: str, ext: str) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int]]]:
+    """``(resolved, dynamic)`` for ``text``'s non-literal key arguments: ``(key, line)`` of each identifier bound once
+    in the file to a plain string literal, ``(expression, line)`` of every other one."""
+    stack = EXT_STACK.get(ext, "")
+    arguments = key_arguments(text, stack)
+    name_re = IDENT_RE.get(stack, _IDENT)
+    table = constant_table(text, stack) if any(name_re.fullmatch(e) for e, _ in arguments) else {}
+    resolved = [(table[e], pos) for e, pos in arguments if e in table]  # table keys are identifiers only
+    return _lines(text, resolved), _lines(text, [(e, pos) for e, pos in arguments if e not in table])
 
 
 def find_markers(text: str) -> List[Tuple[str, str]]:
@@ -247,25 +435,39 @@ class Scan(NamedTuple):
     references: Dict[str, int]
     tested: Dict[str, Set[str]]
     undeclared: List[Tuple[str, str, int]]
+    dynamic: List[Tuple[str, int, str]]
+
+
+def file_lookups(rel: str, text: str, patterns: Sequence["re.Pattern[str]"]
+                 ) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int, str]]]:
+    """``(references, dynamic)`` of one file: every ``(key, line)`` string-literal, resolved-constant or
+    ``lookup_patterns`` reference and, outside test files, every ``(rel, line, expression)`` dynamic lookup."""
+    ext = os.path.splitext(rel)[1]
+    resolved, dynamic = resolve_arguments(text, ext)
+    test = is_test_file(rel)
+    return find_references(text, ext, patterns) + resolved, [(rel, n, e) for e, n in dynamic if not test]
 
 
 def scan_texts(files: Sequence[Tuple[str, str]], registry: Registry) -> Scan:
-    """Tally the references and markers of the ``(rel, text)`` files against ``registry``."""
-    scan = Scan({}, {}, [])
+    """Tally the references, dynamic lookups and markers of the ``(rel, text)`` files against ``registry``."""
+    scan = Scan({}, {}, [], [])
     for rel, text in files:
         test = is_test_file(rel)
-        for key, line in find_references(text, os.path.splitext(rel)[1], registry.patterns):
+        references, dynamic = file_lookups(rel, text, registry.patterns)
+        for key, line in references:
             if key not in registry.flags:
                 scan.undeclared.append((key, rel, line))
             elif not test:
                 scan.references[key] = scan.references.get(key, 0) + 1
+        scan.dynamic.extend(dynamic)
         for key, state in find_markers(text) if test else ():
             scan.tested.setdefault(key, set()).add(state)
     return scan
 
 
 def build_report(registry: Registry, scan: Scan, as_of: str) -> Dict[str, Any]:
-    """The schema-1 `flag_audit` report: flags sorted by key, undeclared references by (key, file, line)."""
+    """The schema-1 `flag_audit` report: flags sorted by key, undeclared references by (key, file, line), dynamic
+    references by (file, line, expression)."""
     flags = []
     for key in sorted(registry.flags):
         flag = registry.flags[key]
@@ -276,7 +478,9 @@ def build_report(registry: Registry, scan: Scan, as_of: str) -> Dict[str, Any]:
         item.update({k: v for k, v in (("owner", flag.owner), ("expires_at", flag.expires_at)) if v is not None})
         flags.append(item)
     undeclared = [{"key": k, "file": f, "line": n} for k, f, n in sorted(scan.undeclared)]
-    return {"schema_version": SCHEMA_VERSION, "as_of": as_of, "flags": flags, "undeclared_references": undeclared}
+    dynamic = [{"file": f, "line": n, "expression": e} for f, n, e in sorted(scan.dynamic)]
+    return {"schema_version": SCHEMA_VERSION, "as_of": as_of, "flags": flags, "undeclared_references": undeclared,
+            "dynamic_references": dynamic}
 
 
 def render_report(report: Dict[str, Any]) -> str:
