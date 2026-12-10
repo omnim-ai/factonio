@@ -14165,16 +14165,53 @@ var MENU_ICON = /* @__PURE__ */ jsxs41("svg", {
   ]
 });
 var archivePath = (workstream) => `/workstreams/${encodeURIComponent(workstream)}/archive`;
+
+class ArchiveLocks {
+  pending = new Set;
+  listeners = new Set;
+  has(workstream) {
+    return this.pending.has(workstream);
+  }
+  claim(workstream) {
+    if (this.pending.has(workstream))
+      return false;
+    this.pending.add(workstream);
+    this.emit();
+    return true;
+  }
+  release(workstream) {
+    this.pending.delete(workstream);
+    this.emit();
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  emit() {
+    for (const listener of [...this.listeners])
+      listener();
+  }
+}
+var archiveLocks = new WeakMap;
+function archiveLocksFor(ctx) {
+  let locks = archiveLocks.get(ctx);
+  if (locks === undefined) {
+    locks = new ArchiveLocks;
+    archiveLocks.set(ctx, locks);
+  }
+  return locks;
+}
 function useArchive(ctx, workstream) {
   const client = useQueryClient();
-  const [busy, setBusy] = useState(false);
-  const inFlightRef = useRef(false);
+  const locks = archiveLocksFor(ctx);
+  const [, setVersion] = useState(0);
+  useEffect(() => locks.subscribe(() => setVersion((v) => v + 1)), [locks]);
   const [error, setError] = useState(null);
   const run = async () => {
-    if (inFlightRef.current)
+    if (!locks.claim(workstream))
       return false;
-    inFlightRef.current = true;
-    setBusy(true);
     setError(null);
     try {
       await ctx.rest(archivePath(workstream), { method: "POST", body: { confirmed: true } });
@@ -14187,11 +14224,10 @@ function useArchive(ctx, workstream) {
       setError(parseV2Error(err).message);
       return false;
     } finally {
-      inFlightRef.current = false;
-      setBusy(false);
+      locks.release(workstream);
     }
   };
-  return { busy, error, run, reset: () => setError(null) };
+  return { busy: locks.has(workstream), error, run, reset: () => setError(null) };
 }
 function ArchiveConfirm({ archive, ws, onDone }) {
   const confirm = async () => {

@@ -212,6 +212,33 @@ describe('session watch rail', () => {
     expect([normText(done), done.props['disabled'], m.posts().length]).toEqual(['Archive', false, 1])
   })
 
+  test('an in-flight archive stays single-flight when a refresh unmounts its row and All remounts it', async () => {
+    let settle: (v: unknown) => void = () => undefined
+    const answers = sessionAnswers()
+    const m = mountRail({ answers, rest: () => new Promise(r => { settle = r }) })
+    const at = (action: string) => find(section(m.render(), 'alpha'), byAttr('data-action', action))
+    fire(at('ws-menu'))
+    fire(at('ws-archive'))
+    fire(at('confirm-archive'))
+    // A background refresh moves alpha to waiting: the Active filter drops its row, unmounting its menu.
+    answers[`workstreams/session/${S}`] = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream === 'alpha' ? { ...w, status: 'waiting' } : w)) }
+    expect(wsIds(m.render())).toEqual(['beta'])
+    fire(segBtn(m.render(), 'all'))
+    fire(at('ws-menu'))
+    const item = must(at('ws-archive'), 'archive item').node
+    expect([normText(item), item.props['disabled']]).toEqual(['Archiving…', true])
+    fire(at('ws-archive'))
+    const again = at('confirm-archive')
+    if (again !== null) fire(again)
+    await tick()
+    expect(m.posts().length).toBe(1)
+    settle({ ok: true, archived: true })
+    await tick()
+    fire(at('ws-menu'))
+    const done = must(at('ws-archive'), 'archive item').node
+    expect([normText(done), done.props['disabled'], m.posts().length]).toEqual(['Archive', false, 1])
+  })
+
   test('from 560px a master–detail pane shows the selected unit; narrower, a row opens the Inspector', () => {
     const wide = mountRail({ width: 600 })
     wide.render()
