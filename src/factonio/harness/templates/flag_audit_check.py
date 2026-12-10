@@ -78,11 +78,12 @@ HEAD_LOOKUPS: Dict[str, Tuple["re.Pattern[str]", ...]] = {
     stack: tuple(map(re.compile, heads)) for stack, heads in CALL_HEADS.items()}
 EXT_STACK = {".py": "python", ".go": "go", ".rs": "rust", **{e: "js_ts" for e in EXTENSIONS[1:9]}}
 MAX_EXPRESSION_CHARS = 120
+MAX_ARGUMENT_CHARS = 4096  # an unclosed call never scans past this window
 IDENT_RE = {"js_ts": re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")}
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _STRING = r"""(?:"(?:[^"\\\n\0]|\\[^\n\0])*"|'(?:[^'\\\n\0]|\\[^\n\0])*'|`(?:[^`\\\0]|\\[^\0])*`)"""
 _STRING_RE = re.compile(_STRING)
-_ARG_TOKEN_RE = re.compile(_STRING + r"|[()\[\]{},\n\0]")
+_ARG_TOKEN_RE = re.compile(_STRING + r"|[()\[\]{},;\0]")
 _PLAIN_LITERAL_RE = re.compile(_KEY)
 
 
@@ -349,12 +350,14 @@ def _py_assignment(node: ast.AST) -> Tuple[Optional[ast.expr], Optional[ast.expr
     return None, None
 
 
-def _py_literal(node: ast.AST, text: str) -> Optional[Tuple[str, str]]:
-    """``(name, raw literal source)`` of a ``NAME = "lit"`` / ``NAME: T = "lit"`` statement, else ``None``."""
+def _py_literal(node: ast.AST, lines: List[bytes]) -> Optional[Tuple[str, str]]:
+    """``(name, raw literal source)`` of a ``NAME = "lit"`` / ``NAME: T = "lit"`` statement whose string literal sits
+    on one line of the UTF-8 ``lines`` (AST columns are byte offsets), else ``None``."""
     target, value = _py_assignment(node)
-    if not isinstance(target, ast.Name) or not isinstance(value, ast.Constant):
+    if not (isinstance(target, ast.Name) and isinstance(value, ast.Constant) and isinstance(value.value, str)
+            and value.lineno == value.end_lineno):
         return None
-    return target.id, ast.get_source_segment(text, value) or ""
+    return target.id, lines[value.lineno - 1][value.col_offset:value.end_col_offset].decode("utf-8", "replace")
 
 
 def python_constants(text: str) -> Dict[str, str]:
@@ -365,12 +368,13 @@ def python_constants(text: str) -> Dict[str, str]:
             tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError):
         return {}
+    lines = text.encode("utf-8", "surrogatepass").splitlines()  # the tokenizer's \n / \r\n / \r line breaks
     counts: Dict[str, int] = {}
     literals: Dict[str, str] = {}
     for node in ast.walk(tree):
         for name in _py_bound_names(node):
             counts[name] = counts.get(name, 0) + 1
-        declaration = _py_literal(node, text)
+        declaration = _py_literal(node, lines)
         if declaration is not None:
             literals[declaration[0]] = declaration[1]
     return _single_literals(counts, literals)
@@ -511,20 +515,22 @@ def constant_table(text: str, stack: str) -> Dict[str, str]:
 # --- pure core: key arguments ----------------------------------------------------------------------------------
 
 def _argument_end(text: str, pos: int) -> int:
-    """The end offset of the argument starting at ``pos``: the first ``,`` or unmatched closing bracket at bracket
-    depth 0, line break or NUL outside a string literal, else the end of ``text``."""
+    """The end offset of the argument starting at ``pos`` (line breaks included): the first ``,``, ``;`` or unmatched
+    closing bracket at bracket depth 0 or NUL outside a string literal, else the end of the `MAX_ARGUMENT_CHARS`
+    window."""
     depth = 0
-    for token in _ARG_TOKEN_RE.finditer(text, pos):
+    end = min(len(text), pos + MAX_ARGUMENT_CHARS)
+    for token in _ARG_TOKEN_RE.finditer(text, pos, end):
         char = token[0][0]
         if char in "([{":
             depth += 1
         elif char in "\"'`":
             continue
-        elif depth == 0 or char in "\n\0":
+        elif depth == 0 or char == "\0":
             return token.start()
         elif char in ")]}":
             depth -= 1
-    return len(text)
+    return end
 
 
 def key_argument(text: str, pos: int) -> str:
@@ -565,14 +571,20 @@ def key_arguments(code: str, stack: str) -> Tuple[List[Tuple[str, int]], List[Tu
     return literals, others
 
 
+def _identifier(expression: str, stack: str) -> bool:
+    """Whether ``expression`` is one identifier of ``stack`` (Python: any ``str.isidentifier`` name, non-ASCII too)."""
+    if stack == "python":
+        return expression.isidentifier()
+    return bool(IDENT_RE.get(stack, _IDENT).fullmatch(expression))
+
+
 def resolve_arguments(text: str, ext: str) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int]]]:
     """``(references, dynamic)`` of ``text``'s live built-in lookups, classified in one pass over the comment-blanked
     text: ``(key, line)`` of each string-literal key and of each identifier bound once in the file to a plain string
     literal, ``(expression, line)`` of every other key argument."""
     stack = EXT_STACK.get(ext, "")
     literals, arguments = key_arguments(blank_comments(text, stack), stack)
-    name_re = IDENT_RE.get(stack, _IDENT)
-    table = constant_table(text, stack) if any(name_re.fullmatch(e) for e, _ in arguments) else {}
+    table = constant_table(text, stack) if any(_identifier(e, stack) for e, _ in arguments) else {}
     resolved = [(table[e], pos) for e, pos in arguments if e in table]  # table keys are identifiers only
     dynamic = [(e[:MAX_EXPRESSION_CHARS], pos) for e, pos in arguments if e not in table]
     return _lines(text, literals + resolved), _lines(text, dynamic)

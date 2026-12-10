@@ -652,9 +652,11 @@ class TestFlagAuditCheck(_RepoCase):
 
     def test_key_argument_and_constant_table_pure_core(self) -> None:
         arg = flag_check.key_argument
-        self.assertEqual([arg(t, 0) for t in ("a, b)", "f(a, b), c", "{a: (1, 2)}[k])", "a\nb", "a\0b", "a]",
-                                              "x[1)", "  a \t b  ", "", ")")],
-                         ["a", "f(a, b)", "{a: (1, 2)}[k]", "a", "a", "a", "x[1)", "a b", "", ""])
+        self.assertEqual([arg(t, 0) for t in ("a, b)", "f(a, b), c", "{a: (1, 2)}[k])", "a\nb", "a\0b", "a;b", "a]",
+                                              "x[1)", "  a \t b  ", "", ")", "f(\na\n, b)", "{a;\0b}")],
+                         ["a", "f(a, b)", "{a: (1, 2)}[k]", "a b", "a", "a", "a", "x[1)", "a b", "", "", "f( a , b)",
+                          "{a;"])
+        self.assertEqual((arg("x" * 5000, 0), arg("ab" * 3000, 2)), ("x" * 4096, "ab" * 2048))
         self.assertEqual([flag_check.plain_literal(r) for r in ('"k"', "'k'", "`k`", "`a-${x}`", '" "', '"a\\b"',
                                                                  '"a\'b"', '"a\0"', "k", '"k\'', '""')],
                          ["k", "k", "k", None, None, None, None, None, None, None, None])
@@ -665,6 +667,8 @@ class TestFlagAuditCheck(_RepoCase):
               "O = 'o'\ndef O(): pass\nP = 'p'\nlambda P: 1\nQ = 'q'\ndef h():\n    nonlocal Q\n")
         self.assertEqual(flag_check.constant_table(py, "python"), {"A": "a", "B": "b"})
         self.assertEqual(flag_check.constant_table("A = 'a'\nX = (\n", "python"), {})
+        self.assertEqual(flag_check.constant_table('ÉTAT = "é"\r\n\x0cB = "b"\rS = ("s"\n)\nM = ("m"\n "n")\nN = 1\n'
+                                                   'T = None\nU = b"u"\n', "python"), {"ÉTAT": "é", "B": "b", "S": "s"})
         self.assertEqual(flag_check.constant_table("A = 'a'\0\n", "python"), {})
         self.assertEqual(flag_check.constant_table('A = "a"\n', "other"), {})
         with mock.patch.object(flag_check.ast, "parse", side_effect=RecursionError):
@@ -690,13 +694,16 @@ class TestFlagAuditCheck(_RepoCase):
         _write(self.repo, "a.js", 'useFlag(`flag,${x}`)\nuseFlag(`flag)${x}`)\nuseFlag(`${"' + "x" * 125 + '"}${x}`)\n'
                                   'useFlag("a,b)c")\nuseFlag(\'it\\\'s\', x)\n')
         _write(self.repo, "b.py", 'c.get_boolean_value("new-ui" + "-x", False)\nc.get_boolean_value("old" "x")\n')
+        _write(self.repo, "c.py", 'ÉTAT = "new-ui"\nc.get_boolean_value(ÉTAT, False)\nc.get_boolean_value(\n    "new-"\n'
+                                  '    "ui", False)\nc.get_boolean_value(build_key(\n    suffix), False)\n')
         code, report, _ = self.audit(REGISTRY_V1, "--as-of", "2026-12-10")
         assert report is not None
-        self.assertEqual({f["key"]: f["references_count"] for f in report["flags"]}, {"beta": 0, "new-ui": 1, "old": 0})
+        self.assertEqual({f["key"]: f["references_count"] for f in report["flags"]}, {"beta": 0, "new-ui": 2, "old": 0})
         self.assertEqual((code, [(r["key"], r["file"]) for r in report["undeclared_references"]]), (0, [("a,b)c", "a.js")]))
         self.assertEqual([(r["file"], r["line"], r["expression"]) for r in report["dynamic_references"]], [
             ("a.js", 1, "`flag,${x}`"), ("a.js", 2, "`flag)${x}`"), ("a.js", 3, ('`${"' + "x" * 125)[:120]),
-            ("a.py", 4, p), ("b.py", 1, '"new-ui" + "-x"'), ("b.py", 2, '"old" "x"')])
+            ("a.py", 4, p), ("b.py", 1, '"new-ui" + "-x"'), ("b.py", 2, '"old" "x"'), ("c.py", 4, '"new-" "ui"'),
+            ("c.py", 6, "build_key( suffix)")])
 
     def test_shadowing_bindings_and_commented_or_compact_declarations(self) -> None:
         table = flag_check.constant_table
