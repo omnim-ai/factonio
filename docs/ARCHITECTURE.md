@@ -113,7 +113,7 @@ renders the matching wrapper instructions into Build and Behavior Check Cards fo
 Parsers ([adapters/reports/](../src/factonio/adapters/reports/__init__.py)) and Formal Backends
 ([adapters/formal/](../src/factonio/adapters/formal/__init__.py)) are registered the same way into
 `registries.REPORT_PARSER_REGISTRY` and `registries.FORMAL_BACKEND_REGISTRY` behind the `ports.ReportParser` and
-`ports.FormalBackend` protocols; the built-in parsers are `sarif`, `mutation_v2`, `code_health`, `junit`, `lcov`, `coverage_py`, `flag_audit` and `otel_traces`. A parser is pure and zero-I/O (bytes in, an immutable `ports.ReportSummary` out, whose
+`ports.FormalBackend` protocols; the built-in parsers are `sarif`, `mutation_v2`, `code_health`, `junit`, `lcov`, `coverage_py`, `flag_audit`, `otel_traces`, `cobertura` and `jacoco`. A parser is pure and zero-I/O (bytes in, an immutable `ports.ReportSummary` out, whose
 read-only `line_coverage` maps each file to its `ports.FileLineCoverage` covered / missed line sets for the coverage parsers
 and read-only `attribute_presence` counts the spans carrying each attribute key and `event_presence` maps each span event
 name to its `ports.EventPresence` (occurrences, own-attribute counts) for `otel_traces`,
