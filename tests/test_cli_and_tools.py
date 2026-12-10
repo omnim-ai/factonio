@@ -1193,13 +1193,42 @@ class TestHarnessVerifyModelCli(unittest.TestCase):
         code, out, _, _ = self._run(unrunnable, "--config", "c.json")
         self.assertTrue(out.startswith("FAIL (unrunnable): acme/svc tlc model check of "), out)
 
-    def test_missing_config_a_trace_or_an_invalid_config_is_an_error(self):
+    def test_missing_config_a_trace_or_an_invalid_config_exits_2(self):
         for argv, why in (((), "requires --config"), (("--config", "c.json", "--trace", "t.jsonl"), "verify-trace")):
             code, out, err, stub = self._run(self.RESULT, *argv)
-            self.assertEqual((code, out, stub.called), (1, "", False), argv)
+            self.assertEqual((code, out, stub.called), (2, "", False), argv)
             self.assertTrue(err.startswith("Error: harness verify-model ") and why in err, err)
-        code, out, _, _ = self._run(ValueError("trace config c.json is unreadable"), "--config", "c.json", "--json")
-        self.assertEqual((code, json.loads(out)), (1, {"ok": False, "error": "trace config c.json is unreadable"}))
+            code, out, err, stub = self._run(self.RESULT, *argv, "--json")
+            self.assertEqual((code, json.loads(out)["ok"], err, stub.called), (2, False, "", False), argv)
+            self.assertIn(why, json.loads(out)["error"])
+        for why in ("trace config c.json is unreadable", "spec_path must be a normalized repository-relative path",
+                    "timeout must be a positive integer"):
+            code, out, err, _ = self._run(ValueError(why), "--config", "c.json")
+            self.assertEqual((code, out, err), (2, "", f"Error: {why}\n"))
+            code, out, _, _ = self._run(ValueError(why), "--config", "c.json", "--json")
+            self.assertEqual((code, json.loads(out)), (2, {"ok": False, "error": why}))
+
+    def test_invalid_spec_path_or_timeout_exits_2_without_running_a_backend(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            self.assertEqual(run("harness", "formal-starter", str(repo), "--stack", "js_ts", "--backend", "tlc",
+                                 "--name", "job")[0], 0)
+            config = ".factonio/formal/job_tla_trace.json"
+            for argv, why in ((("--spec", "../job.tla"), "spec"), (("--spec", "/abs/job.tla"), "spec"),
+                              (("--timeout", "0"), "timeout"), (("--timeout", "-5"), "timeout"),
+                              (("--config", "missing.json"), "missing.json")):
+                for mode in ((), ("--json",)):
+                    with mock.patch("factonio.harness.prove.FORMAL_BACKEND_REGISTRY") as backends:
+                        code, out, err = run("harness", "verify-model", str(repo), "--config", config, *argv, *mode)
+                    self.assertEqual((code, backends.get.called), (2, False), (argv, mode, out, err))
+                    message = json.loads(out)["error"] if mode else err
+                    self.assertIn(why, message, (argv, mode))
+
+    def test_verify_trace_keeps_exit_1_on_invalid_args(self):
+        code, out, err = harness_cli()("harness", "verify-trace", "/r", "--config", "c.json")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("requires --config", err)
 
 
 class TestHarnessO11yStarterCli(unittest.TestCase):

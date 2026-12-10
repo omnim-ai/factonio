@@ -217,13 +217,13 @@ def _emit_json(data: Any) -> None:
     print(json.dumps(data, indent=2, default=str))
 
 
-def _emit_error_and_exit(message: Any, as_json: bool, *, stream: Any = None) -> NoReturn:
-    """Report a fail-closed CLI error as ``{"ok": false, "error": ...}`` JSON or ``Error: ...`` text; exit 1."""
+def _emit_error_and_exit(message: Any, as_json: bool, *, stream: Any = None, code: int = 1) -> NoReturn:
+    """Report a fail-closed CLI error as ``{"ok": false, "error": ...}`` JSON or ``Error: ...`` text; exit ``code``."""
     if as_json:
         print(json.dumps({"ok": False, "error": str(message)}, indent=2))
     else:
         print(f"Error: {message}", file=stream if stream is not None else sys.stderr)
-    sys.exit(1)
+    sys.exit(code)
 
 
 def _exit_unless(ok: Any) -> None:
@@ -2567,8 +2567,8 @@ def _handle_harness(args: Any, as_json: bool, plugin_dir: Path) -> None:
     action = args.action
     try:
         res = _run_harness(args)
-    except ValueError as exc:
-        _emit_error_and_exit(exc, as_json)
+    except ValueError as exc:  # verify-model: exit 2 on invalid args/config (1 stays its fail/unrunnable exit)
+        _emit_error_and_exit(exc, as_json, code=2 if action == "verify-model" else 1)
     if as_json:
         _emit_json(res if action == "env" else {"action": action, **res})  # env: exactly its documented keys
     else:
