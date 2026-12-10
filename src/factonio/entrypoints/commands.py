@@ -1337,14 +1337,31 @@ def _selected_phase_models(args: Any, as_json: bool) -> tuple[dict[str, dict[str
     return {phase: info}, {phase: subphase or canonical_glossary_phase(phase)}
 
 
+def _rigor_or_none(repo_slug: Optional[str]) -> Optional[str]:
+    try:
+        return resolve_rigor(repo_slug=repo_slug)
+    except ValueError:
+        return None
+
+
+def _phase_model_line(phase: str, label: str, info: dict[str, Any]) -> str:
+    target = f"{info['provider']}/{info['model']}" if info.get("provider") else (info.get("model") or "(unset)")
+    if phase in OPT_IN_PHASES and not info.get("model"):
+        target = "Off (not configured)"
+    return f"  {label:<15} -> {target:<36} ({info['source']}){_effort_suffix(info)}"
+
+
+def _models_warnings(models: dict[str, Any], panel: dict[str, Any], rigor: Optional[str], warn: Any) -> list[str]:
+    warnings = [panel["warning"]] if rigor == "high" and not panel["valid"] else []
+    warnings += [info["reasoning_effort_warning"] for info in models.values() if info.get("reasoning_effort_warning")]
+    return warnings + ([warn] if warn else [])
+
+
 def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
     models, labels = _selected_phase_models(args, as_json)
     warn = check_cross_model_warning(repo_slug=args.repo)
     panel = resolve_verify_panel(repo_slug=args.repo)
-    try:
-        rigor: Any = resolve_rigor(repo_slug=args.repo)
-    except ValueError:
-        rigor = None
+    rigor = _rigor_or_none(args.repo)
     if as_json:
         payload = {"models": models, "warning": warn, "verify_panel": panel, "default_rigor": rigor}
         if args.phase is not None:
@@ -1352,18 +1369,10 @@ def _handle_models(args: Any, as_json: bool, plugin_dir: Path) -> None:
         _emit_json(payload)
         return
     for phase, info in models.items():
-        label = f"{info['provider']}/{info['model']}" if info.get("provider") else (info.get("model") or "(unset)")
-        if phase in OPT_IN_PHASES and not info.get("model"):
-            label = "Off (not configured)"
-        print(f"  {labels[phase]:<15} -> {label:<36} ({info['source']}){_effort_suffix(info)}")
+        print(_phase_model_line(phase, labels[phase], info))
     _print_verify_panel(panel, rigor)
-    if rigor == "high" and not panel["valid"]:
-        print(f"\nWarning: {panel['warning']}")
-    for info in models.values():
-        if info.get("reasoning_effort_warning"):
-            print(f"\nWarning: {info['reasoning_effort_warning']}")
-    if warn:
-        print(f"\nWarning: {warn}")
+    for text in _models_warnings(models, panel, rigor, warn):
+        print(f"\nWarning: {text}")
     print("\nConfigure per-phase models in `hermes model` -> Auxiliary Models (factonio_*).")
 
 

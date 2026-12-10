@@ -294,7 +294,7 @@ class TestReasoningEffort(unittest.TestCase):
         import io
         import json
 
-        from factonio.config.config import save_repos_store
+        from factonio.config.config import resolve_verify_panel, save_repos_store
         from factonio.entrypoints.commands import register_cli
 
         captured: dict[str, Any] = {}
@@ -331,6 +331,15 @@ class TestReasoningEffort(unittest.TestCase):
             self.assertEqual(data["models"]["design"]["reasoning_effort"], "xhigh")
             self.assertEqual(data["models"]["verify"]["reasoning_effort_source"], "invalid")
             self.assertEqual([e["reasoning_effort"] for e in data["verify_panel"]["entries"]], ["high", None])
+            save_repos_store({"acme": {"repo": "acme/api", "path": str(home), "default_rigor": "bogus"}})
+            self.assertIsNone(json.loads(run("--json", "models", "--repo", "acme"))["default_rigor"])
+            save_repos_store({"acme": {"repo": "acme/api", "path": str(home), "default_rigor": "high",
+                                       "models": {"verify_panel": ["openai/gpt-5"]}}})
+            panel = resolve_verify_panel(repo_slug="acme")
+            self.assertFalse(panel["valid"])
+            warnings = [ln for ln in run("models", "--repo", "acme").splitlines() if ln.startswith("Warning:")]
+            self.assertEqual(warnings[0], f"Warning: {panel['warning']}")
+            self.assertIn("auxiliary.factonio_verify.reasoning_effort", warnings[1])
 
 
 def _neutral_temp_base() -> str:
