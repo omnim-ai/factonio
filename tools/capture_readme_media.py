@@ -308,7 +308,17 @@ export const host = {
   composer: {
     submit(sid, msg) {
       state.lastSubmit = { sid, msg };
-    }
+    },
+    // `Reply in chat` prefills (never sends): the draft is recorded for Behavior Checks.
+    insertText(sid, text) {
+      state.lastDraft = text;
+      return true;
+    },
+    setDraft(sid, text) {
+      state.lastDraft = text;
+      return true;
+    },
+    focus() {}
   },
   state: {
     focusedStoredSessionId: { get: () => state.sessionId }
@@ -1251,12 +1261,13 @@ SIDEBAR_HTML = f"""<!doctype html>
       return undefined;
     }};
     // QA-only: `?pane=260|280|480|560` render narrow and wide panes (the registered default is 320px); `?archive=1` opens the first workstream's Archive confirmation; `?popover=1` opens the
-    // Beacon; `?idle=1` focuses no session over an empty store (the idle watermark).
+    // Beacon; `?idle=1` focuses no session over an empty store (the idle watermark); `?session=none` focuses no chat.
     const qs = new URLSearchParams(location.search);
     const idle = qs.get('idle') === '1';
+    const unfocused = idle || qs.get('session') === 'none';
     if (idle) window.__fcV2Scene = (route) => route === '/v2/workstreams' ? {{ scope: 'global', workstreams: [], next_cursor: null, has_more: false, total_count: 0,
       counts: {{ needs_you: 0, attention: 0, in_progress: 0, waiting: 0, done: 0 }} }} : undefined;
-    window.__fcMock = {{ sessionId: idle ? null : RAIL_SESSION, visible: true, __version: 1 }};
+    window.__fcMock = {{ sessionId: unfocused ? null : RAIL_SESSION, visible: true, __version: 1 }};
     const {{ regs }} = await bootPlugin((path) => {{
       if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
       return {{}};

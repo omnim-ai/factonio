@@ -436,16 +436,29 @@ export function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void; r
   return { promise, resolve, reject }
 }
 
-/** Hand every `ref` a fake element whose `focus()` logs its accessible name. */
-export function attachRefs(tree: unknown, focusLog: string[]): void {
+const setRef = (ref: unknown, el: unknown) => {
+  if (typeof ref === 'function') ref(el)
+  else (ref as { current: unknown }).current = el
+}
+
+/**
+ * Hand every `ref` a fake element whose `focus()` logs its accessible name. Like React, a ref in `attached` (the last
+ * pass) whose element left the tree is reset to null first, so an unmounted control is never focused.
+ */
+export function attachRefs(tree: unknown, focusLog: string[], attached: Set<unknown> = new Set()): void {
+  const now: [unknown, HostNode][] = []
   walk(tree, n => {
     const ref = n.props['ref']
-    if (ref === undefined || ref === null) return
-    const name = n.props['role'] === 'dialog' ? 'dialog' : String(n.props['id'] ?? n.props['aria-label'] ?? text(n).trim())
-    const el = { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => { env.scrolls.push(name) } }
-    if (typeof ref === 'function') ref(el)
-    else (ref as { current: unknown }).current = el
+    if (ref !== undefined && ref !== null) now.push([ref, n])
   })
+  const live = new Set(now.map(([ref]) => ref))
+  for (const ref of attached) if (!live.has(ref)) setRef(ref, null)
+  attached.clear()
+  for (const [ref, n] of now) {
+    attached.add(ref)
+    const name = n.props['role'] === 'dialog' ? 'dialog' : String(n.props['id'] ?? n.props['aria-label'] ?? text(n).trim())
+    setRef(ref, { tag: n.type, name, disabled: n.props['disabled'] === true, focus: () => { focusLog.push(name) }, scrollIntoView: () => { env.scrolls.push(name) } })
+  }
 }
 
 // --- mounting -----------------------------------------------------------------------------------
@@ -525,6 +538,7 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
   afterAll(() => { hooks.unmount() })
   const client = makeClient()
   const focusLog: string[] = []
+  const attached = new Set<unknown>()
   Object.defineProperty(globalThis, 'location', { value: { hash: '', search: '' }, configurable: true, writable: true })
   const pass = (dirtyOnly: boolean) => {
     env.hooks = hooks
@@ -535,7 +549,7 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
     let tree: unknown
     try { tree = expand(areaRender()) } finally { dirtyPass = null }
     hooks.gc()
-    attachRefs(tree, focusLog)
+    attachRefs(tree, focusLog, attached)
     hooks.flush()
     return tree
   }

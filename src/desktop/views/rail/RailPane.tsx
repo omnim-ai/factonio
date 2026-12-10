@@ -1,18 +1,17 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import { focusedSessionAtom, usePersistedChoice, usePersistedSet } from '../../api/host'
-import { useStatusQuery, useV2Query } from '../../api/live'
-import { itemHref, pageHref } from '../../api/routes'
+import { RAIL_SCOPES, clearRailFocus, focusedSessionAtom, onRailFocus, readRailFocus, usePersistedChoice, usePersistedSet } from '../../api/host'
+import type { RailFocus, RailScope } from '../../api/host'
+import { useStatusQuery } from '../../api/live'
+import { pageHref } from '../../api/routes'
 import { useEffect, useRef, useState, useValue } from '../../api/runtime'
-import { getWorkstreams, v2Key } from '../../api/v2'
-import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
-import { plural } from '../../pure/formatters'
-import type { InboxItemV2, InboxResponse, StatusResponse, TaxonomyResponse, WorkstreamListResponse } from '../../types/api.generated'
+import type { InboxResponse, TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { NavLink } from './NavLink'
+import { BeingHandled, NeedsStack, isMarked } from './NeedsStack'
 import { RailWorkstream } from './RailWorkstream'
-import { ACTIVE_STATUSES, kindLabel, useSessionInbox, useSessionWorkstreams, useTaxonomy } from './railData'
+import { ACTIVE_STATUSES, useRailRead, useSessionInbox, useTaxonomy } from './railData'
 
 /** From this pane width an open unit shows two columns (placement only; the open/selected state is the same). */
 export const TWO_COLUMN_MIN_PX = 560
@@ -20,10 +19,7 @@ export const TWO_COLUMN_MIN_PX = 560
 const OPEN_MAX = 24
 export const RAIL_REQUIRES = ['v2_workstreams', 'v2_inbox'] as const
 const FILTERS = ['active', 'all'] as const
-const EMPTY: Readonly<Record<string, string>> = {
-  active: 'Nothing is moving in this session. Describe a goal in chat to start a workstream.',
-  all: 'This session has no workstreams yet. Describe a goal in chat to start one.',
-}
+const WHERE: Readonly<Record<RailScope, string>> = { session: 'in this chat', global: 'in any chat' }
 
 /** The pane's content width (0 until measured), from a ResizeObserver on the rail root. */
 function usePaneWidth() {
@@ -44,108 +40,184 @@ function usePaneWidth() {
   return { ref: el, width }
 }
 
-function NeedsYou({ items, outside, taxonomy }: { items: readonly InboxItemV2[]; outside: number; taxonomy: TaxonomyResponse | null }) {
-  const more = outside > 0 ? <NavLink key="more" className="fc2-nav-link fc2-needs-more" href={pageHref({ tab: 'inbox' })}>{`${outside} more outside this session`}</NavLink> : null
-  if (items.length === 0) return <p className="fc2-rail-calm">{'Nothing needs you in this session. '}{more}</p>
-  return <section className="fc2-needs" aria-labelledby="fc2-needs-h">
-    <h3 key="h" id="fc2-needs-h" className="fc2-needs-h">{'Needs you'}</h3>
-    <ul key="l" className="fc2-needs-list">
-      {items.map(i => <li key={i.id}>
-        <NavLink className="fc2-nav-row" href={itemHref(i)}>
-          <Badge key="b" tone="warn">{kindLabel(taxonomy, i.kind)}</Badge>
-          <span key="t" className="fc2-nav-title">{i.title}</span>
-        </NavLink>
-      </li>)}
-    </ul>
-    {more}
-  </section>
+/** The pending `rail.focus` reveal: read at mount and whenever `revealItem` stores one; `done` consumes it. */
+function useRailFocus(ctx: PluginContext) {
+  const [focus, setFocus] = useState<RailFocus | null>(() => readRailFocus(ctx))
+  useEffect(() => onRailFocus(() => setFocus(readRailFocus(ctx))), [ctx])
+  const done = () => {
+    clearRailFocus(ctx)
+    setFocus(null)
+  }
+  return { focus, done }
 }
 
-interface ListProps {
-  ctx: PluginContext
-  data: WorkstreamListResponse
-  inbox: InboxResponse
-  status: StatusResponse | undefined
-  taxonomy: TaxonomyResponse | null
-  filter: string
-  wide: boolean
+/**
+ * True only when a successful inbox read lists its items and none serves `id` as needing you. A failed read (an
+ * error result carrying the cached list, or no list at all) proves nothing, so the reveal stays pending.
+ */
+const confirmsAbsent = (answer: unknown, id: string): boolean => {
+  const r = answer as { data?: { items?: unknown }; isError?: unknown; isSuccess?: unknown; error?: unknown } | null
+  const items = r?.data?.items
+  if (r === null || r.isError === true || r.isSuccess === false || r.error != null || !Array.isArray(items)) return false
+  return !items.some((i: unknown) => {
+    const row = i as { id?: unknown; needs_you?: unknown } | null
+    return row?.id === id && row.needs_you === true
+  })
 }
 
-/** Need-you items of the whole store minus this session's (both served counts; never below zero). */
-function outsideCount(status: StatusResponse | undefined, inbox: InboxResponse): number {
-  const global = status?.attention?.need_you_count
-  return typeof global === 'number' ? Math.max(0, global - inbox.summary.need_you_count) : 0
+/** True when a successful read that settled after the reveal (`at`) is the query's current answer. */
+const settledAfter = (q: unknown, at: number): boolean => {
+  const r = q as { isSuccess?: unknown; isFetching?: unknown; dataUpdatedAt?: unknown } | null
+  return r !== null && r.isSuccess === true && r.isFetching !== true && typeof r.dataUpdatedAt === 'number' && r.dataUpdatedAt > at
 }
 
-function SessionList({ ctx, data, inbox, status, taxonomy, filter, wide }: ListProps) {
-  const open = usePersistedSet(ctx, 'rail.open', OPEN_MAX)
-  const list = data.workstreams.filter(ws => filter === 'all' || ACTIVE_STATUSES.has(ws.status))
-  return <div className="fc2-rail-list">
-    <NeedsYou key="needs" items={inbox.items.filter(i => i.needs_you)} outside={outsideCount(status, inbox)} taxonomy={taxonomy} />
-    {list.length === 0 ? <p key="none" className="fc2-rail-calm">{EMPTY[filter] ?? EMPTY['all']}</p> : null}
-    {list.map(ws => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={inbox.items} taxonomy={taxonomy} open={open} wide={wide} />)}
-    {data.has_more ? <NavLink key="more" className="fc2-nav-link fc2-rail-more" href={pageHref({ tab: 'workstreams' })}>{'More in Workstreams'}</NavLink> : null}
-  </div>
+/**
+ * A reveal starts a fresh inbox read (TanStack's `refetch` cancels one already in flight); the reveal whose fresh
+ * read, or any later settled successful read of the feed, lists its items without its item is returned, so that
+ * request expires rather than waiting forever. A failed or rejected read keeps it pending until the feed recovers.
+ */
+function useAbsentReveal(focus: RailFocus | null, query: { refetch(): Promise<unknown> }): number | null {
+  const [absent, setAbsent] = useState<number | null>(null)
+  const queryRef = useRef(query)
+  useEffect(() => { queryRef.current = query })
+  const at = focus?.at ?? null
+  const id = focus?.itemId ?? null
+  useEffect(() => {
+    const q = queryRef.current
+    if (at === null || id === null || typeof q.refetch !== 'function') return undefined
+    let live = true
+    q.refetch().then(answer => { if (live && confirmsAbsent(answer, id)) setAbsent(at) }, () => undefined)
+    return () => { live = false }
+  }, [at, id])
+  const recovered = at !== null && id !== null && settledAfter(query, at) && confirmsAbsent(query, id)
+  useEffect(() => { if (recovered) setAbsent(at) }, [recovered, at])
+  return absent
 }
 
 const activeCount = (counts: Readonly<Record<string, number>>) => [...ACTIVE_STATUSES].reduce((n, s) => n + (counts[s] ?? 0), 0)
 
-function SessionRail({ ctx, session, wide }: { ctx: PluginContext; session: string; wide: boolean }) {
-  const { status } = useStatusQuery(ctx)
-  const ws = useSessionWorkstreams(ctx, session)
-  const inbox = useSessionInbox(ctx, session)
-  const taxonomy = useTaxonomy(ctx)
+interface ListProps {
+  ctx: PluginContext
+  scope: RailScope
+  data: WorkstreamListResponse
+  taxonomy: TaxonomyResponse | null
+  wide: boolean
+}
+
+/** `Workstreams` with its `Active | All` filter; grouped `In this chat` / `Other chats` when the server marked them. */
+function Workstreams({ ctx, scope, data, taxonomy, wide, items }: ListProps & { items: InboxResponse['items'] }) {
+  const open = usePersistedSet(ctx, 'rail.open', OPEN_MAX)
   const [filter, setFilter] = usePersistedChoice(ctx, 'rail.filter', FILTERS, 'active')
-  const loaded = ws.query.data
-  const options = [
-    { value: 'active', label: 'Active', count: loaded === undefined ? null : activeCount(loaded.counts) },
-    { value: 'all', label: 'All', count: loaded?.total_count ?? null },
+  const list = data.workstreams.filter(ws => filter === 'all' || ACTIVE_STATUSES.has(ws.status))
+  const options = [{ value: 'active', label: 'Active', count: activeCount(data.counts) }, { value: 'all', label: 'All', count: data.total_count }]
+  const section = (ws: WorkstreamSummaryV2) => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={items} taxonomy={taxonomy} open={open} wide={wide} />
+  const group = (label: string, rows: readonly WorkstreamSummaryV2[]) => (rows.length === 0 ? [] : [<h4 key={label} className="fc2-rail-group">{label}</h4>, ...rows.map(section)])
+  const body = scope === 'global' && isMarked(list)
+    ? [...group('In this chat', list.filter(w => w.in_session === true)), ...group('Other chats', list.filter(w => w.in_session !== true))]
+    : list.map(section)
+  return [
+    <div key="h" className="fc2-rail-sec" data-note="workstreams">
+      <h3 key="h" className="fc2-rail-sec-h">{'Workstreams'}</h3>
+      <Seg key="seg" label="Workstreams shown" options={options} value={filter} onChange={setFilter} />
+    </div>,
+    list.length === 0 ? <p key="none" className="fc2-rail-calm">{`Nothing is moving ${WHERE[scope]}. Describe a goal in chat to start a workstream.`}</p> : null,
+    ...body,
+    data.has_more ? <NavLink key="more" className="fc2-nav-link fc2-rail-more" href={pageHref({ tab: 'workstreams' })}>{'More in page'}</NavLink> : null,
   ]
+}
+
+interface CockpitProps extends ListProps {
+  box: InboxResponse
+  reveal: RailFocus | null
+  absent: number | null
+  onRevealed: () => void
+  onOtherChats: () => void
+}
+
+/** The scoped body: `Needs you`, `Being handled · N`, then the workstreams; an empty scope is the idle card. */
+function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }: CockpitProps) {
+  const outside = list.scope === 'session' ? box.summary.outside_need_you_count ?? null : null
+  const stack = <NeedsStack key="needs" ctx={list.ctx} items={box.items.filter(i => i.needs_you)} scope={list.scope} outside={outside} onOtherChats={onOtherChats}
+    taxonomy={list.taxonomy} reveal={reveal} absent={absent} onRevealed={onRevealed} />
+  if (list.data.total_count === 0 && box.items.length === 0) {
+    return <div className="fc2-rail-list">
+      {stack}
+      <div key="idle" className="fc2-rail-empty" data-note="idle">
+        <h3 key="h" className="fc2-calm-title">{list.scope === 'session' ? 'No workstreams in this chat yet' : 'No workstreams yet'}</h3>
+        <p key="p" className="fc2-help">{'Describe a goal in chat to start one. Gates that need you appear here and on the Beacon.'}</p>
+      </div>
+    </div>
+  }
+  return <div className="fc2-rail-list">
+    {stack}
+    <BeingHandled key="handled" ctx={list.ctx} items={box.items.filter(i => !i.needs_you)} taxonomy={list.taxonomy} />
+    <Workstreams key="ws" {...list} items={box.items} />
+  </div>
+}
+
+type Status = ReturnType<typeof useStatusQuery>['status']['data']
+
+/** `This chat · N` (the session's served count; disabled with no focused chat) and `All chats · N` (`/status`). */
+const scopeOptions = (focused: string | null, session: InboxResponse | undefined, status: Status) => [
+  { value: 'session', label: 'This chat', count: focused === null ? null : session?.summary.need_you_count ?? null, need: true, disabled: focused === null },
+  { value: 'global', label: 'All chats', count: status?.attention?.need_you_count ?? null, need: true },
+]
+
+/**
+ * The persisted scope (`rail.scope`); no focused chat forces `All chats`. A reveal shows the scope that holds its
+ * item at once and persists it, once per reveal (`at`); a manual choice cancels the pending reveal and wins.
+ */
+function useScope(ctx: PluginContext, focused: string | null, focus: RailFocus | null, cancelReveal: () => void) {
+  const [chosen, setScope] = usePersistedChoice(ctx, 'rail.scope', RAIL_SCOPES, 'session')
+  const [applied, setApplied] = useState<number | null>(null)
+  const pending = focus !== null && focus.at !== applied ? focus : null
+  const at = pending?.at ?? null
+  const scope = pending?.scope ?? null
+  useEffect(() => {
+    if (at === null || scope === null) return
+    setApplied(at)
+    if (focused !== null && scope !== chosen) setScope(scope)
+  }, [at, scope, focused, chosen, setScope])
+  const choose = (next: string) => {
+    if (focus !== null) cancelReveal()
+    setScope(next)
+  }
+  const wanted = pending === null ? chosen as RailScope : pending.scope
+  return [focused === null ? 'global' : wanted, choose] as const
+}
+
+function ScopedRail({ ctx, focused, wide }: { ctx: PluginContext; focused: string | null; wide: boolean }) {
+  const { status } = useStatusQuery(ctx)
+  const { focus, done } = useRailFocus(ctx)
+  const [scope, setScope] = useScope(ctx, focused, focus, done)
+  const ws = useRailRead(ctx, 'workstreams', scope, focused)
+  const inbox = useRailRead(ctx, 'inbox', scope, focused)
+  const absent = useAbsentReveal(focus, inbox.query)
+  const session = useSessionInbox(ctx, focused ?? '', focused !== null)
+  const taxonomy = useTaxonomy(ctx)
+  const options = scopeOptions(focused, session.query.data, status.data)
   return [
     <header key="head" className="fc2-rail-head">
       <div key="t" className="fc2-rail-title">
         <h2 key="h" className="fc2-rail-h">{'Factonio'}</h2>
-        <NavLink key="a" className="fc2-nav-link fc2-rail-all" href={pageHref({ tab: 'workstreams' })}>{'All workstreams'}</NavLink>
+        <NavLink key="a" href={pageHref({})}>{'Open page'}</NavLink>
       </div>
-      <Seg key="seg" label="Workstreams in this session" options={options} value={filter} onChange={setFilter} />
+      <div key="s" className="fc2-rail-scope"><Seg label="Scope" options={options} value={scope} onChange={setScope} /></div>
+      {focused === null ? <p key="hint" className="fc2-rail-hint">{'No chat is focused, so every chat is shown.'}</p> : null}
     </header>,
-    <ScreenState key="ws" query={ws.query} paused={ws.paused || inbox.paused}>
+    <ScreenState key="body" query={ws.query} paused={ws.paused || inbox.paused}>
       {data => <ScreenState query={inbox.query}>
-        {box => <SessionList ctx={ctx} data={data} inbox={box} status={status.data} taxonomy={taxonomy} filter={filter} wide={wide} />}
+        {box => <Cockpit ctx={ctx} scope={scope} data={data} box={box} taxonomy={taxonomy} wide={wide} reveal={focus} absent={absent} onRevealed={done} onOtherChats={() => setScope('global')} />}
       </ScreenState>}
     </ScreenState>,
   ]
 }
 
-/** No focused session: the other sessions' need-you workstreams, and the way to every workstream. */
-function NoSessionRail({ ctx }: { ctx: PluginContext }) {
-  const { query, paused } = useV2Query<WorkstreamListResponse>(ctx, {
-    queryKey: v2Key('workstreams', 'global', 'needs_you'),
-    queryFn: () => getWorkstreams(ctx, { scope: 'global', status: 'needs_you' }),
-  })
-  return <div className="fc2-rail-empty">
-    <div key="h">
-      <h2 key="t" className="fc2-rail-h">{'No session focused'}</h2>
-      <p key="s" className="fc2-help">{'The rail follows the chat session you are in. Nothing is hidden: the Inbox and Workstreams cover every session.'}</p>
-    </div>
-    <ScreenState key="list" query={query} paused={paused}>
-      {data => data.workstreams.length === 0 ? <p className="fc2-rail-calm">{'Nothing needs you in any session.'}</p> : [
-        <NavLink key="l" href={pageHref({ tab: 'inbox' })}>{`${plural(data.total_count, 'workstream in another session needs', 'workstreams in other sessions need')} you`}</NavLink>,
-        <ul key="u" className="fc2-needs-list">
-          {data.workstreams.map(w => <li key={w.workstream}>
-            <NavLink className="fc2-nav-row" href={pageHref({ tab: 'workstreams', ws: w.workstream })}>
-              <span key="t" className="fc2-nav-title">{w.title}</span>
-              <Badge key="b" tone="warn">{w.status_label}</Badge>
-            </NavLink>
-          </li>)}
-        </ul>,
-      ]}
-    </ScreenState>
-    <div key="all"><NavLink className="fc2-btn" href={pageHref({ tab: 'workstreams' })}>{'Browse all workstreams'}</NavLink></div>
-  </div>
-}
-
-/** The right-rail pane: a watcher of the focused session's workstreams; units open their Signal Spine in place. */
+/**
+ * The Factonio sidebar: a cockpit beside the chat at every width. `This chat` | `All chats` scope, the pinned
+ * `Needs you` stack with every served action inline, `Being handled`, then the workstreams whose units open their
+ * Signal Spine in place. Only controls bearing `↗` change the main canvas.
+ */
 export function RailPane({ ctx }: { ctx: PluginContext }) {
   const session = useValue(focusedSessionAtom())
   const { status } = useStatusQuery(ctx)
@@ -154,7 +226,7 @@ export function RailPane({ ctx }: { ctx: PluginContext }) {
   const focused = typeof session === 'string' && session.trim() !== '' ? session : null
   return <div ref={pane.ref} className="fc2-root fc2-rail" data-wide={wide ? 'true' : 'false'}>
     <CapabilityGate status={status} requires={RAIL_REQUIRES} surface="The Factonio rail">
-      {() => (focused === null ? <NoSessionRail ctx={ctx} /> : <SessionRail ctx={ctx} session={focused} wide={wide} />)}
+      {() => <ScopedRail ctx={ctx} focused={focused} wide={wide} />}
     </CapabilityGate>
   </div>
 }

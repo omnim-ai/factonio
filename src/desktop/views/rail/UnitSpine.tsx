@@ -302,7 +302,7 @@ function StageRow({ open, controls, detail, rowRef, onToggle, ...p }: RowProps) 
   </li>
 }
 
-/** The unit's inbox item, small: a hold-or-SHA action runs here by hold alone (the rail has no text fields); an action
+/** The unit's inbox item, small: a hold-or-SHA action runs here (typed SHA behind a toggle); an action
  * with a form opens its Inbox row. */
 export function NeedStrip({ ctx, item, taxonomy }: { ctx: PluginContext; item: InboxItemV2 | undefined; taxonomy: Tax }) {
   if (item === undefined) return null
@@ -315,7 +315,7 @@ export function NeedStrip({ ctx, item, taxonomy }: { ctx: PluginContext; item: I
   const enabled = item.actions.filter(a => a.enabled)
   const inline = enabled.filter(a => a.confirmation === 'hold_or_sha')
   return <div className="fc2-u-need" data-needs="true">
-    {inline.length > 0 ? inline.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} holdOnly />) : <p key="s">{item.sentence}</p>}
+    {inline.length > 0 ? inline.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} density="compact" />) : <p key="s">{item.sentence}</p>}
     {inline.length === enabled.length && inline.length > 0 ? null
       : <NavLink key="l" href={pageHref({ tab: 'inbox', item: item.id })}>{`${kindLabel(taxonomy, item.kind)} in Inbox`}</NavLink>}
   </div>

@@ -6,10 +6,12 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
-import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, registerPlugin, setLocation, Hooks, expand, tick } from './harness'
+import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, must, normText, patchHost, registerPlugin, setLocation, Hooks, expand, tick } from './harness'
 
 const { beaconTitle } = await import('../views/ambient/Beacon')
 const { liveSeconds } = await import('../views/rail/railData')
+const { readRailFocus, revealItem } = await import('../api/host')
+const { focusInside } = await import('../views/rail/NeedsStack')
 const { STYLES } = await import('../styles/styles')
 const { WATERMARK_MASK } = await import('../styles/watermark.generated')
 
@@ -56,7 +58,7 @@ const LAND = {
   kind: 'land_change', label: 'Land #41', consequence_label: 'Squash-merges #41.', enabled: true, disabled_reason: null, endpoint: '/v2/land', method: 'POST',
   pins: { expected_head_sha: 'abcdef1234567890' }, inputs: [], confirmation: 'hold_or_sha', accepts_idempotency_key: true,
 }
-const SESSION_INBOX = { scope: 'session', version: 'i', summary: { need_you_count: 2, running_count: 1, preview: [] }, items: [item('land:1', 'land_change', true, { actions: [LAND] }), item('design:a', 'approve_design', true, { unit_key: null }), item('fyi:1', 'land_change', false)] }
+const SESSION_INBOX = { scope: 'session', version: 'i', summary: { need_you_count: 2, running_count: 1, preview: [], outside_need_you_count: 3 }, items: [item('land:1', 'land_change', true, { actions: [LAND] }), item('design:a', 'approve_design', true, { unit_key: null }), item('fyi:1', 'land_change', false)] }
 const status = (attention: unknown, caps: string[] = CAPS) => ({ ok: true, repos_count: 1, counts: {}, models: {}, cross_model_warning: null, api_version: 1, capabilities: caps, attention })
 const ATT = (need: number) => ({ need_you_count: need, running_count: 1, preview: [] })
 const stage = (code: string, label: string, status: string, started_ms: number | null = null, ended_ms: number | null = null) => ({ stage: code, label, status, started_ms, ended_ms })
@@ -128,15 +130,20 @@ const rows = (n: unknown) => findAll(n, byAttr('data-action', 'toggle-unit')).ma
 const link = (tree: unknown, text: string) => get(tree, n => n.type === 'a' && normText(n).startsWith(text), `link ${text}`)
 const hit = (tree: unknown, pred: (n: HostNode) => boolean) => must(find(tree, pred), 'target')
 const segBtn = (tree: unknown, v: string) => hit(tree, n => n.props['className'] === 'fc2-seg-btn' && n.props['data-value'] === v)
+const toggleUnit = (m: Mounted, key: string) => fire(find(section(m.render(), 'alpha'), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key))
 
 describe('session watch rail', () => {
-  test('header, scoped reads, Active · All with served counts, and the filter persists', async () => {
+  test('header: Factonio, Open page ↗ and This chat · All chats with served counts, never the session id; Active · All persists', async () => {
     const m = mountRail()
     let tree = m.render()
-    // The header never names the focused session id.
-    expect(normText(get(tree, hasCls('fc2-rail-title')))).toBe('Factonio All workstreams ↗')
+    // The header never names the focused session id; its only way out carries ↗.
+    expect(normText(get(tree, hasCls('fc2-rail-title')))).toBe('Factonio Open page ↗')
     expect(normText(get(tree, hasCls('fc2-rail-head')))).not.toContain(S)
-    expect(link(tree, 'All workstreams').props['href']).toBe('/factonio?tab=workstreams')
+    expect(link(tree, 'Open page').props['href']).toBe('/factonio')
+    // This chat = the session's served need-you count, All chats = /status attention (no client arithmetic).
+    expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label'], segBtn(tree, v).node.props['aria-pressed']]))
+      .toEqual([['This chat 2', 'This chat, 2 need you', 'true'], ['All chats 5', 'All chats, 5 need you', 'false']])
+    expect(findAll(get(tree, hasCls('fc2-rail-scope')), byAttr('data-glyph', 'dia')).length).toBe(2)
     expect(['active', 'all'].map(v => normText(segBtn(tree, v).node))).toEqual(['Active 2', 'All 3'])
     expect(wsIds(tree)).toEqual(['alpha', 'beta'])
     fire(segBtn(tree, 'all'))
@@ -148,18 +155,31 @@ describe('session watch rail', () => {
     expect(m.rests.map(r => r.path)).toEqual(expect.arrayContaining([`/v2/workstreams?scope=session&session_id=${S}`, `/v2/inbox?scope=session&session_id=${S}`]))
   })
 
-  test('pinned Needs you: taxonomy kind badges linking to the Inbox item, plus "K more outside this session"', () => {
-    const m = mountRail()
+  test('pinned Needs you at 320px: each item is its title and served actions inline; nothing navigates', () => {
+    const m = mountRail({ width: 320 })
     const tree = m.render()
     const needs = get(tree, hasCls('fc2-needs'))
-    expect(findAll(needs, n => n.type === 'li').map(h => normText(h.node))).toEqual(['Ready to land Item land:1 ↗', 'Approve design Item design:a ↗'])
-    expect(link(needs, 'Ready to land').props['href']).toBe('/factonio?tab=inbox&item=land%3A1')
-    fire(find(needs, n => n.type === 'a' && normText(n).startsWith('Approve design')))
-    expect(env.navigations).toEqual(['/factonio?tab=inbox&item=design%3Aa'])
-    // Global 5 need you, this session 2: three more elsewhere, linking to the global Inbox.
-    expect(link(tree, '3 more outside this session').props['href']).toBe('/factonio?tab=inbox')
-    serve(sessionAnswers({ status: status(ATT(2)) }))
-    expect(find(m.render(), n => normText(n).includes('outside this session'))).toBeNull()
+    const items = findAll(needs, n => n.type === 'li' && n.props['data-variant'] === 'rail').map(h => h.node)
+    // V1: collapsed, the head is the title alone; the repository shows nowhere in the item until it opens.
+    expect(items.map(n => normText(get(n, byAttr('data-action', 'toggle-item'))))).toEqual(['Item land:1', 'Item design:a'])
+    expect(items.map(n => normText(n).includes('acme'))).toEqual([false, false])
+    // Expanded, the body carries sentence, context, kind · repository · age and the way out; the repository once.
+    fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'toggle-item')))
+    const open = stackItem(m.render(), 'land:1')
+    expect([normText(get(open, byAttr('data-action', 'toggle-item'))), normText(open).split('acme').length - 1]).toEqual(['Item land:1', 1])
+    expect(normText(get(open, hasCls('fc2-item-body')))).toContain('ctx land:1')
+    expect(normText(get(open, hasCls('fc2-item-body')))).toContain('Open in Work')
+    expect(normText(get(open, byAttr('data-chip', 'repo')))).toBe('acme')
+    expect(get(items[0], byAttr('data-action', 'hold')).props['aria-label']).toBe('Land #41: Item land:1')
+    // V2: the typed SHA hides behind "Type SHA instead": one button high, no text field yet.
+    expect([normText(get(items[0], byAttr('data-action', 'type-sha'))), findAll(needs, n => n.type === 'input' || n.type === 'textarea').length]).toEqual(['Type SHA instead', 0])
+    expect(find(needs, n => n.type === 'a')).toBeNull()
+    expect(env.navigations).toEqual([])
+    // Session 2 of 5: the served outside count (3) switches scope in place; it is a button, never a link.
+    const other = get(needs, byAttr('data-action', 'other-chats'))
+    expect([other.type, normText(other)]).toEqual(['button', '3 more in other chats'])
+    serve(sessionAnswers({ [`inbox/session/${S}`]: { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, outside_need_you_count: 0 } } }))
+    expect(find(m.render(), byAttr('data-action', 'other-chats'))).toBeNull()
   })
 
   test('unit disclosure rows: chevron, title, right slot and ↗, then line 2 (spine, phase line, #N); the stock spinner while running', () => {
@@ -243,7 +263,7 @@ describe('session watch rail', () => {
     let tree = m.render()
     fire(find(section(tree, 'alpha'), byAttr('data-action', 'ws-menu')))
     tree = m.render()
-    expect([menu(tree).props['aria-expanded'], findAll(section(tree, 'alpha'), byAttr('role', 'menuitem')).map(h => normText(h.node))]).toEqual(['true', ['Open in Workstreams', 'Archive']])
+    expect([menu(tree).props['aria-expanded'], findAll(section(tree, 'alpha'), byAttr('role', 'menuitem')).map(h => normText(h.node))]).toEqual(['true', ['Open in page ↗', 'Archive']])
     fire(find(section(tree, 'alpha'), byAttr('data-action', 'ws-open')))
     expect(env.navigations).toEqual(['/factonio?tab=workstreams&ws=alpha'])
     fire(find(section(m.render(), 'alpha'), byAttr('data-action', 'ws-menu')))
@@ -573,25 +593,450 @@ describe('session watch rail', () => {
     expect(normText(section(tree, 'alpha'))).toContain('No delivery units yet.')
   })
 
-  test('no focused session: other sessions\' need-you workstreams and Browse all workstreams, never the v1 empty state', () => {
-    const list = { ...WORKSTREAMS, scope: 'global', total_count: 1, workstreams: [ws('other', 'needs_you', [], { status_label: 'Needs you' })] }
-    for (const focused of [null, '   ']) {
-      const tree = mountRail({ focused, answers: { status: status(ATT(1)), 'workstreams/global/needs_you': list } }).render()
-      const text = normText(tree)
-      expect(text).toContain('No session focused')
-      expect(text).not.toContain('No Factonio cards yet')
-      expect(link(tree, '1 workstream in another session needs you').props['href']).toBe('/factonio?tab=inbox')
-      expect(link(tree, 'WS other').props['href']).toBe('/factonio?tab=workstreams&ws=other')
-      expect(link(tree, 'Browse all workstreams').props['href']).toBe('/factonio?tab=workstreams')
-    }
-    const calm = mountRail({ focused: null, answers: { status: status(ATT(0)), 'workstreams/global/needs_you': { ...list, total_count: 0, workstreams: [] } } }).render()
-    expect(normText(calm)).toContain('Nothing needs you in any session.')
-  })
-
   test('an older backend gets the per-surface notice instead of the rail', () => {
     const tree = mountRail({ answers: { status: status(ATT(0), ['v2_inbox']) } }).render()
     expect(get(tree, byAttr('data-state', 'unsupported')).props['data-missing']).toBe('v2_workstreams')
     expect(normText(tree)).toContain('The Factonio rail needs a newer Factonio backend.')
+  })
+})
+
+// --- sidebar cockpit: scope, Needs you actions, Being handled, reveal --------------------------------------------
+
+const WHY = [{ name: 'reason', label: 'Why', type: 'multiline', required: true, max_length: 500 }]
+const APPROVE = { ...LAND, kind: 'approve_design', label: 'Approve design', consequence_label: 'Units are planned from this design.', endpoint: '/designs/approve', pins: { workstream: 'alpha' }, inputs: WHY, confirmation: 'confirm', accepts_idempotency_key: false }
+const REVISE = { ...APPROVE, kind: 'reject_design', label: 'Request revision', consequence_label: 'Design runs again with your note.', endpoint: '/designs/reject' }
+const PUBLISH = { ...LAND, kind: 'publish_change', label: 'Publish change', consequence_label: 'Pushes the branch.', endpoint: '/changes/publish', pins: { expected_digest: '0123abcd99' }, accepts_idempotency_key: false }
+const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, need_you_count: 6 }, items: [
+  item('land:1', 'land_change', true, { actions: [LAND] }),
+  item('design:a', 'approve_design', true, { unit_key: null, title: 'Approve the export design', actions: [APPROVE, REVISE] }),
+  item('reply:1', 'reply_blocked', true, { unit_key: 'pr:2', title: 'Pick a key store', context: 'Which store holds the keys?', card_id: 't_77' }),
+  item('pub:1', 'publish_change', true, { unit_key: null, workstream: null, actions: [PUBLISH] }),
+  item('land:5', 'land_change', true, { unit_key: 'pr:9', actions: [{ ...LAND, label: 'Land #45', pins: { expected_head_sha: 'feedbeef00' } }] }),
+  item('fyi:1', 'review_rejection', false, { sentence: 'Retry 2 of 3 is running.', context: 'Retry 2 of 3 is running' }),
+] }
+const cockpit = (o: Answers = {}) => sessionAnswers({ [`inbox/session/${S}`]: COCKPIT_INBOX, ...o })
+const stackItem = (tree: unknown, id: string) => get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
+const ids = (tree: unknown) => findAll(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-variant'] === 'rail').map(h => h.node.props['data-id'])
+const act = (n: HostNode, handler: string, ev: unknown = {}) => (n.props[handler] as (e: unknown) => unknown)(ev)
+const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
+const GLOBAL_FOCUS = (items: Rec[]) => ({ scope: 'global', version: 'gf', summary: { need_you_count: 5, running_count: 1, audit_count: 0, preview: [], outside_need_you_count: null }, items })
+
+describe('sidebar cockpit', () => {
+  test('This chat | All chats switches in place, persists, and in All chats groups In this chat / Other chats by served in_session', async () => {
+    const storage = makeStorage()
+    const globalWs = { ...WORKSTREAMS, scope: 'global', workstreams: [{ ...WORKSTREAMS.workstreams[0], in_session: true }, ws('other', 'in_progress', [unit('o1', 'running')], { in_session: false })] }
+    const globalBox = GLOBAL_FOCUS([item('land:1', 'land_change', true, { in_session: true, actions: [LAND] }), item('far:1', 'approve_design', true, { workstream: 'other', unit_key: null, in_session: false, title: 'Elsewhere' })])
+    const answers = sessionAnswers({ [`workstreams/global/focus/${S}`]: globalWs, [`inbox/global/focus/${S}`]: globalBox })
+    const m = mountRail({ storage, answers })
+    fire(find(m.render(), byAttr('data-action', 'other-chats')))
+    let tree = m.render()
+    expect([segBtn(tree, 'global').node.props['aria-pressed'], storage.data['rail.scope'], env.navigations]).toEqual(['true', 'global', []])
+    const needs = get(tree, hasCls('fc2-needs'))
+    expect(findAll(needs, hasCls('fc2-rail-group')).map(h => normText(h.node))).toEqual(['In this chat', 'Other chats'])
+    expect([ids(tree), find(needs, byAttr('data-action', 'other-chats'))]).toEqual([['land:1', 'far:1'], null])
+    expect(findAll(tree, n => n.type === 'h4').map(h => normText(h.node))).toEqual(['In this chat', 'Other chats'])
+    expect(wsIds(tree)).toEqual(['alpha', 'other'])
+    for (const q of env.queries.filter(r => ['workstreams', 'inbox'].includes(String(r.key[2])))) await q.fn?.({} as never)
+    await tick()
+    expect(m.rests.map(r => r.path)).toEqual(expect.arrayContaining([`/v2/workstreams?scope=global&focus_session=${S}`, `/v2/inbox?scope=global&focus_session=${S}`]))
+    // The choice survives a remount; This chat switches back in place.
+    tree = mountRail({ storage, answers }).render()
+    expect(segBtn(tree, 'global').node.props['aria-pressed']).toBe('true')
+    fire(segBtn(tree, 'session'))
+    expect([storage.data['rail.scope'], env.navigations]).toEqual(['session', []])
+  })
+
+  test('no focused chat: All chats pressed, This chat disabled with the hint, the plain global reads and a flat list', () => {
+    const list = { ...WORKSTREAMS, scope: 'global', workstreams: [ws('other', 'needs_you', [], { in_session: null })] }
+    for (const focused of [null, '   ']) {
+      const tree = mountRail({ focused, answers: { status: status(ATT(1)), 'meta/taxonomy': TAXONOMY, 'workstreams/global//': list, 'inbox/global': GLOBAL_FOCUS([item('far:1', 'approve_design', true, { workstream: 'other', unit_key: null })]) } }).render()
+      expect([segBtn(tree, 'session').node.props['disabled'], segBtn(tree, 'session').node.props['aria-pressed'], segBtn(tree, 'global').node.props['aria-pressed']]).toEqual([true, 'false', 'true'])
+      expect([normText(segBtn(tree, 'session').node), normText(get(tree, hasCls('fc2-rail-hint')))]).toEqual(['This chat', 'No chat is focused, so every chat is shown.'])
+      expect([ids(tree), find(tree, hasCls('fc2-rail-group')), wsIds(tree)]).toEqual([['far:1'], null, ['other']])
+      expect(normText(tree)).not.toContain('No session focused')
+    }
+    const idle = mountRail({ focused: null, answers: { status: status(ATT(0)), 'workstreams/global//': { ...list, total_count: 0, workstreams: [] }, 'inbox/global': GLOBAL_FOCUS([]) } }).render()
+    expect(normText(idle)).toContain('Nothing needs you in any chat. No workstreams yet')
+    expect(find(idle, hasCls('fc2-rail-empty'))).not.toBeNull()
+  })
+
+  test('a backend that refuses focus_session (422) gets the flat global list; other failures are surfaced', () => {
+    const refused = { data: undefined, isLoading: false, isError: true, error: { status: 422, body: { detail: { code: 'invalid_request', message: 'Unknown query parameter: focus_session' } } } }
+    const flat = { ...WORKSTREAMS, scope: 'global' }
+    for (const [code, expectText] of [[422, null], [503, 'kanban.db is unreadable.']] as const) {
+      const answers = sessionAnswers({ 'workstreams/global//': flat, 'inbox/global': GLOBAL_FOCUS([]) })
+      env.queryData = { v2: (o: Opts) => {
+        const k = (o.queryKey as QueryKey).slice(2).join('/')
+        if (k.includes('/focus/')) return code === 422 ? refused : { ...refused, error: { status: 503, body: { detail: { code: 'store_unavailable', message: 'kanban.db is unreadable.' } } } }
+        return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+      } }
+      const tree = mountArea('pane', { focused: S, storage: makeStorage({ 'rail.scope': 'global' }) }).render()
+      if (expectText === null) expect([wsIds(tree), find(tree, hasCls('fc2-rail-group'))]).toEqual([['alpha', 'beta'], null])
+      else expect(normText(get(tree, byAttr('role', 'alert')))).toBe(expectText)
+    }
+  })
+
+  test('more than 3 fold behind N more (in place); V1 expands the served sentence, context and Open in Work ↗', () => {
+    const m = mountRail({ width: 320, answers: cockpit() })
+    let tree = m.render()
+    expect(ids(tree)).toEqual(['land:1', 'design:a', 'reply:1'])
+    const fold = get(tree, byAttr('data-action', 'fold-needs'))
+    expect([normText(fold), fold.props['aria-expanded']]).toEqual(['2 more', 'false'])
+    fire(find(tree, byAttr('data-action', 'fold-needs')))
+    tree = m.render()
+    expect([ids(tree), normText(get(tree, byAttr('data-action', 'fold-needs')))]).toEqual([['land:1', 'design:a', 'reply:1', 'pub:1', 'land:5'], 'Show fewer'])
+    // Expanding an item opens its body in place: the served sentence and context, the chips and the one ↗.
+    fire(find(stackItem(tree, 'reply:1'), byAttr('data-action', 'toggle-item')))
+    tree = m.render()
+    const reply = stackItem(tree, 'reply:1')
+    expect(get(reply, byAttr('data-action', 'toggle-item')).props['aria-expanded']).toBe('true')
+    expect(normText(get(reply, hasCls('fc2-item-body')))).toMatch(/^s Which store holds the keys\? reply_blocked acme \d+d ago Open in Work ↗$/)
+    expect(get(reply, n => n.type === 'a').props['href']).toBe('/factonio?tab=inbox&item=reply%3A1')
+    expect(env.navigations).toEqual([])
+    fire(find(reply, n => n.type === 'a'))
+    expect(env.navigations).toEqual(['/factonio?tab=inbox&item=reply%3A1'])
+  })
+
+  test('V2: Type SHA instead opens the field (focused); a matching prefix lands once, a mismatch says so; digest pins say digest', async () => {
+    const m = mountRail({ width: 320, answers: cockpit() })
+    m.render()
+    fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'type-sha')))
+    let tree = m.render()
+    const land = stackItem(tree, 'land:1')
+    expect([find(land, byAttr('data-action', 'type-sha')), normText(get(land, hasCls('fc2-label')))]).toEqual([null, 'First 7 characters of the head SHA'])
+    expect([m.focusLog.at(-1), get(land, byAttr('data-action', 'sha')).props['id']]).toEqual([expect.stringMatching(/-sha$/), m.focusLog.at(-1)])
+    act(get(land, byAttr('data-action', 'sha')), 'onChange', { target: { value: 'abcdef0' } })
+    expect(normText(get(stackItem(m.render(), 'land:1'), byAttr('role', 'alert')))).toBe('That SHA does not match')
+    act(get(stackItem(m.render(), 'land:1'), byAttr('data-action', 'sha')), 'onChange', { target: { value: 'ABCDEF1' } })
+    await settle()
+    expect(m.posts()).toEqual([{ path: '/v2/land', opts: { method: 'POST', body: { expected_head_sha: 'abcdef1234567890', confirmed: true, idempotency_key: expect.stringMatching(/^ak_/) } } }])
+    fire(find(m.render(), byAttr('data-action', 'fold-needs')))
+    tree = m.render()
+    expect(normText(get(stackItem(tree, 'pub:1'), byAttr('data-action', 'type-sha')))).toBe('Type digest instead')
+    expect(normText(get(stackItem(tree, 'pub:1'), hasCls('fc2-help')))).toBe('Pushes the branch. Press and hold for 1 second.')
+    expect(env.navigations).toEqual([])
+  })
+
+  test('inline Why form: opens in the item (field focused), refuses a blank Why, posts the note; a 409 shows the server message in place', async () => {
+    let answer: () => unknown = () => ({ ok: true })
+    const m = mountRail({ width: 320, answers: cockpit(), rest: () => answer() })
+    m.render()
+    const design = () => stackItem(m.render(), 'design:a')
+    expect(findAll(design(), byAttr('data-action', 'open-confirm')).map(h => [normText(h.node), h.node.props['aria-label']]))
+      .toEqual([['Approve design', 'Approve design: Approve the export design'], ['Request revision', 'Request revision: Approve the export design']])
+    fire(find(design(), byAttr('data-action', 'open-confirm')))
+    const form = get(design(), byAttr('role', 'group'))
+    expect([form.props['data-density'], normText(form)]).toEqual(['compact', 'Units are planned from this design. Why (required) Confirm Cancel'])
+    m.render()
+    expect(m.focusLog.at(-1)).toMatch(/^fc2-act-.*approve.*-in-reason$/)
+    fire(find(design(), byAttr('data-action', 'confirm')))
+    await settle()
+    expect([m.posts(), normText(get(design(), byAttr('role', 'alert')))]).toEqual([[], 'Why is required.'])
+    // The refusal hands focus back to the field.
+    expect(m.focusLog.filter(n => n.endsWith('-in-reason')).length).toBe(2)
+    act(get(design(), byAttr('name', 'reason')), 'onChange', { target: { value: 'Ship it' } })
+    answer = () => Promise.reject({ status: 409, body: { detail: { code: 'conflict', message: 'The design changed; review it again.' } } })
+    fire(find(design(), byAttr('data-action', 'confirm')))
+    await settle()
+    expect(m.posts()).toEqual([{ path: '/designs/approve', opts: { method: 'POST', body: { workstream: 'alpha', reason: 'Ship it', confirmed: true } } }])
+    expect([normText(get(design(), byAttr('role', 'alert'))), env.notifications.at(-1), m.client.invalidated]).toEqual(['The design changed; review it again.', { kind: 'error', message: 'The design changed; review it again.' }, ['factonio/v2']])
+    expect(env.navigations).toEqual([])
+  })
+
+  test('Reply in chat prefills and focuses the composer beside the sidebar; the chat never moves', async () => {
+    const drafts: unknown[] = []
+    const focused: unknown[] = []
+    const restore = patchHost({ composer: { insertText: (_s: unknown, text: string) => { drafts.push(text); return true }, focus: (s: unknown) => { focused.push(s) } } })
+    try {
+      const m = mountRail({ width: 320, answers: cockpit() })
+      const btn = get(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'reply-in-chat'))
+      expect([normText(btn), btn.props['aria-label'], btn.props['className']]).toEqual(['Reply in chat', 'Reply in chat: Pick a key store', 'fc2-btn fc2-btn--sm'])
+      fire(find(stackItem(m.render(), 'reply:1'), byAttr('data-action', 'reply-in-chat')))
+      await settle()
+      expect([drafts, focused, env.navigations]).toEqual([['Re: Factonio card t_77 (Pick a key store)\n> Which store holds the keys?\n\nMy answer: '], [null], []])
+      expect(normText(get(stackItem(m.render(), 'reply:1'), byAttr('role', 'status')))).toBe('Reply started in the chat composer. Finish it there and send it.')
+    } finally { restore() }
+  })
+
+  test('Being handled · N is a closed disclosure under the stack: served sentence per item, no action control', () => {
+    const m = mountRail({ width: 320, answers: cockpit() })
+    let tree = m.render()
+    const disc = get(get(tree, hasCls('fc2-handled')), hasCls('fc2-disc-btn'))
+    expect([normText(disc), disc.props['aria-expanded'], find(get(tree, hasCls('fc2-handled')), byAttr('data-id', 'fyi:1'))]).toEqual(['Being handled · 1', 'false', null])
+    fire(find(get(tree, hasCls('fc2-handled')), hasCls('fc2-disc-btn')))
+    tree = m.render()
+    const row = get(get(tree, hasCls('fc2-handled')), byAttr('data-id', 'fyi:1'))
+    expect([normText(row), findAll(row, n => n.type === 'button').map(h => h.node.props['data-action'])]).toEqual(['Item fyi:1 Retry 2 of 3 is running.', ['toggle-item']])
+    expect(env.navigations).toEqual([])
+  })
+
+  test('reveal: revealItem stores rail.focus and reveals the pane; the rail switches scope, unfolds and focuses the item\'s first action once', async () => {
+    const storage = makeStorage({ 'rail.scope': 'global' })
+    const m = mountRail({ width: 320, storage, answers: cockpit() })
+    m.render()
+    const reveals: unknown[] = []
+    const restore = patchHost({ revealPane: (id: unknown) => { reveals.push(id) } })
+    try {
+      expect(revealItem({ storage } as never, 'land:5', 'session')).toBe('revealed')
+    } finally { restore() }
+    expect([reveals, (storage.data['rail.focus'] as Rec)['itemId']]).toEqual([['factonio:pane'], 'land:5'])
+    m.render()
+    m.render()
+    await settle()
+    const tree = m.render()
+    // Folded fifth item: shown, scrolled into view, its hold focused; the request is consumed and the scope kept.
+    expect([ids(tree).includes('land:5'), m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([true, 'Land #45: Item land:5', 'Land #45: Item land:5'])
+    expect([storage.data['rail.focus'], storage.data['rail.scope'], segBtn(tree, 'session').node.props['aria-pressed'], env.navigations]).toEqual([null, 'session', 'true', []])
+    // A malformed request is ignored; a host without revealPane opens the item on the page instead.
+    expect(readRailFocus({ storage: makeStorage({ 'rail.focus': { itemId: ' ', scope: 'session', at: 1 } }) } as never)).toBeNull()
+    expect(readRailFocus({ storage: makeStorage({ 'rail.focus': { itemId: 'x', scope: 'elsewhere', at: 1 } }) } as never)).toBeNull()
+    const old = patchHost({ revealPane: undefined })
+    try {
+      expect(revealItem({ storage } as never, 'land:5', 'global')).toBe('navigated')
+    } finally { old() }
+    expect([env.navigations, storage.data['rail.focus']]).toEqual([['/factonio?tab=inbox&item=land%3A5'], null])
+  })
+
+  test('reveal of an item whose form is open: focus leaves the composer for its first field (else Confirm; no action: its head), typed text and form kept; consumed after', async () => {
+    const BARE = { ...APPROVE, label: 'Approve plain', inputs: [] }
+    // The action-less item sits past the fold: the reveal unfolds it.
+    const inbox = { ...COCKPIT_INBOX, items: [item('bare:1', 'approve_design', true, { unit_key: null, actions: [BARE] }), ...COCKPIT_INBOX.items, item('quiet:1', 'approve_design', true, { unit_key: null, title: 'Nothing to press' })] }
+    // [variant, item, open its form, where focus lands, the typed text kept, the open form's marker]
+    const variants: [string, string, (m: Mounted) => void, string | RegExp, string | null, string | null][] = [
+      ['why', 'design:a', m => {
+        fire(find(stackItem(m.render(), 'design:a'), byAttr('data-action', 'open-confirm')))
+        act(get(stackItem(m.render(), 'design:a'), byAttr('name', 'reason')), 'onChange', { target: { value: 'Ship it' } })
+      }, /^fc2-act-.*approve.*-in-reason$/, 'Ship it', 'confirm'],
+      ['sha', 'land:1', m => {
+        fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'type-sha')))
+        act(get(stackItem(m.render(), 'land:1'), byAttr('data-action', 'sha')), 'onChange', { target: { value: 'abc' } })
+      }, /^fc2-act-.*-sha$/, 'abc', 'sha'],
+      ['zero-input', 'bare:1', m => { fire(find(stackItem(m.render(), 'bare:1'), byAttr('data-action', 'open-confirm'))) }, 'Confirm', null, 'confirm'],
+      ['no action', 'quiet:1', m => { m.focusLog.push('elsewhere') }, /Nothing to press/, null, null],
+    ]
+    for (const [how, id, open, target, typed, marker] of variants) {
+      const storage = makeStorage()
+      const consumed: string[][] = []
+      const set = storage.set
+      storage.set = (k, v) => { if (k === 'rail.focus' && v === null) consumed.push([...m.focusLog]); set(k, v) }
+      const m = mountRail({ width: 320, storage, answers: cockpit({ [`inbox/session/${S}`]: inbox }) })
+      m.render()
+      open(m)
+      m.render()
+      // The owner moves on to the chat composer; an opened form's opener is unmounted, its ref null.
+      m.focusLog.push('composer')
+      revealItem({ storage } as never, id, 'session')
+      m.render()
+      m.render()
+      await settle()
+      const tree = m.render()
+      const field = typed === null ? null : get(stackItem(tree, id), n => n.type === 'textarea' || n.type === 'input').props['value']
+      const form = marker === null ? null : find(stackItem(tree, id), byAttr('data-action', marker)) !== null
+      expect([how, m.focusLog.at(-1), field, form]).toEqual([how, expect.stringMatching(target), typed, marker === null ? null : true])
+      expect([how, storage.data['rail.focus'], consumed.length, consumed[0]?.at(-1)]).toEqual([how, null, 1, expect.stringMatching(target)])
+      m.unmount()
+    }
+  })
+
+  test('focusInside: a reveal keeps focus already inside its row, else hands it to the row\'s head', () => {
+    const focused: unknown[] = []
+    const inside = {} as Node
+    const row = { contains: (o: Node | null) => o === inside }
+    const head = { focus: () => { focused.push('head') } }
+    focusInside(row, head, inside)
+    focusInside(null, head, null)
+    focusInside({}, head, null)
+    expect(focused).toEqual([])
+    focusInside(row, head, {} as Node)
+    focusInside(row, null, {} as Node)
+    expect(focused).toEqual(['head'])
+  })
+
+  test('reveal of an item a cached inbox lacks: pending until the fresh read serves it (in the top 3 or past the fold), then unfolded, focused and consumed', async () => {
+    const NEW = item('new:1', 'land_change', true, { unit_key: 'pr:7', actions: [{ ...LAND, label: 'Land #7' }] })
+    const needs = COCKPIT_INBOX.items.filter(i => i.needs_you)
+    for (const [where, fresh] of [['top 3', [needs[0], NEW, ...needs.slice(1)]], ['past the fold', [...needs, NEW]]] as const) {
+      const storage = makeStorage()
+      const consumed: string[][] = []
+      const set = storage.set
+      storage.set = (k, v) => { if (k === 'rail.focus' && v === null) consumed.push([...m.focusLog]); set(k, v) }
+      let box: Rec = COCKPIT_INBOX
+      let arrive: (r: unknown) => void = () => undefined
+      const refetch = () => new Promise(r => { arrive = r })
+      const answers = cockpit()
+      env.queryData = { v2: (o: Opts) => {
+        const k = (o.queryKey as QueryKey).slice(2).join('/')
+        if (k === `inbox/session/${S}`) return { ...ok(box), refetch }
+        return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+      } }
+      const m = mountArea('pane', { focused: S, storage })
+      m.render()
+      revealItem({ storage } as never, 'new:1', 'session')
+      m.render()
+      await settle()
+      m.render()
+      // The cached list lacks the item: the request stays pending and nothing is focused.
+      expect([where, (storage.data['rail.focus'] as Rec)['itemId'], m.focusLog, consumed]).toEqual([where, 'new:1', [], []])
+      box = { ...COCKPIT_INBOX, items: fresh }
+      arrive({ data: box })
+      const tree = m.render()
+      expect([where, ids(tree).includes('new:1'), m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([where, true, 'Land #7: Item new:1', 'Land #7: Item new:1'])
+      await settle()
+      // Consumed only after the item took focus; past the fold the group stays unfolded.
+      const after = m.render()
+      expect([where, storage.data['rail.focus'], consumed]).toEqual([where, null, [['Land #7: Item new:1']]])
+      expect(get(after, byAttr('data-action', 'fold-needs')).props['aria-expanded']).toBe(where === 'top 3' ? 'false' : 'true')
+      m.unmount()
+    }
+  })
+
+  test('reveal of an item the fresh read confirms absent (closed or elsewhere) expires cleanly; stale lists never expire it', async () => {
+    const storage = makeStorage()
+    const answers = cockpit()
+    let answer: unknown = { data: COCKPIT_INBOX }
+    const refetches: number[] = []
+    const refetch = () => { refetches.push(1); return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer) }
+    env.queryData = { v2: (o: Opts) => {
+      const k = (o.queryKey as QueryKey).slice(2).join('/')
+      return Object.hasOwn(answers, k) ? { ...ok(answers[k]), refetch } : LOADING
+    } }
+    const m = mountArea('pane', { focused: S, storage })
+    m.render()
+    // A fresh answer serving the item only as being handled (not in Needs you) also confirms it absent.
+    for (const fresh of [{ data: COCKPIT_INBOX, isSuccess: true, isError: false, error: null }, { data: { ...COCKPIT_INBOX, items: [item('gone:1', 'land_change', false)] } }]) {
+      answer = fresh
+      revealItem({ storage } as never, 'gone:1', 'session')
+      m.render()
+      await settle()
+      m.render()
+      await settle()
+      expect([storage.data['rail.focus'], m.focusLog]).toEqual([null, []])
+    }
+    expect(refetches.length).toBe(2)
+    // Without a fresh read (no refetch door) a stale list keeps the request pending instead of dropping it.
+    env.queryData = { v2: (o: Opts) => {
+      const k = (o.queryKey as QueryKey).slice(2).join('/')
+      return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+    } }
+    revealItem({ storage } as never, 'gone:1', 'session')
+    m.render()
+    await settle()
+    m.render()
+    expect((storage.data['rail.focus'] as Rec)['itemId']).toBe('gone:1')
+    m.unmount()
+  })
+
+  test('reveal survives a failed fresh read (error result or rejection): the recovered feed unfolds and focuses it past the fold', async () => {
+    const NEW = item('new:1', 'land_change', true, { unit_key: 'pr:7', actions: [{ ...LAND, label: 'Land #7' }] })
+    const failures: [string, (box: unknown) => Promise<unknown>][] = [
+      ['error result', box => Promise.resolve({ data: box, isError: true, isSuccess: false, error: new Error('503 offline') })],
+      ['rejected', () => Promise.reject(new Error('offline'))],
+    ]
+    for (const [how, fail] of failures) {
+      const storage = makeStorage()
+      let box: Rec = COCKPIT_INBOX
+      const answers = cockpit()
+      env.queryData = { v2: (o: Opts) => {
+        const k = (o.queryKey as QueryKey).slice(2).join('/')
+        if (k === `inbox/session/${S}`) return { ...ok(box), refetch: () => fail(box) }
+        return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+      } }
+      const m = mountArea('pane', { focused: S, storage })
+      m.render()
+      revealItem({ storage } as never, 'new:1', 'session')
+      m.render()
+      await settle()
+      m.render()
+      await settle()
+      m.render()
+      // The failed read proves nothing: the request stays pending.
+      expect([how, (storage.data['rail.focus'] as Rec)['itemId'], m.focusLog]).toEqual([how, 'new:1', []])
+      box = { ...COCKPIT_INBOX, items: [...COCKPIT_INBOX.items, NEW] }
+      const tree = m.render()
+      expect([how, ids(tree).includes('new:1'), m.focusLog.at(-1), env.scrolls.at(-1)]).toEqual([how, true, 'Land #7: Item new:1', 'Land #7: Item new:1'])
+      await settle()
+      const after = m.render()
+      expect([how, storage.data['rail.focus'], get(after, byAttr('data-action', 'fold-needs')).props['aria-expanded']]).toEqual([how, null, 'true'])
+      m.unmount()
+    }
+  })
+
+  test('a manual scope change (All chats, N more in other chats) cancels a reveal pending after a failed read; a remount keeps the choice', async () => {
+    const globalBox = GLOBAL_FOCUS([item('far:1', 'approve_design', true, { workstream: 'other', unit_key: null, in_session: false })])
+    const answers = cockpit({ [`workstreams/global/focus/${S}`]: { ...WORKSTREAMS, scope: 'global' }, [`inbox/global/focus/${S}`]: globalBox })
+    env.queryData = { v2: (o: Opts) => {
+      const k = (o.queryKey as QueryKey).slice(2).join('/')
+      return Object.hasOwn(answers, k) ? { ...ok(answers[k]), refetch: () => Promise.reject(new Error('offline')) } : LOADING
+    } }
+    for (const control of ['scope', 'other-chats']) {
+      const storage = makeStorage({ 'rail.scope': 'global' })
+      const m = mountArea('pane', { focused: S, storage })
+      m.render()
+      revealItem({ storage } as never, 'gone:1', 'session')
+      m.render()
+      await settle()
+      const before = m.render()
+      expect([control, (storage.data['rail.focus'] as Rec)['itemId'], storage.data['rail.scope'], segBtn(before, 'session').node.props['aria-pressed']]).toEqual([control, 'gone:1', 'session', 'true'])
+      fire(control === 'scope' ? segBtn(before, 'global') : hit(before, byAttr('data-action', 'other-chats')))
+      m.render()
+      await settle()
+      const tree = m.render()
+      expect([control, segBtn(tree, 'global').node.props['aria-pressed'], storage.data['rail.scope'], storage.data['rail.focus']]).toEqual([control, 'true', 'global', null])
+      m.unmount()
+      const again = mountArea('pane', { focused: S, storage })
+      again.render()
+      await settle()
+      expect([control, segBtn(again.render(), 'global').node.props['aria-pressed']]).toEqual([control, 'true'])
+      again.unmount()
+    }
+  })
+
+  test('a reveal pending after a failed read expires once a later settled successful read lacks the item; stale or in-flight reads keep it', async () => {
+    const storage = makeStorage()
+    const answers = cockpit()
+    let feed: Rec = {}
+    env.queryData = { v2: (o: Opts) => {
+      const k = (o.queryKey as QueryKey).slice(2).join('/')
+      if (k === `inbox/session/${S}`) return { ...ok(COCKPIT_INBOX), ...feed, refetch: () => Promise.reject(new Error('offline')) }
+      return Object.hasOwn(answers, k) ? ok(answers[k]) : LOADING
+    } }
+    const m = mountArea('pane', { focused: S, storage })
+    m.render()
+    revealItem({ storage } as never, 'gone:1', 'session')
+    m.render()
+    await settle()
+    const at = (storage.data['rail.focus'] as Rec)['at'] as number
+    for (const notYet of [{ isSuccess: true, dataUpdatedAt: at - 1 }, { isSuccess: true, isFetching: true, dataUpdatedAt: at + 1 }, { isSuccess: false, isError: true, dataUpdatedAt: at + 1 }]) {
+      feed = notYet
+      m.render()
+      await settle()
+      m.render()
+      expect([notYet, (storage.data['rail.focus'] as Rec)['itemId']]).toEqual([notYet, 'gone:1'])
+    }
+    feed = { isSuccess: true, isFetching: false, dataUpdatedAt: at + 1 }
+    m.render()
+    await settle()
+    m.render()
+    await settle()
+    expect([storage.data['rail.focus'], m.focusLog, segBtn(m.render(), 'session').node.props['aria-pressed']]).toEqual([null, [], 'true'])
+    m.unmount()
+  })
+
+  test('↗ contract: every link in the sidebar carries ↗; scope, folds, disclosures and item toggles never navigate', () => {
+    const m = mountRail({ width: 320, answers: cockpit() })
+    fire(find(m.render(), byAttr('data-action', 'fold-needs')))
+    for (const id of ['land:1', 'design:a', 'reply:1', 'pub:1', 'land:5']) fire(find(stackItem(m.render(), id), byAttr('data-action', 'toggle-item')))
+    fire(find(get(m.render(), hasCls('fc2-handled')), hasCls('fc2-disc-btn')))
+    fire(find(get(m.render(), hasCls('fc2-handled')), byAttr('data-action', 'toggle-item')))
+    fire(segBtn(m.render(), 'all'))
+    toggleUnit(m, 'pr:1')
+    fire(segBtn(m.render(), 'global'))
+    fire(segBtn(m.render(), 'session'))
+    const tree = m.render()
+    expect(env.navigations).toEqual([])
+    const anchors = findAll(tree, n => n.type === 'a').map(h => normText(h.node))
+    expect(anchors.length).toBeGreaterThan(5)
+    expect(anchors.filter(t => !t.endsWith('↗'))).toEqual([])
   })
 })
 
