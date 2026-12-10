@@ -167,6 +167,33 @@ class TestValidateReportConfig(unittest.TestCase):
     def setUp(self) -> None:
         install_parsers(self, FakeJsonParser())
 
+    def test_an_opt_in_threshold_is_canonical_only_when_set_to_a_number(self) -> None:
+        warn = ReportThreshold("max_warn_count", "warn_count", "max", opt_in=True)
+        install_parsers(self, _parser(thresholds=(*FakeJsonParser.thresholds, warn)))
+        ok = {"parser": "fake_json", "path": "r.fake.json"}
+        plain = {"max_bad_count": 0.0, "min_good_score": 80.0, "max_size": None}
+        for thresholds in ({}, {"max_warn_count": None}):
+            with self.subTest(thresholds=thresholds):
+                config = validate_report_config({**ok, "thresholds": thresholds}, hook_kind="custom")
+                self.assertEqual(config.to_dict(), {**ok, "thresholds": plain})
+        for bound in (0, 2.5):
+            with self.subTest(bound=bound):
+                config = validate_report_config({**ok, "thresholds": {"max_warn_count": bound}}, hook_kind="custom")
+                self.assertEqual(config.thresholds, {**plain, "max_warn_count": float(bound)})
+        for bad in (-1, True, "1", float("nan")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "report.thresholds.max_warn_count"):
+                validate_report_config({**ok, "thresholds": {"max_warn_count": bad}}, hook_kind="custom")
+
+    def test_an_opt_in_threshold_is_a_boolean_without_a_default(self) -> None:
+        self.assertIs(ReportThreshold("max_x", "x", "max").opt_in, False)
+        self.assertIs(ReportThreshold("max_x", "x", "max", None, True).opt_in, True)
+        with self.assertRaisesRegex(ValueError, "^report threshold max_x opt_in requires a null default$"):
+            ReportThreshold("max_x", "x", "max", 0, opt_in=True)
+        for flag in (1, 0, "true", None):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError,
+                                                                 "^report threshold max_x opt_in must be a boolean$"):
+                ReportThreshold("max_x", "x", "max", opt_in=flag)
+
     def test_defaults_fill_and_explicit_values_override_or_unbound(self) -> None:
         config = validate_report_config({"parser": "fake_json", "path": "out/r.fk.json"}, hook_kind="static_check")
         self.assertEqual(config, ReportConfig("fake_json", "out/r.fk.json",
@@ -823,7 +850,7 @@ def flag_audit(flags: Any = (), undeclared: Any = (), **extra: Any) -> bytes:
 
 
 FLAG_ZERO = {"flag_count": 0, "undeclared": 0, "stale": 0, "missing_owner": 0, "missing_default": 0,
-             "untested_branches": 0}
+             "untested_branches": 0, "dynamic": 0, "unreferenced": 0}
 
 
 class TestFlagAuditParserContract(ReportContractTests, unittest.TestCase):
@@ -834,6 +861,8 @@ class TestFlagAuditParserContract(ReportContractTests, unittest.TestCase):
                    [{"key": "x", "file": "a.py", "line": 3}, {"key": "y", "file": "b.go"}], as_of="2026-12-10",
                    tool={"totals": "ignored"}),
         _dump({"schema_version": 1, "flags": [{"key": "k", "status": "permanent"}], "undeclared_references": []}),
+        flag_audit(dynamic_references=[]),
+        flag_audit(dynamic_references=[{"file": "a.py"}, {"file": "b.ts", "line": 2, "expression": "", "col": 1}]),
     )
     malformed_reports = (
         *(flag_audit(schema_version=v) for v in (0, 2, 1.0, "1", True, None)),
@@ -860,6 +889,13 @@ class TestFlagAuditParserContract(ReportContractTests, unittest.TestCase):
         *(flag_audit(undeclared=[{"key": "k", "file": "a.py", "line": v}]) for v in (0, -1, None, 1.5, "2", True)),
         *(flag_audit().decode().encode(encoding) for encoding in ("utf-16", "utf-32", "utf-16-le", "utf-32-be")),
         flag_audit([flag("\u00e9")]).replace(b"\\u00e9", b"\xe9"),
+        *(flag_audit(dynamic_references=v) for v in (None, {}, "a.py", [1], [None], [{}], [{"line": 1}])),
+        *(flag_audit(dynamic_references=[{"file": f}]) for f in (None, "", " ", "a\u0000", 1)),
+        *(flag_audit(dynamic_references=[{"file": f}])
+          for f in ("/absolute/demo.py", "\\abs\\demo.py", "C:/abs.py", "c:abs.py", "../escape.py", "a/../b.py",
+                    "a\\..\\b.py", "a/..", "..", "a\tb.py", "a\nb.py", "a\u007fb.py")),
+        *(flag_audit(dynamic_references=[{"file": "a.py", "line": v}]) for v in (0, -1, None, 1.5, "2", True)),
+        *(flag_audit(dynamic_references=[{"file": "a.py", "expression": v}]) for v in (None, 1, ["x"], "a\u0000")),
     )
 
 
@@ -875,7 +911,8 @@ class TestFlagAuditParserMetrics(unittest.TestCase):
             as_of="2026-12-10", stale=0, flag_count=99)
         summary = _parse("flag_audit", data)
         self.assertEqual(dict(summary.metrics), {"flag_count": 6, "undeclared": 2, "stale": 2, "missing_owner": 3,
-                                                 "missing_default": 2, "untested_branches": 1})
+                                                 "missing_default": 2, "untested_branches": 1, "dynamic": 0,
+                                                 "unreferenced": 1})
         self.assertEqual(summary.findings, (
             ReportFinding("undeclared_flag", "error", "flag x is referenced but not declared", "src/a.py", 7),
             ReportFinding("undeclared_flag", "error", "flag y is referenced but not declared", "b.ts", None),
@@ -886,8 +923,10 @@ class TestFlagAuditParserMetrics(unittest.TestCase):
             ReportFinding("missing_owner", "error", "flag late has no owner"),
             ReportFinding("missing_owner", "error", "flag bare has no owner"),
             ReportFinding("missing_default", "error", "flag bare declares no default"),
-            ReportFinding("untested_branch", "warning", "flag bare is not tested both on and off")))
-        self.assertEqual(summary.finding_count, 10)
+            ReportFinding("untested_branch", "warning", "flag bare is not tested both on and off"),
+            ReportFinding("unreferenced_flag", "warning",
+                          "flag gone is expired and unreferenced: remove it from the registry")))
+        self.assertEqual(summary.finding_count, 11)
 
     def test_stale_needs_a_reference_and_a_retired_status_or_a_past_expiry(self) -> None:
         cases = (
@@ -914,6 +953,43 @@ class TestFlagAuditParserMetrics(unittest.TestCase):
                 with self.subTest(status=status, on=on, off=off):
                     self.assertEqual(_metrics("flag_audit", flag_audit([entry]))["untested_branches"], want)
 
+    def test_dynamic_references_and_unreferenced_flags_are_counted_warnings(self) -> None:
+        dynamic = [{"file": "src/a.py", "line": 4, "expression": "prefix + name"}, {"file": "web/b.ts"},
+                   {"file": "c.go", "line": 1, "expression": " "}]
+        flags = [flag("a", references_count=0), flag("p", "permanent", references_count=0),
+                 flag("s", "stale", references_count=0), flag("e", "expired", references_count=0),
+                 flag("used", references_count=2), flag("unknown")]
+        summary = _parse("flag_audit", flag_audit(flags, dynamic_references=dynamic))
+        self.assertEqual(dict(summary.metrics), {**FLAG_ZERO, "flag_count": 6, "dynamic": 3, "unreferenced": 4})
+        self.assertEqual(summary.findings, (
+            ReportFinding("unreferenced_flag", "warning", "flag a is active but never referenced"),
+            ReportFinding("unreferenced_flag", "warning", "flag p is permanent but never referenced"),
+            ReportFinding("unreferenced_flag", "warning", "flag s is stale and unreferenced: remove it from the registry"),
+            ReportFinding("unreferenced_flag", "warning",
+                          "flag e is expired and unreferenced: remove it from the registry"),
+            ReportFinding("dynamic_flag", "warning", "dynamic flag lookup `prefix + name` cannot be audited",
+                          "src/a.py", 4),
+            ReportFinding("dynamic_flag", "warning", "dynamic flag lookup cannot be audited", "web/b.ts", None),
+            ReportFinding("dynamic_flag", "warning", "dynamic flag lookup cannot be audited", "c.go", 1)))
+        self.assertEqual(summary.finding_count, 7)
+
+    def test_opt_in_dynamic_and_unreferenced_bounds_gate_only_when_set(self) -> None:
+        from factonio.harness import evaluate_report
+
+        raw = {"parser": "flag_audit", "path": "build/factonio/flag-audit.json"}
+        summary = _parse("flag_audit", flag_audit([flag("a", references_count=0)],
+                                                  dynamic_references=[{"file": "a.py"}, {"file": "b.py"}]))
+        default = validate_report_config(raw, hook_kind="flag_audit")
+        self.assertNotIn("max_dynamic", default.to_dict()["thresholds"])
+        self.assertTrue(evaluate_report(default, summary)["ok"])
+        bounded = validate_report_config({**raw, "thresholds": {"max_dynamic": 1, "max_unreferenced": 0}},
+                                         hook_kind="flag_audit")
+        self.assertEqual(evaluate_report(bounded, summary)["violations"],
+                         ["dynamic 2 exceeds max_dynamic 1", "unreferenced 1 exceeds max_unreferenced 0"])
+        loose = validate_report_config({**raw, "thresholds": {"max_dynamic": 2, "max_unreferenced": 1}},
+                                       hook_kind="flag_audit")
+        self.assertTrue(evaluate_report(loose, summary)["ok"])
+
     def test_an_empty_report_passes_the_defaults_and_unknown_keys_are_ignored(self) -> None:
         self.assertEqual(_metrics("flag_audit", flag_audit()), FLAG_ZERO)
         extra = flag_audit([flag(description="x", default="on")], [{"key": "k", "file": "a.py", "col": 2}], v=1)
@@ -921,15 +997,16 @@ class TestFlagAuditParserMetrics(unittest.TestCase):
         config = validate_report_config({"parser": "flag_audit", "path": "build/factonio/flag-audit.json"},
                                         hook_kind="flag_audit")
         parser = registries.REPORT_PARSER_REGISTRY.get("flag_audit")
-        self.assertEqual(config.thresholds, {t.key: t.default for t in parser.thresholds})
+        self.assertEqual(config.thresholds, {t.key: t.default for t in parser.thresholds if not t.opt_in})
         self.assertEqual([t.key for t in parser.thresholds], ["max_undeclared", "max_stale", "max_missing_owner",
-                                                               "max_missing_default", "max_untested_branches"])
+                                                               "max_missing_default", "max_untested_branches",
+                                                               "max_dynamic", "max_unreferenced"])
         for kind in ("custom", "code_health", "static_check"):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError,
                                                                  "report parser 'flag_audit' supports only flag_audit"):
                 validate_report_config({"parser": "flag_audit", "path": "a.json"}, hook_kind=kind)
         with self.assertRaisesRegex(ValueError, "max_undeclared, max_stale, max_missing_owner, max_missing_default, "
-                                                "max_untested_branches"):
+                                                "max_untested_branches, max_dynamic, max_unreferenced$"):
             validate_report_config({"parser": "flag_audit", "path": "a.json", "thresholds": {"max_bogus": 0}},
                                    hook_kind="flag_audit")
 
@@ -1347,7 +1424,9 @@ class TestBuiltinReportParsers(unittest.TestCase):
             with self.subTest(parser=pid):
                 self.assertEqual((parser.suffixes, parser.hook_kinds, parser.max_bytes),
                                  (suffixes, kinds, 16 * 1024 * 1024))
-                self.assertEqual({t.key: t.default for t in parser.thresholds}, thresholds)
+                self.assertEqual({t.key: t.default for t in parser.thresholds if not t.opt_in}, thresholds)
+                self.assertEqual({t.key: t.default for t in parser.thresholds if t.opt_in},
+                                 {"max_dynamic": None, "max_unreferenced": None} if pid == "flag_audit" else {})
                 self.assertIs(getattr(parser, "supports_required_attributes", False), pid == "otel_traces")
                 self.assertIs(getattr(parser, "supports_required_events", False), pid == "otel_traces")
 

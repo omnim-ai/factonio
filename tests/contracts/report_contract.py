@@ -63,7 +63,8 @@ class ReportContractTests:
         self.assertIs(registries.validate_report_parser(self.parser), self.parser)
 
     def test_a_minimal_config_fills_every_published_default(self) -> None:
-        defaults = {t.key: None if t.default is None else float(t.default) for t in self.parser.thresholds}
+        defaults = {t.key: None if t.default is None else float(t.default) for t in self.parser.thresholds
+                    if not t.opt_in}
         for kind in self.parser.hook_kinds:
             for suffix in self.parser.suffixes:
                 with self.subTest(kind=kind, suffix=suffix):

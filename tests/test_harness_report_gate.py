@@ -956,6 +956,44 @@ class TestReportGateLoosening(unittest.TestCase):
             with self.subTest(live=live):
                 self.assertEqual(self._reasons(_rh(FLAGS, **fa), live), want)
 
+    def test_opt_in_flag_audit_bounds_keep_existing_canonical_reports_and_pin_loosening(self):
+        from factonio.harness.reports import canonical_report
+
+        fa = dict(kind="flag_audit", name="flags")
+        base_thresholds = {"max_missing_default": 0.0, "max_missing_owner": 0.0, "max_stale": 0.0,
+                           "max_undeclared": 0.0, "max_untested_branches": None}
+        for report in (FLAGS, {**FLAGS, "thresholds": {"max_dynamic": None, "max_unreferenced": None}}):
+            with self.subTest(report=report):
+                self.assertEqual(json.dumps(canonical_report(_rh(report, **fa)), sort_keys=True),
+                                 json.dumps({**FLAGS, "thresholds": base_thresholds}, sort_keys=True))
+        self.assertEqual(canonical_report(_rh({**FLAGS, "thresholds": {"max_dynamic": 0}}, **fa))["thresholds"],
+                         {**base_thresholds, "max_dynamic": 0.0})
+        for key in ("max_dynamic", "max_unreferenced"):
+            committed = _rh({**FLAGS, "thresholds": {key: 2}}, **fa)
+            with self.subTest(key=key):
+                for live in (_rh(FLAGS, **fa), _rh({**FLAGS, "thresholds": {key: None}}, **fa)):
+                    self.assertEqual(self._reasons(committed, live),
+                                     [f"unbounds its committed report threshold `{key}` (was 2)"])
+                self.assertEqual(self._reasons(committed, _rh({**FLAGS, "thresholds": {key: 3}}, **fa)),
+                                 [f"loosens its committed report threshold `{key}` from 2 to 3"])
+                for live in (_rh({**FLAGS, "thresholds": {key: 0}}, **fa), committed):
+                    self.assertEqual(self._reasons(committed, live), [])
+                self.assertEqual(self._reasons(_rh(FLAGS, **fa), committed), [])
+
+    def test_opt_in_flag_audit_bounds_keep_the_pinned_approval_digest(self):
+        from factonio.harness import compute_harness_command_digest
+
+        manifest = {"schema_version": 4, "hooks": [_rh(FLAGS, kind="flag_audit", name="flags")]}
+        # Pinned before `max_dynamic` / `max_unreferenced` existed: an existing flag_audit hook keeps its approval.
+        pinned = "e9084c160e24775dc0a0d5455309bb9b836e7691bc9ce8009f08be1e26f979ba"
+        self.assertEqual(compute_harness_command_digest(manifest)[0], pinned)
+        unset = {**manifest, "hooks": [_rh({**FLAGS, "thresholds": {"max_dynamic": None}}, kind="flag_audit",
+                                           name="flags")]}
+        self.assertEqual(compute_harness_command_digest(unset)[0], pinned)
+        bounded = {**manifest, "hooks": [_rh({**FLAGS, "thresholds": {"max_dynamic": 0}}, kind="flag_audit",
+                                             name="flags")]}
+        self.assertNotEqual(compute_harness_command_digest(bounded)[0], pinned)
+
     def test_check_flags_a_loosened_committed_flag_audit_report_in_a_schema_v4_harness(self):
         from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness
 

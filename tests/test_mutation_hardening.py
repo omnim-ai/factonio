@@ -494,7 +494,7 @@ class TestForgePortHardening(unittest.TestCase):
         self.assertEqual(defaults, {
             "RepoIdentity.local_only": False, "ReviewThread.is_review_bot": False, "ChangeState.draft": False,
             "CreateChangeReq.draft": False, "ChangeSummary.draft": False, "LandReq.delete_branch": False,
-            "CloseChangeReq.delete_branch": False, "CloseChangeResult.already_closed": False,
+            "CloseChangeReq.delete_branch": False, "CloseChangeResult.already_closed": False, "ReportThreshold.opt_in": False,
             "DoctorCheck.required": True, "ChangeCheck.optional": False, "StackHookDefault.optional": True,
             "StackPack.optional_hooks": False, "ChangeState.had_previous_passing_ci": False,
         })

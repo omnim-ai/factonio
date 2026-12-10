@@ -1,7 +1,9 @@
 """Feature-flag audit Report Parser (``flag_audit``, report ``schema_version`` 1): lifecycle metrics recomputed from the
 raw ``flags`` and ``undeclared_references`` items (tool-computed totals are never trusted). A flag is stale when its
 status is ``stale`` / ``expired`` or its ``expires_at`` precedes the report's ``as_of`` while it is still referenced
-(``references_count`` absent or positive); unknown keys are ignored and every other deviation fails closed."""
+(``references_count`` absent or positive); unreferenced when ``references_count`` is ``0``. The optional
+``dynamic_references`` list names lookups whose key the scanner could not resolve. Unknown keys are ignored and every
+other deviation fails closed."""
 
 from __future__ import annotations
 
@@ -17,6 +19,8 @@ STATUSES: tuple[str, ...] = ("active", "permanent", "stale", "expired")
 RETIRED_STATUSES = frozenset({"stale", "expired"})
 LIVE_STATUSES = frozenset({"active", "permanent"})
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# A rooted (`/`, `\\`) or drive-prefixed path, a `..` segment, or a control character.
+_NON_RELATIVE = re.compile(r"^[/\\]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:[/\\]|$)|[\x00-\x1f\x7f]")
 
 
 class _Flag(NamedTuple):
@@ -97,6 +101,30 @@ def _undeclared(entry: Any) -> tuple[str, str, Optional[int]]:
                         "flag_audit undeclared reference line"))
 
 
+def _relative_path(value: Any, what: str) -> str:
+    path = source_path(value, what)
+    if _NON_RELATIVE.search(path):
+        raise ReportParseError(f"{what} must be a relative path without a root, drive, '..' or control characters")
+    return path
+
+
+def _dynamic(entry: Any) -> tuple[str, Optional[int], Optional[str]]:
+    entry = require(entry, dict, "flag_audit dynamic reference")
+    expression = optional(entry, "expression", str, "flag_audit dynamic reference")
+    if expression is not None and "\0" in expression:
+        raise ReportParseError("flag_audit dynamic reference.expression must not contain NUL")
+    return (_relative_path(entry.get("file"), "flag_audit dynamic reference file"),
+            line_number(optional(entry, "line", int, "flag_audit dynamic reference"),
+                        "flag_audit dynamic reference line"), expression)
+
+
+def _dynamic_references(doc: dict[str, Any]) -> list[tuple[str, Optional[int], Optional[str]]]:
+    """The optional ``dynamic_references`` (``[]`` when absent; an explicit ``null`` fails closed)."""
+    if "dynamic_references" not in doc:
+        return []
+    return [_dynamic(entry) for entry in require(doc["dynamic_references"], list, "flag_audit dynamic_references")]
+
+
 def _stale_reason(flag: _Flag, as_of: Optional[str]) -> Optional[str]:
     """Why a still-referenced ``flag`` is stale, else ``None``."""
     if flag.references_count == 0:
@@ -125,6 +153,42 @@ def _untested(flag: _Flag) -> bool:
     return flag.status in LIVE_STATUSES and not (flag.tested_on is True and flag.tested_off is True)
 
 
+def _unreferenced_message(flag: _Flag) -> str:
+    if flag.status in RETIRED_STATUSES:
+        return f"flag {flag.key} is {flag.status} and unreferenced: remove it from the registry"
+    return f"flag {flag.key} is {flag.status} but never referenced"
+
+
+def _dynamic_message(expression: Optional[str]) -> str:
+    if expression is None or not expression.strip():
+        return "dynamic flag lookup cannot be audited"
+    return f"dynamic flag lookup `{expression}` cannot be audited"
+
+
+def _error_counts(findings: Findings, flags: list[_Flag], as_of: Optional[str]) -> dict[str, int]:
+    """Adds every per-flag error finding; the count per rule."""
+    counts = {"stale_flag": 0, "missing_owner": 0, "missing_default": 0}
+    for flag in flags:
+        for rule, message in _flag_errors(flag, as_of):
+            counts[rule] += 1
+            findings.add(rule, "error", message)
+    return counts
+
+
+def _warning_counts(findings: Findings, flags: list[_Flag],
+                    dynamic: list[tuple[str, Optional[int], Optional[str]]]) -> dict[str, int]:
+    """Adds the ``untested_branch``, ``unreferenced_flag`` and ``dynamic_flag`` warnings; the matching metrics."""
+    untested = [flag for flag in flags if _untested(flag)]
+    for flag in untested:
+        findings.add("untested_branch", "warning", f"flag {flag.key} is not tested both on and off")
+    unreferenced = [flag for flag in flags if flag.references_count == 0]
+    for flag in unreferenced:
+        findings.add("unreferenced_flag", "warning", _unreferenced_message(flag))
+    for path, line, expression in dynamic:
+        findings.add("dynamic_flag", "warning", _dynamic_message(expression), path, line)
+    return {"untested_branches": len(untested), "unreferenced": len(unreferenced), "dynamic": len(dynamic)}
+
+
 class FlagAuditReportParser:
     """`ports.ReportParser` for schema-1 ``flag_audit`` feature-flag lifecycle reports."""
 
@@ -138,6 +202,8 @@ class FlagAuditReportParser:
         ReportThreshold("max_missing_owner", "missing_owner", "max", 0.0),
         ReportThreshold("max_missing_default", "missing_default", "max", 0.0),
         ReportThreshold("max_untested_branches", "untested_branches", "max"),
+        ReportThreshold("max_dynamic", "dynamic", "max", opt_in=True),
+        ReportThreshold("max_unreferenced", "unreferenced", "max", opt_in=True),
     )
 
     def parse(self, data: bytes) -> ReportSummary:
@@ -148,24 +214,17 @@ class FlagAuditReportParser:
         flags = _flags(doc)
         undeclared = [_undeclared(entry) for entry in require(doc.get("undeclared_references"), list,
                                                              "flag_audit undeclared_references")]
-        return self._summary(flags, undeclared, _as_of(doc, flags))
+        return self._summary(flags, undeclared, _dynamic_references(doc), _as_of(doc, flags))
 
     def _summary(self, flags: list[_Flag], undeclared: list[tuple[str, str, Optional[int]]],
-                 as_of: Optional[str]) -> ReportSummary:
+                 dynamic: list[tuple[str, Optional[int], Optional[str]]], as_of: Optional[str]) -> ReportSummary:
         findings = Findings()
         for key, path, line in undeclared:
             findings.add("undeclared_flag", "error", f"flag {key} is referenced but not declared", path, line)
-        counts = {"stale_flag": 0, "missing_owner": 0, "missing_default": 0}
-        for flag in flags:
-            for rule, message in _flag_errors(flag, as_of):
-                counts[rule] += 1
-                findings.add(rule, "error", message)
-        untested = [flag for flag in flags if _untested(flag)]
-        for flag in untested:
-            findings.add("untested_branch", "warning", f"flag {flag.key} is not tested both on and off")
+        counts = _error_counts(findings, flags, as_of)
         metrics: dict[str, Optional[float]] = {
             "flag_count": len(flags), "undeclared": len(undeclared), "stale": counts["stale_flag"],
             "missing_owner": counts["missing_owner"], "missing_default": counts["missing_default"],
-            "untested_branches": len(untested),
+            **_warning_counts(findings, flags, dynamic),
         }
         return findings.summary(self.id, metrics)

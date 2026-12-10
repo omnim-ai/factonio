@@ -360,9 +360,93 @@ class TestFlagAuditMutationHardening(unittest.TestCase):
         self.assertEqual(summary.findings[-1].message, "flag b is not tested both on and off")
         self.assertEqual((summary.finding_count, dict(summary.metrics)), (5, {
             "flag_count": 2, "undeclared": 1, "stale": 1, "missing_owner": 1, "missing_default": 1,
-            "untested_branches": 1}))
+            "untested_branches": 1, "dynamic": 0, "unreferenced": 0}))
         many = _audit(*(_flag(f"k{i}", owner="") for i in range(60)))
         self.assertEqual((many.finding_count, many.metrics["missing_owner"]), (60, 60))
+
+
+class TestFlagAuditDynamicUnreferencedHardening(unittest.TestCase):
+    def test_dynamic_references_are_optional_but_strict(self) -> None:
+        self.assertEqual(_flag_metrics()["dynamic"], 0)
+        self.assertEqual(_flag_metrics(dynamic_references=[])["dynamic"], 0)
+        self.assertEqual(_flag_metrics(dynamic_references=[{"file": "a.py"}, {"file": "a.py"}])["dynamic"], 2)
+        for value, pattern in ((None, "dynamic_references must be a JSON list"),
+                               ({}, "dynamic_references must be a JSON list"),
+                               ([[]], "dynamic reference must be a JSON dict"),
+                               ([{"file": " "}], "dynamic reference file must be a non-empty path"),
+                               ([{"file": "a.py", "line": 0}], "dynamic reference line must be a positive integer"),
+                               ([{"file": "a.py", "line": None}], "dynamic reference.line must be a JSON int"),
+                               ([{"file": "a.py", "expression": None}], "dynamic reference.expression must be a JSON str"),
+                               ([{"file": "a.py", "expression": "a\0b"}],
+                                "^flag_audit dynamic reference.expression must not contain NUL$")):
+            with self.subTest(value=value), self.assertRaisesRegex(ReportParseError, pattern):
+                _audit(dynamic_references=value)
+
+    def test_dynamic_reference_file_must_be_relative(self) -> None:
+        for path in ("/absolute/demo.py", "\\abs\\demo.py", "C:/abs.py", "z:abs.py", "../escape.py", "a/../b.py",
+                     "a\\..", "a\x1fb.py", "a\x7fb.py"):
+            with self.subTest(path=path), self.assertRaisesRegex(
+                    ReportParseError, "^flag_audit dynamic reference file must be a relative path without a root, "
+                                      "drive, '..' or control characters$"):
+                _audit(dynamic_references=[{"file": path}])
+        ok = ["a.py", "src/app.py", "web/a.tsx", "..hidden/a.py", "a..b.py", "a/b../c.py", "my dir/a.py", "a/C:b.py"]
+        self.assertEqual([f.path for f in _audit(dynamic_references=[{"file": p} for p in ok]).findings], ok)
+
+    def test_dynamic_findings_carry_path_line_and_expression(self) -> None:
+        refs = [{"file": "a.py", "line": 3, "expression": " k "}, {"file": "b.py", "expression": " \t"},
+                {"file": "c.py", "line": 1}]
+        findings = _audit(dynamic_references=refs).findings
+        self.assertEqual([(f.rule, f.level, f.message, f.path, f.line) for f in findings], [
+            ("dynamic_flag", "warning", "dynamic flag lookup ` k ` cannot be audited", "a.py", 3),
+            ("dynamic_flag", "warning", "dynamic flag lookup cannot be audited", "b.py", None),
+            ("dynamic_flag", "warning", "dynamic flag lookup cannot be audited", "c.py", 1)])
+
+    def test_unreferenced_counts_only_a_zero_reference_count_and_names_the_status(self) -> None:
+        for count, want in ((0, 1), (1, 0), (None, 0)):
+            fields = {} if count is None else {"references_count": count}
+            with self.subTest(count=count):
+                self.assertEqual(_flag_metrics(_flag(**fields))["unreferenced"], want)
+        messages = {status: [f.message for f in _audit(_flag("k", status, references_count=0, tested_on=True))
+                             .findings if f.rule == "unreferenced_flag"] for status in
+                    ("active", "permanent", "stale", "expired")}
+        self.assertEqual(messages, {
+            "active": ["flag k is active but never referenced"],
+            "permanent": ["flag k is permanent but never referenced"],
+            "stale": ["flag k is stale and unreferenced: remove it from the registry"],
+            "expired": ["flag k is expired and unreferenced: remove it from the registry"]})
+        summary = _audit(_flag("k", "stale", references_count=0))
+        self.assertEqual([(f.rule, f.level) for f in summary.findings], [("unreferenced_flag", "warning")])
+
+    def test_new_bounds_are_opt_in_and_canonical_only_when_numeric(self) -> None:
+        self.assertEqual([(t.key, t.metric, t.direction, t.default, t.opt_in) for t in FLAG_AUDIT.thresholds], [
+            ("max_undeclared", "undeclared", "max", 0.0, False), ("max_stale", "stale", "max", 0.0, False),
+            ("max_missing_owner", "missing_owner", "max", 0.0, False),
+            ("max_missing_default", "missing_default", "max", 0.0, False),
+            ("max_untested_branches", "untested_branches", "max", None, False),
+            ("max_dynamic", "dynamic", "max", None, True), ("max_unreferenced", "unreferenced", "max", None, True)])
+        raw = {"parser": "flag_audit", "path": "build/factonio/flag-audit.json"}
+        base = {"max_undeclared": 0.0, "max_stale": 0.0, "max_missing_owner": 0.0, "max_missing_default": 0.0,
+                "max_untested_branches": None}
+        for thresholds, want in (({}, base), ({"max_dynamic": None}, base),
+                                 ({"max_untested_branches": None, "max_unreferenced": None}, base),
+                                 ({"max_dynamic": 0}, {**base, "max_dynamic": 0.0}),
+                                 ({"max_unreferenced": 3, "max_stale": None},
+                                  {**base, "max_stale": None, "max_unreferenced": 3.0})):
+            with self.subTest(thresholds=thresholds):
+                config = validate_report_config({**raw, "thresholds": thresholds}, hook_kind="flag_audit")
+                self.assertEqual(dict(config.thresholds), want)
+
+    def test_report_threshold_opt_in_must_be_a_bool_without_default(self) -> None:
+        from factonio.foundation.ports import ReportThreshold
+
+        self.assertEqual(ReportThreshold("min_x", "x", "min", None, True).opt_in, True)
+        self.assertEqual(ReportThreshold("min_x", "x", "min", 5).opt_in, False)
+        for default in (0, 0.0, 1):
+            with self.subTest(default=default), self.assertRaisesRegex(ValueError, "opt_in requires a null default"):
+                ReportThreshold("min_x", "x", "min", default, True)
+        for flag in (1, 0, None, "yes"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "opt_in must be a boolean"):
+                ReportThreshold("min_x", "x", "min", None, flag)
 
 
 def span(span_id: str = SPAN, start: Any = 0, end: Any = 1_000_000, **extra: Any) -> dict[str, Any]:
