@@ -784,6 +784,49 @@ describe('Ledger composer', () => {
     expect([sent.map(b => b['workstream']), sent[1]?.['idempotency_key'] === sent[0]?.['idempotency_key']]).toEqual([[WS, WS], true])
   })
 
+  const TAXONOMY_DOWN = new Error('503: {"detail":{"code":"store_unavailable","message":"Taxonomy service unavailable"}}')
+  const phaseOptions = (tree: unknown) => findAll(named(tree, 'phase'), n => n.type === 'option').map(h => h.node.props['value'])
+  const form = (tree: unknown) => get(tree, n => n.type === 'form', 'composer')
+
+  test('a composer opened while the taxonomy loads says so; phase and Save wait, never with hard-coded phases', () => {
+    v2Env({ taxonomy: LOADING })
+    const m = mountLedger()
+    click(act(m.at(), 'note-new'))
+    const f = form(m.at())
+    const notice = get(f, n => n.props['role'] === 'status' && normText(n).includes('Loading phases…'), 'loading notice')
+    expect([notice.props['aria-busy'], phaseOptions(f), named(f, 'phase').props['disabled'], act(f, 'save').props['disabled']]).toEqual(['true', [''], true, true])
+  })
+
+  for (const action of ['note-new', 'override-new'] as const) {
+    test(`${action}: a failed taxonomy shows the server message with Retry; Retry refetches it and keeps the draft`, async () => {
+      let refetches = 0
+      const refetch = () => { refetches++; v2Env(); return Promise.resolve() }
+      v2Env({ taxonomy: { data: undefined, isLoading: false, isError: true, error: TAXONOMY_DOWN, refetch } })
+      const m = mountLedger('', () => saved('d_n'))
+      click(act(m.at(), action))
+      change(named(m.at(), 'why'), 'Owner note while taxonomy is unavailable')
+      click(act(m.at(), 'save'))
+      await settle()
+      let f = form(m.at())
+      const alert = get(f, n => n.props['role'] === 'alert' && normText(n).includes('Taxonomy service unavailable'), 'taxonomy alert')
+      expect([phaseOptions(f), m.posts(), normText(f).includes('Choose a phase.')]).toEqual([[''], [], false])
+      click(act(alert, 'retry-phases'))
+      f = form(m.at())
+      expect([refetches, phaseOptions(f), named(f, 'why').props['value'], normText(f).includes('Taxonomy service unavailable')])
+        .toEqual([1, ['', 'build', 'merge', 'verify'], 'Owner note while taxonomy is unavailable', false])
+    })
+  }
+
+  test('a failed taxonomy refresh over cached phases keeps them usable with a quiet status note', () => {
+    v2Env({ taxonomy: { data: TAXONOMY, isLoading: false, isError: true, error: TAXONOMY_DOWN } })
+    const m = mountLedger()
+    click(act(m.at(), 'note-new'))
+    const f = form(m.at())
+    const note = get(f, n => n.props['role'] === 'status' && normText(n).includes('Taxonomy service unavailable'), 'paused note')
+    expect([normText(note), find(f, byAttr('role', 'alert')), phaseOptions(f), named(f, 'phase').props['disabled'], act(f, 'save').props['disabled']])
+      .toEqual(['Phase list refresh paused: Taxonomy service unavailable', null, ['', 'build', 'merge', 'verify'], false, false])
+  })
+
   for (const [action, mode] of [['note-row', 'correction'], ['override-row', 'override']] as const) {
     test(`a row ${mode} opened before the taxonomy loads defaults to the row's phase once it arrives, never over an owner's pick`, () => {
       const target = item('d_v', { phase: 'verify' })

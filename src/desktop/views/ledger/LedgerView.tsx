@@ -2,8 +2,9 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { navigatePage, readRoute } from '../../api/routes'
+import { retryQuery } from '../../api/queries'
 import { useEffect, useQueryClient, useState } from '../../api/runtime'
-import { getRepos, hasCapability, taxonomyOnce, v2Key } from '../../api/v2'
+import { getRepos, hasCapability, parseV2Error, taxonomyOnce, v2Key } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
@@ -12,6 +13,7 @@ import type { LedgerItem, LedgerResponse, ReposResponse, StatusResponse, Taxonom
 import { newDraft } from './draft'
 import type { ComposerMode, Draft } from './draft'
 import { Composer } from './Composer'
+import type { PhaseFeed } from './Composer'
 import { ledgerComposerFor } from './composerStore'
 import type { OpenComposer } from './composerStore'
 import { DEFAULT_PRESET, OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, sameFilters, trailQuery } from './filters'
@@ -229,10 +231,18 @@ function LedgerHead({ compose, busy }: { compose: RowActions['compose']; busy: b
 function useLedgerMeta(ctx: PluginContext, status: StatusResponse) {
   const repos = useV2Query<ReposResponse>(ctx, { queryKey: v2Key('repos'), queryFn: () => getRepos(ctx), enabled: hasCapability(status, 'v2_repos') })
   const taxonomy = useV2Query<TaxonomyResponse>(ctx, { queryKey: v2Key('taxonomy'), queryFn: () => taxonomyOnce(ctx), staleTime: Infinity, enabled: hasCapability(status, 'v2_meta_taxonomy') })
+  const client = useQueryClient()
+  const q = taxonomy.query
+  const phaseFeed: PhaseFeed = {
+    cached: q.data !== undefined,
+    error: q.isError ? parseV2Error(q.error).message : null,
+    retry: () => { void retryQuery(q, client, v2Key('taxonomy')) },
+  }
   return {
     repos: (repos.query.data?.repos ?? []).map(r => r.slug),
-    taxonomy: taxonomy.query.data ?? null,
-    phases: taxonomy.query.data?.phases ?? EMPTY_PHASES,
+    taxonomy: q.data ?? null,
+    phases: q.data?.phases ?? EMPTY_PHASES,
+    phaseFeed,
   }
 }
 
@@ -249,7 +259,7 @@ function LedgerSurface({ ctx, status, openAuditTick }: { ctx: PluginContext; sta
     <LedgerHead key="h" compose={compose} busy={c.busy} />
     {open === null || compose === null
       ? null
-      : <Composer key={`c-${open.token}`} mode={open.mode} target={open.target} phases={meta.phases} scope={open.scope} {...c.props(open, rows.setFlash)} />}
+      : <Composer key={`c-${open.token}`} mode={open.mode} target={open.target} phases={meta.phases} phaseFeed={meta.phaseFeed} scope={open.scope} {...c.props(open, rows.setFlash)} />}
     <Filters key="f" filters={filters} repos={meta.repos} apply={apply} />
     <ScreenState key="l" query={page.query} paused={page.paused} isEmpty={(d: LedgerResponse) => d.items.length === 0} empty={<NoMatch filters={filters} apply={apply} />}>
       {(data: LedgerResponse) => (list === null ? null : <LedgerContent data={data} list={list} filters={filters} state={rows} />)}

@@ -4840,6 +4840,1539 @@ function InsightsTab({ ctx }) {
 }
 var INSIGHTS_TAB = { id: "insights", label: "Insights", shipped: true, Panel: InsightsTab };
 
+// src/desktop/pure/cards.ts
+var posInt = (n) => typeof n === "number" && Number.isInteger(n) && n > 0;
+function latestCard(cs) {
+  let best = null;
+  for (const c of cs) {
+    if (!best) {
+      best = c;
+      continue;
+    }
+    const d = (c.created_at ?? 0) - (best.created_at ?? 0);
+    if (d > 0 || d === 0 && String(c.id ?? "") > String(best.id ?? ""))
+      best = c;
+  }
+  return best;
+}
+
+// src/desktop/pure/checkTimers.ts
+var SLOW_DEFAULT_S = 60;
+var SLOW_CAP_S = 120;
+var finite2 = (v) => typeof v === "number" && Number.isFinite(v);
+var durationOrNull = (v) => finite2(v) && v >= 0 ? v : null;
+var timeoutOrNull = (v) => finite2(v) && Number.isInteger(v) && v > 0 ? v : null;
+var ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+var isoOrNull = (v) => typeof v === "string" && ISO_DATE_TIME.test(v) && trailMs(v) !== null ? v : null;
+function elapsedSeconds(startedAt, durationS, running, nowMs) {
+  if (!running)
+    return durationOrNull(durationS);
+  const start = trailMs(isoOrNull(startedAt));
+  return start === null || !finite2(nowMs) ? null : Math.max(0, (nowMs - start) / 1000);
+}
+var slowThresholdS = (timeoutS) => finite2(timeoutS) && timeoutS > 0 ? Math.min(SLOW_CAP_S, timeoutS * 0.5) : SLOW_DEFAULT_S;
+var isSlowCheck = (running, elapsedS, timeoutS) => running === true && finite2(elapsedS) && elapsedS >= slowThresholdS(timeoutS);
+var isLiveGate = (g) => isPlainRecord(g) && g.live === true && g.status === "running";
+var repoSlug = (r) => low(r).replace(/[^a-z0-9]+/g, "-");
+var sameRepo = (a, b) => !a || !b || typeof a !== "string" || typeof b !== "string" || repoSlug(a) === repoSlug(b);
+function isMergedGate(g, mergedPrs) {
+  const n = g.pr_number;
+  if (!posInt(n))
+    return false;
+  return arrayOr(mergedPrs).some((e) => e === n || isPlainRecord(e) && e.number === n && sameRepo(e.repo, g.repo_slug || g.repo));
+}
+var workstreamMechanicalVerifications = (meta) => canonicalField(meta, "mechanical_verifications", "deterministic_gates");
+function hasLiveChecks(workstreams) {
+  if (!isPlainRecord(workstreams))
+    return false;
+  for (const ws of Object.values(workstreams)) {
+    const meta = recordOr(ws);
+    for (const g of arrayOr(workstreamMechanicalVerifications(meta))) {
+      if (isLiveGate(g) && !isMergedGate(g, meta.merged_prs))
+        return true;
+    }
+  }
+  return false;
+}
+var NO_LIVE_DETAIL = { session: null, expanded: new Set };
+var NO_TIMER = new Set(["queued", "skipped"]);
+function checkTimer(t, state, nowMs, timeoutS = null) {
+  if (NO_TIMER.has(state))
+    return { text: null, slow: false };
+  const running = state === "running";
+  const s = elapsedSeconds(t.startedAt, t.durationS, running, nowMs);
+  return { text: s === null ? null : fmtDur(s), slow: isSlowCheck(running, s, timeoutS) };
+}
+
+// src/desktop/pure/pipeline.ts
+var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "Queued", held: "Held", fast: "Covered by Harness", attention: "Rejected", needs_input: "Inconclusive", countersigned: "Countersigned" };
+var BUILD_WORD = { done: "Done", running: "Running", attention: "Blocked", needs_input: "Needs reply", queued: "Queued", pending: "Queued" };
+var CK_WORD = { pass: "Passed", fail: "Blocked", pending: "Running", skipped: "Skipped", queued: "Queued", running: "Running" };
+var CHECK_GROUP_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped", queued: "Queued", running: "Running" };
+var wordOf = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
+var GATE_SUB = { ready: "Ready", running: "Running" };
+function gateNodeView(gate) {
+  if (gate.state === "merged")
+    return { label: "Merged", icon: "merge", sub: null };
+  if (gate.state === "ready")
+    return { label: gate.label, icon: "publish", sub: "Ready" };
+  return { label: gate.label, icon: "ring", sub: wordOf(GATE_SUB, gate.state) ?? "Waiting" };
+}
+var checksWord = (checks) => checks ? checks.fastPath ? "Fast-path" : wordOf(CK_WORD, checks.status) ?? null : null;
+var VERIFY_PRIORITY = [["attention", "Rejected"], ["needs_input", "Inconclusive"], ["running", "Running"], ["held", "Held"], ["countersigned", "Countersigned"]];
+var passed = (state) => state === "done" || state === "fast";
+function verifyWord(diff, bb) {
+  for (const [state, word] of VERIFY_PRIORITY)
+    if (diff === state || bb === state)
+      return word;
+  return passed(diff) && passed(bb) ? "Passed" : "Queued";
+}
+var retryWord = (r) => r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ""}` : null;
+function flowAria(flow, checks, gatePill) {
+  const ck = checksWord(checks) ?? "Queued";
+  const g = gatePill ? { label: "Merge Gate", sub: gatePill } : gateNodeView(flow.gate);
+  return [
+    `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
+    `Mechanical Verification ${ck}`,
+    `Code Check ${wordOf(VF_WORD, flow.diff) ?? flow.diff}`,
+    `Behavior Check ${wordOf(VF_WORD, flow.bb) ?? flow.bb}`,
+    g.sub ? `${g.label} ${g.sub}` : g.label,
+    retryWord(flow.retry)
+  ].filter(Boolean).join("; ");
+}
+var checkGroupWord = (state) => wordOf(CHECK_GROUP_WORD, state) ?? state;
+var RATIO = /^(\d+)\/(\d+)$/;
+function parseRatio(n) {
+  const m = typeof n === "string" ? RATIO.exec(n) : null;
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+function isFailingRatio(n) {
+  const r = parseRatio(n);
+  return r !== null && r[0] < r[1];
+}
+function harnessValue(h) {
+  if (h.state === "skipped" || h.state === "queued")
+    return checkGroupWord(h.state);
+  if (h.state === "fail")
+    return isFailingRatio(h.n) ? h.n : "Failed";
+  return h.n || (h.state === "fast" ? "Passed" : checkGroupWord(h.state));
+}
+function checkValues(c) {
+  return { harness: harnessValue(c.harness), formal: checkGroupWord(c.formal.state) };
+}
+var RUNNING = {
+  build: (f) => f.impl === "running",
+  checks: (_f, c) => (c?.status === "running" || c?.status === "pending") && !c.fastPath,
+  code: (f) => f.diff === "running",
+  behavior: (f) => f.bb === "running",
+  verify: (f) => f.diff === "running" || f.bb === "running",
+  gate: (f) => f.gate.state === "running"
+};
+function isStageRunning(stage, flow, checks) {
+  return Object.hasOwn(RUNNING, stage) ? RUNNING[stage](flow, checks) : false;
+}
+var ANCHOR = { build: "build", history: "build", checks: "checks", code: "split", behavior: "split", gate: "gate" };
+function detailAnchor(sel, hasChecks) {
+  const a = typeof sel === "string" && Object.hasOwn(ANCHOR, sel) ? ANCHOR[sel] : null;
+  return a === "checks" && !hasChecks ? "gate" : a;
+}
+
+// src/desktop/pure/checks.ts
+var MECHANICAL_VERIFY_DECISIONS = new Set(["mechanical_verify", "deterministic_verify"]);
+var isMechanicalVerifyDecision = (d) => MECHANICAL_VERIFY_DECISIONS.has(d);
+var MECHANICAL_ONLY_MODES = new Set(["mechanical_only", "layer_a_deterministic"]);
+var isMechanicalOnlyMode = (m) => MECHANICAL_ONLY_MODES.has(m);
+var LEGACY_WIRE_KEYS = [
+  ["mechanical_checks", "local_layer_a"],
+  ["mechanical_checks_failed", "local_layer_a_failed"],
+  ["check_groups", "pillars"],
+  ["check_group_durations", "pillar_durations"]
+];
+function canonicalWire(g) {
+  const out = { ...g };
+  for (const [key, legacy] of LEGACY_WIRE_KEYS)
+    out[key] = canonicalField(g, key, legacy);
+  return out;
+}
+var CHECK_STATUSES = new Set(["pass", "fail", "pending", "skipped"]);
+var isCheckStatus = (s) => typeof s === "string" && CHECK_STATUSES.has(s);
+var checkStatus = (s, dflt) => isCheckStatus(s) ? s : dflt;
+var LIVE_CHECK_GROUP_STATES = new Set(["queued", "running"]);
+var checkGroupStatus = (s, dflt, live) => live && LIVE_CHECK_GROUP_STATES.has(s) ? s : checkStatus(s, dflt);
+var HOOK_STATUSES = new Set(["pending", "running", "pass", "fail"]);
+var statusOf = (v) => typeof v === "string" ? v : v && typeof v === "object" ? recordOr(v).status : undefined;
+var countOf = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
+var ratio = (a, b) => b > 0 ? `${a}/${b}` : null;
+var isCiPreGate = (v) => typeof v === "string" && CI_PREGATE_OPTIONS.includes(v);
+var ciPreGateOf = (v) => isCiPreGate(v) ? v : null;
+var headShaOf = (v) => typeof v === "string" && HEX_SHA.test(v) ? v.toLowerCase() : null;
+var canonicalRepoKey = (r) => low(r).replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+function gateMatchesUnit(g, unit, gateRepo) {
+  const want = canonicalRepoKey(unit.repo);
+  if (want && canonicalRepoKey(gateRepo) !== want)
+    return false;
+  if (unit.kind === "pr")
+    return g.target_mode === "pr" && posInt(unit.number) && g.pr_number === unit.number;
+  return unit.kind === "local" && g.target_mode === "local" && typeof g.branch === "string" && g.branch === unit.branch;
+}
+var gateRepoOf = (g, fallback) => g.repo_slug || fallback;
+function harnessCounts(g, counts) {
+  const hooks = Array.isArray(g.hook_results) ? g.hook_results : null;
+  if (hooks)
+    return { harnessPassed: hooks.filter((h) => isPlainRecord(h) && h.ok === true).length, harnessTotal: hooks.length };
+  return { harnessPassed: countOf(counts.harness_passed), harnessTotal: countOf(counts.harness_total) };
+}
+function formalFields(g, counts) {
+  const fs = isPlainRecord(g.formal_spec) ? g.formal_spec : {};
+  return {
+    formal: statusOf(g.formal_spec),
+    formalInSync: typeof g.formal_in_sync === "boolean" ? g.formal_in_sync : fs.in_sync === true,
+    formalHooks: countOf(counts.formal_hooks ?? fs.hook_count),
+    formalStale: countOf(counts.formal_stale ?? fs.stale_count)
+  };
+}
+function ciFields(g, counts) {
+  const ci = isPlainRecord(g.ci_gate) ? g.ci_gate : {};
+  return {
+    ci: ci.status,
+    ciPolicy: ciPreGateOf(ci.policy),
+    ciPassed: countOf(counts.ci_passed ?? ci.checks_passed),
+    ciFailed: countOf(counts.ci_failed ?? ci.checks_failed),
+    ciPending: countOf(counts.ci_pending ?? ci.checks_pending)
+  };
+}
+function loosenFields(g, counts) {
+  const gl = g.gate_loosening;
+  const glObj = isPlainRecord(gl) ? gl : {};
+  const loosened = typeof gl === "boolean" ? gl : !(gl && typeof gl === "object" && glObj.loosened === false);
+  const findings = Array.isArray(glObj.findings) ? glObj.findings.length : 0;
+  return { loosened, findings: countOf(counts.gate_loosening_findings ?? findings) };
+}
+var MECHANICAL_CHECK_PHRASE = {
+  harness_valid: "Harness manifest invalid",
+  doctor: "Doctor failed",
+  read_only_probes: "Read-only probe failed",
+  formal_specs_in_sync: "Formal specs out of sync",
+  scripts: "Verification scripts failed",
+  repo_clean: "Working tree changed during checks",
+  not_run: "Harness checks did not run",
+  other: "Non-hook Harness check failed"
+};
+var MECHANICAL_CHECK_ORDER = Object.keys(MECHANICAL_CHECK_PHRASE);
+var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["read_only_probes_ok", "read_only_probes"], ["cqs_ok", "read_only_probes"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
+var COMMON_FLAGS = [["scripts_ok", "scripts"], ["repo_clean", "repo_clean"]];
+var HARNESS_TOKENS = new Set(HARNESS_FLAGS.map(([, t]) => t));
+var LEGACY_TOKENS = [["cqs", "read_only_probes"]];
+var MECHANICAL_CHECK_TOKEN_MAP = Object.fromEntries([...[...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]), ...LEGACY_TOKENS]);
+var KNOWN_FLAGS = new Set(["ran", "hooks_ok", ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)]);
+var isMechanicalCheckFlag = (k) => KNOWN_FLAGS.has(k) || k.endsWith("_ok");
+var ordered = (found) => MECHANICAL_CHECK_ORDER.filter((t) => found.has(t));
+var LEGACY_TOKEN_MAP = Object.fromEntries(LEGACY_TOKENS);
+var wireToken = (v) => {
+  if (typeof v !== "string")
+    return "other";
+  if (Object.hasOwn(LEGACY_TOKEN_MAP, v))
+    return LEGACY_TOKEN_MAP[v];
+  return Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? v : "other";
+};
+function subCheckToken(v, harnessPresent) {
+  const t = typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_TOKEN_MAP, v) ? MECHANICAL_CHECK_TOKEN_MAP[v] : "other";
+  return HARNESS_TOKENS.has(t) && !harnessPresent ? "other" : t;
+}
+function subCheckTokens(la, harnessPresent) {
+  if (!Object.hasOwn(la, "failed_sub_checks"))
+    return [];
+  const extra = la.failed_sub_checks;
+  return Array.isArray(extra) ? extra.map((v) => subCheckToken(v, harnessPresent)) : ["other"];
+}
+function rawMechanicalCheckTokens(la, harnessPresent) {
+  const failed = new Set(Object.keys(la).filter((k) => isMechanicalCheckFlag(k) && la[k] !== true));
+  if (failed.has("ran"))
+    return ["not_run"];
+  const found = new Set(subCheckTokens(la, harnessPresent));
+  for (const [flag, token] of harnessPresent ? [...HARNESS_FLAGS, ...COMMON_FLAGS] : COMMON_FLAGS)
+    if (failed.has(flag))
+      found.add(token);
+  for (const k of failed)
+    if (!KNOWN_FLAGS.has(k) || k === "cqs_ok" && !harnessPresent)
+      found.add("other");
+  return ordered(found);
+}
+var historicalCqsFailed = (v) => isPlainRecord(v) && Object.hasOwn(v, "cqs_ok") && v.cqs_ok !== true;
+var mechanicalChecksStatus = (v) => {
+  const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, "failed_sub_checks") ? v.failed_sub_checks : [];
+  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 && !historicalCqsFailed(v) ? statusOf(v) : "fail";
+};
+function mechanicalCheckFailedTokens(wire) {
+  const g = canonicalWire(wire);
+  if (mechanicalChecksStatus(g.mechanical_checks) !== "fail")
+    return [];
+  const failed = g.mechanical_checks_failed;
+  if (failed != null)
+    return Array.isArray(failed) ? ordered(new Set(failed.map(wireToken))) : ["other"];
+  return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : [];
+}
+function localMechanicalFailed(g) {
+  const listed = g.mechanical_checks_failed;
+  const raw = isPlainRecord(g.mechanical_checks) && rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true).length > 0;
+  return mechanicalChecksStatus(g.mechanical_checks) === "fail" || listed != null && !(Array.isArray(listed) && listed.length === 0) || raw;
+}
+function mechanicalCheckFields(g, counts) {
+  const la = isPlainRecord(g.mechanical_checks) ? g.mechanical_checks : {};
+  const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run);
+  return { harnessFailed: mechanicalCheckFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) };
+}
+function checkGroupTiming(g, key) {
+  const p = recordOr(recordOr(g.check_groups)[key]);
+  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.check_group_durations)[key]) };
+}
+function hasControlChar(s) {
+  for (const ch of s) {
+    const code = ch.charCodeAt(0);
+    if (code < 32 || code === 127)
+      return true;
+  }
+  return false;
+}
+var publicName = (v) => {
+  const s = barrierStr(v);
+  return s && s === s.trim() && !hasControlChar(s) ? s : null;
+};
+function hookOf(h) {
+  const r = recordOr(h);
+  const name = publicName(r.name);
+  if (!isPlainRecord(h) || !name || !HOOK_STATUSES.has(r.status))
+    return null;
+  const kind = barrierStr(r.kind);
+  return { name, kind, optional: r.optional === true, status: r.status, startedAt: isoOrNull(r.started_at), durationS: durationOrNull(r.duration_s), timeoutS: timeoutOrNull(r.timeout_s) };
+}
+function hooksOf(raw) {
+  const out = [];
+  for (const h of arrayOr(raw)) {
+    const hook = hookOf(h);
+    if (hook)
+      out.push(hook);
+  }
+  return out;
+}
+function timingFields(g) {
+  return {
+    live: g.live === true && g.status === "running",
+    startedAt: isoOrNull(g.started_at),
+    durationS: durationOrNull(g.duration_s),
+    timings: { harness: checkGroupTiming(g, "harness"), formal: checkGroupTiming(g, "formal"), ci: checkGroupTiming(g, "ci") },
+    hooks: hooksOf(g.hooks)
+  };
+}
+function normalizeGate(wire, decisionId) {
+  const g = canonicalWire(wire);
+  const counts = isPlainRecord(g.counts) ? g.counts : {};
+  const loosen = loosenFields(g, counts);
+  return {
+    localFailed: loosen.loosened || localMechanicalFailed(g),
+    status: g.status,
+    ...timingFields(g),
+    harnessPresent: g.harness_present,
+    targetMode: g.target_mode,
+    harness: mechanicalChecksStatus(g.mechanical_checks),
+    ...harnessCounts(g, counts),
+    ...mechanicalCheckFields(g, counts),
+    ...formalFields(g, counts),
+    ...ciFields(g, counts),
+    ...loosen,
+    fastMode: isMechanicalOnlyMode(g.blackbox_mode),
+    headSha: headShaOf(g.head_sha),
+    ts: g.ts,
+    decisionId: typeof decisionId === "string" ? decisionId : null
+  };
+}
+var isActiveReceipt = (d) => isPlainRecord(d) && isMechanicalVerifyDecision(d.decision) && !d.is_superseded && !!d.evidence && typeof d.evidence === "object";
+var byTsDesc = (a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0);
+function trailGate(unit, trailRows) {
+  const rows = arrayOr(trailRows).filter(isActiveReceipt).filter((d) => gateMatchesUnit(d.evidence, unit, d.repo_slug || d.evidence.repo));
+  const row = rows.sort(byTsDesc)[0];
+  return row ? normalizeGate({ ...row.evidence, blackbox_mode: undefined, ts: row.ts }, row.id) : null;
+}
+function findUnitGate(unit, gates, trailRows) {
+  const g = arrayOr(gates).filter(isPlainRecord).find((x) => gateMatchesUnit(x, unit, gateRepoOf(x, x.repo)));
+  return g ? normalizeGate(g, g.decision_id) : trailGate(unit, trailRows);
+}
+var failedText = (label, n) => n ? `${label} failed (${n} checks passed)` : `${label} failed`;
+var formalFailText = (n) => n.formalInSync ? "Formal Check failed" : `Formal Check out of sync (${n.formalStale || 1} of ${n.formalHooks || 1} stale)`;
+function mechanicalCheckPhrase(t, n) {
+  const scripts = t === "scripts" && n.scriptsPassed < n.scriptsRun ? ` (${n.scriptsPassed}/${n.scriptsRun} passed)` : "";
+  return MECHANICAL_CHECK_PHRASE[t] + scripts;
+}
+var mechanicalCheckReason = (n) => n.harnessFailed.map((t) => mechanicalCheckPhrase(t, n)).join(", ");
+var allHooksPassedText = (total) => `Harness check failed (all ${total} hooks passed)`;
+function harnessFailText(n, harness) {
+  if (harness.n)
+    return failedText("Harness", harness.n);
+  if (n.harnessFailed.length > 0)
+    return mechanicalCheckReason(n);
+  return n.harnessTotal > 0 ? allHooksPassedText(n.harnessTotal) : "Harness failed";
+}
+function failReason(n, harness, formal, ci) {
+  if (n.loosened)
+    return `Gate Loosening detected (${plural(n.findings || 1, "finding", "findings")})`;
+  if (harness.state === "fail")
+    return harnessFailText(n, harness);
+  if (formal.state === "fail")
+    return formalFailText(n);
+  if (n.harnessFailed.length > 0)
+    return mechanicalCheckReason(n);
+  return ci.state === "fail" ? failedText("CI", ci.n) : "Mechanical Verification failed";
+}
+function gateReason(n, status, harness, formal, ci) {
+  if (status === "fail")
+    return ["AI checks held", failReason(n, harness, formal, ci)];
+  if (status === "pending" && ci.state !== "pending" && harness.state === "pending")
+    return ["Waiting for the Harness", null];
+  if (status === "pending")
+    return ["Waiting on CI", `${plural(n.ciPending, "check", "checks")} pending`];
+  if (status === "skipped")
+    return ["No Harness in this repository", "AI checks run directly"];
+  return [null, null];
+}
+function noHarnessStatus(status, ciState, harness) {
+  if (status !== "pass" && status !== "skipped")
+    return status;
+  if (harness === "fail")
+    return "fail";
+  return ciState === "fail" || ciState === "pending" ? ciState : "skipped";
+}
+function harnessBoundStatus(status, harness) {
+  if (status !== "pass")
+    return status;
+  const h = checkStatus(harness, "pending");
+  return h === "fail" || h === "pending" ? h : status;
+}
+function unitCheckStatus(n, ciState) {
+  if (n.live)
+    return "running";
+  const status = checkStatus(n.status, "pending");
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState, n.harness) : harnessBoundStatus(status, n.harness);
+}
+var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "pending" && !n.live || state === "fail" && n.harnessPassed >= n.harnessTotal;
+function harnessCheckGroup(n, fastPath) {
+  const noHarness = !n.live && n.harnessPresent === false;
+  let state = noHarness ? "skipped" : n.loosened ? "fail" : checkGroupStatus(n.harness, "pending", n.live);
+  if (fastPath && state === "pass")
+    state = "fast";
+  const hidden = state === "queued" || hideHarnessRatio(n, state);
+  return { state, n: hidden ? null : ratio(n.harnessPassed, n.harnessTotal), ...n.timings.harness };
+}
+function ciCheckGroup(n, state) {
+  const counted = state !== "skipped" && state !== "queued";
+  return { state, n: counted ? ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending) : null, policy: n.ciPolicy, ...n.timings.ci };
+}
+function buildAfterGate(unit, n) {
+  const gateAt = trailMs(n.ts);
+  const impl = latestCard(arrayOr(unit.cards).filter((c) => isPlainRecord(c) && normalizeWirePhase(c.phase) === "build"));
+  return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt;
+}
+function checksLead(n, status, fastPath, groups) {
+  const [lead, reason] = gateReason(n, status, ...groups);
+  if (lead)
+    return [lead, reason];
+  return fastPath ? ["Behavior Check covered by Harness", reason] : [lead, reason];
+}
+function resolveUnitMechanicalVerification(unit, gates, trailRows = null) {
+  const u = unit || {};
+  const n = findUnitGate(u, gates, trailRows);
+  if (!n || buildAfterGate(u, n))
+    return null;
+  const ciState = checkGroupStatus(n.ci, "pending", n.live);
+  const status = unitCheckStatus(n, ciState);
+  const fastPath = n.fastMode && status === "pass" && n.harness === "pass";
+  const harness = harnessCheckGroup(n, fastPath);
+  const formal = { state: checkGroupStatus(n.formal, "skipped", n.live), ...n.timings.formal };
+  const ci = ciCheckGroup(n, ciState);
+  const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci]);
+  const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks };
+  return { status, ...timing, fastPath, blocked: status === "fail" || status === "pending", localFailed: n.localFailed, harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha };
+}
+var QUEUED_TIMING = { startedAt: null, durationS: null };
+var QUEUED_CHECKS = Object.freeze({
+  status: "queued",
+  live: false,
+  fastPath: false,
+  blocked: false,
+  localFailed: false,
+  ...QUEUED_TIMING,
+  harness: { state: "queued", n: null, ...QUEUED_TIMING },
+  formal: { state: "queued", ...QUEUED_TIMING },
+  ci: { state: "queued", n: null, policy: null, ...QUEUED_TIMING },
+  hooks: [],
+  lead: null,
+  reason: null,
+  decisionId: null,
+  headSha: null
+});
+var displayUnitChecks = (checks) => checks ?? QUEUED_CHECKS;
+var CHECK_GROUP_KEYS = ["harness", "formal"];
+var checkGroupState = (c, k) => c[k].state;
+function blockingCheckGroup(c) {
+  if (!c.blocked)
+    return null;
+  return CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "fail") ?? CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "pending") ?? null;
+}
+var LOCAL_HOLD = new Set(["fail", "pending"]);
+var CHECK_GROUP_LABEL = { harness: "Harness", formal: "Formal Check" };
+var CHECK_GROUP_TONE = { pass: "ok", fast: "ok", fail: "bad", pending: "run", running: "run" };
+var checkGroupTone = (state) => Object.hasOwn(CHECK_GROUP_TONE, state) ? CHECK_GROUP_TONE[state] : "wait";
+var ofTotal = (n, what) => {
+  const [a, b] = (n || "").split("/");
+  return a && b ? `${a} of ${b} ${what} passed` : null;
+};
+var HARNESS_DETAIL = { pass: "All required hooks passed", fast: "Fast-path: Behavior Check covered by Harness", fail: "Harness failed", pending: "Waiting for the Harness", skipped: "No Harness in this repository", queued: "Waiting to start", running: "Running required hooks" };
+var FORMAL_DETAIL = { pass: "Formal specs in sync with this commit", fail: "Formal Check failed or out of sync", pending: "Waiting for the Formal Check", skipped: "No formal specs declared", queued: "Waiting to start", running: "Checking formal specs" };
+var fixed = (table, state) => Object.hasOwn(table, state) ? table[state] : "Status unknown";
+function failingHarnessDetail(c) {
+  const r = parseRatio(c.harness.n);
+  if (r && r[0] < r[1])
+    return `${r[0]} of ${r[1]} hooks passed`;
+  return c.reason || (r && r[1] > 0 ? allHooksPassedText(r[1]) : fixed(HARNESS_DETAIL, "fail"));
+}
+function harnessDetail(c) {
+  const h = c.harness;
+  if (h.state === "fast")
+    return fixed(HARNESS_DETAIL, "fast");
+  if (h.state === "fail")
+    return failingHarnessDetail(c);
+  return ofTotal(h.n, "hooks") ?? fixed(HARNESS_DETAIL, h.state);
+}
+var checkGroupDetail = (c, k) => k === "harness" ? harnessDetail(c) : fixed(FORMAL_DETAIL, c.formal.state);
+function checkGroupRows(c) {
+  const values = checkValues(c);
+  const blocking = blockingCheckGroup(c);
+  return CHECK_GROUP_KEYS.map((key) => {
+    const state = checkGroupState(c, key);
+    const held = key === blocking;
+    return { key, label: CHECK_GROUP_LABEL[key], state, value: values[key], tone: checkGroupTone(state), detail: checkGroupDetail(c, key), heldLead: held ? c.lead || "AI checks held" : null, heldReason: held ? c.reason : null };
+  });
+}
+function resolveGateVerifyOnCi(repo, defaults) {
+  const r = isPlainRecord(repo) ? repo : {};
+  const value = ciPreGateOf(r.gate_verify_on_ci);
+  let effective = value;
+  if (!effective)
+    effective = Object.hasOwn(r, "effective_gate_verify_on_ci") ? ciPreGateOf(r.effective_gate_verify_on_ci) : ciPreGateOf(recordOr(defaults).gate_verify_on_ci);
+  return { value, inherited: !value, effective };
+}
+var plainHas = (v, k) => isPlainRecord(v) && Object.hasOwn(v, k);
+var hasCiPreGate = (repo, defaults) => ["gate_verify_on_ci", "effective_gate_verify_on_ci"].some((k) => plainHas(repo, k)) || plainHas(defaults, "gate_verify_on_ci");
+
+// src/desktop/pure/rebuildCmd.ts
+var SAFE_TOKEN = /^[A-Za-z0-9_@%+=:,./-]+$/;
+var quote = (a) => SAFE_TOKEN.test(a) ? a : `'${a.replaceAll("'", "'\\''")}'`;
+var PY_SPACE = "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
+var PY_BLANK = new RegExp(`^${PY_SPACE}*$`);
+var PY_EDGE_SPACE = new RegExp(`^${PY_SPACE}|${PY_SPACE}$`);
+function badCodePoint(ch) {
+  const c = ch.codePointAt(0) ?? 0;
+  return c < 32 || c >= 127 && c <= 159 || c >= 55296 && c <= 57343;
+}
+function argvError(argv) {
+  if (argv.some((a) => PY_BLANK.test(a)))
+    return "Arguments can’t be blank.";
+  if (argv.some((a) => [...a].some(badCodePoint)))
+    return "Command has invalid characters.";
+  const program = argv[0] ?? "";
+  if (PY_EDGE_SPACE.test(program))
+    return "The program can’t start or end with spaces.";
+  if (program.startsWith("-"))
+    return "The program can’t start with “-”.";
+  return null;
+}
+var isArgv = (v) => Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string") && !argvError(v);
+function formatRebuildCommand(argv) {
+  return isArgv(argv) ? argv.map(quote).join(" ") : "";
+}
+function plain(t, ch) {
+  if (ch === " " || ch === "\t") {
+    if (t.open)
+      t.argv.push(t.cur);
+    t.cur = "";
+    t.open = false;
+    return;
+  }
+  t.open = true;
+  if (ch === "'" || ch === '"' || ch === "\\")
+    t.mode = ch;
+  else
+    t.cur += ch;
+}
+var STEP = {
+  "": plain,
+  "'": (t, ch) => {
+    if (ch === "'")
+      t.mode = "";
+    else
+      t.cur += ch;
+  },
+  '"': (t, ch) => {
+    if (ch === '"')
+      t.mode = "";
+    else if (ch === "\\")
+      t.mode = '"\\';
+    else
+      t.cur += ch;
+  },
+  "\\": (t, ch) => {
+    t.cur += ch;
+    t.mode = "";
+  },
+  '"\\': (t, ch) => {
+    t.cur += ch === '"' || ch === "\\" ? ch : `\\${ch}`;
+    t.mode = '"';
+  }
+};
+var UNCLOSED = {
+  "": "",
+  "'": "Unclosed single quote.",
+  '"': "Unclosed double quote.",
+  '"\\': "Unclosed double quote.",
+  "\\": "Trailing backslash."
+};
+function tokenize(s) {
+  const t = { argv: [], cur: "", open: false, mode: "" };
+  for (const ch of s)
+    STEP[t.mode](t, ch);
+  if (t.mode)
+    return { error: UNCLOSED[t.mode] };
+  plain(t, " ");
+  return { argv: t.argv };
+}
+function parseRebuildCommand(input) {
+  const s = input ?? "";
+  if (typeof s !== "string")
+    return { ok: false, error: "Command must be text." };
+  if (PY_BLANK.test(s))
+    return { ok: true, argv: null };
+  const t = tokenize(s);
+  if ("error" in t)
+    return { ok: false, error: t.error };
+  const error = argvError(t.argv);
+  return error ? { ok: false, error } : { ok: true, argv: t.argv };
+}
+function sameDraftValue(a, b) {
+  if (Array.isArray(a) && Array.isArray(b))
+    return a.length === b.length && a.every((x, i) => x === b[i]);
+  return a === b;
+}
+
+// src/desktop/pure/repos.ts
+var controlChars = (s) => [...s].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127);
+function validateRepoDraft(draft) {
+  const d = draft || {};
+  const errors = {};
+  const branch = String(d.default_branch ?? "").trim();
+  if (!branch)
+    errors.default_branch = "Branch is required.";
+  else if (/\s/.test(branch))
+    errors.default_branch = "Branch can’t contain spaces.";
+  else if (branch.includes(".."))
+    errors.default_branch = "Branch can’t contain “..”.";
+  else if (branch.startsWith("-"))
+    errors.default_branch = "Branch can’t start with “-”.";
+  else if (controlChars(branch))
+    errors.default_branch = "Branch has invalid characters.";
+  const roundsErr = validateRounds(d.max_retries);
+  if (roundsErr)
+    errors.max_retries = roundsErr;
+  const cmd = parseRebuildCommand(d.generated_rebuild_command);
+  if (!cmd.ok)
+    errors.generated_rebuild_command = cmd.error;
+  return errors;
+}
+var ROUNDS_WHOLE_MSG = "Must be a whole number, 1 or more.";
+var ROUNDS_RANGE_MSG = `Must be ${Number.MAX_SAFE_INTEGER} or less.`;
+function validateRounds(rounds) {
+  let big;
+  if (typeof rounds === "number") {
+    if (!Number.isInteger(rounds) || rounds < 1)
+      return ROUNDS_WHOLE_MSG;
+    if (!Number.isSafeInteger(rounds))
+      return ROUNDS_RANGE_MSG;
+    return null;
+  }
+  if (typeof rounds !== "string")
+    return ROUNDS_WHOLE_MSG;
+  const t = rounds.trim();
+  if (!/^[0-9]+$/.test(t))
+    return ROUNDS_WHOLE_MSG;
+  try {
+    big = BigInt(t);
+  } catch {
+    return ROUNDS_WHOLE_MSG;
+  }
+  if (big < 1n)
+    return ROUNDS_WHOLE_MSG;
+  if (big > BigInt(Number.MAX_SAFE_INTEGER))
+    return ROUNDS_RANGE_MSG;
+  return null;
+}
+var isPolicy = (v) => v === "auto" || v === "ask";
+function resolvePublishPolicy(repo, defaults) {
+  const own = repo?.publish_policy;
+  if (own !== undefined)
+    return isPolicy(own) ? own : "";
+  const global = defaults?.publish_policy;
+  if (global === undefined)
+    return "auto";
+  return isPolicy(global) ? global : "";
+}
+var isMergeMethod = (v) => typeof v === "string" && MERGE_METHOD_OPTIONS.includes(v);
+var mergeMethodOf = (v) => isMergeMethod(v) ? v : null;
+function resolveMergeMethod(repo, defaults) {
+  const r = recordOr(repo);
+  const value = mergeMethodOf(r.merge_method);
+  if (value)
+    return { value, inherited: false, effective: value };
+  const d = recordOr(defaults);
+  const source = Object.hasOwn(r, "effective_merge_method") ? r.effective_merge_method : Object.hasOwn(d, "merge_method") ? d.merge_method : "squash";
+  return { value: null, inherited: true, effective: mergeMethodOf(source) };
+}
+var hasMergeMethod = (repo, defaults) => Object.hasOwn(recordOr(repo), "merge_method") || Object.hasOwn(recordOr(repo), "effective_merge_method") || Object.hasOwn(recordOr(defaults), "merge_method");
+var inheritedMergeMethod = (repo, defaults) => resolveMergeMethod(mergeMethodOf(recordOr(repo).merge_method) ? {} : repo, defaults).effective;
+function mergeMethodHint(draft, repo, defaults) {
+  const own = mergeMethodOf(draft.merge_method);
+  const effective = own || inheritedMergeMethod(repo, defaults);
+  if (!effective)
+    return "The global merge method is invalid; pick a method for this repository.";
+  return `${MERGE_METHOD_HINT[effective]}${own ? "" : " (inherited)"}`;
+}
+var inheritsMergeMethod = (v) => v == null || ["", "inherit"].includes(String(v).trim().toLowerCase());
+function seedRepoDraft(repo, defaults) {
+  return {
+    default_branch: String(repo.default_branch ?? ""),
+    merge_policy: String(repo.merge_policy ?? "auto"),
+    merge_method: inheritsMergeMethod(repo.merge_method) ? "" : String(repo.merge_method),
+    publish_policy: resolvePublishPolicy(repo, defaults),
+    max_retries: repo.max_retries == null ? "" : String(repo.max_retries),
+    design_provider: repo.design_provider ? String(repo.design_provider) : "",
+    design_approval: repo.design_approval ? String(repo.design_approval) : "",
+    default_rigor: repo.default_rigor ? String(repo.default_rigor) : "",
+    gate_verify_on_ci: repo.gate_verify_on_ci ? String(repo.gate_verify_on_ci) : "",
+    generated_rebuild_command: formatRebuildCommand(repo.generated_rebuild_command)
+  };
+}
+var orNull = (v) => v || null;
+function normalizeRepoDraft(d) {
+  const rounds = String(d.max_retries ?? "").trim();
+  const n = /^[0-9]+$/.test(rounds) ? Number(rounds) : NaN;
+  const cmd = parseRebuildCommand(d.generated_rebuild_command);
+  return {
+    default_branch: String(d.default_branch ?? "").trim(),
+    merge_policy: String(d.merge_policy ?? ""),
+    merge_method: inheritsMergeMethod(d.merge_method) ? "inherit" : String(d.merge_method),
+    publish_policy: String(d.publish_policy ?? ""),
+    max_retries: Number.isSafeInteger(n) ? String(n) : rounds,
+    design_provider: orNull(d.design_provider),
+    design_approval: orNull(d.design_approval),
+    default_rigor: orNull(d.default_rigor),
+    gate_verify_on_ci: orNull(d.gate_verify_on_ci),
+    generated_rebuild_command: cmd.ok ? cmd.argv : String(d.generated_rebuild_command)
+  };
+}
+function repoDraftChanges(edits, repo, defaults) {
+  const own = edits || {};
+  const next = normalizeRepoDraft({ ...seedRepoDraft(repo || {}, defaults), ...own });
+  const base = normalizeRepoDraft(seedRepoDraft(repo || {}, defaults));
+  const body = {};
+  for (const k of REPO_FIELD_ORDER) {
+    if (!Object.prototype.hasOwnProperty.call(own, k) || sameDraftValue(next[k], base[k]))
+      continue;
+    body[k] = k === "max_retries" ? Number(next[k]) : next[k];
+  }
+  return body;
+}
+var REST_ERROR_RE = /(?:^|[^0-9])([1-5][0-9]{2}):\s?([\s\S]*)$/;
+function restErrorMatch(e, err) {
+  return REST_ERROR_RE.exec(String(e.message ?? err ?? ""));
+}
+function restErrorParts(err) {
+  const e = recordOr(err);
+  const status = Number(e.statusCode ?? e.status ?? fieldOf(e.response, "status"));
+  const body = e.body ?? e.data ?? fieldOf(e.response, "data");
+  const m = restErrorMatch(e, err);
+  return { status: !(status >= 100) && m ? Number(m[1]) : status, body: body == null && m ? m[2] : body };
+}
+function unwrapFastApiDetail(detail) {
+  let d = detail;
+  for (let i = 0;i < 2 && isPlainRecord(d); i++)
+    d = d.detail ?? d.error ?? d.message ?? "";
+  return d;
+}
+var validationItemText = (x) => x && typeof x === "object" ? fieldOf(x, "msg") || JSON.stringify(x) : String(x);
+function errorDetailText(body) {
+  let detail = body;
+  if (typeof detail === "string") {
+    const t = detail.trim();
+    try {
+      detail = JSON.parse(t);
+    } catch {
+      detail = t;
+    }
+  }
+  detail = unwrapFastApiDetail(detail);
+  if (Array.isArray(detail))
+    detail = detail.map(validationItemText).join("; ");
+  return String(detail ?? "").trim();
+}
+function describeSaveError(err) {
+  const { status, body } = restErrorParts(err);
+  if (!(status >= 100))
+    return { status: null, detail: "" };
+  const detail = errorDetailText(body);
+  return { status, detail: detail || `HTTP ${status}` };
+}
+function ciPreGateBase(effective, rigor) {
+  if (effective === "auto") {
+    return rigor === "high" ? "High-rigor PRs wait for CI before AI checks run — this repository is high rigor, so its PRs wait." : "High-rigor PRs wait for CI before AI checks run; this repository is standard, so automated checks run locally.";
+  }
+  if (effective === "always")
+    return "Every PR waits for CI before AI checks run.";
+  if (effective === "never")
+    return "Automated checks run locally only; CI is checked at the Merge Gate.";
+  return null;
+}
+function ciPreGateHint(draft, _repo, defaults) {
+  const own = isCiPreGate(draft.gate_verify_on_ci) ? draft.gate_verify_on_ci : null;
+  const base = ciPreGateBase(own || resolveGateVerifyOnCi({}, defaults).effective, draft.default_rigor || defaults?.default_rigor || "standard");
+  if (!base)
+    return "The global CI pre-gate setting is invalid; pick a policy for this repository.";
+  return `${base} Local branches always skip remote CI.${own ? "" : " (inherited)"}`;
+}
+var HARNESS_ICON = { ok: "shieldOk", error: "attention", absent: "shield" };
+var hookCount = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : 0;
+var badgeTitle = (title, sr) => ({ title: title.join(`
+`), sr });
+function presentHarnessBadge(h) {
+  const req = hookCount(h.required_hooks);
+  const opt = hookCount(h.optional_hooks);
+  const frozen = hookCount(h.frozen_visual_hooks);
+  const mode = typeof h.mode === "string" && /^[a-z_]{1,24}$/.test(h.mode) ? h.mode : "unknown";
+  const text = plural(req + opt, "hook", "hooks") + (frozen > 0 ? ` · ${frozen} frozen` : "");
+  return {
+    state: "ok",
+    key: "harness",
+    text,
+    ...badgeTitle([
+      `Harness · ${mode} mode`,
+      `${req} required + ${opt} optional hooks`,
+      `${hookCount(h.invariant_hooks)} invariant · ${hookCount(h.visual_diff_hooks)} visual_diff (${plural(frozen, "frozen baseline", "frozen baselines")})`,
+      "Read from .factonio/harness.json"
+    ], `Harness ${mode} mode: ${req} required and ${opt} optional hooks, ${hookCount(h.invariant_hooks)} invariant, ${hookCount(h.visual_diff_hooks)} visual diff, ${frozen} frozen.`)
+  };
+}
+function summarizeHarnessBadge(h) {
+  if (!isPlainRecord(h))
+    return null;
+  if (h.has_manifest_error === true) {
+    return {
+      state: "error",
+      key: "harness",
+      text: "error",
+      ...badgeTitle(["Harness manifest error", ".factonio/harness.json is malformed or uses an unsupported schema_version.", "Hook counts are not trusted until it is fixed.", "Run: hermes factonio harness check"], "Harness manifest error: .factonio/harness.json is malformed or uses an unsupported schema_version; run hermes factonio harness check.")
+    };
+  }
+  if (h.present === true && (h.mode === "verify_md_only" || h.mode === "markdown_only")) {
+    return { state: "ok", key: "harness", text: "md only", ...badgeTitle(["Harness · markdown only", ".factonio/verify.md present, no harness.json hooks"], "Harness markdown only: verify.md present, no hooks declared.") };
+  }
+  if (h.present === true)
+    return presentHarnessBadge(h);
+  return { state: "absent", key: null, text: "no harness", ...badgeTitle(["No .factonio/ harness in this repository.", "Verification falls back to repository defaults."], "No harness: verification falls back to repository defaults.") };
+}
+var AUDIT_CLASS_TONE = { clean: "ok", doc_drift: "warn", harness_gap: "bad", product_regression: "bad" };
+var AUDIT_ITEM_KEYS = ["message", "path", "file", "name", "glob", "hook"];
+function auditObjectText(x) {
+  if (typeof x.name === "string" && Array.isArray(x.changed_files))
+    return `${x.name} — ${x.changed_files.filter((f) => typeof f === "string").join(", ") || "covered files changed"}`;
+  for (const k of AUDIT_ITEM_KEYS) {
+    const v = x[k];
+    if (typeof v === "string")
+      return v;
+  }
+  try {
+    return JSON.stringify(x);
+  } catch {
+    return "";
+  }
+}
+function auditItemText(x) {
+  if (typeof x === "string")
+    return x;
+  if (x && typeof x === "object")
+    return auditObjectText(x);
+  return x == null ? "" : String(x);
+}
+var auditList = (v) => [...new Set(arrayOr(v).map(auditItemText).filter((s) => !!s && !mentionsHoldout(s)))];
+var isAuditSeverity = (v) => v === "clean" || v === "stale" || v === "missing";
+function auditSeverity(r) {
+  if (isAuditSeverity(r.severity))
+    return r.severity;
+  return r.drifted === true ? "stale" : r.drifted === false ? "clean" : "unknown";
+}
+function auditClassification(r, severity) {
+  const dc = r.drift_classification;
+  const named = typeof dc === "string" ? dc : dc && typeof dc === "object" && typeof fieldOf(dc, "classification") === "string" ? fieldOf(dc, "classification") : null;
+  return barrierStr(named) || (severity === "clean" ? "clean" : "unknown");
+}
+function auditGateLoosening(r) {
+  const gate = recordOr(r.gate_loosening);
+  const gateItems = auditList(gate.findings);
+  return gateItems.length ? gateItems : gate.loosened === true ? ["A required gate was loosened since the base."] : [];
+}
+var auditTone = (severity) => severity === "clean" ? "ok" : severity === "missing" ? "bad" : "warn";
+function formatHarnessAudit(res) {
+  const r = isPlainRecord(res) ? res : {};
+  const severity = auditSeverity(r);
+  const classification = auditClassification(r, severity);
+  return {
+    severity,
+    tone: auditTone(severity),
+    mode: barrierStr(r.mode) || (r.present === false ? "absent" : "unknown"),
+    classification,
+    classTone: AUDIT_CLASS_TONE[classification] || "warn",
+    driftedFiles: auditList([...arrayOr(r.uncovered_changed_files), ...arrayOr(r.visual_baseline_changes)]),
+    staleInvariants: auditList(r.stale_invariants),
+    gateLoosening: auditGateLoosening(r),
+    manifestErrors: auditList(r.manifest_errors),
+    recommendations: auditList(r.recommendations),
+    head: barrierStr(r.head_commit) ? String(r.head_commit).slice(0, 7) : null
+  };
+}
+
+// src/desktop/pure/forge.ts
+var FORGE_NAMES = { github: "GitHub", gitlab: "GitLab", local: "Local" };
+var forgeId = (v) => v === "github" || v === "gitlab" || v === "local" ? v : null;
+function forgeName(v) {
+  const id = forgeId(v);
+  return id && FORGE_NAMES[id];
+}
+function repoForgeText(r) {
+  const host = barrierStr(r?.host);
+  return `${forgeName(r?.forge) ?? "Unknown forge"}${host ? ` · ${host}` : ""}`;
+}
+var LINK_PATHS = { github: { change: "pull", issue: "issues" }, gitlab: { change: "-/merge_requests", issue: "-/issues" } };
+var isNumber = (n) => Number.isSafeInteger(n) && n > 0;
+var linkTo = (links, kind, n) => links && isNumber(n) ? `${links.base}/${LINK_PATHS[links.forge][kind]}/${n}` : null;
+var changeUrl = (links, n) => linkTo(links, "change", n);
+var issueUrl = (links, n) => linkTo(links, "issue", n);
+function changeLabel(links, n) {
+  if (links?.forge === "gitlab")
+    return `MR !${n}`;
+  return links?.forge === "github" ? `PR #${n}` : `Change #${n}`;
+}
+var CHANGE_URL_RE = /^https:\/\/[^/\s]+((?:\/[A-Za-z0-9_.-]+){2,}?)\/(?:pull|-\/merge_requests)\/\d+(?:[/?#]\S*)?$/i;
+function changeUrlRepo(url) {
+  const m = typeof url === "string" ? CHANGE_URL_RE.exec(url.trim()) : null;
+  return m ? m[1].slice(1) : null;
+}
+function cardChangeUrl(card) {
+  const change = card?.change;
+  return isPlainRecord(change) ? safeHttpsUrl(change.url) : null;
+}
+
+// src/desktop/pure/trail.ts
+var resultTone = (r) => TRAIL_TONE[String(r || "").toLowerCase()] || null;
+var DECISION_TITLES = {
+  change_gate: "Change gate check",
+  bootstrap_verify: "Bootstrap verify",
+  land_change: "Change landed",
+  countersign_rejection: "Rejection countersigned",
+  publish_change: "Publish change",
+  restack_change: "Change restacked",
+  close_change: "Change closed",
+  pr_gate: "Change gate check",
+  merge_pr: "Change landed",
+  publish_pr: "Publish change",
+  restack_pr: "Change restacked",
+  close_pr: "Change closed",
+  start_workstream: "Start workstream",
+  approve_design: "Design approved",
+  request_design_revision: "Design revision requested",
+  verify_code_verdict: "Code check verdict",
+  verify_behavior_verdict: "Behavior check verdict",
+  verify_diff_verdict: "Code check verdict",
+  verify_blackbox_verdict: "Behavior check verdict",
+  verify_panel_consensus: "Panel consensus",
+  escape_detected: "Escape detected",
+  harness_audit: "Harness audit",
+  spawn_verify: "Spawn verification",
+  spawn_build: "Spawn build",
+  spawn_implement: "Spawn build",
+  arena_synthesis: "Arena synthesis",
+  gate_policy_change: "Gate policy change",
+  override_gate: "Human gate override",
+  archive_workstream: "Workstream archived",
+  mechanical_verify: "Automated checks",
+  deterministic_verify: "Automated checks"
+};
+function humanDecision(code) {
+  if (Object.hasOwn(DECISION_TITLES, String(code)))
+    return DECISION_TITLES[String(code)];
+  const s = String(code || "").replace(/_/g, " ").trim();
+  return (s.charAt(0).toUpperCase() + s.slice(1)).replace(/\b(pr|Pr)\b/g, "PR");
+}
+var evidenceList = (v) => Array.isArray(v) ? v.filter((x) => x != null && x !== "") : [];
+var evidenceCount = (v) => Array.isArray(v) ? evidenceList(v).length : typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
+var isArenaDecision = (d, e) => /(^|_)arena(_|$)/.test(String(d?.decision || "")) || e.arena_id != null && e.arena_id !== "";
+var isIntakeDecision = (d) => /^issue_intake/.test(String(d?.decision || ""));
+var evHas = (e, k) => e[k] != null && e[k] !== "";
+var shortEvidence = (v) => String(v).slice(0, 32);
+var scalarEvidence = (e, k) => evHas(e, k) && typeof e[k] !== "object";
+function addPill(ctx, key, pill, keys = [key]) {
+  keys.forEach((k) => ctx.used.add(k));
+  const v = ctx.e[key];
+  ctx.out.push({ key, title: `${key} ${Array.isArray(v) ? v.join(", ") : v}`, ...pill });
+}
+function startWorkstreamPills(d, ctx) {
+  if (d?.decision !== "start_workstream")
+    return;
+  const { e, used } = ctx;
+  used.add("mode");
+  used.add("kind");
+  used.add("read_only");
+  const key = Object.hasOwn(e, "mode") ? "mode" : "kind";
+  const mode = e[key];
+  if (evHas(e, key) && typeof mode === "string")
+    addPill(ctx, key, { label: "mode", text: shortEvidence(mode), tone: "info" });
+  if (e.read_only === true)
+    addPill(ctx, "read_only", { text: "read-only", tone: "warn" });
+}
+function arenaCandidatesPill(ctx) {
+  const candidates = ctx.e.candidates;
+  if (!Array.isArray(candidates) || !candidates.length)
+    return;
+  const vendors = candidates.map((c) => c && typeof c === "object" ? fieldOf(c, "vendor") : c).filter((v) => typeof v === "string" && v !== "");
+  const text = vendors.length && vendors.length <= 3 && vendors.length === candidates.length ? vendors.join(" · ") : String(candidates.length);
+  addPill(ctx, "candidates", { label: "candidates", text: shortEvidence(text), title: `candidates ${vendors.join(", ") || candidates.length}` });
+}
+function arenaPills(d, ctx) {
+  const { e } = ctx;
+  if (!isArenaDecision(d, e))
+    return;
+  if (scalarEvidence(e, "arena_id"))
+    addPill(ctx, "arena_id", { label: "arena", text: shortEvidence(e.arena_id) });
+  if (scalarEvidence(e, "target"))
+    addPill(ctx, "target", { label: "target", text: shortEvidence(e.target) });
+  arenaCandidatesPill(ctx);
+  if (scalarEvidence(e, "judge_vendor"))
+    addPill(ctx, "judge_vendor", { label: "judge", text: shortEvidence(e.judge_vendor) });
+}
+function intakeIssuePill(ctx, links) {
+  const { e } = ctx;
+  if (!evHas(e, "issue_number"))
+    return;
+  const n = Number(e.issue_number);
+  const href = issueUrl(links, n);
+  addPill(ctx, "issue_number", href ? { text: `#${n}`, href, title: `Open ${links?.repo} issue #${n}` } : { label: "issue", text: `#${shortEvidence(e.issue_number)}` });
+}
+var intakeVerdictTone = (v) => v === "verified_fix" ? "ok" : v === "fix_incomplete" ? "bad" : undefined;
+function intakeVerdictPill(ctx) {
+  if (!scalarEvidence(ctx.e, "verdict"))
+    return;
+  const v = String(ctx.e.verdict);
+  addPill(ctx, "verdict", { label: "verdict", text: shortEvidence(v), tone: intakeVerdictTone(v) });
+}
+var INTAKE_FLAGS = [["stop_the_line", "stop the line", "bad"], ["actionable", "actionable", "info"]];
+function intakeFlagPills(ctx) {
+  for (const [key, text, tone] of INTAKE_FLAGS) {
+    ctx.used.add(key);
+    const v = ctx.e[key];
+    const n = Array.isArray(v) ? evidenceList(v).length : 0;
+    if (v === true || n)
+      addPill(ctx, key, { text: n ? `${text} ${n}` : text, tone });
+  }
+}
+var positiveCount = (x) => typeof x === "number" && Number.isSafeInteger(x) && x > 0 ? x : 0;
+function intakeCountPill(ctx) {
+  const { e } = ctx;
+  ctx.used.add("counts");
+  const issues = evidenceCount(e.issue_numbers) || (isPlainRecord(e.counts) ? Object.values(e.counts).reduce((s, x) => s + positiveCount(x), 0) : 0);
+  if (issues || evHas(e, "issue_numbers"))
+    addPill(ctx, "issue_numbers", { label: "issues", text: String(issues), title: `issues ${issues}` }, ["issue_numbers", "counts"]);
+}
+function intakePills(d, links, ctx) {
+  if (!isIntakeDecision(d))
+    return;
+  intakeIssuePill(ctx, links);
+  intakeVerdictPill(ctx);
+  intakeFlagPills(ctx);
+  intakeCountPill(ctx);
+}
+function skillEvalWinnerPill(ctx) {
+  const { e, used } = ctx;
+  const winner = evHas(e, "winner_label") ? e.winner_label : e.winner;
+  used.add("winner");
+  used.add("winner_label");
+  if (winner != null && winner !== "" && winner !== "none" && typeof winner !== "object") {
+    addPill(ctx, evHas(e, "winner_label") ? "winner_label" : "winner", { label: "winner", text: shortEvidence(winner), tone: winner === "tie" ? "warn" : "ok" }, ["winner", "winner_label"]);
+  }
+}
+function skillEvalDisqualifiedPill(ctx) {
+  const { e } = ctx;
+  const dq = Array.isArray(e.disqualified) ? evidenceList(e.disqualified).filter((x) => typeof x !== "object") : scalarEvidence(e, "disqualified") && e.disqualified !== false ? [e.disqualified] : [];
+  ctx.used.add("disqualified");
+  if (dq.length)
+    addPill(ctx, "disqualified", { label: "disqualified", text: shortEvidence(dq.join(", ")), tone: "bad" });
+}
+function skillEvalPills(d, ctx) {
+  if (d?.decision !== "skill_eval")
+    return;
+  const { e } = ctx;
+  ctx.used.add("verdict");
+  skillEvalWinnerPill(ctx);
+  skillEvalDisqualifiedPill(ctx);
+  if (scalarEvidence(e, "eval_phase"))
+    addPill(ctx, "eval_phase", { label: "eval phase", text: shortEvidence(e.eval_phase) });
+  if (scalarEvidence(e, "decided_by"))
+    addPill(ctx, "decided_by", { label: "decided by", text: shortEvidence(e.decided_by) });
+}
+function workflowEventPills(d, e, links, used) {
+  const ctx = { e, used, out: [] };
+  startWorkstreamPills(d, ctx);
+  arenaPills(d, ctx);
+  intakePills(d, links, ctx);
+  skillEvalPills(d, ctx);
+  return ctx.out;
+}
+var decisionEvidence = (d) => d?.evidence && typeof d.evidence === "object" && !Array.isArray(d.evidence) ? d.evidence : {};
+var changeIdOf = (v) => typeof v === "number" && Number.isFinite(v) || typeof v === "string" && v.trim() !== "" ? v : null;
+function changePill(e, links) {
+  const key = changeIdOf(e.change_id) != null ? "change_id" : "pr_number";
+  const v = changeIdOf(e[key]);
+  if (v == null)
+    return null;
+  if (key === "change_id" && typeof v === "string" && !/^\d+$/.test(v))
+    return { key, label: "branch", text: v.slice(0, 48), title: `${key} ${v}` };
+  const href = changeUrl(links, Number(v));
+  return { key, text: changeLabel(links, v), href, title: href ? `Open ${links?.repo}#${v}` : `${key} ${v}` };
+}
+function branchPill(e) {
+  const hasBase = scalarEvidence(e, "base_branch");
+  if (scalarEvidence(e, "branch")) {
+    return {
+      key: "branch",
+      label: "branch",
+      text: String(e.branch).slice(0, 48) + (hasBase ? ` → ${e.base_branch}` : ""),
+      title: `branch ${e.branch}` + (hasBase ? ` → base ${e.base_branch}` : "")
+    };
+  }
+  return hasBase ? { key: "base_branch", label: "base branch", text: String(e.base_branch).slice(0, 32), title: `base_branch ${e.base_branch}` } : null;
+}
+function deliveryPills(e, links, out) {
+  const change = changePill(e, links);
+  if (change)
+    out.push(change);
+  if (evHas(e, "head_sha"))
+    out.push({ key: "head_sha", text: String(e.head_sha).slice(0, 7), title: `head_sha ${e.head_sha}` });
+  const branch = branchPill(e);
+  if (branch)
+    out.push(branch);
+  if (e.draft === true)
+    out.push({ key: "draft", text: "draft", title: "draft true" });
+}
+function signalPills(e, out) {
+  if (evHas(e, "patch_id"))
+    out.push({ key: "patch_id", label: "patch-id", text: String(e.patch_id).slice(0, 7), title: `patch_id ${e.patch_id}` });
+  if (evHas(e, "tests_passed"))
+    out.push({ key: "tests_passed", text: `${e.tests_passed} pass`, tone: "ok", title: `tests_passed ${e.tests_passed}` });
+  if (evHas(e, "tests_failed") && Number(e.tests_failed) !== 0)
+    out.push({ key: "tests_failed", text: `${e.tests_failed} fail`, tone: "bad", title: `tests_failed ${e.tests_failed}` });
+  if (evHas(e, "escaped_from"))
+    out.push({ key: "escaped_from", label: "escaped from", text: String(e.escaped_from), title: `escaped_from ${e.escaped_from}` });
+  if (evHas(e, "side_effect_age_s"))
+    out.push({ key: "side_effect_age_s", label: "idle", text: fmtIdle(e.side_effect_age_s), tone: "bad", title: `side_effect_age_s ${e.side_effect_age_s}` });
+  if (evHas(e, "worker_pid"))
+    out.push({ key: "worker_pid", label: "pid", text: String(e.worker_pid), title: `worker_pid ${e.worker_pid}` });
+  if (evHas(e, "card_id"))
+    out.push({ key: "card_id", text: String(e.card_id), title: `card_id ${e.card_id}` });
+}
+function otherEvidencePills(e, used, out) {
+  for (const [k, v] of Object.entries(e)) {
+    if (TRAIL_KNOWN_EVIDENCE.has(k) || used.has(k) || v == null || v === "" || typeof v === "object")
+      continue;
+    out.push({ key: k, label: k.replace(/_/g, " "), text: String(v).slice(0, 32), title: `${k} ${v}` });
+  }
+}
+var AC_TONE = { pass: "ok", fail: "bad", pending: "warn", skipped: "muted" };
+function acTargetPill(e, links) {
+  const n = Number(changeIdOf(e.pr_number));
+  if (Number.isSafeInteger(n) && n > 0) {
+    const href = changeUrl(links, n);
+    return { key: "pr_number", text: changeLabel(links, n), href, title: href ? `Open ${links?.repo}#${n}` : changeLabel(links, n) };
+  }
+  if (typeof e.branch !== "string" || !e.branch)
+    return null;
+  const base = typeof e.base_branch === "string" && e.base_branch ? ` → ${e.base_branch}` : "";
+  return { key: "branch", text: `${e.branch.slice(0, 48)}${base}`, title: `Branch ${e.branch}${base}` };
+}
+function acStatusPill(key, label, full, v, extra = "") {
+  const s = statusOf(v);
+  return isCheckStatus(s) ? { key, label, text: s, tone: AC_TONE[s], title: `${full} ${s}${extra}` } : null;
+}
+var acCiPolicy = (e) => {
+  const policy = isPlainRecord(e.ci_gate) ? e.ci_gate.policy : undefined;
+  return statusOf(e.ci_gate) !== undefined && isCiPreGate(policy) ? ` · CI pre-gate ${policy}` : "";
+};
+function mechanicalVerifyPills(e, links) {
+  const out = [
+    acTargetPill(e, links),
+    acStatusPill("harness", "Harness", "Harness", e.mechanical_checks),
+    acStatusPill("formal", "Formal", "Formal Check", e.formal_spec),
+    acStatusPill("ci", "CI", "CI", e.ci_gate, acCiPolicy(e))
+  ].filter((p) => !!p);
+  if (isMechanicalOnlyMode(e.blackbox_mode) && statusOf(e.mechanical_checks) === "pass")
+    out.push({ key: "fast", text: "Fast-path", tone: "info", title: "Behavior Check covered by Harness" });
+  if (typeof e.head_sha === "string" && e.head_sha)
+    out.push({ key: "head_sha", text: e.head_sha.slice(0, 7), title: "Commit" });
+  return out;
+}
+function startWorkstreamModeSelected(d, e) {
+  if (d?.decision !== "start_workstream" || !Object.hasOwn(e, "mode"))
+    return e;
+  const { kind: _legacy, ...rest } = e;
+  return rest;
+}
+function evidencePills(d, links) {
+  if (isMechanicalVerifyDecision(d?.decision))
+    return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), links);
+  const e = safeEvidence(startWorkstreamModeSelected(d, decisionEvidence(d)));
+  const out = [];
+  deliveryPills(e, links, out);
+  signalPills(e, out);
+  const used = new Set;
+  out.push(...workflowEventPills(d, e, links, used));
+  otherEvidencePills(e, used, out);
+  return out;
+}
+function isRoutineDecision(d) {
+  return !!d && ROUTINE_DECISIONS.has(low(d.decision)) && low(d.actor) !== "human" && !d.supersedes_id && low(d.phase) !== "escape" && low(d.phase) !== "retro" && !ROUTINE_KEEP_RESULTS.has(low(d.result));
+}
+function isAttentionDecision(d, auditIds) {
+  if (!d || d.is_superseded)
+    return false;
+  if (auditIds?.has?.(d.id))
+    return true;
+  if (isRoutineDecision(d))
+    return false;
+  const phase = low(d.phase);
+  return phase === "escape" || phase === "watchdog" || ATTENTION_RESULTS.has(low(d.result));
+}
+function trailImportance(d, auditIds) {
+  if (!d)
+    return "key";
+  if (auditIds?.has?.(d.id) || ["escape", "watchdog"].includes(low(d.phase)) || ATTENTION_IMPORTANCE_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision)))
+    return "attention";
+  return isRoutineDecision(d) ? "routine" : "key";
+}
+function decisionMatchesQuery(d, q) {
+  const needle = String(q ?? "").trim().toLowerCase();
+  if (!needle)
+    return true;
+  if (!d || mentionsHoldout(needle))
+    return false;
+  let ev = "";
+  try {
+    ev = JSON.stringify(stripHoldout(d.evidence ?? {}));
+  } catch {
+    ev = "";
+  }
+  const fields = [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.workstream, d.repo_slug, d.id, d.phase, phaseDisplayLabel(d.phase), d.actor, ev];
+  return fields.some((v) => typeof v === "string" && !mentionsHoldout(v) && v.toLowerCase().includes(needle));
+}
+function trailDayKey(ts) {
+  const ms = trailMs(ts);
+  return ms == null ? "unknown" : dayKeyOfMs(ms);
+}
+function trailDayLabel(key, now = Date.now()) {
+  if (key === "unknown")
+    return "Unknown date";
+  const [y, m, d] = key.split("-").map(Number);
+  const short = new Date(y, m - 1, d).toLocaleDateString([], { month: "short", day: "numeric" });
+  if (key === dayKeyOfMs(now))
+    return `Today · ${short}`;
+  if (key === dayKeyOfMs(now - 86400000))
+    return `Yesterday · ${short}`;
+  return key;
+}
+function foldSummary(run) {
+  const first = run[0];
+  const passed = run.filter((d) => resultTone(d.result) === "ok").length;
+  const blocked = run.filter((d) => resultTone(d.result) === "bad").length;
+  return {
+    kind: "fold",
+    key: `fold:${first.id}`,
+    decision: low(first.decision),
+    phase: String(first.phase || ""),
+    rows: run,
+    count: run.length,
+    passed,
+    blocked,
+    other: run.length - passed - blocked,
+    from: fmtTrailClock(run[run.length - 1].ts),
+    to: fmtTrailClock(first.ts)
+  };
+}
+var isPresentDecision = (d) => Boolean(d);
+function routineRunEnd(list, i, isRoutine) {
+  const code = low(list[i].decision);
+  const day = trailDayKey(list[i].ts);
+  let j = i + 1;
+  while (j < list.length && isRoutine(list[j]) && low(list[j].decision) === code && trailDayKey(list[j].ts) === day)
+    j++;
+  return j;
+}
+function foldRoutineDecisions(rows, isRoutine = isRoutineDecision) {
+  const list = Array.isArray(rows) ? rows.filter(isPresentDecision) : [];
+  const out = [];
+  for (let i = 0;i < list.length; ) {
+    const d = list[i];
+    if (isRoutine(d)) {
+      const j = routineRunEnd(list, i, isRoutine);
+      if (j - i >= 2) {
+        out.push(foldSummary(list.slice(i, j)));
+        i = j;
+        continue;
+      }
+    }
+    out.push({ kind: "row", d });
+    i++;
+  }
+  return out;
+}
+function foldText2(f) {
+  const parts = [`${f.passed} passed`];
+  if (f.blocked)
+    parts.push(`${f.blocked} blocked`);
+  if (f.other)
+    parts.push(`${f.other} other`);
+  return { lead: `${f.count} routine ${f.decision} checks`, detail: parts.join(", "), span: f.from === f.to ? f.to : `${f.from}–${f.to}` };
+}
+function groupTrailRows(rows, now = Date.now()) {
+  const days = [];
+  for (const d of Array.isArray(rows) ? rows : []) {
+    if (!d)
+      continue;
+    const key = trailDayKey(d.ts);
+    let day = days[days.length - 1];
+    if (!day || day.key !== key) {
+      day = { key, rows: [] };
+      days.push(day);
+    }
+    day.rows.push(d);
+  }
+  return days.map((day) => ({ key: day.key, label: trailDayLabel(day.key, now), count: day.rows.length, items: foldRoutineDecisions(day.rows) }));
+}
+var supersededIds = (rows) => new Set(rows.filter(isPlainRecord).flatMap((d) => [d.is_superseded === true ? d.id : null, d.supersedes_id]).filter((id) => id != null));
+function unsupersededRows(rows) {
+  const vetoed = supersededIds(rows);
+  return rows.filter(isPlainRecord).filter((d) => !vetoed.has(d.id));
+}
+function supersessionChainOf(d, byId) {
+  const priors = [];
+  const missing = [];
+  const seen = new Set([d.id]);
+  let id = d.supersedes_id;
+  while (id && !seen.has(id) && priors.length < 50) {
+    seen.add(id);
+    const p = byId.get(id);
+    if (!p) {
+      missing.push(String(id));
+      break;
+    }
+    priors.push(p);
+    id = p.supersedes_id;
+  }
+  return { priors, missing };
+}
+function buildSupersessionChains(rows) {
+  const byId = new Map;
+  for (const d of Array.isArray(rows) ? rows : [])
+    if (d && d.id && !byId.has(d.id))
+      byId.set(d.id, d);
+  const chains = {};
+  for (const d of byId.values()) {
+    if (!d.supersedes_id)
+      continue;
+    chains[d.id] = supersessionChainOf(d, byId);
+  }
+  return chains;
+}
+var isAuditLevel = (v) => v === "high" || v === "medium" || v === "low";
+function auditFindingView(f) {
+  if (!f || typeof f !== "object")
+    return null;
+  const kind = fieldOf(f, "kind");
+  const label = AUDIT_KIND_LABEL[String(kind)];
+  if (!label)
+    return null;
+  const id = barrierStr(fieldOf(f, "decision_id"));
+  if (!id)
+    return null;
+  const severity = fieldOf(f, "severity");
+  return { kind, label, decisionId: id, message: barrierStr(fieldOf(f, "message")) || label, severity: isAuditLevel(severity) ? severity : AUDIT_SEVERITY[String(kind)], decision: barrierStr(fieldOf(f, "decision")) };
+}
+function auditFindingsById(findings) {
+  const byId = new Map;
+  for (const f of findings) {
+    let list = byId.get(f.decisionId);
+    if (!list) {
+      list = [];
+      byId.set(f.decisionId, list);
+    }
+    list.push(f);
+  }
+  return byId;
+}
+var isAuditPayload = (data, error) => !error && isPlainRecord(data) && Array.isArray(data.findings) && data.ok !== false;
+function summarizeTrailAudit(data, error) {
+  const none = { available: false, clean: false, findings: [], counts: [], inspected: null, ids: new Set, byId: new Map };
+  if (!isAuditPayload(data, error))
+    return none;
+  const findings = [];
+  for (const f of data.findings) {
+    const view = auditFindingView(f);
+    if (view)
+      findings.push(view);
+  }
+  const counts = AUDIT_KINDS.map((k) => [k, findings.filter((f) => f.kind === k).length]).filter(([, n]) => n > 0);
+  const byId = auditFindingsById(findings);
+  const inspected = typeof data.inspected === "number" && Number.isSafeInteger(data.inspected) && data.inspected >= 0 ? data.inspected : null;
+  return { available: true, clean: findings.length === 0, findings, counts, inspected, ids: new Set(byId.keys()), byId };
+}
+function trailPath({ workstream, limit = TRAIL_LIMIT, signal, q } = {}) {
+  const parts = [];
+  if (workstream)
+    parts.push(`workstream=${encodeURIComponent(workstream)}`);
+  parts.push(`limit=${limit}`);
+  if (signal && signal !== "all")
+    parts.push(`signal=${encodeURIComponent(signal)}`);
+  if (q)
+    parts.push(`q=${encodeURIComponent(q)}`);
+  return `/trail?${parts.join("&")}`;
+}
+var SCAN_ORDER = ["change_id", "pr_number", "branch", "base_branch", "head_sha"];
+var scanRank = (key) => {
+  const r = SCAN_ORDER.indexOf(key);
+  return r < 0 ? 99 : r;
+};
+function scanEvidence(d, links, max = 3) {
+  const pills = evidencePills(d, links);
+  if (isMechanicalVerifyDecision(d?.decision))
+    return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) };
+  const ranked = [...pills].sort((a, b) => scanRank(a.key) - scanRank(b.key));
+  const top = ranked.slice(0, max);
+  const covered = new Set(top.map((p) => p.key));
+  if (covered.has("branch"))
+    covered.add("base_branch");
+  const raw = safeEvidence(decisionEvidence(d));
+  const more = Object.keys(raw).filter((k) => !covered.has(k) && raw[k] != null && raw[k] !== "").length;
+  return { top, more };
+}
+function decisionCodeError(decision) {
+  if (!String(decision ?? "").trim())
+    return "A decision code is required.";
+  if (/\s/.test(String(decision).trim()))
+    return "Use a short code without spaces, e.g. override_gate.";
+  return null;
+}
+function workstreamSlugError(workstream) {
+  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes("..")) ? "Workstream must be a Workstream slug (letters, digits, . _ -)." : null;
+}
+function evidenceJsonError(ev) {
+  if (!ev)
+    return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(ev);
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed === undefined)
+    return "Evidence is not valid JSON.";
+  if (!isPlainRecord(parsed))
+    return "Evidence must be a JSON object.";
+  if (utf8Bytes(JSON.stringify(parsed)) > EVIDENCE_MAX_BYTES)
+    return "Evidence must be 16 KiB or less.";
+  return null;
+}
+var isHumanDecisionPhase = (v) => typeof v === "string" && HUMAN_DECISION_PHASES.includes(v);
+function validateDecisionDraft(f) {
+  const v = f || {};
+  const errors = {};
+  const decisionErr = decisionCodeError(v.decision);
+  if (decisionErr)
+    errors.decision = decisionErr;
+  if (!String(v.why ?? "").trim())
+    errors.why = "Explain why; a future reader needs it.";
+  if (!isHumanDecisionPhase(v.phase))
+    errors.phase = "Choose a phase.";
+  const workstreamErr = workstreamSlugError(String(v.workstream ?? "").trim());
+  if (workstreamErr)
+    errors.workstream = workstreamErr;
+  const evidenceErr = evidenceJsonError(String(v.evidence ?? "").trim());
+  if (evidenceErr)
+    errors.evidence = evidenceErr;
+  return errors;
+}
+var OPTIONAL_BODY_FIELDS = ["result", "repo", "workstream", "card_id"];
+function humanDecisionBody(f, target, idempotencyKey) {
+  const v = f || {};
+  const body = { decision: String(v.decision).trim(), phase: v.phase, why: String(v.why).trim(), confirmed: true };
+  for (const k of OPTIONAL_BODY_FIELDS) {
+    const s = String(v[k] ?? "").trim();
+    if (s)
+      body[k] = s;
+  }
+  if (target?.id)
+    body.supersedes_id = String(target.id);
+  const ev = String(v.evidence ?? "").trim();
+  if (ev)
+    body.evidence = JSON.parse(ev);
+  if (idempotencyKey)
+    body.idempotency_key = idempotencyKey;
+  return body;
+}
+var APPROVE_DESIGN_CODES = new Set(["approve_design", "design_approved"]);
+var REVISE_DESIGN_CODES = new Set(["request_design_revision", "design_revision_requested"]);
+function designDecisionRows(card, trailRows) {
+  return (Array.isArray(trailRows) ? trailRows : []).filter((d) => !!d && !d.is_superseded && (APPROVE_DESIGN_CODES.has(low(d.decision)) || REVISE_DESIGN_CODES.has(low(d.decision))) && (d.card_id === card.id || !d.card_id && low(d.phase) === "design"));
+}
+var isAwaitableDesign = (card) => !!card && card.phase === "design" && card.arena_role !== "candidate" && (card.status === "done" || card.status === "review");
+function designApprovalState(card, wsCards, trailRows) {
+  if (!isAwaitableDesign(card))
+    return null;
+  const newest = designDecisionRows(card, trailRows).sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0];
+  if (newest)
+    return APPROVE_DESIGN_CODES.has(low(newest.decision)) ? "approved" : "revising";
+  if ((Array.isArray(wsCards) ? wsCards : []).some((c) => c && normalizeWirePhase(c.phase) === "build" && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id))
+    return null;
+  return "awaiting";
+}
+
+// src/desktop/api/queries.ts
+var MODELS_QUERY_KEY = ["factonio", "models"];
+var REPOS_QUERY_KEY = ["factonio", "repos"];
+function retryQuery(query, queryClient, queryKey) {
+  if (typeof query?.refetch === "function")
+    return query.refetch();
+  if (typeof queryClient?.invalidateQueries === "function")
+    return queryClient.invalidateQueries({ queryKey });
+  return null;
+}
+function invalidateKeys(queryClient, keys) {
+  for (const queryKey of keys) {
+    try {
+      queryClient?.invalidateQueries?.({ queryKey });
+    } catch {}
+  }
+}
+
 // src/desktop/views/ledger/draft.ts
 var ACCEPT_RISK = "accept_risk";
 var WHY_MAX = 4000;
@@ -5176,12 +6709,45 @@ function GuardBar({ setGuard, onClose }) {
     ]
   });
 }
-function Composer({ mode, target, phases, scope, base, initial, restored, busy, error, onPost, onDraft, onClose, onSaved }) {
+function PhaseNotice({ feed }) {
+  if (feed.cached) {
+    return feed.error === null ? null : /* @__PURE__ */ jsx20("p", {
+      className: "fc2-note",
+      role: "status",
+      children: `Phase list refresh paused: ${feed.error}`
+    });
+  }
+  if (feed.error === null)
+    return /* @__PURE__ */ jsx20("p", {
+      className: "fc2-note",
+      role: "status",
+      "aria-busy": "true",
+      children: "Loading phases…"
+    });
+  return /* @__PURE__ */ jsxs15("div", {
+    className: "fc2-err",
+    role: "alert",
+    children: [
+      /* @__PURE__ */ jsx20("span", {
+        children: feed.error
+      }, "m"),
+      /* @__PURE__ */ jsx20("button", {
+        type: "button",
+        className: "fc2-btn fc2-btn--sm",
+        "data-action": "retry-phases",
+        onClick: feed.retry,
+        children: "Retry"
+      }, "r")
+    ]
+  });
+}
+function Composer({ mode, target, phases, phaseFeed, scope, base, initial, restored, busy, error, onPost, onDraft, onClose, onSaved }) {
   const [edited, setDraft] = useState(initial);
   const draft = withDefaultPhase(edited, target, phases);
   const [shown, setShown] = useState({});
   const [guard, setGuard] = useState(false);
   const locked = busy;
+  const waiting = !phaseFeed.cached;
   const set = (patch) => setDraft((d) => {
     const next = { ...withDefaultPhase(d, target, phases), ...patch };
     onDraft(next);
@@ -5197,6 +6763,8 @@ function Composer({ mode, target, phases, scope, base, initial, restored, busy, 
   };
   const submit = async (e) => {
     e?.preventDefault?.();
+    if (waiting)
+      return;
     const errors = draftErrors(draft, phases);
     setShown(errors);
     if (Object.keys(errors).length > 0)
@@ -5263,11 +6831,14 @@ function Composer({ mode, target, phases, scope, base, initial, restored, busy, 
           onChange: (e) => set({ why: String(e.target.value) })
         })
       }, "why"),
+      /* @__PURE__ */ jsx20(PhaseNotice, {
+        feed: phaseFeed
+      }, "pn"),
       /* @__PURE__ */ jsx20(PhaseSelect, {
         draft,
         phases,
         error: shown.phase,
-        disabled: locked,
+        disabled: locked || waiting,
         set
       }, "phase"),
       /* @__PURE__ */ jsx20(OverrideFields, {
@@ -5299,7 +6870,7 @@ function Composer({ mode, target, phases, scope, base, initial, restored, busy, 
             type: "submit",
             className: "fc2-btn fc2-btn--pri",
             "data-action": "save",
-            disabled: busy,
+            disabled: busy || waiting,
             "aria-busy": busy ? "true" : "false",
             onClick: (e) => {
               submit(e);
@@ -6103,10 +7674,20 @@ function LedgerHead({ compose, busy }) {
 function useLedgerMeta(ctx, status) {
   const repos = useV2Query(ctx, { queryKey: v2Key("repos"), queryFn: () => getRepos(ctx), enabled: hasCapability(status, "v2_repos") });
   const taxonomy = useV2Query(ctx, { queryKey: v2Key("taxonomy"), queryFn: () => taxonomyOnce(ctx), staleTime: Infinity, enabled: hasCapability(status, "v2_meta_taxonomy") });
+  const client = useQueryClient();
+  const q = taxonomy.query;
+  const phaseFeed = {
+    cached: q.data !== undefined,
+    error: q.isError ? parseV2Error(q.error).message : null,
+    retry: () => {
+      retryQuery(q, client, v2Key("taxonomy"));
+    }
+  };
   return {
     repos: (repos.query.data?.repos ?? []).map((r) => r.slug),
-    taxonomy: taxonomy.query.data ?? null,
-    phases: taxonomy.query.data?.phases ?? EMPTY_PHASES
+    taxonomy: q.data ?? null,
+    phases: q.data?.phases ?? EMPTY_PHASES,
+    phaseFeed
   };
 }
 function LedgerSurface({ ctx, status, openAuditTick }) {
@@ -6129,6 +7710,7 @@ function LedgerSurface({ ctx, status, openAuditTick }) {
         mode: open.mode,
         target: open.target,
         phases: meta.phases,
+        phaseFeed: meta.phaseFeed,
         scope: open.scope,
         ...c.props(open, rows.setFlash)
       }, `c-${open.token}`),
@@ -6318,1539 +7900,6 @@ function Banner({ tone, icon = "attention", role, title, children, action }) {
       action || null
     ]
   });
-}
-
-// src/desktop/pure/cards.ts
-var posInt = (n) => typeof n === "number" && Number.isInteger(n) && n > 0;
-function latestCard(cs) {
-  let best = null;
-  for (const c of cs) {
-    if (!best) {
-      best = c;
-      continue;
-    }
-    const d = (c.created_at ?? 0) - (best.created_at ?? 0);
-    if (d > 0 || d === 0 && String(c.id ?? "") > String(best.id ?? ""))
-      best = c;
-  }
-  return best;
-}
-
-// src/desktop/pure/checkTimers.ts
-var SLOW_DEFAULT_S = 60;
-var SLOW_CAP_S = 120;
-var finite2 = (v) => typeof v === "number" && Number.isFinite(v);
-var durationOrNull = (v) => finite2(v) && v >= 0 ? v : null;
-var timeoutOrNull = (v) => finite2(v) && Number.isInteger(v) && v > 0 ? v : null;
-var ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
-var isoOrNull = (v) => typeof v === "string" && ISO_DATE_TIME.test(v) && trailMs(v) !== null ? v : null;
-function elapsedSeconds(startedAt, durationS, running, nowMs) {
-  if (!running)
-    return durationOrNull(durationS);
-  const start = trailMs(isoOrNull(startedAt));
-  return start === null || !finite2(nowMs) ? null : Math.max(0, (nowMs - start) / 1000);
-}
-var slowThresholdS = (timeoutS) => finite2(timeoutS) && timeoutS > 0 ? Math.min(SLOW_CAP_S, timeoutS * 0.5) : SLOW_DEFAULT_S;
-var isSlowCheck = (running, elapsedS, timeoutS) => running === true && finite2(elapsedS) && elapsedS >= slowThresholdS(timeoutS);
-var isLiveGate = (g) => isPlainRecord(g) && g.live === true && g.status === "running";
-var repoSlug = (r) => low(r).replace(/[^a-z0-9]+/g, "-");
-var sameRepo = (a, b) => !a || !b || typeof a !== "string" || typeof b !== "string" || repoSlug(a) === repoSlug(b);
-function isMergedGate(g, mergedPrs) {
-  const n = g.pr_number;
-  if (!posInt(n))
-    return false;
-  return arrayOr(mergedPrs).some((e) => e === n || isPlainRecord(e) && e.number === n && sameRepo(e.repo, g.repo_slug || g.repo));
-}
-var workstreamMechanicalVerifications = (meta) => canonicalField(meta, "mechanical_verifications", "deterministic_gates");
-function hasLiveChecks(workstreams) {
-  if (!isPlainRecord(workstreams))
-    return false;
-  for (const ws of Object.values(workstreams)) {
-    const meta = recordOr(ws);
-    for (const g of arrayOr(workstreamMechanicalVerifications(meta))) {
-      if (isLiveGate(g) && !isMergedGate(g, meta.merged_prs))
-        return true;
-    }
-  }
-  return false;
-}
-var NO_LIVE_DETAIL = { session: null, expanded: new Set };
-var NO_TIMER = new Set(["queued", "skipped"]);
-function checkTimer(t, state, nowMs, timeoutS = null) {
-  if (NO_TIMER.has(state))
-    return { text: null, slow: false };
-  const running = state === "running";
-  const s = elapsedSeconds(t.startedAt, t.durationS, running, nowMs);
-  return { text: s === null ? null : fmtDur(s), slow: isSlowCheck(running, s, timeoutS) };
-}
-
-// src/desktop/pure/pipeline.ts
-var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "Queued", held: "Held", fast: "Covered by Harness", attention: "Rejected", needs_input: "Inconclusive", countersigned: "Countersigned" };
-var BUILD_WORD = { done: "Done", running: "Running", attention: "Blocked", needs_input: "Needs reply", queued: "Queued", pending: "Queued" };
-var CK_WORD = { pass: "Passed", fail: "Blocked", pending: "Running", skipped: "Skipped", queued: "Queued", running: "Running" };
-var CHECK_GROUP_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped", queued: "Queued", running: "Running" };
-var wordOf = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
-var GATE_SUB = { ready: "Ready", running: "Running" };
-function gateNodeView(gate) {
-  if (gate.state === "merged")
-    return { label: "Merged", icon: "merge", sub: null };
-  if (gate.state === "ready")
-    return { label: gate.label, icon: "publish", sub: "Ready" };
-  return { label: gate.label, icon: "ring", sub: wordOf(GATE_SUB, gate.state) ?? "Waiting" };
-}
-var checksWord = (checks) => checks ? checks.fastPath ? "Fast-path" : wordOf(CK_WORD, checks.status) ?? null : null;
-var VERIFY_PRIORITY = [["attention", "Rejected"], ["needs_input", "Inconclusive"], ["running", "Running"], ["held", "Held"], ["countersigned", "Countersigned"]];
-var passed = (state) => state === "done" || state === "fast";
-function verifyWord(diff, bb) {
-  for (const [state, word] of VERIFY_PRIORITY)
-    if (diff === state || bb === state)
-      return word;
-  return passed(diff) && passed(bb) ? "Passed" : "Queued";
-}
-var retryWord = (r) => r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ""}` : null;
-function flowAria(flow, checks, gatePill) {
-  const ck = checksWord(checks) ?? "Queued";
-  const g = gatePill ? { label: "Merge Gate", sub: gatePill } : gateNodeView(flow.gate);
-  return [
-    `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
-    `Mechanical Verification ${ck}`,
-    `Code Check ${wordOf(VF_WORD, flow.diff) ?? flow.diff}`,
-    `Behavior Check ${wordOf(VF_WORD, flow.bb) ?? flow.bb}`,
-    g.sub ? `${g.label} ${g.sub}` : g.label,
-    retryWord(flow.retry)
-  ].filter(Boolean).join("; ");
-}
-var checkGroupWord = (state) => wordOf(CHECK_GROUP_WORD, state) ?? state;
-var RATIO = /^(\d+)\/(\d+)$/;
-function parseRatio(n) {
-  const m = typeof n === "string" ? RATIO.exec(n) : null;
-  return m ? [Number(m[1]), Number(m[2])] : null;
-}
-function isFailingRatio(n) {
-  const r = parseRatio(n);
-  return r !== null && r[0] < r[1];
-}
-function harnessValue(h) {
-  if (h.state === "skipped" || h.state === "queued")
-    return checkGroupWord(h.state);
-  if (h.state === "fail")
-    return isFailingRatio(h.n) ? h.n : "Failed";
-  return h.n || (h.state === "fast" ? "Passed" : checkGroupWord(h.state));
-}
-function checkValues(c) {
-  return { harness: harnessValue(c.harness), formal: checkGroupWord(c.formal.state) };
-}
-var RUNNING = {
-  build: (f) => f.impl === "running",
-  checks: (_f, c) => (c?.status === "running" || c?.status === "pending") && !c.fastPath,
-  code: (f) => f.diff === "running",
-  behavior: (f) => f.bb === "running",
-  verify: (f) => f.diff === "running" || f.bb === "running",
-  gate: (f) => f.gate.state === "running"
-};
-function isStageRunning(stage, flow, checks) {
-  return Object.hasOwn(RUNNING, stage) ? RUNNING[stage](flow, checks) : false;
-}
-var ANCHOR = { build: "build", history: "build", checks: "checks", code: "split", behavior: "split", gate: "gate" };
-function detailAnchor(sel, hasChecks) {
-  const a = typeof sel === "string" && Object.hasOwn(ANCHOR, sel) ? ANCHOR[sel] : null;
-  return a === "checks" && !hasChecks ? "gate" : a;
-}
-
-// src/desktop/pure/checks.ts
-var MECHANICAL_VERIFY_DECISIONS = new Set(["mechanical_verify", "deterministic_verify"]);
-var isMechanicalVerifyDecision = (d) => MECHANICAL_VERIFY_DECISIONS.has(d);
-var MECHANICAL_ONLY_MODES = new Set(["mechanical_only", "layer_a_deterministic"]);
-var isMechanicalOnlyMode = (m) => MECHANICAL_ONLY_MODES.has(m);
-var LEGACY_WIRE_KEYS = [
-  ["mechanical_checks", "local_layer_a"],
-  ["mechanical_checks_failed", "local_layer_a_failed"],
-  ["check_groups", "pillars"],
-  ["check_group_durations", "pillar_durations"]
-];
-function canonicalWire(g) {
-  const out = { ...g };
-  for (const [key, legacy] of LEGACY_WIRE_KEYS)
-    out[key] = canonicalField(g, key, legacy);
-  return out;
-}
-var CHECK_STATUSES = new Set(["pass", "fail", "pending", "skipped"]);
-var isCheckStatus = (s) => typeof s === "string" && CHECK_STATUSES.has(s);
-var checkStatus = (s, dflt) => isCheckStatus(s) ? s : dflt;
-var LIVE_CHECK_GROUP_STATES = new Set(["queued", "running"]);
-var checkGroupStatus = (s, dflt, live) => live && LIVE_CHECK_GROUP_STATES.has(s) ? s : checkStatus(s, dflt);
-var HOOK_STATUSES = new Set(["pending", "running", "pass", "fail"]);
-var statusOf = (v) => typeof v === "string" ? v : v && typeof v === "object" ? recordOr(v).status : undefined;
-var countOf = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
-var ratio = (a, b) => b > 0 ? `${a}/${b}` : null;
-var isCiPreGate = (v) => typeof v === "string" && CI_PREGATE_OPTIONS.includes(v);
-var ciPreGateOf = (v) => isCiPreGate(v) ? v : null;
-var headShaOf = (v) => typeof v === "string" && HEX_SHA.test(v) ? v.toLowerCase() : null;
-var canonicalRepoKey = (r) => low(r).replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
-function gateMatchesUnit(g, unit, gateRepo) {
-  const want = canonicalRepoKey(unit.repo);
-  if (want && canonicalRepoKey(gateRepo) !== want)
-    return false;
-  if (unit.kind === "pr")
-    return g.target_mode === "pr" && posInt(unit.number) && g.pr_number === unit.number;
-  return unit.kind === "local" && g.target_mode === "local" && typeof g.branch === "string" && g.branch === unit.branch;
-}
-var gateRepoOf = (g, fallback) => g.repo_slug || fallback;
-function harnessCounts(g, counts) {
-  const hooks = Array.isArray(g.hook_results) ? g.hook_results : null;
-  if (hooks)
-    return { harnessPassed: hooks.filter((h) => isPlainRecord(h) && h.ok === true).length, harnessTotal: hooks.length };
-  return { harnessPassed: countOf(counts.harness_passed), harnessTotal: countOf(counts.harness_total) };
-}
-function formalFields(g, counts) {
-  const fs = isPlainRecord(g.formal_spec) ? g.formal_spec : {};
-  return {
-    formal: statusOf(g.formal_spec),
-    formalInSync: typeof g.formal_in_sync === "boolean" ? g.formal_in_sync : fs.in_sync === true,
-    formalHooks: countOf(counts.formal_hooks ?? fs.hook_count),
-    formalStale: countOf(counts.formal_stale ?? fs.stale_count)
-  };
-}
-function ciFields(g, counts) {
-  const ci = isPlainRecord(g.ci_gate) ? g.ci_gate : {};
-  return {
-    ci: ci.status,
-    ciPolicy: ciPreGateOf(ci.policy),
-    ciPassed: countOf(counts.ci_passed ?? ci.checks_passed),
-    ciFailed: countOf(counts.ci_failed ?? ci.checks_failed),
-    ciPending: countOf(counts.ci_pending ?? ci.checks_pending)
-  };
-}
-function loosenFields(g, counts) {
-  const gl = g.gate_loosening;
-  const glObj = isPlainRecord(gl) ? gl : {};
-  const loosened = typeof gl === "boolean" ? gl : !(gl && typeof gl === "object" && glObj.loosened === false);
-  const findings = Array.isArray(glObj.findings) ? glObj.findings.length : 0;
-  return { loosened, findings: countOf(counts.gate_loosening_findings ?? findings) };
-}
-var MECHANICAL_CHECK_PHRASE = {
-  harness_valid: "Harness manifest invalid",
-  doctor: "Doctor failed",
-  read_only_probes: "Read-only probe failed",
-  formal_specs_in_sync: "Formal specs out of sync",
-  scripts: "Verification scripts failed",
-  repo_clean: "Working tree changed during checks",
-  not_run: "Harness checks did not run",
-  other: "Non-hook Harness check failed"
-};
-var MECHANICAL_CHECK_ORDER = Object.keys(MECHANICAL_CHECK_PHRASE);
-var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["read_only_probes_ok", "read_only_probes"], ["cqs_ok", "read_only_probes"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
-var COMMON_FLAGS = [["scripts_ok", "scripts"], ["repo_clean", "repo_clean"]];
-var HARNESS_TOKENS = new Set(HARNESS_FLAGS.map(([, t]) => t));
-var LEGACY_TOKENS = [["cqs", "read_only_probes"]];
-var MECHANICAL_CHECK_TOKEN_MAP = Object.fromEntries([...[...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]), ...LEGACY_TOKENS]);
-var KNOWN_FLAGS = new Set(["ran", "hooks_ok", ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)]);
-var isMechanicalCheckFlag = (k) => KNOWN_FLAGS.has(k) || k.endsWith("_ok");
-var ordered = (found) => MECHANICAL_CHECK_ORDER.filter((t) => found.has(t));
-var LEGACY_TOKEN_MAP = Object.fromEntries(LEGACY_TOKENS);
-var wireToken = (v) => {
-  if (typeof v !== "string")
-    return "other";
-  if (Object.hasOwn(LEGACY_TOKEN_MAP, v))
-    return LEGACY_TOKEN_MAP[v];
-  return Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? v : "other";
-};
-function subCheckToken(v, harnessPresent) {
-  const t = typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_TOKEN_MAP, v) ? MECHANICAL_CHECK_TOKEN_MAP[v] : "other";
-  return HARNESS_TOKENS.has(t) && !harnessPresent ? "other" : t;
-}
-function subCheckTokens(la, harnessPresent) {
-  if (!Object.hasOwn(la, "failed_sub_checks"))
-    return [];
-  const extra = la.failed_sub_checks;
-  return Array.isArray(extra) ? extra.map((v) => subCheckToken(v, harnessPresent)) : ["other"];
-}
-function rawMechanicalCheckTokens(la, harnessPresent) {
-  const failed = new Set(Object.keys(la).filter((k) => isMechanicalCheckFlag(k) && la[k] !== true));
-  if (failed.has("ran"))
-    return ["not_run"];
-  const found = new Set(subCheckTokens(la, harnessPresent));
-  for (const [flag, token] of harnessPresent ? [...HARNESS_FLAGS, ...COMMON_FLAGS] : COMMON_FLAGS)
-    if (failed.has(flag))
-      found.add(token);
-  for (const k of failed)
-    if (!KNOWN_FLAGS.has(k) || k === "cqs_ok" && !harnessPresent)
-      found.add("other");
-  return ordered(found);
-}
-var historicalCqsFailed = (v) => isPlainRecord(v) && Object.hasOwn(v, "cqs_ok") && v.cqs_ok !== true;
-var mechanicalChecksStatus = (v) => {
-  const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, "failed_sub_checks") ? v.failed_sub_checks : [];
-  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 && !historicalCqsFailed(v) ? statusOf(v) : "fail";
-};
-function mechanicalCheckFailedTokens(wire) {
-  const g = canonicalWire(wire);
-  if (mechanicalChecksStatus(g.mechanical_checks) !== "fail")
-    return [];
-  const failed = g.mechanical_checks_failed;
-  if (failed != null)
-    return Array.isArray(failed) ? ordered(new Set(failed.map(wireToken))) : ["other"];
-  return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : [];
-}
-function localMechanicalFailed(g) {
-  const listed = g.mechanical_checks_failed;
-  const raw = isPlainRecord(g.mechanical_checks) && rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true).length > 0;
-  return mechanicalChecksStatus(g.mechanical_checks) === "fail" || listed != null && !(Array.isArray(listed) && listed.length === 0) || raw;
-}
-function mechanicalCheckFields(g, counts) {
-  const la = isPlainRecord(g.mechanical_checks) ? g.mechanical_checks : {};
-  const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run);
-  return { harnessFailed: mechanicalCheckFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) };
-}
-function checkGroupTiming(g, key) {
-  const p = recordOr(recordOr(g.check_groups)[key]);
-  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.check_group_durations)[key]) };
-}
-function hasControlChar(s) {
-  for (const ch of s) {
-    const code = ch.charCodeAt(0);
-    if (code < 32 || code === 127)
-      return true;
-  }
-  return false;
-}
-var publicName = (v) => {
-  const s = barrierStr(v);
-  return s && s === s.trim() && !hasControlChar(s) ? s : null;
-};
-function hookOf(h) {
-  const r = recordOr(h);
-  const name = publicName(r.name);
-  if (!isPlainRecord(h) || !name || !HOOK_STATUSES.has(r.status))
-    return null;
-  const kind = barrierStr(r.kind);
-  return { name, kind, optional: r.optional === true, status: r.status, startedAt: isoOrNull(r.started_at), durationS: durationOrNull(r.duration_s), timeoutS: timeoutOrNull(r.timeout_s) };
-}
-function hooksOf(raw) {
-  const out = [];
-  for (const h of arrayOr(raw)) {
-    const hook = hookOf(h);
-    if (hook)
-      out.push(hook);
-  }
-  return out;
-}
-function timingFields(g) {
-  return {
-    live: g.live === true && g.status === "running",
-    startedAt: isoOrNull(g.started_at),
-    durationS: durationOrNull(g.duration_s),
-    timings: { harness: checkGroupTiming(g, "harness"), formal: checkGroupTiming(g, "formal"), ci: checkGroupTiming(g, "ci") },
-    hooks: hooksOf(g.hooks)
-  };
-}
-function normalizeGate(wire, decisionId) {
-  const g = canonicalWire(wire);
-  const counts = isPlainRecord(g.counts) ? g.counts : {};
-  const loosen = loosenFields(g, counts);
-  return {
-    localFailed: loosen.loosened || localMechanicalFailed(g),
-    status: g.status,
-    ...timingFields(g),
-    harnessPresent: g.harness_present,
-    targetMode: g.target_mode,
-    harness: mechanicalChecksStatus(g.mechanical_checks),
-    ...harnessCounts(g, counts),
-    ...mechanicalCheckFields(g, counts),
-    ...formalFields(g, counts),
-    ...ciFields(g, counts),
-    ...loosen,
-    fastMode: isMechanicalOnlyMode(g.blackbox_mode),
-    headSha: headShaOf(g.head_sha),
-    ts: g.ts,
-    decisionId: typeof decisionId === "string" ? decisionId : null
-  };
-}
-var isActiveReceipt = (d) => isPlainRecord(d) && isMechanicalVerifyDecision(d.decision) && !d.is_superseded && !!d.evidence && typeof d.evidence === "object";
-var byTsDesc = (a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0);
-function trailGate(unit, trailRows) {
-  const rows = arrayOr(trailRows).filter(isActiveReceipt).filter((d) => gateMatchesUnit(d.evidence, unit, d.repo_slug || d.evidence.repo));
-  const row = rows.sort(byTsDesc)[0];
-  return row ? normalizeGate({ ...row.evidence, blackbox_mode: undefined, ts: row.ts }, row.id) : null;
-}
-function findUnitGate(unit, gates, trailRows) {
-  const g = arrayOr(gates).filter(isPlainRecord).find((x) => gateMatchesUnit(x, unit, gateRepoOf(x, x.repo)));
-  return g ? normalizeGate(g, g.decision_id) : trailGate(unit, trailRows);
-}
-var failedText = (label, n) => n ? `${label} failed (${n} checks passed)` : `${label} failed`;
-var formalFailText = (n) => n.formalInSync ? "Formal Check failed" : `Formal Check out of sync (${n.formalStale || 1} of ${n.formalHooks || 1} stale)`;
-function mechanicalCheckPhrase(t, n) {
-  const scripts = t === "scripts" && n.scriptsPassed < n.scriptsRun ? ` (${n.scriptsPassed}/${n.scriptsRun} passed)` : "";
-  return MECHANICAL_CHECK_PHRASE[t] + scripts;
-}
-var mechanicalCheckReason = (n) => n.harnessFailed.map((t) => mechanicalCheckPhrase(t, n)).join(", ");
-var allHooksPassedText = (total) => `Harness check failed (all ${total} hooks passed)`;
-function harnessFailText(n, harness) {
-  if (harness.n)
-    return failedText("Harness", harness.n);
-  if (n.harnessFailed.length > 0)
-    return mechanicalCheckReason(n);
-  return n.harnessTotal > 0 ? allHooksPassedText(n.harnessTotal) : "Harness failed";
-}
-function failReason(n, harness, formal, ci) {
-  if (n.loosened)
-    return `Gate Loosening detected (${plural(n.findings || 1, "finding", "findings")})`;
-  if (harness.state === "fail")
-    return harnessFailText(n, harness);
-  if (formal.state === "fail")
-    return formalFailText(n);
-  if (n.harnessFailed.length > 0)
-    return mechanicalCheckReason(n);
-  return ci.state === "fail" ? failedText("CI", ci.n) : "Mechanical Verification failed";
-}
-function gateReason(n, status, harness, formal, ci) {
-  if (status === "fail")
-    return ["AI checks held", failReason(n, harness, formal, ci)];
-  if (status === "pending" && ci.state !== "pending" && harness.state === "pending")
-    return ["Waiting for the Harness", null];
-  if (status === "pending")
-    return ["Waiting on CI", `${plural(n.ciPending, "check", "checks")} pending`];
-  if (status === "skipped")
-    return ["No Harness in this repository", "AI checks run directly"];
-  return [null, null];
-}
-function noHarnessStatus(status, ciState, harness) {
-  if (status !== "pass" && status !== "skipped")
-    return status;
-  if (harness === "fail")
-    return "fail";
-  return ciState === "fail" || ciState === "pending" ? ciState : "skipped";
-}
-function harnessBoundStatus(status, harness) {
-  if (status !== "pass")
-    return status;
-  const h = checkStatus(harness, "pending");
-  return h === "fail" || h === "pending" ? h : status;
-}
-function unitCheckStatus(n, ciState) {
-  if (n.live)
-    return "running";
-  const status = checkStatus(n.status, "pending");
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState, n.harness) : harnessBoundStatus(status, n.harness);
-}
-var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "pending" && !n.live || state === "fail" && n.harnessPassed >= n.harnessTotal;
-function harnessCheckGroup(n, fastPath) {
-  const noHarness = !n.live && n.harnessPresent === false;
-  let state = noHarness ? "skipped" : n.loosened ? "fail" : checkGroupStatus(n.harness, "pending", n.live);
-  if (fastPath && state === "pass")
-    state = "fast";
-  const hidden = state === "queued" || hideHarnessRatio(n, state);
-  return { state, n: hidden ? null : ratio(n.harnessPassed, n.harnessTotal), ...n.timings.harness };
-}
-function ciCheckGroup(n, state) {
-  const counted = state !== "skipped" && state !== "queued";
-  return { state, n: counted ? ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending) : null, policy: n.ciPolicy, ...n.timings.ci };
-}
-function buildAfterGate(unit, n) {
-  const gateAt = trailMs(n.ts);
-  const impl = latestCard(arrayOr(unit.cards).filter((c) => isPlainRecord(c) && normalizeWirePhase(c.phase) === "build"));
-  return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt;
-}
-function checksLead(n, status, fastPath, groups) {
-  const [lead, reason] = gateReason(n, status, ...groups);
-  if (lead)
-    return [lead, reason];
-  return fastPath ? ["Behavior Check covered by Harness", reason] : [lead, reason];
-}
-function resolveUnitMechanicalVerification(unit, gates, trailRows = null) {
-  const u = unit || {};
-  const n = findUnitGate(u, gates, trailRows);
-  if (!n || buildAfterGate(u, n))
-    return null;
-  const ciState = checkGroupStatus(n.ci, "pending", n.live);
-  const status = unitCheckStatus(n, ciState);
-  const fastPath = n.fastMode && status === "pass" && n.harness === "pass";
-  const harness = harnessCheckGroup(n, fastPath);
-  const formal = { state: checkGroupStatus(n.formal, "skipped", n.live), ...n.timings.formal };
-  const ci = ciCheckGroup(n, ciState);
-  const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci]);
-  const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks };
-  return { status, ...timing, fastPath, blocked: status === "fail" || status === "pending", localFailed: n.localFailed, harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha };
-}
-var QUEUED_TIMING = { startedAt: null, durationS: null };
-var QUEUED_CHECKS = Object.freeze({
-  status: "queued",
-  live: false,
-  fastPath: false,
-  blocked: false,
-  localFailed: false,
-  ...QUEUED_TIMING,
-  harness: { state: "queued", n: null, ...QUEUED_TIMING },
-  formal: { state: "queued", ...QUEUED_TIMING },
-  ci: { state: "queued", n: null, policy: null, ...QUEUED_TIMING },
-  hooks: [],
-  lead: null,
-  reason: null,
-  decisionId: null,
-  headSha: null
-});
-var displayUnitChecks = (checks) => checks ?? QUEUED_CHECKS;
-var CHECK_GROUP_KEYS = ["harness", "formal"];
-var checkGroupState = (c, k) => c[k].state;
-function blockingCheckGroup(c) {
-  if (!c.blocked)
-    return null;
-  return CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "fail") ?? CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "pending") ?? null;
-}
-var LOCAL_HOLD = new Set(["fail", "pending"]);
-var CHECK_GROUP_LABEL = { harness: "Harness", formal: "Formal Check" };
-var CHECK_GROUP_TONE = { pass: "ok", fast: "ok", fail: "bad", pending: "run", running: "run" };
-var checkGroupTone = (state) => Object.hasOwn(CHECK_GROUP_TONE, state) ? CHECK_GROUP_TONE[state] : "wait";
-var ofTotal = (n, what) => {
-  const [a, b] = (n || "").split("/");
-  return a && b ? `${a} of ${b} ${what} passed` : null;
-};
-var HARNESS_DETAIL = { pass: "All required hooks passed", fast: "Fast-path: Behavior Check covered by Harness", fail: "Harness failed", pending: "Waiting for the Harness", skipped: "No Harness in this repository", queued: "Waiting to start", running: "Running required hooks" };
-var FORMAL_DETAIL = { pass: "Formal specs in sync with this commit", fail: "Formal Check failed or out of sync", pending: "Waiting for the Formal Check", skipped: "No formal specs declared", queued: "Waiting to start", running: "Checking formal specs" };
-var fixed = (table, state) => Object.hasOwn(table, state) ? table[state] : "Status unknown";
-function failingHarnessDetail(c) {
-  const r = parseRatio(c.harness.n);
-  if (r && r[0] < r[1])
-    return `${r[0]} of ${r[1]} hooks passed`;
-  return c.reason || (r && r[1] > 0 ? allHooksPassedText(r[1]) : fixed(HARNESS_DETAIL, "fail"));
-}
-function harnessDetail(c) {
-  const h = c.harness;
-  if (h.state === "fast")
-    return fixed(HARNESS_DETAIL, "fast");
-  if (h.state === "fail")
-    return failingHarnessDetail(c);
-  return ofTotal(h.n, "hooks") ?? fixed(HARNESS_DETAIL, h.state);
-}
-var checkGroupDetail = (c, k) => k === "harness" ? harnessDetail(c) : fixed(FORMAL_DETAIL, c.formal.state);
-function checkGroupRows(c) {
-  const values = checkValues(c);
-  const blocking = blockingCheckGroup(c);
-  return CHECK_GROUP_KEYS.map((key) => {
-    const state = checkGroupState(c, key);
-    const held = key === blocking;
-    return { key, label: CHECK_GROUP_LABEL[key], state, value: values[key], tone: checkGroupTone(state), detail: checkGroupDetail(c, key), heldLead: held ? c.lead || "AI checks held" : null, heldReason: held ? c.reason : null };
-  });
-}
-function resolveGateVerifyOnCi(repo, defaults) {
-  const r = isPlainRecord(repo) ? repo : {};
-  const value = ciPreGateOf(r.gate_verify_on_ci);
-  let effective = value;
-  if (!effective)
-    effective = Object.hasOwn(r, "effective_gate_verify_on_ci") ? ciPreGateOf(r.effective_gate_verify_on_ci) : ciPreGateOf(recordOr(defaults).gate_verify_on_ci);
-  return { value, inherited: !value, effective };
-}
-var plainHas = (v, k) => isPlainRecord(v) && Object.hasOwn(v, k);
-var hasCiPreGate = (repo, defaults) => ["gate_verify_on_ci", "effective_gate_verify_on_ci"].some((k) => plainHas(repo, k)) || plainHas(defaults, "gate_verify_on_ci");
-
-// src/desktop/pure/forge.ts
-var FORGE_NAMES = { github: "GitHub", gitlab: "GitLab", local: "Local" };
-var forgeId = (v) => v === "github" || v === "gitlab" || v === "local" ? v : null;
-function forgeName(v) {
-  const id = forgeId(v);
-  return id && FORGE_NAMES[id];
-}
-function repoForgeText(r) {
-  const host = barrierStr(r?.host);
-  return `${forgeName(r?.forge) ?? "Unknown forge"}${host ? ` · ${host}` : ""}`;
-}
-var LINK_PATHS = { github: { change: "pull", issue: "issues" }, gitlab: { change: "-/merge_requests", issue: "-/issues" } };
-var isNumber = (n) => Number.isSafeInteger(n) && n > 0;
-var linkTo = (links, kind, n) => links && isNumber(n) ? `${links.base}/${LINK_PATHS[links.forge][kind]}/${n}` : null;
-var changeUrl = (links, n) => linkTo(links, "change", n);
-var issueUrl = (links, n) => linkTo(links, "issue", n);
-function changeLabel(links, n) {
-  if (links?.forge === "gitlab")
-    return `MR !${n}`;
-  return links?.forge === "github" ? `PR #${n}` : `Change #${n}`;
-}
-var CHANGE_URL_RE = /^https:\/\/[^/\s]+((?:\/[A-Za-z0-9_.-]+){2,}?)\/(?:pull|-\/merge_requests)\/\d+(?:[/?#]\S*)?$/i;
-function changeUrlRepo(url) {
-  const m = typeof url === "string" ? CHANGE_URL_RE.exec(url.trim()) : null;
-  return m ? m[1].slice(1) : null;
-}
-function cardChangeUrl(card) {
-  const change = card?.change;
-  return isPlainRecord(change) ? safeHttpsUrl(change.url) : null;
-}
-
-// src/desktop/pure/rebuildCmd.ts
-var SAFE_TOKEN = /^[A-Za-z0-9_@%+=:,./-]+$/;
-var quote = (a) => SAFE_TOKEN.test(a) ? a : `'${a.replaceAll("'", "'\\''")}'`;
-var PY_SPACE = "[\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]";
-var PY_BLANK = new RegExp(`^${PY_SPACE}*$`);
-var PY_EDGE_SPACE = new RegExp(`^${PY_SPACE}|${PY_SPACE}$`);
-function badCodePoint(ch) {
-  const c = ch.codePointAt(0) ?? 0;
-  return c < 32 || c >= 127 && c <= 159 || c >= 55296 && c <= 57343;
-}
-function argvError(argv) {
-  if (argv.some((a) => PY_BLANK.test(a)))
-    return "Arguments can’t be blank.";
-  if (argv.some((a) => [...a].some(badCodePoint)))
-    return "Command has invalid characters.";
-  const program = argv[0] ?? "";
-  if (PY_EDGE_SPACE.test(program))
-    return "The program can’t start or end with spaces.";
-  if (program.startsWith("-"))
-    return "The program can’t start with “-”.";
-  return null;
-}
-var isArgv = (v) => Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string") && !argvError(v);
-function formatRebuildCommand(argv) {
-  return isArgv(argv) ? argv.map(quote).join(" ") : "";
-}
-function plain(t, ch) {
-  if (ch === " " || ch === "\t") {
-    if (t.open)
-      t.argv.push(t.cur);
-    t.cur = "";
-    t.open = false;
-    return;
-  }
-  t.open = true;
-  if (ch === "'" || ch === '"' || ch === "\\")
-    t.mode = ch;
-  else
-    t.cur += ch;
-}
-var STEP = {
-  "": plain,
-  "'": (t, ch) => {
-    if (ch === "'")
-      t.mode = "";
-    else
-      t.cur += ch;
-  },
-  '"': (t, ch) => {
-    if (ch === '"')
-      t.mode = "";
-    else if (ch === "\\")
-      t.mode = '"\\';
-    else
-      t.cur += ch;
-  },
-  "\\": (t, ch) => {
-    t.cur += ch;
-    t.mode = "";
-  },
-  '"\\': (t, ch) => {
-    t.cur += ch === '"' || ch === "\\" ? ch : `\\${ch}`;
-    t.mode = '"';
-  }
-};
-var UNCLOSED = {
-  "": "",
-  "'": "Unclosed single quote.",
-  '"': "Unclosed double quote.",
-  '"\\': "Unclosed double quote.",
-  "\\": "Trailing backslash."
-};
-function tokenize(s) {
-  const t = { argv: [], cur: "", open: false, mode: "" };
-  for (const ch of s)
-    STEP[t.mode](t, ch);
-  if (t.mode)
-    return { error: UNCLOSED[t.mode] };
-  plain(t, " ");
-  return { argv: t.argv };
-}
-function parseRebuildCommand(input) {
-  const s = input ?? "";
-  if (typeof s !== "string")
-    return { ok: false, error: "Command must be text." };
-  if (PY_BLANK.test(s))
-    return { ok: true, argv: null };
-  const t = tokenize(s);
-  if ("error" in t)
-    return { ok: false, error: t.error };
-  const error = argvError(t.argv);
-  return error ? { ok: false, error } : { ok: true, argv: t.argv };
-}
-function sameDraftValue(a, b) {
-  if (Array.isArray(a) && Array.isArray(b))
-    return a.length === b.length && a.every((x, i) => x === b[i]);
-  return a === b;
-}
-
-// src/desktop/pure/repos.ts
-var controlChars = (s) => [...s].some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127);
-function validateRepoDraft(draft) {
-  const d = draft || {};
-  const errors = {};
-  const branch = String(d.default_branch ?? "").trim();
-  if (!branch)
-    errors.default_branch = "Branch is required.";
-  else if (/\s/.test(branch))
-    errors.default_branch = "Branch can’t contain spaces.";
-  else if (branch.includes(".."))
-    errors.default_branch = "Branch can’t contain “..”.";
-  else if (branch.startsWith("-"))
-    errors.default_branch = "Branch can’t start with “-”.";
-  else if (controlChars(branch))
-    errors.default_branch = "Branch has invalid characters.";
-  const roundsErr = validateRounds(d.max_retries);
-  if (roundsErr)
-    errors.max_retries = roundsErr;
-  const cmd = parseRebuildCommand(d.generated_rebuild_command);
-  if (!cmd.ok)
-    errors.generated_rebuild_command = cmd.error;
-  return errors;
-}
-var ROUNDS_WHOLE_MSG = "Must be a whole number, 1 or more.";
-var ROUNDS_RANGE_MSG = `Must be ${Number.MAX_SAFE_INTEGER} or less.`;
-function validateRounds(rounds) {
-  let big;
-  if (typeof rounds === "number") {
-    if (!Number.isInteger(rounds) || rounds < 1)
-      return ROUNDS_WHOLE_MSG;
-    if (!Number.isSafeInteger(rounds))
-      return ROUNDS_RANGE_MSG;
-    return null;
-  }
-  if (typeof rounds !== "string")
-    return ROUNDS_WHOLE_MSG;
-  const t = rounds.trim();
-  if (!/^[0-9]+$/.test(t))
-    return ROUNDS_WHOLE_MSG;
-  try {
-    big = BigInt(t);
-  } catch {
-    return ROUNDS_WHOLE_MSG;
-  }
-  if (big < 1n)
-    return ROUNDS_WHOLE_MSG;
-  if (big > BigInt(Number.MAX_SAFE_INTEGER))
-    return ROUNDS_RANGE_MSG;
-  return null;
-}
-var isPolicy = (v) => v === "auto" || v === "ask";
-function resolvePublishPolicy(repo, defaults) {
-  const own = repo?.publish_policy;
-  if (own !== undefined)
-    return isPolicy(own) ? own : "";
-  const global = defaults?.publish_policy;
-  if (global === undefined)
-    return "auto";
-  return isPolicy(global) ? global : "";
-}
-var isMergeMethod = (v) => typeof v === "string" && MERGE_METHOD_OPTIONS.includes(v);
-var mergeMethodOf = (v) => isMergeMethod(v) ? v : null;
-function resolveMergeMethod(repo, defaults) {
-  const r = recordOr(repo);
-  const value = mergeMethodOf(r.merge_method);
-  if (value)
-    return { value, inherited: false, effective: value };
-  const d = recordOr(defaults);
-  const source = Object.hasOwn(r, "effective_merge_method") ? r.effective_merge_method : Object.hasOwn(d, "merge_method") ? d.merge_method : "squash";
-  return { value: null, inherited: true, effective: mergeMethodOf(source) };
-}
-var hasMergeMethod = (repo, defaults) => Object.hasOwn(recordOr(repo), "merge_method") || Object.hasOwn(recordOr(repo), "effective_merge_method") || Object.hasOwn(recordOr(defaults), "merge_method");
-var inheritedMergeMethod = (repo, defaults) => resolveMergeMethod(mergeMethodOf(recordOr(repo).merge_method) ? {} : repo, defaults).effective;
-function mergeMethodHint(draft, repo, defaults) {
-  const own = mergeMethodOf(draft.merge_method);
-  const effective = own || inheritedMergeMethod(repo, defaults);
-  if (!effective)
-    return "The global merge method is invalid; pick a method for this repository.";
-  return `${MERGE_METHOD_HINT[effective]}${own ? "" : " (inherited)"}`;
-}
-var inheritsMergeMethod = (v) => v == null || ["", "inherit"].includes(String(v).trim().toLowerCase());
-function seedRepoDraft(repo, defaults) {
-  return {
-    default_branch: String(repo.default_branch ?? ""),
-    merge_policy: String(repo.merge_policy ?? "auto"),
-    merge_method: inheritsMergeMethod(repo.merge_method) ? "" : String(repo.merge_method),
-    publish_policy: resolvePublishPolicy(repo, defaults),
-    max_retries: repo.max_retries == null ? "" : String(repo.max_retries),
-    design_provider: repo.design_provider ? String(repo.design_provider) : "",
-    design_approval: repo.design_approval ? String(repo.design_approval) : "",
-    default_rigor: repo.default_rigor ? String(repo.default_rigor) : "",
-    gate_verify_on_ci: repo.gate_verify_on_ci ? String(repo.gate_verify_on_ci) : "",
-    generated_rebuild_command: formatRebuildCommand(repo.generated_rebuild_command)
-  };
-}
-var orNull = (v) => v || null;
-function normalizeRepoDraft(d) {
-  const rounds = String(d.max_retries ?? "").trim();
-  const n = /^[0-9]+$/.test(rounds) ? Number(rounds) : NaN;
-  const cmd = parseRebuildCommand(d.generated_rebuild_command);
-  return {
-    default_branch: String(d.default_branch ?? "").trim(),
-    merge_policy: String(d.merge_policy ?? ""),
-    merge_method: inheritsMergeMethod(d.merge_method) ? "inherit" : String(d.merge_method),
-    publish_policy: String(d.publish_policy ?? ""),
-    max_retries: Number.isSafeInteger(n) ? String(n) : rounds,
-    design_provider: orNull(d.design_provider),
-    design_approval: orNull(d.design_approval),
-    default_rigor: orNull(d.default_rigor),
-    gate_verify_on_ci: orNull(d.gate_verify_on_ci),
-    generated_rebuild_command: cmd.ok ? cmd.argv : String(d.generated_rebuild_command)
-  };
-}
-function repoDraftChanges(edits, repo, defaults) {
-  const own = edits || {};
-  const next = normalizeRepoDraft({ ...seedRepoDraft(repo || {}, defaults), ...own });
-  const base = normalizeRepoDraft(seedRepoDraft(repo || {}, defaults));
-  const body = {};
-  for (const k of REPO_FIELD_ORDER) {
-    if (!Object.prototype.hasOwnProperty.call(own, k) || sameDraftValue(next[k], base[k]))
-      continue;
-    body[k] = k === "max_retries" ? Number(next[k]) : next[k];
-  }
-  return body;
-}
-var REST_ERROR_RE = /(?:^|[^0-9])([1-5][0-9]{2}):\s?([\s\S]*)$/;
-function restErrorMatch(e, err) {
-  return REST_ERROR_RE.exec(String(e.message ?? err ?? ""));
-}
-function restErrorParts(err) {
-  const e = recordOr(err);
-  const status = Number(e.statusCode ?? e.status ?? fieldOf(e.response, "status"));
-  const body = e.body ?? e.data ?? fieldOf(e.response, "data");
-  const m = restErrorMatch(e, err);
-  return { status: !(status >= 100) && m ? Number(m[1]) : status, body: body == null && m ? m[2] : body };
-}
-function unwrapFastApiDetail(detail) {
-  let d = detail;
-  for (let i = 0;i < 2 && isPlainRecord(d); i++)
-    d = d.detail ?? d.error ?? d.message ?? "";
-  return d;
-}
-var validationItemText = (x) => x && typeof x === "object" ? fieldOf(x, "msg") || JSON.stringify(x) : String(x);
-function errorDetailText(body) {
-  let detail = body;
-  if (typeof detail === "string") {
-    const t = detail.trim();
-    try {
-      detail = JSON.parse(t);
-    } catch {
-      detail = t;
-    }
-  }
-  detail = unwrapFastApiDetail(detail);
-  if (Array.isArray(detail))
-    detail = detail.map(validationItemText).join("; ");
-  return String(detail ?? "").trim();
-}
-function describeSaveError(err) {
-  const { status, body } = restErrorParts(err);
-  if (!(status >= 100))
-    return { status: null, detail: "" };
-  const detail = errorDetailText(body);
-  return { status, detail: detail || `HTTP ${status}` };
-}
-function ciPreGateBase(effective, rigor) {
-  if (effective === "auto") {
-    return rigor === "high" ? "High-rigor PRs wait for CI before AI checks run — this repository is high rigor, so its PRs wait." : "High-rigor PRs wait for CI before AI checks run; this repository is standard, so automated checks run locally.";
-  }
-  if (effective === "always")
-    return "Every PR waits for CI before AI checks run.";
-  if (effective === "never")
-    return "Automated checks run locally only; CI is checked at the Merge Gate.";
-  return null;
-}
-function ciPreGateHint(draft, _repo, defaults) {
-  const own = isCiPreGate(draft.gate_verify_on_ci) ? draft.gate_verify_on_ci : null;
-  const base = ciPreGateBase(own || resolveGateVerifyOnCi({}, defaults).effective, draft.default_rigor || defaults?.default_rigor || "standard");
-  if (!base)
-    return "The global CI pre-gate setting is invalid; pick a policy for this repository.";
-  return `${base} Local branches always skip remote CI.${own ? "" : " (inherited)"}`;
-}
-var HARNESS_ICON = { ok: "shieldOk", error: "attention", absent: "shield" };
-var hookCount = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : 0;
-var badgeTitle = (title, sr) => ({ title: title.join(`
-`), sr });
-function presentHarnessBadge(h) {
-  const req = hookCount(h.required_hooks);
-  const opt = hookCount(h.optional_hooks);
-  const frozen = hookCount(h.frozen_visual_hooks);
-  const mode = typeof h.mode === "string" && /^[a-z_]{1,24}$/.test(h.mode) ? h.mode : "unknown";
-  const text = plural(req + opt, "hook", "hooks") + (frozen > 0 ? ` · ${frozen} frozen` : "");
-  return {
-    state: "ok",
-    key: "harness",
-    text,
-    ...badgeTitle([
-      `Harness · ${mode} mode`,
-      `${req} required + ${opt} optional hooks`,
-      `${hookCount(h.invariant_hooks)} invariant · ${hookCount(h.visual_diff_hooks)} visual_diff (${plural(frozen, "frozen baseline", "frozen baselines")})`,
-      "Read from .factonio/harness.json"
-    ], `Harness ${mode} mode: ${req} required and ${opt} optional hooks, ${hookCount(h.invariant_hooks)} invariant, ${hookCount(h.visual_diff_hooks)} visual diff, ${frozen} frozen.`)
-  };
-}
-function summarizeHarnessBadge(h) {
-  if (!isPlainRecord(h))
-    return null;
-  if (h.has_manifest_error === true) {
-    return {
-      state: "error",
-      key: "harness",
-      text: "error",
-      ...badgeTitle(["Harness manifest error", ".factonio/harness.json is malformed or uses an unsupported schema_version.", "Hook counts are not trusted until it is fixed.", "Run: hermes factonio harness check"], "Harness manifest error: .factonio/harness.json is malformed or uses an unsupported schema_version; run hermes factonio harness check.")
-    };
-  }
-  if (h.present === true && (h.mode === "verify_md_only" || h.mode === "markdown_only")) {
-    return { state: "ok", key: "harness", text: "md only", ...badgeTitle(["Harness · markdown only", ".factonio/verify.md present, no harness.json hooks"], "Harness markdown only: verify.md present, no hooks declared.") };
-  }
-  if (h.present === true)
-    return presentHarnessBadge(h);
-  return { state: "absent", key: null, text: "no harness", ...badgeTitle(["No .factonio/ harness in this repository.", "Verification falls back to repository defaults."], "No harness: verification falls back to repository defaults.") };
-}
-var AUDIT_CLASS_TONE = { clean: "ok", doc_drift: "warn", harness_gap: "bad", product_regression: "bad" };
-var AUDIT_ITEM_KEYS = ["message", "path", "file", "name", "glob", "hook"];
-function auditObjectText(x) {
-  if (typeof x.name === "string" && Array.isArray(x.changed_files))
-    return `${x.name} — ${x.changed_files.filter((f) => typeof f === "string").join(", ") || "covered files changed"}`;
-  for (const k of AUDIT_ITEM_KEYS) {
-    const v = x[k];
-    if (typeof v === "string")
-      return v;
-  }
-  try {
-    return JSON.stringify(x);
-  } catch {
-    return "";
-  }
-}
-function auditItemText(x) {
-  if (typeof x === "string")
-    return x;
-  if (x && typeof x === "object")
-    return auditObjectText(x);
-  return x == null ? "" : String(x);
-}
-var auditList = (v) => [...new Set(arrayOr(v).map(auditItemText).filter((s) => !!s && !mentionsHoldout(s)))];
-var isAuditSeverity = (v) => v === "clean" || v === "stale" || v === "missing";
-function auditSeverity(r) {
-  if (isAuditSeverity(r.severity))
-    return r.severity;
-  return r.drifted === true ? "stale" : r.drifted === false ? "clean" : "unknown";
-}
-function auditClassification(r, severity) {
-  const dc = r.drift_classification;
-  const named = typeof dc === "string" ? dc : dc && typeof dc === "object" && typeof fieldOf(dc, "classification") === "string" ? fieldOf(dc, "classification") : null;
-  return barrierStr(named) || (severity === "clean" ? "clean" : "unknown");
-}
-function auditGateLoosening(r) {
-  const gate = recordOr(r.gate_loosening);
-  const gateItems = auditList(gate.findings);
-  return gateItems.length ? gateItems : gate.loosened === true ? ["A required gate was loosened since the base."] : [];
-}
-var auditTone = (severity) => severity === "clean" ? "ok" : severity === "missing" ? "bad" : "warn";
-function formatHarnessAudit(res) {
-  const r = isPlainRecord(res) ? res : {};
-  const severity = auditSeverity(r);
-  const classification = auditClassification(r, severity);
-  return {
-    severity,
-    tone: auditTone(severity),
-    mode: barrierStr(r.mode) || (r.present === false ? "absent" : "unknown"),
-    classification,
-    classTone: AUDIT_CLASS_TONE[classification] || "warn",
-    driftedFiles: auditList([...arrayOr(r.uncovered_changed_files), ...arrayOr(r.visual_baseline_changes)]),
-    staleInvariants: auditList(r.stale_invariants),
-    gateLoosening: auditGateLoosening(r),
-    manifestErrors: auditList(r.manifest_errors),
-    recommendations: auditList(r.recommendations),
-    head: barrierStr(r.head_commit) ? String(r.head_commit).slice(0, 7) : null
-  };
-}
-
-// src/desktop/pure/trail.ts
-var resultTone = (r) => TRAIL_TONE[String(r || "").toLowerCase()] || null;
-var DECISION_TITLES = {
-  change_gate: "Change gate check",
-  bootstrap_verify: "Bootstrap verify",
-  land_change: "Change landed",
-  countersign_rejection: "Rejection countersigned",
-  publish_change: "Publish change",
-  restack_change: "Change restacked",
-  close_change: "Change closed",
-  pr_gate: "Change gate check",
-  merge_pr: "Change landed",
-  publish_pr: "Publish change",
-  restack_pr: "Change restacked",
-  close_pr: "Change closed",
-  start_workstream: "Start workstream",
-  approve_design: "Design approved",
-  request_design_revision: "Design revision requested",
-  verify_code_verdict: "Code check verdict",
-  verify_behavior_verdict: "Behavior check verdict",
-  verify_diff_verdict: "Code check verdict",
-  verify_blackbox_verdict: "Behavior check verdict",
-  verify_panel_consensus: "Panel consensus",
-  escape_detected: "Escape detected",
-  harness_audit: "Harness audit",
-  spawn_verify: "Spawn verification",
-  spawn_build: "Spawn build",
-  spawn_implement: "Spawn build",
-  arena_synthesis: "Arena synthesis",
-  gate_policy_change: "Gate policy change",
-  override_gate: "Human gate override",
-  archive_workstream: "Workstream archived",
-  mechanical_verify: "Automated checks",
-  deterministic_verify: "Automated checks"
-};
-function humanDecision(code) {
-  if (Object.hasOwn(DECISION_TITLES, String(code)))
-    return DECISION_TITLES[String(code)];
-  const s = String(code || "").replace(/_/g, " ").trim();
-  return (s.charAt(0).toUpperCase() + s.slice(1)).replace(/\b(pr|Pr)\b/g, "PR");
-}
-var evidenceList = (v) => Array.isArray(v) ? v.filter((x) => x != null && x !== "") : [];
-var evidenceCount = (v) => Array.isArray(v) ? evidenceList(v).length : typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
-var isArenaDecision = (d, e) => /(^|_)arena(_|$)/.test(String(d?.decision || "")) || e.arena_id != null && e.arena_id !== "";
-var isIntakeDecision = (d) => /^issue_intake/.test(String(d?.decision || ""));
-var evHas = (e, k) => e[k] != null && e[k] !== "";
-var shortEvidence = (v) => String(v).slice(0, 32);
-var scalarEvidence = (e, k) => evHas(e, k) && typeof e[k] !== "object";
-function addPill(ctx, key, pill, keys = [key]) {
-  keys.forEach((k) => ctx.used.add(k));
-  const v = ctx.e[key];
-  ctx.out.push({ key, title: `${key} ${Array.isArray(v) ? v.join(", ") : v}`, ...pill });
-}
-function startWorkstreamPills(d, ctx) {
-  if (d?.decision !== "start_workstream")
-    return;
-  const { e, used } = ctx;
-  used.add("mode");
-  used.add("kind");
-  used.add("read_only");
-  const key = Object.hasOwn(e, "mode") ? "mode" : "kind";
-  const mode = e[key];
-  if (evHas(e, key) && typeof mode === "string")
-    addPill(ctx, key, { label: "mode", text: shortEvidence(mode), tone: "info" });
-  if (e.read_only === true)
-    addPill(ctx, "read_only", { text: "read-only", tone: "warn" });
-}
-function arenaCandidatesPill(ctx) {
-  const candidates = ctx.e.candidates;
-  if (!Array.isArray(candidates) || !candidates.length)
-    return;
-  const vendors = candidates.map((c) => c && typeof c === "object" ? fieldOf(c, "vendor") : c).filter((v) => typeof v === "string" && v !== "");
-  const text = vendors.length && vendors.length <= 3 && vendors.length === candidates.length ? vendors.join(" · ") : String(candidates.length);
-  addPill(ctx, "candidates", { label: "candidates", text: shortEvidence(text), title: `candidates ${vendors.join(", ") || candidates.length}` });
-}
-function arenaPills(d, ctx) {
-  const { e } = ctx;
-  if (!isArenaDecision(d, e))
-    return;
-  if (scalarEvidence(e, "arena_id"))
-    addPill(ctx, "arena_id", { label: "arena", text: shortEvidence(e.arena_id) });
-  if (scalarEvidence(e, "target"))
-    addPill(ctx, "target", { label: "target", text: shortEvidence(e.target) });
-  arenaCandidatesPill(ctx);
-  if (scalarEvidence(e, "judge_vendor"))
-    addPill(ctx, "judge_vendor", { label: "judge", text: shortEvidence(e.judge_vendor) });
-}
-function intakeIssuePill(ctx, links) {
-  const { e } = ctx;
-  if (!evHas(e, "issue_number"))
-    return;
-  const n = Number(e.issue_number);
-  const href = issueUrl(links, n);
-  addPill(ctx, "issue_number", href ? { text: `#${n}`, href, title: `Open ${links?.repo} issue #${n}` } : { label: "issue", text: `#${shortEvidence(e.issue_number)}` });
-}
-var intakeVerdictTone = (v) => v === "verified_fix" ? "ok" : v === "fix_incomplete" ? "bad" : undefined;
-function intakeVerdictPill(ctx) {
-  if (!scalarEvidence(ctx.e, "verdict"))
-    return;
-  const v = String(ctx.e.verdict);
-  addPill(ctx, "verdict", { label: "verdict", text: shortEvidence(v), tone: intakeVerdictTone(v) });
-}
-var INTAKE_FLAGS = [["stop_the_line", "stop the line", "bad"], ["actionable", "actionable", "info"]];
-function intakeFlagPills(ctx) {
-  for (const [key, text, tone] of INTAKE_FLAGS) {
-    ctx.used.add(key);
-    const v = ctx.e[key];
-    const n = Array.isArray(v) ? evidenceList(v).length : 0;
-    if (v === true || n)
-      addPill(ctx, key, { text: n ? `${text} ${n}` : text, tone });
-  }
-}
-var positiveCount = (x) => typeof x === "number" && Number.isSafeInteger(x) && x > 0 ? x : 0;
-function intakeCountPill(ctx) {
-  const { e } = ctx;
-  ctx.used.add("counts");
-  const issues = evidenceCount(e.issue_numbers) || (isPlainRecord(e.counts) ? Object.values(e.counts).reduce((s, x) => s + positiveCount(x), 0) : 0);
-  if (issues || evHas(e, "issue_numbers"))
-    addPill(ctx, "issue_numbers", { label: "issues", text: String(issues), title: `issues ${issues}` }, ["issue_numbers", "counts"]);
-}
-function intakePills(d, links, ctx) {
-  if (!isIntakeDecision(d))
-    return;
-  intakeIssuePill(ctx, links);
-  intakeVerdictPill(ctx);
-  intakeFlagPills(ctx);
-  intakeCountPill(ctx);
-}
-function skillEvalWinnerPill(ctx) {
-  const { e, used } = ctx;
-  const winner = evHas(e, "winner_label") ? e.winner_label : e.winner;
-  used.add("winner");
-  used.add("winner_label");
-  if (winner != null && winner !== "" && winner !== "none" && typeof winner !== "object") {
-    addPill(ctx, evHas(e, "winner_label") ? "winner_label" : "winner", { label: "winner", text: shortEvidence(winner), tone: winner === "tie" ? "warn" : "ok" }, ["winner", "winner_label"]);
-  }
-}
-function skillEvalDisqualifiedPill(ctx) {
-  const { e } = ctx;
-  const dq = Array.isArray(e.disqualified) ? evidenceList(e.disqualified).filter((x) => typeof x !== "object") : scalarEvidence(e, "disqualified") && e.disqualified !== false ? [e.disqualified] : [];
-  ctx.used.add("disqualified");
-  if (dq.length)
-    addPill(ctx, "disqualified", { label: "disqualified", text: shortEvidence(dq.join(", ")), tone: "bad" });
-}
-function skillEvalPills(d, ctx) {
-  if (d?.decision !== "skill_eval")
-    return;
-  const { e } = ctx;
-  ctx.used.add("verdict");
-  skillEvalWinnerPill(ctx);
-  skillEvalDisqualifiedPill(ctx);
-  if (scalarEvidence(e, "eval_phase"))
-    addPill(ctx, "eval_phase", { label: "eval phase", text: shortEvidence(e.eval_phase) });
-  if (scalarEvidence(e, "decided_by"))
-    addPill(ctx, "decided_by", { label: "decided by", text: shortEvidence(e.decided_by) });
-}
-function workflowEventPills(d, e, links, used) {
-  const ctx = { e, used, out: [] };
-  startWorkstreamPills(d, ctx);
-  arenaPills(d, ctx);
-  intakePills(d, links, ctx);
-  skillEvalPills(d, ctx);
-  return ctx.out;
-}
-var decisionEvidence = (d) => d?.evidence && typeof d.evidence === "object" && !Array.isArray(d.evidence) ? d.evidence : {};
-var changeIdOf = (v) => typeof v === "number" && Number.isFinite(v) || typeof v === "string" && v.trim() !== "" ? v : null;
-function changePill(e, links) {
-  const key = changeIdOf(e.change_id) != null ? "change_id" : "pr_number";
-  const v = changeIdOf(e[key]);
-  if (v == null)
-    return null;
-  if (key === "change_id" && typeof v === "string" && !/^\d+$/.test(v))
-    return { key, label: "branch", text: v.slice(0, 48), title: `${key} ${v}` };
-  const href = changeUrl(links, Number(v));
-  return { key, text: changeLabel(links, v), href, title: href ? `Open ${links?.repo}#${v}` : `${key} ${v}` };
-}
-function branchPill(e) {
-  const hasBase = scalarEvidence(e, "base_branch");
-  if (scalarEvidence(e, "branch")) {
-    return {
-      key: "branch",
-      label: "branch",
-      text: String(e.branch).slice(0, 48) + (hasBase ? ` → ${e.base_branch}` : ""),
-      title: `branch ${e.branch}` + (hasBase ? ` → base ${e.base_branch}` : "")
-    };
-  }
-  return hasBase ? { key: "base_branch", label: "base branch", text: String(e.base_branch).slice(0, 32), title: `base_branch ${e.base_branch}` } : null;
-}
-function deliveryPills(e, links, out) {
-  const change = changePill(e, links);
-  if (change)
-    out.push(change);
-  if (evHas(e, "head_sha"))
-    out.push({ key: "head_sha", text: String(e.head_sha).slice(0, 7), title: `head_sha ${e.head_sha}` });
-  const branch = branchPill(e);
-  if (branch)
-    out.push(branch);
-  if (e.draft === true)
-    out.push({ key: "draft", text: "draft", title: "draft true" });
-}
-function signalPills(e, out) {
-  if (evHas(e, "patch_id"))
-    out.push({ key: "patch_id", label: "patch-id", text: String(e.patch_id).slice(0, 7), title: `patch_id ${e.patch_id}` });
-  if (evHas(e, "tests_passed"))
-    out.push({ key: "tests_passed", text: `${e.tests_passed} pass`, tone: "ok", title: `tests_passed ${e.tests_passed}` });
-  if (evHas(e, "tests_failed") && Number(e.tests_failed) !== 0)
-    out.push({ key: "tests_failed", text: `${e.tests_failed} fail`, tone: "bad", title: `tests_failed ${e.tests_failed}` });
-  if (evHas(e, "escaped_from"))
-    out.push({ key: "escaped_from", label: "escaped from", text: String(e.escaped_from), title: `escaped_from ${e.escaped_from}` });
-  if (evHas(e, "side_effect_age_s"))
-    out.push({ key: "side_effect_age_s", label: "idle", text: fmtIdle(e.side_effect_age_s), tone: "bad", title: `side_effect_age_s ${e.side_effect_age_s}` });
-  if (evHas(e, "worker_pid"))
-    out.push({ key: "worker_pid", label: "pid", text: String(e.worker_pid), title: `worker_pid ${e.worker_pid}` });
-  if (evHas(e, "card_id"))
-    out.push({ key: "card_id", text: String(e.card_id), title: `card_id ${e.card_id}` });
-}
-function otherEvidencePills(e, used, out) {
-  for (const [k, v] of Object.entries(e)) {
-    if (TRAIL_KNOWN_EVIDENCE.has(k) || used.has(k) || v == null || v === "" || typeof v === "object")
-      continue;
-    out.push({ key: k, label: k.replace(/_/g, " "), text: String(v).slice(0, 32), title: `${k} ${v}` });
-  }
-}
-var AC_TONE = { pass: "ok", fail: "bad", pending: "warn", skipped: "muted" };
-function acTargetPill(e, links) {
-  const n = Number(changeIdOf(e.pr_number));
-  if (Number.isSafeInteger(n) && n > 0) {
-    const href = changeUrl(links, n);
-    return { key: "pr_number", text: changeLabel(links, n), href, title: href ? `Open ${links?.repo}#${n}` : changeLabel(links, n) };
-  }
-  if (typeof e.branch !== "string" || !e.branch)
-    return null;
-  const base = typeof e.base_branch === "string" && e.base_branch ? ` → ${e.base_branch}` : "";
-  return { key: "branch", text: `${e.branch.slice(0, 48)}${base}`, title: `Branch ${e.branch}${base}` };
-}
-function acStatusPill(key, label, full, v, extra = "") {
-  const s = statusOf(v);
-  return isCheckStatus(s) ? { key, label, text: s, tone: AC_TONE[s], title: `${full} ${s}${extra}` } : null;
-}
-var acCiPolicy = (e) => {
-  const policy = isPlainRecord(e.ci_gate) ? e.ci_gate.policy : undefined;
-  return statusOf(e.ci_gate) !== undefined && isCiPreGate(policy) ? ` · CI pre-gate ${policy}` : "";
-};
-function mechanicalVerifyPills(e, links) {
-  const out = [
-    acTargetPill(e, links),
-    acStatusPill("harness", "Harness", "Harness", e.mechanical_checks),
-    acStatusPill("formal", "Formal", "Formal Check", e.formal_spec),
-    acStatusPill("ci", "CI", "CI", e.ci_gate, acCiPolicy(e))
-  ].filter((p) => !!p);
-  if (isMechanicalOnlyMode(e.blackbox_mode) && statusOf(e.mechanical_checks) === "pass")
-    out.push({ key: "fast", text: "Fast-path", tone: "info", title: "Behavior Check covered by Harness" });
-  if (typeof e.head_sha === "string" && e.head_sha)
-    out.push({ key: "head_sha", text: e.head_sha.slice(0, 7), title: "Commit" });
-  return out;
-}
-function startWorkstreamModeSelected(d, e) {
-  if (d?.decision !== "start_workstream" || !Object.hasOwn(e, "mode"))
-    return e;
-  const { kind: _legacy, ...rest } = e;
-  return rest;
-}
-function evidencePills(d, links) {
-  if (isMechanicalVerifyDecision(d?.decision))
-    return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), links);
-  const e = safeEvidence(startWorkstreamModeSelected(d, decisionEvidence(d)));
-  const out = [];
-  deliveryPills(e, links, out);
-  signalPills(e, out);
-  const used = new Set;
-  out.push(...workflowEventPills(d, e, links, used));
-  otherEvidencePills(e, used, out);
-  return out;
-}
-function isRoutineDecision(d) {
-  return !!d && ROUTINE_DECISIONS.has(low(d.decision)) && low(d.actor) !== "human" && !d.supersedes_id && low(d.phase) !== "escape" && low(d.phase) !== "retro" && !ROUTINE_KEEP_RESULTS.has(low(d.result));
-}
-function isAttentionDecision(d, auditIds) {
-  if (!d || d.is_superseded)
-    return false;
-  if (auditIds?.has?.(d.id))
-    return true;
-  if (isRoutineDecision(d))
-    return false;
-  const phase = low(d.phase);
-  return phase === "escape" || phase === "watchdog" || ATTENTION_RESULTS.has(low(d.result));
-}
-function trailImportance(d, auditIds) {
-  if (!d)
-    return "key";
-  if (auditIds?.has?.(d.id) || ["escape", "watchdog"].includes(low(d.phase)) || ATTENTION_IMPORTANCE_RESULTS.has(low(d.result)) || /override|policy/.test(low(d.decision)))
-    return "attention";
-  return isRoutineDecision(d) ? "routine" : "key";
-}
-function decisionMatchesQuery(d, q) {
-  const needle = String(q ?? "").trim().toLowerCase();
-  if (!needle)
-    return true;
-  if (!d || mentionsHoldout(needle))
-    return false;
-  let ev = "";
-  try {
-    ev = JSON.stringify(stripHoldout(d.evidence ?? {}));
-  } catch {
-    ev = "";
-  }
-  const fields = [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.workstream, d.repo_slug, d.id, d.phase, phaseDisplayLabel(d.phase), d.actor, ev];
-  return fields.some((v) => typeof v === "string" && !mentionsHoldout(v) && v.toLowerCase().includes(needle));
-}
-function trailDayKey(ts) {
-  const ms = trailMs(ts);
-  return ms == null ? "unknown" : dayKeyOfMs(ms);
-}
-function trailDayLabel(key, now = Date.now()) {
-  if (key === "unknown")
-    return "Unknown date";
-  const [y, m, d] = key.split("-").map(Number);
-  const short = new Date(y, m - 1, d).toLocaleDateString([], { month: "short", day: "numeric" });
-  if (key === dayKeyOfMs(now))
-    return `Today · ${short}`;
-  if (key === dayKeyOfMs(now - 86400000))
-    return `Yesterday · ${short}`;
-  return key;
-}
-function foldSummary(run) {
-  const first = run[0];
-  const passed = run.filter((d) => resultTone(d.result) === "ok").length;
-  const blocked = run.filter((d) => resultTone(d.result) === "bad").length;
-  return {
-    kind: "fold",
-    key: `fold:${first.id}`,
-    decision: low(first.decision),
-    phase: String(first.phase || ""),
-    rows: run,
-    count: run.length,
-    passed,
-    blocked,
-    other: run.length - passed - blocked,
-    from: fmtTrailClock(run[run.length - 1].ts),
-    to: fmtTrailClock(first.ts)
-  };
-}
-var isPresentDecision = (d) => Boolean(d);
-function routineRunEnd(list, i, isRoutine) {
-  const code = low(list[i].decision);
-  const day = trailDayKey(list[i].ts);
-  let j = i + 1;
-  while (j < list.length && isRoutine(list[j]) && low(list[j].decision) === code && trailDayKey(list[j].ts) === day)
-    j++;
-  return j;
-}
-function foldRoutineDecisions(rows, isRoutine = isRoutineDecision) {
-  const list = Array.isArray(rows) ? rows.filter(isPresentDecision) : [];
-  const out = [];
-  for (let i = 0;i < list.length; ) {
-    const d = list[i];
-    if (isRoutine(d)) {
-      const j = routineRunEnd(list, i, isRoutine);
-      if (j - i >= 2) {
-        out.push(foldSummary(list.slice(i, j)));
-        i = j;
-        continue;
-      }
-    }
-    out.push({ kind: "row", d });
-    i++;
-  }
-  return out;
-}
-function foldText2(f) {
-  const parts = [`${f.passed} passed`];
-  if (f.blocked)
-    parts.push(`${f.blocked} blocked`);
-  if (f.other)
-    parts.push(`${f.other} other`);
-  return { lead: `${f.count} routine ${f.decision} checks`, detail: parts.join(", "), span: f.from === f.to ? f.to : `${f.from}–${f.to}` };
-}
-function groupTrailRows(rows, now = Date.now()) {
-  const days = [];
-  for (const d of Array.isArray(rows) ? rows : []) {
-    if (!d)
-      continue;
-    const key = trailDayKey(d.ts);
-    let day = days[days.length - 1];
-    if (!day || day.key !== key) {
-      day = { key, rows: [] };
-      days.push(day);
-    }
-    day.rows.push(d);
-  }
-  return days.map((day) => ({ key: day.key, label: trailDayLabel(day.key, now), count: day.rows.length, items: foldRoutineDecisions(day.rows) }));
-}
-var supersededIds = (rows) => new Set(rows.filter(isPlainRecord).flatMap((d) => [d.is_superseded === true ? d.id : null, d.supersedes_id]).filter((id) => id != null));
-function unsupersededRows(rows) {
-  const vetoed = supersededIds(rows);
-  return rows.filter(isPlainRecord).filter((d) => !vetoed.has(d.id));
-}
-function supersessionChainOf(d, byId) {
-  const priors = [];
-  const missing = [];
-  const seen = new Set([d.id]);
-  let id = d.supersedes_id;
-  while (id && !seen.has(id) && priors.length < 50) {
-    seen.add(id);
-    const p = byId.get(id);
-    if (!p) {
-      missing.push(String(id));
-      break;
-    }
-    priors.push(p);
-    id = p.supersedes_id;
-  }
-  return { priors, missing };
-}
-function buildSupersessionChains(rows) {
-  const byId = new Map;
-  for (const d of Array.isArray(rows) ? rows : [])
-    if (d && d.id && !byId.has(d.id))
-      byId.set(d.id, d);
-  const chains = {};
-  for (const d of byId.values()) {
-    if (!d.supersedes_id)
-      continue;
-    chains[d.id] = supersessionChainOf(d, byId);
-  }
-  return chains;
-}
-var isAuditLevel = (v) => v === "high" || v === "medium" || v === "low";
-function auditFindingView(f) {
-  if (!f || typeof f !== "object")
-    return null;
-  const kind = fieldOf(f, "kind");
-  const label = AUDIT_KIND_LABEL[String(kind)];
-  if (!label)
-    return null;
-  const id = barrierStr(fieldOf(f, "decision_id"));
-  if (!id)
-    return null;
-  const severity = fieldOf(f, "severity");
-  return { kind, label, decisionId: id, message: barrierStr(fieldOf(f, "message")) || label, severity: isAuditLevel(severity) ? severity : AUDIT_SEVERITY[String(kind)], decision: barrierStr(fieldOf(f, "decision")) };
-}
-function auditFindingsById(findings) {
-  const byId = new Map;
-  for (const f of findings) {
-    let list = byId.get(f.decisionId);
-    if (!list) {
-      list = [];
-      byId.set(f.decisionId, list);
-    }
-    list.push(f);
-  }
-  return byId;
-}
-var isAuditPayload = (data, error) => !error && isPlainRecord(data) && Array.isArray(data.findings) && data.ok !== false;
-function summarizeTrailAudit(data, error) {
-  const none = { available: false, clean: false, findings: [], counts: [], inspected: null, ids: new Set, byId: new Map };
-  if (!isAuditPayload(data, error))
-    return none;
-  const findings = [];
-  for (const f of data.findings) {
-    const view = auditFindingView(f);
-    if (view)
-      findings.push(view);
-  }
-  const counts = AUDIT_KINDS.map((k) => [k, findings.filter((f) => f.kind === k).length]).filter(([, n]) => n > 0);
-  const byId = auditFindingsById(findings);
-  const inspected = typeof data.inspected === "number" && Number.isSafeInteger(data.inspected) && data.inspected >= 0 ? data.inspected : null;
-  return { available: true, clean: findings.length === 0, findings, counts, inspected, ids: new Set(byId.keys()), byId };
-}
-function trailPath({ workstream, limit = TRAIL_LIMIT, signal, q } = {}) {
-  const parts = [];
-  if (workstream)
-    parts.push(`workstream=${encodeURIComponent(workstream)}`);
-  parts.push(`limit=${limit}`);
-  if (signal && signal !== "all")
-    parts.push(`signal=${encodeURIComponent(signal)}`);
-  if (q)
-    parts.push(`q=${encodeURIComponent(q)}`);
-  return `/trail?${parts.join("&")}`;
-}
-var SCAN_ORDER = ["change_id", "pr_number", "branch", "base_branch", "head_sha"];
-var scanRank = (key) => {
-  const r = SCAN_ORDER.indexOf(key);
-  return r < 0 ? 99 : r;
-};
-function scanEvidence(d, links, max = 3) {
-  const pills = evidencePills(d, links);
-  if (isMechanicalVerifyDecision(d?.decision))
-    return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) };
-  const ranked = [...pills].sort((a, b) => scanRank(a.key) - scanRank(b.key));
-  const top = ranked.slice(0, max);
-  const covered = new Set(top.map((p) => p.key));
-  if (covered.has("branch"))
-    covered.add("base_branch");
-  const raw = safeEvidence(decisionEvidence(d));
-  const more = Object.keys(raw).filter((k) => !covered.has(k) && raw[k] != null && raw[k] !== "").length;
-  return { top, more };
-}
-function decisionCodeError(decision) {
-  if (!String(decision ?? "").trim())
-    return "A decision code is required.";
-  if (/\s/.test(String(decision).trim()))
-    return "Use a short code without spaces, e.g. override_gate.";
-  return null;
-}
-function workstreamSlugError(workstream) {
-  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes("..")) ? "Workstream must be a Workstream slug (letters, digits, . _ -)." : null;
-}
-function evidenceJsonError(ev) {
-  if (!ev)
-    return null;
-  let parsed;
-  try {
-    parsed = JSON.parse(ev);
-  } catch {
-    parsed = undefined;
-  }
-  if (parsed === undefined)
-    return "Evidence is not valid JSON.";
-  if (!isPlainRecord(parsed))
-    return "Evidence must be a JSON object.";
-  if (utf8Bytes(JSON.stringify(parsed)) > EVIDENCE_MAX_BYTES)
-    return "Evidence must be 16 KiB or less.";
-  return null;
-}
-var isHumanDecisionPhase = (v) => typeof v === "string" && HUMAN_DECISION_PHASES.includes(v);
-function validateDecisionDraft(f) {
-  const v = f || {};
-  const errors = {};
-  const decisionErr = decisionCodeError(v.decision);
-  if (decisionErr)
-    errors.decision = decisionErr;
-  if (!String(v.why ?? "").trim())
-    errors.why = "Explain why; a future reader needs it.";
-  if (!isHumanDecisionPhase(v.phase))
-    errors.phase = "Choose a phase.";
-  const workstreamErr = workstreamSlugError(String(v.workstream ?? "").trim());
-  if (workstreamErr)
-    errors.workstream = workstreamErr;
-  const evidenceErr = evidenceJsonError(String(v.evidence ?? "").trim());
-  if (evidenceErr)
-    errors.evidence = evidenceErr;
-  return errors;
-}
-var OPTIONAL_BODY_FIELDS = ["result", "repo", "workstream", "card_id"];
-function humanDecisionBody(f, target, idempotencyKey) {
-  const v = f || {};
-  const body = { decision: String(v.decision).trim(), phase: v.phase, why: String(v.why).trim(), confirmed: true };
-  for (const k of OPTIONAL_BODY_FIELDS) {
-    const s = String(v[k] ?? "").trim();
-    if (s)
-      body[k] = s;
-  }
-  if (target?.id)
-    body.supersedes_id = String(target.id);
-  const ev = String(v.evidence ?? "").trim();
-  if (ev)
-    body.evidence = JSON.parse(ev);
-  if (idempotencyKey)
-    body.idempotency_key = idempotencyKey;
-  return body;
-}
-var APPROVE_DESIGN_CODES = new Set(["approve_design", "design_approved"]);
-var REVISE_DESIGN_CODES = new Set(["request_design_revision", "design_revision_requested"]);
-function designDecisionRows(card, trailRows) {
-  return (Array.isArray(trailRows) ? trailRows : []).filter((d) => !!d && !d.is_superseded && (APPROVE_DESIGN_CODES.has(low(d.decision)) || REVISE_DESIGN_CODES.has(low(d.decision))) && (d.card_id === card.id || !d.card_id && low(d.phase) === "design"));
-}
-var isAwaitableDesign = (card) => !!card && card.phase === "design" && card.arena_role !== "candidate" && (card.status === "done" || card.status === "review");
-function designApprovalState(card, wsCards, trailRows) {
-  if (!isAwaitableDesign(card))
-    return null;
-  const newest = designDecisionRows(card, trailRows).sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0];
-  if (newest)
-    return APPROVE_DESIGN_CODES.has(low(newest.decision)) ? "approved" : "revising";
-  if ((Array.isArray(wsCards) ? wsCards : []).some((c) => c && normalizeWirePhase(c.phase) === "build" && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id))
-    return null;
-  return "awaiting";
-}
-
-// src/desktop/api/queries.ts
-var MODELS_QUERY_KEY = ["factonio", "models"];
-var REPOS_QUERY_KEY = ["factonio", "repos"];
-function retryQuery(query, queryClient, queryKey) {
-  if (typeof query?.refetch === "function")
-    return query.refetch();
-  if (typeof queryClient?.invalidateQueries === "function")
-    return queryClient.invalidateQueries({ queryKey });
-  return null;
-}
-function invalidateKeys(queryClient, keys) {
-  for (const queryKey of keys) {
-    try {
-      queryClient?.invalidateQueries?.({ queryKey });
-    } catch {}
-  }
 }
 
 // src/desktop/views/page/legacyQueries.ts

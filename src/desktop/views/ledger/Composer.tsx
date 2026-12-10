@@ -5,11 +5,19 @@ import type { LedgerItem, TaxonomyPhase } from '../../types/api.generated'
 import { WHY_MAX, decisionBody, draftErrors, isDirty, overrideCodes, withDefaultPhase } from './draft'
 import type { ComposerMode, Draft, DraftErrors, EvidenceRow } from './draft'
 
+/** The `GET /v2/meta/taxonomy` query behind `phases`: whether a taxonomy is cached, its error message, and a refetch. */
+export interface PhaseFeed {
+  readonly cached: boolean
+  readonly error: string | null
+  retry(): void
+}
+
 export interface ComposerProps {
   readonly mode: ComposerMode
   /** The row it was opened from (a correction supersedes it; an override names its code), or null. */
   readonly target: LedgerItem | null
   readonly phases: readonly TaxonomyPhase[]
+  readonly phaseFeed: PhaseFeed
   /** The Ledger's `?workstream=` scope ('' when unscoped). */
   readonly scope: string
   /** The fresh draft for this mode and target; anything else is unsent work. */
@@ -138,14 +146,28 @@ function GuardBar({ setGuard, onClose }: { setGuard: (open: boolean) => void; on
   </div>
 }
 
+/** No taxonomy yet: loading, or the server's error with a Retry; a failed refresh over a cached one only notes it. */
+function PhaseNotice({ feed }: { feed: PhaseFeed }) {
+  if (feed.cached) {
+    return feed.error === null ? null : <p className="fc2-note" role="status">{`Phase list refresh paused: ${feed.error}`}</p>
+  }
+  if (feed.error === null) return <p className="fc2-note" role="status" aria-busy="true">{'Loading phases…'}</p>
+  return <div className="fc2-err" role="alert">
+    <span key="m">{feed.error}</span>
+    <button key="r" type="button" className="fc2-btn fc2-btn--sm" data-action="retry-phases" onClick={feed.retry}>{'Retry'}</button>
+  </div>
+}
+
 /** "Add note or correction" / "Issue override…": an inline form posting `POST /v2/trail/decisions`. */
-export function Composer({ mode, target, phases, scope, base, initial, restored, busy, error, onPost, onDraft, onClose, onSaved }: ComposerProps) {
+export function Composer({ mode, target, phases, phaseFeed, scope, base, initial, restored, busy, error, onPost, onDraft, onClose, onSaved }: ComposerProps) {
   const [edited, setDraft] = useState<Draft>(initial)
   const draft = withDefaultPhase(edited, target, phases)
   const [shown, setShown] = useState<DraftErrors>({})
   const [guard, setGuard] = useState(false)
   // Edits made while a post is in flight would be lost when it succeeds and clears the draft.
   const locked = busy
+  // Without a served taxonomy there is no phase to choose: phase and Save wait for it.
+  const waiting = !phaseFeed.cached
   // Keeping the draft is idempotent, so a replayed updater is harmless.
   const set = (patch: Partial<Draft>) => setDraft(d => {
     const next = { ...withDefaultPhase(d, target, phases), ...patch }
@@ -159,6 +181,7 @@ export function Composer({ mode, target, phases, scope, base, initial, restored,
   }
   const submit = async (e?: FormEvent) => {
     e?.preventDefault?.()
+    if (waiting) return
     const errors = draftErrors(draft, phases)
     setShown(errors)
     if (Object.keys(errors).length > 0) return
@@ -181,14 +204,15 @@ export function Composer({ mode, target, phases, scope, base, initial, restored,
     <Field key="why" label={draft.kind === 'override' ? 'Reason' : 'Text'} required error={shown.why} id="fc2-led-why-err">
       <textarea className="fc2-in" name="why" rows={3} maxLength={WHY_MAX} aria-required="true" value={draft.why} disabled={locked} {...invalid(shown.why, 'fc2-led-why-err')} onChange={(e: ChangeEvent<HTMLTextAreaElement>) => set({ why: String(e.target.value) })} />
     </Field>
-    <PhaseSelect key="phase" draft={draft} phases={phases} error={shown.phase} disabled={locked} set={set} />
+    <PhaseNotice key="pn" feed={phaseFeed} />
+    <PhaseSelect key="phase" draft={draft} phases={phases} error={shown.phase} disabled={locked || waiting} set={set} />
     <OverrideFields key="ov" draft={draft} target={target} errors={shown} disabled={locked} set={set} />
     <EvidenceRows key="ev" rows={draft.evidence} error={shown.evidence} required={draft.kind === 'override'} disabled={locked} onChange={evidence => set({ evidence })} />
     {error === null ? null : <p key="err" className="fc2-err" role="alert">{error}</p>}
     {guard
       ? <GuardBar key="guard" setGuard={setGuard} onClose={onClose} />
       : <div key="row" className="fc2-act-row">
-          <button key="ok" type="submit" className="fc2-btn fc2-btn--pri" data-action="save" disabled={busy} aria-busy={busy ? 'true' : 'false'} onClick={(e: FormEvent) => { void submit(e) }}>{submitLabel(draft)}</button>
+          <button key="ok" type="submit" className="fc2-btn fc2-btn--pri" data-action="save" disabled={busy || waiting} aria-busy={busy ? 'true' : 'false'} onClick={(e: FormEvent) => { void submit(e) }}>{submitLabel(draft)}</button>
           <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={busy} onClick={requestClose}>{'Cancel'}</button>
         </div>}
   </form>
