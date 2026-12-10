@@ -21,6 +21,11 @@ multiple-versions = "warn"
 wildcards = "deny"
 # Workspace crate boundary: allow only <app> to depend on <core>, e.g.
 # deny = [{ crate = "<core>", wrappers = ["<app>"] }]
+#
+# Workspace member-crate recipe: cargo-deny builds the bans graph over every workspace member, so a member crate
+# is a node like any crates.io dependency. Banning the domain crate except through its named wrappers fails
+# `deps-rust` whenever any other member (or a new one) depends on it directly:
+# deny = [{ crate = "<core>", wrappers = ["<app>", "<cli>"] }]
 deny = []
 
 [sources]

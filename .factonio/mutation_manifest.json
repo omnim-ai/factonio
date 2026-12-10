@@ -14,7 +14,7 @@
     {"path": "src/factonio/verification/panel.py", "tests": ["tests.test_mutation_hardening"]},
     {"path": "src/factonio/verification/formal.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/adapters/reports/junit.py", "tests": ["tests.test_mutation_hardening_reports"]},
-    {"path": "src/factonio/harness/profiles.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles"]},
+    {"path": "src/factonio/harness/profiles.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles", "tests.test_mutation_hardening_arch_rules"]},
     {"path": "src/factonio/trail/render.py", "tests": ["tests.test_mutation_hardening_core"]},
     {"path": "src/factonio/adapters/reports/lcov.py", "tests": ["tests.test_mutation_hardening_reports"]},
     {"path": "src/factonio/harness/schema.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles", "tests.test_mutation_hardening_dep_cache"]},

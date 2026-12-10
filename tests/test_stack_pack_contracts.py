@@ -61,6 +61,22 @@ CANONICAL_TOOLKITS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
              ("cargo-deny", "architecture", "deps-rust"), ("rust-workspace", "architecture", "architecture-rust"),
              ("proptest", "property_test", "property-tests-rust"), ("cargo-mutants", "mutation", "mutation")),
 }
+# Adopt-first architecture linters: stack and each piece of Repository evidence (files, manifests) configuring it.
+_COMPOSER = "composer_json"
+ARCH_LINTER_EVIDENCE: dict[str, tuple[str, list[tuple[set[str], dict[str, Any]]]]] = {
+    "go-arch-lint": ("go", [({".go-arch-lint.yml"}, {}), ({".go-arch-lint.yaml"}, {})]),
+    "cargo-modules": ("rust", []),  # no config file: PATH-only, never adopted
+    "archunit": ("jvm", [(set(), {"pom_xml": "<artifactId>archunit-junit5</artifactId>"})]),
+    "konsist": ("jvm", [(set(), {"gradle_build": 'testImplementation("com.lemonappdev:konsist:0.17.3")'})]),
+    "netarchtest": ("dotnet", [(set(), {"dotnet_proj": '<PackageReference Include="NetArchTest.Rules" />'})]),
+    "archunitnet": ("dotnet", [(set(), {"dotnet_proj": '<PackageReference Include="TngTech.ArchUnitNET.xUnit" />'})]),
+    "deptrac": ("php", [({"deptrac.yaml"}, {}), ({"deptrac.yml"}, {}), ({"depfile.yaml"}, {}),
+                        *((set(), {_COMPOSER: {"require-dev": {pkg: "*"}}})
+                          for pkg in ("qossmic/deptrac", "qossmic/deptrac-shim", "deptrac/deptrac"))]),
+    "phpat": ("php", [(set(), {_COMPOSER: {"require-dev": {"phpat/phpat": "^0.11"}}})]),
+    "packwerk": ("ruby", [({"packwerk.yml"}, {}), (set(), {"gemfile": 'gem "packwerk"'})]),
+    "boundary": ("elixir", [(set(), {"mix_exs": "{:boundary, \"~> 0.10\", runtime: false}"})]),
+}
 # Scaffolded hooks no Stack Pack toolkit lists: the generic jscpd fallback.
 GENERIC_HOOK_NAMES = frozenset({"code-health"})
 # Stand-in text for every `STACK_STARTERS` template, as `prove.scaffold_hooks` passes the shipped ones.
@@ -557,6 +573,39 @@ class TestStackPackToolkit(unittest.TestCase):
         meta = hp.toolkit_metadata({"stack_profiles": ["js_ts"], "capabilities": {"test_runners": on_path}})
         self.assertNotIn("adopted", meta["js_ts"])
         self.assertIn("vitest", meta["js_ts"]["recommended"])
+
+    def test_architecture_linters_are_configured_only_from_repository_evidence(self) -> None:
+        def detect(stack: str, files: set[str], manifests: dict[str, Any], which: Any) -> dict[str, dict[str, Any]]:
+            caps = hp.detect_capabilities(files, manifests=manifests, stack_profiles=[stack], which=which)
+            return {e["name"]: e for e in caps["architecture_linters"]}
+
+        specs = {s.name: s for s in hp.CAPABILITY_SPECS if s.category == "architecture_linters"}
+        self.assertTrue(set(ARCH_LINTER_EVIDENCE) <= set(specs))
+        for name, (stack, evidence) in ARCH_LINTER_EVIDENCE.items():
+            spec = specs[name]
+            self.assertEqual(spec.stack, stack, name)
+            for files, manifests in evidence:
+                with self.subTest(tool=name, evidence=files or manifests):
+                    entry = detect(stack, files, manifests, lambda _b: None)[name]
+                    self.assertEqual((entry["configured"], entry["installed"], entry["command"]),
+                                     (True, False, spec.command))
+                    meta = hp.toolkit_metadata({"stack_profiles": [stack], "capabilities": {
+                        "architecture_linters": [entry]}})
+                    self.assertEqual(meta.get(stack, {}).get("adopted"), [name] if stack in TOP4 else None)
+
+    def test_path_only_architecture_linters_are_installed_but_never_adopted(self) -> None:
+        specs = [s for s in hp.CAPABILITY_SPECS if s.category == "architecture_linters"]
+        for spec in specs:
+            with self.subTest(tool=spec.name):
+                self.assertTrue(spec.command is None or spec.binary, "a runnable linter names its binary")
+        for stack in sorted({s.stack for s in specs}):
+            with self.subTest(stack=stack):
+                caps = hp.detect_capabilities(set(), manifests={}, stack_profiles=[stack],
+                                              which=lambda b: f"/usr/bin/{b}")
+                listed = {e["name"]: (e["configured"], e["installed"]) for e in caps["architecture_linters"]}
+                self.assertEqual(listed, {s.name: (False, True) for s in specs if s.stack == stack and s.binary})
+                meta = hp.toolkit_metadata({"stack_profiles": [stack], "capabilities": caps})
+                self.assertNotIn("adopted", meta.get(stack, {}))
 
     def test_scaffolded_hooks_equal_the_non_null_toolkit_hooks(self) -> None:
         from factonio.harness.prove import starter_texts_for
