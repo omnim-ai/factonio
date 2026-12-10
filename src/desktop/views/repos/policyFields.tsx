@@ -24,7 +24,19 @@ export const POLICY_FIELDS: readonly PolicyFieldSpec[] = [
   { key: 'default_rigor', label: 'Rigor', options: ['standard', 'high'], clearable: true },
   { key: 'design_provider', label: 'Design provider', options: ['hermes', 'claude-design', 'off'], clearable: true },
   { key: 'design_approval', label: 'Design approval', options: ['ask', 'auto'], clearable: true },
+  { key: 'o11y_check', label: 'O11y Tracing', options: ['off', 'on'] },
+  { key: 'flag_audit', label: 'Feature Flags', options: ['off', 'on'] },
 ]
+
+/** Each field spec with its served value; a field an older backend does not serve is omitted, never defaulted. */
+export function servedPolicyFields(fields: Partial<Record<PolicyKey, PolicyFieldV2>>): [PolicyFieldSpec, PolicyFieldV2][] {
+  const served: [PolicyFieldSpec, PolicyFieldV2][] = []
+  for (const spec of POLICY_FIELDS) {
+    const field = fields[spec.key]
+    if (field !== undefined) served.push([spec, field])
+  }
+  return served
+}
 
 export const fmtPolicyValue = (v: string | number | null): string => (v === null ? '—' : String(v))
 
@@ -49,12 +61,12 @@ export function PolicyValue({ field, level }: { field: PolicyFieldV2; level: Lev
   </span>
 }
 
-/** A `<dl>` of every policy field of `fields`. */
+/** A `<dl>` of every policy field `fields` serves. */
 export function PolicyList({ fields, level }: { fields: PolicyDefaultsV2; level: Level }) {
   return <dl className="fc2-pol">
-    {POLICY_FIELDS.map(f => <div key={f.key} className="fc2-pol-item" data-field={f.key}>
+    {servedPolicyFields(fields).map(([f, field]) => <div key={f.key} className="fc2-pol-item" data-field={f.key}>
       <dt key="t">{f.label}</dt>
-      <dd key="d"><PolicyValue field={fields[f.key]} level={level} /></dd>
+      <dd key="d"><PolicyValue field={field} level={level} /></dd>
     </div>)}
   </dl>
 }
