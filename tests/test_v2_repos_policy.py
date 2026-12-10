@@ -22,6 +22,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.config import config  # noqa: E402
+from factonio.foundation.validators import validate_opt_in  # noqa: E402
+from factonio.foundation.vocabulary import REPO_OPT_IN_FIELDS  # noqa: E402
 from factonio.projections import memo  # noqa: E402
 from factonio.projections import repos as proj  # noqa: E402
 
@@ -99,6 +101,9 @@ def _config_effective(name: str, entry: dict[str, Any]) -> Any:
         "default_rigor": lambda: config.resolve_rigor(repo_slug="acme"),
         "design_provider": lambda: config.resolve_design_provider(repo_slug="acme")["effective"],
         "design_approval": lambda: config.resolve_design_provider(repo_slug="acme")["approval"],
+        # Owner-only opt-ins have no global level: the strict validator over the stored value, else `off`.
+        **{field: (lambda f=field: validate_opt_in(entry[f], source=f) if f in entry else "off")
+           for field in REPO_OPT_IN_FIELDS},
     }
     try:
         return resolvers[name]()
@@ -112,7 +117,8 @@ class TestPolicyInheritance(unittest.TestCase):
             for spec in proj.POLICY_SPECS:
                 for repo_raw, global_raw in itertools.product(VALUES, VALUES):
                     entry = {"repo": "acme/svc", **({spec.repo_keys[0]: repo_raw} if repo_raw is not ABSENT else {})}
-                    settings = {spec.global_keys[0]: global_raw} if global_raw is not ABSENT else {}
+                    global_key = spec.global_keys[0] if spec.global_keys else f"default_{spec.name}"
+                    settings = {global_key: global_raw} if global_raw is not ABSENT else {}
                     _write_settings(home, settings)
                     _write_registry({"acme": entry})
                     field = proj.resolve_policy(spec, entry, settings)
@@ -189,6 +195,41 @@ class TestPolicyInheritance(unittest.TestCase):
                             ("design_approval", {**defaults["design_approval"], "effective": None})):
             with self.subTest(name=name), self.assertRaises(ValidationError):
                 plugin_api._schemas.PolicyDefaultsV2.model_validate({**defaults, name: field})
+
+
+class TestRepoOptInPolicy(unittest.TestCase):
+    """Owner-only `o11y_check` / `flag_audit`: repo-only levels, never `global`, `off` when unset or invalid."""
+
+    UNSET = {"value": None, "inherited": "off", "effective": "off", "source": "default"}
+
+    def test_opt_ins_ignore_any_global_key_and_never_report_global(self):
+        specs = dict(zip(proj.POLICY_FIELDS, proj.POLICY_SPECS, strict=True))
+        settings = {"default_o11y_check": "on", "default_flag_audit": "on", "o11y_check": "on", "flag_audit": "on"}
+        for name in REPO_OPT_IN_FIELDS:
+            with self.subTest(name=name):
+                self.assertEqual(specs[name].global_keys, ())
+                self.assertEqual(proj.resolve_global(specs[name], settings), self.UNSET)
+                self.assertEqual(proj.resolve_policy(specs[name], {}, settings), self.UNSET)
+                self.assertEqual(proj.resolve_policy(specs[name], {name: " ON "}, settings),
+                                 {"value": " ON ", "inherited": "off", "effective": "on", "source": "repo"})
+                for bad in ("inherit", "", None, True, "yes"):
+                    field = proj.resolve_policy(specs[name], {name: bad}, settings)
+                    self.assertEqual((field["effective"], field["source"]), ("off", "invalid"), bad)
+
+    def test_v2_routes_serve_opt_ins_on_repos_detail_and_policy_defaults(self):
+        with _home() as (home, client, _):
+            _write_settings(home, {"default_o11y_check": "on", "default_flag_audit": "on"})
+            repo = client.get(f"{API}/v2/repos/{SLUG}").json()
+            self.assertEqual((repo["o11y_check"], repo["flag_audit"]), (self.UNSET, self.UNSET))
+            _patch_entry(o11y_check="on", flag_audit="maybe")
+            listing = client.get(f"{API}/v2/repos").json()
+            repo = listing["repos"][0]
+            self.assertEqual(repo["o11y_check"], {"value": "on", "inherited": "off", "effective": "on", "source": "repo"})
+            self.assertEqual(repo["flag_audit"], {"value": "maybe", "inherited": "off", "effective": "off",
+                                                  "source": "invalid"})
+            self.assertEqual(client.get(f"{API}/v2/repos/{SLUG}").json(), repo)
+            for defaults in (listing["defaults"], client.get(f"{API}/v2/policy").json()["defaults"]):
+                self.assertEqual((defaults["o11y_check"], defaults["flag_audit"]), (self.UNSET, self.UNSET))
 
 
 class TestPureViews(unittest.TestCase):

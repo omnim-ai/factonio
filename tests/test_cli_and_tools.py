@@ -515,6 +515,143 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             self.assertIn("nope-missing", missing.json()["detail"])
 
 
+_BAD_OPT_INS = (None, True, 1, "", "  ", "inherit", "default", "yes", "o n")
+
+
+class TestRepoOptIns(unittest.TestCase):
+    """Owner-only per-Repository `o11y_check` / `flag_audit` (`off` / `on`, default `off`, no global level)."""
+
+    @staticmethod
+    def _update_rows() -> list[tuple[str, list[str]]]:
+        from factonio import trail
+
+        rows = [r for r in trail.query_decisions(limit=500) if r["decision"] == "update_repo"]
+        return [(r["actor"], r["evidence"]["updated_fields"]) for r in reversed(rows)]
+
+    def test_registry_validates_before_side_effects_normalizes_and_keeps_values(self):
+        from factonio.repos import _CLEARABLE_REPO_FIELDS, add_repo, update_repo
+
+        self.assertFalse({"o11y_check", "flag_audit"} & _CLEARABLE_REPO_FIELDS)
+        with isolated_hermes_home() as home:
+            _register(home)
+            self.assertNotIn("o11y_check", _store(home)["acme-sample"])
+            before = _store(home)
+            for field in ("o11y_check", "flag_audit"):
+                for bad in _BAD_OPT_INS:
+                    with self.subTest(field=field, bad=bad), mock.patch("factonio.repos._run_gh") as gh:
+                        with self.assertRaisesRegex(ValueError, rf"^{field} must be one of off, on; got "):
+                            update_repo("acme/sample", **{field: bad})
+                        with self.assertRaisesRegex(ValueError, rf"^{field} must be one of off, on; got "):
+                            add_repo("acme/sample", clone=True, **{field: bad})
+                        gh.assert_not_called()
+            self.assertEqual((_store(home), self._update_rows()), (before, []))
+
+            res = update_repo("acme/sample", o11y_check=" ON ", actor="cli")
+            self.assertEqual(res["updated_fields"], ["o11y_check"])
+            self.assertEqual(self._update_rows(), [("cli", ["o11y_check"])])
+            local = str(home / "dev" / "sample")
+            add_repo("acme/sample", local_path=local, clone=False, inspect_remote=False, flag_audit="On")
+            add_repo("acme/sample", local_path=local, clone=False, inspect_remote=False)
+            stored = _store(home)["acme-sample"]
+            self.assertEqual((stored["o11y_check"], stored["flag_audit"]), ("on", "on"))
+            update_repo("acme/sample", o11y_check="off", flag_audit="off")
+            stored = _store(home)["acme-sample"]
+            self.assertEqual((stored["o11y_check"], stored["flag_audit"]), ("off", "off"))
+
+    def test_owner_cli_add_update_persist_print_and_reject_unknown_values(self):
+        with isolated_hermes_home() as home:
+            local = home / "dev" / "sample"
+            (local / ".git").mkdir(parents=True)
+            run = TestUpdateCli()._cli()
+            info = {"repo": "acme/sample", "url": "u", "default_branch": "main", "required_checks": [],
+                    "has_required_checks": False}
+            with mock.patch("factonio.repos.inspect_github_repo", return_value=info):
+                code, out, _ = run("add", "acme/sample", "--path", str(local), "--no-clone")
+                self.assertEqual(code, 0, out)
+                self.assertIn("  O11y check: off | Flag audit: off\n", out)
+                self.assertFalse({"o11y_check", "flag_audit"} & set(_store(home)["acme-sample"]))
+                code, out, _ = run("add", "acme/sample", "--path", str(local), "--no-clone", "--flag-audit", "on")
+                self.assertEqual(code, 0, out)
+                self.assertIn("  O11y check: off | Flag audit: on\n", out)
+            code, out, _ = run("update", "acme/sample", "--o11y-check", "on")
+            self.assertEqual(code, 0, out)
+            self.assertIn("Updated acme/sample (slug: acme-sample): o11y_check", out)
+            self.assertIn("  O11y check: on | Flag audit: on\n", out)
+            code, out, _ = run("--json", "edit", "acme-sample", "--flag-audit", "off")
+            self.assertEqual((code, json.loads(out)["updated_fields"]), (0, ["flag_audit"]))
+            self.assertEqual({k: _store(home)["acme-sample"][k] for k in ("o11y_check", "flag_audit")},
+                             {"o11y_check": "on", "flag_audit": "off"})
+            before = _store(home)
+            for argv in (("update", "acme/sample", "--o11y-check", "inherit"), ("update", "acme/sample", "--flag-audit", "ON"),
+                         ("add", "acme/sample", "--no-clone", "--o11y-check", "yes")):
+                with self.subTest(argv=argv), mock.patch("factonio.repos._run_gh") as gh:
+                    code, _, err = run(*argv)
+                    self.assertEqual(code, 2)
+                    self.assertIn("invalid choice", err)
+                    gh.assert_not_called()
+            self.assertEqual(_store(home), before)
+
+    def test_worker_cli_refuses_only_the_passed_opt_ins_with_zero_writes(self):
+        with isolated_hermes_home() as home, mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": "t_worker"}):
+            _register(home)
+            run = TestUpdateCli()._cli()
+            before = _store(home)
+            for argv, named in (
+                (("update", "acme/sample", "--o11y-check", "on", "--flag-audit", "off"), "flag_audit, o11y_check"),
+                (("update", "acme/sample", "--flag-audit", "on", "--max-retries", "4"), "flag_audit"),
+                (("add", "acme/sample", "--no-clone", "--o11y-check", "off"), "o11y_check"),
+            ):
+                with self.subTest(argv=argv), mock.patch("factonio.repos._run_gh") as gh:
+                    code, out, _ = run("--json", *argv)
+                    self.assertEqual(code, 1, out)
+                    self.assertTrue(json.loads(out)["error"].startswith(
+                        f"Owner-only field(s) {named} cannot be set by an agent or from the factonio worker profile: "))
+                    gh.assert_not_called()
+            self.assertEqual((_store(home), self._update_rows()), (before, []))
+
+    def test_agent_update_tool_schema_hides_and_description_names_opt_ins(self):
+        tools = TestUpdateRepoTool()._tools()
+        schema = tools["factonio_update_repo"]["schema"]
+        self.assertFalse({"o11y_check", "flag_audit"} & set(schema["parameters"]["properties"]))
+        self.assertIn("generated_rebuild_command, o11y_check, flag_audit) are refused", schema["description"])
+
+    def test_dashboard_patch_normalizes_rejects_with_zero_write_and_v1_serves_effective_values(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            (home / "config.yaml").write_text(json.dumps({"plugins": {"entries": {"factonio": {"settings": {
+                "default_o11y_check": "on", "default_flag_audit": "on"}}}}}), encoding="utf-8")
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            client, base = TestClient(app), "/api/plugins/factonio/repos"
+            listed = client.get(base).json()["repos"][0]
+            self.assertEqual((listed["o11y_check"], listed["flag_audit"]), ("off", "off"))
+            before = _store(home)
+            for field in ("o11y_check", "flag_audit"):
+                for bad in _BAD_OPT_INS:
+                    with self.subTest(field=field, bad=bad):
+                        resp = client.patch(f"{base}/acme-sample", json={"confirmed": True, field: bad})
+                        self.assertEqual(resp.status_code, 422, resp.text)
+                        self.assertEqual(resp.json()["detail"], f"{field} must be one of off, on; got {bad!r}")
+            resp = client.patch(f"{base}/acme-sample", json={"o11y_check": "on"})
+            self.assertEqual(resp.status_code, 422)
+            self.assertEqual((_store(home), self._update_rows()), (before, []))
+            resp = client.patch(f"{base}/acme-sample", json={"confirmed": True, "o11y_check": " ON "})
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual((resp.json()["repo"]["o11y_check"], resp.json()["repo"]["flag_audit"]), ("on", "off"))
+            self.assertEqual(_store(home)["acme-sample"]["o11y_check"], "on")
+            self.assertEqual(self._update_rows(), [("human", ["o11y_check"])])
+            repos = _store(home)
+            repos["acme-sample"]["flag_audit"] = "maybe"
+            (home / "plugin-data" / "factonio" / "repos.json").write_text(json.dumps(repos), encoding="utf-8")
+            detail = client.get(f"{base}/acme-sample").json()["repo"]
+            self.assertEqual((detail["o11y_check"], detail["flag_audit"]), ("on", "off"))
+
+
 class TestHarnessApprovalSurfaces(unittest.TestCase):
     """Owner-only `harness approve` CLI and the hardened `factonio_bootstrap_verify` agent tool."""
 

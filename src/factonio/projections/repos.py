@@ -30,7 +30,9 @@ from ..foundation.vocabulary import (
     LEGACY_DESIGN_PROVIDERS,
     MERGE_METHODS,
     MERGE_POLICIES,
+    OPT_IN_DEFAULT,
     OPT_IN_PHASES,
+    OPT_IN_STATES,
     OVERLAP_REBASE_POLICIES,
     PUBLISH_POLICIES,
     RIGOR_LEVELS,
@@ -128,6 +130,9 @@ POLICY_SPECS: tuple[PolicySpec, ...] = (
                _falsy_inherits(_design_provider)),
     PolicySpec("design_approval", ("design_approval",), ("design_approval",), "ask",
                _falsy_inherits(_choice(DESIGN_APPROVAL_POLICIES)), "ask"),
+    # Owner-only per-Repository opt-ins: no global level, so an unset repo always inherits the built-in `off`.
+    PolicySpec("o11y_check", ("o11y_check",), (), OPT_IN_DEFAULT, _choice(OPT_IN_STATES), OPT_IN_DEFAULT),
+    PolicySpec("flag_audit", ("flag_audit",), (), OPT_IN_DEFAULT, _choice(OPT_IN_STATES), OPT_IN_DEFAULT),
 )
 POLICY_FIELDS: tuple[str, ...] = tuple(s.name for s in POLICY_SPECS)
 
