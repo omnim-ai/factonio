@@ -1,5 +1,7 @@
 import type { MouseEvent, ReactNode } from 'react'
+import { pageHref } from '../../api/routes'
 import { host } from '../../api/runtime'
+import { plural } from '../../pure/formatters'
 
 /** `↗`: the one in-app navigation glyph (the link changes the main canvas). */
 const ARROW = <span className="fc2-nav-arrow" aria-hidden="true">{'\u2197'}</span>
@@ -15,4 +17,12 @@ export function NavLink({ href, className = 'fc2-nav-link', arrow = true, onNavi
     {children}
     {arrow ? ARROW : null}
   </a>
+}
+
+/** The quiet "N audit findings ↗" link to Ledger → Flagged (scoped to `workstream` when given); nothing at zero. */
+export function AuditLink({ count, workstream = null }: { count: number | undefined; workstream?: string | null }) {
+  if (count === undefined || count <= 0) return null
+  return <NavLink href={pageHref({ tab: 'ledger', preset: 'flagged', workstream })} className="fc2-nav-link fc2-audit-link">
+    {plural(count, 'audit finding', 'audit findings')}
+  </NavLink>
 }

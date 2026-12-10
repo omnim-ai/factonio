@@ -176,6 +176,12 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-ws-title .fc2-link:hover { text-decoration: underline; }
 .fc2-ws-meta { font-size: var(--fc2-t12); color: var(--fc2-fg-2); }
 .fc2-ws-pad { margin: 0; padding: 0 8px 8px; }
+.fc2-ws-needs { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0 8px 6px; list-style: none; }
+.fc2-ws-needs .fc2-nav-link { gap: 6px; max-width: 100%; }
+.fc2-ws-need-title { min-width: 0; overflow: hidden; color: var(--fc2-fg-0); text-overflow: ellipsis; white-space: nowrap; }
+.fc2-audit-link { color: var(--fc2-fg-2); font-weight: 400; }
+.fc2-ws > .fc2-audit-link { margin: 0 8px 6px; }
+.fc2-inbox .fc2-audit-link { margin-top: 12px; }
 .fc2-units { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
 .fc2-unit-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 32px; padding: 4px 8px; border: 0; border-top: 1px solid var(--fc2-line); background: none; color: inherit; font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-unit-row:hover { background: var(--fc2-bg-2); }
@@ -188,6 +194,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-bc { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-bottom: 8px; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-2); }
 .fc2-bc .fc2-link { font-weight: 400; }
 .fc2-insp-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 6px; }
+.fc2-insp-meta > .fc2-rws-menu-wrap { margin-left: auto; }
 .fc2-stepper { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); overflow: hidden; border: 1px solid var(--fc2-line); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
 .fc2-step { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; align-content: start; align-items: center; min-height: 60px; padding: 10px 12px; border: 0; border-left: 1px solid var(--fc2-line); background: none; color: var(--fc2-fg-1); font: inherit; text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-step:first-child { border-left: 0; }

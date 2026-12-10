@@ -213,6 +213,36 @@ describe('Inbox tab', () => {
     expect(env.navigations.at(-1)).toBe('/factonio?tab=workstreams')
   })
 
+  test('the quiet audit link shows once at the foot when summary.audit_count > 0, also under the calm card', () => {
+    const foot = (summary: Rec, list: unknown[] = [LAND]) => {
+      v2Env(ok({ ...inboxOf(list), summary: { ...inboxOf(list).summary, ...summary } }))
+      return findAll(panel(at(mountArea('page'), '#/factonio?tab=inbox')), hasCls('fc2-audit-link')).map(h => [normText(h.node), h.node.props['href']])
+    }
+    expect(foot({ audit_count: 2 })).toEqual([['2 audit findings \u2197', '/factonio?tab=ledger&preset=flagged']])
+    expect(foot({ audit_count: 1 }, [])).toEqual([['1 audit finding \u2197', '/factonio?tab=ledger&preset=flagged']])
+    expect([foot({ audit_count: 0 }), foot({})]).toEqual([[], []])
+  })
+
+  test('an expanded item naming a workstream offers "Archive workstream…": inline confirmation, server refusal shown, /v2 refetched', async () => {
+    const refusal = { status: 409, body: { detail: { ok: false, refused: true, error: 'The workstream has running cards.', code: 'conflict', message: 'The workstream has running cards.' } } }
+    v2Env(ok(inboxOf([LAND, HARNESS])))
+    const m = mountArea('page', { rest: () => Promise.reject(refusal) })
+    const body = (id: string) => get(itemById(at(m, `#/factonio?tab=inbox&item=${id}`), id), hasCls('fc2-item-body'))
+    expect(find(body(HARNESS.id), byAttr('data-action', 'ws-archive'))).toBeNull()
+    const archive = get(body(LAND.id), byAttr('data-action', 'ws-archive'))
+    expect(normText(archive)).toBe('Archive workstream\u2026')
+    fire(find(body(LAND.id), byAttr('data-action', 'ws-archive')))
+    expect(m.posts()).toEqual([])
+    fire(find(body(LAND.id), byAttr('data-action', 'cancel-archive')))
+    expect(find(body(LAND.id), byAttr('data-action', 'confirm-archive'))).toBeNull()
+    fire(find(body(LAND.id), byAttr('data-action', 'ws-archive')))
+    fire(find(body(LAND.id), byAttr('data-action', 'confirm-archive')))
+    await tick()
+    expect(m.posts()).toEqual([{ path: `/workstreams/${WS}/archive`, opts: { method: 'POST', body: { confirmed: true } } }])
+    expect([normText(get(body(LAND.id), byAttr('role', 'alert'))), m.client.invalidated, env.notifications.at(-1)])
+      .toEqual(['The workstream has running cards.', ['factonio/v2'], { kind: 'error', message: 'The workstream has running cards.' }])
+  })
+
   test('loading, error (server message), stale content with the paused note, and an older backend', () => {
     const state = (r: QueryResult, caps?: string[]) => {
       v2Env(r, caps === undefined ? {} : { caps })

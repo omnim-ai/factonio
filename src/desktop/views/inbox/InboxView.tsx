@@ -4,6 +4,7 @@ import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse } from '../../types/api.generated'
+import { AuditLink } from '../rail/NavLink'
 import { useTaxonomy } from '../workstreams/data'
 import { useGlobalInbox } from './data'
 import { InboxItem } from './InboxItem'
@@ -54,9 +55,12 @@ function InboxBody({ ctx }: { ctx: PluginContext }) {
   const taxonomy = useTaxonomy(ctx)
   const openId = useRoute().item
   const toggle = (id: string) => navigatePage({ tab: 'inbox', item: openId === id ? null : id })
-  return <ScreenState query={inbox} paused={paused} isEmpty={d => d.items.length === 0} empty={<NothingNeedsYou running={inbox.data?.summary.running_count ?? 0} />}>
-    {data => <InboxSections data={data} ctx={ctx} openId={openId} toggle={toggle} taxonomy={taxonomy} />}
-  </ScreenState>
+  return <>
+    <ScreenState key="s" query={inbox} paused={paused} isEmpty={d => d.items.length === 0} empty={<NothingNeedsYou running={inbox.data?.summary.running_count ?? 0} />}>
+      {data => <InboxSections data={data} ctx={ctx} openId={openId} toggle={toggle} taxonomy={taxonomy} />}
+    </ScreenState>
+    <AuditLink key="audit" count={inbox.data?.summary.audit_count} />
+  </>
 }
 
 /** The Inbox tab: every human-only gate across sessions and repositories (`GET /v2/inbox?scope=global`). */

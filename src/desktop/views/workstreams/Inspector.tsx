@@ -13,6 +13,8 @@ import { Spine } from '../../components/Spine'
 import { fmtAgo, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, InboxItemV2, LedgerItem, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
+import { AuditLink } from '../rail/NavLink'
+import { WorkstreamMenu, noUnitsCopy } from '../rail/WorkstreamMenu'
 import { useTaxonomy, useWorkstreamDecisions, useWorkstreamDetail } from './data'
 import type { Go, WsRoute } from './route'
 import { RoundsHistory } from './Rounds'
@@ -30,9 +32,9 @@ function stepsOf(detail: WorkstreamDetailResponse, unit: UnitDetailV2 | null): S
   return [framing, ...(unit?.stage_flow ?? []).map(s => ({ stage: s.stage, label: s.label, state: s.status, sub: stageSub(s) }))]
 }
 
-/** The routed stage when it exists here; else the furthest stage the unit reached (framing without a unit). */
-function selectedStage(steps: readonly Step[], routed: string | null): string {
-  if (routed !== null && steps.some(s => s.stage === routed)) return routed
+/** The routed stage when it exists here; else the served `featured_stage`; else the furthest stage reached (framing without a unit). */
+function selectedStage(steps: readonly Step[], routed: string | null, featured: string | undefined): string {
+  for (const want of [routed, featured]) if (want != null && steps.some(s => s.stage === want)) return want
   const reached = steps.slice(1).filter(s => s.state !== 'pending' && s.state !== 'skipped')
   return (reached.at(-1) ?? steps[1] ?? steps[0])?.stage ?? FRAMING
 }
@@ -133,9 +135,15 @@ function UnitDecisions({ ctx, ws, unit }: { ctx: PluginContext; ws: string; unit
   </section>
 }
 
-/** Sticky owner bar: the served actions, else the matching inbox item's sentence and context, else nothing needed. */
-function ActionBar({ ctx, actions, item }: { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined }) {
-  const text = item ? [item.sentence, item.context].filter(Boolean).join(' ') : actions.length === 0 ? 'Nothing needed from you' : ''
+const UNSETTLED: ReadonlySet<string | null> = new Set(['bad', 'warn'])
+
+/**
+ * Sticky owner bar: the served actions, else the matching inbox item's sentence and context, else "Nothing needed
+ * from you" unless the served tone is `bad`/`warn` (a rejected unit without an action is not settled); else no bar.
+ */
+function ActionBar({ ctx, actions, item, tone }: { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined; tone: string | null }) {
+  const text = item ? [item.sentence, item.context].filter(Boolean).join(' ') : actions.length === 0 && !UNSETTLED.has(tone) ? 'Nothing needed from you' : ''
+  if (!text && actions.length === 0) return null
   return <div className="fc2-actbar" role="region" aria-label="Owner action">
     {text ? <p key="t" className="fc2-actbar-text">{text}</p> : null}
     {actions.length > 0 ? <Actions key="a" ctx={ctx} actions={actions} /> : null}
@@ -160,6 +168,7 @@ function Breadcrumb({ detail, unit, go }: { detail: WorkstreamDetailResponse; un
   </nav>
 }
 
+/** Unit header: badge, change, repo. Workstream header: badge, repo, audit link and the workstream menu (Archive). */
 function Header({ ctx, detail, unit }: { ctx: PluginContext; detail: WorkstreamDetailResponse; unit: UnitDetailV2 | null }) {
   return <header className="fc2-view-head fc2-insp-head">
     <h2 key="t" className="fc2-view-title">{unit?.title ?? detail.title}</h2>
@@ -167,6 +176,8 @@ function Header({ ctx, detail, unit }: { ctx: PluginContext; detail: WorkstreamD
       {unit === null ? <Badge key="b" tone={detail.tone}>{detail.status_label}</Badge> : <Badge key="b" tone={unit.tone ?? 'muted'}>{unit.badge}</Badge>}
       {unit === null ? null : <ChangeLink key="c" ctx={ctx} unit={unit} />}
       <span key="r" className="fc2-help">{detail.repo ?? 'No repository'}</span>
+      {unit === null ? <AuditLink key="a" count={detail.audit_count} workstream={detail.workstream} /> : null}
+      {unit === null ? <WorkstreamMenu key="menu" ctx={ctx} ws={detail} inWorkstreams /> : null}
     </div>
   </header>
 }
@@ -174,7 +185,7 @@ function Header({ ctx, detail, unit }: { ctx: PluginContext; detail: WorkstreamD
 interface ContentProps { ctx: PluginContext; detail: WorkstreamDetailResponse; route: WsRoute; go: Go }
 
 function UnitsSection({ detail, go, labels }: { detail: WorkstreamDetailResponse; go: Go; labels: readonly string[] }) {
-  if (detail.units.length === 0) return <p className="fc2-help">{'Units appear when the design is approved.'}</p>
+  if (detail.units.length === 0) return <p className="fc2-help">{noUnitsCopy(detail.framing)}</p>
   return <section className="fc2-sec" aria-labelledby="fc2-units-h" data-section="units">
     <h3 key="h" id="fc2-units-h" className="fc2-sec-head">{'Units'}</h3>
     <ul key="l" className="fc2-units">{detail.units.map(u => <UnitRow key={u.key} unit={u} labels={labels} onOpen={() => go({ unit: u.key, stage: null })} />)}</ul>
@@ -184,7 +195,7 @@ function UnitsSection({ detail, go, labels }: { detail: WorkstreamDetailResponse
 /** The stepper and the selected stage panel for every unit state; a merged unit adds its recap line above. */
 function Stages({ ctx, detail, unit, route, go }: Omit<ContentProps, 'route'> & { route: WsRoute; unit: UnitDetailV2 | null }) {
   const steps = stepsOf(detail, unit)
-  const stage = selectedStage(steps, route.stage)
+  const stage = selectedStage(steps, route.stage, unit?.featured_stage)
   return <>
     {unit !== null && unit.state === 'merged' ? <Recap key="recap" ctx={ctx} unit={unit} /> : null}
     <Stepper key="steps" steps={steps} stage={stage} go={go} />
@@ -212,7 +223,7 @@ function InspectorContent({ ctx, detail, route, go }: ContentProps) {
     {unit === null
       ? <UnitsSection key="units" detail={detail} go={go} labels={unitStageLabels(taxonomy)} />
       : <UnitSections key="unit" ctx={ctx} detail={detail} unit={unit} />}
-    <ActionBar key="bar" ctx={ctx} actions={unit?.actions ?? detail.actions} item={item} />
+    <ActionBar key="bar" ctx={ctx} actions={unit?.actions ?? detail.actions} item={item} tone={unit === null ? detail.tone : unit.tone} />
   </>
 }
 
