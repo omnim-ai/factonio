@@ -523,7 +523,8 @@ class TestFlagAuditCheck(_RepoCase):
         self.assertEqual((report["schema_version"], report["as_of"]), (1, "2026-12-10"))
         summary = FlagAuditReportParser().parse(json.dumps(report).encode())
         self.assertEqual(dict(summary.metrics), {"flag_count": 3, "undeclared": 10, "stale": 2, "missing_owner": 1,
-                                                 "missing_default": 1, "untested_branches": 1})
+                                                 "missing_default": 1, "untested_branches": 1, "dynamic": 0,
+                                                 "unreferenced": 0})
 
     def test_builtin_lookups_are_per_stack_and_need_a_literal_key(self) -> None:
         _write(self.repo, "a.py", 'c.getBooleanValue("js-in-py")\nc.get_bool_value("rs-in-py")\n'

@@ -506,12 +506,15 @@ def _frozen_bounds(values: Any, what: str) -> Mapping[str, Optional[float]]:
 @dataclass(frozen=True)
 class ReportThreshold:
     """One bound a `ReportParser` publishes: ``key`` is ``<direction>_<metric>``; a ``max`` bound fails a metric above
-    it, a ``min`` bound one below it; ``default`` (``None``: unbounded) applies when a config omits ``key``."""
+    it, a ``min`` bound one below it; ``default`` (``None``: unbounded) applies when a config omits ``key``. An
+    ``opt_in`` bound (``default`` must be ``None``) is effective only when a config sets it to a number, so adding one
+    leaves existing canonical ``report`` objects (and approval digests) unchanged."""
 
     key: str
     metric: str
     direction: Literal["max", "min"]
     default: Optional[float] = None
+    opt_in: bool = False
 
     def __post_init__(self) -> None:
         _require_member(self.direction, REPORT_THRESHOLD_DIRECTIONS, "report threshold direction")
@@ -520,6 +523,10 @@ class ReportThreshold:
             raise ValueError(f"report threshold key must be '{self.direction}_{self.metric}'")
         if not is_report_bound(self.default):
             raise ValueError(f"report threshold {self.key} default must be null or a finite non-negative number")
+        if type(self.opt_in) is not bool:
+            raise ValueError(f"report threshold {self.key} opt_in must be a boolean")
+        if self.opt_in and self.default is not None:
+            raise ValueError(f"report threshold {self.key} opt_in requires a null default")
 
 
 @dataclass(frozen=True)

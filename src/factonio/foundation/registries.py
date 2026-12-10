@@ -342,10 +342,13 @@ def validate_report_parser(parser: Any) -> ReportParser:
 
 
 def _effective_thresholds(parser: ReportParser, raw: Any) -> dict[str, Optional[float]]:
+    """Every published bound, ``raw`` over the default, except an unbounded ``opt_in`` one (absent from the canonical
+    ``report``, so adding an ``opt_in`` threshold to a parser keeps existing approval digests byte-identical)."""
     published = {t.key: t for t in parser.thresholds}
     _require(isinstance(raw, Mapping) and all(k in published for k in raw),
              f"report.thresholds must be a mapping with keys among {', '.join(published) or 'none'}")
-    return {key: _report_bound(t, raw.get(key, t.default), f"report.thresholds.{key}") for key, t in published.items()}
+    bounds = {key: _report_bound(t, raw.get(key, t.default), f"report.thresholds.{key}") for key, t in published.items()}
+    return {key: bound for key, bound in bounds.items() if bound is not None or not published[key].opt_in}
 
 
 def _is_attribute_key(value: Any) -> bool:
