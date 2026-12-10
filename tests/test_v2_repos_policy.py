@@ -22,7 +22,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.config import config  # noqa: E402
-from factonio.foundation.validators import validate_opt_in  # noqa: E402
+from factonio.foundation.validators import effective_opt_ins, validate_opt_in  # noqa: E402
 from factonio.foundation.vocabulary import REPO_OPT_IN_FIELDS  # noqa: E402
 from factonio.projections import memo  # noqa: E402
 from factonio.projections import repos as proj  # noqa: E402
@@ -230,6 +230,22 @@ class TestRepoOptInPolicy(unittest.TestCase):
             self.assertEqual(client.get(f"{API}/v2/repos/{SLUG}").json(), repo)
             for defaults in (listing["defaults"], client.get(f"{API}/v2/policy").json()["defaults"]):
                 self.assertEqual((defaults["o11y_check"], defaults["flag_audit"]), (self.UNSET, self.UNSET))
+
+    def test_control_char_stored_values_are_invalid_off_on_v1_and_v2_in_parity_with_effective_opt_ins(self):
+        with _home() as (_, client, _):
+            for o11y, flag in (("on\t", "\non"), ("\non", "on\t"), ("o\x00n", "on\r")):
+                _patch_entry(o11y_check=o11y, flag_audit=flag)
+                entry = _registry()[SLUG]
+                expected = effective_opt_ins(entry)
+                self.assertEqual(expected, {"o11y_check": "off", "flag_audit": "off"})
+                v1 = client.get(f"{API}/repos").json()["repos"][0]
+                v2_list = client.get(f"{API}/v2/repos").json()["repos"][0]
+                v2_detail = client.get(f"{API}/v2/repos/{SLUG}").json()
+                for name, raw in (("o11y_check", o11y), ("flag_audit", flag)):
+                    with self.subTest(name=name, raw=raw):
+                        invalid = {"value": raw, "inherited": "off", "effective": "off", "source": "invalid"}
+                        self.assertEqual((v2_list[name], v2_detail[name]), (invalid, invalid))
+                        self.assertEqual(v1[name], expected[name])
 
 
 class TestPureViews(unittest.TestCase):
