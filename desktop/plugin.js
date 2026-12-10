@@ -4796,8 +4796,19 @@ var POLICY_FIELDS = [
   { key: "overlap_rebase_policy", label: "Overlap-rebase policy", options: ["strict", "conflicts_only"], clearable: true },
   { key: "default_rigor", label: "Rigor", options: ["standard", "high"], clearable: true },
   { key: "design_provider", label: "Design provider", options: ["hermes", "claude-design", "off"], clearable: true },
-  { key: "design_approval", label: "Design approval", options: ["ask", "auto"], clearable: true }
+  { key: "design_approval", label: "Design approval", options: ["ask", "auto"], clearable: true },
+  { key: "o11y_check", label: "O11y Tracing", options: ["off", "on"] },
+  { key: "flag_audit", label: "Feature Flags", options: ["off", "on"] }
 ];
+function servedPolicyFields(fields) {
+  const served = [];
+  for (const spec of POLICY_FIELDS) {
+    const field = fields[spec.key];
+    if (field !== undefined)
+      served.push([spec, field]);
+  }
+  return served;
+}
 var fmtPolicyValue = (v) => v === null ? "—" : String(v);
 var SOURCE_TEXT = {
   repo: { repo: "set here", global: "inherited from global", default: "inherited from default" },
@@ -4832,7 +4843,7 @@ function PolicyValue({ field, level }) {
 function PolicyList({ fields, level }) {
   return /* @__PURE__ */ jsx24("dl", {
     className: "fc2-pol",
-    children: POLICY_FIELDS.map((f) => /* @__PURE__ */ jsxs18("div", {
+    children: servedPolicyFields(fields).map(([f, field]) => /* @__PURE__ */ jsxs18("div", {
       className: "fc2-pol-item",
       "data-field": f.key,
       children: [
@@ -4841,7 +4852,7 @@ function PolicyList({ fields, level }) {
         }, "t"),
         /* @__PURE__ */ jsx24("dd", {
           children: /* @__PURE__ */ jsx24(PolicyValue, {
-            field: fields[f.key],
+            field,
             level
           })
         }, "d")
@@ -5586,8 +5597,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
       /* @__PURE__ */ jsx27("fieldset", {
         className: "fc2-form-grid",
         disabled: saving,
-        children: POLICY_FIELDS.map((spec) => {
-          const field = repo[spec.key];
+        children: servedPolicyFields(repo).map(([spec, field]) => {
           const live = liveChoice(spec, field);
           const value = edits[spec.key] ?? live;
           return /* @__PURE__ */ jsx27(FieldControl, {

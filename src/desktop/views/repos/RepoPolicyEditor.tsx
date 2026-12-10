@@ -7,7 +7,7 @@ import { host, useQueryClient, useState } from '../../api/runtime'
 import { parseV2Error, v2Key } from '../../api/v2'
 import { plural } from '../../pure/formatters'
 import type { PolicyFieldV2, RepoV2 } from '../../types/api.generated'
-import { POLICY_FIELDS, fmtPolicyValue } from './policyFields'
+import { POLICY_FIELDS, fmtPolicyValue, servedPolicyFields } from './policyFields'
 import type { PolicyFieldSpec, PolicyKey } from './policyFields'
 
 /** Field -> the user's selection, only for fields the user changed; `''` means Inherit (clearable fields). */
@@ -150,8 +150,7 @@ export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginCont
   }
   return <form className="fc2-drawer fc2-editor" data-editor={repo.slug} aria-label={`Edit policy for ${name}`} aria-busy={saving ? 'true' : 'false'} noValidate onSubmit={e => { void save(e) }} onKeyDown={onKeyDown}>
     <fieldset key="f" className="fc2-form-grid" disabled={saving}>
-      {POLICY_FIELDS.map(spec => {
-        const field = repo[spec.key]
+      {servedPolicyFields(repo).map(([spec, field]) => {
         const live = liveChoice(spec, field)
         const value = edits[spec.key] ?? live
         return <FieldControl key={spec.key} slug={repo.slug} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {

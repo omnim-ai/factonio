@@ -121,10 +121,35 @@ describe('Repositories (GET /v2/repos)', () => {
   test('every policy field shows the effective value and its served source; an invalid value fails closed', () => {
     answer()
     const pol = polText(mountRepos().tree(), 'acme-api')
-    expect(Object.keys(pol)).toEqual(['merge_policy', 'merge_method', 'publish_policy', 'max_retries', 'gate_verify_on_ci', 'overlap_rebase_policy', 'default_rigor', 'design_provider', 'design_approval'])
+    expect(Object.keys(pol)).toEqual(['merge_policy', 'merge_method', 'publish_policy', 'max_retries', 'gate_verify_on_ci', 'overlap_rebase_policy', 'default_rigor', 'design_provider', 'design_approval', 'o11y_check', 'flag_audit'])
     expect([pol['merge_policy'], pol['merge_method'], pol['publish_policy'], pol['max_retries'], pol['default_rigor']]).toEqual([
       'ask inherited from global', 'rebase set here', 'Invalid value · using ask', '5 set here', 'standard inherited from default',
     ])
+  })
+
+  test('opt-ins: off · inherited from default when unset, on · set here once saved, the invalid warning for a stored invalid value', () => {
+    answer()
+    const unset = polText(mountRepos().tree(), 'acme-api')
+    expect([unset['o11y_check'], unset['flag_audit']]).toEqual(['off inherited from default', 'off inherited from default'])
+    answer({ repos: ok({ ...REPOS, repos: [{ ...API, o11y_check: pf('on', 'repo', 'on', 'off'), flag_audit: pf('off', 'invalid', 'maybe', 'off') }, WEB] }) })
+    const set = polText(mountRepos().tree(), 'acme-api')
+    expect([set['o11y_check'], set['flag_audit']]).toEqual(['on set here', 'Invalid value · using off'])
+  })
+
+  test('rollout skew: an older backend without o11y_check / flag_audit omits both rows and keeps every other field', () => {
+    const { o11y_check: _o, flag_audit: _f, ...legacyDefaults } = DEFAULTS
+    const legacy = (r: RepoV2) => { const { o11y_check: _a, flag_audit: _b, ...rest } = r; return rest }
+    answer({ repos: ok({ repos: [legacy(API), legacy(WEB)], defaults: legacyDefaults }), policy: ok({ ...POLICY, defaults: legacyDefaults }) })
+    const m = mountRepos()
+    let tree = m.tree()
+    const pol = polText(tree, 'acme-api')
+    expect(Object.keys(pol)).toEqual(['merge_policy', 'merge_method', 'publish_policy', 'max_retries', 'gate_verify_on_ci', 'overlap_rebase_policy', 'default_rigor', 'design_provider', 'design_approval'])
+    expect(pol['publish_policy']).toBe('Invalid value · using ask')
+    click(tree, get(card(tree, 'acme-api'), byAttr('data-action', 'edit-policy')))
+    tree = m.render()
+    expect(findAll(editor(tree), hasCls('fc2-field')).map(h => h.node.props['data-field'])).toEqual(Object.keys(pol))
+    const defaults = findAll(get(mountRepos('&section=policy').tree(), byAttr('data-section', 'fc2-pg-h')), hasCls('fc2-pol-item')).map(h => h.node.props['data-field'])
+    expect(defaults).toEqual(Object.keys(pol))
   })
 
   test('the harness badge comes only from harness.approved / reason', () => {
@@ -381,7 +406,7 @@ function openEditor(rest?: RestHandler) {
 
 const optionsOf = (sel: HostNode) => findAll(sel, n => n.type === 'option').map(h => [h.node.props['value'], normText(h.node)])
 const CLEARABLE = ['merge_method', 'gate_verify_on_ci', 'overlap_rebase_policy', 'default_rigor', 'design_provider', 'design_approval'] as const
-const MANDATORY = ['merge_policy', 'publish_policy', 'max_retries'] as const
+const MANDATORY = ['merge_policy', 'publish_policy', 'max_retries', 'o11y_check', 'flag_audit'] as const
 const dirtyFields = (tree: unknown) => findAll(editor(tree), byAttr('data-dirty', 'true')).map(h => h.node.props['data-field'])
 
 describe('repo policy editor (PATCH /repos/{slug})', () => {
@@ -396,8 +421,10 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     expect(findAll(editor(tree), n => n.type === 'option' && normText(n).startsWith('Inherit')).length).toBe(CLEARABLE.length)
     expect(findAll(editor(tree), n => n.type === 'select').map(h => [h.node.props['name'], h.node.props['value']])).toEqual([
       ['merge_policy', 'ask'], ['merge_method', 'rebase'], ['publish_policy', 'sometimes'], ['gate_verify_on_ci', ''],
-      ['overlap_rebase_policy', ''], ['default_rigor', ''], ['design_provider', ''], ['design_approval', ''],
+      ['overlap_rebase_policy', ''], ['default_rigor', ''], ['design_provider', ''], ['design_approval', ''], ['o11y_check', 'off'], ['flag_audit', 'off'],
     ])
+    for (const k of ['o11y_check', 'flag_audit']) expect([k, optionsOf(control(tree, k))]).toEqual([k, [['off', 'off'], ['on', 'on']]])
+    expect(['o11y_check', 'flag_audit'].map(k => normText(get(editor(tree), n => n.type === 'label' && n.props['htmlFor'] === `fc2-pe-acme-api-${k}`)))).toEqual(['O11y Tracing', 'Feature Flags'])
     expect(normText(get(get(editor(tree), byAttr('data-field', 'publish_policy')), hasCls('fc2-err')))).toBe('Invalid value · using ask')
   })
 
@@ -422,8 +449,8 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     choose(m.render(), 'default_rigor', 'high')
     const tree = await submit(m)
     expect([restLog(m), env.notifications]).toEqual([[], []])
-    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('Merge policy is required. Publish policy is required. Max retries must be a positive integer.')
-    expect(dirtyFields(tree)).toEqual(['merge_policy', 'publish_policy', 'max_retries', 'default_rigor'])
+    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe('Merge policy is required. Publish policy is required. Max retries must be a positive integer. O11y Tracing is required. Feature Flags is required.')
+    expect(dirtyFields(tree)).toEqual(['merge_policy', 'publish_policy', 'max_retries', 'default_rigor', 'o11y_check', 'flag_audit'])
   })
 
   test('clearing max_retries alongside a valid edit blocks Save until a whole number is typed, then PATCHes both', async () => {
@@ -504,6 +531,20 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     expect(find(tree, n => n.type === 'form')).toBeNull()
   })
 
+  test('an opt-in toggle PATCHes only itself plus confirmed; a 422 detail shows inline and the draft stays', async () => {
+    let reject = true
+    const m = openEditor(() => (reject ? Promise.reject({ status: 422, body: { detail: "o11y_check must be one of off, on; got 'on'" } }) : { ok: true }))
+    choose(m.render(), 'o11y_check', 'on')
+    let tree = await submit(m)
+    expect(restLog(m)).toEqual([{ path: '/repos/acme-api', method: 'PATCH', body: { o11y_check: 'on', confirmed: true } }])
+    expect(normText(get(editor(tree), byAttr('role', 'alert')))).toBe("o11y_check must be one of off, on; got 'on'")
+    expect([control(tree, 'o11y_check').props['value'], dirtyFields(tree), env.notifications]).toEqual(['on', ['o11y_check'], []])
+    reject = false
+    tree = await submit(m)
+    expect(restLog(m).map(r => r.body)).toEqual([{ o11y_check: 'on', confirmed: true }, { o11y_check: 'on', confirmed: true }])
+    expect(find(tree, n => n.type === 'form')).toBeNull()
+  })
+
   test('server validation text shows inline on save and the edits stay', async () => {
     const m = openEditor(() => Promise.reject({ status: 422, body: { detail: 'merge_policy must be one of: auto, ask.' } }))
     choose(m.render(), 'merge_policy', 'auto')
@@ -548,7 +589,7 @@ describe('repo policy editor (PATCH /repos/{slug})', () => {
     for (const f of forms) {
       const own = findAll(f.node, n => n.type === 'select' || n.type === 'input').map(h => h.node.props['id'])
       const fors = findAll(f.node, n => n.type === 'label').map(h => h.node.props['htmlFor'])
-      expect([f.node.props['data-editor'], fors.length, fors]).toEqual([f.node.props['data-editor'], 9, own])
+      expect([f.node.props['data-editor'], fors.length, fors]).toEqual([f.node.props['data-editor'], 11, own])
     }
   })
 })
