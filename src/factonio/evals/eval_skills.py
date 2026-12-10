@@ -1775,6 +1775,13 @@ _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             "**Owner approval before execution:** never run Doctor, hooks or read-only probes before the owner runs"
             " `hermes factonio harness approve <repo>`; an agent never approves on the owner's behalf.",
         )),
+        ("gap_upgrade_via_clarify", "Upgrades each audit gap only on the owner's batched clarify answer", (
+            "Present each `gap` / `optional_only` category and each toolkit opportunity in `gap_report` through one"
+            " batched `clarify` call whose choices follow its `actions` order (recommended first): adopt the existing"
+            " Repository tool, scaffold the Factonio default starter, migrate to the recommended Top-4 toolkit, or"
+            " record a schema-v4 `gap_waiver` with the owner's rationale; nothing in the Repository is edited without that"
+            " answer.",
+        )),
     ),
 }
 

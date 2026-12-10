@@ -1875,7 +1875,7 @@ class TestSkillContractRubric(unittest.TestCase):
         "define": ["executable_checks_over_prose"], "verify-behavior": ["exploratory_checks_only"],
         "build": ["executable_guards_over_prose", "fail_closed_validation_and_keys"],
         "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity", "agent_prose_bloat_audit"],
-        "orchestrator": ["mechanical_verification_gate"], "onboard": ["adopt_first", "owner_approval_before_execution"],
+        "orchestrator": ["mechanical_verification_gate"], "onboard": ["adopt_first", "owner_approval_before_execution", "gap_upgrade_via_clarify"],
     }
 
     @staticmethod

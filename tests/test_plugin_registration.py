@@ -686,16 +686,17 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "name: onboard", "## Information Barrier", "Never search for, open, or reference any `holdout/` directory",
             "`factonio_add_repo`", "`factonio_status`", "`forge`", "`Makefile`", "`justfile`", "`Taskfile.yml`",
             "`.github/workflows/*.yml`", "`.gitlab-ci.yml`", "`mise.toml`", "`.devcontainer/`", "`clarify`",
-            "`setup_steps`", "`watched_files`", "`cache_env`", "`regenerable_dirs`", "`schema_version: 3`",
+            "`setup_steps`", "`watched_files`", "`cache_env`", "`regenerable_dirs`", "`schema_version: 4`",
             "`.factonio/harness.json`", "`.factonio/verify.md`", "hermes factonio harness approve <repo>",
             "hermes factonio harness check <repo> --run-doctor --run-hooks --json", "hermes factonio harness migrate <repo>",
+            "hermes factonio harness audit <repo> --json", "`gap_report`", "`gap_waiver`",
         ), "onboard skill")
         steps = [text.index(h) for h in ("### 1. Register or Confirm", "### 2. Inspect", "### 3. Confirm the Plan with",
-                                         "### 4. Write the Thin v3 Harness", "### 5. Hand Off Owner Approval")]
+                                         "### 4. Write the Thin v4 Harness", "### 5. Hand Off Owner Approval")]
         self.assertEqual(steps, sorted(steps))
         self.assertEqual(score_skill_contract("onboard", text)["failed"], [])
         ref = self._read("skills/onboard/references/onboard-reference.md")
-        self._assert_all_in(ref, ('"schema_version": 3', '"runtime": {"runner": "host"}', '"setup_steps"',
+        self._assert_all_in(ref, ('"schema_version": 4', '"runtime": {"runner": "host"}', '"setup_steps"', "harness formal-starter", "`gap_waivers`",
                                   '"watched_files"', '"cache_env"', '"regenerable_dirs"', "{cache_dir}"), "onboard ref")
         self.assertNotIn("holdout", ref)
         step3 = text[text.index("### 3. Confirm the Plan"):text.index("### 4. Write")]

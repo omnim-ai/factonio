@@ -19,16 +19,17 @@ Lookup tables for `factonio:onboard`. The Ground Rules in `SKILL.md` win over an
 - CI steps that only install, cache, upload artifacts, deploy or publish are never hooks; install steps become `setup_steps`.
 - A CI matrix collapses to the single host-compatible cell; record the others as gaps.
 
-## 2. v3 Field Shapes
+## 2. v4 Field Shapes
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "runtime": {"runner": "host"},
   "setup_steps": [{"cwd": ".", "argv": ["npm", "ci"]}],
   "watched_files": [".github/workflows/*.yml", "eslint.config.js", "pyproject.toml"],
   "cache_env": {"NPM_CONFIG_CACHE": "{cache_dir}/npm", "UV_CACHE_DIR": "{cache_dir}/uv"},
-  "regenerable_dirs": ["dist", "node_modules", "target"]
+  "regenerable_dirs": ["dist", "node_modules", "target"],
+  "gap_waivers": [{"gap": "mutation", "reason": "No mutation tool fits the build yet", "stack": "python"}]
 }
 ```
 
@@ -37,6 +38,7 @@ Lookup tables for `factonio:onboard`. The Ground Rules in `SKILL.md` win over an
 - `watched_files`: normalized relative globs; edits are a non-blocking review warning, and removing a committed pattern counts as gate loosening.
 - `cache_env`: uppercase tool cache variables mapped to `{cache_dir}` or `{cache_dir}/<relpath>`; `PATH`, `HOME`, `LD_*`, `PYTHONPATH`, `*_TOKEN`, `*_OPTS`, `*_FLAGS` and similar are rejected. `"KEY": null` opts out of a Stack Pack default (the variable stays unset).
 - `regenerable_dirs`: normalized relative build/output directories; `.git` and `.factonio` are rejected. Tracked files under them are still checked.
+- `gap_waivers` (v4 only): see §6.
 
 ### `runtime` Runners
 
@@ -121,3 +123,23 @@ After every fix to an executable field, the owner re-runs `hermes factonio harne
 | `cow_unavailable` | no CoW between `work/` and the cache (ext4, tmpfs, overlayfs, or another filesystem); `dep_cache` is bypassed wherever a checkout shares that limit (`harness setup` probes each Worktree), so leave it off unless both sit on btrfs, XFS `reflink=1` or APFS |
 
 `dep_cache` is opt-in and part of the owner approval: `{"trees"?: [...], "max_entries"?: 1-64, "max_bytes"?: bytes}`; omit `trees` for the Stack Pack defaults (`npm ci`, frozen yarn/bun -> `node_modules`; `composer install` -> `vendor`; never pnpm or `.venv`).
+
+## 6. Gap Upgrade
+
+`hermes factonio harness audit <repo> --json` (read-only, needs no approval) returns an advisory, non-blocking `gap_report`: per category a `status` (`gap` and `optional_only` are actionable) and ordered `actions`, plus `toolkit` opportunities per stack. Batch every actionable category and toolkit opportunity into one `clarify` call; each question's choices follow its `actions` order, first choice recommended. Edit nothing before the answer.
+
+| Action | `clarify` choice | Then |
+| --- | --- | --- |
+| `adopt` | Wrap the existing Repository tool | add a hook running the Repository's own command verbatim (or promote its optional hook) |
+| `scaffold` | Scaffold the Factonio default starter | add the Stack Pack starter hook, labeled as inferred; `formal_spec`: `hermes factonio harness formal-starter <repo> --stack python|js_ts|go|rust` (never overwrites files) |
+| `migrate` | Migrate to the recommended Top-4 toolkit | the owner switches tooling in a normal Change first; then adopt it |
+| `waive` | Waive with a rationale | add a `gap_waivers` entry with the owner's own words as `reason` (`tests` cannot be waived) |
+
+A Repository with no CI and no task runner starts from `scaffold` answers only.
+
+`gap_waivers` (schema v4) is a list of `{"gap": "mutation", "reason": "...", "stack": "python"}` objects: `gap` is a gap category, `reason` 1-500 printable characters without surrounding whitespace, `stack?` an effective Stack Pack id (omitted = all stacks), `paths?` up to 32 Repository-relative globs. Each (`gap`, `stack`) appears once, and an all-stacks waiver excludes stack-scoped waivers of the same gap.
+
+Tamper rules: a waiver added or widened (all stacks instead of one, or `paths` beyond the committed globs) versus the committed Harness is `gate_loosening` and is not honored; the audit lists it under `unhonored_waivers` by label only, never echoing its `reason`. Waivers land through owner review like any gate change.
+
+- Schema v2/v3 Harness: `hermes factonio harness migrate <repo> --dry-run`, then `hermes factonio harness migrate <repo>` (v2/v3 -> v4; keeps every key, rewrites only `schema_version` and v2 `setup_command`).
+- After the answers are written, the owner runs `hermes factonio harness approve <repo>` and `hermes factonio harness check <repo> --run-doctor --run-hooks --json`; re-run the audit to confirm each gap is gated or waived.
