@@ -1,5 +1,6 @@
 """Mutation-hardening tests for the `dep_cache` pure core: `validators.validate_dep_cache` and friends,
 `registries` Stack Pack default trees and toolkit entries and `harness.dep_policy` (plan, key, entry verdict, eviction, receipt).
+Also the `harness.schema` hook ``flake_runs`` validation.
 
 Each case pins one boundary or operator a mutant would flip; behavior-level coverage lives in `test_dep_cache.py`.
 """
@@ -24,6 +25,7 @@ from factonio.foundation.registries import (
     STACK_PACK_REGISTRY, pack_dep_trees, token_stack_ids, validate_stack_pack,
 )
 from factonio.harness import dep_policy as dp
+from factonio.harness import schema as hs
 from factonio.harness.schema import dep_cache_tree_errors, normalize_setup_receipt, validate_manifest
 
 GIB = 1024 ** 3
@@ -412,6 +414,72 @@ class TestManifestTreeErrors(unittest.TestCase):
         self.assertFalse(any("dep_cache" in e for e in validate_manifest({**base, "dep_cache": None})))
         v2 = validate_manifest({**base, "schema_version": 2, "dep_cache": None})
         self.assertTrue(any("dep_cache" in e and "schema_version 3" in e for e in v2), v2)
+
+
+class TestFlakeRunsSchema(unittest.TestCase):
+    """`schema` hook ``flake_runs``: a real int in ``[2, 5]``, only on `property_test` / `custom`, schema-v3 only."""
+
+    HOOK = {"name": "t", "kind": "custom", "command": "x"}
+
+    def test_constants(self) -> None:
+        self.assertEqual((hs.MIN_FLAKE_RUNS, hs.MAX_FLAKE_RUNS), (2, 5))
+        self.assertEqual(hs.FLAKE_RUN_KINDS, ("property_test", "custom"))
+        self.assertEqual(hs.FLAKE_META_KEYS, ("flake_runs",))
+        self.assertEqual(hs.HOOK_META_KEYS[-1], "flake_runs")
+        self.assertIn("flake_runs", hs.HOOK_KEYS)
+        self.assertEqual(hs.META_OWNERS["flake_runs"], ("property_test", "custom"))
+        self.assertIn("flake_runs", hs.EXPLICIT_NULL_META)
+
+    def test_valid_flake_runs_bounds_and_types(self) -> None:
+        for good in (2, 3, 4, 5):
+            self.assertIs(hs.valid_flake_runs(good), True, good)
+        for bad in (None, True, False, 0, 1, 6, -2, 2.0, 3.0, "3", [3]):
+            with self.subTest(bad=bad):
+                self.assertIs(hs.valid_flake_runs(bad), False)
+
+    def test_meta_is_kept_only_when_declared(self) -> None:
+        self.assertEqual(hs.validate_flake_runs_meta({}, "L"), {})
+        self.assertEqual(hs.validate_flake_runs_meta({"flake_runs": 2}, "L"), {"flake_runs": 2})
+        self.assertEqual(hs.validate_flake_runs_meta({"flake_runs": 5, "max_diff": 1}, "L"), {"flake_runs": 5})
+        for bad in (None, True, 1, 6, 2.5, "2"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as ctx:
+                hs.validate_flake_runs_meta({"flake_runs": bad}, "L")
+            self.assertEqual(str(ctx.exception), f"L.flake_runs must be an integer from 2 to 5; got {bad!r}")
+
+    def test_validate_hooks(self) -> None:
+        self.assertEqual(hs.validate_hooks([self.HOOK]), [{**self.HOOK, "optional": False}])
+        for kind in hs.FLAKE_RUN_KINDS:
+            for n in (2, 5):
+                hook = {**self.HOOK, "kind": kind, "flake_runs": n}
+                self.assertEqual(hs.validate_hooks([hook]), [{**hook, "optional": False}])
+        for bad in (None, False, 1, 6, 3.0, "3"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as ctx:
+                hs.validate_hooks([{**self.HOOK, "flake_runs": bad}])
+            self.assertEqual(str(ctx.exception),
+                             f"hooks[0] (t).flake_runs must be an integer from 2 to 5; got {bad!r}")
+        for kind in ("static_check", "architecture", "mutation", "code_health", "visual_diff"):
+            with self.subTest(kind=kind), self.assertRaises(ValueError) as ctx:
+                hs.validate_hooks([{**self.HOOK, "kind": kind, "flake_runs": 3}])
+            self.assertEqual(str(ctx.exception), "hooks[0] (t).flake_runs is only allowed on `property_test` / "
+                                                 f"`custom` hooks; got kind {kind!r}")
+
+    def test_flake_runs_is_schema_v3_only(self) -> None:
+        hint = f"requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})"
+        hooks = [self.HOOK, {**self.HOOK, "name": "f", "flake_runs": 3},
+                 {**self.HOOK, "name": "n", "flake_runs": None}]
+        self.assertEqual(hs.hook_report_version_errors({"schema_version": 2}, hooks, "L"),
+                         [f"L[1].flake_runs {hint}", f"L[2].flake_runs {hint}"])
+        both = {**self.HOOK, "report": {}, "exclusive": True, "flake_runs": 2}
+        self.assertEqual(hs.hook_report_version_errors(None, [both]),
+                         [f"hooks[0].{key} {hint}" for key in ("report", "exclusive", "flake_runs")])
+        for version in (3, 4):
+            self.assertEqual(hs.hook_report_version_errors({"schema_version": version}, hooks[:2]), [])
+        base = {"phases": {k: [] for k in ("launch", "doctor", "drive", "evidence", "cleanup")}, "feature_map": []}
+        self.assertEqual(validate_manifest({**base, "schema_version": 3, "hooks": hooks[:2]}), [])
+        self.assertEqual(validate_manifest({**base, "schema_version": 2, "hooks": hooks[:2]}, allow_legacy_v2=True),
+                         [f"harness.json hooks[1].flake_runs {hint}"])
+        with self.assertRaises(ValueError):
+            hs.migrate_manifest({**base, "schema_version": 2, "hooks": hooks[:2]})
 
 
 if __name__ == "__main__":

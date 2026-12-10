@@ -82,6 +82,10 @@ MAX_DEPTH = 8
 MAX_OUTPUT_CHARS = 4000
 DEFAULT_HOOK_TIMEOUT = 120
 MAX_HOOK_TIMEOUT = 3600
+# Opt-in `flake_runs`: run a test hook 2..5 times in sequence and fail it when its outcomes diverge.
+MIN_FLAKE_RUNS = 2
+MAX_FLAKE_RUNS = 5
+FLAKE_RUN_KINDS: tuple[str, ...] = ("property_test", "custom")
 
 SKIP_DIRS = frozenset({
     ".git", ".hg", ".svn", HARNESS_DIR_NAME, ".worktrees", "node_modules", ".venv", "venv", "env",
@@ -440,13 +444,13 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
 
 
 def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
-    """One error per `V3_ONLY_HOOK_KEYS` key a hook of ``hooks`` declares unless ``manifest`` is a schema-v3+
-    harness.json (a v2, unsupported or absent manifest never runs a report gate nor schedules an exclusive hook),
-    then the `reserved_kind_version_errors`."""
+    """One error per `V3_ONLY_HOOK_KEYS` / `FLAKE_META_KEYS` key a hook of ``hooks`` declares unless ``manifest`` is a
+    schema-v3+ harness.json (a v2, unsupported or absent manifest never runs a report gate, schedules an exclusive
+    hook nor repeats a flaky one), then the `reserved_kind_version_errors`."""
     report_errors = [] if is_v3_plus_manifest(manifest) else [
         f"{label}[{idx}].{key} requires a schema_version 3 harness.json ({MIGRATE_HINT})"
         for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict)
-        for key in V3_ONLY_HOOK_KEYS if key in hook]
+        for key in (*V3_ONLY_HOOK_KEYS, *FLAKE_META_KEYS) if key in hook]
     return report_errors + reserved_kind_version_errors(manifest, hooks, label)
 
 
@@ -474,9 +478,11 @@ VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_d
 CODE_HEALTH_META_KEYS: tuple[str, ...] = ("max_crap", "max_clone_percent", "changed_only")
 # `mutation` hooks may declare a mutant manifest, a kill-rate floor, a mutant budget and the changed-file scope.
 MUTATION_META_KEYS: tuple[str, ...] = ("manifest_path", "min_kill_rate", "max_mutants", "changed_only")
+# `property_test` / `custom` hooks may declare `flake_runs` (`FLAKE_RUN_KINDS`); like `report`, it is schema-v3 only.
+FLAKE_META_KEYS: tuple[str, ...] = ("flake_runs",)
 HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
     (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS, *FORMAL_SPEC_DIGEST_META_KEYS, *VISUAL_META_KEYS,
-     *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS)))
+     *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS, *FLAKE_META_KEYS)))
 # Hook keys only a schema-v3 harness.json may declare (`hook_report_version_errors`); `exclusive` is a scheduling hint
 # (`runtime.hook_schedule`), outside the approval digest and gate-loosening checks.
 V3_ONLY_HOOK_KEYS: tuple[str, ...] = ("report", "exclusive")
@@ -489,10 +495,11 @@ META_OWNERS: dict[str, tuple[str, ...]] = {
                                      *FORMAL_SPEC_DIGEST_META_KEYS)},
     **{k: ("visual_diff",) for k in VISUAL_META_KEYS},
     **{k: ("code_health",) for k in CODE_HEALTH_META_KEYS}, **{k: ("mutation",) for k in MUTATION_META_KEYS},
-    "changed_only": ("code_health", "mutation"),
+    "changed_only": ("code_health", "mutation"), **{k: FLAKE_RUN_KINDS for k in FLAKE_META_KEYS},
 }
+# Metadata whose explicit `null` reaches its validator instead of reading as absent (`flake_runs: null` fails).
 EXPLICIT_NULL_META = frozenset({"max_diff", *FORMAL_SPEC_OPTIONAL_META_KEYS, *CODE_HEALTH_META_KEYS,
-                                 *MUTATION_META_KEYS})
+                                 *MUTATION_META_KEYS, *FLAKE_META_KEYS})
 MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
 
 
@@ -749,7 +756,22 @@ def validate_hook_metadata(raw: dict[str, Any], kind: str, label: str) -> dict[s
         return validate_code_health_meta(present, label)
     if kind == "mutation":
         return validate_mutation_meta(present, label)
-    return validate_visual_meta(present, label)
+    return {**validate_visual_meta(present, label), **validate_flake_runs_meta(present, label)}
+
+
+def valid_flake_runs(value: Any) -> TypeGuard[int]:
+    """A real ``int`` (never ``bool``) in ``[MIN_FLAKE_RUNS, MAX_FLAKE_RUNS]``."""
+    return type(value) is int and MIN_FLAKE_RUNS <= value <= MAX_FLAKE_RUNS
+
+
+def validate_flake_runs_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
+    """``{"flake_runs": n}`` when declared (``{}`` otherwise); ``ValueError`` unless it is `valid_flake_runs`."""
+    if "flake_runs" not in present:
+        return {}
+    if not valid_flake_runs(present["flake_runs"]):
+        raise ValueError(f"{label}.flake_runs must be an integer from {MIN_FLAKE_RUNS} to {MAX_FLAKE_RUNS}; "
+                         f"got {present['flake_runs']!r}")
+    return {"flake_runs": present["flake_runs"]}
 
 
 def fmt_cmd(command: Any) -> str:
