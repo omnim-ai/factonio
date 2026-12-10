@@ -130,6 +130,91 @@ def _declares(keys: tuple[str, ...], needle: str) -> Callable[[Mapping[str, Any]
     return lambda m: any(rx.search(str(m.get(k) or "")) for k in keys)
 
 
+def _python_dependency_tables(manifests: Mapping[str, Any]) -> list[Any]:
+    pyproject = manifests.get("pyproject") or {}
+    poetry_groups = _dig(pyproject, "tool", "poetry", "group")
+    groups = [*(_dig(pyproject, "project", "optional-dependencies") or {}).values(),
+              *(_dig(pyproject, "dependency-groups") or {}).values(),
+              *(_dig(g, "dependencies") for g in (poetry_groups.values() if isinstance(poetry_groups, dict) else ()))]
+    return [_dig(pyproject, "project", "dependencies"), _dig(pyproject, "tool", "poetry", "dependencies"),
+            _dig(pyproject, "tool", "poetry", "dev-dependencies"), *groups,
+            str(manifests.get("requirements") or "").splitlines()]
+
+
+def _node_dependency_tables(manifests: Mapping[str, Any]) -> list[Any]:
+    pkg = manifests.get("package_json") or {}
+    return [pkg.get("dependencies"), pkg.get("devDependencies")]
+
+
+def _pep503(name: str) -> str:
+    """PEP 503 normalized Python distribution name: ``OpenTelemetry_SDK`` and ``opentelemetry.sdk`` are equal."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _declares_dependency(tables: Callable[[Mapping[str, Any]], list[Any]], *names: str,
+                         normalize: Callable[[str], str] = str) -> Callable[[Mapping[str, Any]], bool]:
+    """Any of ``names`` declared in the dependency ``tables`` of one ecosystem only (no cross-manifest leak),
+    compared after that ecosystem's ``normalize``."""
+    wanted = {normalize(name) for name in names}
+    return lambda m: bool({normalize(name) for name in _table_names(tables(m))} & wanted)
+
+
+_GO_INDIRECT_RE = re.compile(r"//\s*indirect\b")
+
+
+def go_direct_requires(text: Any) -> list[str]:
+    """Module paths of ``go.mod`` ``require`` directives (single lines and ``require (`` blocks) whose line is not
+    marked ``// indirect``."""
+    out: list[Optional[str]] = []
+    in_block = False
+    for raw in text.splitlines() if isinstance(text, str) else []:
+        code = _strip_go_comment(raw)
+        tokens = code.split()
+        direct = not _GO_INDIRECT_RE.match(raw[len(code):].strip())
+        if in_block:
+            in_block = tokens != [")"]
+            if len(tokens) == 2 and direct:
+                out.append(_go_path(tokens[0]))
+        elif re.fullmatch(r"require\s*\(", code.strip()):
+            in_block = True
+        elif len(tokens) == 3 and tokens[0] == "require" and direct:
+            out.append(_go_path(tokens[1]))
+    return [p for p in out if p]
+
+
+def _requires_go_module(module: str) -> Callable[[Mapping[str, Any]], bool]:
+    return lambda m: any(p == module or p.startswith(f"{module}/") for p in go_direct_requires(m.get("go_mod")))
+
+
+_CARGO_DEP_TABLES: tuple[tuple[str, ...], ...] = (("dependencies",), ("dev-dependencies",),
+                                                  ("workspace", "dependencies"))
+
+
+def _cargo_tables(cargo: Any) -> list[Any]:
+    targets = _dig(cargo, "target")
+    per_target = targets.values() if isinstance(targets, dict) else ()
+    return [*(_dig(cargo, *path) for path in _CARGO_DEP_TABLES),
+            *(_dig(target, kind) for target in per_target for kind in ("dependencies", "dev-dependencies"))]
+
+
+def _cargo_package(key: str, spec: Any) -> str:
+    """The crate a dependency entry resolves to: its non-empty ``package`` rename, else its table key."""
+    package = spec.get("package") if isinstance(spec, dict) else None
+    return package if isinstance(package, str) and package.strip() else key
+
+
+def cargo_dependency_names(cargo: Any) -> set[str]:
+    """Crate names (``-`` read as ``_``, as crates.io does) of the `_CARGO_DEP_TABLES` and ``[target.*]``
+    dependency tables of ``Cargo.toml``, honoring ``package = "..."`` renames."""
+    return {_cargo_package(str(key), spec).replace("-", "_") for table in _cargo_tables(cargo)
+            if isinstance(table, dict) for key, spec in table.items()}
+
+
+def _cargo_declares(*crates: str) -> Callable[[Mapping[str, Any]], bool]:
+    wanted = {crate.replace("-", "_") for crate in crates}
+    return lambda m: bool(wanted & cargo_dependency_names(m.get("cargo_toml")))
+
+
 _JVM_BUILD = ("pom_xml", "gradle_build", "gradle_catalog")
 # golangci-lint config files, in the order `harness/detect` reads the first one for the capability probes.
 GOLANGCI_CONFIGS: tuple[str, ...] = (".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json")
@@ -259,6 +344,14 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("code_health_tools", "clang-tidy", "cpp", "clang-tidy", "run-clang-tidy -p build", (".clang-tidy",)),
     CapabilitySpec("code_health_tools", "cppcheck", "cpp", "cppcheck", "cppcheck --error-exitcode=1 --quiet .",
                    (".cppcheck", "cppcheck.cfg")),
+    CapabilitySpec("tracing_sdks", "opentelemetry-python", "python", probe=_declares_dependency(
+        _python_dependency_tables, "opentelemetry-api", "opentelemetry-sdk", "opentelemetry-distro", normalize=_pep503)),
+    CapabilitySpec("tracing_sdks", "opentelemetry-js", "js_ts", probe=_declares_dependency(
+        _node_dependency_tables, "@opentelemetry/api", "@opentelemetry/sdk-node", "@opentelemetry/sdk-trace-base",
+        "@opentelemetry/sdk-trace-node", "@opentelemetry/sdk-trace-web")),
+    CapabilitySpec("tracing_sdks", "opentelemetry-go", "go", probe=_requires_go_module("go.opentelemetry.io/otel")),
+    CapabilitySpec("tracing_sdks", "opentelemetry-rust", "rust",
+                   probe=_cargo_declares("opentelemetry", "opentelemetry_sdk", "tracing-opentelemetry")),
 )
 LOCAL_INSTALL_PATHS: tuple[str, ...] = tuple(sorted({p for spec in CAPABILITY_SPECS for p in spec.installs}))
 _GRADLE_TASKS: dict[str, str] = {spec.name: spec.gradle_task for spec in CAPABILITY_SPECS if spec.gradle_task}
@@ -283,25 +376,21 @@ def _strings(value: Any) -> list[str]:
     return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
 
 
+def _table_names(tables: Iterable[Any]) -> set[str]:
+    specs = (s.strip() for table in tables for s in _strings(table))
+    return {m.group(0).lower() for m in map(_DEP_NAME_RE.match, specs) if m}
+
+
 def _dependency_names(manifests: Mapping[str, Any]) -> set[str]:
     """Lower-cased dependency names declared by pyproject, requirements, package.json, Cargo.toml, composer.json
     and go.mod."""
-    pyproject = manifests.get("pyproject") or {}
-    pkg = manifests.get("package_json") or {}
     cargo = manifests.get("cargo_toml") or {}
     composer = manifests.get("composer_json") or {}
-    groups = [*(_dig(pyproject, "project", "optional-dependencies") or {}).values(),
-              *(_dig(pyproject, "dependency-groups") or {}).values()]
-    tables = [
-        _dig(pyproject, "project", "dependencies"), _dig(pyproject, "tool", "poetry", "dependencies"),
-        _dig(pyproject, "tool", "poetry", "group", "dev", "dependencies"), *groups,
-        pkg.get("dependencies"), pkg.get("devDependencies"), cargo.get("dependencies"),
+    names = _table_names([
+        *_python_dependency_tables(manifests), *_node_dependency_tables(manifests), cargo.get("dependencies"),
         cargo.get("dev-dependencies"), _dig(cargo, "workspace", "dependencies"),
         _dig(composer, "require"), _dig(composer, "require-dev"),
-        str(manifests.get("requirements") or "").splitlines(),
-    ]
-    specs = [s for table in tables for s in _strings(table)]
-    names = {m.group(0).lower() for m in map(_DEP_NAME_RE.match, (s.strip() for s in specs)) if m}
+    ])
     names.update(word.split("/")[-1].lower() for word in str(manifests.get("go_mod") or "").split() if "/" in word)
     return names
 
@@ -1561,11 +1650,16 @@ def manifest_stack(stack: Iterable[str], stack_profiles: Iterable[str]) -> list[
     return tokens + [pack.stack_tokens[0] for pack in packs if pack.stack_tokens]
 
 
+NON_TOOLKIT_CAPABILITY_CATEGORIES: frozenset[str] = frozenset({"tracing_sdks"})
+
+
 def toolkit_metadata(profile: Mapping[str, Any]) -> dict[str, dict[str, list[str]]]:
     """The schema-v4 ``toolkit`` of a detected ``profile``: for each stack in ``stack_profiles`` whose pack declares
     a ``toolkit``, ``adopted`` = its configured capabilities (canonical or not) and ``recommended`` = its canonical
-    pack tools not adopted; empty lists and stacks are omitted."""
-    caps = [e for entries in (profile.get("capabilities") or {}).values() for e in entries]
+    pack tools not adopted; empty lists and stacks are omitted. `NON_TOOLKIT_CAPABILITY_CATEGORIES` (application
+    libraries, not verification tools) are never adopted."""
+    caps = [e for category, entries in (profile.get("capabilities") or {}).items()
+            if category not in NON_TOOLKIT_CAPABILITY_CATEGORIES for e in entries]
     out: dict[str, dict[str, list[str]]] = {}
     for stack_id in profile.get("stack_profiles") or ():
         pack = STACK_PACK_REGISTRY.get(stack_id)

@@ -7,10 +7,11 @@ dict (no I/O). The read-only shell is `audit.audit_gap_report`. The block never 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Optional
 
 from ..foundation.ports import StackToolkitEntry
+from ..foundation.vocabulary import RESERVED_HOOK_KINDS
 from .formal_starter import FORMAL_STARTER_STACKS
 from .schema import gap_waiver_label
 
@@ -33,6 +34,7 @@ CATEGORY_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "property_test": ("property_frameworks",),
     "mutation": ("mutation_tools",),
     "formal_spec": ("formal_verifiers",),
+    "o11y_check": ("tracing_sdks",),
 }
 _ACTIONABLE = ("gap", "optional_only")
 
@@ -104,9 +106,11 @@ def fully_waived(category: str, waivers: Sequence[Mapping[str, Any]], stacks: Se
     return bool(stacks) and set(stacks) <= scoped
 
 
-def _default_status(category: str, stateful_core: Mapping[str, Any]) -> str:
-    if category in PHASE_2_CATEGORIES:
+def _default_status(category: str, stateful_core: Mapping[str, Any], signals: bool) -> str:
+    if category in RESERVED_HOOK_KINDS:
         return "planned"
+    if category in PHASE_2_CATEGORIES:
+        return "gap" if signals else "not_applicable"
     if category == "visual_diff":
         return "not_applicable"
     if category == "formal_spec":
@@ -117,15 +121,16 @@ def _default_status(category: str, stateful_core: Mapping[str, Any]) -> str:
 
 
 def category_status(category: str, required: Sequence[str], optional: Sequence[str], waived: bool,
-                    stateful_core: Mapping[str, Any]) -> str:
-    """`GAP_STATUSES` precedence: ``gated`` > ``waived`` > ``optional_only`` > the per-category default."""
+                    stateful_core: Mapping[str, Any], signals: bool = False) -> str:
+    """`GAP_STATUSES` precedence: ``gated`` > ``waived`` > ``optional_only`` > the per-category default (a
+    delivered Phase 2 category is a ``gap`` only with ``signals``, else ``not_applicable``)."""
     if required:
         return "gated"
     if waived:
         return "waived"
     if optional:
         return "optional_only"
-    return _default_status(category, stateful_core)
+    return _default_status(category, stateful_core, signals)
 
 
 def _configured(capabilities: Mapping[str, Any]) -> list[tuple[str, str, str]]:
@@ -219,15 +224,19 @@ def gap_report(
     *, hooks: Sequence[Any], stacks: Sequence[str], toolkits: Mapping[str, Sequence[StackToolkitEntry]],
     capabilities: Mapping[str, Any], waivers: Sequence[Mapping[str, Any]], unhonored: Sequence[str],
     stateful_core: Mapping[str, Any], storage_advisories: Sequence[str], harness_present: bool,
-    manifest_schema_version: Optional[int],
+    manifest_schema_version: Optional[int], signals: Collection[str] = (),
 ) -> dict[str, Any]:
     """The advisory, non-blocking `gap_report` schema-v1 block: the ten `GAP_CATEGORIES` with their status, hooks,
     honored waivers (``reason`` echoed only for these) and actions, the Top-4 toolkit opportunities, the storage
-    advisory codes and the unhonored waiver labels (never their ``reason``)."""
+    advisory codes and the unhonored waiver labels (never their ``reason``). A category has a signal when named in
+    ``signals`` or when a configured capability of its `CATEGORY_CAPABILITIES` is detected."""
     index = _hook_index(hooks)
     declared = _declared(hooks)
     configured = _configured(capabilities)
-    statuses = {c: category_status(c, *index[c], fully_waived(c, waivers, stacks), stateful_core)
+    signal_set = set(signals)
+    statuses = {c: category_status(c, *index[c], fully_waived(c, waivers, stacks), stateful_core,
+                                   c in signal_set or any(cap in CATEGORY_CAPABILITIES.get(c, ())
+                                                          for cap, _, _ in configured))
                 for c in GAP_CATEGORIES}
     toolkit = toolkit_entries(stacks, toolkits, declared, configured, statuses)
     categories = []

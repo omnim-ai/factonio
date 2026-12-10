@@ -277,6 +277,11 @@ def package_bin_names(pkg: dict[str, Any]) -> list[str]:
     return [str(name) for name in bin_field] if isinstance(bin_field, dict) else []
 
 
+def root_requirements(file_set: set[str]) -> list[str]:
+    """Sorted root ``requirements*.txt`` files: each one is a Python manifest."""
+    return sorted(f for f in file_set if "/" not in f and f.startswith("requirements") and f.endswith(".txt"))
+
+
 def profile_python_manifests(root: Path, file_set: set[str], manifests: list[str], entrypoints: list[str],
                               cli_commands: dict[str, str], add_stack: Any, add_cmd: Any) -> dict[str, Any]:
     pyproject = load_toml(root / "pyproject.toml") if "pyproject.toml" in file_set else {}
@@ -290,7 +295,7 @@ def profile_python_manifests(root: Path, file_set: set[str], manifests: list[str
         poetry = as_dict(as_dict(pyproject.get("tool")).get("poetry"))
         for name in as_dict(poetry.get("scripts")):
             cli_commands.setdefault(str(name), "pyproject.toml")
-    for name in ("setup.py", "setup.cfg", "requirements.txt", "Pipfile"):
+    for name in ("setup.py", "setup.cfg", *root_requirements(file_set), "Pipfile"):
         if name in file_set:
             manifests.append(name)
             add_stack("python")
@@ -632,7 +637,7 @@ def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, An
         "tsconfig": load_json(root / "tsconfig.json"),
         "go_mod": read_text(root / "go.mod") if "go.mod" in file_set else "",
         "golangci": read_text(root / golangci) if golangci else "",
-        "requirements": read_text(root / "requirements.txt") if "requirements.txt" in file_set else "",
+        "requirements": "\n".join(read_text(root / f) for f in root_requirements(file_set)),
         "go_fuzz": sorted(f for f in file_set if f.endswith("_test.go") and "func Fuzz" in read_text(root / f)),
     }
 

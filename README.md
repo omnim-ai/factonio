@@ -113,7 +113,8 @@ Then ask your Hermes chat session to onboard `owner/repo` and build a feature on
 | Mutation — `mutation` | `mutmut` | `stryker` | `gremlins` | `cargo-mutants` |
 | Fast Setup & CoW Caches ([recipes](docs/configuration.md#fast-setup-recipes)) | uv clone | bun CoW | Go caches | sccache |
 | Formal Trace Starters | `--stack python` | `--stack js_ts` | `--stack go` | `--stack rust` |
-| Phase 2 seams (`o11y_check`, `flag_audit`) | Reserved | Reserved | Reserved | Reserved |
+| O11y Tracing — `o11y_check` | `opentelemetry-python` | `opentelemetry-js` | `opentelemetry-go` | `opentelemetry-rust` |
+| Phase 2 seams (`flag_audit`) | Reserved | Reserved | Reserved | Reserved |
 
 **Adopt-First fallback:** `cpp`, `dotnet`, `elixir`, `generic`, `jvm`, `php`, `ruby` adopt your checks ([Stack Packs](docs/configuration.md#stack-packs)).
 
@@ -142,7 +143,7 @@ See [SECURITY.md](SECURITY.md) for the full trust model and how to report vulner
 
 ## Developing and contributing
 
-Contributions are welcome — bug reports, skills, Orchestrator/Watchdog fixes, Desktop UI, tests and docs.
+Contributions are welcome.
 
 ```bash
 git clone git@github.com:omnim-ai/factonio.git
@@ -169,7 +170,7 @@ pstack's copyright and permission notice is reproduced in [THIRD_PARTY_NOTICES.m
 
 ## Setting this up for your team
 
-Factonio is free and MIT-licensed. If you want help deploying a software factory in your team's Repositories, tuning the pipeline for your codebase, or figuring out broader AI adoption in your engineering workflow, reach out at [tony@omnim.ai](mailto:tony@omnim.ai) or connect on [LinkedIn](https://www.linkedin.com/in/antolourenco).
+Factonio is free and MIT-licensed. For help deploying a software factory in your team's Repositories or tuning the pipeline, reach out at [tony@omnim.ai](mailto:tony@omnim.ai) or connect on [LinkedIn](https://www.linkedin.com/in/antolourenco).
 
 ## Affiliation and trademarks
 

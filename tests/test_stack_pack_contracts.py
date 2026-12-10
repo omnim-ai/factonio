@@ -35,7 +35,7 @@ TOOLKIT_ENTRY: dict[str, Any] = {"tool": "ruff", "kind": "static_check", "hook":
 BAD_TOOLKIT_ENTRIES: list[Any] = [
     None, "ruff", {"tool": "ruff", "kind": "static_check"}, TOOLKIT_ENTRY | {"extra": 1},
     *(TOOLKIT_ENTRY | {"tool": t} for t in ("", "Ruff", "-ruff", ".ruff", "x" * 65, "ru ff", "ruff/x", "ruﬀ", 1, None)),
-    *(TOOLKIT_ENTRY | {"kind": k} for k in ("o11y_check", "flag_audit", "lint", "invariant", "", None)),
+    *(TOOLKIT_ENTRY | {"kind": k} for k in ("flag_audit", "lint", "invariant", "", None)),  # o11y_check is delivered
     *(TOOLKIT_ENTRY | {"hook": h} for h in ("", "Lint", "1lint", "lint_x", "x" * 65, 1, False)),
 ]
 # Toolkit table of the WS-3 spec: (tool, kind, hook); `None` = metadata only until its stack starter lands.
@@ -588,7 +588,8 @@ class TestStackPackToolkit(unittest.TestCase):
 
 # README `## Stack Support Matrix` parity: the table and fallback line vs the live registries, both ways.
 MATRIX_HEADING = "## Stack Support Matrix"
-MATRIX_LABELS = ("Fast Setup & CoW Caches", "Formal Trace Starters", "Phase 2 seams")
+MATRIX_LABELS = ("Fast Setup & CoW Caches", "Formal Trace Starters", "O11y Tracing", "Phase 2 seams")
+O11Y_LABEL = "O11y Tracing — `o11y_check`"
 FALLBACK_PREFIX = "**Adopt-First fallback:**"
 TICKS_RE = re.compile(r"`([^`]+)`")
 
@@ -624,10 +625,32 @@ def _toolkit_cell_errors(kind: str, cells: dict[str, str], packs: dict[str, Stac
     return errors
 
 
+def tracing_sdk_names(specs: tuple[hp.CapabilitySpec, ...] = hp.CAPABILITY_SPECS) -> dict[str, set[str]]:
+    """Stack -> its `tracing_sdks` capability names."""
+    out: dict[str, set[str]] = {}
+    for spec in specs:
+        if spec.category == "tracing_sdks":
+            out.setdefault(spec.stack, set()).add(spec.name)
+    return out
+
+
+def _o11y_row_errors(first: str, cells: dict[str, str], parser_ids: tuple[str, ...],
+                     tracing: dict[str, set[str]]) -> list[str]:
+    errors = [] if first == O11Y_LABEL else [f"O11y Tracing label {first!r} != {O11Y_LABEL!r}"]
+    errors += [f"o11y tracing {col}: README SDKs {sorted(got)} != tracing_sdks {sorted(tracing.get(col, set()))}"
+               for col, cell in cells.items() if (got := set(_ticks(cell)) - set(parser_ids)) != tracing.get(col, set())]
+    if missing := sorted(set(tracing) - set(cells)):
+        errors.append(f"tracing_sdks stacks without a column: {missing}")
+    return errors
+
+
 def _labelled_row_errors(label: str, first: str, cells: dict[str, str], formal_stacks: tuple[str, ...],
-                         reserved_kinds: frozenset[str]) -> list[str]:
+                         reserved_kinds: frozenset[str], parser_ids: tuple[str, ...],
+                         tracing: dict[str, set[str]]) -> list[str]:
     if label == "Phase 2 seams" and set(_ticks(first)) != set(reserved_kinds):
         return [f"Phase 2 seams {sorted(_ticks(first))} != {sorted(reserved_kinds)}"]
+    if label == "O11y Tracing":
+        return _o11y_row_errors(first, cells, parser_ids, tracing)
     if label != "Formal Trace Starters":
         return []
     errors = [f"formal starter {col}: --stack {sorted(got)}" for col, cell in cells.items()
@@ -638,7 +661,8 @@ def _labelled_row_errors(label: str, first: str, cells: dict[str, str], formal_s
 
 
 def stack_matrix_errors(readme: str, packs: dict[str, StackPack], parser_ids: tuple[str, ...],
-                        formal_stacks: tuple[str, ...], reserved_kinds: frozenset[str]) -> list[str]:
+                        formal_stacks: tuple[str, ...], reserved_kinds: frozenset[str],
+                        tracing: Optional[dict[str, set[str]]] = None) -> list[str]:
     """Every parity violation between the README matrix and the given registries (``[]`` = in parity)."""
     parsed = parse_stack_matrix(readme)
     if parsed is None:
@@ -664,7 +688,8 @@ def stack_matrix_errors(readme: str, packs: dict[str, StackPack], parser_ids: tu
             errors += _toolkit_cell_errors(row_kinds[0], cells, packs, parser_ids)
         elif label is not None and not row_kinds:
             seen_labels.append(label)
-            errors += _labelled_row_errors(label, first, cells, formal_stacks, reserved_kinds)
+            errors += _labelled_row_errors(label, first, cells, formal_stacks, reserved_kinds, parser_ids,
+                                           tracing_sdk_names() if tracing is None else tracing)
         else:
             errors.append(f"unclassified row {first!r}")
     if sorted(seen_kinds) != sorted(kinds):
@@ -682,9 +707,10 @@ class TestReadmeStackSupportMatrix(unittest.TestCase):
 
     @staticmethod
     def errors(readme: str, packs: Optional[dict[str, StackPack]] = None,
-               formal: tuple[str, ...] = FORMAL_STARTER_STACKS) -> list[str]:
+               formal: tuple[str, ...] = FORMAL_STARTER_STACKS, reserved: frozenset[str] = RESERVED_HOOK_KINDS,
+               tracing: Optional[dict[str, set[str]]] = None) -> list[str]:
         return stack_matrix_errors(readme, dict(STACK_PACK_REGISTRY.items()) if packs is None else packs,
-                                   REPORT_PARSER_REGISTRY.ids(), formal, RESERVED_HOOK_KINDS)
+                                   REPORT_PARSER_REGISTRY.ids(), formal, reserved, tracing)
 
     def mutated(self, old: str, new: str) -> list[str]:
         self.assertEqual(self.readme.count(old), 1, old)
@@ -719,7 +745,14 @@ class TestReadmeStackSupportMatrix(unittest.TestCase):
             ("`php`, `ruby`", "`php`, Ruby"): "Adopt-First fallback line",
             ("`cpp`, `dotnet`", "`cpp`, `rust`, `dotnet`"): "Adopt-First fallback line",
             ("`--stack go`", "`go`"): "formal starter go: --stack []",
-            ("Phase 2 seams (`o11y_check`, `flag_audit`)", "Phase 2 seams (`o11y_check`)"): "Phase 2 seams ['o11y_check']",
+            ("Phase 2 seams (`flag_audit`)", "Phase 2 seams (`o11y_check`, `flag_audit`)"):
+                "Phase 2 seams ['flag_audit', 'o11y_check']",
+            ("Phase 2 seams (`flag_audit`)", "Phase 2 seams"): "Phase 2 seams [] != ['flag_audit']",
+            ("| `opentelemetry-go` |", "| `opentelemetry-golang` |"): "o11y tracing go: README SDKs",
+            ("| `opentelemetry-rust` |", "| Reserved |"): "o11y tracing rust: README SDKs []",
+            ("| `opentelemetry-js` |", "| `opentelemetry-js`, `opentelemetry-python` |"): "o11y tracing js_ts",
+            ("O11y Tracing — `o11y_check`", "O11y Tracing — `o11y`"): "O11y Tracing label",
+            ("O11y Tracing — `o11y_check`", "Tracing — `o11y_check`"): "unclassified row 'Tracing",
             (MATRIX_HEADING, "## Stack Matrix"): f"missing {MATRIX_HEADING} table",
         }
         for (old, new), expected in cases.items():
@@ -766,6 +799,25 @@ class TestReadmeStackSupportMatrix(unittest.TestCase):
         for name, (mutated, formal, expected) in cases.items():
             with self.subTest(name):
                 self.assert_fails(self.errors(self.readme, mutated, formal), expected)
+
+    def test_vocabulary_and_capability_mutations_fail_parity(self) -> None:
+        live = tracing_sdk_names()
+        self.assertEqual(live, {"python": {"opentelemetry-python"}, "js_ts": {"opentelemetry-js"},
+                                "go": {"opentelemetry-go"}, "rust": {"opentelemetry-rust"}})
+        cases: dict[str, tuple[frozenset[str], dict[str, set[str]], str]] = {
+            "o11y_check reserved again": (frozenset({"o11y_check", "flag_audit"}), live, "Phase 2 seams ['flag_audit']"),
+            "flag_audit delivered": (frozenset(), live, "Phase 2 seams ['flag_audit'] != []"),
+            "renamed sdk": (RESERVED_HOOK_KINDS, live | {"go": {"otel-go"}}, "o11y tracing go: README SDKs"),
+            "added sdk": (RESERVED_HOOK_KINDS, live | {"python": {"opentelemetry-python", "openllmetry"}},
+                          "o11y tracing python: README SDKs"),
+            "removed sdk": (RESERVED_HOOK_KINDS, {k: v for k, v in live.items() if k != "rust"},
+                            "o11y tracing rust: README SDKs ['opentelemetry-rust'] != tracing_sdks []"),
+            "sdk without a column": (RESERVED_HOOK_KINDS, live | {"jvm": {"opentelemetry-java"}},
+                                     "tracing_sdks stacks without a column: ['jvm']"),
+        }
+        for name, (reserved, tracing, expected) in cases.items():
+            with self.subTest(name):
+                self.assert_fails(self.errors(self.readme, reserved=reserved, tracing=tracing), expected)
 
 if __name__ == "__main__":
     unittest.main()
