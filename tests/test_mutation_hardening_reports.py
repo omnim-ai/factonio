@@ -382,6 +382,16 @@ class TestFlagAuditDynamicUnreferencedHardening(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ReportParseError, pattern):
                 _audit(dynamic_references=value)
 
+    def test_dynamic_reference_file_must_be_relative(self) -> None:
+        for path in ("/absolute/demo.py", "\\abs\\demo.py", "C:/abs.py", "z:abs.py", "../escape.py", "a/../b.py",
+                     "a\\..", "a\x1fb.py", "a\x7fb.py"):
+            with self.subTest(path=path), self.assertRaisesRegex(
+                    ReportParseError, "^flag_audit dynamic reference file must be a relative path without a root, "
+                                      "drive, '..' or control characters$"):
+                _audit(dynamic_references=[{"file": path}])
+        ok = ["a.py", "src/app.py", "web/a.tsx", "..hidden/a.py", "a..b.py", "a/b../c.py", "my dir/a.py", "a/C:b.py"]
+        self.assertEqual([f.path for f in _audit(dynamic_references=[{"file": p} for p in ok]).findings], ok)
+
     def test_dynamic_findings_carry_path_line_and_expression(self) -> None:
         refs = [{"file": "a.py", "line": 3, "expression": " k "}, {"file": "b.py", "expression": " \t"},
                 {"file": "c.py", "line": 1}]

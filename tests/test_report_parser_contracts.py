@@ -891,6 +891,9 @@ class TestFlagAuditParserContract(ReportContractTests, unittest.TestCase):
         flag_audit([flag("\u00e9")]).replace(b"\\u00e9", b"\xe9"),
         *(flag_audit(dynamic_references=v) for v in (None, {}, "a.py", [1], [None], [{}], [{"line": 1}])),
         *(flag_audit(dynamic_references=[{"file": f}]) for f in (None, "", " ", "a\u0000", 1)),
+        *(flag_audit(dynamic_references=[{"file": f}])
+          for f in ("/absolute/demo.py", "\\abs\\demo.py", "C:/abs.py", "c:abs.py", "../escape.py", "a/../b.py",
+                    "a\\..\\b.py", "a/..", "..", "a\tb.py", "a\nb.py", "a\u007fb.py")),
         *(flag_audit(dynamic_references=[{"file": "a.py", "line": v}]) for v in (0, -1, None, 1.5, "2", True)),
         *(flag_audit(dynamic_references=[{"file": "a.py", "expression": v}]) for v in (None, 1, ["x"], "a\u0000")),
     )

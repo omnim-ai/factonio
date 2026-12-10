@@ -19,6 +19,8 @@ STATUSES: tuple[str, ...] = ("active", "permanent", "stale", "expired")
 RETIRED_STATUSES = frozenset({"stale", "expired"})
 LIVE_STATUSES = frozenset({"active", "permanent"})
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# A rooted (`/`, `\\`) or drive-prefixed path, a `..` segment, or a control character.
+_NON_RELATIVE = re.compile(r"^[/\\]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:[/\\]|$)|[\x00-\x1f\x7f]")
 
 
 class _Flag(NamedTuple):
@@ -99,12 +101,19 @@ def _undeclared(entry: Any) -> tuple[str, str, Optional[int]]:
                         "flag_audit undeclared reference line"))
 
 
+def _relative_path(value: Any, what: str) -> str:
+    path = source_path(value, what)
+    if _NON_RELATIVE.search(path):
+        raise ReportParseError(f"{what} must be a relative path without a root, drive, '..' or control characters")
+    return path
+
+
 def _dynamic(entry: Any) -> tuple[str, Optional[int], Optional[str]]:
     entry = require(entry, dict, "flag_audit dynamic reference")
     expression = optional(entry, "expression", str, "flag_audit dynamic reference")
     if expression is not None and "\0" in expression:
         raise ReportParseError("flag_audit dynamic reference.expression must not contain NUL")
-    return (source_path(entry.get("file"), "flag_audit dynamic reference file"),
+    return (_relative_path(entry.get("file"), "flag_audit dynamic reference file"),
             line_number(optional(entry, "line", int, "flag_audit dynamic reference"),
                         "flag_audit dynamic reference line"), expression)
 
