@@ -20,7 +20,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ..config.config import (
     PLUGIN_ID,
@@ -31,6 +31,7 @@ from ..config.config import (
     holdout_dir_path,
     infer_model_vendor,
     normalize_panel_entry,
+    normalize_reasoning_effort,
     resolve_phase_model,
     resolve_verify_panel,
     run_data_dir,
@@ -151,6 +152,7 @@ def _resolve_phase_judge(
                 "model": model,
                 "label": f"{provider}/{model}" if provider else model,
                 "vendor": infer_model_vendor(provider, model),
+                "reasoning_effort": resolved.get("reasoning_effort"),
             },
             str(resolved.get("source") or phase),
         ))
@@ -173,6 +175,33 @@ def _judge_non_independence_reason(
     return "a candidate's vendor family could not be inferred, so judge independence is unprovable"
 
 
+def _checked_effort(raw: Any, prefix: str, suffix: str) -> Optional[str]:
+    try:
+        return normalize_reasoning_effort(raw)
+    except ValueError as exc:
+        raise ValueError(f"{prefix} {exc}{suffix}") from None
+
+
+def _explicit_judge_entry(judge_model: Any) -> dict[str, Any]:
+    """An explicit ``judge_model``; an invalid ``reasoning_effort`` gets its own error, before any Card exists."""
+    if isinstance(judge_model, Mapping):
+        _checked_effort(judge_model.get("reasoning_effort"), "judge_model", ". No cards were created.")
+    entry = normalize_panel_entry(judge_model, source="override", index=0)
+    if entry is None:
+        raise ValueError(f"judge_model must name a model ('provider/model', 'model', or {{model: ...}}); got {judge_model!r}")
+    return entry
+
+
+def _saved_judge_entry(saved_judge: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The manifest's judge; its ``reasoning_effort`` is re-validated (absent in older manifests = unset)."""
+    effort = _checked_effort(saved_judge.get("reasoning_effort"), "Arena manifest judge", "; refusing to spawn the judge.")
+    return normalize_panel_entry(
+        {"provider": saved_judge.get("provider"), "model": saved_judge.get("model"), "reasoning_effort": effort},
+        source="manifest",
+        index=0,
+    )
+
+
 def _resolve_judge(
     *,
     repo_slug: str,
@@ -191,15 +220,9 @@ def _resolve_judge(
     """
     entry: Optional[dict[str, Any]]
     if judge_model not in (None, "", {}):
-        entry = normalize_panel_entry(judge_model, source="override", index=0)
-        if entry is None:
-            raise ValueError(f"judge_model must name a model ('provider/model', 'model', or {{model: ...}}); got {judge_model!r}")
-        source = "override"
+        entry, source = _explicit_judge_entry(judge_model), "override"
     elif saved_judge and str(saved_judge.get("model") or "").strip():
-        entry = normalize_panel_entry(
-            {"provider": saved_judge.get("provider"), "model": saved_judge.get("model")}, source="manifest", index=0
-        )
-        source = "manifest"
+        entry, source = _saved_judge_entry(saved_judge), "manifest"
     else:
         entry, source = _resolve_phase_judge(repo_slug=repo_slug, target=target, candidate_vendors=candidate_vendors)
     if entry is not None:
@@ -225,7 +248,11 @@ def _resolve_judge(
         "source": source,
         "cross_vendor": cross_vendor,
         "advisory": advisory,
+        "reasoning_effort": (entry or {}).get("reasoning_effort"),
     }
+
+
+_MANIFEST_JUDGE_KEYS = ("provider", "model", "label", "vendor", "source", "cross_vendor", "reasoning_effort")
 
 
 def _slot_name(index: int, vendor: Optional[str]) -> str:
@@ -417,6 +444,7 @@ def _create_judge_card(
         skills=[f"factonio:{target}"],
         model_override=judge.get("model") or None,
         provider_override=judge.get("provider") or None,
+        reasoning_effort=judge.get("reasoning_effort"),
         goal_mode=True,
         session_id=session_id,
         board=board,
@@ -517,6 +545,7 @@ def _prepare_candidate_slots(entries: list[dict[str, Any]], arena_dir: Path, can
             "provider": entry.get("provider"),
             "model": entry["model"],
             "label": entry["label"],
+            "reasoning_effort": entry.get("reasoning_effort"),
             "dir": str(slot_dir),
         }
         if canon_target == "define":
@@ -580,6 +609,7 @@ def _commit_arena_spawn(
             skills=[f"factonio:{canon_target}"],
             model_override=cand["model"],
             provider_override=cand.get("provider") or None,
+            reasoning_effort=cand["reasoning_effort"],
             goal_mode=True,
             session_id=session_id,
             board=board,
@@ -601,7 +631,7 @@ def _commit_arena_spawn(
             session_id=session_id,
             board=board,
         )
-    judge_info = {k: judge[k] for k in ("provider", "model", "label", "vendor", "source", "cross_vendor")}
+    judge_info = {k: judge[k] for k in _MANIFEST_JUDGE_KEYS}
     judge_info["task_id"] = judge_task_id
     panel = spec["panel"]
     manifest = {
@@ -1198,7 +1228,7 @@ def _spawn_judge_card_txn(
                     updated_manifest = {
                         **manifest,
                         "judge": {
-                            **{k: judge[k] for k in ("provider", "model", "label", "vendor", "source", "cross_vendor")},
+                            **{k: judge[k] for k in _MANIFEST_JUDGE_KEYS},
                             "task_id": judge_id,
                         },
                         "strict_cross_vendor": effective_strict,

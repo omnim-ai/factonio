@@ -865,6 +865,72 @@ class TestArenaDashboardSummaries(unittest.TestCase):
             _assert_barrier(self, out, home)
 
 
+class TestArenaReasoningEffort(unittest.TestCase):
+    EFFORT_CANDIDATES = [{"provider": "anthropic", "model": "claude-opus-4-6", "reasoning_effort": " Low "}, "openai/gpt-5"]
+
+    def _efforts(self, ids: list[str]) -> list[Optional[str]]:
+        return [_get_task(tid).reasoning_effort for tid in ids]
+
+    def test_candidates_use_own_effort_and_phase_judge_inherits_phase_effort(self):
+        with isolated_hermes_home() as home:
+            _register(home)
+            (home / "config.yaml").write_text(
+                "model:\n  provider: google\n  default: gemini-2.5-pro\n"
+                "auxiliary:\n  factonio_define:\n    reasoning_effort: xhigh\n", encoding="utf-8")
+            res = _spawn(candidate_models=self.EFFORT_CANDIDATES, judge_model=None)
+            self.assertEqual(self._efforts([c["task_id"] for c in res["candidates"]]), ["low", None])
+            self.assertEqual(self._efforts([res["judge"]["task_id"]]), ["xhigh"])
+            manifest = _manifest(res)
+            self.assertEqual([c["reasoning_effort"] for c in manifest["candidates"]], ["low", None])
+            self.assertEqual(manifest["judge"]["reasoning_effort"], "xhigh")
+
+            explicit = _spawn(workstream="acme-svc-arena-2", candidate_models=self.EFFORT_CANDIDATES,
+                              judge_model={"provider": "google", "model": "gemini-2.5-pro", "reasoning_effort": "MAX"})
+            self.assertEqual(self._efforts([explicit["judge"]["task_id"]]), ["max"])
+
+            count = _task_count()
+            for bad in ("fast", True):
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "judge_model reasoning_effort.*accepted levels"):
+                    _spawn(workstream="acme-svc-arena-3",
+                           judge_model={"provider": "google", "model": "gemini-2.5-pro", "reasoning_effort": bad})
+            self.assertEqual((_task_count(), len(_arena_dirs(home))), (count, 2))
+
+    def test_deferred_judge_revalidates_manifest_effort(self):
+        from factonio.arena.arena import evaluate_arena
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            judge = {"provider": "google", "model": "gemini-2.5-pro", "reasoning_effort": "medium"}
+            for saved, want in (("medium", "medium"), (None, None)):  # None: an older manifest without the key
+                with self.subTest(saved=saved):
+                    res = _spawn(workstream=f"acme-svc-def-{saved}", auto_judge=False, judge_model=judge)
+                    self.assertEqual(_manifest(res)["judge"]["reasoning_effort"], "medium")
+                    if saved is None:
+                        manifest = _manifest(res)
+                        del manifest["judge"]["reasoning_effort"]
+                        Path(res["manifest_path"]).write_text(json.dumps(manifest), encoding="utf-8")
+                    ev = evaluate_arena(arena_id=res["arena_id"], spawn_judge=True)
+                    self.assertEqual(self._efforts([ev["judge"]["task_id"]]), [want])
+                    self.assertEqual(_manifest(res)["judge"]["reasoning_effort"], want)
+
+            res = _spawn(workstream="acme-svc-def-bad", auto_judge=False, judge_model=judge)
+            manifest = _manifest(res)
+            manifest["judge"]["reasoning_effort"] = "hgih"
+            Path(res["manifest_path"]).write_text(json.dumps(manifest), encoding="utf-8")
+            count = _task_count()
+            with self.assertRaisesRegex(ValueError, "manifest judge reasoning_effort.*refusing to spawn"):
+                evaluate_arena(arena_id=res["arena_id"], spawn_judge=True)
+            self.assertEqual(_task_count(), count)
+            self.assertEqual(_trail_rows("spawn_arena_judge", res["workstream"]), [])
+
+    def test_tool_schema_accepts_member_effort(self):
+        with isolated_hermes_home():
+            props = _tools()["factonio_spawn_arena"]["schema"]["parameters"]["properties"]
+            for schema in (props["candidate_models"]["items"], props["judge_model"]):
+                effort = schema["anyOf"][1]["properties"]["reasoning_effort"]
+                self.assertEqual((effort["type"], effort["enum"][0], effort["enum"][-1]), ("string", "none", "ultra"))
+
+
 class TestArenaToolsAndCli(unittest.TestCase):
     def test_tools(self):
         with isolated_hermes_home() as home:

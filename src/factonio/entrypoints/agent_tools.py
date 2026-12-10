@@ -66,7 +66,13 @@ from ..repos import (
 )
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.store_kanban import resolve_env_workstream
-from ..foundation.vocabulary import FORGE_IDS, LAND_METHODS, contains_holdout_reference, scrub_public
+from ..foundation.vocabulary import (
+    FORGE_IDS,
+    LAND_METHODS,
+    REASONING_EFFORT_LEVELS,
+    contains_holdout_reference,
+    scrub_public,
+)
 from ..trail import log_decision
 from ..foundation.validators import is_full_sha, validate_change_id, validate_default_branch
 
@@ -141,6 +147,11 @@ _MODEL_ENTRY_SCHEMA: dict[str, Any] = {
                 "provider": {"type": "string"},
                 "model": {"type": "string"},
                 "label": {"type": "string"},
+                "reasoning_effort": {
+                    "type": "string",
+                    "enum": list(REASONING_EFFORT_LEVELS),
+                    "description": "Thinking effort for this member's Card (unset = worker profile default).",
+                },
             },
             "required": ["model"],
         },
@@ -580,20 +591,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
             },
             "panel_models": {
                 "type": "array",
-                "items": {
-                    "anyOf": [
-                        {"type": "string", "description": "'provider/model' or 'model'."},
-                        {
-                            "type": "object",
-                            "properties": {
-                                "provider": {"type": "string"},
-                                "model": {"type": "string"},
-                                "label": {"type": "string"},
-                            },
-                            "required": ["model"],
-                        },
-                    ]
-                },
+                "items": _MODEL_ENTRY_SCHEMA,
                 "description": "rigor=high: explicit Verification Panel members overriding the configured verify_panel.",
             },
             "fast_path": _FAST_PATH_SCHEMA,

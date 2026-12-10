@@ -140,6 +140,7 @@ def spawn_design_locked(repo: dict[str, Any], workstream: str, *, title: Optiona
             skills=["factonio:design"],
             model_override=model_info["model_override"],
             provider_override=model_info["provider_override"],
+            reasoning_effort=model_info["reasoning_effort"],
             goal_mode=True,
             session_id=effective_session_id,
             board=board,

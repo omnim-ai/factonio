@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from ..foundation.store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
 from ..foundation.store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
+from ..foundation.store_kanban import normalize_reasoning_effort as normalize_reasoning_effort  # re-export
 from ..foundation.validators import is_local_only_entry, normalize_repo, safe_workstream_dirname
 from ..foundation.validators import single_line as single_line  # re-export
 from ..foundation.vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
@@ -34,6 +35,7 @@ from ..foundation.vocabulary import (  # re-exports: canonical vocabularies live
     PHASES as PHASES,
     PLUGIN_ID as PLUGIN_ID,
     PUBLISH_POLICIES as PUBLISH_POLICIES,
+    REASONING_EFFORT_LEVELS as REASONING_EFFORT_LEVELS,
     RIGOR_LEVELS as RIGOR_LEVELS,
     ROUTER_PROVIDERS,
     VENDOR_ALIASES,
@@ -688,27 +690,7 @@ def profile_default_model(profile_name: str = WORKER_PROFILE) -> tuple[str, str]
     return _profile_default_model(profile_name)
 
 
-REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 _EFFORT_KEY = "reasoning_effort"
-
-
-def normalize_reasoning_effort(value: object) -> Optional[str]:
-    """Strict ``reasoning_effort``: ``None``/blank -> ``None`` (unset); a level string -> its ``.strip().lower()``.
-
-    Anything else (unknown strings, bools, numbers, lists, mappings) raises ``ValueError`` naming the accepted levels;
-    the offending value is never echoed.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise ValueError(f"reasoning_effort must be a string (got {type(value).__name__}); "
-                         f"accepted levels: {', '.join(REASONING_EFFORT_LEVELS)}")
-    level = value.strip().lower()
-    if not level:
-        return None
-    if level not in REASONING_EFFORT_LEVELS:
-        raise ValueError(f"reasoning_effort is not a known level; accepted levels: {', '.join(REASONING_EFFORT_LEVELS)}")
-    return level
 
 
 def _effort_is_set(raw: Any) -> bool:

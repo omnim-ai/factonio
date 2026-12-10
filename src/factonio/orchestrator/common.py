@@ -63,11 +63,13 @@ def phase_model_kwargs(phase: str, repo_slug: str, subphase: Optional[str] = Non
     resolved = resolve_phase_model(phase, repo_slug=repo_slug, subphase=subphase)
     model = resolved.get("model")
     provider = resolved.get("provider")
+    effort = resolved["reasoning_effort"]
     if not model:
-        return {"model_override": None, "provider_override": None, "resolved": resolved}
+        return {"model_override": None, "provider_override": None, "reasoning_effort": effort, "resolved": resolved}
     return {
         "model_override": model,
         "provider_override": provider or None,
+        "reasoning_effort": effort,
         "resolved": resolved,
     }
 

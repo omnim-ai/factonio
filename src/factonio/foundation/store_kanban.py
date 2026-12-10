@@ -7,6 +7,7 @@ paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment par
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
-from .vocabulary import WORKER_PROFILE, canonical_or_legacy, contains_holdout_reference
+from .vocabulary import REASONING_EFFORT_LEVELS, WORKER_PROFILE, canonical_or_legacy, contains_holdout_reference
 
 PathLike = Union[str, Path]
 # Hermes Agent's external `kanban.db` contract: its `tasks` column (and `create_task` kwarg / `HERMES_TENANT` env var)
@@ -169,10 +170,63 @@ def resolve_env_workstream() -> Optional[str]:
     return os.environ.get("HERMES_TENANT") or None
 
 
-def create_workstream_task(conn: Any, *, workstream: str, **kwargs: Any) -> str:
-    """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``)."""
+def normalize_reasoning_effort(value: object) -> Optional[str]:
+    """Strict ``reasoning_effort``: ``None``/blank -> ``None`` (unset); a level string -> its ``.strip().lower()``.
+
+    Anything else (unknown strings, bools, numbers, lists, mappings) raises ``ValueError`` naming the accepted levels;
+    the offending value is never echoed.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"reasoning_effort must be a string (got {type(value).__name__}); "
+                         f"accepted levels: {', '.join(REASONING_EFFORT_LEVELS)}")
+    level = value.strip().lower()
+    if not level:
+        return None
+    if level not in REASONING_EFFORT_LEVELS:
+        raise ValueError(f"reasoning_effort is not a known level; accepted levels: {', '.join(REASONING_EFFORT_LEVELS)}")
+    return level
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # uninspectable callable: support is unprovable, so fail closed
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def require_reasoning_effort_support(efforts: Iterable[Any]) -> None:
+    """Raise ``ValueError`` (before any Card exists) when an effort is set but Hermes's ``create_task`` cannot take it.
+
+    Multi-Card spawns call this up front so an old Hermes never leaves a partial set of Cards behind.
+    """
+    if all(normalize_reasoning_effort(effort) is None for effort in efforts):
+        return
     from hermes_cli import kanban_db as kb
 
+    if not _accepts_kwarg(kb.create_task, "reasoning_effort"):
+        raise ValueError(
+            "the installed Hermes kanban_db.create_task does not accept reasoning_effort; "
+            "upgrade Hermes or unset reasoning_effort"
+        )
+
+
+def create_workstream_task(
+    conn: Any, *, workstream: str, reasoning_effort: Optional[str] = None, **kwargs: Any
+) -> str:
+    """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``).
+
+    ``reasoning_effort`` is re-normalized strictly and omitted when unset, so any Hermes version works; a set effort
+    on a Hermes whose ``create_task`` cannot accept it raises ``ValueError`` before the Card is created.
+    """
+    from hermes_cli import kanban_db as kb
+
+    effort = normalize_reasoning_effort(reasoning_effort)
+    if effort is not None:
+        require_reasoning_effort_support([effort])
+        kwargs["reasoning_effort"] = effort
     return kb.create_task(conn, tenant=workstream, **kwargs)
 
 
