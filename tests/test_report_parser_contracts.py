@@ -24,7 +24,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.foundation import registries
 from factonio.foundation.ports import (
-    MAX_REPORT_FINDINGS, ReportConfig, ReportFinding, ReportParseError, ReportSummary, ReportThreshold,
+    MAX_REPORT_FINDINGS, EventPresence, ReportConfig, ReportFinding, ReportParseError, ReportSummary, ReportThreshold,
+    RequiredEvent,
 )
 from factonio.foundation.registries import STACK_PACK_ID_RE, Registry, validate_report_config, validate_report_parser
 
@@ -1107,6 +1108,41 @@ class TestOtelTracesParserMetrics(unittest.TestCase):
             summary.attribute_presence["a"] = 0  # type: ignore[index]  # read-only mapping proxy
         self.assertIsNone(_parse("junit", junit(case())).attribute_presence)
 
+    def test_event_presence_counts_each_event_name_and_its_own_attributes_only(self) -> None:
+        flag = "feature_flag.evaluation"
+        doc = otel(otel_span(attributes=[attr("feature_flag.key")], events=[
+                       {"name": flag, "timeUnixNano": "1500000", "attributes": [attr("feature_flag.key"),
+                                                                              attr("feature_flag.result.variant")]},
+                       {"name": flag, "timeUnixNano": 2_000_000, "attributes": [attr("feature_flag.key")]},
+                       {"name": "exception"}]),
+                   otel_span(S2, events=[{"name": flag, "attributes": [attr("feature_flag.key"), attr("feature_flag.key")]}]),
+                   otel_span(S3, events=[]), resource=("service.name", "feature_flag.result.variant"))
+        summary = _otel(_dump(doc))
+        presence = {name: (seen.count, dict(seen.attributes)) for name, seen in (summary.event_presence or {}).items()}
+        self.assertEqual(presence, {flag: (3, {"feature_flag.key": 3, "feature_flag.result.variant": 1}),
+                                    "exception": (1, {})})
+        self.assertEqual(summary.metrics["spans"], 3)
+        with self.assertRaises(TypeError):
+            summary.event_presence[flag] = EventPresence(1, {})  # type: ignore[index]  # read-only mapping proxy
+        self.assertEqual(_otel(OTEL_DEMO).event_presence, {})
+        self.assertIsNone(_parse("junit", junit(case())).event_presence)
+
+    def test_each_malformed_span_event_fails_closed(self) -> None:
+        name, nanos = "otel span event name must be a non-empty string", "otel span event timeUnixNano must be an integer"
+        cases = (
+            ("otel span.events must be a JSON list", {"name": "e"}), ("otel span.events must be a JSON list", None),
+            ("otel span event must be a JSON dict", ["e"]),
+            (name, [{"name": ""}]), (name, [{}]), (name, [{"name": 1}]), (name, [{"name": None}]),
+            (nanos, [{"name": "e", "timeUnixNano": -1}]), (nanos, [{"name": "e", "timeUnixNano": None}]),
+            (nanos, [{"name": "e", "timeUnixNano": str(2**64)}]),
+            ("otel span event.attributes must be a JSON list", [{"name": "e", "attributes": {}}]),
+            ("otel span event attribute key must be a non-empty string", [{"name": "e", "attributes": [{"value": {}}]}]),
+            ("otel span event attribute value must be a JSON dict", [{"name": "e", "attributes": [{"key": "k"}]}]),
+        )
+        for message, events in cases:
+            with self.subTest(events=events), self.assertRaisesRegex(ReportParseError, f"^{message}"):
+                _otel(_dump(otel(otel_span(events=events))))
+
     def test_each_malformed_shape_names_its_rule(self) -> None:
         cases = {
             "empty": b" \n\t", "UTF-8": b"\xc3(", "NUL": OTEL_DEMO[:-1] + b'"\x00"}',
@@ -1190,6 +1226,96 @@ class TestRequiredAttributesConfig(unittest.TestCase):
                 ReportSummary("p", {}, (), 0, attribute_presence=bad)  # type: ignore[arg-type]  # fail-closed probe
 
 
+class TestRequiredEventsConfig(unittest.TestCase):
+    RAW = {"parser": "otel_traces", "path": "build/o11y/spans.json"}
+
+    def _events(self, value: Any) -> tuple[RequiredEvent, ...]:
+        return validate_report_config({**self.RAW, "required_events": value}, hook_kind="o11y_check").required_events
+
+    def test_events_are_sorted_by_name_with_deduplicated_sorted_attributes(self) -> None:
+        raw = [{"name": "feature_flag.evaluation", "attributes": ["feature_flag.key", "feature_flag.result.variant",
+                                                                 "feature_flag.key"]},
+               {"name": "exception"}, {"name": "Z b", "attributes": []}]
+        config = validate_report_config({**self.RAW, "required_events": raw}, hook_kind="o11y_check")
+        self.assertEqual(config.required_events, (RequiredEvent("Z b"), RequiredEvent("exception"), RequiredEvent(
+            "feature_flag.evaluation", ("feature_flag.key", "feature_flag.result.variant"))))
+        self.assertEqual(config.to_dict()["required_events"], [
+            {"attributes": [], "name": "Z b"}, {"attributes": [], "name": "exception"},
+            {"attributes": ["feature_flag.key", "feature_flag.result.variant"], "name": "feature_flag.evaluation"}])
+        self.assertEqual(list(config.to_dict()), ["parser", "path", "thresholds", "required_events"])
+        both = validate_report_config({**self.RAW, "required_attributes": ["a"], "required_events": [{"name": "e"}]},
+                                      hook_kind="o11y_check").to_dict()
+        self.assertEqual(list(both), ["parser", "path", "thresholds", "required_attributes", "required_events"])
+        bare = validate_report_config(self.RAW, hook_kind="o11y_check")
+        self.assertEqual((bare.required_events, list(bare.to_dict())), ((), ["parser", "path", "thresholds"]))
+        self.assertEqual(len(self._events([{"name": f"e{i:02}"} for i in range(16)])), 16)
+        top = self._events([{"name": "x" * 128, "attributes": [f"k{i:02}" for i in range(32)]}])
+        self.assertEqual((top[0].name, len(top[0].attributes)), ("x" * 128, 32))
+
+    def test_invalid_required_events_fail_closed(self) -> None:
+        for value in ([], [{"name": f"e{i}"} for i in range(17)], {"name": "e"}, "e", None, ({"name": "e"},)):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    ValueError, "^report.required_events must be a list of 1 to 16 event objects$"):
+                self._events(value)
+        for entry in ({}, {"name": ""}, {"name": 1}, {"name": "a\nb"}, {"name": "x" * 129}, {"name": "e", "x": 1},
+                      "e", ["e"], None):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, r"^report\.required_events\[1\] must be"):
+                self._events([{"name": "ok"}, entry])
+        for attrs in ("a", None, {"a": 1}, [""], [1], ["a\x1b"], ["x" * 129], [f"k{i}" for i in range(33)]):
+            with self.subTest(attrs=attrs), self.assertRaisesRegex(
+                    ValueError, r"^report\.required_events\[0\]\.attributes must be"):
+                self._events([{"name": "e", "attributes": attrs}])
+        with self.assertRaisesRegex(ValueError, "^report.required_events names must be unique$"):
+            self._events([{"name": "e"}, {"name": "e", "attributes": ["a"]}])
+        for raw, kind in (({"parser": "sarif", "path": "a.sarif"}, "custom"),
+                          ({"parser": "junit", "path": "a.xml"}, "custom"),
+                          ({"parser": "flag_audit", "path": "a.json"}, "flag_audit")):
+            with self.subTest(parser=raw["parser"]), self.assertRaisesRegex(
+                    ValueError, f"^report parser '{raw['parser']}' does not support required_events$"):
+                validate_report_config({**raw, "required_events": [{"name": "e"}]}, hook_kind=kind)
+        with self.assertRaisesRegex(ValueError, "^report must be a mapping with parser, path and optional thresholds / "
+                                                "required_attributes / required_events keys$"):
+            validate_report_config({**self.RAW, "required_event": []}, hook_kind="o11y_check")
+
+    def test_opt_in_is_a_boolean_class_attribute(self) -> None:
+        install_parsers(self, _parser(supports_required_events=True))
+        raw = {"parser": "fake_json", "path": "r.fake.json", "required_events": [{"name": "e"}]}
+        self.assertEqual(validate_report_config(raw, hook_kind="custom").required_events, (RequiredEvent("e"),))
+        for flag in (False, 1, "yes", None):
+            install_parsers(self, _parser(supports_required_events=flag))
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                validate_report_config(raw, hook_kind="custom")
+        for flag in (1, "yes", None):
+            with self.subTest(flag=flag), self.assertRaisesRegex(
+                    ValueError, "^report parser 'fake_json' supports_required_events must be a boolean$"):
+                validate_report_parser(_parser(supports_required_events=flag))
+
+    def test_value_types_validate_and_freeze(self) -> None:
+        for bad in ({"name": ""}, {"name": 1}, {"name": "e", "attributes": ("b", "a")},
+                    {"name": "e", "attributes": ("a", "a")}, {"name": "e", "attributes": ("",)},
+                    {"name": "e", "attributes": ["a"]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                RequiredEvent(**bad)
+        for events in ((RequiredEvent("b"), RequiredEvent("a")), (RequiredEvent("a"), RequiredEvent("a", ("x",))),
+                       ("a",), [RequiredEvent("a")]):
+            with self.subTest(events=events), self.assertRaisesRegex(ValueError, "required_events"):
+                ReportConfig("otel_traces", "a.json", {}, (), events)  # type: ignore[arg-type]  # fail-closed probe
+        seen = EventPresence(2, {"a": 0, "b": 2})
+        self.assertEqual((seen.count, dict(seen.attributes)), (2, {"a": 0, "b": 2}))
+        with self.assertRaises(TypeError):
+            seen.attributes["a"] = 1  # type: ignore[index]  # read-only mapping proxy
+        for count, attrs in ((0, {}), (-1, {}), (True, {}), (1.0, {}), (2, {"a": 3}), (2, {"a": -1}),
+                             (2, {"a": True}), (2, {"": 1}), (2, [("a", 1)])):
+            with self.subTest(count=count, attrs=attrs), self.assertRaisesRegex(ValueError, "event presence"):
+                EventPresence(count, attrs)  # type: ignore[arg-type]  # fail-closed probe
+        summary = ReportSummary("p", {}, (), 0, event_presence={"e": seen})
+        self.assertEqual(dict(summary.event_presence or {}), {"e": seen})
+        self.assertIsNone(ReportSummary("p", {}, (), 0).event_presence)
+        for bad in ({"e": 1}, {"": seen}, {1: seen}, [("e", seen)]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "event_presence"):
+                ReportSummary("p", {}, (), 0, event_presence=bad)  # type: ignore[arg-type]  # fail-closed probe
+
+
 class TestBuiltinReportParsers(unittest.TestCase):
     def test_registered_in_order_with_published_metadata(self) -> None:
         self.assertEqual(registries.REPORT_PARSER_REGISTRY.ids(),
@@ -1223,6 +1349,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
                                  (suffixes, kinds, 16 * 1024 * 1024))
                 self.assertEqual({t.key: t.default for t in parser.thresholds}, thresholds)
                 self.assertIs(getattr(parser, "supports_required_attributes", False), pid == "otel_traces")
+                self.assertIs(getattr(parser, "supports_required_events", False), pid == "otel_traces")
 
     def test_findings_are_capped_with_the_true_count(self) -> None:
         cases = {

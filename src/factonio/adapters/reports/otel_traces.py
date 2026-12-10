@@ -1,6 +1,7 @@
 """OTLP/JSON trace Report Parser (``otel_traces``): one ``ExportTraceServiceRequest`` object or JSONL (one per
 non-blank line), measured over the whole report: span, trace, error and orphan counts, the longest and nearest-rank
-p95 span durations, and per-attribute-key span presence for the host's ``required_attributes`` gate.
+p95 span durations, per-attribute-key span presence for the host's ``required_attributes`` gate and per-name span
+event counts with their own attribute presence for its ``required_events`` gate.
 
 Trace / span ids are OTLP/JSON hex or protobuf-JSON base64 and compare as raw bytes, so a hex parent matches a
 base64 child; protobuf-JSON omissions mean their defaults. Anything malformed fails closed with `ReportParseError`.
@@ -11,9 +12,9 @@ from __future__ import annotations
 import base64
 import json
 import re
-from typing import Any, Iterator, NamedTuple, Optional
+from typing import Any, Iterable, Iterator, NamedTuple, Optional
 
-from ...foundation.ports import ReportParseError, ReportSummary, ReportThreshold
+from ...foundation.ports import EventPresence, ReportParseError, ReportSummary, ReportThreshold
 from .common import MAX_REPORT_BYTES, Findings, decode_text, nested, optional, require, strict_json
 
 MAX_UNIX_NANO = 2**64 - 1
@@ -29,6 +30,7 @@ class _Span(NamedTuple):
     error: bool
     name: str
     keys: frozenset[str]
+    events: tuple[tuple[str, frozenset[str]], ...]
 
 
 def _raw_id(text: str, size: int) -> Optional[bytes]:
@@ -75,6 +77,17 @@ def _attribute_keys(entries: Optional[list[Any]], what: str) -> frozenset[str]:
     return frozenset(keys)
 
 
+def _event(event: Any) -> tuple[str, frozenset[str]]:
+    """A span event's ``name`` and own attribute keys; its optional ``timeUnixNano`` is checked, not kept."""
+    event = require(event, dict, "otel span event")
+    name = event.get("name")
+    if not isinstance(name, str) or not name:
+        raise ReportParseError("otel span event name must be a non-empty string")
+    if "timeUnixNano" in event:
+        _nanos(event["timeUnixNano"], "otel span event timeUnixNano")
+    return name, _attribute_keys(optional(event, "attributes", list, "otel span event"), "otel span event attribute")
+
+
 def _is_error(span: dict[str, Any]) -> bool:
     status = optional(span, "status", dict, "otel span")
     if status is None or "code" not in status:
@@ -95,8 +108,9 @@ def _span(span: dict[str, Any], resource_keys: frozenset[str]) -> tuple[tuple[by
     if end < start:
         raise ReportParseError("otel span endTimeUnixNano must not precede startTimeUnixNano")
     keys = _attribute_keys(optional(span, "attributes", list, "otel span"), "otel span attribute")
+    events = tuple(map(_event, optional(span, "events", list, "otel span") or ()))
     return (trace, span_id), _Span(parent, end - start, _is_error(span), optional(span, "name", str, "otel span") or "",
-                                   keys | resource_keys)
+                                   keys | resource_keys, events)
 
 
 def _document_spans(doc: Any) -> Iterator[tuple[tuple[bytes, bytes], _Span]]:
@@ -137,6 +151,18 @@ def _documents(text: str) -> list[Any]:
     return [_loads(line, f"otel_traces line {n}") for n, line in enumerate(text.split("\n"), 1) if line.strip()]
 
 
+def _event_presence(spans: Iterable[_Span]) -> dict[str, EventPresence]:
+    """Per span event name: its occurrences and, per own attribute key, the occurrences carrying it."""
+    counts: dict[str, int] = {}
+    keys: dict[str, dict[str, int]] = {}
+    for name, attrs in (event for span in spans for event in span.events):
+        counts[name] = counts.get(name, 0) + 1
+        seen = keys.setdefault(name, {})
+        for key in attrs:
+            seen[key] = seen.get(key, 0) + 1
+    return {name: EventPresence(count, keys[name]) for name, count in counts.items()}
+
+
 def _summary(parser: str, spans: dict[tuple[bytes, bytes], _Span]) -> ReportSummary:
     findings = Findings()
     presence: dict[str, int] = {}
@@ -158,7 +184,8 @@ def _summary(parser: str, spans: dict[tuple[bytes, bytes], _Span]) -> ReportSumm
         "duration_ms": durations[-1] / 1e6 if n else None,
         "p95_duration_ms": durations[(95 * n + 99) // 100 - 1] / 1e6 if n else None,
     }
-    return findings.summary(parser, metrics, attribute_presence=presence)
+    return findings.summary(parser, metrics, attribute_presence=presence,
+                            event_presence=_event_presence(spans.values()))
 
 
 class OtelTracesReportParser:
@@ -169,6 +196,7 @@ class OtelTracesReportParser:
     hook_kinds: tuple[str, ...] = ("o11y_check",)
     max_bytes = MAX_REPORT_BYTES
     supports_required_attributes = True
+    supports_required_events = True
     thresholds: tuple[ReportThreshold, ...] = (
         ReportThreshold("min_spans", "spans", "min", 1.0),
         ReportThreshold("max_error_spans", "error_spans", "max", 0.0),

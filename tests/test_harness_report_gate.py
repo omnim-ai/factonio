@@ -534,6 +534,36 @@ class TestEvaluateReport(unittest.TestCase):
         bare = validate_report_config(raw, hook_kind="o11y_check")
         self.assertTrue(evaluate_report(bare, ReportSummary("otel_traces", metrics, (), 0))["ok"])
 
+    def test_required_events_name_each_absent_event_and_attribute_gap_and_fail_closed_without_data(self):
+        from factonio.foundation.ports import EventPresence, ReportSummary
+        from factonio.foundation.registries import validate_report_config
+        from factonio.harness.reports import evaluate_report
+
+        raw = {"parser": "otel_traces", "path": "s.json"}
+        config = validate_report_config({**raw, "required_events": [
+            {"name": "feature_flag.evaluation", "attributes": ["feature_flag.key", "feature_flag.result.variant"]},
+            {"name": "exception"}]}, hook_kind="o11y_check")
+        metrics = {"spans": 4, "traces": 1, "error_spans": 0, "orphan_spans": 0, "duration_ms": 1.0,
+                   "p95_duration_ms": 1.0}
+
+        def run(presence: Any, attributes: Any = None) -> tuple[bool, list[str]]:
+            res = evaluate_report(config, ReportSummary("otel_traces", metrics, (), 0, attribute_presence=attributes,
+                                                        event_presence=presence))
+            return res["ok"], res["violations"]
+
+        flag = EventPresence(3, {"feature_flag.key": 3, "feature_flag.result.variant": 3, "x": 0})
+        self.assertEqual(run({"feature_flag.evaluation": flag, "exception": EventPresence(1, {})}), (True, []))
+        self.assertEqual(run({"feature_flag.evaluation": EventPresence(3, {"feature_flag.key": 1})}), (False, [
+            "required span event `exception` is absent from the report",
+            "required span event `feature_flag.evaluation` attribute `feature_flag.key` is missing on 2 of 3 events",
+            "required span event `feature_flag.evaluation` attribute `feature_flag.result.variant` is missing on 3 of 3 "
+            "events"]))
+        self.assertEqual(run({}), (False, ["required span event `exception` is absent from the report",
+                                           "required span event `feature_flag.evaluation` is absent from the report"]))
+        self.assertEqual(run(None, {"a": 4}), (False, ["report parser 'otel_traces' reports no span events"]))
+        bare = validate_report_config(raw, hook_kind="o11y_check")
+        self.assertTrue(evaluate_report(bare, ReportSummary("otel_traces", metrics, (), 0))["ok"])
+
     def test_code_health_dry_is_unbounded_unless_max_dry_failed_is_declared(self):
         from factonio.foundation.registries import REPORT_PARSER_REGISTRY, validate_report_config
         from factonio.harness.reports import evaluate_report
@@ -658,6 +688,8 @@ COVERAGE_PY = {"parser": "coverage_py", "path": "out/cov.json"}
 FLAGS = {"parser": "flag_audit", "path": "build/factonio/flag-audit.json"}
 FLAG_THRESHOLDS = ("max_undeclared", "max_stale", "max_missing_owner", "max_missing_default")
 OTEL = {"parser": "otel_traces", "path": "out/spans.json", "required_attributes": ["service.name", "http.route"]}
+FLAG_EVENT = {"name": "feature_flag.evaluation", "attributes": ["feature_flag.key", "feature_flag.result.variant"]}
+OTEL_EVENTS = {"parser": "otel_traces", "path": "out/spans.json", "required_events": [FLAG_EVENT, {"name": "exception"}]}
 
 
 def _rh(report: Any = None, *, name: str = "lint", kind: str = "static_check", **extra: Any) -> dict[str, Any]:
@@ -781,6 +813,28 @@ class TestReportGateLoosening(unittest.TestCase):
             (_rh(OTEL, **o11y), _rh({**OTEL, "required_attributes": ["http.route", "service.name"]}, kind="custom",
                                    name="traces"),
              ["replaces its committed `report` with an invalid one"]),
+            (_rh(OTEL_EVENTS, **o11y), _rh({**OTEL_EVENTS, "required_events": [FLAG_EVENT]}, **o11y),
+             ["drops its committed report required event `exception`"]),
+            (_rh(OTEL_EVENTS, **o11y), _rh({k: v for k, v in OTEL_EVENTS.items() if k != "required_events"}, **o11y),
+             ["drops its committed report required event `exception`",
+              "drops its committed report required event `feature_flag.evaluation`"]),
+            (_rh(OTEL_EVENTS, **o11y),
+             _rh({**OTEL_EVENTS, "required_events": [{"name": "exception", "attributes": ["exception.type"]},
+                                                     {**FLAG_EVENT, "attributes": ["feature_flag.result.variant"]}]},
+                 **o11y),
+             ["drops its committed report required event `feature_flag.evaluation` attribute `feature_flag.key`"]),
+            (_rh(OTEL_EVENTS, **o11y), _rh({**OTEL_EVENTS, "required_events": [{"name": "exception"}, {
+                "name": "feature_flag.evaluation"}], "thresholds": {"min_spans": 0}}, **o11y),
+             ["loosens its committed report threshold `min_spans` from 1 to 0",
+              "drops its committed report required event `feature_flag.evaluation` attribute `feature_flag.key`",
+              "drops its committed report required event `feature_flag.evaluation` attribute "
+              "`feature_flag.result.variant`"]),
+            (_rh({**OTEL, **OTEL_EVENTS}, **o11y), _rh({**OTEL, "required_attributes": ["http.route"]}, **o11y),
+             ["drops its committed report required attribute `service.name`",
+              "drops its committed report required event `exception`",
+              "drops its committed report required event `feature_flag.evaluation`"]),
+            (_rh(OTEL_EVENTS, **o11y), _rh({**OTEL_EVENTS, "required_events": []}, **o11y),
+             ["replaces its committed `report` with an invalid one"]),
         ]
         for base, live, want in cases:
             with self.subTest(base=base.get("report"), live=live.get("report")):
@@ -822,6 +876,13 @@ class TestReportGateLoosening(unittest.TestCase):
                                      "thresholds": {"min_spans": 5, "max_p95_duration_ms": 10}}, **o11y)),
             (_rh({k: v for k, v in OTEL.items() if k != "required_attributes"}, **o11y), _rh(OTEL, **o11y)),
             (_rh(**o11y), _rh(OTEL, **o11y)),
+            (_rh(OTEL_EVENTS, **o11y), _rh({**OTEL_EVENTS, "required_events": [*reversed(OTEL_EVENTS["required_events"]),
+                                                                           {"name": "db.query"}]}, **o11y)),
+            (_rh(OTEL_EVENTS, **o11y), _rh({**OTEL_EVENTS, "required_events": [
+                {"name": "exception", "attributes": ["exception.type"]},
+                {**FLAG_EVENT, "attributes": [*FLAG_EVENT["attributes"], "feature_flag.key", "x"]}]}, **o11y)),
+            (_rh(OTEL, **o11y), _rh({**OTEL, **OTEL_EVENTS}, **o11y)),
+            (_rh(**o11y), _rh(OTEL_EVENTS, **o11y)),
         ]
         for base, live in cases:
             with self.subTest(base=base.get("report"), live=live.get("report")):
@@ -940,7 +1001,7 @@ class TestReportGateLoosening(unittest.TestCase):
                         self.assertEqual(res["gate_loosening"]["findings"],
                                          [f"Gate loosening: hook 'health' {want} (vs {base[:12]})"])
 
-    def test_v4_check_accepts_an_otel_traces_o11y_hook_and_flags_a_dropped_required_attribute(self):
+    def test_v4_check_accepts_an_otel_traces_o11y_hook_and_flags_dropped_required_attributes_and_events(self):
         from tests._harness_fixtures import _harnessed_repo
 
         run = harness_cli()
@@ -948,18 +1009,22 @@ class TestReportGateLoosening(unittest.TestCase):
             repo = _harnessed_repo(home)
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["schema_version"], 4)
-            manifest["hooks"].append(_rh(dict(OTEL), name="traces", kind="o11y_check"))
+            manifest["hooks"].append(_rh({**OTEL, **OTEL_EVENTS}, name="traces", kind="o11y_check"))
             _rewrite_manifest(repo, **manifest)
             base = _commit_all(repo, "o11y hook")
             code, out, err = run("harness", "check", str(repo), "--base", base, "--json")
             self.assertEqual(code, 0, out + err)
             self.assertEqual(json.loads(out)["gate_loosening"]["loosened_report_hooks"], [])
             manifest["hooks"][-1]["report"]["required_attributes"] = ["http.route"]
+            manifest["hooks"][-1]["report"]["required_events"] = [{"name": "feature_flag.evaluation"}]
             _rewrite_manifest(repo, **manifest)
             code, out, err = run("harness", "check", str(repo), "--base", base)
             self.assertEqual(code, 1)
-            self.assertIn(f"Error: Gate loosening: hook 'traces' drops its committed report required attribute "
-                          f"`service.name` (vs {base[:12]})", out + err)
+            for why in ("drops its committed report required attribute `service.name`",
+                        "drops its committed report required event `exception`",
+                        "drops its committed report required event `feature_flag.evaluation` attribute "
+                        "`feature_flag.key`"):
+                self.assertIn(f"Error: Gate loosening: hook 'traces' {why} (vs {base[:12]})", out + err)
             manifest["hooks"][-1]["kind"] = "custom"
             _rewrite_manifest(repo, **manifest)
             code, out, err = run("harness", "check", str(repo))

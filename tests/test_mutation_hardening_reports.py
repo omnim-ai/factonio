@@ -1,8 +1,8 @@
 """Mutation-hardening tests for the pure Report Parsers under `adapters/reports/` (`junit`, `lcov`, `coverage_py`,
 `flag_audit`, `otel_traces`), the line-coverage and attribute-presence port seams they share (`ports.FileLineCoverage`,
-`ReportSummary.line_coverage` / ``attribute_presence``, `ReportConfig.required_attributes`,
-`registries._PERCENT_METRIC_RE`) and the report gate's changed-line coverage and required attributes
-(`harness/reports.py`).
+`ReportSummary.line_coverage` / ``attribute_presence`` / ``event_presence``, `ReportConfig.required_attributes` /
+``required_events``, `registries._PERCENT_METRIC_RE`) and the report gate's changed-line coverage, required attributes
+and required span events (`harness/reports.py`).
 
 Kept fast: `tools/mutation_check.py` reruns this module once per mutant (the gate cases share one temp git repo). Each case pins one boundary or
 operator a mutant would flip; behavior-level coverage lives in `test_report_parser_contracts.py`.
@@ -33,7 +33,9 @@ from factonio.adapters.reports.junit import JunitReportParser
 from factonio.adapters.reports.lcov import LcovReportParser
 from factonio.adapters.reports.otel_traces import OtelTracesReportParser
 from factonio.foundation.git_cli import use_runner
-from factonio.foundation.ports import FileLineCoverage, ReportConfig, ReportFinding, ReportParseError, ReportSummary
+from factonio.foundation.ports import (
+    EventPresence, FileLineCoverage, ReportConfig, ReportFinding, ReportParseError, ReportSummary, RequiredEvent,
+)
 from factonio.foundation.registries import _PERCENT_METRIC_RE, validate_report_config, validate_report_parser
 from factonio.harness import reports as hr
 
@@ -534,6 +536,125 @@ class TestRequiredAttributesHardening(unittest.TestCase):
                            (None, ["drops its committed report required attribute `a`",
                                    "drops its committed report required attribute `b`"])):
             report = dict(self.RAW) if live is None else {**self.RAW, "required_attributes": live}
+            with self.subTest(live=live):
+                self.assertEqual([f["reason"] for f in hr.report_loosening([base], [{**hook, "report": report}])],
+                                 want)
+
+
+class TestRequiredEventsHardening(unittest.TestCase):
+    RAW = {"parser": "otel_traces", "path": "s.json"}
+
+    def _events(self, value: Any) -> tuple[RequiredEvent, ...]:
+        return validate_report_config({**self.RAW, "required_events": value}, hook_kind="o11y_check").required_events
+
+    def test_config_bounds_and_canonical_form(self) -> None:
+        self.assertEqual(self._events([{"name": "b", "attributes": ["y", "x", "y"]}, {"name": "a"}]),
+                         (RequiredEvent("a"), RequiredEvent("b", ("x", "y"))))
+        self.assertEqual(len(self._events([{"name": f"e{i}"} for i in range(16)])), 16)
+        self.assertEqual(self._events([{"name": "x" * 128, "attributes": [f"k{i}" for i in range(32)]}])[0].name,
+                         "x" * 128)
+        self.assertEqual(self._events([{"name": "e", "attributes": []}]), (RequiredEvent("e"),))
+        bad = ([], [{"name": f"e{i}"} for i in range(17)], [{"name": "x" * 129}], [{"name": ""}], [{"name": "\x01"}],
+               [{"name": "e", "attributes": [f"k{i}" for i in range(33)]}], [{"name": "e", "attributes": ["x" * 129]}],
+               [{"name": "e", "attributes": "a"}], [{"name": "e", "nam": 1}], [{"name": "e"}, {"name": "e"}], ["e"],
+               {"name": "e"})
+        for value in bad:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, r"^report\.required_events"):
+                self._events(value)
+        self.assertEqual(validate_report_config(self.RAW, hook_kind="o11y_check").required_events, ())
+        self.assertEqual(ReportConfig("p", "x", {}, (), (RequiredEvent("a", ("k",)), RequiredEvent("b"))).to_dict()[
+            "required_events"], [{"attributes": ["k"], "name": "a"}, {"attributes": [], "name": "b"}])
+        self.assertNotIn("required_events", ReportConfig("p", "x", {}, ("a",)).to_dict())
+        for events in ((RequiredEvent("b"), RequiredEvent("a")), (RequiredEvent("a"), RequiredEvent("a")), ("a",)):
+            with self.subTest(events=events), self.assertRaisesRegex(ValueError, "required_events"):
+                ReportConfig("p", "x", {}, (), events)  # type: ignore[arg-type]  # fail-closed probe
+        for name, attrs in (("", ()), (None, ()), ("e", ("b", "a")), ("e", ("a", "a")), ("e", ("",)), ("e", ["a"])):
+            with self.subTest(name=name, attrs=attrs), self.assertRaises(ValueError):
+                RequiredEvent(name, attrs)  # type: ignore[arg-type]  # fail-closed probe
+
+    def test_opt_in_flags(self) -> None:
+        for parser, kind in (("junit", "custom"), ("flag_audit", "flag_audit")):
+            with self.subTest(parser=parser), self.assertRaisesRegex(
+                    ValueError, f"^report parser '{parser}' does not support required_events$"):
+                validate_report_config({"parser": parser, "path": "j.json" if kind == "flag_audit" else "j.xml",
+                                        "required_events": [{"name": "e"}]}, hook_kind=kind)
+        self.assertIs(OTEL.supports_required_events, True)
+        legacy = JunitReportParser()
+        legacy.supports_required_events = 1  # type: ignore[attr-defined]  # non-bool opt-in probe
+        with self.assertRaisesRegex(ValueError, "^report parser 'junit' supports_required_events must be a boolean$"):
+            validate_report_parser(legacy)
+        legacy.supports_required_events = True  # type: ignore[attr-defined]  # a bool opt-in passes metadata checks
+        self.assertIs(validate_report_parser(legacy), legacy)
+        with self.assertRaisesRegex(ValueError, "^report must be a mapping with parser, path and optional thresholds / "
+                                                "required_attributes / required_events keys$"):
+            validate_report_config({**self.RAW, "extra": 1}, hook_kind="o11y_check")
+
+    def test_presence_value_types(self) -> None:
+        for count, attrs in ((1, {}), (1, {"a": 1}), (2, {"a": 0})):
+            with self.subTest(count=count, attrs=attrs):
+                self.assertEqual(dict(EventPresence(count, attrs).attributes), attrs)
+        for count, attrs in ((0, {}), (True, {}), (1.0, {}), (1, {"a": 2}), (1, {"a": -1}), (1, {"a": False}),
+                             (1, {"": 1}), (1, {1: 1}), (1, [("a", 1)])):
+            with self.subTest(count=count, attrs=attrs), self.assertRaisesRegex(ValueError, "^event presence"):
+                EventPresence(count, attrs)  # type: ignore[arg-type]  # fail-closed probe
+        seen = EventPresence(1, {})
+        self.assertEqual(hash(seen), hash(EventPresence(1, {"a": 1})))
+        summary = ReportSummary("p", {}, (), 0, event_presence={"e": seen})
+        self.assertIsInstance(summary.event_presence, MappingProxyType)
+        self.assertIsInstance(seen.attributes, MappingProxyType)
+        self.assertEqual(hash(summary), hash(ReportSummary("p", {}, (), 0)))
+        for bad in ({"e": 1}, {"": seen}, {1: seen}, [("e", seen)]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^report event_presence"):
+                ReportSummary("p", {}, (), 0, event_presence=bad)  # type: ignore[arg-type]  # fail-closed probe
+
+    def test_parser_tallies_own_event_attributes(self) -> None:
+        events = [{"name": "e", "timeUnixNano": 0, "attributes": [{"key": "a", "value": {}}]},
+                  {"name": "e", "timeUnixNano": str(2**64 - 1)}, {"name": "f", "attributes": []}]
+        summary = OTEL.parse(otel(span(events=events, attributes=[{"key": "s", "value": {}}]),
+                                  span(SPAN2, events=[{"name": "e", "attributes": [{"key": "a", "value": {}}]}]),
+                                  resource=("r",)))
+        self.assertEqual({k: (v.count, dict(v.attributes)) for k, v in (summary.event_presence or {}).items()},
+                         {"e": (3, {"a": 2}), "f": (1, {})})
+        self.assertEqual(OTEL.parse(otel(span())).event_presence, {})
+        for bad in ([{"name": ""}], [{"name": None}], [{}], [1], [{"name": "e", "timeUnixNano": 2**64}],
+                    [{"name": "e", "timeUnixNano": None}], [{"name": "e", "attributes": [{"key": ""}]}],
+                    [{"name": "e", "attributes": None}], {}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ReportParseError, "^otel span"):
+                OTEL.parse(otel(span(events=bad)))
+
+    def test_evaluation_and_loosening(self) -> None:
+        config = validate_report_config({**self.RAW, "required_events": [{"name": "e", "attributes": ["a", "b"]},
+                                                                         {"name": "f"}]}, hook_kind="o11y_check")
+        metrics = {"spans": 1, "traces": 1, "error_spans": 0, "orphan_spans": 0, "duration_ms": 1.0,
+                   "p95_duration_ms": 1.0}
+
+        def violations(presence: Any, cfg: ReportConfig = config) -> list[str]:
+            return hr.evaluate_report(cfg, ReportSummary("otel_traces", metrics, (), 0,
+                                                         event_presence=presence))["violations"]
+
+        full = {"e": EventPresence(2, {"a": 2, "b": 2}), "f": EventPresence(1, {})}
+        self.assertEqual(violations(full), [])
+        self.assertEqual(violations({**full, "e": EventPresence(2, {"a": 1, "b": 2})}),
+                         ["required span event `e` attribute `a` is missing on 1 of 2 events"])
+        self.assertEqual(violations({"e": EventPresence(2, {"b": 0})}), [
+            "required span event `e` attribute `a` is missing on 2 of 2 events",
+            "required span event `e` attribute `b` is missing on 2 of 2 events",
+            "required span event `f` is absent from the report"])
+        self.assertEqual(violations(None), ["report parser 'otel_traces' reports no span events"])
+        self.assertEqual(violations(None, validate_report_config(self.RAW, hook_kind="o11y_check")), [])
+        hook = {"name": "t", "kind": "o11y_check", "command": "true"}
+        base = {**hook, "report": {**self.RAW, "required_events": [{"name": "e", "attributes": ["a", "b"]},
+                                                                   {"name": "f"}]}}
+        cases = (([{"name": "f"}, {"name": "e", "attributes": ["c", "b", "a"]}, {"name": "g"}], []),
+                 ([{"name": "e", "attributes": ["b"]}, {"name": "f"}],
+                  ["drops its committed report required event `e` attribute `a`"]),
+                 ([{"name": "e"}], ["drops its committed report required event `e` attribute `a`",
+                                    "drops its committed report required event `e` attribute `b`",
+                                    "drops its committed report required event `f`"]),
+                 (None, ["drops its committed report required event `e`",
+                         "drops its committed report required event `f`"]))
+        for live, want in cases:
+            report = dict(self.RAW) if live is None else {**self.RAW, "required_events": live}
             with self.subTest(live=live):
                 self.assertEqual([f["reason"] for f in hr.report_loosening([base], [{**hook, "report": report}])],
                                  want)
