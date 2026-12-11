@@ -405,7 +405,9 @@ class GitLabForgeAdapter:
         if mr.get("state") == "closed":
             failure = self._closed_branch_refusal(req.repo, mr, iid) if req.delete_branch else None
             return CloseChangeResult(ok=True, change_id=iid, closed=False, already_closed=True, head_sha=head,
-                                     error=None if failure is None else f"already closed, but {failure}")
+                                     error=None if failure is None else f"already closed, but {failure}",
+                                     head_branch=text_field(mr, "source_branch") or None,
+                                     is_cross_repository=_mr_cross_project(mr))
         if mr.get("state") != "opened":
             return CloseChangeResult(ok=False, change_id=iid, closed=False, head_sha=head,
                                      error=f"!{iid} is {text_field(mr, 'state') or 'unknown'}; nothing to close")
@@ -445,14 +447,18 @@ class GitLabForgeAdapter:
 
     def _close_readback(self, req: CloseChangeReq, iid: int, head: Optional[str],
                         failure: Optional[str]) -> CloseChangeResult:
-        """A failed or timed-out close request can still have closed, so the outcome is the read-back state."""
+        """A failed or timed-out close request can still have closed, so the outcome is the read-back state, with
+        the read-back head identity (the MR may have moved since ``head`` was read)."""
         try:
-            closed = self._mr(req.repo, iid).get("state") == "closed"
+            mr = self._mr(req.repo, iid)
         except ForgeError as exc:
             prefix = f"{failure}; " if failure else ""
             return CloseChangeResult(ok=False, change_id=iid, closed=False, head_sha=head,
                                      error=f"{prefix}close state unverified, check !{iid}: {exc}")
-        return close_outcome(iid, closed, head, failure, f"glab api close readback: !{iid} is not closed")
+        outcome = close_outcome(iid, mr.get("state") == "closed", text_field(mr, "sha").lower() or None, failure,
+                                f"glab api close readback: !{iid} is not closed")
+        return replace(outcome, head_branch=text_field(mr, "source_branch") or None,
+                       is_cross_repository=_mr_cross_project(mr))
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None:
         iid = self._iid(change_id)

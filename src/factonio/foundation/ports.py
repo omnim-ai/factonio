@@ -186,12 +186,15 @@ class CloseChangeReq:
 
 @dataclass(frozen=True)
 class CloseChangeResult:
+    """``head_*`` describe the Change as last read back; ``is_cross_repository`` ``None`` (unknown) is a fork."""
     ok: bool
     change_id: ChangeId
     closed: bool
     already_closed: bool = False
     head_sha: Optional[str] = None
     error: Optional[str] = None
+    head_branch: Optional[str] = None
+    is_cross_repository: Optional[bool] = None
 
 
 @dataclass(frozen=True)

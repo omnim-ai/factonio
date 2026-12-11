@@ -29,7 +29,9 @@ from ..foundation.store_kanban import (
     select_list,
     table_columns,
 )
-from ..foundation.validators import normalize_repo, validate_default_branch, validate_workstream_slug
+from ..foundation.validators import (
+    normalize_repo, validate_default_branch, validate_full_sha, validate_workstream_slug,
+)
 from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, WORKER_PROFILE, scrub_loosening_hints
 from ..foundation.ports import CloseChangeReq, CloseChangeResult
 from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, is_github, repo_forge, repo_identity
@@ -798,7 +800,12 @@ def _settle_forge_close(run: _CloseRun, number: int, out: CloseChangeResult) -> 
     """A closed change whose later step (branch deletion) failed keeps ``pr_closed`` but errors, archiving nothing."""
     if not (out.closed or out.already_closed):
         return run.finish("error", "pr_close_failed", f"close failed: {out.error}")
-    run.res.update(pr_closed=True, pr_already_closed=out.already_closed, state="CLOSED")
+    try:  # cleanup identity comes only from the CLOSED read-back, never the pre-close snapshot; unverifiable holds
+        sha: Optional[str] = validate_full_sha(out.head_sha, "head_sha")
+    except ValueError:
+        sha = None
+    run.head = (out.head_branch or "", sha is not None and out.is_cross_repository is False)
+    run.res.update(pr_closed=True, pr_already_closed=out.already_closed, state="CLOSED", head_sha=sha)
     if out.error:
         run.res["delete_branch"] = False
         return run.finish("error", "pr_close_partial", f"change {number} {out.error}")

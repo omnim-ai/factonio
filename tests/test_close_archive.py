@@ -1354,6 +1354,38 @@ class TestGitLabCloseWorktreeCleanup(_CleanupBase):
             self.assertEqual((path.exists(), bool(self.co.sha())), (cross is not False, cross is not False))
             self.assertEqual(_rows("close_change")[-1]["evidence"]["worktree_cleanup"], out)
 
+    def test_gitlab_cleanup_uses_the_closed_readback_head_not_the_precheck_head(self):
+        """Real adapter, faked ``glab`` only: an MR moved A -> B during close holds the local work at A; an
+        unmoved one (the control) releases it."""
+        from factonio.repos import close_pr
+
+        _seed([("t_gl3", "[implement] gl", WS, "done", {"repo": "grp/sub/app", "pr_number": 3})])
+        path, sha_a = self.co.worktree()
+        for closed_sha in ("b" * 40, sha_a):
+            mr = {"iid": 3, "state": "opened", "sha": sha_a, "source_branch": BRANCH, "target_branch": "main",
+                  "source_project_id": 42, "target_project_id": 42}
+
+            def glab(args: list[str], mr: dict[str, Any] = mr, closed_sha: str = closed_sha,
+                     **_kw: Any) -> subprocess.CompletedProcess:
+                method, endpoint = args[2], args[3]
+                if method == "PUT":
+                    mr.update(state="closed", sha=closed_sha)
+                body = "[]" if endpoint.split("?")[0].endswith(("/discussions", "/pipelines")) else json.dumps(mr)
+                return subprocess.CompletedProcess(args, 0, "{}" if endpoint.endswith("/approvals") else body, "")
+
+            with self.subTest(moved=closed_sha != sha_a), \
+                    mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=glab), \
+                    mock.patch("factonio.repos._run_gh", side_effect=AssertionError("gh")):
+                res = close_pr("grp-sub-app", 3)
+                self.assertEqual((res["ok"], res["closed"], res["state"], res["head_sha"]),
+                                 (True, True, "CLOSED", closed_sha), res)
+                out = res["worktree_cleanup"]
+                self.co.assert_safe(self, out, self.home)
+                released = closed_sha == sha_a
+                self.assertEqual((bool(out["removed"]), out["branches_deleted"]),
+                                 (released, [{"branch": BRANCH, "sha": sha_a}] if released else []))
+                self.assertEqual((path.is_dir(), self.co.sha()), (not released, "" if released else sha_a))
+
 
 class TestArchiveWorktreeCleanup(_CleanupBase):
     def test_sweep_releases_merged_or_finished_work_holds_local_only_and_retries_on_rerun(self):
