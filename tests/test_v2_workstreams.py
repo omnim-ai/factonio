@@ -25,7 +25,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.projections import memo  # noqa: E402
+from factonio.projections import framing, inbox, memo  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
 try:
@@ -830,6 +830,118 @@ class TestUnitEnrichments(unittest.TestCase):
                 _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(detail, needs))
 
 
+def _attached(cards: list[dict[str, Any]], **kw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(detail, summary)`` exactly as the `/v2/workstreams` routes attach inbox refs, both schema-validated."""
+    view = ws.project_view(_facts(cards, **kw))
+    refs = inbox.workstream_refs(view)
+    detail = ws.with_attention(view[0], refs["units"], refs["framing_items"])
+    summary = ws.summary_of(detail, refs["needs"], refs["framing_need"])
+    _schemas().WorkstreamDetailResponse.model_validate(detail)
+    _schemas().WorkstreamSummaryV2.model_validate(summary)
+    return detail, summary
+
+
+def _steps(detail: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {s["phase"]: s for s in detail["framing_steps"]}
+
+
+class TestFramingSteps(unittest.TestCase):
+    def test_every_step_status_from_the_served_framing(self):
+        units = _verified_pr_unit()
+        cases = {
+            "pending": ([], "define"),
+            "running": ([_card("t_df", "define", "running", T0)], "define"),
+            "pass": ([_card("t_df", "define", "done", T0)], "define"),
+            "awaiting": ([_card("t_df", "define", "done", T0), _card("t_ds", "design", "done", T0 + 9)], "design"),
+            "warn": ([_card("t_df", "define", "done", T0, verdict="inconclusive")], "define"),
+            "fail": ([_card("t_df", "define", "blocked", T0, block_kind="needs_input")], "define"),
+            "skipped": ([_card("t_df", "define", "done", T0), *units], "design"),
+        }
+        self.assertEqual(set(cases), set(framing.FRAMING_STATUSES))
+        for status, (cards, phase) in cases.items():
+            with self.subTest(status=status):
+                detail, summary = _attached(cards)
+                self.assertEqual([s["phase"] for s in detail["framing_steps"]], ["define", "design"])
+                self.assertEqual([s["label"] for s in detail["framing_steps"]], ["Define", "Design"])
+                self.assertEqual(_steps(detail)[phase]["status"], status)
+                self.assertEqual(summary["framing_steps"], detail["framing_steps"])
+        self.assertEqual([s["status"] for s in _attached(units)[0]["framing_steps"]], ["skipped", "skipped"])
+        design_only = _attached([_card("t_ds", "design", "running", T0)])[0]
+        self.assertEqual([s["status"] for s in design_only["framing_steps"]], ["skipped", "running"])
+        reject = _attached([_card("t_df", "define", "done", T0, verdict="reject")])[0]
+        self.assertEqual(_steps(reject)["define"]["status"], "warn")
+
+    def test_running_define_with_a_queued_design_keeps_both_latest_cards_and_live_timers(self):
+        cards = [_card("t_df", "define", "running", T0, vendor="anthropic", model="anthropic/claude-opus-5-5"),
+                 _card("t_ds", "design", "ready", T0 + 3, vendor="openai", model="openai/gpt-6.1")]
+        detail, _ = _attached(cards, timers={"t_df": (42, 1_790_000_007_000)})
+        define, design = detail["framing_steps"]
+        self.assertEqual((define["status"], design["status"]), ("running", "pending"))
+        self.assertEqual(define["latest"], {"card_id": "t_df", "title": "t_df", "status": "running",
+                                            "vendor": "anthropic", "model_short": "claude-opus-5-5",
+                                            "active_seconds": 42, "anchor_epoch_ms": 1_790_000_007_000})
+        self.assertEqual(design["latest"], {"card_id": "t_ds", "title": "t_ds", "status": "ready",
+                                            "vendor": "openai", "model_short": "gpt-6.1", "active_seconds": 0,
+                                            "anchor_epoch_ms": None})
+        self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]),
+                         (int(T0 * 1000), None, None))
+        self.assertEqual((design["card_count"], design["need"]), (1, None))
+
+    def test_card_counts_spans_and_arenas_per_phase(self):
+        cards = [_card("t_d1", "define", "done", T0), _card("t_d2", "define", "done", T0 + 20, completed_at=T0 + 65),
+                 _card("t_ds", "design", "running", T0 + 70), *_verified_pr_unit()]
+        arenas = [{"arena_id": "ar_1", "target": "define", "candidates": [{}]},
+                  {"arena_id": "ar_2", "target": "design", "candidates": []},
+                  {"arena_id": "ar_3", "candidates": []}, {"arena_id": "../bad", "target": "design"}]
+        define, design = _attached(cards, arenas=arenas)[0]["framing_steps"]
+        self.assertEqual((define["card_count"], define["latest"]["card_id"], define["arena_count"]), (2, "t_d2", 2))
+        self.assertEqual((define["started_ms"], define["ended_ms"], define["wall_seconds"]),
+                         (int(T0 * 1000), int((T0 + 65) * 1000), 65))
+        self.assertEqual((design["card_count"], design["arena_count"], design["wall_seconds"]), (1, 1, None))
+
+    def test_each_step_links_its_own_first_needs_you_item(self):
+        detail, summary = _attached([_card("t_df", "define", "done", T0), _card("t_ds", "design", "done", T0 + 9)])
+        design = _steps(detail)["design"]
+        self.assertEqual(design["need"], summary["framing_need"])
+        self.assertEqual(design["need"]["kind"], "approve_design")
+        self.assertIsNone(_steps(detail)["define"]["need"])
+        blocked = [_card("t_df", "define", "blocked", T0, block_kind="needs_input"),
+                   _card("t_x", "notes", "blocked", T0 + 1, block_kind="needs_input")]
+        detail, summary = _attached(blocked)
+        replies = {i["card_id"]: {"item_id": i["id"], "kind": i["kind"]}
+                   for i in inbox.workstream_items(ws.project_view(_facts(blocked)))}
+        self.assertEqual(_steps(detail)["define"]["need"], replies["t_df"])
+        self.assertEqual((summary["needs_you_count"], len(replies)), (2, 2))
+        self.assertIsNone(_steps(detail)["design"]["need"])
+        hard = _attached([_card("t_df", "define", "blocked", T0, block_kind="capability")])[0]
+        self.assertEqual((_steps(hard)["define"]["status"], _steps(hard)["define"]["need"]), ("fail", None))
+        bare = ws.project_workstream(_facts([_card("t_ds", "design", "done", T0)]))
+        self.assertIsNone(_steps(bare)["design"]["need"])
+
+    def test_human_decision_count_counts_active_human_governing_rows(self):
+        rows = [{"decision": "approve_design", "card_id": "t_ds", "is_superseded": False},
+                {"decision": "request_design_revision", "card_id": "t_ds", "is_superseded": True},
+                {"decision": "countersign_rejection", "actor": "human", "is_superseded": False},
+                {"decision": "spawn_design", "is_superseded": False}, {"decision": "verify_panel_consensus"},
+                {"decision": "design_notes", "is_superseded": False}, {"decision": None}, {"decision": " "}, "junk"]
+        detail, summary = _attached([_card("t_ds", "design", "done", T0)], meta={"governing_trail": rows})
+        self.assertEqual((detail["human_decision_count"], summary["human_decision_count"]), (2, 2))
+        self.assertEqual(_attached([])[0]["human_decision_count"], 0)
+        self.assertIsNone(_attached([], meta={"governing_trail": None})[0]["human_decision_count"])
+
+    def test_schema_rejects_malformed_framing_steps(self):
+        detail, summary = _attached([_card("t_df", "define", "running", T0)])
+        model = _schemas().WorkstreamSummaryV2
+        bad = [list(reversed(summary["framing_steps"])), summary["framing_steps"][:1],
+               [{**summary["framing_steps"][0], "status": "queued"}, summary["framing_steps"][1]],
+               [{**summary["framing_steps"][0], "card_count": -1}, summary["framing_steps"][1]]]
+        for steps in bad:
+            with self.subTest(steps=steps), self.assertRaises(ValueError):
+                model.model_validate({**summary, "framing_steps": steps})
+        with self.assertRaises(ValueError):
+            model.model_validate({**summary, "human_decision_count": -1})
+
+
 # --- Hypothesis properties (list/detail agreement, status invariants) ------------------------------------------
 
 _PHASES = ("define", "design", "build", "verify-code", "verify-behavior")
@@ -974,8 +1086,9 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                 with self.subTest(name=name):
                     self.assertNotIn("rounds", json.dumps(summary))
                     detail = self._get(client, f"/v2/workstreams/{name}").json()
-                    for key in ("status", "title", "version"):
+                    for key in ("status", "title", "version", "framing_steps", "human_decision_count"):
                         self.assertEqual(detail[key], summary[key])
+                    self.assertEqual(len(summary["framing_steps"]), 2)
                     keys = ("key", "state", "status_line", "active_seconds", "live_anchors_ms", "need")
                     self.assertEqual([[u[k] for k in keys] for u in detail["units"]],
                                      [[u[k] for k in keys] for u in summary["units"]])

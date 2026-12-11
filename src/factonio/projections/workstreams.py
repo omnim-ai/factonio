@@ -42,7 +42,7 @@ from ..metrics.workstream_summary import (
     workstream_projection,
 )
 from ..repos.forge import change_url, repo_forge_id
-from . import actions as actions, ledger, memo, taxonomy
+from . import actions as actions, framing, ledger, memo, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 from .watermark import (
     STORE_UNAVAILABLE,
@@ -247,13 +247,16 @@ def unit_need(item: Optional[Mapping[str, Any]]) -> Optional[dict[str, str]]:
     return {"item_id": item["id"], "kind": item["kind"]} if item is not None and item["needs_you"] else None
 
 
-def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[str, Any]],
+                   framing_items: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """``detail`` with each unit's ``need`` and `status_line` decided by its first inbox item in ``unit_items``
     (unit key -> item, needs-you first: `inbox.workstream_refs`, which the caller builds; this module never imports
-    `inbox`); a unit without one keeps its own."""
+    `inbox`); a unit without one keeps its own. Each ``framing_steps`` entry links its first needs-you item of
+    ``framing_items`` (`framing.with_needs`)."""
     return {**detail, "units": [u if (item := unit_items.get(u["key"])) is None else
                                 {**u, "need": unit_need(item), "status_line": status_line(u, item)}
-                                for u in detail["units"]]}
+                                for u in detail["units"]],
+            "framing_steps": framing.with_needs(detail["framing_steps"], detail["framing_cards"], framing_items)}
 
 
 def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> dict[str, Any]:
@@ -340,6 +343,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     needs = needs_you_counts(unit_rows, facts.cards, rows)
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
+    framing_raw = _framing_raw(facts, unit_rows)
+    detail_arenas = [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None]
     detail = {
         "workstream": facts.workstream,
         "title": workstream_title(facts.workstream, facts.meta.get("display_name"), facts.start_why, facts.cards,
@@ -354,8 +359,11 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "audit_count": len(facts.audit),
         "latest_activity_ms": epoch_ms(summary["latest_activity_at"]), "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version,
-        "arenas": [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None],
-        "framing_cards": framing_cards(facts, unit_rows), "actions": design_actions(facts, rows),
+        "arenas": detail_arenas,
+        "framing_cards": [card_view(c, facts.timers, facts.host_roots) for c in framing_raw],
+        "actions": design_actions(facts, rows), "human_decision_count": human_decision_count(rows),
+        "framing_steps": framing.framing_steps(summary["framing"], framing_raw, detail_arenas, facts.timers,
+                                               has_units=bool(units), roots=facts.host_roots),
     }
     return detail, attention_facts(facts, unit_rows, rows)
 
@@ -367,16 +375,30 @@ def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
                      if safe_card_id(c["id"]))
 
 
-def framing_cards(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """`card_view` of every Define / Design card outside every unit, oldest first."""
+def _framing_raw(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]]) -> list[Card]:
+    """Every Define / Design card outside every unit, oldest first."""
     owned = {id(c) for u in unit_rows for c in u["cards"]}
-    return [card_view(c, facts.timers, facts.host_roots) for c in sorted(facts.cards, key=chrono_key)
-            if norm_phase(c) in ("define", "design") and id(c) not in owned]
+    return [c for c in sorted(facts.cards, key=chrono_key) if norm_phase(c) in ("define", "design") and id(c) not in owned]
+
+
+def human_decision_count(rows: Any) -> Optional[int]:
+    """Active (non-superseded) human-category rows (`taxonomy.classify`) of the workstream's governing trail rows,
+    ``None`` when the trail is unknown.
+
+    shortcut: counts only the governing rows `project_view` already holds (design approvals / revisions and
+    countersigns); a note, correction, risk acceptance or override outside that set is not counted. Serve a count
+    from the trail read itself once the rail needs every human row."""
+    if not isinstance(rows, list):
+        return None
+    return sum(1 for r in rows if isinstance(r, Mapping) and not r.get("is_superseded")
+               and isinstance(r.get("decision"), str) and r["decision"].strip()
+               and taxonomy.classify(r["decision"], r.get("actor")).category == "human")
 
 
 SUMMARY_KEYS: tuple[str, ...] = (
     "workstream", "title", "repo", "mode", "status", "status_label", "tone", "framing", "planned_units", "done_units",
     "running_count", "needs_you_count", "audit_count", "latest_activity_ms", "created_ms", "version",
+    "human_decision_count", "framing_steps",
 )
 
 
