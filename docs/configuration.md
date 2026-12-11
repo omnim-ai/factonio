@@ -257,14 +257,14 @@ When hooks run with a base ref (`--base`, Mechanical Verification) on the `host`
 
 ### Flake detection
 
-A schema-v3+ `property_test` or `custom` hook may declare `"flake_runs": n` (an integer from 2 to 5; `null`, booleans, floats, strings and other hook kinds are schema errors, and v2 hooks may not declare it). Its command then runs up to `n` times in sequence in the same checkout, with the same base ref, changed-files list and quarantined tests. The hook `timeout` applies to each attempt, so the worst case is `n × timeout`. A hook with a `report` re-checks that the report path is empty before every attempt and consumes the report after it, so no attempt reads a stale one. Attempts are compared by outcome: pass or fail, plus the report's `failures` / `errors` metrics and sorted finding messages, never output or timing. The first attempt that differs from attempt 1 stops the run. The hook passes only when every attempt passed with the same outcome. Its result gains `flake_runs: {requested, executed, flaky, outcomes}`, one `{attempt, ok, exit_code, failures, errors}` per attempt; hooks without `flake_runs` are unchanged. Declaring, editing or dropping `flake_runs` changes the owner approval digest (`hook_flake_runs`), and a run cannot drop it from an approved hook. Removing or lowering a committed `flake_runs` is gate loosening; adding or raising it is not.
+A schema-v3+ `property_test` or `custom` hook may declare `"flake_runs": n` (an integer from 2 to 5; `null`, booleans, floats, strings and other hook kinds are schema errors, and v2 hooks may not declare it). Its command then runs up to `n` times in sequence in the same checkout, with the same base ref, changed-files list and quarantined tests. The hook `timeout` applies to each attempt, so the worst case is `n × timeout`. A hook with a `report` re-checks that the report path is empty before every attempt and consumes the report after it, so no attempt reads a stale one. Attempts are compared by outcome: pass or fail, plus the report's `failures` / `errors` metrics and an order-independent digest of every failing finding (beyond the 20 the report shows), never output or timing. The first attempt that differs from attempt 1 stops the run. The hook passes only when every attempt passed with the same outcome. Its result gains `flake_runs: {requested, executed, flaky, outcomes}`, one `{attempt, ok, exit_code, failures, errors}` per attempt; hooks without `flake_runs` are unchanged. Declaring, editing or dropping `flake_runs` changes the owner approval digest (`hook_flake_runs`), and a run cannot drop it from an approved hook. Removing or lowering a committed `flake_runs` is gate loosening; adding or raising it is not.
 
 Flake runs repeat a suite; to make each run fast, parallelize inside the test command on one host:
 
 - Python: `pytest -n auto` (`pytest-xdist`).
 - JS/TS: `vitest run --pool=threads` (or `--pool=forks` for native addons).
 - Rust: `cargo nextest run` (one process per test, parallel by default).
-- Go: `go test -p <n> ./...` (packages in parallel; `t.Parallel()` within one).
+- Go: `go test -count=1 -p <n> ./...` (packages in parallel; `t.Parallel()` within one; `-count=1` stops a cached result replaying).
 
 ### Storage, caches and diagnostics
 
