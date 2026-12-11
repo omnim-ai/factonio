@@ -722,8 +722,10 @@ def write_atomic(real_root: str, path: str, text: str) -> None:
 
 
 def load_baseline(path: Path, source: str) -> dict[str, Any]:
-    if not path.is_file():
+    if not os.path.lexists(path):
         return {}
+    if not path.is_file():
+        raise ValueError(f"{path} exists and is not a regular file")
     return parse_baseline(path.read_text(encoding="utf-8"), str(path), source)
 
 

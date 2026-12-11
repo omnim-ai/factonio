@@ -933,6 +933,21 @@ class TestGraphCli(unittest.TestCase):
                     self.assertRegex(err, f"^architecture_graph_check: .*{pattern}")
                     self.assertEqual(repo.baseline.read_text(encoding="utf-8"), text)
 
+    def test_non_regular_baselines_exit_2_and_a_missing_one_is_empty(self):
+        repo = _GraphRepo(self, "go", [_pkg("app")])
+        fifo, dangling = repo.root.parent / "fifo", repo.root.parent / "dangling.json"
+        os.mkfifo(fifo)
+        dangling.symlink_to(repo.root.parent / "absent.json")
+        for path in (repo.root, fifo, dangling):
+            for extra in (("--no-base",), ("--no-base", "--json"), ("--write-baseline",)):
+                with self.subTest(path=path.name, extra=extra):
+                    code, out, err = repo.run(*extra, "--baseline", str(path))
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertEqual(err, f"architecture_graph_check: {path} exists and is not a regular file\n")
+        self.assertFalse(dangling.exists())
+        code, out, err = repo.run("--no-base", "--json", "--baseline", str(repo.root.parent / "missing.json"))
+        self.assertEqual((code, err, json.loads(out)["ok"]), (0, "", True))
+
 
 RATCHET_BASE: dict[str, Any] = {
     "schema_version": 1, "source": "rust", "cycles": [["a", "b", "c"]], **RUST_LAYERS, "fail_on_unmapped": True,
