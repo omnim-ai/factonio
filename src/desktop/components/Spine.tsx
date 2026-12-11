@@ -18,8 +18,10 @@ export const stageStateWord = (state: StageState): string => (STATE_VIEW[state] 
 
 /** The copy of a unit served without a Merge Gate: `Not started…` only while its served `merge_gate` stage is
  *  pending (or absent); a merged unit (an older gateway) reads as settled, any other stage by its state word. */
+export const GATE_SETTLED = 'Merged. The Merge Gate settled when this change landed.'
+
 export function gateIdle(unit: UnitDetailV2): string {
-  if (unit.state === 'merged') return 'Merged. The Merge Gate settled when this change landed.'
+  if (unit.state === 'merged') return GATE_SETTLED
   const status = unit.stage_flow.find(s => s.stage === 'merge_gate')?.status ?? 'pending'
   return status === 'pending' ? 'Not started. CI, reviews and branch freshness are checked after AI Verification.' : `Merge Gate ${stageStateWord(status)}.`
 }

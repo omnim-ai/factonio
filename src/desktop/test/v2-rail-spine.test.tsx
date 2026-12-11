@@ -249,7 +249,7 @@ describe('unit Signal Spine', () => {
       [{ state: 'done', merge_gate: null }, 'pass', 'Merge Gate passed.'],
       [{ state: 'attention', merge_gate: null }, 'fail', 'Merge Gate failed.'],
       [{ merge_gate: null }, 'pending', NOT_STARTED],
-      [{ state: 'merged', merge_gate: SETTLED }, 'pass', 'squash Head abcdef123456 Open Merge Gate in Inspector ↗'],
+      [{ state: 'merged', merge_gate: SETTLED }, 'pass', 'Merged. The Merge Gate settled when this change landed. squash Head abcdef123456 Open Merge Gate in Inspector ↗'],
       [{ state: 'merged', merge_gate: { ...SETTLED, snapshot_ms: NOW - 120_000 } }, 'pass', 'squash Head abcdef123456 Checked '],
     ]
     for (const [o, status, want] of cases) {
@@ -257,6 +257,10 @@ describe('unit Signal Spine', () => {
       expect([o, status, text.includes(want), text.includes('Not started') === (want === NOT_STARTED)]).toEqual([o, status, true, true])
     }
     expect(peekOf({ state: 'merged', merge_gate: SETTLED }, 'pass')).not.toContain('Checked')
+    // The settled sentence stands in only for an empty settled gate; stored cells render under the stage row.
+    const CELLS = [{ key: 'ci', label: 'CI', value: '3 of 3', state: 'pass' }]
+    const withCells = peekOf({ state: 'merged', merge_gate: { ...SETTLED, cells: CELLS, snapshot_ms: NOW - 120_000 } }, 'pass')
+    expect(withCells).toBe('squash Head abcdef123456 Checked 2m ago Open Merge Gate in Inspector ↗')
   })
 
   test('need pointer: an item the stack holds is one pointer line (one hold per screen), stray unit actions stay; Open in Work otherwise; footer', () => {

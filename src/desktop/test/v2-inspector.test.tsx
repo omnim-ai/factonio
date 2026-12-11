@@ -549,7 +549,9 @@ describe('Unit Inspector', () => {
     expect(panel({}, 'pending')).toBe(`Merge Gate ${NOT_STARTED}`)
     // The served settled gate of a merged unit renders its facts (no cells without a snapshot).
     const settled = { state: 'pass', method: 'squash', head_sha: 'abcdef0123456789abcdef', cells: [], snapshot_ms: null, stale: false }
-    expect(panel({ state: 'merged', merge_gate: settled }, 'pass')).toBe('Merge Gate State passed Method squash Head abcdef012345 Checked —')
+    expect(panel({ state: 'merged', merge_gate: settled }, 'pass')).toBe('Merge Gate State passed Method squash Head abcdef012345 Checked — Merged. The Merge Gate settled when this change landed.')
+    const cells = [{ key: 'ci', label: 'CI', value: '3 of 3', state: 'pass' }]
+    expect(panel({ state: 'merged', merge_gate: { ...settled, cells } }, 'pass')).toBe('Merge Gate State passed Method squash Head abcdef012345 Checked — CI 3 of 3')
   })
 
   test('an investigation shows its report as plain text (GET /workstreams/{ws}/report); missing, error and other modes', async () => {

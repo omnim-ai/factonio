@@ -8,7 +8,7 @@ import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
-import { Spine, gateIdle, stageStateWord } from '../../components/Spine'
+import { GATE_SETTLED, Spine, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CheckV2, FramingStepV2, InboxItemV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { framingIdle } from '../rail/FramingRows'
@@ -144,6 +144,7 @@ function GatePanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
     {acts}
     {gate.stale ? <p key="stale" className="fc2-note" data-tone="warn" role="status">{'This Merge Gate snapshot is stale; a refresh is under way.'}</p> : null}
     <GateFacts key="f" gate={gate} />
+    {unit.state === 'merged' && gate.cells.length === 0 ? <NotStarted key="m">{GATE_SETTLED}</NotStarted> : null}
     <div key="cells" className="fc2-cells">{gate.cells.map(c => <Cell key={c.key} glyph={<ToneGlyph tone={c.state} />} label={c.label} value={c.value} />)}</div>
   </>
 }

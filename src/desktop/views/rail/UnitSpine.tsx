@@ -16,7 +16,7 @@ import type { Tone } from '../../components/Badge'
 import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
 import { Glyph } from '../../components/Glyph'
-import { StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
+import { GATE_SETTLED, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, groupBy, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, ChangeV2, CheckV2, InboxItemV2, RoundV2, StageV2, TaxonomyResponse, UnitDetailV2 } from '../../types/api.generated'
 import { CardTime } from '../workstreams/Rounds'
@@ -253,6 +253,7 @@ function GateDetail({ ctx, unit, live }: { ctx: PluginContext; unit: UnitDetailV
     g.stale ? <p key="s" className="fc2-note" data-tone="warn" role="status">{'This Merge Gate snapshot is stale; a refresh is under way.'}</p> : null,
     <CheckList key="l" ctx={ctx} checks={detailChecks(open, live)} />,
     ci.length > 0 ? <More key="n">{`${ci.filter(isPass).length} of ${plural(ci.length, 'CI check', 'CI checks')} passed.`}</More> : null,
+    unit.state === 'merged' && g.cells.length === 0 ? <More key="m">{GATE_SETTLED}</More> : null,
     <p key="f" className="fc2-facts">
       <span key="m">{g.method ?? 'No method'}</span>
       {g.head_sha ? <span key="h">{'Head '}<code className="fc2-mono">{shortSha(g.head_sha)}</code></span> : null}
