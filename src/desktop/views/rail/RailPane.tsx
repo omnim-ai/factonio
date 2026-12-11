@@ -1,4 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import { inLane } from '../../api/lanes'
 import { RAIL_SCOPES, clearRailFocus, focusedSessionAtom, onRailFocus, readRailFocus, usePersistedChoice, usePersistedSet } from '../../api/host'
 import type { RailFocus, RailScope } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
@@ -9,7 +10,7 @@ import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import type { InboxResponse, TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { NavLink } from './NavLink'
-import { BeingHandled, NeedsStack, isMarked } from './NeedsStack'
+import { BeingHandled, Maintenance, NeedsStack, isMarked } from './NeedsStack'
 import { RailWorkstream, unitId } from './RailWorkstream'
 import type { OpenUnits, ShownUnit } from './RailWorkstream'
 import { ACTIVE_STATUSES, useRailRead, useSessionInbox, useTaxonomy } from './railData'
@@ -113,7 +114,7 @@ function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }: W
   const [filter, setFilter] = usePersistedChoice(ctx, 'rail.filter', FILTERS, 'active')
   const list = data.workstreams.filter(ws => filter === 'all' || ACTIVE_STATUSES.has(ws.status) || ws.workstream === shown?.workstream)
   const options = [{ value: 'active', label: 'Active', count: activeCount(data.counts) }, { value: 'all', label: 'All', count: data.total_count }]
-  const section = (ws: WorkstreamSummaryV2) => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={items} taxonomy={taxonomy} open={open} wide={wide} shown={shown} />
+  const section = (ws: WorkstreamSummaryV2) => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={items} scope={scope} taxonomy={taxonomy} open={open} wide={wide} shown={shown} />
   const group = (label: string, rows: readonly WorkstreamSummaryV2[]) => (rows.length === 0 ? [] : [<h4 key={label} className="fc2-rail-group">{label}</h4>, ...rows.map(section)])
   const body = scope === 'global' && isMarked(list)
     ? [...group('In this chat', list.filter(w => w.in_session === true)), ...group('Other chats', list.filter(w => w.in_session !== true))]
@@ -149,11 +150,12 @@ function useUnits(ctx: PluginContext) {
   return { open, shown, show }
 }
 
-/** The scoped body: `Needs you`, `Being handled · N`, then the workstreams; an empty scope is the idle card. */
+/** The scoped body: `Needs you`, `Being handled · N`, `Maintenance · N`, then the workstreams (items by served
+ * lane); an empty scope is the idle card. */
 function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }: CockpitProps) {
   const units = useUnits(list.ctx)
   const outside = list.scope === 'session' ? box.summary.outside_need_you_count ?? null : null
-  const stack = <NeedsStack key="needs" ctx={list.ctx} items={box.items.filter(i => i.needs_you)} scope={list.scope} outside={outside} onOtherChats={onOtherChats}
+  const stack = <NeedsStack key="needs" ctx={list.ctx} items={inLane(box.items, 'needs_you')} scope={list.scope} outside={outside} onOtherChats={onOtherChats}
     taxonomy={list.taxonomy} reveal={reveal} absent={absent} onRevealed={onRevealed} onShowUnit={units.show} />
   if (list.data.total_count === 0 && box.items.length === 0) {
     return <div className="fc2-rail-list">
@@ -166,7 +168,8 @@ function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }: Coc
   }
   return <div className="fc2-rail-list">
     {stack}
-    <BeingHandled key="handled" ctx={list.ctx} items={box.items.filter(i => !i.needs_you)} taxonomy={list.taxonomy} onShowUnit={units.show} />
+    <BeingHandled key="handled" ctx={list.ctx} items={inLane(box.items, 'handled')} taxonomy={list.taxonomy} onShowUnit={units.show} />
+    <Maintenance key="maintenance" ctx={list.ctx} items={inLane(box.items, 'maintenance')} taxonomy={list.taxonomy} onShowUnit={units.show} />
     <Workstreams key="ws" {...list} items={box.items} open={units.open} shown={units.shown} />
   </div>
 }

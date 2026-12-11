@@ -3,6 +3,8 @@
 import type { InboxItemV2 } from '../types/api.generated'
 import { ROUTE_PATH } from '../pure/constants'
 import { ROUTE, routeQueryParam } from './host'
+import { laneOf } from './lanes'
+import type { LaneItem } from './lanes'
 import { host, useValue } from './runtime'
 
 export const PAGE_TABS = ['work', 'ledger', 'insights', 'settings'] as const
@@ -107,6 +109,7 @@ export function inboxItemHref(item: Pick<InboxItemV2, 'id' | 'kind' | 'workstrea
   return gateHref(item.id)
 }
 
-/** The link rule: an item that needs you opens its gate in `Work`; anything else opens where you watch it. */
-export const itemHref = (item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo' | 'needs_you'>): string =>
-  (item.needs_you ? gateHref(item.id) : inboxItemHref(item))
+/** The link rule: an item that needs you, or a maintenance item, opens its gate in `Work` (where its actions live);
+ * a being-handled item opens where you watch it. */
+export const itemHref = (item: Pick<InboxItemV2, 'id' | 'kind' | 'workstream' | 'unit_key' | 'repo'> & LaneItem): string =>
+  (laneOf(item) === 'handled' ? inboxItemHref(item) : gateHref(item.id))

@@ -77,7 +77,7 @@ React.__rerender(); counts.push(runs)
 out.memoRuns = counts
 // The capture harness /v2 fixtures and bootPlugin's REST log (`window.__fcRestLog`).
 const mock = await import('mock-data')
-out.v2 = Object.fromEntries(Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]))
+out.v2 = Object.fromEntries([...Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]), ...mock.laneSceneFixtures()])
 const { ctx } = await mock.bootPlugin(() => 'scene')
 out.restLog = [await ctx.rest('/repos/acme/harness/audit', { method: 'POST', body: {} }), await ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r])]
 process.stdout.write(JSON.stringify(out))
@@ -161,10 +161,7 @@ class TestDesktopBundle(unittest.TestCase):
         schema = manifest.get("config_schema")
         self.assertIsInstance(schema, dict)
         self.assertTrue(schema, "config_schema must remain present")
-        for k in (
-            "repos_root", "max_concurrent_workers", "default_merge_policy", "default_max_retries",
-            "watchdog_interval_minutes", "stale_heartbeat_minutes", "blocked_reminder_minutes", "repos",
-        ):
+        for k in ("repos_root", "max_concurrent_workers", "default_merge_policy", "default_max_retries", "watchdog_interval_minutes", "stale_heartbeat_minutes", "blocked_reminder_minutes", "repos"):
             self.assertIn(k, schema)
 
 
@@ -211,8 +208,9 @@ class TestCaptureStaticTargets(unittest.TestCase):
         self.assertEqual([c[1] for c in calls], [
             "sidebar.png", "sidebar-260.png", "sidebar-280.png", "sidebar-480.png", "sidebar-560.png",
             "sidebar-260-archive.png", "sidebar-280-archive.png", "sidebar-320-archive.png", "sidebar-480-archive.png",
-            "sidebar-560-archive.png", "architecture.png",
+            "sidebar-560-archive.png", "sidebar-320-calm.png", "sidebar-560-calm.png", "sidebar-320-blocking.png", "sidebar-560-blocking.png", "architecture.png",
         ])
+        self.assertEqual([c[1] for c in self._run(["dashboard"], qa_dir=True)], ["dashboard.png", "dashboard-calm.png", "dashboard-blocking.png", "architecture.png"])
         self.assertIn(("http://h/__harness/sidebar.html?pane=280", "sidebar-280.png", 1060, 1560, 2), calls)
         self.assertIn(("http://h/__harness/sidebar.html?pane=560", "sidebar-560.png", 1340, 1560, 2), calls)
         self.assertIn(("http://h/__harness/sidebar.html?pane=260&archive=1", "sidebar-260-archive.png", 1040, 1560, 2), calls)
@@ -244,6 +242,8 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
                 getattr(schemas, model).model_validate(payload)
         log = [["number", {"method": "POST", "path": "/repos/acme/harness/audit", "body": {}}], ["number", {"method": "POST", "path": "/v2/refresh", "body": {}}]]
         self.assertEqual(_shim_probe()["restLog"], ["scene", {"summaries_kicked": True, "gate_refresh_kicked": False}, log])
+        lanes = {p.split(" ")[0]: (v[1]["summary"]["need_you_count"], v[1]["summary"]["maintenance_count"]) for p, v in _shim_probe()["v2"].items() if p.endswith(" /v2/inbox?scope=global")}
+        self.assertEqual(lanes, {"calm/sidebar": (0, 5), "calm/dashboard": (0, 5), "blocking/sidebar": (4, 5), "blocking/dashboard": (4, 5)})
 
 
 if __name__ == "__main__":

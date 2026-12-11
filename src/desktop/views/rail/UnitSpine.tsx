@@ -6,7 +6,9 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, ReactNode } from 'react'
 import { actionId } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
-import { inspectorHref } from '../../api/routes'
+import type { RailScope } from '../../api/host'
+import { laneOf } from '../../api/lanes'
+import { gateHref, inspectorHref } from '../../api/routes'
 import { useRef } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
@@ -17,9 +19,9 @@ import { Glyph } from '../../components/Glyph'
 import { StateGlyph, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, groupBy, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, ChangeV2, CheckV2, InboxItemV2, RoundV2, StageV2, TaxonomyResponse, UnitDetailV2 } from '../../types/api.generated'
-import { ItemActions } from '../inbox/InboxItem'
 import { CardTime } from '../workstreams/Rounds'
 import { NavLink } from './NavLink'
+import { NeedPointer } from './NeedPointer'
 import { UnitDecisions } from './Decisions'
 
 export type StageCode = StageV2['stage']
@@ -324,15 +326,27 @@ const strayActions = (unit: UnitDetailV2, item: InboxItemV2 | undefined): Action
   return (unit.actions ?? []).filter(a => a.enabled && STAGE_ACTIONS[a.kind] === undefined && !shown.has(a.kind))
 }
 
-/** The unit's needs-you item (served `need`): its sentence and every served action inline, as in the stack. */
-export function NeedStrip({ ctx, unit, item }: { ctx: PluginContext; unit: UnitDetailV2; item: InboxItemV2 | undefined }) {
-  const need = item?.needs_you === true ? item : undefined
-  const stray = strayActions(unit, need)
-  if (need === undefined && stray.length === 0) return null
+interface NeedProps { ctx: PluginContext; unit: UnitDetailV2; item: InboxItemV2 | undefined; scope: RailScope }
+
+/** The unit's need item when the scope's inbox holds it as needing you (its actions live in the pinned stack). */
+const stackItem = (item: InboxItemV2 | undefined) => (item !== undefined && laneOf(item) === 'needs_you' ? item : undefined)
+
+/**
+ * The unit's served need, one line: a pointer to its item in the pinned `Needs you` stack (one action control per
+ * screen), or `Open in Work ↗` to its gate when the scope's inbox does not hold it; nothing without a need.
+ */
+function NeedLine({ ctx, unit, item, scope }: NeedProps) {
+  const need = stackItem(item)
+  if (need !== undefined) return <NeedPointer ctx={ctx} item={need} scope={scope} />
+  return unit.need ? <p className="fc2-u-pointer" data-id={unit.need.item_id}><NavLink href={gateHref(unit.need.item_id)}>{'Open in Work'}</NavLink></p> : null
+}
+
+/** Enabled served unit actions that neither the need item nor a stage detail renders, inline. */
+export function NeedStrip({ ctx, unit, item }: Omit<NeedProps, 'scope'>) {
+  const stray = strayActions(unit, stackItem(item))
+  if (stray.length === 0) return null
   return <div className="fc2-u-need" data-needs="true">
-    {need === undefined ? null : <p key="s">{need.sentence}</p>}
-    {need === undefined ? null : <ItemActions key="a" ctx={ctx} item={need} rail focus={undefined} />}
-    {stray.length === 0 ? null : <div key="u" className="fc2-item-act">{stray.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} density="compact" target={unit.title} />)}</div>}
+    <div className="fc2-item-act">{stray.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} density="compact" target={unit.title} />)}</div>
   </div>
 }
 
@@ -360,6 +374,8 @@ export interface SpineProps {
   workstream: string
   unit: UnitDetailV2
   item: InboxItemV2 | undefined
+  /** The rail's scope (the need pointer reveals its stack item there). */
+  scope: RailScope
   taxonomy: Tax
   /** Pane >= 560px: two columns (spine left; need strip, open stage detail and footer right). */
   wide: boolean
@@ -369,7 +385,8 @@ export interface SpineProps {
   bodyId: string
 }
 
-/** An open unit: need strip, the four served stage rows on a hairline, the open stage's detail and the footer. */
+/** An open unit: its need line (first, across both columns), stray unit actions, the four served stage rows on a
+ * hairline, the open stage's detail and the footer. */
 export function UnitSpine(p: SpineProps) {
   const rows = useRef<Partial<Record<string, HTMLButtonElement | null>>>({})
   const open = p.unit.stage_flow.find(s => s.stage === p.stage) ?? null
@@ -385,11 +402,13 @@ export function UnitSpine(p: SpineProps) {
     {p.unit.stage_flow.map(s => <StageRow key={s.stage} {...common} stage={s} open={s === open} controls={peekId(s)} detail={!p.wide && s === open ? detail : null}
       rowRef={el => { rows.current[s.stage] = el }} onToggle={() => p.onStage(s === open ? null : s.stage)} />)}
   </ol>
+  const line = <NeedLine key="p" ctx={p.ctx} unit={p.unit} item={p.item} scope={p.scope} />
   const need = <NeedStrip key="n" ctx={p.ctx} unit={p.unit} item={p.item} />
   const decisions = <UnitDecisions key="dec" ctx={p.ctx} workstream={p.workstream} unitKey={p.unit.key} id={`${p.bodyId}-dec`} />
   const foot = <Foot key="f" ctx={p.ctx} workstream={p.workstream} unit={p.unit} stage={p.stage ?? p.unit.featured_stage} />
-  if (!p.wide) return <div className="fc2-u-body" id={p.bodyId}>{need}{stages}{decisions}{foot}</div>
+  if (!p.wide) return <div className="fc2-u-body" id={p.bodyId}>{line}{need}{stages}{decisions}{foot}</div>
   return <div className="fc2-u-body" id={p.bodyId} data-layout="side">
+    {line}
     <div key="m" className="fc2-u-main">{stages}</div>
     <div key="s" className="fc2-u-side">{need}{detail}{decisions}{foot}</div>
   </div>

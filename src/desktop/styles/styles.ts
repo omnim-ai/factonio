@@ -131,6 +131,10 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-pop-more { margin: 0; padding: 4px 8px 8px; }
 /* A long served context (a block reason) stays two lines; the sidebar item has the full text. */
 .fc2-pop-row .fc2-pop-sub { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* A popover title wraps to two lines instead of ending in an ellipsis. */
+.fc2-pop-row .fc2-nav-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: normal; overflow-wrap: anywhere; }
+.fc2-pop-row > .fc2-tone { margin-top: 5px; }
+.fc2-pop-row > .fc2-spine { margin-top: 5px; }
 .fc2-pop .fc2-state { padding: 16px 8px; }
 
 /* == fc2:inbox == */
@@ -168,6 +172,13 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-reply { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .fc2-reply > p { margin: 0; }
 .fc2-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+/* The one filled action of a page detail: the first served action of the selected needs-you item. */
+:is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] > .fc2-act:first-child:not(.fc2-confirm) .fc2-btn:is([data-action="run"], [data-action="hold"], [data-action="open-confirm"]) { background: var(--fc2-fg-0); border-color: var(--fc2-fg-0); color: var(--ui-bg-chrome, var(--ui-chat-surface-background)); }
+:is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] > .fc2-act:first-child:not(.fc2-confirm) .fc2-btn:is([data-action="run"], [data-action="hold"], [data-action="open-confirm"]):hover:not(:disabled) { background: var(--fc2-fg-0); opacity: .9; }
+:is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"] .fc2-hold::before { opacity: .28; }
+/* Why an item is maintenance, not a blocker: the served lane_reason. */
+.fc2-lane-reason { display: flex; align-items: flex-start; gap: 8px; margin: 0; color: var(--fc2-fg-1); text-wrap: pretty; }
+.fc2-lane-reason > .fc2-tone { margin-top: 4px; }
 @container (max-width: 640px) {
   .fc2-item-main { grid-template-columns: minmax(0, 1fr); }
   .fc2-item-act { align-items: flex-start; max-width: none; padding-left: 37px; }
@@ -499,6 +510,9 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-handled .fc2-disc-btn { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 600; }
 .fc2-handled .fc2-disc-body { padding: 2px 0 4px; }
 .fc2-handled-list { gap: 2px; }
+/* Maintenance · N: the Being handled disclosure, one step quieter. */
+.fc2-handled[data-lane="maintenance"] .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 500; }
+.fc2-item[data-lane="maintenance"] .fc2-item-title { font-weight: 500; color: var(--fc2-fg-1); }
 .fc2-rws { padding: 2px 0; }
 .fc2-rws + .fc2-rws { margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--fc2-line); }
 .fc2-rws-head { display: flex; align-items: flex-start; gap: 2px; padding: 0 4px; }
@@ -535,8 +549,10 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow > .fc2-chev { margin-top: 3px; color: var(--fc2-fg-2); }
 .fc2-u[data-open="true"] .fc2-urow-title { white-space: normal; overflow-wrap: anywhere; font-weight: 600; }
 .fc2-urow-time, .fc2-urow-muted { color: var(--fc2-fg-1); }
-.fc2-urow-sub { grid-column: 2 / -1; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
-.fc2-urow-phase { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The served status line wraps under itself; it is never cut. */
+.fc2-urow-sub { grid-column: 2 / -1; display: flex; align-items: flex-start; gap: 6px; min-width: 0; min-height: 20px; padding: 2px 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-urow-sub > .fc2-spine { height: 16px; }
+.fc2-urow-phase { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .fc2-urow-pr { flex: none; color: var(--fc2-fg-1); }
 .fc2-u-open { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 2px 2px 0 0; border-radius: var(--fc2-r2); color: var(--fc2-fg-1); text-decoration: none; }
 .fc2-u-open:hover { background: var(--fc2-bg-2); color: var(--fc2-fg-0); }
@@ -586,6 +602,12 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px; padding: 0 4px 0 24px; }
 .fc2-u-foot .fc2-link { min-height: 20px; font-size: var(--fc2-t12); }
 .fc2-rws-need { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 0; padding: 0 8px 6px 34px; }
+/* An item that already sits in the pinned stack: one pointer line, never a second control. First child of the unit
+   body at both layouts; from 560 px it spans the two columns. */
+.fc2-u-pointer { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; min-height: 24px; margin: 0 2px; padding: 0 8px; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-u-pointer .fc2-link { min-height: 24px; font-size: var(--fc2-t12); }
+.fc2-rws-body > .fc2-u-pointer { margin: 0 8px 2px 26px; }
+.fc2-u-body > .fc2-u-pointer { grid-column: 1 / -1; }
 .fc2-rws-live { padding: 0 8px 4px 34px; }
 .fc2-u-body[data-layout="side"] { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); column-gap: 16px; align-items: start; }
 .fc2-u-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px 4px 0 0; }

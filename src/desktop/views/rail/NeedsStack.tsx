@@ -1,6 +1,7 @@
-// The sidebar's pinned `Needs you` stack and its closed `Being handled · N` disclosure: the shared inbox item in its
-// rail variant, every served action inline (V1: title + actions; the sentence and context open with the item).
-// Membership (`in_session`) and counts are served; the rail only groups and folds them.
+// The sidebar's pinned `Needs you` stack and its closed `Being handled · N` and `Maintenance · N` disclosures: the
+// shared inbox item in its rail variant, every served action inline in the stack (V1: title + actions; the sentence
+// and context open with the item). Lanes, membership (`in_session`) and counts are served; the rail only groups and
+// folds them.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { RefObject } from 'react'
 import type { RailFocus, RailScope } from '../../api/host'
@@ -133,12 +134,27 @@ export function NeedsStack({ items, scope, outside, onOtherChats, absent, onReve
   </section>
 }
 
+interface QuietProps { ctx: PluginContext; items: readonly InboxItemV2[]; taxonomy: TaxonomyResponse | null; onShowUnit: ShowUnit }
+
 /** `Being handled · N`: closed by default; each row its served sentence and no action (`Show unit` opens its unit). */
-export function BeingHandled({ ctx, items, taxonomy, onShowUnit }: { ctx: PluginContext; items: readonly InboxItemV2[]; taxonomy: TaxonomyResponse | null; onShowUnit: ShowUnit }) {
+export function BeingHandled(p: QuietProps) {
+  return <QuietLane {...p} lane="handled" label="Being handled" />
+}
+
+/** `Maintenance · N`: closed by default, one step quieter; each row its served `lane_reason` and no action (its
+ * actions live in `Work`, `Open in Work ↗`). */
+export function Maintenance(p: QuietProps) {
+  return <QuietLane {...p} lane="maintenance" label="Maintenance" />
+}
+
+const QUIET_ID = { handled: 'fc2-handled-list', maintenance: 'fc2-maintenance-list' } as const
+
+/** One closed lane disclosure; absent when its served lane is empty. */
+function QuietLane({ ctx, items, taxonomy, onShowUnit, lane, label }: QuietProps & { lane: keyof typeof QUIET_ID; label: string }) {
   const open = useOpenIds()
   if (items.length === 0) return null
-  return <div className="fc2-handled" data-note="handled">
-    <Disclosure id="fc2-handled-list" summary={`Being handled · ${items.length}`}>
+  return <div className="fc2-handled" data-note={lane} data-lane={lane === 'maintenance' ? lane : undefined}>
+    <Disclosure id={QUIET_ID[lane]} summary={`${label} · ${items.length}`}>
       <ul className="fc2-items fc2-handled-list">
         {items.map(i => <InboxItem key={i.id} ctx={ctx} item={i} variant="rail" open={open.has(i.id)} onToggle={() => open.toggle(i.id)} taxonomy={taxonomy ?? undefined} onShowUnit={onShowUnit} />)}
       </ul>

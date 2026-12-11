@@ -1,4 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import type { RailScope } from '../../api/host'
 import { useEffect, useState } from '../../api/runtime'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, TaxonomyResponse, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
@@ -28,6 +29,8 @@ interface SectionProps {
   ctx: PluginContext
   ws: WorkstreamSummaryV2
   items: readonly InboxItemV2[]
+  /** The rail's scope (a framing pointer reveals its stack item there). */
+  scope: RailScope
   taxonomy: TaxonomyResponse | null
   open: OpenUnits
   /** Pane >= 560px: an open unit shows two columns (placement only). */
@@ -46,7 +49,7 @@ const shownAt = (p: Pick<SectionProps, 'ws' | 'shown'>) => (p.shown?.workstream 
 
 type UnitsProps = SectionProps & { detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean }
 
-function Units({ ctx, ws, items, taxonomy, open, wide, detail, paused, shown }: UnitsProps) {
+function Units({ ctx, ws, items, scope, taxonomy, open, wide, detail, paused, shown }: UnitsProps) {
   const merged = ws.units.filter(u => u.state === 'merged')
   const canFold = merged.length >= MERGED_FOLD_MIN
   const [unfolded, setUnfolded] = useState(false)
@@ -63,7 +66,7 @@ function Units({ ctx, ws, items, taxonomy, open, wide, detail, paused, shown }: 
     <ul key="units" className="fc2-rws-units">
       {rows.map(u => {
         const id = unitId(ws.workstream, u.key)
-        return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)}
+        return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)} scope={scope}
           taxonomy={taxonomy} open={open.has(id)} onToggle={() => open.toggle(id)} wide={wide} focus={shown?.id === id ? shown.at : null} />
       })}
     </ul>,

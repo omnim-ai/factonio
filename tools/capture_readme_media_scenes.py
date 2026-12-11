@@ -52,9 +52,13 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, laneScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
+    // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
+    // blockers, then the same five); calm lands on the Work list with nothing selected.
+    const lanes = laneScene(new URLSearchParams(location.search).get('scene'), 'dashboard');
+    if (lanes) window.__fcV2Scene = lanes;
 
     const {{ regs }} = await bootPlugin((path, opts) => {{
       if (path.startsWith('/repos/') && path.endsWith('/harness/audit')) return {{
@@ -70,7 +74,7 @@ DASHBOARD_HTML = f"""<!doctype html>
 
     // dashboard.png is the Work tab with PR #352 open in the Inspector beside the list, unless the URL names a tab
     // (`?tab=work&item=` is inbox.png: the selected gate). The status-bar Beacon reads GET /status.attention.
-    if (!new URLSearchParams(location.search).has('tab')) history.replaceState(null, '', location.pathname + '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352');
+    if (!new URLSearchParams(location.search).has('tab')) history.replaceState(null, '', location.pathname + (lanes && location.search.includes('scene=calm') ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
@@ -139,7 +143,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, RAIL_GLOBAL_INBOX, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, laneScene, RAIL_GLOBAL_INBOX, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -149,8 +153,15 @@ SIDEBAR_HTML = f"""<!doctype html>
       return undefined;
     }};
     // QA-only: `?pane=260|280|480|560` render narrow and wide panes (the registered default is 320px); `?archive=1` opens the first workstream's Archive confirmation; `?popover=1` opens the
-    // Beacon; `?idle=1` focuses no session over an empty store (the idle watermark); `?session=none` focuses no chat.
+    // Beacon; `?idle=1` focuses no session over an empty store (the idle watermark); `?session=none` focuses no chat;
+    // `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items and nothing blocking, so no warn tone and
+    // no hold control; blocking: the blockers, one hold control in the sidebar, then the same five).
     const qs = new URLSearchParams(location.search);
+    const lanes = laneScene(qs.get('scene'), 'sidebar');
+    if (lanes) {{
+      const base = window.__fcV2Scene;
+      window.__fcV2Scene = (route, query) => lanes(route, query) ?? base(route, query);
+    }}
     const idle = qs.get('idle') === '1';
     const unfocused = idle || qs.get('session') === 'none';
     if (idle) window.__fcV2Scene = (route) => route === '/v2/workstreams' ? {{ scope: 'global', workstreams: [], next_cursor: null, has_more: false, total_count: 0,

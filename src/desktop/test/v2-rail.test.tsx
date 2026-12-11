@@ -250,6 +250,18 @@ describe('session watch rail', () => {
     expect(STYLES).toContain(`@media (forced-colors: active) {\n  ${idle}::after { display: none; }\n}`)
   })
 
+  test('styles: a unit status line wraps (never cut); Maintenance is one step quieter; the pointer is one 24px line; one filled action', () => {
+    const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
+    expect(rule('.fc2-urow-phase')).not.toMatch(/ellipsis|nowrap|overflow: hidden/)
+    expect(rule('.fc2-urow-phase')).toContain('overflow-wrap: anywhere;')
+    expect(rule('.fc2-urow-sub')).toContain('align-items: flex-start;')
+    expect(rule('.fc2-handled[data-lane="maintenance"] .fc2-disc-btn')).toContain('color: var(--fc2-fg-2); font-weight: 500;')
+    expect(rule('.fc2-u-pointer')).toContain('min-height: 24px;')
+    expect(rule('.fc2-pop-row .fc2-nav-title')).toContain('-webkit-line-clamp: 2;')
+    const primary = STYLES.split('\n').filter(l => l.startsWith(':is(.fc2-item-act, .fc2-acts)[data-emphasis="primary"]'))
+    expect([primary.length, primary[0]]).toEqual([3, expect.stringContaining('background: var(--fc2-fg-0); border-color: var(--fc2-fg-0);')])
+  })
+
   test('more than two merged units fold behind "N merged units"; two never fold', () => {
     const m = mountRail()
     let tree = m.render()
@@ -788,6 +800,55 @@ describe('sidebar cockpit', () => {
     await settle()
     expect([storage.data['rail.focus'], m.focusLog, segBtn(m.render(), 'session').node.props['aria-pressed']]).toEqual([null, [], 'true'])
     m.unmount()
+  })
+
+  test('calm (five maintenance items): the calm line, no scope count, closed Maintenance · 5 after Being handled; its rows hold no action', () => {
+    const COUNTERSIGN = { ...LAND, kind: 'countersign', label: 'Countersign', confirmation: 'none', endpoint: '/countersign' }
+    const maint = Array.from({ length: 5 }, (_, i) => ({ ...item(`rej:${i}`, 'review_rejection', false, { title: `Merged ${i}`, actions: [COUNTERSIGN] }),
+      lane: 'maintenance', lane_reason: `Change #${300 + i} was merged on the forge without a countersign.` }))
+    const box = { ...SESSION_INBOX, summary: { need_you_count: 0, running_count: 1, preview: [], outside_need_you_count: 0, maintenance_count: 5 }, items: [{ ...item('fyi:1', 'land_change', false), lane: 'handled', lane_reason: null }, ...maint] }
+    const calmList = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => ({ ...w, status: w.status === 'needs_you' ? 'in_progress' : w.status, units: w.units.map(u => ({ ...u, need: null })) })) }
+    const m = mountRail({ width: 320, answers: sessionAnswers({ status: status({ ...ATT(0), maintenance_count: 5 }), [`inbox/session/${S}`]: box, [`workstreams/session/${S}`]: calmList }) })
+    let tree = m.render()
+    const quiet = () => get(m.render(), n => hasCls('fc2-handled')(n) && n.props['data-lane'] === 'maintenance')
+    expect([normText(get(tree, byAttr('data-note', 'needs'))), find(tree, hasCls('fc2-needs')), findAll(tree, byAttr('data-tone', 'warn')).length, findAll(tree, hasCls('fc2-hold')).length]).toEqual(['Nothing needs you in this chat.', null, 0, 0])
+    expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label']])).toEqual([['This chat', undefined], ['All chats', undefined]])
+    expect(findAll(get(tree, hasCls('fc2-rail-list')), n => typeof n.props['data-note'] === 'string' && n.type !== 'li').map(h => h.node.props['data-note']).slice(0, 4)).toEqual(['needs', 'handled', 'maintenance', 'workstreams'])
+    const disc = get(quiet(), hasCls('fc2-disc-btn'))
+    expect([quiet().props['data-note'], normText(disc), disc.props['aria-expanded'], disc.props['aria-controls']]).toEqual(['maintenance', 'Maintenance · 5', 'false', 'fc2-maintenance-list'])
+    fire(find(quiet(), hasCls('fc2-disc-btn')))
+    const row = () => get(quiet(), byAttr('data-id', 'rej:0'))
+    expect([row().props['data-lane'], normText(row()), findAll(quiet(), byAttr('data-glyph', 'dash')).length, findAll(quiet(), hasCls('fc2-item-act')), findAll(quiet(), hasCls('fc2-act'))])
+      .toEqual(['maintenance', 'Merged 0 Change #300 was merged on the forge without a countersign.', 5, [], []])
+    // Opened: its chips and its gate in Work (where its actions live); never an action control in the sidebar.
+    fire(find(row(), byAttr('data-action', 'toggle-item')))
+    tree = m.render()
+    expect([link(row(), 'Open in Work').props['href'], find(row(), byAttr('data-action', 'show-unit')), findAll(row(), hasCls('fc2-chip')).length, findAll(tree, hasCls('fc2-act')), env.navigations]).toEqual(['/factonio?tab=work&item=rej%3A0', null, 2, [], []])
+    // An older gateway (no lane): the stack and Being handled only, no Maintenance block.
+    expect(find(mountRail({ width: 320, answers: cockpit() }).render(), n => n.props['data-note'] === 'maintenance')).toBeNull()
+  })
+
+  test('blocking: one hold control in the whole sidebar at 320 and 560 px; the open unit points at its stack item, Jump to action reveals it', async () => {
+    for (const width of [320, 560]) {
+      const storage = makeStorage()
+      const m = mountRail({ width, storage, answers: cockpit() })
+      m.render()
+      toggleUnit(m, 'pr:1')
+      const tree = m.render()
+      const pointer = get(section(tree, 'alpha'), hasCls('fc2-u-pointer'))
+      expect([width, findAll(tree, hasCls('fc2-hold')).map(h => h.node.props['aria-label']), normText(pointer), get(pointer, byAttr('data-action', 'jump-to-need')).props['aria-label']])
+        .toEqual([width, ['Land #41: Item land:1'], 'In Needs you above · Jump to action', 'Jump to Land #41 in Needs you'])
+      // `Jump to action` reveals the stack item in this scope and focuses its hold; nothing navigates.
+      const reveals: unknown[] = []
+      const restore = patchHost({ revealPane: (id: unknown) => { reveals.push(id) } })
+      try { fire(find(pointer, byAttr('data-action', 'jump-to-need'))) } finally { restore() }
+      expect([reveals, storage.data['rail.focus'], env.navigations]).toEqual([['factonio:pane'], { itemId: 'land:1', scope: 'session', at: expect.any(Number) }, []])
+      m.render()
+      m.render()
+      await settle()
+      expect(m.focusLog.at(-1)).toBe('Land #41: Item land:1')
+      m.unmount()
+    }
   })
 
   test('↗ contract: every link in the sidebar carries ↗; scope, folds, disclosures and item toggles never navigate', () => {

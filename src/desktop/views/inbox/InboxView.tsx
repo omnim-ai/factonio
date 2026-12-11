@@ -1,14 +1,14 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
+import { inLane, laneOf } from '../../api/lanes'
 import { taxonomyLabel } from '../../api/v2'
 import { Disclosure } from '../../components/Disclosure'
-import { Glyph } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
 import { plural } from '../../pure/formatters'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse } from '../../types/api.generated'
 import { AuditLink } from '../rail/NavLink'
 import { useTaxonomy } from '../workstreams/data'
 import { useGlobalInbox } from './data'
-import { createdAgo } from './InboxItem'
+import { LaneGlyph, createdAgo } from './InboxItem'
 
 function NothingNeedsYou({ running }: { running: number }) {
   return <div className="fc2-calm" data-empty="inbox">
@@ -19,9 +19,13 @@ function NothingNeedsYou({ running }: { running: number }) {
   </div>
 }
 
-/** Under a gate's title: kind · repository · age when it needs you, else its served sentence. */
-const pickSub = (item: InboxItemV2, taxonomy: TaxonomyResponse | undefined): string =>
-  (item.needs_you ? [taxonomyLabel(taxonomy, 'inbox_kinds', item.kind), item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' · ') : item.sentence)
+/** Under a gate's title: kind · repository · age when it needs you, the served `lane_reason` of a maintenance item,
+ * else its served sentence. */
+function pickSub(item: InboxItemV2, taxonomy: TaxonomyResponse | undefined): string {
+  const lane = laneOf(item)
+  if (lane === 'needs_you') return [taxonomyLabel(taxonomy, 'inbox_kinds', item.kind), item.repo, createdAgo(item.created_ms)].filter(Boolean).join(' · ')
+  return lane === 'maintenance' ? item.lane_reason || item.sentence : item.sentence
+}
 
 interface ListProps { items: readonly InboxItemV2[]; current: string | null; onPick: (id: string) => void; taxonomy: TaxonomyResponse | undefined }
 
@@ -30,9 +34,7 @@ function Picks({ items, current, onPick, taxonomy, needs }: ListProps & { needs:
   return <ul className="fc2-picks" data-needs={needs ? 'true' : 'false'}>
     {items.map(item => <li key={item.id}>
       <button type="button" className="fc2-pick" data-action="pick-item" data-id={item.id} aria-current={current === item.id ? 'true' : undefined} onClick={() => onPick(item.id)}>
-        <span key="g" className="fc2-tone" data-tone={item.needs_you ? 'warn' : 'muted'}>
-          <Glyph kind={item.needs_you ? 'dia' : 'ring'} label={item.needs_you ? 'Needs you' : 'Being handled'} />
-        </span>
+        <LaneGlyph key="g" item={item} />
         <span key="t" className="fc2-pick-text">
           <span key="t" className="fc2-pick-title">{item.title}</span>
           <span key="s" className="fc2-pick-sub">{pickSub(item, taxonomy)}</span>
@@ -42,10 +44,28 @@ function Picks({ items, current, onPick, taxonomy, needs }: ListProps & { needs:
   </ul>
 }
 
-/** "Needs you · N" (or the calm card), then the collapsible "Being handled · N (nothing needed from you)", served order. */
+/** A collapsible lane section: its served items under `<label> · N (<note>)`. */
+function LaneSection({ id, section, label, note, open, items, ...rest }: ListProps & { id: string; section: string; label: string; note: string; open: boolean }) {
+  if (items.length === 0) return null
+  return <section className="fc2-sec" data-section={section}>
+    <Disclosure id={id} defaultOpen={open} summary={<span className="fc2-sec-head">
+      {`${label} · ${items.length} `}
+      <span key="m" className="fc2-sec-note">{note}</span>
+    </span>}>
+      <Picks {...rest} items={items} needs={false} />
+    </Disclosure>
+  </section>
+}
+
+/**
+ * "Needs you · N" (or the calm card), the collapsible "Being handled · N (nothing needed from you)" (open), then
+ * "Maintenance · N (nothing is waiting on these)" (closed unless the selected gate is in it); served lanes, served order.
+ */
 function GateSections({ data, ...rest }: Omit<ListProps, 'items'> & { data: InboxResponse }) {
-  const need = data.items.filter(i => i.needs_you)
-  const handled = data.items.filter(i => !i.needs_you)
+  const need = inLane(data.items, 'needs_you')
+  const handled = inLane(data.items, 'handled')
+  const maintenance = inLane(data.items, 'maintenance')
+  const picked = maintenance.some(i => i.id === rest.current)
   return <>
     {need.length > 0
       ? <section key="need" className="fc2-sec" aria-labelledby="fc2-wk-need" data-section="needs-you">
@@ -53,16 +73,10 @@ function GateSections({ data, ...rest }: Omit<ListProps, 'items'> & { data: Inbo
           <Picks key="l" {...rest} items={need} needs />
         </section>
       : <NothingNeedsYou key="calm" running={data.summary.running_count} />}
-    {handled.length > 0
-      ? <section key="handled" className="fc2-sec" data-section="being-handled">
-          <Disclosure id="fc2-wk-handled" defaultOpen summary={<span className="fc2-sec-head">
-            {`Being handled · ${handled.length} `}
-            <span key="m" className="fc2-sec-note">{'(nothing needed from you)'}</span>
-          </span>}>
-            <Picks {...rest} items={handled} needs={false} />
-          </Disclosure>
-        </section>
-      : null}
+    <LaneSection key="handled" {...rest} id="fc2-wk-handled" section="being-handled" label="Being handled" note="(nothing needed from you)" open items={handled} />
+    {/* Remounted open when the selection moves into it (e.g. from the Beacon's maintenance link). */}
+    <LaneSection key={picked ? 'maintenance-picked' : 'maintenance'} {...rest} id="fc2-wk-maintenance" section="maintenance" label="Maintenance"
+      note="(nothing is waiting on these)" open={picked} items={maintenance} />
   </>
 }
 

@@ -340,6 +340,15 @@ QA_STATIC_CAPTURES = {
         ("sidebar-320-archive.png", "sidebar.html?pane=320&archive=1", 1100, 1560),
         ("sidebar-480-archive.png", "sidebar.html?pane=480&archive=1", 1260, 1560),
         ("sidebar-560-archive.png", "sidebar.html?pane=560&archive=1", 1340, 1560),
+        # Inbox lanes: calm (nothing blocks, five maintenance items) and blocking (one hold control) at 320 and 560 px.
+        ("sidebar-320-calm.png", "sidebar.html?pane=320&scene=calm&popover=1", 1100, 1560),
+        ("sidebar-560-calm.png", "sidebar.html?pane=560&scene=calm", 1340, 1560),
+        ("sidebar-320-blocking.png", "sidebar.html?pane=320&scene=blocking", 1100, 1560),
+        ("sidebar-560-blocking.png", "sidebar.html?pane=560&scene=blocking", 1340, 1560),
+    ),
+    "dashboard": (
+        ("dashboard-calm.png", "dashboard.html?scene=calm", 1440, 1160),
+        ("dashboard-blocking.png", "dashboard.html?scene=blocking", 1440, 1160),
     ),
 }
 

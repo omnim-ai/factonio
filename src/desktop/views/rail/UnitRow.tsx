@@ -1,6 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useCardClock } from '../../api/clock'
 import { useFocusWhen, usePersistedEntry } from '../../api/host'
+import type { RailScope } from '../../api/host'
 import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
 import { Badge } from '../../components/Badge'
 import { Glyph } from '../../components/Glyph'
@@ -86,6 +87,8 @@ export interface UnitRowProps {
   paused: boolean
   /** The unit's needs-you inbox item (served `need.item_id`), when the inbox in scope serves it. */
   item: InboxItemV2 | undefined
+  /** The rail's scope (the need pointer reveals its stack item there). */
+  scope: RailScope
   taxonomy: TaxonomyResponse | null
   open: boolean
   onToggle: () => void
@@ -126,7 +129,7 @@ export function UnitRow(p: UnitRowProps) {
     </div>
     {p.open ? <ScreenState key="body" query={p.detail} paused={p.paused}>
       {() => (live === undefined ? <p className="fc2-rail-calm">{'That unit is not in this workstream.'}</p>
-        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} taxonomy={p.taxonomy} wide={p.wide} stage={current} onStage={setStage} bodyId={bodyId} />)}
+        : <UnitSpine ctx={p.ctx} workstream={p.workstream} unit={live} item={p.item} scope={p.scope} taxonomy={p.taxonomy} wide={p.wide} stage={current} onStage={setStage} bodyId={bodyId} />)}
     </ScreenState> : null}
   </li>
 }
