@@ -187,9 +187,9 @@ class TestCaptureStaticTargets(unittest.TestCase):
 
     def test_static_targets_capture_their_own_page_and_viewport(self):
         self.assertEqual(self._run(["dashboard", "settings", "sidebar"]), [
-            ("http://h/__harness/dashboard.html", "dashboard.png", 1240, 1080, 2),
-            ("http://h/__harness/sidebar.html", "sidebar.png", 1100, 1560, 2),
-            ("http://h/__harness/settings.html", "settings.png", 980, 680, 2),
+            ("http://h/__harness/dashboard.html", "dashboard.png", 1440, 1160, 2),
+            ("http://h/__harness/sidebar.html", "sidebar.png", 1100, 1740, 2),
+            ("http://h/__harness/settings.html", "settings.png", 980, 1610, 2),
         ])
 
     def test_sidebar_and_workflow_scenes_render_the_v2_rail_without_v1_card_fixtures(self):
