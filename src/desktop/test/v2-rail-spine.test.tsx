@@ -208,7 +208,7 @@ describe('unit Signal Spine', () => {
       let tree = m.render()
       const peek = get(tree, hasCls('fc2-sp-peek'))
       expect([stageRow(tree, 'merge_gate').props['aria-expanded'], stageRow(tree, 'merge_gate').props['aria-controls'], peek.props['id']]).toEqual(['true', 'fc2-ub-alpha-pr_3a_1-merge_gate', 'fc2-ub-alpha-pr_3a_1-merge_gate'])
-      expect(normText(peek)).toBe(`${width >= 560 ? 'Merge Gate ' : ''}1 of 3 CI checks passed. squash Head abcdef123456 Checked — Open Merge Gate in Inspector ↗`)
+      expect(normText(peek)).toBe(`${width >= 560 ? 'Merge Gate ' : ''}1 of 3 CI checks passed. squash Head abcdef123456 Open Merge Gate in Inspector ↗`)
       expect(get(peek, n => n.type === 'a').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
       // Same state, new place: under its stage row when narrow, in the right column when wide.
       const side = find(tree, hasCls('fc2-u-side'))
@@ -229,6 +229,34 @@ describe('unit Signal Spine', () => {
       // Closed by the owner, it stays closed; the row's ↗ falls back to the served featured stage.
       expect(get(section(m.render(), 'alpha'), n => n.props['className'] === 'fc2-u-open').props['href']).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1&stage=merge_gate')
     }
+  })
+
+  test('the Merge Gate detail says Not started only for a pending stage; a merged unit reads as settled; Checked only with a snapshot', () => {
+    const NOT_STARTED = 'Not started. CI, reviews and branch freshness are checked after AI Verification.'
+    const SETTLED = { state: 'pass', method: 'squash', head_sha: 'abcdef1234567890', snapshot_ms: null, stale: false, cells: [] }
+    const peekOf = (o: Rec, status: string) => {
+      const base = DETAIL(NOW - 30_000)
+      const units = base.units.map(u => (u.key !== 'pr:1' ? u : { ...u, checks: [check('harness', 'h1', 'pass')], ...o,
+        stage_flow: u.stage_flow.map(s => (s.stage === 'merge_gate' ? { ...s, status } : s)) }))
+      const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': { ...base, units } }) })
+      m.render()
+      toggle(m, 'pr:1')
+      return normText(get(m.render(), hasCls('fc2-sp-peek')))
+    }
+    const cases: [Rec, string, string][] = [
+      [{ state: 'merged', merge_gate: null }, 'pass', 'Merged. The Merge Gate settled when this change landed.'],
+      [{ state: 'merged', merge_gate: null }, 'pending', 'Merged. The Merge Gate settled when this change landed.'],
+      [{ state: 'done', merge_gate: null }, 'pass', 'Merge Gate passed.'],
+      [{ state: 'attention', merge_gate: null }, 'fail', 'Merge Gate failed.'],
+      [{ merge_gate: null }, 'pending', NOT_STARTED],
+      [{ state: 'merged', merge_gate: SETTLED }, 'pass', 'squash Head abcdef123456 Open Merge Gate in Inspector ↗'],
+      [{ state: 'merged', merge_gate: { ...SETTLED, snapshot_ms: NOW - 120_000 } }, 'pass', 'squash Head abcdef123456 Checked '],
+    ]
+    for (const [o, status, want] of cases) {
+      const text = peekOf(o, status)
+      expect([o, status, text.includes(want), text.includes('Not started') === (want === NOT_STARTED)]).toEqual([o, status, true, true])
+    }
+    expect(peekOf({ state: 'merged', merge_gate: SETTLED }, 'pass')).not.toContain('Checked')
   })
 
   test('need pointer: an item the stack holds is one pointer line (one hold per screen), stray unit actions stay; Open in Work otherwise; footer', () => {

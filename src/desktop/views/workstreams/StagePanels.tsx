@@ -8,7 +8,7 @@ import { ActionControl } from '../../components/ActionControl'
 import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
-import { Spine, stageStateWord } from '../../components/Spine'
+import { Spine, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CheckV2, FramingStepV2, InboxItemV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { framingIdle } from '../rail/FramingRows'
@@ -139,7 +139,7 @@ function GateFacts({ gate }: { gate: MergeGateV2 }) {
 function GatePanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
   const gate = unit.merge_gate
   const acts = <StageActions key="acts" ctx={ctx} unit={unit} stage="merge_gate" />
-  if (gate === null) return <>{acts}<NotStarted key="n">{'Not started. CI, reviews and branch freshness are checked after AI Verification.'}</NotStarted></>
+  if (gate === null) return <>{acts}<NotStarted key="n">{gateIdle(unit)}</NotStarted></>
   return <>
     {acts}
     {gate.stale ? <p key="stale" className="fc2-note" data-tone="warn" role="status">{'This Merge Gate snapshot is stale; a refresh is under way.'}</p> : null}

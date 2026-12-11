@@ -1759,6 +1759,12 @@ var STATE_VIEW = {
   skipped: { glyph: "dash", tone: "muted", word: "skipped" }
 };
 var stageStateWord = (state) => (STATE_VIEW[state] ?? STATE_VIEW.pending).word;
+function gateIdle(unit) {
+  if (unit.state === "merged")
+    return "Merged. The Merge Gate settled when this change landed.";
+  const status = unit.stage_flow.find((s) => s.stage === "merge_gate")?.status ?? "pending";
+  return status === "pending" ? "Not started. CI, reviews and branch freshness are checked after AI Verification." : `Merge Gate ${stageStateWord(status)}.`;
+}
 var FRAMING_VIEW = {
   pending: { glyph: "ring", tone: "muted", word: "queued" },
   running: { glyph: "spin", tone: "info", word: "running" },
@@ -8270,7 +8276,7 @@ function GateDetail({ ctx, unit, live }) {
   const g = unit.merge_gate;
   if (g === null)
     return [/* @__PURE__ */ jsx36(More, {
-      children: "Not started. CI, reviews and branch freshness are checked after AI Verification."
+      children: gateIdle(unit)
     }, "n"), /* @__PURE__ */ jsx36(StageActions, {
       ctx,
       unit,
@@ -8307,7 +8313,7 @@ function GateDetail({ ctx, unit, live }) {
             })
           ]
         }, "h") : null,
-        /* @__PURE__ */ jsx36("span", {
+        g.snapshot_ms === null ? null : /* @__PURE__ */ jsx36("span", {
           children: `Checked ${msAgo(g.snapshot_ms)}`
         }, "c")
       ]
@@ -9139,7 +9145,7 @@ function GatePanel({ ctx, unit }) {
       children: [
         acts,
         /* @__PURE__ */ jsx38(NotStarted, {
-          children: "Not started. CI, reviews and branch freshness are checked after AI Verification."
+          children: gateIdle(unit)
         }, "n")
       ]
     });

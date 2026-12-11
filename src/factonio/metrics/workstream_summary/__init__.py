@@ -40,6 +40,7 @@ from .core import (
 )
 from .holds import (
     change_lifecycle as change_lifecycle,
+    settled_gate_snapshot as settled_gate_snapshot,
     unit_checks,
     unit_gate_hold as unit_gate_hold,
     unit_gate_snapshot as unit_gate_snapshot,

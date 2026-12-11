@@ -263,6 +263,15 @@ def gate_cells(snap: Mapping[str, Any], ci: str) -> list[dict[str, Optional[str]
 
 def merge_gate_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], method: Optional[str]
                     ) -> Optional[dict[str, Any]]:
+    """The served ``merge_gate``: a merged Unit always reads the settled ``pass`` view (its pinned snapshot's cells,
+    else none); an open Unit reads its stored snapshot, else ``None``."""
+    if unit["merged"]:
+        if gate is None:
+            return {"state": "pass", "method": method, "head_sha": unit_head(unit["cards"]), "cells": [],
+                    "snapshot_ms": None, "stale": False}
+        return {"state": "pass", "method": method, "head_sha": gate["head_sha"],
+                "cells": gate_cells(gate["snapshot"], gate["ci"]),
+                "snapshot_ms": epoch_ms(gate["snapshot"].get("checked_at")), "stale": False}
     if gate is None:
         return None
     snap = gate["snapshot"]

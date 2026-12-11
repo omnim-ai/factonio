@@ -259,6 +259,40 @@ class TestStatusAndActions(unittest.TestCase):
         self.assertEqual((merged["status"], unit["state"], unit["actions"], unit["spine"][-1], merged["done_units"]),
                          ("done", "merged", [], "pass", 1))
 
+    def test_a_merged_unit_serves_the_settled_merge_gate_without_changing_its_holds(self):
+        landed = {"merged_prs": [{"repo": "acme/api", "number": 7}]}
+
+        def merged(*gates: dict[str, Any], cards: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+            return ws.project_workstream(_facts(cards or _verified_pr_unit(),
+                                                meta={**landed, "change_gates": list(gates)}))
+
+        bare = {"state": "pass", "method": "squash", "head_sha": SHA, "cells": [], "snapshot_ms": None,
+                "stale": False}
+        failing, closed = _gate(check="fail"), {**_gate(), "state": "merged"}
+        for name, gates in (("no snapshot", ()), ("other head", (_gate(OTHER_SHA),)), ("short head", (_gate("a" * 7),)),
+                            ("forge error", (_gate(ok=False),)), ("other change", ({**_gate(), "change_id": 8},))):
+            with self.subTest(name):
+                self.assertEqual(merged(*gates)["units"][0]["merge_gate"], bare)
+        pinned = merged(failing)
+        gate = pinned["units"][0]["merge_gate"]
+        self.assertEqual({k: gate[k] for k in ("state", "head_sha", "snapshot_ms", "stale")},
+                         {"state": "pass", "head_sha": SHA, "snapshot_ms": 1_798_761_600_000, "stale": False})
+        self.assertEqual([c["value"] for c in gate["cells"]], ["Failed", "Approved", "Up to date"])
+        self.assertEqual(merged(closed)["units"][0]["merge_gate"]["cells"][0]["value"], "Passed")
+        newer_error = _gate(ok=False, at="2027-01-02T00:00:00+00:00")  # the newest usable snapshot decides
+        self.assertEqual(merged(_gate(), newer_error)["units"][0]["merge_gate"], bare)
+        _schemas().WorkstreamDetailResponse.model_validate(pinned)
+        held = ("state", "badge", "status_line", "stage_flow", "spine", "actions", "checks", "need")
+        base = merged()
+        self.assertEqual({k: pinned["units"][0][k] for k in held}, {k: base["units"][0][k] for k in held})
+        self.assertEqual((pinned["status"], pinned["needs_you_count"]), (base["status"], base["needs_you_count"]))
+        headless = [{**c, "pr": _pr(head=None)} for c in _verified_pr_unit()]
+        self.assertEqual(merged(_gate(), cards=headless)["units"][0]["merge_gate"], {**bare, "head_sha": None})
+        local = [{**c, "change": {"forge": "local"}} for c in _verified_pr_unit()]
+        self.assertEqual(merged(_gate(), cards=local)["units"][0]["merge_gate"], bare)
+        open_unit = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [failing]}))["units"][0]
+        self.assertEqual((open_unit["merge_gate"]["state"], open_unit["state"]), ("fail", "attention"))
+
     def test_waiting_states(self):
         self.assertEqual(ws.project_workstream(_facts([_card("t_d", "define", "done", T0)]))["status"], "waiting")
         queued = ws.project_workstream(_facts([_card("t_b1", "build", "ready", T0, pr=_pr())]))
@@ -1200,6 +1234,8 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         unit = detail["units"][0]
         self.assertEqual((detail["status"], unit["state"], unit["spine"][-1], unit["actions"]),
                          ("done", "merged", "pass", []))
+        self.assertEqual({k: unit["merge_gate"][k] for k in ("state", "head_sha", "cells", "snapshot_ms", "stale")},
+                         {"state": "pass", "head_sha": None, "cells": [], "snapshot_ms": None, "stale": False})
         self.assertEqual([c["active_seconds"] for c in unit["rounds"][0]["cards"]], [5, 5])
         self.assertEqual((unit["active_seconds"], unit["anchor_epoch_ms"]), (10, None))
 

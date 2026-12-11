@@ -221,6 +221,20 @@ def unit_gate_snapshot(unit: Mapping[str, Any], snapshots: Any) -> Optional[dict
             "ci": _ci_state(snap)}
 
 
+def settled_gate_snapshot(unit: Mapping[str, Any], snapshots: Any) -> Optional[dict[str, Any]]:
+    """``{snapshot, head_sha, stale: False, ci}`` of a merged remote Change Unit whose newest usable stored Merge Gate
+    snapshot is ``ok`` and pinned to the Unit's full head, else ``None``. Only the merged ``merge_gate`` view reads
+    it: holds, needs and actions keep `unit_gate_snapshot` (``None`` for a merged Unit)."""
+    cards, number = unit["cards"], unit["number"]
+    if unit["kind"] != "pr" or not unit["merged"] or number is None or _unit_forge(cards) == "local":
+        return None
+    head = unit_head(cards)
+    snap = _pick_snapshot(snapshots, number, unit["repo"], head)
+    if head is None or snap is None or snap.get("ok") is not True or _full_sha(snap.get("head_sha")) != head:
+        return None
+    return {"snapshot": snap, "head_sha": head, "stale": False, "ci": _ci_state(snap)}
+
+
 def change_lifecycle(unit: Mapping[str, Any], snapshots: Any) -> str:
     """``open`` / ``merged`` / ``closed`` / ``unknown``: a Unit's Change as last confirmed. A landed Unit (trail
     ``merged``) is ``merged``; an unlanded local branch (or local-forge Change) is ``open``; a remote Change reads the

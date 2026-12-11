@@ -16,7 +16,7 @@ import type { Tone } from '../../components/Badge'
 import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
 import { Glyph } from '../../components/Glyph'
-import { StateGlyph, stageStateWord } from '../../components/Spine'
+import { StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, groupBy, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, ChangeV2, CheckV2, InboxItemV2, RoundV2, StageV2, TaxonomyResponse, UnitDetailV2 } from '../../types/api.generated'
 import { CardTime } from '../workstreams/Rounds'
@@ -246,7 +246,7 @@ const msAgo = (ms: number | null) => (ms === null ? '—' : fmtAgo(new Date(ms).
 
 function GateDetail({ ctx, unit, live }: { ctx: PluginContext; unit: UnitDetailV2; live: boolean }) {
   const g = unit.merge_gate
-  if (g === null) return [<More key="n">{'Not started. CI, reviews and branch freshness are checked after AI Verification.'}</More>, <StageActions key="a" ctx={ctx} unit={unit} stage="merge_gate" />]
+  if (g === null) return [<More key="n">{gateIdle(unit)}</More>, <StageActions key="a" ctx={ctx} unit={unit} stage="merge_gate" />]
   const ci = checksOf(unit, 'ci')
   const open = notGreen(ci)
   return [
@@ -256,7 +256,7 @@ function GateDetail({ ctx, unit, live }: { ctx: PluginContext; unit: UnitDetailV
     <p key="f" className="fc2-facts">
       <span key="m">{g.method ?? 'No method'}</span>
       {g.head_sha ? <span key="h">{'Head '}<code className="fc2-mono">{shortSha(g.head_sha)}</code></span> : null}
-      <span key="c">{`Checked ${msAgo(g.snapshot_ms)}`}</span>
+      {g.snapshot_ms === null ? null : <span key="c">{`Checked ${msAgo(g.snapshot_ms)}`}</span>}
     </p>,
     <StageActions key="a" ctx={ctx} unit={unit} stage="merge_gate" />,
   ]
