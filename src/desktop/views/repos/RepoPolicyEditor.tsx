@@ -102,6 +102,28 @@ function SaveBar({ count, saving, onClose }: { count: number; saving: boolean; o
   </div>
 }
 
+/** One `FieldControl` per served policy field: the user's edit, else the live choice; an edit hides the guard. */
+function fieldControls(repo: RepoV2, edits: RepoEdits, setEdits: (update: (prev: RepoEdits) => RepoEdits) => void, setGuard: (open: boolean) => void) {
+  return servedPolicyFields(repo).map(([spec, field]) => {
+    const live = liveChoice(spec, field)
+    const value = edits[spec.key] ?? live
+    return <FieldControl key={spec.key} slug={repo.slug} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {
+      setEdits(prev => applyEdit(prev, spec.key, v, live))
+      setGuard(false)
+    }} />
+  })
+}
+
+/** A form keydown handler that consumes Escape (default and propagation) and runs `close`. */
+function closeOnEscape(close: () => void): (e: KeyboardEvent<HTMLFormElement>) => void {
+  return (e: KeyboardEvent<HTMLFormElement>) => {
+    if (e.key !== 'Escape') return
+    e.preventDefault()
+    e.stopPropagation()
+    close()
+  }
+}
+
 /**
  * Per-repository policy editor. Untouched fields always show the live (possibly refreshed) snapshot; edited
  * fields keep the user's choice across background refreshes. Save PATCHes only the edited fields.
@@ -142,22 +164,10 @@ export function RepoPolicyEditor({ ctx, repo, name, onClose }: { ctx: PluginCont
     setEdits({})
     onClose()
   }
-  const onKeyDown = (e: KeyboardEvent<HTMLFormElement>) => {
-    if (e.key !== 'Escape') return
-    e.preventDefault()
-    e.stopPropagation()
-    close()
-  }
+  const onKeyDown = closeOnEscape(close)
   return <form className="fc2-drawer fc2-editor" data-editor={repo.slug} aria-label={`Edit policy for ${name}`} aria-busy={saving ? 'true' : 'false'} noValidate onSubmit={e => { void save(e) }} onKeyDown={onKeyDown}>
     <fieldset key="f" className="fc2-form-grid" disabled={saving}>
-      {servedPolicyFields(repo).map(([spec, field]) => {
-        const live = liveChoice(spec, field)
-        const value = edits[spec.key] ?? live
-        return <FieldControl key={spec.key} slug={repo.slug} spec={spec} field={field} value={value} dirty={spec.key in edits} onChange={v => {
-          setEdits(prev => applyEdit(prev, spec.key, v, live))
-          setGuard(false)
-        }} />
-      })}
+      {fieldControls(repo, edits, setEdits, setGuard)}
     </fieldset>
     {error === null ? null : <p key="e" className="fc2-err" role="alert">{error}</p>}
     {guard && count > 0

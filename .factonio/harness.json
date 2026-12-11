@@ -119,7 +119,8 @@
       "surface": "CLI",
       "paths": [
         "src/factonio/entrypoints/__init__.py",
-        "src/factonio/entrypoints/commands.py"
+        "src/factonio/entrypoints/commands.py",
+        "src/factonio/entrypoints/commands_*.py"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_metrics_history tests.test_workstream_modes tests.test_recall_and_principles tests.test_unified_trail_recording tests.test_mechanical_verify_gate -v"
@@ -133,7 +134,8 @@
       "id": "agent-tools",
       "surface": "Agent tools",
       "paths": [
-        "src/factonio/entrypoints/agent_tools.py"
+        "src/factonio/entrypoints/agent_tools.py",
+        "src/factonio/entrypoints/agent_tools_*.py"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_plugin_registration tests.test_workstream_modes tests.test_unified_trail_recording tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards -v"
@@ -226,6 +228,7 @@
       "surface": "Read-only CLI queries",
       "paths": [
         "src/factonio/entrypoints/commands.py",
+        "src/factonio/entrypoints/commands_*.py",
         "src/factonio/harness/**",
         "src/factonio/trail/**"
       ],
