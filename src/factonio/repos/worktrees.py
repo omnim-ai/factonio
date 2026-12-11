@@ -5,156 +5,66 @@ from __future__ import annotations
 import collections
 import contextlib
 import errno
-import fnmatch
 import hashlib
 import json
 import os
-import re
 import shutil
-import sqlite3
 import stat
-import subprocess
 import sys
 import time
-from contextlib import closing
 from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Generator, Iterator, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo, list_repos
 from ..foundation.git_cli import clean_git_env, git_err, parse_status_z, run_git, run_git_ro
 from ..foundation.ports import CloseChangeReq
-from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
-from ..foundation.validators import normalize_repo, validate_change_id, validate_full_sha
-from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
+from ..foundation.validators import validate_change_id, validate_full_sha
+from ..foundation.vocabulary import WORKTREE_BUCKETS
 from ..harness.audit import audit_regenerable_dirs
-from ..harness.schema import pruned_path_filter
-from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_identity
-from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
+from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_identity
 from .registry import RepoNotFoundError
+from .worktree_size import (
+    SIZE_MAX_ENTRIES as SIZE_MAX_ENTRIES, SIZE_MAX_SECONDS as SIZE_MAX_SECONDS, SIZE_NOTE as SIZE_NOTE, SizeReport,
+    dir_size_bytes as _dir_size_bytes, full_sha as _full_sha, human_size, logical_size as logical_size,
+    match_regenerable_ignored as _match_regenerable_ignored,
+)
+from .worktree_fs import (
+    PartlyRemoved as _PartlyRemoved, ROOT_DIR_FLAGS as _ROOT_DIR_FLAGS, SUBDIR_FLAGS as _SUBDIR_FLAGS,
+    dir_listing as _listing, inspected_size as _inspected_size, is_real_path_chain as _is_real_chain,
+    leaf_ident as _leaf_ident, owner_rwx as _owner_rwx, parent_dir_fd as _parent_dir_fd,
+    plain_subdirs as _plain_subdirs, remove_tree as _remove_tree, tree_at as _tree_at,
+)
+from .worktree_cards import (
+    Recheck as _Recheck, STRIP_LOCKED as _STRIP_LOCKED, STRIP_REFUSAL, active_kanban_cards as _active_cards,
+    bucket_for as _bucket_for, default_kanban_db_path as _default_kanban_db_path, is_within as _is_within,
+    linked_worktree_admin_dir as _linked_worktree_admin_dir, live_worktree_entry as _live_worktree_entry,
+    live_worktree_listing as _live_worktree_listing, lock_held as _lock_held, match_active_card as _match_active_card,
+    nested_repo_refusal, origin_full_repo as _origin_full_repo, parse_worktree_porcelain,
+    query_active_cards as _query_active_cards, strip_skip_reason as _strip_skip_reason,
+    summarize_dirty_state as _summarize_dirty_state,
+)
+from .worktree_remote import (
+    classify_remote as _classify_remote, list_prs_by_branch as _list_prs_by_branch,
+    resolve_base_ref as _resolve_base_ref, worktree_age_days as _worktree_age_days,
+)
+from .worktree_release import (
+    CHECKOUT_BATCH as _CHECKOUT_BATCH, STATUS_FAILED as _STATUS_FAILED, held_ignored as _held_ignored,
+    hides_index_entries as _hides_index_entries, moved_during_scan as _moved_during_scan,
+    open_tracked as _open_tracked, release_base_refusal as _release_base_refusal, release_decision,
+    release_nested_repo_refusal as _release_nested_repo_refusal, release_owners as _release_owners,
+    release_worktree as _release_worktree, smudged as _smudged, staged_entries as _staged_entries,
+    status_hold as _status_hold,
+)
+from .worktree_prune import prune_single_candidate as _prune_single_candidate
+
+_nested_repo_refusal = nested_repo_refusal
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
 
 
-# Ignored paths that tooling regenerates on demand. Any other ignored file (``.env``, local
-# databases, data dumps) is unique local data and holds the worktree like a tracked edit.
-# Only consulted for ignored (``!!``) entries, so a tracked ``uv.lock`` edit still holds.
-_REGENERABLE_IGNORED_DIRS: tuple[str, ...] = (
-    "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", ".venv", "venv",
-    "build", "dist", ".tox", ".eggs", "*.egg-info",
-    "target", ".next", ".nuxt", ".turbo", ".gradle", ".kotlin", ".svelte-kit", ".parcel-cache", ".cache",
-    "coverage", "htmlcov", ".nox", ".zig-cache", "zig-out", ".dart_tool", ".angular", ".vite",
-)
-_REGENERABLE_IGNORED_FILES: tuple[str, ...] = (
-    "*.pyc", ".coverage", ".DS_Store", "uv.lock", "*.tsbuildinfo", ".eslintcache", ".stylelintcache",
-)
 _MAX_LISTED_PATHS = 50
-_Refusal = tuple[Optional[tuple[str, str]], str, Optional[str]]
-# `_recheck_before_removal`: ``(hold, dropped_scratch, kanban_error)``.
-_Recheck = tuple[Optional[tuple[str, str]], list[str], Optional[str]]
-
-
-def human_size(num_bytes: int) -> str:
-    size = float(max(0, int(num_bytes)))
-    for unit in ("B", "KiB", "MiB", "GiB"):
-        if size < 1024 or unit == "GiB":
-            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} TiB"
-
-
-
-SIZE_MAX_ENTRIES = 250_000
-SIZE_MAX_SECONDS = 3.0
-SIZE_NOTE = ("sizes are logical (apparent) bytes; copy-on-write clones (btrfs/XFS/APFS) and hardlinks may share "
-             "physical extents")
-
-
-class SizeReport(NamedTuple):
-    """Logical bytes below a directory: outside / inside regenerable directories, and whether the walk read everything
-    within its budget (``False``: both are lower bounds)."""
-
-    local: int
-    regenerable: int
-    exact: bool
-
-
-class _SizeWalk:
-    """The running totals and budget of one `logical_size` walk."""
-
-    def __init__(self, is_regenerable: Callable[[str], bool], max_entries: int, max_seconds: float,
-                 clock: Callable[[], float]) -> None:
-        self.is_regenerable, self.max_entries, self.clock = is_regenerable, max_entries, clock
-        self.deadline = clock() + max_seconds
-        self.entries, self.totals, self.exact, self.spent = 0, [0, 0], True, False
-        self.seen: set[tuple[int, int]] = set()
-
-    def add(self, entry: os.DirEntry[str], rel: str, regen: int, stack: list[tuple[str, str, int]]) -> bool:
-        """Count ``entry`` (queueing a directory); False once the budget is spent. The totals become lower bounds
-        (``exact`` false) then and when ``entry`` cannot be ``lstat``ed."""
-        if self.out_of_budget(1):
-            return False
-        try:
-            st = entry.stat(follow_symlinks=False)
-        except OSError:
-            self.exact = False
-            return True
-        if stat.S_ISDIR(st.st_mode):
-            child = f"{rel}/{entry.name}" if rel else entry.name
-            stack.append((entry.path, child, regen or int(self.is_regenerable(child))))
-        elif st.st_nlink <= 1 or self._first_link(st):
-            self.totals[regen] += st.st_size
-        return True
-
-    def out_of_budget(self, entries: int = 0) -> bool:
-        """Count ``entries`` more; whether the entry or time budget is spent (``exact`` false from then on)."""
-        self.entries += entries
-        if self.entries > self.max_entries or self.clock() > self.deadline:
-            self.exact, self.spent = False, True
-        return self.spent
-
-    def _first_link(self, st: os.stat_result) -> bool:
-        ident = (st.st_dev, st.st_ino)
-        first = ident not in self.seen
-        self.seen.add(ident)
-        return first
-
-
-def logical_size(path: Path, is_regenerable: Callable[[str], bool] = lambda rel: False, *,
-                 max_entries: int = SIZE_MAX_ENTRIES, max_seconds: float = SIZE_MAX_SECONDS,
-                 clock: Callable[[], float] = time.monotonic) -> SizeReport:
-    """Iterative ``scandir`` walk (never following a symlink) summing every non-directory's ``st_size``; an inode
-    with ``st_nlink > 1`` counts once. A directory whose ``/``-separated relative path ``is_regenerable`` (and all
-    below it) counts as regenerable. Stops after ``max_entries`` entries or ``max_seconds`` of ``clock``; an unreadable
-    directory or entry is skipped and makes the report inexact."""
-    walk = _SizeWalk(is_regenerable, max_entries, max_seconds, clock)
-    walk.exact = _is_real_dir(path)  # a symlinked root is never walked
-    stack: list[tuple[str, str, int]] = [(str(path), "", 0)] if walk.exact else []
-    while stack and not walk.out_of_budget():
-        current, rel, regen = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    if not walk.add(entry, rel, regen, stack):
-                        break
-        except OSError:
-            walk.exact = False
-    return SizeReport(walk.totals[0], walk.totals[1], walk.exact)
-
-
-def _is_real_dir(path: Path) -> bool:
-    try:
-        return stat.S_ISDIR(os.lstat(path).st_mode)
-    except OSError:
-        return False
-
-
-def _dir_size_bytes(path: Path, regenerable: Sequence[str] = ()) -> SizeReport:
-    """`logical_size` of a worktree: a directory is regenerable when `_match_regenerable_ignored` accepts its name or
-    the Repository's effective ``regenerable_dirs`` (`pruned_path_filter`) cover it."""
-    pruned = pruned_path_filter((), regenerable)
-    return logical_size(path, lambda rel: _match_regenerable_ignored(rel + "/") is not None or pruned(rel + "/"))
 
 
 def _size_fields(wt_path: Optional[Path], main_path: Path, head_sha: Optional[str]) -> dict[str, Any]:
@@ -168,96 +78,10 @@ def _size_fields(wt_path: Optional[Path], main_path: Path, head_sha: Optional[st
             "regenerable_bytes": report.regenerable, "size_exact": report.exact, "size_basis": "logical"}
 
 
-def _full_sha(value: Optional[str]) -> Optional[str]:
-    """``value`` as a full commit id (`validate_full_sha`), else None: only one reaches ``git show`` as a revision."""
-    try:
-        return validate_full_sha(value, "head_sha")
-    except ValueError:
-        return None
-
-
-def _apply_porcelain_line(current: dict[str, Any], key: str, value: str) -> None:
-    if key == "HEAD":
-        current["head_sha"] = value
-    elif key == "branch":
-        current["branch"] = value[len("refs/heads/"):] if value.startswith("refs/heads/") else value
-    elif key in ("detached", "bare"):
-        current[key] = True
-    elif key in ("locked", "prunable"):
-        current[key] = value or True
-
-
-def parse_worktree_porcelain(text: str) -> list[dict[str, Any]]:
-    entries: list[dict[str, Any]] = []
-    current: dict[str, Any] = {}
-    for line in text.splitlines():
-        blank = not line.strip()
-        key, _, value = line.partition(" ")
-        if blank or key == "worktree":
-            if current:
-                entries.append(current)
-            current = {} if blank else {"path": value}
-        else:
-            _apply_porcelain_line(current, key, value)
-    if current:
-        entries.append(current)
-    return entries
-
-
-def _matches_any(name: str, patterns: tuple[str, ...]) -> bool:
-    return any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
-
-
-def _match_regenerable_ignored(rel: str) -> Optional[tuple[str, tuple[str, ...]]]:
-    """Pure path classifier: ``("dir" | "file", matched_parts)`` or ``None``.
-
-    Git reports an opaque ignored directory with a trailing "/" but an ignored symlink (even one
-    pointing at a directory) without it, so directory patterns only match directory segments and
-    file patterns only match a non-directory leaf (an ignored ``uv.lock/`` can hold unique data).
-    """
-    is_dir = rel.endswith("/")
-    parts = tuple(p for p in rel.strip("/").split("/") if p)
-    if not parts or any(p in (".", "..") for p in parts):
-        return None
-    dir_parts = parts if is_dir else parts[:-1]
-    for i, part in enumerate(dir_parts):
-        if _matches_any(part, _REGENERABLE_IGNORED_DIRS):
-            return "dir", parts[: i + 1]
-    if not is_dir and _matches_any(parts[-1], _REGENERABLE_IGNORED_FILES):
-        return "file", parts
-    return None
-
-
-def _is_real_entry(path: Path, want_dir: bool) -> bool:
-    if path.is_symlink():
-        return False
-    return path.is_dir() if want_dir else path.is_file()
-
-
 def _is_regenerable_ignored(rel: str, worktree_path: Optional[Path] = None, deep: bool = False) -> bool:
     if _match_regenerable_ignored(rel) is None:
         return False
     return worktree_path is None or (_is_real_tree if deep else _is_real_chain)(rel, worktree_path)
-
-
-def _is_real_chain(rel: str, worktree_path: Path) -> bool:
-    """Never follow symlinks: validate the FULL reported path (not just a matched prefix). Every ancestor must be a
-    real directory and the reported leaf a real directory ("/"-suffixed) or regular file, so a symlink anywhere in
-    the path never authorizes removal."""
-    parts = [p for p in rel.strip("/").split("/") if p]
-    if not parts or any(p in (".", "..") for p in parts):
-        return False
-    leaf_is_dir = rel.endswith("/")
-    current = worktree_path
-    for i, part in enumerate(parts):
-        current = current / part
-        if not _is_real_entry(current, want_dir=(leaf_is_dir or i < len(parts) - 1)):
-            return False
-    return True
-
-
-_ROOT_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-_SUBDIR_FLAGS = _ROOT_DIR_FLAGS | getattr(os, "O_NOFOLLOW", 0)
 
 
 def _is_real_tree(rel: str, worktree_path: Path) -> bool:
@@ -283,18 +107,6 @@ def _is_real_tree(rel: str, worktree_path: Path) -> bool:
         return False
     finally:
         os.close(fd)
-
-
-def _plain_subdirs(fd: int) -> Optional[list[str]]:
-    """Subdirectory names of the directory ``fd``; None when it holds a symlink or special file."""
-    subdirs: list[str] = []
-    with os.scandir(fd) as entries:
-        for entry in entries:
-            if entry.is_dir(follow_symlinks=False):
-                subdirs.append(entry.name)
-            elif not entry.is_file(follow_symlinks=False):
-                return None
-    return subdirs
 
 
 def _is_plain_tree_at(root_fd: int) -> bool:
@@ -347,21 +159,6 @@ def _classify_status_entries(
     return tracked, ignored_data, scratch, nested_repos
 
 
-def _summarize_dirty_state(tracked: list[str], ignored_data: list[str], scratch: list[str]) -> tuple[str, str]:
-    wip = len(tracked) + len(ignored_data)
-    if wip:
-        dirty = f"wip:{wip}"
-        parts = []
-        if tracked:
-            parts.append(f"{len(tracked)} tracked edit(s)")
-        if ignored_data:
-            parts.append(f"{len(ignored_data)} ignored local data file(s), e.g. {ignored_data[0]}")
-        return dirty, f"uncommitted work ({dirty}: {', '.join(parts)})"
-    if scratch:
-        return f"scratch:{len(scratch)}", ""
-    return "clean", ""
-
-
 def _status_z(path: Path) -> Optional[str]:
     """``git status -z`` (ignored and every untracked file) of ``path`` read as bytes and decoded losslessly
     (`os.fsdecode`, so a CR in a name is never turned into a LF), or ``None`` when git failed or timed out."""
@@ -396,256 +193,8 @@ def dirty_inventory(wt_path: Path) -> dict[str, Any]:
     }
 
 
-def _classify_remote(wt_path: Path, branch: Optional[str]) -> str:
-    if not branch:
-        return "detached"
-    upstream = _facade._run_git_ro(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"], cwd=wt_path)
-    remote_ref = upstream.stdout.strip() if upstream.returncode == 0 else ""
-    if not remote_ref:
-        candidate = f"refs/remotes/origin/{branch}"
-        if _facade._run_git_ro(["rev-parse", "--verify", "--quiet", candidate], cwd=wt_path).returncode == 0:
-            remote_ref = candidate
-    if not remote_ref:
-        return "no-remote"
-    ahead = _facade._run_git_ro(["rev-list", "--count", f"{remote_ref}..HEAD"], cwd=wt_path)
-    if ahead.returncode != 0 or not ahead.stdout.strip().isdigit():
-        return "no-remote"
-    count = int(ahead.stdout.strip())
-    return "pushed" if count == 0 else f"ahead:{count}"
-
-
-def _worktree_age_days(wt_path: Path, now_ts: float) -> Optional[float]:
-    stamps: list[float] = []
-    ct = _facade._run_git_ro(["log", "-1", "--format=%ct"], cwd=wt_path)
-    if ct.returncode == 0 and ct.stdout.strip().isdigit():
-        stamps.append(float(ct.stdout.strip()))
-    git_dir = _facade._run_git_ro(["rev-parse", "--absolute-git-dir"], cwd=wt_path)
-    if git_dir.returncode == 0 and git_dir.stdout.strip():
-        try:
-            stamps.append((Path(git_dir.stdout.strip()) / "index").stat().st_mtime)
-        except OSError:
-            pass
-    if not stamps:
-        try:
-            stamps.append(wt_path.stat().st_mtime)
-        except OSError:
-            return None
-    return round(max(0.0, now_ts - max(stamps)) / 86400.0, 1)
-
-
-def _default_kanban_db_path() -> Optional[Path]:
-    try:
-        return resolve_kanban_db_path()
-    except Exception:
-        return None
-
-
 def _resolve_kanban_db(kanban_db_path: Optional[str | Path]) -> Optional[Path]:
     return Path(kanban_db_path) if kanban_db_path else _default_kanban_db_path()
-
-
-def _query_active_cards(
-    kanban_db_path: Optional[Path], *, required: bool = False
-) -> tuple[list[dict[str, Any]], Optional[str]]:
-    """Read-only list of non-terminal Kanban cards plus an error when ownership cannot be verified.
-
-    A missing DB only means "no cards" when ``required`` is false; destructive callers pass
-    ``required=True`` whenever the DB is expected to exist, so a vanished/unreadable DB fails closed.
-    """
-    if kanban_db_path is None:
-        return [], ("cannot resolve kanban.db path" if required else None)
-    if not Path(kanban_db_path).is_file():
-        if required:
-            return [], f"{kanban_db_path} is missing or not a regular file"
-        return [], None
-    try:
-        conn = open_kanban_ro(kanban_db_path)
-    except (sqlite3.Error, OSError) as exc:
-        return [], f"cannot open {kanban_db_path}: {exc}"
-    if conn is None:  # vanished between the check above and the open
-        return [], (f"{kanban_db_path} is missing or not a regular file" if required else None)
-    try:
-        with closing(conn):
-            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-            if not {"id", "status"} <= cols:
-                return [], f"{kanban_db_path} has no tasks(id, status) table"
-            select = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("id", "status", "workspace_path", "branch_name"))
-            placeholders = ", ".join("?" for _ in INACTIVE_CARD_STATUSES)
-            rows = conn.execute(
-                f"SELECT {select} FROM tasks WHERE status NOT IN ({placeholders})",
-                INACTIVE_CARD_STATUSES,
-            ).fetchall()
-            return [dict(r) for r in rows], None
-    except sqlite3.Error as exc:
-        return [], f"cannot query {kanban_db_path}: {exc}"
-
-
-def _active_cards(kanban_db_path: Optional[Path]) -> list[dict[str, Any]]:
-    return _query_active_cards(kanban_db_path)[0]
-
-
-def _path_forms(path: str | Path) -> set[Path]:
-    """Lexically-normalized absolute path plus its symlink-resolved real path."""
-    lexical = Path(os.path.abspath(os.path.expanduser(str(path))))
-    forms = {lexical}
-    try:
-        forms.add(lexical.resolve())
-    except (OSError, RuntimeError):
-        pass
-    return forms
-
-
-def _is_within(inner: str | Path, outer: str | Path, *, strict: bool = False) -> bool:
-    """Whether ``inner`` is (strictly, if asked) inside ``outer``, comparing lexical and real paths."""
-    outer_forms, inner_forms = _path_forms(outer), _path_forms(inner)
-    if strict and outer_forms & inner_forms:
-        return False
-    return any(i.is_relative_to(o) for i in inner_forms for o in outer_forms)
-
-
-def _match_active_card(cards: list[dict[str, Any]], wt_path: Path, branch: Optional[str]) -> Optional[dict[str, Any]]:
-    """Active card whose workspace is ``wt_path`` or lies anywhere inside it (else matching branch)."""
-    nested: Optional[dict[str, Any]] = None
-    for card in cards:
-        ws = card.get("workspace_path")
-        if ws and _is_within(str(ws), wt_path):
-            if not _is_within(str(ws), wt_path, strict=True):
-                return card
-            nested = nested or card
-    if nested is not None:
-        return nested
-    if branch:
-        for card in cards:
-            if card.get("branch_name") and str(card["branch_name"]) == branch:
-                return card
-    return None
-
-
-_PR_STATE_RANK = {"OPEN": 0, "MERGED": 1, "CLOSED": 2}
-
-
-def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
-    """``gh pr list`` JSON for ``full_repo`` (routed to its GitHub Enterprise host), or the error message."""
-    entry = get_repo(full_repo) or {"repo": full_repo}
-    if is_local_only_repo(entry):
-        return None, "local-only repository: no pull requests to look up"
-    if not is_github(entry):
-        return _forge_change_list(entry)
-    try:
-        host = repo_host(entry)
-        proc = _facade._run_gh(
-            ["pr", "list", "--repo", gh_repo_arg(full_repo, host), "--state", "all",
-             "--json", "number,state,isDraft,headRefName,url", "--limit", "200"],
-            **gh_call_kwargs(host, timeout=30),
-        )
-    except ValueError as exc:
-        return None, str(exc)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"gh pr list failed: {exc}"
-    if proc.returncode != 0:
-        return None, f"gh pr list failed: {(proc.stderr or proc.stdout or '').strip()[:200]}"
-    try:
-        return json.loads(proc.stdout or "[]"), None
-    except ValueError:
-        return None, "gh pr list returned invalid JSON"
-
-
-def _forge_change_list(entry: dict[str, Any]) -> tuple[Any, Optional[str]]:
-    """Open Changes of a non-GitHub forge in ``gh pr list`` shape (`ForgeAdapter.list_open_changes`).
-
-    shortcut: only open Changes are listed (no merged / closed history), so a worktree whose Change already landed
-    reports no Change; upgrade when the Forge Adapter port grows a state-filtered listing."""
-    try:
-        changes = repo_forge(entry).list_open_changes(repo_identity(entry))
-    except FORGE_ERRORS as exc:
-        return None, f"change listing failed: {exc}"
-    return [{"number": c.change_id, "state": "OPEN", "isDraft": c.draft, "headRefName": c.head_branch, "url": c.url}
-            for c in changes], None
-
-
-def _list_prs_by_branch(full_repo: Optional[str]) -> tuple[dict[str, dict[str, Any]], Optional[str]]:
-    if not full_repo:
-        return {}, "no GitHub repository known"
-    items, error = _gh_pr_list(full_repo)
-    if error is not None:
-        return {}, error
-    by_branch: dict[str, dict[str, Any]] = {}
-    for pr in items if isinstance(items, list) else []:
-        if not isinstance(pr, dict) or not pr.get("headRefName"):
-            continue
-        head = str(pr["headRefName"])
-        state = str(pr.get("state") or "").upper()
-        best = by_branch.get(head)
-        key = (_PR_STATE_RANK.get(state, 3), -int(pr.get("number") or 0))
-        if best is None or key < (_PR_STATE_RANK.get(str(best.get("state") or "").upper(), 3), -int(best.get("number") or 0)):
-            by_branch[head] = pr
-    return by_branch, None
-
-
-def _resolve_base_ref(main_path: Path, default_branch: str, base_ref: Optional[str]) -> Optional[str]:
-    if base_ref:
-        ref = validate_git_ref(base_ref, "base_ref")
-        probe = _facade._run_git_ro(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=main_path)
-        if probe.returncode == 0:
-            return ref
-        raise ValueError(f"base_ref {ref!r} does not resolve to a commit in {main_path}")
-    for candidate in (f"origin/{default_branch}", default_branch):
-        probe = _facade._run_git_ro(["rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"], cwd=main_path)
-        if probe.returncode == 0:
-            return candidate
-    return None
-
-
-def _origin_full_repo(main_path: Path) -> Optional[str]:
-    proc = _facade._run_git_ro(["remote", "get-url", "origin"], cwd=main_path)
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    try:
-        return normalize_repo(proc.stdout.strip())[0]
-    except ValueError:
-        return None
-
-
-def _hold_bucket_for(entry: dict[str, Any], dirty: str, pr_state: str) -> Optional[tuple[str, str]]:
-    if dirty.startswith("wip:"):
-        return "hold-wip", str(entry.get("dirty_reason") or f"uncommitted work ({dirty})")
-    if entry.get("active_card"):
-        where = f" via nested workspace {entry['active_card_workspace']}" if entry.get("active_card_workspace") else ""
-        return "hold-active-card", f"active card {entry['active_card']} ({entry.get('active_card_status') or 'active'}){where}"
-    if pr_state in ("OPEN", "DRAFT"):
-        return "hold-open-pr", f"open PR {entry['pr'].split('/')[0]}"
-    return None
-
-
-def _structural_review_bucket(entry: dict[str, Any]) -> Optional[tuple[str, str]]:
-    nested = entry.get("nested") or []
-    if nested:
-        more = f" (+{len(nested) - 1} more)" if len(nested) > 1 else ""
-        return "review", f"contains nested worktree/repository {nested[0]}{more}; removal would delete it"
-    if entry.get("locked"):
-        return "review", "worktree is locked"
-    if entry.get("prunable") or entry.get("exists") is False:
-        return "review", "worktree directory is missing or prunable"
-    return None
-
-
-def _merge_bucket(entry: dict[str, Any], dirty: str, pr_state: str) -> tuple[str, str]:
-    clean = dirty == "clean" or dirty.startswith("scratch:")
-    if clean and (entry.get("merged") is True or pr_state in ("MERGED", "CLOSED")):
-        return "safe", ""
-    if entry.get("merged") is None:
-        return "review", "merge state unknown (base ref unresolved)"
-    return "review", "not merged into base and no merged/closed PR"
-
-
-def _bucket_for(entry: dict[str, Any]) -> tuple[str, str]:
-    dirty = str(entry.get("dirty") or "")
-    pr_state = str(entry.get("pr_state") or "").upper()
-    return (
-        _hold_bucket_for(entry, dirty, pr_state)
-        or _structural_review_bucket(entry)
-        or _merge_bucket(entry, dirty, pr_state)
-    )
 
 
 def _resolve_audit_targets(repo_spec: Optional[str]) -> list[dict[str, Any]]:
@@ -840,46 +389,6 @@ def audit_worktrees(
     }
 
 
-def _linked_worktree_admin_dir(wt_path: Path, main_path: Path) -> Optional[Path]:
-    """Admin dir named by ``wt_path/.git`` if it lies under ``main_path``'s ``worktrees/``; else ``None``."""
-    marker = wt_path / ".git"
-    if marker.is_symlink() or not marker.is_file():
-        return None
-    try:
-        text = marker.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return None
-    if not text.startswith("gitdir:"):
-        return None
-    admin = Path(text[len("gitdir:"):].strip())
-    if not admin.is_absolute():
-        admin = (wt_path / admin)
-    common = _facade._run_git_ro(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=main_path)
-    if common.returncode != 0 or not common.stdout.strip():
-        return None
-    worktrees_root = Path(common.stdout.strip()).resolve() / "worktrees"
-    try:
-        admin.resolve().relative_to(worktrees_root)
-    except ValueError:
-        return None
-    return admin
-
-
-def _live_worktree_listing(main_path: Path) -> tuple[list[dict[str, Any]], Optional[str]]:
-    listing = _facade._run_git_ro(["worktree", "list", "--porcelain"], cwd=main_path)
-    if listing.returncode != 0:
-        return [], git_err(listing, "worktree list")
-    return parse_worktree_porcelain(listing.stdout), None
-
-
-def _live_worktree_entry(main_path: Path, wt_path_str: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
-    """Current porcelain entry for ``wt_path_str`` (``None`` if unregistered) or an error string."""
-    entries, err = _live_worktree_listing(main_path)
-    if err:
-        return None, err
-    return next((e for e in entries if e.get("path") == wt_path_str), None), None
-
-
 def _recheck_before_removal(
     wt: dict[str, Any],
     main_path: Path,
@@ -922,134 +431,6 @@ def _recheck_before_removal(
     if fresh["bucket"] != "safe":
         return (fresh["bucket"], f"changed since audit: {fresh['hold_reason']}"), [], None
     return None, list(fresh["scratch_paths"]), None
-
-
-def _is_lock_refusal(proc: subprocess.CompletedProcess[str]) -> bool:
-    text = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
-    return "locked" in text or "lock reason" in text
-
-
-def _handle_still_registered(
-    wt: dict[str, Any],
-    main_path: Path,
-    proc: subprocess.CompletedProcess[str],
-    list_err: Optional[str],
-    recheck: Callable[[dict[str, Any], Path], _Recheck],
-    *,
-    hold: Callable[..., None],
-    note_kanban_error: Callable[[Optional[str]], None],
-    errors: list[dict[str, Any]],
-) -> None:
-    """Git refused (or the listing failed): report why, never override it."""
-    held_as, _, kanban_error = (None, [], None) if list_err else recheck(wt, main_path)
-    note_kanban_error(kanban_error)
-    if held_as is not None:
-        hold(wt, *held_as)
-    else:
-        errors.append({"path": wt["path"], "error": list_err or git_err(proc, "worktree remove")})
-
-
-def _apply_fallback_refusal(
-    wt: dict[str, Any],
-    proc: subprocess.CompletedProcess[str],
-    refusal: _Refusal,
-    *,
-    hold: Callable[..., None],
-    note_kanban_error: Callable[[Optional[str]], None],
-    errors: list[dict[str, Any]],
-) -> None:
-    note_kanban_error(refusal[2])
-    if refusal[0] is not None:
-        hold(wt, *refusal[0])
-    else:
-        errors.append({"path": wt["path"], "error": f"{git_err(proc, 'worktree remove')}; {refusal[1]}"})
-
-
-def _remove_deregistered_leftover(
-    wt: dict[str, Any],
-    wt_path: Path,
-    main_path: Path,
-    proc: subprocess.CompletedProcess[str],
-    *,
-    db_path: Optional[Path],
-    db_required: bool,
-    hold: Callable[..., None],
-    note_kanban_error: Callable[[Optional[str]], None],
-    errors: list[dict[str, Any]],
-) -> Optional[str]:
-    refusal = _fallback_refusal(wt_path, main_path, wt["branch"], db_path, db_required)
-    if refusal is not None:
-        _apply_fallback_refusal(wt, proc, refusal, hold=hold, note_kanban_error=note_kanban_error, errors=errors)
-        return None
-    shutil.rmtree(wt_path, ignore_errors=True)
-    if wt_path.exists():
-        errors.append({"path": wt["path"], "error": git_err(proc, "worktree remove")})
-        return None
-    return "fallback rmtree"
-
-
-def _handle_failed_removal(
-    wt: dict[str, Any],
-    wt_path: Path,
-    main_path: Path,
-    proc: subprocess.CompletedProcess[str],
-    recheck: Callable[[dict[str, Any], Path], _Recheck],
-    *,
-    db_path: Optional[Path],
-    db_required: bool,
-    hold: Callable[..., None],
-    note_kanban_error: Callable[[Optional[str]], None],
-    errors: list[dict[str, Any]],
-) -> Optional[str]:
-    """Handle a refused/incomplete ``git worktree remove``; return the removal method or ``None`` to skip."""
-    if _is_lock_refusal(proc):
-        hold(wt, "review", "worktree is locked (git refused removal)")
-        return None
-    sinks: dict[str, Any] = {"hold": hold, "note_kanban_error": note_kanban_error, "errors": errors}
-    current, list_err = _live_worktree_entry(main_path, wt["path"])
-    if list_err or current is not None:
-        _handle_still_registered(wt, main_path, proc, list_err, recheck, **sinks)
-        return None
-    if wt_path.exists():
-        return _remove_deregistered_leftover(
-            wt, wt_path, main_path, proc, db_path=db_path, db_required=db_required, **sinks
-        )
-    return "git worktree remove"
-
-
-def _prune_single_candidate(
-    wt: dict[str, Any],
-    main_path: Path,
-    recheck: Callable[[dict[str, Any], Path], _Recheck],
-    *,
-    db_path: Optional[Path],
-    db_required: bool,
-    hold: Callable[..., None],
-    note_kanban_error: Callable[[Optional[str]], None],
-    removed: list[dict[str, Any]],
-    errors: list[dict[str, Any]],
-) -> bool:
-    """Re-check and remove one ``safe`` candidate; returns whether ``git worktree remove`` was attempted."""
-    wt_path = Path(wt["path"])
-    held_as, dropped_scratch, kanban_error = recheck(wt, main_path)
-    note_kanban_error(kanban_error)
-    if held_as is not None:
-        hold(wt, *held_as)
-        return False
-    proc = _facade._run_git(["worktree", "remove", "--force", str(wt_path)], cwd=main_path, timeout=120)
-    method: Optional[str] = "git worktree remove"
-    if proc.returncode != 0 or wt_path.exists():
-        method = _handle_failed_removal(
-            wt, wt_path, main_path, proc, recheck, db_path=db_path, db_required=db_required,
-            hold=hold, note_kanban_error=note_kanban_error, errors=errors,
-        )
-    if method is not None:
-        removed.append({
-            "path": wt["path"], "branch": wt["branch"], "size_bytes": wt["size_bytes"],
-            "size_human": wt["size_human"], "size_exact": wt["size_exact"], "method": method,
-            "dropped_scratch": dropped_scratch,
-        })
-    return True
 
 
 def _prune_repo_candidates(
@@ -1143,73 +524,7 @@ def prune_safe_worktrees(
     }
 
 
-def _checkout_layout_refusal(wt_path: Path, main_path: Path) -> Optional[_Refusal]:
-    wt_resolved, main_resolved = wt_path.resolve(), main_path.resolve()
-    if wt_resolved == main_resolved or main_resolved.is_relative_to(wt_resolved):
-        return None, "refusing rmtree: path is or contains the main checkout", None
-    admin = _linked_worktree_admin_dir(wt_path, main_path)
-    if admin is None:
-        return None, "refusing rmtree: not a linked worktree of this repository", None
-    if admin.exists():
-        # Admin dir (and any lock file in it) still present: git did not release this worktree.
-        return None, f"refusing rmtree: worktree admin dir still exists ({admin})", None
-    return None
-
-
-def _nested_worktree_refusal(registered: list[dict[str, Any]], wt_path: Path) -> Optional[_Refusal]:
-    for other in registered:
-        if other.get("path") and _is_within(other["path"], wt_path, strict=True):
-            return (("review", f"contains nested worktree {other['path']}; removal would delete it"), "", None)
-    return None
-
-
-def _nested_repo_refusal(wt_path: Path) -> Optional[_Refusal]:
-    for root, dirs, files in os.walk(wt_path):
-        if Path(root) != wt_path and (".git" in dirs or ".git" in files):
-            return (("review", f"contains nested repository {root}; removal would delete it"), "", None)
-    return None
-
-
-def _nested_path_refusal(wt_path: Path, main_path: Path) -> Optional[_Refusal]:
-    registered, list_err = _live_worktree_listing(main_path)
-    if list_err:
-        return None, f"refusing rmtree: {list_err}", None
-    return _nested_worktree_refusal(registered, wt_path) or _nested_repo_refusal(wt_path)
-
-
-def _kanban_leftover_refusal(
-    wt_path: Path, branch: Optional[str], db_path: Optional[Path], db_required: bool
-) -> Optional[_Refusal]:
-    cards, kanban_err = _query_active_cards(db_path, required=db_required)
-    if kanban_err:
-        return (
-            ("hold-active-card", f"active-card ownership could not be verified (fail closed): {kanban_err}"),
-            "", kanban_err,
-        )
-    card = _match_active_card(cards, wt_path, branch)
-    if card:
-        return (("hold-active-card", f"active card {card.get('id')} claimed leftover directory"), "", None)
-    return None
-
-
-def _fallback_refusal(
-    wt_path: Path, main_path: Path, branch: Optional[str], db_path: Optional[Path], db_required: bool
-) -> Optional[_Refusal]:
-    """Why leftover files of a git-de-registered worktree must NOT be rmtree'd, or ``None`` if allowed.
-
-    Returns ``(hold, error_text, kanban_error)``.
-    """
-    return (
-        _checkout_layout_refusal(wt_path, main_path)
-        or _nested_path_refusal(wt_path, main_path)
-        or _kanban_leftover_refusal(wt_path, branch, db_path, db_required)
-    )
-
-
 # --- Strip regenerable ignored entries from idle linked worktrees --------------------------------------------------
-
-STRIP_REFUSAL = ("refusing --strip-regenerable: shutil.rmtree is not protected against symlink attacks on this "
-                 "platform")
 
 
 def strip_regenerable_worktrees(
@@ -1246,9 +561,6 @@ def _strip_repo(main_path: Path, board: tuple[Optional[Path], bool], dry_run: bo
             _strip_worktree(Path(raw["path"]), lock, dry_run, out)
 
 
-_STRIP_LOCKED = "locked (git worktree lock)"
-
-
 def _strip_target(raw: dict[str, Any], main_path: Path, registered: set[Path],
                   board: tuple[Optional[Path], bool], kanban_errors: list[str]) -> tuple[Optional[Path], str]:
     """``(its git worktree lock file, "")`` for a listed worktree to strip, else ``(None, <why it never is>)``; one
@@ -1263,38 +575,6 @@ def _strip_target(raw: dict[str, Any], main_path: Path, registered: set[Path],
     if reason or admin is None:
         return None, reason or ""
     return admin / "locked", ""
-
-
-def _lock_held(lock: Path) -> bool:
-    """Whether the ``git worktree lock`` file ``lock`` exists (fail closed: one that cannot be checked counts)."""
-    try:
-        os.lstat(lock)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        pass
-    return True
-
-
-def _strip_skip_reason(raw: dict[str, Any], admin: Optional[Path], registered: set[Path],
-                       board: tuple[Optional[Path], bool], kanban_errors: list[str]) -> Optional[str]:
-    """Why a listed worktree (its `_linked_worktree_admin_dir` ``admin``) is never stripped, else ``None``."""
-    wt_path = Path(raw["path"])
-    if raw.get("bare") or wt_path.is_symlink() or not wt_path.is_dir():
-        return "missing, bare or not a real directory"
-    if wt_path.resolve() in registered:
-        return "registered checkout"
-    if raw.get("prunable") or admin is None or not admin.is_dir():
-        # Without its own ``.git`` file git status walks up to an enclosing (or reads a standalone) repository.
-        return "not a live linked worktree of this checkout"
-    if _lock_held(admin / "locked"):  # taken since the listing
-        return _STRIP_LOCKED
-    cards, err = _query_active_cards(board[0], required=board[1])
-    if err:
-        kanban_errors.extend([err] if err not in kanban_errors else [])
-        return "active-card ownership could not be verified (fail closed)"
-    card = _match_active_card(cards, wt_path, raw.get("branch"))
-    return f"active card {card.get('id')}" if card else None
 
 
 def _strip_worktree(wt_path: Path, lock: Path, dry_run: bool, out: dict[str, Any]) -> None:
@@ -1312,49 +592,6 @@ def _strip_worktree(wt_path: Path, lock: Path, dry_run: bool, out: dict[str, Any
             out["errors"].append({"path": str(wt_path), "entry": rel, "error": error})
         else:
             out["stripped"].append({"path": str(wt_path), "entry": rel, "bytes": size})
-
-
-@contextlib.contextmanager
-def _parent_dir_fd(wt_path: Path, parts: Sequence[str]) -> Iterator[int]:
-    """The directory holding ``parts[-1]``, every component from ``wt_path`` down opened ``O_NOFOLLOW`` relative to
-    its parent (`OSError` on a symlink, a missing component or one on another filesystem than ``wt_path``)."""
-    fd = os.open(wt_path, _SUBDIR_FLAGS)
-    try:
-        wt_dev = os.fstat(fd).st_dev
-        for name in parts[:-1]:
-            child = os.open(name, _SUBDIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            _same_device(os.fstat(fd), wt_dev)
-        yield fd
-    finally:
-        os.close(fd)
-
-
-def _leaf_ident(dir_fd: int, name: str, is_dir: bool) -> tuple[int, int, int]:
-    """``(st_dev, st_ino, st_size)`` of ``name`` (never followed); `OSError` unless a real directory (``is_dir``) or a
-    regular file on the filesystem of ``dir_fd``."""
-    st = os.lstat(name, dir_fd=dir_fd)
-    if not (stat.S_ISDIR if is_dir else stat.S_ISREG)(st.st_mode):
-        raise OSError(errno.EPERM, "not a real directory or regular file")
-    _same_device(st, os.fstat(dir_fd).st_dev)
-    return st.st_dev, st.st_ino, st.st_size
-
-
-def _same_device(st: os.stat_result, dev: int) -> None:
-    """`OSError` (``EXDEV``) unless ``st`` lies on the filesystem ``dev``: a strip never crosses into a mount."""
-    if st.st_dev != dev:
-        raise OSError(errno.EXDEV, "it crosses a filesystem mount boundary")
-
-
-def _holds_bare_repo(dir_fd: int) -> bool:
-    """Whether the directory ``dir_fd`` is a bare Git repository: a regular ``HEAD`` beside real ``objects/`` and
-    ``refs/`` directories (none followed)."""
-    try:
-        return all(kind(os.lstat(entry, dir_fd=dir_fd).st_mode)
-                   for entry, kind in (("HEAD", stat.S_ISREG), ("objects", stat.S_ISDIR), ("refs", stat.S_ISDIR)))
-    except FileNotFoundError:
-        return False
 
 
 def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[str]]:
@@ -1376,91 +613,6 @@ def _strip_entry(wt_path: Path, rel: str, dry_run: bool) -> tuple[int, Optional[
     return size, None
 
 
-class _PartlyRemoved(OSError):
-    """An `OSError` raised after a directory's deletion began: unlike a refusal, part of it may already be gone."""
-
-
-_O_PATH = getattr(os, "O_PATH", 0)
-_PIN_FLAGS = _O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC if _O_PATH else _SUBDIR_FLAGS
-_NESTED_GIT = ".git"
-
-
-def _pin_dir(parent_fd: int, name: str, ident: tuple[int, int], flags: int) -> int:
-    """``name`` of ``parent_fd`` opened with ``flags`` (never followed) once it is the real directory ``ident``;
-    `OSError` (``ESTALE``) otherwise."""
-    fd = os.open(name, flags, dir_fd=parent_fd)
-    st = os.fstat(fd)
-    if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != ident:
-        os.close(fd)
-        raise OSError(errno.ESTALE, "it changed since it was scanned")
-    return fd
-
-
-def _keep_mode(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
-    """The `_tree_at` ``prepare`` of a read-only walk."""
-
-
-def _owner_rwx(parent_fd: int, name: str, ident: tuple[int, int]) -> None:
-    """``chmod u+rwx`` the directory ``name`` of ``parent_fd`` once it is ``ident`` (`_pin_dir`; ``O_PATH`` where
-    available, so an unreadable directory can be changed too)."""
-    pin = _pin_dir(parent_fd, name, ident, _PIN_FLAGS)
-    try:
-        mode = stat.S_IMODE(os.fstat(pin).st_mode)
-        if mode & 0o700 != 0o700:
-            os.chmod(f"/proc/self/fd/{pin}" if _O_PATH else pin, mode | 0o700)
-    finally:
-        os.close(pin)
-
-
-def _tree_at(parent_fd: int, name: str, ident: tuple[int, int],
-             prepare: Callable[[int, str, tuple[int, int]], None]) -> Generator[os.stat_result, None, None]:
-    """The ``lstat`` of every entry below the real directory ``name`` of ``parent_fd`` (only while it is ``ident``),
-    depth-first, each directory ``prepare``d and then opened ``O_NOFOLLOW`` relative to its verified parent (one
-    descriptor per depth level; a symlink is never followed). `OSError` on any entry it cannot read or verify, on
-    one on another filesystem, and on a nested ``.git`` or bare repository (Git reports a repository inside an
-    ignored directory as that one directory)."""
-    stack: list[tuple[int, Iterator[str]]] = []
-
-    def push(dir_fd: int, child: str, child_ident: tuple[int, int]) -> None:
-        prepare(dir_fd, child, child_ident)
-        stack.append(_listing(dir_fd, child, child_ident))
-        if _holds_bare_repo(stack[-1][0]):
-            raise OSError(errno.EEXIST, "it holds a nested bare Git repository")
-
-    try:
-        push(parent_fd, name, ident)
-        while stack:
-            fd, names = stack[-1]
-            child = next(names, None)
-            if child is None:
-                os.close(stack.pop()[0])
-                continue
-            if child == _NESTED_GIT:
-                raise OSError(errno.EEXIST, "it holds a nested .git repository")
-            st = os.lstat(child, dir_fd=fd)
-            _same_device(st, ident[0])
-            yield st
-            if stat.S_ISDIR(st.st_mode):
-                push(fd, child, (st.st_dev, st.st_ino))
-    finally:
-        for fd, _ in stack:
-            os.close(fd)
-
-
-def _inspected_size(parent_fd: int, name: str, ident: tuple[int, int]) -> int:
-    """Exact logical bytes below the verified directory ``name`` of ``parent_fd`` (an inode with several links
-    counts once), read entirely through `_tree_at`: `OSError` when any of it cannot be read or it holds a nested
-    ``.git``, so such an entry is never stripped."""
-    total, seen = 0, set()
-    with contextlib.closing(_tree_at(parent_fd, name, ident, _keep_mode)) as entries:
-        for st in entries:
-            if stat.S_ISDIR(st.st_mode) or (st.st_nlink > 1 and (st.st_dev, st.st_ino) in seen):
-                continue
-            seen.add((st.st_dev, st.st_ino))
-            total += st.st_size
-    return total
-
-
 def _remove_unchanged(wt_path: Path, parts: Sequence[str], is_dir: bool, ident: tuple[int, int]) -> None:
     """Remove ``parts`` below ``wt_path`` once its ancestors are reached ``O_NOFOLLOW`` and it is still ``ident``
     (a directory made writable by `_tree_at`, then deleted by `_remove_tree`: a failure there is `_PartlyRemoved`)."""
@@ -1479,126 +631,9 @@ def _remove_unchanged(wt_path: Path, parts: Sequence[str], is_dir: bool, ident: 
             os.unlink(parts[-1], dir_fd=fd)
 
 
-def _listing(parent_fd: int, name: str, ident: tuple[int, int]) -> tuple[int, Iterator[str]]:
-    """The `_pin_dir` descriptor of ``name`` (``ident``) and its entry names; nothing left open on `OSError`."""
-    fd = _pin_dir(parent_fd, name, ident, _SUBDIR_FLAGS)
-    try:
-        return fd, iter(os.listdir(fd))
-    except OSError:
-        os.close(fd)
-        raise
-
-
-def _remove_tree(parent_fd: int, name: str, ident: tuple[int, int], listed: tuple[int, Iterator[str]]) -> None:
-    """Delete the directory ``name`` of ``parent_fd`` (``ident``, its `_listing` ``listed``, closed here), all of it
-    already made writable. Every entry is unlinked relative to a descriptor pinned to its verified directory, never
-    by re-resolving a path, and each directory is re-checked right before its own ``rmdir``: one swapped in meanwhile
-    is refused (``ESTALE``) and never touched."""
-    stack = [(parent_fd, name, ident, *listed)]
-    try:
-        while stack:
-            up, own, own_ident, fd, names = stack[-1]
-            child = next(names, None)
-            if child is None:
-                os.close(stack.pop()[3])
-                if _leaf_ident(up, own, True)[:2] != own_ident:
-                    raise OSError(errno.ESTALE, "it changed since it was scanned")
-                os.rmdir(own, dir_fd=up)
-                continue
-            st = os.lstat(child, dir_fd=fd)
-            _same_device(st, ident[0])
-            if stat.S_ISDIR(st.st_mode):
-                stack.append((fd, child, (st.st_dev, st.st_ino), *_listing(fd, child, (st.st_dev, st.st_ino))))
-            else:
-                os.unlink(child, dir_fd=fd)
-    finally:
-        for entry in stack:
-            os.close(entry[3])
-
-
 # --- Local-forge landing: release the landed branch's managed Build worktree, then delete the branch ---------------
 
-_MANAGED_WORKTREE_RE = re.compile(r"\At_[0-9a-f]+\Z")
-_STATUS_FAILED = "could not be inspected (git status failed)"
-_CHECKOUT_BATCH = 256  # raw-vs-blob mismatches re-checked per `git checkout-index` run
 _READ_CHUNK = 64 * 1024  # tracked files are hashed and compared in bounded chunks, never read whole
-
-
-def _release_hold_reason(
-    holder: Mapping[str, Any], managed_root: Path, sha: str, owners: Optional[Mapping[str, str]],
-) -> Optional[str]:
-    real = holder.get("real")
-    if not real or Path(real).parent != managed_root or not _MANAGED_WORKTREE_RE.fullmatch(Path(real).name):
-        return "is not a managed .worktrees/<task> worktree"
-    if holder.get("locked"):
-        return "is locked"
-    if str(holder.get("head_sha") or "").lower() != sha.lower():
-        return f"is not at {sha[:12]}"
-    if holder.get("state") not in ("clean", "ignored"):
-        return str(holder.get("detail") or _STATUS_FAILED)
-    if owners is None:
-        return "ownership could not be verified (Kanban unreadable)"
-    card = owners.get(str(holder["path"]))
-    return f"is the workspace of active card {card}" if card else None
-
-
-def release_decision(
-    holders: Sequence[Mapping[str, Any]], checkout_root: str | Path, sha: str,
-    active_cards: Optional[Mapping[str, str]],
-) -> list[tuple[str, Optional[str], str]]:
-    """Pure (no I/O): ``(path, hold reason or None, action)`` for every worktree holding a landed branch.
-
-    Each holder carries ``path`` (as git lists it), ``real`` (its resolved path when it is a real, non-symlink
-    directory, else ``None``), ``locked``, ``head_sha`` and the `_release_state` ``state`` / ``detail``.
-    ``checkout_root`` is the resolved main checkout; ``active_cards`` maps a holder ``path`` to the id of the active
-    Kanban card owning it, or is ``None`` when Kanban ownership could not be read. Only an unlocked
-    ``<checkout_root>/.worktrees/t_<hex>`` worktree at exactly ``sha`` that no active card owns may be released: a
-    ``clean`` one is removed (``"remove"``), one holding non-regenerable ignored files is only detached
-    (``"detach"``, nothing deleted); any other state holds with its ``detail``."""
-    managed_root = Path(checkout_root) / ".worktrees"
-    return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards),
-             "detach" if h.get("state") == "ignored" else "remove") for h in holders]
-
-
-def _is_git_dir(dirs: list[str], files: list[str]) -> bool:
-    """Git's own repository test: ``HEAD`` plus ``objects/`` and ``refs/`` (or a ``commondir`` pointer)."""
-    return "HEAD" in files and ("commondir" in files or {"objects", "refs"} <= set(dirs))
-
-
-def _release_nested_repo_refusal(wt_path: Path) -> Optional[_Refusal]:
-    """Local-landing release only (the prune fallback keeps `_nested_repo_refusal`): refuse when any directory below
-    ``wt_path`` holds ``.git`` or is itself a (bare) git directory, or cannot be listed (fail closed: it might hide
-    one). Symlinked directories are never followed."""
-    unreadable: list[OSError] = []
-    for root, dirs, files in os.walk(wt_path, onerror=unreadable.append):
-        if Path(root) != wt_path and (".git" in dirs or ".git" in files or _is_git_dir(dirs, files)):
-            return (("review", f"contains nested repository {root}"), "", None)
-    if unreadable:
-        return (("review", f"cannot inspect {unreadable[0].filename} for nested repositories"), "", None)
-    return None
-
-
-def _hides_index_entries(path: Path) -> bool:
-    """Whether any index entry is not a plain cached (``H``) one, e.g. assume-unchanged (lowercase tag) or
-    skip-worktree (``S``), or the index cannot be listed: `git status` and `git worktree remove` skip edits to
-    such files."""
-    proc = _facade._run_git_ro(["ls-files", "-v", "-z"], cwd=path)
-    return proc.returncode != 0 or any(not e.startswith("H ") for e in proc.stdout.split("\0") if e)
-
-
-def _open_tracked(path: Path, mode: str) -> Optional[BinaryIO]:
-    """``path`` opened for reading when it is a regular file (never a followed symlink) whose executable bit matches
-    the index ``mode``, else ``None``; `OSError` when it cannot be opened."""
-    fh = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
-    try:
-        st = os.fstat(fh.fileno())
-    except OSError:
-        fh.close()
-        raise
-    if stat.S_ISREG(st.st_mode) and bool(st.st_mode & stat.S_IXUSR) == (mode == "100755"):
-        return fh
-    fh.close()
-    return None
 
 
 def _tracked_oid(path: Path, mode: str, algo: str) -> Optional[str]:
@@ -1652,57 +687,6 @@ def _differs_from_checkout(path: Path, suspects: Sequence[tuple[str, str]]) -> b
                                               for name, mode in suspects)
 
 
-def _smudged(path: Path, names: Sequence[str]) -> Optional[set[str]]:
-    """The ``names`` with a ``filter`` attribute (a clean/smudge pair can store bytes its checkout rewrites, so a raw
-    hash matching the blob proves nothing), or ``None`` when git cannot tell (fail closed)."""
-    if not names:
-        return set()
-    attrs = run_git(["--no-optional-locks", "check-attr", "-z", "--stdin", "filter"], cwd=path,
-                    input_text=b"".join(os.fsencode(n) + b"\0" for n in names), text=False, capture_errors=True,
-                    timeout=120, env=clean_git_env())
-    if attrs.returncode != 0:
-        return None
-    fields = attrs.stdout.split(b"\0")
-    return {os.fsdecode(fields[i]) for i in range(0, len(fields) - 2, 3)
-            if fields[i + 2] not in (b"unspecified", b"unset")}
-
-
-def _gitlink_holds_data(path: Path) -> bool:
-    """Whether a gitlink (submodule) path holds anything: a file or symlink in its place, an entry in its directory
-    (an uninitialized submodule directory with local files passes `git status` and `git worktree remove` deletes
-    them), or a directory that cannot be listed. A missing or empty directory holds nothing."""
-    if not os.path.lexists(path):
-        return False
-    if path.is_symlink() or not path.is_dir():
-        return True
-    try:
-        with os.scandir(path) as listing:
-            return next(listing, None) is not None
-    except OSError:
-        return True
-
-
-def _staged_entries(path: Path) -> Optional[tuple[str, list[tuple[str, str, str, str]]]]:
-    """``(object format, [(name, mode, oid, stage)])`` for every index entry but gitlinks, or ``None`` on any git
-    error, unknown object format or a gitlink that is unmerged or holds data (`_gitlink_holds_data`)."""
-    env = clean_git_env()
-    fmt = run_git_ro(["rev-parse", "--show-object-format"], cwd=path, capture_errors=True, env=env)
-    listing = run_git_ro(["ls-files", "--stage", "-z"], cwd=path, text=False, capture_errors=True, timeout=120, env=env)
-    algo = fmt.stdout.strip()
-    if fmt.returncode or listing.returncode or algo not in ("sha1", "sha256"):
-        return None
-    entries: list[tuple[str, str, str, str]] = []
-    for entry in filter(None, listing.stdout.split(b"\0")):
-        meta, _, raw_name = entry.partition(b"\t")
-        mode, oid, stage = meta.decode("ascii").split(" ")
-        name = os.fsdecode(raw_name)
-        if mode != "160000":
-            entries.append((name, mode, oid, stage))
-        elif stage != "0" or _gitlink_holds_data(path / name):
-            return None
-    return algo, entries
-
-
 def _raw_tracked_drift(path: Path) -> bool:
     """Whether any tracked file's raw bytes differ from what checking out its index entry would write.
 
@@ -1745,21 +729,6 @@ def _manifest_regenerable_dirs(checkout: Path, sha: str) -> list[str]:
     except (ValueError, RecursionError):
         return []
     return audit_regenerable_dirs(manifest) if isinstance(manifest, dict) else []
-
-
-def _held_ignored(ignored: Sequence[str], is_real_chain: Callable[[str], bool], dirs: Sequence[str]) -> list[str]:
-    """Pure: the ``ignored`` entries (already outside the built-in regenerable list) NOT under a manifest
-    ``regenerable_dirs`` path (`pruned_path_filter`) that passes ``is_real_chain``."""
-    pruned = pruned_path_filter((), dirs)
-    return [rel for rel in ignored if not (pruned(rel) and is_real_chain(rel))]
-
-
-def _status_hold(path: Path, tracked: list[str], untracked: list[str], nested: list[str]) -> Optional[str]:
-    if tracked:
-        return f"has {len(tracked)} uncommitted tracked change(s), e.g. {tracked[0]}"
-    if untracked:
-        return f"has {len(untracked)} untracked file(s), e.g. {untracked[0]}"
-    return f"contains nested repository {path / nested[0]}" if nested else None
 
 
 def _hidden_hold(path: Path) -> Optional[str]:
@@ -1806,22 +775,6 @@ def _release_board(kanban_db_path: Optional[str | Path]) -> tuple[Optional[Path]
     return db_path, bool(kanban_db_path) or db_path is None or os.path.lexists(db_path)
 
 
-def _release_owners(
-    holders: list[dict[str, Any]], branch: str, board: tuple[Optional[Path], bool],
-) -> Optional[dict[str, str]]:
-    """``{holder path: active card id}``, or ``None`` when a Kanban board that should exist cannot be read."""
-    db_path, required = board
-    cards, err = _query_active_cards(db_path, required=required)
-    if err:
-        return None
-    owners: dict[str, str] = {}
-    for holder in holders:
-        card = _match_active_card(cards, Path(holder["path"]), branch)
-        if card:
-            owners[holder["path"]] = str(card.get("id"))
-    return owners
-
-
 def _live_release_reason(
     checkout: Path, path: str, branch: str, sha: str, root: Path, board: tuple[Optional[Path], bool],
 ) -> tuple[Optional[str], str, Optional[str]]:
@@ -1836,31 +789,6 @@ def _live_release_reason(
     holder = _release_holder(live, sha, checkout)
     ((_, reason, action),) = release_decision([holder], root, sha, _release_owners([holder], branch, board))
     return reason or _moved_during_scan(checkout, path, branch, sha), action, holder["detail"]
-
-
-def _moved_during_scan(checkout: Path, path: str, branch: str, sha: str) -> Optional[str]:
-    """HEAD, branch and lock re-read after the slow cleanliness scan, right before the removal. ``git worktree
-    remove`` takes no expected HEAD, so a commit landing between this read and the removal is the residual window."""
-    current, err = _live_worktree_entry(checkout, path)
-    if err:
-        return f"could not be re-listed: {err}"
-    if not current or current.get("branch") != branch or current.get("bare") \
-            or str(current.get("head_sha") or "").lower() != sha.lower():
-        return f"is not at {sha[:12]}"
-    return "is locked" if current.get("locked") else None
-
-
-def _release_base_refusal(checkout: Path, branch: str, base_branch: str, landed: str) -> Optional[str]:
-    """Why ``branch`` must not be deleted as landed on ``base_branch``: it is the base, or the base no
-    longer contains ``landed`` (the landing commit, or ``sha`` itself when it was merged)."""
-    if base_branch == branch:
-        return f"base branch {base_branch!r} is not another branch"
-    proc = run_git_ro(["merge-base", "--is-ancestor", landed, f"refs/heads/{base_branch}"], cwd=checkout,
-                      capture_errors=True, env=clean_git_env())
-    if proc.returncode == 1:
-        return f"'{base_branch}' no longer contains {landed[:12]}"
-    return None if proc.returncode == 0 else f"could not confirm '{base_branch}' contains {landed[:12]}: " \
-        f"{git_err(proc, 'merge-base')}"
 
 
 def release_local_branch(
@@ -1912,29 +840,6 @@ def _remove_holders(
             return f"worktree '{holder['path']}' {problem}"
         if action == "detach":
             notes.append(f"worktree '{holder['path']}' was kept, detached at {sha[:12]}: it holds {detail}")
-    return None
-
-
-def _release_worktree(checkout: Path, path: str, branch: str, sha: str, action: str) -> Optional[str]:
-    """``git worktree remove`` (never ``--force``) or `_detach_worktree`; why it failed, else ``None``."""
-    if action == "detach":
-        return _detach_worktree(Path(path), branch, sha)
-    proc = _facade._run_git(["worktree", "remove", path], cwd=checkout, timeout=120)
-    return None if proc.returncode == 0 else f"could not be removed: {git_err(proc, 'worktree remove')}"
-
-
-def _detach_worktree(wt: Path, branch: str, sha: str) -> Optional[str]:
-    """Detach ``wt``'s HEAD at ``sha`` only while it still resolves to ``sha`` (compare-and-swap; no file is touched),
-    then confirm HEAD is detached at exactly ``sha``; why not, else ``None``."""
-    proc = _facade._run_git(["update-ref", "--no-deref", "-m", f"factonio: release landed branch {branch}", "HEAD",
-                             sha, sha], cwd=wt, timeout=120)
-    if proc.returncode != 0:
-        return f"could not be detached: {git_err(proc, 'update-ref')}"
-    env = clean_git_env()
-    symbolic = run_git_ro(["symbolic-ref", "-q", "HEAD"], cwd=wt, capture_errors=True, env=env)
-    head = run_git_ro(["rev-parse", "--verify", "-q", "HEAD"], cwd=wt, capture_errors=True, env=env)
-    if symbolic.returncode != 1 or head.returncode != 0 or head.stdout.strip().lower() != sha.lower():
-        return f"could not be confirmed detached at {sha[:12]}"
     return None
 
 
