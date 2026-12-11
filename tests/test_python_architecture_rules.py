@@ -4,8 +4,8 @@ rule-preserving `--write-baseline`, the `--base` shrink-only ratchet (real temp 
 (checked with the `sarif` Report Parser and `reports.gate_report`), over real temp source trees.
 
 Also the Go / Rust graph checker template (`.factonio/architecture_graph_check.py`) over stubbed `go list` /
-`cargo metadata` output (and a real `go list` when `go` is on PATH), the pure `harness.arch_starter` kit and the
-non-clobbering `prove.scaffold_arch_starter` writer."""
+`cargo metadata` output (and a real `go list` / `cargo metadata` when the toolchain runs), the pure
+`harness.arch_starter` kit and the non-clobbering `prove.scaffold_arch_starter` writer."""
 
 from __future__ import annotations
 
@@ -612,9 +612,32 @@ GO_PACKAGES = [
 ]
 
 
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def _dep(name: str, kind: Optional[str] = None, path: Optional[str] = None) -> dict[str, Any]:
+    """A real-`cargo metadata`-shaped dependency: a path one (``source`` null) or a crates.io one (``path`` null)."""
+    return {"name": name, "kind": kind, "rename": None, "source": None if path else CRATES_IO, "path": path}
+
+
 def _crate(name: str, *deps: tuple[str, Optional[str]]) -> dict[str, Any]:
+    """A workspace member at ``@ROOT@/<name>``; ``app-*`` deps are path deps on sibling members."""
     return {"id": f"path+file:///@ROOT@/{name}#0.1.0", "name": name, "manifest_path": f"@ROOT@/{name}/Cargo.toml",
-            "dependencies": [{"name": dep, "kind": kind} for dep, kind in deps]}
+            "dependencies": [_dep(dep, kind, f"@ROOT@/{dep}" if dep.startswith("app-") else None)
+                             for dep, kind in deps]}
+
+
+def _member(name: str, *deps: dict[str, Any]) -> dict[str, Any]:
+    return {"id": f"path+file:///@ROOT@/crates/{name}#0.1.0", "name": name,
+            "manifest_path": f"@ROOT@/crates/{name}/Cargo.toml", "dependencies": list(deps)}
+
+
+def _workspace(*crates: dict[str, Any]) -> dict[str, Any]:
+    return {"packages": list(crates), "workspace_members": [c["id"] for c in crates]}
+
+
+# `serde` is a local member path-depending on `app`, while `app` depends on crates.io `serde` (real cargo shape).
+NAME_COLLISION = _workspace(_member("serde", _dep("app", path="@ROOT@/crates/app")), _member("app", _dep("serde")))
 
 
 CRATES = [_crate("app-core", ("serde", None), ("tokio", None), ("app-testkit", "dev")),
@@ -810,6 +833,32 @@ class TestGraphSources(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "cargo metadata printed"):
                 graph.cargo_graph(bad, "/r")
 
+    def test_cargo_graph_classifies_by_source_and_member_path_never_by_name(self):
+        def build(meta: dict[str, Any]) -> Any:
+            return graph.cargo_graph(json.loads(json.dumps(meta).replace("@ROOT@", "/r")), "/r")
+
+        found = build(NAME_COLLISION)
+        self.assertEqual((found.internal, found.external),
+                         ({"app": set(), "serde": {"app"}}, {"app": {"serde"}, "serde": set()}))
+        self.assertEqual(graph.cycles(found.internal), [])
+        own = build(_workspace(_member("serde", _dep("serde"))))
+        self.assertEqual((own.internal, own.external), ({"serde": set()}, {"serde": {"serde"}}),
+                         "a member's crates.io namesake is an external edge, not a dropped self-loop")
+        git = {**_dep("serde", path="@ROOT@/crates/serde"), "source": "git+https://example.com/serde#abc"}
+        for label, dep, internal in (
+                ("non-member path dep", _dep("serde", path="@ROOT@/vendor/serde"), set()),
+                ("source wins over path", git, set()),
+                ("synthetic dep without source or path", {"name": "serde", "kind": None}, set()),
+                ("renamed path dep", {**_dep("serde", path="@ROOT@/crates/serde/"), "rename": "s"}, {"serde"}),
+                ("root-relative path dep", _dep("serde", path="crates/x/../serde"), {"serde"}),
+                ("target named by member dir", _dep("alias", path="@ROOT@/crates/serde"), {"serde"})):
+            with self.subTest(label):
+                found = build(_workspace(_member("serde"), _member("app", dep)))
+                self.assertEqual((found.internal["app"], found.external["app"]),
+                                 (internal, set() if internal else {"serde"}))
+        self_dep = build(_workspace(_member("app", _dep("app", path="@ROOT@/crates/app"))))
+        self.assertEqual((self_dep.internal, self_dep.external), ({"app": set()}, {"app": set()}))
+
     def test_patterns_use_the_source_separators(self):
         go, rust = graph.SEPARATORS["go"], graph.SEPARATORS["rust"]
         self.assertTrue(graph.matches("net/http", "net", go))
@@ -843,6 +892,14 @@ class TestGraphCli(unittest.TestCase):
                                                       "new forbidden import in pure-core module app-db: rusqlite"])
         repo.set_baseline({"pure_core_modules": ["app-db"], "pure_core_forbidden_imports": ["app-c*"]})
         self.assertEqual(repo.run()[1], "new forbidden import in pure-core module app-db: app-core\n")
+
+    def test_crates_io_namesake_of_a_member_is_no_cycle_but_still_a_forbidden_target(self):
+        repo = _GraphRepo(self, "rust", NAME_COLLISION)
+        self.assertEqual(repo.run(), (0, "architecture_graph_check: no new violations\n", ""))
+        repo.set_baseline({"forbidden_edges": [{"from": "app", "to": "serde"}], "pure_core_modules": ["app"],
+                           "pure_core_forbidden_imports": ["serde"]})
+        self.assertEqual(repo.run(), (1, "new forbidden edge: app -> serde (rule app -> serde)\n"
+                                         "new forbidden import in pure-core module app: serde\n", ""))
 
     def test_tool_and_build_errors_exit_2(self):
         repo = _GraphRepo(self, "go", [_pkg("a", DepsErrors=[{"Err": "missing"}]), _pkg("b", Incomplete=True)])
@@ -1156,6 +1213,39 @@ class TestGraphSarif(unittest.TestCase):
                 self.assertRegex(err, "^architecture_graph_check: .*Errno")
         self.assertEqual(os.listdir(repo.root / "real" / "sub"), [])
         self.assertEqual(repo.run("--sarif", str(repo.root / "real" / "sub" / "nested.sarif"))[0], 0)
+
+
+def _cargo_runs() -> bool:
+    try:
+        return subprocess.run(["cargo", "--version"], capture_output=True, timeout=60, check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@unittest.skipUnless(_cargo_runs(), "no runnable cargo toolchain")
+class TestRealCargoMetadata(unittest.TestCase):
+    def test_a_member_named_like_a_crates_io_dependency(self):
+        tmp = tempfile.TemporaryDirectory(prefix="arch-cargo-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(os.path.realpath(tmp.name))
+        package = '[package]\nname = "{}"\nversion = "{}"\nedition = "2021"\n\n[dependencies]\n{}\n'
+        files = {"Cargo.toml": '[workspace]\nmembers = ["crates/serde", "crates/app"]\nresolver = "2"\n',
+                 "crates/serde/Cargo.toml": package.format("serde", "99.0.0", 'app = { path = "../app" }'),
+                 "crates/app/Cargo.toml": package.format("app", "0.1.0", 'serde = "1"'),
+                 "crates/serde/src/lib.rs": "", "crates/app/src/lib.rs": ""}
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        baseline = root / "baseline.json"
+        baseline.write_text(json.dumps({"forbidden_edges": [{"from": "app", "to": "serde"}]}), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "FACTONIO_BASE_REF"}
+        with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = graph.main(["--source", "rust", "--root", str(root), "--baseline", str(baseline), "--json"])
+        self.assertEqual((code, err.getvalue()), (1, ""))
+        self.assertEqual(json.loads(out.getvalue())["violations"], ["new forbidden edge: app -> serde (rule app -> "
+                                                                    "serde)"])
 
 
 @unittest.skipUnless(shutil.which("go"), "go is not on PATH")

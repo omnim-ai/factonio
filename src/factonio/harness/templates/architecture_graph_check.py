@@ -11,8 +11,9 @@ pre-existing debt. The graph comes from the toolchain itself, never from parsing
   ``Incomplete`` fails closed (exit 2). Non-empty ``IgnoredGoFiles`` (build-constraint blind spots) fail unless
   ``allow_ignored_go_files`` is true; ``TestImports`` / ``XTestImports`` count only with ``include_test_imports``.
 - ``--source rust``: ``cargo metadata --format-version 1 --no-deps --offline`` in ``--root``. Nodes are the
-  ``workspace_members`` crates; normal dependencies always count, ``dev`` ones only with ``include_dev_deps`` and
-  ``build`` ones only with ``include_build_deps``.
+  ``workspace_members`` crates; a dependency is internal only when it is a path dependency (``source`` null) whose
+  canonical ``path`` is a member's manifest directory, never by name alone, otherwise external. Normal dependencies
+  always count, ``dev`` ones only with ``include_dev_deps`` and ``build`` ones only with ``include_build_deps``.
 
 Rules (bottom -> top ``layers``; patterns are an exact name or prefix, ``/``-separated for Go packages and
 ``-`` / ``_``-separated for Rust crates, or ``fnmatchcase`` when containing ``*?[``):
@@ -185,6 +186,14 @@ def _counted(dep: Mapping[str, Any], include_dev: bool, include_build: bool) -> 
     return kind is None or (kind == "dev" and include_dev) or (kind == "build" and include_build)
 
 
+def _dep_dir(real_root: str, dep: Mapping[str, Any]) -> str:
+    """A path dependency's canonical directory; ``""`` for a registry / git (``source`` set) or path-less one."""
+    path = dep.get("path")
+    if dep.get("source") is not None or not isinstance(path, str) or not path:
+        return ""
+    return os.path.realpath(os.path.join(real_root, path))
+
+
 def cargo_graph(meta: Any, real_root: str, include_dev: bool = False, include_build: bool = False) -> Graph:
     """The workspace crate graph of ``cargo metadata --format-version 1 --no-deps`` output."""
     if not isinstance(meta, dict) or not isinstance(meta.get("packages"), list) \
@@ -194,14 +203,20 @@ def cargo_graph(meta: Any, real_root: str, include_dev: bool = False, include_bu
     crates = [p for p in meta["packages"] if isinstance(p, dict) and p.get("id") in members]
     if any(not isinstance(p.get("name"), str) or not isinstance(p.get("dependencies"), list) for p in crates):
         raise ValueError("cargo metadata printed a workspace package without a name or dependencies list")
-    names = {p["name"] for p in crates}
+    by_dir = {os.path.realpath(os.path.dirname(os.path.join(real_root, p["manifest_path"]))): p["name"]
+              for p in crates if isinstance(p.get("manifest_path"), str) and p["manifest_path"]}
     graph = Graph({}, {}, {}, {})
     for crate in crates:
-        deps = {d["name"] for d in crate["dependencies"] if isinstance(d, dict) and isinstance(d.get("name"), str)
-                and _counted(d, include_dev, include_build)} - {crate["name"]}
-        graph.internal.setdefault(crate["name"], set()).update(deps & names)
-        graph.external.setdefault(crate["name"], set()).update(deps - names)
-        graph.paths[crate["name"]] = _rel_or(real_root, crate.get("manifest_path"), MANIFESTS["rust"])
+        name = crate["name"]
+        internal, external = graph.internal.setdefault(name, set()), graph.external.setdefault(name, set())
+        for dep in crate["dependencies"]:
+            if isinstance(dep, dict) and isinstance(dep.get("name"), str) and _counted(dep, include_dev, include_build):
+                target = by_dir.get(_dep_dir(real_root, dep))
+                if target is None:
+                    external.add(dep["name"])
+                elif target != name:
+                    internal.add(target)
+        graph.paths[name] = _rel_or(real_root, crate.get("manifest_path"), MANIFESTS["rust"])
     return graph
 
 
