@@ -6,9 +6,9 @@
 // out of tree under os.tmpdir() keyed by sha256(bun.lock). Gates that write scratch files (jscpd,
 // Stryker), and every gate without a local install, run in a temp staging dir holding copies of
 // their inputs and a `node_modules` link; the staging dir is removed afterwards. Either way the
-// checkout is never written.
+// checkout is never written, except a command's declared `sarif` report under the gitignored `build/`.
 import { createHash, randomBytes } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -21,6 +21,8 @@ interface Command {
   /** Executable under node_modules/.bin, or `bun` for the running Bun itself. */
   readonly bin: string;
   readonly args: readonly string[];
+  /** Repo-relative file (under `build/`) that receives the command's stdout, a SARIF 2.1.0 log, instead of the console. */
+  readonly sarif?: string;
 }
 
 interface Gate {
@@ -42,6 +44,18 @@ export const GATES: Readonly<Record<string, Gate>> = {
   lint: {
     commands: [{ bin: "oxlint", args: ["-c", ".oxlintrc.json", "--deny-warnings", "src/desktop", "tools/desktop"] }],
     inputs: [".oxlintrc.json", "src/desktop", "tools/desktop"],
+  },
+  // Structural limits (max-params, max-depth, max-lines-per-function) on production `src/desktop/` code only.
+  structure: {
+    commands: [{
+      bin: "oxlint",
+      args: [
+        "-c", ".factonio/oxlint-structure.json", "--deny-warnings", "--ignore-pattern", "src/desktop/test/**",
+        "--ignore-pattern", "**/*.test.ts", "--ignore-pattern", "**/*.test.tsx", "--format", "sarif", "src/desktop",
+      ],
+      sarif: "build/factonio/structure-js.sarif",
+    }],
+    inputs: [".factonio/oxlint-structure.json", "src/desktop"],
   },
   arch: {
     commands: [
@@ -79,6 +93,17 @@ export const GATES: Readonly<Record<string, Gate>> = {
 function run(bin: string, args: readonly string[], cwd: string): number {
   const proc = Bun.spawnSync([bin, ...args], { cwd, stdin: "ignore", stdout: "inherit", stderr: "inherit" });
   return proc.exitCode ?? 1;
+}
+
+/** `run`, with stdout written to the repo-relative `sarif` file in the checkout (always rewritten). */
+function runToSarif(bin: string, args: readonly string[], cwd: string, sarif: string): number {
+  const proc = Bun.spawnSync([bin, ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+  const out = join(ROOT, sarif);
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(out, proc.stdout);
+  const code = proc.exitCode ?? 1;
+  console.log(`desktop-gate: exit ${code}, SARIF written to ${sarif}`);
+  return code;
 }
 
 /** `node_modules` for the committed lockfile, installed once per lockfile hash outside the checkout. */
@@ -139,8 +164,13 @@ function withStage<T>(inputs: readonly string[], modules: string, body: (stage: 
   }
 }
 
+function runCommand(c: Command, modules: string, cwd: string): number {
+  const bin = binPath(modules, c.bin);
+  return c.sarif === undefined ? run(bin, c.args, cwd) : runToSarif(bin, c.args, cwd, c.sarif);
+}
+
 function runAll(commands: readonly Command[], modules: string, cwd: string): number {
-  const codes = commands.map(c => run(binPath(modules, c.bin), c.args, cwd));
+  const codes = commands.map(c => runCommand(c, modules, cwd));
   return codes.find(code => code !== 0) ?? 0;
 }
 

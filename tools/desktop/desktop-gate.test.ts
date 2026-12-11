@@ -64,6 +64,24 @@ describe("GATES.test", () => {
   });
 });
 
+describe("GATES.structure", () => {
+  test("lints only production src/desktop/ code with the structure config and writes SARIF under build/", () => {
+    const structure = GATES["structure"];
+    expect(structure?.commands.map(c => [c.bin, ...c.args].join(" "))).toEqual([
+      "oxlint -c .factonio/oxlint-structure.json --deny-warnings --ignore-pattern src/desktop/test/** "
+        + "--ignore-pattern **/*.test.ts --ignore-pattern **/*.test.tsx --format sarif src/desktop",
+    ]);
+    expect(structure?.commands.map(c => c.sarif)).toEqual(["build/factonio/structure-js.sarif"]);
+    expect(structure?.inputs).toEqual([".factonio/oxlint-structure.json", "src/desktop"]);
+    expect(structure?.stage).toBeUndefined();
+  });
+
+  test("no other gate redirects its output to a report file", () => {
+    const redirected = Object.entries(GATES).filter(([, g]) => g.commands.some(c => c.sarif !== undefined));
+    expect(redirected.map(([name]) => name)).toEqual(["structure"]);
+  });
+});
+
 describe("copyInputs", () => {
   const withDirs = (body: (root: string, stage: string) => void): void => {
     const root = mkdtempSync(join(tmpdir(), "desktop-gate-copy-root-"));

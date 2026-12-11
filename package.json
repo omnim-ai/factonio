@@ -6,6 +6,7 @@
     "build:desktop": "bun tools/desktop/build-desktop.ts",
     "desktop:typecheck": "bun tools/desktop/desktop-gate.ts typecheck",
     "desktop:lint": "bun tools/desktop/desktop-gate.ts lint",
+    "desktop:structure": "bun tools/desktop/desktop-gate.ts structure",
     "desktop:arch": "bun tools/desktop/desktop-gate.ts arch",
     "desktop:test": "bun tools/desktop/desktop-gate.ts test",
     "desktop:health": "bun tools/desktop/desktop-gate.ts health",
