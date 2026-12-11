@@ -1,0 +1,17 @@
+{
+  "categories": {
+    "correctness": "off",
+    "nursery": "off",
+    "pedantic": "off",
+    "perf": "off",
+    "restriction": "off",
+    "style": "off",
+    "suspicious": "off"
+  },
+  "rules": {
+    "eslint/max-params": ["error", {"max": 5}],
+    "eslint/max-depth": ["error", {"max": 4}],
+    "eslint/max-lines-per-function": ["error", {"max": 50, "skipBlankLines": true, "skipComments": true}]
+  },
+  "ignorePatterns": ["build/**", "dist/**", "coverage/**"]
+}

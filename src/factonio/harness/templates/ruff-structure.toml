@@ -1,0 +1,10 @@
+# Factonio Python structure recipe (ruff), written as .factonio/ruff-structure.toml by
+# `hermes factonio harness structure-starter --stack python`. Stable pylint rules, no --preview needed:
+#   uvx ruff check --config .factonio/ruff-structure.toml .
+[lint]
+select = ["PLR0912", "PLR0913", "PLR0915"]
+
+[lint.pylint]
+max-branches = 12
+max-args = 5
+max-statements = 50

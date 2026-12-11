@@ -55,6 +55,7 @@ from ..harness import (
     prove_red_before_green,
     run_mechanical_checks,
     scaffold_arch_starter,
+    scaffold_structure_starter,
     scaffold_flag_starter,
     scaffold_formal_starter,
     scaffold_o11y_starter,
@@ -62,6 +63,7 @@ from ..harness import (
     verify_formal_model,
     verify_formal_trace,
 )
+from ..harness.structure_starter import STRUCTURE_STARTER_STACKS
 from ..repos.cache_gc import SELECTORS as CACHE_SELECTORS, cache_status, prune_caches
 from ..repos.issues import triage_repo_issues
 from ..repos.worktrees import SIZE_NOTE, human_size
@@ -620,6 +622,23 @@ def _print_harness_arch_starter(res: dict[str, Any]) -> None:
         print(f"\n--- {item['path']} ---\n{item['content']}", end="")
 
 
+def _print_harness_structure_starter(res: dict[str, Any]) -> None:
+    if res.get("refused"):
+        print(f"REFUSED: {res['repo']} structure starter: {res.get('error')} (nothing written)")
+        return
+    verb = "WOULD WRITE" if res.get("dry_run") else "WROTE"
+    print(f"{verb}: {res['repo']} {res['stack']} structure starter ({len(res['files'])} files)")
+    for item in res["files"]:
+        print(f"  {item['role']}: {item['path']}")
+    print(f"  run check: {res['run_check']}")
+    for step in res["next_steps"]:
+        print(f"  next: {step}")
+    for hook in res["suggested_hooks"]:
+        print(f"  suggested hook: {json.dumps(hook)}")
+    for item in res["files"] if res.get("dry_run") else []:
+        print(f"\n--- {item['path']} ---\n{item['content']}", end="")
+
+
 _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "init": _print_harness_init,
     "show": _print_harness_show,
@@ -638,6 +657,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "o11y-starter": _print_harness_o11y_starter,
     "flag-starter": _print_harness_flag_starter,
     "arch-starter": _print_harness_arch_starter,
+    "structure-starter": _print_harness_structure_starter,
 }
 
 
@@ -2369,14 +2389,15 @@ def _parser_harness(sub: Any) -> Any:
         "Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
         "the owner-approved cache environment and setup of a Worktree, scaffold a non-clobbering formal starter kit "
         "(formal-starter), OTLP/JSON span capture (o11y-starter) or feature-flag audit script and registry "
-        "(flag-starter), Go / Rust architecture graph check and baseline (arch-starter), or (owner only) approve "
-        "the exact "
+        "(flag-starter), Go / Rust architecture graph check and baseline (arch-starter), git-relative file-LOC "
+        "check, config and native-linter structural recipe (structure-starter), or (owner only) approve the exact "
         "auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
                                       "verify-trace", "verify-model", "run-mechanical-checks", "approve", "migrate",
                                       "env", "setup",
-                                      "formal-starter", "o11y-starter", "flag-starter", "arch-starter"],
+                                      "formal-starter", "o11y-starter", "flag-starter", "arch-starter",
+                                      "structure-starter"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path (env / setup: the registered "
                    "checkout or one of its linked Worktrees).")
@@ -2434,7 +2455,9 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--revoke", action="store_true", help="approve: clear the Repository's active approval.")
     p.add_argument("--stack", default=None,
                    help="formal-starter / o11y-starter (required): python, js_ts, go or rust (the emitter's or "
-                   "capture's language); arch-starter (required): go or rust (the architecture graph source).")
+                   "capture's language); arch-starter (required): go or rust (the architecture graph source); "
+                   "structure-starter: python, js_ts, go, rust or generic (default; the include globs and native "
+                   "recipe).")
     p.add_argument("--name", default=None,
                    help="formal-starter: Quint module / file stem (default state_machine; ^[a-z][a-z0-9_]{0,47}$).")
     p.add_argument("--backend", default=None, choices=FORMAL_STARTER_BACKENDS,
@@ -2574,6 +2597,32 @@ def _run_harness_arch_starter(args: Any) -> dict[str, Any]:
         raise ValueError(f"harness arch-starter could not write the kit (nothing kept): {exc}") from exc
 
 
+def _structure_starter_refusal(args: Any) -> Optional[str]:
+    if getattr(args, "force", False):
+        return "harness structure-starter never overwrites existing files; --force is not supported"
+    for flag in ("name", "backend"):
+        if getattr(args, flag, None) is not None:
+            return f"harness structure-starter writes fixed files; --{flag} is not supported"
+    stack = getattr(args, "stack", None)
+    if stack is not None and stack not in STRUCTURE_STARTER_STACKS:
+        return f"harness structure-starter requires --stack {'|'.join(STRUCTURE_STARTER_STACKS)}; got {stack!r}"
+    return None
+
+
+def _run_harness_structure_starter(args: Any) -> dict[str, Any]:
+    """Unsupported arguments are a ``refused`` result (``REFUSED:``, exit 1), never a write; ``--stack`` defaults to
+    ``generic``."""
+    dry_run = bool(getattr(args, "dry_run", False))
+    refusal = _structure_starter_refusal(args)
+    if refusal is not None:
+        return {"ok": False, "written": False, "dry_run": dry_run, "refused": True, "repo": args.repo,
+                "stack": getattr(args, "stack", None), "error": refusal}
+    try:
+        return scaffold_structure_starter(args.repo, stack=args.stack or "generic", dry_run=dry_run)
+    except OSError as exc:  # the partial write is already rolled back
+        raise ValueError(f"harness structure-starter could not write the kit (nothing kept): {exc}") from exc
+
+
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
@@ -2589,6 +2638,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "o11y-starter": _run_harness_o11y_starter,
     "flag-starter": _run_harness_flag_starter,
     "arch-starter": _run_harness_arch_starter,
+    "structure-starter": _run_harness_structure_starter,
 }
 
 

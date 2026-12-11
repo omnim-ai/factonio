@@ -1,7 +1,8 @@
 """Standalone starter helpers shipped as templates: `crap_check.py` (SARIF complexity + coverage CRAP into a
 `code_health` report), `baseline_ratchet.py` (shrink-only JSON-array baseline), `depcruise_to_sarif.py`
-(dependency-cruiser JSON into SARIF) and `flag_audit_check.py` (feature-flag
-lifecycle scan into a `flag_audit` report), over real temp git repos."""
+(dependency-cruiser JSON into SARIF), `flag_audit_check.py` (feature-flag lifecycle scan into a `flag_audit` report)
+and `structure_check.py` (git-relative file-LOC ratchet) over real temp git repos, plus the pure
+`harness/structure_starter.py` core, its native-linter recipes and the `prove.scaffold_structure_starter` shell."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +36,9 @@ from factonio.adapters.reports.code_health import CodeHealthReportParser
 from factonio.adapters.reports.flag_audit import FlagAuditReportParser
 from factonio.adapters.reports.sarif import SarifReportParser
 from factonio.harness import profiles as hp
+from factonio.harness import prove
+from factonio.harness import structure_starter as ss
+from factonio.harness.schema import validate_hooks
 from factonio.harness.reports import check_preexisting_report, gate_report, report_config
 
 TEMPLATES = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
@@ -1451,6 +1456,375 @@ class TestDepcruiseToSarif(_RepoCase):
         self.assertEqual(names, ["no-circular", "not-to-unresolvable", "no-orphans"])  # the active rules
         commented = [line.split('"')[1] for line in lines if line.lstrip().startswith("//   name:")]
         self.assertEqual([name.split("-")[0] for name in commented], ["layers", "layers", "pure", "pure"])
+
+
+structure_check = _load("structure_check")
+_STRUCTURE_HOOK = {
+    "name": "structure", "kind": "code_health",
+    "command": "mkdir -p build/factonio && python3 .factonio/structure_check.py --sarif build/factonio/structure.sarif",
+    "optional": False, "report": {"parser": "sarif", "path": "build/factonio/structure.sarif"},
+    "description": "Gate file sizes: no new file over max_file_loc and no oversized file growing (see "
+                   ".factonio/structure.json).",
+}
+# stack -> (recipe template, recipe path, native command after `mkdir -p build/factonio && `, SARIF report, limits)
+_NATIVE = {
+    "python": ("ruff-structure.toml", ".factonio/ruff-structure.toml",
+               "uvx ruff check --config .factonio/ruff-structure.toml --output-format sarif --output-file "
+               "build/factonio/structure-python.sarif .", "build/factonio/structure-python.sarif",
+               "ruff PLR0912 / PLR0913 / PLR0915: at most 12 branches, 5 arguments and 50 statements per function"),
+    "js_ts": ("oxlint-structure.json", ".factonio/oxlint-structure.json",
+              "npx --no-install oxlint -c .factonio/oxlint-structure.json -f sarif > build/factonio/structure-js.sarif",
+              "build/factonio/structure-js.sarif", "oxlint max-params 5, max-depth 4 and max-lines-per-function 50"),
+    "go": ("golangci-structure.yml", ".factonio/golangci-structure.yml",
+           "golangci-lint run --config .factonio/golangci-structure.yml "
+           "--output.sarif.path=build/factonio/structure-go.sarif ./...", "build/factonio/structure-go.sarif",
+           "golangci-lint funlen (60 lines, 40 statements) and nestif (complexity 5)"),
+    "rust": ("clippy-structure.toml", ".factonio/clippy-structure/clippy.toml",
+             'CLIPPY_CONF_DIR="$PWD/.factonio/clippy-structure" cargo clippy --workspace --all-targets -- '
+             "-A clippy::all -D clippy::too_many_arguments -D clippy::too_many_lines", None,
+             "clippy too_many_arguments (5) and too_many_lines (50)"),
+}
+
+
+def _structure_templates() -> dict[str, str]:
+    return {name: (TEMPLATES / name).read_text(encoding="utf-8")
+            for name in ("structure_check.py", *(row[0] for row in _NATIVE.values()))}
+
+
+class TestStructureStarterCore(unittest.TestCase):
+    def test_stacks_templates_and_configs(self) -> None:
+        self.assertEqual(ss.STRUCTURE_STARTER_STACKS, ("python", "js_ts", "go", "rust", "generic"))
+        self.assertEqual(ss.structure_starter_template_names("generic"), ("structure_check.py",))
+        includes = {"python": ["**/*.py"], "js_ts": ["**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx"],
+                    "go": ["**/*.go"], "rust": ["**/*.rs"], "generic": ["src/**/*"]}
+        for stack in ss.STRUCTURE_STARTER_STACKS:
+            with self.subTest(stack=stack):
+                if stack != "generic":
+                    self.assertEqual(ss.structure_starter_template_names(stack),
+                                     ("structure_check.py", _NATIVE[stack][0]))
+                config = ss.structure_starter_config(stack)
+                self.assertEqual(config, {"schema_version": 1, "max_file_loc": 500, "include": includes[stack],
+                                          "exclude": [".factonio/**", ".venv/**", "build/**", "dist/**",
+                                                      "node_modules/**", "target/**", "vendor/**"],
+                                          "overrides": {}})
+                self.assertEqual(structure_check.parse_config(config).include, tuple(includes[stack]))
+        for bad in ("java", None, ["go"], "Go"):
+            for fn in (ss.structure_starter_template_names, ss.structure_starter_config,
+                       ss.structure_starter_suggested_hooks, ss.structure_starter_next_steps):
+                with self.assertRaisesRegex(ValueError, r"^--stack must be one of python, js_ts, go, rust, "
+                                                        rf"generic; got {re.escape(repr(bad))}$"):
+                    fn(bad)
+
+    def test_suggested_hooks_are_exact_and_valid_harness_hooks(self) -> None:
+        self.assertEqual(ss.structure_starter_suggested_hooks("generic"), [_STRUCTURE_HOOK])
+        for stack, (_, _, command, report, limits) in _NATIVE.items():
+            with self.subTest(stack=stack):
+                native = {"name": f"structure-{stack}", "kind": "code_health",
+                          "command": f"mkdir -p build/factonio && {command}", "optional": False,
+                          "description": f"Gate function structure: {limits}.",
+                          **({"report": {"parser": "sarif", "path": report}} if report else {})}
+                hooks = ss.structure_starter_suggested_hooks(stack)
+                self.assertEqual(hooks, [_STRUCTURE_HOOK, native])
+                self.assertEqual([(h["name"], h["kind"], h.get("report", {}).get("path")) for h in validate_hooks(hooks)],
+                                 [("structure", "code_health", "build/factonio/structure.sarif"),
+                                  (f"structure-{stack}", "code_health", report)])
+
+    def test_next_steps_and_rendered_kit(self) -> None:
+        tail = ("Ask the owner to declare the suggested_hooks in a schema-v4 .factonio/harness.json and approve them; "
+                "then hermes factonio harness check . --run-hooks gates them.")
+        head = ["Tune include, exclude, max_file_loc and overrides in .factonio/structure.json (overrides may only "
+                "tighten once committed).",
+                "Check file sizes: python3 .factonio/structure_check.py --base origin/main (exit 0 clean, 1 new or "
+                "grown oversized file or loosened config, 2 config / read / git error); oversized files already at "
+                "the merge-base are grandfathered while they do not grow."]
+        self.assertEqual(ss.structure_starter_next_steps("generic"), [*head, tail])
+        templates = _structure_templates()
+        for stack, (name, path, command, _, _) in _NATIVE.items():
+            with self.subTest(stack=stack):
+                self.assertEqual(ss.structure_starter_next_steps(stack),
+                                 [*head, f"Run the native structural check: {command}", tail])
+                kit = ss.render_structure_starter(stack, templates)
+                self.assertEqual(list(kit), ["files", "suggested_hooks", "run_check", "next_steps"])
+                self.assertEqual([(f["path"], f["role"]) for f in kit["files"]],
+                                 [(".factonio/structure_check.py", "script"), (".factonio/structure.json", "config"),
+                                  (path, "recipe")])
+                self.assertEqual((kit["files"][0]["content"], kit["files"][2]["content"]),
+                                 (templates["structure_check.py"], templates[name]))
+                self.assertEqual(kit["files"][1]["content"],
+                                 json.dumps(ss.structure_starter_config(stack), indent=2) + "\n")
+                self.assertEqual((kit["run_check"], kit["suggested_hooks"], kit["next_steps"]),
+                                 ("python3 .factonio/structure_check.py", ss.structure_starter_suggested_hooks(stack),
+                                  ss.structure_starter_next_steps(stack)))
+        self.assertEqual(len(ss.render_structure_starter("generic", {"structure_check.py": "x"})["files"]), 2)
+        for broken in ({}, {"structure_check.py": " \n"}, {"structure_check.py": "x", "ruff-structure.toml": ""},
+                       {"structure_check.py": "x", "ruff-structure.toml": 3}):
+            with self.assertRaisesRegex(ValueError, r"^missing structure starter template "
+                                                    r"(structure_check\.py|ruff-structure\.toml)$"):
+                ss.render_structure_starter("python", broken)
+
+    def test_recipes_configure_only_the_structural_rules(self) -> None:
+        import tomllib
+
+        ruff = tomllib.loads((TEMPLATES / "ruff-structure.toml").read_text(encoding="utf-8"))
+        self.assertEqual(ruff, {"lint": {"select": ["PLR0912", "PLR0913", "PLR0915"],
+                                         "pylint": {"max-branches": 12, "max-args": 5, "max-statements": 50}}})
+        clippy = tomllib.loads((TEMPLATES / "clippy-structure.toml").read_text(encoding="utf-8"))
+        self.assertEqual(clippy, {"too-many-arguments-threshold": 5, "too-many-lines-threshold": 50})
+        oxlint = json.loads((TEMPLATES / "oxlint-structure.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(oxlint["categories"].values()), {"off"})
+        self.assertEqual(sorted(oxlint["categories"]), ["correctness", "nursery", "pedantic", "perf", "restriction",
+                                                        "style", "suspicious"])
+        self.assertEqual(oxlint["rules"], {"eslint/max-params": ["error", {"max": 5}],
+                                           "eslint/max-depth": ["error", {"max": 4}],
+                                           "eslint/max-lines-per-function": [
+                                               "error", {"max": 50, "skipBlankLines": True, "skipComments": True}]})
+        golangci = [line for line in (TEMPLATES / "golangci-structure.yml").read_text(encoding="utf-8").splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(golangci, ['version: "2"', "run:", "  relative-path-mode: wd", "linters:", "  default: none",
+                                    "  enable:", "    - funlen", "    - nestif", "  settings:", "    funlen:",
+                                    "      lines: 60", "      statements: 40", "    nestif:", "      min-complexity: 5",
+                                    "issues:", "  max-issues-per-linter: 0", "  max-same-issues: 0"])
+
+    @unittest.skipUnless(shutil.which("uvx"), "uvx is not installed")
+    def test_ruff_recipe_runs_live_without_preview(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factonio-ruff-structure-") as tmp:
+            _write(Path(tmp), "m.py", "def f(a, b, c, d, e, g):\n    return a\n\n\ndef ok(a):\n    return a\n")
+            proc = subprocess.run(["uvx", "ruff", "check", "--no-cache", "--config",
+                                   str(TEMPLATES / "ruff-structure.toml"), "--output-format", "concise", "."],
+                                  cwd=tmp, capture_output=True, text=True, check=False, timeout=300)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual([line.split(" ")[1] for line in proc.stdout.splitlines() if line.startswith("m.py:")],
+                         ["PLR0913"])
+
+
+class TestScaffoldStructureStarter(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="factonio-structure-starter-")
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve() / "svc"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q")
+
+    def _tree(self) -> list[str]:
+        return sorted(str(p.relative_to(self.repo)) for p in self.repo.rglob("*") if ".git" not in p.parts)
+
+    def test_writes_all_or_nothing_and_never_clobbers(self) -> None:
+        dry = prove.scaffold_structure_starter(str(self.repo), stack="go", dry_run=True)
+        self.assertEqual((dry["ok"], dry["written"], dry["stack"], self._tree()), (True, False, "go", []))
+        self.assertEqual(dry["files"][2]["content"], (TEMPLATES / "golangci-structure.yml").read_text("utf-8"))
+        res = prove.scaffold_structure_starter(str(self.repo))
+        self.assertEqual((res["ok"], res["written"], res["stack"], res["suggested_hooks"]),
+                         (True, True, "generic", [_STRUCTURE_HOOK]))
+        self.assertEqual(self._tree(), [".factonio", ".factonio/structure.json", ".factonio/structure_check.py"])
+        self.assertEqual(oct((self.repo / ".factonio/structure.json").stat().st_mode & 0o777), "0o600")
+        again = prove.scaffold_structure_starter(str(self.repo), stack="python")
+        self.assertEqual((again["ok"], again["refused"], again["existing"]),
+                         (False, True, [".factonio/structure_check.py", ".factonio/structure.json"]))
+        self.assertNotIn(".factonio/ruff-structure.toml", self._tree())
+
+    def test_symlinked_or_dangling_targets_refuse_and_a_failed_write_rolls_back(self) -> None:
+        outside = self.repo.parent / "outside"
+        outside.mkdir()
+        (self.repo / ".factonio").mkdir()
+        (self.repo / ".factonio/clippy-structure").symlink_to(outside, target_is_directory=True)
+        res = prove.scaffold_structure_starter(str(self.repo), stack="rust")
+        self.assertEqual((res["refused"], res["existing"]), (True, [".factonio/clippy-structure"]))
+        (self.repo / ".factonio/clippy-structure").unlink()
+        (self.repo / ".factonio/ruff-structure.toml").symlink_to("nowhere")
+        res = prove.scaffold_structure_starter(str(self.repo), stack="python")
+        self.assertEqual((res["refused"], res["existing"]), (True, [".factonio/ruff-structure.toml"]))
+        (self.repo / ".factonio/ruff-structure.toml").unlink()
+        real, calls = prove._write_new, []
+
+        def flaky(dir_fd: int, name: str, content: str, created: list[Any]) -> None:
+            calls.append(name)
+            if len(calls) == 3:
+                raise OSError("disk full")
+            real(dir_fd, name, content, created)
+
+        with mock.patch.object(prove, "_write_new", flaky), self.assertRaisesRegex(OSError, "disk full"):
+            prove.scaffold_structure_starter(str(self.repo), stack="rust")
+        self.assertEqual((calls, self._tree()), (["structure_check.py", "structure.json", "clippy.toml"],
+                                                 [".factonio"]))
+        self.assertEqual(os.listdir(outside), [])
+        with self.assertRaisesRegex(ValueError, "--stack must be one of"):
+            prove.scaffold_structure_starter(str(self.repo), stack="java")
+
+
+def _structure_config(**overrides: Any) -> str:
+    return json.dumps({"schema_version": 1, "max_file_loc": 10, "include": ["**/*.py"], "exclude": [".factonio/**"],
+                       **overrides})
+
+
+class TestStructureCheck(_RepoCase):
+    """`structure_check.py` over a repo whose committed `src/a.py` has 20 lines (over the limit of 10)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        _write(self.repo, ".factonio/structure.json", _structure_config())
+        _write(self.repo, "src/small.py", "x = 1\n")
+        _commit_all(self.repo, "config")
+
+    def check(self, *argv: str) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with _env(), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = structure_check.main(["--root", str(self.repo), *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def report(self, *argv: str) -> dict[str, Any]:
+        code, out, err = self.check("--json", *argv)
+        return {"code": code, **json.loads(out)} if out else {"code": code, "err": err}
+
+    def test_globs_overrides_and_config_validation(self) -> None:
+        match = structure_check.glob_match
+        self.assertEqual([match(p, "**/*.py") for p in ("a.py", "a/b/c.py", "a.pyc", "a/b.txt")],
+                         [True, True, False, False])
+        self.assertEqual([match(p, "src/**") for p in ("src/a", "src/a/b.rs", "src", "srcx/a")],
+                         [True, True, False, False])
+        self.assertEqual([match(p, "*.py") for p in ("a.py", "d/a.py")], [True, False])
+        self.assertEqual([match(p, "a/[!b]?.[ch]") for p in ("a/cx.c", "a/bx.c", "a/c/.c", "a/cx.h", "a/cxy.c")],
+                         [True, False, False, True, False])
+        self.assertEqual([match(p, "a[b") for p in ("a[b", "ab")], [True, False])
+        self.assertEqual([match(p, "a/**/b/*.go") for p in ("a/b/x.go", "a/q/r/b/x.go", "a/b/c/x.go")],
+                         [True, True, False])
+        config = structure_check.parse_config({"schema_version": 1, "max_file_loc": 50, "include": ["**/*"],
+                                               "overrides": {"src/**": 40, "src/*.py": 30, "src/a.py": 900,
+                                                             "s*/b.py": 5, "src/c*.py": 70, "src/c?.py": 60}})
+        limits = {p: structure_check.effective_limit(p, config)
+                  for p in ("src/a.py", "src/b.py", "src/x/y.py", "lib/z.py", "src/cd.py")}
+        self.assertEqual(limits, {"src/a.py": 900, "src/b.py": 30, "src/x/y.py": 40, "lib/z.py": 50,
+                                  "src/cd.py": 60})
+        for doc, why in (([], "config must be a JSON object"),
+                         ({"schema_version": True, "max_file_loc": 1, "include": ["a"]}, "schema_version must be 1"),
+                         ({"schema_version": 1.0, "max_file_loc": 1, "include": ["a"]}, "schema_version must be 1"),
+                         ({"schema_version": 1, "max_file_loc": 2.0, "include": ["a"]}, "max_file_loc must be an int"),
+                         ({"schema_version": 1, "max_file_loc": True, "include": ["a"]}, "max_file_loc must be an int"),
+                         ({"schema_version": 1, "max_file_loc": 0, "include": ["a"]}, "max_file_loc must be an int"),
+                         ({"schema_version": 1, "max_file_loc": 1, "include": []}, "include must be a non-empty list"),
+                         ({"schema_version": 1, "max_file_loc": 1, "include": ["a"], "exclude": "b"},
+                          "exclude must be a list"),
+                         ({"schema_version": 1, "max_file_loc": 1, "include": ["a"], "extra": 1},
+                          "unknown config key"),
+                         ({"schema_version": 1, "max_file_loc": 1, "include": ["a"], "overrides": []},
+                          "overrides must be an object"),
+                         ({"schema_version": 1, "max_file_loc": 1, "include": ["a"], "overrides": {"b": False}},
+                          r"overrides\['b'\] must be an int"),
+                         *(({"schema_version": 1, "max_file_loc": 1, "include": [glob]}, "include entry")
+                           for glob in ("", "/a", "a\\b", "a//b", "./a", "a/../b", "a/", 3))):
+            with self.subTest(doc=doc), self.assertRaisesRegex(ValueError, why):
+                structure_check.parse_config(doc)
+        for text in ('{"schema_version": 1, "schema_version": 1}', '{"max_file_loc": NaN}', "{"):
+            with self.assertRaises(ValueError):
+                structure_check.config_from_text(text, "c")
+
+    def test_git_relative_ratchet_grandfathers_shrinks_and_flags_growth_and_new_files(self) -> None:
+        self.assertEqual(self.report("--no-base")["violations"],
+                         [{"path": "src/a.py", "loc": 20, "limit": 10, "base_loc": None}])
+        clean = self.report("--base", "HEAD")
+        self.assertEqual((clean["code"], clean["ok"], clean["violations"], clean["checked_files"]), (0, True, [], 2))
+        self.assertEqual(clean["grandfathered"], [{"path": "src/a.py", "loc": 20, "limit": 10, "base_loc": 20}])
+        _write(self.repo, "src/a.py", SOURCE[:-7])  # 19 lines: shrinking stays grandfathered
+        self.assertEqual(self.check("--base", "HEAD")[:2], (0, "structure_check: 2 files checked, no violations "
+                                                                "(1 grandfathered)\n"))
+        _write(self.repo, "src/a.py", SOURCE + "more\n")
+        _write(self.repo, "src/new.py", "y\n" * 11)
+        _write(self.repo, ".factonio/huge.py", "z\n" * 99)  # excluded
+        _write(self.repo, "notes.txt", "n\n" * 99)  # not included
+        code, out, _ = self.check("--base", "HEAD")
+        self.assertEqual((code, out), (1, "src/a.py: 21 lines > limit 10 (grew from 20)\n"
+                                          "src/new.py: 11 lines > limit 10 (new file)\n"))
+        with _env(FACTONIO_BASE_REF="HEAD"), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(structure_check.main(["--root", str(self.repo), "--json"]), 1)
+        self.assertEqual(json.loads(stdout.getvalue())["base"], _git(self.repo, "rev-parse", "HEAD"))
+
+    def test_config_may_only_tighten_against_the_merge_base(self) -> None:
+        cases = (({"max_file_loc": 11}, ["max_file_loc raised from 10 to 11",
+                                         "effective limit raised for src/a.py (10 -> 11), src/small.py (10 -> 11)"]),
+                 ({"include": ["src/**/*.py"]}, ["include glob '**/*.py' removed"]),
+                 ({"exclude": [".factonio/**", "src/a.py"]}, ["exclude glob 'src/a.py' added"]),
+                 ({"overrides": {"src/a.py": 25}}, ["effective limit raised for src/a.py (10 -> 25)"]))
+        for change, failures in cases:
+            with self.subTest(change=change):
+                _write(self.repo, ".factonio/structure.json", _structure_config(**change))
+                got = self.report("--base", "HEAD")
+                self.assertEqual((got["code"], got["ratchet_failures"]), (1, failures))
+        _write(self.repo, ".factonio/structure.json", _structure_config(overrides={"src/a.py": 25, "x/*.py": 5}))
+        _commit_all(self.repo, "overrides")
+        for overrides, failures in (({"x/*.py": 5}, ["override 'src/a.py' removed"]),
+                                    ({"src/a.py": 26, "x/*.py": 5}, ["override 'src/a.py' raised from 25 to 26",
+                                                                     "effective limit raised for src/a.py (25 -> 26)"]),
+                                    ({"src/a.py": 20, "x/*.py": 4, "src/*.py": 3}, [])):
+            _write(self.repo, ".factonio/structure.json", _structure_config(overrides=overrides))
+            self.assertEqual(self.report("--base", "HEAD")["ratchet_failures"], failures)
+        self.assertEqual(self.report("--no-base")["ratchet_failures"], [])
+        many = {f"m{i}.py": "x\n" for i in range(12)}
+        for rel, text in many.items():
+            _write(self.repo, rel, text)
+        _write(self.repo, ".factonio/structure.json", _structure_config(max_file_loc=99))
+        raised = self.report("--base", "HEAD")["ratchet_failures"][-1]
+        self.assertTrue(raised.endswith(" and 4 more"), raised)
+
+    def test_sarif_is_owner_only_deterministic_and_parsed_by_the_host(self) -> None:
+        _write(self.repo, "src/new.py", "y\n" * 11)
+        _write(self.repo, ".factonio/structure.json", _structure_config(max_file_loc=10, include=["src/**/*.py"]))
+        (self.repo / "build").mkdir()
+        alias = self.tmp / "alias"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        out = alias / "build" / "structure.sarif"
+        self.assertEqual(self.check("--base", "HEAD", "--sarif", str(out))[0], 1)
+        sarif = self.repo / "build" / "structure.sarif"
+        first = sarif.read_bytes()
+        self.assertEqual(sarif.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.check("--base", "HEAD", "--sarif", str(sarif))[0], 1)
+        self.assertEqual(sarif.read_bytes(), first)
+        results = [(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+                    r["message"]["text"], [s["status"] for s in r.get("suppressions", [])])
+                   for r in json.loads(first)["runs"][0]["results"]]
+        self.assertEqual(results, [
+            ("file-loc", "src/a.py", "src/a.py: 20 lines > limit 10 (grandfathered, was 20)", ["accepted"]),
+            ("file-loc", "src/new.py", "src/new.py: 11 lines > limit 10 (new file)", []),
+            ("structure-ratchet", ".factonio/structure.json", "include glob '**/*.py' removed", [])])
+        metrics = SarifReportParser().parse(first).metrics
+        self.assertEqual((metrics["error_count"], metrics["suppressed_count"]), (2, 1))
+
+    def test_unsafe_inputs_exit_2_without_a_traceback(self) -> None:
+        (self.repo / "build/sub").mkdir(parents=True)
+        (self.repo / "link").symlink_to(self.repo / "build", target_is_directory=True)
+        (self.repo / "cfgdir").mkdir()
+        os.mkfifo(self.repo / "fifo")
+        (self.repo / "dangling.json").symlink_to("missing.json")
+        for argv in (["--sarif", str(self.repo / "link/sub/out.sarif")], ["--sarif", str(self.tmp / "out.sarif")],
+                     ["--sarif", str(self.repo / "missing/out.sarif")], ["--sarif", str(self.repo / "link")],
+                     ["--config", str(self.repo / "cfgdir")], ["--config", str(self.repo / "fifo")],
+                     ["--config", str(self.repo / "dangling.json")], ["--config", str(self.repo / "nope.json")],
+                     ["--base", "no-such-ref"], ["--base=-x"]):
+            with self.subTest(argv=argv):
+                code, out, err = self.check("--no-base" if argv[0] == "--sarif" else "--json", *argv)
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err.startswith("structure_check: ") and "Traceback" not in err, err)
+        self.assertFalse(any(p.suffix == ".sarif" for p in self.repo.rglob("*")))
+        _write(self.repo, "src/z.py", "ok\n")
+        (self.repo / "src/link.py").symlink_to(self.repo / "src/a.py")  # symlinks are skipped, never followed
+        self.assertEqual(self.report("--no-base")["checked_files"], 3)
+        for data in (b"caf\xe9\n", b"a\x00b\n"):
+            (self.repo / "src/z.py").write_bytes(data)
+            proc = subprocess.run([sys.executable, "-I", str(TEMPLATES / "structure_check.py"), "--no-base"],
+                                  cwd=self.repo, capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 2)
+            self.assertRegex(proc.stderr, r"^structure_check: src/z\.py (is not valid UTF-8|contains a NUL byte)")
+
+    def test_outside_git_a_bounded_walk_skips_dot_git_and_symlinks(self) -> None:
+        plain = self.tmp / "plain"
+        _write(plain, "src/big.py", "x\n" * 11)
+        _write(plain, ".git/hooks/huge.py", "x\n" * 99)
+        _write(plain, ".factonio/structure.json", _structure_config())
+        (plain / "src/alias").symlink_to(self.repo / "src", target_is_directory=True)
+        stdout = io.StringIO()
+        with _env(), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(structure_check.main(["--root", str(plain), "--json"]), 1)
+            self.assertEqual(structure_check.main(["--root", str(plain), "--base", "main"]), 2)
+        self.assertEqual(json.loads(stdout.getvalue().split("\n}\n")[0] + "\n}")["violations"],
+                         [{"path": "src/big.py", "loc": 11, "limit": 10, "base_loc": None}])
 
 
 if __name__ == "__main__":
