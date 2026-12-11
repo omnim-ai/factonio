@@ -19,7 +19,9 @@ __all__ = [
     "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
     "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
     "CountersignV2", "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2",
-    "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse",
+    "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse", "EvidenceDraftFlagV2",
+    "EvidenceDraftRequest", "EvidenceDraftRowV2", "UnverifiedClaimV2", "DraftSourceV2", "EvidenceDraftV2",
+    "DraftModelV2", "EvidenceDraftResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -71,8 +73,7 @@ INBOX_PREVIEW_MAX: Final = 5
 
 
 class AttentionPreviewV2(_Wire):
-    kind: InboxKindV2
-    title: str
+    kind: InboxKindV2; title: str
 
 
 class AttentionSummaryV2(_Wire):
@@ -133,7 +134,6 @@ class ActionDescriptor(_Wire):
 
 # --- /v2 ---------------------------------------------------------------------------------------------------------
 
-
 class ActionInputV2(_Wire):
     """A value the human supplies before posting an `ActionV2` (posted under ``name`` beside the pins)."""
 
@@ -175,8 +175,7 @@ class ActionV2(_Wire):
 
 
 class V2ErrorDetail(_Wire):
-    code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable"]
-    message: str
+    code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable", "busy"]; message: str
 
 
 class V2Error(_Wire):
@@ -186,27 +185,22 @@ class V2Error(_Wire):
 
 
 class TaxonomyDecisionType(_Wire):
-    code: str
-    label: str
+    code: str; label: str
     category: Literal["human", "gate", "lifecycle", "verification", "audit", "system"]
     importance: Literal["routine", "key", "attention"]
     aliases: list[str]
 
 
 class TaxonomyResult(_Wire):
-    code: str
-    label: str
-    tone: Literal["ok", "bad", "warn", "info", "muted"]
+    code: str; label: str; tone: Literal["ok", "bad", "warn", "info", "muted"]
 
 
 class TaxonomyEntry(_Wire):
-    code: str
-    label: str
+    code: str; label: str
 
 
 class TaxonomyPhase(_Wire):
-    code: str
-    label: str
+    code: str; label: str
 
 
 class TaxonomyResponse(_Wire):
@@ -222,6 +216,7 @@ class TaxonomyResponse(_Wire):
     inbox_lanes: list[TaxonomyEntry]  # `InboxLaneV2` codes in inbox order and their labels
     phases: list[TaxonomyPhase]  # exactly the phases `POST /v2/trail/decisions` accepts
     card_phases: list[TaxonomyEntry]  # every card phase code (`define` .. `verify-formal`) and its label
+    evidence_keys: list[str]  # the evidence keys that name a verifiable artifact (one closes a finding)
 
     @model_validator(mode="after")
     def _aliases_disjoint(self) -> "TaxonomyResponse":
@@ -360,38 +355,25 @@ class ReposResponse(_Wire):
 
 
 class VerifyPanelMemberV2(_Wire):
-    label: str
-    vendor: Optional[str]
-    model_short: Optional[str]
-    reasoning_effort: Optional[str]
+    label: str; vendor: Optional[str]; model_short: Optional[str]; reasoning_effort: Optional[str]
 
 
 class VerifyPanelV2(_Wire):
-    source: PolicySource
-    valid: bool
-    warning: Optional[str]
-    advisories: list[str]
-    members: list[VerifyPanelMemberV2]
+    source: PolicySource; valid: bool; warning: Optional[str]; advisories: list[str]; members: list[VerifyPanelMemberV2]
 
 
 class WatchdogPolicyV2(_Wire):
-    interval_minutes: int
-    stale_heartbeat_minutes: int
-    initial_progress_minutes: int
+    interval_minutes: int; stale_heartbeat_minutes: int; initial_progress_minutes: int
 
 
 class DoctorCheckV2(_Wire):
-    name: str
-    ok: bool
+    name: str; ok: bool
 
 
 class DoctorSummaryV2(_Wire):
     """Path-free Doctor summary: no ``detail`` text."""
 
-    ok: bool
-    failing: list[str]
-    warnings_count: int
-    checks: list[DoctorCheckV2]
+    ok: bool; failing: list[str]; warnings_count: int; checks: list[DoctorCheckV2]
 
 
 class OtlpEndpointV2(_Wire):
@@ -418,13 +400,8 @@ class TelemetryPolicyV2(_Wire):
 class PolicyResponse(_Wire):
     """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog, trace export, Doctor."""
 
-    defaults: PolicyDefaultsV2
-    phase_models: dict[str, ModelFieldV2]
-    verify_panel: VerifyPanelV2
-    precedence: list[str]
-    watchdog: WatchdogPolicyV2
-    telemetry: TelemetryPolicyV2
-    doctor: DoctorSummaryV2
+    defaults: PolicyDefaultsV2; phase_models: dict[str, ModelFieldV2]; verify_panel: VerifyPanelV2
+    precedence: list[str]; watchdog: WatchdogPolicyV2; telemetry: TelemetryPolicyV2; doctor: DoctorSummaryV2
 
 
 class LedgerItem(_Wire):
@@ -456,11 +433,13 @@ class LedgerItem(_Wire):
     is_superseded: bool
     flagged: bool
     flag_kinds: list[str]
+    finding_resolution: Optional[Literal["correction", "note_only"]] = None  # how a flagged row's finding closes
 
     @model_validator(mode="after")
     def _consistent(self) -> "LedgerItem":
-        if self.is_superseded != bool(self.superseded_by) or self.flagged != bool(self.flag_kinds):
-            raise ValueError("is_superseded / flagged must agree with superseded_by / flag_kinds")
+        if self.is_superseded != bool(self.superseded_by) or self.flagged != bool(self.flag_kinds) \
+                or self.flagged != (self.finding_resolution is not None):
+            raise ValueError("is_superseded / flagged / finding_resolution must agree with superseded_by / flag_kinds")
         return self
 
 
@@ -473,6 +452,9 @@ class LedgerFacets(_Wire):
     by_actor_kind: dict[str, int]
 
 
+class EvidenceDraftFlagV2(_Wire): model_configured: bool  # whether `Draft from session` may call a model
+
+
 class LedgerResponse(_Wire):
     """`GET /v2/trail`: a newest-first keyset page; follow ``next_cursor`` (as ``before``) while ``has_more``."""
 
@@ -481,6 +463,7 @@ class LedgerResponse(_Wire):
     has_more: bool
     total_count: int
     facets: LedgerFacets
+    evidence_draft: EvidenceDraftFlagV2
 
     @model_validator(mode="after")
     def _cursor_iff_more(self) -> "LedgerResponse":
@@ -497,6 +480,18 @@ class TrailDecisionResponseV2(_Wire):
     replayed: bool
 
 
+# `POST /v2/trail/evidence-draft` (read-only): grounded rows only, every ``value`` literally in its ``quote``.
+class EvidenceDraftRequest(_Wire): decision_id: str
+class EvidenceDraftRowV2(_Wire): key: str; value: str; source: str; ref: str; quote: str; confidence: Literal["high", "medium", "low"]
+class UnverifiedClaimV2(_Wire): claim: str; reason: str
+class DraftSourceV2(_Wire): kind: str; available: bool; reason: Optional[str]  # kind: open enum (trail | card | session | model)
+class EvidenceDraftV2(_Wire): kind: Literal["correction", "note"]; phase: str; why: str; evidence: list[EvidenceDraftRowV2]
+class DraftModelV2(_Wire): slot: str; model_short: str
+class EvidenceDraftResponse(_Wire):
+    decision_id: str; status: Literal["drafted", "partial", "nothing_found"]; closes_finding: bool; draft: EvidenceDraftV2
+    unverified: list[UnverifiedClaimV2]; sources: list[DraftSourceV2]; model: Optional[DraftModelV2]
+
+
 # --- /v2 insights -----------------------------------------------------------------------------------------------
 
 _FINITE_WIRE = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
@@ -510,23 +505,16 @@ class InsightsPassTally(_Wire):
 
 
 class InsightsEscapes(_Wire):
-    escaped: int
-    verified: int
+    escaped: int; verified: int
 
 
 class InsightsRetries(_Wire):
-    retries: int
-    units: int
+    retries: int; units: int
 
 
 class InsightsBucket(_Wire):
-    start_ms: int
-    end_ms: int
-    code_check: InsightsPassTally
-    behavior_check: InsightsPassTally
-    escapes: InsightsEscapes
-    retries: InsightsRetries
-    workstreams_started: int
+    start_ms: int; end_ms: int; code_check: InsightsPassTally; behavior_check: InsightsPassTally
+    escapes: InsightsEscapes; retries: InsightsRetries; workstreams_started: int
 
 
 class InsightsTile(_Wire):
@@ -546,11 +534,7 @@ class InsightsTile(_Wire):
 class InsightsPhaseDuration(_Wire):
     model_config = _FINITE_WIRE
 
-    phase: str
-    label: str
-    median_seconds: Optional[float]
-    p90_seconds: Optional[float]
-    count: int
+    phase: str; label: str; median_seconds: Optional[float]; p90_seconds: Optional[float]; count: int
 
 
 class InsightsResponse(_Wire):
@@ -593,15 +577,11 @@ def _non_negative(value: Optional[int], field: str) -> None:
 
 
 class FramingV2(_Wire):
-    define: Optional[str]
-    design: Optional[str]
+    define: Optional[str]; design: Optional[str]
 
 
 class ChangeV2(_Wire):
-    forge: Optional[str]
-    change_id: int | str
-    url: Optional[str]
-    head_sha: Optional[str]
+    forge: Optional[str]; change_id: int | str; url: Optional[str]; head_sha: Optional[str]
     state: Literal["open", "merged", "closed", "unknown"]  # as last confirmed (stored Merge Gate state or landing)
 
 
@@ -787,11 +767,7 @@ class WorkstreamListResponse(_Wire):
 
 
 class StageV2(_Wire):
-    stage: UnitStageV2
-    label: str
-    status: StageStatusV2
-    started_ms: Optional[int]
-    ended_ms: Optional[int]
+    stage: UnitStageV2; label: str; status: StageStatusV2; started_ms: Optional[int]; ended_ms: Optional[int]
 
     @model_validator(mode="after")
     def _ordered(self) -> "StageV2":
@@ -817,66 +793,39 @@ class CheckV2(_Wire):
 
 
 class MergeGateCellV2(_Wire):
-    key: str
-    label: str
-    state: ToneV2
+    key: str; label: str; state: ToneV2
     value: Optional[str]  # the cell's word ("Passed", "Approved", "Up to date", ...)
 
 
 class MergeGateV2(_Wire):
-    state: StageStatusV2
-    method: Optional[str]
-    head_sha: Optional[str]
-    cells: list[MergeGateCellV2]
-    snapshot_ms: Optional[int]
-    stale: bool
+    state: StageStatusV2; method: Optional[str]; head_sha: Optional[str]; cells: list[MergeGateCellV2]
+    snapshot_ms: Optional[int]; stale: bool
 
 
 class CardV2(_Wire):
     """One card of a round: server-inferred ``vendor`` / ``model_short`` and integer timers (``anchor_epoch_ms``:
     start of the open run of a running card; live seconds = ``active_seconds + (now - anchor) / 1000``)."""
 
-    id: str
-    phase: Optional[str]
-    title: str
-    status: str
-    verdict: Optional[str]
-    vendor: Optional[str]
-    model_short: Optional[str]
-    active_seconds: Optional[int]
-    anchor_epoch_ms: Optional[int]
-    panel_id: Optional[str]
+    id: str; phase: Optional[str]; title: str; status: str; verdict: Optional[str]; vendor: Optional[str]
+    model_short: Optional[str]; active_seconds: Optional[int]; anchor_epoch_ms: Optional[int]; panel_id: Optional[str]
 
 
 class RoundV2(_Wire):
-    index: int
-    started_ms: Optional[int]
-    ended_ms: Optional[int]
-    duration_seconds: Optional[int]
-    verdicts: dict[str, str]
-    cards: list[CardV2]
+    index: int; started_ms: Optional[int]; ended_ms: Optional[int]; duration_seconds: Optional[int]
+    verdicts: dict[str, str]; cards: list[CardV2]
 
 
 class PanelLaneV2(_Wire):
-    card_id: str
-    phase: Optional[str]
-    status: str
-    verdict: Optional[str]
-    vendor: Optional[str]
+    card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]
     model_short: Optional[str]
 
 
 class PanelV2(_Wire):
-    id: str
-    consensus: str
-    has_disagreement: bool
-    dissent_lead: Optional[str]
-    lanes: list[PanelLaneV2]
+    id: str; consensus: str; has_disagreement: bool; dissent_lead: Optional[str]; lanes: list[PanelLaneV2]
 
 
 class CountersignV2(_Wire):
-    id: str
-    panel_id: Optional[str]
+    id: str; panel_id: Optional[str]
 
 
 class RetryV2(_Wire):
@@ -918,12 +867,7 @@ class UnitDetailV2(_UnitFieldsV2):
 
 
 class ArenaV2(_Wire):
-    arena_id: str
-    title: Optional[str]
-    status: str
-    target: str
-    created_ms: Optional[int]
-    candidate_count: int
+    arena_id: str; title: Optional[str]; status: str; target: str; created_ms: Optional[int]; candidate_count: int
 
 
 class WorkstreamDetailResponse(_WorkstreamFieldsV2):

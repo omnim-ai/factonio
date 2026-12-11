@@ -152,7 +152,9 @@ describe('Beacon global Inbox popover', () => {
     expect(findAll(pop, n => n.type === 'h2' || n.type === 'h3').map(h => normText(h.node))).toEqual(['2 need you', 'Being handled · nothing needed from you', 'Running · 9'])
     // D2: a needs-you row reveals the item in the sidebar; only a link carrying ↗ changes the canvas.
     expect(revealRows(pop)).toEqual([['button', 'land:1', undefined], ['button', 'harness:acme', undefined]])
-    expect(findAll(pop, byAttr('data-action', 'reveal-item')).map(h => normText(h.node))).toEqual(['Ready to land Item land:1 ctx land:1', 'approve_harness Item harness:acme ctx harness:acme'])
+    // A blocker row: the warn diamond (no kind badge), the title, then `<kind label> · <context>`.
+    expect(findAll(pop, byAttr('data-action', 'reveal-item')).map(h => normText(h.node))).toEqual(['Item land:1 Ready to land · ctx land:1', 'Item harness:acme approve_harness · ctx harness:acme'])
+    expect([findAll(pop, hasCls('fc2-badge')).length, findAll(revealRow(tree, 'land:1').node, byAttr('data-glyph', 'dia')).length, normText(get(pop, hasCls('fc2-pop-head')))]).toEqual([0, 1, '2 need you All chats, all repositories Open page ↗'])
     const hrefs = findAll(pop, n => n.type === 'a' && String(n.props['className']).includes('fc2-pop-row')).map(h => h.node.props['href'])
     // K6: a being-handled row opens where it is watched (the Inspector).
     expect(hrefs[0]).toBe('/factonio?tab=work&ws=alpha&unit=pr%3A1')
@@ -162,7 +164,7 @@ describe('Beacon global Inbox popover', () => {
     // S1: a running unit's spine names the four unit stages, never the framing stage.
     expect(String(findAll(pop, hasCls('fc2-spine'))[0]?.node.props['aria-label'])).toMatch(/^Build \w+, Mechanical Verification \w+, AI Verification \w+, Merge Gate \w+$/)
     expect(normText(pop)).toContain('and 1 more in Work')
-    expect(normText(pop)).toContain('Ready to land Item land:1 ctx land:1')
+    expect([normText(pop).includes('maintenance item'), normText(pop).includes('All sessions')]).toEqual([false, false])
   })
 
   test('Running · N is the served /status running_count, never page 1 of the paginated list', () => {
@@ -247,6 +249,44 @@ describe('Beacon global Inbox popover', () => {
   })
 })
 
+// --- served lanes: blockers only; maintenance is one quiet line ------------------------------------------
+
+const lane = (o: Rec, served: string) => ({ ...o, lane: served, lane_reason: served === 'maintenance' ? `Change ${String(o['id'])} was merged on the forge without a countersign.` : null })
+const MAINTENANCE = Array.from({ length: 5 }, (_, i) => lane(item(`rej:${i}`, 'review_rejection', false, { workstream: null, unit_key: null }), 'maintenance'))
+const CALM_ATT = { need_you_count: 0, running_count: 3, audit_count: 0, preview: [], maintenance_count: 5 }
+const CALM_INBOX = { ...GLOBAL_INBOX, summary: CALM_ATT, items: [lane(item('fyi:2', 'land_change', false), 'handled'), ...MAINTENANCE] }
+
+describe('served lanes in the Beacon, its popover and ::your-turn', () => {
+  test('calm (five maintenance items): no diamond, no warn tone, no blocker row; one quiet `5 maintenance items ↗` to the first in Work', () => {
+    const { tree } = openBeacon(beaconAnswers({ status: status(CALM_ATT), 'inbox/global': CALM_INBOX }))
+    const pop = get(tree, byAttr('role', 'dialog'))
+    expect([normText(beaconBtn(tree)), findAll(beaconBtn(tree), byAttr('data-glyph', 'dia')).length, findAll(tree, byAttr('data-tone', 'warn')).length]).toEqual(['Nothing needs you · 3 running', 0, 0])
+    expect([normText(get(pop, hasCls('fc2-pop-head'))), revealRows(pop), findAll(pop, hasCls('fc2-badge')).length]).toEqual(['Nothing needs you All chats, all repositories Open page ↗', [], 0])
+    // `Being handled` lists the handled lane only; maintenance rows are summarized at the foot, after `Running`.
+    const rows = findAll(pop, n => n.type === 'a' && String(n.props['className']).includes('fc2-pop-row')).map(h => normText(h.node))
+    expect([rows[0], rows.some(t => t.startsWith('Item rej:'))]).toEqual(['Item fyi:2 ctx fyi:2 ↗', false])
+    const foot = link(pop, '5 maintenance items')
+    expect([foot.props['href'], normText(pop).endsWith('5 maintenance items ↗')]).toEqual(['/factonio?tab=work&item=rej%3A0', true])
+    // Absent at zero, and on a gateway that serves no count.
+    for (const summary of [{ ...CALM_ATT, maintenance_count: 0 }, { need_you_count: 0, running_count: 3, preview: [] }]) {
+      const again = get(openBeacon(beaconAnswers({ status: status(CALM_ATT), 'inbox/global': { ...CALM_INBOX, summary } })).tree, byAttr('role', 'dialog'))
+      expect(normText(again).includes('maintenance item')).toBe(false)
+    }
+  })
+
+  test('blocking: `◆ N need you · M running`; a needs_you-lane row is a blocker, a maintenance one never is', () => {
+    const items = [lane(item('land:1', 'land_change', true), 'needs_you'), ...MAINTENANCE]
+    const att = { ...CALM_ATT, need_you_count: 1 }
+    const { tree } = openBeacon(beaconAnswers({ status: status(att), 'inbox/global': { ...CALM_INBOX, summary: att, items } }))
+    expect([normText(beaconBtn(tree)), findAll(beaconBtn(tree), byAttr('data-glyph', 'dia')).length, revealRows(get(tree, byAttr('role', 'dialog')))]).toEqual(['1 needs you · 3 running', 1, [['button', 'land:1', undefined]]])
+    serve({ status: status(att), 'meta/taxonomy': TAXONOMY, [`inbox/session/${S}`]: { ...SESSION_INBOX, items } })
+    const list = get(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })(), hasCls('fc2-yt-items'))
+    expect(revealRows(list)).toEqual([['button', 'land:1', undefined]])
+    serve({ status: status(CALM_ATT), [`inbox/session/${S}`]: { ...SESSION_INBOX, items: MAINTENANCE } })
+    expect(normText(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toContain('Nothing else needs you in this chat.')
+  })
+})
+
 // --- ::your-turn ---------------------------------------------------------------------------------------
 
 function renderYourTurn(props: Rec, ctx: Rec = {}, opts: { focused?: string | null; storage?: Storage } = {}) {
@@ -257,7 +297,7 @@ function renderYourTurn(props: Rec, ctx: Rec = {}, opts: { focused?: string | nu
 }
 
 describe('::your-turn card', () => {
-  test('step, where and command (host clipboard door) plus this session\'s items: needs-you reveal in the sidebar, the rest ↗ the Inspector', async () => {
+  test('step, where and command (host clipboard door) plus this session\'s needs-you items, revealed in the sidebar', async () => {
     serve({ status: status(ATT(2)), 'meta/taxonomy': TAXONOMY, [`inbox/session/${S}`]: SESSION_INBOX })
     const copied: string[] = []
     const render = renderYourTurn({ attrs: { do: 'Rotate key', where: 'terminal', cmd: 'vault rotate' }, sessionId: S }, { os: { writeClipboard: async (t: string) => { copied.push(t); return true } } })
@@ -270,10 +310,11 @@ describe('::your-turn card', () => {
     expect([copied, env.notifications.at(-1)]).toEqual([['vault rotate'], { kind: 'info', message: 'Copied command' }])
     const list = get(tree, hasCls('fc2-yt-items'))
     expect(revealRows(list)).toEqual([['button', 'land:1', undefined], ['button', 'design:a', undefined]])
-    expect(findAll(list, byAttr('data-action', 'reveal-item')).map(h => normText(h.node))).toEqual(['Ready to land Item land:1', 'Approve design Item design:a'])
-    expect(findAll(list, n => n.type === 'a').map(h => [normText(h.node), h.node.props['href']])).toEqual([['Item fyi:1 ↗', '/factonio?tab=work&ws=alpha&unit=pr%3A1']])
+    // Each a warn diamond and the title (no kind badge); a being-handled item is not listed.
+    expect(findAll(list, byAttr('data-action', 'reveal-item')).map(h => normText(h.node))).toEqual(['Item land:1', 'Item design:a'])
+    expect([findAll(list, byAttr('data-glyph', 'dia')).length, findAll(list, hasCls('fc2-badge')).length, findAll(list, n => n.type === 'a')]).toEqual([2, 0, []])
     serve({ status: status(ATT(0)), [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [] } })
-    expect(normText(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toContain('Nothing is waiting on you in this session.')
+    expect(normText(renderYourTurn({ attrs: { do: 'x' }, sessionId: S })())).toContain('Nothing else needs you in this chat.')
     // No v2_inbox: the step card still works, without the list.
     serve({ status: status(ATT(0), []) })
     const old = renderYourTurn({ attrs: { do: 'x' }, sessionId: S })()

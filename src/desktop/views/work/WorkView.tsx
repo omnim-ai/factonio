@@ -4,12 +4,13 @@
 // alone with `Back to Work` (CSS, `data-picked`).
 import type { PluginContext } from '@hermes/plugin-sdk'
 import { useFocusWhen } from '../../api/host'
+import { laneOf } from '../../api/lanes'
 import { navigatePage, useRoute } from '../../api/routes'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import type { InboxItemV2 } from '../../types/api.generated'
 import { useGlobalInbox } from '../inbox/data'
-import { ItemActions, ItemDetail } from '../inbox/InboxItem'
+import { ItemActions, ItemDetail, LaneGlyph } from '../inbox/InboxItem'
 import { GateList } from '../inbox/InboxView'
 import { Inspector } from '../workstreams/Inspector'
 import { useWorkstreamsRoute } from '../workstreams/route'
@@ -21,15 +22,21 @@ type Selection = { readonly item: string } | { readonly ws: string; readonly uni
 const BackToWork = ({ onBack }: { onBack: () => void }) =>
   <button type="button" className="fc2-link fc2-work-back" data-action="back-to-work" onClick={onBack}>{'Back to Work'}</button>
 
-/** A gate: title, served sentence, context, facts, its actions (only when it needs you) and the ways out. */
+/**
+ * A gate: title, served sentence, context, facts, its actions and the ways out. A blocker's first action is the
+ * page's one filled button; a maintenance item says why nothing waits on it (served `lane_reason`) and keeps its
+ * served actions as ordinary buttons; a being-handled item has none.
+ */
 function GateDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
-  return <article className="fc2-work-item" data-needs={item.needs_you ? 'true' : 'false'} data-id={item.id} data-kind={item.kind}>
+  const lane = laneOf(item)
+  return <article className="fc2-work-item" data-needs={item.needs_you ? 'true' : 'false'} data-lane={lane} data-id={item.id} data-kind={item.kind}>
     <header key="h">
       <h2 key="t" className="fc2-view-title">{item.title}</h2>
       <p key="s" className="fc2-sub">{item.sentence}</p>
+      {lane === 'maintenance' && item.lane_reason ? <p key="r" className="fc2-lane-reason"><LaneGlyph key="g" item={item} /><span key="t">{item.lane_reason}</span></p> : null}
     </header>
     <ItemDetail key="d" ctx={ctx} item={item}>
-      {item.needs_you ? <ItemActions ctx={ctx} item={item} rail={false} focus={undefined} /> : null}
+      {lane === 'handled' ? null : <ItemActions ctx={ctx} item={item} rail={false} focus={undefined} emphasis={lane === 'needs_you'} />}
     </ItemDetail>
   </article>
 }
@@ -72,7 +79,7 @@ function Detail({ ctx, sel, route, go, onBack }: { ctx: PluginContext; sel: Sele
 /** `item`, else `ws` [+ `unit`]; with neither, the first needs-you gate is the default detail (wide layouts only). */
 function useSelection(ctx: PluginContext): { sel: Selection; picked: boolean } {
   const { item, ws, unit } = useRoute()
-  const first = useGlobalInbox(ctx).inbox.data?.items.find(i => i.needs_you)?.id
+  const first = useGlobalInbox(ctx).inbox.data?.items.find(i => laneOf(i) === 'needs_you')?.id
   if (item !== null) return { sel: { item }, picked: true }
   if (ws !== null) return { sel: { ws, unit }, picked: true }
   return { sel: first === undefined ? null : { item: first }, picked: false }

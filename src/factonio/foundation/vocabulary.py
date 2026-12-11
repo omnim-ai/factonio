@@ -102,6 +102,12 @@ TRAIL_PHASES: tuple[str, ...] = (
 )
 TRAIL_SIGNALS: tuple[str, ...] = ("all", "key", "attention")
 AUDIT_FINDING_KINDS: tuple[str, ...] = ("missing_evidence", "weak_evidence", "unclosed_escalation", "gate_loosening")
+# Evidence keys that name a verifiable artifact: one closes `weak_evidence`, and an evidence draft proposes only these.
+ARTIFACT_KEYS: tuple[str, ...] = (
+    "change_id", "pr_number", "head_sha", "commit", "patch_id", "command", "proof", "proof_command", "repro",
+    "panel_id", "tests_passed", "tests_run", "occurrences", "url", "files", "decision_id", "gate",
+    "verdict", "lane_count",
+)
 RECALL_CATEGORIES: tuple[str, ...] = ("escapes", "superseded", "rejects_and_blocks", "keyword")
 
 TRIAGE_ACTIONS: tuple[str, ...] = ("triage", "verify_existing_fix")

@@ -162,6 +162,24 @@ describe('Repositories (GET /v2/repos)', () => {
     expect(trust('grp-web')).toBe('Harness approved')
   })
 
+  test('an unapproved harness follows the lane of its served approve_harness item: maintenance is muted with lane_reason', () => {
+    const harnessItem = (lane: string | undefined) => ({
+      id: 'approve_harness-1', kind: 'approve_harness', needs_you: lane === 'needs_you', title: 'Approve the harness of acme-api', sentence: 's', context: null, workstream: null,
+      unit_key: null, repo: 'acme-api', card_id: null, created_ms: null, deep_link: '/v2/repos/acme-api/harness', actions: [APPROVE],
+      ...(lane === undefined ? {} : { lane, lane_reason: lane === 'maintenance' ? 'No workstream is waiting on this harness.' : null }),
+    })
+    const badge = (items: unknown[]) => {
+      answer({ inbox: ok({ scope: 'global', version: 'i', summary: { need_you_count: 0, running_count: 0, preview: [] }, items }) }, [...CAPS, 'v2_inbox'])
+      const trust = get(card(mountRepos().tree(), 'acme-api'), hasCls('fc2-repo-trust'))
+      return [normText(trust), get(trust, hasCls('fc2-badge')).props['data-tone'], trust.props['data-lane']]
+    }
+    expect(badge([harnessItem('maintenance')])).toEqual(['Harness not approved No workstream is waiting on this harness.', 'muted', 'maintenance'])
+    // Needs you, an older gateway without a lane, or no served item: the warn badge and the served harness reason.
+    for (const items of [[harnessItem('needs_you')], [harnessItem(undefined)], [], [{ ...harnessItem('maintenance'), repo: 'grp-web' }]]) {
+      expect(badge(items)).toEqual(['Harness not approved the harness commands changed since the approval', 'warn', undefined])
+    }
+  })
+
   test('Add a repository shows the copyable registration command (there is no add route)', () => {
     answer()
     const m = mountRepos()

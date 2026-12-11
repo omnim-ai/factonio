@@ -2,15 +2,14 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import { focusedSessionAtom, markStepDone, revealItem } from '../../api/host'
 import type { MarkStepDoneResult } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
-import { itemHref } from '../../api/routes'
+import { inLane } from '../../api/lanes'
 import { useState, useValue } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { CopyCommand } from '../../components/CopyCommand'
 import { Glyph } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
-import { NavLink } from '../rail/NavLink'
-import { kindLabel, useSessionInbox, useTaxonomy } from '../rail/railData'
+import { useSessionInbox } from '../rail/railData'
 
 /** `::your-turn{do="…" where="…" cmd="…"}` directive attributes, as parsed by the transcript. */
 export type YourTurnAttrs = Readonly<Record<string, string | undefined>>
@@ -33,23 +32,17 @@ type MarkState = 'pending' | Exclude<MarkStepDoneResult, 'failed'>
 
 const MARK_DONE_LABEL: Readonly<Record<MarkState, string>> = { pending: 'Mark Done', composer: 'Prefilled', clipboard: 'Copied', submitted: 'Done' }
 
-/** This session's inbox items (`GET /v2/inbox?scope=session`): a needs-you item is revealed in the sidebar (`This
- *  chat` when the card's session is the focused one, else `All chats`); the rest open the Inspector (`↗`). */
+/** This session's needs-you items (`GET /v2/inbox?scope=session`, served lane), each revealed in the sidebar (`This
+ *  chat` when the card's session is the focused one, else `All chats`); the rest wait in the sidebar and in Work. */
 function SessionItems({ ctx, session, focused }: { ctx: PluginContext; session: string; focused: boolean }) {
-  const taxonomy = useTaxonomy(ctx)
   const { query, paused } = useSessionInbox(ctx, session)
-  return <ScreenState query={query} paused={paused} isEmpty={d => d.items.length === 0} empty="Nothing is waiting on you in this session.">
+  return <ScreenState query={query} paused={paused} isEmpty={d => inLane(d.items, 'needs_you').length === 0} empty="Nothing else needs you in this chat.">
     {data => <ul className="fc2-yt-items">
-      {data.items.map(i => <li key={i.id}>
-        {i.needs_you
-          ? <button type="button" className="fc2-nav-row" data-action="reveal-item" data-id={i.id} onClick={() => { revealItem(ctx, i.id, focused ? 'session' : 'global') }}>
-            <Badge key="b" tone="warn">{kindLabel(taxonomy, i.kind)}</Badge>
-            <span key="t" className="fc2-nav-title">{i.title}</span>
-          </button>
-          : <NavLink className="fc2-nav-row" href={itemHref(i)}>
-            <span key="b" className="fc2-tone" data-tone="muted"><Glyph kind="ring" /></span>
-            <span key="t" className="fc2-nav-title">{i.title}</span>
-          </NavLink>}
+      {inLane(data.items, 'needs_you').map(i => <li key={i.id}>
+        <button type="button" className="fc2-nav-row" data-action="reveal-item" data-id={i.id} onClick={() => { revealItem(ctx, i.id, focused ? 'session' : 'global') }}>
+          <span key="g" className="fc2-tone" data-tone="warn"><Glyph kind="dia" label="Needs you" /></span>
+          <span key="t" className="fc2-nav-title">{i.title}</span>
+        </button>
       </li>)}
     </ul>}
   </ScreenState>

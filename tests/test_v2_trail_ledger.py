@@ -250,7 +250,7 @@ class TestLedgerApi(unittest.TestCase):
             body = _get(_client()).json()
             self.assertEqual(body, {"items": [], "next_cursor": None, "has_more": False, "total_count": 0,
                                     "facets": {"by_category": {}, "by_repo": {}, "by_result_tone": {},
-                                               "by_actor_kind": {}}})
+                                               "by_actor_kind": {}}, "evidence_draft": {"model_configured": False}})
             self.assertFalse(trail.trail_db_path().exists())
             trail.trail_db_path().parent.mkdir(parents=True)
             trail.trail_db_path().write_bytes(b"")
@@ -305,8 +305,11 @@ class TestLedgerApi(unittest.TestCase):
                     self.assertEqual([i["id"] for i in body["items"]], expected)
                     self.assertEqual(body["total_count"], len(expected))
                     self.assertEqual(_all_ids(client, query, limit=1), expected)
-            flagged = {i["id"]: i["flag_kinds"] for i in _get(client).json()["items"] if i["flagged"]}
+            items = _get(client).json()["items"]
+            flagged = {i["id"]: i["flag_kinds"] for i in items if i["flagged"]}
             self.assertEqual(flagged, {"d_6": ["missing_evidence"], "d_4": ["weak_evidence"]})
+            self.assertEqual({i["id"]: i["finding_resolution"] for i in items if i["finding_resolution"]},
+                             {"d_6": "correction", "d_4": "note_only"})  # an override is closed by a note only
 
     def test_unit_filter_keeps_the_units_card_and_evidence_rows_and_pages_only_them(self):
         from tests.test_merged_pr_unit_settlement import _insert_cards

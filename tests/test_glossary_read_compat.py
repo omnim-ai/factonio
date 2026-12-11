@@ -999,12 +999,12 @@ class TestConfigAndEvalCopy(unittest.TestCase):
 
         self.assertEqual([s["key"] for s in AUX_TASK_SPECS],
                          ["factonio_define", "factonio_design", "factonio_build", "factonio_verify",
-                          "factonio_watchdog", "factonio_summary"])
+                          "factonio_watchdog", "factonio_summary", "factonio_evidence"])
         self.assertEqual([s["phase"] for s in AUX_TASK_SPECS],
-                         ["define", "design", "build", "verify", "watchdog", "summary"])
+                         ["define", "design", "build", "verify", "watchdog", "summary", "evidence"])
         self.assertEqual([s["display_name"] for s in AUX_TASK_SPECS],
                          ["Factonio: Define", "Factonio: Design", "Factonio: Build", "Factonio: Verify",
-                          "Factonio: Watchdog", "Factonio: Summary"])
+                          "Factonio: Watchdog", "Factonio: Summary", "Factonio: Evidence"])
         for spec in AUX_TASK_SPECS:
             for retired in RETIRED:
                 self.assertNotIn(retired, spec["description"])

@@ -21,7 +21,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
     from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
     from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
     from .arena.arena import add_evaluate_listener, add_spawn_listener
-    from .summaries import set_plugin_llm
+    from .summaries import set_plugin_host, set_plugin_llm
     from .runtime.summary_hooks import (
         on_arena_evaluated,
         on_arena_spawned,
@@ -304,6 +304,7 @@ def register(ctx: Any) -> None:
         return
     _register_auxiliary_tasks(ctx)
     set_plugin_llm(getattr(ctx, "llm", None))
+    set_plugin_host(ctx)
     _register_skills(ctx)
     _register_prompt_section(ctx)
     register_tools(ctx)

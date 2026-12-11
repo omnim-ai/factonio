@@ -12,7 +12,7 @@ Scope: phase models, Repository registration and per-Repository settings, the `.
 
 ## Phase models
 
-Factonio registers six native Hermes Auxiliary Model slots:
+Factonio registers seven native Hermes Auxiliary Model slots:
 
 | Slot | Phase | Recommendation |
 |---|---|---|
@@ -22,6 +22,7 @@ Factonio registers six native Hermes Auxiliary Model slots:
 | `factonio_verify` | Verify (Code Check + Behavior Check) | **Different vendor family from Build** for cross-model independence (e.g. Claude vs GPT or Gemini) |
 | `factonio_watchdog` | Ambiguous stall triage (optional) | Low-cost fast model |
 | `factonio_summary` | Human-readable names and plain-English attention summaries (opt-in: `Off (not configured)` until set; never falls back to the profile default) | Low-cost fast model |
+| `factonio_evidence` | `Draft from session` evidence drafts for flagged Ledger rows (`POST /v2/trail/evidence-draft`; opt-in: off until set, never falls back to the profile default, no per-repository override). Unset: zero model calls, drafts use only the Trail and the card. Owner-only: a worker context never calls it | Low-cost fast model |
 
 > **Single-provider multi-vendor routers work out of the box:** If you use **Nous Portal (`nous`)**, **OpenRouter (`openrouter`)**, **Vertex (`vertex`)**, **Bedrock (`bedrock`)**, or another multi-vendor router, you do **not** need a second chat provider for cross-vendor Verify or `rigor="high"` Verification Panels — simply pick models from different vendor families on that same provider (for example `nous` with `anthropic/claude-...` for `factonio_build` and `nous` with `openai/gpt-...` or `google/gemini-...` for `factonio_verify`).
 
