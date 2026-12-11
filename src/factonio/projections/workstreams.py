@@ -17,9 +17,10 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Hashable, Mapping, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
 from ..config import config
@@ -55,6 +56,7 @@ from .watermark import (
     kanban_anchor,
     open_kanban,
     open_trail,
+    read_fingerprints,
     store_identities,
     trail_anchor,
     watermark_on,
@@ -605,15 +607,22 @@ def _changes(cards: Sequence[Card], registry: Mapping[str, Any]) -> dict[tuple[s
     return out
 
 
-def _policy(registry: Mapping[str, Any], repo: Any) -> Policy:
-    """``(effective merge_policy, merge_method or None when invalid, registered slug)`` of one repository."""
+def _policy(registry: Mapping[str, Any], repo: Any, cache: Optional[dict[str, Policy]] = None) -> Policy:
+    """``(effective merge_policy, merge_method or None when invalid, registered slug)`` of one repository; with a
+    ``cache`` (one per `_project_batch`) each normalized repository reads `config.yaml` once."""
+    want = repo.strip().lower() if isinstance(repo, str) else ""
+    if cache is not None and want in cache:
+        return cache[want]
     hit = _registry_entry(registry, repo)
     entry = dict(hit[1], slug=hit[0]) if hit else None
     try:
         method: Optional[str] = config.resolve_merge_method(repo=entry) if entry else config.resolve_merge_method()
     except ValueError:
         method = None
-    return config.resolve_merge_policy(repo=entry), method, hit[0] if hit else None
+    out = config.resolve_merge_policy(repo=entry), method, hit[0] if hit else None
+    if cache is not None:
+        cache[want] = out
+    return out
 
 
 def _card_repos(cards: Sequence[Card]) -> set[str]:
@@ -672,39 +681,120 @@ def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[
 
 def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
            runs: Mapping[str, list[tuple[Any, Any]]], version: str, roots: tuple[str, ...],
-           reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int]
-           ) -> Optional[WorkstreamFacts]:
+           reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int],
+           policies: Optional[dict[str, Policy]] = None) -> Optional[WorkstreamFacts]:
     cards = [c for c in result.get("cards") or () if isinstance(c, dict) and c.get("workstream") == ws]
     if not cards:
         return None
     meta = (result.get("workstreams") or {}).get(ws) or {}
-    policy, method, slug = _policy(registry, meta.get("repo"))
+    policy, method, slug = _policy(registry, meta.get("repo"), policies)
     timers = {str(c["id"]): run_timer(runs.get(str(c["id"]), []), c.get("status") == "running") for c in cards}
     arenas = [a for a in result.get("arenas") or () if isinstance(a, Mapping) and a.get("workstream") == ws]
     return WorkstreamFacts(ws, cards, meta, arenas, whys.get(ws), timers, policy, method, slug,
                            _changes(cards, registry), version,
-                           {repo.lower(): _policy(registry, repo) for repo in _card_repos(cards)}, roots, reasons,
+                           {repo.lower(): _policy(registry, repo, policies) for repo in _card_repos(cards)}, roots, reasons,
                            audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)), human)
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
-                   live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]]
-                   ) -> dict[str, WorkstreamView]:
+                   live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
+                   reads: Optional[dict[str, ReadSet]] = None) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
-    Mechanical Verification progress read ``live`` and its open audit rows ``audits``."""
+    Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
+    name's gate targets and `summaries.db` keys (`ReadSet`)."""
+    gates: dict[str, list[dict[str, Any]]] = {}
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
-                                  live_checks=live)
+                                  live_checks=live, gate_targets=gates)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
-    reasons = _block_reasons(kconn, [c for c in result.get("cards") or () if isinstance(c, dict)])
+    cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
+    reasons, policies = _block_reasons(kconn, cards), dict[str, Policy]()
     humans = ledger.human_counts_on(tconn, names)
     out = {}
     for ws in names:
+        if reads is not None:
+            reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(cards, ws))
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
-                       None if humans is None else humans[ws])
+                       None if humans is None else humans[ws], policies)
         if facts is not None:
             out[ws] = project_view(facts)
     return out
+
+
+ReadSet = tuple[tuple[Mapping[str, Any], ...], frozenset[tuple[str, str]]]  # (gate targets, summary keys) read
+
+
+class _Grain(NamedTuple):
+    """What one memoized view read beyond its key (`ReadSet`) and the state it read them at."""
+
+    base: Hashable  # the memo version without any gate / summary state
+    version: Hashable  # the memo version the view was stored under
+    reads: ReadSet
+    token: Hashable  # `_read_tokens` of ``reads`` as projected; `_UNSURE` when a write may have raced the projection
+    grain: Hashable  # the global (``pr-gates/``, `summaries.db`) `_grain_token` it was last validated at
+
+
+_UNSURE = object()
+_GRAINS: dict[str, _Grain] = {}
+_RACES = [0]  # bumped per projection a gate / summary write raced: a fresh version never repeats a raced one's
+_GRAINS_LOCK = threading.Lock()
+
+
+def _grain_token() -> tuple[str, str]:
+    """``(pr-gates/ fingerprint, summaries.db stat token)``: moves on any gate snapshot or summary write."""
+    return dict(read_fingerprints())["g"], _stat_token(summaries.summaries_db_path())
+
+
+def _read_tokens(sets: Mapping[str, ReadSet]) -> dict[str, Hashable]:
+    """Each `ReadSet`'s gate file stats and summary row digests, read in one batched pass."""
+    rows = summaries.read_set_tokens({k for _, keys in sets.values() for k in keys})
+    return {n: (trail.gate_snapshot_tokens(gates), tuple(sorted((k, rows[k]) for k in keys)))
+            for n, (gates, keys) in sets.items()}
+
+
+def _grain_versions(bases: Mapping[str, Hashable], grain: Hashable) -> dict[str, Hashable]:
+    """The memo version of each workstream: the version its last projection was stored under while that projection's
+    read set is unchanged (re-checked in one batched pass only for those last validated at another ``grain``), else
+    a fresh one, so an unrelated gate / summary write keeps every other workstream cached. A raced projection
+    (`_UNSURE`) is never reused and bumps `_RACES`, so a later fresh version never repeats its key even once the
+    read state (and the ``pr-gates/`` listing in ``grain``) is back to the one it was selected at."""
+    with _GRAINS_LOCK:
+        known = {n: g for n in bases if (g := _GRAINS.get(n)) is not None and g.base == bases[n]}
+        races = _RACES[0]
+    now = _read_tokens({n: g.reads for n, g in known.items() if g.grain != grain and g.token is not _UNSURE})
+    out: dict[str, Hashable] = {}
+    for name, base in bases.items():
+        g = known.get(name)
+        if g is None or g.token is _UNSURE or (g.grain != grain and now[name] != g.token):
+            out[name] = (base, now.get(name, grain), races)
+            continue
+        out[name] = g.version
+        with _GRAINS_LOCK:
+            if g.grain != grain and _GRAINS.get(name) is g:
+                _GRAINS[name] = g._replace(grain=grain)
+    return out
+
+
+def _project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Mapping[str, Hashable],
+                     grain: Hashable, project: Callable[[list[str], dict[str, ReadSet]], dict[str, WorkstreamView]]
+                     ) -> dict[str, WorkstreamView]:
+    """``project(own)``, recording each name's `_Grain`. Its token is read before the projection when the name's
+    previous read set predicts this one, else after it; either only holds when ``grain`` did not move meanwhile."""
+    with _GRAINS_LOCK:
+        predicted = {n: g.reads for n in own if (g := _GRAINS.get(n)) is not None}
+    before, reads = _read_tokens(predicted), dict[str, ReadSet]()
+    views = project(own, reads)
+    after = _read_tokens({n: r for n, r in reads.items() if r != predicted.get(n)})
+    steady = _grain_token() == grain
+    with _GRAINS_LOCK:
+        for name, read in reads.items():
+            token = (before[name] if read == predicted.get(name) else after[name]) if steady else _UNSURE
+            _GRAINS.pop(name, None)
+            _GRAINS[name] = _Grain(bases[name], versions[name], read, token, grain)
+        while len(_GRAINS) > memo.MAX_ENTRIES:
+            del _GRAINS[next(iter(_GRAINS))]
+        _RACES[0] += not steady
+    return views
 
 
 def _registry() -> Mapping[str, Any]:
@@ -749,7 +839,9 @@ def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
     and one `trail.db` connection inside one read snapshot each, so a concurrent writer never mixes revisions and a
     memo entry always holds the state its key versions. The key: the workstream's ``k``/``t`` version, the exact
     rows anchoring it, both stores' file identities and resolved paths (a same-path recreation reusing low ids
-    misses), the policy / gate / repos / summaries fingerprints, the host roots, the workstream's open audit rows (a
+    misses), the policy / repos fingerprints, the exact gate snapshot files and `summaries.db` rows the workstream
+    read (`_grain_versions`: another workstream's gate or summary write keeps it cached), the host roots, the
+    workstream's open audit rows (a
     correction anywhere in the trail that closes one re-keys it) and the workstream's active live Mechanical
     Verification progress (read once per request, already filtered for a dead writer or a stale snapshot, and the
     same read the projection uses), so a live run's start, update, clear or expiry re-keys it at once; never the
@@ -814,8 +906,8 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
             roots = host_roots(registry)
             fp, lin = mark.fingerprints(), mark.lineage()
-            extra = (fp["c"], fp["g"], fp["r"], _stat_token(summaries.summaries_db_path()), lin["ki"], lin["ti"],
-                     paths, roots)
+            grain = (fp["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
+            extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
             names = _scope_names(kconn, session_id, only)
             focused = _scope_names(kconn, focus_session, only) if focus_session is not None else None
             names_all = sorted({*names, *(focused or ())})
@@ -824,13 +916,14 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             live = metrics.read_live_check_progress(names_all)
             flagged = _flagged(tconn, registry, mark, paths[1], token)
             audits = audit_by_workstream(flagged)
-            keys = {n: (("v2_workstream", n), (versions[n], kanban_anchor(kconn, maxima[n][0]),
-                                               trail_anchor(tconn, maxima[n][1] or 0), extra,
-                                               json.dumps(live.get(n, []), sort_keys=True),
-                                               json.dumps(audits.get(n, []), sort_keys=True, default=str)))
-                    for n in names_all}
-            batch.claim(keys, lambda own: _project_batch(own, registry, versions, roots, kconn, tconn, live, audits)
-                        if kconn is not None else {})
+            bases: dict[str, Hashable] = {
+                n: (versions[n], kanban_anchor(kconn, maxima[n][0]), trail_anchor(tconn, maxima[n][1] or 0), extra,
+                    json.dumps(live.get(n, []), sort_keys=True),
+                    json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
+            grained = _grain_versions(bases, grain)
+            batch.claim({n: (("v2_workstream", n), grained[n]) for n in names_all}, lambda own: _project_grained(
+                own, bases, grained, grain, lambda o, reads: _project_batch(
+                    o, registry, versions, roots, kconn, tconn, live, audits, reads)) if kconn is not None else {})
             running, loose = _scope_extras(kconn, session_id, only, roots)
             focus_extras = _scope_extras(kconn, focus_session, only, roots) if focused is not None else None
     except StoreChangedError:

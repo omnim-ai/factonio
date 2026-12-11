@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -455,6 +456,26 @@ def read_gate_snapshots_for_targets(targets: Iterable[Any]) -> list[dict[str, An
         if public is not None:
             out.append(public)
     return out
+
+
+def gate_snapshot_tokens(targets: Iterable[Any]) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """Freshness token of every file `read_gate_snapshots_for_targets` would open for ``targets``: sorted
+    ``(key, (ino, size, mtime_ns))`` (``lstat``; ``(0,)`` absent, unstatable or without a real directory, exactly
+    when the reader serves nothing). ``os.stat`` only: never opens or creates anything."""
+    directory = gate_snapshots_dir()
+    keys = sorted({k for t in targets if isinstance(t, Mapping)
+                   and (k := gate_snapshot_key(t.get("repo_slug"), t.get("change_id"))) is not None})
+    if not real_dir(directory):
+        return tuple((key, (0,)) for key in keys)
+    out: list[tuple[str, tuple[int, ...]]] = []
+    for key in keys:
+        try:
+            st = os.stat(directory / f"{key}.json", follow_symlinks=False)
+        except OSError:
+            out.append((key, (0,)))
+        else:
+            out.append((key, (st.st_ino, st.st_size, st.st_mtime_ns)))
+    return tuple(out)
 
 
 def capture_gate_snapshot(

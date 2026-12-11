@@ -12,6 +12,7 @@ The DB path is looked up through the `summaries` facade at call time (`summaries
 from __future__ import annotations
 
 import functools
+import hashlib
 import logging
 import sqlite3
 import sys
@@ -177,6 +178,39 @@ def read_ready_details(kind: str, entity_keys: Optional[Iterable[str]] = None, *
     core.normalize_kind(kind)
     keys = None if entity_keys is None else sorted({k for k in entity_keys if isinstance(k, str)})
     return {} if keys == [] else _read_ready_rows(kind, keys, db_path)
+
+
+def read_set_tokens(keys: Iterable[tuple[str, str]], *, db_path: Optional[Path] = None
+                    ) -> dict[tuple[str, str], str]:
+    """Freshness token of every ``(kind, entity_key)`` in ``keys``: a digest of the file identity ``(dev, ino)`` and
+    every row of that key (``kind, entity_key, input_digest, status, updated_at``); ``absent`` without the file,
+    ``unreadable`` when it will not open or query (a recovered store re-keys). Read-only, chunked ``IN``."""
+    wanted = sorted(set(keys))
+    if not wanted:
+        return {}
+    path = resolve_db_path(db_path)
+    rows: dict[tuple[str, str], list[tuple[Any, ...]]] = {k: [] for k in wanted}
+    try:
+        st = path.stat()
+        with _reading(db_path) as conn:
+            if conn is None:
+                return dict.fromkeys(wanted, "unreadable")
+            by_kind: dict[str, list[str]] = {}
+            for kind, key in wanted:
+                by_kind.setdefault(kind, []).append(key)
+            for kind, ents in by_kind.items():
+                for start in range(0, len(ents), _KEY_CHUNK):
+                    chunk = ents[start:start + _KEY_CHUNK]
+                    for row in conn.execute("SELECT kind, entity_key, input_digest, status, updated_at FROM summaries "
+                                            f"WHERE kind = ? AND entity_key IN ({', '.join('?' * len(chunk))}) "
+                                            "ORDER BY input_digest", (kind, *chunk)):
+                        rows.setdefault((row[0], row[1]), []).append(tuple(row))
+    except FileNotFoundError:
+        return dict.fromkeys(wanted, "absent")
+    except (OSError, sqlite3.Error):
+        return dict.fromkeys(wanted, "unreadable")
+    ident = [st.st_dev, st.st_ino]
+    return {k: hashlib.sha256(repr([ident, rows[k]]).encode("utf-8")).hexdigest()[:16] for k in wanted}
 
 
 def _public_fields(input_json: Any) -> dict[str, Any]:

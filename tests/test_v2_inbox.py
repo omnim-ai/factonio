@@ -489,6 +489,89 @@ class TestStoredChangeLifecycle(unittest.TestCase):
                 self.assertTrue(item["lane_reason"].startswith(f"Change #7 was {forge_state.lower()} on the forge"))
 
 
+class TestProjectionCacheGrain(unittest.TestCase):
+    """Per-workstream gate snapshot freshness and one `config.yaml` policy read per repository per batch."""
+
+    def _seed(self, home: Any) -> None:
+        _seed_rejection(home)
+        _insert(home, "ws-q", [{"id": "t_q8", "title": "[build] Unit", "status": "done", "skill": "factonio:build",
+                                "offset": 4, "meta": {**_PR7, "pr_number": 8}}])
+
+    def test_a_gate_write_re_projects_only_the_workstream_that_reads_it(self):
+        from factonio.repos.pr_gate import capture_change_gate_snapshot
+
+        with _home() as home:
+            self._seed(home)
+            self.assertEqual(fx._grain_read()[0], ["ws-q", "ws-r"])
+            capture_change_gate_snapshot("acme/sample", 99, _gate_result(), source="change_gate")  # read by none
+            self.assertEqual(fx._grain_read()[0], [])
+            _capture(_gate_result())
+            projected, views = fx._grain_read()
+            self.assertEqual((projected, views["ws-r"]["units"][0]["change"]["state"]), (["ws-r"], "open"))
+            self.assertEqual(fx._grain_read(), ([], views))
+            memo.clear()
+            self.assertEqual(fx._grain_read()[1], views)
+
+    def test_a_gate_write_racing_a_projection_is_never_served_stale(self):
+        real, writes = ws._project_batch, []
+
+        def racing(names: list[str], *args: Any) -> Any:
+            out = real(names, *args)
+            for gate, day in writes:
+                _capture(gate, datetime(2027, 1, day, tzinfo=timezone.utc))  # lands after the projection's read
+            writes.clear()
+            return out
+
+        with _home() as home:
+            self._seed(home)
+            writes.append((_gate_result(), 1))
+            with mock.patch.object(ws, "_project_batch", side_effect=racing):
+                ws.load_scope(None)  # cold: no prior read set, so the moved global token marks every view unsure
+            projected, views = fx._grain_read()
+            self.assertEqual((projected, views["ws-r"]["units"][0]["change"]["state"]), (["ws-q", "ws-r"], "open"))
+            _capture(_gate_result(), datetime(2027, 1, 2, tzinfo=timezone.utc))
+            writes.append(({"ok": False, "error": "connection timed out"}, 3))
+            with mock.patch.object(ws, "_project_batch", side_effect=racing):
+                self.assertEqual(len(ws.load_scope(None).views), 2)  # warm: ws-r alone re-projects, raced again
+            projected, views = fx._grain_read()
+            self.assertEqual(projected, ["ws-r"])
+            memo.clear()
+            self.assertEqual(fx._grain_read()[1], views)
+
+    def test_a_gate_write_before_the_projection_read_never_outlives_its_deletion(self):
+        from factonio.repos.pr_gate import capture_change_gate_snapshot
+        from factonio.trail.gate_snapshots import gate_snapshot_key
+
+        real = ws._project_batch
+
+        def racing(names: list[str], *args: Any) -> Any:
+            _capture(_gate_result())  # lands after the version was selected, before the projection reads it
+            return real(names, *args)
+
+        for evict in (False, True):
+            with self.subTest(evict=evict), _home() as home:
+                self._seed(home)
+                capture_change_gate_snapshot("acme/sample", 99, _gate_result(), source="change_gate")  # read by none
+                absent = fx._grain_read()[1]["ws-r"]
+                if evict:  # warm: the version is reused, only its memo entry is gone
+                    memo.clear()
+                else:  # changed read set (a summary key ws-r reads appears): a fresh version
+                    ws._GRAINS["ws-r"] = ws._GRAINS["ws-r"]._replace(token=None, grain=None)
+                with mock.patch.object(ws, "_project_batch", side_effect=racing):
+                    raced = {d["workstream"]: d for d, _ in ws.load_scope(None).views}["ws-r"]
+                self.assertEqual(raced["units"][0]["change"]["state"], "open")
+                (ws.trail.gate_snapshots_dir() / f"{gate_snapshot_key('acme/sample', 7)}.json").unlink()
+                self.assertEqual(fx._grain_read()[1]["ws-r"], absent)  # the pr-gates/ listing is back to before
+
+    def test_each_batch_reads_a_repositorys_policy_once(self):
+        with _home() as home:
+            self._seed(home)
+            with mock.patch.object(ws.config, "resolve_merge_method", wraps=ws.config.resolve_merge_method) as method, \
+                    mock.patch.object(ws.config, "resolve_merge_policy", wraps=ws.config.resolve_merge_policy) as policy:
+                self.assertEqual(fx._grain_read()[0], ["ws-q", "ws-r"])
+            self.assertEqual((method.call_count, policy.call_count), (1, 1))
+
+
 @unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
 class TestLaneProperties(unittest.TestCase):
     if given is not None:

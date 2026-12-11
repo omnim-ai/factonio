@@ -1355,6 +1355,29 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertFalse((data / "pr-gates").exists())
             self.assertEqual(leaked_threads(threads), [])
 
+    def test_a_summary_write_re_projects_only_the_workstream_that_reads_it(self):
+        from factonio import summaries
+
+        with _home() as home:
+            enrichment = _seed(home)
+            other, put = enrichment.OTHER, summaries.put_ready_sync
+            self.assertEqual(_grain_read()[0], sorted([enrichment.WORKSTREAM, other]))
+            put("card_name", "t_unread", {"title": "x"}, {"name": "Nobody reads this"})
+            self.assertEqual(_grain_read()[0], [])
+            put("workstream_name", other, {"workstream": other, "v": 2}, {"name": "Other work renamed"})
+            projected, views = _grain_read()
+            self.assertEqual((projected, views[other]["title"]), ([other], "Other work renamed"))
+            self.assertEqual(_grain_read(), ([], views))
+            db = summaries.summaries_db_path()
+            db.rename(db.with_name("saved.db"))
+            db.write_bytes(b"not a sqlite database" * 64)  # unreadable: every workstream re-keys and fails closed
+            projected, broken = _grain_read()
+            self.assertEqual((projected, broken[other]["title"] == "Other work renamed"), (sorted(views), False))
+            memo.clear()
+            self.assertEqual(_grain_read()[1], broken)
+            db.with_name("saved.db").replace(db)  # recovered: re-keys again
+            self.assertEqual(_grain_read(), (sorted(views), views))
+
     def test_concurrent_cold_reads_project_each_workstream_once(self):
         with _home() as home:
             _seed(home)
@@ -1564,6 +1587,20 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
         for text in texts:
             self.assertIn("ws-paths", text)
             self.assertNotIn("/workspaces/acme-api", text)
+
+
+def _grain_read() -> tuple[list[str], dict[str, Any]]:
+    """One `load_scope(None)`: the workstreams it re-projected (sorted) and every served detail by workstream."""
+    projected: list[str] = []
+    real = ws._project_batch
+
+    def spy(names: list[str], *args: Any) -> Any:
+        projected.extend(names)
+        return real(names, *args)
+
+    with mock.patch.object(ws, "_project_batch", side_effect=spy):
+        views = ws.load_scope(None).views
+    return sorted(projected), {d["workstream"]: d for d, _ in views}
 
 
 def _recreate_kanban(db: Any, title: str, at: int) -> None:
