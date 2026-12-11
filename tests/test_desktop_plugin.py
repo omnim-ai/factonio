@@ -184,12 +184,9 @@ class TestCaptureStaticTargets(unittest.TestCase):
     def test_qa_dir_adds_narrow_wide_and_archive_strip_sidebar_variants_only_when_requested(self):
         self.assertEqual([c[1] for c in self._run(["sidebar"])], ["sidebar.png"])
         calls = self._run(["sidebar"], qa_dir=True)
-        self.assertEqual([c[1] for c in calls], [
-            "sidebar.png", "sidebar-260.png", "sidebar-280.png", "sidebar-480.png", "sidebar-560.png",
-            "sidebar-260-archive.png", "sidebar-280-archive.png", "sidebar-320-archive.png", "sidebar-480-archive.png",
-            "sidebar-560-archive.png", "sidebar-320-calm.png", "sidebar-560-calm.png", "sidebar-320-blocking.png", "sidebar-560-blocking.png",
-            "sidebar-320-calm-light.png", "sidebar-320-blocking-light.png", "architecture.png",
-        ])
+        self.assertEqual([c[1] for c in calls], ["sidebar.png", "sidebar-260.png", "sidebar-280.png", "sidebar-480.png", "sidebar-560.png",
+            "sidebar-260-archive.png", "sidebar-280-archive.png", "sidebar-320-archive.png", "sidebar-480-archive.png", "sidebar-560-archive.png", "sidebar-320-calm.png",
+            "sidebar-560-calm.png", "sidebar-320-blocking.png", "sidebar-560-blocking.png", "sidebar-320-calm-light.png", "sidebar-320-blocking-light.png", "architecture.png"])
         dash = self._run(["dashboard"], qa_dir=True)
         self.assertEqual([c[1] for c in dash], ["dashboard.png", "dashboard-calm.png", "dashboard-blocking.png", "dashboard-blocking-light.png", "dashboard-ledger-ready-light.png", "architecture.png"])
         self.assertIn(("http://h/__harness/dashboard.html?tab=ledger&draft=ready&theme=light", "dashboard-ledger-ready-light.png", 1440, 1160, 2), dash)
@@ -240,6 +237,9 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
         for path, (model, payload) in _shim_probe()["v2"].items():
             with self.subTest(path=path):
                 getattr(schemas, model).model_validate(payload)
+                merged = [u["merge_gate"] for u in payload["units"] if u["state"] == "merged"] if model == "WorkstreamDetailResponse" else []
+                self.assertEqual([(g["state"], g["stale"]) for g in merged], [("pass", False)] * len(merged))  # settled, as merge_gate_view serves it
+        self.assertTrue(any(u["state"] == "merged" for m, p in _shim_probe()["v2"].values() if m == "WorkstreamDetailResponse" for u in p["units"]))
         log = [["number", {"method": "POST", "path": "/repos/acme/harness/audit", "body": {}}], ["number", {"method": "POST", "path": "/v2/refresh", "body": {}}]]
         self.assertEqual(_shim_probe()["restLog"], ["scene", {"summaries_kicked": True, "gate_refresh_kicked": False}, log])
         lanes = {p.split(" ")[0]: (v[1]["summary"]["need_you_count"], v[1]["summary"]["maintenance_count"]) for p, v in _shim_probe()["v2"].items() if p.endswith(" /v2/inbox?scope=global")}
