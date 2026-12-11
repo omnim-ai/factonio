@@ -1369,6 +1369,76 @@ class TestHarnessFlagStarterCli(unittest.TestCase):
             self.assertEqual(list(starter.iterdir()), [])
 
 
+class TestHarnessArchStarterCli(unittest.TestCase):
+    """`harness arch-starter`: WROTE / WOULD WRITE / REFUSED output, JSON fields, exit codes and zero-write refusals."""
+
+    def test_writes_once_then_refuses_and_rejects_unsupported_flags_without_writing(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            self.assertIn("arch-starter", run("harness", "--help")[1])
+            for argv, why in (((), "requires --stack go|rust; got None"),
+                              (("--stack", "python"), "requires --stack go|rust; got 'python'"),
+                              (("--stack", "go", "--force"), "never overwrites existing files; --force is not supported"),
+                              (("--stack", "go", "--name", "x"), "writes two fixed files; --name is not supported"),
+                              (("--stack", "go", "--backend", "tlc"), "writes two fixed files; --backend is not supported")):
+                code, out, err = run("harness", "arch-starter", str(repo), *argv)
+                self.assertEqual((code, out, err), (1, f"REFUSED: {repo} architecture starter: harness arch-starter "
+                                                       f"{why} (nothing written)\n", ""), argv)
+                code, out, _ = run("harness", "arch-starter", str(repo), *argv, "--json")
+                self.assertEqual((code, json.loads(out)["refused"], json.loads(out)["ok"]), (1, True, False))
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "arch-starter", str(repo), "--stack", "go", "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("WOULD WRITE: svc go architecture starter (2 files)\n"
+                                           "  script: .factonio/architecture_graph_check.py\n"
+                                           "  baseline: .factonio/architecture_graph_baseline.json\n"
+                                           "  run check: python3 .factonio/architecture_graph_check.py --source go\n"
+                                           "  next: Declare layers"), out)
+            self.assertIn('  suggested hook: {"name": "architecture-go", "kind": "architecture", ', out)
+            self.assertIn("\n--- .factonio/architecture_graph_check.py ---\n#!/usr/bin/env python3\n", out)
+            self.assertIn('\n--- .factonio/architecture_graph_baseline.json ---\n{\n  "allow_ignored_go_files": false,', out)
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "arch-starter", str(repo), "--stack", "rust", "--json")
+            payload = json.loads(out)
+            self.assertEqual(list(payload), ["action", "ok", "written", "dry_run", "repo", "repo_path", "stack", "files",
+                                             "run_check", "next_steps", "suggested_hook"])
+            self.assertEqual((code, payload["action"], payload["ok"], payload["written"], payload["files"]),
+                             (0, "arch-starter", True, True,
+                              [{"path": ".factonio/architecture_graph_check.py", "role": "script"},
+                               {"path": ".factonio/architecture_graph_baseline.json", "role": "baseline"}]))
+            self.assertEqual(payload["suggested_hook"]["report"],
+                             {"parser": "sarif", "path": "build/factonio/architecture-rust.sarif"})
+            self.assertEqual((repo / ".factonio/architecture_graph_check.py").read_bytes(),
+                             (PLUGIN_ROOT / "src/factonio/harness/templates/architecture_graph_check.py").read_bytes())
+            self.assertEqual(json.loads((repo / ".factonio/architecture_graph_baseline.json").read_text("utf-8"))["source"],
+                             "rust")
+            self.assertEqual(_git_status(repo), ["?? .factonio/architecture_graph_baseline.json",
+                                                 "?? .factonio/architecture_graph_check.py"])
+            code, out, _ = run("harness", "arch-starter", str(repo), "--stack", "go")
+            self.assertEqual((code, out), (1, "REFUSED: svc architecture starter: would overwrite existing path(s): "
+                                              ".factonio/architecture_graph_check.py, "
+                                              ".factonio/architecture_graph_baseline.json (nothing written)\n"))
+            self.assertEqual(json.loads((repo / ".factonio/architecture_graph_baseline.json").read_text("utf-8"))["source"],
+                             "rust")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unwritable_factonio_dir_is_an_error_with_nothing_written(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            starter = repo / ".factonio"
+            starter.mkdir()
+            starter.chmod(0o500)
+            try:
+                code, out, _ = run("harness", "arch-starter", str(repo), "--stack", "go", "--json")
+            finally:
+                starter.chmod(0o700)
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertIn("harness arch-starter could not write the kit (nothing kept)", json.loads(out)["error"])
+            self.assertEqual(list(starter.iterdir()), [])
+
+
 def _git_status(repo: Path) -> list[str]:
     proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(repo),
                           capture_output=True, text=True, check=True)

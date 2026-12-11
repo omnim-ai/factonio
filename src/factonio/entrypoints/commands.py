@@ -37,6 +37,7 @@ from ..config.config import (
 )
 from ..evals.eval_skills import add_eval_arguments, run_eval_cli
 from ..harness import (
+    ARCH_STARTER_STACKS,
     DEFAULT_HOOK_TIMEOUT,
     DEFAULT_STARTER_BACKEND,
     DEFAULT_STARTER_NAME,
@@ -53,6 +54,7 @@ from ..harness import (
     prove_probe_sensitivity,
     prove_red_before_green,
     run_mechanical_checks,
+    scaffold_arch_starter,
     scaffold_flag_starter,
     scaffold_formal_starter,
     scaffold_o11y_starter,
@@ -602,6 +604,22 @@ def _print_harness_flag_starter(res: dict[str, Any]) -> None:
         print(f"\n--- {item['path']} ---\n{item['content']}", end="")
 
 
+def _print_harness_arch_starter(res: dict[str, Any]) -> None:
+    if res.get("refused"):
+        print(f"REFUSED: {res['repo']} architecture starter: {res.get('error')} (nothing written)")
+        return
+    verb = "WOULD WRITE" if res.get("dry_run") else "WROTE"
+    print(f"{verb}: {res['repo']} {res['stack']} architecture starter ({len(res['files'])} files)")
+    for item in res["files"]:
+        print(f"  {item['role']}: {item['path']}")
+    print(f"  run check: {res['run_check']}")
+    for step in res["next_steps"]:
+        print(f"  next: {step}")
+    print(f"  suggested hook: {json.dumps(res['suggested_hook'])}")
+    for item in res["files"] if res.get("dry_run") else []:
+        print(f"\n--- {item['path']} ---\n{item['content']}", end="")
+
+
 _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "init": _print_harness_init,
     "show": _print_harness_show,
@@ -619,6 +637,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "formal-starter": _print_harness_formal_starter,
     "o11y-starter": _print_harness_o11y_starter,
     "flag-starter": _print_harness_flag_starter,
+    "arch-starter": _print_harness_arch_starter,
 }
 
 
@@ -2350,13 +2369,14 @@ def _parser_harness(sub: Any) -> Any:
         "Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
         "the owner-approved cache environment and setup of a Worktree, scaffold a non-clobbering formal starter kit "
         "(formal-starter), OTLP/JSON span capture (o11y-starter) or feature-flag audit script and registry "
-        "(flag-starter), or (owner only) approve the exact "
+        "(flag-starter), Go / Rust architecture graph check and baseline (arch-starter), or (owner only) approve "
+        "the exact "
         "auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
                                       "verify-trace", "verify-model", "run-mechanical-checks", "approve", "migrate",
                                       "env", "setup",
-                                      "formal-starter", "o11y-starter", "flag-starter"],
+                                      "formal-starter", "o11y-starter", "flag-starter", "arch-starter"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path (env / setup: the registered "
                    "checkout or one of its linked Worktrees).")
@@ -2414,7 +2434,7 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--revoke", action="store_true", help="approve: clear the Repository's active approval.")
     p.add_argument("--stack", default=None,
                    help="formal-starter / o11y-starter (required): python, js_ts, go or rust (the emitter's or "
-                   "capture's language).")
+                   "capture's language); arch-starter (required): go or rust (the architecture graph source).")
     p.add_argument("--name", default=None,
                    help="formal-starter: Quint module / file stem (default state_machine; ^[a-z][a-z0-9_]{0,47}$).")
     p.add_argument("--backend", default=None, choices=FORMAL_STARTER_BACKENDS,
@@ -2529,6 +2549,31 @@ def _run_harness_flag_starter(args: Any) -> dict[str, Any]:
         raise ValueError(f"harness flag-starter could not write the kit (nothing kept): {exc}") from exc
 
 
+def _arch_starter_refusal(args: Any) -> Optional[str]:
+    if getattr(args, "force", False):
+        return "harness arch-starter never overwrites existing files; --force is not supported"
+    for flag in ("name", "backend"):
+        if getattr(args, flag, None) is not None:
+            return f"harness arch-starter writes two fixed files; --{flag} is not supported"
+    stack = getattr(args, "stack", None)
+    if stack not in ARCH_STARTER_STACKS:
+        return f"harness arch-starter requires --stack {'|'.join(ARCH_STARTER_STACKS)}; got {stack!r}"
+    return None
+
+
+def _run_harness_arch_starter(args: Any) -> dict[str, Any]:
+    """Unsupported or missing arguments are a ``refused`` result (``REFUSED:``, exit 1), never a write."""
+    dry_run = bool(getattr(args, "dry_run", False))
+    refusal = _arch_starter_refusal(args)
+    if refusal is not None:
+        return {"ok": False, "written": False, "dry_run": dry_run, "refused": True, "repo": args.repo,
+                "stack": getattr(args, "stack", None), "error": refusal}
+    try:
+        return scaffold_arch_starter(args.repo, stack=args.stack, dry_run=dry_run)
+    except OSError as exc:  # the partial write is already rolled back
+        raise ValueError(f"harness arch-starter could not write the kit (nothing kept): {exc}") from exc
+
+
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
@@ -2543,6 +2588,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "formal-starter": _run_harness_formal_starter,
     "o11y-starter": _run_harness_o11y_starter,
     "flag-starter": _run_harness_flag_starter,
+    "arch-starter": _run_harness_arch_starter,
 }
 
 
