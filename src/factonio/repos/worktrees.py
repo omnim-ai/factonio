@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Generator, Iterator, Mapping, NamedTuple, Optional, Sequence
 
@@ -50,6 +51,8 @@ _REGENERABLE_IGNORED_FILES: tuple[str, ...] = (
 )
 _MAX_LISTED_PATHS = 50
 _Refusal = tuple[Optional[tuple[str, str]], str, Optional[str]]
+# `_recheck_before_removal`: ``(hold, dropped_scratch, kanban_error)``.
+_Recheck = tuple[Optional[tuple[str, str]], list[str], Optional[str]]
 
 
 def human_size(num_bytes: int) -> str:
@@ -885,7 +888,7 @@ def _recheck_before_removal(
     prs: dict[str, dict[str, Any]],
     db_path: Optional[Path],
     db_required: bool,
-) -> tuple[Optional[tuple[str, str]], list[str], Optional[str]]:
+) -> _Recheck:
     """Re-verify a ``safe`` candidate immediately before deletion.
 
     Re-runs the exact audit classifier (``_inspect_worktree`` -> ``_bucket_for``) on the live
@@ -931,14 +934,14 @@ def _handle_still_registered(
     main_path: Path,
     proc: subprocess.CompletedProcess[str],
     list_err: Optional[str],
-    recheck: dict[str, Any],
+    recheck: Callable[[dict[str, Any], Path], _Recheck],
     *,
     hold: Callable[..., None],
     note_kanban_error: Callable[[Optional[str]], None],
     errors: list[dict[str, Any]],
 ) -> None:
     """Git refused (or the listing failed): report why, never override it."""
-    held_as, _, kanban_error = (None, [], None) if list_err else _recheck_before_removal(wt, main_path, **recheck)
+    held_as, _, kanban_error = (None, [], None) if list_err else recheck(wt, main_path)
     note_kanban_error(kanban_error)
     if held_as is not None:
         hold(wt, *held_as)
@@ -990,7 +993,7 @@ def _handle_failed_removal(
     wt_path: Path,
     main_path: Path,
     proc: subprocess.CompletedProcess[str],
-    recheck: dict[str, Any],
+    recheck: Callable[[dict[str, Any], Path], _Recheck],
     *,
     db_path: Optional[Path],
     db_required: bool,
@@ -1017,8 +1020,10 @@ def _handle_failed_removal(
 def _prune_single_candidate(
     wt: dict[str, Any],
     main_path: Path,
-    recheck: dict[str, Any],
+    recheck: Callable[[dict[str, Any], Path], _Recheck],
     *,
+    db_path: Optional[Path],
+    db_required: bool,
     hold: Callable[..., None],
     note_kanban_error: Callable[[Optional[str]], None],
     removed: list[dict[str, Any]],
@@ -1026,7 +1031,7 @@ def _prune_single_candidate(
 ) -> bool:
     """Re-check and remove one ``safe`` candidate; returns whether ``git worktree remove`` was attempted."""
     wt_path = Path(wt["path"])
-    held_as, dropped_scratch, kanban_error = _recheck_before_removal(wt, main_path, **recheck)
+    held_as, dropped_scratch, kanban_error = recheck(wt, main_path)
     note_kanban_error(kanban_error)
     if held_as is not None:
         hold(wt, *held_as)
@@ -1035,7 +1040,7 @@ def _prune_single_candidate(
     method: Optional[str] = "git worktree remove"
     if proc.returncode != 0 or wt_path.exists():
         method = _handle_failed_removal(
-            wt, wt_path, main_path, proc, recheck, db_path=recheck["db_path"], db_required=recheck["db_required"],
+            wt, wt_path, main_path, proc, recheck, db_path=db_path, db_required=db_required,
             hold=hold, note_kanban_error=note_kanban_error, errors=errors,
         )
     if method is not None:
@@ -1072,9 +1077,10 @@ def _prune_repo_candidates(
     for wt in candidates:
         if db_path is not None and db_path.exists():
             db_required = True
-        recheck = dict(repo_out=repo_out, prs=prs, db_path=db_path, db_required=db_required)
+        recheck = partial(_recheck_before_removal, repo_out=repo_out, prs=prs, db_path=db_path, db_required=db_required)
         attempted = _prune_single_candidate(
-            wt, main_path, recheck, hold=hold, note_kanban_error=note_kanban_error, removed=removed, errors=errors
+            wt, main_path, recheck, db_path=db_path, db_required=db_required, hold=hold,
+            note_kanban_error=note_kanban_error, removed=removed, errors=errors,
         )
         touched = touched or attempted
     if touched:
