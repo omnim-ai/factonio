@@ -292,13 +292,12 @@ def _prune_registration(main: Path, admin: Mapping[str, Any]) -> Optional[str]:
     return None if proc.returncode == 0 else f"could not be pruned: {git_err(proc, 'worktree remove')}"
 
 
-def prune_owned(scope: Scope, out: WorktreeCleanup) -> list[str]:
-    """Prune every dead owned registration that passes `metadata_prune_decision`; the pruned recorded paths."""
+def prune_owned(scope: Scope, out: WorktreeCleanup) -> None:
+    """Prune every dead owned registration that passes `metadata_prune_decision` into ``out``."""
     roots = (scope.root, scope.workspaces)
     candidates = [a for a in _admin_entries(scope.root)
                   if a["worktree"] and a["target_exists"] is False and owned_worktree_label(a["worktree"], *roots)]
     owners = _registration_owners(candidates, scope.board) if candidates else {}
-    pruned: list[str] = []
     for admin in candidates:
         label = owned_worktree_label(admin["worktree"], *roots)
         reason = metadata_prune_decision(admin, roots, owners)
@@ -309,8 +308,6 @@ def prune_owned(scope: Scope, out: WorktreeCleanup) -> list[str]:
             note_error(out, scope, label, None, problem)
         else:
             out["pruned_metadata"].append({"worktree": label, "admin": _bounded(admin["name"])})
-            pruned.append(admin["worktree"])
-    return pruned
 
 
 def prune_owned_worktree_metadata(
