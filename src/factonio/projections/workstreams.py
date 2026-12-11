@@ -18,7 +18,6 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional, Sequence
 
@@ -790,7 +789,8 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
     try:
         identities = store_identities()
-        with open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), trail.read_trail_snapshot(tconn):
+        with memo.Batch[str]() as batch, open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), \
+                trail.read_trail_snapshot(tconn):
             mark = watermark_on(kconn, tconn, identities)
             registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
             roots = host_roots(registry)
@@ -810,18 +810,15 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                                                json.dumps(live.get(n, []), sort_keys=True),
                                                json.dumps(audits.get(n, []), sort_keys=True, default=str)))
                     for n in names_all}
-            cached = {n: hit[1] for n in names_all if (hit := memo.peek(*keys[n]))[0]}
-            misses = [n for n in names_all if n not in cached]
-            batch = _project_batch(misses, registry, versions, roots, kconn, tconn, live, audits) \
-                if misses and kconn is not None else {}
+            batch.claim(keys, lambda own: _project_batch(own, registry, versions, roots, kconn, tconn, live, audits)
+                        if kconn is not None else {})
             running, loose = _scope_extras(kconn, session_id, only, roots)
             focus_extras = _scope_extras(kconn, focus_session, only, roots) if focused is not None else None
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    for name in batch:
-        cached[name] = memo.get_or_compute(*keys[name], partial(batch.__getitem__, name))
+    cached = batch.values  # stored only once both snapshots closed unchanged; waited-on names included
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
     return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus)

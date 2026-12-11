@@ -430,6 +430,118 @@ class TestMemo(unittest.TestCase):
             th.join()
         self.assertEqual(memo.size(), memo.MAX_ENTRIES)
 
+    def _leader(self, version: Any, outcome: Any, calls: list[Any]) -> tuple[threading.Thread, threading.Event]:
+        """A thread computing ``("k", version)`` and blocked inside ``fn`` until the returned ``release`` is set."""
+        started, release = threading.Event(), threading.Event()
+
+        def fn() -> Any:
+            calls.append(version)
+            started.set()
+            self.assertTrue(release.wait(10))
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        leader = threading.Thread(target=self._call, args=(version, fn), daemon=True)
+        leader.start()
+        self.assertTrue(started.wait(10))
+        return leader, release
+
+    def _call(self, version: Any, fn: Any) -> None:
+        try:
+            self.results.append(memo.get_or_compute("k", version, fn))
+        except BaseException as exc:  # recorded for the assertion: every caller's exception is the point
+            self.results.append(exc)
+
+    def _waiters(self, count: int, version: Any) -> list[threading.Thread]:
+        """``count`` callers of ``("k", version)``, returned once every one is blocked on another thread's flight."""
+        waiting, real = threading.Semaphore(0), memo.Batch._await_others
+
+        def await_others(batch: Any) -> None:
+            waiting.release()
+            real(batch)
+
+        threads = [threading.Thread(target=self._call, args=(version, lambda: self.fail("a waiter computed")),
+                                    daemon=True) for _ in range(count)]
+        with mock.patch.object(memo.Batch, "_await_others", await_others):
+            for th in threads:
+                th.start()
+            for _ in threads:
+                self.assertTrue(waiting.acquire(timeout=10))
+        return threads
+
+    def test_concurrent_callers_of_one_key_and_version_share_one_run(self):
+        self.results, calls = [], []
+        leader, release = self._leader("v1", {"value": 1}, calls)
+        threads = [leader, *self._waiters(7, "v1")]
+        release.set()
+        for th in threads:
+            th.join(10)
+        self.assertEqual(calls, ["v1"])
+        self.assertEqual(len(self.results), 8)
+        self.assertTrue(all(r == {"value": 1} for r in self.results))
+        self.assertEqual(memo.get_or_compute("k", "v1", lambda: self.fail("recomputed a stored value")), {"value": 1})
+        self.assertEqual(memo._FLIGHTS, {})
+
+    def test_an_exception_reaches_every_waiter_is_never_stored_and_the_next_call_recomputes(self):
+        self.results, calls = [], []
+        boom = KeyError("boom")
+        leader, release = self._leader("v1", boom, calls)
+        threads = [leader, *self._waiters(4, "v1")]
+        release.set()
+        for th in threads:
+            th.join(10)
+        self.assertEqual(len(self.results), 5)
+        self.assertTrue(all(r is boom for r in self.results))
+        self.assertEqual((memo.size(), memo._FLIGHTS), (0, {}))
+        self.assertEqual(memo.get_or_compute("k", "v1", lambda: "fresh"), "fresh")
+        self.assertEqual(calls, ["v1"])
+
+    def test_a_distinct_version_never_waits_and_a_reentrant_call_does_not_deadlock(self):
+        self.results, calls = [], []
+        leader, release = self._leader("v1", "old", calls)
+        self.assertEqual(memo.get_or_compute("k", "v2", lambda: "new"), "new")  # v1 is still in flight
+        release.set()
+        leader.join(10)
+        self.assertEqual((calls, self.results), (["v1"], ["old"]))
+        inner: list[Any] = []
+
+        def outer() -> str:
+            inner.append(memo.get_or_compute("r", 1, lambda: "inner"))
+            return "outer"
+
+        th = threading.Thread(target=lambda: inner.append(memo.get_or_compute("r", 1, outer)), daemon=True)
+        th.start()
+        th.join(10)
+        self.assertFalse(th.is_alive())
+        self.assertEqual(inner, ["inner", "outer"])
+        self.assertEqual(memo.get_or_compute("r", 1, lambda: "x"), "outer")
+
+    def test_a_batch_computes_only_its_claims_waits_for_others_and_skips_left_out_names(self):
+        self.results, calls = [], []
+        leader, release = self._leader("v1", "a", calls)  # thread A owns ("k", "v1")
+        memo.get_or_compute("hit", 1, lambda: "h")
+        claimed: list[Any] = []
+        out: dict[str, Any] = {}
+
+        def batch() -> None:
+            with memo.Batch[str]() as b:
+                b.claim({"x": ("k", "v1"), "y": ("y", 1), "z": ("z", 1), "h": ("hit", 1)},
+                        lambda own: claimed.append(own) or {"y": "computed"})
+            out.update(b.values)
+
+        th = threading.Thread(target=batch, daemon=True)
+        waiting, real = threading.Event(), memo.Batch._await_others
+        with mock.patch.object(memo.Batch, "_await_others", lambda b: waiting.set() or real(b)):
+            th.start()
+            self.assertTrue(waiting.wait(10))
+        self.assertEqual(memo.get_or_compute("y", 1, lambda: "recomputed"), "computed")  # stored before waiting
+        release.set()
+        th.join(10)
+        leader.join(10)
+        self.assertEqual((claimed, out), ([["y", "z"]], {"x": "a", "y": "computed", "h": "h"}))
+        self.assertEqual((memo.get_or_compute("z", 1, lambda: "later"), memo._FLIGHTS), ("later", {}))
+
 
 class TestWatermark(unittest.TestCase):
     def test_empty_home_reads_zero_without_creating_anything(self):
