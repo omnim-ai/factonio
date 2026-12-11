@@ -213,6 +213,7 @@
       "paths": [
         "src/factonio/verification/formal.py",
         "src/factonio/verification/formal_parts/**",
+        "src/factonio/verification/land_gate.py",
         "tools/formal_trace_check.py"
       ],
       "commands": [

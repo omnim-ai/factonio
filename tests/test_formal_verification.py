@@ -4,7 +4,8 @@ controls, the `formal_spec` `trace_config` hook metadata and `harness verify-tra
 `spawn_verification_pair(fast_path=...)`, the `panel-consensus-formal` model of
 `verification.aggregate_panel_verdicts`, the `fast-path-formal` model of
 `formal_verification.evaluate_verification_fast_path` (isolated from CI's panel-scoped
-`$FACTONIO_FORMAL_TRACE_JSONL`), and both hooks' manifest wiring and squash-safe `covered_sha256` freshness. CI's `harness` job runs
+`$FACTONIO_FORMAL_TRACE_JSONL`), the `publish_merge.qnt` model of `verification.land_gate` (`--spec publish-merge`),
+and both hooks' manifest wiring and squash-safe `covered_sha256` freshness. CI's `harness` job runs
 both live `formal_spec` hooks on every PR."""
 
 from __future__ import annotations
@@ -88,7 +89,7 @@ _FIXTURE_FILES = ("tools/formal_trace_check.py", *(f"src/factonio/foundation/{m}
     "src/factonio/verification/panel.py", "src/factonio/verification/formal.py",
     *(f"src/factonio/verification/{m}.py" for m in (
         "formal_parts/__init__", "formal_parts/contracts", "panel_parts/__init__", "panel_parts/stamps",
-        "panel_parts/consensus", "panel_parts/refs")))
+        "panel_parts/consensus", "panel_parts/refs", "land_gate")))
 
 
 def _formal_fixture(root: Path) -> Path:
@@ -128,7 +129,9 @@ def _run_tool(*argv: str, env: dict[str, str] | None = None) -> tuple[int, dict[
 
 ARTIFACTS = ("fast_path.qnt", "fast_path_broken.qnt", "fast_path_trace.json", "fast_path_invalid_trace.jsonl")
 # The env a CI step exports for the panel hook; it must never leak into the fast-path replay.
-CLEAN_ENV = {"FACTONIO_FORMAL_TRACE_JSONL": "", "FACTONIO_FAST_PATH_TRACE_JSONL": ""}
+CLEAN_ENV = {"FACTONIO_FORMAL_TRACE_JSONL": "", "FACTONIO_FAST_PATH_TRACE_JSONL": "",
+             "FACTONIO_PUBLISH_MERGE_TRACE_JSONL": ""}
+PUBLISH_MERGE_CONFIG_REL = ".factonio/formal/publish_merge_trace.json"
 FINAL_MODES = {
     "earned_fast_path_skips_exploratory_checks": ("fast_path", False),
     "holdout_keeps_diff_fast_path_requires_exploratory_checks": ("fast_path", True),
@@ -255,6 +258,21 @@ def _fast_path_jobs(inputs: dict[str, Path]) -> dict[str, tuple[tuple[str, ...],
     }
 
 
+def _publish_merge_jobs() -> dict[str, tuple[str, ...]]:
+    """name -> full argv of the `publish_merge.qnt` jobs (the preset, the broken model and non-vacuity probes)."""
+    cfg, broken = ("--config", PUBLISH_MERGE_CONFIG_REL), (
+        "--spec", ".factonio/formal/publish_merge_broken.qnt", "--module", "publish_merge_broken",
+        "--self-trace-publish-merge")
+    return {
+        "pm_preset": ("--spec", "publish-merge"),
+        "pm_broken": (*cfg, *broken),
+        "pm_broken_replay": (*cfg, *broken, "--skip-model-check"),
+        "pm_never_lands": (*cfg, "--invariant", "never_lands"),
+        "pm_never_publishes": (*cfg, "--invariant", "never_publishes"),
+        "pm_never_lands_untracked": (*cfg, "--invariant", "never_lands_untracked"),
+    }
+
+
 def _panel_emit_and_replay(root: Path, env: dict[str, str], fixture: Path) -> tuple[ToolRun, ToolRun, str]:
     tmp = tempfile.mkdtemp(prefix="job-", dir=root)
     out = str(Path(tmp) / "panel_trace.jsonl")
@@ -319,6 +337,9 @@ def _start_quint_jobs() -> dict[str, Any]:
             _QUINT[name] = pool.submit(gated, _tool_proc, root, "--config", FAST_PATH_CONFIG_REL, *argv, env=env,
                                        cwd=fixture)
         _QUINT.update(_submit_panel_jobs(pool, gated, root, inputs, fixture))
+        pm_env = {**CLEAN_ENV, "FACTONIO_FORMAL_TRACE_JSONL": str(inputs["panel"])}
+        for name, argv in _publish_merge_jobs().items():
+            _QUINT[name] = pool.submit(gated, _tool_proc, root, *argv, env=pm_env, cwd=fixture)
         return _QUINT
 
 
@@ -327,7 +348,7 @@ def _quint(name: str) -> Any:
 
 
 def _quint_consumers() -> tuple[type[unittest.TestCase], ...]:
-    return (TestFastPathQuint, TestFormalTraceCheckTool, TestVerifyFormalTrace)
+    return (TestFastPathQuint, TestFormalTraceCheckTool, TestVerifyFormalTrace, TestPublishMergeQuint)
 
 
 def _flatten(suite: unittest.TestSuite) -> list[unittest.TestCase]:
@@ -1568,6 +1589,126 @@ class TestFastPathManifestWiring(unittest.TestCase):
 
     def test_formal_verification_py_is_in_sync_with_the_model(self):
         _assert_covered_digest_fresh(self, "fast-path-formal", "src/factonio/verification/formal.py")
+
+
+# Per trace: the (land_check, publish_check) of every state the real `verification.land_gate` decided.
+PUBLISH_MERGE_CHECKS = {
+    "ask_policies_need_exact_head_approvals": [
+        ("merge_gate", "local_verification"), ("verify_state", "local_verification"), ("merge_policy", "publish_policy"),
+        ("ok", "publish_policy"), ("merge_policy", "ok"), ("ok", "ok")],
+    "stale_or_unknown_approvals_never_authorize": [
+        ("merge_gate", "local_verification"), ("verify_state", "local_verification"), ("merge_policy", "publish_policy"),
+        ("merge_policy", "publish_policy"), ("merge_policy", "publish_policy"), ("ok", "ok"), ("ok", "ok")],
+    "gate_conflict_and_stale_head_refuse": [
+        ("merge_gate", "local_verification"), ("merge_gate", "local_verification"), ("merge_gate", "ok"),
+        ("head_mismatch", "head_drift"), ("merge_gate", "ok"), ("merge_gate", "ok"), ("merge_gate", "ok"),
+        ("conflict", "ok"), ("ok", "ok"), ("head_mismatch", "head_drift"), ("ok", "ok")],
+    "non_pass_verdicts_refuse_unless_countersigned": [
+        ("merge_gate", "local_verification"), ("merge_gate", "local_verification"), ("verify_state", "local_verification"),
+        ("verify_state", "local_verification"), ("verify_state", "ok"), ("verify_state", "ok"), ("verify_state", "ok"),
+        ("ok", "local_verification"), ("ok", "ok")],
+    "high_rigor_needs_panel_pass": [
+        ("merge_gate", "local_verification"), ("merge_gate", "local_verification"), ("verify_state", "local_verification"),
+        ("ok", "ok"), ("panel_consensus", "ok"), ("panel_consensus", "ok"), ("panel_consensus", "ok"), ("ok", "ok"),
+        ("panel_consensus", "ok"), ("ok", "ok"), ("ok", "ok")],
+    "untracked_lands_only_at_standard_rigor_with_approval": [
+        ("merge_gate", "local_verification"), ("verify_state", "local_verification"),
+        ("verify_state", "local_verification"), ("ok", "local_verification"), ("merge_policy", "local_verification"),
+        ("merge_policy", "local_verification"), ("ok", "local_verification"), ("panel_consensus", "local_verification"),
+        ("panel_consensus", "local_verification"), ("panel_consensus", "local_verification"),
+        ("ok", "local_verification"), ("verify_state", "local_verification")],
+}
+
+
+class TestPublishMergeTraces(unittest.TestCase):
+    """`tools/formal_trace_check.py`'s `publish_merge.qnt` emitter, `--spec publish-merge` preset and flags."""
+
+    def test_emitted_states_are_real_land_gate_decisions(self):
+        from factonio.verification import land_gate
+
+        cfg = fv.validate_trace_config(json.loads((PLUGIN_ROOT / PUBLISH_MERGE_CONFIG_REL).read_text(encoding="utf-8")))
+        text = tool.emit_publish_merge_traces()
+        parsed = fv.parse_and_validate_trace(text, allowed_events=cfg["event_actions"], state_vars=cfg["state_vars"])
+        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (6, 56))
+        records = [json.loads(line) for line in text.splitlines()]
+        checks: dict[str, list[tuple[str, str]]] = {}
+        for record in records:
+            state = record["state"]
+            self.assertEqual(sorted(state), sorted(cfg["state_vars"]))
+            checks.setdefault(record["trace_id"], []).append((state["land_check"], state["publish_check"]))
+            self.assertEqual(tool._publish_merge_state(land_gate, {k: state[k] for k in tool._PUBLISH_MERGE_INIT}),
+                             state)
+            self.assertEqual((state["land_allowed"], state["publish_allowed"]),
+                             (state["land_check"] == "ok", state["publish_check"] == "ok"))
+        self.assertEqual(checks, PUBLISH_MERGE_CHECKS)
+        self.assertEqual(records[0]["state"], {**tool._PUBLISH_MERGE_INIT, "land_allowed": False,
+                                               "land_check": "merge_gate", "publish_allowed": False,
+                                               "publish_check": "local_verification"})
+
+    def test_spec_preset_expands_unless_overridden(self):
+        def expanded(*argv: str) -> tuple[Any, ...]:
+            args = tool.build_parser().parse_args(list(argv))
+            tool._apply_preset(args)
+            return args.config, args.spec, args.self_trace_publish_merge, args.trace
+
+        self.assertEqual(expanded("--spec", "publish-merge"), (PUBLISH_MERGE_CONFIG_REL, None, True, None))
+        self.assertEqual(expanded("--spec", "publish-merge", "--config", "x.json", "--trace", "t.jsonl"),
+                         ("x.json", None, False, "t.jsonl"))
+        self.assertEqual(expanded("--spec", "publish-merge", "--config", "x.json"), ("x.json", None, False, None))
+        self.assertEqual(expanded("--spec", "publish-merge", "--self-trace-publish-merge"),
+                         (PUBLISH_MERGE_CONFIG_REL, None, True, None))
+        self.assertEqual(expanded("--spec", ".factonio/formal/publish_merge.qnt"),
+                         (None, ".factonio/formal/publish_merge.qnt", False, None))
+
+    def test_trace_sources_are_exclusive_and_env_overridable(self):
+        code, res = _run_tool("--config", PUBLISH_MERGE_CONFIG_REL, "--self-trace-publish-merge",
+                              "--self-trace-fast-path", env=CLEAN_ENV)
+        self.assertEqual(code, 2, res)
+        self.assertIn("--self-trace-publish-merge are mutually exclusive", res["errors"][0])
+        args = tool.build_parser().parse_args(["--self-trace-publish-merge"])
+        with mock.patch.dict(os.environ, {**CLEAN_ENV, "FACTONIO_FORMAL_TRACE_JSONL": "/x/panel.jsonl"}):
+            self.assertEqual(tool._trace_source(args), "<self-trace-publish-merge>")
+        with mock.patch.dict(os.environ, {"FACTONIO_PUBLISH_MERGE_TRACE_JSONL": "/x/pm.jsonl"}):
+            self.assertEqual(tool._trace_source(args), "/x/pm.jsonl")
+
+    def test_emit_writes_the_real_traces(self):
+        with tempfile.TemporaryDirectory(prefix="factonio-pm-emit-") as tmp, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            path = Path(tmp) / "pm.jsonl"
+            self.assertEqual(tool.main(["--emit-publish-merge-trace", str(path), "--json"]), 0)
+            self.assertEqual(path.read_text(encoding="utf-8"), tool.emit_publish_merge_traces())
+        receipt = json.loads(out.getvalue())
+        self.assertEqual((receipt["module"], receipt["trace_count"], receipt["record_count"]),
+                         ("verification.land_gate", 6, 56))
+
+
+@unittest.skipUnless(HAS_NPX, "npx (Node 22) is required to run Quint")
+class TestPublishMergeQuint(unittest.TestCase):
+    def test_preset_model_checks_and_replays_the_real_traces(self):
+        code, res, leftovers = _quint("pm_preset")
+        self.assertEqual(code, 0, res)
+        self.assertEqual((res["spec"], res["module"], res["model_check"]["ok"], res["model_check"]["invariants"]),
+                         (".factonio/formal/publish_merge.qnt", "publish_merge", True, ["safety_inv"]))
+        tv = res["trace_validation"]
+        self.assertEqual((tv["ok"], tv["trace_path"], tv["trace_count"], tv["record_count"]),
+                         (True, "<self-trace-publish-merge>", 6, 56))
+        self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
+        self.assertEqual(leftovers, [])
+
+    def test_broken_model_fails_the_model_check_and_the_real_trace_replay(self):
+        code, res, _ = _quint("pm_broken")
+        self.assertEqual((code, res["model_check"]["exit_code"]), (1, 1), res)
+        self.assertTrue(any("Invariant violated" in e for e in res["errors"]), res["errors"])
+        code, res, _ = _quint("pm_broken_replay")
+        self.assertEqual((code, res["trace_validation"]["exit_code"]), (1, 1), res)
+        # The stale-head approvals of traces 2 and 6 fail the broken model's replay.
+        self.assertTrue(any("QNT508" in e and "--match=trace_2_Test" in e and "--match=trace_6_Test" in e
+                            for e in res["errors"]), res["errors"])
+
+    def test_simulation_reaches_allowed_landings_and_publishes(self):
+        for name in ("pm_never_lands", "pm_never_publishes", "pm_never_lands_untracked"):
+            code, res, _ = _quint(name)
+            self.assertEqual((code, res["model_check"]["exit_code"]), (1, 1), (name, res))
 
 
 class TestFormalCoversCommittedRename(unittest.TestCase):

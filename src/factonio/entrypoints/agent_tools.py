@@ -40,6 +40,7 @@ from .agent_tools_policy import (
     completion_barrier_block_message,
     COMPLETION_BARRIER_TOOLS,
     COMPLETION_SUMMARY_FIELDS,
+    consent_kwargs,
     decide_policy_gate,
     escalation_key,
     escalation_rule_key,
@@ -47,6 +48,7 @@ from .agent_tools_policy import (
     EscalationKey,
     MAX_PENDING_ESCALATIONS,
     MERGE_FLAGS,
+    needs_approval,
     OWNER_SURFACE,
     POLICY_FIELD,
     POLICY_GATED_TOOLS,
@@ -378,7 +380,7 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[E
     if in_worker_context():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
                               f"worker runs; the owner runs {surface}.")
-    if effective_tool_policy(tool_name, args.get("repo")) == "auto":
+    if not needs_approval(effective_tool_policy(tool_name, args.get("repo"))):
         return None
     key = escalation_key(tool_name, args)
     if key is None or not consume_authorized_escalation(key):
@@ -408,6 +410,7 @@ def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         expected_head_sha=args.get("expected_head_sha"),
         method=method,
         expected_base_branch=cleared_key[-1] if cleared_key is not None else None,
+        **consent_kwargs("factonio_land_change", cleared_key),
         **flags,
         **_domain_trail_kwargs(args),
     )
@@ -442,6 +445,7 @@ def _tool_publish_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         workstream=ctx_args["workstream"] or None,
         card_id=ctx_args["card_id"] or None,
         actor=ctx_args["actor"],
+        **consent_kwargs("factonio_publish_change", cleared_key),
     )
 
 

@@ -671,5 +671,76 @@ class TestEncoding(unittest.TestCase):
         self.assertFalse(line.endswith("\n"))
 
 
+class TestSelfTraceEmitter(unittest.TestCase):
+    """`tools/emit_self_traces.py`: the real span builders over a synthetic lifecycle, gated like an `o11y_check`."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_emit_self_traces", PLUGIN_ROOT / "tools" / "emit_self_traces.py")
+        assert spec is not None and spec.loader is not None
+        cls.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.tool)
+
+    def _emit(self, out: Any) -> tuple[int, dict[str, Any]]:
+        import contextlib
+        import io
+
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            code = self.tool.main(["--out", str(out), "--json"])
+        return code, json.loads(stdout.getvalue())
+
+    def test_emitted_document_passes_the_otel_traces_report_gate(self):
+        import tempfile
+        from pathlib import Path
+
+        from factonio.foundation.registries import validate_report_config
+        from factonio.harness.reports import evaluate_report
+
+        with tempfile.TemporaryDirectory(prefix="factonio-self-trace-") as tmp:
+            out = Path(tmp) / "nested" / "dir" / "traces.json"
+            code, receipt = self._emit(out)
+            data = out.read_bytes()
+            self.assertEqual((code, self._emit(out)[0], out.read_bytes()), (0, 0, data), "deterministic rewrite")
+            self.assertEqual(sorted(p.name for p in out.parent.iterdir()), ["traces.json"], "no temp leftovers")
+        self.assertEqual((receipt["ok"], receipt["spans"], receipt["error_spans"], receipt["missing_attributes"]),
+                         (True, 5, 0, {}))
+        config = validate_report_config({"parser": "otel_traces", "path": "traces.json",
+                                         "required_attributes": ["factonio.phase", "service.name"]},
+                                        hook_kind="o11y_check")
+        summary = REPORT_PARSER_REGISTRY.get("otel_traces").parse(data)
+        gate = evaluate_report(config, summary)
+        self.assertEqual((gate["ok"], gate["violations"], gate["finding_count"]), (True, [], 0), gate)
+        self.assertEqual((summary.metrics["spans"], summary.metrics["error_spans"], summary.metrics["orphan_spans"]),
+                         (5, 0, 0))
+        doc = json.loads(data)
+        self.assertEqual(data.decode(), o.encode_line(doc) + "\n")
+        resource = doc["resourceSpans"][0]
+        self.assertEqual(resource["resource"]["attributes"], [{"key": "service.name", "value": {"stringValue": "factonio"}}])
+        spans = resource["scopeSpans"][0]["spans"]
+        attrs = [{a["key"]: a["value"]["stringValue"] for a in s["attributes"] if "stringValue" in a["value"]}
+                 for s in spans]
+        self.assertEqual([a["factonio.phase"] for a in attrs], ["workstream", "define", "build", "verify", "land_gate"])
+        self.assertEqual({a["factonio.workstream"] for a in attrs}, {"factonio-self-trace"})
+        self.assertEqual([s["status"] for s in spans], [{"code": 1}] * 5)
+        self.assertEqual([e["name"] for e in spans[-1]["events"]], ["factonio.decision.land_change"])
+
+    def test_symlinked_or_non_regular_out_is_refused(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory(prefix="factonio-self-trace-") as tmp:
+            target = Path(tmp) / "target.json"
+            target.write_text("keep", encoding="utf-8")
+            os.symlink(target, Path(tmp) / "link.json")
+            for out in (Path(tmp) / "link.json", Path(tmp)):
+                code, receipt = self._emit(out)
+                self.assertEqual((code, receipt["ok"]), (2, False), out)
+                self.assertIn("exists and is a symlink or not a regular file", receipt["error"])
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+
 if __name__ == "__main__":
     unittest.main()

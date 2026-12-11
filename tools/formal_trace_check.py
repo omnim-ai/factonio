@@ -4,10 +4,12 @@
 Usage:
     python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json
     python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json
+    python3 tools/formal_trace_check.py --spec publish-merge --json
     python3 tools/formal_trace_check.py --config CFG [--spec S.qnt --module M] [--invariant I ...] [--trace T.jsonl]
         [--skip-model-check] [--max-samples N] [--max-steps N] [--seed N] [--timeout S] [--json]
     python3 tools/formal_trace_check.py --emit-panel-trace OUT.jsonl
     python3 tools/formal_trace_check.py --emit-fast-path-trace OUT.jsonl
+    python3 tools/formal_trace_check.py --emit-publish-merge-trace OUT.jsonl
 
 Dispatches on the trace config's optional `backend` (`quint` when omitted) through
 `foundation.registries.FORMAL_BACKEND_REGISTRY`; the `quint` backend (`src/factonio/adapters/formal/quint.py`) runs the pinned
@@ -21,7 +23,11 @@ rejecting an invalid trace before any process starts. The checkout is never writ
 `verification.aggregate_panel_verdicts`.
 `--self-trace-fast-path` replays `$FACTONIO_FAST_PATH_TRACE_JSONL` when set, else 5 real traces emitted from
 `formal_verification.evaluate_verification_fast_path`; it never reads the panel-scoped `$FACTONIO_FORMAL_TRACE_JSONL`.
-`--trace`, `--self-trace-panel` and `--self-trace-fast-path` are mutually exclusive.
+`--self-trace-publish-merge` likewise replays `$FACTONIO_PUBLISH_MERGE_TRACE_JSONL`, else 6 real traces emitted from
+`verification.land_gate.land_authorization` / `publish_authorization`. `--spec publish-merge` (a named preset, not a
+path) is `--config .factonio/formal/publish_merge_trace.json --self-trace-publish-merge` (an explicit `--trace` or
+`--config` still wins).
+`--trace`, `--self-trace-panel`, `--self-trace-fast-path` and `--self-trace-publish-merge` are mutually exclusive.
 
 Exit codes: 0 pass; 1 model / trace violation or invalid JSONL; 2 invalid arguments / config or unrunnable verifier
 (exit 126 / 127 or timeout).
@@ -163,6 +169,64 @@ _GATE_INPUTS = {"enable": "gate_enabled", "level": "rigor", "ui_change": "has_ui
 _SCALAR_EVENTS = {"set_files": ("scope", "file_scope"), "set_mechanical_checks": ("status", "mechanical_checks_status"),
                   "set_holdouts": ("status", "holdout_status")}
 
+# (trace_id, steps) over `publish_merge.qnt`'s event actions; each argument sets the input named in
+# `PUBLISH_MERGE_INPUTS` and every state's outputs are what `verification.land_gate` returns for the inputs so far.
+_GREEN: dict[str, Any] = {"ci": "green", "has_conflict": False}
+_VERIFIED: dict[str, Any] = {"state": "pass", "verified": True}
+_AUTO: dict[str, Any] = {"merge": "auto", "publish": "auto"}
+PUBLISH_MERGE_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], ...] = (
+    ("ask_policies_need_exact_head_approvals", (
+        ("set_gate", _GREEN), ("set_verify", _VERIFIED), ("approve", {"land": "exact_head", "publish": "none"}),
+        ("approve", {"land": "none", "publish": "exact_head"}), ("approve", {"land": "exact_head", "publish": "exact_head"}),
+    )),
+    ("stale_or_unknown_approvals_never_authorize", (
+        ("set_gate", _GREEN), ("set_verify", _VERIFIED), ("approve", {"land": "stale_head", "publish": "stale_head"}),
+        ("set_policies", {"merge": "bogus", "publish": "bogus"}), ("set_policies", _AUTO),
+        ("approve", {"land": "none", "publish": "none"}),
+    )),
+    ("gate_conflict_and_stale_head_refuse", (
+        ("set_policies", _AUTO), ("set_verify", _VERIFIED), ("set_head", {"status": "stale"}),
+        ("set_head", {"status": "exact"}), ("set_gate", {"ci": "failing", "has_conflict": False}),
+        ("set_gate", {"ci": "error", "has_conflict": True}), ("set_gate", {"ci": "green", "has_conflict": True}),
+        ("set_gate", _GREEN), ("set_head", {"status": "stale"}), ("set_head", {"status": "exact"}),
+    )),
+    ("non_pass_verdicts_refuse_unless_countersigned", (
+        ("set_policies", _AUTO), ("set_gate", _GREEN), ("set_verify", {"state": "reject", "verified": False}),
+        ("set_verify", {"state": "inconclusive", "verified": True}), ("set_verify", {"state": "stale_head", "verified": True}),
+        ("set_verify", {"state": "pending", "verified": True}), ("set_verify", {"state": "countersigned", "verified": False}),
+        ("set_verify", _VERIFIED),
+    )),
+    ("high_rigor_needs_panel_pass", (
+        ("set_policies", _AUTO), ("set_gate", _GREEN), ("set_verify", _VERIFIED),
+        ("set_rigor", {"level": "high", "consensus": "reject"}), ("set_rigor", {"level": "bogus", "consensus": "pending"}),
+        ("set_rigor", {"level": "high", "consensus": "inconclusive"}),
+        ("set_verify", {"state": "countersigned", "verified": True}), ("set_verify", _VERIFIED),
+        ("set_rigor", {"level": "high", "consensus": "pass"}),
+        ("set_rigor", {"level": "standard", "consensus": "none"}),
+    )),
+    ("untracked_lands_only_at_standard_rigor_with_approval", (
+        ("set_gate", _GREEN), ("approve", {"land": "exact_head", "publish": "none"}),
+        ("set_verify", {"state": "untracked", "verified": False}), ("approve", {"land": "none", "publish": "none"}),
+        ("approve", {"land": "stale_head", "publish": "none"}), ("approve", {"land": "exact_head", "publish": "none"}),
+        ("set_rigor", {"level": "high", "consensus": "pass"}), ("set_rigor", {"level": "high", "consensus": "none"}),
+        ("set_rigor", {"level": "bogus", "consensus": "none"}), ("set_rigor", {"level": "standard", "consensus": "none"}),
+        ("set_verify", {"state": "missing", "verified": False}),
+    )),
+)
+# Event argument -> the `land_gate` input it sets; the initial inputs mirror `publish_merge.qnt`'s `init`.
+PUBLISH_MERGE_INPUTS: dict[str, dict[str, str]] = {
+    "set_gate": {"ci": "ci_status", "has_conflict": "conflict"}, "set_head": {"status": "head_status"},
+    "set_verify": {"state": "verify_state", "verified": "local_verified"},
+    "set_rigor": {"level": "rigor", "consensus": "panel_consensus"},
+    "set_policies": {"merge": "merge_policy", "publish": "publish_policy"},
+    "approve": {"land": "land_approval", "publish": "publish_approval"},
+}
+_PUBLISH_MERGE_INIT: dict[str, Any] = {
+    "ci_status": "pending", "conflict": False, "head_status": "exact", "verify_state": "missing", "rigor": "standard",
+    "panel_consensus": "none", "merge_policy": "ask", "land_approval": "none", "local_verified": False,
+    "publish_policy": "ask", "publish_approval": "none",
+}
+
 
 def _load(name: str) -> types.ModuleType:
     # The plugin modules load as a synthetic package so relative imports resolve without executing the plugin's
@@ -300,8 +364,39 @@ def emit_fast_path_traces() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _publish_merge_state(gate: types.ModuleType, inputs: dict[str, Any]) -> dict[str, Any]:
+    land = gate.land_authorization(
+        ci_status=inputs["ci_status"], conflict=inputs["conflict"], head_status=inputs["head_status"],
+        verify_state=inputs["verify_state"], rigor=inputs["rigor"], panel_consensus=inputs["panel_consensus"],
+        merge_policy=inputs["merge_policy"], approval=inputs["land_approval"])
+    publish = gate.publish_authorization(
+        head_status=inputs["head_status"], local_verified=inputs["local_verified"],
+        publish_policy=inputs["publish_policy"], approval=inputs["publish_approval"])
+    return {**inputs, "land_allowed": land.allowed, "land_check": land.check, "publish_allowed": publish.allowed,
+            "publish_check": publish.check}
+
+
+def emit_publish_merge_traces() -> str:
+    """6 real multi-step JSONL traces: every state's outputs are what `verification.land_gate` decides."""
+    gate = _load("verification.land_gate")
+    lines: list[str] = []
+    for trace_id, steps in PUBLISH_MERGE_SCENARIOS:
+        inputs = dict(_PUBLISH_MERGE_INIT)
+        records: list[_Record] = [("init", {}, _publish_merge_state(gate, inputs))]
+        for event, args in steps:
+            inputs.update({PUBLISH_MERGE_INPUTS[event][arg]: value for arg, value in args.items()})
+            records.append((event, dict(args), _publish_merge_state(gate, inputs)))
+        lines += _trace_lines(trace_id, records)
+    return "\n".join(lines) + "\n"
+
+
 SELF_TRACES: dict[str, Callable[[], str]] = {
     "<self-trace-panel>": emit_panel_traces, "<self-trace-fast-path>": emit_fast_path_traces,
+    "<self-trace-publish-merge>": emit_publish_merge_traces,
+}
+# `--spec <name>` presets: name -> (trace config, self-trace flag).
+SPEC_PRESETS: dict[str, tuple[str, str]] = {
+    "publish-merge": (".factonio/formal/publish_merge_trace.json", "self_trace_publish_merge"),
 }
 
 
@@ -322,7 +417,8 @@ def _non_negative(text: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="formal_trace_check.py", description=(__doc__ or "").split("\n\n")[0])
     p.add_argument("--config", help="Trace config JSON (default: $FACTONIO_FORMAL_TRACE_CONFIG).")
-    p.add_argument("--spec", help="Override the config's repo-relative spec_path (`.qnt`; `.tla` for tlc).")
+    p.add_argument("--spec", help="Override the config's repo-relative spec_path (`.qnt`; `.tla` for tlc), or a "
+                                  f"named preset ({', '.join(sorted(SPEC_PRESETS))}).")
     p.add_argument("--module", help="Override the config's module name.")
     p.add_argument("--invariant", action="append", help="Override the config's invariants (repeatable).")
     p.add_argument("--trace", help="JSONL trace to replay (default: $FACTONIO_FORMAL_TRACE_JSONL).")
@@ -333,6 +429,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Replay $FACTONIO_FAST_PATH_TRACE_JSONL, else 5 real traces emitted from "
                         "formal_verification.evaluate_verification_fast_path.")
     p.add_argument("--emit-fast-path-trace", metavar="PATH", help="Write the 5 real fast-path traces to PATH and exit.")
+    p.add_argument("--self-trace-publish-merge", action="store_true",
+                   help="Replay $FACTONIO_PUBLISH_MERGE_TRACE_JSONL, else 6 real traces emitted from "
+                        "verification.land_gate.")
+    p.add_argument("--emit-publish-merge-trace", metavar="PATH",
+                   help="Write the 6 real publish / land-gate traces to PATH and exit.")
     p.add_argument("--skip-model-check", action="store_true", help="Only parse, typecheck and replay the trace.")
     p.add_argument("--max-samples", type=_positive)
     p.add_argument("--max-steps", type=_positive)
@@ -409,11 +510,30 @@ def _resolve_config(args: argparse.Namespace, registries: types.ModuleType) -> A
         raise UsageError(f"invalid trace config {path}: {exc}") from exc
 
 
+def _apply_preset(args: argparse.Namespace) -> None:
+    """Expand a named ``--spec`` preset into its config and self-trace (an explicit ``--config`` / ``--trace`` /
+    self-trace flag wins)."""
+    preset = SPEC_PRESETS.get(args.spec or "")
+    if preset is None:
+        return
+    config, flag = preset
+    args.spec = None
+    explicit_config = bool(args.config)
+    args.config = args.config or config
+    explicit_trace = args.trace or args.self_trace_panel or args.self_trace_fast_path or args.self_trace_publish_merge
+    if not (explicit_config or explicit_trace):
+        setattr(args, flag, True)
+
+
 def _trace_source(args: argparse.Namespace) -> Optional[str]:
-    if sum(bool(flag) for flag in (args.trace, args.self_trace_panel, args.self_trace_fast_path)) > 1:
-        raise UsageError("--trace, --self-trace-panel and --self-trace-fast-path are mutually exclusive")
+    flags = (args.trace, args.self_trace_panel, args.self_trace_fast_path, args.self_trace_publish_merge)
+    if sum(bool(flag) for flag in flags) > 1:
+        raise UsageError("--trace, --self-trace-panel, --self-trace-fast-path and --self-trace-publish-merge are "
+                         "mutually exclusive")
     if args.self_trace_fast_path:
         return os.environ.get("FACTONIO_FAST_PATH_TRACE_JSONL") or "<self-trace-fast-path>"
+    if args.self_trace_publish_merge:
+        return os.environ.get("FACTONIO_PUBLISH_MERGE_TRACE_JSONL") or "<self-trace-publish-merge>"
     if args.trace:
         return _repo_path(args.trace, "--trace")
     env = os.environ.get("FACTONIO_FORMAL_TRACE_JSONL")
@@ -517,6 +637,7 @@ def _print(data: dict[str, Any], as_json: bool) -> None:
 _EMITTERS: tuple[tuple[str, str, Callable[[], str]], ...] = (
     ("emit_panel_trace", "verification.aggregate_panel_verdicts", emit_panel_traces),
     ("emit_fast_path_trace", "formal_verification.evaluate_verification_fast_path", emit_fast_path_traces),
+    ("emit_publish_merge_trace", "verification.land_gate", emit_publish_merge_traces),
 )
 
 
@@ -538,12 +659,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if emitted is not None:
         return emitted
     _load("adapters").register_builtin_adapters()
+    _apply_preset(args)
     try:
         config = _resolve_config(args, _load("foundation.registries"))
         trace_path = _trace_source(args)
         if args.skip_model_check and trace_path is None:
             raise UsageError("--skip-model-check needs a trace (--trace, $FACTONIO_FORMAL_TRACE_JSONL, "
-                             "--self-trace-panel or --self-trace-fast-path)")
+                             "--self-trace-panel, --self-trace-fast-path or --self-trace-publish-merge)")
         receipt, unrunnable = _verify(config, args, trace_path)
     except UsageError as exc:
         _print({"ok": False, "errors": [str(exc)]}, args.json)
