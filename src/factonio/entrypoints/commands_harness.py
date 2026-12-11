@@ -124,6 +124,18 @@ def _print_harness_show(res: dict[str, Any]) -> None:
         print(f"(manifest: {res['harness_json']}, schema_version={(res.get('manifest') or {}).get('schema_version')})")
 
 
+def _print_harness_journeys(res: dict[str, Any]) -> None:
+    for err in res.get("errors") or []:
+        print(f"  error: {err}")
+    if res.get("ok"):
+        print(f"journeys: {len(res['journeys'])}")
+    for j in res.get("journeys") or []:
+        bound = "<" if j["target_comparison"] == "lt" else "<="
+        ceiling = f", ceiling {j['ceiling']['value']:g} ms until {j['ceiling']['review_by']}" if "ceiling" in j else ""
+        print(f"  {j['id']} [{j['hook']}]: {j['statistic']} {bound} {j['target']:g} ms ({j['scope']}, {j['phase']}, "
+              f"{j['cache']}, signal {j['end_boundary']['signal']}{ceiling})")
+
+
 def _print_harness_check(res: dict[str, Any]) -> None:
     print(f"{'OK' if res['ok'] else 'FAIL'}: {res['repo']} harness ({res['mode']})")
     for err in res["errors"]:
@@ -381,6 +393,7 @@ def _print_harness_structure_starter(res: dict[str, Any]) -> None:
 _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "init": _print_harness_init,
     "show": _print_harness_show,
+    "journeys": _print_harness_journeys,
     "check": _print_harness_check,
     "audit": _print_harness_audit,
     "prove-red": _print_harness_prove_red,
@@ -405,7 +418,7 @@ def print_harness(action: str, res: dict[str, Any]) -> None:
 
 
 def build_harness_parser(p: Any) -> Any:
-    p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
+    p.add_argument("action", choices=["init", "check", "show", "journeys", "audit", "prove-red", "prove-sensitivity",
                                       "verify-trace", "verify-model", "run-mechanical-checks", "approve", "migrate",
                                       "env", "setup",
                                       "formal-starter", "o11y-starter", "flag-starter", "arch-starter",

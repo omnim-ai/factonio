@@ -93,6 +93,33 @@ class TestCommandDigest(unittest.TestCase):
             "read_only_probe_commands": ["make q"],
         })
 
+    def test_legacy_report_digests_are_unchanged_by_journey_contracts(self):
+        """Pinned at the base before `journey_perf` existed: a Harness without journey contracts keeps its exact
+        approval digest, while adding a journey contract (and only its comparison) moves it."""
+        from factonio.harness import compute_harness_command_digest
+
+        phases = {"launch": [], "doctor": ["make doctor"], "drive": [], "evidence": [], "cleanup": []}
+        legacy = {"schema_version": 4, "phases": phases, "feature_map": [], "hooks": [
+            {"name": "lint", "kind": "static_check", "command": "make lint", "optional": False,
+             "report": {"parser": "sarif", "path": "build/lint.sarif"}},
+            {"name": "tests", "kind": "custom", "command": "make test", "optional": False,
+             "report": {"parser": "junit", "path": "build/junit.xml", "thresholds": {"min_tests": 3},
+                        "quarantined_tests": [{"test": "a.b", "owner": "o", "expires_at": "2027-01-01",
+                                               "reason": "flaky"}]}},
+            {"name": "cov", "kind": "code_health", "command": ["make", "cov"], "optional": True,
+             "report": {"parser": "coverage_py", "path": "build/cov.json"}},
+            {"name": "traces", "kind": "o11y_check", "command": "make traces", "optional": False,
+             "report": {"parser": "otel_traces", "path": "build/traces.json", "required_attributes": ["service.name"],
+                        "required_events": [{"name": "ready", "attributes": ["k"]}]}}]}
+        self.assertEqual(compute_harness_command_digest(legacy)[0],
+                         "b7f172c1353b90f12281a16a009e8bad0692e1c164992e2717eb21d74cc6ff46")
+        from tests.test_journey_contracts import hook, journey, report
+
+        lt = {**legacy, "hooks": [*legacy["hooks"], hook()]}
+        le = {**legacy, "hooks": [*legacy["hooks"], hook(report=report(journey(target_comparison="le")))]}
+        digests = {compute_harness_command_digest(m)[0] for m in (legacy, lt, le)}
+        self.assertEqual(len(digests), 3)
+
     def test_metadata_edits_keep_the_digest(self):
         from factonio.harness import compute_harness_command_digest
 

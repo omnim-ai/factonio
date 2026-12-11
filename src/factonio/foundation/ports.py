@@ -18,6 +18,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
+from .journey_contract import JourneyContract
+
 ChangeId = Union[int, str]
 
 # Normalized vocabularies every adapter maps its forge's states onto.
@@ -743,7 +745,8 @@ class ReportConfig:
     """A validated hook ``report`` (build it with `registries.validate_report_config`): the parser id, the
     repository-relative report path, the effective, read-only thresholds (parser defaults filled in; ``None``
     unbounds one), the sorted, distinct ``required_attributes`` and the ``required_events`` sorted by distinct name
-    (both empty unless declared) and the ``quarantined_tests`` sorted by distinct ``test`` id (``junit`` only)."""
+    (both empty unless declared), the ``quarantined_tests`` sorted by distinct ``test`` id (``junit`` only) and the
+    ``journeys`` contracts sorted by distinct id (``journey_perf`` only)."""
 
     parser: str
     path: str
@@ -751,6 +754,7 @@ class ReportConfig:
     required_attributes: tuple[str, ...] = ()
     required_events: tuple[RequiredEvent, ...] = ()
     quarantined_tests: tuple[QuarantinedTest, ...] = ()
+    journeys: tuple[JourneyContract, ...] = ()
 
     def __post_init__(self) -> None:
         _require_text(self.parser, "report parser")
@@ -766,12 +770,15 @@ class ReportConfig:
         if tests != sorted(set(tests)) or len(tests) > MAX_QUARANTINED_TESTS:
             raise ValueError(f"report quarantined_tests must be at most {MAX_QUARANTINED_TESTS} entries sorted by "
                              "distinct test")
+        _require_tuple_of(self.journeys, JourneyContract, "report journeys")
+        if [j.id for j in self.journeys] != sorted({j.id for j in self.journeys}):
+            raise ValueError("report journeys must be sorted by distinct id")
 
     def to_dict(self) -> dict[str, Any]:
         """The canonical ``report`` object with key-sorted thresholds, as plain mutable JSON values;
         ``required_attributes`` and ``required_events`` (``[{"attributes": [...], "name": ...}]``) appear only when
-        declared, as does ``quarantined_tests`` (``[{"expires_at", "owner", "reason", "test"}]``), so every other
-        report keeps its canonical bytes."""
+        declared, as do ``quarantined_tests`` (``[{"expires_at", "owner", "reason", "test"}]``) and ``journeys``
+        (`JourneyContract.to_dict`), so every other report keeps its canonical bytes."""
         out: dict[str, Any] = {"parser": self.parser, "path": self.path,
                                "thresholds": dict(sorted(self.thresholds.items()))}
         if self.required_attributes:
@@ -782,6 +789,8 @@ class ReportConfig:
         if self.quarantined_tests:
             out["quarantined_tests"] = [{"expires_at": q.expires_at, "owner": q.owner, "reason": q.reason,
                                          "test": q.test} for q in self.quarantined_tests]
+        if self.journeys:
+            out["journeys"] = [journey.to_dict() for journey in self.journeys]
         return out
 
 

@@ -16,6 +16,7 @@ from ..harness import (
     check_harness,
     harness_env,
     harness_setup,
+    list_journeys,
     migrate_harness,
     prove_red_before_green,
     show_harness,
@@ -515,7 +516,8 @@ def _parser_metrics(sub: Any) -> Any:
 def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
-        help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
+        help="Bootstrap, validate, show, list journey contracts (journeys), drift-audit, prove red-before-green, "
+        "prove probe sensitivity, replay a "
         "formal JSONL trace (verify-trace) or model-check a formal spec (verify-model), run the zero-LLM "
         "Mechanical Checks, migrate schema v2/v3 to v4, print (env) or run (setup) "
         "the owner-approved cache environment and setup of a Worktree, scaffold a non-clobbering formal starter kit "
@@ -586,6 +588,8 @@ def _run_harness(args: Any) -> dict[str, Any]:
         return _HARNESS_RUNNERS[action](args)
     if action == "show":
         return show_harness(args.repo)
+    if action == "journeys":
+        return list_journeys(args.repo)
     return audit_harness(args.repo, base_ref=args.base_ref, **cli_trail_context())
 
 

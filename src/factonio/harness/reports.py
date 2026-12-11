@@ -119,6 +119,16 @@ def _event_violations(config: ReportConfig, summary: ReportSummary) -> list[str]
     return violations
 
 
+EVALUATION_UNAVAILABLE = "evaluation_unavailable"
+
+
+def _journey_violations(config: ReportConfig) -> list[str]:
+    """Fail closed: this version parses journey evidence but cannot yet evaluate it against the contracts, so every
+    contracted journey is one `EVALUATION_UNAVAILABLE` violation and no ``journey_perf`` hook can pass."""
+    return [f"{EVALUATION_UNAVAILABLE}: journey `{journey.id}` evidence cannot be evaluated by this Factonio version"
+            for journey in config.journeys]
+
+
 EXPIRED_QUARANTINE = "expired_quarantine"
 QUARANTINE_HORIZON_EXCEEDED = "quarantine_horizon_exceeded"
 
@@ -167,7 +177,8 @@ def evaluate_report(config: ReportConfig, summary: ReportSummary, as_of: Optiona
     without span-event data fail closed. At most `ports.MAX_REPORT_FINDINGS` scrubbed
     findings are kept; ``finding_count`` stays the true total. A ``config`` with ``quarantined_tests`` needs the
     host UTC day ``as_of`` (``ValueError`` otherwise), adds ``as_of`` and the ``quarantined_tests`` ids to the result
-    and fails each expired or over-horizon entry (`quarantine_state`)."""
+    and fails each expired or over-horizon entry (`quarantine_state`); each ``journeys`` contract fails closed
+    (`_journey_violations`)."""
     published = _published(config.parser)
     violations = [] if summary.parser == config.parser else [
         f"report was parsed by {report_text(summary.parser)!r}, not {config.parser!r}"]
@@ -175,7 +186,8 @@ def evaluate_report(config: ReportConfig, summary: ReportSummary, as_of: Optiona
         why = _violation(published.get(key), key, limit, summary.metrics)
         if why is not None:
             violations.append(why)
-    violations += _attribute_violations(config, summary) + _event_violations(config, summary)
+    violations += (_attribute_violations(config, summary) + _event_violations(config, summary)
+                   + _journey_violations(config))
     quarantine: dict[str, Any] = {}
     if config.quarantined_tests:
         day = _require_as_of(as_of)

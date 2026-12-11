@@ -106,6 +106,7 @@ from .loosening import (
 )
 from .check import (
     check_harness as check_harness,
+    list_journeys as list_journeys,
 )
 from .mechanical_checks import (
     MECHANICAL_CHECKS_MAX_ENTRIES as MECHANICAL_CHECKS_MAX_ENTRIES,
@@ -288,6 +289,7 @@ __all__ = [
     "glob_matches",
     "harness_env",
     "harness_setup",
+    "list_journeys",
     "migrate_harness",
     "migrate_manifest",
     "normalize_setup_receipt",

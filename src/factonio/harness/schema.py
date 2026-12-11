@@ -68,7 +68,8 @@ from .schema_parts.glob_fields import (
 )
 from .schema_parts.hook_rules import (
     COVERED_SHA256_RE, GAP_WAIVER_KEYS, MAX_GAP_WAIVERS, MAX_GAP_WAIVER_REASON_CHARS, MAX_SETUP_STEPS,
-    MUTATION_PROOF_KEYS, SETUP_STEP_KEYS, TOOLKIT_LIST_KEYS, claim_report_path, hook_flag, parse_hooks_input,
+    MUTATION_PROOF_KEYS, SETUP_STEP_KEYS, TOOLKIT_LIST_KEYS, claim_journeys, claim_report_path, hook_flag,
+    journey_hook_errors, parse_hooks_input,
     parse_hooks_list, validate_bounds, validate_command, validate_hook_command, validate_mutation_command,
     COVERED_FILE_MODES as COVERED_FILE_MODES, DEFAULT_SETUP_TIMEOUT as DEFAULT_SETUP_TIMEOUT,
     SETUP_STATUSES as SETUP_STATUSES, covered_content_digest as covered_content_digest,
@@ -131,21 +132,27 @@ def validate_hook_report(value: Any, kind: str, label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{label}.report must be an object with parser, path and optional thresholds")
     try:
-        return validate_report_config(value, hook_kind=kind).to_dict()
+        report = validate_report_config(value, hook_kind=kind).to_dict()
+        for journey in report.get("journeys", []):
+            for glob in journey["fixtures"]:
+                validate_glob_pattern(glob, f"journey {journey['id']!r} fixtures glob")
+        return report
     except ValueError as exc:
         raise ValueError(f"{label}.report is invalid: {exc}") from None
 
 
 def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
-    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry or a report path that
-    two hooks share."""
+    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry, a report path that
+    two hooks share or a journey contract on an optional hook or declared twice (`claim_journeys`)."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     report_paths: dict[str, str] = {}
+    journey_ids: dict[str, str] = {}
     for idx, raw in enumerate(parse_hooks_input(hooks)):
         hook = _validate_single_hook(raw, idx, seen)
         seen.add(hook["name"])
         claim_report_path(hook, report_paths)
+        claim_journeys(hook, idx, journey_ids)
         out.append(hook)
     return out
 
@@ -153,12 +160,16 @@ def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
 def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
     """One error per `V3_ONLY_HOOK_KEYS` / `FLAKE_META_KEYS` key a hook of ``hooks`` declares unless ``manifest`` is a
     schema-v3+ harness.json (a v2, unsupported or absent manifest never runs a report gate, schedules an exclusive
-    hook nor repeats a flaky one), then the `reserved_kind_version_errors`."""
+    hook nor repeats a flaky one), then the `reserved_kind_version_errors` and the `journey_hook_errors` (journey
+    contracts need schema v4)."""
     report_errors = [] if is_v3_plus_manifest(manifest) else [
         f"{label}[{idx}].{key} requires a schema_version 3 harness.json ({MIGRATE_HINT})"
         for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict)
         for key in (*V3_ONLY_HOOK_KEYS, *FLAKE_META_KEYS) if key in hook]
-    return report_errors + reserved_kind_version_errors(manifest, hooks, label)
+    version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
+    v4 = type(version) is int and version == V4_SCHEMA_VERSION
+    return (report_errors + reserved_kind_version_errors(manifest, hooks, label)
+            + journey_hook_errors(parse_hooks_list(hooks), v4, label))
 
 
 def reserved_kind_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:

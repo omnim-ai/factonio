@@ -68,6 +68,37 @@ def claim_report_path(hook: dict[str, Any], owners: dict[str, str]) -> None:
     owners[key] = hook["name"]
 
 
+JOURNEY_PARSER = "journey_perf"
+
+
+def raw_report_parser(hook: Any) -> Any:
+    """The raw ``report.parser`` a hook declares (``None`` when it declares no report object)."""
+    report = hook.get("report") if isinstance(hook, Mapping) else None
+    return report.get("parser") if isinstance(report, Mapping) else None
+
+
+def claim_journeys(hook: dict[str, Any], idx: int, owners: dict[str, str]) -> None:
+    """Record the journey ids of ``hook``'s normalized ``journey_perf`` report in ``owners``, raising ``ValueError``
+    when the hook is optional (a contract always gates) or an earlier hook already declared one of its ids: a journey
+    id names one contract manifest-wide."""
+    journeys = (hook.get("report") or {}).get("journeys", [])
+    if journeys and hook["optional"]:
+        raise ValueError(f"hooks[{idx}] ({hook['name']}) declares journey contracts, so it must be required "
+                         "(optional: false)")
+    for journey in journeys:
+        if journey["id"] in owners:
+            raise ValueError(f"hooks {owners[journey['id']]!r} and {hook['name']!r} both declare journey "
+                             f"{journey['id']!r}")
+        owners[journey["id"]] = hook["name"]
+
+
+def journey_hook_errors(hooks: Iterable[Any], v4: bool, label: str = "hooks") -> list[str]:
+    """One error per hook declaring a ``journey_perf`` report unless the Harness is a schema-v4 harness.json (a
+    v3, verify.md-only or older Factonio can never evaluate one)."""
+    return [] if v4 else [f"{label}[{idx}].report parser {JOURNEY_PARSER!r} requires a schema_version 4 harness.json"
+                          for idx, hook in enumerate(hooks) if raw_report_parser(hook) == JOURNEY_PARSER]
+
+
 MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
 
 
