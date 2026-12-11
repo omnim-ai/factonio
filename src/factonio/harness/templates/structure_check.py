@@ -29,7 +29,9 @@ Usage:
 with ``merge-base(REF, HEAD)``: an oversized file fails only when it is absent there or grew; one that kept or shrank
 its size is grandfathered. When the config exists at the merge-base it may only tighten: raising ``max_file_loc``,
 dropping an ``include`` glob, adding an ``exclude`` glob, dropping or raising an override, or giving any file in scope
-a higher effective limit is a ratchet failure. git is only invoked read-only (``--no-optional-locks``).
+a higher effective limit is a ratchet failure. Whatever files exist, a new literal-path override may not exceed that
+path's merge-base limit and a new glob override neither the merge-base ``max_file_loc`` nor a stricter merge-base
+override it may overlap. git is only invoked read-only (``--no-optional-locks``).
 
 ``--sarif PATH`` atomically writes a deterministic SARIF 2.1.0 log (mode 0o600, confined to ``--root``, parent must
 exist, symlinks refused): one error per violation or ratchet failure, one accepted suppression per grandfathered file.
@@ -48,6 +50,7 @@ import re
 import stat
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
 from urllib.parse import quote
@@ -70,18 +73,25 @@ def validate_glob(value: Any, what: str) -> str:
         raise ValueError(f"{what} {value!r} must be a relative POSIX glob (no leading '/', '\\\\' or NUL)")
     if any(part in ("", ".", "..") for part in value.split("/")):
         raise ValueError(f"{what} {value!r} must not have an empty, '.' or '..' segment")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            glob_regex(value)
+    except (re.error, FutureWarning) as exc:
+        raise ValueError(f"{what} {value!r} is not a valid glob: {exc}") from None
     return value
 
 
 def _class_re(segment: str, start: int) -> tuple[str, int]:
     """The regex for the ``[...]`` class opening at ``start`` (never matching ``/``) and the index after it."""
-    end = segment.find("]", start + 2 if segment[start + 1:start + 2] in ("!", "]") else start + 1)
+    first = start + 2 if segment[start + 1:start + 2] == "!" else start + 1
+    end = segment.find("]", first + 1 if segment[first:first + 1] == "]" else first)
     if end < 0:
         return re.escape("["), start + 1
     body = segment[start + 1:end]
     negated = body.startswith("!")
     body = body[1:] if negated else body
-    escaped = body.replace("\\", "\\\\").replace("^", "\\^")
+    escaped = "".join(f"\\{char}" if char in "\\^[]&~|" else char for char in body)
     return (f"[^/{escaped}]" if negated else f"[{escaped}]"), end + 1
 
 
@@ -202,6 +212,40 @@ def effective_limit(path: str, config: Config) -> int:
 
 # --- ratchet (pure) ----------------------------------------------------------------------------------------------
 
+def _may_overlap(a: str, b: str) -> bool:
+    """``False`` only when no path can match both globs (one is a literal path the other does not match)."""
+    if not GLOB_CHARS & set(a):
+        return glob_match(a, b)
+    return glob_match(b, a) if not GLOB_CHARS & set(b) else True
+
+
+def _new_override_failures(base: Config, pattern: str, cap: int) -> list[str]:
+    """Why the override ``pattern: cap`` absent at the merge-base may loosen some path, present or future."""
+    if not GLOB_CHARS & set(pattern):
+        old = effective_limit(pattern, base)
+        return [f"new override {pattern!r} raises its limit from {old} to {cap}"] if cap > old else []
+    failures = []
+    if cap > base.max_file_loc:
+        failures.append(f"new override {pattern!r} ({cap}) exceeds the base max_file_loc {base.max_file_loc}")
+    failures += [f"new override {pattern!r} ({cap}) may loosen stricter override {old!r} ({old_cap})"
+                 for old, old_cap in base.overrides if old_cap < cap and _may_overlap(pattern, old)]
+    return failures
+
+
+def _override_ratchet(base: Config, live: Config) -> list[str]:
+    live_caps, base_caps = dict(live.overrides), dict(base.overrides)
+    failures = []
+    for pattern, cap in base.overrides:
+        if pattern not in live_caps:
+            failures.append(f"override {pattern!r} removed")
+        elif live_caps[pattern] > cap:
+            failures.append(f"override {pattern!r} raised from {cap} to {live_caps[pattern]}")
+    for pattern, cap in live.overrides:
+        if pattern not in base_caps:
+            failures += _new_override_failures(base, pattern, cap)
+    return failures
+
+
 def _raised_limits(base: Config, live: Config, paths: Iterable[str]) -> list[str]:
     raised = [f"{path} ({effective_limit(path, base)} -> {effective_limit(path, live)})" for path in paths
               if in_scope(path, base) and effective_limit(path, live) > effective_limit(path, base)]
@@ -220,13 +264,7 @@ def config_ratchet(base: Optional[Config], live: Config, paths: Iterable[str]) -
         failures.append(f"max_file_loc raised from {base.max_file_loc} to {live.max_file_loc}")
     failures += [f"include glob {p!r} removed" for p in base.include if p not in live.include]
     failures += [f"exclude glob {p!r} added" for p in live.exclude if p not in base.exclude]
-    live_caps = dict(live.overrides)
-    for pattern, cap in base.overrides:
-        if pattern not in live_caps:
-            failures.append(f"override {pattern!r} removed")
-        elif live_caps[pattern] > cap:
-            failures.append(f"override {pattern!r} raised from {cap} to {live_caps[pattern]}")
-    return failures + _raised_limits(base, live, paths)
+    return failures + _override_ratchet(base, live) + _raised_limits(base, live, paths)
 
 
 class Oversized(NamedTuple):

@@ -1685,6 +1685,8 @@ class TestStructureCheck(_RepoCase):
         self.assertEqual([match(p, "a/[!b]?.[ch]") for p in ("a/cx.c", "a/bx.c", "a/c/.c", "a/cx.h", "a/cxy.c")],
                          [True, False, False, True, False])
         self.assertEqual([match(p, "a[b") for p in ("a[b", "ab")], [True, False])
+        self.assertEqual([match(p, "[!]a]") for p in ("]", "a", "b")], [False, False, True])
+        self.assertEqual([match(p, "[]^[]") for p in ("]", "^", "[", "a")], [True, True, True, False])
         self.assertEqual([match(p, "a/**/b/*.go") for p in ("a/b/x.go", "a/q/r/b/x.go", "a/b/c/x.go")],
                          [True, True, False])
         config = structure_check.parse_config({"schema_version": 1, "max_file_loc": 50, "include": ["**/*"],
@@ -1710,7 +1712,7 @@ class TestStructureCheck(_RepoCase):
                          ({"schema_version": 1, "max_file_loc": 1, "include": ["a"], "overrides": {"b": False}},
                           r"overrides\['b'\] must be an int"),
                          *(({"schema_version": 1, "max_file_loc": 1, "include": [glob]}, "include entry")
-                           for glob in ("", "/a", "a\\b", "a//b", "./a", "a/../b", "a/", 3))):
+                           for glob in ("", "/a", "a\\b", "a//b", "./a", "a/../b", "a/", 3, "[z-a].py", "[a--z]"))):
             with self.subTest(doc=doc), self.assertRaisesRegex(ValueError, why):
                 structure_check.parse_config(doc)
         for text in ('{"schema_version": 1, "schema_version": 1}', '{"max_file_loc": NaN}', "{"):
@@ -1742,7 +1744,8 @@ class TestStructureCheck(_RepoCase):
                                          "effective limit raised for src/a.py (10 -> 11), src/small.py (10 -> 11)"]),
                  ({"include": ["src/**/*.py"]}, ["include glob '**/*.py' removed"]),
                  ({"exclude": [".factonio/**", "src/a.py"]}, ["exclude glob 'src/a.py' added"]),
-                 ({"overrides": {"src/a.py": 25}}, ["effective limit raised for src/a.py (10 -> 25)"]))
+                 ({"overrides": {"src/a.py": 25}}, ["new override 'src/a.py' raises its limit from 10 to 25",
+                                                    "effective limit raised for src/a.py (10 -> 25)"]))
         for change, failures in cases:
             with self.subTest(change=change):
                 _write(self.repo, ".factonio/structure.json", _structure_config(**change))
@@ -1763,6 +1766,36 @@ class TestStructureCheck(_RepoCase):
         _write(self.repo, ".factonio/structure.json", _structure_config(max_file_loc=99))
         raised = self.report("--base", "HEAD")["ratchet_failures"][-1]
         self.assertTrue(raised.endswith(" and 4 more"), raised)
+
+    def test_new_overrides_are_ratcheted_independently_of_the_current_files(self) -> None:
+        _write(self.repo, ".factonio/structure.json", _structure_config(overrides={"legacy/*.py": 30}))
+        _commit_all(self.repo, "legacy override")
+        for overrides, failures in (
+                ({"legacy/*.py": 30, "legacy/**/*.py": 30},
+                 ["new override 'legacy/**/*.py' (30) exceeds the base max_file_loc 10"]),
+                ({"legacy/*.py": 30, "src/core/*.py": 5}, []),
+                ({"legacy/*.py": 30, "legacy/old.py": 20, "src/x.py": 10}, []),
+                ({"legacy/*.py": 30, "legacy/old.txt": 11}, ["new override 'legacy/old.txt' raises its limit from 10 to 11"]),
+                ({"legacy/*.py": 30, "legacy/s*/*.py": 30, "*/a.py": 20},
+                 ["new override '*/a.py' (20) exceeds the base max_file_loc 10",
+                  "new override 'legacy/s*/*.py' (30) exceeds the base max_file_loc 10",
+                  "effective limit raised for src/a.py (10 -> 20)"])):
+            with self.subTest(overrides=overrides):
+                _write(self.repo, ".factonio/structure.json", _structure_config(overrides=overrides))
+                got = self.report("--base", "HEAD")
+                self.assertEqual((got["code"], got["ratchet_failures"]), (1 if failures else 0, failures))
+        _write(self.repo, ".factonio/structure.json", _structure_config(overrides={"src/core/**/*.py": 5, "x.py": 3}))
+        _commit_all(self.repo, "strict override")
+        for added, failures in (
+                ({"src/core/*.py": 8}, ["new override 'src/core/*.py' (8) may loosen stricter override "
+                                        "'src/core/**/*.py' (5)"]),
+                ({"*.py": 4}, ["new override '*.py' (4) may loosen stricter override 'x.py' (3)"]),
+                ({"lib/*/x.py": 4, "src/core/*.py": 5, "src/core/a.py": 5, "y.py": 9}, [])):
+            with self.subTest(added=added):
+                _write(self.repo, ".factonio/structure.json",
+                       _structure_config(overrides={"src/core/**/*.py": 5, "x.py": 3, **added}))
+                got = self.report("--base", "HEAD")
+                self.assertEqual((got["code"], got["ratchet_failures"]), (1 if failures else 0, failures))
 
     def test_sarif_is_owner_only_deterministic_and_parsed_by_the_host(self) -> None:
         _write(self.repo, "src/new.py", "y\n" * 11)
@@ -1803,6 +1836,18 @@ class TestStructureCheck(_RepoCase):
                 self.assertEqual((code, out), (2, ""))
                 self.assertTrue(err.startswith("structure_check: ") and "Traceback" not in err, err)
         self.assertFalse(any(p.suffix == ".sarif" for p in self.repo.rglob("*")))
+        plain = self.tmp / "plain"
+        for root, change in ((self.repo, {"include": ["[z-a].py"]}), (plain, {"include": ["[z-a].py"]}),
+                             (self.repo, {"exclude": ["[z-a].py"]}),
+                             (self.repo, {"include": ["none/*.py"], "overrides": {"[z-a].py": 5}})):
+            with self.subTest(root=root, change=change):
+                _write(root, ".factonio/structure.json", _structure_config(**change))
+                proc = subprocess.run([sys.executable, "-I", str(TEMPLATES / "structure_check.py"), "--no-base"],
+                                      cwd=root, capture_output=True, text=True, check=False)
+                self.assertEqual((proc.returncode, proc.stdout), (2, ""))
+                self.assertRegex(proc.stderr, r"^structure_check: .*'\[z-a\]\.py' is not a valid glob: ")
+                self.assertNotIn("Traceback", proc.stderr)
+        _write(self.repo, ".factonio/structure.json", _structure_config())
         _write(self.repo, "src/z.py", "ok\n")
         (self.repo / "src/link.py").symlink_to(self.repo / "src/a.py")  # symlinks are skipped, never followed
         self.assertEqual(self.report("--no-base")["checked_files"], 3)
