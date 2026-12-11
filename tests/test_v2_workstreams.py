@@ -118,6 +118,16 @@ class TestTitlesVendorsTimers(unittest.TestCase):
         self.assertEqual(ws.workstream_title("ws-a", long, None, []), "x" * 199 + "…")
         self.assertEqual(ws.workstream_title("ws-a", "y" * 200, None, []), "y" * 200)
 
+    def test_served_unit_titles_drop_every_leading_tag(self):
+        from factonio.metrics.workstream_summary import workstream_projection
+
+        for title, served in (("[build] [build] Unit 8: X", "Unit 8: X"), (" [BUILD]\t[ui][build]Unit 9", "Unit 9"),
+                              ("[build] Keep [this] tag", "Keep [this] tag"), ("Untagged", "Untagged"), (None, "")):
+            with self.subTest(title=title):
+                card = _card("t_b1", "build", "done", T0, pr=_pr(), title=title)
+                self.assertEqual(workstream_projection("ws-a", [card], {}, None)[1][0]["title"], served)
+                self.assertEqual(ws.project_workstream(_facts([card]))["units"][0]["title"], served or "pr:acme/api#7")
+
     def test_vendor_and_model_short_are_server_derived(self):
         card = _card("t", "build", "done", T0, vendor="anthropic", model="openrouter/anthropic/claude-opus-5")
         self.assertEqual(ws.vendor_of(card), {"vendor": "anthropic", "model_short": "claude-opus-5"})

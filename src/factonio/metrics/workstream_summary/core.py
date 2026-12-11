@@ -104,8 +104,9 @@ def is_str_in(value: Any, table: Any) -> bool:
     return isinstance(value, str) and value in table
 
 
-def strip_tag(title: Any) -> str:
-    return re.sub(r"^\s*\[[^\]]+\]\s*", "", str(title or ""), count=1)
+def strip_tags(title: Any) -> str:
+    """``title`` without ALL leading ``[...]`` tags (desktop `stripTag`); a non-string title reads as ``""``."""
+    return re.sub(r"^(?:\s*\[[^\]]+\])+\s*", "", title) if isinstance(title, str) else ""
 
 
 # --- Delivery units (desktop `deliveryUnitKey`) ---------------------------------------------------------------
