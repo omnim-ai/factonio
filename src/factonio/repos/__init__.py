@@ -84,7 +84,15 @@ from .repo_fields import (
 )
 from .repo_github import inspect_github_repo
 from .restack import inspect_pr_patch_id, restack_pr, restack_stack
-from .worktrees import audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
+from .worktrees import (
+    WorktreeCleanup,
+    audit_worktrees,
+    empty_cleanup,
+    housekeep_card_exit,
+    prune_owned_worktree_metadata,
+    prune_safe_worktrees,
+    strip_regenerable_worktrees,
+)
 
 __all__ = [
     "COUNTERSIGN_OWNER_ONLY_ERROR",
@@ -102,7 +110,11 @@ __all__ = [
     "add_repo",
     "archive_workstream",
     "assess_trunk_drift",
+    "WorktreeCleanup",
     "audit_worktrees",
+    "empty_cleanup",
+    "housekeep_card_exit",
+    "prune_owned_worktree_metadata",
     "close_pr",
     "compute_patch_id",
     "ensure_worktrees_excluded",

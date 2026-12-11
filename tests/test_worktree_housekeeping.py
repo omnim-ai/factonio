@@ -1207,5 +1207,197 @@ class TestGitLabFinishedChanges(unittest.TestCase):
                 spy.assert_never_forced_or_pruned(self)
 
 
+def _exit_card(path: Path | str, *, status: str = "done", assignee: str = "factonio", title: str = "[build] x",
+               skill: str = "factonio:build") -> str:
+    """A real Kanban card in ``status`` (``done`` / ``archived`` / ``running``) whose workspace is ``path``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        tid = kb.create_task(conn, title=title, body="b", assignee=assignee, tenant="t-hk", skills=[skill],
+                             workspace_kind="dir", workspace_path=str(path))  # "worktree" makes Hermes remove it
+        if status in ("done", "archived"):
+            assert kb.complete_task(conn, tid, summary="s", force=True, fire_lifecycle_hook=False)
+        if status == "archived":
+            assert kb.archive_task(conn, tid)
+        return tid
+
+
+def _fire(hook: str, tid: str, assignee: str | None = "factonio") -> Any:
+    from factonio.runtime import worktree_hooks
+
+    return getattr(worktree_hooks, hook)(task_id=tid, board="default", assignee=assignee, run_id=None, summary="s")
+
+
+def _trail_bytes() -> bytes | None:
+    from factonio.trail import trail_db_path
+
+    db = trail_db_path()
+    return db.read_bytes() if db.exists() else None
+
+
+def _register_repo(fx: _Fixture) -> None:
+    from factonio.repos import add_repo
+
+    add_repo("acme/app", local_path=str(fx.repo), clone=False, inspect_remote=False)
+
+
+class TestCardExitHooks(unittest.TestCase):
+    """`kanban_task_completed` / `on_kanban_worker_exited` on real git repos and a real isolated Kanban board."""
+
+    def _pushed(self, fx: _Fixture, rel: str = WT, branch: str = BRANCH) -> tuple[Path, str]:
+        path, sha = fx.worktree(rel, branch)
+        _git(path, "push", "-q", "origin", branch)
+        return path, sha
+
+    def test_register_wires_both_card_exit_hooks(self) -> None:
+        import factonio
+        from factonio.runtime import worktree_hooks
+
+        ctx = mock.MagicMock()
+        factonio._register_worktree_hooks(ctx)
+        self.assertEqual({c.args[0]: c.args[1] for c in ctx.register_hook.call_args_list},
+                         {"kanban_task_completed": worktree_hooks.on_task_completed,
+                          "on_kanban_worker_exited": worktree_hooks.on_worker_exited})
+
+    def test_foreign_or_unknown_cards_are_ignored(self) -> None:
+        with _scratch() as (fx, spy):
+            _register_repo(fx)
+            path, sha = self._pushed(fx)
+            _dead(fx)
+            admins, trail = fx.admin_dirs(), _trail_bytes()
+            other = _exit_card(path, assignee="someone")
+            mine = _exit_card(path)
+            spy.calls.clear()
+            for hook in ("on_task_completed", "on_worker_exited"):
+                for tid, assignee in ((other, "someone"), (other, "factonio"), (mine, None), (mine, "someone"),
+                                      ("t_missing", "factonio")):
+                    with self.subTest(hook, tid=tid, assignee=assignee):
+                        self.assertIsNone(_fire(hook, tid, assignee))
+            self.assertEqual((path.is_dir(), fx.admin_dirs(), fx.branch_sha(), _trail_bytes()),
+                             (True, admins, sha, trail))
+            self.assertEqual(spy.calls, [])
+
+    def test_non_build_card_prunes_registered_checkouts_but_keeps_the_workspace(self) -> None:
+        for title, skill in (("[verify:code] x", "factonio:verify-code"), ("[define] x", "factonio:define")):
+            with self.subTest(skill), _scratch() as (fx, spy):
+                _register_repo(fx)
+                path, sha = self._pushed(fx)
+                _dead(fx)
+                out = _fire("on_task_completed", _exit_card(path, title=title, skill=skill))
+                self.assertEqual(sorted(p["worktree"] for p in out["pruned_metadata"]),
+                                 [".worktrees/t_0e", "kanban-workspaces/t_0f/review"])
+                self.assertEqual((out["removed"], out["errors"]), ([], []))
+                self.assertEqual((path.is_dir(), fx.branch_sha()), (True, sha))
+                spy.assert_never_forced_or_pruned(self)
+
+    def test_terminal_build_card_removes_its_pushed_clean_workspace_idempotently(self) -> None:
+        for status in ("done", "archived"):
+            with self.subTest(status), _scratch() as (fx, spy):  # repo deliberately NOT registered
+                path, sha = self._pushed(fx)
+                _dead(fx)
+                tid = _exit_card(path, status=status)
+                self.assertNotEqual(tid, path.name)
+                trail = _trail_bytes()
+                with self.assertLogs("factonio.worktree_hooks", "INFO") as logs:
+                    out = _fire("on_task_completed", tid)
+                self.assertEqual(set(out), CLEANUP_KEYS)
+                self.assertEqual((out["removed"], out["branches_deleted"], out["errors"]),
+                                 ([{"worktree": WT, "branch": BRANCH}], [], []))
+                self.assertEqual(sorted(p["worktree"] for p in out["pruned_metadata"]),
+                                 [".worktrees/t_0e", "kanban-workspaces/t_0f/review"])
+                self.assertEqual((path.exists(), fx.branch_sha()), (False, sha))
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(f"kanban_task_completed {tid}: removed=1 pruned_metadata=2", logs.output[0])
+                again = _fire("on_worker_exited", tid)
+                self.assertEqual((again["removed"], again["pruned_metadata"], again["errors"]), ([], [], []))
+                self.assertEqual(_trail_bytes(), trail)
+                spy.assert_never_forced_or_pruned(self)
+
+    def test_removal_is_deferred_inside_the_cards_own_worker(self) -> None:
+        with _scratch() as (fx, spy):
+            path, sha = self._pushed(fx)
+            tid = _exit_card(path)
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": tid}), \
+                    self.assertLogs("factonio.worktree_hooks", "INFO") as logs:
+                out = _fire("on_task_completed", tid)
+            self.assertEqual((out["removed"], out["errors"], path.is_dir()), ([], [], True))
+            self.assertIn("(workspace deferred)", logs.output[0])
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_other"}):
+                out = _fire("on_worker_exited", tid)
+            self.assertEqual((out["removed"], path.exists(), fx.branch_sha()), ([{"worktree": WT, "branch": BRANCH}],
+                                                                               False, sha))
+            spy.assert_never_forced_or_pruned(self)
+
+    def test_held_workspaces_are_untouched(self) -> None:
+        def unpushed(fx: _Fixture) -> Path:
+            return fx.worktree()[0]
+
+        def ignored_data(fx: _Fixture) -> Path:
+            path = self._pushed(fx)[0]
+            (path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+            return path
+
+        def dirty(fx: _Fixture) -> Path:
+            path = self._pushed(fx)[0]
+            (path / "work.txt").write_text("edited\n", encoding="utf-8")
+            return path
+
+        def locked(fx: _Fixture) -> Path:
+            path = self._pushed(fx)[0]
+            _git(fx.repo, "worktree", "lock", str(path))
+            return path
+
+        def active(fx: _Fixture) -> Path:
+            path = self._pushed(fx)[0]
+            _exit_card(path, status="running")
+            return path
+
+        for prepare in (unpushed, ignored_data, dirty, locked, active):
+            with self.subTest(prepare.__name__), _scratch() as (fx, spy):
+                path = prepare(fx)
+                tid = _exit_card(path)
+                before, admins, sha = _snapshot(path), fx.admin_dirs(), fx.branch_sha()
+                out = _fire("on_worker_exited", tid)
+                self.assertEqual((out["removed"], out["detached"], out["errors"]), ([], [], []))
+                self.assertEqual([h["worktree"] for h in out["held"]], [WT])
+                self.assertEqual((_snapshot(path), fx.admin_dirs(), fx.branch_sha()), (before, admins, sha))
+                self.assertEqual(_git(path, "symbolic-ref", "HEAD"), f"refs/heads/{BRANCH}")
+                spy.assert_never_forced_or_pruned(self)
+        with _scratch() as (fx, _spy):  # the exiting card itself still active: nothing to release
+            path = self._pushed(fx)[0]
+            out = _fire("on_worker_exited", _exit_card(path, status="running"))
+            self.assertEqual((out["removed"], out["held"], path.is_dir()), ([], [], True))
+
+    def test_every_failure_is_swallowed_logged_and_writes_no_trail_row(self) -> None:
+        from factonio.runtime import worktree_hooks
+
+        boom = mock.Mock(side_effect=RuntimeError("boom"))
+        with _scratch() as (fx, _spy):
+            _register_repo(fx)
+            path, sha = self._pushed(fx)
+            tid = _exit_card(path)
+            trail = _trail_bytes()
+
+            def swallowed(target: str) -> None:
+                with self.subTest(target), mock.patch.object(worktree_hooks, target, boom), \
+                        self.assertLogs("factonio.worktree_hooks", "WARNING") as logs:
+                    for hook in ("on_task_completed", "on_worker_exited"):
+                        self.assertIsNone(_fire(hook, tid))
+                    self.assertEqual(logs.output, [f"WARNING:factonio.worktree_hooks:factonio worktree housekeeping "
+                                                   f"{e} skipped: RuntimeError"
+                                                   for e in ("kanban_task_completed", "on_kanban_worker_exited")])
+
+            for target in ("open_kanban_ro", "housekeep_card_exit"):
+                swallowed(target)
+                self.assertEqual((path.is_dir(), fx.branch_sha()), (True, sha))
+            with mock.patch.object(worktree_hooks, "list_repos", boom):  # registry failure: card exit still runs
+                out = _fire("on_task_completed", tid)
+            self.assertEqual(out["errors"], [{"worktree": None, "branch": None, "error": "registry: RuntimeError"}])
+            self.assertEqual((out["removed"], path.exists()), ([{"worktree": WT, "branch": BRANCH}], False))
+            swallowed("prune_owned_worktree_metadata")
+            self.assertEqual(_trail_bytes(), trail)
+
+
 if __name__ == "__main__":
     unittest.main()

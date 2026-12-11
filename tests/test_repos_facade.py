@@ -32,7 +32,8 @@ PUBLIC = {
     "compute_patch_id", "verify_patch_continuity", "assess_trunk_drift", "merge_pr", "publish_pr",
     "inspect_change_gate", "land_change",
     "seed_stacked_branch", "ensure_worktrees_excluded", "inspect_pr_patch_id", "restack_pr", "restack_stack", "audit_worktrees",
-    "prune_safe_worktrees", "strip_regenerable_worktrees", "close_pr", "archive_workstream", "refresh_change_gate", "kick_gate_refresh_if_due",
+    "prune_safe_worktrees", "strip_regenerable_worktrees", "WorktreeCleanup", "empty_cleanup", "housekeep_card_exit",
+    "prune_owned_worktree_metadata", "close_pr", "archive_workstream", "refresh_change_gate", "kick_gate_refresh_if_due",
     "COUNTERSIGN_OWNER_ONLY_ERROR", "CountersignConflictError", "CountersignForgeError", "CountersignOwnerOnlyError",
     "CountersignUnavailableError", "countersign_change", "revoke_countersign",
 }
