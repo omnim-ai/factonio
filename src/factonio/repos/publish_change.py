@@ -507,11 +507,11 @@ def _create_and_verify_pr(
         return finish("error", "readback_failed", f"gh pr create succeeded but live PR readback failed: {detail}")
 
     live_head, live_base = _apply_live_pr(result, live)
-    if result["change_id"] is None or live_head != sha or live_base != target_base:
+    if result["change_id"] is None or live_head != sha or live_base != target_base or result["state"] != "OPEN":
         return finish(
             "error", "readback_mismatch",
             f"live PR does not match the verified publish (head {live_head or '?'} vs {sha}, "
-            f"base {live_base or '?'} vs {target_base})",
+            f"base {live_base or '?'} vs {target_base}, state {result['state'] or '?'} vs OPEN)",
         )
     return _finish_published(finish, result, entry, clean_branch, live_head)
 

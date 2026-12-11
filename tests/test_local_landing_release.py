@@ -1076,10 +1076,15 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
             fx, path = self._publish_fixture(home)
             for label, gh, kw in (("refused head drift", PublishGh(head=fx.sha), {"expected_head_sha": fx.base_sha}),
                                   ("readback failed", PublishGh(head=fx.sha, view_rc=1), {}),
-                                  ("readback mismatch", PublishGh(head=fx.base_sha), {})):
+                                  ("readback mismatch", PublishGh(head=fx.base_sha), {}),
+                                  *((f"readback state {state}", PublishGh(view_stdout=json.dumps({
+                                      "number": 42, "url": "https://github.com/acme/sample/pull/42",
+                                      "headRefOid": fx.sha, "baseRefName": "main", "isDraft": False, **state})), {})
+                                    for state in ({"state": "CLOSED"}, {"state": "MERGED"}, {"state": "open"},
+                                                  {"state": None}, {}))):
                 with self.subTest(label):
                     res = self._publish(fx, gh, [], **kw)
-                    self.assertFalse(res["published"], res)
+                    self.assertEqual((res["ok"], res["published"]), (False, False), res)
                     self.assertNotIn("worktree_cleanup", res)
                     self.assertTrue(path.is_dir())
                     self.assertTrue((fx.local / ".git" / "worktrees" / "t_dead01").is_dir())
