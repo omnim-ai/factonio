@@ -5,9 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
-import socket
 import sqlite3
 import threading
 import time
@@ -19,7 +17,6 @@ from ..config.config import (
     DEFAULT_INITIAL_PROGRESS_MINUTES,
     DEFAULT_STALE_HEARTBEAT_MINUTES,
     WORKER_PROFILE,
-    get_root_hermes_home_path,
     list_repos,
     load_settings,
     resolve_default_max_retries,
@@ -27,9 +24,7 @@ from ..config.config import (
     resolve_phase_model,
     resolve_stale_heartbeat_minutes,
 )
-from ..foundation.git_cli import parse_status_z, run_git_ro
 from ..foundation.store_kanban import (
-    chunked_in_query,
     open_kanban_ro,
     query_workstream_cards,
     resolve_kanban_db_path,
@@ -39,8 +34,23 @@ from ..foundation.store_kanban import (
 from ..summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
 from ..verification.panel import classify_phase, parse_unit_slug, summarize_unit_retries
 from ..foundation.vocabulary import scrub_public
+from ..metrics.card_activity import (
+    batched_card_activity,
+    default_runs_root,
+    float_or_none,
+    is_pid_alive,
+    max_activity_ts,
+    probe_local_pid,
+    run_dir_activity_ts,
+    workspace_activity_ts,
+)
 
 logger = logging.getLogger("factonio.watchdog")
+
+# Legacy private names (tests); the liveness probes live in `metrics.card_activity`.
+_is_pid_alive = is_pid_alive
+_workspace_activity_ts = workspace_activity_ts
+_batched_card_activity = batched_card_activity
 
 STATE_KEY_LAST_SCAN = "watchdog.last_scan_ts"
 STATE_KEY_ALERTS = "watchdog.reported_digests"
@@ -52,13 +62,6 @@ TRIAGE_CLASSIFICATIONS = frozenset({"working", "stalled", "needs_input"})
 DEFAULT_TRIAGE_COOLDOWN_MINUTES = 15
 MAX_TRIAGE_TIMEOUT_S = 15.0
 _RATIONALE_MAX = 300
-_NON_PROGRESS_EVENT_KINDS = ("heartbeat",)
-# Dispatcher bookkeeping written when a run starts; never evidence that the worker did anything.
-_STARTUP_EVENT_KINDS = ("created", "claimed", "spawned", "owner_admitted", "worker_bound")
-# Bounded metadata walks so a huge worktree/run dir cannot stall the dispatcher tick.
-_MTIME_WALK_LIMIT = 2000
-_STATUS_MTIME_LIMIT = 2000
-_GIT_TIMEOUT_S = 5
 
 TriageFn = Callable[[dict[str, Any]], Any]
 
@@ -84,158 +87,6 @@ def _alert_dedup_key(finding: dict[str, Any]) -> str:
     re-alerts immediately.
     """
     return f"{finding.get('digest')}:{finding.get('kind')}:{finding.get('run_id')}"
-
-
-def _is_pid_alive(pid: int) -> Optional[bool]:
-    """POSIX liveness probe: True/False when knowable, None when the platform cannot tell."""
-    if os.name != "posix":
-        return None
-    try:
-        pid_i = int(pid)
-    except (TypeError, ValueError):
-        return None
-    if pid_i <= 0:
-        return None
-    try:
-        os.kill(pid_i, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return None
-    return True
-
-
-def _claim_is_remote(claim_lock: Any) -> bool:
-    """Kanban claim locks are ``<host>:<pid>``; a PID on another host cannot be probed locally."""
-    text = str(claim_lock or "").strip()
-    if ":" not in text:
-        return False
-    host = text.rsplit(":", 1)[0].strip()
-    if not host:
-        return False
-    try:
-        return host != (socket.gethostname() or "")
-    except Exception:
-        return False
-
-
-def _float_or_none(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _max_ts(*values: Any) -> Optional[float]:
-    nums = [v for v in (_float_or_none(x) for x in values) if v is not None]
-    return max(nums) if nums else None
-
-
-def _walk_max_mtime(root: Path, *, skip_dirs: tuple[str, ...] = ()) -> Optional[float]:
-    """Latest ``st_mtime`` under ``root`` (metadata only, never opens files), bounded."""
-    try:
-        best = root.stat().st_mtime
-    except OSError:
-        return None
-    acc: dict[str, Any] = {"seen": 0, "best": best}
-    stack = [root]
-    while stack and acc["seen"] < _MTIME_WALK_LIMIT:
-        try:
-            _scan_dir_mtimes(stack.pop(), stack, acc, skip_dirs)
-        except OSError:
-            continue
-    return acc["best"]
-
-
-def _scan_dir_mtimes(current: Path, stack: list[Path], acc: dict[str, Any], skip_dirs: tuple[str, ...]) -> None:
-    """Fold one directory's entry mtimes into ``acc`` and queue its subdirectories."""
-    with os.scandir(current) as it:
-        for entry in it:
-            acc["seen"] += 1
-            if acc["seen"] >= _MTIME_WALK_LIMIT:
-                break
-            st = _entry_stat(entry)
-            if st is None:
-                continue
-            acc["best"] = max(acc["best"], st.st_mtime)
-            if entry.is_dir(follow_symlinks=False) and entry.name not in skip_dirs:
-                stack.append(Path(entry.path))
-
-
-def _entry_stat(entry: os.DirEntry[str]) -> Optional[os.stat_result]:
-    try:
-        return entry.stat(follow_symlinks=False)
-    except OSError:
-        return None
-
-
-def _git(args: list[str], cwd: Path) -> Optional[str]:
-    # --no-optional-locks (run_git_ro): never refresh/lock the worker's index from a read-only probe.
-    proc = run_git_ro(args, cwd=cwd, timeout=_GIT_TIMEOUT_S, capture_errors=True)
-    return proc.stdout if proc.returncode == 0 else None
-
-
-def _workspace_activity_ts(workspace_path: Any) -> Optional[float]:
-    """Latest git/tree activity in a card workspace: HEAD commit, index, and dirty-file mtimes."""
-    if not workspace_path:
-        return None
-    ws = Path(str(workspace_path)).expanduser()
-    if not ws.is_dir():
-        return None
-    if not (ws / ".git").exists():
-        return _walk_max_mtime(ws, skip_dirs=(".git", "node_modules", "__pycache__"))
-    stamps = _git_activity_stamps(ws)
-    return max(stamps) if stamps else None
-
-
-def _git_activity_stamps(ws: Path) -> list[float]:
-    stamps: list[float] = []
-    ct = _git(["log", "-1", "--format=%ct"], ws)
-    if ct and ct.strip().isdigit():
-        stamps.append(float(ct.strip()))
-    git_dir = _git(["rev-parse", "--absolute-git-dir"], ws)
-    if git_dir and git_dir.strip():
-        stamps.extend(_lstat_mtimes([Path(git_dir.strip()) / "index"], follow=True))
-    # ``--untracked-files=all`` lists files inside new directories individually, so a fresh
-    # write to an existing nested file is seen (a collapsed ``newdir/`` mtime would not change).
-    status = _git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], ws)
-    if status:
-        stamps.extend(_lstat_mtimes([ws / rel for _code, rel in parse_status_z(status)[:_STATUS_MTIME_LIMIT]]))
-    return stamps
-
-
-def _lstat_mtimes(paths: list[Path], *, follow: bool = False) -> list[float]:
-    """mtimes of ``paths`` that exist (``stat`` when ``follow``, else ``lstat``), skipping OSErrors."""
-    out: list[float] = []
-    for path in paths:
-        try:
-            out.append((path.stat() if follow else path.lstat()).st_mtime)
-        except OSError:
-            continue
-    return out
-
-
-def _default_runs_root() -> Optional[Path]:
-    try:
-        return get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs"
-    except Exception:
-        return None
-
-
-def _run_dir_activity_ts(runs_root: Optional[Path], workstream: Any) -> Optional[float]:
-    if runs_root is None or not workstream:
-        return None
-    workstream_s = str(workstream)
-    if "/" in workstream_s or workstream_s in (".", ".."):
-        return None
-    run_dir = Path(runs_root) / workstream_s
-    if not run_dir.is_dir():
-        return None
-    return _walk_max_mtime(run_dir)
 
 
 def _parse_triage_verdict(raw: Any) -> Optional[dict[str, str]]:
@@ -339,7 +190,7 @@ def _triage_ambiguous_stall(
     cached = cooldowns.get(tid)
     # A verdict cached for a milder signal (silent_start) must not mute an escalated stall.
     if isinstance(cached, dict) and cached.get("stall_signal", signal) == signal:
-        cached_ts = _float_or_none(cached.get("ts"))
+        cached_ts = float_or_none(cached.get("ts"))
         if cached_ts is not None and (now_ts - cached_ts) < cooldown_s:
             if cached.get("classification") in TRIAGE_CLASSIFICATIONS:
                 return {
@@ -366,97 +217,6 @@ def _triage_ambiguous_stall(
         "rationale": verdict["rationale"] if verdict else "",
     }
     return verdict
-
-
-def _batched_card_activity(
-    conn: sqlite3.Connection,
-    task_ids: list[Any],
-    *,
-    running_ids: list[Any],
-    comment_cols: Optional[set[str]],
-    run_select: Optional[str],
-    event_cols: Optional[set[str]],
-) -> dict[str, dict[Any, Any]]:
-    """Per-card side-effect inputs for `scan_stuck_cards` in a bounded number of chunked queries.
-
-    Returns ``comments`` (newest 8 per card), ``runs`` (latest run), ``last_event`` (``created_at`` of
-    the newest event), and, for ``running_ids`` only, ``event_ts`` / ``progress_event_ts`` (latest
-    non-heartbeat event, and latest event that is neither a heartbeat nor startup bookkeeping).
-    A ``None`` column set / select skips that table, matching boards without it.
-    """
-    out: dict[str, dict[Any, Any]] = {
-        "comments": {}, "runs": {}, "last_event": {}, "event_ts": {}, "progress_event_ts": {},
-    }
-    if not task_ids:
-        return out
-    if comment_cols is not None:
-        _collect_recent_comments(conn, task_ids, comment_cols, out["comments"])
-    if run_select is not None:
-        _collect_latest_runs(conn, task_ids, run_select, out["runs"])
-    if event_cols is not None:
-        _collect_event_activity(conn, task_ids, running_ids, event_cols, out)
-    return out
-
-
-def _collect_recent_comments(
-    conn: sqlite3.Connection, task_ids: list[Any], comment_cols: set[str], comments: dict[Any, Any]
-) -> None:
-    author_col = "author" if "author" in comment_cols else "NULL AS author"
-    body_col = "body" if "body" in comment_cols else "NULL AS body"
-    # rowid DESC breaks created_at ties like Hermes's (task_id, created_at) index scan does.
-    for c in chunked_in_query(
-        conn,
-        "SELECT task_id, author, body, created_at FROM ("
-        f"SELECT task_id, {author_col}, {body_col}, created_at, ROW_NUMBER() OVER ("
-        "PARTITION BY task_id ORDER BY created_at DESC, rowid DESC) AS rn_ FROM task_comments"
-        " WHERE task_id IN ({placeholders})) WHERE rn_ <= 8 ORDER BY task_id, rn_",
-        task_ids,
-    ):
-        comments.setdefault(c["task_id"], []).append(
-            {"author": c["author"], "body": c["body"], "created_at": c["created_at"]}
-        )
-
-
-def _collect_latest_runs(
-    conn: sqlite3.Connection, task_ids: list[Any], run_select: str, runs: dict[Any, Any]
-) -> None:
-    for r in chunked_in_query(
-        conn,
-        f"SELECT task_id AS task_id_, {run_select} FROM task_runs WHERE id IN ("
-        "SELECT MAX(id) FROM task_runs WHERE task_id IN ({placeholders}) GROUP BY task_id)",
-        task_ids,
-    ):
-        run = dict(r)
-        runs[run.pop("task_id_")] = run
-
-
-def _collect_event_activity(
-    conn: sqlite3.Connection,
-    task_ids: list[Any],
-    running_ids: list[Any],
-    event_cols: set[str],
-    out: dict[str, dict[Any, Any]],
-) -> None:
-    for e in chunked_in_query(
-        conn,
-        "SELECT task_id, created_at FROM task_events WHERE id IN ("
-        "SELECT MAX(id) FROM task_events WHERE task_id IN ({placeholders}) GROUP BY task_id)",
-        task_ids,
-    ):
-        out["last_event"][e["task_id"]] = e["created_at"]
-    if "kind" not in event_cols or not running_ids:
-        return
-    excluded = (*_NON_PROGRESS_EVENT_KINDS, *_STARTUP_EVENT_KINDS)
-    for key, kinds in (("event_ts", _NON_PROGRESS_EVENT_KINDS), ("progress_event_ts", excluded)):
-        marks = ", ".join("?" for _ in kinds)
-        for e in chunked_in_query(
-            conn,
-            "SELECT task_id, MAX(created_at) AS ts FROM task_events WHERE task_id IN ({placeholders})"
-            f" AND (kind IS NULL OR kind NOT IN ({marks})) GROUP BY task_id",
-            running_ids,
-            suffix_params=kinds,
-        ):
-            out[key][e["task_id"]] = e["ts"]
 
 
 def _retry_cap_reason(failures: int, unit_retries: Optional[int], limit: Optional[int]) -> Optional[str]:
@@ -498,18 +258,6 @@ def _blocked_finding(
     return None
 
 
-def _probe_local_pid(
-    pid: Optional[int], claim: Any, pid_probe: Callable[[int], Optional[bool]]
-) -> Optional[bool]:
-    pid_alive: Optional[bool] = None
-    if pid is not None and not _claim_is_remote(claim):
-        try:
-            pid_alive = pid_probe(pid)
-        except Exception:
-            pid_alive = None
-    return pid_alive
-
-
 def scan_stuck_cards(
     db_path: Path,
     *,
@@ -545,9 +293,9 @@ def scan_stuck_cards(
 
     opts: dict[str, Any] = {
         "now_ts": now_ts,
-        "pid_probe": pid_alive_fn or _is_pid_alive,
+        "pid_probe": pid_alive_fn or is_pid_alive,
         "blocked_s": max(60, int(blocked_reminder_minutes) * 60),
-        "runs_root": Path(runs_root) if runs_root is not None else _default_runs_root(),
+        "runs_root": Path(runs_root) if runs_root is not None else default_runs_root(),
         "max_retries": max_retries if type(max_retries) is int and max_retries >= 1 else None,
         "stale_heartbeat_minutes": stale_heartbeat_minutes,
         "initial_progress_minutes": initial_progress_minutes,
@@ -644,7 +392,7 @@ def _load_watched_cards(conn: sqlite3.Connection, assignee: str) -> tuple[list[A
     )
     has_comments = {"task_id", "created_at"} <= comment_cols
     has_events = {"task_id", "created_at"} <= event_cols
-    activity = _batched_card_activity(
+    activity = batched_card_activity(
         conn,
         [row["id"] for row in rows],
         running_ids=[row["id"] for row in rows if row["status"] == "running"],
@@ -714,7 +462,7 @@ def _evaluate_running_card(
 ) -> None:
     """Dead PID, hard runtime cap, then side-effect freshness and the ``silent_start`` window."""
     running = _running_base(task, run, base, opts)
-    started_at = _float_or_none(run.get("started_at")) or _float_or_none(task.get("started_at"))
+    started_at = float_or_none(run.get("started_at")) or float_or_none(task.get("started_at"))
     hard_stop = _hard_stop_finding(running, task, run, started_at, opts["now_ts"])
     if hard_stop is not None:
         findings.append(hard_stop)
@@ -738,10 +486,10 @@ def _running_base(task: dict[str, Any], run: dict[str, Any], base: dict[str, Any
         stale_heartbeat_minutes=opts["stale_heartbeat_minutes"],
         phase_overrides=opts["phase_overrides"],
     )
-    raw_pid = _float_or_none(run.get("worker_pid")) or _float_or_none(task.get("worker_pid"))
+    raw_pid = float_or_none(run.get("worker_pid")) or float_or_none(task.get("worker_pid"))
     pid = int(raw_pid) if raw_pid and raw_pid > 0 else None
     claim = run.get("claim_lock") or task.get("claim_lock")
-    pid_alive = _probe_local_pid(pid, claim, opts["pid_probe"])
+    pid_alive = probe_local_pid(pid, claim, opts["pid_probe"])
     return {**base, "phase": phase, "threshold_minutes": threshold_min, "worker_pid": pid, "pid_alive": pid_alive}
 
 
@@ -754,7 +502,7 @@ def _hard_stop_finding(
             "kind": "dead_worker",
             "reason": f"Worker PID {running['worker_pid']} is no longer running (crashed or orphaned worker).",
         }
-    max_runtime = _float_or_none(run.get("max_runtime_seconds")) or _float_or_none(task.get("max_runtime_seconds"))
+    max_runtime = float_or_none(run.get("max_runtime_seconds")) or float_or_none(task.get("max_runtime_seconds"))
     if max_runtime and max_runtime > 0 and started_at is not None and (now_ts - started_at) >= max_runtime:
         return {
             **running,
@@ -778,15 +526,15 @@ def _side_effect_signals(
     now_ts = opts["now_ts"]
     tid = running["task_id"]
     event_ts = activity["event_ts"].get(tid)
-    progress_event_ts = _float_or_none(activity["progress_event_ts"].get(tid))
-    comment_ts = _max_ts(*(c.get("created_at") for c in comments if c.get("author") != WATCHDOG_AUTHOR))
-    workspace_ts = _workspace_activity_ts(task.get("workspace_path"))
-    run_dir_ts = _run_dir_activity_ts(opts["runs_root"], task.get("workstream"))
-    last_side_effect_at = _max_ts(
+    progress_event_ts = float_or_none(activity["progress_event_ts"].get(tid))
+    comment_ts = max_activity_ts(*(c.get("created_at") for c in comments if c.get("author") != WATCHDOG_AUTHOR))
+    workspace_ts = workspace_activity_ts(task.get("workspace_path"))
+    run_dir_ts = run_dir_activity_ts(opts["runs_root"], task.get("workstream"))
+    last_side_effect_at = max_activity_ts(
         event_ts, comment_ts, workspace_ts, run_dir_ts,
         started_at, task.get("created_at"),
     )
-    last_beat = _max_ts(run.get("last_heartbeat_at"), task.get("last_heartbeat_at")) or _max_ts(
+    last_beat = max_activity_ts(run.get("last_heartbeat_at"), task.get("last_heartbeat_at")) or max_activity_ts(
         started_at, task.get("created_at")
     )
     side_age = (now_ts - last_side_effect_at) if last_side_effect_at is not None else None
@@ -796,7 +544,7 @@ def _side_effect_signals(
         "side_effect_age_seconds": int(side_age) if side_age is not None else None,
         "heartbeat_age_seconds": int(beat_age) if beat_age is not None else None,
         "side_effect_sources": {
-            "task_events": _float_or_none(event_ts),
+            "task_events": float_or_none(event_ts),
             "task_comments": comment_ts,
             "workspace": workspace_ts,
             "run_dir": run_dir_ts,

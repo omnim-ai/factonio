@@ -1509,6 +1509,40 @@ class TestHarnessStructureStarterCli(unittest.TestCase):
             self.assertEqual(list(recipe.iterdir()), [])
 
 
+class TestCaptureHarnessStaticServer(unittest.TestCase):
+    """The README capture harness serves repo files with constant Content-Types and rejects escapes."""
+
+    def test_serves_repo_files_with_static_types_and_rejects_escapes(self):
+        import http.client
+        import http.server
+        import importlib.util
+        import threading
+
+        spec = importlib.util.spec_from_file_location("capture_readme_media_server", PLUGIN_ROOT / "tools" / "capture_readme_media.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), mod.HarnessHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def get(path: str) -> tuple[int, str | None, bytes]:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            self.addCleanup(conn.close)
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            return resp.status, resp.getheader("Content-Type"), resp.read()
+
+        svg = get("/docs/images/architecture.svg?v=1")
+        self.assertEqual(svg, (200, "image/svg+xml", (PLUGIN_ROOT / "docs" / "images" / "architecture.svg").read_bytes()))
+        self.assertEqual(mod._file_content_type("/r/x.JS"), "application/javascript; charset=utf-8")
+        self.assertEqual(get("/__harness/react.js")[:2], (200, "application/javascript; charset=utf-8"))
+        self.assertEqual(get("/LICENSE")[:2], (200, "application/octet-stream"))
+        for bad in ("/", "/desktop", "/../etc/passwd", "/desktop/../../etc/passwd", "/desktop\\plugin.js", "/missing.js"):
+            self.assertEqual(get(bad)[0], 404, bad)
+
+
 def _git_status(repo: Path) -> list[str]:
     proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(repo),
                           capture_output=True, text=True, check=True)

@@ -12,10 +12,7 @@ Patchable seams (``list_repos``, ``resolve_default_max_retries``, ``get_root_her
 from __future__ import annotations
 
 import json
-import os
-import re
 import sqlite3
-import stat
 import sys
 import time
 from contextlib import closing, nullcontext
@@ -23,8 +20,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..config.config import infer_model_vendor, resolve_repo_max_retries
-from ..foundation.registries import resolve_repo_forge_id
+from ..config.config import infer_model_vendor
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
@@ -36,9 +32,7 @@ from ..foundation.store_kanban import (
     read_snapshot,
 )
 from ..trail import merge_live_gates
-from ..foundation.validators import (
-    OWNER_REPO_RE, SLUG_RE, is_full_sha, is_local_only_entry, safe_workstream_dirname, validate_repo_path,
-)
+from ..foundation.validators import is_full_sha
 from ..verification.panel import (
     card_targets,
     card_verdict,
@@ -52,15 +46,7 @@ from ..verification.panel import (
     summarize_unit_retries,
     text_or_none,
 )
-from ..foundation.vocabulary import (
-    HOLDOUT_REDACTED,
-    INCONCLUSIVE_VERDICTS,
-    PLUGIN_ID,
-    REJECT_VERDICTS,
-    VERIFY_PHASES,
-    WORKER_PROFILE,
-    contains_holdout_reference,
-)
+from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
 from .card_summaries import enrich_with_summaries, latest_run_starts
 from .workstream_summary import (
     barrier_str,
@@ -76,6 +62,30 @@ from .workstream_summary import (
     summarize_workstream,
     workstream_unresolved_attention,
 )
+from .card_repos import (
+    WorkstreamSnapshot,
+    change_gate_targets,
+    collect_card_prs_by_workstream,
+    investigation_report_exists,
+    lent_trail_conn,
+    open_gate_targets as open_gate_targets,
+    promote_published_cards as promote_published_cards,
+    promote_published_groups,
+    registered_repo_aliases,
+    registry_snapshot,
+    repo_inference_cards,
+    resolve_card_max_retries,
+    resolve_workstream_repo,
+)
+from .card_scope import (
+    arena_summaries,
+    empty_counts,
+    held_workstream_keys,
+    scope_running_count as scope_running_count,
+    scope_workstream_ids as scope_workstream_ids,
+    session_scope,
+    status_tally,
+)
 
 
 def _facade() -> ModuleType:
@@ -83,18 +93,8 @@ def _facade() -> ModuleType:
     return sys.modules[__name__.rpartition(".")[0]]
 
 
-_REPO_STAMP_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
-
-_COUNT_KEYS = ("running", "blocked", "triage", "ready", "done", "todo", "review")
-
 # Run outcomes that are not failures: a clean latest run clears any stale error.
 _CLEAN_OUTCOMES = frozenset({"completed", "review_requested", "changes_requested", "scheduled", "approved"})
-
-
-def _empty_counts() -> dict[str, int]:
-    counts = {k: 0 for k in _COUNT_KEYS}
-    counts.update({"rejected": 0, "inconclusive": 0, "attention": 0, "unresolved_attention": 0, "total": 0})
-    return counts
 
 
 # Legacy private names (older callers and tests); the rules live in the `workstream_summary` pure core.
@@ -104,6 +104,7 @@ _card_unit_key = card_unit_key
 _key_is_merged = key_is_merged
 _is_superseded_block = is_superseded_block
 _is_superseded_verdict = is_superseded_verdict
+_resolve_repo_max_retries = resolve_card_max_retries
 
 
 def _unresolved_attention_count(
@@ -170,285 +171,10 @@ def _card_last_error(task: dict[str, Any], status: str, runs: list[dict[str, Any
     return None
 
 
-_REPORT_NAME = "investigation.md"
-_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-_FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-
-
-def _report_exists(runs_root: Path, workstream: str) -> bool:
-    """True when ``<runs_root>/<safe workstream>/investigation.md`` is a non-empty regular file.
-
-    Only the trusted ``runs_root`` anchor is resolved (``realpath``); the workstream directory and the report are
-    opened relative to pinned descriptors with ``O_NOFOLLOW`` and checked with ``fstat``, so a card can never
-    point this check at another path and a symlink, directory or FIFO reads as absent (``False``).
-    """
-    fds: list[int] = []
-    try:
-        fds.append(os.open(os.path.realpath(runs_root), _DIR_FLAGS))
-        fds.append(os.open(safe_workstream_dirname(workstream), _DIR_FLAGS, dir_fd=fds[-1]))
-        fds.append(os.open(_REPORT_NAME, _FILE_FLAGS, dir_fd=fds[-1]))
-        st = os.fstat(fds[-1])
-        return stat.S_ISREG(st.st_mode) and st.st_size > 0
-    except (OSError, ValueError, NotImplementedError):
-        return False
-    finally:
-        for fd in fds:
-            os.close(fd)
-
-
-def _card_repo(card: Mapping[str, Any]) -> Optional[str]:
-    for target in (card.get("pr"), card.get("local_target")):
-        repo = target.get("repo") if isinstance(target, Mapping) else None
-        if isinstance(repo, str) and repo.strip():
-            return repo.strip()
-    return None
-
-
-def _registered_repo(needle: Optional[str], repos: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    """The registry entry whose slug or ``owner/repo`` equals ``needle`` (case-insensitive)."""
-    key = (needle or "").strip().lower()
-    if not key:
-        return None
-    for slug, info in repos.items():
-        if isinstance(info, Mapping) and key in (str(slug).lower(), str(info.get("repo") or "").lower()):
-            return info
-    return None
-
-
-def _workstream_prefix_repo(workstream: str, repos: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    """Longest registered ``slug-`` / ``owner-name-`` prefix of ``workstream`` (`make_workstream` naming)."""
-    best: tuple[int, Optional[Mapping[str, Any]]] = (0, None)
-    for slug, info in repos.items():
-        if not isinstance(info, Mapping):
-            continue
-        for base in {SLUG_RE.sub("-", str(name).lower()).strip("-") for name in (slug, info.get("repo") or "")}:
-            if base and (workstream == base or workstream.startswith(base + "-")) and len(base) > best[0]:
-                best = (len(base), info)
-    return best[1]
-
-
-def _body_repo(card: Mapping[str, Any]) -> Optional[str]:
-    """The orchestrator-stamped ``- Repository: `owner/repo``` line of a card body, else ``None``."""
-    body = card.get("body")
-    match = _REPO_STAMP_RE.search(body) if isinstance(body, str) else None
-    return match.group(1).strip() if match else None
-
-
-def _repo_needles(cards_newest_first: Sequence[Mapping[str, Any]], trail_repo: Optional[str]) -> Iterable[Optional[str]]:
-    """The shared repo resolution chain: each card's PR / local target then ``- Repository:`` stamp, then the
-    trail slug (the registered workstream prefix is the callers' last fallback)."""
-    for card in cards_newest_first:
-        yield _card_repo(card)
-        yield _body_repo(card)
-    yield trail_repo
-
-
-def _resolve_repo_max_retries(
-    workstream: str,
-    cards_for_workstream: Sequence[Mapping[str, Any]],
-    trail_repo: Optional[str],
-    repos: Mapping[str, Any],
-    default_max: Any,
-) -> Optional[int]:
-    """Retry budget of the workstream's registered repo: the newest card whose PR / local target or
-    ``- Repository:`` stamp names a registered repo, else the trail slug, else the workstream prefix.
-
-    ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
-    (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
-    """
-    card_infos = (
-        _registered_repo(needle, repos) for card in cards_for_workstream for needle in (_card_repo(card), _body_repo(card))
-    )
-    # Not `_repo_needles`: an empty (falsy) card-matched entry must still fall through to the trail slug.
-    info = (
-        next((i for i in card_infos if i is not None), None)
-        or _registered_repo(trail_repo, repos)
-        or _workstream_prefix_repo(workstream.lower(), repos)
-    )
-    if info is None:
-        return None
-    # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
-    return resolve_repo_max_retries(info, default_max=default_max)
-
-
-def _repo_path(value: Any) -> Optional[str]:
-    try:
-        return validate_repo_path(value)
-    except ValueError:
-        return None
-
-
-def resolve_workstream_repo(
-    workstream: str,
-    cards_for_workstream: Sequence[Mapping[str, Any]],
-    trail_repo: Optional[str],
-    repos: Mapping[str, Any],
-) -> Optional[str]:
-    """Public ``owner/repo`` of the workstream, PR or not: the first `_repo_needles` value that is (or names a
-    registered slug of) a valid repo path, else the registered repo whose prefix names the workstream.
-
-    Fails closed to ``None`` when nothing resolves or the first barrier-tainted candidate is reached (a
-    ``HOLDOUT_REDACTED`` ``trail_repo`` marks a tainted newest trail slug: no older row or prefix stands in).
-    """
-    for needle in _repo_needles(cards_for_workstream, trail_repo):
-        if needle is None:
-            continue
-        info = _registered_repo(needle, repos)
-        candidate = info.get("repo") if info is not None else needle
-        if needle == HOLDOUT_REDACTED or contains_holdout_reference(needle) or contains_holdout_reference(candidate):
-            return None
-        if (repo := _repo_path(candidate)) is not None:
-            return repo
-    info = _workstream_prefix_repo(workstream.lower(), repos)
-    return _repo_path(info.get("repo")) if info is not None else None
-
-
-def _repo_cards(snapshot: WorkstreamSnapshot, page_cards: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
-    """Newest-first cards for repo inference: the full workstream snapshot (never the ``limit`` page) when readable."""
-    return list(reversed(snapshot[0])) if snapshot is not None else page_cards
-
-
-def _collect_card_prs_by_workstream(cards: Iterable[Mapping[str, Any]]) -> dict[str, set[tuple[str, int]]]:
-    """``{workstream: {(owner/repo lowercase, pr_number)}}`` for the PRs present on each workstream's cards."""
-    out: dict[str, set[tuple[str, int]]] = {}
-    for card in cards:
-        pr, workstream = card.get("pr"), card.get("workstream")
-        if not isinstance(pr, Mapping) or not isinstance(workstream, str) or not workstream:
-            continue
-        repo, number = pr.get("repo"), _positive_int(pr.get("number"))
-        if isinstance(repo, str) and repo.strip() and number is not None:
-            out.setdefault(workstream, set()).add((repo.strip().lower(), number))
-    return out
-
-
-def _published_match(target: Mapping[str, Any], entry: Mapping[str, Any]) -> bool:
-    """An exact ``(repo, branch, head_sha)`` match (repo case-insensitive, SHA lowercased; ``base_branch`` equal
-    when both name one) of a local target against a published Change entry."""
-    repo, branch, head, base = (target.get(k) for k in ("repo", "branch", "head_sha", "base_branch"))
-    if not isinstance(repo, str) or not isinstance(branch, str) or not isinstance(head, str):
-        return False
-    if repo.strip().lower() != entry["repo"].lower() or branch != entry["branch"]:
-        return False
-    if head.strip().lower() != entry["head_sha"]:
-        return False
-    return not (isinstance(base, str) and base and entry.get("base_branch") and base != entry["base_branch"])
-
-
-def promote_published_cards(
-    cards: Iterable[dict[str, Any]], published_by_ws: Mapping[str, Sequence[Mapping[str, Any]]]
-) -> None:
-    """Stamp ``pr`` (``{repo, number, change_id, url, head_sha, published: True}``) onto each card without one whose
-    dict ``local_target`` exactly matches one of its workstream's published Changes (`published_changes_from_trail`);
-    ``local_target`` is kept. Pure and idempotent: mutates the freshly built card rows in place, no I/O."""
-    for card in cards:
-        target, workstream = card.get("local_target"), card.get("workstream")
-        if card.get("pr") is not None or not isinstance(target, Mapping) or not isinstance(workstream, str):
-            continue
-        entry = next((e for e in published_by_ws.get(workstream) or () if _published_match(target, e)), None)
-        if entry is not None:
-            n = entry["change_id"]
-            card["pr"] = {"repo": entry["repo"], "number": n, "change_id": n, "url": entry["url"],
-                          "head_sha": entry["head_sha"], "published": True}
-
-
-def _borrowed(trail_conn: Optional[sqlite3.Connection]) -> dict[str, Any]:
-    """``conn=`` for a `trail` reader only when the caller lends its open `trail.db` (patched seams keep their
-    historical signature otherwise)."""
-    return {"conn": trail_conn} if trail_conn is not None else {}
-
-
-def _promote_published(
-    workstream_ids: Sequence[str], trail_db: Optional[Path], *card_groups: Iterable[dict[str, Any]],
-    trail_conn: Optional[sqlite3.Connection] = None,
-) -> None:
-    """`promote_published_cards` over every card group against the workstreams' published Changes (read-only)."""
-    published = _facade().published_changes_from_trail(
-        workstream_ids, db_path=trail_db, **_borrowed(trail_conn)) if workstream_ids else {}
-    if published:
-        for group in card_groups:
-            promote_published_cards(group, published)
-
-
-def _repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
-    """Lowercase slug and ``owner/repo`` keys onto each registered repo's canonical ``owner/repo``."""
-    aliases: dict[str, str] = {}
-    for slug, info in repos.items():
-        full = info.get("repo") if isinstance(info, Mapping) else None
-        if isinstance(full, str) and OWNER_REPO_RE.match(full) and not contains_holdout_reference(full):
-            aliases[str(slug).lower()] = full
-            aliases[full.lower()] = full
-    return aliases
-
-
-_GATE_FORGES = ("github", "gitlab")
-
-
-def _remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
-    """Lowercase ``owner/repo`` and slug keys onto ``(slug, forge, owner/repo)`` of each registered GitHub / GitLab repository
-    (local-forge, local-only and unreadable entries are left out)."""
-    index: dict[str, tuple[str, str, str]] = {}
-    for slug, info in repos.items():
-        if not isinstance(info, Mapping) or not isinstance(info.get("repo"), str) or is_local_only_entry(info):
-            continue
-        try:
-            forge = resolve_repo_forge_id(info)
-        except ValueError:
-            continue
-        if forge in _GATE_FORGES:
-            hit = (str(info.get("slug") or slug), forge, info["repo"].strip())
-            index[info["repo"].strip().lower()] = hit
-            index.setdefault(str(slug).lower(), hit)
-    return index
-
-
-def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """``{forge, repo, repo_slug, change_id, head_sha}`` of each distinct numbered remote Change (GitHub PR / GitLab MR) on
-    ``cards`` whose repository is registered on a numbered forge; ``head_sha`` is the first full SHA in card order."""
-    index = _remote_repo_index(repos)
-    out: dict[tuple[str, int], dict[str, Any]] = {}
-    for card in cards:
-        pr = card.get("pr")
-        if not isinstance(pr, Mapping) or not isinstance(pr.get("repo"), str):
-            continue
-        hit, number = index.get(pr["repo"].strip().lower()), _positive_int(pr.get("number"))
-        if hit is None or number is None:
-            continue
-        target = out.setdefault((hit[0], number), {"forge": hit[1], "repo": hit[2], "repo_slug": hit[0],
-                                                   "change_id": number, "head_sha": None})
-        if target["head_sha"] is None and is_full_sha(pr.get("head_sha")):
-            target["head_sha"] = str(pr["head_sha"]).lower()
-    return list(out.values())
-
-
-def open_gate_targets(entry: Mapping[str, Any], targets: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The `repos.kick_gate_refresh_if_due` targets of one `thread_cards` workstream ``entry``: none once it is
-    ``closed``, else each of ``targets`` (`change_gate_targets`) flagged ``merged`` when its Change landed."""
-    if entry.get("closed") is True:
-        return []
-    merged = {(str(m.get("repo") or "").lower(), m.get("number")) for m in entry.get("merged_prs") or ()
-              if isinstance(m, Mapping)}
-    return [{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged} for t in targets]
-
-
-def _registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
-    """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``(None, None)`` when the
-    registry is unreadable (an absent ``repos.json`` reads as ``{}``)."""
-    try:
-        repos = _facade().list_repos()
-        default_max = _facade().resolve_default_max_retries()
-    except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
-        _facade().logger.debug("factonio metrics: repo registry unavailable: %s", exc)
-        return None, None
-    return (repos if isinstance(repos, dict) else None), default_max
-
-
 _UNIT_FIELDS = (
     "card_ids", "card_count", "run_count", "executions", "retries", "max_retries", "retries_remaining",
     "budget_exhausted",
 )
-
-
-WorkstreamSnapshot = Optional[tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]]
 
 
 def _workstream_snapshot(
@@ -557,7 +283,7 @@ def _define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str]) -> 
     runs = runs_by_task.get(row["id"], []) if row is not None else []
     if not runs:
         return None
-    return _positive_int(parse_json_dict(runs[-1].get("metadata")).get("planned_units"))
+    return positive_int(parse_json_dict(runs[-1].get("metadata")).get("planned_units"))
 
 
 GateTargets = dict[str, list[dict[str, Any]]]
@@ -586,7 +312,7 @@ def _resolve_workstreams(
     public shape (`public_governing_row`; ``None``: `trail.db` unreadable).
 
     ``snapshots`` are the workstreams' full snapshots preloaded on the caller's connection; when omitted they are
-    batch-loaded over one fresh connection. A lent ``trail_conn`` serves every `trail.db` read (`_borrowed`); a lent
+    batch-loaded over one fresh connection. A lent ``trail_conn`` serves every `trail.db` read (`lent_trail_conn`); a lent
     ``live_checks`` (`read_live_check_progress` of these workstreams) replaces the live progress read.
     Strictly read-only (never mkdir, never creates `kanban.db` /
     `trail.db` / `repos.json` / `config.yaml`).
@@ -595,10 +321,10 @@ def _resolve_workstreams(
         conn = _open_ro_safe(db_path) if workstream_ids else None
         with closing(conn) if conn is not None else nullcontext():
             snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
-    lent = _borrowed(trail_conn)
+    lent = lent_trail_conn(trail_conn)
     trail_modes = _facade().workstream_modes_from_trail(workstream_ids, db_path=trail_db, **lent)
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
-    registry, default_max = _registry_snapshot() if workstream_ids else ({}, None)
+    registry, default_max = registry_snapshot() if workstream_ids else ({}, None)
     repos = registry if registry is not None else {}
     trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db, **lent)
     newest_trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db, fail_closed=True,
@@ -606,8 +332,8 @@ def _resolve_workstreams(
     # Merge correlation spans every workstream card, so closure never depends on the displayed page (`limit`).
     snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
     merged = _facade().merged_prs_from_trail(
-        workstream_ids, card_prs_by_workstream=_collect_card_prs_by_workstream([*cards, *snapshot_rows]),
-        repo_aliases=_repo_aliases(repos), db_path=trail_db, **lent,
+        workstream_ids, card_prs_by_workstream=collect_card_prs_by_workstream([*cards, *snapshot_rows]),
+        repo_aliases=registered_repo_aliases(repos), db_path=trail_db, **lent,
     )
     gates = _facade().mechanical_verify_from_trail(workstream_ids, db_path=trail_db, **lent)
     governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db, **lent)
@@ -623,15 +349,15 @@ def _resolve_workstreams(
         entry: dict[str, Any] = {"mode": mode, "read_only": False, "report_exists": False}
         if mode == "investigate":
             entry["read_only"] = True
-            entry["report_exists"] = _report_exists(runs_root, workstream)
-        repo_cards = _repo_cards(snapshot, page_by_workstream.get(workstream, []))
+            entry["report_exists"] = investigation_report_exists(runs_root, workstream)
+        repo_cards = repo_inference_cards(snapshot, page_by_workstream.get(workstream, []))
         # Fail closed before any fallback: an unreadable snapshot, `repos.json` or `trail.db` (governing ``None``).
         stores_readable = snapshot is not None and registry is not None and governing.get(workstream) is not None
         entry["repo"] = (
             resolve_workstream_repo(workstream, repo_cards, newest_trail_repos.get(workstream), repos)
             if stores_readable else None
         )
-        entry["max_retries"] = _resolve_repo_max_retries(
+        entry["max_retries"] = resolve_card_max_retries(
             workstream, repo_cards, trail_repos.get(workstream), repos, default_max
         )
         entry["merged_prs"] = merged.get(workstream, [])
@@ -723,7 +449,7 @@ def _load_thread_cards(
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee, strict=strict)
         complete = _complete_live_cards(conn, result["cards"], snapshots, assignee, strict=strict)
     page_ids = {id(c) for c in result["cards"]}
-    _promote_published(workstream_ids, trail_db, result["cards"],
+    promote_published_groups(workstream_ids, trail_db, result["cards"],
                        [c for cards in complete.values() for c in cards if id(c) not in page_ids],
                        *(snap[0] for snap in snapshots.values() if snap is not None), trail_conn=trail_conn)
     metas = _resolve_workstreams(
@@ -775,7 +501,7 @@ def thread_cards(
         governing_by_workstream={t: entry.get("governing_trail") for t, entry in metas.items()},
         coverage_by_workstream=complete,
     )
-    result["arenas"] = _arena_summaries(workstream_ids, db_path, conn)
+    result["arenas"] = arena_summaries(workstream_ids, db_path, conn)
     enrich_with_summaries(result["cards"], metas, run_starts)
     return result
 
@@ -808,7 +534,7 @@ def session_workstreams(
     for card in cards:
         workstream = card.get("workstream")
         by_workstream.setdefault(workstream if isinstance(workstream, str) and workstream.strip() else "", []).append(card)
-    arenas = _arena_summaries(workstream_ids, db_path)
+    arenas = arena_summaries(workstream_ids, db_path)
     summaries = [
         summarize_workstream(t, group, workstreams.get(t), (workstreams.get(t) or {}).get("governing_trail", []),
                              repos=repos, arenas=arenas)
@@ -830,20 +556,6 @@ _VERDICT_CANDIDATES_SQL = (
 )
 
 
-def _status_tally(conn: sqlite3.Connection, assignee: str) -> dict[str, int]:
-    """`_empty_counts` with exact per-status and ``total`` counts over every live card of ``assignee`` (no clip)."""
-    counts = _empty_counts()
-    for r in conn.execute(
-        "SELECT status, COUNT(*) AS n FROM tasks WHERE assignee = ? AND status != 'archived' GROUP BY status",
-        (assignee,),
-    ):
-        st, n = str(r["status"] or ""), int(r["n"])
-        if st in _COUNT_KEYS:
-            counts[st] += n
-        counts["total"] += n
-    return counts
-
-
 def _verdict_tally(conn: sqlite3.Connection, assignee: str) -> tuple[int, int, set[str]]:
     """``(rejected, inconclusive, their workstream keys)`` over every live card's latest-run verdict."""
     rejected = inconclusive = 0
@@ -859,14 +571,6 @@ def _verdict_tally(conn: sqlite3.Connection, assignee: str) -> tuple[int, int, s
             continue
         keys.add(str(row["workstream"] or ""))
     return rejected, inconclusive, keys
-
-
-def _held_workstream_keys(conn: sqlite3.Connection, assignee: str) -> set[str]:
-    rows = conn.execute(
-        f"SELECT DISTINCT {WORKSTREAM_SELECT} FROM tasks WHERE assignee = ? AND status IN ('blocked', 'triage')",
-        (assignee,),
-    ).fetchall()
-    return {str(r["workstream"] or "") for r in rows}
 
 
 def _workstream_key_cards(conn: sqlite3.Connection, keys: list[str], assignee: str) -> list[dict[str, Any]]:
@@ -901,11 +605,11 @@ def _status_unresolved(
     if named:
         snapshots = _load_snapshots(conn, db_path, named, assignee)
         snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
-        _promote_published(named, trail_db, cards, snapshot_rows)
-        registry = repos if repos is not None else (_registry_snapshot()[0] or {})
+        promote_published_groups(named, trail_db, cards, snapshot_rows)
+        registry = repos if repos is not None else (registry_snapshot()[0] or {})
         merged = _facade().merged_prs_from_trail(
-            named, card_prs_by_workstream=_collect_card_prs_by_workstream([*cards, *snapshot_rows]),
-            repo_aliases=_repo_aliases(registry), db_path=trail_db,
+            named, card_prs_by_workstream=collect_card_prs_by_workstream([*cards, *snapshot_rows]),
+            repo_aliases=registered_repo_aliases(registry), db_path=trail_db,
         )
     return _unresolved_attention_count(cards, merged_prs_by_workstream=merged)
 
@@ -914,13 +618,13 @@ def _status_counts_on_conn(
     conn: sqlite3.Connection, db_path: Path, *, assignee: str, repos: Optional[Mapping[str, Any]],
     trail_db: Optional[Path],
 ) -> dict[str, int]:
-    counts = _status_tally(conn, assignee)
+    counts = status_tally(conn, assignee)
     if not counts["total"]:
         return counts
     rejected, inconclusive, keys = _verdict_tally(conn, assignee)
     counts["rejected"], counts["inconclusive"] = rejected, inconclusive
     counts["attention"] = counts["blocked"] + counts["triage"] + rejected + inconclusive
-    keys |= _held_workstream_keys(conn, assignee)
+    keys |= held_workstream_keys(conn, assignee)
     if keys:
         counts["unresolved_attention"] = _status_unresolved(
             conn, db_path, sorted(keys), assignee=assignee, repos=repos, trail_db=trail_db
@@ -944,72 +648,12 @@ def status_counts(
     """
     conn = _open_ro_safe(db_path)
     if conn is None:
-        return _empty_counts()
+        return empty_counts()
     try:
         with closing(conn), read_snapshot(conn):
             return _status_counts_on_conn(conn, db_path, assignee=assignee, repos=repos, trail_db=trail_db)
     except sqlite3.Error:
-        return _empty_counts()
-
-
-def _arena_summaries(workstream_ids: list[str], db_path: Path,
-                     conn: Optional[sqlite3.Connection] = None) -> list[dict[str, Any]]:
-    if not workstream_ids:
-        return []
-    if conn is not None:  # a lent connection: its sqlite3.Error propagates (the caller fails closed)
-        return _facade().list_arena_summaries(workstreams=workstream_ids, db_path=db_path, conn=conn)
-    try:
-        return _facade().list_arena_summaries(workstreams=workstream_ids, db_path=db_path)
-    except (sqlite3.Error, OSError, ValueError):
-        return []
-
-
-def _discover_session_scope(conn: sqlite3.Connection, session_id: str, assignee: str) -> tuple[list[str], list[str]]:
-    """``(sorted workstreams, sorted workstream-less card ids)`` of chat ``session_id`` (no ``LIMIT``).
-
-    Cards stamped with ``session_id`` or subscribed via ``kanban_notify_subs`` count. Only live cards of
-    ``assignee`` seed a workstream: an archived or foreign task reusing a workstream slug never pulls another session in.
-    """
-    rows = conn.execute(
-        f"SELECT id, {WORKSTREAM_SELECT} FROM tasks WHERE session_id = ? AND assignee = ? AND status != 'archived'",
-        (session_id, assignee),
-    ).fetchall()
-    try:
-        rows += conn.execute(
-            f"""
-            SELECT t.id, t.{KANBAN_WORKSTREAM_COLUMN} AS workstream
-              FROM kanban_notify_subs s
-              JOIN tasks t ON t.id = s.task_id
-             WHERE s.chat_id = ? AND t.assignee = ? AND t.status != 'archived'
-            """,
-            (session_id, assignee),
-        ).fetchall()
-    except sqlite3.Error:
-        pass
-    workstream_ids = {r["workstream"] for r in rows if str(r["workstream"] or "").strip()}
-    loose = {r["id"] for r in rows if not str(r["workstream"] or "").strip()}
-    return sorted(workstream_ids), sorted(loose)
-
-
-def scope_workstream_ids(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE
-                         ) -> list[str]:
-    """Sorted workstreams with a live card of ``assignee``: every one (``session_id`` ``None``) or those of chat
-    ``session_id`` (`_discover_session_scope`). ``sqlite3.Error`` propagates (callers fail closed)."""
-    if session_id is not None:
-        return _discover_session_scope(conn, session_id, assignee)[0]
-    rows = conn.execute(f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE assignee = ? "
-                        "AND status != 'archived'", (assignee,)).fetchall()
-    return sorted(str(r[0]) for r in rows if str(r[0] or "").strip())
-
-
-def scope_running_count(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE) -> int:
-    """Live ``running`` cards of ``assignee``: every one (``session_id`` ``None``, workstream-less included, exactly
-    the `status_counts` ``running``) or the `thread_cards` session scope of ``session_id`` (its stamped and
-    subscribed cards and every card of its workstreams). ``sqlite3.Error`` propagates (callers fail closed)."""
-    where, params = ["assignee = ?", "status = 'running'"], [assignee]
-    if session_id is not None:
-        _session_scope(conn, session_id, assignee, where, params)
-    return int(conn.execute(f"SELECT COUNT(*) FROM tasks WHERE {' AND '.join(where)}", params).fetchone()[0])
+        return empty_counts()
 
 
 def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE
@@ -1022,29 +666,13 @@ def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], 
              f"({col} IS NULL OR TRIM({col}, char(9, 10, 11, 12, 13, 32)) = '')"]
     params: list[Any] = [assignee]
     if session_id is not None:
-        _session_scope(conn, session_id, assignee, where, params)
+        session_scope(conn, session_id, assignee, where, params)
     rows = [dict(r) for r in conn.execute(
         f"SELECT {_task_columns(conn)} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC", params)]
     ids = [r["id"] for r in rows]
     runs = load_runs_by_task(conn, ids) if ids else {}
     cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, _card_parents(conn, ids) if ids else {})["cards"]
     return cards
-
-
-def _session_scope(
-    conn: sqlite3.Connection, session_id: str, assignee: str, where: list[str], params: list[Any]
-) -> list[str]:
-    """AND the session scope (its stamped cards, workstream-less subscribed cards and every card of its workstreams)
-    onto ``where``; returns the session's workstreams."""
-    workstream_ids, loose = _discover_session_scope(conn, session_id, assignee)
-    clauses = ["session_id = ?"]
-    params.append(session_id)
-    for column, values in (("id", loose), (KANBAN_WORKSTREAM_COLUMN, workstream_ids)):
-        if values:
-            clauses.append(f"{column} IN ({','.join('?' for _ in values)})")
-            params.extend(values)
-    where.append("(" + " OR ".join(clauses) + ")")
-    return workstream_ids
 
 
 def _card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
@@ -1192,7 +820,7 @@ def _query_thread_task_rows(
         session_id = session_id.strip()
         if not session_id:
             return [], []
-        workstream_ids = _session_scope(conn, session_id, assignee, where, params)
+        workstream_ids = session_scope(conn, session_id, assignee, where, params)
     elif not workstream and limit is None:
         limit = _UNSCOPED_LIMIT
 
@@ -1217,7 +845,7 @@ def _build_thread_cards(
     parents_by_child: dict[str, list[str]],
 ) -> dict[str, Any]:
     """``{cards, counts}`` with status, rejected/inconclusive verdict, and attention counts."""
-    counts = _empty_counts()
+    counts = empty_counts()
     cards: list[dict[str, Any]] = []
     now_ts = time.time()
     for r in rows:
@@ -1253,7 +881,7 @@ def _thread_card_page(
 ) -> Page:
     """``({cards, counts}, {workstream: card-stamped mode}, {card id: latest run start}, session workstreams)`` over the
     request's connection; empty when the database is missing or unreadable (fail closed; ``strict`` re-raises)."""
-    empty: Page = ({"cards": [], "counts": _empty_counts()}, {}, {}, set())
+    empty: Page = ({"cards": [], "counts": empty_counts()}, {}, {}, set())
     if conn is None:
         return empty
     try:

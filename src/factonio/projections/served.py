@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Optional, Sequence
 
 from ..foundation.vocabulary import HOLDOUT_REDACTED, is_host_path_value
-from ..metrics.workstream_summary import clip_line
+from ..metrics.workstream_summary.core import clip_line
 
 TITLE_MAX_CHARS = 200
 TEXT_MAX_CHARS = 200
