@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -839,7 +839,7 @@ class TestV2Routes(unittest.TestCase):
             self.assertEqual({k for k in set(before) | set(after) if before.get(k) != after.get(k)
                               and not k.endswith(("-wal", "-shm"))}, set())
             self.assertIn("plugin-data/factonio/trail.db", after)
-            self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
+            self.assertEqual(leaked_threads(threads), [])
             boom.assert_not_called()
 
 

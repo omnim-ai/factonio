@@ -270,15 +270,12 @@ def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], root
 
 
 def countersign_refresh_targets(views: Iterable[WorkstreamView]) -> list[Mapping[str, Any]]:
-    """The Merge Gate refresh targets (`attention_facts` ``gate_targets``) of every ``review_rejection`` whose Change
-    is not confirmed open (``maintenance`` lane or ``unknown`` lifecycle): `POST /v2/refresh` kicks them
-    (`repos.kick_gate_refresh_if_due` drops settled and fresh ones) so a still-open Change is re-confirmed."""
+    """The Merge Gate refresh targets (`attention_facts` ``gate_targets``) of every ``review_rejection``'s Change, in
+    any lane: `POST /v2/refresh` kicks them and `repos.kick_gate_refresh_if_due` keeps only the unknown or due ones
+    (dropping settled and fresh snapshots), so a still-open Change is re-confirmed and a merged / closed one demoted."""
     out: list[Mapping[str, Any]] = []
     for view in views:
-        detail, facts = view
-        unknown = {u["key"] for u in detail["units"] if (u["change"] or {}).get("state") == "unknown"}
         pins = {(_lower(a["pins"]["repo"]), a["pins"]["change_id"]) for i in workstream_items(view)
-                if i["kind"] == "review_rejection" and (i["lane"] == "maintenance" or i["unit_key"] in unknown)
-                for a in i["actions"] if a["kind"] == "countersign"}
-        out += [t for t in facts["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
+                if i["kind"] == "review_rejection" for a in i["actions"] if a["kind"] == "countersign"}
+        out += [t for t in view[1]["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
     return out

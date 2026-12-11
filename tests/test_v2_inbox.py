@@ -13,11 +13,14 @@ import json
 import sys
 import threading
 import unittest
+from datetime import datetime, timezone
 from typing import Any, Iterator, Sequence
 from unittest import mock
 
 from tests import test_v2_workstreams as fx
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
+from tests._mechanical_verify import _register
+from tests.test_mechanical_verify_dashboard import GATE_HEAD, _gate_result
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -359,7 +362,7 @@ class TestLanes(unittest.TestCase):
         self.assertEqual({d["status"] for d, _ in _owner_store()}, {"attention"})
         self.assertEqual([t["change_id"] for t in inbox.countersign_refresh_targets(_owner_store())], [307, 314, 52, 14])
         confirmed = _owner_view(52, _LIFECYCLES["open"])  # the refresh confirmed #52 still open: promoted
-        self.assertEqual(inbox.countersign_refresh_targets([confirmed]), [])
+        self.assertEqual([t["change_id"] for t in inbox.countersign_refresh_targets([confirmed])], [52])  # due later
         promoted = inbox.build_inbox("global", [*_owner_store()[:2], confirmed], payload, [], 0)
         self.assertEqual((promoted["summary"]["need_you_count"], promoted["summary"]["maintenance_count"]), (1, 3))
 
@@ -382,7 +385,7 @@ class TestLanes(unittest.TestCase):
         self.assertEqual([(e["code"], e["label"]) for e in payload["inbox_lanes"]],
                          [("needs_you", "Needs you"), ("handled", "Being handled"), ("maintenance", "Maintenance")])
 
-    def test_bare_refresh_kicks_the_merge_gates_of_unconfirmed_countersign_changes(self):
+    def test_bare_refresh_offers_every_countersign_change_to_the_ttl_selector(self):
         with _home():
             api, client = fx._client()
             views = [*_owner_store(), _owner_view(400, _LIFECYCLES["open"])]
@@ -390,13 +393,100 @@ class TestLanes(unittest.TestCase):
                     mock.patch.object(api._repos, "kick_gate_refresh_if_due", return_value=object()) as gate:
                 res = client.post(f"{API}/v2/refresh", json={})
             self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, True))
-            self.assertEqual([t["change_id"] for t in gate.call_args.args[0]], [307, 314, 52, 14])
+            self.assertEqual([t["change_id"] for t in gate.call_args.args[0]], [307, 314, 52, 14, 400])
             down = api._projection_watermark.StoreUnavailableError("store unavailable")
             with mock.patch.object(api._projection_workstreams, "load_views", side_effect=down), \
                     mock.patch.object(api._repos, "kick_gate_refresh_if_due") as gate:
                 res = client.post(f"{API}/v2/refresh", json={})
             self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, False))
             gate.assert_not_called()
+
+
+_PR7 = {"repo": "acme/sample", "pr_number": 7, "head_sha": GATE_HEAD}
+
+
+def _seed_rejection(home: Any) -> None:
+    """Registered ``acme/sample``: a finished Build of Change #7 whose Code Check rejected it (no live card)."""
+    _register(home)
+    _insert(home, "ws-r", [
+        {"id": "t_b", "title": "[build] Unit", "status": "done", "skill": "factonio:build", "offset": 1, "meta": _PR7},
+        {"id": "t_vc", "title": "[verify:code] Unit", "status": "done", "skill": "factonio:verify-code", "offset": 2,
+         "meta": {**_PR7, "verdict": "reject"}},
+        {"id": "t_vb", "title": "[verify:behavior] Unit", "status": "done", "skill": "factonio:verify-behavior",
+         "offset": 3, "meta": {**_PR7, "verdict": "pass"}}], links=[("t_b", "t_vc"), ("t_b", "t_vb")])
+
+
+def _capture(gate: dict[str, Any], at: Any = None) -> Any:
+    from factonio.repos.pr_gate import capture_change_gate_snapshot
+
+    with mock.patch("factonio.trail.gate_snapshots.datetime") as clock:
+        clock.now.return_value = at or datetime.now(timezone.utc)
+        return capture_change_gate_snapshot("acme/sample", 7, gate, source="change_gate")
+
+
+def _fresh_reads() -> dict[str, Any]:
+    """``/v2/inbox``, ``/status`` and both workstream reads of a freshly started API (empty projection memo)."""
+    memo.clear()
+    _, client = fx._client()
+    return {path: client.get(f"{API}{path}").json()
+            for path in ("/v2/inbox", "/status", "/v2/workstreams", "/v2/workstreams/ws-r")}
+
+
+class TestStoredChangeLifecycle(unittest.TestCase):
+    """The real snapshot write -> disk -> projection path (only the forge is stubbed)."""
+
+    def assert_needs_you(self, reads: dict[str, Any], lane: str, state: str) -> None:
+        inbox_body, detail = reads["/v2/inbox"], reads["/v2/workstreams/ws-r"]
+        [item] = inbox_body["items"]
+        needs = int(lane == "needs_you")
+        self.assertEqual((item["kind"], item["lane"], detail["units"][0]["change"]["state"]),
+                         ("review_rejection", lane, state))
+        summary = inbox_body["summary"]
+        self.assertEqual((summary["need_you_count"], summary["maintenance_count"], len(summary["preview"])),
+                         (needs, 1 - needs, needs))
+        self.assertEqual(reads["/status"]["attention"], summary)
+        self.assertEqual((reads["/v2/workstreams"]["workstreams"][0]["needs_you_count"], detail["needs_you_count"]),
+                         (needs, needs))
+
+    def test_a_failed_forge_read_keeps_the_stored_open_state_across_restarts(self):
+        from factonio.trail import read_gate_snapshot
+
+        with _home() as home:
+            _seed_rejection(home)
+            self.assert_needs_you(_fresh_reads(), "maintenance", "unknown")
+            _capture(_gate_result(), datetime(2027, 1, 1, tzinfo=timezone.utc))
+            self.assert_needs_you(_fresh_reads(), "needs_you", "open")
+            _capture({"ok": False, "error": "connection timed out"}, datetime(2027, 1, 2, tzinfo=timezone.utc))
+            stored = read_gate_snapshot("acme-sample", 7)
+            self.assertEqual((stored["ok"], stored["error_kind"], stored["state"], stored["checked_at"],
+                              stored["last_ok_at"], stored["head_sha"], stored["ci"]["checks"]),
+                             (False, "unreachable", "open", "2027-01-02T00:00:00.000000Z", "2027-01-01T00:00:00.000000Z",
+                              None, []))
+            self.assert_needs_you(_fresh_reads(), "needs_you", "open")
+            self.assertTrue((home / "plugin-data" / "factonio" / "pr-gates").is_dir())
+
+    def test_bare_refresh_rechecks_a_due_open_countersign_change_and_demotes_it_once_settled(self):
+        import factonio.repos as repos_facade
+        from factonio.repos import gate_refresh
+
+        for forge_state in ("MERGED", "CLOSED"):
+            with self.subTest(forge_state), _home() as home:
+                _seed_rejection(home)
+                _capture(_gate_result())  # fresh: the TTL throttles it
+                api, client = fx._client()
+                live = mock.Mock(return_value=_gate_result(state=forge_state))
+                with mock.patch.object(repos_facade, "inspect_pr_gate", live):
+                    res = client.post(f"{API}/v2/refresh", json={})
+                    self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, False))
+                    _capture(_gate_result(), datetime(2020, 1, 1, tzinfo=timezone.utc))  # overdue
+                    self.assert_needs_you(_fresh_reads(), "needs_you", "open")
+                    res = client.post(f"{API}/v2/refresh", json={})
+                    self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, True))
+                    gate_refresh._WORKER["thread"].join(10)
+                self.assertEqual(live.call_count, 1)
+                self.assert_needs_you(_fresh_reads(), "maintenance", forge_state.lower())
+                [item] = _fresh_reads()["/v2/inbox"]["items"]
+                self.assertTrue(item["lane_reason"].startswith(f"Change #7 was {forge_state.lower()} on the forge"))
 
 
 @unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
@@ -827,7 +917,7 @@ class TestV2InboxRoutes(unittest.TestCase):
             boom.assert_not_called()
             self.assertEqual(fx._changed(before, fx.enrichment_snapshot(home)), set())
             self.assertFalse((home / "plugin-data" / "factonio" / "pr-gates").exists())
-            self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
+            self.assertEqual(leaked_threads(threads), [])
 
     def test_barrier_terms_and_host_paths_never_leave(self):
         from factonio import trail

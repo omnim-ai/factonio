@@ -20,7 +20,7 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -1200,7 +1200,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(_changed(before, after_event, ignore=("kanban.db",)), set())
             self.assertEqual(_changed(after_event, enrichment_snapshot(home)), set())
             self.assertFalse((data / "pr-gates").exists())
-            self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
+            self.assertEqual(leaked_threads(threads), [])
 
     def test_one_connection_and_snapshot_per_store_under_a_concurrent_writer(self):
         for active_wal in (True, False):  # False: an idle store read immutable=1 and re-read whole after a checkpoint
