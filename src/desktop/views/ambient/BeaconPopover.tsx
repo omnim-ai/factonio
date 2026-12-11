@@ -1,14 +1,15 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent } from 'react'
 import { revealItem } from '../../api/host'
+import { inLane } from '../../api/lanes'
 import { useStatusQuery, useV2Query } from '../../api/live'
-import { inspectorHref, itemHref, pageHref } from '../../api/routes'
+import { gateHref, inspectorHref, itemHref, pageHref } from '../../api/routes'
 import { getInbox, getWorkstreams, v2Key } from '../../api/v2'
-import { Badge } from '../../components/Badge'
 import { CapabilityGate } from '../../components/Capability'
 import { Glyph } from '../../components/Glyph'
 import { ScreenState } from '../../components/ScreenState'
 import { Spine } from '../../components/Spine'
+import { plural } from '../../pure/formatters'
 import type { InboxItemV2, InboxResponse, TaxonomyResponse, WorkstreamListResponse } from '../../types/api.generated'
 import { NavLink } from '../rail/NavLink'
 import { kindLabel, stageLabels, useTaxonomy } from '../rail/railData'
@@ -19,10 +20,11 @@ export const POPOVER_REQUIRES = ['v2_inbox', 'v2_workstreams'] as const
 
 const needPhrase = (n: number) => (n > 0 ? `${n} ${n === 1 ? 'needs' : 'need'} you` : 'Nothing needs you')
 
-function RowText({ item }: { item: InboxItemV2 }) {
+/** The title (up to two lines) over its second line (`sub`, else the served context). */
+function RowText({ item, sub = item.context }: { item: InboxItemV2; sub?: string | null }) {
   return <span className="fc2-pop-text">
     <span key="t" className="fc2-nav-title">{item.title}</span>
-    {item.context ? <span key="c" className="fc2-pop-sub">{item.context}</span> : null}
+    {sub ? <span key="c" className="fc2-pop-sub">{sub}</span> : null}
   </span>
 }
 
@@ -45,8 +47,8 @@ function NeedRow({ ctx, item, taxonomy, onReveal }: { ctx: PluginContext; item: 
   }
   return <li>
     <button type="button" className="fc2-nav-row fc2-pop-row" data-action="reveal-item" data-id={item.id} onClick={reveal}>
-      <Badge key="b" tone="warn">{kindLabel(taxonomy, item.kind)}</Badge>
-      <RowText key="t" item={item} />
+      <span key="g" className="fc2-tone" data-tone="warn"><Glyph kind="dia" label="Needs you" /></span>
+      <RowText key="t" item={item} sub={[kindLabel(taxonomy, item.kind), item.context].filter(Boolean).join(' · ')} />
     </button>
   </li>
 }
@@ -93,12 +95,12 @@ function Running({ ctx, taxonomy, total, onNavigate }: { ctx: PluginContext; tax
 }
 
 function InboxRows({ ctx, inbox, taxonomy, onNavigate }: { ctx: PluginContext; inbox: InboxResponse; taxonomy: TaxonomyResponse | null; onNavigate: () => void }) {
-  const need = inbox.items.filter(i => i.needs_you)
-  const handled = inbox.items.filter(i => !i.needs_you)
+  const need = inLane(inbox.items, 'needs_you')
+  const handled = inLane(inbox.items, 'handled')
   return [
     <div key="head" className="fc2-pop-head">
       <h2 key="t" className="fc2-pop-title">{needPhrase(inbox.summary.need_you_count)}</h2>
-      <span key="s" className="fc2-pop-sub">{'All sessions, all repositories'}</span>
+      <span key="s" className="fc2-pop-sub">{'All chats, all repositories'}</span>
       <NavLink key="o" href={pageHref({ tab: 'work' })} onNavigate={onNavigate}>{'Open page'}</NavLink>
     </div>,
     need.length > 0 ? <ul key="need" className="fc2-pop-list">{need.map(i => <NeedRow key={i.id} ctx={ctx} item={i} taxonomy={taxonomy} onReveal={onNavigate} />)}</ul> : null,
@@ -107,12 +109,24 @@ function InboxRows({ ctx, inbox, taxonomy, onNavigate }: { ctx: PluginContext; i
   ]
 }
 
+/** `N maintenance items ↗` (served `maintenance_count`), one quiet line at the foot: Work with the first maintenance
+ * item selected (its section opens); absent at zero or on a gateway that serves no count. */
+function MaintenanceLink({ inbox, onNavigate }: { inbox: InboxResponse | undefined; onNavigate: () => void }) {
+  const n = inbox?.summary.maintenance_count ?? 0
+  if (inbox === undefined || n <= 0) return null
+  const first = inLane(inbox.items, 'maintenance')[0]
+  return <p className="fc2-pop-sub fc2-pop-more" data-note="maintenance">
+    <NavLink href={first === undefined ? pageHref({ tab: 'work' }) : gateHref(first.id)} onNavigate={onNavigate}>{plural(n, 'maintenance item', 'maintenance items')}</NavLink>
+  </p>
+}
+
 function PopoverContent({ ctx, total, onNavigate }: { ctx: PluginContext; total: number | null; onNavigate: () => void }) {
   const taxonomy = useTaxonomy(ctx)
   const { query, paused } = useV2Query<InboxResponse>(ctx, { queryKey: v2Key('inbox', 'global'), queryFn: () => getInbox(ctx, { scope: 'global' }) })
   return [
     <ScreenState key="inbox" query={query} paused={paused}>{data => <InboxRows ctx={ctx} inbox={data} taxonomy={taxonomy} onNavigate={onNavigate} />}</ScreenState>,
     <Running key="run" ctx={ctx} taxonomy={taxonomy} total={total} onNavigate={onNavigate} />,
+    <MaintenanceLink key="maint" inbox={query.data} onNavigate={onNavigate} />,
   ]
 }
 

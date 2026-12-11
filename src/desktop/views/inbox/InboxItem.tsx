@@ -5,10 +5,13 @@ import type { ReplyPlacement } from '../../api/host'
 import { inboxItemHref, itemHref, pageHref } from '../../api/routes'
 import { host, useState } from '../../api/runtime'
 import { actionId } from '../../api/actions'
+import { laneOf } from '../../api/lanes'
+import type { Lane } from '../../api/lanes'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
 import { CHEVRON } from '../../components/Disclosure'
 import { Glyph } from '../../components/Glyph'
+import type { GlyphKind } from '../../components/Glyph'
 import { KeyValue } from '../../components/KeyValue'
 import { fmtAgo } from '../../pure/formatters'
 import type { InboxItemV2, TaxonomyResponse } from '../../types/api.generated'
@@ -79,7 +82,7 @@ export function ItemDetail({ ctx, item, children }: { ctx: PluginContext; item: 
   return <>
     {item.context ? <p key="c" className="fc2-item-context">{item.context}</p> : null}
     <KeyValue key="kv" rows={rows} />
-    {item.kind === 'reply_blocked' ? <ReplyInChat key="reply" ctx={ctx} item={item} /> : null}
+    {item.kind === 'reply_blocked' ? <ReplyInChat key="reply" ctx={ctx} item={item} compact={laneOf(item) !== 'needs_you'} /> : null}
     {children}
     <div key="links" className="fc2-links">
       {itemLinks(item).map(l => <button key={l.label} type="button" className="fc2-link" data-action="open-link" data-href={l.href} onClick={() => host.navigate(l.href)}>{l.label}</button>)}
@@ -92,8 +95,25 @@ const domSafe = (id: string) => id.replace(/[^A-Za-z0-9_-]+/g, '-')
 
 interface HeadProps { item: InboxItemV2; open: boolean; bodyId: string; onToggle: () => void; rail: boolean; focus: unknown; headRef: RefObject<HTMLButtonElement | null> | undefined }
 
-/** Under the title: the served sentence; none on a rail needs-you head (V1: title + actions only). */
-const headSub = (item: InboxItemV2, rail: boolean) => (rail && item.needs_you ? null : item.sentence)
+const LANE_GLYPH: Readonly<Record<Lane, { tone: string; kind: GlyphKind; label: string }>> = {
+  needs_you: { tone: 'warn', kind: 'dia', label: 'Needs you' },
+  handled: { tone: 'muted', kind: 'ring', label: 'Being handled' },
+  maintenance: { tone: 'muted', kind: 'dash', label: 'Maintenance' },
+}
+
+/** An item's lane glyph: the warn diamond for a blocker, a muted ring (being handled) or dash (maintenance). */
+export function LaneGlyph({ item }: { item: InboxItemV2 }) {
+  const g = LANE_GLYPH[laneOf(item)]
+  return <span className="fc2-tone" data-tone={g.tone}><Glyph kind={g.kind} label={g.label} /></span>
+}
+
+/** Under the title: the served `lane_reason` of a maintenance item, else the served sentence; none on a rail
+ * needs-you head (V1: title + actions only). */
+function headSub(item: InboxItemV2, rail: boolean): string | null {
+  const lane = laneOf(item)
+  if (lane === 'maintenance') return item.lane_reason || item.sentence
+  return rail && lane === 'needs_you' ? null : item.sentence
+}
 
 /** The served context under a closed page item (the rail shows it in the expanded body). */
 const headCtx = (item: InboxItemV2, open: boolean, rail: boolean) => (open || rail ? null : item.context)
@@ -103,7 +123,6 @@ const headCtx = (item: InboxItemV2, open: boolean, rail: boolean) => (open || ra
  * rail a needs-you head is the title alone (V1: sentence, context and kind · repository · age open with the item);
  * a being-handled head keeps its served sentence. */
 function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }: HeadProps) {
-  const needs = item.needs_you
   const ref = useFocusWhen<HTMLButtonElement>(open, focus)
   const attach = (el: HTMLButtonElement | null) => {
     ref.current = el
@@ -112,9 +131,7 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }: HeadPr
   const sub = headSub(item, rail)
   const ctx = headCtx(item, open, rail)
   return <button ref={attach} type="button" className="fc2-item-head" data-action="toggle-item" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
-    <span key="g" className="fc2-tone" data-tone={needs ? 'warn' : 'muted'}>
-      <Glyph kind={needs ? 'dia' : 'ring'} label={needs ? 'Needs you' : 'Being handled'} />
-    </span>
+    <LaneGlyph key="g" item={item} />
     <span key="t" className="fc2-item-text">
       <span key="title" className="fc2-item-title">{item.title}</span>
       {sub ? <span key="s" className="fc2-item-sub">{sub}</span> : null}
@@ -127,18 +144,20 @@ function ItemHead({ item, open, bodyId, onToggle, rail, focus, headRef }: HeadPr
 /** Opens an item's unit in the sidebar (its Signal Spine, scrolled into view); never navigates. */
 export type ShowUnit = (workstream: string, unitKey: string) => void
 
-/** The rail item's expanded body: the served sentence and context, its chips, `Show unit` and the one way out (`↗`). */
+/** The rail item's expanded body: the served sentence and context, its chips, `Show unit` and the one way out (`↗`);
+ * a maintenance item shows its chips and its gate in `Work`, where its actions live. */
 function RailDetail({ item, taxonomy, onShowUnit }: { item: InboxItemV2; taxonomy: TaxonomyResponse | undefined; onShowUnit: ShowUnit | undefined }) {
   const { workstream, unit_key: unitKey } = item
+  const lane = laneOf(item)
   return <>
-    {item.needs_you ? <p key="s" className="fc2-item-context">{item.sentence}</p> : null}
+    {lane === 'needs_you' ? <p key="s" className="fc2-item-context">{item.sentence}</p> : null}
     {item.context && item.context !== item.sentence ? <p key="c" className="fc2-item-context">{item.context}</p> : null}
     <Chips key="chips" item={item} taxonomy={taxonomy} />
     <div key="links" className="fc2-links">
-      {onShowUnit && workstream && unitKey
+      {onShowUnit && workstream && unitKey && lane !== 'maintenance'
         ? <button key="unit" type="button" className="fc2-link" data-action="show-unit" onClick={() => onShowUnit(workstream, unitKey)}>{'Show unit'}</button>
         : null}
-      <NavLink key="open" href={itemHref(item)}>{item.needs_you ? 'Open in Work' : 'Open in Inspector'}</NavLink>
+      <NavLink key="open" href={itemHref(item)}>{lane === 'handled' ? 'Open in Inspector' : 'Open in Work'}</NavLink>
     </div>
   </>
 }
@@ -146,17 +165,21 @@ function RailDetail({ item, taxonomy, onShowUnit }: { item: InboxItemV2; taxonom
 /** Whether a rail `Reply in chat` shows; with any served action, the item has an action control to focus. */
 const railReply = (item: InboxItemV2, rail: boolean) => rail && item.kind === 'reply_blocked'
 const hasActionControl = (item: InboxItemV2, rail: boolean) => item.actions.length > 0 || railReply(item, rail)
-/** A rail being-handled item shows no actions; a reveal of an item with no action control focuses its head. */
-const showsActions = (item: InboxItemV2, rail: boolean) => !rail || item.needs_you
+/** In the rail only a needs-you item acts (maintenance actions live in `Work`); a reveal of an item with no action
+ * control focuses its head. */
+const showsActions = (item: InboxItemV2, rail: boolean) => !rail || laneOf(item) === 'needs_you'
 const headTakesReveal = (item: InboxItemV2, rail: boolean) => !(showsActions(item, rail) && hasActionControl(item, rail))
 
-/** The served actions (plus `Reply in chat` for a blocked card); in the rail compact, the first takes `focus`. */
-export function ItemActions({ ctx, item, rail, focus }: { ctx: PluginContext; item: InboxItemV2; rail: boolean; focus: unknown }) {
+interface ActionsProps { ctx: PluginContext; item: InboxItemV2; rail: boolean; focus: unknown; emphasis?: boolean }
+
+/** The served actions (plus `Reply in chat` for a blocked card); in the rail compact, the first takes `focus`.
+ * `emphasis`: the first action is the page's one filled button (`data-emphasis="primary"`). */
+export function ItemActions({ ctx, item, rail, focus, emphasis = false }: ActionsProps) {
   const reply = railReply(item, rail)
   if (!hasActionControl(item, rail)) return null
   const density = rail ? 'compact' : 'regular'
   const target = rail ? item.title : undefined
-  return <div className="fc2-item-act">
+  return <div className="fc2-item-act" data-emphasis={emphasis ? 'primary' : undefined}>
     {item.actions.map((a, i) => <ActionControl key={actionId(a)} ctx={ctx} action={a} density={density} target={target} focus={i === 0 ? focus : undefined} />)}
     {reply ? <ReplyInChat key="reply" ctx={ctx} item={item} compact focus={item.actions.length === 0 ? focus : undefined} /> : null}
   </div>
@@ -183,7 +206,7 @@ export interface InboxItemProps {
 export function InboxItem({ ctx, item, open, onToggle, taxonomy, variant = 'page', focus, rowRef, headRef, onShowUnit }: InboxItemProps) {
   const bodyId = `fc2-ib-${domSafe(item.id)}`
   const rail = variant === 'rail'
-  return <li ref={rowRef} className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-open={open ? 'true' : 'false'}>
+  return <li ref={rowRef} className="fc2-item" data-variant={variant} data-id={item.id} data-kind={item.kind} data-needs={item.needs_you ? 'true' : 'false'} data-lane={laneOf(item)} data-open={open ? 'true' : 'false'}>
     <div key="main" className="fc2-item-main">
       <div key="lead" className="fc2-item-lead">
         <ItemHead key="head" item={item} open={open} bodyId={bodyId} onToggle={onToggle} rail={rail} focus={headTakesReveal(item, rail) ? focus : undefined} headRef={headRef} />

@@ -283,3 +283,53 @@ describe('Work tab: gates', () => {
     }
   })
 })
+
+// --- served lanes: Needs you, Being handled, Maintenance ---------------------------------------------------
+
+const { laneOf, inLane } = await import('../api/lanes')
+const lane = <T extends object>(o: T, served: string, reason: string | null = null) => ({ ...o, lane: served, lane_reason: reason })
+const COUNTERSIGN = action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })
+const MAINT = Array.from({ length: 4 }, (_, i) => lane(item({ id: `review_rejection-m${i}`, kind: 'review_rejection', needs_you: false, title: `Merged change ${i}`, actions: [COUNTERSIGN] }),
+  'maintenance', `Change #${300 + i} was merged on the forge without a countersign.`))
+const IDLE_HARNESS = lane({ ...HARNESS, id: 'approve_harness-m9', needs_you: false, actions: [action({ kind: 'approve_harness', label: 'Approve harness', confirmation: 'hold_or_sha', pins: { expected_digest: 'feedbeef00' } })] },
+  'maintenance', 'No workstream is waiting on this harness.')
+const CALM = [...MAINT, IDLE_HARNESS]
+const calmInbox = (items: unknown[] = CALM) => ({ ...inboxOf(items, 0), summary: { ...inboxOf(items, 0).summary, maintenance_count: inLane(items as never[], 'maintenance').length } })
+
+describe('Work tab: served lanes', () => {
+  test('laneOf reads the served lane; an older gateway (no or unknown lane) splits by needs_you, never into maintenance', () => {
+    expect([laneOf({ needs_you: true, lane: 'needs_you' }), laneOf({ needs_you: false, lane: 'handled' }), laneOf({ needs_you: false, lane: 'maintenance' })]).toEqual(['needs_you', 'handled', 'maintenance'])
+    expect([laneOf({ needs_you: true }), laneOf({ needs_you: false }), laneOf({ needs_you: false, lane: 'later' }), laneOf({ needs_you: true, lane: null })]).toEqual(['needs_you', 'handled', 'handled', 'needs_you'])
+    expect(inLane([LAND, HANDLED, ...CALM], 'maintenance').map(i => i.id)).toEqual(CALM.map(i => i.id))
+  })
+
+  test('calm (five maintenance items): Nothing needs you, a closed Maintenance · 5, no warn tone, no hold, no Work count', () => {
+    v2Env(ok(calmInbox()))
+    const tree = at(mountArea('page'), '#/factonio?tab=work')
+    expect([normText(get(list(tree), hasCls('fc2-calm-title'))), gateSections(tree)]).toEqual(['Nothing needs you', [{ section: 'maintenance', head: 'Maintenance · 5 (nothing is waiting on these)', ids: [] }]])
+    const maint = get(list(tree), byAttr('data-section', 'maintenance'))
+    expect([get(maint, hasCls('fc2-disc-btn')).props['aria-expanded'], findAll(tree, byAttr('data-tone', 'warn')).length, findAll(tree, hasCls('fc2-hold')).length]).toEqual(['false', 0, 0])
+    expect([find(tree, byAttr('data-badge', 'need-you')), normText(get(detail(tree), byAttr('data-empty', 'not-found')))]).toEqual([null, 'Nothing is selected Pick a gate or a workstream on the left.'])
+    // An older gateway serving the same items without lanes: no Maintenance section, they read as being handled.
+    v2Env(ok(inboxOf(CALM.map(({ lane: _l, lane_reason: _r, ...rest }) => rest), 0)))
+    expect(gateSections(at(mountArea('page'), '#/factonio?tab=work')).map(s => s.section)).toEqual(['being-handled'])
+  })
+
+  test('Maintenance opens while its item is selected: dash glyph and lane_reason rows; the detail shows why and its served actions unfilled', () => {
+    v2Env(ok(calmInbox([LAND, HANDLED, ...CALM])))
+    const m = mountArea('page')
+    let tree = at(m, `#/factonio?tab=work&item=${IDLE_HARNESS.id}`)
+    expect(gateSections(tree).map(s => [s.head, s.ids.length])).toEqual([['Needs you · 1', 1], ['Being handled · 1 (nothing needed from you)', 1], ['Maintenance · 5 (nothing is waiting on these)', 5]])
+    const row = pickById(tree, IDLE_HARNESS.id)
+    expect([normText(get(row, hasCls('fc2-pick-sub'))), get(row, n => n.type === 'svg').props['aria-label'], get(row, n => n.type === 'svg').props['data-glyph']]).toEqual([IDLE_HARNESS.lane_reason, 'Maintenance', 'dash'])
+    const g = gate(tree)
+    const acts = get(g, hasCls('fc2-item-act'))
+    expect([g.props['data-lane'], normText(get(g, hasCls('fc2-lane-reason'))), acts.props['data-emphasis'], findAll(acts, hasCls('fc2-hold')).length, findAll(g, hasCls('fc2-btn--pri')).length])
+      .toEqual(['maintenance', 'No workstream is waiting on this harness.', undefined, 1, 0])
+    // A blocker's first action is the page's one filled action; a being-handled gate has none.
+    tree = at(m, `#/factonio?tab=work&item=${LAND.id}`)
+    expect([gate(tree).props['data-lane'], get(gate(tree), hasCls('fc2-item-act')).props['data-emphasis'], get(list(tree), byAttr('data-section', 'maintenance')).props['data-section']]).toEqual(['needs_you', 'primary', 'maintenance'])
+    expect(get(get(list(tree), byAttr('data-section', 'maintenance')), hasCls('fc2-disc-btn')).props['aria-expanded']).toBe('false')
+    expect([gate(at(m, `#/factonio?tab=work&item=${HANDLED.id}`)).props['data-lane'], find(gate(at(m, `#/factonio?tab=work&item=${HANDLED.id}`)), hasCls('fc2-item-act'))]).toEqual(['handled', null])
+  })
+})

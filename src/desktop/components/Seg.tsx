@@ -5,21 +5,28 @@ export interface SegOption {
   readonly label: string
   /** A served count shown after the label (never computed by the client). */
   readonly count?: number | null
-  /** The count is a needs-you count: above zero it carries the diamond and is named "N need you". */
+  /** The count is a needs-you count: above zero it carries the diamond and is named "N need you"; zero prints nothing. */
   readonly need?: boolean
   readonly disabled?: boolean
 }
 
+/** A needs-you count of zero prints no number and no diamond. */
+const shownCount = (o: SegOption): number | null => (typeof o.count !== 'number' || (o.need === true && o.count <= 0) ? null : o.count)
+
 function Count({ o }: { o: SegOption }) {
-  if (typeof o.count !== 'number') return null
-  const need = o.need === true && o.count > 0
+  const n = shownCount(o)
+  if (n === null) return null
+  const need = o.need === true
   return <span className="fc2-seg-n" data-need={need ? 'true' : undefined}>
     {need ? <Glyph key="g" kind="dia" /> : null}
-    {String(o.count)}
+    {String(n)}
   </span>
 }
 
-const nameOf = (o: SegOption) => (o.need === true && typeof o.count === 'number' ? `${o.label}, ${o.count} need you` : undefined)
+const nameOf = (o: SegOption) => {
+  const n = shownCount(o)
+  return o.need === true && n !== null ? `${o.label}, ${n} need you` : undefined
+}
 
 /** Segmented control: one pressed button per option, 24px targets. */
 export function Seg({ label, options, value, onChange }: { label: string; options: readonly SegOption[]; value: string; onChange: (value: string) => void }) {

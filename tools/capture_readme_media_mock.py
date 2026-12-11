@@ -477,6 +477,64 @@ export function v2RailFixture(route, query) {
   return RAIL_DETAILS[route];
 }
 
+// ===== v2 fixtures: served lanes, `?scene=calm|blocking` (UI-v2.2 Unit 4) =====
+// Every inbox item carries its served `lane`; five maintenance items nothing waits on (Changes merged or closed on the
+// forge without a countersign, a harness no workstream uses). `calm`: nothing blocks (no warn tone, no hold control);
+// `blocking`: today's blockers, then the same five maintenance items. Sidebar and dashboard read the same answers.
+const MAINT_COUNTERSIGN = (n) => v2Action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign', accepts_idempotency_key: true,
+  consequence_label: `Accepts the rejected round of change ${n} without another Verify run.`, pins: { repo: 'omnim-ai/factonio', change_id: n },
+  inputs: [{ name: 'reason', label: 'Why', type: 'multiline', required: true, max_length: 500 }] });
+const maintRejection = (n, verb, ago) => ({ ...railItem(`review_rejection:${V2_REPO}:${n}`, 'review_rejection', false, `Code Check rejected PR #${n}`,
+  { ago, sentence: 'Verification did not pass this unit; countersign the round to accept it.' }), actions: [MAINT_COUNTERSIGN(n)],
+  lane: 'maintenance', lane_reason: `Change #${n} was ${verb} on the forge without a countersign.` });
+export const LANE_MAINTENANCE = [maintRejection(314, 'merged', 2880), maintRejection(307, 'merged', 4320), maintRejection(52, 'closed', 20160),
+  maintRejection(14, 'merged', 40320), { ...railItem('approve_harness:tozes-factonio', 'approve_harness', false, 'Approve the harness of tozes-factonio',
+    { repo: 'tozes-factonio', ago: 10080, sentence: 'The live .factonio/ harness is not approved.' }),
+  actions: V2_INBOX.items.find(i => i.kind === 'approve_harness').actions, lane: 'maintenance', lane_reason: 'No workstream is waiting on this harness.' }];
+const laned = (i) => ({ ...i, lane: i.needs_you ? 'needs_you' : 'handled', lane_reason: null });
+/** A unit with nothing waiting on the owner: no need, and no stage that needs attention (the calm scene has no warn tone). */
+const calmUnit = (u) => ({ ...u, need: null, spine: u.spine.map(s => (s === 'warn' ? 'pass' : s)),
+  ...(u.stage_flow ? { stage_flow: u.stage_flow.map(s => (s.status === 'warn' ? { ...s, status: 'pass' } : s)) } : {}) });
+/** A workstream (summary or detail) with nothing waiting on the owner: no needs, no unit need, not `needs_you`. */
+const calmWs = (w) => {
+  const status = w.status === 'needs_you' ? 'in_progress' : w.status;
+  return { ...w, status, status_label: RAIL_LABEL[status], tone: RAIL_TONE[status], needs_you_count: 0,
+    ...('needs' in w ? { needs: [], framing_need: null } : {}),
+    framing_steps: (w.framing_steps ?? []).map(s => ({ ...s, need: null })), units: w.units.map(calmUnit) };
+};
+const calmList = (list) => railList(list.scope, list.workstreams.filter(w => w.framing?.design !== 'awaiting').map(calmWs));
+const laneDetail = (route) => RAIL_DETAILS[route] ?? (route === `/v2/workstreams/${V2_WS}` ? V2_WORKSTREAM_DETAIL : undefined);
+/** Paths a lane scene answers. */
+export const LANE_SCENE_PATHS = [['/status', 'StatusResponse'], ['/v2/inbox?scope=global', 'InboxResponse'],
+  [`/v2/inbox?scope=session&session_id=${RAIL_SESSION}`, 'InboxResponse'], [`/v2/workstreams?scope=session&session_id=${RAIL_SESSION}`, 'WorkstreamListResponse'],
+  ['/v2/workstreams?scope=global', 'WorkstreamListResponse'],
+  ...[...Object.keys(RAIL_DETAILS), `/v2/workstreams/${V2_WS}`].map(p => [p, 'WorkstreamDetailResponse'])];
+/** `[<scene>/<surface> <path>, [model, payload]]` for every lane scene path (validated like `V2_SCHEMAS`). */
+export const laneSceneFixtures = () => ['calm', 'blocking'].flatMap(scene => ['sidebar', 'dashboard'].flatMap(surface => {
+  const answer = laneScene(scene, surface);
+  return LANE_SCENE_PATHS.map(([path, model]) => [`${scene}/${surface} ${path}`, [model, answer(...path.split('?')) ?? v2Fixture(path)]]);
+}));
+/** The `__fcV2Scene` answer of `?scene=calm|blocking` on the sidebar or the dashboard; undefined for any other scene. */
+export function laneScene(scene, surface) {
+  if (scene !== 'calm' && scene !== 'blocking') return undefined;
+  const calm = scene === 'calm';
+  const inbox = (scope, items, outside) => railInbox(scope, [...(calm ? [] : items.filter(i => i.needs_you).map(laned)),
+    ...items.filter(i => !i.needs_you).map(laned), ...LANE_MAINTENANCE], calm ? 0 : outside);
+  const session = inbox('session', RAIL_INBOX.items, 1);
+  const global = inbox('global', surface === 'sidebar' ? RAIL_GLOBAL_INBOX.items : V2_INBOX.items, 0);
+  const base = surface === 'sidebar' ? RAIL_STATUS : V2_STATUS;
+  const status = { ...base, attention: { ...base.attention, need_you_count: global.summary.need_you_count, maintenance_count: LANE_MAINTENANCE.length, preview: global.summary.preview } };
+  return (route, query = '') => {
+    const q = new URLSearchParams(query);
+    if (route === '/status') return status;
+    if (route === '/v2/inbox') return q.get('scope') === 'session' ? session : global;
+    if (!calm || route !== '/v2/workstreams' && !route.startsWith('/v2/workstreams/')) return undefined;
+    if (route === '/v2/workstreams') return q.has('status') ? undefined : calmList(q.get('scope') === 'session' ? RAIL_WORKSTREAMS : V2_WORKSTREAMS);
+    const detail = laneDetail(route);
+    return detail === undefined ? undefined : calmWs(detail);
+  };
+}
+
 // ===== v2 router =====
 // Fixture path -> dashboard/schemas.py model (tests/test_desktop_plugin.py validates every fixture).
 export const V2_SCHEMAS = {

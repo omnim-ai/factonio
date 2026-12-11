@@ -222,7 +222,7 @@ describe('unit Signal Spine', () => {
     }
   })
 
-  test('need strip: the served need item\'s sentence and every action inline (hold, Why form); stray unit actions too; footer', () => {
+  test('need pointer: an item the stack holds is one pointer line (one hold per screen), stray unit actions stay; Open in Work otherwise; footer', () => {
     const COUNTERSIGN = { ...LAND, kind: 'countersign', label: 'Countersign', confirmation: 'confirm', endpoint: '/countersign', accepts_idempotency_key: false, inputs: [{ name: 'reason', label: 'Reason', type: 'multiline', required: true, max_length: 500 }] }
     const rejected = item('rej:2', 'review_rejection', true, { unit_key: 'pr:2', sentence: 'Code Check rejected round 1.', actions: [COUNTERSIGN] })
     const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream !== 'alpha' ? w : { ...w, units: w.units.map(u => (u.key === 'pr:2' ? { ...u, need: { item_id: 'rej:2', kind: 'review_rejection' } } : u)) })) }
@@ -230,21 +230,28 @@ describe('unit Signal Spine', () => {
     const base = DETAIL(Date.now() - 30_000)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [LAND, PUBLISH_UNIT, { ...PUBLISH_UNIT, kind: 'countersign', enabled: false }] } : u)) }
     const m = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [...SESSION_INBOX.items, rejected] }, 'workstream/alpha': detail }) })
+    Object.assign(detail.units[1] ?? {}, { need: { item_id: 'rej:2', kind: 'review_rejection' } })
     m.render()
     toggle(m, 'pr:1')
     toggle(m, 'pr:2')
     let tree = m.render()
-    const need = (key: string) => get(get(m.render(), byAttr('id', `fc2-ub-alpha-${key.replace(':', '_3a_')}`)), hasCls('fc2-u-need'))
-    const land = need('pr:1')
-    // The item's own Land hold (compact, typed SHA behind a toggle); the unit's enabled Publish it does not serve; never the
-    // disabled Countersign, never a link out.
-    expect([findAll(land, n => n.type === 'p').map(h => normText(h.node))[0], findAll(land, byAttr('data-kind', 'land_change')).length, normText(get(land, byAttr('data-action', 'hold')))]).toEqual(['s', 1, 'Land #41'])
-    expect([findAll(land, hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(land, n => n.type === 'a')]).toEqual([['land_change', 'publish_change'], null])
-    expect(normText(get(get(land, byAttr('data-kind', 'land_change')), hasCls('fc2-help')))).toBe('Squash-merges #41. Press and hold for 1 second.')
-    // A Why form opens inline in the spine (focus on its field); nothing navigates to the page.
-    fire(find(need('pr:2'), byAttr('data-action', 'open-confirm')))
+    const body = (key: string) => get(m.render(), byAttr('id', `fc2-ub-alpha-${key.replace(':', '_3a_')}`))
+    const pointer = (key: string) => get(body(key), hasCls('fc2-u-pointer'))
+    // The stack holds both items: each open unit points at it, so the sidebar shows the one Land hold (in the stack).
+    expect([normText(pointer('pr:1')), get(pointer('pr:1'), byAttr('data-action', 'jump-to-need')).props['aria-label'], get(pointer('pr:2'), byAttr('data-action', 'jump-to-need')).props['aria-label']])
+      .toEqual(['In Needs you above · Jump to action', 'Jump to Land #41 in Needs you', 'Jump to Countersign in Needs you'])
+    const holds = (t: unknown) => findAll(t, hasCls('fc2-hold')).map(h => h.node.props['aria-label'])
+    expect([holds(tree), holds(get(tree, hasCls('fc2-needs'))), find(body('pr:2'), hasCls('fc2-u-need')), find(body('pr:2'), byAttr('name', 'reason'))])
+      .toEqual([['Land #41: Item land:1', 'Publish change: Land me'], ['Land #41: Item land:1'], null, null])
+    // The unit's enabled Publish the item does not serve stays inline; never the disabled Countersign, never a link out.
+    const strip = get(body('pr:1'), hasCls('fc2-u-need'))
+    expect([findAll(strip, hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(strip, n => n.type === 'a')]).toEqual([['publish_change'], null])
+    // A need the scope's inbox does not hold: one `Open in Work ↗` line to its gate (the unit's own actions inline).
+    serve(sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [] }, 'workstream/alpha': detail }))
+    const away = get(body('pr:2'), hasCls('fc2-u-pointer'))
+    expect([normText(away), get(away, n => n.type === 'a').props['href']]).toEqual(['Open in Work ↗', '/factonio?tab=work&item=rej%3A2'])
+    serve(sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [...SESSION_INBOX.items, rejected] }, 'workstream/alpha': detail }))
     tree = m.render()
-    expect([normText(need('pr:2')).startsWith('Code Check rejected round 1.'), find(need('pr:2'), byAttr('name', 'reason')) !== null, find(need('pr:2'), n => n.type === 'a'), env.navigations]).toEqual([true, true, null, []])
     // Footer: the change as a forge link, head, method and the way into the Inspector at the featured stage.
     const foot = get(get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_1')), hasCls('fc2-u-foot'))
     expect(normText(foot)).toBe('#41 abcdef123456 squash Open in Inspector ↗')
@@ -271,7 +278,7 @@ describe('unit Signal Spine', () => {
       toggle(m, 'pr:1')
       // The featured Merge Gate detail carries Refresh gate; the need strip never repeats stage actions.
       const peek = () => get(m.render(), hasCls('fc2-sp-peek'))
-      expect([width, findAll(peek(), hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(get(m.render(), hasCls('fc2-u-need')), byAttr('data-kind', 'refresh_gate'))]).toEqual([width, ['refresh_gate'], null])
+      expect([width, findAll(peek(), hasCls('fc2-act')).map(h => h.node.props['data-kind']), find(m.render(), hasCls('fc2-u-need'))]).toEqual([width, ['refresh_gate'], null])
       fire(find(peek(), byAttr('data-action', 'run')))
       await tick()
       fire(find(m.render(), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'ai_verification'))
