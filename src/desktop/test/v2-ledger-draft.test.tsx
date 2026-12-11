@@ -142,6 +142,16 @@ describe('pure: findings in words, Flagged count and applying a draft', () => {
     const removed = decisionBody({ ...out, evidence: out.evidence.filter(r => r.prov === undefined) }, must(ROWS[0]), '')
     expect(removed['evidence']).toEqual({ pr: '1' })
   })
+
+  test('owner rows win: a proposed key an owner row (typed or edited) holds is skipped and counted as kept', () => {
+    const prov = { source: 'Card', ref: 'r', quote: 'x', confidence: 'low' as const }
+    const evidence = [{ key: ' pr_number ', value: '777' }, { key: 'commit', value: 'mine', prov, edited: true }, { key: 'url', value: 'old', prov }]
+    const out = applyEvidenceDraft({ ...newDraft('evidence', must(ROWS[0]), TAXONOMY.phases), evidence }, draftRes())
+    expect([out.evidence.map(r => [r.key, r.value, r.edited === true]), out.applied]).toEqual([[[' pr_number ', '777', false], ['commit', 'mine', true]], { added: 0, kept: ['pr_number', 'commit'] }])
+    // An edited drafted row still makes the correction draft-derived.
+    expect(decisionBody({ ...out, phase: 'merge' }, must(ROWS[0]), '')['evidence']).toEqual({ pr_number: '777', commit: 'mine', drafted_with: 'model:claude-haiku-4-5' })
+    expect(() => decisionBody({ ...out, evidence: [...evidence, { key: 'pr_number', value: '1' }] }, must(ROWS[0]), '')).toThrow('duplicate evidence keys')
+  })
 })
 
 describe('Flagged rows', () => {
@@ -350,6 +360,60 @@ describe('Draft from session', () => {
     await settle()
     click(act(row(late.at(), 'd_fix'), 'add-evidence'))
     expect([evInputs(late.at()), named(late.at(), 'why').props['value']]).toEqual([['', ''], ''])
+  })
+
+  test('a key the owner typed while drafting keeps the owner\'s value: the proposal is skipped, said so, and Save posts the owner\'s', async () => {
+    const gate = deferred<unknown>()
+    const l = openEvidence(() => gate.promise)
+    click(act(l.at(), 'draft-evidence'))
+    await settle()
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 key')), 'pr_number')
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 value')), '777')
+    gate.resolve(draftRes())
+    await settle()
+    const f = form(l.at())
+    expect([evInputs(f), normText(byClass(f, 'fc2-led-draft-status'))])
+      .toEqual([['pr_number', '777', 'commit', '9c4e1a27d3b5'], 'Drafted 1 row with claude-haiku-4-5 . Kept your pr_number. Check each one before you add the correction.'])
+    click(act(l.at(), 'save'))
+    await settle()
+    expect(postsTo(l.m, '/v2/trail/decisions')[0]?.['evidence']).toEqual({ pr_number: '777', commit: '9c4e1a27d3b5', drafted_with: 'model:claude-haiku-4-5' })
+  })
+
+  test('drafting again keeps drafted rows the owner edited, before or during the request, and replaces only untouched ones', async () => {
+    let next: () => unknown = () => draftRes()
+    const l = openEvidence(() => next())
+    click(act(l.at(), 'draft-evidence'))
+    await settle()
+    change(get(l.at(), byAttr('aria-label', 'Evidence 2 value')), 'owner-corrected-commit')
+    const gate = deferred<unknown>()
+    next = () => gate.promise
+    click(act(l.at(), 'draft-evidence'))
+    await settle()
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 value')), '350')
+    const res = draftRes()
+    gate.resolve({ ...res, draft: { ...res.draft, evidence: [...res.draft.evidence, { key: 'url', value: 'https://x/pr/350', source: 'Card', ref: 'c', quote: 'pr/350', confidence: 'low' }] } })
+    await settle()
+    const f = form(l.at())
+    expect(evInputs(f)).toEqual(['pr_number', '350', 'commit', 'owner-corrected-commit', 'url', 'https://x/pr/350'])
+    expect(findAll(f, byAttr('className', 'fc2-led-prov-h')).map(h => normText(h.node))).toEqual(['Drafted, edited by you', 'Drafted, edited by you', 'Drafted'])
+    expect(normText(byClass(f, 'fc2-led-draft-status'))).toContain('Drafted 1 row with claude-haiku-4-5 . Kept your pr_number, commit.')
+    click(act(l.at(), 'save'))
+    await settle()
+    expect(postsTo(l.m, '/v2/trail/decisions')[0]?.['evidence']).toEqual({ pr_number: '350', commit: 'owner-corrected-commit', url: 'https://x/pr/350', drafted_with: 'model:claude-haiku-4-5' })
+  })
+
+  test('two rows with the same key are rejected on Save rather than one silently dropped', async () => {
+    const l = openEvidence(() => draftRes())
+    change(named(l.at(), 'why'), 'Mine.')
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 key')), 'pr_number')
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 value')), '777')
+    click(act(l.at(), 'ev-add'))
+    change(get(l.at(), byAttr('aria-label', 'Evidence 2 key')), ' pr_number')
+    change(get(l.at(), byAttr('aria-label', 'Evidence 2 value')), '888')
+    click(act(l.at(), 'save'))
+    await settle()
+    const tree = l.at()
+    expect([normText(get(form(tree), byAttr('id', 'fc2-led-ev-err'))), postsTo(l.m, '/v2/trail/decisions')]).toEqual(['Two evidence rows use the key pr_number. Keep one.', []])
   })
 
   test('older gateway: no v2_evidence_draft, no finding_resolution, no evidence_keys: no strip, Add evidence, free-text keys', () => {

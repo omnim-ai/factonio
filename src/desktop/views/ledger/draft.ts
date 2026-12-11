@@ -10,7 +10,11 @@ export const isAnchored = (mode: ComposerMode): boolean => mode === 'evidence' |
 /** Where a drafted row came from, as served by `POST /v2/trail/evidence-draft`. */
 export type Provenance = Pick<EvidenceDraftRowV2, 'source' | 'ref' | 'quote' | 'confidence'>
 
-export interface EvidenceRow { readonly key: string; readonly value: string; readonly prov?: Provenance }
+/** `edited`: the owner changed a drafted row; a later draft keeps it like the owner's own rows. */
+export interface EvidenceRow { readonly key: string; readonly value: string; readonly prov?: Provenance; readonly edited?: boolean }
+
+/** What the last applied draft did: rows it added, and proposed keys skipped because the owner's rows already hold them. */
+export interface DraftApplied { readonly added: number; readonly kept: readonly string[] }
 
 export interface Draft {
   readonly kind: DecisionKind
@@ -25,6 +29,7 @@ export interface Draft {
   readonly ack: boolean
   /** `deterministic` or `model:<model_short>` once a served draft filled the form, else null. */
   readonly draftedWith: string | null
+  readonly applied: DraftApplied | null
 }
 
 /** The last post's body signature and `idempotency_key`: a retry of the same body reuses the key. */
@@ -64,24 +69,46 @@ export function newDraft(mode: ComposerMode, target: LedgerItem | null, phases: 
     evidence: mode === 'override' || mode === 'evidence' ? [{ key: '', value: '' }] : [],
     ack: false,
     draftedWith: null,
+    applied: null,
   }
 }
 
 /**
- * `draft` with a served evidence draft applied: the owner's own rows stay, blank and earlier drafted rows go, the
- * drafted rows follow with their provenance, and an empty Text takes the drafted one. A draft without rows changes
- * nothing.
+ * `draft` with a served evidence draft applied: the owner's rows (typed or edited) stay, blank and untouched drafted
+ * rows go, and the drafted rows follow with their provenance, except a key an owner row already holds: the owner's
+ * value wins. An empty Text takes the drafted one. A draft without rows changes nothing.
  */
 export function applyEvidenceDraft(draft: Draft, res: Pick<EvidenceDraftResponse, 'draft' | 'model'>): Draft {
-  const drafted = res.draft.evidence.map(({ key, value, ...prov }) => ({ key, value, prov }))
-  if (drafted.length === 0) return draft
-  const own = draft.evidence.filter(r => !blank(r) && r.prov === undefined)
+  if (res.draft.evidence.length === 0) return draft
+  const own = draft.evidence.filter(r => !blank(r) && (r.prov === undefined || r.edited === true))
+  const taken = new Set(own.map(r => r.key.trim()).filter(k => k !== ''))
+  const kept: string[] = []
+  const drafted: EvidenceRow[] = []
+  for (const { key, value, ...prov } of res.draft.evidence) {
+    const k = key.trim()
+    if (taken.has(k)) { kept.push(k); continue }
+    taken.add(k)
+    drafted.push({ key, value, prov })
+  }
   return {
     ...draft,
     evidence: [...own, ...drafted],
     why: draft.why.trim() === '' ? res.draft.why : draft.why,
     draftedWith: res.model === null ? 'deterministic' : `model:${res.model.model_short}`,
+    applied: { added: drafted.length, kept },
   }
+}
+
+/** The first trimmed key two evidence rows share, else null: a body keeps one value per key. */
+export function duplicateKey(rows: readonly EvidenceRow[]): string | null {
+  const seen = new Set<string>()
+  for (const r of rows) {
+    const k = r.key.trim()
+    if (k === '') continue
+    if (seen.has(k)) return k
+    seen.add(k)
+  }
+  return null
 }
 
 const filled = (r: EvidenceRow) => r.key.trim() !== '' && r.value.trim() !== ''
@@ -98,6 +125,8 @@ export const isDirty = (draft: Draft, base: Draft): boolean =>
 
 function evidenceError(draft: Draft): string | undefined {
   if (draft.evidence.some(r => !filled(r) && !blank(r))) return 'Each evidence row needs both a key and a value.'
+  const dup = duplicateKey(draft.evidence)
+  if (dup !== null) return `Two evidence rows use the key ${dup}. Keep one.`
   if (draft.kind === 'override' && !draft.evidence.some(filled)) return 'An override needs at least one evidence row.'
   return undefined
 }
@@ -133,6 +162,7 @@ export function decisionBody(draft: Draft, target: LedgerItem | null, scope: str
   if (draft.kind === 'correction' && target !== null) body['supersedes_id'] = target.id
   if (draft.kind === 'override') body['decision'] = draft.decision
   const rows = draft.evidence.filter(filled)
+  if (duplicateKey(rows) !== null) throw new Error('decisionBody: duplicate evidence keys')
   const evidence: Record<string, string> = Object.fromEntries(rows.map(r => [r.key.trim(), r.value.trim()]))
   // Only while a drafted row survives the owner's edits is the correction draft-derived.
   if (draft.draftedWith !== null && rows.some(r => r.prov !== undefined)) evidence['drafted_with'] = draft.draftedWith

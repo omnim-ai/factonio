@@ -7,7 +7,7 @@ import { parseV2Error } from '../../api/v2'
 import { Glyph } from '../../components/Glyph'
 import { plural } from '../../pure/formatters'
 import type { DraftSourceV2, EvidenceDraftResponse, UnverifiedClaimV2 } from '../../types/api.generated'
-import type { Provenance } from './draft'
+import type { DraftApplied, Provenance } from './draft'
 
 /** What the Ledger hands an `Add evidence` composer when the gateway advertises `v2_evidence_draft`. */
 export interface DraftFeature {
@@ -82,12 +82,16 @@ function StripHelp({ modelConfigured }: { modelConfigured: boolean }) {
 
 const CHECK = 'Check each one before you add the correction.'
 
-function statusText(res: EvidenceDraftResponse) {
+/** Proposed keys the owner's rows already held: their values were kept, nothing was replaced. */
+const keptText = (applied: DraftApplied | null) => (applied === null || applied.kept.length === 0 ? '' : ` Kept your ${applied.kept.join(', ')}.`)
+
+function statusText(res: EvidenceDraftResponse, applied: DraftApplied | null) {
   if (res.status === 'nothing_found') return ['Nothing to propose: no pull request, commit or proof was found for this row. Add a row yourself if you have one.']
-  if (res.status === 'partial') return [`Partial draft: only records already on file were used. ${CHECK}`]
-  const rows = plural(res.draft.evidence.length, 'row', 'rows')
-  if (res.model === null) return [`Drafted ${rows} from records already on file. ${CHECK}`]
-  return [`Drafted ${rows} with `, <code key="m" className="fc2-mono">{res.model.model_short}</code>, `. ${CHECK}`]
+  const kept = keptText(applied)
+  if (res.status === 'partial') return [`Partial draft: only records already on file were used.${kept} ${CHECK}`]
+  const rows = plural(applied?.added ?? res.draft.evidence.length, 'row', 'rows')
+  if (res.model === null) return [`Drafted ${rows} from records already on file.${kept} ${CHECK}`]
+  return [`Drafted ${rows} with `, <code key="m" className="fc2-mono">{res.model.model_short}</code>, `.${kept} ${CHECK}`]
 }
 
 const SOURCE_LABELS: Readonly<Record<string, string>> = { trail: 'Trail', card: 'Card', session: 'Session' }
@@ -107,20 +111,20 @@ function Source({ source }: { source: DraftSourceV2 }) {
 }
 
 /** The status line (`role="status"`), then one entry per served source; a failed request says why instead. */
-function DraftOutcome({ state }: { state: DraftState }) {
+function DraftOutcome({ state, applied }: { state: DraftState; applied: DraftApplied | null }) {
   if (state.phase === 'idle') return null
   if (state.phase === 'loading') return <p className="fc2-led-draft-status" role="status">{'Reading the Trail, card and session…'}</p>
   if (state.phase === 'error') return <p className="fc2-err" role="alert" data-draft-error="true">{state.message}</p>
   const sources = state.res.status === 'nothing_found' ? [] : state.res.sources
   return [
     // One span: the status line is a flex row, and the model name must not stand apart from its sentence.
-    <p key="s" className="fc2-led-draft-status" role="status"><span>{statusText(state.res)}</span></p>,
+    <p key="s" className="fc2-led-draft-status" role="status"><span>{statusText(state.res, applied)}</span></p>,
     sources.length === 0 ? null : <p key="src" className="fc2-led-sources">{sources.map(s => <Source key={s.kind} source={s} />)}</p>,
   ]
 }
 
 /** `Draft from session`, its help sentence, then the outcome of the last request. */
-export function DraftStrip({ feature, state, disabled, onDraft }: { feature: DraftFeature; state: DraftState; disabled: boolean; onDraft: () => void }) {
+export function DraftStrip({ feature, state, applied, disabled, onDraft }: { feature: DraftFeature; state: DraftState; applied: DraftApplied | null; disabled: boolean; onDraft: () => void }) {
   const loading = state.phase === 'loading'
   return [
     <div key="d" className="fc2-led-draft">
@@ -130,14 +134,14 @@ export function DraftStrip({ feature, state, disabled, onDraft }: { feature: Dra
       </button>
       <StripHelp key="h" modelConfigured={feature.modelConfigured} />
     </div>,
-    <DraftOutcome key="o" state={state} />,
+    <DraftOutcome key="o" state={state} applied={applied} />,
   ]
 }
 
-/** Under a drafted evidence row: where it came from and how sure the drafter is. */
-export function ProvenanceLine({ prov }: { prov: Provenance }) {
-  return <p className="fc2-led-prov">
-    <span key="h" className="fc2-led-prov-h">{'Drafted'}</span>
+/** Under a drafted evidence row: where it came from and how sure the drafter is, and whether the owner edited it. */
+export function ProvenanceLine({ prov, edited }: { prov: Provenance; edited: boolean }) {
+  return <p className="fc2-led-prov" data-edited={edited ? 'true' : undefined}>
+    <span key="h" className="fc2-led-prov-h">{edited ? 'Drafted, edited by you' : 'Drafted'}</span>
     <span key="s" className="fc2-chip" data-chip="source">{prov.source}</span>
     <code key="r" className="fc2-mono">{prov.ref}</code>
     <q key="q">{prov.quote}</q>

@@ -92,7 +92,8 @@ interface EvidenceRowsProps {
 }
 
 function EvidenceRows({ rows, error, required, note, keys, disabled, onChange }: EvidenceRowsProps) {
-  const edit = (i: number, patch: Partial<EvidenceRow>) => onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)))
+  // An edited drafted row is the owner's now: a later draft keeps it.
+  const edit = (i: number, patch: Partial<EvidenceRow>) => onChange(rows.map((r, j) => (j !== i ? r : { ...r, ...patch, ...(r.prov === undefined ? {} : { edited: true }) })))
   const list = keys.length > 0 ? KEYS_ID : undefined
   return <fieldset className="fc2-led-ev" {...invalid(error, 'fc2-led-ev-err')}>
     <legend key="l" className="fc2-label">
@@ -104,7 +105,7 @@ function EvidenceRows({ rows, error, required, note, keys, disabled, onChange }:
       <input key="k" className="fc2-in" list={list} aria-label={`Evidence ${i + 1} key`} placeholder="Key" value={r.key} disabled={disabled} onChange={(e: ChangeEvent<HTMLInputElement>) => edit(i, { key: String(e.target.value) })} />
       <input key="v" className="fc2-in" aria-label={`Evidence ${i + 1} value`} placeholder="Value" value={r.value} disabled={disabled} onChange={(e: ChangeEvent<HTMLInputElement>) => edit(i, { value: String(e.target.value) })} />
       <button key="x" type="button" className="fc2-btn fc2-btn--sm fc2-btn--ghost" data-action="ev-remove" aria-label={`Remove evidence row ${i + 1}`} disabled={disabled} onClick={() => onChange(rows.filter((_r, j) => j !== i))}>{'Remove'}</button>
-      {r.prov === undefined ? null : <ProvenanceLine key="p" prov={r.prov} />}
+      {r.prov === undefined ? null : <ProvenanceLine key="p" prov={r.prov} edited={r.edited === true} />}
     </div>)}
     <button key="add" type="button" className="fc2-btn fc2-btn--sm" data-action="ev-add" disabled={disabled} onClick={() => onChange([...rows, { key: '', value: '' }])}>{'Add evidence row'}</button>
     <FieldError key="e" id="fc2-led-ev-err" text={error} />
@@ -258,7 +259,7 @@ function HeaderFields({ props, form }: { props: ComposerProps; form: Form }) {
 function EvidenceFields({ props, form, draftState, onDraft }: { props: ComposerProps; form: Form; draftState: DraftState; onDraft: () => void }) {
   const unverified = draftState.phase === 'done' ? draftState.res.unverified : []
   return [
-    props.drafting === null ? null : <DraftStrip key="d" feature={props.drafting} state={draftState} disabled={form.locked} onDraft={onDraft} />,
+    props.drafting === null ? null : <DraftStrip key="d" feature={props.drafting} state={draftState} applied={form.draft.applied} disabled={form.locked} onDraft={onDraft} />,
     <Evidence key="ev" form={form} keys={props.evidenceKeys} note="(a recognized key closes the finding)" />,
     <Unverified key="u" claims={unverified} />,
     <TextField key="why" form={form} />,

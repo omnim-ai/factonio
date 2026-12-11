@@ -3021,20 +3021,45 @@ function newDraft(mode, target, phases) {
     decision: mode === "override" ? overrideCodes(target)[0] ?? ACCEPT_RISK : "",
     evidence: mode === "override" || mode === "evidence" ? [{ key: "", value: "" }] : [],
     ack: false,
-    draftedWith: null
+    draftedWith: null,
+    applied: null
   };
 }
 function applyEvidenceDraft(draft, res) {
-  const drafted = res.draft.evidence.map(({ key, value, ...prov }) => ({ key, value, prov }));
-  if (drafted.length === 0)
+  if (res.draft.evidence.length === 0)
     return draft;
-  const own = draft.evidence.filter((r) => !blank(r) && r.prov === undefined);
+  const own = draft.evidence.filter((r) => !blank(r) && (r.prov === undefined || r.edited === true));
+  const taken = new Set(own.map((r) => r.key.trim()).filter((k) => k !== ""));
+  const kept = [];
+  const drafted = [];
+  for (const { key, value, ...prov } of res.draft.evidence) {
+    const k = key.trim();
+    if (taken.has(k)) {
+      kept.push(k);
+      continue;
+    }
+    taken.add(k);
+    drafted.push({ key, value, prov });
+  }
   return {
     ...draft,
     evidence: [...own, ...drafted],
     why: draft.why.trim() === "" ? res.draft.why : draft.why,
-    draftedWith: res.model === null ? "deterministic" : `model:${res.model.model_short}`
+    draftedWith: res.model === null ? "deterministic" : `model:${res.model.model_short}`,
+    applied: { added: drafted.length, kept }
   };
+}
+function duplicateKey(rows) {
+  const seen = new Set;
+  for (const r of rows) {
+    const k = r.key.trim();
+    if (k === "")
+      continue;
+    if (seen.has(k))
+      return k;
+    seen.add(k);
+  }
+  return null;
 }
 var filled = (r) => r.key.trim() !== "" && r.value.trim() !== "";
 var blank = (r) => r.key.trim() === "" && r.value.trim() === "";
@@ -3043,6 +3068,9 @@ var isDirty = (draft, base) => draft.why.trim() !== "" || !draft.evidence.every(
 function evidenceError(draft) {
   if (draft.evidence.some((r) => !filled(r) && !blank(r)))
     return "Each evidence row needs both a key and a value.";
+  const dup = duplicateKey(draft.evidence);
+  if (dup !== null)
+    return `Two evidence rows use the key ${dup}. Keep one.`;
   if (draft.kind === "override" && !draft.evidence.some(filled))
     return "An override needs at least one evidence row.";
   return;
@@ -3084,6 +3112,8 @@ function decisionBody(draft, target, scope) {
   if (draft.kind === "override")
     body["decision"] = draft.decision;
   const rows = draft.evidence.filter(filled);
+  if (duplicateKey(rows) !== null)
+    throw new Error("decisionBody: duplicate evidence keys");
   const evidence = Object.fromEntries(rows.map((r) => [r.key.trim(), r.value.trim()]));
   if (draft.draftedWith !== null && rows.some((r) => r.prov !== undefined))
     evidence["drafted_with"] = draft.draftedWith;
@@ -3172,18 +3202,20 @@ function StripHelp({ modelConfigured }) {
   });
 }
 var CHECK = "Check each one before you add the correction.";
-function statusText(res) {
+var keptText = (applied) => applied === null || applied.kept.length === 0 ? "" : ` Kept your ${applied.kept.join(", ")}.`;
+function statusText(res, applied) {
   if (res.status === "nothing_found")
     return ["Nothing to propose: no pull request, commit or proof was found for this row. Add a row yourself if you have one."];
+  const kept = keptText(applied);
   if (res.status === "partial")
-    return [`Partial draft: only records already on file were used. ${CHECK}`];
-  const rows = plural(res.draft.evidence.length, "row", "rows");
+    return [`Partial draft: only records already on file were used.${kept} ${CHECK}`];
+  const rows = plural(applied?.added ?? res.draft.evidence.length, "row", "rows");
   if (res.model === null)
-    return [`Drafted ${rows} from records already on file. ${CHECK}`];
+    return [`Drafted ${rows} from records already on file.${kept} ${CHECK}`];
   return [`Drafted ${rows} with `, /* @__PURE__ */ jsx15("code", {
     className: "fc2-mono",
     children: res.model.model_short
-  }, "m"), `. ${CHECK}`];
+  }, "m"), `.${kept} ${CHECK}`];
 }
 var SOURCE_LABELS = { trail: "Trail", card: "Card", session: "Session" };
 function Source({ source }) {
@@ -3219,7 +3251,7 @@ function Source({ source }) {
     ]
   });
 }
-function DraftOutcome({ state }) {
+function DraftOutcome({ state, applied }) {
   if (state.phase === "idle")
     return null;
   if (state.phase === "loading")
@@ -3241,7 +3273,7 @@ function DraftOutcome({ state }) {
       className: "fc2-led-draft-status",
       role: "status",
       children: /* @__PURE__ */ jsx15("span", {
-        children: statusText(state.res)
+        children: statusText(state.res, applied)
       })
     }, "s"),
     sources.length === 0 ? null : /* @__PURE__ */ jsx15("p", {
@@ -3252,7 +3284,7 @@ function DraftOutcome({ state }) {
     }, "src")
   ];
 }
-function DraftStrip({ feature, state, disabled, onDraft }) {
+function DraftStrip({ feature, state, applied, disabled, onDraft }) {
   const loading = state.phase === "loading";
   return [
     /* @__PURE__ */ jsxs13("div", {
@@ -3279,17 +3311,19 @@ function DraftStrip({ feature, state, disabled, onDraft }) {
       ]
     }, "d"),
     /* @__PURE__ */ jsx15(DraftOutcome, {
-      state
+      state,
+      applied
     }, "o")
   ];
 }
-function ProvenanceLine({ prov }) {
+function ProvenanceLine({ prov, edited }) {
   return /* @__PURE__ */ jsxs13("p", {
     className: "fc2-led-prov",
+    "data-edited": edited ? "true" : undefined,
     children: [
       /* @__PURE__ */ jsx15("span", {
         className: "fc2-led-prov-h",
-        children: "Drafted"
+        children: edited ? "Drafted, edited by you" : "Drafted"
       }, "h"),
       /* @__PURE__ */ jsx15("span", {
         className: "fc2-chip",
@@ -3408,7 +3442,7 @@ function KindPicker({ draft, hasTarget, disabled, set }) {
 }
 var KEYS_ID = "fc2-led-keys";
 function EvidenceRows({ rows, error, required, note, keys, disabled, onChange }) {
-  const edit = (i, patch) => onChange(rows.map((r, j) => j === i ? { ...r, ...patch } : r));
+  const edit = (i, patch) => onChange(rows.map((r, j) => j !== i ? r : { ...r, ...patch, ...r.prov === undefined ? {} : { edited: true } }));
   const list = keys.length > 0 ? KEYS_ID : undefined;
   return /* @__PURE__ */ jsxs14("fieldset", {
     className: "fc2-led-ev",
@@ -3456,7 +3490,8 @@ function EvidenceRows({ rows, error, required, note, keys, disabled, onChange })
             children: "Remove"
           }, "x"),
           r.prov === undefined ? null : /* @__PURE__ */ jsx16(ProvenanceLine, {
-            prov: r.prov
+            prov: r.prov,
+            edited: r.edited === true
           }, "p")
         ]
       }, `row-${i}`)),
@@ -3776,6 +3811,7 @@ function EvidenceFields({ props, form, draftState, onDraft }) {
     props.drafting === null ? null : /* @__PURE__ */ jsx16(DraftStrip, {
       feature: props.drafting,
       state: draftState,
+      applied: form.draft.applied,
       disabled: form.locked,
       onDraft
     }, "d"),
