@@ -347,16 +347,19 @@ def build_gate_snapshot(
     entry_has_required_checks: Any, source: str, checked_at: str, previous: Optional[Mapping[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """The normalized snapshot of one `inspect_pr_gate` / `inspect_forge_gate` result (``None`` when it does not
-    normalize). A failed gate (``ok: False``) clears every check and keeps ``previous``'s ``last_ok_at``."""
+    normalize). A failed gate (``ok: False``) clears every check and keeps ``previous``'s ``last_ok_at`` and
+    lifecycle ``state`` (one file per Change: a forge outage never erases its last confirmed state)."""
     ok = gate.get("ok") is True
     rollup = _enum_or_none(gate.get("head_rollup_state")) if ok else None
     repo = gate.get("repo")
+    kept = (previous or {}).get("state")
+    fields = _ok_fields(gate, forge) if ok else {**_error_fields(gate), "state": kept if kept in CHANGE_STATES else None}
     return normalize_gate_snapshot({
         "schema_version": GATE_SNAPSHOT_SCHEMA_VERSION, "repo": repo, "repo_slug": canonical_repo_key(repo_slug),
         "forge": forge, "change_id": change_id, "url": url if _clean_text(url) else None, "ok": ok,
         "has_required_checks": resolve_has_required_checks(entry_has_required_checks, rollup),
         "checked_at": checked_at, "last_ok_at": checked_at if ok else (previous or {}).get("last_ok_at"),
-        "source": source, **(_ok_fields(gate, forge) if ok else _error_fields(gate)),
+        "source": source, **fields,
     })
 
 

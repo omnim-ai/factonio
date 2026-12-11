@@ -39,6 +39,7 @@ from .core import (
     verdict_tone as verdict_tone,
 )
 from .holds import (
+    change_lifecycle as change_lifecycle,
     unit_checks,
     unit_gate_hold as unit_gate_hold,
     unit_gate_snapshot as unit_gate_snapshot,

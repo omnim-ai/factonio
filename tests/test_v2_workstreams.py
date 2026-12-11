@@ -20,11 +20,12 @@ import unittest
 from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.metrics.workstream_summary import change_lifecycle  # noqa: E402
 from factonio.projections import framing, inbox, memo  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
@@ -63,6 +64,9 @@ def _gate(head: str = SHA, *, at: str = "2027-01-01T00:00:00+00:00", ok: bool = 
             "head_sha": head,
             "checked_at": at, "state": "open", "ready_to_merge": ready, "ci": {"checks": [{"name": "ci", "status": check}]},
             "reviews": {"clear_confirmed": True}, "branch": {"mergeable": True}}
+
+
+OPEN = {"change_gates": [_gate()]}  # a stored Merge Gate snapshot confirming Change #7 open
 
 
 def _verified_pr_unit(**verify: Any) -> list[dict[str, Any]]:
@@ -145,7 +149,7 @@ class TestStatusAndActions(unittest.TestCase):
                                         "method": "squash", "workstream": "ws-a"})
         self.assertEqual(unit["spine"], ["pass", "pending", "pass", "pass"])
         self.assertEqual(unit["merge_gate"]["state"], "pass")
-        self.assertEqual(unit["change"], {"forge": None, "change_id": 7, "url": None, "head_sha": SHA})
+        self.assertEqual(unit["change"], {"forge": None, "change_id": 7, "url": None, "head_sha": SHA, "state": "open"})
 
     def test_land_is_disabled_with_a_reason_unless_every_condition_holds(self):
         cases = {
@@ -168,7 +172,9 @@ class TestStatusAndActions(unittest.TestCase):
     def test_rejection_countersign_and_retry_reason(self):
         cards = _verified_pr_unit()
         cards[1].update(verdict="reject")
-        detail = ws.project_workstream(_facts(cards))
+        unconfirmed = ws.project_workstream(_facts(cards))  # no stored Change state: never needs you
+        self.assertEqual((unconfirmed["status"], unconfirmed["needs_you_count"]), ("attention", 0))
+        detail = ws.project_workstream(_facts(cards, meta=OPEN))
         unit = detail["units"][0]
         self.assertEqual((unit["state"], unit["badge"], detail["status"], detail["needs_you_count"]),
                          ("attention", "Rejected", "needs_you", 1))
@@ -324,6 +330,55 @@ class TestStatusAndActions(unittest.TestCase):
                 body = {**act["pins"], **{i["name"]: "x" for i in act["inputs"]}, "confirmed": True}
                 self.assertEqual(set(body) - set(allowed[act["endpoint"]]), set())
                 self.assertEqual(act["disabled_reason"] is None, act["enabled"])
+
+
+class TestChangeLifecycleAndActive(unittest.TestCase):
+    """`change_lifecycle` (served as unit ``change.state``) and the ``active`` workstream predicate."""
+
+    def test_the_newest_stated_snapshot_at_any_head_decides_and_an_error_never_demotes(self):
+        unit = {"kind": "pr", "number": 7, "repo": "acme/api", "merged": False, "cards": _verified_pr_unit()}
+        merged = _gate(OTHER_SHA, at="2027-01-02T00:00:00+00:00") | {"state": "merged"}
+        error = _gate(at="2027-01-03T00:00:00+00:00", ok=False) | {"state": None}
+        local_forge = [{**c, "change": {"forge": "local"}} for c in _verified_pr_unit()]
+        cases = [(unit, [], "unknown"), (unit, [_gate()], "open"), (unit, [_gate(), merged], "merged"),
+                 (unit, [merged, _gate()], "merged"), (unit, [_gate() | {"state": "closed"}], "closed"),
+                 (unit, [_gate(), error], "open"), (unit, [error], "unknown"),
+                 (unit, [_gate(repo="acme/other")], "unknown"), (unit, [_gate() | {"change_id": 8}], "unknown"),
+                 (unit, [_gate() | {"forge": "local"}], "unknown"), (unit, [_gate() | {"state": "draft"}], "unknown"),
+                 ({**unit, "merged": True}, [_gate()], "merged"), ({**unit, "number": None}, [_gate()], "unknown"),
+                 ({**unit, "kind": "local", "number": None}, [], "open"), ({**unit, "cards": local_forge}, [], "open"),
+                 ({**unit, "kind": "unlinked"}, [_gate()], "unknown")]
+        for index, (u, gates, want) in enumerate(cases):
+            with self.subTest(index):
+                self.assertEqual(change_lifecycle(u, gates), want)
+
+    def test_a_forge_merged_change_is_served_and_never_lands_or_needs_you(self):
+        merged = _gate() | {"state": "merged"}
+        detail = ws.project_workstream(_facts(_verified_pr_unit(), meta={"change_gates": [merged]}))
+        unit = detail["units"][0]
+        self.assertEqual(unit["change"]["state"], "merged")
+        land = _kinds(unit)["land_change"]
+        self.assertEqual((land["enabled"], land["disabled_reason"]), (False, "The Change was merged on the forge."))
+        self.assertEqual((detail["needs_you_count"], detail["active"]), (0, False))
+        self.assertNotEqual(detail["status"], "needs_you")
+        local = {"repo": "acme/api", "branch": "feat-x", "head_sha": SHA, "base_branch": "main"}
+        branch = ws.project_workstream(_facts([_card("t_b1", "build", "done", T0, local_target=local)]))
+        self.assertEqual(branch["units"][0]["change"]["state"], "open")
+
+    def test_active_needs_a_live_card_on_an_open_workstream_and_closed_needs_nothing(self):
+        for status in ("running", "ready", "todo", "blocked", "triage"):
+            with self.subTest(status):
+                detail = ws.project_workstream(_facts([_card("t_1", "build", status, T0, pr=_pr())]))
+                summary = ws.summary_of(detail, [])
+                self.assertEqual((detail["active"], summary["active"]), (True, True))
+        for status in ("done", "archived"):
+            self.assertFalse(ws.project_workstream(_facts([_card("t_1", "build", status, T0, pr=_pr())]))["active"])
+        waiting = [_card("t_q", "build", "blocked", T0, block_kind="needs_input", pr=_pr())]
+        self.assertEqual(ws.project_workstream(_facts(waiting))["needs_you_count"], 1)
+        closed = ws.project_workstream(_facts(waiting, meta={"closed": True}))
+        self.assertEqual((closed["active"], closed["needs_you_count"]), (False, 0))
+        self.assertNotEqual(closed["status"], "needs_you")
+        self.assertEqual(ws.needs_you_counts([], waiting, [], closed=True), dict.fromkeys(ws.NEEDS_YOU_KINDS, 0))
 
 
 class TestListQueryAndPaging(unittest.TestCase):
@@ -512,7 +567,7 @@ class TestFailClosedVerdictsAndCountersign(unittest.TestCase):
     def test_countersign_follows_the_settled_failing_set_not_the_badge(self):
         blocked = [_card("t_b1", "build", "blocked", T0, pr=_pr(), block_kind="transient"),
                    _card("t_vc", "verify-code", "done", T0 + 10, pr=_pr(), parents=["t_b1"], verdict="inconclusive")]
-        detail = ws.project_workstream(_facts(blocked))
+        detail = ws.project_workstream(_facts(blocked, meta=OPEN))
         unit = detail["units"][0]
         self.assertEqual(unit["badge"], "Blocked")
         self.assertEqual((_kinds(unit)["countersign"]["enabled"], detail["needs_you_count"]), (True, 1))
@@ -584,7 +639,8 @@ class TestRejectedRoundsNeverLand(unittest.TestCase):
                 unit = detail["units"][0]
                 self.assertEqual((unit["state"], unit["badge"], unit["spine"][2], unit["countersign"]),
                                  ("attention", "Rejected", "fail", None))
-                self.assertEqual((detail["status"], detail["needs_you_count"]), ("needs_you", 1))
+                self.assertEqual((detail["status"], detail["needs_you_count"]),  # an open Change only
+                                 ("needs_you", 1) if gates else ("attention", 0))
                 self.assertTrue(_kinds(unit)["countersign"]["enabled"])
                 self.assertFalse(_kinds(unit).get("land_change", {"enabled": False})["enabled"])
 
@@ -822,7 +878,7 @@ class TestUnitEnrichments(unittest.TestCase):
     def test_summary_needs_must_be_the_first_needs_you_items(self):
         cards = _verified_pr_unit()
         cards[1].update(verdict="reject")
-        detail = ws.project_workstream(_facts(cards))
+        detail = ws.project_workstream(_facts(cards, meta=OPEN))
         need = {"item_id": "review_rejection-0", "kind": "review_rejection", "title": "x", "unit_key": None}
         _schemas().WorkstreamSummaryV2.model_validate(ws.summary_of(detail, [need]))
         for needs in ([], [need, need]):
@@ -1251,7 +1307,7 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertEqual(_changed(before, after_event, ignore=("kanban.db",)), set())
             self.assertEqual(_changed(after_event, enrichment_snapshot(home)), set())
             self.assertFalse((data / "pr-gates").exists())
-            self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
+            self.assertEqual(leaked_threads(threads), [])
 
     def test_one_connection_and_snapshot_per_store_under_a_concurrent_writer(self):
         for active_wal in (True, False):  # False: an idle store read immutable=1 and re-read whole after a checkpoint
