@@ -84,15 +84,13 @@ def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
 
 
 def _forge_change_list(entry: dict[str, Any]) -> tuple[Any, Optional[str]]:
-    """Open Changes of a non-GitHub forge in ``gh pr list`` shape (`ForgeAdapter.list_open_changes`).
-
-    shortcut: only open Changes are listed (no merged / closed history), so a worktree whose Change already landed
-    reports no Change; upgrade when the Forge Adapter port grows a state-filtered listing."""
+    """Every Change of a non-GitHub forge (`ForgeAdapter.list_changes`, all states) in ``gh pr list`` shape."""
     try:
-        changes = repo_forge(entry).list_open_changes(repo_identity(entry))
+        changes = repo_forge(entry).list_changes(repo_identity(entry))
     except FORGE_ERRORS as exc:
         return None, f"change listing failed: {exc}"
-    return [{"number": c.change_id, "state": "OPEN", "isDraft": c.draft, "headRefName": c.head_branch, "url": c.url}
+    return [{"number": c.change_id, "state": c.state.upper(), "isDraft": c.draft, "headRefName": c.head_branch,
+             "headRefOid": c.head_sha, "isCrossRepository": c.is_cross_repository, "url": c.url}
             for c in changes], None
 
 
@@ -118,8 +116,7 @@ def list_prs_by_branch(full_repo: Optional[str]) -> tuple[dict[str, dict[str, An
 def finished_change_heads(full_repo: Optional[str]) -> tuple[dict[str, set[str]], Optional[str]]:
     """``{head branch: {lower-case full head SHA of each MERGED / CLOSED Change}}`` from the forge listing; a Change
     without an authoritative full ``headRefOid`` or from a fork (``isCrossRepository`` not ``False``) contributes
-    nothing, and a branch with any ``OPEN`` Change is never finished (``OPEN`` > ``MERGED`` > ``CLOSED``).
-    Non-GitHub forges list open Changes only."""
+    nothing, and a branch with any ``OPEN`` Change is never finished (``OPEN`` > ``MERGED`` > ``CLOSED``)."""
     if not full_repo:
         return {}, "no GitHub repository known"
     items, error = _gh_pr_list(full_repo)

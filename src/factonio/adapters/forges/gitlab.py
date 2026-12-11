@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 from urllib.parse import quote, urlencode
@@ -63,6 +64,7 @@ DEFAULT_GITLAB_HOST = "gitlab.com"
 PAGE_SIZE = 100
 MAX_PAGES = 50
 _MR_STATES = {"opened": "open", "merged": "merged", "closed": "closed", "locked": "closed"}
+_LISTED_MR_STATES = {"opened": "open", "merged": "merged", "closed": "closed"}
 # `detailed_merge_status` values with a definite answer; every other value (checking, ci_must_pass, ...) is unknown.
 _MERGE_STATUSES = {"mergeable": True, "conflict": False, "need_rebase": False, "broken_status": False}
 _JOB_STATUSES = {"success": "pass", "failed": "fail", "canceled": "fail", "skipped": "skipped"}
@@ -147,6 +149,22 @@ def _mr_summary(mr: Mapping[str, Any]) -> ChangeSummary:
         title=text_field(mr, "title"), draft=mr.get("draft") is True or mr.get("work_in_progress") is True,
         url=text_field(mr, "web_url") or None,
     )
+
+
+def _listed_mr(mr: Mapping[str, Any]) -> ChangeSummary:
+    """`_mr_summary` plus state and provenance, fail closed: an unknown state (``locked``: a merge in flight) reads
+    ``open``; ``head_sha`` is ``""`` unless ``sha`` / ``diff_refs.head_sha`` name one full SHA; and the MR is
+    cross-repository unless its source and target project ids are the same positive integer."""
+    heads = {v for v in (mr.get("sha"), dict_field(mr, "diff_refs").get("head_sha")) if v is not None}
+    head = heads.pop() if len(heads) == 1 else None
+    ids = [mr.get(key) for key in ("source_project_id", "target_project_id")]
+    same = all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids) and ids[0] == ids[1]
+    try:
+        sha = validate_full_sha(head, "sha")
+    except ValueError:
+        sha = ""
+    return replace(_mr_summary(mr), head_sha=sha, state=_LISTED_MR_STATES.get(text_field(mr, "state"), "open"),
+                   is_cross_repository=not same)
 
 
 def _source_branch_path(mr: Mapping[str, Any], iid: int) -> str:
@@ -446,6 +464,9 @@ class GitLabForgeAdapter:
         if base_branch is not None:
             query["target_branch"] = validate_branch_field(base_branch, "base_branch")
         return tuple(_mr_summary(mr) for mr in self._paged(repo, "/merge_requests", query))
+
+    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
+        return tuple(_listed_mr(mr) for mr in self._paged(repo, "/merge_requests", {"state": "all"}))
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         iid = self._iid(change_id)

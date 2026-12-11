@@ -964,5 +964,69 @@ class TestRetry3QualifiedBaseRefs(unittest.TestCase):
         self.assertEqual((local_branch_names(""), local_branch_names(None)), (frozenset(), frozenset()))
 
 
+def _gl_mr(iid: int, state: str, sha: str | None, **extra: Any) -> dict[str, Any]:
+    return {"iid": iid, "state": state, "source_branch": BRANCH, "target_branch": "main", "sha": sha,
+            "diff_refs": {"head_sha": sha}, "source_project_id": 11, "target_project_id": 11, "web_url": "u", **extra}
+
+
+class TestGitLabFinishedChanges(unittest.TestCase):
+    """The archive sweep reads every GitLab MR state through the real adapter (only its `_paged` transport is faked)."""
+
+    def _sweep(self, fx: _Fixture, path: Path, mrs: list[dict[str, Any]]) -> dict[str, Any]:
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.repos import add_repo
+        from factonio.repos.worktrees import sweep_archived_cards
+
+        entry = add_repo("https://gitlab.com/grp/app", local_path=str(fx.repo), clone=False,
+                         inspect_remote=False)["repo"]
+        calls: list[tuple[str, dict[str, str]]] = []
+
+        def paged(_self: Any, _repo: Any, api_path: str, query: dict[str, str], **_kw: Any) -> list[dict[str, Any]]:
+            calls.append((api_path, dict(query)))
+            return mrs
+
+        with mock.patch.object(GitLabForgeAdapter, "_paged", paged), \
+                mock.patch("factonio.repos._run_gh", side_effect=AssertionError("gh")):
+            out = dict(sweep_archived_cards(entry, [{"status": "archived", "workspace_path": str(path)}]))
+        self.assertEqual(calls, [("/merge_requests", {"state": "all"})])
+        self.assertEqual(out["errors"], [])
+        return out
+
+    def test_closed_or_squash_merged_mr_at_the_exact_sha_releases(self) -> None:
+        for state in ("closed", "merged"):
+            with self.subTest(state), _scratch() as (fx, spy):
+                path, sha = fx.worktree()
+                _commit(fx.repo, {"work.txt": "squashed\n"}, "squash")  # base never contains the MR head
+                self.assertNotEqual(_git(fx.repo, "merge-base", "main", sha), sha)
+                out = self._sweep(fx, path, [_gl_mr(7, state, sha.upper())])
+                self.assertEqual(out["removed"], [{"worktree": WT, "branch": BRANCH}])
+                self.assertEqual(out["branches_deleted"], [{"branch": BRANCH, "sha": sha}])
+                self.assertEqual((path.exists(), fx.branch_sha()), (False, ""))
+                spy.assert_never_forced_or_pruned(self)
+
+    def test_open_stale_fork_or_unauthoritative_mrs_hold(self) -> None:
+        cases: dict[str, Any] = {
+            "open wins": lambda sha, old: [_gl_mr(7, "closed", sha), _gl_mr(8, "opened", sha)],
+            "locked": lambda sha, old: [_gl_mr(7, "closed", sha), _gl_mr(8, "locked", sha)],
+            "stale": lambda sha, old: [_gl_mr(7, "closed", old), _gl_mr(8, "merged", old)],
+            "fork": lambda sha, old: [_gl_mr(7, "closed", sha, source_project_id=12)],
+            "no ids": lambda sha, old: [_gl_mr(7, "merged", sha, source_project_id=None)],
+            "bool id": lambda sha, old: [_gl_mr(7, "merged", sha, source_project_id=True, target_project_id=True)],
+            "no sha": lambda sha, old: [_gl_mr(7, "closed", None)],
+            "short sha": lambda sha, old: [_gl_mr(7, "closed", sha[:12])],
+            "sha disagrees": lambda sha, old: [{**_gl_mr(7, "closed", sha), "diff_refs": {"head_sha": old}}],
+        }
+        for name, mrs in cases.items():
+            with self.subTest(name), _scratch() as (fx, spy):
+                path, old = fx.worktree()
+                sha = _commit(path, {"more.txt": "newer\n"}, "more")
+                out = self._sweep(fx, path, mrs(sha, old))
+                self.assertEqual((out["removed"], out["detached"], out["branches_deleted"]), ([], [], []))
+                self.assertIn({"worktree": WT, "branch": BRANCH,
+                               "reason": "not merged into base and no merged/closed Change"}, out["held"])
+                self.assertEqual((path.is_dir(), fx.branch_sha()), (True, sha))
+                spy.assert_never_forced_or_pruned(self)
+
+
 if __name__ == "__main__":
     unittest.main()

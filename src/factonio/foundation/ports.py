@@ -121,6 +121,8 @@ class CreateChangeReq:
 
 @dataclass(frozen=True)
 class ChangeSummary:
+    """One listed Change. ``is_cross_repository`` is ``None`` when the forge cannot tell; callers treat that as a fork."""
+
     change_id: ChangeId
     head_branch: str
     base_branch: str
@@ -128,6 +130,11 @@ class ChangeSummary:
     title: str = ""
     draft: bool = False
     url: Optional[str] = None
+    state: str = "open"
+    is_cross_repository: Optional[bool] = None
+
+    def __post_init__(self) -> None:
+        _require_member(self.state, CHANGE_STATES, "change state")
 
 
 @dataclass(frozen=True)
@@ -259,6 +266,10 @@ class ForgeAdapter(Protocol):
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]: ...
+
+    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
+        """Every Change in any state (open, merged, closed) with its ``state`` and ``is_cross_repository``."""
+        ...
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]: ...
 

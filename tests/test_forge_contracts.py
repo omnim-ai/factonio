@@ -26,7 +26,9 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 from factonio.foundation import git_cli  # noqa: E402
 from factonio.adapters.forges import GitHubForgeAdapter, GitLabForgeAdapter, LocalForgeAdapter  # noqa: E402
 from factonio.adapters.forges.gitlab import had_previous_passing_pipeline  # noqa: E402
-from factonio.foundation.ports import ChangeCreatedError, CloseChangeReq, CreateChangeReq, ForgeError, LandReq  # noqa: E402
+from factonio.foundation.ports import (  # noqa: E402
+    ChangeCreatedError, ChangeSummary, CloseChangeReq, CreateChangeReq, ForgeError, LandReq,
+)
 
 SHA = "ab" * 20
 SHA2 = "cd" * 20
@@ -323,6 +325,17 @@ class TestGitHubAdapter(unittest.TestCase):
         self.assertEqual((argv[argv.index("--limit") + 1], argv[-2:]), ("1001", ["--base", "a"]))
         with self.assertRaisesRegex(ForgeError, "more than 1000 open pull requests"):
             Script((["gh", "pr", "list"], rows * 501)).run(self.gh.list_open_changes, self.repo)
+        every = [{**rows[0], "state": "MERGED", "isCrossRepository": False},
+                 {**rows[1], "state": "CLOSED", "isCrossRepository": "no"}, {**rows[1], "number": 3, "state": "X"}]
+        script = Script((["gh", "pr", "list"], every))
+        listed = script.run(self.gh.list_changes, self.repo)
+        self.assertEqual([(c.change_id, c.state, c.is_cross_repository, c.head_sha) for c in listed],
+                         [(1, "merged", False, SHA), (2, "closed", None, SHA2), (3, "open", None, SHA2)])
+        argv = script.calls[0][0]
+        self.assertEqual((argv[argv.index("--state") + 1], argv[argv.index("--json") + 1].split(",")[-2:]),
+                         ("all", ["state", "isCrossRepository"]))
+        with self.assertRaisesRegex(ForgeError, "more than 1000 pull requests"):
+            Script((["gh", "pr", "list"], every * 334)).run(self.gh.list_changes, self.repo)
         issues = Script((["gh", "issue", "list"], [{"number": 5, "title": "t", "labels": [{"name": "bug"}, 3]}])
                         ).run(self.gh.list_open_issues, self.repo, limit=10)
         self.assertEqual((issues[0].number, issues[0].labels), (5, ("bug",)))
@@ -512,6 +525,23 @@ class TestGitLabAdapter(unittest.TestCase):
         self.assertEqual([c.change_id for c in listed], list(range(1, 102)))
         with self.assertRaisesRegex(ForgeError, "exceeds 50 pages"):
             Script(*[(GLAB_API, full)] * 50).run(self.gl.list_open_changes, self.repo)
+        every = "projects/grp%2Fsub%2Fsvc/merge_requests?state=all&per_page=100&page=1"
+        ids = {"source_project_id": 4, "target_project_id": 4}
+        mrs_all = [{"iid": 1, "state": "merged", "sha": SHA.upper(), "source_branch": "a", **ids},
+                   {"iid": 2, "state": "closed", "diff_refs": {"head_sha": SHA}, **ids},
+                   {"iid": 3, "state": "locked", "sha": SHA, **ids},
+                   {"iid": 4, "state": "closed", "sha": SHA, "diff_refs": {"head_sha": SHA2}, **ids},
+                   {"iid": 5, "state": "closed", "sha": SHA[:12], **ids},
+                   {"iid": 6, "state": "merged", "sha": SHA, "source_project_id": 5, "target_project_id": 4},
+                   {"iid": 7, "state": "merged", "sha": SHA, "source_project_id": "4", "target_project_id": "4"},
+                   {"iid": 8, "state": "opened", "sha": SHA}]
+        listed = Script((GLAB_API + [every], mrs_all)).run(self.gl.list_changes, self.repo)
+        self.assertEqual([(c.change_id, c.state, c.head_sha, c.is_cross_repository) for c in listed], [
+            (1, "merged", SHA, False), (2, "closed", SHA, False), (3, "open", SHA, False), (4, "closed", "", False),
+            (5, "closed", "", False), (6, "merged", SHA, True), (7, "merged", SHA, True), (8, "open", SHA, True)])
+        self.assertEqual(listed[0].head_branch, "a")
+        with self.assertRaisesRegex(ValueError, "change state must be one of"):
+            ChangeSummary(1, "a", "main", SHA, state="locked")
         issues = Script((GLAB_API, [{"iid": i, "title": "t", "labels": ["bug", 1]} for i in range(1, 101)])).run(
             self.gl.list_open_issues, self.repo, limit=3)
         self.assertEqual([(i.number, i.labels) for i in issues], [(1, ("bug",)), (2, ("bug",)), (3, ("bug",))])
@@ -706,6 +736,8 @@ class TestLocalAdapter(unittest.TestCase):
         with self.assertRaisesRegex(ForgeError, "does not exist"):
             self.local.inspect_change(self.repo, "nope", checkout=self.cwd)
         self.assertEqual([c.change_id for c in self.local.list_open_changes(self.repo, checkout=self.cwd)], ["feat/x"])
+        self.assertEqual([(c.change_id, c.state, c.is_cross_repository)
+                          for c in self.local.list_changes(self.repo, checkout=self.cwd)], [("feat/x", "open", False)])
         self.assertEqual(self.local.create_change(CreateChangeReq(self.repo, "feat/x", "main", self.head, "T",
                                                                   checkout=self.cwd)).head_sha, self.head)
         with self.assertRaisesRegex(ForgeError, "HEAD drift"):
