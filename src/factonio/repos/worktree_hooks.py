@@ -24,8 +24,7 @@ from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path, se
 from ..foundation.vocabulary import WORKER_PROFILE
 from ..verification.panel import classify_phase
 from .forge import entry_checkout
-from .worktree_housekeeping import WorktreeCleanup, empty_cleanup
-from .worktree_ownership import prune_owned_worktree_metadata
+from .worktree_ownership import WorktreeCleanup, empty_cleanup, prune_owned_worktree_metadata
 from .worktrees import housekeep_card_exit  # bound to `worktrees._release_holder`
 
 logger = logging.getLogger("factonio.worktree_hooks")
