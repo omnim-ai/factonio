@@ -156,11 +156,28 @@ def _enrich_workstreams(cards: list[dict[str, Any]], workstreams: dict[str, dict
             entry[field] = _payloads(details[field], keys[workstream][field])
 
 
+def card_summary_kinds(card: Mapping[str, Any]) -> tuple[str, ...]:
+    """The card-keyed summary kinds the enrichment reads for ``card``."""
+    return tuple(kind for kind, read in (("card_name", not is_boilerplate_verify(card)),
+                                         ("card_attention", needs_attention(card)),
+                                         ("watchdog_alert", card.get("status") not in _SETTLED_STATUSES)) if read)
+
+
+def summary_read_set(cards: list[dict[str, Any]], workstream: str) -> frozenset[tuple[str, str]]:
+    """Every ``(kind, entity_key)`` `enrich_with_summaries` reads for ``workstream``'s entry and cards (the same
+    `_workstream_keys` / `card_summary_kinds` selection), so a cached projection knows which rows it depends on."""
+    mine = [c for c in cards if c.get("workstream") == workstream]
+    keys = _workstream_keys(mine, workstream)
+    return frozenset({("workstream_name", workstream),
+                      *((kind, ent) for field, kind in _WORKSTREAM_KINDS.items() for ent in keys[field].values()),
+                      *((kind, str(c.get("id"))) for c in mine for kind in card_summary_kinds(c))})
+
+
 def _enrich_cards(cards: list[dict[str, Any]], run_starts: Mapping[str, Optional[float]]) -> None:
     ids = {str(c.get("id")): c for c in cards}
-    names = _read("card_name", (cid for cid, c in ids.items() if not is_boilerplate_verify(c)))
-    attention = _read("card_attention", (cid for cid, c in ids.items() if needs_attention(c)))
-    alerts = _read("watchdog_alert", (cid for cid, c in ids.items() if c.get("status") not in _SETTLED_STATUSES))
+    kinds = {cid: card_summary_kinds(c) for cid, c in ids.items()}
+    names, attention, alerts = (_read(kind, (cid for cid, k in kinds.items() if kind in k))
+                                for kind in ("card_name", "card_attention", "watchdog_alert"))
     for cid, card in ids.items():
         started = run_starts.get(cid)
         card["display_title"] = None if is_boilerplate_verify(card) else (names.get(cid) or {}).get("payload")
