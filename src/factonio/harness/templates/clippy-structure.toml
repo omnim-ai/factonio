@@ -1,0 +1,6 @@
+# Factonio Rust structure recipe (clippy), written as .factonio/clippy-structure/clippy.toml by
+# `hermes factonio harness structure-starter --stack rust`. CLIPPY_CONF_DIR names the directory holding clippy.toml:
+#   CLIPPY_CONF_DIR="$PWD/.factonio/clippy-structure" cargo clippy --workspace --all-targets -- \
+#     -A clippy::all -D clippy::too_many_arguments -D clippy::too_many_lines
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 50

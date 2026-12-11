@@ -1439,6 +1439,76 @@ class TestHarnessArchStarterCli(unittest.TestCase):
             self.assertEqual(list(starter.iterdir()), [])
 
 
+class TestHarnessStructureStarterCli(unittest.TestCase):
+    """`harness structure-starter`: default generic stack, WROTE / WOULD WRITE / REFUSED output, JSON fields and
+    zero-write refusals."""
+
+    def test_writes_once_then_refuses_and_rejects_unsupported_flags_without_writing(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            self.assertIn("structure-starter", run("harness", "--help")[1])
+            for flags, why in (((("--force",)), "never overwrites existing files; --force is not supported"),
+                               (("--name", "x"), "writes fixed files; --name is not supported"),
+                               (("--backend", "tlc"), "writes fixed files; --backend is not supported"),
+                               (("--stack", "java"), "requires --stack python|js_ts|go|rust|generic; got 'java'")):
+                code, out, err = run("harness", "structure-starter", str(repo), *flags)
+                self.assertEqual((code, out, err), (1, f"REFUSED: {repo} structure starter: harness structure-starter "
+                                                       f"{why} (nothing written)\n", ""), flags)
+                code, out, _ = run("harness", "structure-starter", str(repo), *flags, "--json")
+                self.assertEqual((code, json.loads(out)["refused"], json.loads(out)["ok"]), (1, True, False))
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "structure-starter", str(repo), "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith("WOULD WRITE: svc generic structure starter (2 files)\n"
+                                           "  script: .factonio/structure_check.py\n"
+                                           "  config: .factonio/structure.json\n"
+                                           "  run check: python3 .factonio/structure_check.py\n"
+                                           "  next: Tune include"), out)
+            self.assertEqual(out.count("  suggested hook: "), 1)
+            self.assertIn('\n--- .factonio/structure.json ---\n{\n  "schema_version": 1,', out)
+            self.assertFalse((repo / ".factonio").exists())
+            code, out, _ = run("harness", "structure-starter", str(repo), "--stack", "rust", "--json")
+            payload = json.loads(out)
+            self.assertEqual(list(payload), ["action", "ok", "written", "dry_run", "repo", "repo_path", "stack", "files",
+                                             "run_check", "next_steps", "suggested_hooks"])
+            self.assertEqual((code, payload["action"], payload["ok"], payload["written"], payload["files"]),
+                             (0, "structure-starter", True, True,
+                              [{"path": ".factonio/structure_check.py", "role": "script"},
+                               {"path": ".factonio/structure.json", "role": "config"},
+                               {"path": ".factonio/clippy-structure/clippy.toml", "role": "recipe"}]))
+            self.assertEqual([h["name"] for h in payload["suggested_hooks"]], ["structure", "structure-rust"])
+            templates = PLUGIN_ROOT / "src/factonio/harness/templates"
+            self.assertEqual((repo / ".factonio/structure_check.py").read_bytes(),
+                             (templates / "structure_check.py").read_bytes())
+            self.assertEqual((repo / ".factonio/clippy-structure/clippy.toml").read_bytes(),
+                             (templates / "clippy-structure.toml").read_bytes())
+            self.assertEqual(_git_status(repo), ["?? .factonio/clippy-structure/clippy.toml",
+                                                 "?? .factonio/structure.json", "?? .factonio/structure_check.py"])
+            code, out, _ = run("harness", "structure-starter", str(repo), "--stack", "python")
+            self.assertEqual((code, out), (1, "REFUSED: svc structure starter: would overwrite existing path(s): "
+                                              ".factonio/structure_check.py, .factonio/structure.json (nothing "
+                                              "written)\n"))
+            self.assertFalse((repo / ".factonio/ruff-structure.toml").exists())
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unwritable_recipe_dir_rolls_back_every_file(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            recipe = repo / ".factonio/clippy-structure"
+            recipe.mkdir(parents=True)
+            recipe.chmod(0o500)
+            try:
+                code, out, _ = run("harness", "structure-starter", str(repo), "--stack", "rust", "--json")
+            finally:
+                recipe.chmod(0o700)
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+            self.assertIn("harness structure-starter could not write the kit (nothing kept)", json.loads(out)["error"])
+            self.assertEqual(sorted(p.name for p in (repo / ".factonio").iterdir()), ["clippy-structure"])
+            self.assertEqual(list(recipe.iterdir()), [])
+
+
 def _git_status(repo: Path) -> list[str]:
     proc = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=str(repo),
                           capture_output=True, text=True, check=True)

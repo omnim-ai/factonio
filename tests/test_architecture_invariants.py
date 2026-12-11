@@ -734,6 +734,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness.flags": frozenset(),
     "harness.o11y_starter": frozenset(),
     "harness.arch_starter": frozenset(),
+    "harness.structure_starter": frozenset(),
     "metrics.otlp": frozenset(),
 }
 

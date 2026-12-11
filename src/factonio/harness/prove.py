@@ -1,6 +1,6 @@
 """`harness init --prove`, red-before-green, probe sensitivity, formal model check and trace replay proofs, plus the
-non-clobbering `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` / `harness arch-starter`
-writers."""
+non-clobbering `harness formal-starter` / `harness o11y-starter` / `harness flag-starter` / `harness arch-starter` /
+`harness structure-starter` writers."""
 
 from __future__ import annotations
 
@@ -46,6 +46,12 @@ from .formal_starter import (
     validate_starter_name,
 )
 from .arch_starter import ARCH_STARTER_DIR, arch_starter_template_names, render_arch_starter
+from .structure_starter import (
+    DEFAULT_STRUCTURE_STACK,
+    STRUCTURE_STARTER_DIR,
+    render_structure_starter,
+    structure_starter_template_names,
+)
 from .flags import (
     FLAG_STARTER_DIR,
     FLAG_STARTER_FILES,
@@ -1176,7 +1182,8 @@ FORMAL_STARTER_TEMPLATES = Path(__file__).resolve().parent / "templates" / "form
 
 def _starter_blockers(root: Path, files: list[dict[str, str]], starter_dir: str) -> tuple[list[str], str]:
     """Repo-relative paths that block writing the kit into ``starter_dir``, and why (empty when it can be written)."""
-    for rel in (".factonio", starter_dir):
+    parents = (f["path"].rpartition("/")[0] for f in files)
+    for rel in dict.fromkeys((".factonio", starter_dir, *parents)):
         path = root / rel
         if os.path.islink(path) or (os.path.lexists(path) and not path.is_dir()):
             return [rel], f"{rel} is a symlink or not a directory"
@@ -1197,38 +1204,44 @@ def _open_child_dir(parent_fd: int, name: str, created_dirs: list[tuple[int, str
     return os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
 
 
-def _write_new(dir_fd: int, name: str, content: str, created_files: list[str]) -> None:
+def _write_new(dir_fd: int, name: str, content: str, created_files: list[tuple[int, str]]) -> None:
     """Create ``name`` under ``dir_fd`` exclusively (a path that appeared since the check is never clobbered)."""
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
-    created_files.append(name)
+    created_files.append((dir_fd, name))
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(content)
 
 
-def _rollback_starter(dir_fds: list[int], created_dirs: list[tuple[int, str]], created_files: list[str]) -> None:
-    for name in reversed(created_files):  # non-empty only once the starter dir fd (dir_fds[-1]) is open
+def _rollback_starter(created_dirs: list[tuple[int, str]], created_files: list[tuple[int, str]]) -> None:
+    for dir_fd, name in reversed(created_files):
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(name, dir_fd=dir_fds[-1])
+            os.unlink(name, dir_fd=dir_fd)
     for parent_fd, name in reversed(created_dirs):
         with contextlib.suppress(OSError):  # not empty: something else wrote into it meanwhile; keep it
             os.rmdir(name, dir_fd=parent_fd)
 
 
 def _write_starter_kit(root: Path, files: list[dict[str, str]], starter_dir: str) -> None:
-    """Create missing dirs and every file exclusively in ``starter_dir``, all relative to directory fds opened
-    without following symlinks (a ``.factonio`` / ``starter_dir`` swapped for a symlink raises ``OSError``); on any
-    failure remove what this call created."""
+    """Create missing dirs and every file exclusively in ``starter_dir`` (or a subdirectory of it), all relative to
+    directory fds opened without following symlinks (a ``.factonio`` / ``starter_dir`` / subdirectory swapped for a
+    symlink raises ``OSError``); on any failure remove what this call created."""
     dir_fds: list[int] = []
     created_dirs: list[tuple[int, str]] = []
-    created_files: list[str] = []
+    created_files: list[tuple[int, str]] = []
     try:
         dir_fds.append(os.open(root, os.O_RDONLY | os.O_DIRECTORY))
         for name in starter_dir.split("/"):
             dir_fds.append(_open_child_dir(dir_fds[-1], name, created_dirs))
+        starter_fd = dir_fds[-1]
         for f in files:
-            _write_new(dir_fds[-1], f["path"].rpartition("/")[2], f["content"], created_files)
+            *subdirs, name = f["path"].removeprefix(f"{starter_dir}/").split("/")
+            fd = starter_fd
+            for sub in subdirs:
+                fd = _open_child_dir(fd, sub, created_dirs)
+                dir_fds.append(fd)
+            _write_new(fd, name, f["content"], created_files)
     except BaseException:
-        _rollback_starter(dir_fds, created_dirs, created_files)
+        _rollback_starter(created_dirs, created_files)
         raise
     finally:
         for fd in dir_fds:
@@ -1344,6 +1357,29 @@ def scaffold_arch_starter(repo_spec: str, *, stack: str, dry_run: bool = False) 
                            "run_check": kit["run_check"], "next_steps": kit["next_steps"],
                            "suggested_hook": kit["suggested_hook"]}
     return _scaffold_starter(res, root, files, ARCH_STARTER_DIR, dry_run)
+
+
+def scaffold_structure_starter(repo_spec: str, *, stack: str = DEFAULT_STRUCTURE_STACK,
+                               dry_run: bool = False) -> dict[str, Any]:
+    """Write (or with ``dry_run`` only render) the file-LOC structure check script, its ``structure.json`` config and,
+    unless ``stack`` is ``generic``, the stack's native-linter structural recipe under ``.factonio/``, all-or-nothing.
+
+    ``ValueError`` on an unknown stack or repo. Never overwrites: an existing target (a dangling symlink included) or
+    a symlinked / non-directory ``.factonio`` (or recipe directory) is ``ok: False, refused: True`` with the blocking
+    repo-relative paths in ``existing`` and nothing written. An ``OSError`` while writing removes what was created
+    and propagates. Never edits ``harness.json``; ``suggested_hooks`` are for the owner to declare.
+    """
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    kit = render_structure_starter(stack, {name: (HARNESS_TEMPLATES / name).read_text(encoding="utf-8")
+                                           for name in structure_starter_template_names(stack)})
+    files = kit["files"]
+    res: dict[str, Any] = {"ok": True, "written": False, "dry_run": bool(dry_run), "repo": target["repo"],
+                           "repo_path": str(root), "stack": stack,
+                           "files": [{"path": f["path"], "role": f["role"]} for f in files],
+                           "run_check": kit["run_check"], "next_steps": kit["next_steps"],
+                           "suggested_hooks": kit["suggested_hooks"]}
+    return _scaffold_starter(res, root, files, STRUCTURE_STARTER_DIR, dry_run)
 
 
 def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]], *,
