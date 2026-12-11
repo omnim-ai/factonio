@@ -31,6 +31,18 @@ function Spinner({ label }: { label: string | undefined }) {
   </svg>
 }
 
+/** The git-merge icon (not a state shape, so not a `GlyphKind`): an image named and titled `Merged`. */
+export function MergeIcon() {
+  return <span className="fc2-merge" title="Merged">
+    <svg className="fc2-g" data-glyph="merge" viewBox="0 0 11 11" focusable="false" role="img" aria-label="Merged">
+      <circle key="a" className="fc2-g-s" cx={3} cy={2.2} r={1.3} />
+      <circle key="b" className="fc2-g-s" cx={3} cy={8.8} r={1.3} />
+      <circle key="c" className="fc2-g-s" cx={8.6} cy={6.2} r={1.3} />
+      <path key="p" className="fc2-g-s" d="M3 3.5v4M3 3.5c0 1.7 1.7 2.7 4.3 2.7" />
+    </svg>
+  </span>
+}
+
 /** One 11px state glyph; decorative unless `label` names it (the spinner is always named). The spinner is the only running cue. */
 export function Glyph({ kind, label }: { kind: GlyphKind; label?: string | undefined }) {
   if (kind === 'spin') return <Spinner label={label} />
