@@ -1697,9 +1697,6 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
         self.assertTrue({"README.md", "SECURITY.md", "docs/THREAT_MODEL.md", "AGENTS.md"} <= set(integrity.CHANGE_NAME_DOCS))
 
     def test_repo_docs_document_canonical_contracts_and_historical_read_compat(self):
-        from factonio.entrypoints.agent_tools import TOOL_SPECS
-        from factonio.entrypoints.commands import COMMAND_SPECS
-
         docs = self._repo_docs()
         targets: list[tuple[str, str, tuple[str, ...]]] = [("README.md + guides", readme_and_guides(), (
             "--max-retries N", "`max_retries`", "`default_max_retries`", "`factonio_add_repo`", "`factonio_update_repo`",
@@ -1707,10 +1704,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
             "`factonio:build`", "`factonio:verify-code`", "`factonio:verify-behavior`",
             "`[build]`", "`[verify:code]`", "`[verify:behavior]`", "`factonio_build`", "`factonio_spawn_build`",
             "`verify_code_task_id` / `verify_behavior_task_id` / `code_model` / `behavior_model`",
-            f"all {len(TOOL_SPECS)} agent tool names",
-            f"all {len(COMMAND_SPECS)} CLI subcommands",
-            "historical `trail.db` rows",
-            "Historical read compatibility (read-only)", "`default_max_fix_rounds`", "`factonio_implement`",
+            "historical `trail.db` rows", "Historical read compatibility (read-only)", "`default_max_fix_rounds`", "`factonio_implement`",
         ))]
         arch = "\n".join(docs[rel] for rel in docs if rel.startswith("docs/architecture/"))
         if arch:
@@ -1840,6 +1834,8 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         self.assertEqual(len(tools), 17)
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
+        self.assertIn(f"all {len(tools)} agent tool names", readme)
+        self.assertIn(f"all {len(COMMAND_SPECS)} CLI subcommands", readme)
 
     def test_cli_guide_rows_list_every_live_flag_and_positional_choice(self):
         import argparse
