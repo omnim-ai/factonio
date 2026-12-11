@@ -4,7 +4,7 @@ pages that boot the real `desktop/plugin.js` (`tools/capture_readme_media.py`).
 
 from __future__ import annotations
 
-from _capture_media_shims import BOOT_SNIPPET, DESKTOP_SHELL_CSS
+from capture_readme_media_shims import BOOT_SNIPPET, DESKTOP_SHELL_CSS
 
 
 # ---------------------------------------------------------------------------

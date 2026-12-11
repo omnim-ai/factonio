@@ -33,15 +33,15 @@ _TOOLS_DIR = str(Path(__file__).resolve().parent)
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-from _capture_media_mock import SHARED_MOCK_DATA_JS
-from _capture_media_scenes import (
+from capture_readme_media_mock import SHARED_MOCK_DATA_JS
+from capture_readme_media_scenes import (
     DASHBOARD_HTML,
     REPO_EDITOR_DEMO_HTML,
     SETTINGS_HTML,
     SIDEBAR_HTML,
     WORKFLOW_DEMO_HTML,
 )
-from _capture_media_shims import (
+from capture_readme_media_shims import (
     BOOT_SNIPPET as BOOT_SNIPPET,
     DESKTOP_SHELL_CSS as DESKTOP_SHELL_CSS,
     JSX_RUNTIME_SHIM_JS,
