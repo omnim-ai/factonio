@@ -122,11 +122,15 @@ def _event_violations(config: ReportConfig, summary: ReportSummary) -> list[str]
 EVALUATION_UNAVAILABLE = "evaluation_unavailable"
 
 
+def journey_unavailable(journey_id: str) -> str:
+    """The `EVALUATION_UNAVAILABLE` violation of one contracted journey."""
+    return f"{EVALUATION_UNAVAILABLE}: journey `{journey_id}` evidence cannot be evaluated by this Factonio version"
+
+
 def _journey_violations(config: ReportConfig) -> list[str]:
     """Fail closed: this version parses journey evidence but cannot yet evaluate it against the contracts, so every
     contracted journey is one `EVALUATION_UNAVAILABLE` violation and no ``journey_perf`` hook can pass."""
-    return [f"{EVALUATION_UNAVAILABLE}: journey `{journey.id}` evidence cannot be evaluated by this Factonio version"
-            for journey in config.journeys]
+    return [journey_unavailable(journey.id) for journey in config.journeys]
 
 
 EXPIRED_QUARANTINE = "expired_quarantine"

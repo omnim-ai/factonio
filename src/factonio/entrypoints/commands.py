@@ -576,6 +576,8 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
 
 def _run_harness(args: Any) -> dict[str, Any]:
     action = args.action
+    if getattr(args, "evidence", None) is not None and action != "journeys":
+        raise ValueError(f"--evidence applies only to harness journeys, not {action}")
     if action == "init":
         return bootstrap_verify_harness(args.repo, force=bool(args.force), dry_run=bool(args.dry_run), prove=bool(args.prove))
     if action == "check":
@@ -589,7 +591,7 @@ def _run_harness(args: Any) -> dict[str, Any]:
     if action == "show":
         return show_harness(args.repo)
     if action == "journeys":
-        return list_journeys(args.repo)
+        return list_journeys(args.repo, evidence=getattr(args, "evidence", None))
     return audit_harness(args.repo, base_ref=args.base_ref, **cli_trail_context())
 
 

@@ -292,6 +292,70 @@ class TestJourneyCheckAndListing(unittest.TestCase):
             code, out, _ = run("harness", "journeys", str(repo), "--json")
             self.assertEqual((code, json.loads(out)["ok"]), (1, False))
 
+    def test_text_listing_keeps_every_declared_bound_exactly(self) -> None:
+        run = harness_cli()
+        precise = journey(target=2000.001, ceiling={"value": 2500.0000125, "owner": "sidebar owner",
+                                                    "reason": "projection rewrite", "review_by": "2027-01-01"})
+        with isolated_hermes_home() as home:
+            repo = _journey_repo(home, [hook(report=report(precise))])
+            code, text, _ = run("harness", "journeys", str(repo))
+            self.assertEqual(code, 0, text)
+            self.assertIn("max < 2000.001 ms (", text)
+            self.assertIn("ceiling 2500.0000125 ms until 2027-01-01", text)
+
+
+class TestJourneyEvidenceStubAndCompatibility(unittest.TestCase):
+    def test_evidence_without_any_journey_contract_fails_with_a_json_error(self) -> None:
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _journey_repo(home, [{"name": "lint", "kind": "static_check", "command": "true"}])
+            for argv in (("harness", "journeys", str(repo), "--evidence", "build/journeys.json", "--json"),
+                         ("harness", "journeys", "--evidence", "build/journeys.json", str(repo), "--json")):
+                with self.subTest(argv=argv):
+                    code, out, _ = run(*argv)
+                    payload = json.loads(out)
+                    self.assertEqual((code, payload["ok"], payload["journeys"]), (1, False, []))
+                    self.assertIn("no journey contract is declared", payload["error"])
+                    self.assertEqual(payload["errors"], [payload["error"]])
+            code, text, _ = run("harness", "journeys", str(repo), "--evidence", "build/journeys.json")
+            self.assertEqual(code, 1)
+            self.assertIn("no journey contract is declared", text)
+            code, out, _ = run("harness", "check", str(repo), "--evidence", "build/journeys.json", "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+
+    def test_evidence_for_declared_journeys_fails_closed_as_evaluation_unavailable(self) -> None:
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _journey_repo(home, [hook(report=report(journey(id="app.warm"), journey()))])
+            evidence = repo / "build" / "journeys.json"
+            evidence.parent.mkdir()
+            evidence.write_text(json.dumps({"schema_version": 1, "head_sha": "a" * 40, "journeys": []}),
+                                encoding="utf-8")
+            code, out, _ = run("harness", "journeys", str(repo), "--evidence", str(evidence), "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["ok"]), (1, False))
+            self.assertEqual([(j["id"], j["hook"], j["verdict"], [v["code"] for v in j["violations"]])
+                              for j in payload["journeys"]],
+                             [("app.cold-open", "journeys", "failed", ["evaluation_unavailable"]),
+                              ("app.warm", "journeys", "failed", ["evaluation_unavailable"])])
+            self.assertEqual(payload["errors"], [v["message"] for j in payload["journeys"] for v in j["violations"]])
+            code, text, _ = run("harness", "journeys", str(repo), "--evidence", str(evidence))
+            self.assertEqual(code, 1)
+            self.assertIn("evaluation_unavailable: journey `app.warm`", text)
+            code, out, _ = run("harness", "journeys", str(repo), "--json")
+            self.assertEqual((code, json.loads(out)["ok"], len(json.loads(out)["journeys"])), (0, True, 2))
+
+    def test_check_and_audit_always_report_an_empty_loosened_journeys_list(self) -> None:
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _journey_repo(home, [{"name": "lint", "kind": "static_check", "command": "true"}])
+            for argv in (("check", str(repo)), ("check", str(repo), "--base", "HEAD"), ("audit", str(repo)),
+                         ("audit", str(repo), "--base", "HEAD")):
+                with self.subTest(argv=argv):
+                    code, out, _ = run("harness", *argv, "--json")
+                    gate = json.loads(out)["gate_loosening"]
+                    self.assertEqual((code, gate["loosened"], gate["loosened_journeys"]), (0, False, []))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,16 +124,26 @@ def _print_harness_show(res: dict[str, Any]) -> None:
         print(f"(manifest: {res['harness_json']}, schema_version={(res.get('manifest') or {}).get('schema_version')})")
 
 
+def _ms(value: float) -> str:
+    """A declared bound exactly as declared (shortest round-trip repr; ``2000`` for a whole number), never rounded."""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
 def _print_harness_journeys(res: dict[str, Any]) -> None:
     for err in res.get("errors") or []:
         print(f"  error: {err}")
+    if "evidence" in res:
+        for j in res["journeys"]:
+            print(f"  {j['id']} [{j['hook']}]: {j['verdict']}")
+        return
     if res.get("ok"):
         print(f"journeys: {len(res['journeys'])}")
     for j in res.get("journeys") or []:
         bound = "<" if j["target_comparison"] == "lt" else "<="
-        ceiling = f", ceiling {j['ceiling']['value']:g} ms until {j['ceiling']['review_by']}" if "ceiling" in j else ""
-        print(f"  {j['id']} [{j['hook']}]: {j['statistic']} {bound} {j['target']:g} ms ({j['scope']}, {j['phase']}, "
-              f"{j['cache']}, signal {j['end_boundary']['signal']}{ceiling})")
+        ceiling = (f", ceiling {_ms(j['ceiling']['value'])} ms until {j['ceiling']['review_by']}"
+                   if "ceiling" in j else "")
+        print(f"  {j['id']} [{j['hook']}]: {j['statistic']} {bound} {_ms(j['target'])} ms ({j['scope']}, "
+              f"{j['phase']}, {j['cache']}, signal {j['end_boundary']['signal']}{ceiling})")
 
 
 def _print_harness_check(res: dict[str, Any]) -> None:
@@ -478,6 +488,9 @@ def build_harness_parser(p: Any) -> Any:
                    help="approve: approve the harness committed at this git ref (read with git show; the checkout "
                    "is never touched) instead of the working tree.")
     p.add_argument("--revoke", action="store_true", help="approve: clear the Repository's active approval.")
+    p.add_argument("--evidence", default=None,
+                   help="journeys: journey evidence file to evaluate against the contracts (this version fails "
+                   "closed: exit 1, every contracted journey evaluation_unavailable).")
     p.add_argument("--stack", default=None,
                    help="formal-starter / o11y-starter (required): python, js_ts, go or rust (the emitter's or "
                    "capture's language); arch-starter (required): go or rust (the architecture graph source); "
