@@ -2,13 +2,16 @@
 //
 // `@hermes/plugin-sdk` is an ambient `declare module`, so dependency-cruiser cannot tell its
 // type-only imports from runtime ones. This check parses every src/desktop/ .ts / .tsx file
-// (except .d.ts) with the TypeScript compiler API and fails closed:
+// (except .d.ts) with oxc-parser and fails closed (a file that does not parse is a parse-error):
 //   - sdk-free-pure-core: src/desktop/pure/ production files reference the SDK in no form at all
 //     (value, type-only, re-export, dynamic import(), require() or `import("…")` type).
 //   - sdk-runtime-only-in-api: outside src/desktop/api/ the SDK may be imported as types only.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript";
+import type {
+  Argument, CallExpression, ExportNamedDeclaration, Expression, ImportDeclaration, Node, Program, TSImportEqualsDeclaration,
+} from "oxc-parser";
+import { lineOf, lineStarts, ParseError, parseModule, walk } from "./oxc-ast";
 
 export const SDK = "@hermes/plugin-sdk";
 const PURE_RE = /^src\/desktop\/pure\//;
@@ -31,58 +34,46 @@ export interface Violation {
   readonly text: string;
 }
 
-function isSdk(node: ts.Node | undefined): boolean {
-  return node !== undefined && ts.isStringLiteralLike(node) && node.text === SDK;
+function isSdk(node: Node | null | undefined): boolean {
+  if (node?.type === "Literal") return node.value === SDK;
+  if (node?.type !== "TemplateLiteral" || node.expressions.length > 0) return false;
+  return node.quasis.length === 1 && node.quasis[0]?.value.cooked === SDK;
 }
 
-function namedUse(elements: ts.NodeArray<ts.ImportSpecifier | ts.ExportSpecifier>): SdkUse {
+function importUse(node: ImportDeclaration): SdkUse {
+  if (node.importKind === "type") return "type";
   // An empty `{}` clause keeps the module load (a side-effect import).
-  return elements.length === 0 || elements.some(e => !e.isTypeOnly) ? "value" : "type";
+  if (node.specifiers.length === 0) return "value";
+  return node.specifiers.some(s => s.type !== "ImportSpecifier" || s.importKind !== "type") ? "value" : "type";
 }
 
-function importUse(node: ts.ImportDeclaration): SdkUse {
-  const clause = node.importClause;
-  if (clause === undefined) return "value";
-  if (clause.isTypeOnly) return "type";
-  if (clause.name !== undefined) return "value";
-  const bindings = clause.namedBindings;
-  if (bindings === undefined || ts.isNamespaceImport(bindings)) return "value";
-  return namedUse(bindings.elements);
+function exportUse(node: ExportNamedDeclaration): SdkUse {
+  if (node.exportKind === "type") return "type";
+  return node.specifiers.length === 0 || node.specifiers.some(s => s.exportKind !== "type") ? "value" : "type";
 }
 
-function exportUse(node: ts.ExportDeclaration): SdkUse {
-  if (node.isTypeOnly) return "type";
-  const clause = node.exportClause;
-  if (clause === undefined || ts.isNamespaceExport(clause)) return "value";
-  return namedUse(clause.elements);
+function isRequireCall(node: CallExpression): boolean {
+  return node.callee.type === "Identifier" && node.callee.name === "require" && isSdk(node.arguments[0]);
 }
 
-function isLoaderCall(node: ts.CallExpression): boolean {
-  const callee = node.expression;
-  return callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === "require");
-}
-
-function isSdkImportType(node: ts.ImportTypeNode): boolean {
-  return ts.isLiteralTypeNode(node.argument) && isSdk(node.argument.literal);
-}
-
-function importEqualsUse(node: ts.ImportEqualsDeclaration): SdkUse | undefined {
+function importEqualsUse(node: TSImportEqualsDeclaration): SdkUse | undefined {
   const ref = node.moduleReference;
-  if (!ts.isExternalModuleReference(ref) || !isSdk(ref.expression)) return undefined;
-  return node.isTypeOnly ? "type" : "value";
+  if (ref.type !== "TSExternalModuleReference" || !isSdk(ref.expression)) return undefined;
+  return node.importKind === "type" ? "type" : "value";
 }
 
-function moduleDeclarationUse(node: ts.Node): SdkUse | undefined {
-  if (ts.isImportDeclaration(node)) return isSdk(node.moduleSpecifier) ? importUse(node) : undefined;
-  if (ts.isExportDeclaration(node)) return isSdk(node.moduleSpecifier) ? exportUse(node) : undefined;
-  if (ts.isImportEqualsDeclaration(node)) return importEqualsUse(node);
-  return undefined;
+function moduleDeclarationUse(node: Node): SdkUse | undefined {
+  if (node.type === "ImportDeclaration") return isSdk(node.source) ? importUse(node) : undefined;
+  if (node.type === "ExportNamedDeclaration") return isSdk(node.source) ? exportUse(node) : undefined;
+  if (node.type === "ExportAllDeclaration") return isSdk(node.source) ? (node.exportKind === "type" ? "type" : "value") : undefined;
+  return node.type === "TSImportEqualsDeclaration" ? importEqualsUse(node) : undefined;
 }
 
 /** How `node` itself references the SDK, or undefined when it does not. */
-export function sdkUse(node: ts.Node): SdkUse | undefined {
-  if (ts.isCallExpression(node)) return isLoaderCall(node) && isSdk(node.arguments[0]) ? "value" : undefined;
-  if (ts.isImportTypeNode(node)) return isSdkImportType(node) ? "type" : undefined;
+export function sdkUse(node: Node): SdkUse | undefined {
+  if (node.type === "ImportExpression") return isSdk(node.source) ? "value" : undefined;
+  if (node.type === "CallExpression") return isRequireCall(node) ? "value" : undefined;
+  if (node.type === "TSImportType") return isSdk(node.source) ? "type" : undefined;
   return moduleDeclarationUse(node);
 }
 
@@ -92,55 +83,51 @@ function ruleFor(file: string, use: SdkUse): Violation["rule"] | undefined {
   return undefined;
 }
 
-function scriptKind(file: string): ts.ScriptKind {
-  return file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+function isMemberCall(node: CallExpression, obj: string, prop: string): boolean {
+  const callee = node.callee;
+  return callee.type === "MemberExpression" && !callee.computed && callee.object.type === "Identifier"
+    && callee.property.type === "Identifier" && callee.object.name === obj && callee.property.name === prop;
 }
 
-function isMemberCall(node: ts.CallExpression, obj: string, prop: string): boolean {
-  const expr = node.expression;
-  return ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)
-    && expr.expression.text === obj && expr.name.text === prop;
-}
-
-function unwrapExpr(node: ts.Expression): ts.Expression {
+function unwrapExpr(node: Argument): Argument {
   let cur = node;
-  while (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isParenthesizedExpression(cur)) {
+  while (cur.type === "ParenthesizedExpression" || cur.type === "TSAsExpression" || cur.type === "TSSatisfiesExpression") {
     cur = cur.expression;
   }
   return cur;
 }
 
-function objectHasNumericSeed(node: ts.Expression): boolean {
+function objectHasNumericSeed(node: Argument): boolean {
   const expr = unwrapExpr(node);
-  if (!ts.isObjectLiteralExpression(expr)) return false;
-  return expr.properties.some(
-    p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "seed"
-      && ts.isNumericLiteral(unwrapExpr(p.initializer)),
-  );
+  if (expr.type !== "ObjectExpression") return false;
+  return expr.properties.some(p => {
+    if (p.type !== "Property" || p.computed || p.shorthand || p.method || p.kind !== "init") return false;
+    if (p.key.type !== "Identifier" || p.key.name !== "seed") return false;
+    const value = unwrapExpr(p.value);
+    return value.type === "Literal" && typeof value.value === "number";
+  });
 }
 
-function collectSeededBindings(source: ts.SourceFile): ReadonlySet<string> {
+function collectSeededBindings(program: Program): ReadonlySet<string> {
   const seeded = new Set<string>();
-  const walk = (node: ts.Node): void => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-      if (objectHasNumericSeed(node.initializer)) seeded.add(node.name.text);
+  walk(program, node => {
+    if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.init !== null && objectHasNumericSeed(node.init)) {
+      seeded.add(node.id.name);
     }
-    ts.forEachChild(node, walk);
-  };
-  walk(source);
+  });
   return seeded;
 }
 
-function callHasSeed(node: ts.CallExpression, seededBindings: ReadonlySet<string>): boolean {
+function callHasSeed(node: CallExpression, seededBindings: ReadonlySet<string>): boolean {
   const opts = node.arguments[1];
   if (opts === undefined) return false;
   const expr = unwrapExpr(opts);
   if (objectHasNumericSeed(expr)) return true;
-  return ts.isIdentifier(expr) && seededBindings.has(expr.text);
+  return expr.type === "Identifier" && seededBindings.has(expr.name);
 }
 
-function pureTestViolation(node: ts.Node, seededBindings: ReadonlySet<string>): Violation["rule"] | undefined {
-  if (!ts.isCallExpression(node)) return undefined;
+function pureTestViolation(node: Node, seededBindings: ReadonlySet<string>): Violation["rule"] | undefined {
+  if (node.type !== "CallExpression") return undefined;
   if (isMemberCall(node, "Math", "random")) return "pure-test-no-math-random";
   if (isMemberCall(node, "fc", "assert") && !callHasSeed(node, seededBindings)) return "pure-test-seeded-fc";
   return undefined;
@@ -152,36 +139,49 @@ const LEGACY_NULLISH_PAIRS: ReadonlyMap<string, string> = new Map([
   ["workstream_mode", "workstream_kind"],
 ]);
 
-function propName(node: ts.Expression): string | undefined {
-  return ts.isPropertyAccessExpression(node) ? node.name.text : undefined;
+/** `o.name` / `o?.name` (one ChainExpression unwrapped) → `name`; anything else → undefined. */
+function propName(node: Expression): string | undefined {
+  const expr = node.type === "ChainExpression" ? node.expression : node;
+  if (expr.type !== "MemberExpression" || expr.computed || expr.property.type !== "Identifier") return undefined;
+  return expr.property.name;
 }
 
-function isLegacyNullishFallback(node: ts.Node): boolean {
-  if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken) return false;
+function isLegacyNullishFallback(node: Node): boolean {
+  if (node.type !== "LogicalExpression" || node.operator !== "??") return false;
   const left = propName(node.left);
   const right = propName(node.right);
   return left !== undefined && right !== undefined && LEGACY_NULLISH_PAIRS.get(left) === right;
 }
 
-/** Violations in one src/desktop/ file; `file` is the repo-relative POSIX path. */
+/**
+ * The child that TypeScript merges into `node`'s span: `typeof import(…)` is one ImportTypeNode and
+ * `export import x = require(…)` one ImportEqualsDeclaration, so diagnostics start at the prefix.
+ */
+function prefixedChild(node: Node): Node | undefined {
+  if (node.type === "TSTypeQuery") return node.exprName.type === "TSImportType" ? node.exprName : undefined;
+  return node.type === "ExportNamedDeclaration" && node.declaration?.type === "TSImportEqualsDeclaration" ? node.declaration : undefined;
+}
+
+/** Violations in one src/desktop/ file; `file` is the repo-relative POSIX path. Throws when it does not parse. */
 export function sdkViolations(file: string, text: string): Violation[] {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
+  const program = parseModule(file, text);
+  const starts = lineStarts(text);
   const found: Violation[] = [];
   const checkPureTest = PURE_RE.test(file) && TEST_RE.test(file);
   const checkLegacyNullish = !TEST_RE.test(file);
-  const seededBindings = checkPureTest ? collectSeededBindings(source) : new Set<string>();
-  const visit = (node: ts.Node): void => {
-    const use = sdkUse(node);
+  const seededBindings = checkPureTest ? collectSeededBindings(program) : new Set<string>();
+  const merged = new Set<Node>();
+  walk(program, node => {
+    const child = prefixedChild(node);
+    if (child !== undefined) merged.add(child);
+    const use = merged.has(node) ? undefined : sdkUse(child ?? node);
     const rule = use !== undefined
       ? ruleFor(file, use)
       : (checkPureTest ? pureTestViolation(node, seededBindings) : (checkLegacyNullish && isLegacyNullishFallback(node) ? "no-legacy-nullish-fallback" : undefined));
     if (rule !== undefined) {
-      const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-      found.push({ file, line, rule, text: node.getText(source).split("\n")[0] ?? "" });
+      found.push({ file, line: lineOf(starts, node.start), rule, text: text.slice(node.start, node.end).split("\n")[0] ?? "" });
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
+  });
   return found;
 }
 
@@ -200,11 +200,22 @@ export function main(root: string): number {
     console.error("desktop-sdk-imports: no src/desktop/ sources found");
     return 1;
   }
-  const violations = files.flatMap(f => sdkViolations(f, readFileSync(join(root, f), "utf8")));
+  const violations: Violation[] = [];
+  let parseErrors = 0;
+  for (const f of files) {
+    try {
+      violations.push(...sdkViolations(f, readFileSync(join(root, f), "utf8")));
+    } catch (err) {
+      if (!(err instanceof ParseError)) throw err;
+      parseErrors += 1;
+      console.error(`  error parse-error: ${err.file}:${err.line} ${err.detail}`);
+    }
+  }
   for (const v of violations) console.error(`  error ${v.rule}: ${v.file}:${v.line} ${v.text}`);
-  const verdict = violations.length === 0 ? "no violations" : `${violations.length} violation(s)`;
+  const total = violations.length + parseErrors;
+  const verdict = total === 0 ? "no violations" : `${total} violation(s)`;
   console.log(`desktop-sdk-imports: ${files.length} files checked, ${verdict}`);
-  return violations.length === 0 ? 0 : 1;
+  return total === 0 ? 0 : 1;
 }
 
 if (import.meta.main) process.exit(main(process.cwd()));

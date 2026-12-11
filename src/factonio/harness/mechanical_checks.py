@@ -13,11 +13,8 @@ from ..foundation.ports import EnvSession
 from ..foundation.vocabulary import redact_holdout_text
 from .approval import resolve_approval_key
 from .check import check_harness
-from .runtime import (
-    facade,
-    make_tree_writable,
-    resolve_repo,
-)
+from .runtime_parts.fs_primitives import facade, make_tree_writable
+from .runtime_parts.git_repo import resolve_repo
 from .schema import (
     BAD_SCENARIO_ENTRIES_ERROR,
     DEFAULT_HOOK_TIMEOUT,

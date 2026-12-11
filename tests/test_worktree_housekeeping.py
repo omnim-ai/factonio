@@ -196,7 +196,7 @@ class TestHousekeepingPureCore(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"HERMES_KANBAN_WORKSPACES_ROOT": "/pinned"}):
                     self.assertEqual(kanban_workspaces_root(), Path("/pinned"))
                 with mock.patch.dict(os.environ, {"HERMES_KANBAN_WORKSPACES_ROOT": ""}), \
-                        mock.patch("factonio.repos.worktrees.get_root_hermes_home_path", side_effect=RuntimeError):
+                        mock.patch("factonio.repos.worktree_ownership.get_root_hermes_home_path", side_effect=RuntimeError):
                     self.assertIsNone(kanban_workspaces_root())
 
 
@@ -327,9 +327,53 @@ class TestHousekeepBranch(unittest.TestCase):
             self.assertEqual(out["held"][0]["reason"], "not merged into base and no merged/closed Change")
             self.assertEqual(fx.branch_sha(), sha)
 
+    def test_ignored_data_is_held_with_its_symbolic_head_when_the_branch_is_kept(self) -> None:
+        from factonio.repos.worktrees import housekeep_branch
+
+        kept = "holds ignored data outside regenerable paths; kept with its branch"
+        for name, branch, entry_extra, why in (
+                ("non-worker", "feature/x", {}, f"{kept} (is not a Factonio worker branch)"),
+                ("default", BRANCH, {"default_branch": BRANCH}, f"{kept} (is the repository's base/default branch)"),
+                ("active-card", BRANCH, {}, "is the workspace of active card ")):
+            with self.subTest(name), _scratch() as (fx, spy):
+                path, sha = fx.worktree(branch=branch)
+                if name == "active-card":
+                    _card(fx.home / "nowhere", branch=branch)
+                (path / ".env").write_bytes(b"KEEP=secret\n")
+                before = _snapshot(path)
+                out = housekeep_branch({"path": str(fx.repo), **entry_extra}, branch, sha, trigger="land",
+                                       delete_branch=True)
+                self.assertEqual((out["detached"], out["removed"], out["branches_deleted"]), ([], [], []))
+                held = [h for h in out["held"] if h["worktree"] == WT]
+                self.assertEqual(len(held), 1, out)
+                self.assertTrue(held[0]["reason"].startswith(why), out)
+                self.assertEqual((_git(path, "symbolic-ref", "HEAD"), fx.branch_sha(branch), _snapshot(path)),
+                                 (f"refs/heads/{branch}", sha, before))
+                spy.assert_never_forced_or_pruned(self)
+
+    def test_a_branch_moving_during_compare_and_delete_is_held_not_an_error(self) -> None:
+        from factonio.repos.worktrees import housekeep_branch
+
+        with _scratch() as (fx, spy):
+            _path, sha = fx.worktree()
+            _git(fx.repo, "worktree", "remove", str(fx.repo / WT))
+            moved = _git(fx.repo, "rev-parse", "main")
+            real = spy.real
+
+            def race(args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                if args[:1] == ["update-ref"] and "-d" in args:  # another process moves the branch first
+                    _git(fx.repo, "update-ref", f"refs/heads/{BRANCH}", moved)
+                return real(args, **kw)
+
+            spy.real = race
+            out = housekeep_branch(str(fx.repo), BRANCH, sha, trigger="land", delete_branch=True)
+            self.assertEqual((out["branches_deleted"], out["errors"]), ([], []))
+            self.assertEqual(out["held"], [{"worktree": None, "branch": BRANCH, "reason": f"moved off {sha[:12]}"}])
+            self.assertEqual(fx.branch_sha(), moved)
+
     def test_errors_are_isolated_and_never_raised(self) -> None:
-        from factonio.repos import worktrees
-        from factonio.repos.worktrees import housekeep_branch, prune_owned_worktree_metadata
+        from factonio.repos import worktree_housekeeping as engine, worktree_ownership
+        from factonio.repos.worktrees import empty_cleanup, housekeep_branch, prune_owned_worktree_metadata
 
         with _scratch() as (fx, _spy):
             _path, sha = fx.worktree()
@@ -342,15 +386,15 @@ class TestHousekeepBranch(unittest.TestCase):
                 out = housekeep_branch(str(fx.repo), args.pop("branch"), args.pop("sha"), delete_branch=True, **args)
                 self.assertEqual(len(out["errors"]), 1, bad)
                 self.assertEqual(out["errors"][0]["worktree"], None)
-            with mock.patch.object(worktrees, "_release_worktree", side_effect=RuntimeError("boom " + "x" * 400)):
+            with mock.patch.object(engine, "_release_worktree", side_effect=RuntimeError("boom " + "x" * 400)):
                 out = housekeep_branch(str(fx.repo), BRANCH, sha, trigger="land", delete_branch=True)
             (err,) = out["errors"]
             self.assertEqual((err["worktree"], err["branch"], len(err["error"])), (WT, BRANCH, 200))
             self.assertTrue(err["error"].startswith("RuntimeError: boom"))
             self.assertEqual(out["held"][0]["reason"], "is still checked out in a worktree")
             self.assertEqual(fx.branch_sha(), sha)
-            sink = worktrees.empty_cleanup()
-            with mock.patch.object(worktrees, "_admin_entries", side_effect=OSError("no common dir")):
+            sink = empty_cleanup()
+            with mock.patch.object(worktree_ownership, "_admin_entries", side_effect=OSError("no common dir")):
                 self.assertIs(prune_owned_worktree_metadata(fx.repo, out=sink), sink)
             self.assertEqual(sink["errors"], [{"worktree": None, "branch": None, "error": "OSError: no common dir"}])
 
@@ -406,6 +450,48 @@ class TestCardExitAndArchiveSweep(unittest.TestCase):
             self.assertEqual((again["removed"], again["branches_deleted"], again["errors"]), ([], [], []))
             self.assertTrue(sweep_archived_cards({"path": str(fx.home / "gone")}, cards)["errors"])
             spy.assert_never_forced_or_pruned(self)
+
+    def test_archive_needs_the_exact_head_sha_of_a_merged_or_closed_change(self) -> None:
+        from factonio.repos.worktrees import sweep_archived_cards
+
+        for state in ("CLOSED", "MERGED"):
+            with self.subTest(state), _scratch() as (fx, spy):
+                path, old = fx.worktree()
+                _git(path, "push", "-q", "origin", BRANCH)
+                new = _commit(path, {"more.txt": "new unpushed work\n"}, "more")  # after the Change was finished
+                gh = _FakeGh([{"number": 7, "state": state, "headRefName": BRANCH, "headRefOid": old, "url": "u"}])
+                entry = {"path": str(fx.repo), "default_branch": "main", "repo": "acme/app"}
+                cards = [{"status": "archived", "workspace_path": str(path), "branch_name": BRANCH}]
+                before = _snapshot(path)
+                with mock.patch("factonio.repos._run_gh", gh):
+                    out = sweep_archived_cards(entry, cards)
+                self.assertTrue(gh.calls and "headRefOid" in gh.calls[0][gh.calls[0].index("--json") + 1])
+                self.assertEqual((out["removed"], out["detached"], out["branches_deleted"], out["errors"]),
+                                 ([], [], [], []))
+                unmerged = "not merged into base and no merged/closed Change"
+                self.assertEqual(out["held"], [{"worktree": WT, "branch": BRANCH, "reason": unmerged},
+                                               {"worktree": None, "branch": BRANCH, "reason": unmerged}])
+                self.assertEqual((_snapshot(path), fx.branch_sha(), _git(path, "symbolic-ref", "HEAD")),
+                                 (before, new, f"refs/heads/{BRANCH}"))
+                gh.items[0]["headRefOid"] = new.upper()  # authoritative provenance at the exact current SHA
+                with mock.patch("factonio.repos._run_gh", gh):
+                    out = sweep_archived_cards(entry, cards)
+                self.assertEqual(out["removed"], [{"worktree": WT, "branch": BRANCH}])
+                self.assertEqual(out["branches_deleted"], [{"branch": BRANCH, "sha": new}])
+                spy.assert_never_forced_or_pruned(self)
+
+
+class _FakeGh:
+    """``gh pr list --json ...`` returning ``items``; records every argv."""
+
+    def __init__(self, items: list[dict[str, Any]]) -> None:
+        self.items = items
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        self.calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, json.dumps(self.items), "")
+
 
 
 def _dead(fx: _Fixture) -> dict[str, Path]:

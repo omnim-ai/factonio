@@ -22,73 +22,87 @@ import { RailPane } from './views/rail/RailPane'
 import { SettingsPage } from './views/settings/SettingsPage'
 
 
+type Contribution = Parameters<PluginContext['registerMany']>[0][number]
+
+function injectStyles(ctx: PluginContext): void {
+  const style = document.createElement('style')
+  style.textContent = STYLES
+  document.head.appendChild(style)
+  ctx.onDispose(() => style.remove())
+}
+
+function pageContributions(ctx: PluginContext): Contribution[] {
+  return [
+    {
+      id: 'page',
+      area: ROUTES_AREA,
+      data: { path: ROUTE_PATH },
+      render: () => <FactonioPage ctx={ctx} />
+    },
+    {
+      id: 'nav',
+      area: SIDEBAR_NAV_AREA,
+      order: 52,
+      data: { codicon: 'circuit-board', label: 'Factonio', path: ROUTE_PATH }
+    },
+    {
+      id: 'open',
+      area: PALETTE_AREA,
+      data: {
+        id: 'factonio.open',
+        label: 'Open Factonio',
+        keywords: ['factonio', 'factory', 'metrics', 'pipeline', 'verify'],
+        run: () => host.navigate(ROUTE_PATH)
+      }
+    },
+    {
+      id: 'show-pane',
+      area: PALETTE_AREA,
+      data: {
+        id: 'factonio.showPane',
+        label: 'Show Factonio Sidebar',
+        keywords: ['factonio', 'sidebar', 'pane', 'cards', 'workstreams'],
+        run: revealSidebar
+      }
+    }
+  ]
+}
+
+function sidebarContributions(ctx: PluginContext): Contribution[] {
+  return [
+    {
+      id: 'pane',
+      area: PANES_AREA,
+      title: 'Factonio',
+      data: {
+        placement: 'right',
+        width: '320px',
+        collapsible: true,
+        hideOnly: true,
+        dock: { pane: 'files', pos: 'center', enforce: true }
+      },
+      render: () => <RailPane ctx={ctx} />
+    },
+    {
+      id: 'status-pill',
+      area: STATUSBAR_AREAS.right,
+      order: 72,
+      render: () => <Beacon ctx={ctx} />
+    },
+    {
+      id: 'your-turn',
+      area: TRANSCRIPT_DIRECTIVE_AREA,
+      data: { name: 'your-turn', render: (props: YourTurnCardProps) => <YourTurnCard {...props} ctx={ctx} /> }
+    }
+  ]
+}
+
 export default {
   id: 'factonio',
   name: 'Factonio',
   register(ctx: PluginContext) {
-    const style = document.createElement('style')
-    style.textContent = STYLES
-    document.head.appendChild(style)
-    ctx.onDispose(() => style.remove())
-
-    ctx.registerMany([
-      {
-        id: 'page',
-        area: ROUTES_AREA,
-        data: { path: ROUTE_PATH },
-        render: () => <FactonioPage ctx={ctx} />
-      },
-      {
-        id: 'nav',
-        area: SIDEBAR_NAV_AREA,
-        order: 52,
-        data: { codicon: 'circuit-board', label: 'Factonio', path: ROUTE_PATH }
-      },
-      {
-        id: 'open',
-        area: PALETTE_AREA,
-        data: {
-          id: 'factonio.open',
-          label: 'Open Factonio',
-          keywords: ['factonio', 'factory', 'metrics', 'pipeline', 'verify'],
-          run: () => host.navigate(ROUTE_PATH)
-        }
-      },
-      {
-        id: 'show-pane',
-        area: PALETTE_AREA,
-        data: {
-          id: 'factonio.showPane',
-          label: 'Show Factonio Sidebar',
-          keywords: ['factonio', 'sidebar', 'pane', 'cards', 'workstreams'],
-          run: revealSidebar
-        }
-      },
-      {
-        id: 'pane',
-        area: PANES_AREA,
-        title: 'Factonio',
-        data: {
-          placement: 'right',
-          width: '320px',
-          collapsible: true,
-          hideOnly: true,
-          dock: { pane: 'files', pos: 'center', enforce: true }
-        },
-        render: () => <RailPane ctx={ctx} />
-      },
-      {
-        id: 'status-pill',
-        area: STATUSBAR_AREAS.right,
-        order: 72,
-        render: () => <Beacon ctx={ctx} />
-      },
-      {
-        id: 'your-turn',
-        area: TRANSCRIPT_DIRECTIVE_AREA,
-        data: { name: 'your-turn', render: (props: YourTurnCardProps) => <YourTurnCard {...props} ctx={ctx} /> }
-      }
-    ])
+    injectStyles(ctx)
+    ctx.registerMany([...pageContributions(ctx), ...sidebarContributions(ctx)])
 
     // Settings → Plugins → Factonio landing page. Feature-detected for older
     // hosts; config_schema is auto-folded beneath it as "Agent settings".
