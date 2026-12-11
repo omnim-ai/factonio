@@ -536,6 +536,24 @@ describe('Unit Inspector', () => {
     expect(show({ merge_gate: null }, 'merge_gate')).toEqual([['refresh_gate'], ['land_change']])
   })
 
+  test('a null Merge Gate says Not started only while its served stage is pending; a merged unit reads as settled', () => {
+    const NOT_STARTED = 'Not started. CI, reviews and branch freshness are checked after AI Verification.'
+    const panel = (o: Rec, status: string) => {
+      const flow = UNIT.stage_flow.map(s => (s.stage === 'merge_gate' ? { ...s, status } : s))
+      env3(ok(detailOf({ units: [{ ...UNIT, actions: [], merge_gate: null, stage_flow: flow, ...o }] })))
+      return normText(stagePanel(at(mountArea('page'), `${INSPECT}&unit=pr%3A42&stage=merge_gate`)))
+    }
+    const MERGED = 'Merge Gate Merged. The Merge Gate settled when this change landed.'
+    expect([panel({ state: 'merged' }, 'pass'), panel({ state: 'merged' }, 'pending')]).toEqual([MERGED, MERGED])
+    expect([panel({}, 'pass'), panel({}, 'running'), panel({}, 'warn')]).toEqual(['Merge Gate Merge Gate passed.', 'Merge Gate Merge Gate running.', 'Merge Gate Merge Gate needs attention.'])
+    expect(panel({}, 'pending')).toBe(`Merge Gate ${NOT_STARTED}`)
+    // The served settled gate of a merged unit renders its facts (no cells without a snapshot).
+    const settled = { state: 'pass', method: 'squash', head_sha: 'abcdef0123456789abcdef', cells: [], snapshot_ms: null, stale: false }
+    expect(panel({ state: 'merged', merge_gate: settled }, 'pass')).toBe('Merge Gate State passed Method squash Head abcdef012345 Checked — Merged. The Merge Gate settled when this change landed.')
+    const cells = [{ key: 'ci', label: 'CI', value: '3 of 3', state: 'pass' }]
+    expect(panel({ state: 'merged', merge_gate: { ...settled, cells } }, 'pass')).toBe('Merge Gate State passed Method squash Head abcdef012345 Checked — CI 3 of 3')
+  })
+
   test('an investigation shows its report as plain text (GET /workstreams/{ws}/report); missing, error and other modes', async () => {
     const REPORT = { ok: true, exists: true, workstream: WS, filename: 'investigation.md', content: '# Findings\n<b>not html</b>', updated_at: null, size_bytes: 30, truncated: false, redacted: false }
     const view = (report: QueryResult, over: Rec = {}) => {

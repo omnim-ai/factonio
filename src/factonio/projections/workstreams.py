@@ -38,6 +38,7 @@ from ..metrics.workstream_summary import (
     completion_durations,
     design_awaiting,
     norm_phase,
+    settled_gate_snapshot,
     strip_tags,
     unit_gate_snapshot,
     workstream_projection,
@@ -284,7 +285,9 @@ def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -
         "fast_path": mv_receipt(unit).get("blackbox_mode") == BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
         "retry": retry_view(unit["cards"], facts.meta.get("max_retries")),
         "stage_flow": flow, "checks": checks_view(unit, gate, roots),
-        "merge_gate": merge_gate_view(unit, gate, unit_policy(unit, facts)[1]),
+        "merge_gate": merge_gate_view(
+            unit, settled_gate_snapshot(unit, facts.meta.get("change_gates")) if unit["merged"] else gate,
+            unit_policy(unit, facts)[1]),
         "rounds": rounds_view(unit["cards"], facts.timers, roots), "panel": panel_view(unit, panels, roots),
         "countersign": {"id": safe_card_id(unit["countersign_id"]) or "unknown", "panel_id": unit["covered_panel_id"]}
         if unit["countersigned"] else None,

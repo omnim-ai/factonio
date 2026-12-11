@@ -1801,6 +1801,13 @@ var STATE_VIEW = {
   skipped: { glyph: "dash", tone: "muted", word: "skipped" }
 };
 var stageStateWord = (state) => (STATE_VIEW[state] ?? STATE_VIEW.pending).word;
+var GATE_SETTLED = "Merged. The Merge Gate settled when this change landed.";
+function gateIdle(unit) {
+  if (unit.state === "merged")
+    return GATE_SETTLED;
+  const status = unit.stage_flow.find((s) => s.stage === "merge_gate")?.status ?? "pending";
+  return status === "pending" ? "Not started. CI, reviews and branch freshness are checked after AI Verification." : `Merge Gate ${stageStateWord(status)}.`;
+}
 var FRAMING_VIEW = {
   pending: { glyph: "ring", tone: "muted", word: "queued" },
   running: { glyph: "spin", tone: "info", word: "running" },
@@ -8295,7 +8302,7 @@ function GateDetail({ ctx, unit, live }) {
   const g = unit.merge_gate;
   if (g === null)
     return [/* @__PURE__ */ jsx36(More, {
-      children: "Not started. CI, reviews and branch freshness are checked after AI Verification."
+      children: gateIdle(unit)
     }, "n"), /* @__PURE__ */ jsx36(StageActions, {
       ctx,
       unit,
@@ -8317,6 +8324,9 @@ function GateDetail({ ctx, unit, live }) {
     ci.length > 0 ? /* @__PURE__ */ jsx36(More, {
       children: `${ci.filter(isPass).length} of ${plural(ci.length, "CI check", "CI checks")} passed.`
     }, "n") : null,
+    unit.state === "merged" && g.cells.length === 0 ? /* @__PURE__ */ jsx36(More, {
+      children: GATE_SETTLED
+    }, "m") : null,
     /* @__PURE__ */ jsxs32("p", {
       className: "fc2-facts",
       children: [
@@ -8332,7 +8342,7 @@ function GateDetail({ ctx, unit, live }) {
             })
           ]
         }, "h") : null,
-        /* @__PURE__ */ jsx36("span", {
+        g.snapshot_ms === null ? null : /* @__PURE__ */ jsx36("span", {
           children: `Checked ${msAgo(g.snapshot_ms)}`
         }, "c")
       ]
@@ -9156,7 +9166,7 @@ function GatePanel({ ctx, unit }) {
       children: [
         acts,
         /* @__PURE__ */ jsx38(NotStarted, {
-          children: "Not started. CI, reviews and branch freshness are checked after AI Verification."
+          children: gateIdle(unit)
         }, "n")
       ]
     });
@@ -9172,6 +9182,9 @@ function GatePanel({ ctx, unit }) {
       /* @__PURE__ */ jsx38(GateFacts, {
         gate
       }, "f"),
+      unit.state === "merged" && gate.cells.length === 0 ? /* @__PURE__ */ jsx38(NotStarted, {
+        children: GATE_SETTLED
+      }, "m") : null,
       /* @__PURE__ */ jsx38("div", {
         className: "fc2-cells",
         children: gate.cells.map((c) => /* @__PURE__ */ jsx38(Cell, {

@@ -1,4 +1,4 @@
-import type { FramingStepV2, UnitSummaryV2 } from '../types/api.generated'
+import type { FramingStepV2, UnitDetailV2, UnitSummaryV2 } from '../types/api.generated'
 import { Glyph } from './Glyph'
 import type { GlyphKind } from './Glyph'
 
@@ -15,6 +15,16 @@ const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; 
 
 /** The words of one served stage state (`pass` → `passed`); unknown states read as waiting. */
 export const stageStateWord = (state: StageState): string => (STATE_VIEW[state] ?? STATE_VIEW.pending).word
+
+/** The copy of a unit served without a Merge Gate: `Not started…` only while its served `merge_gate` stage is
+ *  pending (or absent); a merged unit (an older gateway) reads as settled, any other stage by its state word. */
+export const GATE_SETTLED = 'Merged. The Merge Gate settled when this change landed.'
+
+export function gateIdle(unit: UnitDetailV2): string {
+  if (unit.state === 'merged') return GATE_SETTLED
+  const status = unit.stage_flow.find(s => s.stage === 'merge_gate')?.status ?? 'pending'
+  return status === 'pending' ? 'Not started. CI, reviews and branch freshness are checked after AI Verification.' : `Merge Gate ${stageStateWord(status)}.`
+}
 
 type FramingStatus = FramingStepV2['status']
 type View = Readonly<{ glyph: GlyphKind; tone: string; word: string }>
