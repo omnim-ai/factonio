@@ -82,6 +82,9 @@ class _Resolver(NamedTuple):
     archived_prs: frozenset[int]
 
 
+_ResolverIndex = dict[str, list[_Resolver]]  # audit workstream -> its active resolvers in (ts, seq) order
+
+
 def phase_family(phase: Any) -> str:
     """``verify-diff`` / ``verify:blackbox`` / ``verify_panel`` all belong to ``verify``."""
     return re.split(r"[-:_./ ]", str(phase or "").strip().lower(), maxsplit=1)[0]
@@ -279,12 +282,11 @@ def _scope_resolves(row: dict[str, Any], evidence: Any, r: _Resolver) -> bool:
     )
 
 
-def _escalation_closed(raw: sqlite3.Row, row: dict[str, Any], evidence: Any, resolvers: list[_Resolver]) -> bool:
-    workstream = _audit_scope(row)[0]
+def _escalation_closed(raw: sqlite3.Row, row: dict[str, Any], evidence: Any, resolvers: _ResolverIndex) -> bool:
     matches = _same_target if str(row["result"] or "").strip().lower() == "fail" else _scope_resolves
     return any(
-        (r.ts, r.seq) > (raw["ts"], raw["_seq"]) and r.scope[0] == workstream and matches(row, evidence, r)
-        for r in resolvers
+        (r.ts, r.seq) > (raw["ts"], raw["_seq"]) and matches(row, evidence, r)
+        for r in resolvers.get(_audit_scope(row)[0], ())
     )
 
 
@@ -294,7 +296,7 @@ def _unclosed_escalation_finding(
     evidence: Any,
     family: str,
     result_l: str,
-    resolvers: list[_Resolver],
+    resolvers: _ResolverIndex,
     head: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
     if not (family == "escape" or result_l in _ESCALATION_RESULTS) or result_l in _RESOLVING_RESULTS:
@@ -359,7 +361,7 @@ def is_non_enacting_kind(decision: Any, evidence: Any) -> bool:
     return isinstance(kind, str) and kind in _NON_ENACTING_KINDS and str(decision or "").strip().lower() == kind
 
 
-def _row_findings(raw: sqlite3.Row, resolvers: list[_Resolver]) -> list[dict[str, Any]]:
+def _row_findings(raw: sqlite3.Row, resolvers: _ResolverIndex) -> list[dict[str, Any]]:
     """Every finding for one active row, in `AUDIT_FINDING_KINDS` check order (none for a non-enacting kind)."""
     row = row_to_dict(raw)
     evidence = row["evidence"]
@@ -452,20 +454,23 @@ def audit_trail_evidence(
         return _unreadable(str(exc))
 
 
-def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any]) -> list[_Resolver]:
+def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any]) -> _ResolverIndex:
+    """Active resolving rows grouped by audit workstream (``r.scope[0]``), each list in ``(ts, seq)`` order."""
     marks = ", ".join("?" for _ in _RESOLVING_RESULTS)
     archive_marks = ", ".join("?" for _ in _ARCHIVING_RESULTS)
     partial_marks = ", ".join("?" for _ in _PARTIAL_ARCHIVE_RESULTS)
-    return [
-        _resolver(r)
-        for r in conn.execute(
-            f"SELECT rowid AS _seq, * FROM decisions"
-            f" WHERE lower(trim(result)) IN ({marks})"
-            f" OR (trim(decision) IN ({archive_marks}) AND lower(trim(result)) IN ({partial_marks}))",
-            [*sorted(_RESOLVING_RESULTS), *sorted(_ARCHIVING_RESULTS), *_PARTIAL_ARCHIVE_RESULTS],
-        ).fetchall()
-        if r["id"] not in superseded
-    ]
+    index: _ResolverIndex = {}
+    for raw in conn.execute(
+        f"SELECT rowid AS _seq, * FROM decisions"
+        f" WHERE lower(trim(result)) IN ({marks})"
+        f" OR (trim(decision) IN ({archive_marks}) AND lower(trim(result)) IN ({partial_marks}))"
+        f" ORDER BY ts ASC, rowid ASC",
+        [*sorted(_RESOLVING_RESULTS), *sorted(_ARCHIVING_RESULTS), *_PARTIAL_ARCHIVE_RESULTS],
+    ).fetchall():
+        if raw["id"] not in superseded:
+            r = _resolver(raw)
+            index.setdefault(r.scope[0], []).append(r)
+    return index
 
 
 def audit_trail_on_conn(

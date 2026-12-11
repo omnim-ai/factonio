@@ -877,13 +877,17 @@ def mechanical_verify_from_trail(
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     seen: set[GateKey] = set()
     for row in rows:
-        gate = public_gate(row)
         workstream = str(row_workstream(row))
-        if gate is None or workstream not in out:
+        if workstream not in out:
             continue
-        key = (workstream, repo_key(row["repo_slug"]), gate[0])
-        if key in seen:
+        # Dedupe before scrubbing; `seen` grows only on acceptance, so a newer rejected receipt falls through.
+        repo = repo_key(row["repo_slug"])
+        if (workstream, repo, gate_target(row_to_dict(row)["evidence"])) in seen:
             continue
+        gate = public_gate(row)
+        if gate is None:
+            continue
+        key = (workstream, repo, gate[0])
         seen.add(key)
         if _earned_fast_path(gate[1], spawns.get(key)):
             gate[1]["blackbox_mode"] = BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
