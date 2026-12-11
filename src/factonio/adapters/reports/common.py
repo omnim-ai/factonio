@@ -4,6 +4,7 @@ summaries."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any, Callable, NoReturn, Optional
@@ -211,15 +212,38 @@ def clean_text(value: Any) -> str:
     return text if len(text) <= MAX_FINDING_TEXT else text[:MAX_FINDING_TEXT - 1].rstrip() + ELLIPSIS
 
 
+class FindingsDigest:
+    """An O(1)-memory, order-independent multiset hash of every actionable item (each `add` hashes its raw,
+    unscrubbed parts): equal multisets give equal `hexdigest`s, so two reports whose first `MAX_REPORT_FINDINGS`
+    findings match still differ when any later item does."""
+
+    def __init__(self) -> None:
+        self.count = self._acc = 0
+
+    def add(self, *parts: Any) -> None:
+        item = json.dumps(parts, default=repr).encode("ascii")
+        self._acc = (self._acc + int.from_bytes(hashlib.sha256(item).digest(), "big")) & ((1 << 256) - 1)
+        self.count += 1
+
+    def hexdigest(self) -> Optional[str]:
+        """``None`` when nothing was added."""
+        if self.count == 0:
+            return None
+        return hashlib.sha256(f"{self.count}:{self._acc:064x}".encode("ascii")).hexdigest()
+
+
 class Findings:
-    """Counts every actionable item and keeps the first `MAX_REPORT_FINDINGS` as scrubbed findings."""
+    """Counts and digests (`FindingsDigest`) every actionable item and keeps the first `MAX_REPORT_FINDINGS` as
+    scrubbed findings."""
 
     def __init__(self) -> None:
         self.count = 0
+        self.digest = FindingsDigest()
         self._kept: list[ReportFinding] = []
 
     def add(self, rule: Any, level: str, message: Any, path: Any = None, line: Optional[int] = None) -> None:
         self.count += 1
+        self.digest.add(rule, level, message, path, line)
         if len(self._kept) < MAX_REPORT_FINDINGS:
             self._kept.append(ReportFinding(clean_text(rule), level, clean_text(message),
                                             None if path is None else clean_text(path), line))
@@ -228,4 +252,4 @@ class Findings:
                 attribute_presence: Optional[dict[str, int]] = None,
                 event_presence: Optional[dict[str, EventPresence]] = None) -> ReportSummary:
         return ReportSummary(parser, metrics, tuple(self._kept), self.count, attribute_presence=attribute_presence,
-                             event_presence=event_presence)
+                             event_presence=event_presence, findings_digest=self.digest.hexdigest())

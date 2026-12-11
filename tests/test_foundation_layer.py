@@ -1012,7 +1012,7 @@ class TestReportAndFormalPorts(unittest.TestCase):
 
         self.assertEqual([f.name for f in dataclasses.fields(ReportSummary)],
                          ["parser", "metrics", "findings", "finding_count", "line_coverage", "attribute_presence",
-                          "event_presence"])
+                          "event_presence", "findings_digest"])
         self.assertIsNone(ReportSummary("sarif", {}, (), 0).line_coverage)
         lines = FileLineCoverage(frozenset({1, 3}), frozenset({2}))
         summary = ReportSummary("lcov", {"line_coverage": 50.0}, (), 0, {"src/a.py": lines})

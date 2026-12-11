@@ -1130,8 +1130,8 @@ def hook_env(hook: dict[str, Any], base_ref: Optional[str],
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
                     kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
     """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``. A hook
-    declaring ``report`` or ``exclusive`` is rejected unless the harness (the discovered one, else ``manifest``:
-    explicit ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json
+    declaring ``report``, ``exclusive`` or ``flake_runs`` is rejected unless the harness (the discovered one, else
+    ``manifest``: explicit ``hooks`` run against the caller's discovered manifest) is a schema-v3 harness.json
     (`hook_report_version_errors`)."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
@@ -1872,25 +1872,75 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
     the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise). A
     report declaring ``quarantined_tests`` hands the ids active on the host UTC day ``as_of`` to the command
-    (`hook_env`) and is gated on that same day; the exit code stays authoritative."""
+    (`hook_env`) and is gated on that same day; the exit code stays authoritative. A hook declaring ``flake_runs``
+    runs `run_flake_attempts` (each attempt with the full ``hook_timeout``, report re-checked and consumed every
+    time); it passes only when no attempt diverged and the attempts passed, and its result gains ``flake_runs``."""
     public = _hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
     config = report_config(hook)
     quarantined = active_quarantined_tests(config, as_of) if config is not None and config.quarantined_tests else None
-    blocked = check_preexisting_report(root, config) if config is not None else None
+
+    def attempt() -> tuple[dict[str, Any], Optional[dict[str, Any]], Optional[str]]:
+        blocked = check_preexisting_report(root, config) if config is not None else None
+        res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
+                            opt_outs, quarantined, changed_files_file) if blocked is None else {
+            "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
+        meta: dict[str, Any] = {}
+        report = blocked if blocked is not None or config is None else gate_report(
+            root, config, timed_out=res["timed_out"] is True, base_ref=base_ref, as_of=as_of, outcome_meta=meta)
+        return res, report, meta.get("findings_digest")
+
     started = time.monotonic()
-    res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
-                        opt_outs, quarantined, changed_files_file) if blocked is None else {
-        "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
-    report = blocked if blocked is not None or config is None else gate_report(
-        root, config, timed_out=res["timed_out"] is True, base_ref=base_ref, as_of=as_of)
+    flake: Optional[dict[str, Any]] = None
+    if "flake_runs" in hook:
+        res, report, flake = run_flake_attempts(attempt, int(hook["flake_runs"]))
+    else:
+        res, report, _ = attempt()
     duration = round(time.monotonic() - started, 3)
     entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
              "timeout_s": hook_timeout, "duration_s": duration}
     if report is not None:  # never let a passing report override a failing command
         entry.update(ok=res["ok"] is True and report["ok"] is True, report=report)
+    if flake is not None:  # a flaky hook fails even when its last attempt passed
+        entry.update(ok=entry["ok"] is True and not flake["flaky"], flake_runs=flake)
     emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": entry["ok"] is True, "duration_s": duration})
     return entry
+
+
+def attempt_outcome(res: Mapping[str, Any], report: Optional[Mapping[str, Any]],
+                    findings_digest: Optional[str] = None) -> tuple[bool, Any, Any, tuple[str, ...]]:
+    """The outcome signature ``(ok, failures, errors, failing)`` of one hook attempt: whether the command (and its
+    report, when declared) passed, the report's ``failures`` / ``errors`` metrics (``None`` when absent) and
+    ``failing``: the report's pre-truncation ``findings_digest`` (`gate_report` ``outcome_meta``) when given, else the
+    sorted messages of its capped findings, so two attempts compare by outcome, never by output or timing."""
+    ok = res.get("ok") is True and (report is None or report.get("ok") is True)
+    raw_metrics, raw_findings = (report.get("metrics"), report.get("findings")) if report is not None else ({}, [])
+    metrics: Mapping[str, Any] = raw_metrics if isinstance(raw_metrics, dict) else {}
+    findings: list[Any] = raw_findings if isinstance(raw_findings, list) else []
+    failing = (f"findings_digest:{findings_digest}",) if findings_digest is not None else tuple(
+        sorted(str(f.get("message")) for f in findings if isinstance(f, dict)))
+    return ok, metrics.get("failures"), metrics.get("errors"), failing
+
+
+def run_flake_attempts(attempt: Callable[[], tuple[dict[str, Any], Optional[dict[str, Any]], Optional[str]]],
+                       runs: int) -> tuple[dict[str, Any], Optional[dict[str, Any]], dict[str, Any]]:
+    """Run ``attempt`` (``(res, report, findings_digest)``) up to ``runs`` times in sequence, stopping at the first
+    attempt whose `attempt_outcome` differs from the first one's: ``(res, report, flake)`` of the last attempt run, with ``flake`` =
+    ``{requested, executed, flaky, outcomes}`` (one ``{attempt, ok, exit_code, failures, errors}`` per attempt).
+    Each attempt gets the hook's full timeout; a report hook re-checks and consumes its report every attempt."""
+    outcomes: list[dict[str, Any]] = []
+    first: Optional[tuple[bool, Any, Any, tuple[str, ...]]] = None
+    flaky = False
+    for number in range(1, runs + 1):
+        res, report, findings_digest = attempt()
+        outcome = attempt_outcome(res, report, findings_digest)
+        outcomes.append({"attempt": number, "ok": outcome[0], "exit_code": res.get("exit_code"),
+                         "failures": outcome[1], "errors": outcome[2]})
+        first = outcome if first is None else first
+        if outcome != first:
+            flaky = True
+            break
+    return res, report, {"requested": runs, "executed": len(outcomes), "flaky": flaky, "outcomes": outcomes}
 
 
 def run_harness_hooks(

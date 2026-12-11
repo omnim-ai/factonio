@@ -134,6 +134,19 @@ def hook_report_entries(hooks: Any) -> list[dict[str, Any]]:
     return [hook_report_entry(h) for h in items if isinstance(h, dict) and "report" in h]
 
 
+def hook_flake_runs_entry(hook: dict[str, Any]) -> dict[str, Any]:
+    """The approval identity ``{"hook": name, "command": command, "flake_runs": n}`` of a hook declaring
+    ``flake_runs``: its (stripped) command and the raw declared count."""
+    return {"hook": str(hook.get("name") or "").strip(), "command": _stripped(hook.get("command")),
+            "flake_runs": hook["flake_runs"]}
+
+
+def hook_flake_runs(hooks: Any) -> list[dict[str, Any]]:
+    """`hook_flake_runs_entry` of every dict hook declaring ``flake_runs`` (manifest order)."""
+    items = hooks if isinstance(hooks, list) else []
+    return [hook_flake_runs_entry(h) for h in items if isinstance(h, dict) and "flake_runs" in h]
+
+
 def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
                              ) -> dict[str, Any]:
     """The 6 auto-executed command sources of a harness: ``setup_command``, Doctor (``phases.doctor``), every hook
@@ -143,8 +156,8 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     canonical form, so raw is normalized) plus its `dep_cache_identity` (only when declared and not ``null``, so a
     ``dep_cache``-free digest is unchanged), so editing any of them invalidates the approval; when any hook declares a
     ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
-    unchanged); a declared ``gap_waivers`` adds its raw value (absent otherwise), so adding, editing or removing a
-    waiver needs re-approval. Hooks and Doctor follow the same per-field harness.json /
+    unchanged), and likewise ``hook_flake_runs`` each `hook_flake_runs_entry`; a declared ``gap_waivers`` adds its
+    raw value (absent otherwise), so adding, editing or removing a waiver needs re-approval. Hooks and Doctor follow the same per-field harness.json /
     verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
     ``base_commit``, ``generated_at``, ``paths``, ``scenarios``, ``bounds``, ``discovered_surfaces``, Launch / Drive /
     Evidence / Cleanup prose, ...) is never part of the result."""
@@ -154,7 +167,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     data = raw or {}
     probes = data.get("sensitivity_probes")
     v3 = {key: data.get(key) for key in V3_COMMAND_SOURCES} if declares_v3_execution(raw) else {}
-    reports = hook_report_entries(hooks)
+    reports, flake_runs = hook_report_entries(hooks), hook_flake_runs(hooks)
     dep_cache = dep_cache_identity(data) if declares_v3_execution(raw) else None
     return {
         "setup_command": data.get("setup_command"),
@@ -168,6 +181,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
         **v3,
         **({"dep_cache": dep_cache} if dep_cache is not None else {}),
         **({"hook_reports": reports} if reports else {}),
+        **({"hook_flake_runs": flake_runs} if flake_runs else {}),
         **({"gap_waivers": data["gap_waivers"]} if "gap_waivers" in data else {}),
     }
 
@@ -209,6 +223,7 @@ def flatten_commands(commands: Any) -> list[Any]:
     flat.extend(v3_required_entries(commands.get("setup_steps"), commands.get("cache_env"), commands.get("runtime"),
                                     dep_cache=commands.get("dep_cache")))
     flat.extend(commands.get("hook_reports") or [])
+    flat.extend(commands.get("hook_flake_runs") or [])
     return flat
 
 
@@ -223,20 +238,29 @@ def v3_required_entries(setup_steps: Any = None, cache_env: Any = None, runtime:
             *([{"dep_cache": dep_cache}] if dep_cache is not None else [])]
 
 
-def omitted_report_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[str]:
-    """Names of the ``hooks`` about to run that declare no ``report`` although the approved ``commands``
-    (`extract_harness_commands`) gate that hook on one: same name, or a command that every approved hook running it
-    gates with a report. Running such a copy would skip the approved report gate."""
-    reported = [e for e in (commands.get("hook_reports") if isinstance(commands, dict) else None) or []
-                if isinstance(e, dict)]
-    if hooks is None or not reported:
+def _omitted_gate_hooks(commands: Any, hooks: Optional[Iterable[Any]], source: str, key: str) -> list[str]:
+    """Names of the ``hooks`` about to run that declare no ``key`` although the approved ``commands``
+    (`extract_harness_commands`) gate that hook on one in ``source``: same name, or a command that every approved
+    hook running it gates with one."""
+    gating = [e for e in (commands.get(source) if isinstance(commands, dict) else None) or [] if isinstance(e, dict)]
+    if hooks is None or not gating:
         return []
-    names = {e.get("hook") for e in reported}
+    names = {e.get("hook") for e in gating}
     totals = Counter(command_key(c) for c in commands.get("hooks") or [])
-    gated = Counter(command_key(e.get("command")) for e in reported)
-    always = {key for key, count in gated.items() if count == totals[key]}
-    return [str(h.get("name")) for h in hooks if isinstance(h, dict) and "report" not in h and (
+    gated = Counter(command_key(e.get("command")) for e in gating)
+    always = {k for k, count in gated.items() if count == totals[k]}
+    return [str(h.get("name")) for h in hooks if isinstance(h, dict) and key not in h and (
         str(h.get("name") or "").strip() in names or command_key(_stripped(h.get("command"))) in always)]
+
+
+def omitted_report_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[str]:
+    """`_omitted_gate_hooks` for ``report``: running such a copy would skip the approved report gate."""
+    return _omitted_gate_hooks(commands, hooks, "hook_reports", "report")
+
+
+def omitted_flake_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[str]:
+    """`_omitted_gate_hooks` for ``flake_runs``: running such a copy would skip the approved flake detection."""
+    return _omitted_gate_hooks(commands, hooks, "hook_flake_runs", "flake_runs")
 
 
 def evaluate_approval_match(live_digest: str, record: Any, *, required_commands: Optional[Iterable[Any]] = None,
@@ -245,7 +269,7 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
     """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, the raw
     ``cache_env`` (when given as ``(value,)``; ``None`` = absent) must equal the approved one exactly, every one of
     ``required_commands`` (when given) must belong to the approved command set, and no hook of ``hooks`` may drop
-    the ``report`` its approved form declares (`omitted_report_hooks`)."""
+    the ``report`` / ``flake_runs`` its approved form declares (`omitted_report_hooks` / `omitted_flake_hooks`)."""
     digest = record.get("digest") if isinstance(record, dict) else None
     if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
         return False, "no owner approval is recorded"
@@ -262,6 +286,9 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
     omitted = omitted_report_hooks(record.get("commands"), hooks)
     if omitted:
         return False, f"hook(s) {', '.join(map(repr, omitted))} omit the `report` their approved form declares"
+    omitted = omitted_flake_hooks(record.get("commands"), hooks)
+    if omitted:
+        return False, f"hook(s) {', '.join(map(repr, omitted))} omit the `flake_runs` their approved form declares"
     return True, None
 
 
@@ -271,14 +298,14 @@ def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
                       setup_steps: Any = None, cache_env: Any = None, runtime: Any = None,
                       dep_cache: Any = None) -> Optional[list[Any]]:
     """Every command an entrypoint is about to run (hook dicts contribute their ``command`` and, when they declare
-    one, their `hook_report_entry`; v3 ``setup_steps`` / ``cache_env`` / ``runtime`` / ``dep_cache`` their
-    `v3_required_entries`), or
-    None when the caller named none (a digest-only check)."""
+    one, their `hook_report_entry` / `hook_flake_runs_entry`; v3 ``setup_steps`` / ``cache_env`` / ``runtime`` /
+    ``dep_cache`` their `v3_required_entries`), or None when the caller named none (a digest-only check)."""
     v3 = v3_required_entries(setup_steps, cache_env, runtime, dep_cache=dep_cache)
     hook_list = list(hooks) if hooks is not None else None
     # Hooks always run through `validate_command` (stripped), exactly like their approved form.
     groups = (doctor_commands, [*(_stripped(h.get("command")) for h in hook_list if isinstance(h, dict)),
-                                *hook_report_entries(hook_list)] if hook_list is not None else None,
+                                *hook_report_entries(hook_list), *hook_flake_runs(hook_list)]
+              if hook_list is not None else None,
               read_only_probe_commands, [setup_command] if setup_command is not None else None, extra_commands,
               v3 or None)
     if all(g is None for g in groups):

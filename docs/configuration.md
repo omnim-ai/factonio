@@ -265,6 +265,17 @@ A schema-v3 hook may declare `"exclusive": true` (default `false`; any non-boole
 
 When hooks run with a base ref (`--base`, Mechanical Verification) on the `host` or `mise` runtime, every hook also gets `FACTONIO_CHANGED_FILES_FILE`: the absolute path of one read-only (`0o400`) UTF-8 file listing the paths changed since the base (committed, staged, unstaged and untracked; `.factonio/` and untracked files under `regenerable_dirs` left out), sorted, one per line with a trailing newline (empty when nothing changed). All hooks of the run, parallel ones included, share the same file; it is removed when the run ends. The variable is never inherited from the caller's environment and stays unset on `devcontainer` sessions, without a base ref, when the base does not resolve or a git probe fails, and when any path is not a single-line UTF-8 string. Treat an unset or unreadable variable as "run the full suite". The hand-off changes no owner approval digest.
 
+### Flake detection
+
+A schema-v3+ `property_test` or `custom` hook may declare `"flake_runs": n` (an integer from 2 to 5; `null`, booleans, floats, strings and other hook kinds are schema errors, and v2 hooks may not declare it). Its command then runs up to `n` times in sequence in the same checkout, with the same base ref, changed-files list and quarantined tests. The hook `timeout` applies to each attempt, so the worst case is `n × timeout`. A hook with a `report` re-checks that the report path is empty before every attempt and consumes the report after it, so no attempt reads a stale one. Attempts are compared by outcome: pass or fail, plus the report's `failures` / `errors` metrics and an order-independent digest of every failing finding (beyond the 20 the report shows), never output or timing. The first attempt that differs from attempt 1 stops the run. The hook passes only when every attempt passed with the same outcome. Its result gains `flake_runs: {requested, executed, flaky, outcomes}`, one `{attempt, ok, exit_code, failures, errors}` per attempt; hooks without `flake_runs` are unchanged. Declaring, editing or dropping `flake_runs` changes the owner approval digest (`hook_flake_runs`), and a run cannot drop it from an approved hook. Removing or lowering a committed `flake_runs` is gate loosening; adding or raising it is not.
+
+Flake runs repeat a suite; to make each run fast, parallelize inside the test command on one host:
+
+- Python: `pytest -n auto` (`pytest-xdist`).
+- JS/TS: `vitest run --pool=threads` (or `--pool=forks` for native addons).
+- Rust: `cargo nextest run` (one process per test, parallel by default).
+- Go: `go test -count=1 -p <n> ./...` (packages in parallel; `t.Parallel()` within one; `-count=1` stops a cached result replaying).
+
 ### Storage, caches and diagnostics
 
 - **Throwaway checkout root:** Mechanical Verification and `prove-red` clone into `<root HERMES_HOME>/plugin-data/factonio/work/` (`0700`, owner-`flock`ed run directories, Mechanical Verification reusing `mv-slots/<id>/slot-<n>/`), so it shares a filesystem with `{cache_dir}` and `uv`, `pnpm`, `bun` and `yarn` link or clone from their caches instead of copying. A symlinked, foreign, group/other-accessible or unwritable `work/` (or `plugin-data/factonio/`) falls back to the system temp directory with one warning and `checkout_root: "temp_fallback"`.

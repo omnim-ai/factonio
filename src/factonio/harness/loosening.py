@@ -63,6 +63,7 @@ from .schema import (
     str_list,
     unchecked_gate,
     unnormalized_repo_glob,
+    valid_flake_runs,
     valid_max_diff,
     valid_percent,
     valid_positive_number,
@@ -1224,6 +1225,21 @@ def gate_report_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
         result["findings"].append(f"Gate loosening: hook {name!r} {finding['reason']} (vs {short})")
 
 
+def gate_flake_runs_findings(result: dict[str, Any], baseline_hooks: list[Any],
+                             live_by_name: dict[str, Any], short: str) -> None:
+    """A committed hook ``flake_runs`` may not be removed, invalidated or lowered (`threshold_loosening`); adding or
+    raising it is free. The hook lands in ``loosened_hook_commands``: it weakens how the committed command runs."""
+    for hook in baseline_hooks:
+        name = str(hook.get("name") or "").strip() if isinstance(hook, dict) else ""
+        current = live_by_name.get(name)
+        if not name or current is None:
+            continue
+        reasons = threshold_loosening(hook, current, "flake_runs", valid_flake_runs)
+        if reasons and name not in result["loosened_hook_commands"]:
+            result["loosened_hook_commands"].append(name)
+        result["findings"].extend(f"Gate loosening: hook {name!r} {why} (vs {short})" for why in reasons)
+
+
 def probe_names(probes: Any) -> list[str]:
     items = probes if isinstance(probes, list) else []
     names = (str(p.get("name") or "").strip() for p in items if isinstance(p, dict))
@@ -1336,7 +1352,8 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     or removed, newly added `code_health` / `mutation` threshold overrides, committed `formal_spec` `bounds` /
     `mutation_proof` edits (a literal `covers` path renamed in ``base_ref..HEAD`` is kept, only when ``base_ref``
     is given), any edited committed hook command, a committed hook `report` removed, re-pointed or with a
-    weakened effective threshold, an added / edited / removed `setup_command`, an added or widened gap waiver, removed
+    weakened effective threshold, a committed hook `flake_runs` removed or lowered, an added / edited / removed
+    `setup_command`, an added or widened gap waiver, removed
     or edited committed `sensitivity_probes`, an unreadable or corrupt live harness, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
     `.factonio/` with the harness committed at ``base_ref``. A committed schema v1 base (`invariant` hooks) is
@@ -1406,6 +1423,7 @@ def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], li
     gate_code_health_hook_findings(result, hooks, live_by_name, short)
     gate_mutation_hook_findings(result, hooks, live_by_name, short)
     gate_report_hook_findings(result, hooks, live_by_name, short)
+    gate_flake_runs_findings(result, hooks, live_by_name, short)
     gate_sensitivity_probe_findings(result, baseline["sensitivity_probes"],
                                      (live["manifest"] or {}).get("sensitivity_probes"), short)
     if baseline["source"] != "live":

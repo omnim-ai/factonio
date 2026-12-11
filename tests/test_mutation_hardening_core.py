@@ -2615,6 +2615,7 @@ class TestHarnessMarkdownMetadataHardening(unittest.TestCase):
         hook = {
             "covers": ["src/**"], "sync_commit": "deadbeef", "mutation_proof": {"command": ["a", "b c"]}, "frozen_baseline": False,
             "min_kill_rate": 80, "max_clone_percent": 2.5, "trace_config": "t.json", "report": {"parser": "sarif", "path": "a.sarif"},
+            "flake_runs": 3,
         }
         self.assertEqual(hm.parse_hook_metadata_md(hm.hook_metadata_md(hook)), hook)
 
