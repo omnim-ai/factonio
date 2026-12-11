@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -119,13 +120,21 @@ def prune_single_candidate(
     note_kanban_error: Callable[[Optional[str]], None],
     removed: list[dict[str, Any]],
     errors: list[dict[str, Any]],
+    prune_missing: Callable[..., None],
 ) -> bool:
-    """Re-check and remove one ``safe`` candidate; returns whether ``git worktree remove`` was attempted."""
+    """Re-check and remove one ``safe`` candidate; returns whether ``git worktree remove`` was attempted. A candidate
+    whose path is gone (only its admin dir is left) goes to ``prune_missing`` (the targeted pruner)."""
     wt_path = Path(wt["path"])
     held_as, dropped_scratch, kanban_error = recheck(wt, main_path)
     note_kanban_error(kanban_error)
     if held_as is not None:
         hold(wt, *held_as)
+        return False
+    if not os.path.lexists(wt_path):  # only the admin dir is left: targeted prune, never --force
+        prune_missing(wt, main_path, hold=hold, removed=removed, errors=errors)
+        return True
+    if wt.get("exists") is False:  # audited missing, restored since: never `--force` over unaudited contents
+        hold(wt, "review", "worktree changed since audit: its missing directory reappeared")
         return False
     proc = _facade._run_git(["worktree", "remove", "--force", str(wt_path)], cwd=main_path, timeout=120)
     method: Optional[str] = "git worktree remove"

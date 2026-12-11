@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -113,6 +114,14 @@ def _summary(data: Mapping[str, Any]) -> ChangeSummary:
         base_branch=text_field(data, "baseRefName"), head_sha=text_field(data, "headRefOid").lower(),
         title=text_field(data, "title"), draft=data.get("isDraft") is True, url=text_field(data, "url") or None,
     )
+
+
+def _listed(data: Mapping[str, Any]) -> ChangeSummary:
+    """`_summary` plus state and provenance; an unknown state reads ``open`` and a non-boolean
+    ``isCrossRepository`` stays unknown (``None``), so neither can make a Change look finished or same-repository."""
+    cross = data.get("isCrossRepository")
+    return replace(_summary(data), state=_STATES.get(text_field(data, "state"), "open"),
+                   is_cross_repository=cross if isinstance(cross, bool) else None)
 
 
 class GitHubForgeAdapter:
@@ -337,6 +346,14 @@ class GitHubForgeAdapter:
         if len(rows) > MAX_LIST:
             raise ForgeError(f"gh pr list found more than {MAX_LIST} open pull requests; refusing a partial list")
         return rows if base is None else tuple(r for r in rows if r.base_branch == base)
+
+    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
+        args = ["pr", "list", "--repo", self._repo_arg(repo), "--state", "all", "--limit", str(MAX_LIST + 1),
+                "--json", f"{_SUMMARY_FIELDS},state,isCrossRepository"]
+        rows = tuple(_listed(row) for row in json_list(self._gh(repo, args), "gh pr list"))
+        if len(rows) > MAX_LIST:
+            raise ForgeError(f"gh pr list found more than {MAX_LIST} pull requests; refusing a partial list")
+        return rows
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         number = validate_change_id(change_id)

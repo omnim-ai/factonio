@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from ..foundation.git_cli import git_err
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
@@ -19,6 +20,7 @@ _facade = sys.modules[__package__]
 
 
 Refusal = tuple[Optional[tuple[str, str]], str, Optional[str]]
+MANAGED_WORKTREE_RE = re.compile(r"\At_[0-9a-f]+\Z")  # a Factonio Build workspace name: `.worktrees/t_<hex>`
 # `_recheck_before_removal`: ``(hold, dropped_scratch, kanban_error)``.
 Recheck = tuple[Optional[tuple[str, str]], list[str], Optional[str]]
 
@@ -98,7 +100,8 @@ def query_active_cards(
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
             if not {"id", "status"} <= cols:
                 return [], f"{kanban_db_path} has no tasks(id, status) table"
-            select = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("id", "status", "workspace_path", "branch_name"))
+            select = ", ".join(c if c in cols else f"NULL AS {c}"
+                               for c in ("id", "status", "workspace_path", "workspace_kind", "branch_name"))
             placeholders = ", ".join("?" for _ in INACTIVE_CARD_STATUSES)
             rows = conn.execute(
                 f"SELECT {select} FROM tasks WHERE status NOT IN ({placeholders})",
@@ -107,6 +110,12 @@ def query_active_cards(
             return [dict(r) for r in rows], None
     except sqlite3.Error as exc:
         return [], f"cannot query {kanban_db_path}: {exc}"
+
+
+def release_board(db_path: Optional[Path], named: bool) -> tuple[Optional[Path], bool]:
+    """``(board path, required)``, resolved once per release: a board that existed (even as a dangling symlink) or
+    was ``named`` explicitly stays required, so its later disappearance fails closed instead of reading as empty."""
+    return db_path, named or db_path is None or os.path.lexists(db_path)
 
 
 def active_kanban_cards(kanban_db_path: Optional[Path]) -> list[dict[str, Any]]:
@@ -132,8 +141,18 @@ def is_within(inner: str | Path, outer: str | Path, *, strict: bool = False) -> 
     return any(i.is_relative_to(o) for i in inner_forms for o in outer_forms)
 
 
+def _managed_workspace(card: dict[str, Any]) -> bool:
+    """Whether ``card``'s workspace is a Kanban-managed one (a ``scratch`` workspace or a ``t_<hex>`` directory such
+    as ``<repo>/.worktrees/t_<hex>``) that owns everything below it; never a repository checkout (a ``dir`` card on
+    ``<repo>`` owns only ``<repo>`` itself)."""
+    ws = Path(str(card.get("workspace_path")))
+    managed = card.get("workspace_kind") == "scratch" or bool(MANAGED_WORKTREE_RE.fullmatch(ws.name))
+    return managed and not (ws / ".git").is_dir()
+
+
 def match_active_card(cards: list[dict[str, Any]], wt_path: Path, branch: Optional[str]) -> Optional[dict[str, Any]]:
-    """Active card whose workspace is ``wt_path`` or lies anywhere inside it (else matching branch)."""
+    """Active card whose workspace is ``wt_path``, lies anywhere inside it, or is a managed workspace
+    (`_managed_workspace`) containing it (else matching branch)."""
     nested: Optional[dict[str, Any]] = None
     for card in cards:
         ws = card.get("workspace_path")
@@ -141,13 +160,33 @@ def match_active_card(cards: list[dict[str, Any]], wt_path: Path, branch: Option
             if not is_within(str(ws), wt_path, strict=True):
                 return card
             nested = nested or card
+        elif ws and is_within(wt_path, str(ws), strict=True) and _managed_workspace(card):
+            nested = nested or card
     if nested is not None:
         return nested
     if branch:
         for card in cards:
-            if card.get("branch_name") and str(card["branch_name"]) == branch:
+            if branch in local_branch_names(card.get("branch_name")):
                 return card
     return None
+
+
+def local_branch_names(ref: Any, remotes: Iterable[str] = ("origin",)) -> frozenset[str]:
+    """Pure: ``ref`` plus every local branch name it may qualify (``refs/heads/<b>``, ``heads/<b>``,
+    ``refs/remotes/<remote>/<b>``, ``remotes/<remote>/<b>``, and ``<remote>/<b>`` for a ``remotes`` name), so no
+    qualified spelling slips past a branch-name comparison; empty for a non-string or empty ``ref``."""
+    if not isinstance(ref, str) or not ref:
+        return frozenset()
+    names = {ref}
+    for prefix in ("refs/heads/", "heads/"):
+        if ref.startswith(prefix):
+            names.add(ref[len(prefix):])
+    for prefix in ("refs/remotes/", "remotes/", ""):
+        if ref.startswith(prefix):
+            tail = ref[len(prefix):]
+            known = {*remotes, tail.split("/", 1)[0]} if prefix else set(remotes)
+            names.update(tail[len(r) + 1:] for r in known if r and tail.startswith(f"{r}/"))
+    return frozenset(n for n in names if n)
 
 
 def origin_full_repo(main_path: Path) -> Optional[str]:
@@ -192,7 +231,11 @@ def _merge_bucket(entry: dict[str, Any], dirty: str, pr_state: str) -> tuple[str
     return "review", "not merged into base and no merged/closed PR"
 
 
-def bucket_for(entry: dict[str, Any]) -> tuple[str, str]:
+def bucket_for(entry: dict[str, Any], owned_missing: bool = False) -> tuple[str, str]:
+    """``owned_missing``: the registration's path is gone and owned (`owned_worktree_label`), so only its admin dir
+    remains; unless locked or owned by an active card it is ``safe`` to prune (targeted, never repository-wide)."""
+    if owned_missing and not entry.get("active_card") and not entry.get("locked"):
+        return "safe", ""
     dirty = str(entry.get("dirty") or "")
     pr_state = str(entry.get("pr_state") or "").upper()
     return (

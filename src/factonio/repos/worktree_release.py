@@ -3,30 +3,32 @@
 from __future__ import annotations
 
 import os
-import re
 import stat
 import sys
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Mapping, Optional, Sequence
+from typing import Any, BinaryIO, Callable, Literal, Mapping, Optional, Sequence, get_args
 
 from ..foundation.git_cli import clean_git_env, git_err, run_git, run_git_ro
 from ..harness.schema import pruned_path_filter
-from .worktree_cards import Refusal, live_worktree_entry, match_active_card, query_active_cards
+from .worktree_cards import MANAGED_WORKTREE_RE, Refusal, live_worktree_entry, match_active_card, query_active_cards
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
 
 
-_MANAGED_WORKTREE_RE = re.compile(r"\At_[0-9a-f]+\Z")
 STATUS_FAILED = "could not be inspected (git status failed)"
 CHECKOUT_BATCH = 256  # raw-vs-blob mismatches re-checked per `git checkout-index` run
+
+# Implicit housekeeping (`worktree_housekeeping`): the lifecycle event that runs it.
+Trigger = Literal["card_exit", "publish", "land", "close", "archive"]
+TRIGGERS: tuple[str, ...] = get_args(Trigger)
 
 
 def _release_hold_reason(
     holder: Mapping[str, Any], managed_root: Path, sha: str, owners: Optional[Mapping[str, str]],
 ) -> Optional[str]:
     real = holder.get("real")
-    if not real or Path(real).parent != managed_root or not _MANAGED_WORKTREE_RE.fullmatch(Path(real).name):
+    if not real or Path(real).parent != managed_root or not MANAGED_WORKTREE_RE.fullmatch(Path(real).name):
         return "is not a managed .worktrees/<task> worktree"
     if holder.get("locked"):
         return "is locked"
@@ -42,7 +44,7 @@ def _release_hold_reason(
 
 def release_decision(
     holders: Sequence[Mapping[str, Any]], checkout_root: str | Path, sha: str,
-    active_cards: Optional[Mapping[str, str]],
+    active_cards: Optional[Mapping[str, str]], trigger: Trigger = "land",
 ) -> list[tuple[str, Optional[str], str]]:
     """Pure (no I/O): ``(path, hold reason or None, action)`` for every worktree holding a landed branch.
 
@@ -52,10 +54,26 @@ def release_decision(
     Kanban card owning it, or is ``None`` when Kanban ownership could not be read. Only an unlocked
     ``<checkout_root>/.worktrees/t_<hex>`` worktree at exactly ``sha`` that no active card owns may be released: a
     ``clean`` one is removed (``"remove"``), one holding non-regenerable ignored files is only detached
-    (``"detach"``, nothing deleted); any other state holds with its ``detail``."""
+    (``"detach"``, nothing deleted); any other state holds with its ``detail``.
+
+    ``trigger`` (`Trigger`) adds its own hold on top: ``card_exit`` needs ``pushed is True`` (HEAD on an origin
+    remote ref) and, like ``publish``, keeps an ignored-data worktree until land / close; ``archive`` needs
+    ``merged is True``; ``land`` and ``close`` add nothing."""
+    if trigger not in TRIGGERS:
+        raise ValueError(f"unknown housekeeping trigger {trigger!r}")
     managed_root = Path(checkout_root) / ".worktrees"
-    return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards),
+    return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards) or _trigger_hold_reason(h, trigger),
              "detach" if h.get("state") == "ignored" else "remove") for h in holders]
+
+
+def _trigger_hold_reason(holder: Mapping[str, Any], trigger: Trigger) -> Optional[str]:
+    if trigger == "card_exit" and holder.get("pushed") is not True:
+        return "HEAD is not on any origin remote ref (local-only)"
+    if trigger == "archive" and holder.get("merged") is not True:
+        return "not merged into base and no merged/closed Change"
+    if trigger in ("card_exit", "publish") and holder.get("state") == "ignored":
+        return f"kept until land/close: it holds {holder.get('detail')}"
+    return None
 
 
 def _is_git_dir(dirs: list[str], files: list[str]) -> bool:

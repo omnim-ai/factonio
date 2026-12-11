@@ -100,7 +100,7 @@ def logical_size(path: Path, is_regenerable: Callable[[str], bool] = lambda rel:
     below it) counts as regenerable. Stops after ``max_entries`` entries or ``max_seconds`` of ``clock``; an unreadable
     directory or entry is skipped and makes the report inexact."""
     walk = _SizeWalk(is_regenerable, max_entries, max_seconds, clock)
-    walk.exact = _is_real_dir(path)  # a symlinked root is never walked
+    walk.exact = is_real_dir(path)  # a symlinked root is never walked
     stack: list[tuple[str, str, int]] = [(str(path), "", 0)] if walk.exact else []
     while stack and not walk.out_of_budget():
         current, rel, regen = stack.pop()
@@ -114,7 +114,7 @@ def logical_size(path: Path, is_regenerable: Callable[[str], bool] = lambda rel:
     return SizeReport(walk.totals[0], walk.totals[1], walk.exact)
 
 
-def _is_real_dir(path: Path) -> bool:
+def is_real_dir(path: Path) -> bool:
     try:
         return stat.S_ISDIR(os.lstat(path).st_mode)
     except OSError:

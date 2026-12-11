@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
@@ -464,6 +465,10 @@ class LocalForgeAdapter:
         rows = [line.split("\0") for line in require_ok(proc, "git for-each-ref").splitlines() if "\0" in line]
         return tuple(ChangeSummary(change_id=name, head_branch=name, base_branch=base, head_sha=oid.lower())
                      for name, oid in rows if name != base)
+
+    def list_changes(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> tuple[ChangeSummary, ...]:
+        """Local branches keep no merged / closed history: only the open ones, all same-repository."""
+        return tuple(replace(c, is_cross_repository=False) for c in self.list_open_changes(repo, checkout=checkout))
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         return None

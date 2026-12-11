@@ -41,7 +41,7 @@ from .worktree_cards import (
     linked_worktree_admin_dir as _linked_worktree_admin_dir, live_worktree_entry as _live_worktree_entry,
     live_worktree_listing as _live_worktree_listing, lock_held as _lock_held, match_active_card as _match_active_card,
     nested_repo_refusal, origin_full_repo as _origin_full_repo, parse_worktree_porcelain,
-    query_active_cards as _query_active_cards, strip_skip_reason as _strip_skip_reason,
+    query_active_cards as _query_active_cards, release_board, strip_skip_reason as _strip_skip_reason,
     summarize_dirty_state as _summarize_dirty_state,
 )
 from .worktree_remote import (
@@ -57,6 +57,16 @@ from .worktree_release import (
     status_hold as _status_hold,
 )
 from .worktree_prune import prune_single_candidate as _prune_single_candidate
+from .worktree_housekeeping import (
+    WorktreeCleanup as WorktreeCleanup, empty_cleanup as empty_cleanup,
+    housekeep_branch as _housekeep_branch, housekeep_card_exit as _housekeep_card_exit,
+    is_factonio_worker_branch as is_factonio_worker_branch, kanban_workspaces_root as kanban_workspaces_root,
+    metadata_prune_decision as metadata_prune_decision, owned_worktree_label as owned_worktree_label,
+    prune_missing_candidate as _prune_missing_candidate,
+    prune_owned_worktree_metadata as prune_owned_worktree_metadata, sweep_archived_cards as _sweep_archived_cards,
+    workspace_roots as _workspace_roots,
+)
+from .worktree_release import TRIGGERS as TRIGGERS, Trigger as Trigger
 # Public names importable from this module before the split (sourced via siblings to keep the import graph flat).
 from .worktree_cards import (
     INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES, normalize_repo as normalize_repo,
@@ -351,7 +361,8 @@ def _inspect_worktree(
     if card and card.get("workspace_path") and _is_within(str(card["workspace_path"]), wt_path, strict=True):
         entry["active_card_workspace"] = str(card["workspace_path"])
 
-    entry["bucket"], entry["hold_reason"] = _bucket_for(entry)
+    owned_missing = not os.path.lexists(wt_path) and owned_worktree_label(wt_path, main_path, _workspace_roots())
+    entry["bucket"], entry["hold_reason"] = _bucket_for(entry, owned_missing=bool(owned_missing))
     return entry
 
 
@@ -464,18 +475,14 @@ def _prune_repo_candidates(
         return db_required
     # PR state is re-read too; a lookup failure only demotes closed-PR candidates to review.
     prs = _list_prs_by_branch(repo_out.get("repo"))[0] if check_pr else {}
-    touched = False
-    for wt in candidates:
+    for wt in candidates:  # never a closing repository-wide `git worktree prune`: it drops held registrations too
         if db_path is not None and db_path.exists():
             db_required = True
         recheck = partial(_recheck_before_removal, repo_out=repo_out, prs=prs, db_path=db_path, db_required=db_required)
-        attempted = _prune_single_candidate(
+        _prune_single_candidate(
             wt, main_path, recheck, db_path=db_path, db_required=db_required, hold=hold,
-            note_kanban_error=note_kanban_error, removed=removed, errors=errors,
+            note_kanban_error=note_kanban_error, removed=removed, errors=errors, prune_missing=_prune_missing_candidate,
         )
-        touched = touched or attempted
-    if touched:
-        _facade._run_git(["worktree", "prune"], cwd=main_path)
     return db_required
 
 
@@ -781,8 +788,7 @@ def _release_holder(raw: Mapping[str, Any], sha: str, checkout: Path) -> dict[st
 def _release_board(kanban_db_path: Optional[str | Path]) -> tuple[Optional[Path], bool]:
     """``(board path, required)``, resolved once per release: a board that existed (even as a dangling symlink) or
     was named explicitly stays required, so its later disappearance fails closed instead of reading as empty."""
-    db_path = _resolve_kanban_db(kanban_db_path)
-    return db_path, bool(kanban_db_path) or db_path is None or os.path.lexists(db_path)
+    return release_board(_resolve_kanban_db(kanban_db_path), bool(kanban_db_path))
 
 
 def _live_release_reason(
@@ -872,3 +878,9 @@ def _release_local_branch(
         expected_head_sha=sha, checkout=checkout,
     ))
     return None if closed.ok else f"{kept}: {closed.error}"
+
+
+# Implicit housekeeping (`worktree_housekeeping`), judging holders with this module's `_release_holder`.
+housekeep_branch = partial(_housekeep_branch, holder=_release_holder)
+housekeep_card_exit = partial(_housekeep_card_exit, holder=_release_holder)
+sweep_archived_cards = partial(_sweep_archived_cards, holder=_release_holder)
