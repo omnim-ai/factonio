@@ -3146,7 +3146,8 @@ function served(res) {
 function useEvidenceDraft(feature, decisionId, onDrafted) {
   const [state, setState] = useState({ phase: "idle" });
   const liveRef = useRef(true);
-  const inflightRef = useRef(false);
+  const tokenRef = useRef(0);
+  const seqRef = useRef(0);
   useEffect(() => {
     liveRef.current = true;
     return () => {
@@ -3154,14 +3155,17 @@ function useEvidenceDraft(feature, decisionId, onDrafted) {
     };
   }, []);
   const run = () => {
-    if (feature === null || decisionId === null || inflightRef.current)
+    if (feature === null || decisionId === null || tokenRef.current !== 0)
       return;
-    inflightRef.current = true;
+    const token = ++seqRef.current;
+    tokenRef.current = token;
+    const current = () => liveRef.current && tokenRef.current === token;
     setState({ phase: "loading" });
     Promise.resolve().then(() => feature.request(decisionId)).then((raw) => {
-      const res = served(raw);
-      if (!liveRef.current)
+      if (!current())
         return;
+      tokenRef.current = 0;
+      const res = served(raw);
       if (res === null) {
         setState({ phase: "error", message: MALFORMED });
         return;
@@ -3169,14 +3173,20 @@ function useEvidenceDraft(feature, decisionId, onDrafted) {
       setState({ phase: "done", res });
       onDrafted(res);
     }, (err) => {
+      if (!current())
+        return;
+      tokenRef.current = 0;
       const e = parseV2Error(err);
-      if (liveRef.current)
-        setState({ phase: "error", message: e.status === 429 ? BUSY : e.message });
-    }).finally(() => {
-      inflightRef.current = false;
+      setState({ phase: "error", message: e.status === 429 ? BUSY : e.message });
     });
   };
-  return { state, run };
+  const cancel = () => {
+    if (tokenRef.current === 0)
+      return;
+    tokenRef.current = 0;
+    setState({ phase: "idle" });
+  };
+  return { state, run, cancel };
 }
 var EVIDENCE_MODEL_ROUTE = "/settings?tab=config:model&aux=factonio_evidence";
 function openEvidenceModel(e) {
@@ -3702,6 +3712,7 @@ function useComposerForm({ target, phases, phaseFeed, scope, base, initial, busy
   const draft = withDefaultPhase(edited, target, phases);
   const [shown, setShown] = useState({});
   const [guard, setGuard] = useState(false);
+  const postingRef = useRef(false);
   const waiting = !phaseFeed.cached;
   const update = (next) => setDraft((d) => {
     const out = next(withDefaultPhase(d, target, phases));
@@ -3717,21 +3728,28 @@ function useComposerForm({ target, phases, phaseFeed, scope, base, initial, busy
     else
       onClose(false);
   };
-  const submit = async (e) => {
+  const submit = async (e, beforePost) => {
     e?.preventDefault?.();
-    if (waiting)
+    if (waiting || postingRef.current)
       return;
     const errors = draftErrors(draft, phases);
     setShown(errors);
     if (Object.keys(errors).length > 0)
       return;
-    const saved = await onPost(decisionBody(draft, target, scope));
+    postingRef.current = true;
+    beforePost?.();
+    let saved;
+    try {
+      saved = await onPost(decisionBody(draft, target, scope));
+    } finally {
+      postingRef.current = false;
+    }
     if (saved === null)
       return;
     host.notify({ kind: "success", message: SAVED[draft.kind] ?? "Decision recorded" });
     onSaved(saved);
   };
-  return { draft, shown, guard, setGuard, waiting, locked: busy, update, set, requestClose, submit };
+  return { draft, shown, guard, setGuard, waiting, locked: busy, posting: () => postingRef.current, update, set, requestClose, submit };
 }
 function TextField({ form }) {
   const { draft, shown, locked, set } = form;
@@ -3878,8 +3896,16 @@ function Fields({ props, form, draftState, onDraft }) {
 function Composer(props) {
   const { mode, target, restored, busy, error } = props;
   const form = useComposerForm(props);
-  const applyDraft = (res) => form.update((d) => applyEvidenceDraft(d, res));
+  const applyDraft = (res) => {
+    if (!form.posting())
+      form.update((d) => applyEvidenceDraft(d, res));
+  };
   const draft = useEvidenceDraft(mode === "evidence" ? props.drafting : null, target?.id ?? null, applyDraft);
+  const save = (e) => form.submit(e, draft.cancel);
+  const runDraft = () => {
+    if (!form.posting())
+      draft.run();
+  };
   const label = submitLabel(form.draft);
   return /* @__PURE__ */ jsxs14("form", {
     className: "fc2-led-composer",
@@ -3889,7 +3915,7 @@ function Composer(props) {
     noValidate: true,
     onKeyDown: onEscape(form.requestClose),
     onSubmit: (e) => {
-      form.submit(e);
+      save(e);
     },
     children: [
       /* @__PURE__ */ jsx16("h3", {
@@ -3910,7 +3936,7 @@ function Composer(props) {
         props,
         form,
         draftState: draft.state,
-        onDraft: draft.run
+        onDraft: runDraft
       }, "f"),
       error === null ? null : /* @__PURE__ */ jsx16("p", {
         className: "fc2-err",
@@ -3923,7 +3949,7 @@ function Composer(props) {
       }, "guard") : /* @__PURE__ */ jsx16(Foot, {
         anchored: isAnchored(mode),
         label,
-        children: actionRow(label, busy, form.waiting, form.submit, form.requestClose)
+        children: actionRow(label, busy, form.waiting, save, form.requestClose)
       }, "foot")
     ]
   });

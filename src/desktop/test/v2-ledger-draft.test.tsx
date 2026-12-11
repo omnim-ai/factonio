@@ -384,6 +384,54 @@ describe('Draft from session', () => {
     expect([evInputs(late.at()), named(late.at(), 'why').props['value']]).toEqual([['', ''], ''])
   })
 
+  /** Owner evidence typed, a draft in flight, then Save in flight; `settleDraft` answers the draft while Save is pending. */
+  async function saveDuringDraft(settleDraft: (gate: ReturnType<typeof deferred<unknown>>) => void) {
+    const gate = deferred<unknown>()
+    const saving = deferred<unknown>()
+    let saves = 0
+    v2Env()
+    const l = mountLedger('&preset=flagged', path => {
+      if (path === '/v2/trail/evidence-draft') return gate.promise
+      if (path === '/v2/trail/decisions') return ++saves === 1 ? saving.promise : { ok: true, replayed: false, decision: item('d_new', { flagged: false }) }
+      return {}
+    })
+    click(act(row(l.at(), 'd_fix'), 'add-evidence'))
+    change(named(l.at(), 'why'), 'Owner correction.')
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 key')), 'url')
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 value')), 'https://owner/proof')
+    click(act(l.at(), 'draft-evidence'))
+    await settle()
+    click(act(l.at(), 'save'))
+    await settle()
+    const pending = l.at()
+    // Save took over: the draft spinner is gone and drafting cannot start beside the pending post.
+    expect([act(pending, 'save').props['disabled'], act(pending, 'draft-evidence').props['disabled'], act(pending, 'draft-evidence').props['aria-busy']]).toEqual([true, true, 'false'])
+    settleDraft(gate)
+    await settle()
+    const after = l.at()
+    expect([evInputs(after), named(after, 'why').props['value'], find(form(after), byAttr('data-draft-error', 'true')), find(form(after), byAttr('className', 'fc2-led-draft-status'))])
+      .toEqual([['url', 'https://owner/proof'], 'Owner correction.', null, null])
+    saving.reject(new Error('Network connection lost'))
+    await settle()
+    expect(normText(get(form(l.at()), n => n.props['role'] === 'alert' && n.props['data-draft-error'] === undefined))).toBe('Factonio could not be reached. Check that Hermes is running.')
+    click(act(l.at(), 'save'))
+    await settle()
+    return postsTo(l.m, '/v2/trail/decisions')
+  }
+
+  test('a draft answering while Save is in flight never changes the posted body: an ambiguous failure retries it unchanged, same key', async () => {
+    const posts = await saveDuringDraft(gate => gate.resolve(draftRes()))
+    expect(posts.length).toBe(2)
+    expect(posts[0]?.['evidence']).toEqual({ url: 'https://owner/proof' })
+    expect(posts[1]).toEqual(must(posts[0]))
+    expect(posts[1]?.['idempotency_key']).toBe(posts[0]?.['idempotency_key'])
+  })
+
+  test('a draft failing while Save is in flight shows no draft error and leaves the Save error and retry alone', async () => {
+    const posts = await saveDuringDraft(gate => gate.reject(new Error('409: {"detail":{"code":"conflict","message":"This row is no longer flagged."}}')))
+    expect([posts.length, posts[1]]).toEqual([2, must(posts[0])])
+  })
+
   test('a key the owner typed while drafting keeps the owner\'s value: the proposal is skipped, said so, and Save posts the owner\'s', async () => {
     const gate = deferred<unknown>()
     const l = openEvidence(() => gate.promise)

@@ -34,31 +34,46 @@ function served(res: unknown): EvidenceDraftResponse | null {
   return r as EvidenceDraftResponse
 }
 
-/** The draft request of one composer: single-flight, and a late answer after the composer closed is dropped. */
+/**
+ * The draft request of one composer: single-flight; `cancel` (Save starting) drops the request in flight, and a late
+ * answer after the composer closed or after `cancel` is dropped, so it never touches the form.
+ */
 export function useEvidenceDraft(feature: DraftFeature | null, decisionId: string | null, onDrafted: (res: EvidenceDraftResponse) => void) {
   const [state, setState] = useState<DraftState>({ phase: 'idle' })
   const liveRef = useRef(true)
-  const inflightRef = useRef(false)
+  // The current request's token; 0 while none is in flight. A callback whose token is no longer current is dropped.
+  const tokenRef = useRef(0)
+  const seqRef = useRef(0)
   useEffect(() => {
     liveRef.current = true
     return () => { liveRef.current = false }
   }, [])
   const run = () => {
-    if (feature === null || decisionId === null || inflightRef.current) return
-    inflightRef.current = true
+    if (feature === null || decisionId === null || tokenRef.current !== 0) return
+    const token = ++seqRef.current
+    tokenRef.current = token
+    const current = () => liveRef.current && tokenRef.current === token
     setState({ phase: 'loading' })
     Promise.resolve().then(() => feature.request(decisionId)).then(raw => {
+      if (!current()) return
+      tokenRef.current = 0
       const res = served(raw)
-      if (!liveRef.current) return
       if (res === null) { setState({ phase: 'error', message: MALFORMED }); return }
       setState({ phase: 'done', res })
       onDrafted(res)
     }, (err: unknown) => {
+      if (!current()) return
+      tokenRef.current = 0
       const e = parseV2Error(err)
-      if (liveRef.current) setState({ phase: 'error', message: e.status === 429 ? BUSY : e.message })
-    }).finally(() => { inflightRef.current = false })
+      setState({ phase: 'error', message: e.status === 429 ? BUSY : e.message })
+    })
   }
-  return { state, run }
+  const cancel = () => {
+    if (tokenRef.current === 0) return
+    tokenRef.current = 0
+    setState({ phase: 'idle' })
+  }
+  return { state, run, cancel }
 }
 
 /** Factonio: Evidence lives in Agent settings, beside the other auxiliary model slots. */

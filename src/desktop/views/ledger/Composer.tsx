@@ -1,5 +1,5 @@
 import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode } from 'react'
-import { host, useState } from '../../api/runtime'
+import { host, useRef, useState } from '../../api/runtime'
 import { Badge } from '../../components/Badge'
 import type { EvidenceDraftResponse, LedgerItem, TaxonomyPhase } from '../../types/api.generated'
 import { WHY_MAX, applyEvidenceDraft, decisionBody, draftErrors, isAnchored, isDirty, overrideCodes, withDefaultPhase } from './draft'
@@ -193,6 +193,8 @@ function useComposerForm({ target, phases, phaseFeed, scope, base, initial, busy
   const draft = withDefaultPhase(edited, target, phases)
   const [shown, setShown] = useState<DraftErrors>({})
   const [guard, setGuard] = useState(false)
+  // Live, unlike `busy` (a render-time value): true from the moment this composer posts until the post settles.
+  const postingRef = useRef(false)
   // Without a served taxonomy there is no phase to choose: phase and Save wait for it.
   const waiting = !phaseFeed.cached
   // Keeping the draft is idempotent, so a replayed updater is harmless.
@@ -207,19 +209,27 @@ function useComposerForm({ target, phases, phaseFeed, scope, base, initial, busy
     if (isDirty(draft, base)) setGuard(true)
     else onClose(false)
   }
-  const submit = async (e?: FormEvent) => {
+  /** `beforePost` runs synchronously once the body is final, before it is posted. */
+  const submit = async (e?: FormEvent, beforePost?: () => void) => {
     e?.preventDefault?.()
-    if (waiting) return
+    if (waiting || postingRef.current) return
     const errors = draftErrors(draft, phases)
     setShown(errors)
     if (Object.keys(errors).length > 0) return
-    const saved = await onPost(decisionBody(draft, target, scope))
+    postingRef.current = true
+    beforePost?.()
+    let saved: LedgerItem | null
+    try {
+      saved = await onPost(decisionBody(draft, target, scope))
+    } finally {
+      postingRef.current = false
+    }
     if (saved === null) return
     host.notify({ kind: 'success', message: SAVED[draft.kind] ?? 'Decision recorded' })
     onSaved(saved)
   }
   // Edits made while a post is in flight would be lost when it succeeds and clears the draft.
-  return { draft, shown, guard, setGuard, waiting, locked: busy, update, set, requestClose, submit }
+  return { draft, shown, guard, setGuard, waiting, locked: busy, posting: () => postingRef.current, update, set, requestClose, submit }
 }
 
 type Form = ReturnType<typeof useComposerForm>
@@ -289,19 +299,23 @@ function Fields({ props, form, draftState, onDraft }: { props: ComposerProps; fo
 export function Composer(props: ComposerProps) {
   const { mode, target, restored, busy, error } = props
   const form = useComposerForm(props)
-  const applyDraft = (res: EvidenceDraftResponse) => form.update(d => applyEvidenceDraft(d, res))
+  // A posted body is final: a draft answering while it is in flight must never change it (an ambiguous failure is
+  // retried with the same body and idempotency key). Save cancels the draft in flight; this guard is the backstop.
+  const applyDraft = (res: EvidenceDraftResponse) => { if (!form.posting()) form.update(d => applyEvidenceDraft(d, res)) }
   const draft = useEvidenceDraft(mode === 'evidence' ? props.drafting : null, target?.id ?? null, applyDraft)
+  const save = (e?: FormEvent) => form.submit(e, draft.cancel)
+  const runDraft = () => { if (!form.posting()) draft.run() }
   const label = submitLabel(form.draft)
   return <form className="fc2-led-composer" data-mode={mode} data-anchor={isAnchored(mode) ? 'row' : undefined} aria-labelledby="fc2-led-composer-title" noValidate
-    onKeyDown={onEscape(form.requestClose)} onSubmit={(e: FormEvent) => { void form.submit(e) }}>
+    onKeyDown={onEscape(form.requestClose)} onSubmit={(e: FormEvent) => { void save(e) }}>
     <h3 key="h" id="fc2-led-composer-title" className="fc2-led-composer-title">{TITLES[mode]}</h3>
     <p key="s" className="fc2-help">{SUBS[mode]}</p>
     {restored ? <p key="r" className="fc2-note fc2-led-restored" role="status">{'Draft restored from earlier.'}</p> : null}
-    <Fields key="f" props={props} form={form} draftState={draft.state} onDraft={draft.run} />
+    <Fields key="f" props={props} form={form} draftState={draft.state} onDraft={runDraft} />
     {error === null ? null : <p key="err" className="fc2-err" role="alert">{error}</p>}
     {form.guard
       ? <GuardBar key="guard" setGuard={form.setGuard} onClose={props.onClose} />
-      : <Foot key="foot" anchored={isAnchored(mode)} label={label}>{actionRow(label, busy, form.waiting, form.submit, form.requestClose)}</Foot>}
+      : <Foot key="foot" anchored={isAnchored(mode)} label={label}>{actionRow(label, busy, form.waiting, save, form.requestClose)}</Foot>}
   </form>
 }
 
