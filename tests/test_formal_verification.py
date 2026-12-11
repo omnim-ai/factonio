@@ -1654,6 +1654,9 @@ class TestPublishMergeTraces(unittest.TestCase):
         self.assertEqual(expanded("--spec", "publish-merge"), (PUBLISH_MERGE_CONFIG_REL, None, True, None))
         self.assertEqual(expanded("--spec", "publish-merge", "--config", "x.json", "--trace", "t.jsonl"),
                          ("x.json", None, False, "t.jsonl"))
+        self.assertEqual(expanded("--spec", "publish-merge", "--config", "x.json"), ("x.json", None, False, None))
+        self.assertEqual(expanded("--spec", "publish-merge", "--self-trace-publish-merge"),
+                         (PUBLISH_MERGE_CONFIG_REL, None, True, None))
         self.assertEqual(expanded("--spec", ".factonio/formal/publish_merge.qnt"),
                          (None, ".factonio/formal/publish_merge.qnt", False, None))
 

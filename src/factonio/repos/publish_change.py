@@ -307,6 +307,18 @@ def _publish_check_local(
 def _publish_push(
     finish: _Finish, cwd: Path, clean_remote: str, sha: str, clean_branch: str,
 ) -> Optional[dict[str, Any]]:
+    # Git matches a push source against local ref names (git-rev-parse(1) rules) before object ids, so a ref named
+    # like the SHA would push its own tip instead of the approved commit.
+    shadows = [f"refs/{sha}", f"refs/tags/{sha}", f"refs/heads/{sha}", f"refs/remotes/{sha}"]
+    try:
+        refs = _facade._run_git(["for-each-ref", "--format=%(refname)", *shadows], cwd=cwd, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return finish("refused", "git_unavailable", f"cannot list local refs: {exc}")
+    if refs.returncode != 0:
+        return finish("refused", "git_unavailable", git_err(refs, "for-each-ref"))
+    if refs.stdout.strip():
+        return finish("refused", "ambiguous_ref",
+                      f"A local ref is named after {sha}; git push would send its tip, not the verified commit")
     try:
         push = _facade._run_git(["push", clean_remote, f"{sha}:refs/heads/{clean_branch}"], cwd=cwd, timeout=120)
     except (OSError, subprocess.SubprocessError) as exc:

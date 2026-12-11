@@ -596,9 +596,9 @@ def _authorization_refusal(
     """Why `land_authorization` over the gate / consent ``facts`` and the Verify state at exactly ``sha`` refuses the
     landing (``None``: it allows); an owner countersign covering the failing set marks ``res`` ``countersigned``."""
     accepted, outcome = _verify_outcome(entry, gate, sha, res["workstream"])
-    if accepted:
-        res.update(countersigned=True, countersign_decision_id=accepted)
     decision = land_authorization(**facts, **verify_facts(outcome, countersigned=bool(accepted)))
+    if accepted and decision.allowed:
+        res.update(countersigned=True, countersign_decision_id=accepted)
     return decision_refusal(decision, held_refusal(outcome))
 
 

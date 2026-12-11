@@ -1,12 +1,13 @@
-"""Pure Core: the publish / land-gate authorization decisions (zero I/O, stdlib only).
+"""Pure Core: the publish / land-gate authorization decisions (zero I/O; stdlib and `foundation.validators` only).
 
 `land_authorization` / `publish_authorization` are the complete fail-closed decision tables every production shell
 obeys: `repos.publish_merge` (``merge_pr`` / ``land_change``) and `repos.publish_change` (``publish_pr``) gather the
 facts (`pr_gate_facts` / `forge_gate_facts`, `verify_facts`, `approval_status`) and refuse with the decided check;
 `entrypoints.agent_tools_policy` routes the ``merge_policy`` / ``publish_policy`` consent through `needs_approval`.
 `.factonio/formal/publish_merge.qnt` models both tables and `tools/formal_trace_check.py --spec publish-merge`
-replays their real transitions against the model. Any value outside the documented vocabulary refuses (an unknown
-policy or rigor is treated as the strictest one). The `*_refusal` helpers render the shells' refusal messages.
+replays their real transitions against the model. An out-of-vocabulary fact refuses; an unknown policy or rigor falls
+back to the stricter check (an exact-head human approval, passing Panel consensus) rather than refusing outright.
+The `*_refusal` helpers render the shells' refusal messages.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from typing import Any, Mapping, Optional
+
+from ..foundation.validators import is_full_sha
 
 CI_STATUSES = ("green", "pending", "failing", "error")
 HEAD_STATUSES = ("exact", "stale")
@@ -80,7 +83,7 @@ def land_authorization(
         return _refuse("merge_gate", f"the Merge Gate is {_label(ci_status, CI_STATUSES)}, not green")
     if conflict is not False:
         return _refuse("conflict", "the Change conflicts with (or must be rebased onto) its base")
-    if verify_state not in LANDABLE_VERIFY_STATES:
+    if not isinstance(verify_state, str) or verify_state not in LANDABLE_VERIFY_STATES:
         return _refuse("verify_state", f"the Verify verdict is {_label(verify_state, VERIFY_STATES)}")
     if rigor != "standard" and verify_state == "untracked":
         return _refuse("panel_consensus", "a high-rigor Change needs pass Verification Panel consensus; it has no "
@@ -117,7 +120,8 @@ def approval_status(approved_head_sha: Any, head_sha: Any) -> str:
     being landed, or the commit being pushed; never a merely patch-continuous verified head), else ``stale_head``."""
     if approved_head_sha is None:
         return "none"
-    return "exact_head" if isinstance(head_sha, str) and approved_head_sha == head_sha else "stale_head"
+    exact = is_full_sha(approved_head_sha) and is_full_sha(head_sha) and approved_head_sha.lower() == head_sha.lower()
+    return "exact_head" if exact else "stale_head"
 
 
 def merge_gate_facts(gate: Mapping[str, Any]) -> dict[str, Any]:
@@ -158,8 +162,9 @@ def forge_gate_facts(gate: Mapping[str, Any], sha: str, *, landed: bool) -> dict
 def verify_facts(outcome: VerifyOutcome, *, countersigned: bool) -> dict[str, str]:
     """The Verify facts of ``outcome``: ``untracked`` for an `VerifyOutcome.untracked` Change (nothing verified),
     ``pass`` for any other outcome without a refusal; ``countersigned`` when an exact-head owner
-    countersign covers its failing set; the failing verdict / consensus of a countersignable one; else ``missing`` (no
-    landable verdict is proven). A Verification Panel round is ``high`` rigor with its consensus."""
+    countersign covers its failing set; the failing verdict / ``reject`` / ``inconclusive`` consensus of a
+    countersignable one; else ``missing`` (no landable verdict is proven).
+    A Verification Panel round is ``high`` rigor with its consensus."""
     if outcome.refusal is None:
         state = "untracked" if outcome.untracked else "pass"
     elif not outcome.countersignable:
@@ -167,7 +172,8 @@ def verify_facts(outcome: VerifyOutcome, *, countersigned: bool) -> dict[str, st
     elif countersigned:
         state = "countersigned"
     elif outcome.panel_id is not None:
-        state = str(outcome.panel_consensus)
+        consensus = outcome.panel_consensus
+        state = consensus if consensus in ("reject", "inconclusive") else "missing"
     else:
         state = "reject" if "reject" in outcome.verdicts.values() else "inconclusive"
     panel = outcome.panel_round

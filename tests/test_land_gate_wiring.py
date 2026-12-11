@@ -308,6 +308,64 @@ class TestPublishPrObeysPublishAuthorization(unittest.TestCase):
             self.assertEqual((res["check"], res["pushed"], gh.calls), ("head_drift", False, []))
             self.assertIsNone(fx.origin_ref("feat/x"))
 
+    def test_uppercase_exact_head_approval_publishes(self):
+        with isolated_hermes_home(), _git_env():
+            fx = PublishFixture(Path(os.environ["HERMES_HOME"]))
+            res, _, spy = self._publish(fx, publish_policy="ask", approved_head_sha=fx.sha.upper())
+            self.assertTrue(res["published"], res)
+            self.assertEqual(spy.call_args.kwargs["approval"], "exact_head")
+
+    def test_a_local_ref_named_after_the_sha_refuses_before_any_push(self):
+        with isolated_hermes_home(), _git_env():
+            fx = PublishFixture(Path(os.environ["HERMES_HOME"]))
+            with _git_env():
+                _git(fx.local, "checkout", "-q", "-b", "decoy", fx.sha)
+                decoy = _commit(fx.local, {"evil.txt": "e\n"}, "unapproved")
+                _git(fx.local, "checkout", "-q", "main")
+            for ref in (f"refs/heads/{fx.sha}", f"refs/tags/{fx.sha}", f"refs/remotes/{fx.sha}/HEAD", f"refs/{fx.sha}"):
+                with self.subTest(ref=ref):
+                    _git(fx.local, "update-ref", ref, decoy)
+                    res, gh, _ = self._publish(fx)
+                    self.assertEqual((res["ok"], res["refused"], res["check"], res["pushed"], gh.calls),
+                                     (False, True, "ambiguous_ref", False, []), res)
+                    self.assertIsNone(fx.origin_ref("feat/x"))
+                    _git(fx.local, "update-ref", "-d", ref)
+            res, _, _ = self._publish(fx)
+            self.assertTrue(res["published"], res)
+            self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
+
+
+class TestLandShellRecordsOnlyAuthorizedCountersigns(unittest.TestCase):
+    def test_a_refused_landing_never_records_the_countersign(self):
+        from factonio.repos import publish_merge
+
+        outcome = VerifyOutcome("rejected", verdicts={"t1": "reject"})
+        facts = {"ci_status": "green", "conflict": False, "head_status": "exact", "merge_policy": "ask"}
+        for approval, refused in (("none", True), ("exact_head", False)):
+            res: dict[str, Any] = {"workstream": "w"}
+            with self.subTest(approval=approval), \
+                    mock.patch(f"{PM}._verify_outcome", return_value=("d_1", outcome)):
+                why = publish_merge._authorization_refusal(res, {}, {}, SHA, {**facts, "approval": approval})
+                self.assertEqual(why is not None, refused, why)
+                self.assertEqual(res.get("countersign_decision_id"), None if refused else "d_1")
+                self.assertEqual(res.get("countersigned"), None if refused else True)
+
+
+class TestVerifiedHeadRefusalNeedsFullShas(unittest.TestCase):
+    def test_a_recorded_ref_name_never_reaches_patch_continuity(self):
+        from factonio.repos import publish_verify
+
+        with mock.patch.object(publish_verify, "verify_patch_continuity") as continuity:
+            for recorded, live in (("main", SHA), ("HEAD~1", SHA), (OTHER, "main"), (OTHER[:12], SHA)):
+                with self.subTest(recorded=recorded, live=live):
+                    why = publish_verify._verified_head_refusal(recorded, live_head=live, allow_patch_continuity=True,
+                                                                cwd=Path("."), base_branch="main")
+                    self.assertIn("not a full commit SHA", why or "")
+            self.assertIsNone(publish_verify._verified_head_refusal(SHA.upper(), live_head=SHA,
+                                                                    allow_patch_continuity=False, cwd=None,
+                                                                    base_branch=None))
+        continuity.assert_not_called()
+
 
 class TestPolicyConsentRoutesThroughLandGate(unittest.TestCase):
     setUp = ask_suite.TestPolicyGate.setUp

@@ -253,6 +253,8 @@ def _verified_head_refusal(
     if not isinstance(recorded, str) or not recorded.strip() or not live_head:
         return None
     verified, live = recorded.strip().lower(), str(live_head).lower()
+    if not is_full_sha(verified) or not is_full_sha(live):
+        return "the verdict head or the live PR head is not a full commit SHA; re-verify"
     if verified == live:
         return None
     mismatch = f"the verdict was recorded for head {verified} but the live PR head is {live}"

@@ -518,8 +518,10 @@ def _apply_preset(args: argparse.Namespace) -> None:
         return
     config, flag = preset
     args.spec = None
+    explicit_config = bool(args.config)
     args.config = args.config or config
-    if not (args.trace or args.self_trace_panel or args.self_trace_fast_path):
+    explicit_trace = args.trace or args.self_trace_panel or args.self_trace_fast_path or args.self_trace_publish_merge
+    if not (explicit_config or explicit_trace):
         setattr(args, flag, True)
 
 

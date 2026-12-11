@@ -160,6 +160,11 @@ class TestShellFacts(unittest.TestCase):
         self.assertEqual(lg.approval_status(OTHER, SHA), "stale_head")
         self.assertEqual(lg.approval_status("", SHA), "stale_head")
         self.assertEqual(lg.approval_status(SHA, None), "stale_head")
+        for approved, head in ((SHA.upper(), SHA), (SHA, SHA.upper()), ("C" * 64, "c" * 64)):
+            self.assertEqual(lg.approval_status(approved, head), "exact_head", approved)
+        for approved, head in (("main", "main"), ("a" * 39, "a" * 39), ("a" * 41, "a" * 41), ("g" * 40, "g" * 40),
+                               (SHA, "main"), ("c" * 64, "c" * 40), ([SHA], SHA)):
+            self.assertEqual(lg.approval_status(approved, head), "stale_head", approved)
 
     def test_merge_gate_facts(self):
         def facts(**gate: Any) -> tuple[str, bool]:
@@ -228,6 +233,16 @@ class TestShellFacts(unittest.TestCase):
         self.assertEqual(facts(lg.VerifyOutcome(None, panel_round="pass")),
                          {"verify_state": "pass", "rigor": "high", "panel_consensus": "pass"})
         self.assertEqual(facts(lg.VerifyOutcome("no", panel_round="none"))["rigor"], "high")
+        for consensus, state in (("reject", "reject"), ("pass", "missing"), ("pending", "missing"), (None, "missing")):
+            refused = lg.VerifyOutcome("no", panel_id="p1", panel_consensus=consensus, panel_round="pass")
+            self.assertEqual(facts(refused)["verify_state"], state, consensus)
+            self.assertEqual(facts(refused, True)["verify_state"], "countersigned")
+
+    def test_unhashable_verify_state_refuses_instead_of_raising(self):
+        for bad in ([], {}, ["pass"]):
+            decision = lg.land_authorization(**{**GREEN, "verify_state": bad})
+            self.assertEqual((decision.allowed, decision.check, decision.reason),
+                             (False, "verify_state", "the Verify verdict is unknown"))
 
     def test_unread_verify_facts_refuse_and_gate_checks_precede_them(self):
         self.assertEqual(lg.land_authorization(**{**GREEN, **lg.UNREAD_VERIFY}).check, "verify_state")
