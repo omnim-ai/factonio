@@ -1145,13 +1145,28 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, path, sha = self._local_fixture(home)
             boom = RuntimeError(f"release exploded in {repo}")
-            with mock.patch("factonio.repos.worktrees.release_local_branch", side_effect=boom):
+            with mock.patch("factonio.repos.worktrees._release_local_branch", side_effect=boom):
                 out = self._land_local(sha)
             self.assertEqual((out["ok"], out["merged"]), (True, True), out)
             self.assertEqual(out["worktree_cleanup"]["errors"], [
                 {"worktree": None, "branch": "feat/x", "error": "RuntimeError: release exploded in <checkout>"}])
+            self.assertEqual(out["worktree_cleanup"]["held"], [])
             self._assert_recorded("land_change", out, home)
             self.assertEqual((path.is_dir(), _git(repo, "rev-parse", "refs/heads/feat/x")), (True, sha))
+
+    def test_an_io_failure_caught_inside_the_local_release_is_an_error_not_a_hold(self):
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._local_fixture(home)
+            before = self._snapshot(path)
+            boom = OSError(f"release IO failed in {repo}")
+            with mock.patch("factonio.repos.worktrees._remove_holders", side_effect=boom):
+                out = self._land_local(sha)
+            self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+            self.assertEqual(out["error"], f"landed, but branch 'feat/x' was kept: release IO failed in {repo}")
+            self.assertEqual(out["worktree_cleanup"], _cleanup(
+                errors=[{"worktree": None, "branch": "feat/x", "error": "OSError: release IO failed in <checkout>"}]))
+            self._assert_recorded("land_change", out, home)
+            self.assertEqual((self._snapshot(path), _git(repo, "rev-parse", "refs/heads/feat/x")), (before, sha))
 
     def test_local_landing_reports_detached_and_held_worktrees_path_free(self):
         land = TestLocalLandingReleasesBuildWorktree

@@ -819,6 +819,16 @@ def release_local_branch(
     and again right before the deletion, keeps it. Returns ``(why the branch was kept or None, release notes)``, one
     note per detached worktree (nothing is touched when any holder is held). Re-running after a crash, or with the
     branch already gone, succeeds."""
+    warning, notes, _ = _release_local(entry, branch, sha, base_branch, landed_sha, kanban_db_path)
+    return warning, notes
+
+
+def _release_local(
+    entry: Mapping[str, Any], branch: str, sha: str, base_branch: Any, landed_sha: Optional[str],
+    kanban_db_path: Optional[str | Path],
+) -> tuple[Optional[str], list[str], Optional[BaseException]]:
+    """`release_local_branch`'s ``(warning, notes)`` plus the operational exception it caught into that warning
+    (``None`` for a success or a safety refusal)."""
     kept = f"branch {branch!r} was kept"  # repr: an invalid name is echoed escaped
     notes: list[str] = []
     try:  # fail closed before any git call
@@ -827,11 +837,11 @@ def release_local_branch(
         validate_change_id(branch, forge="local", field="branch")
         base = str(validate_change_id(base_branch, forge="local", field="base_branch"))
     except ValueError as exc:
-        return f"{kept}: {exc}", notes
+        return f"{kept}: {exc}", notes, None
     try:
-        return _release_local_branch(entry, branch, sha, (base, landed), kanban_db_path, kept, notes), notes
+        return _release_local_branch(entry, branch, sha, (base, landed), kanban_db_path, kept, notes), notes, None
     except FORGE_ERRORS as exc:  # the landing already happened: report, never lose its trail row
-        return f"{kept}: {exc}", notes
+        return f"{kept}: {exc}", notes, exc
 
 
 def _remove_holders(
@@ -915,7 +925,8 @@ def release_local_cleanup(
 ) -> tuple[Optional[str], list[str], WorktreeCleanup]:
     """`release_local_branch` (unchanged semantics) after a targeted prune of the checkout's dead owned
     registrations, with its outcome folded into a `WorktreeCleanup`: holders gone afterwards are ``removed``, holders
-    left off the branch ``detached``, a kept branch ``held`` (its scrubbed warning) and a branch at ``sha`` before
+    left off the branch ``detached``, a branch kept by a safety refusal ``held`` (its scrubbed warning), one kept by
+    an operational failure (an exception, even one the release caught) ``errors``, and a branch at ``sha`` before
     and gone after ``branches_deleted``. Returns ``(warning, release notes, cleanup)``; never raises."""
     out, scope, checkout = empty_cleanup(), _loose_scope(entry), entry_checkout(entry)
     before: Optional[_BranchState] = None
@@ -927,16 +938,17 @@ def release_local_cleanup(
     except Exception as exc:  # the landing already happened: the release below still decides alone
         _note_error(out, scope, None, None, exc)
     try:
-        warning, notes = release_local_branch(entry, branch, sha, base_branch=base_branch, landed_sha=landed_sha,
-                                              kanban_db_path=kanban_db_path)
+        warning, notes, failure = _release_local(entry, branch, sha, base_branch, landed_sha, kanban_db_path)
     except Exception as exc:  # an unexpected failure keeps the branch and never loses the landing's trail row
-        warning, notes = _scrub(scope, f"branch {branch!r} was kept: {type(exc).__name__}: {exc}"), []
-        _note_error(out, scope, None, branch, exc)
+        warning, notes, failure = _scrub(scope, f"branch {branch!r} was kept: {type(exc).__name__}: {exc}"), [], exc
+    if failure is not None:  # an operational failure is an error; only a safety refusal is held
+        _note_error(out, scope, None, branch, failure)
+    refusal = None if failure is not None else warning
     try:
         if before is not None and checkout is not None:
-            _fold_release(out, scope, branch, sha, before, _branch_state(checkout, branch), notes, warning)
-        elif warning:
-            out["held"].append({"worktree": None, "branch": branch, "reason": _scrub(scope, warning)})
+            _fold_release(out, scope, branch, sha, before, _branch_state(checkout, branch), notes, refusal)
+        elif refusal:
+            out["held"].append({"worktree": None, "branch": branch, "reason": _scrub(scope, refusal)})
     except Exception as exc:  # reporting only
         _note_error(out, scope, None, branch, exc)
     return warning, notes, out
