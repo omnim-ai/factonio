@@ -14,7 +14,8 @@ Config (`.factonio/structure.json`, unknown keys rejected):
 
 Globs match whole ``/``-separated paths: ``*``, ``?`` and ``[...]`` stay inside one segment and a ``**`` segment
 spans zero or more segments (``**/*.py`` matches ``a.py`` and ``a/b/c.py``). A glob must not be empty, start with
-``/``, contain ``\\``, or have an empty, ``.`` or ``..`` segment.
+``/``, contain ``\\``, or have an empty, ``.`` or ``..`` segment, an unclosed ``[`` or a reversed range (``[z-a]``).
+Matching is a backtracking-free dynamic program over segments and characters.
 
 Scope: ``git ls-files -z`` plus untracked, non-ignored files (``--others --exclude-standard``) below ``--root``, or a
 bounded directory walk (skipping ``.git``) outside git. Symlinks and other non-regular entries are skipped, never
@@ -44,13 +45,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import functools
+import itertools
 import json
+import operator
 import os
-import re
 import stat
 import subprocess
 import sys
-import warnings
 from pathlib import Path
 from typing import Any, Iterable, Mapping, NamedTuple, Optional
 from urllib.parse import quote
@@ -74,60 +76,93 @@ def validate_glob(value: Any, what: str) -> str:
     if any(part in ("", ".", "..") for part in value.split("/")):
         raise ValueError(f"{what} {value!r} must not have an empty, '.' or '..' segment")
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            glob_regex(value)
-    except (re.error, FutureWarning) as exc:
+        compile_glob(value)
+    except ValueError as exc:
         raise ValueError(f"{what} {value!r} is not a valid glob: {exc}") from None
     return value
 
 
-def _class_re(segment: str, start: int) -> tuple[str, int]:
-    """The regex for the ``[...]`` class opening at ``start`` (never matching ``/``) and the index after it."""
+STAR, ANY = ("*",), ("?",)
+
+
+def _class_token(segment: str, start: int) -> tuple[tuple[Any, ...], int]:
+    """The ``("[", negated, ((lo, hi), ...))`` token of the ``[...]`` class opening at ``start`` and the index after
+    it; a leading ``]`` is literal. ``ValueError`` when it is unclosed or has a reversed range."""
     first = start + 2 if segment[start + 1:start + 2] == "!" else start + 1
-    end = segment.find("]", first + 1 if segment[first:first + 1] == "]" else first)
+    end = segment.find("]", first + 1)
     if end < 0:
-        return re.escape("["), start + 1
-    body = segment[start + 1:end]
-    negated = body.startswith("!")
-    body = body[1:] if negated else body
-    escaped = "".join(f"\\{char}" if char in "\\^[]&~|" else char for char in body)
-    return (f"[^/{escaped}]" if negated else f"[{escaped}]"), end + 1
+        raise ValueError(f"unclosed '[' at offset {start}")
+    body, ranges, i = segment[first:end], [], 0
+    while i < len(body):
+        if i + 2 < len(body) and body[i + 1] == "-":
+            if body[i] > body[i + 2]:
+                raise ValueError(f"reversed range {body[i]}-{body[i + 2]}")
+            ranges.append((body[i], body[i + 2]))
+            i += 3
+        else:
+            ranges.append((body[i], body[i]))
+            i += 1
+    return ("[", first > start + 1, tuple(ranges)), end + 1
 
 
-def _segment_re(segment: str) -> str:
-    out, i = [], 0
+def _segment_tokens(segment: str) -> tuple[tuple[Any, ...], ...]:
+    """The tokens of one non-``**`` segment; consecutive ``*`` collapse into one."""
+    out: list[tuple[Any, ...]] = []
+    i = 0
     while i < len(segment):
         char = segment[i]
-        if char == "*":
-            out.append("[^/]*")
-        elif char == "?":
-            out.append("[^/]")
-        elif char == "[":
-            piece, i = _class_re(segment, i)
-            out.append(piece)
+        if char == "[":
+            token, i = _class_token(segment, i)
+            out.append(token)
             continue
-        else:
-            out.append(re.escape(char))
+        if not (char == "*" and out and out[-1] == STAR):
+            out.append(STAR if char == "*" else ANY if char == "?" else ("=", char))
         i += 1
-    return "".join(out)
+    return tuple(out)
 
 
-def glob_regex(pattern: str) -> "re.Pattern[str]":
-    """A compiled full-path regex for ``pattern`` (see the module docstring for the syntax)."""
-    segments = pattern.split("/")
-    pieces = []
-    for index, segment in enumerate(segments):
-        last = index == len(segments) - 1
-        if segment == "**":
-            pieces.append("[^/]+(?:/[^/]+)*" if last else "(?:[^/]+/)*")
+@functools.lru_cache(maxsize=None)
+def compile_glob(pattern: str) -> tuple[Any, ...]:
+    """``pattern`` as segments: ``"**"`` (consecutive ones collapsed) or a token tuple; ``ValueError`` when invalid."""
+    segments: list[Any] = []
+    for segment in pattern.split("/"):
+        if segment != "**":
+            segments.append(_segment_tokens(segment))
+        elif not segments or segments[-1] != "**":
+            segments.append("**")
+    return tuple(segments)
+
+
+def _token_matches(token: tuple[Any, ...], char: str) -> bool:
+    if token[0] == "[":
+        return any(lo <= char <= hi for lo, hi in token[2]) != token[1]
+    return token is ANY or token[1] == char
+
+
+def _segment_match(tokens: tuple[tuple[Any, ...], ...], text: str) -> bool:
+    """O(tokens * chars) DP within one path segment (so no class ever sees a ``/``); ``row[j]``: the tokens so far
+    match ``text[:j]``."""
+    row = [True] + [False] * len(text)
+    for token in tokens:
+        if token is STAR:
+            row = list(itertools.accumulate(row, operator.or_))
         else:
-            pieces.append(_segment_re(segment) + ("" if last else "/"))
-    return re.compile("".join(pieces))
+            row = [False] + [row[j] and _token_matches(token, text[j]) for j in range(len(text))]
+    return row[-1]
 
 
 def glob_match(path: str, pattern: str) -> bool:
-    return glob_regex(pattern).fullmatch(path) is not None
+    """Whether ``path`` matches ``pattern``: an O(segments * segments) DP where a ``**`` segment spans zero or more
+    path segments (one or more when it is the last one)."""
+    segments, parts = compile_glob(pattern), path.split("/")
+    row = [True] + [False] * len(parts)
+    for index, segment in enumerate(segments):
+        if segment == "**":
+            spans = list(itertools.accumulate(row, operator.or_))
+            row = [False, *spans[:-1]] if index == len(segments) - 1 else spans
+        else:
+            row = [False] + [row[j] and _segment_match(segment, parts[j]) for j in range(len(parts))]
+    return row[-1]
 
 
 def specificity(pattern: str, cap: int) -> tuple[bool, int, int, int]:
@@ -184,11 +219,12 @@ def _reject_constant(name: str) -> Any:
 
 
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    keys = [key for key, _ in pairs]
-    duplicate = next((key for key in keys if keys.count(key) > 1), None)
-    if duplicate is not None:
-        raise ValueError(f"duplicate key {duplicate!r}")
-    return dict(pairs)
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
 
 
 def config_from_text(text: str, label: str) -> Config:
@@ -293,7 +329,7 @@ SARIF_RULE_IDS = sorted(SARIF_RULES)
 
 
 def _sarif_result(rule: str, path: str, message: str, accepted: bool) -> dict[str, Any]:
-    location = {"artifactLocation": {"uri": quote(path, safe="/")}, "region": {"startLine": 1}}
+    location = {"artifactLocation": {"uri": quote(os.fsencode(path), safe="/")}, "region": {"startLine": 1}}
     result: dict[str, Any] = {"ruleId": rule, "ruleIndex": SARIF_RULE_IDS.index(rule), "level": "error",
                               "message": {"text": message}, "locations": [{"physicalLocation": location}]}
     if accepted:
@@ -362,7 +398,8 @@ def read_regular(root: str, rel: str) -> Optional[bytes]:
     an intermediate symlinked directory is skipped too)."""
     path = os.path.join(root, rel)
     try:
-        if os.path.realpath(os.path.dirname(path)) != os.path.join(root, os.path.dirname(rel)).rstrip("/"):
+        parent = os.path.normpath(os.path.join(root, os.path.dirname(rel)))
+        if os.path.normpath(os.path.realpath(os.path.dirname(path))) != parent:
             return None
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
@@ -409,10 +446,16 @@ def merge_base(root: str, ref: str) -> str:
 
 
 def show_at(root: str, commit: str, rel: str) -> Optional[bytes]:
-    spec = f"{commit}:./{rel}"
-    if _git(root, "cat-file", "-e", spec).returncode != 0:
-        return None
-    return _git_ok(root, "show", spec)
+    """The bytes of ``rel`` at ``commit``: ``None`` when absent or not a regular file there (a directory, symlink or
+    submodule is never a base); ``ValueError`` when git fails or the blob object is missing or corrupt."""
+    listing = _git_ok(root, "--literal-pathspecs", "ls-tree", "-z", commit, "--", rel)
+    for record in listing.split(b"\0"):
+        meta, _, name = record.partition(b"\t")
+        mode, obj_type, oid = (meta.decode("ascii", "replace").split(" ") + ["", "", ""])[:3]
+        if os.fsdecode(name) == rel:
+            regular = mode in ("100644", "100755") and obj_type == "blob"
+            return _git_ok(root, "cat-file", "blob", oid) if regular else None
+    return None
 
 
 def oversized_files(root: str, locs: Mapping[str, int], config: Config, base: Optional[str]) -> list[Oversized]:
@@ -481,19 +524,21 @@ def _open_parent(real_root: str, path: str) -> tuple[int, str]:
 def write_atomic(real_root: str, path: str, text: str) -> None:
     """Atomically replace ``path`` (inside the root, parent must exist, no symlinks) with ``text``, mode 0o600."""
     dir_fd, name = _open_parent(real_root, path)
-    tmp = f".{name}.{os.getpid()}.tmp"
+    tmp, created_tmp = f".{name}.{os.getpid()}.tmp", False
     try:
         with contextlib.suppress(FileNotFoundError):
             if not stat.S_ISREG(os.lstat(name, dir_fd=dir_fd).st_mode):
                 raise ValueError(f"{name!r} exists and is not a regular file (symlinks are refused)")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
+        created_tmp = True
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(text)
         os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp, dir_fd=dir_fd)
+        if created_tmp:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=dir_fd)
         raise
     finally:
         os.close(dir_fd)

@@ -38,7 +38,10 @@ _MKDIR = "mkdir -p build/factonio && "
 NATIVE_COMMANDS: dict[str, str] = {
     "python": "uvx ruff check --config .factonio/ruff-structure.toml --output-format sarif "
               "--output-file build/factonio/structure-python.sarif .",
-    "js_ts": "npx --no-install oxlint -c .factonio/oxlint-structure.json -f sarif > build/factonio/structure-js.sarif",
+    # oxlint resolves a config's ignorePatterns against the config's directory, so root ones go on the command line.
+    "js_ts": "npx --no-install oxlint -c .factonio/oxlint-structure.json --ignore-pattern 'build/**' "
+             "--ignore-pattern 'dist/**' --ignore-pattern 'coverage/**' --ignore-pattern 'node_modules/**' "
+             "--ignore-pattern '.factonio/**' --format sarif > build/factonio/structure-js.sarif",
     "go": "golangci-lint run --config .factonio/golangci-structure.yml "
           "--output.sarif.path=build/factonio/structure-go.sarif ./...",
     "rust": 'CLIPPY_CONF_DIR="$PWD/.factonio/clippy-structure" cargo clippy --workspace --all-targets -- '
@@ -113,9 +116,9 @@ def structure_starter_next_steps(stack: str) -> list[str]:
         "they do not grow.",
     ]
     if _stack(stack) in RECIPES:
-        steps.append(f"Run the native structural check: {NATIVE_COMMANDS[stack]}")
+        steps.append(f"Run the native structural check: {_MKDIR}{NATIVE_COMMANDS[stack]}")
     steps.append("Ask the owner to declare the suggested_hooks in a schema-v4 .factonio/harness.json and approve "
-                 "them; then hermes factonio harness check . --run-hooks gates them.")
+                 "them; then hermes factonio harness check . --run-hooks --base origin/main gates them.")
     return steps
 
 

@@ -14,10 +14,12 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 import warnings
@@ -1473,7 +1475,9 @@ _NATIVE = {
                "build/factonio/structure-python.sarif .", "build/factonio/structure-python.sarif",
                "ruff PLR0912 / PLR0913 / PLR0915: at most 12 branches, 5 arguments and 50 statements per function"),
     "js_ts": ("oxlint-structure.json", ".factonio/oxlint-structure.json",
-              "npx --no-install oxlint -c .factonio/oxlint-structure.json -f sarif > build/factonio/structure-js.sarif",
+              "npx --no-install oxlint -c .factonio/oxlint-structure.json --ignore-pattern 'build/**' --ignore-pattern "
+              "'dist/**' --ignore-pattern 'coverage/**' --ignore-pattern 'node_modules/**' --ignore-pattern "
+              "'.factonio/**' --format sarif > build/factonio/structure-js.sarif",
               "build/factonio/structure-js.sarif", "oxlint max-params 5, max-depth 4 and max-lines-per-function 50"),
     "go": ("golangci-structure.yml", ".factonio/golangci-structure.yml",
            "golangci-lint run --config .factonio/golangci-structure.yml "
@@ -1531,7 +1535,7 @@ class TestStructureStarterCore(unittest.TestCase):
 
     def test_next_steps_and_rendered_kit(self) -> None:
         tail = ("Ask the owner to declare the suggested_hooks in a schema-v4 .factonio/harness.json and approve them; "
-                "then hermes factonio harness check . --run-hooks gates them.")
+                "then hermes factonio harness check . --run-hooks --base origin/main gates them.")
         head = ["Tune include, exclude, max_file_loc and overrides in .factonio/structure.json (overrides may only "
                 "tighten once committed).",
                 "Check file sizes: python3 .factonio/structure_check.py --base origin/main (exit 0 clean, 1 new or "
@@ -1542,7 +1546,7 @@ class TestStructureStarterCore(unittest.TestCase):
         for stack, (name, path, command, _, _) in _NATIVE.items():
             with self.subTest(stack=stack):
                 self.assertEqual(ss.structure_starter_next_steps(stack),
-                                 [*head, f"Run the native structural check: {command}", tail])
+                                 [*head, f"Run the native structural check: mkdir -p build/factonio && {command}", tail])
                 kit = ss.render_structure_starter(stack, templates)
                 self.assertEqual(list(kit), ["files", "suggested_hooks", "run_check", "next_steps"])
                 self.assertEqual([(f["path"], f["role"]) for f in kit["files"]],
@@ -1571,7 +1575,7 @@ class TestStructureStarterCore(unittest.TestCase):
         clippy = tomllib.loads((TEMPLATES / "clippy-structure.toml").read_text(encoding="utf-8"))
         self.assertEqual(clippy, {"too-many-arguments-threshold": 5, "too-many-lines-threshold": 50})
         oxlint = json.loads((TEMPLATES / "oxlint-structure.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(oxlint["categories"].values()), {"off"})
+        self.assertEqual((sorted(oxlint), set(oxlint["categories"].values())), (["categories", "rules"], {"off"}))
         self.assertEqual(sorted(oxlint["categories"]), ["correctness", "nursery", "pedantic", "perf", "restriction",
                                                         "style", "suspicious"])
         self.assertEqual(oxlint["rules"], {"eslint/max-params": ["error", {"max": 5}],
@@ -1585,16 +1589,37 @@ class TestStructureStarterCore(unittest.TestCase):
                                     "      lines: 60", "      statements: 40", "    nestif:", "      min-complexity: 5",
                                     "issues:", "  max-issues-per-linter: 0", "  max-same-issues: 0"])
 
-    @unittest.skipUnless(shutil.which("uvx"), "uvx is not installed")
     def test_ruff_recipe_runs_live_without_preview(self) -> None:
+        ruff = [path] if (path := shutil.which("ruff")) else ["uvx", "--offline", "ruff"]  # never a live download
+        try:
+            ready = subprocess.run([*ruff, "--version"], capture_output=True, check=False, timeout=120).returncode == 0
+        except FileNotFoundError:
+            ready = False
+        if not ready:
+            self.skipTest("neither an installed nor an offline-cached ruff")
         with tempfile.TemporaryDirectory(prefix="factonio-ruff-structure-") as tmp:
             _write(Path(tmp), "m.py", "def f(a, b, c, d, e, g):\n    return a\n\n\ndef ok(a):\n    return a\n")
-            proc = subprocess.run(["uvx", "ruff", "check", "--no-cache", "--config",
+            proc = subprocess.run([*ruff, "check", "--no-cache", "--config",
                                    str(TEMPLATES / "ruff-structure.toml"), "--output-format", "concise", "."],
                                   cwd=tmp, capture_output=True, text=True, check=False, timeout=300)
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual([line.split(" ")[1] for line in proc.stdout.splitlines() if line.startswith("m.py:")],
                          ["PLR0913"])
+
+    @unittest.skipUnless(shutil.which("oxlint"), "oxlint is not installed")
+    def test_oxlint_recipe_command_ignores_root_build_dirs_live(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factonio-oxlint-structure-") as tmp:
+            _write(Path(tmp), ".factonio/oxlint-structure.json", (TEMPLATES / "oxlint-structure.json").read_text("utf-8"))
+            for rel in ("build/b.js", "dist/d.js", "node_modules/x/n.js", "src/s.js"):
+                _write(Path(tmp), rel, "export function f(a, b, c, d, e, g) {\n  return a + b + c + d + e + g;\n}\n")
+            command = ss.structure_starter_suggested_hooks("js_ts")[1]["command"]
+            command = command.replace("npx --no-install oxlint", shlex.quote(shutil.which("oxlint") or ""))
+            proc = subprocess.run(["sh", "-c", command], cwd=tmp, capture_output=True, text=True, check=False,
+                                  timeout=300)
+            sarif = json.loads((Path(tmp) / "build/factonio/structure-js.sarif").read_text("utf-8"))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual([r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                          for r in sarif["runs"][0]["results"]], ["src/s.js"])
 
 
 class TestScaffoldStructureStarter(unittest.TestCase):
@@ -1684,7 +1709,12 @@ class TestStructureCheck(_RepoCase):
         self.assertEqual([match(p, "*.py") for p in ("a.py", "d/a.py")], [True, False])
         self.assertEqual([match(p, "a/[!b]?.[ch]") for p in ("a/cx.c", "a/bx.c", "a/c/.c", "a/cx.h", "a/cxy.c")],
                          [True, False, False, True, False])
-        self.assertEqual([match(p, "a[b") for p in ("a[b", "ab")], [True, False])
+        self.assertEqual([match(p, "a[.-0]b") for p in ("a.b", "a0b", "a/b")], [True, True, False])
+        self.assertEqual(structure_check.compile_glob("a/**/**/b***c"), structure_check.compile_glob("a/**/b*c"))
+        started = time.monotonic()  # a backtracking matcher takes minutes here
+        self.assertEqual([match("a" * 40 + "b", "*" * 20 + "c"), match("a" * 40, "*a" * 20 + "*b"),
+                          match("x/" * 30 + "y.py", "/".join(["**"] * 20) + "/y.py")], [False, False, True])
+        self.assertLess(time.monotonic() - started, 0.5)
         self.assertEqual([match(p, "[!]a]") for p in ("]", "a", "b")], [False, False, True])
         self.assertEqual([match(p, "[]^[]") for p in ("]", "^", "[", "a")], [True, True, True, False])
         self.assertEqual([match(p, "a/**/b/*.go") for p in ("a/b/x.go", "a/q/r/b/x.go", "a/b/c/x.go")],
@@ -1712,7 +1742,7 @@ class TestStructureCheck(_RepoCase):
                          ({"schema_version": 1, "max_file_loc": 1, "include": ["a"], "overrides": {"b": False}},
                           r"overrides\['b'\] must be an int"),
                          *(({"schema_version": 1, "max_file_loc": 1, "include": [glob]}, "include entry")
-                           for glob in ("", "/a", "a\\b", "a//b", "./a", "a/../b", "a/", 3, "[z-a].py", "[a--z]"))):
+                           for glob in ("", "/a", "a\\b", "a//b", "./a", "a/../b", "a/", 3, "[z-a].py", "[a--z]", "a[b", "[!]", "[]"))):
             with self.subTest(doc=doc), self.assertRaisesRegex(ValueError, why):
                 structure_check.parse_config(doc)
         for text in ('{"schema_version": 1, "schema_version": 1}', '{"max_file_loc": NaN}', "{"):
@@ -1796,6 +1826,23 @@ class TestStructureCheck(_RepoCase):
                        _structure_config(overrides={"src/core/**/*.py": 5, "x.py": 3, **added}))
                 got = self.report("--base", "HEAD")
                 self.assertEqual((got["code"], got["ratchet_failures"]), (1 if failures else 0, failures))
+
+    def test_base_trees_are_never_grandfathered_and_missing_base_blobs_fail_closed(self) -> None:
+        for i in range(12):  # `git show` of this tree lists 14 lines, more than the 11-line file replacing it
+            _write(self.repo, f"src/d.py/c{i}.py", "x\n")
+        _commit_all(self.repo, "directory")
+        shutil.rmtree(self.repo / "src/d.py")
+        _write(self.repo, "src/d.py", "y\n" * 11)
+        got = self.report("--base", "HEAD")
+        self.assertEqual((got["code"], got["violations"]), (1, [{"path": "src/d.py", "loc": 11, "limit": 10,
+                                                                   "base_loc": None}]))
+        blob = _git(self.repo, "rev-parse", "HEAD:.factonio/structure.json")
+        (self.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        code, out, err = self.check("--base", "HEAD")
+        self.assertEqual((code, out), (2, ""))
+        self.assertRegex(err, rf"^structure_check: git cat-file blob {blob} failed")
+        self.assertEqual(structure_check._sarif_result("file-loc", "a\udcff b.py", "m", False)["locations"][0]
+                         ["physicalLocation"]["artifactLocation"]["uri"], "a%FF%20b.py")
 
     def test_sarif_is_owner_only_deterministic_and_parsed_by_the_host(self) -> None:
         _write(self.repo, "src/new.py", "y\n" * 11)
