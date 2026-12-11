@@ -87,7 +87,9 @@ def _jsonl(*records: Any) -> str:
 _FIXTURE_FILES = ("tools/formal_trace_check.py", *(f"src/factonio/foundation/{m}.py" for m in (
     "vocabulary", "validators", "store_kanban", "ports", "registries", "git_cli")),
     "src/factonio/verification/panel.py", "src/factonio/verification/formal.py",
-    "src/factonio/verification/land_gate.py")
+    *(f"src/factonio/verification/{m}.py" for m in (
+        "formal_parts/__init__", "formal_parts/contracts", "panel_parts/__init__", "panel_parts/stamps",
+        "panel_parts/consensus", "panel_parts/refs", "land_gate")))
 
 
 def _formal_fixture(root: Path) -> Path:
@@ -159,8 +161,9 @@ def _live_audit() -> dict[str, Any]:
         return audit_harness(str(PLUGIN_ROOT), record_trail=False)
 
 
-def _assert_covered_digest_fresh(case: unittest.TestCase, name: str, covered: str) -> None:
-    """``name`` declares a `covered_sha256` (mirrored in `verify.md`) equal to the digest of its covered file, so its
+def _assert_covered_digest_fresh(case: unittest.TestCase, name: str, facade: str) -> None:
+    """``name`` declares a `covered_sha256` (mirrored in `verify.md`) equal to the digest of its covered ``facade`` and
+    every file of the ``<facade stem>_parts/`` package beside it (the `covers` globs), so its
     freshness never resolves the provenance-only `sync_commit` (squash merges cannot orphan it), at HEAD and live."""
     from factonio.harness import check_formal_specs_at_commit, validate_hooks
     from factonio.harness.markdown import parse_md_hooks
@@ -175,11 +178,17 @@ def _assert_covered_digest_fresh(case: unittest.TestCase, name: str, covered: st
         (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))}[name]
     case.assertEqual((md_hook["covers"], md_hook["sync_commit"], md_hook["covered_sha256"]),
                      (hook["covers"], hook["sync_commit"], declared))
-    path = PLUGIN_ROOT / covered
-    case.assertTrue(path.is_file() and not path.is_symlink(), covered)
-    mode = "100755" if os.stat(path).st_mode & 0o100 else "100644"
-    content_sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    case.assertEqual(covered_content_digest([(covered, mode, content_sha)]), declared)
+    parts = facade.removesuffix(".py") + "_parts"
+    case.assertEqual(hook["covers"], [facade, f"{parts}/**"])
+    covered = [facade, *(p.relative_to(PLUGIN_ROOT).as_posix() for p in (PLUGIN_ROOT / parts).glob("*.py"))]
+    case.assertGreater(len(covered), 2, covered)
+    entries = []
+    for rel in covered:
+        path = PLUGIN_ROOT / rel
+        case.assertTrue(path.is_file() and not path.is_symlink(), rel)
+        mode = "100755" if os.stat(path).st_mode & 0o100 else "100644"
+        entries.append((rel, mode, hashlib.sha256(path.read_bytes()).hexdigest()))
+    case.assertEqual(covered_content_digest(entries), declared)
     at_head = check_formal_specs_at_commit(PLUGIN_ROOT, "HEAD")
     case.assertIn(name, at_head["formal_specs"])
     case.assertEqual((at_head["ok"], at_head["findings"], at_head["stale_formal_specs"],
@@ -1384,7 +1393,8 @@ class TestPanelConsensusManifestWiring(unittest.TestCase):
         manifest = _harness_manifest()
         hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["panel-consensus-formal"]
         self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["trace_config"]),
-                         ("formal_spec", False, ["src/factonio/verification/panel.py"], PANEL_CONFIG_REL))
+                         ("formal_spec", False, ["src/factonio/verification/panel.py", "src/factonio/verification/panel_parts/**"],
+                          PANEL_CONFIG_REL))
         self.assertIn("tools/formal_trace_check.py", hook["command"])
         self.assertIn("panel_consensus_broken.qnt", json.dumps(hook["mutation_proof"]["command"]))
         probes = {p["name"]: p for p in validate_sensitivity_probes(manifest["sensitivity_probes"])}
@@ -1553,7 +1563,8 @@ class TestFastPathManifestWiring(unittest.TestCase):
         manifest = _harness_manifest()
         hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["fast-path-formal"]
         self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["trace_config"], hook["timeout"]),
-                         ("formal_spec", False, ["src/factonio/verification/formal.py"], FAST_PATH_CONFIG_REL, 600))
+                         ("formal_spec", False, ["src/factonio/verification/formal.py", "src/factonio/verification/formal_parts/**"],
+                          FAST_PATH_CONFIG_REL, 600))
         self.assertEqual(hook["command"], f"python3 tools/formal_trace_check.py --config {FAST_PATH_CONFIG_REL} "
                                           "--self-trace-fast-path --json")
         self.assertIn("--max-steps 12", hook["bounds"])

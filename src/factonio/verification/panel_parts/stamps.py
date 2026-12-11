@@ -1,0 +1,162 @@
+"""Stdlib-only card stamp patterns, trusted card-header parsing, phase classification and local-status helpers."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Mapping, Optional
+
+
+# Panel identity (id, rigor, vendor) is parsed independently of the free-form display `model=` label,
+# so no label content can make a lane vanish from aggregation.
+_PANEL_TAG_RE = re.compile(r"Verification panel: `(vp_[a-z0-9]+)` \(rigor=`([^`\n]+)`, vendor=`([^`\n]+)`")
+PANEL_MODEL_RE = re.compile(r", model=`([^\n]*)`\)")
+# Arena identity is parsed independently of the free-form `model=` tail (see `_PANEL_TAG_RE`).
+ARENA_TAG_RE = re.compile(
+    r"- Arena: `(ar_[0-9a-f]{6,32})` \(role=`([^`\n]+)`, target=`([^`\n]+)`(?:, slot=`([^`\n]+)`)?, vendor=`([^`\n]+)`"
+)
+ARENA_ROLES: tuple[str, ...] = ("candidate", "judge")
+# Generated cards stamp both the canonical ``- Workstream Mode:`` field and the ``- Mode:`` line; either parses.
+MODE_LINE_RE = re.compile(r"^- (?:Workstream )?Mode: `([a-z]+)`$", re.MULTILINE)
+REPORT_LINE_RE = re.compile(r"^- Investigation report path: `([^`\n]+)`$", re.MULTILINE)
+# Mode contract headings stamped by `orchestrator.mode_contract_section` (incl. skip_define cards).
+MODE_HEADINGS: tuple[tuple[str, str], ...] = (
+    ("## Investigation Contract (read-only)", "investigate"),
+    ("## Refactor Contract (behavior preservation)", "refactor"),
+    ("## Behavior-Preservation Contract (refactor)", "refactor"),
+    ("## Performance Contract (benchmark-checklist)", "perf"),
+)
+REPO_LINE_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
+# `Unit` stamps: the orchestrator-written backticked line, or a strict single-token line (no prose).
+UNIT_STAMP_RE = re.compile(r"^- Unit: `([^`\n]*)`[ \t\r]*$", re.MULTILINE)
+UNIT_BARE_RE = re.compile(r"^- Unit: ([^\s`]+)[ \t\r]*$", re.MULTILINE)
+# Any level-2 Markdown heading line, however indented and whether `##` is followed by spaces, a tab or nothing.
+_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
+# Free-text sections a card body may carry; a body that opens with one has no trusted header at all.
+_UNTRUSTED_HEADING_RE = re.compile(
+    r"[ \t]*##[ \t]+(?:Request|Unit|Brief|Description|Problem|Instructions|Prior Institutional Memory)", re.IGNORECASE
+)
+# Evidence keys naming a spawned Code Check / Behavior Check card: canonical first, then legacy.
+CODE_TASK_KEYS: tuple[str, ...] = ("verify_code_task_id", "verify_diff_task_id")
+BEHAVIOR_TASK_KEYS: tuple[str, ...] = ("verify_behavior_task_id", "verify_blackbox_task_id")
+_BEHAVIOR_CARD_KEYS: tuple[str, ...] = (*BEHAVIOR_TASK_KEYS, "behavior_card_id", "blackbox_card_id")
+
+
+def parse_json_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except ValueError:
+            pass
+    return []
+
+
+def card_header_block(body: Any) -> str:
+    """The orchestrator-written card header: everything before the first ``##`` heading after the leading one.
+
+    Card stamps live in this header; free text (``## Request``, ``## Unit``, ``## Brief``, ...) follows it, so
+    stamp parsers read only the header and untrusted prose can never forge a stamp. A body that opens with
+    such a free-text heading has no header, and non-strings read as ``""`` too. CRLF and bare CR line endings
+    are normalized to LF first, so a ``##\\r\\n`` heading ends the header exactly like ``##\\n``.
+    """
+    if not isinstance(body, str):
+        return ""
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    if _UNTRUSTED_HEADING_RE.match(text):
+        return ""
+    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(text) if m.start() > 0), len(text))
+    return text[:cut]
+
+
+def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
+    """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card header stamp."""
+    text = card_header_block(body)
+    m = _PANEL_TAG_RE.search(text)
+    if not m:
+        return None
+    model = PANEL_MODEL_RE.match(text, m.end())
+    return {
+        "panel_id": m.group(1),
+        "rigor": m.group(2),
+        "vendor": m.group(3),
+        "model": model.group(1) if model else None,
+    }
+
+
+def has_pr_metadata(meta: Mapping[str, Any]) -> bool:
+    return bool(meta.get("pr_number") or meta.get("published_pr") or meta.get("pr_url"))
+
+
+KANBAN_UNAVAILABLE = {
+    "missing": "kanban.db not found: no local verification recorded.",
+    "unreadable": "kanban.db unreadable: local verification cannot be confirmed.",
+}
+
+
+def status_result(**fields: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "verified": False,
+        "mode": "none",
+        "consensus": "none",
+        "reason": "",
+        "panel_id": None,
+        "base_branch": None,
+        "lanes": [],
+    }
+    base.update(fields)
+    return base
+
+
+def evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    """First non-``None`` evidence value among ``keys`` (canonical keys listed before legacy ones)."""
+    return next((ev[key] for key in keys if ev.get(key) is not None), None)
+
+
+def mechanical_checks_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:
+    return (evidence_id(ev, _BEHAVIOR_CARD_KEYS) is None
+            and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha))
+
+
+def phase_passed(cards: list[dict[str, Any]], phase: str) -> bool:
+    return any(c["phase"] == phase and c["status"] == "done" and c["verdict"] == "pass" for c in cards)
+
+
+# Exact precedence order: skills win over titles; first match wins within each table.
+# Historical skills and title prefixes (implement, verify-diff, verify-blackbox) classify into the canonical phases.
+_SKILL_PHASE_ORDER: tuple[tuple[str, str], ...] = (
+    ("factonio:verify-diff", "verify-code"),
+    ("factonio:verify-code", "verify-code"),
+    ("factonio:verify-blackbox", "verify-behavior"),
+    ("factonio:verify-behavior", "verify-behavior"),
+    ("factonio:define", "define"),
+    ("factonio:design", "design"),
+    ("factonio:implement", "build"),
+    ("factonio:build", "build"),
+)
+_TITLE_PHASE_RULES: tuple[tuple[str, Optional[str], str], ...] = (
+    ("[define]", "definition:", "define"),
+    ("[design]", "design:", "design"),
+    ("[verify:diff]", "diff check", "verify-code"),
+    ("[verify:code]", "code check", "verify-code"),
+    ("[verify:blackbox]", "black-box", "verify-behavior"),
+    ("[verify:behavior]", "behavior check", "verify-behavior"),
+    ("[implement]", None, "build"),
+    ("[build]", None, "build"),
+)
+
+
+def classify_phase(task: dict[str, Any]) -> str:
+    """Classify a Factonio Kanban card into its pipeline phase."""
+    skill_set = {s.lower() for s in parse_json_list(task.get("skills"))}
+    for skill, phase in _SKILL_PHASE_ORDER:
+        if skill in skill_set:
+            return phase
+    title = str(task.get("title") or "").lower()
+    for prefix, needle, phase in _TITLE_PHASE_RULES:
+        if title.startswith(prefix) or (needle is not None and needle in title):
+            return phase
+    return "other"
