@@ -11,26 +11,12 @@ from typing import Any, Collection, Iterable, Mapping, Optional
 
 from ..foundation.ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval
-from .runtime import (
-    STRICT_STAT_CONFIG,
-    cache_env_vars,
-    cache_root_scope,
-    discover_harness,
-    effective_cache_env_opt_outs,
-    effective_stack_metadata,
-    execution_approval_kwargs,
-    facade,
-    git_common_dir,
-    git_dir,
-    git_meta_snapshot,
-    is_git_repo_path,
-    minimal_subprocess_env,
-    owned_session_failure,
-    path_fingerprint,
-    runner_session_scope,
-    session_command,
-    without_opt_outs,
-)
+from .runtime import cache_root_scope, discover_harness, minimal_subprocess_env, runner_session_scope
+from .runtime_parts.git_repo import STRICT_STAT_CONFIG, git_common_dir, git_dir, is_git_repo_path
+from .runtime_parts.env_sessions import cache_env_vars, owned_session_failure, session_command
+from .runtime_parts.cache_env import effective_cache_env_opt_outs, effective_stack_metadata, without_opt_outs
+from .runtime_parts.setup_approval import execution_approval_kwargs
+from .runtime_parts.fs_primitives import facade, git_meta_snapshot, path_fingerprint
 from .schema import DEFAULT_HOOK_TIMEOUT, MAX_SCAN_FILES, any_match, could_prefix_match, str_feature_map, str_list
 
 

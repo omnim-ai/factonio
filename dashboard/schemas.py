@@ -29,6 +29,12 @@ API_VERSION: Final = 1
 _WIRE = ConfigDict(extra="forbid", strict=True)
 
 
+class _Wire(BaseModel):
+    """Base of every wire model: unknown keys are rejected and nothing is coerced."""
+
+    model_config = _WIRE
+
+
 def _non_blank(value: Optional[str], field: str) -> None:
     if value is None or not value.strip():
         raise ValueError(f"{field} must be a non-blank string")
@@ -36,88 +42,10 @@ def _non_blank(value: Optional[str], field: str) -> None:
         raise ValueError(f"{field} must not contain NUL or control characters")
 
 
-InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
-                      "publish_change", "audit_finding"]
-INBOX_PREVIEW_MAX: Final = 5
-
-
-class AttentionPreviewV2(BaseModel):
-    model_config = _WIRE
-
-    kind: InboxKindV2
-    title: str
-
-
-class AttentionSummaryV2(BaseModel):
-    """What needs the owner: the needs-you item count, live running cards, the open audit findings in scope (never
-    needs-you items) and the first needs-you items."""
-
-    model_config = _WIRE
-
-    need_you_count: int
-    running_count: int
-    audit_count: int = Field(ge=0)
-    preview: list[AttentionPreviewV2]
-    outside_need_you_count: Optional[int] = Field(ge=0)  # session scope: global needs-you minus this session's
-
-    @model_validator(mode="after")
-    def _bounded(self) -> "AttentionSummaryV2":
-        if self.need_you_count < 0 or self.running_count < 0:
-            raise ValueError("need_you_count and running_count must be non-negative")
-        if len(self.preview) != min(self.need_you_count, INBOX_PREVIEW_MAX):
-            raise ValueError(f"preview holds the first min(need_you_count, {INBOX_PREVIEW_MAX}) needs-you items")
-        return self
-
-
-class StatusResponse(BaseModel):
-    """`GET /status`: status pill summary plus the backend's API version and capability manifest; ``attention`` is
-    the `GET /v2/inbox?scope=global` summary (``null`` while a store it reads is unreadable)."""
-
-    model_config = _WIRE
-
-    ok: bool
-    repos_count: int
-    counts: dict[str, int]
-    models: dict[str, dict[str, Any]]
-    cross_model_warning: Optional[str]
-    api_version: int
-    capabilities: list[str]
-    attention: Optional[AttentionSummaryV2]
-
-    @model_validator(mode="after")
-    def _global_attention(self) -> "StatusResponse":
-        if self.attention is not None and self.attention.outside_need_you_count is not None:
-            raise ValueError("attention is the global summary: outside_need_you_count must be null")
-        return self
-
-
-class ActionDescriptor(BaseModel):
-    """A server-decided action: clients render it and POST `pins` back opaquely, never re-deriving eligibility."""
-
-    model_config = _WIRE
-
-    kind: str  # open enum: clients ignore kinds they do not know
-    label: str
-    enabled: bool
-    disabled_reason: Optional[str]
-    endpoint: str  # relative to /api/plugins/factonio
-    pins: dict[str, str | int | bool | None]
-
-    @field_validator("kind", "label")
-    @classmethod
-    def _text(cls, value: str, info: ValidationInfo) -> str:
-        _non_blank(value, str(info.field_name))
-        return value
-
-    @field_validator("endpoint")
-    @classmethod
-    def _relative_endpoint(cls, value: str) -> str:
-        return _check_endpoint(value)
-
-    @model_validator(mode="after")
-    def _disabled_reason_iff_disabled(self) -> "ActionDescriptor":
-        _check_disabled_reason(self.enabled, self.disabled_reason)
-        return self
+def _non_blank_text(value: str, info: ValidationInfo) -> str:
+    """`field_validator` body: the validated field must be non-blank text without control characters."""
+    _non_blank(value, str(info.field_name))
+    return value
 
 
 def _check_endpoint(value: str) -> str:
@@ -137,13 +65,79 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
         _non_blank(reason, "disabled_reason")
 
 
+InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
+                      "publish_change", "audit_finding"]
+INBOX_PREVIEW_MAX: Final = 5
+
+
+class AttentionPreviewV2(_Wire):
+    kind: InboxKindV2
+    title: str
+
+
+class AttentionSummaryV2(_Wire):
+    """What needs the owner: the needs-you item count, live running cards, the open audit findings in scope (never
+    needs-you items) and the first needs-you items."""
+
+    need_you_count: int
+    running_count: int
+    audit_count: int = Field(ge=0)
+    preview: list[AttentionPreviewV2]
+    outside_need_you_count: Optional[int] = Field(ge=0)  # session scope: global needs-you minus this session's
+
+    @model_validator(mode="after")
+    def _bounded(self) -> "AttentionSummaryV2":
+        if self.need_you_count < 0 or self.running_count < 0:
+            raise ValueError("need_you_count and running_count must be non-negative")
+        if len(self.preview) != min(self.need_you_count, INBOX_PREVIEW_MAX):
+            raise ValueError(f"preview holds the first min(need_you_count, {INBOX_PREVIEW_MAX}) needs-you items")
+        return self
+
+
+class StatusResponse(_Wire):
+    """`GET /status`: status pill summary plus the backend's API version and capability manifest; ``attention`` is
+    the `GET /v2/inbox?scope=global` summary (``null`` while a store it reads is unreadable)."""
+
+    ok: bool
+    repos_count: int
+    counts: dict[str, int]
+    models: dict[str, dict[str, Any]]
+    cross_model_warning: Optional[str]
+    api_version: int
+    capabilities: list[str]
+    attention: Optional[AttentionSummaryV2]
+
+    @model_validator(mode="after")
+    def _global_attention(self) -> "StatusResponse":
+        if self.attention is not None and self.attention.outside_need_you_count is not None:
+            raise ValueError("attention is the global summary: outside_need_you_count must be null")
+        return self
+
+
+class ActionDescriptor(_Wire):
+    """A server-decided action: clients render it and POST `pins` back opaquely, never re-deriving eligibility."""
+
+    kind: str  # open enum: clients ignore kinds they do not know
+    label: str
+    enabled: bool
+    disabled_reason: Optional[str]
+    endpoint: str  # relative to /api/plugins/factonio
+    pins: dict[str, str | int | bool | None]
+
+    _text = field_validator("kind", "label")(staticmethod(_non_blank_text))
+    _relative_endpoint = field_validator("endpoint")(staticmethod(_check_endpoint))
+
+    @model_validator(mode="after")
+    def _disabled_reason_iff_disabled(self) -> "ActionDescriptor":
+        _check_disabled_reason(self.enabled, self.disabled_reason)
+        return self
+
+
 # --- /v2 ---------------------------------------------------------------------------------------------------------
 
 
-class ActionInputV2(BaseModel):
+class ActionInputV2(_Wire):
     """A value the human supplies before posting an `ActionV2` (posted under ``name`` beside the pins)."""
-
-    model_config = _WIRE
 
     name: str
     label: str
@@ -151,11 +145,7 @@ class ActionInputV2(BaseModel):
     required: bool
     max_length: int
 
-    @field_validator("name", "label")
-    @classmethod
-    def _text(cls, value: str, info: ValidationInfo) -> str:
-        _non_blank(value, str(info.field_name))
-        return value
+    _text = field_validator("name", "label")(staticmethod(_non_blank_text))
 
     @field_validator("max_length")
     @classmethod
@@ -165,11 +155,9 @@ class ActionInputV2(BaseModel):
         return value
 
 
-class ActionV2(BaseModel):
+class ActionV2(_Wire):
     """A server-decided `/v2` action: POST ``{**pins, **inputs, "confirmed": true}`` to ``endpoint``, plus an
     ``idempotency_key`` iff ``accepts_idempotency_key``."""
-
-    model_config = _WIRE
 
     kind: str  # open enum: clients ignore kinds they do not know
     label: str
@@ -183,16 +171,8 @@ class ActionV2(BaseModel):
     confirmation: Literal["none", "hold_or_sha", "confirm"]
     accepts_idempotency_key: bool
 
-    @field_validator("kind", "label", "consequence_label")
-    @classmethod
-    def _text(cls, value: str, info: ValidationInfo) -> str:
-        _non_blank(value, str(info.field_name))
-        return value
-
-    @field_validator("endpoint")
-    @classmethod
-    def _relative_endpoint(cls, value: str) -> str:
-        return _check_endpoint(value)
+    _text = field_validator("kind", "label", "consequence_label")(staticmethod(_non_blank_text))
+    _relative_endpoint = field_validator("endpoint")(staticmethod(_check_endpoint))
 
     @model_validator(mode="after")
     def _consistent(self) -> "ActionV2":
@@ -203,24 +183,18 @@ class ActionV2(BaseModel):
         return self
 
 
-class V2ErrorDetail(BaseModel):
-    model_config = _WIRE
-
+class V2ErrorDetail(_Wire):
     code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable"]
     message: str
 
 
-class V2Error(BaseModel):
+class V2Error(_Wire):
     """Every `/v2` error body: ``{"detail": {"code", "message"}}`` (never FastAPI's list-shaped 422)."""
-
-    model_config = _WIRE
 
     detail: V2ErrorDetail
 
 
-class TaxonomyDecisionType(BaseModel):
-    model_config = _WIRE
-
+class TaxonomyDecisionType(_Wire):
     code: str
     label: str
     category: Literal["human", "gate", "lifecycle", "verification", "audit", "system"]
@@ -228,32 +202,24 @@ class TaxonomyDecisionType(BaseModel):
     aliases: list[str]
 
 
-class TaxonomyResult(BaseModel):
-    model_config = _WIRE
-
+class TaxonomyResult(_Wire):
     code: str
     label: str
     tone: Literal["ok", "bad", "warn", "info", "muted"]
 
 
-class TaxonomyEntry(BaseModel):
-    model_config = _WIRE
-
+class TaxonomyEntry(_Wire):
     code: str
     label: str
 
 
-class TaxonomyPhase(BaseModel):
-    model_config = _WIRE
-
+class TaxonomyPhase(_Wire):
     code: str
     label: str
 
 
-class TaxonomyResponse(BaseModel):
+class TaxonomyResponse(_Wire):
     """`GET /v2/meta/taxonomy`: every label, category and tone clients render (never hardcoded client-side)."""
-
-    model_config = _WIRE
 
     version: str
     decision_types: list[TaxonomyDecisionType]
@@ -274,19 +240,15 @@ class TaxonomyResponse(BaseModel):
         return self
 
 
-class ChangeEvent(BaseModel):
-    model_config = _WIRE
-
+class ChangeEvent(_Wire):
     seq: int
     entity: str  # open enum: workstream | inbox | trail | repos | policy | insights | status
     id: str  # a workstream slug, a repo slug or "*"
     version: str
 
 
-class EventsResponse(BaseModel):
+class EventsResponse(_Wire):
     """`GET /v2/events`: changes after ``since`` in strictly increasing ``seq`` order, plus the next cursor."""
-
-    model_config = _WIRE
 
     cursor: str
     reset: bool
@@ -307,11 +269,9 @@ class EventsResponse(BaseModel):
 PolicySource = Literal["repo", "global", "default", "invalid"]
 
 
-class PolicyFieldV2(BaseModel):
+class PolicyFieldV2(_Wire):
     """One inheritable setting: the stored ``value`` at this level, the ``inherited`` one, the ``effective`` one and
     where it comes from (precedence repo > global > default; ``invalid`` fails closed, ``ask`` for approval policies)."""
-
-    model_config = _WIRE
 
     value: str | int | None
     inherited: str | int | None
@@ -319,11 +279,9 @@ class PolicyFieldV2(BaseModel):
     source: PolicySource
 
 
-class ModelFieldV2(BaseModel):
+class ModelFieldV2(_Wire):
     """One phase model: ``{value, inherited, effective, source}`` plus its vendor family, short model id and read-only
     reasoning effort (a level or ``None``; ``reasoning_effort_source`` ``invalid`` when the stored value is rejected)."""
-
-    model_config = _WIRE
 
     value: Optional[str]
     inherited: Optional[str]
@@ -335,10 +293,8 @@ class ModelFieldV2(BaseModel):
     reasoning_effort_source: PolicySource
 
 
-class PolicyDefaultsV2(BaseModel):
+class PolicyDefaultsV2(_Wire):
     """Every inheritable repository setting at the global level."""
-
-    model_config = _WIRE
 
     merge_policy: PolicyFieldV2
     merge_method: PolicyFieldV2
@@ -365,10 +321,8 @@ def _check_ask_fallback(policy: Any) -> None:
             raise ValueError(f"{name} must resolve to ask or auto, and to ask when invalid")
 
 
-class RepoHarnessV2(BaseModel):
+class RepoHarnessV2(_Wire):
     """`GET /v2/repos/{slug}/harness`: the live `.factonio/` command digest vs the owner-approved one (read-only)."""
-
-    model_config = _WIRE
 
     present: bool
     approved: bool
@@ -392,10 +346,8 @@ class RepoHarnessV2(BaseModel):
         return self
 
 
-class RepoV2(BaseModel):
+class RepoV2(_Wire):
     """`GET /v2/repos/{slug}`: one registered repository (never its checkout path)."""
-
-    model_config = _WIRE
 
     slug: str
     repo: Optional[str]
@@ -424,27 +376,21 @@ class RepoV2(BaseModel):
         return self
 
 
-class ReposResponse(BaseModel):
+class ReposResponse(_Wire):
     """`GET /v2/repos`: every registered repository plus the global defaults they inherit."""
-
-    model_config = _WIRE
 
     repos: list[RepoV2]
     defaults: PolicyDefaultsV2
 
 
-class VerifyPanelMemberV2(BaseModel):
-    model_config = _WIRE
-
+class VerifyPanelMemberV2(_Wire):
     label: str
     vendor: Optional[str]
     model_short: Optional[str]
     reasoning_effort: Optional[str]
 
 
-class VerifyPanelV2(BaseModel):
-    model_config = _WIRE
-
+class VerifyPanelV2(_Wire):
     source: PolicySource
     valid: bool
     warning: Optional[str]
@@ -452,25 +398,19 @@ class VerifyPanelV2(BaseModel):
     members: list[VerifyPanelMemberV2]
 
 
-class WatchdogPolicyV2(BaseModel):
-    model_config = _WIRE
-
+class WatchdogPolicyV2(_Wire):
     interval_minutes: int
     stale_heartbeat_minutes: int
     initial_progress_minutes: int
 
 
-class DoctorCheckV2(BaseModel):
-    model_config = _WIRE
-
+class DoctorCheckV2(_Wire):
     name: str
     ok: bool
 
 
-class DoctorSummaryV2(BaseModel):
+class DoctorSummaryV2(_Wire):
     """Path-free Doctor summary: no ``detail`` text."""
-
-    model_config = _WIRE
 
     ok: bool
     failing: list[str]
@@ -478,22 +418,18 @@ class DoctorSummaryV2(BaseModel):
     checks: list[DoctorCheckV2]
 
 
-class OtlpEndpointV2(BaseModel):
+class OtlpEndpointV2(_Wire):
     """The global OTLP collector: ``value`` only when valid (an invalid one is never echoed), ``effective`` its traces
     URL."""
-
-    model_config = _WIRE
 
     value: Optional[str]
     effective: Optional[str]
     source: Literal["global", "default", "invalid"]
 
 
-class TelemetryPolicyV2(BaseModel):
+class TelemetryPolicyV2(_Wire):
     """Trace export (OTLP), server-resolved and fail-closed: never a file path, an invalid endpoint or a header; only
     the number of auth headers the env configures."""
-
-    model_config = _WIRE
 
     otlp_export: PolicyFieldV2
     otlp_endpoint: OtlpEndpointV2
@@ -504,11 +440,9 @@ class TelemetryPolicyV2(BaseModel):
     warnings: list[str]
 
 
-class PolicyResponse(BaseModel):
+class PolicyResponse(_Wire):
     """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog, trace export and
     Doctor."""
-
-    model_config = _WIRE
 
     defaults: PolicyDefaultsV2
     phase_models: dict[str, ModelFieldV2]
@@ -519,10 +453,8 @@ class PolicyResponse(BaseModel):
     doctor: DoctorSummaryV2
 
 
-class LedgerItem(BaseModel):
+class LedgerItem(_Wire):
     """One `trail.db` decision as the `/v2` ledger renders it: taxonomy-classified, flagged, host paths removed."""
-
-    model_config = _WIRE
 
     id: str
     ts: str
@@ -558,10 +490,8 @@ class LedgerItem(BaseModel):
         return self
 
 
-class LedgerFacets(BaseModel):
+class LedgerFacets(_Wire):
     """Counts over the whole filtered ledger (one read snapshot); rows without a repository are not in ``by_repo``."""
-
-    model_config = _WIRE
 
     by_category: dict[str, int]
     by_repo: dict[str, int]
@@ -569,10 +499,8 @@ class LedgerFacets(BaseModel):
     by_actor_kind: dict[str, int]
 
 
-class LedgerResponse(BaseModel):
+class LedgerResponse(_Wire):
     """`GET /v2/trail`: a newest-first keyset page; follow ``next_cursor`` (as ``before``) while ``has_more``."""
-
-    model_config = _WIRE
 
     items: list[LedgerItem]
     next_cursor: Optional[str]
@@ -587,10 +515,8 @@ class LedgerResponse(BaseModel):
         return self
 
 
-class TrailDecisionResponseV2(BaseModel):
+class TrailDecisionResponseV2(_Wire):
     """`POST /v2/trail/decisions`: the recorded row (``201``), or the stored row of a replayed idempotency key."""
-
-    model_config = _WIRE
 
     ok: bool
     decision: LedgerItem
@@ -602,31 +528,24 @@ class TrailDecisionResponseV2(BaseModel):
 _FINITE_WIRE = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
-class InsightsPassTally(BaseModel):
+class InsightsPassTally(_Wire):
     """Verdicts in one bucket: ``pass`` of ``total`` (pass + reject + inconclusive)."""
 
-    model_config = _WIRE
     # `pass` is a Python keyword, so the wire field names are declared through `__annotations__` (no alias).
     __annotations__ = {"pass": int, "total": int}
 
 
-class InsightsEscapes(BaseModel):
-    model_config = _WIRE
-
+class InsightsEscapes(_Wire):
     escaped: int
     verified: int
 
 
-class InsightsRetries(BaseModel):
-    model_config = _WIRE
-
+class InsightsRetries(_Wire):
     retries: int
     units: int
 
 
-class InsightsBucket(BaseModel):
-    model_config = _WIRE
-
+class InsightsBucket(_Wire):
     start_ms: int
     end_ms: int
     code_check: InsightsPassTally
@@ -636,7 +555,7 @@ class InsightsBucket(BaseModel):
     workstreams_started: int
 
 
-class InsightsTile(BaseModel):
+class InsightsTile(_Wire):
     """A KPI folded from the bucket series: ``value = numerator / denominator`` (null when it is 0)."""
 
     model_config = _FINITE_WIRE
@@ -650,7 +569,7 @@ class InsightsTile(BaseModel):
     denominator: int
 
 
-class InsightsPhaseDuration(BaseModel):
+class InsightsPhaseDuration(_Wire):
     model_config = _FINITE_WIRE
 
     phase: str
@@ -660,10 +579,8 @@ class InsightsPhaseDuration(BaseModel):
     count: int
 
 
-class InsightsResponse(BaseModel):
+class InsightsResponse(_Wire):
     """`GET /v2/insights`: contiguous equal-width buckets (oldest first), tiles folded from them, phase durations."""
-
-    model_config = _WIRE
 
     range: Literal["7d", "30d", "all"]
     repo: Optional[str]
@@ -701,16 +618,12 @@ def _non_negative(value: Optional[int], field: str) -> None:
         raise ValueError(f"{field} must be a non-negative integer")
 
 
-class FramingV2(BaseModel):
-    model_config = _WIRE
-
+class FramingV2(_Wire):
     define: Optional[str]
     design: Optional[str]
 
 
-class ChangeV2(BaseModel):
-    model_config = _WIRE
-
+class ChangeV2(_Wire):
     forge: Optional[str]
     change_id: int | str
     url: Optional[str]
@@ -720,25 +633,17 @@ class ChangeV2(BaseModel):
 STATUS_LINE_MAX: Final = 80
 
 
-class UnitNeedRefV2(BaseModel):
+class UnitNeedRefV2(_Wire):
     """A needs-you `GET /v2/inbox` item a unit or a workstream's framing links to: ``item_id`` is that item's ``id``."""
-
-    model_config = _WIRE
 
     item_id: str
     kind: InboxKindV2
 
-    @field_validator("item_id")
-    @classmethod
-    def _text(cls, value: str) -> str:
-        _non_blank(value, "item_id")
-        return value
+    _text = field_validator("item_id")(staticmethod(_non_blank_text))
 
 
-class FramingActiveV2(BaseModel):
+class FramingActiveV2(_Wire):
     """The running Define or Design card of a workstream (live seconds = ``active_seconds + (now - anchor) / 1000``)."""
-
-    model_config = _WIRE
 
     phase: Literal["define", "design"]
     label: str
@@ -763,11 +668,8 @@ def _check_unit_line(status_line: str, active_seconds: int, live_anchors_ms: lis
         raise ValueError("live_anchors_ms must ascend")
 
 
-class UnitSummaryV2(BaseModel):
-    """A unit row of a workstream summary: ``spine`` is its 4 stage statuses, Build .. Merge Gate; ``badge`` /
-    ``tone`` / ``change`` / ``featured_stage`` are the unit detail's own."""
-
-    model_config = _WIRE
+class _UnitFieldsV2(_Wire):
+    """The leading fields a unit summary row and a unit detail share, in wire order."""
 
     key: str
     title: str
@@ -777,6 +679,12 @@ class UnitSummaryV2(BaseModel):
     tone: Optional[ToneV2]
     change: Optional[ChangeV2]
     featured_stage: UnitStageV2
+
+
+class UnitSummaryV2(_UnitFieldsV2):
+    """A unit row of a workstream summary: ``spine`` is its 4 stage statuses, Build .. Merge Gate; ``badge`` /
+    ``tone`` / ``change`` / ``featured_stage`` are the unit detail's own."""
+
     status_line: str  # the served phase sentence (non-blank, <= 80 chars)
     active_seconds: int  # the unit detail's timers: live seconds = active_seconds + sum((now - a) / 1000)
     live_anchors_ms: list[int]
@@ -802,27 +710,8 @@ def _check_workstream(status: str, tone: str, counts: tuple[Optional[int], ...])
         _non_negative(value, "counts and timestamps")
 
 
-class WorkstreamNeedV2(BaseModel):
-    """One needs-you gate of a workstream summary; ``item_id`` is the ``id`` of the same `GET /v2/inbox` item."""
-
-    model_config = _WIRE
-
-    item_id: str
-    kind: InboxKindV2
-    title: str
-    unit_key: Optional[str]
-
-    @field_validator("item_id", "title")
-    @classmethod
-    def _text(cls, value: str, info: ValidationInfo) -> str:
-        _non_blank(value, str(info.field_name))
-        return value
-
-
-class WorkstreamSummaryV2(BaseModel):
-    """`GET /v2/workstreams` item: a workstream summary (no cards, no rounds)."""
-
-    model_config = _WIRE
+class _WorkstreamFieldsV2(_Wire):
+    """The summary fields a `GET /v2/workstreams` item and `GET /v2/workstreams/{workstream}` share, in wire order."""
 
     workstream: str
     title: str
@@ -840,6 +729,29 @@ class WorkstreamSummaryV2(BaseModel):
     latest_activity_ms: Optional[int]
     created_ms: Optional[int]
     version: str
+
+    @model_validator(mode="after")
+    def _workstream_consistent(self) -> "_WorkstreamFieldsV2":
+        _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
+                                                   self.needs_you_count, self.latest_activity_ms, self.created_ms))
+        _non_blank(self.title, "title")
+        return self
+
+
+class WorkstreamNeedV2(_Wire):
+    """One needs-you gate of a workstream summary; ``item_id`` is the ``id`` of the same `GET /v2/inbox` item."""
+
+    item_id: str
+    kind: InboxKindV2
+    title: str
+    unit_key: Optional[str]
+
+    _text = field_validator("item_id", "title")(staticmethod(_non_blank_text))
+
+
+class WorkstreamSummaryV2(_WorkstreamFieldsV2):
+    """`GET /v2/workstreams` item: a workstream summary (no cards, no rounds)."""
+
     needs: list[WorkstreamNeedV2]  # the first min(needs_you_count, 3) needs-you inbox items, in inbox order
     framing_need: Optional[UnitNeedRefV2]  # the first needs-you inbox item outside every unit
     framing_active: Optional[FramingActiveV2]
@@ -848,18 +760,13 @@ class WorkstreamSummaryV2(BaseModel):
 
     @model_validator(mode="after")
     def _consistent(self) -> "WorkstreamSummaryV2":
-        _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
-                                                   self.needs_you_count, self.latest_activity_ms, self.created_ms))
-        _non_blank(self.title, "title")
         if len(self.needs) != min(self.needs_you_count, WORKSTREAM_NEEDS_MAX):
             raise ValueError(f"needs holds the first min(needs_you_count, {WORKSTREAM_NEEDS_MAX}) needs-you items")
         return self
 
 
-class WorkstreamListResponse(BaseModel):
+class WorkstreamListResponse(_Wire):
     """`GET /v2/workstreams`: one keyset page, newest first by creation time."""
-
-    model_config = _WIRE
 
     scope: Literal["global", "session"]
     workstreams: list[WorkstreamSummaryV2]
@@ -878,9 +785,7 @@ class WorkstreamListResponse(BaseModel):
         return self
 
 
-class StageV2(BaseModel):
-    model_config = _WIRE
-
+class StageV2(_Wire):
     stage: UnitStageV2
     label: str
     status: StageStatusV2
@@ -894,9 +799,7 @@ class StageV2(BaseModel):
         return self
 
 
-class CheckV2(BaseModel):
-    model_config = _WIRE
-
+class CheckV2(_Wire):
     group: str
     name: str
     state: StageStatusV2
@@ -912,18 +815,14 @@ class CheckV2(BaseModel):
         return value
 
 
-class MergeGateCellV2(BaseModel):
-    model_config = _WIRE
-
+class MergeGateCellV2(_Wire):
     key: str
     label: str
     state: ToneV2
     value: Optional[str]  # the cell's word ("Passed", "Approved", "Up to date", ...)
 
 
-class MergeGateV2(BaseModel):
-    model_config = _WIRE
-
+class MergeGateV2(_Wire):
     state: StageStatusV2
     method: Optional[str]
     head_sha: Optional[str]
@@ -932,11 +831,9 @@ class MergeGateV2(BaseModel):
     stale: bool
 
 
-class CardV2(BaseModel):
+class CardV2(_Wire):
     """One card of a round: server-inferred ``vendor`` / ``model_short`` and integer timers (``anchor_epoch_ms``:
     start of the open run of a running card; live seconds = ``active_seconds + (now - anchor) / 1000``)."""
-
-    model_config = _WIRE
 
     id: str
     phase: Optional[str]
@@ -950,9 +847,7 @@ class CardV2(BaseModel):
     panel_id: Optional[str]
 
 
-class RoundV2(BaseModel):
-    model_config = _WIRE
-
+class RoundV2(_Wire):
     index: int
     started_ms: Optional[int]
     ended_ms: Optional[int]
@@ -961,9 +856,7 @@ class RoundV2(BaseModel):
     cards: list[CardV2]
 
 
-class PanelLaneV2(BaseModel):
-    model_config = _WIRE
-
+class PanelLaneV2(_Wire):
     card_id: str
     phase: Optional[str]
     status: str
@@ -972,9 +865,7 @@ class PanelLaneV2(BaseModel):
     model_short: Optional[str]
 
 
-class PanelV2(BaseModel):
-    model_config = _WIRE
-
+class PanelV2(_Wire):
     id: str
     consensus: str
     has_disagreement: bool
@@ -982,37 +873,23 @@ class PanelV2(BaseModel):
     lanes: list[PanelLaneV2]
 
 
-class CountersignV2(BaseModel):
-    model_config = _WIRE
-
+class CountersignV2(_Wire):
     id: str
     panel_id: Optional[str]
 
 
-class RetryV2(BaseModel):
+class RetryV2(_Wire):
     """A queued or running Build retry: its 1-based ``round`` of ``max_rounds`` (``null`` when not configured)."""
-
-    model_config = _WIRE
 
     round: int = Field(ge=1)
     max_rounds: Optional[int] = Field(ge=1)
 
 
-class UnitDetailV2(BaseModel):
+class UnitDetailV2(_UnitFieldsV2):
     """One delivery unit of `GET /v2/workstreams/{workstream}` (unclipped: every round and card). Timers are
     integer seconds; ``live_anchors_ms`` holds the open-run start of every running card (parallel lanes each count),
     so live active seconds = ``active_seconds + sum((now - a) / 1000)``; ``anchor_epoch_ms`` is the earliest."""
 
-    model_config = _WIRE
-
-    key: str
-    title: str
-    state: UnitStateV2
-    spine: list[StageStatusV2]
-    badge: str
-    tone: Optional[ToneV2]
-    change: Optional[ChangeV2]
-    featured_stage: UnitStageV2
     fast_path: bool  # the governing receipt earned the Mechanical Checks-only fast path (display only)
     retry: Optional[RetryV2]
     stage_flow: list[StageV2]
@@ -1043,9 +920,7 @@ class UnitDetailV2(BaseModel):
         return self
 
 
-class ArenaV2(BaseModel):
-    model_config = _WIRE
-
+class ArenaV2(_Wire):
     arena_id: str
     title: Optional[str]
     status: str
@@ -1054,44 +929,17 @@ class ArenaV2(BaseModel):
     candidate_count: int
 
 
-class WorkstreamDetailResponse(BaseModel):
+class WorkstreamDetailResponse(_WorkstreamFieldsV2):
     """`GET /v2/workstreams/{workstream}`: the list summary fields plus unit detail, arenas and design actions."""
 
-    model_config = _WIRE
-
-    workstream: str
-    title: str
-    repo: Optional[str]
-    mode: Optional[str]
-    status: WorkstreamStatusV2
-    status_label: str
-    tone: ToneV2
-    framing: FramingV2
-    planned_units: Optional[int]
-    done_units: int
-    running_count: int
-    needs_you_count: int
-    audit_count: int = Field(ge=0)  # this workstream's open audit findings (never counted in needs_you_count)
-    latest_activity_ms: Optional[int]
-    created_ms: Optional[int]
-    version: str
     units: list[UnitDetailV2]
     arenas: list[ArenaV2]
     framing_cards: list[CardV2]  # every Define / Design card outside every unit, oldest first
     actions: list[ActionV2]
 
-    @model_validator(mode="after")
-    def _consistent(self) -> "WorkstreamDetailResponse":
-        _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
-                                                   self.needs_you_count, self.latest_activity_ms, self.created_ms))
-        _non_blank(self.title, "title")
-        return self
 
-
-class InboxItemV2(BaseModel):
+class InboxItemV2(_Wire):
     """One `GET /v2/inbox` item: something that needs (or soon needs) the owner, with its server-decided actions."""
-
-    model_config = _WIRE
 
     id: str
     kind: InboxKindV2
@@ -1108,22 +956,12 @@ class InboxItemV2(BaseModel):
     actions: list[ActionV2]
     in_session: Optional[bool]  # with `focus_session` only: the item is in that chat session's inbox
 
-    @field_validator("id", "title", "sentence")
-    @classmethod
-    def _text(cls, value: str, info: ValidationInfo) -> str:
-        _non_blank(value, str(info.field_name))
-        return value
-
-    @field_validator("deep_link")
-    @classmethod
-    def _relative_link(cls, value: str) -> str:
-        return _check_endpoint(value)
+    _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
+    _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))
 
 
-class InboxResponse(BaseModel):
+class InboxResponse(_Wire):
     """`GET /v2/inbox`: every attention item in scope (needs-you first) and its summary."""
-
-    model_config = _WIRE
 
     scope: Literal["global", "session"]
     summary: AttentionSummaryV2
@@ -1144,11 +982,9 @@ class InboxResponse(BaseModel):
         return self
 
 
-class V2RefreshResponse(BaseModel):
+class V2RefreshResponse(_Wire):
     """`POST /v2/refresh` (``202``): which background refreshers this request started (``false``: none was due, one
     is already running, or no ``workstream`` was given for the Merge Gate refresher)."""
-
-    model_config = _WIRE
 
     summaries_kicked: bool
     gate_refresh_kicked: bool

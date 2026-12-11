@@ -53,7 +53,7 @@ from ..foundation.validators import (
     validate_pr_number,
 )
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS, scrub_loosening_hints
-from . import git_ops, pr_gate, registry, worktrees
+from . import git_ops, pr_gate, repo_fields, worktrees
 from .close_archive import archive_workstream, close_pr
 from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
 from .git_ops import (
@@ -74,17 +74,14 @@ from .countersign import (
     countersign_change,
     revoke_countersign,
 )
-from .registry import (
+from .registry import RepoNotFoundError, add_repo, remove_repo, update_repo
+from .repo_fields import (
     AGENT_EDITABLE_REPO_FIELDS,
     EDITABLE_REPO_FIELDS,
     OWNER_ONLY_REPO_FIELDS,
-    RepoNotFoundError,
-    add_repo,
-    inspect_github_repo,
     owner_only_fields_error,
-    remove_repo,
-    update_repo,
 )
+from .repo_github import inspect_github_repo
 from .restack import inspect_pr_patch_id, restack_pr, restack_stack
 from .worktrees import audit_worktrees, prune_safe_worktrees, strip_regenerable_worktrees
 
@@ -168,8 +165,8 @@ _require_clean_str = require_clean_str
 _dirty_inventory = worktrees.dirty_inventory
 
 # Legacy private names of the former ``repos.py`` that callers and tests still import.
-_CLEARABLE_REPO_FIELDS = registry.CLEARABLE_REPO_FIELDS
-_validate_publish_policy = registry.validate_publish_policy
+_CLEARABLE_REPO_FIELDS = repo_fields.CLEARABLE_REPO_FIELDS
+_validate_publish_policy = repo_fields.validate_publish_policy
 _PR_GATE_QUERY = pr_gate.PR_GATE_QUERY
 _GateQueryError = pr_gate.GateQueryError
 _gate_graphql = pr_gate.gate_graphql

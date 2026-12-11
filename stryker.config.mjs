@@ -16,7 +16,8 @@ export default {
   jsonReporter: { fileName: 'reports/mutation/mutation.json' },
   tempDirName: '.stryker-tmp',
   cleanTempDir: 'always',
-  ignorePatterns: ['/node_modules', '/desktop', '/reports', '/.stryker-tmp'],
+  // '/tsconfig.json': Stryker's TSConfigPreprocessor calls ts.parseConfigFileTextToJson, which TypeScript 7 removed.
+  ignorePatterns: ['/node_modules', '/desktop', '/reports', '/.stryker-tmp', '/tsconfig.json'],
   timeoutMS: 20000,
   logLevel: 'warn',
 };
