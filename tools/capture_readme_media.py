@@ -47,6 +47,7 @@ from capture_readme_media_shims import (
     JSX_RUNTIME_SHIM_JS,
     PLUGIN_SDK_SHIM_JS,
     REACT_SHIM_JS,
+    THEME_BOOT_JS as THEME_BOOT_JS,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -489,7 +490,7 @@ def _capture_workflow_stills(chrome: str, base: str, out_dir: Path, size: tuple[
 
 def _capture_gifs(chrome: str, base: str, out_dir: Path, targets: list[str], qa_dir: Path | None) -> None:
     demos: tuple[tuple[str, str, tuple[int, int], list[float], tuple[int, ...]], ...] = (
-        ("workflow", "workflow-demo.html", (960, 760), [2.2, 2.6, 2.0, 2.2, 3.0, 2.0, 2.8, 3.2], (0, 1, 4, 6, 7)),
+        ("workflow", "workflow-demo.html", (960, 840), [2.2, 2.6, 2.0, 2.2, 3.0, 2.0, 2.8, 3.2], (0, 1, 4, 6, 7)),
         ("repo-editor", "repo-editor-demo.html", (1080, 640), [2.0, 1.8, 1.5, 1.5, 2.0, 3.0], (0, 1, 2, 3, 4, 5)),
     )
     with tempfile.TemporaryDirectory(prefix="factonio-media-") as tmp:

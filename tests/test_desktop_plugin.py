@@ -90,7 +90,7 @@ def _shim_probe() -> dict:
     mod = _capture_module("capture_readme_media")
     shims = {"react": mod.REACT_SHIM_JS, "react/jsx-runtime": mod.JSX_RUNTIME_SHIM_JS, "@hermes/plugin-sdk": mod.PLUGIN_SDK_SHIM_JS, "mock-data": mod.SHARED_MOCK_DATA_JS}
     env = {"PATH": os.environ.get("PATH", ""), "FC_PLUGIN_URL": PLUGIN_JS.as_uri(), "FC_SHIMS": json.dumps(shims), "FC_SEARCHES": json.dumps(THEME_SEARCHES),
-           "FC_THEME_JS": re.findall(r"<script>(.*?)</script>", mod.BOOT_SNIPPET, re.S)[0]}
+           "FC_THEME_JS": mod.THEME_BOOT_JS}
     proc = subprocess.run(["node", "--input-type=module"], input=CAPTURE_SHIM_SCRIPT, capture_output=True, text=True, timeout=60, env=env)
     if proc.returncode != 0:
         raise AssertionError(f"capture shim probe failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
@@ -204,6 +204,7 @@ class TestCaptureStaticTargets(unittest.TestCase):
         light = rest.split(':root[data-theme="light"] {', 1)[1].split("}", 1)[0]
         self.assertEqual({k.strip(): v.strip() for k, _, v in (d.partition(":") for d in light.split(";") if d.strip())}, LIGHT_TOKENS)
         self.assertIn("color-scheme: dark;\n  --ui-base: #e6edf3;", dark)
+        self.assertIn(f"<script>{mod.THEME_BOOT_JS}</script>", mod.BOOT_SNIPPET)
         self.assertEqual([p for p in ("sidebar", "dashboard", "settings") if mod.BOOT_SNIPPET not in mod.VIRTUAL_ROUTES[f"/__harness/{p}.html"][1]], [])
         schema = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
         keys = ("repos_root", "max_concurrent_workers", "default_merge_policy", "default_merge_method", "default_publish_policy", "default_max_retries", "design_provider", "design_approval")

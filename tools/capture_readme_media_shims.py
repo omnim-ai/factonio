@@ -617,6 +617,8 @@ html, body {
 # Shared Boot Helper (loads real /desktop/plugin.js and collects registrations)
 # ---------------------------------------------------------------------------
 
+THEME_BOOT_JS = "if (new URLSearchParams(location.search).get('theme') === 'light') document.documentElement.dataset.theme = 'light';"
+
 BOOT_SNIPPET = r"""
   <script type="importmap">
   {
@@ -627,5 +629,4 @@ BOOT_SNIPPET = r"""
     }
   }
   </script>
-  <script>if (new URLSearchParams(location.search).get('theme') === 'light') document.documentElement.dataset.theme = 'light';</script>
-"""
+""" + f"  <script>{THEME_BOOT_JS}</script>\n"
