@@ -931,6 +931,7 @@ def release_local_cleanup(
                                               kanban_db_path=kanban_db_path)
     except Exception as exc:  # an unexpected failure keeps the branch and never loses the landing's trail row
         warning, notes = _scrub(scope, f"branch {branch!r} was kept: {type(exc).__name__}: {exc}"), []
+        _note_error(out, scope, None, branch, exc)
     try:
         if before is not None and checkout is not None:
             _fold_release(out, scope, branch, sha, before, _branch_state(checkout, branch), notes, warning)

@@ -1136,6 +1136,18 @@ class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
             self.assertEqual(cleanup, _cleanup(held=[{"worktree": None, "branch": "feat/x", "reason": kept}]))
             self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/x"), sha)
 
+    def test_a_raising_local_release_is_an_error_entry_never_a_failed_landing(self):
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._local_fixture(home)
+            boom = RuntimeError(f"release exploded in {repo}")
+            with mock.patch("factonio.repos.worktrees.release_local_branch", side_effect=boom):
+                out = self._land_local(sha)
+            self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+            self.assertEqual(out["worktree_cleanup"]["errors"], [
+                {"worktree": None, "branch": "feat/x", "error": "RuntimeError: release exploded in <checkout>"}])
+            self._assert_recorded("land_change", out, home)
+            self.assertEqual((path.is_dir(), _git(repo, "rev-parse", "refs/heads/feat/x")), (True, sha))
+
     def test_local_landing_reports_detached_and_held_worktrees_path_free(self):
         land = TestLocalLandingReleasesBuildWorktree
         with isolated_hermes_home() as home:

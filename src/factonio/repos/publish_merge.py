@@ -504,6 +504,16 @@ def _merge_pr(
                             allow_patch_continuity=allow_patch_continuity, verify_refusal=verify_refusal)
     if refusal is not None:
         return refusal
+    return _run_merge_and_readback(repo_spec, gate, pr_number, resolved, delete_branch=delete_branch,
+                                   expected_head_sha=expected_head_sha, countersign_id=countersign_id,
+                                   workstream=workstream)
+
+
+def _run_merge_and_readback(
+    repo_spec: str, gate: dict[str, Any], pr_number: int, resolved: str, *, delete_branch: bool,
+    expected_head_sha: Optional[str], countersign_id: Optional[str], workstream: Optional[str],
+) -> dict[str, Any]:
+    """An authorized `gh pr merge`, its live readback and (confirmed, branch-deleting merges only) the landing cleanup."""
     host = repo_host(get_repo(str(gate["repo"])))
     try:
         proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
