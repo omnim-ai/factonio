@@ -53,6 +53,9 @@ def _mut(**meta: Any) -> dict[str, Any]:
 
 FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80, "max_mutants": 60,
         "changed_only": True}
+# The stdlib-only helper modules behind the `harness.profiles` / `harness.schema` facades, mutated like their facade.
+_PROFILES_PARTS = ("manifest_scan", "manifest_deps", "arch_baseline", "scaffold_rows")
+_SCHEMA_PARTS = ("constants", "glob_fields", "hook_rules", "run_text")
 # Manifest order: `projections/taxonomy.py` first (few mutation sites; an evenly spaced `--all` sample always takes
 # index 0), the 5 tests.test_mutation_hardening targets, then the zero-I/O ones (tests.test_mutation_hardening_core,
 # plus tests.test_mutation_hardening_profiles for the polyglot targets) with the report parsers
@@ -62,18 +65,20 @@ FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80
 PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "projections/taxonomy.py", "foundation/ports.py", "foundation/registries.py", "foundation/validators.py",
     "foundation/vocabulary.py", "verification/panel.py", "verification/formal.py", "adapters/reports/junit.py",
-    "harness/profiles.py", "trail/render.py", "adapters/reports/lcov.py", "harness/schema.py",
+    "harness/profiles.py", *(f"harness/profiles_parts/{m}.py" for m in _PROFILES_PARTS), "trail/render.py",
+    "adapters/reports/lcov.py", "harness/schema.py", *(f"harness/schema_parts/{m}.py" for m in _SCHEMA_PARTS),
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
     "harness/flags.py", "harness/o11y_starter.py", "harness/arch_starter.py",
     "harness/structure_starter.py", "metrics/otlp.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
-# Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles.py` only.
+# Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles*` only.
 _ARCH_RULES = "tests.test_mutation_hardening_arch_rules"
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
 _DEP_CACHE_TARGETS = {f"src/factonio/{p}" for p in ("foundation/ports.py", "foundation/registries.py",
-                                                     "foundation/validators.py", "harness/schema.py")}
+                                                     "foundation/validators.py", "harness/schema.py",
+                                                     *(f"harness/schema_parts/{m}.py" for m in _SCHEMA_PARTS))}
 # The line-coverage port seam, mutated against the fast `tests.test_mutation_hardening_reports` first (failfast).
 _REPORT_PORT_TARGETS = set(PURE_CORE_TARGETS[1:3])
 
@@ -1014,7 +1019,7 @@ class TestMutationManifestWiring(unittest.TestCase):
         self.assertEqual([t["path"] for t in mutants["targets"]], PURE_CORE_TARGETS)
         self.assertEqual({k: mutants[k] for k in ("min_kill_rate", "max_mutants", "workers", "per_mutant_timeout_s")},
                          {"min_kill_rate": 80, "max_mutants": 60, "workers": 4, "per_mutant_timeout_s": 20})
-        polyglot = {"src/factonio/harness/profiles.py", "src/factonio/harness/schema.py"}
+        polyglot = {p for p in PURE_CORE_TARGETS if "/harness/profiles" in p or "/harness/schema" in p}
         dep, reports = ["tests.test_mutation_hardening_dep_cache"], ["tests.test_mutation_hardening_reports"]
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
                          {p: dep if p.endswith("dep_policy.py") else reports if "/reports" in p else
@@ -1030,7 +1035,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
                                                                               if p in polyglot else [])]),
                              *(dep if p in _DEP_CACHE_TARGETS else []),
-                             *([_ARCH_RULES] if p.endswith("harness/profiles.py") else [])]
+                             *([_ARCH_RULES] if "/harness/profiles" in p else [])]
                           for p in PURE_CORE_TARGETS})
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],
