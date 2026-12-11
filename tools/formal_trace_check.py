@@ -185,7 +185,8 @@ PUBLISH_MERGE_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]
         ("approve", {"land": "none", "publish": "none"}),
     )),
     ("gate_conflict_and_stale_head_refuse", (
-        ("set_policies", _AUTO), ("set_verify", _VERIFIED), ("set_gate", {"ci": "failing", "has_conflict": False}),
+        ("set_policies", _AUTO), ("set_verify", _VERIFIED), ("set_head", {"status": "stale"}),
+        ("set_head", {"status": "exact"}), ("set_gate", {"ci": "failing", "has_conflict": False}),
         ("set_gate", {"ci": "error", "has_conflict": True}), ("set_gate", {"ci": "green", "has_conflict": True}),
         ("set_gate", _GREEN), ("set_head", {"status": "stale"}), ("set_head", {"status": "exact"}),
     )),
@@ -198,7 +199,9 @@ PUBLISH_MERGE_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]
     ("high_rigor_needs_panel_pass", (
         ("set_policies", _AUTO), ("set_gate", _GREEN), ("set_verify", _VERIFIED),
         ("set_rigor", {"level": "high", "consensus": "reject"}), ("set_rigor", {"level": "bogus", "consensus": "pending"}),
-        ("set_rigor", {"level": "high", "consensus": "inconclusive"}), ("set_rigor", {"level": "high", "consensus": "pass"}),
+        ("set_rigor", {"level": "high", "consensus": "inconclusive"}),
+        ("set_verify", {"state": "countersigned", "verified": True}), ("set_verify", _VERIFIED),
+        ("set_rigor", {"level": "high", "consensus": "pass"}),
         ("set_rigor", {"level": "standard", "consensus": "none"}),
     )),
 )

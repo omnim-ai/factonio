@@ -1,6 +1,7 @@
 """Zero-I/O mutation-hardening tests for the pure-core `verification.land_gate`: the fail-closed land / publish
-authorization tables (`land_authorization`, `publish_authorization`), the live Merge Gate refusals (`merge_refusal`,
-`gate_refusal`, `base_refusal`) and the `VerifyOutcome` record.
+authorization tables (`land_authorization`, `publish_authorization`), the facts the shells gather for them
+(`approval_status`, `*_gate_facts`, `verify_facts`), the refusals the shells render from a decision
+(`stacked_refusal`, `merge_refusal`, `gate_refusal`, `base_refusal`, `decision_refusal`) and `VerifyOutcome`.
 
 Listed for `src/factonio/verification/land_gate.py` in `.factonio/mutation_manifest.json`: the `mutation-core` hook
 reruns this module once per injected mutant, so it stays pure in-memory (stdlib `unittest` + `factonio` pure modules
@@ -75,6 +76,8 @@ class TestLandAuthorization(unittest.TestCase):
                     False, "panel_consensus",
                     f"a high-rigor Change needs pass Verification Panel consensus; it is {consensus}"))
             self.assertTrue(land(rigor=rigor, panel_consensus="pass").allowed)
+            # An exact-head owner countersign covers a failing Panel consensus, as it covers a failing verdict.
+            self.assertTrue(land(rigor=rigor, panel_consensus="reject", verify_state="countersigned").allowed)
         self.assertEqual(land(rigor="high", panel_consensus="PASS").reason,
                          "a high-rigor Change needs pass Verification Panel consensus; it is unknown")
         self.assertTrue(land(rigor="standard", panel_consensus="reject").allowed)
@@ -94,7 +97,7 @@ class TestLandAuthorization(unittest.TestCase):
         worst = {"ci_status": "failing", "conflict": True, "head_status": "stale", "verify_state": "reject",
                  "rigor": "high", "panel_consensus": "reject", "merge_policy": "ask", "approval": "none"}
         seen = []
-        for key in ("ci_status", "conflict", "head_status", "verify_state", "panel_consensus", "approval"):
+        for key in ("head_status", "ci_status", "conflict", "verify_state", "panel_consensus", "approval"):
             decision = lg.land_authorization(**worst)
             seen.append(decision.check)
             worst[key] = {"ci_status": "green", "conflict": False, "head_status": "exact", "verify_state": "pass",
@@ -125,49 +128,149 @@ class TestPublishAuthorization(unittest.TestCase):
         self.assertEqual(lg.PUBLISH_CHECKS, ("head_drift", "local_verification", "publish_policy", "ok"))
 
 
+def refused(check: str) -> lg.GateDecision:
+    return lg.GateDecision(False, check, f"{check} reason")
+
+
+ALLOWED = lg.GateDecision(True, "ok", "every land-gate rule passes")
+
+
+class TestShellFacts(unittest.TestCase):
+    def test_needs_approval_exempts_only_auto(self):
+        self.assertFalse(lg.needs_approval("auto"))
+        for policy in ("ask", "AUTO", "", None, "never"):
+            self.assertTrue(lg.needs_approval(policy), policy)
+
+    def test_approval_status(self):
+        self.assertEqual(lg.approval_status(None, SHA), "none")
+        self.assertEqual(lg.approval_status(SHA, SHA), "exact_head")
+        self.assertEqual(lg.approval_status(OTHER, SHA), "stale_head")
+        self.assertEqual(lg.approval_status("", SHA), "stale_head")
+        self.assertEqual(lg.approval_status(SHA, None), "stale_head")
+
+    def test_merge_gate_facts(self):
+        def facts(**gate: Any) -> tuple[str, bool]:
+            got = lg.merge_gate_facts(gate)
+            return got["ci_status"], got["conflict"]
+
+        self.assertEqual(facts(ready_to_merge=True), ("green", False))
+        self.assertEqual(facts(ready_to_merge=1), ("failing", False))
+        self.assertEqual(facts(ready_to_merge=False, blockers=["x"]), ("failing", False))
+        self.assertEqual(facts(ready_to_merge=True, blocker_categories={"conflicts": [], "ci_pending": []}),
+                         ("green", False))
+        self.assertEqual(facts(ready_to_merge=False, blocker_categories={"conflicts": ["c"], "ci_pending": []}),
+                         ("green", True))
+        self.assertEqual(facts(ready_to_merge=False, blocker_categories={"ci_pending": ["p"]}), ("pending", False))
+        self.assertEqual(facts(blocker_categories={"conflicts": ["c"], "ci_pending": ["p"]}), ("pending", True))
+        self.assertEqual(facts(blocker_categories={"ci_pending": ["p"], "ci_failed": ["f"]}), ("failing", False))
+        self.assertEqual(facts(ready_to_merge=True, blocker_categories={"review_threads": ["t"]}), ("failing", False))
+        self.assertEqual(facts(ready_to_merge=True, blocker_categories=[["conflicts"]]), ("green", False))
+
+    def test_pr_gate_facts_head_status(self):
+        def head(gate: dict[str, Any], expected: Any = SHA, continuity: bool = False) -> str:
+            return lg.pr_gate_facts(gate, expected_head_sha=expected, allow_patch_continuity=continuity)["head_status"]
+
+        live = {"head_sha": OTHER, "ready_to_merge": True}
+        self.assertEqual(head({"head_sha": SHA}), "exact")
+        self.assertEqual(head(live, expected=None), "exact")
+        self.assertEqual(head(live, expected=""), "exact")
+        self.assertEqual(head(live), "stale")
+        proven = {**live, "patch_continuity": {"continuous": True}}
+        self.assertEqual(head(proven), "stale")
+        self.assertEqual(head(proven, continuity=True), "exact")
+        self.assertEqual(head({**live, "patch_continuity": {"continuous": False}}, continuity=True), "stale")
+        self.assertEqual(head({**live, "patch_continuity": "continuous"}, continuity=True), "stale")
+        self.assertEqual(lg.pr_gate_facts(live, expected_head_sha=None, allow_patch_continuity=False),
+                         {"head_status": "exact", "ci_status": "green", "conflict": False})
+
+    def test_forge_gate_facts(self):
+        gate = {"head_sha": SHA, "ready_to_merge": False, "blocker_categories": {"conflicts": ["c"]}}
+        self.assertEqual(lg.forge_gate_facts(gate, SHA, landed=False),
+                         {"head_status": "exact", "ci_status": "green", "conflict": True})
+        self.assertEqual(lg.forge_gate_facts({**gate, "ready_to_merge": False, "blocker_categories": {"ci_failed": [1]}},
+                                             SHA, landed=True),
+                         {"head_status": "exact", "ci_status": "green", "conflict": False})
+        self.assertEqual(lg.forge_gate_facts(gate, OTHER, landed=True)["head_status"], "stale")
+
+    def test_verify_facts(self):
+        def facts(outcome: lg.VerifyOutcome, countersigned: bool = False) -> dict[str, str]:
+            return lg.verify_facts(outcome, countersigned=countersigned)
+
+        standard = {"rigor": "standard", "panel_consensus": "none"}
+        self.assertEqual(facts(lg.VerifyOutcome(None)), {"verify_state": "pass", **standard})
+        self.assertEqual(facts(lg.VerifyOutcome(None), True), {"verify_state": "pass", **standard})
+        self.assertEqual(facts(lg.VerifyOutcome("no"), True), {"verify_state": "missing", **standard})
+        rejected = lg.VerifyOutcome("no", verdicts={"t1": "inconclusive", "t2": "reject"})
+        self.assertEqual(facts(rejected), {"verify_state": "reject", **standard})
+        self.assertEqual(facts(lg.VerifyOutcome("no", verdicts={"t1": "inconclusive"})),
+                         {"verify_state": "inconclusive", **standard})
+        self.assertEqual(facts(rejected, True), {"verify_state": "countersigned", **standard})
+        panel = lg.VerifyOutcome("no", panel_id="p1", panel_consensus="inconclusive", panel_round="inconclusive")
+        self.assertEqual(facts(panel), {"verify_state": "inconclusive", "rigor": "high",
+                                        "panel_consensus": "inconclusive"})
+        self.assertEqual(facts(panel, True)["verify_state"], "countersigned")
+        self.assertEqual(facts(lg.VerifyOutcome(None, panel_round="pass")),
+                         {"verify_state": "pass", "rigor": "high", "panel_consensus": "pass"})
+        self.assertEqual(facts(lg.VerifyOutcome("no", panel_round="none"))["rigor"], "high")
+
+    def test_unread_verify_facts_refuse_and_gate_checks_precede_them(self):
+        self.assertEqual(lg.land_authorization(**{**GREEN, **lg.UNREAD_VERIFY}).check, "verify_state")
+        self.assertEqual(lg.GATE_CHECKS, frozenset({"head_mismatch", "merge_gate", "conflict"}))
+        self.assertEqual(lg.VERIFY_CHECKS, frozenset({"verify_state", "panel_consensus"}))
+
+
 class TestMergeRefusal(unittest.TestCase):
     REFUSED = {"ok": False, "merged": False, "queued": False, "refused": True}
 
-    def refusal(self, gate: dict[str, Any], *, expected: Any = SHA, continuity: bool = False,
-                stacked: bool = False) -> Any:
-        return lg.merge_refusal(gate, 7, expected_head_sha=expected, allow_patch_continuity=continuity,
-                                allow_stacked_merge=stacked)
+    def refusal(self, decision: lg.GateDecision, gate: dict[str, Any], *, continuity: bool = False,
+                verify: Any = None) -> Any:
+        return lg.merge_refusal(decision, gate, 7, expected_head_sha=SHA, allow_patch_continuity=continuity,
+                                verify_refusal=verify)
 
-    def test_ready_exact_head_passes(self):
-        gate = {"head_sha": SHA, "ready_to_merge": True, "is_stacked": False}
-        self.assertIsNone(self.refusal(gate))
-        self.assertIsNone(self.refusal(gate, expected=None))
-        self.assertIsNone(self.refusal({**gate, "is_stacked": True}, stacked=True))
+    def test_allowed_decision_passes(self):
+        self.assertIsNone(self.refusal(ALLOWED, {"head_sha": OTHER, "ready_to_merge": False}))
 
     def test_stacked_pr_refuses_first(self):
-        gate = {"head_sha": OTHER, "ready_to_merge": False, "is_stacked": True, "base_branch": "feat/a",
-                "default_branch": "main"}
-        self.assertEqual(self.refusal(gate), {**self.REFUSED, "error": (
+        gate = {"is_stacked": True, "base_branch": "feat/a", "default_branch": "main"}
+        self.assertEqual(lg.stacked_refusal(gate, 7, False), {**self.REFUSED, "error": (
             "PR #7 is stacked on 'feat/a' (default branch 'main'); merge the stack bottom-up and restack, or pass "
             "allow_stacked_merge=True to merge into the parent branch deliberately"), "gate": gate})
+        self.assertIsNone(lg.stacked_refusal(gate, 7, True))
+        self.assertIsNone(lg.stacked_refusal({**gate, "is_stacked": False}, 7, False))
 
-    def test_head_mismatch_needs_proven_patch_continuity(self):
+    def test_head_mismatch_reports_unproven_patch_continuity(self):
         gate = {"head_sha": OTHER, "ready_to_merge": True}
         error = f"HEAD mismatch: expected {SHA}, live PR is at {OTHER}"
-        self.assertEqual(self.refusal(gate), {**self.REFUSED, "error": error, "gate": gate, "patch_continuity": None})
+        head = refused("head_mismatch")
+        self.assertEqual(self.refusal(head, gate), {**self.REFUSED, "error": error, "gate": gate,
+                                                    "patch_continuity": None})
         unproven = {**gate, "patch_continuity": {"continuous": False, "reason": "patch-id mismatch"}}
-        self.assertEqual(self.refusal(unproven)["error"], error)
-        self.assertEqual(self.refusal(unproven, continuity=True)["error"],
+        self.assertEqual(self.refusal(head, unproven)["error"], error)
+        self.assertEqual(self.refusal(head, unproven, continuity=True)["error"],
                          f"{error} (patch continuity not proven: patch-id mismatch)")
         errored = {**gate, "patch_continuity": {"continuous": False, "error": "git failed"}}
-        self.assertEqual(self.refusal(errored, continuity=True)["patch_continuity"], errored["patch_continuity"])
-        self.assertTrue(self.refusal(errored, continuity=True)["error"].endswith("(patch continuity not proven: "
-                                                                                 "git failed)"))
-        self.assertEqual(self.refusal({**gate, "patch_continuity": "yes"}, continuity=True)["error"], error)
-        proven = {**gate, "patch_continuity": {"continuous": True}}
-        self.assertIsNone(self.refusal(proven, continuity=True))
-        self.assertEqual(self.refusal(proven)["error"], error)
+        self.assertEqual(self.refusal(head, errored, continuity=True)["patch_continuity"], errored["patch_continuity"])
+        self.assertTrue(self.refusal(head, errored, continuity=True)["error"].endswith(
+            "(patch continuity not proven: git failed)"))
+        self.assertEqual(self.refusal(head, {**gate, "patch_continuity": "yes"}, continuity=True)["error"], error)
 
-    def test_unready_gate_lists_its_blockers(self):
+    def test_failing_gate_lists_its_blockers(self):
         gate = {"head_sha": SHA, "ready_to_merge": False, "blockers": ["checks pending", "conflicts"]}
-        self.assertEqual(self.refusal(gate), {**self.REFUSED, "error": "PR failed merge gate: checks pending; conflicts",
-                                              "gate": gate})
-        self.assertEqual(self.refusal({"head_sha": SHA})["error"], "PR failed merge gate: ")
+        for check in ("merge_gate", "conflict"):
+            self.assertEqual(self.refusal(refused(check), gate), {
+                **self.REFUSED, "error": "PR failed merge gate: checks pending; conflicts", "gate": gate})
+        self.assertEqual(self.refusal(refused("merge_gate"), {"head_sha": SHA})["error"], "PR failed merge gate: ")
+
+    def test_verify_and_policy_refusals_carry_their_check(self):
+        gate = {"head_sha": SHA}
+        for check in ("verify_state", "panel_consensus"):
+            self.assertEqual(self.refusal(refused(check), gate, verify="card t1 rejected"), {
+                **self.REFUSED, "check": "verify_state", "gate": gate,
+                "error": "PR #7 failed the Verify gate: card t1 rejected"})
+            self.assertEqual(self.refusal(refused(check), gate)["error"],
+                             f"PR #7 failed the Verify gate: {check} reason")
+        self.assertEqual(self.refusal(refused("merge_policy"), gate, verify="ignored"), {
+            **self.REFUSED, "check": "merge_policy", "gate": gate, "error": "PR #7: merge_policy reason"})
 
 
 class TestForgeGateRefusals(unittest.TestCase):
@@ -180,19 +283,32 @@ class TestForgeGateRefusals(unittest.TestCase):
 
     def test_gate_refusal_in_order(self):
         ready = {"ok": True, "head_sha": SHA, "ready_to_merge": True, "is_stacked": False, "change_id": "feat/x"}
-        self.assertIsNone(lg.gate_refusal(ready, SHA, False))
-        self.assertEqual(lg.gate_refusal({**ready, "ok": False, "error": "boom"}, SHA, False), "boom")
-        self.assertEqual(lg.gate_refusal({**ready, "ok": False}, SHA, False), "Merge Gate inspection failed")
-        self.assertEqual(lg.gate_refusal(ready, OTHER, False), f"HEAD mismatch: expected {OTHER}, live change is at {SHA}")
+        pending = refused("verify_state")
+        self.assertIsNone(lg.gate_refusal(pending, ready, SHA, False))
+        self.assertIsNone(lg.gate_refusal(ALLOWED, ready, SHA, False))
+        self.assertEqual(lg.gate_refusal(refused("head_mismatch"), {**ready, "ok": False, "error": "boom"}, SHA, False),
+                         "boom")
+        self.assertEqual(lg.gate_refusal(pending, {**ready, "ok": False}, SHA, False), "Merge Gate inspection failed")
         stacked = {**ready, "is_stacked": True, "base_branch": "feat/a", "default_branch": "main"}
-        self.assertEqual(lg.gate_refusal(stacked, SHA, False),
+        self.assertEqual(lg.gate_refusal(refused("head_mismatch"), stacked, OTHER, False),
+                         f"HEAD mismatch: expected {OTHER}, live change is at {SHA}")
+        self.assertEqual(lg.gate_refusal(refused("merge_gate"), stacked, SHA, False),
                          "Change feat/x is stacked on 'feat/a' (default branch 'main'); land the stack bottom-up, or "
                          "pass allow_stacked_merge=True")
-        self.assertIsNone(lg.gate_refusal(stacked, SHA, True))
-        self.assertEqual(lg.gate_refusal({**ready, "ready_to_merge": False, "blockers": ["a", "b"]}, SHA, False),
-                         "Change failed the Merge Gate: a; b")
-        self.assertEqual(lg.gate_refusal({**ready, "ready_to_merge": False}, SHA, False),
+        self.assertIsNone(lg.gate_refusal(pending, stacked, SHA, True))
+        self.assertIsNone(lg.gate_refusal(pending, stacked, SHA, False, landed=True))
+        blocked = {**ready, "ready_to_merge": False, "blockers": ["a", "b"]}
+        for check in ("merge_gate", "conflict"):
+            self.assertEqual(lg.gate_refusal(refused(check), blocked, SHA, False), "Change failed the Merge Gate: a; b")
+        self.assertEqual(lg.gate_refusal(refused("merge_gate"), {**ready, "ready_to_merge": False}, SHA, False),
                          "Change failed the Merge Gate: ")
+
+    def test_decision_refusal(self):
+        self.assertIsNone(lg.decision_refusal(ALLOWED, "ignored"))
+        for check in ("verify_state", "panel_consensus"):
+            self.assertEqual(lg.decision_refusal(refused(check), "held"), "held")
+            self.assertEqual(lg.decision_refusal(refused(check), None), f"{check} reason")
+        self.assertEqual(lg.decision_refusal(refused("merge_policy"), "held"), "merge_policy reason")
 
 
 class TestVerifyOutcome(unittest.TestCase):

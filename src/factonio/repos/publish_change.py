@@ -37,6 +37,7 @@ from .git_ops import (
 from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_forge_id, repo_identity
 from .pr_gate import comment_id
 from .publish_verify import local_verification_refusal
+from ..verification.land_gate import approval_status, publish_authorization
 
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -217,15 +218,22 @@ def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Opt
     return None
 
 
-def _publish_verification_refusal(
+def _publish_authorization_refusal(
     finish: _Finish, result: dict[str, Any], *, full_repo: str, branch: str, sha: str, target_base: str,
-    workstream: Optional[str],
+    workstream: Optional[str], consent: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
-    """Refuse unless the exact ``(repo, branch, head_sha)`` passed local verification against ``target_base``."""
+    """Refuse unless `publish_authorization` allows: the exact ``(repo, branch, head_sha)`` passed local verification
+    against ``target_base`` and the ``consent`` facts (publish policy and approval) authorize the publish."""
     refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
     result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
                                                           "base_branch")}
-    return None if refusal is None else finish("refused", "local_verification", refusal)
+    decision = publish_authorization(head_status="exact" if result.get("head_sha") == sha else "stale",
+                                     local_verified=refusal is None, **consent)
+    if decision.allowed:
+        return None
+    if decision.check == "local_verification" and refusal is not None:
+        return finish("refused", "local_verification", refusal)
+    return finish("refused", decision.check, decision.reason)
 
 
 def _apply_normalized_repo(result: dict[str, Any], spec: str, repo_slug: str) -> str:
@@ -267,6 +275,7 @@ def _publish_target_base(
 
 def _publish_check_local(
     finish: _Finish, result: dict[str, Any], cwd: Path, clean_branch: str, clean_remote: str, sha: str,
+    consent: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
     try:
         local_head = verify_commit(cwd, f"refs/heads/{clean_branch}")
@@ -275,7 +284,9 @@ def _publish_check_local(
     if not local_head:
         return finish("refused", "missing_branch", f"Local branch refs/heads/{clean_branch} does not exist in {cwd}")
     result["head_sha"] = local_head.lower()
-    if local_head.lower() != sha:
+    # Local verification is not read yet (``False``, fail closed): only a head drift, ordered first, decides here.
+    head_status = "exact" if local_head.lower() == sha else "stale"
+    if publish_authorization(head_status=head_status, local_verified=False, **consent).check == "head_drift":
         return finish(
             "refused", "head_drift",
             f"HEAD drift: refs/heads/{clean_branch} is at {local_head}, expected verified {sha}",
@@ -499,6 +510,8 @@ def publish_pr(
     workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: Optional[str] = "orchestrator",
+    publish_policy: str = "auto",
+    approved_head_sha: Optional[str] = None,
 ) -> dict[str, Any]:
     """Push a verified local branch by exact SHA and open its GitHub PR (explicit publish step).
 
@@ -511,7 +524,10 @@ def publish_pr(
     ``ok: False`` with ``refused: True`` and nothing pushed. The push sends
     ``<expected_head_sha>:refs/heads/<branch>`` (never the moving branch name), the body travels via a temporary ``--body-file`` that is always removed, and
     success is reported only after ``gh pr view`` confirms the live PR head and base. Each call
-    appends a ``publish_change`` row (``phase="publish"``) to ``trail.db``.
+    appends a ``publish_change`` row (``phase="publish"``) to ``trail.db``. The head drift, local verification and
+    ``publish_policy`` / ``approved_head_sha`` consent rules are `verification.land_gate.publish_authorization`'s
+    decision (the owner CLI / Dashboard call is itself the approval: ``auto``; the policy-gated agent tool passes
+    ``ask`` and the head its one-shot human approval names; any other policy refuses with ``check: publish_policy``).
     """
     result: dict[str, Any] = {
         "ok": False,
@@ -554,11 +570,12 @@ def publish_pr(
     target_base, stop = _publish_target_base(finish, result, entry, cwd, clean_branch, clean_base)
     if stop is not None:
         return stop
-    stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha)
+    consent = {"publish_policy": publish_policy, "approval": approval_status(approved_head_sha, sha)}
+    stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha, consent)
     if stop is not None:
         return stop
-    stop = _publish_verification_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
-                                         target_base=target_base, workstream=workstream)
+    stop = _publish_authorization_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
+                                          target_base=target_base, workstream=workstream, consent=consent)
     if stop is not None:
         return stop
 

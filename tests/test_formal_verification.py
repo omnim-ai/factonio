@@ -1589,8 +1589,8 @@ PUBLISH_MERGE_CHECKS = {
         ("merge_policy", "publish_policy"), ("merge_policy", "publish_policy"), ("ok", "ok"), ("ok", "ok")],
     "gate_conflict_and_stale_head_refuse": [
         ("merge_gate", "local_verification"), ("merge_gate", "local_verification"), ("merge_gate", "ok"),
-        ("merge_gate", "ok"), ("merge_gate", "ok"), ("conflict", "ok"), ("ok", "ok"), ("head_mismatch", "head_drift"),
-        ("ok", "ok")],
+        ("head_mismatch", "head_drift"), ("merge_gate", "ok"), ("merge_gate", "ok"), ("merge_gate", "ok"),
+        ("conflict", "ok"), ("ok", "ok"), ("head_mismatch", "head_drift"), ("ok", "ok")],
     "non_pass_verdicts_refuse_unless_countersigned": [
         ("merge_gate", "local_verification"), ("merge_gate", "local_verification"), ("verify_state", "local_verification"),
         ("verify_state", "local_verification"), ("verify_state", "ok"), ("verify_state", "ok"), ("verify_state", "ok"),
@@ -1598,7 +1598,7 @@ PUBLISH_MERGE_CHECKS = {
     "high_rigor_needs_panel_pass": [
         ("merge_gate", "local_verification"), ("merge_gate", "local_verification"), ("verify_state", "local_verification"),
         ("ok", "ok"), ("panel_consensus", "ok"), ("panel_consensus", "ok"), ("panel_consensus", "ok"), ("ok", "ok"),
-        ("ok", "ok")],
+        ("panel_consensus", "ok"), ("ok", "ok"), ("ok", "ok")],
 }
 
 
@@ -1611,7 +1611,7 @@ class TestPublishMergeTraces(unittest.TestCase):
         cfg = fv.validate_trace_config(json.loads((PLUGIN_ROOT / PUBLISH_MERGE_CONFIG_REL).read_text(encoding="utf-8")))
         text = tool.emit_publish_merge_traces()
         parsed = fv.parse_and_validate_trace(text, allowed_events=cfg["event_actions"], state_vars=cfg["state_vars"])
-        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (5, 40))
+        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (5, 44))
         records = [json.loads(line) for line in text.splitlines()]
         checks: dict[str, list[tuple[str, str]]] = {}
         for record in records:
@@ -1658,7 +1658,7 @@ class TestPublishMergeTraces(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), tool.emit_publish_merge_traces())
         receipt = json.loads(out.getvalue())
         self.assertEqual((receipt["module"], receipt["trace_count"], receipt["record_count"]),
-                         ("verification.land_gate", 5, 40))
+                         ("verification.land_gate", 5, 44))
 
 
 @unittest.skipUnless(HAS_NPX, "npx (Node 22) is required to run Quint")
@@ -1670,7 +1670,7 @@ class TestPublishMergeQuint(unittest.TestCase):
                          (".factonio/formal/publish_merge.qnt", "publish_merge", True, ["safety_inv"]))
         tv = res["trace_validation"]
         self.assertEqual((tv["ok"], tv["trace_path"], tv["trace_count"], tv["record_count"]),
-                         (True, "<self-trace-publish-merge>", 5, 40))
+                         (True, "<self-trace-publish-merge>", 5, 44))
         self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
         self.assertEqual(leftovers, [])
 

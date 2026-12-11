@@ -38,13 +38,14 @@ module publish_merge_broken {
   // `auto` needs no approval; `ask` and any unknown policy need one naming the exact head.
   pure def approved(policy: str, approval: str): bool = policy == "auto" or approval != "none"
 
-  // The first refusing rule in code order: Merge Gate, conflict, head, Verify verdict, Panel, merge policy.
+  // The first refusing rule in code order: head, Merge Gate, conflict, Verify verdict, Panel, merge policy. An
+  // exact-head owner countersign (`countersigned`) covers a failing verdict or Panel consensus.
   pure def land_check_of(ci: str, cf: bool, hs: str, vs: str, rg: str, pc: str, mp: str, la: str): str =
-    if (ci != "green") "merge_gate"
+    if (hs != "exact") "head_mismatch"
+    else if (ci != "green") "merge_gate"
     else if (cf) "conflict"
-    else if (hs != "exact") "head_mismatch"
     else if (not(Set("pass", "countersigned").contains(vs))) "verify_state"
-    else if (rg != "standard" and pc != "pass") "panel_consensus"
+    else if (rg != "standard" and pc != "pass" and vs != "countersigned") "panel_consensus"
     else if (not(approved(mp, la))) "merge_policy"
     else "ok"
 
@@ -179,7 +180,8 @@ module publish_merge_broken {
     land_allowed implies (verify_state == "pass" or verify_state == "countersigned")
   val inv_land_ask_needs_exact_head_approval = (land_allowed and merge_policy != "auto") implies
     land_approval == "exact_head"
-  val inv_high_rigor_needs_panel_pass = (land_allowed and rigor != "standard") implies panel_consensus == "pass"
+  val inv_high_rigor_needs_panel_pass = (land_allowed and rigor != "standard") implies
+    (panel_consensus == "pass" or verify_state == "countersigned")
   val inv_publish_needs_verified_exact_head = publish_allowed implies (local_verified and head_status == "exact")
   val inv_publish_ask_needs_exact_head_approval = (publish_allowed and publish_policy != "auto") implies
     publish_approval == "exact_head"

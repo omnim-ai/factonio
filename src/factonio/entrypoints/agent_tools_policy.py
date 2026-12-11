@@ -11,6 +11,7 @@ from typing import Any, Optional
 from ..config.config import get_repo, resolve_land_method
 from ..foundation.registries import resolve_repo_forge_id
 from ..foundation.validators import is_full_sha, validate_change_id, validate_default_branch
+from ..verification.land_gate import needs_approval as needs_approval
 
 
 # --- merge_policy / publish_policy "ask": pre_tool_call gate and post-consent one-shot authorizations ----------
@@ -48,12 +49,13 @@ def decide_policy_gate(
 ) -> str:
     """Pure ``pre_tool_call`` decision for a policy-gated tool: ``"allow"``, ``"block"`` or ``"approve"``.
 
-    Workers are always blocked; only an explicit ``"auto"`` policy runs ungated; ``"ask"`` escalates to the human
-    approval gate only when a human can really answer it (approvals on, no YOLO, an interactive session).
+    Workers are always blocked; only a policy `verification.land_gate.needs_approval` exempts (``"auto"``) runs
+    ungated; any other escalates to the human approval gate only when a human can really answer it (approvals on, no
+    YOLO, an interactive session).
     """
     if is_worker:
         return "block"
-    if policy == "auto":
+    if not needs_approval(policy):
         return "allow"
     if approvals_off or yolo or not interactive_human:
         return "block"
@@ -141,6 +143,15 @@ def escalation_key(tool_name: str, args: Any) -> Optional[EscalationKey]:
     if bound is None:
         return None
     return (tool_name, str(entry["slug"]), bound[0], str(sha).lower(), *bound[1:])
+
+
+def consent_kwargs(tool_name: str, cleared_key: Optional[EscalationKey]) -> dict[str, Any]:
+    """The consent facts a policy-gated handler passes to ``land_change`` / ``publish_pr``, whose
+    `verification.land_gate` authorization obeys them: none under ``auto`` (no ``cleared_key``), else the ``ask``
+    policy and the head SHA the consumed one-shot human approval names."""
+    if cleared_key is None:
+        return {}
+    return {POLICY_FIELD[tool_name]: "ask", "approved_head_sha": cleared_key[3]}
 
 
 def escalation_rule_key(key: EscalationKey) -> str:
