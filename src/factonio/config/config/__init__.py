@@ -253,7 +253,7 @@ def kanban_spawn_lock(kanban_db: Path) -> Iterator[None]:
         thread_lock = _SPAWN_THREAD_LOCKS.setdefault(key, threading.Lock())
     with thread_lock:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(key, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        fd = os.open(key, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             if _fcntl is not None:
                 _fcntl.flock(fd, _fcntl.LOCK_EX)
