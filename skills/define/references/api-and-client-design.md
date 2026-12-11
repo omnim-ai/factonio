@@ -49,6 +49,15 @@ Load with `skill_view(name="factonio:define", file_path="references/api-and-clie
 - **Rollout skew is transport-only, never domain mirroring:** advertise features through a server capability list (`capabilities[]`) or additive optional fields. When a newer UI talks to an older backend that lacks a capability, degrade gracefully (hide or disable the feature with a clear notice); never rebuild backend domain logic in the client.
 - When UI and backend deploy independently, design backward-compatible rollout fallback: for example, fall back per poll to the older endpoint on `404`/`405`, but never mask `5xx` or network errors as "endpoint missing".
 
+## 6. Scale and cache discipline
+
+- Name the growth axis (parents, history rows, files) and measure at that scale: a seeded multi-parent growing history, never a single-entity fixture.
+- **No per-row scan over another growing collection:** index the other collection once by the scope key (map, `GROUP BY`, indexed column) instead of filtering it per row.
+- **Deduplicate before expensive per-row transforms:** collapse repeated rows before scrubbing, parsing, or rendering, so each transform runs once per distinct input.
+- **Per-entity cache grain:** a per-entity cache key holds only that entity's inputs (its rows, files, config read-set), never a global store/directory fingerprint; an unrelated write keeps every other entity warm, and a write the entity read re-projects it on the next read.
+- **Singleflight shared read caches:** a shared read cache behind polling or live feeds coalesces concurrent misses for one key into one computation; every waiter gets the same result or the same exception, and exceptions are never cached.
+- **Bootstrap never blocks scoped reads:** scoped UI reads fire on mount in parallel with a heavy global status/bootstrap aggregate and never wait on it; capability gaps degrade per read (`404`/`405`).
+
 ## `### API & Client Contract` template for `spec.md`
 
 ```markdown
@@ -60,5 +69,6 @@ Load with `skill_view(name="factonio:define", file_path="references/api-and-clie
 - Evolution: <additive fields only | versioning>; <idempotency key on non-idempotent writes>
 - Client: <poll summaries at N s>; <lazy detail on expand>; <dedup + AbortController/epoch>; <single-flight mutations>; <loading/error/empty/content>
 - Thin client boundary: <server-projected state / enums / actions[]>; zero backend-logic mirrors in frontend code; <capability flag for rollout skew>
+- Scale: <growth axis>; <index/dedupe>; <cache key grain>; <singleflight>; <bootstrap not blocking>
 - Rollout skew: <old UI + new backend and new UI + old backend behavior>; <404/405 fallback; 5xx/network surfaced>
 ```

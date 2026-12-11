@@ -59,6 +59,7 @@ The Card body carries the full contract for these modes; follow it on top of the
   5. achievable bound;
   6. correctness contracts;
   7. acceptable cost and stop condition.
+  Name a seeded-scale benchmark (a realistic multi-parent growing history) and, for API/store-backed Repositories, an `o11y_check` latency budget (`otel_traces` `max_p95_duration_ms` / `max_duration_ms`, Onboard reference `### Scale budgets`).
   Put the exact before/after benchmark command under Verification commands. Every Unit follows the 7 measurement mantras: identical inputs, warmup, repeated runs with variance, one change at a time, and no correctness regression.
 - **`investigate` (read-only):** a forensic / root-cause mode. Write only the investigation report at the path in the Card (`investigation.md`); do not write `spec.md`, a Task DAG, or Holdouts. Never edit, commit, or push source files, create branches, or open pull requests; run probes in a scratch directory. Speculative fixes are forbidden: recommend a follow-up `bug`, `feature`, `refactor`, or `perf` Workstream instead, and complete with `report_path` and `root_cause` in metadata.
 
