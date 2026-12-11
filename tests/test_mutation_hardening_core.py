@@ -605,7 +605,8 @@ class TestHarnessProfilesDetectHardening(unittest.TestCase):
         self.assertEqual(names, {
             "typecheckers": ["go-vet"], "db_schemas": ["prisma", "supabase"],
             "architecture_linters": ["depguard", "go-arch-lint"], "property_frameworks": ["go-fuzz", "rapid"],
-            "code_health_tools": ["gocyclo", "jscpd"], "formal_verifiers": ["quint", "tlc"], "mutation_tools": ["gremlins"],
+            "code_health_tools": ["gocyclo", "jscpd"], "formal_verifiers": ["cbmc", "lean4", "quint", "tlc"],
+            "mutation_tools": ["gremlins"],
             "linters": ["golangci-lint"], "test_runners": ["gcov2lcov", "gotestsum"],
         })
         self.assertTrue(all(e["installed"] and not e["configured"] for v in out.values() for e in v))

@@ -22,9 +22,8 @@ const BackToWork = ({ onBack }: { onBack: () => void }) =>
   <button type="button" className="fc2-link fc2-work-back" data-action="back-to-work" onClick={onBack}>{'Back to Work'}</button>
 
 /** A gate: title, served sentence, context, facts, its actions (only when it needs you) and the ways out. */
-function GateDetail({ ctx, item, onBack }: { ctx: PluginContext; item: InboxItemV2; onBack: () => void }) {
+function GateDetail({ ctx, item }: { ctx: PluginContext; item: InboxItemV2 }) {
   return <article className="fc2-work-item" data-needs={item.needs_you ? 'true' : 'false'} data-id={item.id} data-kind={item.kind}>
-    <BackToWork key="back" onBack={onBack} />
     <header key="h">
       <h2 key="t" className="fc2-view-title">{item.title}</h2>
       <p key="s" className="fc2-sub">{item.sentence}</p>
@@ -35,27 +34,33 @@ function GateDetail({ ctx, item, onBack }: { ctx: PluginContext; item: InboxItem
   </article>
 }
 
-function Calm({ title, help, onBack }: { title: string; help?: string; onBack?: () => void }) {
+function Calm({ title, help }: { title: string; help: string }) {
   return <div className="fc2-calm" data-empty="not-found" role="status">
     <h3 key="h" className="fc2-calm-title">{title}</h3>
-    {help ? <p key="p" className="fc2-help">{help}</p> : null}
-    {onBack ? <BackToWork key="b" onBack={onBack} /> : null}
+    <p key="p" className="fc2-help">{help}</p>
   </div>
 }
 
-/** The routed (or default) gate from the global inbox; a link to a gate that has since closed says so. */
+/**
+ * The routed (or default) gate from the global inbox; a link to a gate that has since closed says so. `Back to Work`
+ * sits outside the capability and load states, so a failing fetch never strands a narrow page on the detail.
+ */
 function SelectedGate({ ctx, id, onBack }: { ctx: PluginContext; id: string; onBack: () => void }) {
   const { status, inbox, paused } = useGlobalInbox(ctx)
-  return <CapabilityGate status={status} requires={['v2_inbox']} surface="This gate">
-    {() => <ScreenState query={inbox} paused={paused}>
-      {data => {
-        const item = data.items.find(i => i.id === id)
-        return item === undefined
-          ? <Calm title="That gate is closed" help="It was handled since this link was made." onBack={onBack} />
-          : <GateDetail ctx={ctx} item={item} onBack={onBack} />
-      }}
-    </ScreenState>}
-  </CapabilityGate>
+  return [
+    <BackToWork key="back" onBack={onBack} />,
+    <CapabilityGate key="gate" status={status} requires={['v2_inbox']} surface="This gate">
+      {() => <ScreenState query={inbox} paused={paused}>
+        {data => {
+          const item = data.items.find(i => i.id === id)
+          // Keyed by gate: switching gates resets gate-local state (e.g. the `Reply in chat` notice).
+          return item === undefined
+            ? <Calm title="That gate is closed" help="It was handled since this link was made." />
+            : <GateDetail key={item.id} ctx={ctx} item={item} />
+        }}
+      </ScreenState>}
+    </CapabilityGate>,
+  ]
 }
 
 function Detail({ ctx, sel, route, go, onBack }: { ctx: PluginContext; sel: Selection; route: WsRoute; go: Go; onBack: () => void }) {

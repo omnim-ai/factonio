@@ -218,6 +218,17 @@ def _cargo_declares(*crates: str) -> Callable[[Mapping[str, Any]], bool]:
     return lambda m: bool(wanted & cargo_dependency_names(m.get("cargo_toml")))
 
 
+def _cargo_uses_kani(m: Mapping[str, Any]) -> bool:
+    """Kani proof evidence in the root ``Cargo.toml``: a ``[package|workspace.metadata.kani]`` table, a ``kani`` /
+    ``kani-verifier`` dependency, or ``cfg(kani)`` in a ``[lints.rust]`` / ``[workspace.lints.rust]``
+    ``unexpected_cfgs`` ``check-cfg`` list."""
+    cargo = m.get("cargo_toml")
+    check_cfgs = [_dig(cargo, *prefix, "lints", "rust", "unexpected_cfgs", "check-cfg") for prefix in ((), ("workspace",))]
+    return (any(_dig(cargo, table, "metadata", "kani") is not None for table in ("package", "workspace"))
+            or _cargo_declares("kani", "kani-verifier")(m)
+            or any(isinstance(cfgs, list) and "cfg(kani)" in cfgs for cfgs in check_cfgs))
+
+
 _JVM_BUILD = ("pom_xml", "gradle_build", "gradle_catalog")
 # golangci-lint config files, in the order `harness/detect` reads the first one for the capability probes.
 GOLANGCI_CONFIGS: tuple[str, ...] = (".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json")
@@ -272,6 +283,12 @@ CAPABILITY_SPECS: tuple[CapabilitySpec, ...] = (
     CapabilitySpec("formal_verifiers", "quint", "any", "quint", QUINT_RUN_COMMAND, ("*.qnt",), ("@informalsystems/quint",),
                    installs=_node_installs("@informalsystems/quint", "quint")),
     CapabilitySpec("formal_verifiers", "tlc", "any", "tlc", "tlc", ("*.tla",)),
+    CapabilitySpec("formal_verifiers", "kani", "rust", "cargo-kani", "env RUSTC_WRAPPER= cargo kani",
+                   probe=_cargo_uses_kani),
+    CapabilitySpec("formal_verifiers", "lean4", "any", "lake", "lake build",
+                   ("lakefile.lean", "lakefile.toml", "lean-toolchain")),
+    CapabilitySpec("formal_verifiers", "cbmc", "any", "cbmc", "cbmc --unwinding-assertions",
+                   (".cbmc.json", "cbmc.json", "proofs/cbmc/", "cbmc/")),
     CapabilitySpec("mutation_tools", "python-mutation-check", "python", "python3", f"python3 {MUTATION_CHECK}",
                    (MUTATION_CHECK,)),
     CapabilitySpec("mutation_tools", "mutmut", "python", "mutmut", "mutmut run", (".mutmut.toml",), ("mutmut",),

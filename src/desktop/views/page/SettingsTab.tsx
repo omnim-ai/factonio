@@ -11,16 +11,16 @@ type Section = 'list' | 'policy'
 const SECTIONS = [{ value: 'list', label: 'Repositories' }, { value: 'policy', label: 'Factory policy & Doctor' }] as const
 
 /**
- * Repositories & policy: `?section=list|policy`; the list's harness drawer is `?repo=<slug>&harness=1`.
+ * Settings (was "Repositories & policy"): `?section=list|policy`; the list's harness drawer is `?repo=<slug>&harness=1`.
  * The route is the only state: every change writes it and the tab re-renders from it.
  */
-export function ReposTab({ ctx }: TabProps) {
+export function SettingsTab({ ctx }: TabProps) {
   const route = useRoute()
   const section: Section = route.section ?? 'list'
   const drawer = route.harness ? route.repo : null
   const { status } = useStatusQuery(ctx)
-  const go = (next: Section) => navigatePage({ tab: 'repos', section: next === 'policy' ? 'policy' : null })
-  const openDrawer = (slug: string | null) => navigatePage(slug === null ? { tab: 'repos' } : { tab: 'repos', repo: slug, harness: '1' })
+  const go = (next: Section) => navigatePage({ tab: 'settings', section: next === 'policy' ? 'policy' : null })
+  const openDrawer = (slug: string | null) => navigatePage(slug === null ? { tab: 'settings' } : { tab: 'settings', repo: slug, harness: '1' })
   return <div className="fc2-repos-tab" data-section={section}>
     <div key="nav" className="fc2-repos-nav">
       <Seg key="seg" label="Section" options={SECTIONS} value={section} onChange={v => go(v === 'policy' ? 'policy' : 'list')} />
@@ -36,4 +36,4 @@ export function ReposTab({ ctx }: TabProps) {
   </div>
 }
 
-export const REPOS_TAB: PageTabSpec = { id: 'repos', label: 'Repositories & policy', shipped: true, Panel: ReposTab }
+export const SETTINGS_TAB: PageTabSpec = { id: 'settings', label: 'Settings', shipped: true, Panel: SettingsTab }

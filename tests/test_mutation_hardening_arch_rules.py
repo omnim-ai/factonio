@@ -347,5 +347,98 @@ class TestArchitectureSarifWiringHardening(unittest.TestCase):
         self.assertEqual(planned, {f".factonio/{n}": f"<{n}>" for n in hp.JS_STARTERS})
 
 
+# (name, stack, binary, command, patterns) of every dedicated adopt-first formal verifier row.
+FORMAL_VERIFIER_ROWS: tuple[tuple[str, str, str, str, tuple[str, ...]], ...] = (
+    ("kani", "rust", "cargo-kani", "env RUSTC_WRAPPER= cargo kani", ()),
+    ("lean4", "any", "lake", "lake build", ("lakefile.lean", "lakefile.toml", "lean-toolchain")),
+    ("cbmc", "any", "cbmc", "cbmc --unwinding-assertions", (".cbmc.json", "cbmc.json", "proofs/cbmc/", "cbmc/")),
+)
+# Root `Cargo.toml` tables that are (and are not) Kani evidence.
+KANI_CARGO: tuple[dict[str, Any], ...] = (
+    {"package": {"metadata": {"kani": {}}}},
+    {"workspace": {"metadata": {"kani": {"flags": {"default-unwind": "8"}}}}},
+    {"dependencies": {"kani": "0.1"}},
+    {"dev-dependencies": {"kani-verifier": "0.68"}},
+    {"target": {"cfg(kani)": {"dev-dependencies": {"kani_verifier": "*"}}}},
+    {"dependencies": {"verifier": {"package": "kani-verifier"}}},
+    {"lints": {"rust": {"unexpected_cfgs": {"level": "warn", "check-cfg": ["cfg(fuzzing)", "cfg(kani)"]}}}},
+    {"workspace": {"lints": {"rust": {"unexpected_cfgs": {"check-cfg": ["cfg(kani)"]}}}}},
+)
+NOT_KANI_CARGO: tuple[Any, ...] = (
+    None, "kani", {}, {"package": {"name": "kani", "metadata": {"docs": {}}}},
+    {"workspace": {"members": ["kani"], "metadata": {"kanix": {}}}}, {"metadata": {"kani": {}}},
+    {"dependencies": {"kanix": "1", "kani_tools": "1"}},
+    {"lints": {"rust": {"unexpected_cfgs": {"check-cfg": "cfg(kani)"}}}},
+    {"lints": {"rust": {"unexpected_cfgs": {"check-cfg": ["cfg(kani_x)"]}}}},
+    {"lints": {"clippy": {"unexpected_cfgs": {"check-cfg": ["cfg(kani)"]}}}},
+    {"workspace": {"lints": {"rust": {"unexpected_cfg": {"check-cfg": ["cfg(kani)"]}}}}},
+)
+
+
+def _formal(files: set[str], stacks: list[str], cargo: Any = None, which: Any = _which_none) -> list[dict[str, Any]]:
+    return hp.detect_capabilities(files, manifests={"cargo_toml": cargo}, stack_profiles=stacks,
+                                  which=which)["formal_verifiers"]
+
+
+class TestFormalVerifierRowsHardening(unittest.TestCase):
+    def test_rows_are_exact_and_only_kani_probes(self) -> None:
+        specs = {s.name: s for s in hp.CAPABILITY_SPECS if s.category == "formal_verifiers"}
+        self.assertEqual(sorted(specs), ["cbmc", "kani", "lean4", "quint", "tlc"])
+        for name, stack, binary, command, patterns in FORMAL_VERIFIER_ROWS:
+            with self.subTest(tool=name):
+                spec = specs[name]
+                self.assertEqual((spec.stack, spec.binary, spec.command, spec.patterns, spec.deps, spec.installs,
+                                  spec.gradle_task, spec.probe is not None),
+                                 (stack, binary, command, patterns, (), (), None, name == "kani"))
+
+    def test_kani_probe_reads_only_root_cargo_evidence(self) -> None:
+        probe = hp._cargo_uses_kani
+        for cargo in KANI_CARGO:
+            with self.subTest(cargo=cargo):
+                self.assertTrue(probe({"cargo_toml": cargo}))
+        for cargo in NOT_KANI_CARGO:
+            with self.subTest(cargo=cargo):
+                self.assertFalse(probe({"cargo_toml": cargo}))
+        self.assertFalse(probe({"pyproject": {"project": {"dependencies": ["kani"]}}, "package_json": {
+            "dependencies": {"kani": "1"}}, "requirements": "kani-verifier\n"}))
+
+    def test_detection_needs_repository_evidence_and_never_adopts_a_path_binary(self) -> None:
+        kani = _formal(set(), ["rust"], KANI_CARGO[0])
+        self.assertEqual(kani, [{"name": "kani", "stack": "rust", "configured": True, "installed": False,
+                                 "command": "env RUSTC_WRAPPER= cargo kani", "paths": []}])
+        self.assertEqual(hp.toolkit_metadata({"stack_profiles": ["rust"], "capabilities": {
+            "formal_verifiers": kani}})["rust"]["adopted"], ["kani"])
+        self.assertEqual(_formal(set(), ["python"], KANI_CARGO[0]), [])
+        for pattern in FORMAL_VERIFIER_ROWS[1][4] + ("cbmc.json", ".cbmc.json", "proofs/cbmc/Makefile",
+                                                      "cbmc/proofs/run.py"):
+            with self.subTest(path=pattern):
+                (entry,) = _formal({pattern, "README.md"}, ["generic"])
+                self.assertEqual((entry["configured"], entry["installed"], entry["paths"]), (True, False, [pattern]))
+        self.assertEqual(_formal({"src/cbmc.c", "lean/lean-toolchain", "proofs/cbmc", "docs/lakefile.lean"},
+                                 ["generic"]), [])
+        on_path = _formal({"src/lib.rs"}, ["rust"], {"package": {"name": "x"}},
+                          which=lambda b: f"/bin/{b}" if b in {"cargo-kani", "lake", "cbmc"} else None)
+        self.assertEqual([(e["name"], e["stack"], e["configured"], e["installed"], e["command"]) for e in on_path], [
+            ("cbmc", "any", False, True, "cbmc --unwinding-assertions"),
+            ("kani", "rust", False, True, "env RUSTC_WRAPPER= cargo kani"),
+            ("lean4", "any", False, True, "lake build")])
+        toolkit = hp.toolkit_metadata({"stack_profiles": ["rust"], "capabilities": {"formal_verifiers": on_path}})
+        self.assertNotIn("kani", toolkit.get("rust", {}).get("adopted", []))
+
+    def test_formal_verifiers_never_scaffold_a_hook(self) -> None:
+        texts = {n: f"<{n}>" for n in hp.RUST_STARTERS}
+        files = ("Cargo.toml", "lakefile.lean", "cbmc.json")
+        for stacks in (["rust"], ["generic"]):
+            with self.subTest(stacks=stacks):
+                bare = hp.scaffold_hooks_for_profile({"stack_profiles": stacks, "capabilities": {}}, files=files,
+                                                     starter_texts=texts)
+                every = _formal(set(files), stacks, KANI_CARGO[0], which=lambda b: f"/bin/{b}")
+                self.assertEqual(len(every), 5 if stacks == ["rust"] else 4)
+                self.assertEqual(hp.scaffold_hooks_for_profile(
+                    {"stack_profiles": stacks, "capabilities": {"formal_verifiers": every}}, files=files,
+                    starter_texts=texts), bare)
+                self.assertNotIn("formal_spec", {h["kind"] for h in bare[0]})
+
+
 if __name__ == "__main__":
     unittest.main()

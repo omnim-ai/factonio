@@ -1,12 +1,12 @@
-// The /v2 Insights tab (views/insights): capability gate, the Model routing strip from GET /v2/policy, the
+// The /v2 Insights tab (views/insights): capability gate, the one-sentence link to Factory policy, the
 // 7 days · 30 days · All time range and repo select in the route, the five tiles showing value / previous /
 // delta exactly as served (never from buckets), per-bucket sparklines, the data table toggle and the
 // phase-durations table. No JSX: this module loads before the harness mocks the jsx-runtime.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult, RecordedQuery } from './harness'
-import { byAttr, env, find, findAll, get, makeEvent, mountArea, must, normText, setLocation } from './harness'
-import type { InsightsBucket, InsightsResponse, InsightsTile, PolicyResponse } from '../types/api.generated'
+import { byAttr, env, find, findAll, get, hasCls, makeEvent, mountArea, must, normText, setLocation } from './harness'
+import type { InsightsBucket, InsightsResponse, InsightsTile } from '../types/api.generated'
 
 const { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tileValue } = await import('../views/insights/tiles')
 
@@ -38,19 +38,14 @@ const INSIGHTS: InsightsResponse = {
     { phase: 'verify-code', label: 'Code Check', median_seconds: null, p90_seconds: null, count: 0 },
   ],
 }
-const field = (effective: string | null, source = 'global') => ({ value: null, inherited: effective, effective, source })
-const POLICY = {
-  defaults: { default_rigor: field('high') }, phase_models: {}, precedence: [], watchdog: {}, doctor: {},
-  verify_panel: { source: 'global', valid: false, warning: 'rigor=high needs two vendors.', advisories: [], members: [] },
-} as unknown as PolicyResponse
 
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const LOADING: QueryResult = { data: undefined, isLoading: true, isError: false }
 const CAPS = ['v2_events', 'v2_insights', 'v2_policy', 'v2_repos']
 
-function v2Env(caps = CAPS, insights: QueryResult = ok(INSIGHTS), policy: QueryResult = ok(POLICY)): void {
+function v2Env(caps = CAPS, insights: QueryResult = ok(INSIGHTS)): void {
   const answers: Record<string, () => QueryResult> = {
-    status: () => ok({ capabilities: caps, attention: null }), insights: () => insights, policy: () => policy,
+    status: () => ok({ capabilities: caps, attention: null }), insights: () => insights,
     repos: () => ok({ defaults: {}, repos: [{ slug: 'omnim-ai-factonio' }, { slug: 'acme-api' }] }),
   }
   env.queryData = { v2: (o: Opts) => answers[String(o.queryKey[2])]?.() ?? LOADING }
@@ -185,20 +180,21 @@ describe('Insights surface', () => {
     expect(findAll(get(phases, n => n.type === 'tbody'), n => n.type === 'tr').map(h => normText(h.node))).toEqual(['Build 30m 0s 1h 30m 12', 'Code Check — — 0'])
   })
 
-  test('Model routing: effective rigor, panel validity and its warning; it links to Factory policy', () => {
+  test('one sentence links to Factory policy instead of a Model routing strip; Insights never reads the policy', () => {
     v2Env()
-    const tree = mountInsights().at()
-    const strip = get(tree, byAttr('aria-labelledby', 'fc2-ins-routing-h'))
-    expect(normText(strip)).toContain('Rigor high (from global)')
-    expect(normText(get(strip, byAttr('data-field', 'verify_panel')))).toBe('Verification Panel Not valid')
-    expect(normText(get(strip, byAttr('role', 'status')))).toBe('rigor=high needs two vendors.')
-    click(get(strip, byAttr('data-action', 'open-policy')))
-    expect(env.navigations).toEqual(['/factonio?tab=repos&section=policy'])
-    v2Env(CAPS, ok(INSIGHTS), ok({ ...POLICY, defaults: { default_rigor: field(null, 'invalid') }, verify_panel: { ...POLICY.verify_panel, valid: true, warning: null } }))
-    const valid = get(mountInsights().at(), byAttr('aria-labelledby', 'fc2-ins-routing-h'))
-    expect([normText(get(valid, byAttr('data-field', 'default_rigor'))), normText(get(valid, byAttr('data-field', 'verify_panel')))]).toEqual(['Rigor — (invalid value)', 'Verification Panel Valid'])
+    const m = mountInsights()
+    const tree = m.at()
+    const line = get(tree, hasCls('fc2-ins-policy'))
+    const link = get(line, n => n.type === 'a')
+    // normText joins text nodes with a space: the sentence ends `Factory policy.` on screen.
+    expect([normText(line), normText(link), link.props['href']]).toEqual([
+      'Model routing and the Verification Panel are set in Factory policy .', 'Factory policy', '/factonio?tab=settings&section=policy',
+    ])
+    click(link)
+    expect(env.navigations).toEqual(['/factonio?tab=settings&section=policy'])
+    expect([find(tree, n => normText(n) === 'Model routing'), env.queries.some(q => q.key[1] === 'v2' && q.key[2] === 'policy')]).toEqual([null, false])
     v2Env(['v2_insights'])
-    expect(find(mountInsights().at(), byAttr('aria-labelledby', 'fc2-ins-routing-h'))).toBeNull()
+    expect(find(mountInsights().at(), hasCls('fc2-ins-policy'))).toBeNull()
   })
 
   test('loading, error (V2 message), empty and a paused refresh over cached tiles', () => {

@@ -197,6 +197,10 @@ Repositories combining tracing and flags follow the OpenTelemetry feature-flag s
 - **Never clobbers:** when any target path exists (a dangling symlink included) or `.factonio` / `.factonio/formal` is a symlink or not a directory, it writes nothing, exits 1 and reports `refused: true` with the blocking paths in `existing` (`REFUSED:`); a failed write removes every file and directory it created. `--dry-run` returns each file's `content` instead (`WOULD WRITE:`). `--force` is rejected.
 - **Not a gate:** it never edits `harness.json`, registers a hook or adds a gap waiver. After adapting the model, the trace config and your emitter calls, the owner declares the `formal_spec` hook (`covers`, `sync_commit`, `trace_config`) and approves it.
 
+#### Dedicated formal verifiers (Kani, CBMC, Lean 4)
+
+`profile.capabilities.formal_verifiers` also lists `kani` (stack `rust`, `env RUSTC_WRAPPER= cargo kani`), `lean4` (`lake build`) and `cbmc` (`cbmc --unwinding-assertions`), adopt-first: `configured` only from Repository evidence (a root `Cargo.toml` `[package.metadata.kani]` / `[workspace.metadata.kani]` table, a `kani` / `kani-verifier` dependency or `cfg(kani)` in a `[lints.rust]` / `[workspace.lints.rust]` `unexpected_cfgs` `check-cfg`; a root `lakefile.lean`, `lakefile.toml` or `lean-toolchain`; a root `.cbmc.json` / `cbmc.json` or a `cbmc/` / `proofs/cbmc/` tree). A binary only on `PATH` is `installed: true, configured: false` and never enters `toolkit.adopted`; no hook is scaffolded either way. Gate them with an exit-code-only `formal_spec` hook (`covers`, `sync_commit`, `covered_sha256`, `bounds`, `mutation_proof`, no `trace_config`): see the verified recipes in [verify-formal verifiers](../skills/verify-formal/references/verifiers.md).
+
 ### O11y starters
 
 `hermes factonio harness o11y-starter <repo> --stack python|js_ts|go|rust [--dry-run] [--json]` writes exactly one file, `.factonio/o11y/otlp_capture.<py|mjs|go|rs>`: a zero-dependency, stdlib-only span capture (no OpenTelemetry SDK) that serializes OTLP/JSON for the `otel_traces` Report Parser. Repositories that already use an OpenTelemetry SDK can `adopt` its OTLP/JSON file export instead.
@@ -256,6 +260,10 @@ In a `code_health` report the `dry` (clone check) key is optional: without it `d
 ### Exclusive hooks
 
 A schema-v3 hook may declare `"exclusive": true` (default `false`; any non-boolean is a schema error, and v2 / verify.md hooks may not declare it) when it cannot share the machine, e.g. a heavy build or a daemon-spawning tool. With parallel hooks (`--parallel-hooks`, `FACTONIO_PARALLEL_HOOKS=1` or Mechanical Verification), each exclusive hook runs alone first, in manifest order, then the other hooks share the bounded pool; without parallel hooks nothing changes. The report keeps manifest order. `exclusive` is a scheduling hint: it never changes the owner approval digest and toggling it is not gate loosening.
+
+### Changed-files hand-off
+
+When hooks run with a base ref (`--base`, Mechanical Verification) on the `host` or `mise` runtime, every hook also gets `FACTONIO_CHANGED_FILES_FILE`: the absolute path of one read-only (`0o400`) UTF-8 file listing the paths changed since the base (committed, staged, unstaged and untracked; `.factonio/` and untracked files under `regenerable_dirs` left out), sorted, one per line with a trailing newline (empty when nothing changed). All hooks of the run, parallel ones included, share the same file; it is removed when the run ends. The variable is never inherited from the caller's environment and stays unset on `devcontainer` sessions, without a base ref, when the base does not resolve or a git probe fails, and when any path is not a single-line UTF-8 string. Treat an unset or unreadable variable as "run the full suite". The hand-off changes no owner approval digest.
 
 ### Storage, caches and diagnostics
 
