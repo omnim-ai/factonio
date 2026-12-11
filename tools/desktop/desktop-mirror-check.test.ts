@@ -43,8 +43,8 @@ const NOT_MIRROR_MARKERS = [
 ];
 
 const DISPLAY_GATES = [
-  "return u.state === 'attention' && u.badge === 'Rejected' ? 'reject' : 'open'",
-  `if (badge !== "Ready") return;`,
+  "function f() { return u.state === 'attention' && u.badge === 'Rejected' ? 'reject' : 'open' }",
+  `function f() { if (badge !== "Ready") return; }`,
   "if ('Needs you' == label) x()",
   "if (badge != 'Inconclusive') x()",
   "const OPEN_BADGES: ReadonlySet<unknown> = new Set(['Rejected', 'Inconclusive'])",
@@ -66,12 +66,12 @@ const DISPLAY_GATES = [
 
 const NOT_DISPLAY_GATES = [
   "const LABELS = { ready: 'Ready', rejected: 'Rejected' };",
-  "return { badge: 'Rejected' };",
+  "function f() { return { badge: 'Rejected' }; }",
   "const badge = 'Needs you';",
   "if (badge === 'rejected') x()",
   "if (state === 'Done') x()",
   "const f = (b: string) => b ? 'Ready' : 'Inconclusive';",
-  "label={'Needs you'}",
+  "const v = <X label={'Needs you'} />;",
   "const s = new Set<string>(); const t = ['Ready'];",
   "const LABELS = new Map([['ready', 'Ready']]);",
   "const labels = ['Ready'];",
@@ -150,6 +150,19 @@ describe("scanSource", () => {
   test("clean text has no hits", () => {
     expect(scanSource("")).toEqual([]);
     expect(scanSource("export const x = 1;\n")).toEqual([]);
+  });
+  test("fails closed on malformed syntax, naming file and 1-based line", () => {
+    expect(() => scanSource("const a = 1;\nif (b === 'Ready') {\n", "src/desktop/pure/a.ts")).toThrow(/^src\/desktop\/pure\/a\.ts:3: Expected `}` but found `EOF`$/);
+    expect(() => scanSource("ok();\nlabel={'Needs you'}\n", "src/desktop/views/V.tsx")).toThrow(/^src\/desktop\/views\/V\.tsx:2: /);
+  });
+  test("non-ASCII text before a badge keeps the right line", () => {
+    // UTF-8 byte offsets would push the literal 20+ units further, onto line 3.
+    const text = "const é = 'é😀😀😀😀😀😀😀😀😀😀';\nif (b === 'Ready') x()\nok();\n";
+    expect(scanSource(text).map(h => [h.rule, h.line, h.text])).toEqual([["display-string-gate", 2, "if (b === 'Ready') x()"]]);
+  });
+  test("a private #has method is not a membership gate", () => {
+    expect(rulesOf("class C { #has(x: string) { return x; } f() { return this.#has('Ready'); } }")).toEqual([]);
+    expect(rulesOf("class C { f(s: Set<string>) { return s.has('Ready'); } }")).toEqual(["display-string-gate"]);
   });
 });
 
@@ -437,6 +450,15 @@ describe("main (temp fixture trees)", () => {
       const malformed = run(root);
       expect(malformed.code).toBe(1);
       expect(malformed.err).toContain(`error baseline: ${BASELINE_PATH}: baseline keys must be exactly`);
+    });
+  });
+  test("a malformed source fails closed with an error scan line naming it", () => {
+    fixture(root => {
+      write(root, "src/desktop/views/V.tsx", "export const V = 1;\nif (b === 'Ready') {\n");
+      const r = run(root);
+      expect(r.code).toBe(1);
+      expect(r.err).toBe("  error scan: src/desktop/views/V.tsx:3: Expected `}` but found `EOF`");
+      expect(r.out).toBe("desktop-mirror-check: 0 files checked, 1 failure(s)");
     });
   });
   test("no scanned sources, or no src/desktop at all, fails", () => {

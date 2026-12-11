@@ -50,6 +50,8 @@ describe("GATES.arch", () => {
       "bun tools/desktop/desktop-mirror-check.ts",
     ]);
     expect(arch?.inputs).toContain("tools/desktop/desktop-mirror-check.ts");
+    // Both AST checks import the shared parser helper; the staged tracked-only arch run copies only listed inputs.
+    expect(arch?.inputs).toContain("tools/desktop/oxc-ast.ts");
     expect(arch?.inputs).not.toContain(".factonio/frontend_mirror_baseline.json");
     expect(arch?.optionalInputs).toEqual([".factonio/frontend_mirror_baseline.json"]);
   });

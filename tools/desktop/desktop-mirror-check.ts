@@ -6,7 +6,8 @@
 //   - mirror-marker: comments/code announcing a client-side mirror of backend logic (line regex).
 //   - display-string-gate: a status badge display string used as a comparison operand, a
 //     `.has(` / `.includes(` argument, a `new Set([...])` member or a `case` label. Found on the
-//     TypeScript AST, so brackets, generics, comments and line breaks cannot hide a badge.
+//     oxc-parser AST, so brackets, generics, comments and line breaks cannot hide a badge; a file that
+//     does not parse fails the scan.
 //   - max_pure_loc: production LOC of src/desktop/pure/*.ts must equal the baseline exactly, so the
 //     budget can only shrink.
 // Live hits above an entry, unlisted hits, stale or zero entries, a LOC mismatch and a missing or
@@ -14,7 +15,8 @@
 // `json.dumps(indent=2, sort_keys=True)` still gets the exact semantic diagnostic.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript";
+import type { CallExpression, NewExpression, Node } from "oxc-parser";
+import { lineOf, lineStarts, parseModule, walk } from "./oxc-ast";
 
 export const BASELINE_PATH = ".factonio/frontend_mirror_baseline.json";
 export const RULES = ["display-string-gate", "mirror-marker"] as const;
@@ -23,10 +25,7 @@ export type RuleId = (typeof RULES)[number];
 const MIRROR_MARKER_RE =
   /\bclient(?:[- ]side)?\s+mirror|\bdesktop\s+twin\b|\bmirror(?:s|ed|ing)?\s+(?:of\s+)?(?:the\s+)?(?:backend\b|`?[\w./-]+\.py\b|`[a-z_]\w*\.[a-z_][\w.]*`)|\bpython\s+parity\b|\bFraction\(str\b/i;
 const BADGES: ReadonlySet<string> = new Set(["Rejected", "Inconclusive", "Needs you", "Ready"]);
-const EQUALITY_OPS: ReadonlySet<ts.SyntaxKind> = new Set([
-  ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken,
-  ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken,
-]);
+const EQUALITY_OPS: ReadonlySet<string> = new Set(["===", "!==", "==", "!="]);
 const MEMBERSHIP_METHODS: ReadonlySet<string> = new Set(["has", "includes"]);
 
 const SOURCE_RE = /\.tsx?$/;
@@ -52,75 +51,72 @@ export interface Failure {
   readonly detail: string;
 }
 
-type Wrapper = ts.ParenthesizedExpression | ts.AsExpression | ts.SatisfiesExpression | ts.NonNullExpression;
-
-function isWrapper(node: ts.Node): node is Wrapper {
-  return ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node);
-}
-
 /** The expression under any parentheses, `as`, `satisfies` and `!` wrappers. */
-function unwrapExpr(node: ts.Node): ts.Node {
+function unwrapExpr(node: Node): Node {
   let n = node;
-  while (isWrapper(n)) n = n.expression;
+  while (n.type === "ParenthesizedExpression" || n.type === "TSAsExpression" || n.type === "TSSatisfiesExpression" || n.type === "TSNonNullExpression") {
+    n = n.expression;
+  }
   return n;
 }
 
 /** The badge literal node under `node`'s wrappers, or null; hits are attributed to its own line. */
-function badgeLiteral(node: ts.Node): ts.Node | null {
+function badgeLiteral(node: Node): Node | null {
   const n = unwrapExpr(node);
-  return (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && BADGES.has(n.text) ? n : null;
+  if (n.type === "Literal") return typeof n.value === "string" && BADGES.has(n.value) ? n : null;
+  if (n.type !== "TemplateLiteral" || n.expressions.length > 0) return null;
+  const cooked = n.quasis[0]?.value.cooked;
+  return cooked != null && BADGES.has(cooked) ? n : null;
 }
 
-function membershipArgs(node: ts.CallExpression): readonly ts.Node[] {
-  const callee = node.expression;
-  return ts.isPropertyAccessExpression(callee) && MEMBERSHIP_METHODS.has(callee.name.text) ? node.arguments : [];
+function membershipArgs(node: CallExpression): readonly Node[] {
+  const callee = node.callee;
+  if (callee.type !== "MemberExpression" || callee.computed || callee.property.type !== "Identifier") return [];
+  return MEMBERSHIP_METHODS.has(callee.property.name) ? node.arguments : [];
 }
 
-function setLiteralMembers(node: ts.NewExpression): readonly ts.Node[] {
-  const arg = node.arguments?.[0];
+function setLiteralMembers(node: NewExpression): readonly Node[] {
+  const arg = node.arguments[0];
   const first = arg === undefined ? undefined : unwrapExpr(arg);
-  const isSet = ts.isIdentifier(node.expression) && node.expression.text === "Set";
-  return isSet && first !== undefined && ts.isArrayLiteralExpression(first) ? first.elements : [];
+  const isSet = node.callee.type === "Identifier" && node.callee.name === "Set";
+  if (!isSet || first?.type !== "ArrayExpression") return [];
+  return first.elements.filter(e => e !== null);
 }
 
 /** Nodes in a gating position: equality operands, has/includes args, `new Set([...])` members, case labels. */
-function gatingOperands(node: ts.Node): readonly ts.Node[] {
-  if (ts.isBinaryExpression(node)) return EQUALITY_OPS.has(node.operatorToken.kind) ? [node.left, node.right] : [];
-  if (ts.isCallExpression(node)) return membershipArgs(node);
-  if (ts.isNewExpression(node)) return setLiteralMembers(node);
-  return ts.isCaseClause(node) ? [node.expression] : [];
+function gatingOperands(node: Node): readonly Node[] {
+  if (node.type === "BinaryExpression") return EQUALITY_OPS.has(node.operator) ? [node.left, node.right] : [];
+  if (node.type === "CallExpression") return membershipArgs(node);
+  if (node.type === "NewExpression") return setLiteralMembers(node);
+  return node.type === "SwitchCase" && node.test !== null ? [node.test] : [];
 }
 
-/** 1-based lines holding a badge literal in a gating position, from the TypeScript AST. */
-function displayGateLines(source: ts.SourceFile): Set<number> {
+/** 1-based lines holding a badge literal in a gating position, from the oxc-parser AST. */
+function displayGateLines(file: string, text: string, starts: readonly number[]): Set<number> {
   const lines = new Set<number>();
-  const visit = (node: ts.Node): void => {
+  walk(parseModule(file, text), node => {
     for (const operand of gatingOperands(node)) {
       const literal = badgeLiteral(operand);
-      if (literal !== null) lines.add(source.getLineAndCharacterOfPosition(literal.getStart(source)).line + 1);
+      if (literal !== null) lines.add(lineOf(starts, literal.start));
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
+  });
   return lines;
 }
 
 const LINE_TERMINATOR_RE = /(?:\r\n|[\r\n\u2028\u2029])$/;
 
-/** Source lines split at TypeScript's own line starts (LF, CRLF, CR, U+2028, U+2029), terminators stripped. */
-function sourceLines(source: ts.SourceFile): string[] {
-  const starts = source.getLineStarts();
-  const text = source.text;
+/** Source lines split at TypeScript's line starts (LF, CRLF, CR, U+2028, U+2029), terminators stripped. */
+function sourceLines(text: string, starts: readonly number[]): string[] {
   return starts.map((start, i) => text.slice(start, starts[i + 1] ?? text.length).replace(LINE_TERMINATOR_RE, ""));
 }
 
-/** Every rule hit in one source text (`file` picks TS vs TSX parsing); a line counts at most once per rule. */
+/** Every rule hit in one source text (`file` picks TS vs TSX parsing); a line counts at most once per rule.
+ * Throws when `text` does not parse. */
 export function scanSource(text: string, file = "source.ts"): Hit[] {
-  const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
-  const gateLines = displayGateLines(source);
+  const starts = lineStarts(text);
+  const gateLines = displayGateLines(file, text, starts);
   const hits: Hit[] = [];
-  for (const [i, raw] of sourceLines(source).entries()) {
+  for (const [i, raw] of sourceLines(text, starts).entries()) {
     const line = i + 1;
     if (MIRROR_MARKER_RE.test(raw)) hits.push({ rule: "mirror-marker", line, text: raw.trim() });
     if (gateLines.has(line)) hits.push({ rule: "display-string-gate", line, text: raw.trim() });

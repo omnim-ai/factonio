@@ -53,7 +53,7 @@ export const GATES: Readonly<Record<string, Gate>> = {
     ],
     inputs: [
       ".dependency-cruiser.cjs", "package.json", "tsconfig.json", "src/desktop",
-      "tools/desktop/desktop-sdk-imports.ts", "tools/desktop/desktop-mirror-check.ts",
+      "tools/desktop/desktop-sdk-imports.ts", "tools/desktop/desktop-mirror-check.ts", "tools/desktop/oxc-ast.ts",
     ],
     optionalInputs: [".factonio/frontend_mirror_baseline.json"],
   },
