@@ -213,16 +213,51 @@ class TestPureCore(unittest.TestCase):
 
     def test_context_is_bounded_and_barrier_excerpts_are_dropped_and_counted(self):
         big = [evidence.Excerpt("Trail", f"d_{i}", "x" * evidence.MAX_EXCERPT_CHARS) for i in range(40)]
-        context = evidence.bounded_context(big)
-        messages = evidence.model_messages({"label": "L", "flag_kinds": ["weak_evidence"]}, context)
+        messages, context = evidence.model_input({"label": "L", "flag_kinds": ["weak_evidence"]}, big)
         self.assertLess(len(context), 40)
-        self.assertLessEqual(len(messages[1]["content"]), evidence.MAX_CONTEXT_CHARS)
+        self.assertLessEqual(sum(len(m["content"]) for m in messages), evidence.MAX_CONTEXT_CHARS)
         kept, dropped = evidence.scrub_excerpts([evidence.Excerpt("Trail", "a", f"the {BARRIER} set"),
                                                  evidence.Excerpt("Trail", f"{BARRIER}_x", "fine"),
                                                  evidence.Excerpt("Trail", "b", "a [redacted] word"),
                                                  evidence.Excerpt("Trail", "c", f"key {SECRET}")],
                                                 lambda t: t.replace(SECRET, "«redacted»"))
         self.assertEqual((dropped, [(e.ref, e.text) for e in kept]), (3, [("c", "key «redacted»")]))
+
+    def test_grounding_is_literal_never_whitespace_folded(self):
+        for text in ("proof output: 73\npassed", "proof output: 73\tpassed", "proof output: 73   passed",
+                     "proof output: 73 \n passed"):
+            with self.subTest(text=text):
+                context = evidence.bounded_context([evidence.Excerpt("Session", "s_1", text)])
+                _, rows, unverified = evidence.parse_model_output(json.dumps({"evidence": [
+                    {"key": "tests_run", "value": "73 passed", "ref": "E1"}]}), context)
+                self.assertEqual((rows, unverified), ([], [{"claim": "tests_run: 73 passed",
+                                                            "reason": "not found in the cited excerpt"}]))
+        context = evidence.bounded_context([evidence.Excerpt("Session", "s_1", "proof\n\toutput:  73 passed\nok")])
+        _, rows, unverified = evidence.parse_model_output(json.dumps({"evidence": [
+            {"key": "tests_run", "value": "73 passed", "ref": "E1"}]}), context)
+        self.assertEqual(([(r["value"], r["quote"]) for r in rows], unverified),
+                         ([("73 passed", "proof output: 73 passed ok")], []))
+        long = "a\n" * 200 + "73 passed" + "\tb" * 200
+        quote = evidence.quote_of(long, "73 passed")
+        self.assertTrue(quote is not None and "73 passed" in quote and len(quote) <= evidence.QUOTE_CHARS, quote)
+        self.assertIsNone(evidence.quote_of("x 73  passed", "73  passed"))
+
+    def test_model_input_budget_covers_every_message_and_bounds_grounding(self):
+        item = {"label": "L" * 2_000, "flag_kinds": ["weak_evidence"]}
+        sibs = [evidence.Excerpt("Trail", f"d_{i:02}", f"tests_run: {i} passed " + "x" * 1_900) for i in range(20)]
+        messages, context = evidence.model_input(item, sibs)
+        self.assertLessEqual(sum(len(m["content"]) for m in messages), evidence.MAX_CONTEXT_CHARS)
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        self.assertEqual(list(context.values()), sibs[:len(context)])
+        for ref, ex in context.items():
+            self.assertIn(f"{ref}: Trail: {ex.text}", messages[1]["content"])
+        self.assertEqual(len(context), 11)
+        self.assertGreater(sum(len(m["content"]) for m in messages) + 1 + len(sibs[11].text) + 16,
+                           evidence.MAX_CONTEXT_CHARS)
+        claims = [{"key": "tests_run", "value": f"{i} passed", "ref": f"E{i + 1}"} for i in range(14)]
+        _, rows, unverified = evidence.parse_model_output(json.dumps({"evidence": claims}), context)
+        self.assertEqual([r["ref"] for r in rows], [f"d_{i:02}" for i in range(11)])
+        self.assertEqual([u["reason"] for u in unverified], ["cites no excerpt"] * 3)
 
     def test_core_is_zero_io(self):
         import ast
@@ -387,7 +422,7 @@ class TestDraftApi(unittest.TestCase):
         self.assertNotIn(BARRIER, prompt.lower())
         self.assertNotIn(str(home), prompt)
         self.assertIn("«redacted»", prompt)
-        self.assertLessEqual(len(llm.messages[0][1]["content"]), evidence.MAX_CONTEXT_CHARS)
+        self.assertLessEqual(sum(len(m["content"]) for m in llm.messages[0]), evidence.MAX_CONTEXT_CHARS)
         self.assertEqual((llm.kwargs[0]["task"], llm.kwargs[0]["max_tokens"]), ("factonio_evidence", 800))
         self.assertLessEqual(llm.kwargs[0]["timeout"], 20.0)
         self.assertTrue(host.forced and all(host.forced))

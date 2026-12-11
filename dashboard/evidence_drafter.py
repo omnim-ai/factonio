@@ -177,9 +177,9 @@ def _record_excerpts(item: Mapping[str, Any], siblings: list[dict[str, Any]], ru
 def _model_tier(item: Mapping[str, Any], excerpts: list[Any], llm: Any, model_info: Mapping[str, Any]
                 ) -> tuple[Optional[str], list[dict[str, str]], list[dict[str, str]], Optional[str]]:
     """``(why, grounded rows, unverified, failure reason)`` of one bounded model call over ``excerpts``."""
-    context = _core.bounded_context(excerpts)
+    messages, context = _core.model_input(item, excerpts)
     try:
-        reply = _call_model(llm, model_info, _core.model_messages(item, context))
+        reply = _call_model(llm, model_info, messages)
         return (*_core.parse_model_output(reply, context), None)
     except DraftBusy:
         raise

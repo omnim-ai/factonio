@@ -142,16 +142,19 @@ def scrub_excerpts(excerpts: Iterable[Excerpt], redact: Callable[[str], str]) ->
 
 
 def quote_of(text: str, value: str) -> Optional[str]:
-    """A window of ``text`` (whitespace folded, at most `QUOTE_CHARS`) that contains ``value`` literally, else
-    ``None``."""
-    folded, needle = " ".join(text.split()), " ".join(value.split())
-    if not needle or needle != value or len(needle) > QUOTE_CHARS:
+    """A window of at most `QUOTE_CHARS` around the first literal occurrence of ``value`` in ``text`` (only the
+    surrounding context whitespace-folded, ``value`` kept verbatim), else ``None``: ``value`` must occur in ``text``
+    exactly as given, never after folding the excerpt's whitespace."""
+    if not value or " ".join(value.split()) != value or len(value) > QUOTE_CHARS:
         return None
-    at = folded.find(needle)
+    at = text.find(value)
     if at < 0:
         return None
-    start = max(0, min(at - (QUOTE_CHARS - len(needle)) // 2, len(folded) - QUOTE_CHARS))
-    return folded[start:start + QUOTE_CHARS]
+    end = at + len(value)
+    start = max(0, min(at - (QUOTE_CHARS - len(value)) // 2, len(text) - QUOTE_CHARS))
+    left = re.sub(r"\s+", " ", text[start:at]).lstrip()
+    right = re.sub(r"\s+", " ", text[end:start + QUOTE_CHARS]).rstrip()
+    return left + value + right
 
 
 def evidence_row(key: str, value: str, ex: Excerpt, confidence: str) -> Optional[dict[str, str]]:
@@ -180,15 +183,25 @@ def deterministic_rows(excerpts: Iterable[Excerpt]) -> list[dict[str, str]]:
     return rows
 
 
-def bounded_context(excerpts: Sequence[Excerpt], limit: int = MAX_CONTEXT_CHARS) -> dict[str, Excerpt]:
-    """``{"E1": excerpt, ...}``: the leading excerpts whose ``id: source: text`` lines fit in ``limit`` characters."""
+MAX_HEADER_CHARS = 500
+
+
+def _excerpt_line(ref: str, ex: Excerpt) -> str:
+    return f"{ref}: {ex.source}: {ex.text}"
+
+
+def bounded_context(excerpts: Sequence[Excerpt], limit: int = MAX_CONTEXT_CHARS,
+                    reserved: int = 0) -> dict[str, Excerpt]:
+    """``{"E1": excerpt, ...}``: the leading excerpts whose newline-prefixed `_excerpt_line` lines fit, after
+    ``reserved`` characters, in ``limit`` characters."""
     out: dict[str, Excerpt] = {}
-    used = 0
+    used = reserved
     for ex in excerpts:
-        size = len(ex.source) + len(ex.text) + 16
+        ref = f"E{len(out) + 1}"
+        size = 1 + len(_excerpt_line(ref, ex))
         if used + size > limit:
             break
-        out[f"E{len(out) + 1}"] = ex
+        out[ref] = ex
         used += size
     return out
 
@@ -202,12 +215,16 @@ _SYSTEM_PROMPT = (
 )
 
 
-def model_messages(item: Mapping[str, Any], context: Mapping[str, Excerpt],
-                   limit: int = MAX_CONTEXT_CHARS) -> list[dict[str, str]]:
-    """The two chat messages of the draft call; the user message stays within ``limit`` characters."""
-    lines = [f"Decision: {item.get('label') or item.get('code') or ''} ({', '.join(item.get('flag_kinds') or [])})"]
-    lines += [f"{ref}: {ex.source}: {ex.text}" for ref, ex in context.items()]
-    return [{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": "\n".join(lines)[:limit]}]
+def model_input(item: Mapping[str, Any], excerpts: Sequence[Excerpt]
+                ) -> tuple[list[dict[str, str]], dict[str, Excerpt]]:
+    """``(messages, context)`` of the draft call: the content of all messages together stays within
+    `MAX_CONTEXT_CHARS` (system prompt and decision header reserved first), and ``context`` is exactly the excerpts
+    sent, so grounding never cites an excerpt the model did not see."""
+    kinds = ", ".join(str(k) for k in item.get("flag_kinds") or [])
+    header = f"Decision: {item.get('label') or item.get('code') or ''} ({kinds})"[:MAX_HEADER_CHARS]
+    context = bounded_context(excerpts, MAX_CONTEXT_CHARS, len(_SYSTEM_PROMPT) + len(header))
+    user = "\n".join([header, *(_excerpt_line(ref, ex) for ref, ex in context.items())])
+    return [{"role": "system", "content": _SYSTEM_PROMPT}, {"role": "user", "content": user}], context
 
 
 def _claim(key: Any, value: Any) -> str:
