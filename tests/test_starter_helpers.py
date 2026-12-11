@@ -1871,6 +1871,27 @@ class TestStructureCheck(_RepoCase):
         self.assertEqual(json.loads(stdout.getvalue().split("\n}\n")[0] + "\n}")["violations"],
                          [{"path": "src/big.py", "loc": 11, "limit": 10, "base_loc": None}])
 
+    def test_unreadable_directory_fails_closed_inside_and_outside_git(self) -> None:
+        plain = self.tmp / "plain"
+        for root in (plain, self.repo):  # untracked in git: git ls-files only warns and exits 0
+            blocked = root / "src/blocked"
+            _write(root, "src/blocked/oversized.py", "a\nb\n")
+            _write(root, ".factonio/structure.json", _structure_config(max_file_loc=1, include=["src/blocked/*.py"]))
+            argv = [sys.executable, "-I", str(TEMPLATES / "structure_check.py"), "--no-base", "--json"]
+            proc = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False)
+            self.assertEqual((proc.returncode, json.loads(proc.stdout)["checked_files"]), (1, 1), proc.stderr)
+            blocked.chmod(0o000)
+            try:
+                if os.geteuid() == 0 or os.access(blocked, os.R_OK):
+                    self.skipTest("permission bits do not restrict this user")
+                proc = subprocess.run(argv, cwd=root, capture_output=True, text=True, check=False)
+            finally:
+                blocked.chmod(0o700)
+            with self.subTest(root=root.name):
+                self.assertEqual((proc.returncode, proc.stdout), (2, ""))
+                self.assertRegex(proc.stderr, r"^structure_check: .*src/blocked")
+                self.assertNotIn("Traceback", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

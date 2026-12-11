@@ -319,9 +319,9 @@ def _git(root: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "--no-optional-locks", *args], cwd=root, capture_output=True, timeout=GIT_TIMEOUT)
 
 
-def _git_ok(root: str, *args: str) -> bytes:
+def _git_ok(root: str, *args: str, warnings_fail: bool = False) -> bytes:
     proc = _git(root, *args)
-    if proc.returncode != 0:
+    if proc.returncode != 0 or (warnings_fail and proc.stderr.strip()):
         detail = proc.stderr.decode("utf-8", "replace").strip()[-300:]
         raise ValueError(f"git {' '.join(args)} failed (exit {proc.returncode}): {detail}")
     return proc.stdout
@@ -336,14 +336,19 @@ def in_git(root: str) -> bool:
 
 def git_paths(root: str) -> list[str]:
     tracked = _git_ok(root, "ls-files", "-z")
-    untracked = _git_ok(root, "ls-files", "--others", "--exclude-standard", "-z")
+    # git only warns (exit 0) when it cannot open a directory, so any stderr means an incomplete listing
+    untracked = _git_ok(root, "ls-files", "--others", "--exclude-standard", "-z", warnings_fail=True)
     names = (tracked + untracked).split(b"\0")
     return sorted({os.fsdecode(name) for name in names if name})
 
 
+def _raise(exc: OSError) -> None:
+    raise ValueError(f"cannot read directory {exc.filename!r}: {exc.strerror or exc}") from None
+
+
 def walk_paths(root: str) -> list[str]:
     found: list[str] = []
-    for current, dirs, files in os.walk(root, followlinks=False):
+    for current, dirs, files in os.walk(root, followlinks=False, onerror=_raise):
         dirs[:] = sorted(d for d in dirs if d != ".git")
         rel = os.path.relpath(current, root)
         found += [name if rel == os.curdir else f"{Path(rel).as_posix()}/{name}" for name in files]
