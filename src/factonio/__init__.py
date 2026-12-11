@@ -37,7 +37,7 @@ if UNSUPPORTED_PLATFORM_ERROR is None:
         on_otlp_worker_exited,
     )
     from .runtime.watchdog import run_watchdog_tick
-    from .runtime import worktree_hooks
+    from .repos import worktree_hooks
     from .trail import add_written_listener
     from .adapters import register_builtin_adapters
 

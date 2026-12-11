@@ -1224,7 +1224,7 @@ def _exit_card(path: Path | str, *, status: str = "done", assignee: str = "facto
 
 
 def _fire(hook: str, tid: str, assignee: str | None = "factonio") -> Any:
-    from factonio.runtime import worktree_hooks
+    from factonio.repos import worktree_hooks
 
     return getattr(worktree_hooks, hook)(task_id=tid, board="default", assignee=assignee, run_id=None, summary="s")
 
@@ -1242,6 +1242,52 @@ def _register_repo(fx: _Fixture) -> None:
     add_repo("acme/app", local_path=str(fx.repo), clone=False, inspect_remote=False)
 
 
+# A Build worker completing its own card from inside its workspace (Hermes fires `kanban_task_completed` in-process).
+WORKER = """import os
+from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_db_connect import connect_closing
+with connect_closing() as conn:
+    ok = kb.complete_task(conn, os.environ["HERMES_KANBAN_TASK"], summary="done", force=True)
+print("completed" if ok else "refused", "workspace-present" if os.path.isdir(os.getcwd()) else "workspace-gone")
+"""
+
+
+def _registered_paths(fx: _Fixture) -> set[str]:
+    """Every linked worktree path git still registers (live or missing), realpath-normalized."""
+    listing = _git(fx.repo, "worktree", "list", "--porcelain", "-z").split("\0")
+    paths = {os.path.realpath(r[len("worktree "):]) for r in listing if r.startswith("worktree ")}
+    return paths - {os.path.realpath(fx.repo)}
+
+
+@contextlib.contextmanager
+def _pinned_cli() -> Iterator[tuple[_Fixture, Any]]:
+    """A Factonio-enabled HERMES_HOME whose Kanban DB and workspaces root are pinned OUTSIDE it (Hermes's explicit
+    ``board="default"`` hook payload resolves to ``<HERMES_HOME>/kanban.db`` unless the hook honors the pin), plus
+    ``run(*argv)``: a real ``python -m hermes_cli.main`` (or ``python -c``) subprocess without inherited ``HERMES_*``."""
+    with isolated_hermes_home() as home, _git_env():
+        pinned = home.parent / "pinned"
+        (pinned / "ws").mkdir(parents=True)
+        (home / "plugins").mkdir()
+        (home / "plugins" / "factonio").symlink_to(PLUGIN_ROOT)
+        (home / "config.yaml").write_text("plugins:\n  enabled: [factonio]\nsecurity:\n  allow_lazy_installs: false\n",
+                                          encoding="utf-8")
+        pins = {"HERMES_KANBAN_DB": str(pinned / "board.db"), "HERMES_KANBAN_WORKSPACES_ROOT": str(pinned / "ws")}
+        with mock.patch.dict(os.environ, pins):
+            fx = _Fixture(home)
+
+            def run(*argv: str, module: bool = True, cwd: Path | None = None,
+                    **extra: str) -> subprocess.CompletedProcess[str]:
+                env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_")}
+                env.update(HERMES_HOME=str(home), HERMES_DISABLE_LAZY_INSTALLS="1", PYTHONDONTWRITEBYTECODE="1",
+                           **pins, **extra)
+                head = (sys.executable, "-m", "hermes_cli.main") if module else (sys.executable,)
+                return subprocess.run([*head, *argv], env=env, cwd=cwd or fx.home, capture_output=True, text=True,
+                                      timeout=300, check=False)
+
+            yield fx, run
+            assert not (home / "kanban.db").exists(), "the pinned board must be the only one"
+
+
 class TestCardExitHooks(unittest.TestCase):
     """`kanban_task_completed` / `on_kanban_worker_exited` on real git repos and a real isolated Kanban board."""
 
@@ -1252,7 +1298,7 @@ class TestCardExitHooks(unittest.TestCase):
 
     def test_register_wires_both_card_exit_hooks(self) -> None:
         import factonio
-        from factonio.runtime import worktree_hooks
+        from factonio.repos import worktree_hooks
 
         ctx = mock.MagicMock()
         factonio._register_worktree_hooks(ctx)
@@ -1315,19 +1361,64 @@ class TestCardExitHooks(unittest.TestCase):
                 spy.assert_never_forced_or_pruned(self)
 
     def test_removal_is_deferred_inside_the_cards_own_worker(self) -> None:
-        with _scratch() as (fx, spy):
+        from factonio.repos import worktree_hooks
+
+        with _scratch() as (fx, spy), mock.patch.object(worktree_hooks.atexit, "register") as register, \
+                mock.patch.object(worktree_hooks, "_DEFERRED", set()):
             path, sha = self._pushed(fx)
             tid = _exit_card(path)
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": tid}), \
                     self.assertLogs("factonio.worktree_hooks", "INFO") as logs:
-                out = _fire("on_task_completed", tid)
-            self.assertEqual((out["removed"], out["errors"], path.is_dir()), ([], [], True))
-            self.assertIn("(workspace deferred)", logs.output[0])
+                outs = [_fire("on_task_completed", tid), _fire("on_task_completed", tid)]
+            for out in outs:
+                self.assertEqual((out["removed"], out["errors"], path.is_dir()), ([], [], True))
+            self.assertIn("(workspace deferred to worker exit)", logs.output[0])
+            self.assertEqual(register.call_count, 1)  # one-shot per card and board
+            callback, *args = register.call_args.args
+            with contextlib.chdir(path):
+                callback(*args)  # the process exit: leaves the worktree first, then releases it
+                self.assertEqual(Path.cwd().resolve(), fx.repo.resolve())
+            self.assertEqual((path.exists(), fx.branch_sha()), (False, sha))
+            callback(*args)  # idempotent
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_other"}):
                 out = _fire("on_worker_exited", tid)
-            self.assertEqual((out["removed"], path.exists(), fx.branch_sha()), ([{"worktree": WT, "branch": BRANCH}],
-                                                                               False, sha))
+            self.assertEqual((out["removed"], out["errors"]), ([], []))
             spy.assert_never_forced_or_pruned(self)
+
+    def test_hook_board_resolves_the_pinned_kanban_db(self) -> None:
+        from factonio.repos import worktree_hooks
+
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": " /pin/k.db "}), \
+                mock.patch.object(worktree_hooks, "_current_board", return_value="default"):
+            for board in ("default", None, ""):
+                self.assertEqual(worktree_hooks._resolve_hook_board(board), (None, Path("/pin/k.db")))
+            self.assertEqual(worktree_hooks._resolve_hook_board("other"), ("other", None))
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": " "}):
+            self.assertEqual(worktree_hooks._resolve_hook_board("default"), ("default", None))
+
+    def test_real_cli_completion_honors_pinned_kanban_db_and_workspaces_root(self) -> None:
+        with _pinned_cli() as (fx, run):
+            _register_repo(fx)
+            path, sha = self._pushed(fx)
+            dead = _dead(fx)
+            created = run("kanban", "create", "[build] x", "--assignee", "factonio", "--skill", "factonio:build",
+                          "--tenant", "t-hk", "--workspace", f"dir:{path}", "--json")
+            tid = json.loads(created.stdout)["id"]
+            done = run("kanban", "complete", tid, "--summary", "done")
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            self.assertEqual((path.exists(), fx.branch_sha()), (False, sha))
+            kept = {k: str(p) for k, p in dead.items() if k not in ("owned", "review")}
+            self.assertEqual(_registered_paths(fx), set(kept.values()))
+
+    def test_self_completing_worker_releases_its_workspace_after_exit(self) -> None:
+        with _pinned_cli() as (fx, run):
+            path, sha = self._pushed(fx)
+            tid = _exit_card(path, status="running")
+            proc = run("-c", WORKER, module=False, cwd=path, HERMES_KANBAN_TASK=tid)
+            self.assertEqual((proc.returncode, proc.stdout.split()), (0, ["completed", "workspace-present"]),
+                             proc.stderr[-2000:])
+            self.assertEqual((path.exists(), fx.branch_sha()), (False, sha))
+            self.assertNotIn(str(path), _registered_paths(fx))
 
     def test_held_workspaces_are_untouched(self) -> None:
         def unpushed(fx: _Fixture) -> Path:
@@ -1370,7 +1461,7 @@ class TestCardExitHooks(unittest.TestCase):
             self.assertEqual((out["removed"], out["held"], path.is_dir()), ([], [], True))
 
     def test_every_failure_is_swallowed_logged_and_writes_no_trail_row(self) -> None:
-        from factonio.runtime import worktree_hooks
+        from factonio.repos import worktree_hooks
 
         boom = mock.Mock(side_effect=RuntimeError("boom"))
         with _scratch() as (fx, _spy):
