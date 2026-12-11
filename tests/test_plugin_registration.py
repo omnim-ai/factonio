@@ -1834,8 +1834,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         self.assertEqual(len(tools), 17)
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
-        self.assertIn(f"all {len(tools)} agent tool names", readme)
-        self.assertIn(f"all {len(COMMAND_SPECS)} CLI subcommands", readme)
+        self.assertIn(f"all {len(tools)} agent tool names (including `factonio_spawn_build`) and all {len(COMMAND_SPECS)} CLI subcommands", readme)
 
     def test_cli_guide_rows_list_every_live_flag_and_positional_choice(self):
         import argparse
