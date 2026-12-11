@@ -5,8 +5,10 @@ import type { RailFocus, RailScope } from '../../api/host'
 import { useStatusQuery } from '../../api/live'
 import { pageHref } from '../../api/routes'
 import { useEffect, useRef, useState, useValue } from '../../api/runtime'
-import { CapabilityGate } from '../../components/Capability'
+import { parseV2Error, missingCapabilities } from '../../api/v2'
+import { CapabilityNotice } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
+import type { ScreenQuery } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import type { InboxResponse, TaxonomyResponse, WorkstreamListResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import { NavLink } from './NavLink'
@@ -206,6 +208,19 @@ function useScope(ctx: PluginContext, focused: string | null, focus: RailFocus |
   return [focused === null ? 'global' : wanted, choose] as const
 }
 
+/** `[capability]` when its read failed with `404` / `405` (an older backend without the route); never a 5xx or network error. */
+const refusedRoute = (query: ScreenQuery<unknown>, capability: string): string[] => {
+  const code = query.isError ? parseV2Error(query.error).status : null
+  return code === 404 || code === 405 ? [capability] : []
+}
+
+/** The rail capabilities a loaded `/status` lacks, else those a rail read's `404` / `405` proves missing. */
+function railMissing(status: Status, ws: ScreenQuery<unknown>, inbox: ScreenQuery<unknown>): string[] {
+  const advertised = status === undefined ? [] : missingCapabilities(status, RAIL_REQUIRES)
+  return advertised.length > 0 ? advertised : [...refusedRoute(ws, 'v2_workstreams'), ...refusedRoute(inbox, 'v2_inbox')]
+}
+
+/** Every read mounts at once: the rail renders from its own reads while `/status` is pending or failed. */
 function ScopedRail({ ctx, focused, wide }: { ctx: PluginContext; focused: string | null; wide: boolean }) {
   const { status } = useStatusQuery(ctx)
   const { focus, done } = useRailFocus(ctx)
@@ -216,6 +231,8 @@ function ScopedRail({ ctx, focused, wide }: { ctx: PluginContext; focused: strin
   const absent = useAbsentReveal(focus, inbox.query)
   const session = useSessionInbox(ctx, focused ?? '', focused !== null)
   const taxonomy = useTaxonomy(ctx)
+  const missing = railMissing(status.data, ws.query, inbox.query)
+  if (missing.length > 0) return <CapabilityNotice surface="The Factonio rail" missing={missing} />
   return [
     <header key="head" className="fc2-rail-head">
       <Seg key="f" label="Workstreams shown" options={filterOptions(ws.query.data)} value={filter} onChange={setFilter} />
@@ -239,13 +256,10 @@ function ScopedRail({ ctx, focused, wide }: { ctx: PluginContext; focused: strin
  */
 export function RailPane({ ctx }: { ctx: PluginContext }) {
   const session = useValue(focusedSessionAtom())
-  const { status } = useStatusQuery(ctx)
   const pane = usePaneWidth()
   const wide = pane.width >= TWO_COLUMN_MIN_PX
   const focused = typeof session === 'string' && session.trim() !== '' ? session : null
   return <div ref={pane.ref} className="fc2-root fc2-rail" data-wide={wide ? 'true' : 'false'}>
-    <CapabilityGate status={status} requires={RAIL_REQUIRES} surface="The Factonio rail">
-      {() => <ScopedRail ctx={ctx} focused={focused} wide={wide} />}
-    </CapabilityGate>
+    <ScopedRail ctx={ctx} focused={focused} wide={wide} />
   </div>
 }

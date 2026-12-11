@@ -432,6 +432,45 @@ describe('session watch rail', () => {
     expect(get(tree, byAttr('data-state', 'unsupported')).props['data-missing']).toBe('v2_workstreams')
     expect(normText(tree)).toContain('The Factonio rail needs a newer Factonio backend.')
   })
+
+  test('/status pending: the rail reads and taxonomy are requested on the first render and the rail renders; All shows no count', () => {
+    const { status: _pending, ...answers } = sessionAnswers()
+    const tree = mountRail({ answers }).render()
+    const keys = env.queries.map(q => (q.key as QueryKey).slice(2).join('/'))
+    expect(keys).toEqual(expect.arrayContaining(['status', `workstreams/session/${S}`, `inbox/session/${S}`, 'meta/taxonomy']))
+    expect([wsIds(tree), find(tree, byAttr('data-state', 'unsupported'))]).toEqual([['alpha', 'beta'], null])
+    expect([normText(segBtn(tree, 'global').node), normText(segBtn(tree, 'session').node)]).toEqual(['All', 'This chat 2'])
+  })
+
+  test('a rail read refused with 404 / 405 is the capability notice; a 5xx or network error never is', () => {
+    const fail = (error: unknown): QueryResult => ({ data: undefined, isLoading: false, isError: true, error })
+    const http = (status: number) => ({ status, body: { detail: { code: 'x', message: `HTTP ${status} from the backend.` } } })
+    const mount = (k: string, error: unknown, base: Answers = sessionAnswers()) => {
+      env.queryData = { v2: (o: Opts) => {
+        const key = (o.queryKey as QueryKey).slice(2).join('/')
+        if (key === k) return fail(error)
+        return Object.hasOwn(base, key) ? ok(base[key]) : LOADING
+      } }
+      return mountArea('pane', { focused: S, storage: makeStorage() }).render()
+    }
+    const { status: _pending, ...noStatus } = sessionAnswers()
+    for (const [read, cap] of [[`workstreams/session/${S}`, 'v2_workstreams'], [`inbox/session/${S}`, 'v2_inbox']] as const) {
+      for (const code of [404, 405]) {
+        for (const base of [sessionAnswers(), noStatus]) {
+          const tree = mount(read, http(code), base)
+          expect([read, code, get(tree, byAttr('data-state', 'unsupported')).props['data-missing']]).toEqual([read, code, cap])
+          expect(normText(tree)).toContain('The Factonio rail needs a newer Factonio backend.')
+        }
+      }
+      for (const error of [http(500), http(503), new Error('fetch failed')]) {
+        const tree = mount(read, error)
+        expect([read, find(tree, byAttr('data-state', 'unsupported')), get(tree, byAttr('role', 'alert')).props['className']]).toEqual([read, null, 'fc2-state'])
+      }
+    }
+    // /status itself failing renders the rail from its own reads.
+    const tree = mount('status', http(500))
+    expect([wsIds(tree), find(tree, byAttr('data-state', 'unsupported'))]).toEqual([['alpha', 'beta'], null])
+  })
 })
 
 // --- sidebar cockpit: scope, Needs you actions, Being handled, reveal --------------------------------------------
