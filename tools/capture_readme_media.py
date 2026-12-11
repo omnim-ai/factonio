@@ -10,7 +10,8 @@ Usage:
 
 The harness loads the unmodified ES module `desktop/plugin.js` in Chromium using an
 import map pointing `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime` to small
-zero-dependency local shims, themed with authentic Hermes Desktop GitHub Dark + green accent tokens.
+zero-dependency local shims, themed with authentic Hermes Desktop GitHub Dark + green accent tokens
+(`?theme=light` on any harness page serves the GitHub Light preset instead).
 """
 
 from __future__ import annotations
@@ -326,7 +327,7 @@ STATIC_CAPTURES = {
     "dashboard": ("dashboard.html", 1440, 1160),
     "inbox": ("dashboard.html?tab=work&item=land_change-3f9a1c2b7d4e5f60", 1440, 1160),
     "sidebar": ("sidebar.html", 1100, 1740),
-    "settings": ("settings.html", 980, 1610),
+    "settings": ("settings.html", 980, 1660),
 }
 # target -> QA-only variants (file name, harness page, viewport) written to --qa-dir, never docs/images.
 QA_STATIC_CAPTURES = {
@@ -345,11 +346,17 @@ QA_STATIC_CAPTURES = {
         ("sidebar-560-calm.png", "sidebar.html?pane=560&scene=calm", 1340, 1560),
         ("sidebar-320-blocking.png", "sidebar.html?pane=320&scene=blocking", 1100, 1560),
         ("sidebar-560-blocking.png", "sidebar.html?pane=560&scene=blocking", 1340, 1560),
+        # `?theme=light` serves the GitHub Light host tokens on every page.
+        ("sidebar-320-calm-light.png", "sidebar.html?pane=320&scene=calm&popover=1&theme=light", 1100, 1560),
+        ("sidebar-320-blocking-light.png", "sidebar.html?pane=320&scene=blocking&theme=light", 1100, 1560),
     ),
     "dashboard": (
         ("dashboard-calm.png", "dashboard.html?scene=calm", 1440, 1160),
         ("dashboard-blocking.png", "dashboard.html?scene=blocking", 1440, 1160),
+        ("dashboard-blocking-light.png", "dashboard.html?scene=blocking&theme=light", 1440, 1160),
+        ("dashboard-ledger-ready-light.png", "dashboard.html?tab=ledger&draft=ready&theme=light", 1440, 1160),
     ),
+    "settings": (("settings-light.png", "settings.html?theme=light", 980, 1660),),
 }
 
 

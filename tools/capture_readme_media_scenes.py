@@ -264,10 +264,12 @@ SETTINGS_HTML = f"""<!doctype html>
             <div class="hd-kv-grid">
               <div class="hd-kv"><span>Repositories directory</span><code>~/dev</code></div>
               <div class="hd-kv"><span>Max concurrent workers</span><code>4</code></div>
-              <div class="hd-kv"><span>Default Merge Gate policy</span><code>auto</code></div>
+              <div class="hd-kv"><span>Default merge policy</span><code>ask</code></div>
+              <div class="hd-kv"><span>Default merge method</span><code>squash</code></div>
+              <div class="hd-kv"><span>Default publish policy</span><code>ask</code></div>
               <div class="hd-kv"><span>Default max retries</span><code>3</code></div>
-              <div class="hd-kv"><span>Design provider</span><code>auto</code></div>
-              <div class="hd-kv"><span>Design approval policy</span><code>ask</code></div>
+              <div class="hd-kv"><span>Design provider</span><code>hermes</code></div>
+              <div class="hd-kv"><span>Design approval</span><code>ask</code></div>
             </div>
           </div>
         </div>

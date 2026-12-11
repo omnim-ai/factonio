@@ -372,8 +372,8 @@ export function useQueryClient() {
 """
 
 # ---------------------------------------------------------------------------
-# Shared Hermes Desktop GitHub Dark + Green Accent Theme CSS + Shell Chrome
-# Mirrors apps/shared/src/theme-presets.ts (`github.darkColors`),
+# Shared Hermes Desktop GitHub Dark (default) / GitHub Light (`?theme=light`) + Green Accent Theme CSS + Shell Chrome
+# Mirrors apps/shared/src/theme-presets.ts (`github.darkColors` / `github.lightColors`),
 # apps/desktop/src/themes/accents.ts (`green` = #2ea043), and
 # apps/desktop/src/styles.css token derivation.
 # ---------------------------------------------------------------------------
@@ -402,8 +402,18 @@ DESKTOP_SHELL_CSS = r"""
   --dt-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
   --dt-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
+:root[data-theme="light"] {
+  color-scheme: light;
+  --ui-base: #1f2328;
+  --ui-accent: #2ea043;
+  --ui-bg-chrome: color-mix(in srgb, #ffffff 92%, #f3f3f3);
+  --ui-bg-sidebar: #f6f8fa;
+  --ui-bg-elevated: color-mix(in srgb, #ffffff 28%, #fcfcfc);
+  --ui-success: #12a66d;
+  --dt-destructive: #cf222e;
+}
 
-/* Dark themed subtle scrollbars across every pane */
+/* Subtle scrollbars across every pane (tinted from --ui-base, so they follow the theme) */
 *::-webkit-scrollbar { width: 6px; height: 6px; }
 *::-webkit-scrollbar-track { background: transparent; }
 *::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--ui-base) 20%, transparent); border-radius: 999px; }
@@ -414,7 +424,7 @@ DESKTOP_SHELL_CSS = r"""
 * { box-sizing: border-box; }
 html, body {
   margin: 0; padding: 0; width: 100%; height: 100%;
-  background: #010409;
+  background: var(--ui-bg-sidebar);
   color: var(--ui-text-primary);
   font-family: var(--dt-font-sans);
   -webkit-font-smoothing: antialiased;
@@ -617,4 +627,5 @@ BOOT_SNIPPET = r"""
     }
   }
   </script>
+  <script>if (new URLSearchParams(location.search).get('theme') === 'light') document.documentElement.dataset.theme = 'light';</script>
 """
