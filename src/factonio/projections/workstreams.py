@@ -49,6 +49,7 @@ from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
     StoreUnavailableError,
+    Watermark,
     format_version,
     has_table,
     kanban_anchor,
@@ -785,10 +786,28 @@ def _scope_extras(kconn: Optional[sqlite3.Connection], session_id: Optional[str]
     return metrics.scope_running_count(kconn, session_id), loose
 
 
+def _flagged(tconn: Optional[sqlite3.Connection], registry: Mapping[str, Any], mark: Watermark, path: str,
+             token: str) -> list[dict[str, Any]]:
+    """`ledger.flagged_on`, shared by every read of the same `trail.db` file state and registry (concurrent cold reads
+    compute it once). ``token`` is the store's `_stat_token` taken before it was opened; it is in the version, so a
+    value an immutable read computed while the file changed under it is only ever shared with readers that opened
+    the same, since-changed file (their own `StoreChangedError` discards it). A file that already changed after
+    ``token`` is read unshared. The version also carries the newest row, its anchor and the row count (a deletion
+    below the newest row), the redaction prefixes and the registered slugs."""
+    if tconn is None or not has_table(tconn, "decisions") or _stat_token(Path(path)) != token:
+        return ledger.flagged_on(tconn, registry)
+    count = int(tconn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0])
+    lin = mark.lineage()
+    version = (token, mark.t, lin["ta"], count, tuple(ledger.path_prefixes(registry)), tuple(sorted(registry)))
+    flagged: list[dict[str, Any]] = memo.get_or_compute(("v2_flagged", path, lin["ti"]), version,
+                                                        lambda: ledger.flagged_on(tconn, registry))
+    return flagged
+
+
 def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None) -> ScopeRead:
     paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
     try:
-        identities = store_identities()
+        identities, token = store_identities(), _stat_token(Path(paths[1]))
         with memo.Batch[str]() as batch, open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), \
                 trail.read_trail_snapshot(tconn):
             mark = watermark_on(kconn, tconn, identities)
@@ -803,7 +822,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             maxima = workstream_maxima(kconn, names_all, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
             versions = {n: format_version(*maxima[n]) for n in names_all}
             live = metrics.read_live_check_progress(names_all)
-            flagged = ledger.flagged_on(tconn, registry)
+            flagged = _flagged(tconn, registry, mark, paths[1], token)
             audits = audit_by_workstream(flagged)
             keys = {n: (("v2_workstream", n), (versions[n], kanban_anchor(kconn, maxima[n][0]),
                                                trail_anchor(tconn, maxima[n][1] or 0), extra,

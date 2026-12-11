@@ -722,6 +722,31 @@ class TestV2InboxRoutes(unittest.TestCase):
             self.assertEqual([(b["summary"]["audit_count"], b["summary"]["need_you_count"], b["items"])
                               for b in (body, after)], [(1, 0, []), (2, 0, [])])
 
+    def test_audit_rows_are_read_once_per_trail_state_and_unshared_once_the_file_moved(self):
+        from factonio import trail
+
+        with _home() as home:
+            _insert(home, "ws-a", [{"id": "t_b", "title": "[build] Done", "status": "done", "skill": "factonio:build",
+                                    "offset": 0}])
+            trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+            real, calls = ws.ledger.flagged_on, []
+
+            def flagged_on(*args: Any) -> Any:
+                calls.append(1)
+                return real(*args)
+
+            def audits() -> int:
+                return len(ws.load_scope(None).flagged)
+
+            with mock.patch.object(ws.ledger, "flagged_on", side_effect=flagged_on):
+                self.assertEqual([audits(), audits(), len(calls)], [1, 1, 1])
+                trail.log_decision("approve_design", workstream="ws-a", phase="design", why="", evidence={})
+                self.assertEqual([audits(), len(calls)], [2, 2])
+                tokens = iter(range(10**6))
+                with mock.patch.object(ws, "_stat_token", side_effect=lambda _p: str(next(tokens))):
+                    self.assertEqual([audits(), audits(), len(calls)], [2, 2, 4])
+            self.assertEqual(len([k for k in memo._ENTRIES if k[0] == "v2_flagged"]), 1)
+
     def test_running_count_includes_workstream_less_running_cards(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
