@@ -1,7 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { RailScope } from '../../api/host'
 import { useEffect, useState } from '../../api/runtime'
-import { plural } from '../../pure/formatters'
+import { Badge } from '../../components/Badge'
 import type { InboxItemV2, TaxonomyResponse, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 import type { ScreenQuery } from '../../components/ScreenState'
 import { WorkstreamDecisions } from './Decisions'
@@ -14,16 +14,13 @@ import { WorkstreamMenu, noUnitsCopy } from './WorkstreamMenu'
 
 const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="m6 3.5 4.5 4.5L6 12.5" /></svg>
 
-/** Merged units fold behind one disclosure only when there are more than this many. */
-export const MERGED_FOLD_MIN = 3
-
 /** The rail's persisted set of open units (`unitId`s), shared by every section. */
 export interface OpenUnits {
   has(id: string): boolean
   toggle(id: string): void
 }
 
-/** A `Show unit` request: open that unit's section (and merged fold), scroll its row into view and focus it. */
+/** A `Show unit` request: open that unit's section, scroll its row into view and focus it. */
 export interface ShownUnit { readonly workstream: string; readonly id: string; readonly at: number }
 
 interface SectionProps {
@@ -42,8 +39,14 @@ interface SectionProps {
 /** A unit's identity across workstreams (unit keys repeat between workstreams). */
 export const unitId = (workstream: string, unitKey: string) => `${workstream}\u0000${unitKey}`
 
-const collapsedSummary = (ws: WorkstreamSummaryV2) =>
-  `${ws.status_label} · ${ws.done_units} of ${plural(ws.planned_units ?? ws.units.length, 'unit', 'units')} done`
+/** The header's served status and `x/y` units done (the count is omitted with no units), open or collapsed. */
+function Meta({ ws }: { ws: WorkstreamSummaryV2 }) {
+  const total = ws.planned_units ?? ws.units.length
+  return <span className="fc2-rws-meta">
+    <Badge key="s" tone={ws.tone}>{ws.status_label}</Badge>
+    {total === 0 ? null : <span key="n" className="fc2-rws-count" aria-label={`${ws.done_units} of ${total} units done`}>{`${ws.done_units}/${total}`}</span>}
+  </span>
+}
 
 /** The `at` of a `Show unit` aimed at this section, else null. */
 const shownAt = (p: Pick<SectionProps, 'ws' | 'shown'>) => (p.shown?.workstream === p.ws.workstream ? p.shown.at : null)
@@ -51,27 +54,13 @@ const shownAt = (p: Pick<SectionProps, 'ws' | 'shown'>) => (p.shown?.workstream 
 type UnitsProps = SectionProps & { detail: ScreenQuery<WorkstreamDetailResponse>; paused: boolean }
 
 function Units({ ctx, ws, items, scope, taxonomy, open, wide, detail, paused, shown }: UnitsProps) {
-  const merged = ws.units.filter(u => u.state === 'merged')
-  const canFold = merged.length >= MERGED_FOLD_MIN
-  const [unfolded, setUnfolded] = useState(false)
-  const revealMerged = merged.some(u => unitId(ws.workstream, u.key) === shown?.id)
-  // A merged unit shown from `Being handled` keeps the fold open after the request.
-  useEffect(() => { if (revealMerged) setUnfolded(true) }, [revealMerged, shown?.at])
-  const folded = canFold && !unfolded
-  const rows = folded ? ws.units.filter(u => u.state !== 'merged') : ws.units
-  return [
-    canFold ? <button key="fold" type="button" className="fc2-rws-fold" data-action="fold-merged" aria-expanded={folded ? 'false' : 'true'} onClick={() => setUnfolded(o => !o)}>
-        {CHEVRON}
-        {`${merged.length} merged units`}
-      </button> : null,
-    <ul key="units" className="fc2-rws-units">
-      {rows.map(u => {
-        const id = unitId(ws.workstream, u.key)
-        return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)} scope={scope}
-          taxonomy={taxonomy} open={open.has(id)} onToggle={() => open.toggle(id)} wide={wide} focus={shown?.id === id ? shown.at : null} />
-      })}
-    </ul>,
-  ]
+  return <ul className="fc2-rws-units">
+    {ws.units.map(u => {
+      const id = unitId(ws.workstream, u.key)
+      return <UnitRow key={u.key} ctx={ctx} workstream={ws.workstream} unit={u} id={id} detail={detail} paused={paused} item={items.find(i => i.id === u.need?.item_id)} scope={scope}
+        taxonomy={taxonomy} open={open.has(id)} onToggle={() => open.toggle(id)} wide={wide} focus={shown?.id === id ? shown.at : null} />
+    })}
+  </ul>
 }
 
 /**
@@ -105,8 +94,9 @@ export function RailWorkstream(p: SectionProps) {
           <span key="t" className="fc2-rws-name">{p.ws.title}</span>
         </button>
       </h3>
+      <Meta key="s" ws={p.ws} />
       <WorkstreamMenu key="m" ctx={p.ctx} ws={p.ws} />
     </div>
-    {open ? <Body key="b" {...p} /> : <p key="s" className="fc2-rws-sum">{collapsedSummary(p.ws)}</p>}
+    {open ? <Body key="b" {...p} /> : null}
   </section>
 }

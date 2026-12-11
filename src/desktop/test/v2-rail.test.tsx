@@ -36,8 +36,10 @@ const unit = (key: string, state: string, title = `Unit ${key}`, o: Rec = {}) =>
   change: null, featured_stage: state === 'running' ? 'ai_verification' : 'merge_gate', status_line: BADGE[state] ?? state, active_seconds: 0, live_anchors_ms: [], need: null, ...o,
 })
 const LIVE_ANCHOR = Date.now() - 30_000
+/** The served status tones (`projections/workstreams.py` `STATUS_TONES`). */
+const STATUS_TONES: Rec = { needs_you: 'warn', attention: 'bad', in_progress: 'info', waiting: 'muted', done: 'ok' }
 const ws = (workstream: string, status: string, units: Rec[], o: Rec = {}) => ({
-  workstream, title: `WS ${workstream}`, repo: 'acme', mode: 'feature', status, status_label: status === 'needs_you' ? 'Needs you' : status, tone: 'warn',
+  workstream, title: `WS ${workstream}`, repo: 'acme', mode: 'feature', status, status_label: status === 'needs_you' ? 'Needs you' : status, tone: STATUS_TONES[status],
   framing: { define: 'done', design: 'done' }, planned_units: units.length, done_units: 0, running_count: 0, needs_you_count: 0,
   latest_activity_ms: 1, created_ms: 1, version: 'v', units, ...o,
 })
@@ -281,20 +283,53 @@ describe('session watch rail', () => {
     expect([primary.length, primary[0]]).toEqual([3, expect.stringContaining('background: var(--fc2-fg-0); border-color: var(--fc2-fg-0);')])
   })
 
-  test('more than two merged units fold behind "N merged units"; two never fold', () => {
+  test('styles: workstream Decisions sit flush with the unit rows (chevron ±2px, rows at most 24px in); no merged fold', () => {
+    const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
+    const left = (sel: string, side: 'padding' | 'padding-left') => {
+      // CSS shorthand: the left value is the 4th of four, the only one of one, else the 2nd.
+      const v = must(rule(sel).match(new RegExp(`(?:^|[ ;{])${side}: ([^;]+);`))?.[1], sel).split(' ')
+      return Number.parseInt(must(side === 'padding-left' ? v[0] : v[v.length === 4 ? 3 : v.length === 1 ? 0 : 1], sel), 10)
+    }
+    // The Signal Spine's `.fc2-urow` grid rule (the later of two) puts a unit row's chevron 6px in.
+    expect(STYLES).toContain('.fc2-urow { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; gap: 0 6px; padding: 4px 2px 4px 6px; }')
+    const unitChevron = left('.fc2-rws-units', 'padding') + 6
+    const decChevron = left('.fc2-rws-dec', 'padding') + left('.fc2-disc-btn', 'padding')
+    expect(Math.abs(decChevron - unitChevron)).toBeLessThanOrEqual(2)
+    expect(left('.fc2-rws-dec', 'padding') + left('.fc2-rws-dec .fc2-disc-body', 'padding-left')).toBeLessThanOrEqual(24)
+    expect(STYLES).not.toContain('fc2-rws-fold')
+    expect(rule('.fc2-rws-meta')).toContain('flex: none;')
+  })
+
+  test('merged units render inline in served order at any count; the header shows the served status and x/y, open or collapsed', () => {
     const m = mountRail()
     let tree = m.render()
     fire(segBtn(tree, 'all'))
     tree = m.render()
-    const fold = get(section(tree, 'beta'), byAttr('data-action', 'fold-merged'))
-    expect([normText(fold), fold.props['aria-expanded'], rows(section(tree, 'beta'))]).toEqual(['3 merged units', 'false', ['pr:9']])
-    fire(find(section(tree, 'beta'), byAttr('data-action', 'fold-merged')))
-    tree = m.render()
-    expect(rows(section(tree, 'beta'))).toEqual(['m1', 'm2', 'm3', 'pr:9'])
-    // gamma is done (collapsed by default): open it; its two merged units stay listed.
+    expect([find(tree, byAttr('data-action', 'fold-merged')), rows(section(tree, 'beta'))]).toEqual([null, ['m1', 'm2', 'm3', 'pr:9']])
+    const meta = (t: unknown, w: string) => get(section(t, w), hasCls('fc2-rws-meta'))
+    const count = (t: unknown, w: string) => find(meta(t, w), hasCls('fc2-rws-count'))
+    // beta is open, gamma (done) is collapsed: both headers carry the toned status and the count.
+    expect(['beta', 'gamma'].map(w => [get(section(tree, w), byAttr('data-action', 'toggle-ws')).props['aria-expanded'], normText(meta(tree, w)),
+      get(meta(tree, w), hasCls('fc2-badge')).props['data-tone'], count(tree, w)?.node.props['aria-label']]))
+      .toEqual([['true', 'in_progress 0/4', 'info', '0 of 4 units done'], ['false', 'done 0/2', 'ok', '0 of 2 units done']])
+    // The collapsed-only summary line is gone.
+    expect(find(section(tree, 'gamma'), hasCls('fc2-rws-sum'))).toBeNull()
     fire(find(section(tree, 'gamma'), byAttr('data-action', 'toggle-ws')))
     tree = m.render()
-    expect([find(section(tree, 'gamma'), byAttr('data-action', 'fold-merged')), rows(section(tree, 'gamma'))]).toEqual([null, ['m4', 'm5']])
+    expect([normText(meta(tree, 'gamma')), rows(section(tree, 'gamma'))]).toEqual(['done 0/2', ['m4', 'm5']])
+  })
+
+  test('x/y reads done_units over planned_units (else the served unit count) and is omitted when y is 0', () => {
+    const list = { ...WORKSTREAMS, workstreams: [
+      ws('alpha', 'in_progress', [unit('a1', 'merged'), unit('a2', 'queued')], { planned_units: 5, done_units: 1 }),
+      ws('beta', 'in_progress', [unit('b1', 'merged'), unit('b2', 'merged'), unit('b3', 'queued')], { planned_units: null, done_units: 2 }),
+      ws('gamma', 'in_progress', [], { planned_units: null, done_units: 0 }),
+    ] }
+    const m = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: list }) })
+    const tree = m.render()
+    const meta = (w: string) => get(section(tree, w), hasCls('fc2-rws-meta'))
+    expect(['alpha', 'beta', 'gamma'].map(w => [normText(meta(w)), find(meta(w), hasCls('fc2-rws-count'))?.node.props['aria-label'] ?? null]))
+      .toEqual([['in_progress 1/5', '1 of 5 units done'], ['in_progress 2/3', '2 of 3 units done'], ['in_progress', null]])
   })
 
   test('the overflow menu opens the workstream or archives it after an inline confirmation', async () => {
@@ -826,7 +861,7 @@ describe('sidebar cockpit', () => {
     const maint = Array.from({ length: 5 }, (_, i) => ({ ...item(`rej:${i}`, 'review_rejection', false, { title: `Merged ${i}`, actions: [COUNTERSIGN] }),
       lane: 'maintenance', lane_reason: `Change #${300 + i} was merged on the forge without a countersign.` }))
     const box = { ...SESSION_INBOX, summary: { need_you_count: 0, running_count: 1, preview: [], outside_need_you_count: 0, maintenance_count: 5 }, items: [{ ...item('fyi:1', 'land_change', false), lane: 'handled', lane_reason: null }, ...maint] }
-    const calmList = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => ({ ...w, status: w.status === 'needs_you' ? 'in_progress' : w.status, units: w.units.map(u => ({ ...u, need: null })) })) }
+    const calmList = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => ({ ...w, status: w.status === 'needs_you' ? 'in_progress' : w.status, tone: w.status === 'needs_you' ? 'info' : w.tone, units: w.units.map(u => ({ ...u, need: null })) })) }
     const m = mountRail({ width: 320, answers: sessionAnswers({ status: status({ ...ATT(0), maintenance_count: 5 }), [`inbox/session/${S}`]: box, [`workstreams/session/${S}`]: calmList }) })
     let tree = m.render()
     const quiet = () => get(m.render(), n => hasCls('fc2-handled')(n) && n.props['data-lane'] === 'maintenance')
