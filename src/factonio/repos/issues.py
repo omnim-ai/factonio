@@ -36,6 +36,19 @@ from .issue_repro import (
     MIN_REQUIRED_RUNS as MIN_REQUIRED_RUNS, evaluate_existing_fix_verification,
     evaluate_reproduction_runs as evaluate_reproduction_runs, validate_head_sha,
 )
+# Public names importable from this module before the split.
+from ..foundation.git_cli import is_git_repo as is_git_repo, run_git_ro as run_git_ro
+from ..foundation.store_kanban import (
+    KANBAN_WORKSTREAM_COLUMN as KANBAN_WORKSTREAM_COLUMN, open_kanban_ro as open_kanban_ro,
+    resolve_kanban_db_path as resolve_kanban_db_path, select_list as select_list,
+)
+from ..foundation.validators import is_full_sha as is_full_sha, make_workstream as make_workstream
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES
+from ..harness import (
+    HARNESS_DIR_NAME as HARNESS_DIR_NAME, HARNESS_JSON_NAME as HARNESS_JSON_NAME, VERIFY_MD_NAME as VERIFY_MD_NAME,
+    detect_repo_profile as detect_repo_profile, discover_harness as discover_harness,
+    effective_hooks_and_phases as effective_hooks_and_phases, split_sections as split_sections,
+)
 
 _same_repo = same_repo
 _validate_head_sha = validate_head_sha

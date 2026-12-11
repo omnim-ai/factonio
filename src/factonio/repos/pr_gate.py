@@ -58,6 +58,11 @@ from .gate_stack import (
     order_stack as _order_stack, pending_frontier as _pending_frontier, stack_ceiling as _stack_ceiling,
     stack_next_action as _stack_next_action, validate_stack_numbers as _validate_stack_numbers,
 )
+# Public names importable from this module before the split.
+from ..foundation.ports import ChangeCheck as ChangeCheck, ChangeState as ChangeState
+from ..foundation.validators import validate_pr_number as validate_pr_number
+from ..foundation.vocabulary import duration_or_none as duration_or_none
+from .git_ops import gh_api_args as gh_api_args
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]

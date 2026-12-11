@@ -57,6 +57,16 @@ from .worktree_release import (
     status_hold as _status_hold,
 )
 from .worktree_prune import prune_single_candidate as _prune_single_candidate
+# Public names importable from this module before the split (sourced via siblings to keep the import graph flat).
+from .worktree_cards import (
+    INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES, normalize_repo as normalize_repo,
+    open_kanban_ro as open_kanban_ro, resolve_kanban_db_path as resolve_kanban_db_path,
+)
+from .worktree_size import pruned_path_filter as pruned_path_filter
+from .worktree_remote import (
+    gh_call_kwargs as gh_call_kwargs, gh_repo_arg as gh_repo_arg, is_github as is_github,
+    is_local_only_repo as is_local_only_repo, repo_host as repo_host, validate_git_ref as validate_git_ref,
+)
 
 _nested_repo_refusal = nested_repo_refusal
 

@@ -57,6 +57,16 @@ from .repo_fields import (
     validate_merge_method_override as validate_merge_method_override, validate_merge_policy as _validate_merge_policy,
     validate_overlap_rebase_policy_override as validate_overlap_rebase_policy_override, validate_publish_policy,
 )
+# Public names importable from this module before the split.
+from ..config.config import (
+    MERGE_POLICIES as MERGE_POLICIES, PUBLISH_POLICIES as PUBLISH_POLICIES, RIGOR_LEVELS as RIGOR_LEVELS,
+    resolve_default_max_retries as resolve_default_max_retries, strict_gate_verify_on_ci as strict_gate_verify_on_ci,
+    strict_generated_rebuild_command as strict_generated_rebuild_command, strict_merge_method as strict_merge_method,
+    strict_overlap_rebase_policy as strict_overlap_rebase_policy,
+)
+from ..foundation.validators import DEFAULT_GITHUB_HOST as DEFAULT_GITHUB_HOST, validate_opt_in as validate_opt_in
+from ..foundation.vocabulary import REPO_OPT_IN_FIELDS as REPO_OPT_IN_FIELDS
+from .git_ops import gh_api_args as gh_api_args
 
 _parse_github_origin = parse_github_origin
 _fetch_required_checks = fetch_required_checks
