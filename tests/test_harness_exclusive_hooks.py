@@ -469,6 +469,37 @@ class TestFlakeRuns(unittest.TestCase):
         self.assertEqual(ha.omitted_flake_hooks(flaky_commands, None), [])
         self.assertEqual(ha.omitted_flake_hooks(flaky_commands, [live[1]]), [])
 
+    def test_verify_md_only_flake_runs_is_parsed_then_refused_before_running(self) -> None:
+        from factonio.harness import check_harness, run_harness_hooks
+        from factonio.harness.markdown import render_verify_md
+
+        hint = f"requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})"
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home)
+            hook = self._hook(home, "P,P,P", 3)
+            manifest = self._set(repo, [{"name": "arch", "kind": "architecture", "command": "true"}, hook])
+            rendered = render_verify_md(manifest)
+            self.assertIn("[flake_runs: `3`]", rendered)
+            (repo / ".factonio" / "harness.json").unlink()
+            for raw, parsed in (("3", 3), ("not-an-int", "not-an-int"), ("3.0", 3.0), ("", "")):
+                with self.subTest(raw=raw):
+                    (repo / ".factonio" / "verify.md").write_text(
+                        rendered.replace("[flake_runs: `3`]", f"[flake_runs: `{raw}`]"), encoding="utf-8")
+                    info = hr.discover_harness(repo)
+                    self.assertIsNone(info["manifest"])
+                    self.assertEqual(info["hooks"][1]["flake_runs"], parsed)
+                    errors = hr.verify_md_hook_errors(info)
+                    self.assertEqual(errors[0], f"verify.md hooks[1].flake_runs {hint}")
+                    self.assertEqual(len(errors), 1 if raw == "3" else 2, errors)
+                    if raw != "3":
+                        self.assertIn("hooks[1] (props).flake_runs must be an integer from 2 to 5", errors[1])
+                    res = check_harness(str(repo))
+                    self.assertFalse(res["ok"])
+                    self.assertIn(errors[0], res["errors"])
+                    with self.assertRaisesRegex(ValueError, r"^hooks\[1\]\.flake_runs requires a schema_version 3"):
+                        run_harness_hooks(repo)
+                    self.assertEqual(Path(hook["command"][2]).read_text(), "0")
+
     def test_removing_or_lowering_flake_runs_is_gate_loosening(self) -> None:
         from factonio.harness import detect_harness_gate_loosening
 

@@ -64,16 +64,16 @@ def parse_report_md(text: str) -> Any:
         return text
 
 
+# Built from every key `hook_metadata_md` renders, so a rendered key is never silently dropped on parse.
 HOOK_META_RE = re.compile(
-    r"\b(covers|sync_commit|bounds|mutation_proof|baseline_paths|frozen_baseline|max_diff|max_crap|max_clone_percent"
-    r"|changed_only|manifest_path|min_kill_rate|max_mutants|trace_config|covered_sha256|report):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"\b(" + "|".join((*HOOK_META_KEYS, "report")) + r"):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
 
 MD_LIST_KEYS = frozenset({"covers", "baseline_paths"})
 MD_BOOL_KEYS = frozenset({"frozen_baseline", "changed_only"})
-MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent", "min_kill_rate", "max_mutants"})
+MD_NUMBER_KEYS = frozenset({"max_diff", "max_crap", "max_clone_percent", "min_kill_rate", "max_mutants", "flake_runs"})
 
 
 def md_number(text: str) -> Any:
