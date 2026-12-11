@@ -53,7 +53,7 @@ from .pr_gate import (
     record_gate_row,
 )
 from .registry import registered_checkout
-from .worktrees import release_local_branch
+from .worktrees import WorktreeCleanup, guarded_cleanup, housekeep_branch, release_local_cleanup
 from ..verification.land_gate import VerifyOutcome as VerifyOutcome
 from ..verification.land_gate import (
     GATE_CHECKS,
@@ -153,6 +153,7 @@ def record_land(
         **({"countersigned": True, "countersign_decision_id": countersign_decision_id}
            if countersign_decision_id else {}),
         **({"reconciled": True} if reconciled else {}),
+        **({"worktree_cleanup": res["worktree_cleanup"]} if "worktree_cleanup" in res else {}),
     }
     context: dict[str, Any] = {"result": result, "workstream": workstream, "card_id": card_id, "actor": actor}
     if reconciled:
@@ -503,6 +504,16 @@ def _merge_pr(
                             allow_patch_continuity=allow_patch_continuity, verify_refusal=verify_refusal)
     if refusal is not None:
         return refusal
+    return _run_merge_and_readback(repo_spec, gate, pr_number, resolved, delete_branch=delete_branch,
+                                   expected_head_sha=expected_head_sha, countersign_id=countersign_id,
+                                   workstream=workstream)
+
+
+def _run_merge_and_readback(
+    repo_spec: str, gate: dict[str, Any], pr_number: int, resolved: str, *, delete_branch: bool,
+    expected_head_sha: Optional[str], countersign_id: Optional[str], workstream: Optional[str],
+) -> dict[str, Any]:
+    """An authorized `gh pr merge`, its live readback and (confirmed, branch-deleting merges only) the landing cleanup."""
     host = repo_host(get_repo(str(gate["repo"])))
     try:
         proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
@@ -519,7 +530,19 @@ def _merge_pr(
     base_result = _merge_base_result(gate, resolved, delete_branch, expected_head_sha)
     if countersign_id:
         base_result.update(countersigned=True, countersign_decision_id=countersign_id)
-    return _readback_merge_state(repo_spec, gate, pr_number, base_result, workstream=workstream, host=host)
+    res = _readback_merge_state(repo_spec, gate, pr_number, base_result, workstream=workstream, host=host)
+    if res.get("merged") and delete_branch:
+        _land_cleanup(res, get_repo(repo_spec) or get_repo(str(gate["repo"])), gate.get("head_branch"),
+                      gate["head_sha"])
+    return res
+
+
+def _land_cleanup(res: dict[str, Any], entry: Optional[dict[str, Any]], branch: Any, sha: Any) -> None:
+    """After a confirmed, branch-deleting landing (never a queued, refused or kept-branch one): release the owned
+    worktrees holding ``branch`` and compare-and-delete it at the landed ``sha`` into ``res["worktree_cleanup"]``,
+    which never flips ``ok`` / ``merged``."""
+    res["worktree_cleanup"] = guarded_cleanup(entry, branch, lambda: housekeep_branch(
+        entry or {}, branch, sha, trigger="land", delete_branch=True))
 
 
 # --- forge-neutral Change gate / land (``change_gate`` / ``land_change``) -----------------------------------
@@ -682,14 +705,30 @@ def _land_via_forge(
         res.update(ok=True, merged=True, refused=False)
     elif not _land_with_adapter(res, entry, cid, sha, resolved, gate.get("base_branch"), delete_branch, local):
         return res
-    warning, notes = release_local_branch(entry, str(cid), sha, base_branch=gate.get("base_branch"),
-                                          landed_sha=res["landed_sha"]) \
-        if local and res["merged"] and delete_branch else (None, [])
+    if res["merged"] and delete_branch:
+        _release_landed(res, entry, cid, sha, gate)
+    return res
+
+
+def _release_landed(res: dict[str, Any], entry: dict[str, Any], cid: Any, sha: str, gate: dict[str, Any]) -> None:
+    """Release a confirmed, branch-deleting forge landing: a local branch through `release_local_cleanup` (its
+    ``release_notes`` and kept-branch warning join ``res``), a merge request's head branch through `_land_cleanup`."""
+    if res["forge"] != "local":
+        _land_cleanup(res, entry, gate.get("head_branch"), sha)
+        return
+    released: dict[str, Any] = {}
+
+    def run() -> WorktreeCleanup:
+        released["warning"], released["notes"], cleanup = release_local_cleanup(
+            entry, str(cid), sha, base_branch=gate.get("base_branch"), landed_sha=res["landed_sha"])
+        return cleanup
+
+    res["worktree_cleanup"] = guarded_cleanup(entry, str(cid), run)
+    warning, notes = released.get("warning"), released.get("notes")
     if notes:
         res["release_notes"] = notes
     if warning:
         res["error"] = f"{res['error']}; {warning}" if res["error"] else f"landed, but {warning}"
-    return res
 
 
 def land_change(
