@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -81,6 +81,27 @@ describe("sdkViolations", () => {
     ]);
   });
 
+  test.each([
+    [`type X = typeof import("@hermes/plugin-sdk");`, `typeof import("@hermes/plugin-sdk")`],
+    [`type X = typeof\n  import("@hermes/plugin-sdk").host<string>;`, "typeof"],
+    [`export import x = require("@hermes/plugin-sdk");`, `export import x = require("@hermes/plugin-sdk");`],
+    [`export\n import x = require("@hermes/plugin-sdk");`, "export"],
+    [`export import type x = require("@hermes/plugin-sdk");`, `export import type x = require("@hermes/plugin-sdk");`],
+    [`export\nimport type x = require("@hermes/plugin-sdk");`, "export"],
+  ])("reports one hit spanning the typeof/export prefix like TypeScript: %s", (code, text) => {
+    expect(sdkViolations("src/desktop/pure/Leak.ts", code)).toEqual([{ file: "src/desktop/pure/Leak.ts", line: 1, rule: "sdk-free-pure-core", text }]);
+  });
+
+  test("an exported runtime import-equals keeps its export prefix outside api/", () => {
+    expect(sdkViolations("src/desktop/components/Forms.ts", `export import sdk = require("@hermes/plugin-sdk");\n`)).toEqual([
+      { file: "src/desktop/components/Forms.ts", line: 1, rule: "sdk-runtime-only-in-api", text: `export import sdk = require("@hermes/plugin-sdk");` },
+    ]);
+    expect(sdkViolations("src/desktop/components/Forms.ts", `// lead\nexport\n import sdk = require("@hermes/plugin-sdk");\n`)).toEqual([
+      { file: "src/desktop/components/Forms.ts", line: 2, rule: "sdk-runtime-only-in-api", text: "export" },
+    ]);
+    expect(sdkViolations("src/desktop/components/Forms.ts", `export import type sdk = require("@hermes/plugin-sdk");\n`)).toEqual([]);
+  });
+
   test("finds nested dynamic imports and parses TSX", () => {
     const text = `export const C = () => <div onClick={() => void import("@hermes/plugin-sdk")} />;\n`;
     expect(rules("src/desktop/views/x/C.tsx", text)).toEqual(["sdk-runtime-only-in-api"]);
@@ -100,6 +121,27 @@ describe("sdkViolations", () => {
     expect(rules("src/desktop/pure/x.ts", "export const m = (o: any) => o.max_retries ?? o.max_fix_rounds;\n")).toEqual(["no-legacy-nullish-fallback"]);
     expect(rules("src/desktop/views/x.tsx", "export const w = (o: any) => o.workstream ?? o.tenant;\n")).toEqual(["no-legacy-nullish-fallback"]);
     expect(rules("src/desktop/pure/x.ts", "export const m = (o: any) => Object.hasOwn(o, 'max_retries') ? o.max_retries : o.max_fix_rounds;\n")).toEqual([]);
+    expect(rules("src/desktop/pure/x.ts", "export const m = (o: any) => o?.max_retries ?? o?.max_fix_rounds;\n")).toEqual(["no-legacy-nullish-fallback"]);
+  });
+
+  test("fails closed on malformed input, naming file and 1-based line", () => {
+    expect(() => sdkViolations("src/desktop/components/Bad.ts", "export const a = 1;\nif (a) {\n")).toThrow(/^src\/desktop\/components\/Bad\.ts:3: Expected `}` but found `EOF`$/);
+    expect(() => sdkViolations("src/desktop/views/Bad.tsx", "ok();\nlabel={'Needs you'}\n")).toThrow(/^src\/desktop\/views\/Bad\.tsx:2: /);
+  });
+
+  test("non-ASCII text before a leak keeps the right line and text", () => {
+    // UTF-8 byte offsets would push the import 20+ units further, onto line 3.
+    const text = "export const é = 'é😀😀😀😀😀😀😀😀😀😀';\nimport('@hermes/plugin-sdk');\nok();\n";
+    expect(sdkViolations("src/desktop/components/Leak.ts", text)).toEqual([
+      { file: "src/desktop/components/Leak.ts", line: 2, rule: "sdk-runtime-only-in-api", text: "import('@hermes/plugin-sdk')" },
+    ]);
+  });
+
+  test("uses TypeScript line numbering for CRLF, CR, U+2028 and U+2029", () => {
+    for (const sep of ["\r\n", "\r", "\u2028", "\u2029"]) {
+      const text = `export const a = 1;${sep}${sep}import { host } from "@hermes/plugin-sdk";${sep}`;
+      expect(sdkViolations("src/desktop/components/Leak.ts", text).map(v => [v.line, v.rule])).toEqual([[3, "sdk-runtime-only-in-api"]]);
+    }
   });
 });
 
@@ -123,6 +165,21 @@ describe("main", () => {
       expect(sourceFiles(root, "src/desktop")).toEqual(["src/desktop/api/host.ts", "src/desktop/views/a/B.tsx"]);
       expect(main(root)).toBe(0);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("reports a malformed source as parse-error and exits 1", () => {
+    const root = fixture({ "src/desktop/components/Bad.ts": "export const a = 1;\nif (a) {\n", "src/desktop/api/host.ts": "export const h = 1;\n" });
+    const log = spyOn(console, "log").mockImplementation(() => undefined);
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      expect(main(root)).toBe(1);
+      expect(error.mock.calls.flat()).toEqual(["  error parse-error: src/desktop/components/Bad.ts:3 Expected `}` but found `EOF`"]);
+      expect(log.mock.calls.flat()).toEqual(["desktop-sdk-imports: 2 files checked, 1 violation(s)"]);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
       rmSync(root, { recursive: true, force: true });
     }
   });
