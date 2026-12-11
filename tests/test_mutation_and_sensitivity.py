@@ -64,7 +64,9 @@ _SCHEMA_PARTS = ("constants", "glob_fields", "hook_rules", "run_text")
 # (tests.test_mutation_hardening_reports).
 PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "projections/taxonomy.py", "foundation/ports.py", "foundation/registries.py", "foundation/validators.py",
-    "foundation/vocabulary.py", "verification/panel.py", "verification/formal.py", "adapters/reports/junit.py",
+    "foundation/vocabulary.py", "verification/panel.py", "verification/formal.py",
+    "verification/formal_parts/contracts.py", "verification/panel_parts/stamps.py",
+    "verification/panel_parts/consensus.py", "verification/panel_parts/refs.py", "adapters/reports/junit.py",
     "harness/profiles.py", *(f"harness/profiles_parts/{m}.py" for m in _PROFILES_PARTS), "trail/render.py",
     "adapters/reports/lcov.py", "harness/schema.py", *(f"harness/schema_parts/{m}.py" for m in _SCHEMA_PARTS),
     "adapters/reports/coverage_py.py", "adapters/reports/flag_audit.py", "adapters/reports/otel_traces.py",
@@ -72,7 +74,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
     "harness/flags.py", "harness/o11y_starter.py", "harness/arch_starter.py",
     "harness/structure_starter.py", "metrics/otlp.py")]
-_HARDENING_TARGETS = PURE_CORE_TARGETS[1:6]
+_HARDENING_TARGETS = [*PURE_CORE_TARGETS[1:6], *(p for p in PURE_CORE_TARGETS if "/panel_parts/" in p)]
 # Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles*` only.
 _ARCH_RULES = "tests.test_mutation_hardening_arch_rules"
 # Targets the `dep_cache` changes reach, each also mutated against `tests.test_mutation_hardening_dep_cache`.
