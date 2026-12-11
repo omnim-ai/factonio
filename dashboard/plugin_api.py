@@ -51,6 +51,7 @@ _projection_inbox = importlib.import_module(f"{_PKG_NAME}.projections.inbox")
 _projection_ledger = importlib.import_module(f"{_PKG_NAME}.projections.ledger")
 _projection_repos = importlib.import_module(f"{_PKG_NAME}.projections.repos")
 _projection_insights = importlib.import_module(f"{_PKG_NAME}.projections.insights")
+_projection_memo = importlib.import_module(f"{_PKG_NAME}.projections.memo")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
@@ -122,8 +123,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
 @router.get("/status")
 def status(profile: Optional[str] = Query(None)):
     """High-level status pill and readiness summary, validated through `schemas.StatusResponse`."""
-    repos = _validation.registered_repos()
-    counts = _metrics.status_counts(_kanban_db(), repos=repos)
+    counts, repos = _status_counts()
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
     payload = {
@@ -137,6 +137,25 @@ def status(profile: Optional[str] = Query(None)):
         "attention": _status_attention(),
     }
     return _schemas.StatusResponse.model_validate(payload).model_dump(mode="json")
+
+
+def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
+    """``(counts, registered repos)``: `metrics.status_counts` memoized by the `kanban.db` / `trail.db` / `repos.json`
+    watermark, read first so a stored value is never older than its version. A read error yields zeros, never
+    memoized; an unreadable watermark falls back to the unmemoized read."""
+    try:
+        mark = _projection_watermark.read_watermark()
+    except _projection_watermark.StoreUnavailableError:
+        repos = _validation.registered_repos()
+        return _metrics.status_counts(_kanban_db(), repos=repos), repos
+    repos, db = _validation.registered_repos(), _kanban_db()
+    key = ("status_counts", os.path.realpath(db), os.path.realpath(_trail.trail_db_path()))
+    version = (mark.k, mark.t, mark.lin, mark.fingerprints()["r"])
+    try:
+        counts = _projection_memo.get_or_compute(key, version, lambda: _metrics.status_counts_or_raise(db, repos=repos))
+    except sqlite3.Error:
+        return _metrics.empty_counts(), repos
+    return dict(counts), repos
 
 
 def _status_attention() -> Optional[dict[str, Any]]:

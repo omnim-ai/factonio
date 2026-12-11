@@ -646,14 +646,25 @@ def status_counts(
     load their cards (and read `trail.db` merged PRs, ``repos`` registry aliases) for ``unresolved_attention``;
     no `summaries.db`, arena or live-progress I/O ever. A missing, unreadable or corrupt `kanban.db` yields zeros.
     """
-    conn = _open_ro_safe(db_path)
-    if conn is None:
-        return empty_counts()
     try:
-        with closing(conn), read_snapshot(conn):
-            return _status_counts_on_conn(conn, db_path, assignee=assignee, repos=repos, trail_db=trail_db)
+        return status_counts_or_raise(db_path, assignee=assignee, repos=repos, trail_db=trail_db)
     except sqlite3.Error:
         return empty_counts()
+
+
+def status_counts_or_raise(
+    db_path: Path,
+    *,
+    assignee: str = WORKER_PROFILE,
+    repos: Optional[Mapping[str, Any]] = None,
+    trail_db: Optional[Path] = None,
+) -> dict[str, int]:
+    """`status_counts`, raising ``sqlite3.Error`` where it would yield zeros (so a memo never stores them)."""
+    conn = _open_ro_safe(db_path)
+    if conn is None:
+        raise sqlite3.OperationalError("kanban.db is missing or unreadable")
+    with closing(conn), read_snapshot(conn):
+        return _status_counts_on_conn(conn, db_path, assignee=assignee, repos=repos, trail_db=trail_db)
 
 
 def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE

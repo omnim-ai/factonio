@@ -818,10 +818,64 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
 
         with isolated_hermes_home():
             api, client = self._client()
-            for patch in (mock.patch.object(api._metrics, "status_counts", return_value={"total": True}),
+            for patch in (mock.patch.object(api._metrics, "status_counts_or_raise", return_value={"total": True}),
                           mock.patch.object(api._config, "check_cross_model_warning", return_value=7)):
                 with self.subTest(patch=patch.attribute), patch, self.assertRaises(ValidationError):
                     client.get("/api/plugins/factonio/status")
+
+    def _card(self, title: str) -> None:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            kb.create_task(conn, title=title, assignee="factonio", tenant="ws-memo")
+
+    def test_warm_status_reuses_counts_until_kanban_trail_or_repos_change(self):
+        from factonio import metrics, trail
+
+        with isolated_hermes_home() as home:
+            api, client = self._client()
+            self._card("[build] one")
+            core = mock.patch.object(api._metrics, "status_counts_or_raise", wraps=api._metrics.status_counts_or_raise)
+
+            def counts() -> dict:
+                res = client.get("/api/plugins/factonio/status")
+                self.assertEqual(res.status_code, 200, res.text)
+                return res.json()["counts"]
+
+            with core as spy:
+                self.assertEqual(counts()["total"], 1)
+                self.assertEqual(counts()["total"], 1)
+                self.assertEqual(spy.call_count, 1, "a warm GET /status never re-runs the counts core")
+                self._card("[build] two")
+                self.assertEqual((counts()["total"], spy.call_count), (2, 2))
+                trail.log_decision("note", workstream="ws-memo")
+                self.assertEqual((counts()["total"], spy.call_count), (2, 3))
+                (home / "plugin-data" / "factonio" / "repos.json").write_text("{}", encoding="utf-8")
+                self.assertEqual((counts(), spy.call_count), (metrics.status_counts(home / "kanban.db", repos={}), 4))
+                counts()
+                self.assertEqual(spy.call_count, 4)
+
+    def test_status_count_errors_return_zeros_and_are_never_memoized(self):
+        import sqlite3
+
+        with isolated_hermes_home():
+            api, client = self._client()
+            self._card("[build] one")
+            zero = api._metrics.empty_counts()
+            boom = sqlite3.OperationalError("database is locked")
+            with mock.patch.object(api._metrics, "status_counts_or_raise", side_effect=boom) as failing:
+                for _ in range(2):
+                    res = client.get("/api/plugins/factonio/status")
+                    self.assertEqual((res.status_code, res.json()["counts"]), (200, zero))
+            self.assertEqual(failing.call_count, 2, "a failed count is recomputed, never served from the memo")
+            self.assertEqual(client.get("/api/plugins/factonio/status").json()["counts"]["total"], 1)
+            unavailable = api._projection_watermark.StoreUnavailableError("x")
+            with mock.patch.object(api._projection_watermark, "read_watermark", side_effect=unavailable), \
+                    mock.patch.object(api._metrics, "status_counts", wraps=api._metrics.status_counts) as plain, \
+                    mock.patch.object(api._metrics, "status_counts_or_raise") as memoized:
+                self.assertEqual(client.get("/api/plugins/factonio/status").json()["counts"]["total"], 1)
+            self.assertEqual((plain.call_count, memoized.call_count), (1, 0))
 
     def test_action_descriptor_validation(self):
         from pydantic import ValidationError
