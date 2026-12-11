@@ -17,6 +17,7 @@ import importlib.util
 import io
 import json
 import math
+import re
 import shutil
 import sys
 import tempfile
@@ -1492,6 +1493,44 @@ class TestCloseArchiveProperties(unittest.TestCase):
         else:
             with self.assertRaises(ValueError):
                 close_archive._validate_close_pr_inputs("acme/x", pr, **kwargs)
+
+
+worktrees = _load("repos.worktrees")
+_PROP_CHECKOUT, _PROP_WS = "/nonexistent-factonio-prop/repo", "/nonexistent-factonio-prop/ws"
+WT_SEGMENT = st.sampled_from(["t_0a", "t_ff1", "T_AB", "t_xyz", "t_", "..", ".", "manual", "review", "t_0a.b"])
+BRANCH_PREFIX = st.text(alphabet="abAB09._-/", min_size=0, max_size=6)
+BRANCH_KIND = st.sampled_from(["t_0a", "t_f", "T_0A", "t_x", "retry-", "stack-", "main", ""])
+BRANCH_TAIL = st.text(alphabet="ab01-_./ ", max_size=6)
+
+
+class TestWorktreeHousekeepingProperties(unittest.TestCase):
+    @BOUNDED
+    @given(segments=st.lists(WT_SEGMENT, max_size=4), workspaces=st.booleans())
+    def test_owned_label_is_exactly_lexical_t_hex_containment_and_path_free(self, segments: list[str],
+                                                                             workspaces: bool) -> None:
+        root, prefix = (_PROP_WS, "kanban-workspaces") if workspaces else (f"{_PROP_CHECKOUT}/.worktrees", ".worktrees")
+        label = worktrees.owned_worktree_label("/".join([root, *segments]), _PROP_CHECKOUT, [_PROP_WS])
+        parts = [s for s in segments if s != "."]
+        owned = ".." not in parts and bool(parts) and re.fullmatch(r"t_[0-9a-f]+", parts[0]) is not None
+        self.assertEqual(label, "/".join([prefix, *parts]) if owned else None)
+        self.assertNotIn("nonexistent", label or "")
+        self.assertIsNone(worktrees.owned_worktree_label("/".join([_PROP_CHECKOUT, "manual", *segments]),
+                                                         _PROP_CHECKOUT, [_PROP_WS]))
+
+    @BOUNDED
+    @given(prefix=BRANCH_PREFIX, kind=BRANCH_KIND, tail=BRANCH_TAIL)
+    def test_worker_branch_needs_one_prefix_segment_and_a_worker_kind(self, prefix: str, kind: str, tail: str) -> None:
+        name = f"{prefix}/{kind}{tail}"
+        accepted = worktrees.is_factonio_worker_branch(name)
+        if accepted:
+            head, rest = name.split("/", 1)
+            self.assertRegex(head, r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+            self.assertRegex(rest, r"\A(t_[0-9a-f]+|retry-|stack-)")
+            self.assertNotIn(" ", name)
+        self.assertFalse(worktrees.is_factonio_worker_branch(f"x/{name}"))  # two prefix segments
+        self.assertFalse(worktrees.is_factonio_worker_branch(f"{kind}{tail}"))
+        for base in ("main", "master", "trunk", "develop"):
+            self.assertFalse(worktrees.is_factonio_worker_branch(base))
 
 
 UNIT_SLUG = st.from_regex(r"[a-z0-9]{1,6}(-[a-z0-9]{1,6}){0,2}", fullmatch=True)
