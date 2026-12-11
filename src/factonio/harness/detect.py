@@ -38,7 +38,9 @@ from .profiles import (
     stack_packs,
 )
 from .flags import MAX_FLAG_REGISTRY_BYTES, detect_feature_flags
-from .runtime import facade, list_repo_files, load_json, load_toml, path_is_file, read_confined_file, read_text
+from .runtime import list_repo_files, load_toml
+from .runtime_parts.fs_primitives import facade, path_is_file, read_confined_file
+from .runtime_parts.harness_files import load_json, read_text
 from .schema import (
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
