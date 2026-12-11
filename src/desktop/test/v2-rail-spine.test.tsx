@@ -381,7 +381,7 @@ describe('unit Signal Spine', () => {
     expect(normText(get(section(m.render(), 'delta'), hasCls('fc2-rws-dec')))).toContain('No one has had to decide anything in this workstream yet.')
   })
 
-  test('Show unit (Being handled or Needs you) opens that unit\'s Signal Spine in place: lists and opens its workstream, unfolds merged units, scrolls and focuses the row', async () => {
+  test('Show unit (Being handled or Needs you) opens that unit\'s Signal Spine in place: lists and opens its workstream, scrolls and focuses the row (merged units included)', async () => {
     const handled = [item('fyi:9', 'review_rejection', false, { workstream: 'gamma', unit_key: 'm4', title: 'Gamma gate' }), item('fyi:8', 'review_rejection', false, { workstream: 'beta', unit_key: 'm2', title: 'Beta gate' })]
     const storage = makeStorage()
     const m = mountRail({ width: 320, storage, answers: cockpit({ [`inbox/session/${S}`]: { ...COCKPIT_INBOX, items: [...COCKPIT_INBOX.items, ...handled] } }) })
@@ -401,12 +401,12 @@ describe('unit Signal Spine', () => {
     expect([wsIds(tree), get(section(tree, 'gamma'), byAttr('data-action', 'toggle-ws')).props['aria-expanded'], expanded(section(tree, 'gamma'))]).toEqual([['alpha', 'beta', 'gamma'], 'true', ['m4']])
     expect([storage.data['rail.open'], m.focusLog.at(-1), env.scrolls.at(-1), env.navigations]).toEqual([['gamma\u0000m4'], 'Unit m4 Merged', 'Unit m4 Merged', []])
     expect(env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled).map(q => q.key[3])).toEqual(['gamma'])
-    // A merged unit behind the fold: the fold opens so the row can take focus.
+    // A merged unit is listed inline (no fold): it opens and takes focus directly.
     showFrom('fyi:8')
     m.render()
     await settle()
     tree = m.render()
-    expect([get(section(tree, 'beta'), byAttr('data-action', 'fold-merged')).props['aria-expanded'], expanded(section(tree, 'beta')), m.focusLog.at(-1)]).toEqual(['true', ['m2'], 'Unit m2 Merged'])
+    expect([find(section(tree, 'beta'), byAttr('data-action', 'fold-merged')), expanded(section(tree, 'beta')), m.focusLog.at(-1)]).toEqual([null, ['m2'], 'Unit m2 Merged'])
     // Needs you items that name a unit offer it too.
     fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'toggle-item')))
     fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'show-unit')))
