@@ -320,7 +320,7 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.assertEqual((red["merged"], red.get("check")), (False, None), red)
         self.assertIn("merge gate", red["error"].lower())
         with mock.patch.object(countersign, "find_countersigns", return_value=None), \
-                mock.patch("factonio.repos.publish_merge.find_countersigns", return_value=None):
+                mock.patch("factonio.repos.publish_verify.find_countersigns", return_value=None):
             self.assertIn("verdict reject", self._land()["error"], "an unreadable trail.db never accepts")
         pending = _verify_card("code")
         self.assertIn("Verification is pending", self._land()["error"])
@@ -638,7 +638,7 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.setUp()
         _code, behavior = self._round()
         row = self._countersign(verify_card_ids=[behavior])["countersign"]
-        with mock.patch("factonio.repos.publish_merge.latest_mechanical_verify_receipts", return_value=None):
+        with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts", return_value=None):
             self.assertIn("could not be read", self._land()["error"], "unreadable receipts fail closed")
         self._receipt_row(failing=True)
         self._receipt_row(base_branch="release", pr_number=_PR + 1)  # another Change's receipt never decides

@@ -211,6 +211,7 @@
       "surface": "Formal model checking, JSONL boundary traces & earned fast paths",
       "paths": [
         "src/factonio/verification/formal.py",
+        "src/factonio/verification/land_gate.py",
         "tools/formal_trace_check.py"
       ],
       "commands": [
