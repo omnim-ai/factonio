@@ -141,8 +141,9 @@ def status(profile: Optional[str] = Query(None)):
 
 def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
     """``(counts, registered repos)``: `metrics.status_counts` memoized by the `kanban.db` / `trail.db` / `repos.json`
-    watermark, read first so a stored value is never older than its version. A read error yields zeros, never
-    memoized; an unreadable watermark falls back to the unmemoized read."""
+    watermark, read first so a stored value is never older than its version. Any store read error (nested `trail.db`,
+    `repos.json` and snapshot reads included) or an unreadable watermark falls back to the unmemoized, fail-soft
+    read (never memoized)."""
     try:
         mark = _projection_watermark.read_watermark()
     except _projection_watermark.StoreUnavailableError:
@@ -153,8 +154,8 @@ def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
     version = (mark.k, mark.t, mark.lin, mark.fingerprints()["r"])
     try:
         counts = _projection_memo.get_or_compute(key, version, lambda: _metrics.status_counts_or_raise(db, repos=repos))
-    except sqlite3.Error:
-        return _metrics.empty_counts(), repos
+    except (sqlite3.Error, OSError):
+        return _metrics.status_counts(db, repos=repos), repos
     return dict(counts), repos
 
 

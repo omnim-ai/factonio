@@ -856,19 +856,20 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
                 counts()
                 self.assertEqual(spy.call_count, 4)
 
-    def test_status_count_errors_return_zeros_and_are_never_memoized(self):
+    def test_status_count_errors_fall_back_unmemoized(self):
         import sqlite3
 
-        with isolated_hermes_home():
+        with isolated_hermes_home() as home:
             api, client = self._client()
             self._card("[build] one")
-            zero = api._metrics.empty_counts()
-            boom = sqlite3.OperationalError("database is locked")
-            with mock.patch.object(api._metrics, "status_counts_or_raise", side_effect=boom) as failing:
-                for _ in range(2):
-                    res = client.get("/api/plugins/factonio/status")
-                    self.assertEqual((res.status_code, res.json()["counts"]), (200, zero))
-            self.assertEqual(failing.call_count, 2, "a failed count is recomputed, never served from the memo")
+            plain = api._metrics.status_counts(home / "kanban.db", repos={})
+            for boom in (sqlite3.OperationalError("database is locked"), OSError("repos.json is unreadable")):
+                with self.subTest(error=type(boom).__name__), \
+                        mock.patch.object(api._metrics, "status_counts_or_raise", side_effect=boom) as failing:
+                    for _ in range(2):
+                        res = client.get("/api/plugins/factonio/status")
+                        self.assertEqual((res.status_code, res.json()["counts"]), (200, plain))
+                    self.assertEqual(failing.call_count, 2, "a failed count is recomputed, never served from the memo")
             self.assertEqual(client.get("/api/plugins/factonio/status").json()["counts"]["total"], 1)
             unavailable = api._projection_watermark.StoreUnavailableError("x")
             with mock.patch.object(api._projection_watermark, "read_watermark", side_effect=unavailable), \
@@ -876,6 +877,51 @@ class TestStatusCapabilitiesAndSchemas(unittest.TestCase):
                     mock.patch.object(api._metrics, "status_counts_or_raise") as memoized:
                 self.assertEqual(client.get("/api/plugins/factonio/status").json()["counts"]["total"], 1)
             self.assertEqual((plain.call_count, memoized.call_count), (1, 0))
+
+    def test_transient_nested_trail_error_is_never_memoized(self):
+        import sqlite3
+        import time
+
+        from factonio import metrics, trail
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with isolated_hermes_home() as home:
+            api, client = self._client()
+            now = time.time()
+            with connect_closing() as conn:
+                for tid, status, kind, skill in (("t_b", "done", None, "build"), ("t_v", "blocked", "transient", "verify-code")):
+                    conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, block_kind, created_at,"
+                                 " started_at) VALUES (?, ?, 'factonio', ?, 'ws-merged', ?, ?, ?, ?)",
+                                 (tid, f"[{skill}] #7", status, json.dumps([f"factonio:{skill}"]), kind, now, now))
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                             " VALUES ('t_b', 'factonio', 'completed', ?, ?, 'completed', ?)",
+                             (now, now + 1, json.dumps({"repo": "omnim-ai/factonio", "pr_number": 7})))
+                conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('t_b', 't_v')")
+                conn.commit()
+            trail.log_decision("land_change", workstream="ws-merged", repo_slug="omnim-ai/factonio",
+                               evidence={"repo": "omnim-ai/factonio", "change_id": 7}, result="merged")
+            url, db = "/api/plugins/factonio/status", home / "kanban.db"
+            healthy = client.get(url).json()["counts"]
+            self.assertEqual((healthy["blocked"], healthy["unresolved_attention"]), (1, 0), "merged unit settles")
+            locked = mock.patch.object(trail, "_open_trail_ro", side_effect=sqlite3.OperationalError("database is locked"))
+            with locked:
+                self.assertEqual(metrics.status_counts(db)["unresolved_attention"], 1, "legacy read degrades")
+                with self.assertRaises(sqlite3.OperationalError):
+                    metrics.status_counts_or_raise(db)
+            api._projection_memo.clear()
+            real = api._metrics.status_counts_or_raise
+
+            def fault_after_watermark(*args, **kwargs):
+                with locked:
+                    return real(*args, **kwargs)
+
+            with mock.patch.object(api._metrics, "status_counts_or_raise", side_effect=fault_after_watermark) as core:
+                self.assertEqual(client.get(url).status_code, 200)
+            self.assertEqual(core.call_count, 1)
+            with mock.patch.object(api._metrics, "status_counts_or_raise", wraps=real) as recovered:
+                self.assertEqual(client.get(url).json()["counts"], healthy)
+                self.assertEqual(client.get(url).json()["counts"], healthy)
+            self.assertEqual(recovered.call_count, 1, "the failed read was never memoized; the healthy one is")
 
     def test_action_descriptor_validation(self):
         from pydantic import ValidationError

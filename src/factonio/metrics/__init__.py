@@ -86,7 +86,6 @@ from .cards import scope_loose_held_cards as scope_loose_held_cards
 from .cards import scope_running_count as scope_running_count
 from .cards import scope_workstream_ids as scope_workstream_ids
 from .cards import status_counts_or_raise as status_counts_or_raise
-from .card_scope import empty_counts as empty_counts
 from .kpi import (
     RANGE_SECONDS,
     capture_metrics_snapshot,
