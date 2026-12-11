@@ -1,5 +1,5 @@
 // The rail's Signal Spine: an open unit's need strip, its four served stage rows (chips, cells, a live strip while
-// running or in trouble) with one flat stage detail, its Decisions and a footer. Renders served fields and served
+// running or in trouble) with one flat stage detail and a footer. Renders served fields and served
 // actions only (no client tally). Below 560px the detail opens under its stage row; from 560px it moves beside the
 // spine (same state).
 import type { PluginContext } from '@hermes/plugin-sdk'
@@ -15,14 +15,13 @@ import { ActionControl } from '../../components/ActionControl'
 import type { Tone } from '../../components/Badge'
 import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
-import { Glyph } from '../../components/Glyph'
+import { Glyph, MergeIcon } from '../../components/Glyph'
 import { GATE_SETTLED, StateGlyph, gateIdle, stageStateWord } from '../../components/Spine'
 import { fmtAgo, fmtDur, groupBy, plural, shortSha } from '../../pure/formatters'
 import type { ActionV2, CardV2, ChangeV2, CheckV2, InboxItemV2, RoundV2, StageV2, TaxonomyResponse, UnitDetailV2 } from '../../types/api.generated'
 import { CardTime } from '../workstreams/Rounds'
 import { NavLink } from './NavLink'
 import { NeedPointer } from './NeedPointer'
-import { UnitDecisions } from './Decisions'
 
 export type StageCode = StageV2['stage']
 type Tax = TaxonomyResponse | null
@@ -136,11 +135,16 @@ function chips(unit: UnitDetailV2, stage: StageV2): string[] {
   return unit.merge_gate?.stale === true ? ['Stale'] : []
 }
 
-/** Harness: one dot per served check; then each Formal outcome. */
+/** The Harness summary glyph's state: any fail, else running, else warn, else pending (waiting); else passed. */
+const HARNESS_ORDER: readonly CheckV2['state'][] = ['fail', 'running', 'warn', 'pending']
+const harnessState = (checks: readonly CheckV2[]): CheckV2['state'] => HARNESS_ORDER.find(s => checks.some(c => c.state === s)) ?? 'pass'
+
+/** Harness: one summary cell (glyph, `<passed>/<total>`); then each Formal outcome. */
 function MechCells({ unit }: { unit: UnitDetailV2 }) {
   const harness = checksOf(unit, 'harness')
+  const state = harnessState(harness)
   return [
-    harness.length > 0 ? <Cell key="h" glyph={<span className="fc2-dots">{harness.map(c => <StateGlyph key={c.name} state={c.state} label={`${c.name} ${stageStateWord(c.state)}`} />)}</span>} label="Harness" /> : null,
+    harness.length > 0 ? <Cell key="h" glyph={<StateGlyph state={state} label={`Harness ${stageStateWord(state)}`} />} label="Harness" value={`${harness.filter(isPass).length}/${harness.length}`} /> : null,
     ...checksOf(unit, 'formal').map(c => <Cell key={`f/${c.name}`} glyph={<StateGlyph state={c.state} />} label={c.name} value={stageStateWord(c.state)} />),
   ]
 }
@@ -350,7 +354,7 @@ function Foot({ ctx, workstream, unit, stage }: { ctx: PluginContext; workstream
   const head = unit.merge_gate?.head_sha ?? unit.change?.head_sha ?? null
   return <div className="fc2-u-foot">
     <p key="f" className="fc2-facts">
-      {unit.state === 'merged' ? <span key="m">{'Merged'}</span> : null}
+      {unit.state === 'merged' ? <span key="m"><MergeIcon /></span> : null}
       {unit.change ? <span key="c"><ChangeLink ctx={ctx} change={unit.change} /></span> : null}
       {head ? <span key="h"><code className="fc2-mono">{shortSha(head)}</code></span> : null}
       {unit.merge_gate?.method ? <span key="me">{unit.merge_gate.method}</span> : null}
@@ -394,12 +398,11 @@ export function UnitSpine(p: SpineProps) {
   </ol>
   const line = <NeedLine key="p" ctx={p.ctx} unit={p.unit} item={p.item} scope={p.scope} />
   const need = <NeedStrip key="n" ctx={p.ctx} unit={p.unit} item={p.item} />
-  const decisions = <UnitDecisions key="dec" ctx={p.ctx} workstream={p.workstream} unitKey={p.unit.key} id={`${p.bodyId}-dec`} />
   const foot = <Foot key="f" ctx={p.ctx} workstream={p.workstream} unit={p.unit} stage={p.stage ?? p.unit.featured_stage} />
-  if (!p.wide) return <div className="fc2-u-body" id={p.bodyId}>{line}{need}{stages}{decisions}{foot}</div>
+  if (!p.wide) return <div className="fc2-u-body" id={p.bodyId}>{line}{need}{stages}{foot}</div>
   return <div className="fc2-u-body" id={p.bodyId} data-layout="side">
     {line}
     <div key="m" className="fc2-u-main">{stages}</div>
-    <div key="s" className="fc2-u-side">{need}{detail}{decisions}{foot}</div>
+    <div key="s" className="fc2-u-side">{need}{detail}{foot}</div>
   </div>
 }

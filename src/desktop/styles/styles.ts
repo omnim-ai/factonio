@@ -86,10 +86,10 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-act-consequence { margin: 0; color: var(--fc2-fg-0); }
 .fc2-act-reason { margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-1); }
 /* One hover / press vocabulary: colour only, nothing moves. :not(:disabled) outranks the later per-row :hover. */
-:is(.fc2-disc-btn, .fc2-seg-btn, .fc2-rws-toggle, .fc2-rws-fold, .fc2-rws-menu-item, .fc2-led-main, .fc2-tab, .fc2-u-open) { transition: background-color var(--fc2-dur) var(--fc2-ease), color var(--fc2-dur) var(--fc2-ease); }
+:is(.fc2-disc-btn, .fc2-seg-btn, .fc2-rws-toggle, .fc2-rws-menu-item, .fc2-led-main, .fc2-tab, .fc2-u-open) { transition: background-color var(--fc2-dur) var(--fc2-ease), color var(--fc2-dur) var(--fc2-ease); }
 .fc2-btn:active:not(:disabled) { background: var(--fc2-sel); }
 .fc2-btn--pri:active:not(:disabled) { background: var(--fc2-fg-0); opacity: .82; }
-:is(.fc2-pick, .fc2-unit-row, .fc2-urow, .fc2-sp-row, .fc2-item-head, .fc2-nav-row, .fc2-led-main, .fc2-rws-toggle, .fc2-rws-fold, .fc2-disc-btn, .fc2-step, .fc2-rws-menu-item):active:not(:disabled) { background: var(--fc2-sel); }
+:is(.fc2-pick, .fc2-unit-row, .fc2-urow, .fc2-sp-row, .fc2-item-head, .fc2-nav-row, .fc2-led-main, .fc2-rws-toggle, .fc2-disc-btn, .fc2-step, .fc2-rws-menu-item):active:not(:disabled) { background: var(--fc2-sel); }
 
 /* == fc2:shell == */
 .fc2-page { height: 100%; overflow: auto; scrollbar-gutter: stable; background: var(--ui-chat-surface-background); color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 1.45; }
@@ -499,7 +499,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-nav-row > .fc2-nav-arrow { margin-left: auto; color: var(--fc2-fg-2); }
 .fc2-nav-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
-:is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-fold, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+:is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-rail { height: 100%; overflow: auto; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
 .fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 6px 8px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
 .fc2-rail-list { min-width: 0; padding: 8px 4px 24px; }
@@ -561,6 +561,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-toggle:hover { background: var(--fc2-bg-2); }
 .fc2-rws-toggle > .fc2-chev { margin-top: 3px; color: var(--fc2-fg-2); }
 .fc2-rws-name { min-width: 0; overflow-wrap: anywhere; }
+/* The served status and x/y units done sit beside the title, open or collapsed. */
+.fc2-rws-meta { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: 28px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
 .fc2-rws-menu-wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; flex: none; }
 .fc2-rws-menu-wrap:has(> .fc2-rws-confirm) { flex: 1 1 100%; }
 .fc2-rws-menu-btn { min-width: 28px; padding: 1px 4px; color: var(--fc2-fg-2); }
@@ -572,8 +574,6 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-sum { margin: 0; padding: 0 8px 4px 34px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-frame { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 0; padding: 0 8px 4px 34px; list-style: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-frame li + li::before { content: "\\2192"; margin-right: 6px; }
-.fc2-rws-fold { display: flex; align-items: center; gap: 6px; width: calc(100% - 8px); min-height: 28px; margin: 0 4px; padding: 4px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-2); font: inherit; font-size: var(--fc2-t12); text-align: left; cursor: pointer; }
-.fc2-rws-fold:hover { background: var(--fc2-bg-2); }
 .fc2-rws-units { margin: 0; padding: 0 4px; list-style: none; }
 .fc2-urow { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 32px; padding: 4px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-urow:hover { background: var(--fc2-bg-2); }
@@ -594,6 +594,11 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow-sub > .fc2-spine { height: 16px; }
 .fc2-urow-phase { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .fc2-urow-pr { flex: none; color: var(--fc2-fg-1); }
+/* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
+.fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
+/* The merge icon (row right slot, footer facts): the 11px glyph box in the surrounding text colour. */
+.fc2-merge { display: inline-flex; align-items: center; color: inherit; }
+.fc2-merge .fc2-g-s { stroke-width: 1.2; }
 .fc2-u-open { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 2px 2px 0 0; border-radius: var(--fc2-r2); color: var(--fc2-fg-1); text-decoration: none; }
 .fc2-u-open:hover { background: var(--fc2-bg-2); color: var(--fc2-fg-0); }
 .fc2-u-open[aria-current="page"] { background: var(--fc2-sel); color: var(--fc2-fg-0); }
@@ -602,10 +607,10 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-need { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0 2px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r2); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-need > p { margin: 0; }
 .fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 34px; }
-.fc2-dots { display: inline-flex; align-items: center; gap: 2px; }
-.fc2-u-dec { padding: 0 4px 0 24px; font-size: var(--fc2-t12); }
-.fc2-rws-dec { padding: 2px 8px 4px 28px; font-size: var(--fc2-t12); }
-.fc2-u-dec .fc2-decisions, .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+/* Flush with the unit rows: the toggle chevron at 10px (6px + the button's 4px), as a unit row's; rows at 20px. */
+.fc2-rws-dec { padding: 2px 8px 4px 6px; font-size: var(--fc2-t12); }
+.fc2-rws-dec .fc2-disc-body { padding-left: 14px; }
+.fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
@@ -650,6 +655,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body > .fc2-u-pointer { grid-column: 1 / -1; }
 .fc2-rws-live { padding: 0 8px 4px 34px; }
 .fc2-u-body[data-layout="side"] { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); column-gap: 16px; align-items: start; }
+/* The spine column clips its own overflow, so a long check list never paints over the side column. */
+.fc2-u-main { min-width: 0; overflow: hidden; }
 .fc2-u-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px 4px 0 0; }
 .fc2-u-side .fc2-u-need { margin: 0; }
 .fc2-u-side .fc2-sp-peek { margin: 0; padding: 0 0 8px; border-bottom: 1px solid var(--fc2-line); }
@@ -678,7 +685,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-chip-vendor { white-space: pre; }
 @container fc2rail (max-width: 399px) { .fc2-sp--framing .fc2-chip-vendor { display: none; } }
 /* Decisions: subordinate to the Define and Design rows and to the workstream chevron. */
-:is(.fc2-rws-dec, .fc2-u-dec) .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
+.fc2-rws-dec .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
 
 /* == fc2:watermark == Idle states (the empty Inbox and Workstreams, the no-session rail, an empty session list)
    carry the faint Factonio hand-and-orb: the generated logo mask painted in the theme foreground, framed by a

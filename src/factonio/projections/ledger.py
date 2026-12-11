@@ -288,6 +288,22 @@ def _in_preset(item: Mapping[str, Any], preset: str) -> bool:
     return test is None or test(item)
 
 
+# Raw-item preset tests that are a superset of `_PRESET_TESTS` on the public item: `category`, `actor_kind` and
+# `flagged` are constants / booleans redaction never changes, and redaction can only turn a raw canonical code into
+# `land_change` by stripping terminal controls. `overrides` reads the redacted `code`, so it is never pre-checked.
+_RAW_PRESET_TESTS: dict[str, Callable[[Mapping[str, Any]], bool]] = {
+    "mine": _PRESET_TESTS["mine"], "human": _PRESET_TESTS["human"], FLAGGED_PRESET: _PRESET_TESTS[FLAGGED_PRESET],
+    "merges": lambda item: strip_terminal_controls(str(item["canonical_code"])) == "land_change",
+}
+
+
+def may_match_preset(raw_item: Mapping[str, Any], preset: str) -> bool:
+    """Whether the public form of the unredacted `build_item` ``raw_item`` can pass ``preset`` (``False`` only when
+    it provably cannot, so redaction is skipped for rows the ledger would drop anyway)."""
+    test = _RAW_PRESET_TESTS.get(preset)
+    return test is None or test(raw_item)
+
+
 def _in_window(stamp: Optional[int], query: LedgerQuery) -> bool:
     """An unparseable ``ts`` passes only when neither bound is set."""
     if query.since_ms is None and query.until_ms is None:
@@ -432,12 +448,14 @@ def _superseded_map(conn: sqlite3.Connection) -> dict[str, list[str]]:
 
 def _items(conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], *, sup: Mapping[str, list[str]],
            registered: frozenset[str], flags: Mapping[str, list[str]],
-           public: Callable[[Any], Any]) -> Iterable[Keyed]:
-    """Keyed public items (barrier-scrubbed, then `redactor`): filters, search and facets only ever see public text."""
+           public: Callable[[Any], Any], preset: str = "all") -> Iterable[Keyed]:
+    """Keyed public items (barrier-scrubbed, then `redactor`): filters, search and facets only ever see public text.
+    Rows that provably cannot pass ``preset`` (`may_match_preset`) are dropped before redaction."""
     for raw in conn.execute(sql, params):
         row = row_to_dict(raw)
         item = build_item(row, superseded_by=sup.get(str(row["id"]), []), registered=registered, flags=flags)
-        yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
+        if may_match_preset(item, preset):
+            yield (item["ts"], item["id"]), dict(public(scrub_public(item)))
 
 
 def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapping[str, Any]]
@@ -502,9 +520,28 @@ def _resolve_repo(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]
     return query
 
 
+_SQL_SLUG_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def _prefilter(query: LedgerQuery, col: str) -> tuple[str, tuple[str, ...]]:
+    """``(sql_where, params)``: a superset of the ``workstream`` / ``repo`` filters of `matches` (which stays
+    authoritative). A stored text made only of ``[A-Za-z0-9._-]`` publishes as itself or with a bracketed placeholder,
+    so a slug-shaped filter value can only match a row that stores it exactly or that holds any other character
+    (controls, ``/``, ``~``, spaces, non-ASCII, NUL, which ``GLOB`` cannot see past) or a non-text value. ``unit`` is
+    never pushed down (it also matches ``evidence.unit``); ``col`` is `trail.workstream_column`."""
+    clauses, params = [], []
+    for column, value in ((col, query.workstream), ("repo_slug", query.repo)):
+        if value is not None and _SQL_SLUG_RE.fullmatch(value):
+            clauses.append(f"({column} = ? OR typeof({column}) <> 'text' OR {column} GLOB '*[^A-Za-z0-9._-]*'"
+                           f" OR length(CAST({column} AS BLOB)) <> length({column}))")
+            params.append(value)
+    return (" WHERE " + " AND ".join(clauses) if clauses else ""), tuple(params)
+
+
 def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
     """The `GET /v2/trail` body for ``query``: an absent `trail.db` (or one without a ``decisions`` table) is an empty
-    ledger and is never created; `StoreUnavailableError` when it exists but cannot be read."""
+    ledger and is never created; `StoreUnavailableError` when it exists but cannot be read. One prefiltered scan
+    (`_prefilter`, `may_match_preset`) feeds ``total_count``, ``facets`` and the page."""
     query = _resolve_repo(query, registered)
     slugs, public = frozenset(registered), redactor(path_prefixes(registered))
     try:
@@ -512,22 +549,16 @@ def load_ledger(query: LedgerQuery, registered: Mapping[str, Mapping[str, Any]])
             if conn is None or not has_table(conn, "decisions"):
                 return _empty()
             with read_trail_snapshot(conn):
-                sup, flags = _superseded_map(conn), _audit_flags(conn)
-
-                def scan(where: str, params: tuple[Any, ...]) -> Iterable[Keyed]:
-                    return _items(conn, "SELECT * FROM decisions" + where + _ORDER, params, sup=sup, registered=slugs,
-                                  flags=flags, public=public)
-
-                filtered = [i for _, i in scan("", ()) if matches(i, query)]
-                before = query.before
-                rows = scan(" WHERE ts < ? OR (ts = ? AND id < ?)", (before[0], before[0], before[1])) \
-                    if before is not None else scan("", ())
-                items, next_cursor, has_more = page(rows, query)
+                where, params = _prefilter(query, trail.workstream_column(conn, "decisions"))
+                rows = list(_items(conn, "SELECT * FROM decisions" + where + _ORDER, params,
+                                   sup=_superseded_map(conn), registered=slugs, flags=_audit_flags(conn),
+                                   public=public, preset=query.preset))
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
-    body = {"items": items, "next_cursor": next_cursor, "has_more": has_more, "total_count": len(filtered),
+    filtered = [i for _, i in rows if matches(i, query)]
+    items, next_cursor, has_more = page(rows, query)
+    return {"items": items, "next_cursor": next_cursor, "has_more": has_more, "total_count": len(filtered),
             "facets": facets(filtered)}
-    return body
 
 
 def load_item(decision_id: str, registered: Mapping[str, Mapping[str, Any]]) -> Optional[dict[str, Any]]:

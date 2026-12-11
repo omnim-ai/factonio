@@ -1,6 +1,6 @@
-// The rail's `Decisions` disclosures, closed by default (nothing is read until one opens): a workstream's newest human
-// Ledger rows (`GET /v2/trail?workstream=&preset=human&limit=5`) with `All in Ledger ↗`, and an open unit's rows from
-// the server unit filter (`&unit=`), newest first, keyset-paged with `Show more`.
+// The rail's workstream `Decisions` disclosure, closed by default (nothing is read until it opens): a workstream's
+// newest human Ledger rows (`GET /v2/trail?workstream=&preset=human&limit=5`) with `All in Ledger ↗`. The Inspector's
+// unit Decisions read the server unit filter (`&unit=`), newest first, keyset-paged with `Show more`.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
@@ -77,12 +77,5 @@ const decisionsSummary = (count: unknown): string => (typeof count === 'number' 
 export function WorkstreamDecisions({ id, count, ...p }: Props & { id: string; count: number | null | undefined }) {
   return <div className="fc2-rws-dec" data-note="decisions">
     <Disclosure id={id} summary={decisionsSummary(count)}><Gated ctx={p.ctx} surface="Workstream decisions">{() => <NewestFive {...p} />}</Gated></Disclosure>
-  </div>
-}
-
-/** An open unit's `Decisions`, paged by keyset. */
-export function UnitDecisions({ id, unitKey, ...p }: Props & { id: string; unitKey: string }) {
-  return <div className="fc2-u-dec" data-note="decisions">
-    <Disclosure id={id} summary="Decisions"><Gated ctx={p.ctx} surface="Unit decisions">{() => <UnitDecisionPages {...p} unitKey={unitKey} />}</Gated></Disclosure>
   </div>
 }

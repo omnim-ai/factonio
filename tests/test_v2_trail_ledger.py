@@ -837,5 +837,186 @@ class TestFilterAndWriteProperties(unittest.TestCase):
                     self.assertNotIn(needle.lower(), out.lower())
 
 
+# --- single-pass load_ledger: prefilter / preset pre-check never change a body ------------------------------------
+
+# Hostile stored values: each publishes differently from what it stores (NUL / ANSI / DEL stripped, host paths and
+# barrier terms redacted) or differs only by case, space or non-ASCII; several redact to exactly `ws-a` / `acme`.
+HOSTILE_WS = ("", "ws-a", "ws-b", "ws-\x00a", "ws-a\x1b[0m", "\x7fws-a", "ws a", "WS-A", "ws-a ", "wś-a",
+              "/home/u/ws-a", "~/ws-a", f"ws-{BARRIER}", "[path]", "ws-\u009ba")
+HOSTILE_REPO = ("", "acme", "other", "ac\x00me", "acme\x07", "/srv/acme", "/home/u/acme", f"{BARRIER}-r", "[path]",
+                "ACME")
+HOSTILE_CODES = ("note", "pivot", "land_change", "merge_pr", " LAND_CHANGE ", "land\x00_change", "land\x1b_change",
+                 "lan\x07d_change", "override_gate", "accept_risk", "change_gate", f"{BARRIER}_peek")
+LEDGER_QUERY_POOL: dict[str, tuple[Optional[str], ...]] = {
+    "preset": (None, *ledger.PRESETS), "workstream": (None, "ws-a", "ws-b"),
+    "repo": (None, "acme", "acme/app", "other", "[path]", "ac me"), "repo_scope": (None, *ledger.REPO_SCOPES),
+    "q": (None, "gate", "ws", "land change", "acme"), "since": (None, "2026-12-01"), "until": (None, "2026-12-02"),
+    "unit": (None, "u-1"),
+}
+
+
+def _hostile_rows(rng: random.Random, n: int) -> list[tuple[Any, ...]]:
+    rows = []
+    for k in range(n):
+        code = rng.choice(HOSTILE_CODES)
+        kind = rng.choice([None, "note", "override"])
+        evidence: dict[str, Any] = {"pr": k, **({"decision_kind": kind} if kind else {}),
+                                    **({"unit": "u-1"} if rng.random() < 0.2 else {})}
+        rows.append(_row(f"d_{k:03d}", _ts(rng.randint(0, 2400)), code,
+                         actor=rng.choice(["human", "cli", "bot", "Hum\x00an"]),
+                         why=rng.choice(["w", "", f"see {BARRIER}", "/home/u/x", "\x1b[1mgate\x1b[0m"]),
+                         evidence=evidence, workstream=rng.choice(HOSTILE_WS), repo=rng.choice(HOSTILE_REPO),
+                         card=rng.choice(["", "t_1", "t_2"]), result=rng.choice(["", "pass", "merged"])))
+    return rows
+
+
+def _to_legacy_tenant_store() -> None:
+    """Rewrite the store's `decisions.workstream` column into the pre-v4 `tenant` column (read without migrating)."""
+    from factonio.trail import store
+
+    with closing(store.connect()) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_decisions_workstream_ts")
+        conn.execute("ALTER TABLE decisions RENAME COLUMN workstream TO tenant")
+        conn.execute("CREATE INDEX idx_decisions_tenant_ts ON decisions(tenant, ts)")
+        conn.commit()
+
+
+def _reference_body(query: ledger.LedgerQuery, registered: dict[str, Any]) -> dict[str, Any]:
+    """The `load_ledger` body computed with the public pure functions over a full, unfiltered, unprechecked scan."""
+    from factonio.projections.watermark import open_trail
+    from factonio.trail.store import read_trail_snapshot, row_to_dict
+
+    query = ledger._resolve_repo(query, registered)
+    public = ledger.redactor(ledger.path_prefixes(registered))
+    with open_trail() as conn:
+        assert conn is not None
+        with read_trail_snapshot(conn):
+            sup, flags = ledger._superseded_map(conn), ledger._audit_flags(conn)
+            keyed = []
+            for raw in conn.execute("SELECT * FROM decisions ORDER BY ts DESC, id DESC"):
+                row = row_to_dict(raw)
+                item = ledger.build_item(row, superseded_by=sup.get(str(row["id"]), []),
+                                         registered=frozenset(registered), flags=flags)
+                keyed.append(((item["ts"], item["id"]), dict(public(ledger.scrub_public(item)))))
+    filtered = [i for _, i in keyed if ledger.matches(i, query)]
+    items, nxt, more = ledger.page(keyed, query)
+    return {"items": items, "next_cursor": nxt, "has_more": more, "total_count": len(filtered),
+            "facets": ledger.facets(filtered)}
+
+
+def _assert_walks_match_reference(case: unittest.TestCase, params: dict[str, str], unit_cards: frozenset[str]) -> None:
+    """Every page of a cursor walk to exhaustion is byte-identical to `_reference_body`."""
+    from factonio.config import config as cfg
+
+    registered = cfg.list_repos()
+    cursor: Optional[str] = None
+    for _ in range(MAX_PAGES):
+        query = ledger.with_unit_cards(ledger.parse_query({**params, **({"before": cursor} if cursor else {})}),
+                                       unit_cards)
+        body, expected = ledger.load_ledger(query, registered), _reference_body(query, registered)
+        case.assertEqual(json.dumps(body, sort_keys=True), json.dumps(expected, sort_keys=True), params)
+        if not body["has_more"]:
+            return
+        cursor = _next_cursor(cursor, body)
+    raise AssertionError(f"pagination did not end within {MAX_PAGES} pages")
+
+
+def _check_single_pass(case: unittest.TestCase, seed: int, legacy: bool) -> None:
+    rng = random.Random(seed)
+    with isolated_hermes_home():
+        _register("acme", "acme/app", "/srv/acme")
+        _insert(_hostile_rows(rng, rng.randint(20, 60)))
+        if legacy:
+            _to_legacy_tenant_store()
+        fixed = [{"workstream": "ws-a"}, {"repo": "acme"}, {"preset": "merges"}, {"preset": "overrides"}]
+        for _ in range(8):
+            params = fixed.pop() if fixed else {
+                k: v for k, v in ((k, rng.choice(pool)) for k, pool in LEDGER_QUERY_POOL.items()) if v is not None}
+            if "unit" in params and "workstream" not in params:
+                params["workstream"] = "ws-a"
+            params["limit"] = str(rng.randint(1, 6))
+            with case.subTest(seed=seed, legacy=legacy, params=params):
+                _assert_walks_match_reference(case, params, frozenset(rng.sample(["t_1", "t_2"], rng.randint(0, 2))))
+
+
+class TestSinglePassLedger(unittest.TestCase):
+    def test_prefilter_is_slug_only_superset_sql(self):
+        q = ledger.parse_query({"workstream": "ws-a", "repo": "acme"})
+        where, params = ledger._prefilter(q, "tenant")
+        self.assertEqual(params, ("ws-a", "acme"))
+        self.assertIn("(tenant = ? OR typeof(tenant) <> 'text'", where)
+        self.assertIn("(repo_slug = ? OR", where)
+        for unpushed in ({}, {"repo": "[path]"}, {"repo": "acme/app"}, {"repo": "a b"}, {"q": "x", "preset": "human"},
+                         {"workstream": "ws-a", "unit": "u-1"}):
+            got = ledger._prefilter(ledger.parse_query(unpushed), "workstream")
+            want_ws = ("ws-a",) if "workstream" in unpushed else ()
+            self.assertEqual(got[1], want_ws, unpushed)
+            self.assertEqual(got[0] == "", not want_ws, unpushed)
+
+    def test_prefilter_keeps_every_row_that_can_redact_to_the_slug(self):
+        import sqlite3 as sq
+
+        conn = sq.connect(":memory:")
+        conn.execute("CREATE TABLE decisions (workstream TEXT, repo_slug TEXT)")
+        stored: list[Any] = ["ws-a", "ws-\x00a", "ws-a\x1b[0m", "\x7fws-a", "ws-\u009ba", "ws-b", "", "acme", None, 7,
+                             b"ws-a"]
+        conn.executemany("INSERT INTO decisions VALUES (?, '')", [(v,) for v in stored])
+        where, params = ledger._prefilter(ledger.parse_query({"workstream": "ws-a"}), "workstream")
+        kept = [r[0] for r in conn.execute("SELECT workstream FROM decisions" + where, params)]
+        public = ledger.redactor([])
+        for value in stored:
+            if isinstance(value, str) and public(ledger.scrub_public(value)) == "ws-a":
+                self.assertIn(value, kept)
+        self.assertNotIn("ws-b", kept)
+        self.assertNotIn("acme", kept)
+
+    def test_preset_precheck_rejects_only_rows_that_cannot_match(self):
+        public = ledger.redactor([])
+        for code in HOSTILE_CODES:
+            for actor in ("human", "cli", "bot", "Hum\x00an"):
+                for flagged in ({}, {"d_1": ["weak_evidence"]}):
+                    raw = ledger.build_item({"id": "d_1", "ts": _ts(1), "decision": code, "actor": actor,
+                                             "evidence": {}}, superseded_by=[], registered=(), flags=flagged)
+                    item = dict(public(ledger.scrub_public(raw)))
+                    for preset in ledger.PRESETS:
+                        with self.subTest(code=code, actor=actor, preset=preset):
+                            if ledger._in_preset(item, preset):
+                                self.assertTrue(ledger.may_match_preset(raw, preset))
+        merges = {"id": "d", "canonical_code": "land\x00_change"}
+        self.assertTrue(ledger.may_match_preset(merges, "merges"))  # strips to land_change: never pre-rejected
+        self.assertFalse(ledger.may_match_preset({**merges, "canonical_code": "pivot"}, "merges"))
+        self.assertTrue(ledger.may_match_preset({"kind": "decision", "code": "pivot"}, "overrides"))
+
+    def test_seeded_bodies_equal_the_full_scan_reference(self):
+        for seed in range(4):
+            _check_single_pass(self, seed, legacy=seed % 2 == 1)
+
+    if given is not None:
+        @settings(max_examples=6, deadline=None, suppress_health_check=list(HealthCheck))
+        @given(seed=st.integers(0, 10_000), legacy=st.booleans())
+        def test_property_bodies_equal_the_full_scan_reference(self, seed, legacy):
+            _check_single_pass(self, seed, legacy)
+
+    def test_a_workstream_read_redacts_only_its_rows(self):
+        from factonio.config import config as cfg
+
+        with isolated_hermes_home():
+            rows = [_row(f"d_o{k:02d}", _ts(k), "pivot", actor="human", workstream=f"ws-{k % 3}") for k in range(30)]
+            rows += [_row(f"d_a{k}", _ts(40 + k), "pivot" if k < 2 else "change_gate",
+                          actor="human" if k < 2 else "bot", workstream="ws-a") for k in range(6)]
+            _insert(rows)
+            registered = cfg.list_repos()
+            for params, bound, total in (({"workstream": "ws-a"}, 6, 6),
+                                         ({"workstream": "ws-a", "preset": "human"}, 2, 2),
+                                         ({"workstream": "ws-a", "preset": "human", "limit": "1"}, 2, 2)):
+                query = ledger.parse_query(params)
+                with self.subTest(params=params), \
+                        mock.patch.object(ledger, "scrub_public", wraps=ledger.scrub_public) as spy:
+                    body = ledger.load_ledger(query, registered)
+                    self.assertLessEqual(spy.call_count, bound)
+                    self.assertEqual(body["total_count"], total)
+                self.assertEqual(body, _reference_body(query, registered))
+
+
 if __name__ == "__main__":
     unittest.main()

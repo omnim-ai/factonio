@@ -484,10 +484,10 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-act-consequence { margin: 0; color: var(--fc2-fg-0); }
 .fc2-act-reason { margin: 0; font-size: var(--fc2-t12); line-height: 16px; color: var(--fc2-fg-1); }
 /* One hover / press vocabulary: colour only, nothing moves. :not(:disabled) outranks the later per-row :hover. */
-:is(.fc2-disc-btn, .fc2-seg-btn, .fc2-rws-toggle, .fc2-rws-fold, .fc2-rws-menu-item, .fc2-led-main, .fc2-tab, .fc2-u-open) { transition: background-color var(--fc2-dur) var(--fc2-ease), color var(--fc2-dur) var(--fc2-ease); }
+:is(.fc2-disc-btn, .fc2-seg-btn, .fc2-rws-toggle, .fc2-rws-menu-item, .fc2-led-main, .fc2-tab, .fc2-u-open) { transition: background-color var(--fc2-dur) var(--fc2-ease), color var(--fc2-dur) var(--fc2-ease); }
 .fc2-btn:active:not(:disabled) { background: var(--fc2-sel); }
 .fc2-btn--pri:active:not(:disabled) { background: var(--fc2-fg-0); opacity: .82; }
-:is(.fc2-pick, .fc2-unit-row, .fc2-urow, .fc2-sp-row, .fc2-item-head, .fc2-nav-row, .fc2-led-main, .fc2-rws-toggle, .fc2-rws-fold, .fc2-disc-btn, .fc2-step, .fc2-rws-menu-item):active:not(:disabled) { background: var(--fc2-sel); }
+:is(.fc2-pick, .fc2-unit-row, .fc2-urow, .fc2-sp-row, .fc2-item-head, .fc2-nav-row, .fc2-led-main, .fc2-rws-toggle, .fc2-disc-btn, .fc2-step, .fc2-rws-menu-item):active:not(:disabled) { background: var(--fc2-sel); }
 
 /* == fc2:shell == */
 .fc2-page { height: 100%; overflow: auto; scrollbar-gutter: stable; background: var(--ui-chat-surface-background); color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 1.45; }
@@ -897,7 +897,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-nav-row > .fc2-nav-arrow { margin-left: auto; color: var(--fc2-fg-2); }
 .fc2-nav-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
-:is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-fold, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
+:is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-rail { height: 100%; overflow: auto; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
 .fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 6px 8px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
 .fc2-rail-list { min-width: 0; padding: 8px 4px 24px; }
@@ -959,6 +959,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-toggle:hover { background: var(--fc2-bg-2); }
 .fc2-rws-toggle > .fc2-chev { margin-top: 3px; color: var(--fc2-fg-2); }
 .fc2-rws-name { min-width: 0; overflow-wrap: anywhere; }
+/* The served status and x/y units done sit beside the title, open or collapsed. */
+.fc2-rws-meta { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: 28px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-variant-numeric: tabular-nums; }
 .fc2-rws-menu-wrap { position: relative; display: flex; flex-direction: column; align-items: flex-end; flex: none; }
 .fc2-rws-menu-wrap:has(> .fc2-rws-confirm) { flex: 1 1 100%; }
 .fc2-rws-menu-btn { min-width: 28px; padding: 1px 4px; color: var(--fc2-fg-2); }
@@ -970,8 +972,6 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-rws-sum { margin: 0; padding: 0 8px 4px 34px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-frame { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 0; padding: 0 8px 4px 34px; list-style: none; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-frame li + li::before { content: "\\2192"; margin-right: 6px; }
-.fc2-rws-fold { display: flex; align-items: center; gap: 6px; width: calc(100% - 8px); min-height: 28px; margin: 0 4px; padding: 4px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-2); font: inherit; font-size: var(--fc2-t12); text-align: left; cursor: pointer; }
-.fc2-rws-fold:hover { background: var(--fc2-bg-2); }
 .fc2-rws-units { margin: 0; padding: 0 4px; list-style: none; }
 .fc2-urow { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; min-height: 32px; padding: 4px 8px; border: 0; border-radius: var(--fc2-r2); background: none; color: var(--fc2-fg-0); font: inherit; font-size: var(--fc2-t13); text-align: left; cursor: pointer; transition: background-color var(--fc2-dur) var(--fc2-ease); }
 .fc2-urow:hover { background: var(--fc2-bg-2); }
@@ -992,6 +992,11 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow-sub > .fc2-spine { height: 16px; }
 .fc2-urow-phase { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .fc2-urow-pr { flex: none; color: var(--fc2-fg-1); }
+/* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
+.fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
+/* The merge icon (row right slot, footer facts): the 11px glyph box in the surrounding text colour. */
+.fc2-merge { display: inline-flex; align-items: center; color: inherit; }
+.fc2-merge .fc2-g-s { stroke-width: 1.2; }
 .fc2-u-open { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 2px 2px 0 0; border-radius: var(--fc2-r2); color: var(--fc2-fg-1); text-decoration: none; }
 .fc2-u-open:hover { background: var(--fc2-bg-2); color: var(--fc2-fg-0); }
 .fc2-u-open[aria-current="page"] { background: var(--fc2-sel); color: var(--fc2-fg-0); }
@@ -1000,10 +1005,10 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-need { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0 2px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r2); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-need > p { margin: 0; }
 .fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 34px; }
-.fc2-dots { display: inline-flex; align-items: center; gap: 2px; }
-.fc2-u-dec { padding: 0 4px 0 24px; font-size: var(--fc2-t12); }
-.fc2-rws-dec { padding: 2px 8px 4px 28px; font-size: var(--fc2-t12); }
-.fc2-u-dec .fc2-decisions, .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+/* Flush with the unit rows: the toggle chevron at 10px (6px + the button's 4px), as a unit row's; rows at 20px. */
+.fc2-rws-dec { padding: 2px 8px 4px 6px; font-size: var(--fc2-t12); }
+.fc2-rws-dec .fc2-disc-body { padding-left: 14px; }
+.fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
@@ -1048,6 +1053,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body > .fc2-u-pointer { grid-column: 1 / -1; }
 .fc2-rws-live { padding: 0 8px 4px 34px; }
 .fc2-u-body[data-layout="side"] { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); column-gap: 16px; align-items: start; }
+/* The spine column clips its own overflow, so a long check list never paints over the side column. */
+.fc2-u-main { min-width: 0; overflow: hidden; }
 .fc2-u-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px 4px 0 0; }
 .fc2-u-side .fc2-u-need { margin: 0; }
 .fc2-u-side .fc2-sp-peek { margin: 0; padding: 0 0 8px; border-bottom: 1px solid var(--fc2-line); }
@@ -1076,7 +1083,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-chip-vendor { white-space: pre; }
 @container fc2rail (max-width: 399px) { .fc2-sp--framing .fc2-chip-vendor { display: none; } }
 /* Decisions: subordinate to the Define and Design rows and to the workstream chevron. */
-:is(.fc2-rws-dec, .fc2-u-dec) .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
+.fc2-rws-dec .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
 
 /* == fc2:watermark == Idle states (the empty Inbox and Workstreams, the no-session rail, an empty session list)
    carry the faint Factonio hand-and-orb: the generated logo mask painted in the theme foreground, framed by a
@@ -1535,6 +1542,44 @@ function Spinner({ label }) {
         strokeWidth: 1.6
       }, "a")
     ]
+  });
+}
+function MergeIcon() {
+  return /* @__PURE__ */ jsx("span", {
+    className: "fc2-merge",
+    title: "Merged",
+    children: /* @__PURE__ */ jsxs("svg", {
+      className: "fc2-g",
+      "data-glyph": "merge",
+      viewBox: "0 0 11 11",
+      focusable: "false",
+      role: "img",
+      "aria-label": "Merged",
+      children: [
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 3,
+          cy: 2.2,
+          r: 1.3
+        }, "a"),
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 3,
+          cy: 8.8,
+          r: 1.3
+        }, "b"),
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 8.6,
+          cy: 6.2,
+          r: 1.3
+        }, "c"),
+        /* @__PURE__ */ jsx("path", {
+          className: "fc2-g-s",
+          d: "M3 3.5v4M3 3.5c0 1.7 1.7 2.7 4.3 2.7"
+        }, "p")
+      ]
+    })
   });
 }
 function Glyph({ kind, label }) {
@@ -7619,24 +7664,6 @@ function WorkstreamDecisions({ id, count, ...p }) {
     })
   });
 }
-function UnitDecisions({ id, unitKey, ...p }) {
-  return /* @__PURE__ */ jsx32("div", {
-    className: "fc2-u-dec",
-    "data-note": "decisions",
-    children: /* @__PURE__ */ jsx32(Disclosure, {
-      id,
-      summary: "Decisions",
-      children: /* @__PURE__ */ jsx32(Gated, {
-        ctx: p.ctx,
-        surface: "Unit decisions",
-        children: () => /* @__PURE__ */ jsx32(UnitDecisionPages, {
-          ...p,
-          unitKey
-        })
-      })
-    })
-  });
-}
 
 // src/desktop/api/clock.ts
 function createSharedClock(intervalMs = LIVE_TICK_MS) {
@@ -8052,18 +8079,19 @@ function chips(unit, stage) {
     return aiChips(unit);
   return unit.merge_gate?.stale === true ? ["Stale"] : [];
 }
+var HARNESS_ORDER = ["fail", "running", "warn", "pending"];
+var harnessState = (checks) => HARNESS_ORDER.find((s) => checks.some((c) => c.state === s)) ?? "pass";
 function MechCells({ unit }) {
   const harness = checksOf(unit, "harness");
+  const state = harnessState(harness);
   return [
     harness.length > 0 ? /* @__PURE__ */ jsx36(Cell, {
-      glyph: /* @__PURE__ */ jsx36("span", {
-        className: "fc2-dots",
-        children: harness.map((c) => /* @__PURE__ */ jsx36(StateGlyph, {
-          state: c.state,
-          label: `${c.name} ${stageStateWord(c.state)}`
-        }, c.name))
+      glyph: /* @__PURE__ */ jsx36(StateGlyph, {
+        state,
+        label: `Harness ${stageStateWord(state)}`
       }),
-      label: "Harness"
+      label: "Harness",
+      value: `${harness.filter(isPass).length}/${harness.length}`
     }, "h") : null,
     ...checksOf(unit, "formal").map((c) => /* @__PURE__ */ jsx36(Cell, {
       glyph: /* @__PURE__ */ jsx36(StateGlyph, {
@@ -8505,7 +8533,7 @@ function Foot2({ ctx, workstream, unit, stage }) {
         className: "fc2-facts",
         children: [
           unit.state === "merged" ? /* @__PURE__ */ jsx36("span", {
-            children: "Merged"
+            children: /* @__PURE__ */ jsx36(MergeIcon, {})
           }, "m") : null,
           unit.change ? /* @__PURE__ */ jsx36("span", {
             children: /* @__PURE__ */ jsx36(ChangeLink, {
@@ -8578,12 +8606,6 @@ function UnitSpine(p) {
     unit: p.unit,
     item: p.item
   }, "n");
-  const decisions = /* @__PURE__ */ jsx36(UnitDecisions, {
-    ctx: p.ctx,
-    workstream: p.workstream,
-    unitKey: p.unit.key,
-    id: `${p.bodyId}-dec`
-  }, "dec");
   const foot = /* @__PURE__ */ jsx36(Foot2, {
     ctx: p.ctx,
     workstream: p.workstream,
@@ -8598,7 +8620,6 @@ function UnitSpine(p) {
         line,
         need,
         stages,
-        decisions,
         foot
       ]
     });
@@ -8617,7 +8638,6 @@ function UnitSpine(p) {
         children: [
           need,
           detail,
-          decisions,
           foot
         ]
       }, "s")
@@ -9363,7 +9383,7 @@ function Recap({ ctx, unit }) {
   });
 }
 var UNIT_DECISIONS_PAGE = 20;
-function UnitDecisions2({ ctx, ws, unit }) {
+function UnitDecisions({ ctx, ws, unit }) {
   const { status } = useStatusQuery(ctx);
   return /* @__PURE__ */ jsxs35("section", {
     className: "fc2-sec",
@@ -9737,7 +9757,7 @@ function UnitSections({ ctx, detail, unit }) {
       /* @__PURE__ */ jsx39(RoundsHistory, {
         rounds: unit.rounds
       }, "hist"),
-      /* @__PURE__ */ jsx39(UnitDecisions2, {
+      /* @__PURE__ */ jsx39(UnitDecisions, {
         ctx,
         ws: detail.workstream,
         unit
@@ -10565,6 +10585,7 @@ var CHEVRON4 = /* @__PURE__ */ jsx45("svg", {
   })
 });
 var isQuiet = (u) => u.state === "queued" || u.state === "merged";
+var isComplete = (u) => u.state === "merged" || u.state === "done";
 var text = (v) => typeof v === "string" ? v.trim() : "";
 var lineOf = (u) => text(u.status_line) || text(u.badge);
 var hasTimer = (u) => typeof u.active_seconds === "number" && Array.isArray(u.live_anchors_ms);
@@ -10599,6 +10620,11 @@ function RightSlot({ unit }) {
     return /* @__PURE__ */ jsx45(Badge, {
       tone: "warn",
       children: "Needs you"
+    });
+  if (unit.state === "merged")
+    return /* @__PURE__ */ jsx45("span", {
+      className: "fc2-urow-muted",
+      children: /* @__PURE__ */ jsx45(MergeIcon, {})
     });
   const badge = text(unit.badge);
   return badge !== "" && (isQuiet(unit) || !lineOf(unit).includes(badge)) ? /* @__PURE__ */ jsx45("span", {
@@ -10667,9 +10693,15 @@ function UnitRow2(p) {
             onClick: toggle,
             children: [
               CHEVRON4,
-              /* @__PURE__ */ jsx45("span", {
+              /* @__PURE__ */ jsxs40("span", {
                 className: "fc2-urow-title",
-                children: p.unit.title
+                children: [
+                  isComplete(p.unit) ? /* @__PURE__ */ jsx45(StateGlyph, {
+                    state: "pass",
+                    label: "Completed"
+                  }, "d") : null,
+                  p.unit.title
+                ]
               }, "t"),
               /* @__PURE__ */ jsx45(RightSlot, {
                 unit: p.unit
@@ -10723,55 +10755,47 @@ var CHEVRON5 = /* @__PURE__ */ jsx46("svg", {
     d: "m6 3.5 4.5 4.5L6 12.5"
   })
 });
-var MERGED_FOLD_MIN = 3;
 var unitId = (workstream, unitKey) => `${workstream}\x00${unitKey}`;
-var collapsedSummary = (ws) => `${ws.status_label} · ${ws.done_units} of ${plural(ws.planned_units ?? ws.units.length, "unit", "units")} done`;
+function Meta({ ws }) {
+  const total = ws.planned_units ?? ws.units.length;
+  return /* @__PURE__ */ jsxs41("span", {
+    className: "fc2-rws-meta",
+    children: [
+      /* @__PURE__ */ jsx46(Badge, {
+        tone: ws.tone,
+        children: ws.status_label
+      }, "s"),
+      total === 0 ? null : /* @__PURE__ */ jsx46("span", {
+        className: "fc2-rws-count",
+        "aria-label": `${ws.done_units} of ${total} units done`,
+        children: `${ws.done_units}/${total}`
+      }, "n")
+    ]
+  });
+}
 var shownAt = (p) => p.shown?.workstream === p.ws.workstream ? p.shown.at : null;
 function Units({ ctx, ws, items, scope, taxonomy, open, wide, detail, paused, shown }) {
-  const merged = ws.units.filter((u) => u.state === "merged");
-  const canFold = merged.length >= MERGED_FOLD_MIN;
-  const [unfolded, setUnfolded] = useState(false);
-  const revealMerged = merged.some((u) => unitId(ws.workstream, u.key) === shown?.id);
-  useEffect(() => {
-    if (revealMerged)
-      setUnfolded(true);
-  }, [revealMerged, shown?.at]);
-  const folded = canFold && !unfolded;
-  const rows = folded ? ws.units.filter((u) => u.state !== "merged") : ws.units;
-  return [
-    canFold ? /* @__PURE__ */ jsxs41("button", {
-      type: "button",
-      className: "fc2-rws-fold",
-      "data-action": "fold-merged",
-      "aria-expanded": folded ? "false" : "true",
-      onClick: () => setUnfolded((o) => !o),
-      children: [
-        CHEVRON5,
-        `${merged.length} merged units`
-      ]
-    }, "fold") : null,
-    /* @__PURE__ */ jsx46("ul", {
-      className: "fc2-rws-units",
-      children: rows.map((u) => {
-        const id = unitId(ws.workstream, u.key);
-        return /* @__PURE__ */ jsx46(UnitRow2, {
-          ctx,
-          workstream: ws.workstream,
-          unit: u,
-          id,
-          detail,
-          paused,
-          item: items.find((i) => i.id === u.need?.item_id),
-          scope,
-          taxonomy,
-          open: open.has(id),
-          onToggle: () => open.toggle(id),
-          wide,
-          focus: shown?.id === id ? shown.at : null
-        }, u.key);
-      })
-    }, "units")
-  ];
+  return /* @__PURE__ */ jsx46("ul", {
+    className: "fc2-rws-units",
+    children: ws.units.map((u) => {
+      const id = unitId(ws.workstream, u.key);
+      return /* @__PURE__ */ jsx46(UnitRow2, {
+        ctx,
+        workstream: ws.workstream,
+        unit: u,
+        id,
+        detail,
+        paused,
+        item: items.find((i) => i.id === u.need?.item_id),
+        scope,
+        taxonomy,
+        open: open.has(id),
+        onToggle: () => open.toggle(id),
+        wide,
+        focus: shown?.id === id ? shown.at : null
+      }, u.key);
+    })
+  });
 }
 function Body(p) {
   const [framing, setFraming] = useState(null);
@@ -10839,6 +10863,9 @@ function RailWorkstream(p) {
               ]
             })
           }, "t"),
+          /* @__PURE__ */ jsx46(Meta, {
+            ws: p.ws
+          }, "s"),
           /* @__PURE__ */ jsx46(WorkstreamMenu, {
             ctx: p.ctx,
             ws: p.ws
@@ -10847,10 +10874,7 @@ function RailWorkstream(p) {
       }, "h"),
       open ? /* @__PURE__ */ jsx46(Body, {
         ...p
-      }, "b") : /* @__PURE__ */ jsx46("p", {
-        className: "fc2-rws-sum",
-        children: collapsedSummary(p.ws)
-      }, "s")
+      }, "b") : null
     ]
   });
 }
