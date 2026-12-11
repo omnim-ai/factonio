@@ -138,26 +138,33 @@ const segBtn = (tree: unknown, v: string) => hit(tree, n => n.props['className']
 const toggleUnit = (m: Mounted, key: string) => fire(find(section(m.render(), 'alpha'), n => n.props['data-action'] === 'toggle-unit' && n.props['data-unit'] === key))
 
 describe('session watch rail', () => {
-  test('header: Factonio, Open page ↗ and This chat · All chats with served counts, never the session id; Active · All persists', async () => {
-    const m = mountRail()
+  test('top bar: Active · All, This chat · All with served counts and Open page ↗ in one sticky row, never the session id; Active · All persists', async () => {
+    const storage = makeStorage()
+    const m = mountRail({ storage })
     let tree = m.render()
-    // The header never names the focused session id; its only way out carries ↗.
-    expect(normText(get(tree, hasCls('fc2-rail-title')))).toBe('Factonio Open page ↗')
-    expect(normText(get(tree, hasCls('fc2-rail-head')))).not.toContain(S)
+    // One bar: no Factonio heading, no Workstreams section bar; the filter, the quiet scope, then the only way out (↗).
+    const head = get(tree, hasCls('fc2-rail-head'))
+    expect([normText(head), find(tree, n => ['h2', 'h3'].includes(String(n.type)) && normText(n) === 'Factonio'), find(tree, n => normText(n) === 'Workstreams')]).toEqual(['Active 2 All 3 This chat 2 All 5 Open page ↗', null, null])
+    expect(findAll(head, byAttr('role', 'group')).map(h => h.node.props['aria-label'])).toEqual(['Workstreams shown', 'Scope'])
+    expect(normText(head)).not.toContain(S)
     expect(link(tree, 'Open page').props['href']).toBe('/factonio')
-    // This chat = the session's served need-you count, All chats = /status attention (no client arithmetic).
+    // This chat = the session's served need-you count, All = /status attention (no client arithmetic).
     expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label'], segBtn(tree, v).node.props['aria-pressed']]))
-      .toEqual([['This chat 2', 'This chat, 2 need you', 'true'], ['All chats 5', 'All chats, 5 need you', 'false']])
+      .toEqual([['This chat 2', 'This chat, 2 need you', 'true'], ['All 5', 'All, 5 need you', 'false']])
     expect(findAll(get(tree, hasCls('fc2-rail-scope')), byAttr('data-glyph', 'dia')).length).toBe(2)
     expect(['active', 'all'].map(v => normText(segBtn(tree, v).node))).toEqual(['Active 2', 'All 3'])
     expect(wsIds(tree)).toEqual(['alpha', 'beta'])
     fire(segBtn(tree, 'all'))
     tree = m.render()
-    expect([wsIds(tree), segBtn(tree, 'all').node.props['aria-pressed']]).toEqual([['alpha', 'beta', 'gamma'], 'true'])
+    expect([wsIds(tree), segBtn(tree, 'all').node.props['aria-pressed'], storage.data['rail.filter']]).toEqual([['alpha', 'beta', 'gamma'], 'true', 'all'])
     // The request paths: only the documented session parameters.
     for (const q of env.queries.filter(r => ['workstreams', 'inbox'].includes(String(r.key[2])))) await q.fn?.({} as never)
     await tick()
     expect(m.rests.map(r => r.path)).toEqual(expect.arrayContaining([`/v2/workstreams?scope=session&session_id=${S}`, `/v2/inbox?scope=session&session_id=${S}`]))
+    // The filter survives a remount; while the list loads it shows no counts.
+    expect(segBtn(mountRail({ storage }).render(), 'all').node.props['aria-pressed']).toBe('true')
+    const loading = Object.fromEntries(Object.entries(sessionAnswers()).filter(([k]) => k !== `workstreams/session/${S}`))
+    expect(['active', 'all'].map(v => normText(segBtn(mountRail({ answers: loading }).render(), v).node))).toEqual(['Active', 'All'])
   })
 
   test('pinned Needs you at 320px: each item is its title and served actions inline; nothing navigates', () => {
@@ -185,6 +192,18 @@ describe('session watch rail', () => {
     expect([other.type, normText(other)]).toEqual(['button', '3 more in other chats'])
     serve(sessionAnswers({ [`inbox/session/${S}`]: { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, outside_need_you_count: 0 } } }))
     expect(find(m.render(), byAttr('data-action', 'other-chats'))).toBeNull()
+  })
+
+  test('an empty Needs you renders nothing; in This chat with served outside_need_you_count only a quiet N need you in other chats switch', () => {
+    const storage = makeStorage()
+    const box = (outside: number) => ({ ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, need_you_count: 0, outside_need_you_count: outside }, items: [item('fyi:1', 'land_change', false)] })
+    const m = mountRail({ width: 320, storage, answers: sessionAnswers({ [`inbox/session/${S}`]: box(3) }) })
+    const note = get(m.render(), byAttr('data-note', 'needs'))
+    expect([note.type, note.props['className'], normText(note), findAll(note, n => n.type === 'button').length, find(m.render(), hasCls('fc2-needs'))]).toEqual(['p', 'fc2-rail-calm', '3 need you in other chats', 1, null])
+    fire(find(note, byAttr('data-action', 'other-chats')))
+    expect([segBtn(m.render(), 'global').node.props['aria-pressed'], storage.data['rail.scope'], env.navigations]).toEqual(['true', 'global', []])
+    const none = mountRail({ answers: sessionAnswers({ [`inbox/session/${S}`]: box(0) }) }).render()
+    expect([find(none, byAttr('data-note', 'needs')), wsIds(get(none, hasCls('fc2-rail-list')))]).toEqual([null, ['alpha', 'beta']])
   })
 
   test('unit disclosure rows from the summary alone: chevron, title, right slot and ↗, then line 2 (spine, served status_line, #N); the stock spinner while running', () => {
@@ -437,7 +456,7 @@ const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
 const GLOBAL_FOCUS = (items: Rec[]) => ({ scope: 'global', version: 'gf', summary: { need_you_count: 5, running_count: 1, audit_count: 0, preview: [], outside_need_you_count: null }, items })
 
 describe('sidebar cockpit', () => {
-  test('This chat | All chats switches in place, persists, and in All chats groups In this chat / Other chats by served in_session', async () => {
+  test('This chat | All switches in place, persists, and in All groups In this chat / Other chats by served in_session', async () => {
     const storage = makeStorage()
     const globalWs = { ...WORKSTREAMS, scope: 'global', workstreams: [{ ...WORKSTREAMS.workstreams[0], in_session: true }, ws('other', 'in_progress', [unit('o1', 'running')], { in_session: false })] }
     const globalBox = GLOBAL_FOCUS([item('land:1', 'land_change', true, { in_session: true, actions: [LAND] }), item('far:1', 'approve_design', true, { workstream: 'other', unit_key: null, in_session: false, title: 'Elsewhere' })])
@@ -461,7 +480,7 @@ describe('sidebar cockpit', () => {
     expect([storage.data['rail.scope'], env.navigations]).toEqual(['session', []])
   })
 
-  test('no focused chat: All chats pressed, This chat disabled with the hint, the plain global reads and a flat list', () => {
+  test('no focused chat: All pressed, This chat disabled with the hint, the plain global reads and a flat list', () => {
     const list = { ...WORKSTREAMS, scope: 'global', workstreams: [ws('other', 'needs_you', [], { in_session: null })] }
     for (const focused of [null, '   ']) {
       const tree = mountRail({ focused, answers: { status: status(ATT(1)), 'meta/taxonomy': TAXONOMY, 'workstreams/global//': list, 'inbox/global': GLOBAL_FOCUS([item('far:1', 'approve_design', true, { workstream: 'other', unit_key: null })]) } }).render()
@@ -471,7 +490,7 @@ describe('sidebar cockpit', () => {
       expect(normText(tree)).not.toContain('No session focused')
     }
     const idle = mountRail({ focused: null, answers: { status: status(ATT(0)), 'workstreams/global//': { ...list, total_count: 0, workstreams: [] }, 'inbox/global': GLOBAL_FOCUS([]) } }).render()
-    expect(normText(idle)).toContain('Nothing needs you in any chat. No workstreams yet')
+    expect([normText(get(idle, hasCls('fc2-rail-list'))).startsWith('No workstreams yet'), find(idle, byAttr('data-note', 'needs'))]).toEqual([true, null])
     expect(find(idle, hasCls('fc2-rail-empty'))).not.toBeNull()
   })
 
@@ -776,7 +795,7 @@ describe('sidebar cockpit', () => {
     }
   })
 
-  test('a manual scope change (All chats, N more in other chats) cancels a reveal pending after a failed read; a remount keeps the choice', async () => {
+  test('a manual scope change (All, N more in other chats) cancels a reveal pending after a failed read; a remount keeps the choice', async () => {
     const globalBox = GLOBAL_FOCUS([item('far:1', 'approve_design', true, { workstream: 'other', unit_key: null, in_session: false })])
     const answers = cockpit({ [`workstreams/global/focus/${S}`]: { ...WORKSTREAMS, scope: 'global' }, [`inbox/global/focus/${S}`]: globalBox })
     env.queryData = { v2: (o: Opts) => {
@@ -837,7 +856,7 @@ describe('sidebar cockpit', () => {
     m.unmount()
   })
 
-  test('calm (five maintenance items): the calm line, no scope count, closed Maintenance · 5 after Being handled; its rows hold no action', () => {
+  test('calm (five maintenance items): no Needs you block, no scope count, closed Maintenance · 5 after Being handled; its rows hold no action', () => {
     const COUNTERSIGN = { ...LAND, kind: 'countersign', label: 'Countersign', confirmation: 'none', endpoint: '/countersign' }
     const maint = Array.from({ length: 5 }, (_, i) => ({ ...item(`rej:${i}`, 'review_rejection', false, { title: `Merged ${i}`, actions: [COUNTERSIGN] }),
       lane: 'maintenance', lane_reason: `Change #${300 + i} was merged on the forge without a countersign.` }))
@@ -846,9 +865,13 @@ describe('sidebar cockpit', () => {
     const m = mountRail({ width: 320, answers: sessionAnswers({ status: status({ ...ATT(0), maintenance_count: 5 }), [`inbox/session/${S}`]: box, [`workstreams/session/${S}`]: calmList }) })
     let tree = m.render()
     const quiet = () => get(m.render(), n => hasCls('fc2-handled')(n) && n.props['data-lane'] === 'maintenance')
-    expect([normText(get(tree, byAttr('data-note', 'needs'))), find(tree, hasCls('fc2-needs')), findAll(tree, byAttr('data-tone', 'warn')).length, findAll(tree, hasCls('fc2-hold')).length]).toEqual(['Nothing needs you in this chat.', null, 0, 0])
-    expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label']])).toEqual([['This chat', undefined], ['All chats', undefined]])
-    expect(findAll(get(tree, hasCls('fc2-rail-list')), n => typeof n.props['data-note'] === 'string' && n.type !== 'li').map(h => h.node.props['data-note']).slice(0, 4)).toEqual(['needs', 'handled', 'maintenance', 'workstreams'])
+    expect([find(tree, byAttr('data-note', 'needs')), find(tree, hasCls('fc2-needs')), findAll(tree, byAttr('data-tone', 'warn')).length, findAll(tree, hasCls('fc2-hold')).length]).toEqual([null, null, 0, 0])
+    expect(normText(tree)).not.toContain('Nothing needs you')
+    expect(['session', 'global'].map(v => [normText(segBtn(tree, v).node), segBtn(tree, v).node.props['aria-label']])).toEqual([['This chat', undefined], ['All', undefined]])
+    // The workstreams start right under the quiet lanes: no calm line and no section bar between.
+    const list = get(tree, hasCls('fc2-rail-list'))
+    expect(findAll(list, n => typeof n.props['data-note'] === 'string' && n.type !== 'li').map(h => h.node.props['data-note']).slice(0, 2)).toEqual(['handled', 'maintenance'])
+    expect(wsIds(list)).toEqual(['alpha', 'beta'])
     const disc = get(quiet(), hasCls('fc2-disc-btn'))
     expect([quiet().props['data-note'], normText(disc), disc.props['aria-expanded'], disc.props['aria-controls']]).toEqual(['maintenance', 'Maintenance · 5', 'false', 'fc2-maintenance-list'])
     fire(find(quiet(), hasCls('fc2-disc-btn')))

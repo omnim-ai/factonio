@@ -501,27 +501,24 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 :is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
 :is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-rail { height: 100%; overflow: auto; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
-.fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
-.fc2-rail-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.fc2-rail-h { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 6px 8px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
 .fc2-rail-list { min-width: 0; padding: 8px 4px 24px; }
 .fc2-rail-calm { margin: 0 4px 8px; padding: 8px 12px; color: var(--fc2-fg-1); }
+.fc2-rail-calm[data-note="needs"] { margin-bottom: 4px; padding: 2px 12px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-more { margin: 4px 12px; }
 .fc2-rail .fc2-state { padding: 24px 12px; }
 .fc2-needs { margin: 0 4px 8px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); }
 .fc2-needs-h { margin: 0; padding: 4px 8px 2px; color: color-mix(in srgb, var(--fc2-warn) 72%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
-.fc2-rail-title > .fc2-nav-link { margin-left: auto; flex: none; }
-.fc2-rail-scope { display: flex; }
-.fc2-rail-scope > .fc2-seg { display: flex; flex: 1 1 auto; }
-.fc2-rail-scope .fc2-seg-btn { flex: 1 1 0; justify-content: center; }
+.fc2-rail-head > .fc2-nav-link { margin-left: auto; flex: none; }
+.fc2-rail-scope { display: flex; min-width: 0; }
+.fc2-rail-scope > .fc2-seg { border-color: transparent; background: none; }
+.fc2-rail-scope .fc2-seg-btn { font-weight: 400; }
 .fc2-rail .fc2-seg-btn:disabled { opacity: .55; cursor: default; }
 .fc2-rail .fc2-seg-btn:disabled:hover { color: var(--fc2-fg-2); }
 .fc2-seg-n[data-need="true"] { display: inline-flex; align-items: center; gap: 3px; color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
-.fc2-rail-hint { margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-rail-hint { flex: 1 0 100%; margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-group { margin: 0; padding: 8px 12px 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; list-style: none; }
 .fc2-needs .fc2-rail-group { padding: 6px 8px 0; font-weight: 500; }
-.fc2-rail-sec { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; margin-top: 8px; padding: 4px 8px 4px 12px; }
-.fc2-rail-sec-h { margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
 /* The shared inbox item, variant="rail": flat inside the Needs you stack; ActionControl density="compact". */
 .fc2-needs .fc2-items { gap: 6px; }
 .fc2-item[data-variant="rail"] { min-width: 0; padding: 0; border: 0; border-radius: var(--fc2-r2); background: none; }
@@ -597,6 +594,11 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow-sub > .fc2-spine { height: 16px; }
 .fc2-urow-phase { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .fc2-urow-pr { flex: none; color: var(--fc2-fg-1); }
+/* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
+.fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
+/* The merge icon (row right slot, footer facts): the 11px glyph box in the surrounding text colour. */
+.fc2-merge { display: inline-flex; align-items: center; color: inherit; }
+.fc2-merge .fc2-g-s { stroke-width: 1.2; }
 .fc2-u-open { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 2px 2px 0 0; border-radius: var(--fc2-r2); color: var(--fc2-fg-1); text-decoration: none; }
 .fc2-u-open:hover { background: var(--fc2-bg-2); color: var(--fc2-fg-0); }
 .fc2-u-open[aria-current="page"] { background: var(--fc2-sel); color: var(--fc2-fg-0); }
@@ -605,12 +607,10 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-need { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0 2px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r2); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-need > p { margin: 0; }
 .fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 34px; }
-.fc2-dots { display: inline-flex; align-items: center; gap: 2px; }
-.fc2-u-dec { padding: 0 4px 0 24px; font-size: var(--fc2-t12); }
 /* Flush with the unit rows: the toggle chevron at 10px (6px + the button's 4px), as a unit row's; rows at 20px. */
 .fc2-rws-dec { padding: 2px 8px 4px 6px; font-size: var(--fc2-t12); }
 .fc2-rws-dec .fc2-disc-body { padding-left: 14px; }
-.fc2-u-dec .fc2-decisions, .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+.fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
@@ -655,6 +655,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body > .fc2-u-pointer { grid-column: 1 / -1; }
 .fc2-rws-live { padding: 0 8px 4px 34px; }
 .fc2-u-body[data-layout="side"] { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); column-gap: 16px; align-items: start; }
+/* The spine column clips its own overflow, so a long check list never paints over the side column. */
+.fc2-u-main { min-width: 0; overflow: hidden; }
 .fc2-u-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px 4px 0 0; }
 .fc2-u-side .fc2-u-need { margin: 0; }
 .fc2-u-side .fc2-sp-peek { margin: 0; padding: 0 0 8px; border-bottom: 1px solid var(--fc2-line); }
@@ -683,7 +685,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-chip-vendor { white-space: pre; }
 @container fc2rail (max-width: 399px) { .fc2-sp--framing .fc2-chip-vendor { display: none; } }
 /* Decisions: subordinate to the Define and Design rows and to the workstream chevron. */
-:is(.fc2-rws-dec, .fc2-u-dec) .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
+.fc2-rws-dec .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
 
 /* == fc2:watermark == Idle states (the empty Inbox and Workstreams, the no-session rail, an empty session list)
    carry the faint Factonio hand-and-orb: the generated logo mask painted in the theme foreground, framed by a

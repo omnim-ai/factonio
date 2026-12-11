@@ -899,27 +899,24 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 :is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
 :is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-rail { height: 100%; overflow: auto; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
-.fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
-.fc2-rail-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.fc2-rail-h { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 6px 8px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
 .fc2-rail-list { min-width: 0; padding: 8px 4px 24px; }
 .fc2-rail-calm { margin: 0 4px 8px; padding: 8px 12px; color: var(--fc2-fg-1); }
+.fc2-rail-calm[data-note="needs"] { margin-bottom: 4px; padding: 2px 12px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-more { margin: 4px 12px; }
 .fc2-rail .fc2-state { padding: 24px 12px; }
 .fc2-needs { margin: 0 4px 8px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); }
 .fc2-needs-h { margin: 0; padding: 4px 8px 2px; color: color-mix(in srgb, var(--fc2-warn) 72%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
-.fc2-rail-title > .fc2-nav-link { margin-left: auto; flex: none; }
-.fc2-rail-scope { display: flex; }
-.fc2-rail-scope > .fc2-seg { display: flex; flex: 1 1 auto; }
-.fc2-rail-scope .fc2-seg-btn { flex: 1 1 0; justify-content: center; }
+.fc2-rail-head > .fc2-nav-link { margin-left: auto; flex: none; }
+.fc2-rail-scope { display: flex; min-width: 0; }
+.fc2-rail-scope > .fc2-seg { border-color: transparent; background: none; }
+.fc2-rail-scope .fc2-seg-btn { font-weight: 400; }
 .fc2-rail .fc2-seg-btn:disabled { opacity: .55; cursor: default; }
 .fc2-rail .fc2-seg-btn:disabled:hover { color: var(--fc2-fg-2); }
 .fc2-seg-n[data-need="true"] { display: inline-flex; align-items: center; gap: 3px; color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
-.fc2-rail-hint { margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-rail-hint { flex: 1 0 100%; margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-group { margin: 0; padding: 8px 12px 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; list-style: none; }
 .fc2-needs .fc2-rail-group { padding: 6px 8px 0; font-weight: 500; }
-.fc2-rail-sec { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; margin-top: 8px; padding: 4px 8px 4px 12px; }
-.fc2-rail-sec-h { margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
 /* The shared inbox item, variant="rail": flat inside the Needs you stack; ActionControl density="compact". */
 .fc2-needs .fc2-items { gap: 6px; }
 .fc2-item[data-variant="rail"] { min-width: 0; padding: 0; border: 0; border-radius: var(--fc2-r2); background: none; }
@@ -995,6 +992,11 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow-sub > .fc2-spine { height: 16px; }
 .fc2-urow-phase { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .fc2-urow-pr { flex: none; color: var(--fc2-fg-1); }
+/* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
+.fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
+/* The merge icon (row right slot, footer facts): the 11px glyph box in the surrounding text colour. */
+.fc2-merge { display: inline-flex; align-items: center; color: inherit; }
+.fc2-merge .fc2-g-s { stroke-width: 1.2; }
 .fc2-u-open { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 2px 2px 0 0; border-radius: var(--fc2-r2); color: var(--fc2-fg-1); text-decoration: none; }
 .fc2-u-open:hover { background: var(--fc2-bg-2); color: var(--fc2-fg-0); }
 .fc2-u-open[aria-current="page"] { background: var(--fc2-sel); color: var(--fc2-fg-0); }
@@ -1003,12 +1005,10 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-need { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0 2px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r2); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-need > p { margin: 0; }
 .fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 34px; }
-.fc2-dots { display: inline-flex; align-items: center; gap: 2px; }
-.fc2-u-dec { padding: 0 4px 0 24px; font-size: var(--fc2-t12); }
 /* Flush with the unit rows: the toggle chevron at 10px (6px + the button's 4px), as a unit row's; rows at 20px. */
 .fc2-rws-dec { padding: 2px 8px 4px 6px; font-size: var(--fc2-t12); }
 .fc2-rws-dec .fc2-disc-body { padding-left: 14px; }
-.fc2-u-dec .fc2-decisions, .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+.fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
@@ -1053,6 +1053,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body > .fc2-u-pointer { grid-column: 1 / -1; }
 .fc2-rws-live { padding: 0 8px 4px 34px; }
 .fc2-u-body[data-layout="side"] { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); column-gap: 16px; align-items: start; }
+/* The spine column clips its own overflow, so a long check list never paints over the side column. */
+.fc2-u-main { min-width: 0; overflow: hidden; }
 .fc2-u-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px 4px 0 0; }
 .fc2-u-side .fc2-u-need { margin: 0; }
 .fc2-u-side .fc2-sp-peek { margin: 0; padding: 0 0 8px; border-bottom: 1px solid var(--fc2-line); }
@@ -1081,7 +1083,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-chip-vendor { white-space: pre; }
 @container fc2rail (max-width: 399px) { .fc2-sp--framing .fc2-chip-vendor { display: none; } }
 /* Decisions: subordinate to the Define and Design rows and to the workstream chevron. */
-:is(.fc2-rws-dec, .fc2-u-dec) .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
+.fc2-rws-dec .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
 
 /* == fc2:watermark == Idle states (the empty Inbox and Workstreams, the no-session rail, an empty session list)
    carry the faint Factonio hand-and-orb: the generated logo mask painted in the theme foreground, framed by a
@@ -1540,6 +1542,44 @@ function Spinner({ label }) {
         strokeWidth: 1.6
       }, "a")
     ]
+  });
+}
+function MergeIcon() {
+  return /* @__PURE__ */ jsx("span", {
+    className: "fc2-merge",
+    title: "Merged",
+    children: /* @__PURE__ */ jsxs("svg", {
+      className: "fc2-g",
+      "data-glyph": "merge",
+      viewBox: "0 0 11 11",
+      focusable: "false",
+      role: "img",
+      "aria-label": "Merged",
+      children: [
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 3,
+          cy: 2.2,
+          r: 1.3
+        }, "a"),
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 3,
+          cy: 8.8,
+          r: 1.3
+        }, "b"),
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 8.6,
+          cy: 6.2,
+          r: 1.3
+        }, "c"),
+        /* @__PURE__ */ jsx("path", {
+          className: "fc2-g-s",
+          d: "M3 3.5v4M3 3.5c0 1.7 1.7 2.7 4.3 2.7"
+        }, "p")
+      ]
+    })
   });
 }
 function Glyph({ kind, label }) {
@@ -7617,24 +7657,6 @@ function WorkstreamDecisions({ id, count, ...p }) {
     })
   });
 }
-function UnitDecisions({ id, unitKey, ...p }) {
-  return /* @__PURE__ */ jsx32("div", {
-    className: "fc2-u-dec",
-    "data-note": "decisions",
-    children: /* @__PURE__ */ jsx32(Disclosure, {
-      id,
-      summary: "Decisions",
-      children: /* @__PURE__ */ jsx32(Gated, {
-        ctx: p.ctx,
-        surface: "Unit decisions",
-        children: () => /* @__PURE__ */ jsx32(UnitDecisionPages, {
-          ...p,
-          unitKey
-        })
-      })
-    })
-  });
-}
 
 // src/desktop/api/clock.ts
 function createSharedClock(intervalMs = LIVE_TICK_MS) {
@@ -8050,18 +8072,19 @@ function chips(unit, stage) {
     return aiChips(unit);
   return unit.merge_gate?.stale === true ? ["Stale"] : [];
 }
+var HARNESS_ORDER = ["fail", "running", "warn", "pending"];
+var harnessState = (checks) => HARNESS_ORDER.find((s) => checks.some((c) => c.state === s)) ?? "pass";
 function MechCells({ unit }) {
   const harness = checksOf(unit, "harness");
+  const state = harnessState(harness);
   return [
     harness.length > 0 ? /* @__PURE__ */ jsx36(Cell, {
-      glyph: /* @__PURE__ */ jsx36("span", {
-        className: "fc2-dots",
-        children: harness.map((c) => /* @__PURE__ */ jsx36(StateGlyph, {
-          state: c.state,
-          label: `${c.name} ${stageStateWord(c.state)}`
-        }, c.name))
+      glyph: /* @__PURE__ */ jsx36(StateGlyph, {
+        state,
+        label: `Harness ${stageStateWord(state)}`
       }),
-      label: "Harness"
+      label: "Harness",
+      value: `${harness.filter(isPass).length}/${harness.length}`
     }, "h") : null,
     ...checksOf(unit, "formal").map((c) => /* @__PURE__ */ jsx36(Cell, {
       glyph: /* @__PURE__ */ jsx36(StateGlyph, {
@@ -8500,7 +8523,7 @@ function Foot2({ ctx, workstream, unit, stage }) {
         className: "fc2-facts",
         children: [
           unit.state === "merged" ? /* @__PURE__ */ jsx36("span", {
-            children: "Merged"
+            children: /* @__PURE__ */ jsx36(MergeIcon, {})
           }, "m") : null,
           unit.change ? /* @__PURE__ */ jsx36("span", {
             children: /* @__PURE__ */ jsx36(ChangeLink, {
@@ -8573,12 +8596,6 @@ function UnitSpine(p) {
     unit: p.unit,
     item: p.item
   }, "n");
-  const decisions = /* @__PURE__ */ jsx36(UnitDecisions, {
-    ctx: p.ctx,
-    workstream: p.workstream,
-    unitKey: p.unit.key,
-    id: `${p.bodyId}-dec`
-  }, "dec");
   const foot = /* @__PURE__ */ jsx36(Foot2, {
     ctx: p.ctx,
     workstream: p.workstream,
@@ -8593,7 +8610,6 @@ function UnitSpine(p) {
         line,
         need,
         stages,
-        decisions,
         foot
       ]
     });
@@ -8612,7 +8628,6 @@ function UnitSpine(p) {
         children: [
           need,
           detail,
-          decisions,
           foot
         ]
       }, "s")
@@ -9355,7 +9370,7 @@ function Recap({ ctx, unit }) {
   });
 }
 var UNIT_DECISIONS_PAGE = 20;
-function UnitDecisions2({ ctx, ws, unit }) {
+function UnitDecisions({ ctx, ws, unit }) {
   const { status } = useStatusQuery(ctx);
   return /* @__PURE__ */ jsxs35("section", {
     className: "fc2-sec",
@@ -9729,7 +9744,7 @@ function UnitSections({ ctx, detail, unit }) {
       /* @__PURE__ */ jsx39(RoundsHistory, {
         rounds: unit.rounds
       }, "hist"),
-      /* @__PURE__ */ jsx39(UnitDecisions2, {
+      /* @__PURE__ */ jsx39(UnitDecisions, {
         ctx,
         ws: detail.workstream,
         unit
@@ -10421,15 +10436,13 @@ function GroupRows({ ctx, taxonomy, reveal, revealRefs, onShowUnit, group, open 
     ]
   });
 }
-function OtherChats({ outside, onOtherChats }) {
-  if (outside === null || outside <= 0)
-    return null;
+function OtherChats({ text, onOtherChats }) {
   return /* @__PURE__ */ jsx44("button", {
     type: "button",
     className: "fc2-link",
     "data-action": "other-chats",
     onClick: onOtherChats,
-    children: `${outside} more in other chats`
+    children: text
   });
 }
 function focusInside(row, head, active) {
@@ -10463,18 +10476,15 @@ function useConsumeReveal(reveal, items, absent, onRevealed) {
 function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }) {
   const open = useOpenIds();
   const revealRefs = useConsumeReveal(rest.reveal, items, absent, onRevealed);
-  const more = scope === "session" ? /* @__PURE__ */ jsx44(OtherChats, {
-    outside,
-    onOtherChats
-  }, "o") : null;
+  const others = scope === "session" && outside !== null && outside > 0 ? outside : 0;
   if (items.length === 0) {
-    return /* @__PURE__ */ jsxs39("p", {
+    return others === 0 ? null : /* @__PURE__ */ jsx44("p", {
       className: "fc2-rail-calm",
       "data-note": "needs",
-      children: [
-        scope === "session" ? "Nothing needs you in this chat. " : "Nothing needs you in any chat. ",
-        more
-      ]
+      children: /* @__PURE__ */ jsx44(OtherChats, {
+        text: `${others} need you in other chats`,
+        onOtherChats
+      })
     });
   }
   return /* @__PURE__ */ jsxs39("section", {
@@ -10496,9 +10506,12 @@ function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, .
           open
         }, g.key))
       }, "l"),
-      more === null || outside === null || outside <= 0 ? null : /* @__PURE__ */ jsx44("div", {
+      others === 0 ? null : /* @__PURE__ */ jsx44("div", {
         className: "fc2-needs-fold",
-        children: more
+        children: /* @__PURE__ */ jsx44(OtherChats, {
+          text: `${others} more in other chats`,
+          onOtherChats
+        })
       }, "o")
     ]
   });
@@ -10559,6 +10572,7 @@ var CHEVRON4 = /* @__PURE__ */ jsx45("svg", {
   })
 });
 var isQuiet = (u) => u.state === "queued" || u.state === "merged";
+var isComplete = (u) => u.state === "merged" || u.state === "done";
 var text = (v) => typeof v === "string" ? v.trim() : "";
 var lineOf = (u) => text(u.status_line) || text(u.badge);
 var hasTimer = (u) => typeof u.active_seconds === "number" && Array.isArray(u.live_anchors_ms);
@@ -10593,6 +10607,11 @@ function RightSlot({ unit }) {
     return /* @__PURE__ */ jsx45(Badge, {
       tone: "warn",
       children: "Needs you"
+    });
+  if (unit.state === "merged")
+    return /* @__PURE__ */ jsx45("span", {
+      className: "fc2-urow-muted",
+      children: /* @__PURE__ */ jsx45(MergeIcon, {})
     });
   const badge = text(unit.badge);
   return badge !== "" && (isQuiet(unit) || !lineOf(unit).includes(badge)) ? /* @__PURE__ */ jsx45("span", {
@@ -10661,9 +10680,15 @@ function UnitRow2(p) {
             onClick: toggle,
             children: [
               CHEVRON4,
-              /* @__PURE__ */ jsx45("span", {
+              /* @__PURE__ */ jsxs40("span", {
                 className: "fc2-urow-title",
-                children: p.unit.title
+                children: [
+                  isComplete(p.unit) ? /* @__PURE__ */ jsx45(StateGlyph, {
+                    state: "pass",
+                    label: "Completed"
+                  }, "d") : null,
+                  p.unit.title
+                ]
               }, "t"),
               /* @__PURE__ */ jsx45(RightSlot, {
                 unit: p.unit
@@ -10920,10 +10945,8 @@ function useAbsentReveal(focus, query) {
   return absent;
 }
 var activeCount = (counts) => [...ACTIVE_STATUSES].reduce((n, s) => n + (counts[s] ?? 0), 0);
-function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }) {
-  const [filter, setFilter] = usePersistedChoice(ctx, "rail.filter", FILTERS, "active");
+function Workstreams({ ctx, scope, filter, data, taxonomy, wide, items, open, shown }) {
   const list = data.workstreams.filter((ws) => filter === "all" || ACTIVE_STATUSES.has(ws.status) || ws.workstream === shown?.workstream);
-  const options = [{ value: "active", label: "Active", count: activeCount(data.counts) }, { value: "all", label: "All", count: data.total_count }];
   const section = (ws) => /* @__PURE__ */ jsx47(RailWorkstream, {
     ctx,
     ws,
@@ -10940,22 +10963,6 @@ function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }) {
   }, label), ...rows.map(section)];
   const body = scope === "global" && isMarked(list) ? [...group("In this chat", list.filter((w) => w.in_session === true)), ...group("Other chats", list.filter((w) => w.in_session !== true))] : list.map(section);
   return [
-    /* @__PURE__ */ jsxs42("div", {
-      className: "fc2-rail-sec",
-      "data-note": "workstreams",
-      children: [
-        /* @__PURE__ */ jsx47("h3", {
-          className: "fc2-rail-sec-h",
-          children: "Workstreams"
-        }, "h"),
-        /* @__PURE__ */ jsx47(Seg, {
-          label: "Workstreams shown",
-          options,
-          value: filter,
-          onChange: setFilter
-        }, "seg")
-      ]
-    }, "h"),
     list.length === 0 ? /* @__PURE__ */ jsx47("p", {
       className: "fc2-rail-calm",
       children: `Nothing is moving ${WHERE[scope]}. Describe a goal in chat to start a workstream.`
@@ -11042,7 +11049,11 @@ function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }) {
 }
 var scopeOptions = (focused, session, status) => [
   { value: "session", label: "This chat", count: focused === null ? null : session?.summary.need_you_count ?? null, need: true, disabled: focused === null },
-  { value: "global", label: "All chats", count: status?.attention?.need_you_count ?? null, need: true }
+  { value: "global", label: "All", count: status?.attention?.need_you_count ?? null, need: true }
+];
+var filterOptions = (data) => [
+  { value: "active", label: "Active", count: data === undefined ? null : activeCount(data.counts) },
+  { value: "all", label: "All", count: data?.total_count ?? null }
 ];
 function useScope2(ctx, focused, focus, cancelReveal) {
   const [chosen, setScope] = usePersistedChoice(ctx, "rail.scope", RAIL_SCOPES, "session");
@@ -11069,38 +11080,35 @@ function ScopedRail({ ctx, focused, wide }) {
   const { status } = useStatusQuery(ctx);
   const { focus, done } = useRailFocus(ctx);
   const [scope, setScope] = useScope2(ctx, focused, focus, done);
+  const [filter, setFilter] = usePersistedChoice(ctx, "rail.filter", FILTERS, "active");
   const ws = useRailRead(ctx, "workstreams", scope, focused);
   const inbox = useRailRead(ctx, "inbox", scope, focused);
   const absent = useAbsentReveal(focus, inbox.query);
   const session = useSessionInbox(ctx, focused ?? "", focused !== null);
   const taxonomy = useTaxonomy(ctx);
-  const options = scopeOptions(focused, session.query.data, status.data);
   return [
     /* @__PURE__ */ jsxs42("header", {
       className: "fc2-rail-head",
       children: [
-        /* @__PURE__ */ jsxs42("div", {
-          className: "fc2-rail-title",
-          children: [
-            /* @__PURE__ */ jsx47("h2", {
-              className: "fc2-rail-h",
-              children: "Factonio"
-            }, "h"),
-            /* @__PURE__ */ jsx47(NavLink, {
-              href: pageHref({}),
-              children: "Open page"
-            }, "a")
-          ]
-        }, "t"),
+        /* @__PURE__ */ jsx47(Seg, {
+          label: "Workstreams shown",
+          options: filterOptions(ws.query.data),
+          value: filter,
+          onChange: setFilter
+        }, "f"),
         /* @__PURE__ */ jsx47("div", {
           className: "fc2-rail-scope",
           children: /* @__PURE__ */ jsx47(Seg, {
             label: "Scope",
-            options,
+            options: scopeOptions(focused, session.query.data, status.data),
             value: scope,
             onChange: setScope
           })
         }, "s"),
+        /* @__PURE__ */ jsx47(NavLink, {
+          href: pageHref({}),
+          children: "Open page"
+        }, "a"),
         focused === null ? /* @__PURE__ */ jsx47("p", {
           className: "fc2-rail-hint",
           children: "No chat is focused, so every chat is shown."
@@ -11115,6 +11123,7 @@ function ScopedRail({ ctx, focused, wide }) {
         children: (box) => /* @__PURE__ */ jsx47(Cockpit, {
           ctx,
           scope,
+          filter,
           data,
           box,
           taxonomy,

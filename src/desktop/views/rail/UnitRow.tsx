@@ -4,10 +4,10 @@ import { useFocusWhen, usePersistedEntry } from '../../api/host'
 import type { RailScope } from '../../api/host'
 import { PAGE_TABS, inspectorHref, resolveTab, useRoute } from '../../api/routes'
 import { Badge } from '../../components/Badge'
-import { Glyph } from '../../components/Glyph'
+import { Glyph, MergeIcon } from '../../components/Glyph'
 import type { ScreenQuery } from '../../components/ScreenState'
 import { ScreenState } from '../../components/ScreenState'
-import { Spine } from '../../components/Spine'
+import { Spine, StateGlyph } from '../../components/Spine'
 import { fmtDur } from '../../pure/formatters'
 import type { InboxItemV2, TaxonomyResponse, UnitDetailV2, UnitSummaryV2, WorkstreamDetailResponse } from '../../types/api.generated'
 import { NavLink } from './NavLink'
@@ -23,6 +23,8 @@ const CHEVRON = <svg className="fc2-chev" viewBox="0 0 16 16" aria-hidden="true"
 
 /** Queued and merged rows are one line: the spine appears only where it carries information. */
 const isQuiet = (u: UnitSummaryV2) => u.state === 'queued' || u.state === 'merged'
+/** Merged and done rows carry the completed dot the finished Define / Design rows carry. */
+const isComplete = (u: UnitSummaryV2) => u.state === 'merged' || u.state === 'done'
 
 const text = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
 
@@ -37,8 +39,8 @@ function UnitTime({ unit }: { unit: UnitSummaryV2 }) {
   return <span className="fc2-urow-time" title="Active time">{text}</span>
 }
 
-/** Running: the spinner and the served live active time; a served need: `Needs you`; else the muted served badge
- * word when the status line does not already say it. */
+/** Running: the spinner and the served live active time; a served need: `Needs you`; merged: the merge icon; else the
+ * muted served badge word when the status line does not already say it. */
 function RightSlot({ unit }: { unit: UnitSummaryV2 }) {
   if (unit.state === 'running') {
     return <span className="fc2-urow-run">
@@ -47,6 +49,7 @@ function RightSlot({ unit }: { unit: UnitSummaryV2 }) {
     </span>
   }
   if (unit.need) return <Badge tone="warn">{'Needs you'}</Badge>
+  if (unit.state === 'merged') return <span className="fc2-urow-muted"><MergeIcon /></span>
   const badge = text(unit.badge)
   return badge !== '' && (isQuiet(unit) || !lineOf(unit).includes(badge)) ? <span className="fc2-urow-muted">{badge}</span> : null
 }
@@ -120,7 +123,7 @@ export function UnitRow(p: UnitRowProps) {
       <button key="row" ref={ref} type="button" className="fc2-urow" data-action="toggle-unit" data-unit={key} data-state={p.unit.state}
         aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={toggle}>
         {CHEVRON}
-        <span key="t" className="fc2-urow-title">{p.unit.title}</span>
+        <span key="t" className="fc2-urow-title">{isComplete(p.unit) ? <StateGlyph key="d" state="pass" label="Completed" /> : null}{p.unit.title}</span>
         <RightSlot key="r" unit={p.unit} />
         {isQuiet(p.unit) ? null : <Line2 key="l2" unit={p.unit} taxonomy={p.taxonomy} />}
       </button>

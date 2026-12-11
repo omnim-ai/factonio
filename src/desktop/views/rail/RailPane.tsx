@@ -101,6 +101,7 @@ const activeCount = (counts: Readonly<Record<string, number>>) => [...ACTIVE_STA
 interface ListProps {
   ctx: PluginContext
   scope: RailScope
+  filter: string
   data: WorkstreamListResponse
   taxonomy: TaxonomyResponse | null
   wide: boolean
@@ -108,22 +109,16 @@ interface ListProps {
 
 interface WorkstreamsProps extends ListProps { items: InboxResponse['items']; open: OpenUnits; shown: ShownUnit | null }
 
-/** `Workstreams` with its `Active | All` filter (a shown unit's workstream always listed); grouped `In this chat` /
- * `Other chats` when the server marked them. */
-function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }: WorkstreamsProps) {
-  const [filter, setFilter] = usePersistedChoice(ctx, 'rail.filter', FILTERS, 'active')
+/** The workstreams the top bar's `Active | All` filter shows (a shown unit's workstream always listed); grouped
+ * `In this chat` / `Other chats` when the server marked them. */
+function Workstreams({ ctx, scope, filter, data, taxonomy, wide, items, open, shown }: WorkstreamsProps) {
   const list = data.workstreams.filter(ws => filter === 'all' || ACTIVE_STATUSES.has(ws.status) || ws.workstream === shown?.workstream)
-  const options = [{ value: 'active', label: 'Active', count: activeCount(data.counts) }, { value: 'all', label: 'All', count: data.total_count }]
   const section = (ws: WorkstreamSummaryV2) => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={items} scope={scope} taxonomy={taxonomy} open={open} wide={wide} shown={shown} />
   const group = (label: string, rows: readonly WorkstreamSummaryV2[]) => (rows.length === 0 ? [] : [<h4 key={label} className="fc2-rail-group">{label}</h4>, ...rows.map(section)])
   const body = scope === 'global' && isMarked(list)
     ? [...group('In this chat', list.filter(w => w.in_session === true)), ...group('Other chats', list.filter(w => w.in_session !== true))]
     : list.map(section)
   return [
-    <div key="h" className="fc2-rail-sec" data-note="workstreams">
-      <h3 key="h" className="fc2-rail-sec-h">{'Workstreams'}</h3>
-      <Seg key="seg" label="Workstreams shown" options={options} value={filter} onChange={setFilter} />
-    </div>,
     list.length === 0 ? <p key="none" className="fc2-rail-calm">{`Nothing is moving ${WHERE[scope]}. Describe a goal in chat to start a workstream.`}</p> : null,
     ...body,
     data.has_more ? <NavLink key="more" className="fc2-nav-link fc2-rail-more" href={pageHref({ tab: 'work' })}>{'More in page'}</NavLink> : null,
@@ -176,14 +171,20 @@ function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }: Coc
 
 type Status = ReturnType<typeof useStatusQuery>['status']['data']
 
-/** `This chat · N` (the session's served count; disabled with no focused chat) and `All chats · N` (`/status`). */
+/** `This chat · N` (the session's served count; disabled with no focused chat) and `All · N` (`/status`). */
 const scopeOptions = (focused: string | null, session: InboxResponse | undefined, status: Status) => [
   { value: 'session', label: 'This chat', count: focused === null ? null : session?.summary.need_you_count ?? null, need: true, disabled: focused === null },
-  { value: 'global', label: 'All chats', count: status?.attention?.need_you_count ?? null, need: true },
+  { value: 'global', label: 'All', count: status?.attention?.need_you_count ?? null, need: true },
+]
+
+/** `Active · N` and `All · N` from the served workstream list; no counts while it loads. */
+const filterOptions = (data: WorkstreamListResponse | undefined) => [
+  { value: 'active', label: 'Active', count: data === undefined ? null : activeCount(data.counts) },
+  { value: 'all', label: 'All', count: data?.total_count ?? null },
 ]
 
 /**
- * The persisted scope (`rail.scope`); no focused chat forces `All chats`. A reveal shows the scope that holds its
+ * The persisted scope (`rail.scope`); no focused chat forces `All`. A reveal shows the scope that holds its
  * item at once and persists it, once per reveal (`at`); a manual choice cancels the pending reveal and wins.
  */
 function useScope(ctx: PluginContext, focused: string | null, focus: RailFocus | null, cancelReveal: () => void) {
@@ -209,31 +210,30 @@ function ScopedRail({ ctx, focused, wide }: { ctx: PluginContext; focused: strin
   const { status } = useStatusQuery(ctx)
   const { focus, done } = useRailFocus(ctx)
   const [scope, setScope] = useScope(ctx, focused, focus, done)
+  const [filter, setFilter] = usePersistedChoice(ctx, 'rail.filter', FILTERS, 'active')
   const ws = useRailRead(ctx, 'workstreams', scope, focused)
   const inbox = useRailRead(ctx, 'inbox', scope, focused)
   const absent = useAbsentReveal(focus, inbox.query)
   const session = useSessionInbox(ctx, focused ?? '', focused !== null)
   const taxonomy = useTaxonomy(ctx)
-  const options = scopeOptions(focused, session.query.data, status.data)
   return [
     <header key="head" className="fc2-rail-head">
-      <div key="t" className="fc2-rail-title">
-        <h2 key="h" className="fc2-rail-h">{'Factonio'}</h2>
-        <NavLink key="a" href={pageHref({})}>{'Open page'}</NavLink>
-      </div>
-      <div key="s" className="fc2-rail-scope"><Seg label="Scope" options={options} value={scope} onChange={setScope} /></div>
+      <Seg key="f" label="Workstreams shown" options={filterOptions(ws.query.data)} value={filter} onChange={setFilter} />
+      <div key="s" className="fc2-rail-scope"><Seg label="Scope" options={scopeOptions(focused, session.query.data, status.data)} value={scope} onChange={setScope} /></div>
+      <NavLink key="a" href={pageHref({})}>{'Open page'}</NavLink>
       {focused === null ? <p key="hint" className="fc2-rail-hint">{'No chat is focused, so every chat is shown.'}</p> : null}
     </header>,
     <ScreenState key="body" query={ws.query} paused={ws.paused || inbox.paused}>
       {data => <ScreenState query={inbox.query}>
-        {box => <Cockpit ctx={ctx} scope={scope} data={data} box={box} taxonomy={taxonomy} wide={wide} reveal={focus} absent={absent} onRevealed={done} onOtherChats={() => setScope('global')} />}
+        {box => <Cockpit ctx={ctx} scope={scope} filter={filter} data={data} box={box} taxonomy={taxonomy} wide={wide} reveal={focus} absent={absent} onRevealed={done} onOtherChats={() => setScope('global')} />}
       </ScreenState>}
     </ScreenState>,
   ]
 }
 
 /**
- * The Factonio sidebar: a cockpit beside the chat at every width. `This chat` | `All chats` scope, the pinned
+ * The Factonio sidebar: a cockpit beside the chat at every width. One slim sticky bar (`Active | All` workstreams,
+ * the quieter `This chat | All` scope, `Open page ↗`), the pinned
  * `Needs you` stack with every served action inline, `Being handled`, then the workstreams whose units open their
  * Signal Spine in place. Only controls bearing `↗` change the main canvas.
  */

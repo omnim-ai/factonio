@@ -78,10 +78,9 @@ interface StackProps extends Omit<ItemsProps, 'revealRefs'> {
   onRevealed: () => void
 }
 
-/** `N more in other chats`: a scope switch, never a navigation. */
-export function OtherChats({ outside, onOtherChats }: { outside: number | null; onOtherChats: () => void }) {
-  if (outside === null || outside <= 0) return null
-  return <button type="button" className="fc2-link" data-action="other-chats" onClick={onOtherChats}>{`${outside} more in other chats`}</button>
+/** `N more in other chats` / `N need you in other chats`: a scope switch, never a navigation. */
+function OtherChats({ text, onOtherChats }: { text: string; onOtherChats: () => void }) {
+  return <button type="button" className="fc2-link" data-action="other-chats" onClick={onOtherChats}>{text}</button>
 }
 
 /**
@@ -117,20 +116,23 @@ function useConsumeReveal(reveal: RailFocus | null, items: readonly InboxItemV2[
   return { row, head }
 }
 
-/** The pinned `Needs you` stack (first block of the sidebar at every width), or its calm line. */
+/**
+ * The pinned `Needs you` stack (first block of the sidebar at every width). Empty, it renders nothing, except in
+ * `This chat` when other chats serve needs-you items: one quiet `N need you in other chats` scope switch.
+ */
 export function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }: StackProps) {
   const open = useOpenIds()
   const revealRefs = useConsumeReveal(rest.reveal, items, absent, onRevealed)
-  const more = scope === 'session' ? <OtherChats key="o" outside={outside} onOtherChats={onOtherChats} /> : null
+  const others = scope === 'session' && outside !== null && outside > 0 ? outside : 0
   if (items.length === 0) {
-    return <p className="fc2-rail-calm" data-note="needs">{scope === 'session' ? 'Nothing needs you in this chat. ' : 'Nothing needs you in any chat. '}{more}</p>
+    return others === 0 ? null : <p className="fc2-rail-calm" data-note="needs"><OtherChats text={`${others} need you in other chats`} onOtherChats={onOtherChats} /></p>
   }
   return <section className="fc2-needs" aria-labelledby="fc2-needs-h" data-note="needs">
     <h3 key="h" id="fc2-needs-h" className="fc2-needs-h">{'Needs you'}</h3>
     <ul key="l" className="fc2-items">
       {groupsOf(items, scope === 'global' && isMarked(items)).map(g => <GroupRows key={g.key} {...rest} revealRefs={revealRefs} group={g} open={open} />)}
     </ul>
-    {more === null || outside === null || outside <= 0 ? null : <div key="o" className="fc2-needs-fold">{more}</div>}
+    {others === 0 ? null : <div key="o" className="fc2-needs-fold"><OtherChats text={`${others} more in other chats`} onOtherChats={onOtherChats} /></div>}
   </section>
 }
 
