@@ -1888,6 +1888,43 @@ class TestVerificationSkillContracts(unittest.TestCase):
                 for needle in needles:
                     self.assertIn(needle, text)
 
+    def test_scale_cache_singleflight_bootstrap_guidance_is_pinned(self):
+        for rel, heading, needles in (
+            ("skills/define/references/api-and-client-design.md", "## 6. Scale and cache discipline", (
+                "seeded multi-parent growing history", "**No per-row scan over another growing collection:**",
+                "index the other collection once by the scope key", "**Deduplicate before expensive per-row transforms:**",
+                "**Per-entity cache grain:**", "only that entity's inputs", "never a global store/directory fingerprint",
+                "an unrelated write keeps every other entity warm", "**Singleflight shared read caches:**",
+                "coalesces concurrent misses for one key into one computation", "exceptions are never cached",
+                "**Bootstrap never blocks scoped reads:**", "never wait on it")),
+            ("skills/define/references/api-and-client-design.md", "### API & Client Contract\n", (
+                "- Scale: <growth axis>; <index/dedupe>; <cache key grain>; <singleflight>; <bootstrap not blocking>\n",)),
+            ("skills/verify-code/references/review-reference.md", "## API and Client Contract Audit", (
+                "**Scale and cache discipline:**", "no per-row scan over another growing collection (index it once by the scope key)",
+                "deduplicate before expensive per-row transforms (scrubbing, parsing)",
+                "per-entity cache keys hold only that entity's inputs, never a global store/directory fingerprint",
+                "coalesce concurrent misses (singleflight) and never cache exceptions",
+                "scoped UI reads never wait on a heavy global status/bootstrap aggregate")),
+            ("skills/verify-behavior/references/harness-and-verdict-reference.md", "## API and Client Behavioral Probes", (
+                "**Scale, cache grain, and bootstrap:**", "seed a realistic multi-parent growing history",
+                "After one unrelated write, other cached reads stay warm",
+                "N concurrent reads right after an invalidation finish in ~1x one read, not Nx", "no stampede",
+                "with the global status/bootstrap aggregate slow or pending, scoped views still render their content")),
+            ("skills/onboard/references/onboard-reference.md", "### Scale budgets", (
+                "existing `otel_traces` parser (no new report parser)", "an `o11y_check` hook runs a seeded-scale probe",
+                "emits OTLP spans", '"parser": "otel_traces"', '"max_p95_duration_ms": 500', '"max_duration_ms": 2000',
+                "Raising or unbounding either budget is gate loosening")),
+            ("skills/define/references/spec-and-modes-reference.md", "- **`perf` (benchmark-checklist):**", (
+                "Name a seeded-scale benchmark", "for API/store-backed Repositories, an `o11y_check` latency budget",
+                "`max_p95_duration_ms` / `max_duration_ms`")),
+        ):
+            with self.subTest(rel=rel, heading=heading):
+                section = (PLUGIN_ROOT / rel).read_text(encoding="utf-8").split(heading, 1)[1].split("\n## ", 1)[0]
+                for needle in needles:
+                    self.assertIn(needle, section)
+        onboard = (PLUGIN_ROOT / "skills/onboard/references/onboard-reference.md").read_text(encoding="utf-8")
+        self.assertLess(onboard.index("| `otel_traces` ("), onboard.index("### Scale budgets"))
+
     def test_verify_blackbox_never_executes_holdouts_and_reports_only_behavior(self):
         text = self._skill("verify-behavior")
         for needle in ("**Prose Holdouts only:**", "never execute a file from `holdout/`",
