@@ -32,7 +32,7 @@ from .core import (
     num_or_zero,
     positive_int,
     pr_unit_key,
-    strip_tag,
+    strip_tags,
     unit_is_settled,
     unit_slug,
     verdict_tone,
@@ -448,7 +448,7 @@ def build_unit(key: str, cards: list[Card], scope: Scope, meta: Mapping[str, Any
     title_card = next((c for c in cards if norm_phase(c) == "build"), cards[0])
     return {
         "key": key, "kind": kind, "number": number, "repo": repo,
-        "title": barrier_str(strip_tag(title_card.get("title"))) or "",
+        "title": barrier_str(strip_tags(title_card.get("title"))) or "",
         **status, "merged": merged, "is_complete": complete,
         "countersigned": countersign is not None, "countersign_id": countersign.get("id") if countersign else None,
         "covered_panel_id": _countersign_panel_id(countersign),

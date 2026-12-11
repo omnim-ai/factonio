@@ -200,6 +200,25 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             self.assertNotIn("unit", legacy)
             self.assertNotIn("- Unit:", _tasks()[legacy["task_id"]]["body"])
 
+    def test_card_title_carries_exactly_one_build_tag(self):
+        from factonio.orchestrator import spawn_build_card
+
+        cases = {
+            "Foo": "[build] Foo",
+            "[build] [build] Foo": "[build] Foo",
+            "  [BUILD]\t[Build]  Unit 8: X ": "[build] Unit 8: X",
+            "[build][build]Foo": "[build] Foo",
+            "[design] Foo": "[build] [design] Foo",
+            "Foo [build]": "[build] Foo [build]",
+        }
+        with isolated_hermes_home() as home:
+            _register(home)
+            for i, (title, expected) in enumerate(cases.items()):
+                with self.subTest(title=title):
+                    res = spawn_build_card(REPO, f"acme-svc-t{i}", title, "Do")
+                    self.assertEqual(_tasks()[res["task_id"]]["title"], expected)
+                    self.assertEqual(_rows("spawn_build", f"acme-svc-t{i}")[0]["why"], title.strip())
+
     def test_max_retries_alias_wins_and_invalid_limit_displays_default(self):
         from factonio.orchestrator import get_repo, spawn_build_card
 

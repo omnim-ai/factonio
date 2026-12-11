@@ -34,6 +34,7 @@ from .core import (
     norm_phase,
     num_or_zero,
     positive_int,
+    strip_tags as strip_tags,
     verdict_tone,
 )
 from .units import Scope, build_unit, countersigned_card_ids, is_hard_block, unresolved_count
@@ -331,11 +332,6 @@ def _ws_repo(workstream: str, meta: Mapping[str, Any], repos: Iterable[str]) -> 
 _TAIL_MAX = 24
 _SLUG_MAX = 64
 _FRAMING_PHASES = frozenset({"define", "design"})
-
-
-def strip_tags(title: Any) -> str:
-    """``title`` without ALL leading ``[...]`` tags (desktop `stripTag`); a non-string title reads as ``""``."""
-    return re.sub(r"^(?:\s*\[[^\]]+\])+\s*", "", title) if isinstance(title, str) else ""
 
 
 def _name_parts(workstream: str, repos: Iterable[str]) -> tuple[Optional[str], str]:
