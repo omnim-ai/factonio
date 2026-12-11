@@ -145,7 +145,7 @@ class TestTaxonomy(unittest.TestCase):
     def test_payload_closed_lists_and_content_version(self):
         payload = taxonomy.taxonomy_payload()
         self.assertEqual(list(payload), ["version", "decision_types", "results", "categories", "stages",
-                                         "workstream_statuses", "inbox_kinds", "phases", "card_phases"])
+                                         "workstream_statuses", "inbox_kinds", "inbox_lanes", "phases", "card_phases"])
 
         def pairs(key: str) -> list[tuple[str, str]]:
             return [(e["code"], e["label"]) for e in payload[key]]

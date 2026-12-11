@@ -11,6 +11,7 @@ from typing import Any, Mapping, Optional, Sequence
 from ..foundation.vocabulary import duration_or_none
 from ..metrics.workstream_summary import (
     PANEL_SEVERITY,
+    change_lifecycle,
     chrono_key,
     is_superseded_verdict,
     norm_phase,
@@ -380,14 +381,16 @@ def panel_view(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]],
 
 
 def change_view(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dict[str, Any]]:
-    """``{forge, change_id, url, head_sha}`` of a PR unit (forge / URL from the registry) or a local unit's branch."""
+    """``{forge, change_id, url, head_sha, state}`` of a PR unit (forge / URL from the registry) or a local unit's
+    branch; ``state`` is its `change_lifecycle`."""
+    state = change_lifecycle(unit, facts.meta.get("change_gates"))
     if unit["kind"] == "pr" and unit["number"] is not None:
         hit = facts.changes.get((str(unit["repo"]).lower(), unit["number"])) or {}
         return {"forge": hit.get("forge"), "change_id": unit["number"], "url": hit.get("url"),
-                "head_sha": unit_head(unit["cards"])}
+                "head_sha": unit_head(unit["cards"]), "state": state}
     if unit["kind"] != "local":
         return None
     heads = [t[2] for c in sorted(unit["cards"], key=chrono_key) if (t := publish_target(c))]
     branch = served_text(str(unit["key"])[len("local:"):], 200, facts.host_roots)
-    return {"forge": "local", "change_id": branch, "url": None, "head_sha": heads[-1] if heads else None} \
-        if branch else None
+    return {"forge": "local", "change_id": branch, "url": None, "head_sha": heads[-1] if heads else None,
+            "state": state} if branch else None

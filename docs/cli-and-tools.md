@@ -79,7 +79,7 @@ The Dashboard API is mounted at `/api/plugins/factonio/` (`dashboard/plugin_api.
 
 | Route | Purpose |
 |---|---|
-| `GET /api/plugins/factonio/status` | High-level status pill and readiness summary; additive `attention` (`{need_you_count, running_count, preview[]}`) equals `GET /v2/inbox` `summary` (`null` while a store is unreadable) |
+| `GET /api/plugins/factonio/status` | High-level status pill and readiness summary; additive `attention` (`{need_you_count, running_count, maintenance_count, preview[]}`) equals `GET /v2/inbox` `summary` (`null` while a store is unreadable) |
 | `GET /api/plugins/factonio/doctor` | Environment and profile readiness report (the `hermes factonio doctor` checks) |
 | `GET /api/plugins/factonio/models` | Resolved per-Phase provider and model matrix (`?repo=` resolves one Repository's overrides; `503` when `repos.json` is corrupt) |
 | `GET /api/plugins/factonio/repos` | Registered Repositories with explicit and effective settings (each entry's `forge` and `host`) plus global defaults |

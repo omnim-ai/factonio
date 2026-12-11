@@ -33,6 +33,7 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, scrub_public
 from ..metrics.workstream_summary import (
+    change_lifecycle,
     chrono_key,
     completion_durations,
     design_awaiting,
@@ -141,20 +142,32 @@ def awaits_reply(card: Card) -> bool:
     return card.get("status") in ("blocked", "triage") and card.get("block_kind") == "needs_input"
 
 
-def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], trail_rows: Any
-                     ) -> dict[str, int]:
-    """Per inbox kind, this workstream's items that need the owner: replies to needs-input cards outside landed
-    units, designs awaiting approval, publishable and land-ready units, and settled failing rounds the owner can
-    countersign now (an enabled ``countersign``: none while a Build retry runs or a lane is still open)."""
+def needs_you_counts(units: Sequence[Mapping[str, Any]], cards: Sequence[Card], trail_rows: Any, *,
+                     closed: bool = False, snapshots: Any = None) -> dict[str, int]:
+    """Per inbox kind, this workstream's items that need the owner (all zero once it is ``closed``): replies to
+    needs-input cards outside landed units, designs awaiting approval, publishable and land-ready units, and settled
+    failing rounds the owner can countersign now (an enabled ``countersign``: none while a Build retry runs or a lane
+    is still open) of a Change ``snapshots`` confirm ``open`` (`change_lifecycle`)."""
+    if closed:
+        return dict.fromkeys(NEEDS_YOU_KINDS, 0)
     settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
-    actions_by_kind = [a for u in units for a in u["actions"] if a["enabled"]]
+    enabled = [(u, a) for u in units for a in u["actions"] if a["enabled"]]
     return {
         "reply_blocked": sum(1 for c in cards if awaits_reply(c) and id(c) not in settled),
         "approve_design": sum(1 for c in cards if design_awaiting(c, cards, trail_rows)),
         "publish_change": sum(1 for u in units if u["state"] == "human"),
-        "land_change": sum(1 for a in actions_by_kind if a["kind"] == "land_change"),
-        "review_rejection": sum(1 for a in actions_by_kind if a["kind"] == "countersign"),
+        "land_change": sum(1 for _, a in enabled if a["kind"] == "land_change"),
+        "review_rejection": sum(1 for u, a in enabled if a["kind"] == "countersign"
+                                and change_lifecycle(u, snapshots) == "open"),
     }
+
+
+LIVE_CARD_STATUSES = frozenset({"running", "ready", "todo", "blocked", "triage"})
+
+
+def is_active(cards: Sequence[Card], closed: bool) -> bool:
+    """A workstream is ``active`` while it is not closed and has at least one live card (`LIVE_CARD_STATUSES`)."""
+    return not closed and any(c.get("status") in LIVE_CARD_STATUSES for c in cards)
 
 
 NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_change", "land_change",
@@ -162,10 +175,10 @@ NEEDS_YOU_KINDS: tuple[str, ...] = ("reply_blocked", "approve_design", "publish_
 
 
 def workstream_status(summary: Mapping[str, Any], units: Sequence[Mapping[str, Any]], needs: Mapping[str, int]) -> str:
-    """5-state status, highest first: ``needs_you`` (a live human gate: reply, design awaiting, publish, land-ready or
-    an enabled countersign) > ``attention`` (unresolved reject / block / inconclusive or a held unit) >
-    ``in_progress`` (a running card or live check) > ``waiting`` (CI wait, queued, planned units not spawned,
-    defined-only) > ``done``."""
+    """5-state status, highest first: ``needs_you`` (a live human gate of `needs_you_counts`: reply, design awaiting,
+    publish, land-ready or an enabled countersign of an open Change) > ``attention`` (unresolved reject / block /
+    inconclusive or a held unit) > ``in_progress`` (a running card or live check) > ``waiting`` (CI wait, queued,
+    planned units not spawned, defined-only) > ``done``."""
     if any(needs.get(k) for k in NEEDS_YOU_KINDS):
         return "needs_you"
     if summary["state"] == "attention":
@@ -227,12 +240,13 @@ def _need_label(unit: Mapping[str, Any], kind: str) -> str:
 
 def status_line(unit: Mapping[str, Any], item: Optional[Mapping[str, Any]] = None) -> str:
     """The served phase sentence of a unit detail (non-blank, at most `STATUS_LINE_MAX` chars), first match: its
-    needs-you inbox ``item`` -> the kind label; a being-handled ``item`` -> its ``context``; ``gate_wait`` ->
-    ``Waiting on CI · CI n/m``; ``running`` -> ``<featured stage label> · <tally>`` (`_stage_tally`); ``queued`` /
-    ``merged``; else the unit ``badge``."""
+    needs-you inbox ``item`` -> the kind label; any other ``item`` -> its ``lane_reason``, else ``context``;
+    ``gate_wait`` -> ``Waiting on CI · CI n/m``; ``running`` -> ``<featured stage label> · <tally>`` (`_stage_tally`);
+    ``queued`` / ``merged``; else the unit ``badge``."""
     state = unit["state"]
     if item is not None:
-        line = _need_label(unit, item["kind"]) if item["needs_you"] else item["context"] or _KIND_LABELS[item["kind"]]
+        line = _need_label(unit, item["kind"]) if item["needs_you"] else \
+            item.get("lane_reason") or item["context"] or _KIND_LABELS[item["kind"]]
     elif state == "gate_wait":
         line = " · ".join(["Waiting on CI", *_stage_tally({**unit, "featured_stage": "merge_gate"})])
     elif state == "running":
@@ -322,7 +336,7 @@ def _unit_key(key: Any, roots: Sequence[str]) -> Optional[str]:
     return None if key is None else served_text(key, roots=roots) or "unit"
 
 
-WorkstreamView = tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]  # (detail payload, `attention_facts`)
+WorkstreamView = tuple[dict[str, Any], dict[str, Any]]  # (detail payload, `attention_facts` + ``closed``)
 
 
 def project_workstream(facts: WorkstreamFacts) -> dict[str, Any]:
@@ -337,7 +351,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
                                                    arenas=facts.arenas)
     unit_rows = [{**u, "merged_prs": summary["merged_prs"], "actions": unit_actions(
         u, unit_gate_snapshot(u, facts.meta.get("change_gates")), facts, panels)} for u in units]
-    needs = needs_you_counts(unit_rows, facts.cards, rows)
+    closed = summary["closed"] is True
+    needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
     detail = {
@@ -351,13 +366,14 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "planned_units": planned if type(planned) is int and planned >= 0 else None,
         "done_units": sum(1 for u in units if u["is_complete"] or u["merged"] or u["state"] in _DONE_STATES),
         "running_count": int(summary["running_count"]), "needs_you_count": sum(needs.values()),
+        "active": is_active(facts.cards, closed),
         "audit_count": len(facts.audit),
         "latest_activity_ms": epoch_ms(summary["latest_activity_at"]), "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version,
         "arenas": [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None],
         "framing_cards": framing_cards(facts, unit_rows), "actions": design_actions(facts, rows),
     }
-    return detail, attention_facts(facts, unit_rows, rows)
+    return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed}
 
 
 def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
@@ -376,7 +392,7 @@ def framing_cards(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]]
 
 SUMMARY_KEYS: tuple[str, ...] = (
     "workstream", "title", "repo", "mode", "status", "status_label", "tone", "framing", "planned_units", "done_units",
-    "running_count", "needs_you_count", "audit_count", "latest_activity_ms", "created_ms", "version",
+    "running_count", "needs_you_count", "active", "audit_count", "latest_activity_ms", "created_ms", "version",
 )
 
 

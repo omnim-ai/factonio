@@ -665,18 +665,24 @@ def _v2_refresh_workstream(payload: Any) -> Optional[str]:
 
 @router.post("/v2/refresh", status_code=202)
 def v2_refresh(request: Request, payload: Any = Depends(_v2_json_body)):
-    """Kick the summary drainer and, with ``workstream``, the TTL-throttled Merge Gate refresher for its open,
-    unmerged remote Changes (v1 `GET /cards?workstream=` semantics). Never waits on the forge and never writes a store
-    itself; ``404`` when the workstream has no live card, ``503`` when a store is unreadable.
-    ``202 {summaries_kicked, gate_refresh_kicked}``."""
+    """Kick the summary drainer and the TTL-throttled Merge Gate refresher: with ``workstream``, for its open,
+    unmerged remote Changes (v1 `GET /cards?workstream=` semantics); without, for the countersign Changes whose
+    lifecycle is unconfirmed (`inbox.countersign_refresh_targets`; skipped while a store is unreadable). Never waits
+    on the forge and never writes a store itself; ``404`` when the workstream has no live card, ``503`` when a store
+    is unreadable. ``202 {summaries_kicked, gate_refresh_kicked}``."""
     _v2_query(request, ())
     workstream = _v2_refresh_workstream(payload)
-    gate_kicked = False
     if workstream is not None:
         found = _v2_store(lambda: _projection_workstreams.load_views(only=workstream))
         if not found:
             raise _v2_error(404, "not_found", "No live workstream with that name.")
         gate_kicked = _repos.kick_gate_refresh_if_due(found[0][1]["gate_targets"]) is not None
+    else:
+        try:
+            targets = _projection_inbox.countersign_refresh_targets(_projection_workstreams.load_views())
+        except _projection_watermark.StoreUnavailableError:
+            targets = []
+        gate_kicked = bool(targets) and _repos.kick_gate_refresh_if_due(targets) is not None
     return _v2_public(_schemas.V2RefreshResponse,
                       {"summaries_kicked": _kick_summary_drainer(), "gate_refresh_kicked": gate_kicked})
 

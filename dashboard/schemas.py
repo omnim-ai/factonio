@@ -11,16 +11,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 __all__ = [
     "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "ActionV2", "V2ErrorDetail", "V2Error",
     "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyPhase", "TaxonomyResponse", "ChangeEvent",
-    "EventsResponse",
-    "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse", "VerifyPanelMemberV2",
-    "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2", "DoctorSummaryV2",
-    "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
-    "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile", "InsightsPhaseDuration",
-    "InsightsResponse",
-    "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
-    "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2",
-    "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse",
-    "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse",
+    "EventsResponse", "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse",
+    "VerifyPanelMemberV2", "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2",
+    "DoctorSummaryV2", "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
+    "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
+    "InsightsPhaseDuration", "InsightsResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "UnitSummaryV2",
+    "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2", "MergeGateCellV2",
+    "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2", "RetryV2",
+    "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2",
+    "InboxResponse", "V2RefreshResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -67,6 +66,7 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
 
 InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
                       "publish_change", "audit_finding"]
+InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
 
@@ -79,16 +79,15 @@ class AttentionSummaryV2(_Wire):
     """What needs the owner: the needs-you item count, live running cards, the open audit findings in scope (never
     needs-you items) and the first needs-you items."""
 
-    need_you_count: int
-    running_count: int
+    need_you_count: int = Field(ge=0)
+    running_count: int = Field(ge=0)
     audit_count: int = Field(ge=0)
     preview: list[AttentionPreviewV2]
     outside_need_you_count: Optional[int] = Field(ge=0)  # session scope: global needs-you minus this session's
+    maintenance_count: int = Field(ge=0)  # ``maintenance`` lane items (never needs-you)
 
     @model_validator(mode="after")
     def _bounded(self) -> "AttentionSummaryV2":
-        if self.need_you_count < 0 or self.running_count < 0:
-            raise ValueError("need_you_count and running_count must be non-negative")
         if len(self.preview) != min(self.need_you_count, INBOX_PREVIEW_MAX):
             raise ValueError(f"preview holds the first min(need_you_count, {INBOX_PREVIEW_MAX}) needs-you items")
         return self
@@ -143,16 +142,9 @@ class ActionInputV2(_Wire):
     label: str
     type: Literal["text", "multiline"]
     required: bool
-    max_length: int
+    max_length: int = Field(ge=1)
 
     _text = field_validator("name", "label")(staticmethod(_non_blank_text))
-
-    @field_validator("max_length")
-    @classmethod
-    def _positive(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("max_length must be positive")
-        return value
 
 
 class ActionV2(_Wire):
@@ -228,6 +220,7 @@ class TaxonomyResponse(_Wire):
     stages: list[TaxonomyEntry]
     workstream_statuses: list[TaxonomyEntry]
     inbox_kinds: list[TaxonomyEntry]
+    inbox_lanes: list[TaxonomyEntry]  # `InboxLaneV2` codes in inbox order and their labels
     phases: list[TaxonomyPhase]  # exactly the phases `POST /v2/trail/decisions` accepts
     card_phases: list[TaxonomyEntry]  # every card phase code (`define` .. `verify-formal`) and its label
 
@@ -628,6 +621,7 @@ class ChangeV2(_Wire):
     change_id: int | str
     url: Optional[str]
     head_sha: Optional[str]
+    state: Literal["open", "merged", "closed", "unknown"]  # as last confirmed (stored Merge Gate state or landing)
 
 
 STATUS_LINE_MAX: Final = 80
@@ -725,6 +719,7 @@ class _WorkstreamFieldsV2(_Wire):
     done_units: int
     running_count: int
     needs_you_count: int
+    active: bool  # not closed and at least one live (running / ready / todo / blocked / triage) card
     audit_count: int = Field(ge=0)  # this workstream's open audit findings (never counted in needs_you_count)
     latest_activity_ms: Optional[int]
     created_ms: Optional[int]
@@ -911,12 +906,10 @@ class UnitDetailV2(_UnitFieldsV2):
         if [s.stage for s in self.stage_flow] != list(_UNIT_STAGES) or [s.status for s in self.stage_flow] != \
                 self.spine:
             raise ValueError("stage_flow must be the 4 unit stages in order and spine their statuses")
-        _non_negative(self.active_seconds, "active_seconds")
         _non_negative(self.wall_seconds, "wall_seconds")
-        if self.live_anchors_ms != sorted(self.live_anchors_ms) or \
-                self.anchor_epoch_ms != (self.live_anchors_ms[0] if self.live_anchors_ms else None):
-            raise ValueError("live_anchors_ms must ascend and anchor_epoch_ms be its first entry (else null)")
-        _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)
+        if self.anchor_epoch_ms != (self.live_anchors_ms[0] if self.live_anchors_ms else None):
+            raise ValueError("anchor_epoch_ms must be the first live_anchors_ms entry (else null)")
+        _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)  # ascending anchors, seconds >= 0
         return self
 
 
@@ -943,7 +936,9 @@ class InboxItemV2(_Wire):
 
     id: str
     kind: InboxKindV2
-    needs_you: bool
+    needs_you: bool  # exactly ``lane == "needs_you"``
+    lane: InboxLaneV2  # derived from ``needs_you`` when absent (an older item: ``needs_you`` or ``handled``)
+    lane_reason: Optional[str] = None  # why an item does not need you, else null
     title: str
     sentence: str
     context: Optional[str]
@@ -959,6 +954,15 @@ class InboxItemV2(_Wire):
     _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
     _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))
 
+    @model_validator(mode="before")
+    @classmethod
+    def _lane(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("needs_you"), bool):
+            data = {"lane": "needs_you" if data["needs_you"] else "handled", **data}
+            if data["needs_you"] != (data["lane"] == "needs_you"):
+                raise ValueError('needs_you must equal lane == "needs_you"')
+        return data
+
 
 class InboxResponse(_Wire):
     """`GET /v2/inbox`: every attention item in scope (needs-you first) and its summary."""
@@ -973,6 +977,8 @@ class InboxResponse(_Wire):
         needs = [i for i in self.items if i.needs_you]
         if self.summary.need_you_count != len(needs):
             raise ValueError("summary.need_you_count must equal the number of needs-you items")
+        if self.summary.maintenance_count != sum(1 for i in self.items if i.lane == "maintenance"):
+            raise ValueError("summary.maintenance_count must equal the number of maintenance items")
         first = [(i.kind, i.title) for i in needs[:INBOX_PREVIEW_MAX]]
         if [(p.kind, p.title) for p in self.summary.preview] != first:
             raise ValueError("summary.preview must list the first needs-you items in order")

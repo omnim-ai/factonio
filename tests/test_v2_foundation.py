@@ -317,7 +317,7 @@ class TestV2Schemas(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 s.FramingActiveV2.model_validate({**active, **bad})
         summary = {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
-                   "outside_need_you_count": None}
+                   "outside_need_you_count": None, "maintenance_count": 0}
         item = {"id": "land_change-0", "kind": "land_change", "needs_you": False, "title": "T", "sentence": "S",
                 "context": None, "workstream": None, "unit_key": None, "repo": None, "card_id": None,
                 "created_ms": None, "deep_link": "/v2/inbox", "actions": [], "in_session": None}

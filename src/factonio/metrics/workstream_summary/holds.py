@@ -8,6 +8,7 @@ import math
 import re
 from typing import Any, Mapping, Optional, Sequence
 
+from ...foundation.ports import CHANGE_STATES
 from ...foundation.validators import FULL_SHA_RE
 from ...foundation.vocabulary import canonical_or_legacy
 from .core import (
@@ -218,6 +219,22 @@ def unit_gate_snapshot(unit: Mapping[str, Any], snapshots: Any) -> Optional[dict
         return None
     return {"snapshot": snap, "head_sha": head, "stale": _outdated(snap, head, _build_at(cards)),
             "ci": _ci_state(snap)}
+
+
+def change_lifecycle(unit: Mapping[str, Any], snapshots: Any) -> str:
+    """``open`` / ``merged`` / ``closed`` / ``unknown``: a Unit's Change as last confirmed. A landed Unit (trail
+    ``merged``) is ``merged``; an unlanded local branch (or local-forge Change) is ``open``; a remote Change reads the
+    newest stored Merge Gate snapshot with a non-null ``state`` at any head (an error snapshot's ``null`` state never
+    demotes it), else ``unknown``."""
+    if unit["merged"]:
+        return "merged"
+    if unit["kind"] == "local" or (unit["kind"] == "pr" and _unit_forge(unit["cards"]) == "local"):
+        return "open"
+    if unit["kind"] != "pr" or unit["number"] is None:
+        return "unknown"
+    stated = [s for s in list_or_empty(snapshots) if isinstance(s, Mapping) and s.get("state") in CHANGE_STATES]
+    snap = _pick_snapshot(stated, unit["number"], unit["repo"], None)
+    return str(snap["state"]) if snap is not None else "unknown"
 
 
 def status_row(state: str, tone: Optional[str], badge: str) -> dict[str, Any]:

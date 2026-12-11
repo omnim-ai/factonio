@@ -5,8 +5,10 @@ publish / land / review items (exactly what `workstreams.project_view` counts, s
 equals its needs-you items), `reply_items` also serves the workstream-less needs-input cards
 (`workstreams.loose_replies`), `harness_items` reads the `repos.load_repos` harness snapshot, and `build_inbox`
 scopes, orders and summarizes them; open audit findings (`ledger.flagged_on`) are only counted (``audit_count``),
-never items: they live in Ledger → Flagged. The `/v2/inbox` and `/status` adapters gather those read-only
-inputs (`workstreams.load_scope`, `repos.load_repos`) and call `build_inbox`; nothing here does I/O.
+never items: they live in Ledger → Flagged. Each item has a `LANES` ``lane`` and only ``needs_you`` items are
+counted as needs-you (`rejection_lane`, `harness_items`, closed workstreams). The `/v2/inbox` and `/status` adapters
+gather those read-only inputs (`workstreams.load_scope`, `repos.load_repos`) and call `build_inbox`; nothing here does
+I/O.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from .served import TITLE_MAX_CHARS, served_text
 
 KINDS: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_KINDS)
 KIND_LABELS: dict[str, str] = dict(taxonomy.INBOX_KINDS)
+LANES: tuple[str, ...] = tuple(code for code, _ in taxonomy.INBOX_LANES)  # `order_items` rank
 QUERY_PARAMS: tuple[str, ...] = ("scope", "session_id", "focus_session")
 PREVIEW_MAX = 5
 NEEDS_MAX = 3  # `GET /v2/workstreams` ``needs``: a bounded preview; ``needs_you_count`` is the total
@@ -34,6 +37,8 @@ SENTENCES: dict[str, str] = {
     "approve_harness": "The live .factonio/ harness is not approved; Mechanical Verification waits for you.",
     "audit_finding": "The trail audit flagged this decision; add evidence to close it.",
 }
+CLOSED_REASON = "The workstream is closed."
+IDLE_HARNESS_REASON = "No workstream is waiting on this harness."
 
 Item = dict[str, Any]
 WorkstreamView = tuple[Mapping[str, Any], Mapping[str, Any]]  # `workstreams.project_view`: (detail, attention facts)
@@ -48,12 +53,16 @@ def item_id(kind: str, ident: Sequence[Any]) -> str:
     return f"{kind}-{digest}"
 
 
-def make_item(kind: str, ident: Sequence[Any], *, needs_you: bool, title: Any, deep_link: str,
-              roots: Sequence[str] = (), context: Any = None, actions_: Iterable[Mapping[str, Any]] = (),
-              **refs: Any) -> Item:
-    """One inbox item; served text is clipped and host-path / barrier-checked (`served.served_text`), and
-    ``refs`` sets ``workstream``, ``unit_key``, ``repo``, ``card_id`` and ``created_ms`` (``None`` when absent)."""
-    out = {"id": item_id(kind, ident), "kind": kind, "needs_you": needs_you,
+def make_item(kind: str, ident: Sequence[Any], *, title: Any, deep_link: str, lane: str = "needs_you",
+              lane_reason: Optional[str] = None, roots: Sequence[str] = (), context: Any = None,
+              actions_: Iterable[Mapping[str, Any]] = (), **refs: Any) -> Item:
+    """One inbox item in ``lane`` (`LANES`; ``needs_you`` iff the lane is ``needs_you``, ``lane_reason`` says why it
+    is not); served text is clipped and host-path / barrier-checked (`served.served_text`), and ``refs`` sets
+    ``workstream``, ``unit_key``, ``repo``, ``card_id`` and ``created_ms`` (``None`` when absent)."""
+    if lane not in LANES:
+        raise ValueError(f"unknown inbox lane {lane!r}")
+    out = {"id": item_id(kind, ident), "kind": kind, "needs_you": lane == "needs_you", "lane": lane,
+           "lane_reason": served_text(lane_reason, roots=roots),
            "title": served_text(title, TITLE_MAX_CHARS, roots) or KIND_LABELS[kind],
            "sentence": SENTENCES[kind], "context": served_text(context, roots=roots)}
     out.update({key: refs.get(key) for key in ("workstream", "unit_key", "repo", "card_id", "created_ms")})
@@ -70,24 +79,43 @@ def _unit_ms(unit: Mapping[str, Any]) -> Optional[int]:
     return last.get("ended_ms") or last.get("started_ms")
 
 
+def rejection_lane(change: Optional[Mapping[str, Any]], retry: Optional[str]) -> tuple[str, Optional[str]]:
+    """``(lane, lane_reason)`` of a ``review_rejection`` whose unit serves ``change`` (`ChangeV2`, ``state`` its
+    `change_lifecycle`): ``maintenance`` once the forge reports it merged or closed, ``handled`` while a Build retry
+    runs (``retry``: its reason), ``maintenance`` while its lifecycle is unconfirmed, else ``needs_you``."""
+    state = (change or {}).get("state", "unknown")
+    cid = (change or {}).get("change_id")
+    name = f"Change #{cid}" if type(cid) is int else f"Change {cid}" if cid else "The Change"
+    if state == "merged":
+        return "maintenance", f"{name} was merged on the forge without a countersign."
+    if state == "closed":
+        return "maintenance", f"{name} was closed on the forge."
+    if retry:
+        return "handled", f"{retry.rstrip('.')}."
+    if state != "open":
+        return "maintenance", f"{name} is not confirmed open on the forge yet; a refresh re-checks it."
+    return "needs_you", None
+
+
 def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping[str, Any],
                roots: Sequence[str] = ()) -> list[Item]:
     """``publish_change`` (a publishable unit), ``land_change`` (an enabled land action: verified, Merge Gate green at
-    head, policy ``ask``) and ``review_rejection`` (a countersign action: needs the owner only while it is enabled,
-    i.e. no Build retry runs; while one runs, its disabled reason is the retry context and sentence)."""
+    head, policy ``ask``) and ``review_rejection`` (a countersign action, in its `rejection_lane`: while a Build retry
+    runs, its disabled reason is the retry context and sentence)."""
     ident = (detail["workstream"], unit["key"])
     common: dict[str, Any] = {**base, "unit_key": unit["key"], "created_ms": _unit_ms(unit), "title": unit["title"], "roots": roots}
     out = []
     if unit["state"] == "human":
-        out.append(make_item("publish_change", ident, needs_you=True, context=detail["title"],
+        out.append(make_item("publish_change", ident, context=detail["title"],
                              actions_=_of_kind(unit, "publish_change"), **common))
     land = [a for a in _of_kind(unit, "land_change") if a["enabled"]]
     if land:
-        out.append(make_item("land_change", ident, needs_you=True, context=detail["title"], actions_=land, **common))
+        out.append(make_item("land_change", ident, context=detail["title"], actions_=land, **common))
     sign = _of_kind(unit, "countersign")
     if sign:
         reason = sign[0]["disabled_reason"]
-        item = make_item("review_rejection", ident, needs_you=sign[0]["enabled"], context=reason or unit["badge"],
+        lane, why = rejection_lane(unit.get("change"), None if sign[0]["enabled"] else reason)
+        item = make_item("review_rejection", ident, lane=lane, lane_reason=why, context=reason or unit["badge"],
                          actions_=[*sign, *_of_kind(unit, "revoke_countersign")], **common)
         out.append({**item, "sentence": f"{reason.rstrip('.')}."} if reason else item)
     return out
@@ -96,26 +124,29 @@ def unit_items(unit: Mapping[str, Any], detail: Mapping[str, Any], base: Mapping
 def reply_items(replies: Iterable[Mapping[str, Any]], roots: Sequence[str] = (), **base: Any) -> list[Item]:
     """One ``reply_blocked`` item per `attention_facts` ``reply`` fact: ``actions: []``, the block reason as context;
     ``base`` sets ``workstream``, ``repo`` and ``deep_link``."""
-    return [make_item("reply_blocked", (base.get("workstream"), card["card_id"]), needs_you=True,
-                      title=card["title"] or card["card_id"], context=card["reason"], unit_key=card["unit_key"],
-                      card_id=card["card_id"], created_ms=card["created_ms"], roots=roots, **base) for card in replies]
+    return [make_item("reply_blocked", (base.get("workstream"), card["card_id"]), title=card["title"] or card["card_id"],
+                      context=card["reason"], unit_key=card["unit_key"], card_id=card["card_id"],
+                      created_ms=card["created_ms"], roots=roots, **base) for card in replies]
 
 
 def workstream_items(view: WorkstreamView, roots: Sequence[str] = ()) -> list[Item]:
     """Every inbox item of one workstream: replies to needs-input cards (``actions: []``, the block reason as
-    context), designs awaiting approval (with their approve / revision actions) and the unit items."""
+    context), designs awaiting approval (with their approve / revision actions) and the unit items; all of them
+    ``maintenance`` once the workstream is closed."""
     detail, facts = view
     name = detail["workstream"]
     base: dict[str, Any] = {"workstream": name, "repo": detail["repo"], "deep_link": f"/v2/workstreams/{name}"}
     out = reply_items(facts["reply"], roots, **base)
     for card in facts["designs"]:
         acts = [a for a in detail["actions"] if a["pins"].get("card_id") == card["card_id"]]
-        out.append(make_item("approve_design", (name, card["card_id"]), needs_you=True,
-                             title=card["title"] or card["card_id"], context=detail["title"], actions_=acts,
+        out.append(make_item("approve_design", (name, card["card_id"]), title=card["title"] or card["card_id"],
+                             context=detail["title"], actions_=acts,
                              unit_key=card["unit_key"], card_id=card["card_id"], created_ms=card["created_ms"],
                              roots=roots, **base))
     for unit in detail["units"]:
         out += unit_items(unit, detail, base, roots)
+    if facts.get("closed") is True:
+        return [{**i, "needs_you": False, "lane": "maintenance", "lane_reason": CLOSED_REASON} for i in out]
     return out
 
 
@@ -130,7 +161,7 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
     (`workstream_needs`), ``units`` (unit key -> its first item, needs-you first: `workstreams.with_attention`) and
     ``framing_need`` (``{item_id, kind}`` of the first needs-you item outside every unit, else ``None``)."""
     items = order_items(workstream_items(view, roots))
-    needs = [i for i in items if i["needs_you"]]
+    needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
     for item in items:
         if item["unit_key"] is not None:
@@ -142,16 +173,24 @@ def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str
                                                                            "kind": framing["kind"]}}
 
 
+def _repo_names(repo: Mapping[str, Any]) -> set[str]:
+    return {_lower(repo.get("slug")), _lower(repo.get("repo"))} - {""}
+
+
 def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]], bool],
-                  roots: Sequence[str] = ()) -> list[Item]:
+                  roots: Sequence[str] = (), active: Collection[str] = ()) -> list[Item]:
     """One ``approve_harness`` item per kept repository whose live harness digest is not approved (its
-    ``approve_harness`` action pins that digest and is disabled with a reason in a worker context)."""
+    ``approve_harness`` action pins that digest and is disabled with a reason in a worker context): ``needs_you``
+    while an ``active`` workstream (its lowercase repository names) is on that repository, else ``maintenance``."""
     out = []
     for repo in payload.get("repos") or ():
         approve = _of_kind(repo["harness"], "approve_harness")
         if approve and keep(repo):
             slug = repo["slug"]
-            out.append(make_item("approve_harness", (slug, repo["harness"]["live_digest"]), needs_you=True,
+            waiting = bool(_repo_names(repo) & set(active))
+            out.append(make_item("approve_harness", (slug, repo["harness"]["live_digest"]),
+                                 lane="needs_you" if waiting else "maintenance",
+                                 lane_reason=None if waiting else IDLE_HARNESS_REASON,
                                  title=f"Approve the harness of {slug}", context=repo["harness"]["reason"],
                                  repo=slug, deep_link=f"/v2/repos/{slug}/harness", actions_=approve, roots=roots))
     return out
@@ -161,21 +200,24 @@ def harness_items(payload: Mapping[str, Any], keep: Callable[[Mapping[str, Any]]
 
 
 def order_items(items: Iterable[Item]) -> list[Item]:
-    """Needs-you items first, then newest first (undated last), then by id: a total, deterministic order."""
-    return sorted(items, key=lambda i: (not i["needs_you"], i["created_ms"] is None, -(i["created_ms"] or 0), i["id"]))
+    """By lane (`LANES`: needs you, being handled, maintenance), then newest first (undated last), then by id: a total,
+    deterministic order."""
+    return sorted(items, key=lambda i: (LANES.index(i["lane"]), i["created_ms"] is None, -(i["created_ms"] or 0),
+                                        i["id"]))
 
 
 def summarize(items: Sequence[Item], running_count: int, audit_count: int,
               global_need_you: Optional[int] = None) -> dict[str, Any]:
-    """``{need_you_count, running_count, audit_count, preview, outside_need_you_count}``: the needs-you count, the
-    open audit findings in scope, the first `PREVIEW_MAX` needs-you items as ``{kind, title}`` (``items`` already in
-    `order_items` order) and, given the global needs-you count, the needs-you items outside this scope (never
-    negative; ``None`` without it)."""
-    needs = [i for i in items if i["needs_you"]]
+    """``{need_you_count, running_count, audit_count, preview, outside_need_you_count, maintenance_count}``: the
+    needs-you count, the open audit findings in scope, the first `PREVIEW_MAX` needs-you items as ``{kind, title}``
+    (``items`` already in `order_items` order), given the global needs-you count the needs-you items outside this
+    scope (never negative; ``None`` without it) and the ``maintenance`` lane count."""
+    needs = [i for i in items if i["lane"] == "needs_you"]
     outside = None if global_need_you is None else max(0, global_need_you - len(needs))
     return {"need_you_count": len(needs), "running_count": running_count, "audit_count": audit_count,
             "preview": [{"kind": i["kind"], "title": i["title"]} for i in needs[:PREVIEW_MAX]],
-            "outside_need_you_count": outside}
+            "outside_need_you_count": outside,
+            "maintenance_count": sum(1 for i in items if i["lane"] == "maintenance")}
 
 
 def _lower(value: Any) -> str:
@@ -187,7 +229,8 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
                 loose: Iterable[Mapping[str, Any]] = (), *, global_need_you: Optional[int] = None,
                 focus_ids: Optional[Collection[str]] = None) -> dict[str, Any]:
     """The `GET /v2/inbox` body over in-scope ``views`` and the in-scope workstream-less reply facts ``loose``
-    (`workstreams.loose_replies`); in ``session`` scope harness items are kept only for the session's repositories.
+    (`workstreams.loose_replies`); in ``session`` scope harness items are kept only for the session's repositories,
+    and a harness item needs you only while an ``active`` in-scope workstream is on its repository.
     ``summary.audit_count`` counts the open audit findings in scope: the views' own in ``session`` scope, every
     ``flagged`` row in ``global`` scope. ``running_count`` is the scope's live running card count
     (`metrics.scope_running_count`), ``global_need_you`` sets ``summary.outside_need_you_count`` (`summarize`),
@@ -197,8 +240,8 @@ def build_inbox(scope: str, views: Sequence[WorkstreamView], repos_payload: Mapp
     session = scope == "session"
     items = [i for view in views for i in workstream_items(view, roots)]
     items += reply_items(loose, roots, workstream=None, repo=None, deep_link=LOOSE_LINK)
-    items += harness_items(repos_payload, lambda r: not session or bool({_lower(r.get("slug")), _lower(r.get("repo"))}
-                                                                       & repo_names), roots)
+    active = {_lower(d["repo"]) for d, _ in views if d["active"]} - {""}
+    items += harness_items(repos_payload, lambda r: not session or bool(_repo_names(r) & repo_names), roots, active)
     audits = sum(len(f["audit"]) for _, f in views) if session else sum(1 for _ in flagged)
     if focus_ids is not None:
         items = [{**i, "in_session": i["id"] in focus_ids} for i in items]
@@ -224,3 +267,18 @@ def scope_inbox(read: Any, session: bool, repos_payload: Mapping[str, Any], root
     if session:
         return body("session", read.focus, global_need_you=body("global", read)["summary"]["need_you_count"])
     return body("global", read, focus_ids={i["id"] for i in body("session", read.focus)["items"]})
+
+
+def countersign_refresh_targets(views: Iterable[WorkstreamView]) -> list[Mapping[str, Any]]:
+    """The Merge Gate refresh targets (`attention_facts` ``gate_targets``) of every ``review_rejection`` whose Change
+    is not confirmed open (``maintenance`` lane or ``unknown`` lifecycle): `POST /v2/refresh` kicks them
+    (`repos.kick_gate_refresh_if_due` drops settled and fresh ones) so a still-open Change is re-confirmed."""
+    out: list[Mapping[str, Any]] = []
+    for view in views:
+        detail, facts = view
+        unknown = {u["key"] for u in detail["units"] if (u["change"] or {}).get("state") == "unknown"}
+        pins = {(_lower(a["pins"]["repo"]), a["pins"]["change_id"]) for i in workstream_items(view)
+                if i["kind"] == "review_rejection" and (i["lane"] == "maintenance" or i["unit_key"] in unknown)
+                for a in i["actions"] if a["kind"] == "countersign"}
+        out += [t for t in facts["gate_targets"] if (_lower(t["repo_slug"]), t["change_id"]) in pins]
+    return out
