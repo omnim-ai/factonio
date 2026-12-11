@@ -188,9 +188,25 @@ class TestCommandDigest(unittest.TestCase):
         self.assertFalse(evaluate_approval_match(digest, record, required_commands=[["make", "arch"]])[0])
 
 
-# The live dogfood harness declares no hook `report`, so its digest must stay the exact pre-report digest; update it
-# only when `.factonio/` intentionally changes an auto-executed command.
-DOGFOOD_DIGEST = "1ec0224dcffcba0c5db105e798b7e6b121d02cbc26345fd3fc096020e2aa54ad"
+# The live schema-v4 dogfood harness digest (its three report hooks included); update it only when `.factonio/`
+# intentionally changes an auto-executed command or a hook `report`.
+DOGFOOD_DIGEST = "3349a8d04dc611df5ae8a865852bfeee48dd92146890fd4c4e08b19c348388e0"
+# The synthetic report-free `MANIFEST` digest, pinned so report support never moves report-free harnesses.
+REPORT_FREE_MANIFEST_DIGEST = "8a4810bb631642c3287bdd6658cdaea5d282353543b838dc0795582a5cd7b036"
+_SARIF_ZERO_ERRORS = {"max_error_count": 0.0, "max_note_count": None, "max_total_count": None, "max_warning_count": None}
+DOGFOOD_HOOK_REPORTS = [
+    {"hook": "python-file-structure",
+     "command": "mkdir -p build/factonio && python3 .factonio/structure_check.py --no-base --sarif build/factonio/structure.sarif",
+     "report": {"parser": "sarif", "path": "build/factonio/structure.sarif", "thresholds": _SARIF_ZERO_ERRORS}},
+    {"hook": "desktop-structure", "command": "bun run desktop:structure",
+     "report": {"parser": "sarif", "path": "build/factonio/structure-js.sarif", "thresholds": _SARIF_ZERO_ERRORS}},
+    {"hook": "o11y-traces",
+     "command": "mkdir -p build/factonio/o11y && python3 tools/emit_self_traces.py --out build/factonio/o11y/spans.json",
+     "report": {"parser": "otel_traces", "path": "build/factonio/o11y/spans.json",
+                "thresholds": {"max_duration_ms": None, "max_error_spans": 0.0, "max_orphan_spans": 0.0,
+                               "max_p95_duration_ms": None, "min_spans": 1.0},
+                "required_attributes": ["factonio.phase", "service.name"]}},
+]
 REPORT = {"parser": "sarif", "path": "out/lint.sarif"}
 
 
@@ -208,9 +224,10 @@ class TestReportApproval(unittest.TestCase):
         from factonio.harness.approval import read_live_harness
 
         self.assertNotIn("hook_reports", extract_harness_commands(MANIFEST))
+        self.assertEqual(compute_harness_command_digest(MANIFEST)[0], REPORT_FREE_MANIFEST_DIGEST)
         manifest, md = read_live_harness(PLUGIN_ROOT)
         digest, commands = compute_harness_command_digest(manifest, md)
-        self.assertNotIn("hook_reports", commands)
+        self.assertEqual(commands["hook_reports"], DOGFOOD_HOOK_REPORTS)
         self.assertEqual(digest, DOGFOOD_DIGEST)
 
     def test_adding_changing_or_removing_a_report_moves_the_digest(self):

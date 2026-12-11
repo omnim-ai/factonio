@@ -1043,8 +1043,8 @@ class TestMutationManifestWiring(unittest.TestCase):
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],
                          ["eval-skills-bloat-sensitivity", "panel-consensus-trace-sensitivity",
-                          "fast-path-trace-sensitivity", "desktop-arch-purity-sensitivity",
-                          "desktop-arch-sdk-sensitivity"])
+                          "fast-path-trace-sensitivity", "publish-merge-trace-sensitivity",
+                          "desktop-arch-purity-sensitivity", "desktop-arch-sdk-sensitivity"])
         for desktop in probes[-2:]:
             self.assertEqual(desktop["command"], "bun run desktop:arch")
             self.assertIn('bun "$d/tools/desktop/desktop-gate.ts" arch', desktop["negative_command"])

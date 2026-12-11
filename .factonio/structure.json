@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "max_file_loc": 1000,
+  "include": [
+    "src/factonio/**/*.py",
+    "dashboard/**/*.py",
+    "tools/**/*.py"
+  ],
+  "exclude": [
+    "src/factonio/harness/templates/**",
+    ".factonio/**",
+    "build/**",
+    "dist/**",
+    "node_modules/**",
+    ".venv/**"
+  ],
+  "overrides": {}
+}

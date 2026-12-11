@@ -940,6 +940,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
     """The committed `.factonio/` harness for this repository stays valid, complete, and drift-free."""
 
     REQUIRED_HOOKS = ("compileall", "ruff-static", "mypy-core", "desktop-syntax", "repo-integrity", "skill-bloat")
+    FORMAL_SPECS = ("panel-consensus-formal", "fast-path-formal", "publish-merge-formal")
 
     def _manifest(self) -> dict[str, Any]:
         path = PLUGIN_ROOT / ".factonio" / "harness.json"
@@ -951,7 +952,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
         from factonio.harness import REQUIRED_SECTIONS, discover_harness
 
         manifest = self._manifest()
-        self.assertEqual(manifest["schema_version"], 3)
+        self.assertEqual(manifest["schema_version"], 4)
         self.assertIsNone(manifest["base_commit"])
         self.assertEqual(manifest["repo"], "omnim-ai/factonio")
         hooks = {h["name"]: h for h in manifest["hooks"]}
@@ -969,7 +970,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
             self.assertEqual(sum(needle in c and 'HERMES_HOME="$d"' in c and "mktemp -d" in c for c in probe["commands"]), 1,
                              needle)
         md = (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8")
-        self.assertIn("schema_version 3", md)
+        self.assertIn("schema_version 4", md)
         self.assertNotIn("(`invariant`,", md)
         self.assertIn("| `cli-readonly` | Read-only CLI queries (read-only) |", md)
         drive = "\n".join(manifest["phases"]["drive"])
@@ -1025,15 +1026,14 @@ class TestRepoDogfoodHarness(unittest.TestCase):
             self.assertEqual((chk["doctor"], chk["hook_results"]), (None, None))
             self.assertFalse(chk["gate_loosening"]["loosened"], chk["gate_loosening"])
             declared = {h["name"]: h for h in chk["hooks"]}
-            for name in (*self.REQUIRED_HOOKS, "architecture-invariants", "panel-consensus-formal", "fast-path-formal"):
+            for name in (*self.REQUIRED_HOOKS, "architecture-invariants", *self.FORMAL_SPECS):
                 self.assertIn(name, declared)
                 self.assertFalse(declared[name].get("optional"), name)
             formal = chk["formal_invariants"]
             self.assertTrue(formal["checked"])
             self.assertEqual((formal["errors"], formal["dead_cover_globs"], formal["unresolved_sync_commits"],
                               formal["stale_formal_specs"]), ([], [], [], []))
-            self.assertEqual({i["name"]: i["status"] for i in formal["invariants"]},
-                             {"panel-consensus-formal": "in_sync", "fast-path-formal": "in_sync"})
+            self.assertEqual({i["name"]: i["status"] for i in formal["invariants"]}, dict.fromkeys(self.FORMAL_SPECS, "in_sync"))
 
             audit = audit_harness(str(repo))
             self.assertEqual((audit["severity"], audit["drifted"]), ("clean", False), audit)
