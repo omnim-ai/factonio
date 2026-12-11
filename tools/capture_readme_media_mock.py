@@ -50,6 +50,7 @@ export const V2_TAXONOMY = {
   phases: [{ code: 'build', label: 'Build' }, { code: 'merge', label: 'Merge' }, { code: 'verify', label: 'Verify' }],
   card_phases: [['define', 'Define'], ['design', 'Design'], ['build', 'Build'], ['verify-code', 'Code Check'], ['verify-behavior', 'Behavior Check'],
     ['verify-formal', 'Formal Check']].map(([code, label]) => ({ code, label })),
+  evidence_keys: ['change_id', 'pr_number', 'head_sha', 'commit', 'proof_command', 'url'],
 };
 export const V2_EVENTS_FIRST = { cursor: 'c1', reset: false, events: [] };
 export const V2_REFRESH = { summaries_kicked: true, gate_refresh_kicked: false };
@@ -154,16 +155,17 @@ export const V2_WORKSTREAM_DETAIL_RATE = { ...V2_SUMMARY_DESIGN_FIELDS, arenas: 
 const ledgerItem = (o) => ({
   ts: new Date(o.ts_ms).toISOString(), code: o.canonical_code, kind: o.canonical_code, category: 'gate', importance: 'key', result: null,
   result_label: 'Recorded', result_tone: 'info', actor: 'orchestrator', actor_kind: 'system', workstream: V2_WS, repo: V2_REPO, repo_registered: true,
-  card_id: null, phase: null, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [], ...o,
+  card_id: null, phase: null, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [], finding_resolution: null, ...o,
 });
 export const V2_TRAIL = {
   items: [
     ledgerItem({ id: 'd_v2fixture0003', ts_ms: V2_NOW - 300000, canonical_code: 'note', label: 'Note', category: 'human', actor: 'human', actor_kind: 'human', phase: 'merge', why: 'Checked the Insights capture against the prototype at 1240px.', evidence: { screenshot: 'docs/images/dashboard.png' } }),
     ledgerItem({ id: 'd_v2fixture0001', ts_ms: V2_NOW - 900000, canonical_code: 'land_change', label: 'Change landed', result: 'merged', result_label: 'Merged', result_tone: 'ok', card_id: 't_9c9cc2a2', phase: 'merge', why: 'PR #351 merged after every gate passed.', evidence: { change_id: 351, head_sha: '06c2ff04' } }),
-    ledgerItem({ id: 'd_v2fixture0002', ts_ms: V2_NOW - 86400000 - 3600000, canonical_code: 'override_code_check', label: 'Override', category: 'human', importance: 'attention', actor: 'human', actor_kind: 'human', result_tone: 'warn', result_label: 'Override', phase: 'verify', why: 'Accepted a flaky e2e timeout on PR #349.', evidence: { failing_check: 'e2e-linux' }, flagged: true, flag_kinds: ['weak_evidence'] }),
+    ledgerItem({ id: 'd_v2fixture0002', ts_ms: V2_NOW - 86400000 - 3600000, canonical_code: 'override_code_check', label: 'Override', category: 'human', importance: 'attention', actor: 'human', actor_kind: 'human', result_tone: 'warn', result_label: 'Override', phase: 'verify', why: 'Accepted a flaky e2e timeout on PR #349.', evidence: { failing_check: 'e2e-linux' }, flagged: true, flag_kinds: ['weak_evidence'], finding_resolution: 'note_only' }),
   ],
   next_cursor: null, has_more: false, total_count: 3,
   facets: { by_category: { gate: 1, human: 2 }, by_repo: { [V2_REPO]: 3 }, by_result_tone: { ok: 1, info: 1, warn: 1 }, by_actor_kind: { system: 1, human: 2 } },
+  evidence_draft: { model_configured: false },
 };
 
 // `GET /v2/trail?workstream=<ws>&unit=pr:352&preset=human&limit=20`: the Inspector's `Decisions on this unit`.

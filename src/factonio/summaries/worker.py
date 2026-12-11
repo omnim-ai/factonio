@@ -105,6 +105,19 @@ def get_plugin_llm() -> Any:
         return _PLUGIN_LLM["llm"]
 
 
+def set_plugin_host(ctx: Any) -> None:
+    """Bind the host plugin context (``None`` unbinds) whose public ``dispatch_tool`` / ``redact_text`` an evidence
+    draft uses; called from ``register(ctx)``."""
+    with _PLUGIN_LLM_LOCK:
+        _PLUGIN_LLM["host"] = ctx
+
+
+def get_plugin_host() -> Any:
+    """The bound host plugin context, else ``None``."""
+    with _PLUGIN_LLM_LOCK:
+        return _PLUGIN_LLM.get("host")
+
+
 def plugin_llm_complete(llm: Any, model_info: Mapping[str, Any], messages: list[dict[str, str]], *, task: str,
                         max_tokens: int, timeout_s: float, purpose: str) -> str:
     """One ``llm.complete`` call on ``task``'s auxiliary slot; returns the response text.

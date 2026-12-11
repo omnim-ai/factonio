@@ -52,6 +52,12 @@ AUX_TASK_SPECS: tuple[dict[str, str], ...] = (
         "display_name": "Factonio: Summary",
         "description": "Optional, off until configured: low-cost model for human-readable Workstream, Unit and Card names and plain-English attention summaries.",
     },
+    {
+        "key": "factonio_evidence",
+        "phase": "evidence",
+        "display_name": "Factonio: Evidence",
+        "description": "Optional, off until configured: low-cost model that drafts evidence rows for a flagged Ledger decision from its Trail, card and session (read-only; nothing is recorded until you save).",
+    },
 )
 
 DEFAULT_SETTINGS: dict[str, Any] = {

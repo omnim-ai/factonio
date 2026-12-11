@@ -69,6 +69,17 @@ def v2_decision_request(request: Request, body: dict[str, Any]) -> tuple[str, di
     }, key
 
 
+EVIDENCE_DRAFT_FIELDS = ("decision_id",)
+
+
+def evidence_draft_decision_id(body: dict[str, Any]) -> str:
+    """The ``decision_id`` of a strictly validated `POST /v2/trail/evidence-draft` body (``HTTPException`` 422 on an
+    unknown key or a missing, non-string, blank or control-character id; nothing is coerced)."""
+    if any(k not in EVIDENCE_DRAFT_FIELDS for k in body):
+        raise validation.unprocessable(f"Unknown field; allowed: {', '.join(EVIDENCE_DRAFT_FIELDS)}.")
+    return str(validation.require_clean_str(body, "decision_id", required=True))
+
+
 def is_json_media_type(content_type: Optional[str]) -> bool:
     """FastAPI's JSON body rule: no ``Content-Type``, ``application/json`` or ``application/*+json``."""
     media = (content_type or "").split(";", 1)[0].strip().lower()

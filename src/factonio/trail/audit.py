@@ -25,6 +25,7 @@ from ..foundation.validators import (
     validate_unit_slug,
 )
 from ..foundation.vocabulary import (
+    ARTIFACT_KEYS as ARTIFACT_KEYS,
     AUDIT_FINDING_KINDS,
     CLOSE_CHANGE_REASONS,
     MECHANICAL_VERIFY_DECISIONS,
@@ -48,11 +49,6 @@ from .store import (
 
 _HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
 _OVERRIDE_DECISION_TOKENS = ("override", "countersign")
-_ARTIFACT_KEYS = (
-    "change_id", "pr_number", "head_sha", "commit", "patch_id", "command", "proof", "proof_command", "repro",
-    "panel_id", "tests_passed", "tests_run", "occurrences", "url", "files", "decision_id", "gate",
-    "verdict", "lane_count",
-)
 _ESCALATION_RESULTS = frozenset(
     {"blocked", "escalated", "needs_input", "reject", "inconclusive", "conflict", "proof_failed", "fail"}
 )
@@ -241,14 +237,14 @@ def _weak_evidence_finding(
     override = any(tok in decision_l for tok in _OVERRIDE_DECISION_TOKENS)
     if not (family in _HIGH_STAKES_PHASES or override):
         return None
-    if any(not _is_nullish(evidence.get(k)) for k in _ARTIFACT_KEYS):
+    if any(not _is_nullish(evidence.get(k)) for k in ARTIFACT_KEYS):
         return None
     why_stakes = "override/countersign decision" if override else f"high-stakes phase '{family}'"
     return _finding(
         "weak_evidence",
         head,
         f"{why_stakes.capitalize()} cites no verifiable artifact "
-        f"(expected one of: {', '.join(_ARTIFACT_KEYS)}).",
+        f"(expected one of: {', '.join(ARTIFACT_KEYS)}).",
     )
 
 
@@ -399,7 +395,7 @@ def audit_trail_evidence(
 
     - ``missing_evidence``: blank ``why`` or empty / all-null ``evidence``.
     - ``weak_evidence``: a ``verify`` / ``escape`` / ``retro`` / ``merge`` / ``publish`` row, or an override /
-      countersign decision, whose evidence names no verifiable artifact (`_ARTIFACT_KEYS`).
+      countersign decision, whose evidence names no verifiable artifact (`ARTIFACT_KEYS`).
     - ``unclosed_escalation``: an ``escape`` row or an escalating ``result`` with no later active
       resolving row in the same scope (``(workstream, card_id)``, or the workstream when no card is set).
       A row whose evidence names a numbered ``change_id`` / ``pr_number`` (or its ``gate.`` form) is also closed by

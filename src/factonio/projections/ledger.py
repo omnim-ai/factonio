@@ -28,6 +28,7 @@ from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
 from ..trail.store import COLUMNS, read_trail_snapshot, row_to_dict
 from .. import trail
 from . import memo, taxonomy
+from .evidence import finding_resolution
 from .watermark import STORE_UNAVAILABLE, StoreUnavailableError, has_table, open_trail, trail_anchor, trail_max_rowid
 
 CURSOR_VERSION = 1
@@ -238,6 +239,8 @@ def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], register
     result_label, result_tone = taxonomy.classify_result(result)
     repo, kinds = _opt(row.get("repo_slug")), sorted(set(flags.get(str(row["id"]), ())))
     successors = list(superseded_by)
+    resolution = finding_resolution(flagged=bool(kinds), is_override=_is_override(kind, code),
+                                    is_reserved=code.strip().lower() in trail.RESERVED_SYSTEM_DECISIONS)
     return {
         "id": str(row["id"]), "ts": str(row.get("ts") or ""), "ts_ms": ts_ms(row.get("ts")), "code": code,
         "canonical_code": cls.canonical_code, "label": cls.label, "category": cls.category,
@@ -248,6 +251,7 @@ def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], register
         "card_id": _opt(row.get("card_id")), "phase": _opt(row.get("phase")), "why": str(row.get("why") or ""),
         "evidence": scrub_host_paths(evidence), "supersedes_id": _opt(row.get("supersedes_id")),
         "superseded_by": successors, "is_superseded": bool(successors), "flagged": bool(kinds), "flag_kinds": kinds,
+        "finding_resolution": resolution,
     }
 
 
@@ -513,6 +517,38 @@ def load_item(decision_id: str, registered: Mapping[str, Mapping[str, Any]]) -> 
     except (sqlite3.Error, OSError) as exc:
         raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
     return found[0][1] if found else None
+
+
+MAX_CARD_ROWS = 50
+
+
+def load_draft_rows(decision_id: str, registered: Mapping[str, Mapping[str, Any]]
+                    ) -> Optional[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """``(item, card rows)`` from one read snapshot: the public item of ``decision_id`` (as `load_item` serves it) and
+    the newest `MAX_CARD_ROWS` other active rows of its card (``[]`` without a card); ``None`` when absent (an
+    absent store included). `StoreUnavailableError` when `trail.db` exists but cannot be read."""
+    try:
+        with open_trail() as conn:
+            if conn is None or not has_table(conn, "decisions"):
+                return None
+            with read_trail_snapshot(conn):
+                raw = conn.execute("SELECT card_id FROM decisions WHERE id = ?", (decision_id,)).fetchone()
+                if raw is None:
+                    return None
+                sup, slugs = _superseded_map(conn), frozenset(registered)
+                flags, public = _audit_flags(conn), redactor(path_prefixes(registered))
+
+                def scan(where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+                    return [i for _, i in _items(conn, "SELECT * FROM decisions WHERE " + where, params, sup=sup,
+                                                 registered=slugs, flags=flags, public=public)]
+
+                item = scan("id = ?", (decision_id,))[0]
+                card = str(raw["card_id"] or "")
+                siblings = scan("card_id = ? AND id != ?" + _ORDER + " LIMIT ?", (card, decision_id, MAX_CARD_ROWS)) \
+                    if card.strip() else []
+    except (sqlite3.Error, OSError) as exc:
+        raise StoreUnavailableError(STORE_UNAVAILABLE) from exc
+    return item, [s for s in siblings if not s["is_superseded"]]
 
 
 def load_override_target(decision_id: str) -> Optional[bool]:

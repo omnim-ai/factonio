@@ -531,6 +531,22 @@ def resolve_explicit_summary_model(repo_slug: Optional[str] = None) -> Optional[
     return None
 
 
+EVIDENCE_TASK = "factonio_evidence"
+
+
+def resolve_explicit_evidence_model() -> Optional[dict[str, Any]]:
+    """The opt-in ``auxiliary.factonio_evidence`` model when explicitly configured, else ``None`` (zero model calls).
+
+    Only the auxiliary slot counts: there is no per-repository override and no worker-profile fallback."""
+    try:
+        provider, model, _effort = _read_aux_slot(EVIDENCE_TASK)
+    except Exception:
+        return None
+    if not model:
+        return None
+    return {"phase": "evidence", "provider": provider or None, "model": model, "source": f"auxiliary.{EVIDENCE_TASK}"}
+
+
 def _resolve_design_effective(configured: str) -> tuple[str, str, Optional[str]]:
     """(effective, reason, claude_bin); probes `claude` only for an explicit ``claude-design``."""
     if configured == "off":

@@ -11,16 +11,16 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 __all__ = [
     "API_VERSION", "StatusResponse", "ActionDescriptor", "ActionInputV2", "ActionV2", "V2ErrorDetail", "V2Error",
     "TaxonomyDecisionType", "TaxonomyResult", "TaxonomyEntry", "TaxonomyPhase", "TaxonomyResponse", "ChangeEvent",
-    "EventsResponse",
-    "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse", "VerifyPanelMemberV2",
-    "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2", "DoctorSummaryV2",
-    "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
-    "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile", "InsightsPhaseDuration",
-    "InsightsResponse",
-    "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2",
-    "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2",
-    "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse",
-    "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse",
+    "EventsResponse", "PolicyFieldV2", "ModelFieldV2", "PolicyDefaultsV2", "RepoHarnessV2", "RepoV2", "ReposResponse",
+    "VerifyPanelMemberV2", "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2",
+    "DoctorSummaryV2", "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
+    "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
+    "InsightsPhaseDuration", "InsightsResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "UnitSummaryV2",
+    "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2", "MergeGateCellV2",
+    "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2", "RetryV2",
+    "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2",
+    "InboxResponse", "V2RefreshResponse", "EvidenceDraftFlagV2", "EvidenceDraftRequest", "EvidenceDraftRowV2",
+    "UnverifiedClaimV2", "DraftSourceV2", "EvidenceDraftV2", "DraftModelV2", "EvidenceDraftResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -71,8 +71,7 @@ INBOX_PREVIEW_MAX: Final = 5
 
 
 class AttentionPreviewV2(_Wire):
-    kind: InboxKindV2
-    title: str
+    kind: InboxKindV2; title: str
 
 
 class AttentionSummaryV2(_Wire):
@@ -184,8 +183,7 @@ class ActionV2(_Wire):
 
 
 class V2ErrorDetail(_Wire):
-    code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable"]
-    message: str
+    code: Literal["invalid_request", "not_found", "conflict", "forbidden", "store_unavailable", "busy"]; message: str
 
 
 class V2Error(_Wire):
@@ -195,27 +193,22 @@ class V2Error(_Wire):
 
 
 class TaxonomyDecisionType(_Wire):
-    code: str
-    label: str
+    code: str; label: str
     category: Literal["human", "gate", "lifecycle", "verification", "audit", "system"]
     importance: Literal["routine", "key", "attention"]
     aliases: list[str]
 
 
 class TaxonomyResult(_Wire):
-    code: str
-    label: str
-    tone: Literal["ok", "bad", "warn", "info", "muted"]
+    code: str; label: str; tone: Literal["ok", "bad", "warn", "info", "muted"]
 
 
 class TaxonomyEntry(_Wire):
-    code: str
-    label: str
+    code: str; label: str
 
 
 class TaxonomyPhase(_Wire):
-    code: str
-    label: str
+    code: str; label: str
 
 
 class TaxonomyResponse(_Wire):
@@ -230,6 +223,7 @@ class TaxonomyResponse(_Wire):
     inbox_kinds: list[TaxonomyEntry]
     phases: list[TaxonomyPhase]  # exactly the phases `POST /v2/trail/decisions` accepts
     card_phases: list[TaxonomyEntry]  # every card phase code (`define` .. `verify-formal`) and its label
+    evidence_keys: list[str]  # the evidence keys that name a verifiable artifact (one closes a finding)
 
     @model_validator(mode="after")
     def _aliases_disjoint(self) -> "TaxonomyResponse":
@@ -405,8 +399,7 @@ class WatchdogPolicyV2(_Wire):
 
 
 class DoctorCheckV2(_Wire):
-    name: str
-    ok: bool
+    name: str; ok: bool
 
 
 class DoctorSummaryV2(_Wire):
@@ -482,11 +475,13 @@ class LedgerItem(_Wire):
     is_superseded: bool
     flagged: bool
     flag_kinds: list[str]
+    finding_resolution: Optional[Literal["correction", "note_only"]] = None  # how a flagged row's finding closes
 
     @model_validator(mode="after")
     def _consistent(self) -> "LedgerItem":
-        if self.is_superseded != bool(self.superseded_by) or self.flagged != bool(self.flag_kinds):
-            raise ValueError("is_superseded / flagged must agree with superseded_by / flag_kinds")
+        if self.is_superseded != bool(self.superseded_by) or self.flagged != bool(self.flag_kinds) \
+                or self.flagged != (self.finding_resolution is not None):
+            raise ValueError("is_superseded / flagged / finding_resolution must agree with superseded_by / flag_kinds")
         return self
 
 
@@ -499,6 +494,9 @@ class LedgerFacets(_Wire):
     by_actor_kind: dict[str, int]
 
 
+class EvidenceDraftFlagV2(_Wire): model_configured: bool  # whether `Draft from session` may call a model
+
+
 class LedgerResponse(_Wire):
     """`GET /v2/trail`: a newest-first keyset page; follow ``next_cursor`` (as ``before``) while ``has_more``."""
 
@@ -507,6 +505,7 @@ class LedgerResponse(_Wire):
     has_more: bool
     total_count: int
     facets: LedgerFacets
+    evidence_draft: EvidenceDraftFlagV2
 
     @model_validator(mode="after")
     def _cursor_iff_more(self) -> "LedgerResponse":
@@ -523,6 +522,18 @@ class TrailDecisionResponseV2(_Wire):
     replayed: bool
 
 
+# `POST /v2/trail/evidence-draft` (read-only): grounded rows only, every ``value`` literally in its ``quote``.
+class EvidenceDraftRequest(_Wire): decision_id: str
+class EvidenceDraftRowV2(_Wire): key: str; value: str; source: str; ref: str; quote: str; confidence: Literal["high", "medium", "low"]
+class UnverifiedClaimV2(_Wire): claim: str; reason: str
+class DraftSourceV2(_Wire): kind: str; available: bool; reason: Optional[str]  # kind: open enum (trail | card | session | model)
+class EvidenceDraftV2(_Wire): kind: Literal["correction", "note"]; phase: str; why: str; evidence: list[EvidenceDraftRowV2]
+class DraftModelV2(_Wire): slot: str; model_short: str
+class EvidenceDraftResponse(_Wire):
+    decision_id: str; status: Literal["drafted", "partial", "nothing_found"]; closes_finding: bool; draft: EvidenceDraftV2
+    unverified: list[UnverifiedClaimV2]; sources: list[DraftSourceV2]; model: Optional[DraftModelV2]
+
+
 # --- /v2 insights -----------------------------------------------------------------------------------------------
 
 _FINITE_WIRE = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
@@ -536,13 +547,11 @@ class InsightsPassTally(_Wire):
 
 
 class InsightsEscapes(_Wire):
-    escaped: int
-    verified: int
+    escaped: int; verified: int
 
 
 class InsightsRetries(_Wire):
-    retries: int
-    units: int
+    retries: int; units: int
 
 
 class InsightsBucket(_Wire):
@@ -874,8 +883,7 @@ class PanelV2(_Wire):
 
 
 class CountersignV2(_Wire):
-    id: str
-    panel_id: Optional[str]
+    id: str; panel_id: Optional[str]
 
 
 class RetryV2(_Wire):
