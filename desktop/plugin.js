@@ -3021,7 +3021,6 @@ function newDraft(mode, target, phases) {
     decision: mode === "override" ? overrideCodes(target)[0] ?? ACCEPT_RISK : "",
     evidence: mode === "override" || mode === "evidence" ? [{ key: "", value: "" }] : [],
     ack: false,
-    draftedWith: null,
     applied: null
   };
 }
@@ -3032,6 +3031,7 @@ function applyEvidenceDraft(draft, res) {
   const taken = new Set(own.map((r) => r.key.trim()).filter((k) => k !== ""));
   const kept = [];
   const drafted = [];
+  const drafter = res.model === null ? "deterministic" : `model:${res.model.model_short}`;
   for (const { key, value, ...prov } of res.draft.evidence) {
     const k = key.trim();
     if (taken.has(k)) {
@@ -3039,13 +3039,12 @@ function applyEvidenceDraft(draft, res) {
       continue;
     }
     taken.add(k);
-    drafted.push({ key, value, prov });
+    drafted.push({ key, value, prov: { ...prov, drafter } });
   }
   return {
     ...draft,
     evidence: [...own, ...drafted],
     why: draft.why.trim() === "" ? res.draft.why : draft.why,
-    draftedWith: res.model === null ? "deterministic" : `model:${res.model.model_short}`,
     applied: { added: drafted.length, kept }
   };
 }
@@ -3105,6 +3104,13 @@ function context(target, scope) {
     out["repo"] = target.repo;
   return out;
 }
+function draftedWith(rows) {
+  const drafters = [...new Set(rows.flatMap((r) => r.prov === undefined ? [] : [r.prov.drafter]))];
+  const models = drafters.filter((d) => d !== "deterministic");
+  if (models.length > 0)
+    return models.join(",");
+  return drafters.length > 0 ? "deterministic" : null;
+}
 function decisionBody(draft, target, scope) {
   const body = { kind: draft.kind, why: draft.why.trim(), phase: draft.phase, ...context(target, scope) };
   if (draft.kind === "correction" && target !== null)
@@ -3115,8 +3121,9 @@ function decisionBody(draft, target, scope) {
   if (duplicateKey(rows) !== null)
     throw new Error("decisionBody: duplicate evidence keys");
   const evidence = Object.fromEntries(rows.map((r) => [r.key.trim(), r.value.trim()]));
-  if (draft.draftedWith !== null && rows.some((r) => r.prov !== undefined))
-    evidence["drafted_with"] = draft.draftedWith;
+  const drafted = draftedWith(rows);
+  if (drafted !== null)
+    evidence["drafted_with"] = drafted;
   if (Object.keys(evidence).length > 0)
     body["evidence"] = evidence;
   body["confirmed"] = true;

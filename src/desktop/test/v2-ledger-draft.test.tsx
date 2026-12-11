@@ -9,7 +9,7 @@ import type { Hit, HostNode, Mounted, QueryResult } from './harness'
 import { byAttr, deferred, env, find, findAll, get, makeEvent, mountArea, must, normText, setLocation, tick } from './harness'
 import type { EvidenceDraftResponse, LedgerItem, LedgerResponse } from '../types/api.generated'
 
-const { applyEvidenceDraft, decisionBody, newDraft } = await import('../views/ledger/draft')
+const { applyEvidenceDraft, decisionBody, draftedWith, newDraft } = await import('../views/ledger/draft')
 const { presetOptions } = await import('../views/ledger/filters')
 const { findingText } = await import('../views/ledger/LedgerRow')
 const { STYLES } = await import('../styles/styles')
@@ -129,11 +129,11 @@ describe('pure: findings in words, Flagged count and applying a draft', () => {
   })
 
   test('a draft keeps the owner rows, drops blank and earlier drafted rows, fills an empty Text and names its drafter', () => {
-    const base = { ...newDraft('evidence', must(ROWS[0]), TAXONOMY.phases), evidence: [{ key: 'pr', value: '1' }, { key: '', value: '' }, { key: 'old', value: 'x', prov: { source: 'Card', ref: 'r', quote: 'x', confidence: 'low' as const } }] }
+    const base = { ...newDraft('evidence', must(ROWS[0]), TAXONOMY.phases), evidence: [{ key: 'pr', value: '1' }, { key: '', value: '' }, { key: 'old', value: 'x', prov: { source: 'Card', ref: 'r', quote: 'x', confidence: 'low' as const, drafter: 'deterministic' } }] }
     const out = applyEvidenceDraft(base, draftRes())
-    expect([out.evidence.map(r => [r.key, r.prov?.source ?? null]), out.why, out.draftedWith])
-      .toEqual([[['pr', null], ['pr_number', 'Row evidence'], ['commit', 'Session']], 'PR #349 landed; the row recorded it under merged_pr.', 'model:claude-haiku-4-5'])
-    expect([applyEvidenceDraft({ ...base, why: 'Mine.' }, draftRes({ model: null })).why, applyEvidenceDraft(base, draftRes({ model: null })).draftedWith]).toEqual(['Mine.', 'deterministic'])
+    expect([out.evidence.map(r => [r.key, r.prov?.source ?? null, r.prov?.drafter ?? null]), out.why])
+      .toEqual([[['pr', null, null], ['pr_number', 'Row evidence', 'model:claude-haiku-4-5'], ['commit', 'Session', 'model:claude-haiku-4-5']], 'PR #349 landed; the row recorded it under merged_pr.'])
+    expect([applyEvidenceDraft({ ...base, why: 'Mine.' }, draftRes({ model: null })).why, applyEvidenceDraft(base, draftRes({ model: null })).evidence.map(r => r.prov?.drafter ?? null)]).toEqual(['Mine.', [null, 'deterministic', 'deterministic']])
     const nothing = draftRes({ status: 'nothing_found', draft: { kind: 'correction', phase: 'merge', why: 'x', evidence: [] } })
     expect(applyEvidenceDraft(base, nothing)).toBe(base)
     // `drafted_with` rides along only while a drafted row survives the owner's edits.
@@ -144,13 +144,35 @@ describe('pure: findings in words, Flagged count and applying a draft', () => {
   })
 
   test('owner rows win: a proposed key an owner row (typed or edited) holds is skipped and counted as kept', () => {
-    const prov = { source: 'Card', ref: 'r', quote: 'x', confidence: 'low' as const }
+    const prov = { source: 'Card', ref: 'r', quote: 'x', confidence: 'low' as const, drafter: 'model:claude-haiku-4-5' }
     const evidence = [{ key: ' pr_number ', value: '777' }, { key: 'commit', value: 'mine', prov, edited: true }, { key: 'url', value: 'old', prov }]
     const out = applyEvidenceDraft({ ...newDraft('evidence', must(ROWS[0]), TAXONOMY.phases), evidence }, draftRes())
     expect([out.evidence.map(r => [r.key, r.value, r.edited === true]), out.applied]).toEqual([[[' pr_number ', '777', false], ['commit', 'mine', true]], { added: 0, kept: ['pr_number', 'commit'] }])
     // An edited drafted row still makes the correction draft-derived.
     expect(decisionBody({ ...out, phase: 'merge' }, must(ROWS[0]), '')['evidence']).toEqual({ pr_number: '777', commit: 'mine', drafted_with: 'model:claude-haiku-4-5' })
     expect(() => decisionBody({ ...out, evidence: [...evidence, { key: 'pr_number', value: '1' }] }, must(ROWS[0]), '')).toThrow('duplicate evidence keys')
+  })
+
+  test('drafted_with comes from the surviving drafted rows: a retry never relabels a kept row, and no model is ever dropped', () => {
+    const A = draftRes({ model: { slot: 'factonio_evidence', model_short: 'model-A' } })
+    const res = (model: string | null, key: string) => draftRes({ model: model === null ? null : { slot: 'factonio_evidence', model_short: model }, draft: { ...A.draft, evidence: [{ key, value: 'v', source: 'Card', ref: 'c', quote: 'q', confidence: 'low' }] } })
+    const first = applyEvidenceDraft({ ...newDraft('evidence', must(ROWS[0]), TAXONOMY.phases), phase: 'merge', why: 'W.' }, A)
+    const edited = { ...first, evidence: first.evidence.map((r, i) => (i === 1 ? { ...r, value: 'mine', edited: true } : r)) }
+    const saved = (d: typeof first) => (decisionBody(d, must(ROWS[0]), '')['evidence'] as Rec | undefined)?.['drafted_with']
+    // 1. A deterministic retry adds a row beside the kept edited model-A row.
+    const det = applyEvidenceDraft(edited, res(null, 'url'))
+    expect([det.evidence.map(r => [r.key, r.prov?.drafter]), saved(det)]).toEqual([[['commit', 'model:model-A'], ['url', 'deterministic']], 'model:model-A'])
+    // 2. Deleting the kept model-A row leaves only the deterministic one.
+    expect(saved({ ...det, evidence: det.evidence.filter(r => r.key !== 'commit') })).toBe('deterministic')
+    // 3. A no-op retry (nothing found, or every proposal colliding) keeps model-A.
+    const nothing = draftRes({ model: null, status: 'nothing_found', draft: { ...A.draft, evidence: [] } })
+    expect([saved(applyEvidenceDraft(edited, nothing)), saved(applyEvidenceDraft(edited, res(null, 'commit')))]).toEqual(['model:model-A', 'model:model-A'])
+    // 4. A model-B retry keeps model-A alongside; removing the model-B row reverts to model-A.
+    const both = applyEvidenceDraft(edited, res('model-B', 'url'))
+    expect([saved(both), saved({ ...both, evidence: both.evidence.filter(r => r.key !== 'url') })]).toEqual(['model:model-A,model:model-B', 'model:model-A'])
+    // 5. With every drafted row gone, only the owner's rows are saved and drafted_with is omitted.
+    expect(decisionBody({ ...det, evidence: [{ key: 'pr_number', value: '7' }] }, must(ROWS[0]), '')['evidence']).toEqual({ pr_number: '7' })
+    expect([draftedWith([]), draftedWith([{ key: 'k', value: 'v' }])]).toEqual([null, null])
   })
 })
 
@@ -400,6 +422,27 @@ describe('Draft from session', () => {
     click(act(l.at(), 'save'))
     await settle()
     expect(postsTo(l.m, '/v2/trail/decisions')[0]?.['evidence']).toEqual({ pr_number: '350', commit: 'owner-corrected-commit', url: 'https://x/pr/350', drafted_with: 'model:claude-haiku-4-5' })
+  })
+
+  test('a deterministic retry beside an edited model row saves the model attribution; removing that row saves deterministic', async () => {
+    const saveAfterRetry = async (removeEdited: boolean) => {
+      let next = draftRes()
+      const l = openEvidence(() => next)
+      click(act(l.at(), 'draft-evidence'))
+      await settle()
+      change(get(l.at(), byAttr('aria-label', 'Evidence 2 value')), 'mine')
+      const res = draftRes({ model: null })
+      next = { ...res, draft: { ...res.draft, evidence: [{ key: 'url', value: 'https://x/pr/349', source: 'Card', ref: 'c', quote: 'pr/349', confidence: 'low' }] } }
+      click(act(l.at(), 'draft-evidence'))
+      await settle()
+      expect(evInputs(l.at())).toEqual(['commit', 'mine', 'url', 'https://x/pr/349'])
+      if (removeEdited) click(act(l.at(), 'ev-remove'))
+      click(act(l.at(), 'save'))
+      await settle()
+      return postsTo(l.m, '/v2/trail/decisions')[0]?.['evidence']
+    }
+    expect(await saveAfterRetry(false)).toEqual({ commit: 'mine', url: 'https://x/pr/349', drafted_with: 'model:claude-haiku-4-5' })
+    expect(await saveAfterRetry(true)).toEqual({ url: 'https://x/pr/349', drafted_with: 'deterministic' })
   })
 
   test('two rows with the same key are rejected on Save rather than one silently dropped', async () => {

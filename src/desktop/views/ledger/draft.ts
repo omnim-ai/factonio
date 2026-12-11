@@ -7,8 +7,11 @@ export type DecisionKind = 'note' | 'correction' | 'override'
 
 export const isAnchored = (mode: ComposerMode): boolean => mode === 'evidence' || mode === 'finding-note'
 
-/** Where a drafted row came from, as served by `POST /v2/trail/evidence-draft`. */
-export type Provenance = Pick<EvidenceDraftRowV2, 'source' | 'ref' | 'quote' | 'confidence'>
+/**
+ * Where a drafted row came from, as served by `POST /v2/trail/evidence-draft`, and its drafter: `deterministic` or
+ * `model:<model_short>` of the response that proposed it (a retry never relabels rows it did not propose).
+ */
+export type Provenance = Pick<EvidenceDraftRowV2, 'source' | 'ref' | 'quote' | 'confidence'> & { readonly drafter: string }
 
 /** `edited`: the owner changed a drafted row; a later draft keeps it like the owner's own rows. */
 export interface EvidenceRow { readonly key: string; readonly value: string; readonly prov?: Provenance; readonly edited?: boolean }
@@ -27,8 +30,6 @@ export interface Draft {
   readonly evidence: readonly EvidenceRow[]
   /** Override only: the explicit acknowledgement. */
   readonly ack: boolean
-  /** `deterministic` or `model:<model_short>` once a served draft filled the form, else null. */
-  readonly draftedWith: string | null
   readonly applied: DraftApplied | null
 }
 
@@ -68,7 +69,6 @@ export function newDraft(mode: ComposerMode, target: LedgerItem | null, phases: 
     decision: mode === 'override' ? overrideCodes(target)[0] ?? ACCEPT_RISK : '',
     evidence: mode === 'override' || mode === 'evidence' ? [{ key: '', value: '' }] : [],
     ack: false,
-    draftedWith: null,
     applied: null,
   }
 }
@@ -84,17 +84,17 @@ export function applyEvidenceDraft(draft: Draft, res: Pick<EvidenceDraftResponse
   const taken = new Set(own.map(r => r.key.trim()).filter(k => k !== ''))
   const kept: string[] = []
   const drafted: EvidenceRow[] = []
+  const drafter = res.model === null ? 'deterministic' : `model:${res.model.model_short}`
   for (const { key, value, ...prov } of res.draft.evidence) {
     const k = key.trim()
     if (taken.has(k)) { kept.push(k); continue }
     taken.add(k)
-    drafted.push({ key, value, prov })
+    drafted.push({ key, value, prov: { ...prov, drafter } })
   }
   return {
     ...draft,
     evidence: [...own, ...drafted],
     why: draft.why.trim() === '' ? res.draft.why : draft.why,
-    draftedWith: res.model === null ? 'deterministic' : `model:${res.model.model_short}`,
     applied: { added: drafted.length, kept },
   }
 }
@@ -156,6 +156,17 @@ function context(target: LedgerItem | null, scope: string): Record<string, strin
   return out
 }
 
+/**
+ * `evidence.drafted_with` from the drafters of the surviving drafted rows, else null: their distinct models in row
+ * order (a deterministic row never hides a model one), or `deterministic` when no model drafted any of them.
+ */
+export function draftedWith(rows: readonly EvidenceRow[]): string | null {
+  const drafters = [...new Set(rows.flatMap(r => (r.prov === undefined ? [] : [r.prov.drafter])))]
+  const models = drafters.filter(d => d !== 'deterministic')
+  if (models.length > 0) return models.join(',')
+  return drafters.length > 0 ? 'deterministic' : null
+}
+
 /** The `POST /v2/trail/decisions` body without its `idempotency_key`. */
 export function decisionBody(draft: Draft, target: LedgerItem | null, scope: string): Record<string, unknown> {
   const body: Record<string, unknown> = { kind: draft.kind, why: draft.why.trim(), phase: draft.phase, ...context(target, scope) }
@@ -164,8 +175,8 @@ export function decisionBody(draft: Draft, target: LedgerItem | null, scope: str
   const rows = draft.evidence.filter(filled)
   if (duplicateKey(rows) !== null) throw new Error('decisionBody: duplicate evidence keys')
   const evidence: Record<string, string> = Object.fromEntries(rows.map(r => [r.key.trim(), r.value.trim()]))
-  // Only while a drafted row survives the owner's edits is the correction draft-derived.
-  if (draft.draftedWith !== null && rows.some(r => r.prov !== undefined)) evidence['drafted_with'] = draft.draftedWith
+  const drafted = draftedWith(rows)
+  if (drafted !== null) evidence['drafted_with'] = drafted
   if (Object.keys(evidence).length > 0) body['evidence'] = evidence
   body['confirmed'] = true
   return body
