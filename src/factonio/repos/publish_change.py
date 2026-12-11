@@ -47,7 +47,7 @@ _facade = sys.modules[__package__]
 
 _PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
 _PUBLISH_EVIDENCE_KEYS = (
-    "repo", "branch", "base_branch", "head_sha", "expected_head_sha", "change_id", "url", "draft",
+    "repo", "branch", "base_branch", "head_sha", "expected_head_sha", "change_id", "url", "draft", "worktree_cleanup",
 )
 
 
@@ -461,7 +461,17 @@ def _create_via_forge(
         return finish("error", "readback_mismatch",
                       f"live change does not match the verified publish (head {summary.head_sha or '?'} vs {sha}, "
                       f"base {summary.base_branch or '?'} vs {target_base})")
-    result.update(head_sha=summary.head_sha, ok=True, published=True)
+    return _finish_published(finish, result, entry, clean_branch, sha)
+
+
+def _finish_published(finish: _Finish, result: dict[str, Any], entry: dict[str, Any], branch: str,
+                      sha: str) -> dict[str, Any]:
+    """The confirmed publish (pushed, open Change read back at exactly ``sha``): release the clean owned worktrees
+    holding ``branch`` at ``sha`` (the local branch is kept) into ``worktree_cleanup``, which never flips ``ok`` /
+    ``published``, then write the one ``published`` row carrying it."""
+    result.update(head_sha=sha, ok=True, published=True)
+    result["worktree_cleanup"] = _facade._guarded_cleanup(entry, branch, lambda: _facade._branch_housekeeping(
+        entry, branch, sha, trigger="publish", delete_branch=False))
     return finish("published", "published")
 
 
@@ -469,6 +479,7 @@ def _create_and_verify_pr(
     finish: _Finish,
     result: dict[str, Any],
     body_text: str,
+    entry: dict[str, Any],
     *,
     full_repo: str,
     target_base: str,
@@ -496,16 +507,13 @@ def _create_and_verify_pr(
         return finish("error", "readback_failed", f"gh pr create succeeded but live PR readback failed: {detail}")
 
     live_head, live_base = _apply_live_pr(result, live)
-    if result["change_id"] is None or live_head != sha or live_base != target_base:
+    if result["change_id"] is None or live_head != sha or live_base != target_base or result["state"] != "OPEN":
         return finish(
             "error", "readback_mismatch",
             f"live PR does not match the verified publish (head {live_head or '?'} vs {sha}, "
-            f"base {live_base or '?'} vs {target_base})",
+            f"base {live_base or '?'} vs {target_base}, state {result['state'] or '?'} vs OPEN)",
         )
-    result["head_sha"] = live_head
-    result["ok"] = True
-    result["published"] = True
-    return finish("published", "published")
+    return _finish_published(finish, result, entry, clean_branch, live_head)
 
 
 def publish_pr(
@@ -600,6 +608,6 @@ def publish_pr(
         return _create_via_forge(finish, result, body_text, entry, target_base=target_base, clean_branch=clean_branch,
                                  clean_title=clean_title, draft=draft, sha=sha)
     return _create_and_verify_pr(
-        finish, result, body_text, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
+        finish, result, body_text, entry, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
         clean_title=clean_title, draft=draft, sha=sha, host=repo_host(entry),
     )

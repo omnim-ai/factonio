@@ -15,12 +15,13 @@ __all__ = [
     "VerifyPanelMemberV2", "VerifyPanelV2", "WatchdogPolicyV2", "OtlpEndpointV2", "TelemetryPolicyV2", "DoctorCheckV2",
     "DoctorSummaryV2", "PolicyResponse", "LedgerItem", "LedgerFacets", "LedgerResponse", "TrailDecisionResponseV2",
     "InsightsPassTally", "InsightsEscapes", "InsightsRetries", "InsightsBucket", "InsightsTile",
-    "InsightsPhaseDuration", "InsightsResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "UnitSummaryV2",
-    "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2", "CheckV2", "MergeGateCellV2",
-    "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2", "CountersignV2", "RetryV2",
-    "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2", "AttentionSummaryV2", "InboxItemV2",
-    "InboxResponse", "V2RefreshResponse", "EvidenceDraftFlagV2", "EvidenceDraftRequest", "EvidenceDraftRowV2",
-    "UnverifiedClaimV2", "DraftSourceV2", "EvidenceDraftV2", "DraftModelV2", "EvidenceDraftResponse",
+    "InsightsPhaseDuration", "InsightsResponse", "FramingV2", "UnitNeedRefV2", "FramingActiveV2", "FramingLatestV2",
+    "FramingStepV2", "UnitSummaryV2", "WorkstreamNeedV2", "WorkstreamSummaryV2", "WorkstreamListResponse", "StageV2",
+    "CheckV2", "MergeGateCellV2", "MergeGateV2", "ChangeV2", "CardV2", "RoundV2", "PanelLaneV2", "PanelV2",
+    "CountersignV2", "RetryV2", "UnitDetailV2", "ArenaV2", "WorkstreamDetailResponse", "AttentionPreviewV2",
+    "AttentionSummaryV2", "InboxItemV2", "InboxResponse", "V2RefreshResponse", "EvidenceDraftFlagV2",
+    "EvidenceDraftRequest", "EvidenceDraftRowV2", "UnverifiedClaimV2", "DraftSourceV2", "EvidenceDraftV2",
+    "DraftModelV2", "EvidenceDraftResponse",
 ]
 
 # Bumped only on an authorized breaking change; additive fields and capabilities keep it.
@@ -133,7 +134,6 @@ class ActionDescriptor(_Wire):
 
 
 # --- /v2 ---------------------------------------------------------------------------------------------------------
-
 
 class ActionInputV2(_Wire):
     """A value the human supplies before posting an `ActionV2` (posted under ``name`` beside the pins)."""
@@ -287,8 +287,8 @@ class ModelFieldV2(_Wire):
     reasoning_effort_source: PolicySource
 
 
-class PolicyDefaultsV2(_Wire):
-    """Every inheritable repository setting at the global level."""
+class _PolicyFieldsV2(_Wire):
+    """Every inheritable repository setting; the approval policies never resolve to ``auto`` by a fallback."""
 
     merge_policy: PolicyFieldV2
     merge_method: PolicyFieldV2
@@ -303,16 +303,16 @@ class PolicyDefaultsV2(_Wire):
     flag_audit: PolicyFieldV2
 
     @model_validator(mode="after")
-    def _never_auto_by_fallback(self) -> "PolicyDefaultsV2":
-        _check_ask_fallback(self)
+    def _never_auto_by_fallback(self) -> "_PolicyFieldsV2":
+        for name in ("merge_policy", "publish_policy", "design_approval"):
+            field = getattr(self, name)
+            if field.effective not in ("ask", "auto") or (field.source == "invalid" and field.effective != "ask"):
+                raise ValueError(f"{name} must resolve to ask or auto, and to ask when invalid")
         return self
 
 
-def _check_ask_fallback(policy: Any) -> None:
-    for name in ("merge_policy", "publish_policy", "design_approval"):
-        field = getattr(policy, name)
-        if field.effective not in ("ask", "auto") or (field.source == "invalid" and field.effective != "ask"):
-            raise ValueError(f"{name} must resolve to ask or auto, and to ask when invalid")
+class PolicyDefaultsV2(_PolicyFieldsV2):
+    """Every inheritable repository setting at the global level."""
 
 
 class RepoHarnessV2(_Wire):
@@ -340,8 +340,8 @@ class RepoHarnessV2(_Wire):
         return self
 
 
-class RepoV2(_Wire):
-    """`GET /v2/repos/{slug}`: one registered repository (never its checkout path)."""
+class RepoV2(_PolicyFieldsV2):
+    """`GET /v2/repos/{slug}`: one registered repository (never its checkout path), its settings first."""
 
     slug: str
     repo: Optional[str]
@@ -350,24 +350,8 @@ class RepoV2(_Wire):
     url: Optional[str]
     default_branch: Optional[str]
     has_required_checks: bool
-    merge_policy: PolicyFieldV2
-    merge_method: PolicyFieldV2
-    publish_policy: PolicyFieldV2
-    max_retries: PolicyFieldV2
-    gate_verify_on_ci: PolicyFieldV2
-    overlap_rebase_policy: PolicyFieldV2
-    default_rigor: PolicyFieldV2
-    design_provider: PolicyFieldV2
-    design_approval: PolicyFieldV2
-    o11y_check: PolicyFieldV2
-    flag_audit: PolicyFieldV2
     models: dict[str, ModelFieldV2]
     harness: RepoHarnessV2
-
-    @model_validator(mode="after")
-    def _never_auto_by_fallback(self) -> "RepoV2":
-        _check_ask_fallback(self)
-        return self
 
 
 class ReposResponse(_Wire):
@@ -378,24 +362,15 @@ class ReposResponse(_Wire):
 
 
 class VerifyPanelMemberV2(_Wire):
-    label: str
-    vendor: Optional[str]
-    model_short: Optional[str]
-    reasoning_effort: Optional[str]
+    label: str; vendor: Optional[str]; model_short: Optional[str]; reasoning_effort: Optional[str]
 
 
 class VerifyPanelV2(_Wire):
-    source: PolicySource
-    valid: bool
-    warning: Optional[str]
-    advisories: list[str]
-    members: list[VerifyPanelMemberV2]
+    source: PolicySource; valid: bool; warning: Optional[str]; advisories: list[str]; members: list[VerifyPanelMemberV2]
 
 
 class WatchdogPolicyV2(_Wire):
-    interval_minutes: int
-    stale_heartbeat_minutes: int
-    initial_progress_minutes: int
+    interval_minutes: int; stale_heartbeat_minutes: int; initial_progress_minutes: int
 
 
 class DoctorCheckV2(_Wire):
@@ -405,10 +380,7 @@ class DoctorCheckV2(_Wire):
 class DoctorSummaryV2(_Wire):
     """Path-free Doctor summary: no ``detail`` text."""
 
-    ok: bool
-    failing: list[str]
-    warnings_count: int
-    checks: list[DoctorCheckV2]
+    ok: bool; failing: list[str]; warnings_count: int; checks: list[DoctorCheckV2]
 
 
 class OtlpEndpointV2(_Wire):
@@ -437,13 +409,8 @@ class PolicyResponse(_Wire):
     """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog, trace export and
     Doctor."""
 
-    defaults: PolicyDefaultsV2
-    phase_models: dict[str, ModelFieldV2]
-    verify_panel: VerifyPanelV2
-    precedence: list[str]
-    watchdog: WatchdogPolicyV2
-    telemetry: TelemetryPolicyV2
-    doctor: DoctorSummaryV2
+    defaults: PolicyDefaultsV2; phase_models: dict[str, ModelFieldV2]; verify_panel: VerifyPanelV2
+    precedence: list[str]; watchdog: WatchdogPolicyV2; telemetry: TelemetryPolicyV2; doctor: DoctorSummaryV2
 
 
 class LedgerItem(_Wire):
@@ -555,13 +522,8 @@ class InsightsRetries(_Wire):
 
 
 class InsightsBucket(_Wire):
-    start_ms: int
-    end_ms: int
-    code_check: InsightsPassTally
-    behavior_check: InsightsPassTally
-    escapes: InsightsEscapes
-    retries: InsightsRetries
-    workstreams_started: int
+    start_ms: int; end_ms: int; code_check: InsightsPassTally; behavior_check: InsightsPassTally
+    escapes: InsightsEscapes; retries: InsightsRetries; workstreams_started: int
 
 
 class InsightsTile(_Wire):
@@ -581,11 +543,7 @@ class InsightsTile(_Wire):
 class InsightsPhaseDuration(_Wire):
     model_config = _FINITE_WIRE
 
-    phase: str
-    label: str
-    median_seconds: Optional[float]
-    p90_seconds: Optional[float]
-    count: int
+    phase: str; label: str; median_seconds: Optional[float]; p90_seconds: Optional[float]; count: int
 
 
 class InsightsResponse(_Wire):
@@ -628,15 +586,11 @@ def _non_negative(value: Optional[int], field: str) -> None:
 
 
 class FramingV2(_Wire):
-    define: Optional[str]
-    design: Optional[str]
+    define: Optional[str]; design: Optional[str]
 
 
 class ChangeV2(_Wire):
-    forge: Optional[str]
-    change_id: int | str
-    url: Optional[str]
-    head_sha: Optional[str]
+    forge: Optional[str]; change_id: int | str; url: Optional[str]; head_sha: Optional[str]
 
 
 STATUS_LINE_MAX: Final = 80
@@ -662,6 +616,34 @@ class FramingActiveV2(_Wire):
     anchor_epoch_ms: Optional[int]
 
 
+class FramingLatestV2(_Wire):
+    """The newest card of a framing step; live seconds = ``active_seconds + (now - anchor) / 1000``."""
+
+    card_id: str
+    title: str
+    status: str
+    vendor: Optional[str]
+    model_short: Optional[str]
+    active_seconds: int = Field(ge=0)
+    anchor_epoch_ms: Optional[int]
+
+
+class FramingStepV2(_Wire):
+    """The Define or Design stage of a workstream: ``latest`` is its newest card (live seconds as `CardV2`) and
+    ``need`` its first needs-you inbox item; ``awaiting`` is a design waiting for the owner's approval."""
+
+    phase: Literal["define", "design"]
+    label: str
+    status: Literal["pending", "running", "pass", "warn", "fail", "skipped", "awaiting"]
+    card_count: int = Field(ge=0)
+    latest: Optional[FramingLatestV2]
+    wall_seconds: Optional[int] = Field(ge=0)
+    started_ms: Optional[int]
+    ended_ms: Optional[int]
+    need: Optional[UnitNeedRefV2]
+    arena_count: int = Field(ge=0)
+
+
 def _check_focus(scope: str, marks: list[Optional[bool]]) -> None:
     """``in_session`` marks: all ``null`` (no ``focus_session``; always in ``session`` scope) or all set."""
     if (scope == "session" or None in marks) and any(m is not None for m in marks):
@@ -683,7 +665,7 @@ class _UnitFieldsV2(_Wire):
     key: str
     title: str
     state: UnitStateV2
-    spine: list[StageStatusV2]
+    spine: list[StageStatusV2] = Field(min_length=len(_UNIT_STAGES), max_length=len(_UNIT_STAGES))  # Build .. Merge Gate
     badge: str
     tone: Optional[ToneV2]
     change: Optional[ChangeV2]
@@ -698,13 +680,6 @@ class UnitSummaryV2(_UnitFieldsV2):
     active_seconds: int  # the unit detail's timers: live seconds = active_seconds + sum((now - a) / 1000)
     live_anchors_ms: list[int]
     need: Optional[UnitNeedRefV2]  # the unit's first needs-you inbox item
-
-    @field_validator("spine")
-    @classmethod
-    def _four(cls, value: list[str]) -> list[str]:
-        if len(value) != len(_UNIT_STAGES):
-            raise ValueError("spine must hold exactly the 4 unit stages")
-        return value
 
     @model_validator(mode="after")
     def _line(self) -> "UnitSummaryV2":
@@ -738,12 +713,16 @@ class _WorkstreamFieldsV2(_Wire):
     latest_activity_ms: Optional[int]
     created_ms: Optional[int]
     version: str
+    human_decision_count: Optional[int] = Field(ge=0)  # unsuperseded `GET /v2/trail?preset=human` rows of the ws
+    framing_steps: list[FramingStepV2]  # exactly Define, then Design
 
     @model_validator(mode="after")
     def _workstream_consistent(self) -> "_WorkstreamFieldsV2":
         _check_workstream(self.status, self.tone, (self.planned_units, self.done_units, self.running_count,
                                                    self.needs_you_count, self.latest_activity_ms, self.created_ms))
         _non_blank(self.title, "title")
+        if [s.phase for s in self.framing_steps] != ["define", "design"]:
+            raise ValueError("framing_steps must be the define and design steps, in order")
         return self
 
 
@@ -795,11 +774,7 @@ class WorkstreamListResponse(_Wire):
 
 
 class StageV2(_Wire):
-    stage: UnitStageV2
-    label: str
-    status: StageStatusV2
-    started_ms: Optional[int]
-    ended_ms: Optional[int]
+    stage: UnitStageV2; label: str; status: StageStatusV2; started_ms: Optional[int]; ended_ms: Optional[int]
 
     @model_validator(mode="after")
     def _ordered(self) -> "StageV2":
@@ -825,61 +800,35 @@ class CheckV2(_Wire):
 
 
 class MergeGateCellV2(_Wire):
-    key: str
-    label: str
-    state: ToneV2
+    key: str; label: str; state: ToneV2
     value: Optional[str]  # the cell's word ("Passed", "Approved", "Up to date", ...)
 
 
 class MergeGateV2(_Wire):
-    state: StageStatusV2
-    method: Optional[str]
-    head_sha: Optional[str]
-    cells: list[MergeGateCellV2]
-    snapshot_ms: Optional[int]
-    stale: bool
+    state: StageStatusV2; method: Optional[str]; head_sha: Optional[str]; cells: list[MergeGateCellV2]
+    snapshot_ms: Optional[int]; stale: bool
 
 
 class CardV2(_Wire):
     """One card of a round: server-inferred ``vendor`` / ``model_short`` and integer timers (``anchor_epoch_ms``:
     start of the open run of a running card; live seconds = ``active_seconds + (now - anchor) / 1000``)."""
 
-    id: str
-    phase: Optional[str]
-    title: str
-    status: str
-    verdict: Optional[str]
-    vendor: Optional[str]
-    model_short: Optional[str]
-    active_seconds: Optional[int]
-    anchor_epoch_ms: Optional[int]
-    panel_id: Optional[str]
+    id: str; phase: Optional[str]; title: str; status: str; verdict: Optional[str]; vendor: Optional[str]
+    model_short: Optional[str]; active_seconds: Optional[int]; anchor_epoch_ms: Optional[int]; panel_id: Optional[str]
 
 
 class RoundV2(_Wire):
-    index: int
-    started_ms: Optional[int]
-    ended_ms: Optional[int]
-    duration_seconds: Optional[int]
-    verdicts: dict[str, str]
-    cards: list[CardV2]
+    index: int; started_ms: Optional[int]; ended_ms: Optional[int]; duration_seconds: Optional[int]
+    verdicts: dict[str, str]; cards: list[CardV2]
 
 
 class PanelLaneV2(_Wire):
-    card_id: str
-    phase: Optional[str]
-    status: str
-    verdict: Optional[str]
-    vendor: Optional[str]
+    card_id: str; phase: Optional[str]; status: str; verdict: Optional[str]; vendor: Optional[str]
     model_short: Optional[str]
 
 
 class PanelV2(_Wire):
-    id: str
-    consensus: str
-    has_disagreement: bool
-    dissent_lead: Optional[str]
-    lanes: list[PanelLaneV2]
+    id: str; consensus: str; has_disagreement: bool; dissent_lead: Optional[str]; lanes: list[PanelLaneV2]
 
 
 class CountersignV2(_Wire):
@@ -929,12 +878,7 @@ class UnitDetailV2(_UnitFieldsV2):
 
 
 class ArenaV2(_Wire):
-    arena_id: str
-    title: Optional[str]
-    status: str
-    target: str
-    created_ms: Optional[int]
-    candidate_count: int
+    arena_id: str; title: Optional[str]; status: str; target: str; created_ms: Optional[int]; candidate_count: int
 
 
 class WorkstreamDetailResponse(_WorkstreamFieldsV2):

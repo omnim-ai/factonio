@@ -3,8 +3,9 @@
 Public facade for the ``repos/`` subpackage. Every public name and every legacy test seam of the
 former monolithic ``repos.py`` is importable from here. Submodules call the patchable seams
 (``_run_gh``, ``_run_git``, ``_run_git_ro``, ``_graphql_sleep``, ``_require_clean_str``,
-``inspect_github_repo``, ``audit_worktrees``, ``_dirty_inventory``, ``tempfile``) through this module at call time,
-so ``mock.patch("factonio.repos._run_gh", ...)`` reaches every caller in every submodule.
+``inspect_github_repo``, ``audit_worktrees``, ``_dirty_inventory``, ``_guarded_cleanup``, ``_branch_housekeeping``,
+``tempfile``) through this module at call time, so ``mock.patch("factonio.repos._run_gh", ...)`` reaches every
+caller in every submodule.
 """
 
 from __future__ import annotations
@@ -164,6 +165,8 @@ _run_git_ro = git_ops.run_git_ro_default
 _graphql_sleep = pr_gate.graphql_sleep_default
 _require_clean_str = require_clean_str
 _dirty_inventory = worktrees.dirty_inventory
+_guarded_cleanup = worktrees.guarded_cleanup
+_branch_housekeeping = worktrees.housekeep_branch
 
 # Legacy private names of the former ``repos.py`` that callers and tests still import.
 _CLEARABLE_REPO_FIELDS = repo_fields.CLEARABLE_REPO_FIELDS

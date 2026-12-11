@@ -15,6 +15,11 @@ const V2_REPO = 'omnim-ai-factonio';
 const V2_WS = 'omnim-ai-factonio-ui-v2-w2-thin-desktop-ui';
 const V2_HEAD = '9c4e1a27d3b5f6a7c8d9e0f1a2b3c4d5e6f7a8b9';
 const pf = (effective, source = 'default', value = null) => ({ value, inherited: effective, effective, source });
+/** Fixture `framing_steps` from a fixture `framing` (no cards, arenas or needs; a scene overrides `framing_steps`). */
+const FRAMING_STEP = { queued: 'pending', running: 'running', done: 'pass', awaiting: 'awaiting', skipped: 'skipped', attention: 'warn' };
+export const framingSteps = (framing) => [['define', 'Define'], ['design', 'Design']].map(([phase, label]) => ({ phase, label,
+  status: FRAMING_STEP[framing[phase]] ?? 'pending', card_count: 0, latest: null, wall_seconds: null, started_ms: null, ended_ms: null,
+  need: null, arena_count: 0 }));
 export const v2Action = (o) => ({ enabled: true, disabled_reason: null, method: 'POST', pins: {}, inputs: [], confirmation: 'confirm', accepts_idempotency_key: false, ...o });
 const LAND = v2Action({
   kind: 'land_change', label: 'Land #352', consequence_label: `Merges change 352 of omnim-ai/factonio at ${V2_HEAD.slice(0, 7)} (squash).`,
@@ -102,7 +107,8 @@ const V2_UNIT = { key: 'pr:352', title: 'v2 client foundation', state: 'gate_wai
 const V2_SUMMARY = {
   workstream: V2_WS, title: 'UI-v2 Wave 2: thin desktop UI', repo: V2_REPO, mode: 'feature', status: 'needs_you', status_label: 'Needs you', tone: 'warn',
   framing: { define: 'done', design: 'done' }, planned_units: 7, done_units: 1, running_count: 1, needs_you_count: 2, audit_count: 1,
-  latest_activity_ms: V2_NOW - 600000, created_ms: V2_NOW - 86400000, version: 'w1',
+  latest_activity_ms: V2_NOW - 600000, created_ms: V2_NOW - 86400000, version: 'w1', human_decision_count: 3,
+  framing_steps: framingSteps({ define: 'done', design: 'done' }),
   needs: [{ item_id: V2_LAND_ID, kind: 'land_change', title: 'PR #352 is ready to land', unit_key: 'pr:352' },
     { item_id: V2_REPLY_ID, kind: 'reply_blocked', title: 'Choose where the sidebar keeps open units', unit_key: null }],
   framing_need: { item_id: V2_REPLY_ID, kind: 'reply_blocked' }, framing_active: null, in_session: null,
@@ -120,7 +126,8 @@ const V2_SUMMARY_DESIGN = {
   ...V2_SUMMARY_DONE, workstream: V2_WS_RATE, title: 'Token-bucket rate limiting for /v1/events', repo: 'acme-payments-api',
   status: 'needs_you', status_label: 'Needs you', tone: 'warn', framing: { define: 'done', design: 'awaiting' }, planned_units: null, done_units: 0,
   needs_you_count: 1, needs: [{ item_id: V2_DESIGN_ID, kind: 'approve_design', title: 'Quota badge design', unit_key: null }],
-  framing_need: { item_id: V2_DESIGN_ID, kind: 'approve_design' },
+  framing_need: { item_id: V2_DESIGN_ID, kind: 'approve_design' }, human_decision_count: 0,
+  framing_steps: framingSteps({ define: 'done', design: 'awaiting' }),
   latest_activity_ms: V2_NOW - 1000000, created_ms: V2_NOW - 3600000, version: 'w3', units: [],
 };
 export const V2_WORKSTREAMS = {
@@ -296,12 +303,14 @@ const railLine = (state, spine) => ({ queued: 'Queued', merged: 'Merged', gate_w
 export const railUnit = (key, title, state, spine, { live = 60, ...o } = {}) => ({ key, title, state, spine, badge: RAIL_LABEL.in_progress,
   tone: 'info', change: null, featured_stage: railFeatured(spine), status_line: railLine(state, spine), active_seconds: 0,
   live_anchors_ms: state === 'running' ? [V2_NOW - live * 1000] : [], need: null, ...o });
-export const railWs = (workstream, title, status, units, o = {}) => ({
-  workstream, title, repo: V2_REPO, mode: 'feature', status, status_label: RAIL_LABEL[status], tone: RAIL_TONE[status],
-  framing: { define: 'done', design: 'done' }, planned_units: units.length, done_units: units.filter(u => u.state === 'merged').length,
-  running_count: units.filter(u => u.state === 'running').length, needs_you_count: 0, audit_count: 0, latest_activity_ms: V2_NOW - 60000,
-  created_ms: V2_NOW - 86400000, version: `rw-${workstream}`, needs: [], framing_need: null, framing_active: null, in_session: null, units, ...o,
-});
+export const railWs = (workstream, title, status, units, o = {}) => {
+  const framing = o.framing ?? { define: 'done', design: 'done' };
+  return { workstream, title, repo: V2_REPO, mode: 'feature', status, status_label: RAIL_LABEL[status], tone: RAIL_TONE[status],
+    framing, planned_units: units.length, done_units: units.filter(u => u.state === 'merged').length,
+    running_count: units.filter(u => u.state === 'running').length, needs_you_count: 0, audit_count: 0, latest_activity_ms: V2_NOW - 60000,
+    created_ms: V2_NOW - 86400000, version: `rw-${workstream}`, human_decision_count: 0, framing_steps: framingSteps(framing),
+    needs: [], framing_need: null, framing_active: null, in_session: null, units, ...o };
+};
 /** `{scope, workstreams, counts}` with served per-status counts of the whole list. */
 export const railList = (scope, workstreams) => ({
   scope, workstreams, next_cursor: null, has_more: false, total_count: workstreams.length,

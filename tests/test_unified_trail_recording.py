@@ -253,6 +253,9 @@ class TestMergeParity(_Base):
             self.assertEqual(row["evidence"], {
                 "change_id": 21, "repo": REPO, "head_sha": SHA_A, "expected_head_sha": SHA_A, "landed_sha": None,
                 "method": "squash", "delete_branch": True, "merged": True, "url": f"https://github.com/{REPO}/pull/21",
+                "worktree_cleanup": {"removed": [], "detached": [], "pruned_metadata": [], "branches_deleted": [],
+                                     "errors": [], "held": [{"worktree": None, "branch": "feat/a",
+                                                             "reason": "is not a Factonio worker branch"}]},
             })
             self.assertEqual(row["why"], "Change #21 merged")
         self.assertEqual((domain["card_id"], via_tool["card_id"]), ("t_m", ""))
