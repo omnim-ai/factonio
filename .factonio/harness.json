@@ -102,7 +102,8 @@
       "paths": [
         "src/factonio/foundation/**",
         "src/factonio/verification/__init__.py",
-        "src/factonio/verification/panel.py"
+        "src/factonio/verification/panel.py",
+        "src/factonio/verification/panel_parts/**"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v",
@@ -211,6 +212,7 @@
       "surface": "Formal model checking, JSONL boundary traces & earned fast paths",
       "paths": [
         "src/factonio/verification/formal.py",
+        "src/factonio/verification/formal_parts/**",
         "tools/formal_trace_check.py"
       ],
       "commands": [
@@ -463,7 +465,8 @@
       "timeout": 600,
       "description": "Quint model of verification.aggregate_panel_verdicts (pinned @informalsystems/quint@0.35.0, --backend typescript, no Java) model-checked for safety_inv, then real JSONL traces replayed: $FACTONIO_FORMAL_TRACE_JSONL when set (CI), else 5 traces emitted from the real code.",
       "covers": [
-        "src/factonio/verification/panel.py"
+        "src/factonio/verification/panel.py",
+        "src/factonio/verification/panel_parts/**"
       ],
       "sync_commit": "d3dd1182d22a4d167886b6ace885ce47113996a4",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
@@ -484,7 +487,8 @@
       "timeout": 600,
       "description": "Quint model of formal_verification.evaluate_verification_fast_path (pinned @informalsystems/quint@0.35.0, --backend typescript, no Java) model-checked for safety_inv, then real JSONL traces replayed: $FACTONIO_FAST_PATH_TRACE_JSONL when set, else 5 traces emitted from the real code (never the panel-scoped $FACTONIO_FORMAL_TRACE_JSONL).",
       "covers": [
-        "src/factonio/verification/formal.py"
+        "src/factonio/verification/formal.py",
+        "src/factonio/verification/formal_parts/**"
       ],
       "sync_commit": "44bad8f7dc28c9f883cf89029a3e22c5c3fe6606",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
