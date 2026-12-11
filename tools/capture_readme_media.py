@@ -327,7 +327,7 @@ def capture_url(chrome: str, url: str, dest: Path, width: int, height: int, scal
 STATIC_CAPTURES = {
     "dashboard": ("dashboard.html", 1440, 1160),
     "inbox": ("dashboard.html?tab=work&item=land_change-3f9a1c2b7d4e5f60", 1440, 1160),
-    "sidebar": ("sidebar.html", 1100, 1740),
+    "sidebar": ("sidebar.html", 1100, 1760),
     "settings": ("settings.html", 980, 1660),
 }
 # target -> QA-only variants (file name, harness page, viewport) written to --qa-dir, never docs/images.
