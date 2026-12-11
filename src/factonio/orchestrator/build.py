@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 import uuid
 from pathlib import Path
@@ -50,6 +51,8 @@ from .common import (
 from .contracts import format_impl_repro_section, validate_explicit_repro_file, validate_repro_test_path
 from .guards import guard_closed_workstream, guard_unit_retry_budget
 from .verify_cards import ref_check_cwd, validate_local_branch
+
+_LEADING_BUILD_TAGS_RE = re.compile(r"^(?:\s*\[build\])+\s*", re.IGNORECASE)
 
 
 def stack_sections(
@@ -325,7 +328,7 @@ def spawn_build_locked(
     branch_seeded = bool(branch_kwargs)
     worktrees_excluded = False if replay else bool(ensure_worktrees_excluded(repo_path).get("excluded"))
 
-    card_title = f"[build] {unit_title.strip()}"[:120]
+    card_title = f"[build] {_LEADING_BUILD_TAGS_RE.sub('', unit_title.strip())}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
     with connect_closing(board=board) as conn:
         task_id = create_workstream_task(

@@ -899,27 +899,24 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 :is(.fc2-rail, .fc2-pop, .fc2-yt) a.fc2-btn { text-decoration: none; align-self: flex-start; }
 :is(.fc2-nav-link, .fc2-nav-row, .fc2-urow, .fc2-rws-toggle, .fc2-rws-fold, .fc2-rws-menu-item):focus-visible { outline: 2px solid var(--fc2-focus); outline-offset: -2px; }
 .fc2-rail { height: 100%; overflow: auto; color: var(--fc2-fg-0); font-size: var(--fc2-t13); line-height: 20px; }
-.fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
-.fc2-rail-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.fc2-rail-h { margin: 0; font-size: var(--fc2-t15); font-weight: 600; line-height: 20px; }
+.fc2-rail-head { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 6px 8px; border-bottom: 1px solid var(--fc2-line); background: var(--ui-bg-sidebar, var(--ui-chat-surface-background)); }
 .fc2-rail-list { min-width: 0; padding: 8px 4px 24px; }
 .fc2-rail-calm { margin: 0 4px 8px; padding: 8px 12px; color: var(--fc2-fg-1); }
+.fc2-rail-calm[data-note="needs"] { margin-bottom: 4px; padding: 2px 12px; font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-more { margin: 4px 12px; }
 .fc2-rail .fc2-state { padding: 24px 12px; }
 .fc2-needs { margin: 0 4px 8px; padding: 4px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r3); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); }
 .fc2-needs-h { margin: 0; padding: 4px 8px 2px; color: color-mix(in srgb, var(--fc2-warn) 72%, var(--fc2-fg-0)); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
-.fc2-rail-title > .fc2-nav-link { margin-left: auto; flex: none; }
-.fc2-rail-scope { display: flex; }
-.fc2-rail-scope > .fc2-seg { display: flex; flex: 1 1 auto; }
-.fc2-rail-scope .fc2-seg-btn { flex: 1 1 0; justify-content: center; }
+.fc2-rail-head > .fc2-nav-link { margin-left: auto; flex: none; }
+.fc2-rail-scope { display: flex; min-width: 0; }
+.fc2-rail-scope > .fc2-seg { border-color: transparent; background: none; }
+.fc2-rail-scope .fc2-seg-btn { font-weight: 400; }
 .fc2-rail .fc2-seg-btn:disabled { opacity: .55; cursor: default; }
 .fc2-rail .fc2-seg-btn:disabled:hover { color: var(--fc2-fg-2); }
 .fc2-seg-n[data-need="true"] { display: inline-flex; align-items: center; gap: 3px; color: color-mix(in srgb, var(--fc2-warn) 60%, var(--fc2-fg-0)); }
-.fc2-rail-hint { margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-rail-hint { flex: 1 0 100%; margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-rail-group { margin: 0; padding: 8px 12px 2px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; list-style: none; }
 .fc2-needs .fc2-rail-group { padding: 6px 8px 0; font-weight: 500; }
-.fc2-rail-sec { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; margin-top: 8px; padding: 4px 8px 4px 12px; }
-.fc2-rail-sec-h { margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
 /* The shared inbox item, variant="rail": flat inside the Needs you stack; ActionControl density="compact". */
 .fc2-needs .fc2-items { gap: 6px; }
 .fc2-item[data-variant="rail"] { min-width: 0; padding: 0; border: 0; border-radius: var(--fc2-r2); background: none; }
@@ -10437,15 +10434,13 @@ function GroupRows({ ctx, taxonomy, reveal, revealRefs, onShowUnit, group, open 
     ]
   });
 }
-function OtherChats({ outside, onOtherChats }) {
-  if (outside === null || outside <= 0)
-    return null;
+function OtherChats({ text, onOtherChats }) {
   return /* @__PURE__ */ jsx44("button", {
     type: "button",
     className: "fc2-link",
     "data-action": "other-chats",
     onClick: onOtherChats,
-    children: `${outside} more in other chats`
+    children: text
   });
 }
 function focusInside(row, head, active) {
@@ -10479,18 +10474,15 @@ function useConsumeReveal(reveal, items, absent, onRevealed) {
 function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, ...rest }) {
   const open = useOpenIds();
   const revealRefs = useConsumeReveal(rest.reveal, items, absent, onRevealed);
-  const more = scope === "session" ? /* @__PURE__ */ jsx44(OtherChats, {
-    outside,
-    onOtherChats
-  }, "o") : null;
+  const others = scope === "session" && outside !== null && outside > 0 ? outside : 0;
   if (items.length === 0) {
-    return /* @__PURE__ */ jsxs39("p", {
+    return others === 0 ? null : /* @__PURE__ */ jsx44("p", {
       className: "fc2-rail-calm",
       "data-note": "needs",
-      children: [
-        scope === "session" ? "Nothing needs you in this chat. " : "Nothing needs you in any chat. ",
-        more
-      ]
+      children: /* @__PURE__ */ jsx44(OtherChats, {
+        text: `${others} need you in other chats`,
+        onOtherChats
+      })
     });
   }
   return /* @__PURE__ */ jsxs39("section", {
@@ -10512,9 +10504,12 @@ function NeedsStack({ items, scope, outside, onOtherChats, absent, onRevealed, .
           open
         }, g.key))
       }, "l"),
-      more === null || outside === null || outside <= 0 ? null : /* @__PURE__ */ jsx44("div", {
+      others === 0 ? null : /* @__PURE__ */ jsx44("div", {
         className: "fc2-needs-fold",
-        children: more
+        children: /* @__PURE__ */ jsx44(OtherChats, {
+          text: `${others} more in other chats`,
+          onOtherChats
+        })
       }, "o")
     ]
   });
@@ -10956,10 +10951,8 @@ function useAbsentReveal(focus, query) {
   return absent;
 }
 var activeCount = (counts) => [...ACTIVE_STATUSES].reduce((n, s) => n + (counts[s] ?? 0), 0);
-function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }) {
-  const [filter, setFilter] = usePersistedChoice(ctx, "rail.filter", FILTERS, "active");
+function Workstreams({ ctx, scope, filter, data, taxonomy, wide, items, open, shown }) {
   const list = data.workstreams.filter((ws) => filter === "all" || ACTIVE_STATUSES.has(ws.status) || ws.workstream === shown?.workstream);
-  const options = [{ value: "active", label: "Active", count: activeCount(data.counts) }, { value: "all", label: "All", count: data.total_count }];
   const section = (ws) => /* @__PURE__ */ jsx47(RailWorkstream, {
     ctx,
     ws,
@@ -10976,22 +10969,6 @@ function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }) {
   }, label), ...rows.map(section)];
   const body = scope === "global" && isMarked(list) ? [...group("In this chat", list.filter((w) => w.in_session === true)), ...group("Other chats", list.filter((w) => w.in_session !== true))] : list.map(section);
   return [
-    /* @__PURE__ */ jsxs42("div", {
-      className: "fc2-rail-sec",
-      "data-note": "workstreams",
-      children: [
-        /* @__PURE__ */ jsx47("h3", {
-          className: "fc2-rail-sec-h",
-          children: "Workstreams"
-        }, "h"),
-        /* @__PURE__ */ jsx47(Seg, {
-          label: "Workstreams shown",
-          options,
-          value: filter,
-          onChange: setFilter
-        }, "seg")
-      ]
-    }, "h"),
     list.length === 0 ? /* @__PURE__ */ jsx47("p", {
       className: "fc2-rail-calm",
       children: `Nothing is moving ${WHERE[scope]}. Describe a goal in chat to start a workstream.`
@@ -11078,7 +11055,11 @@ function Cockpit({ box, reveal, absent, onRevealed, onOtherChats, ...list }) {
 }
 var scopeOptions = (focused, session, status) => [
   { value: "session", label: "This chat", count: focused === null ? null : session?.summary.need_you_count ?? null, need: true, disabled: focused === null },
-  { value: "global", label: "All chats", count: status?.attention?.need_you_count ?? null, need: true }
+  { value: "global", label: "All", count: status?.attention?.need_you_count ?? null, need: true }
+];
+var filterOptions = (data) => [
+  { value: "active", label: "Active", count: data === undefined ? null : activeCount(data.counts) },
+  { value: "all", label: "All", count: data?.total_count ?? null }
 ];
 function useScope2(ctx, focused, focus, cancelReveal) {
   const [chosen, setScope] = usePersistedChoice(ctx, "rail.scope", RAIL_SCOPES, "session");
@@ -11105,38 +11086,35 @@ function ScopedRail({ ctx, focused, wide }) {
   const { status } = useStatusQuery(ctx);
   const { focus, done } = useRailFocus(ctx);
   const [scope, setScope] = useScope2(ctx, focused, focus, done);
+  const [filter, setFilter] = usePersistedChoice(ctx, "rail.filter", FILTERS, "active");
   const ws = useRailRead(ctx, "workstreams", scope, focused);
   const inbox = useRailRead(ctx, "inbox", scope, focused);
   const absent = useAbsentReveal(focus, inbox.query);
   const session = useSessionInbox(ctx, focused ?? "", focused !== null);
   const taxonomy = useTaxonomy(ctx);
-  const options = scopeOptions(focused, session.query.data, status.data);
   return [
     /* @__PURE__ */ jsxs42("header", {
       className: "fc2-rail-head",
       children: [
-        /* @__PURE__ */ jsxs42("div", {
-          className: "fc2-rail-title",
-          children: [
-            /* @__PURE__ */ jsx47("h2", {
-              className: "fc2-rail-h",
-              children: "Factonio"
-            }, "h"),
-            /* @__PURE__ */ jsx47(NavLink, {
-              href: pageHref({}),
-              children: "Open page"
-            }, "a")
-          ]
-        }, "t"),
+        /* @__PURE__ */ jsx47(Seg, {
+          label: "Workstreams shown",
+          options: filterOptions(ws.query.data),
+          value: filter,
+          onChange: setFilter
+        }, "f"),
         /* @__PURE__ */ jsx47("div", {
           className: "fc2-rail-scope",
           children: /* @__PURE__ */ jsx47(Seg, {
             label: "Scope",
-            options,
+            options: scopeOptions(focused, session.query.data, status.data),
             value: scope,
             onChange: setScope
           })
         }, "s"),
+        /* @__PURE__ */ jsx47(NavLink, {
+          href: pageHref({}),
+          children: "Open page"
+        }, "a"),
         focused === null ? /* @__PURE__ */ jsx47("p", {
           className: "fc2-rail-hint",
           children: "No chat is focused, so every chat is shown."
@@ -11151,6 +11129,7 @@ function ScopedRail({ ctx, focused, wide }) {
         children: (box) => /* @__PURE__ */ jsx47(Cockpit, {
           ctx,
           scope,
+          filter,
           data,
           box,
           taxonomy,
