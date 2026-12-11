@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import sqlite3
 import subprocess
 import sys
@@ -1109,6 +1110,109 @@ class TestResolvingResults(unittest.TestCase):
 
         self.assertEqual(CLOSE_CHANGE_REASONS, ("superseded", "abandoned"))
         self.assertTrue({"superseded", "abandoned", "archived"} <= _RESOLVING_RESULTS)
+
+    @staticmethod
+    def _unclosed(audit_result: dict[str, Any]) -> list[str]:
+        return [f["decision_id"] for f in audit_result["findings"] if f["kind"] == "unclosed_escalation"]
+
+    @staticmethod
+    def _naive_unclosed() -> list[str]:
+        """Oracle: every active escalation checked against the flat list of all active resolvers (no index)."""
+        from factonio import trail
+        from factonio.trail import audit
+        from factonio.trail.store import row_to_dict
+
+        with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT rowid AS _seq, * FROM decisions ORDER BY ts ASC, rowid ASC").fetchall()
+        superseded = {r["supersedes_id"] for r in rows if r["supersedes_id"]}
+        active = [r for r in rows if r["id"] not in superseded]
+        resolvers = [audit._resolver(r) for r in active
+                     if str(r["result"]).strip().lower() in audit._RESOLVING_RESULTS
+                     or (str(r["decision"]).strip() in audit._ARCHIVING_RESULTS
+                         and str(r["result"]).strip().lower() in audit._PARTIAL_ARCHIVE_RESULTS)]
+        out = []
+        for raw in active:
+            row = row_to_dict(raw)
+            result_l = str(row["result"] or "").strip().lower()
+            if audit.is_non_enacting_kind(row["decision"], row["evidence"]) or result_l in audit._RESOLVING_RESULTS:
+                continue
+            if not (audit.phase_family(row["phase"]) == "escape" or result_l in audit._ESCALATION_RESULTS):
+                continue
+            matches = audit._same_target if result_l == "fail" else audit._scope_resolves
+            ws = audit._audit_scope(row)[0]
+            if not any((r.ts, r.seq) > (raw["ts"], raw["_seq"]) and r.scope[0] == ws and matches(row, row["evidence"], r)
+                       for r in resolvers):
+                out.append(row["id"])
+        return out
+
+    def test_indexed_audit_matches_a_naive_oracle_on_seeded_random_trails(self):
+        from factonio import trail
+
+        workstreams = [None, "", WS, OTHER_WS]
+        cards = [None, "t_a", "t_b", "t_c"]
+        results = ["fail", "reject", "blocked", "pass", "merged", "published", "resolved", "archived", "error",
+                   "refused", "superseded", "spawned"]
+        for seed in range(12):
+            with self.subTest(seed=seed), isolated_hermes_home(), _no_worker_env():
+                rng = random.Random(seed)
+                ids: list[str] = []
+                for _ in range(60):
+                    evidence: dict[str, Any] = {"note": "seeded"}
+                    target = rng.choice(["pr", "branch", "none"])
+                    if target == "pr":
+                        evidence[rng.choice(["pr_number", "change_id"])] = rng.choice([21, 22])
+                    elif target == "branch":
+                        evidence["branch"] = rng.choice(["feat", "fix"])
+                        if rng.random() < 0.5:
+                            evidence["base_branch"] = rng.choice(["main", "dev"])
+                    if rng.random() < 0.3:
+                        evidence["archived_card_ids"] = rng.sample(cards[1:], rng.randint(1, 2))
+                        evidence["change_ids"] = [rng.choice([21, 22])]
+                    supersedes = rng.choice(ids) if ids and rng.random() < 0.1 else None
+                    row = trail.log_decision(
+                        rng.choice(["verify_diff", "merge_pr", "archive_workstream", "close_change"]),
+                        workstream=rng.choice(workstreams), repo_slug=rng.choice([REPO, "acme/other"]),
+                        phase=rng.choice(["verify", "escape", "merge"]), card_id=rng.choice(cards),
+                        why="seeded property row", evidence=evidence, result=rng.choice(results),
+                        supersedes_id=supersedes)
+                    ids.append(row["id"])
+                expected = self._naive_unclosed()
+                self.assertTrue(expected, "the seed exercises at least one unclosed escalation")
+                self.assertEqual(self._unclosed(trail.audit_trail_evidence()), expected)
+
+    def test_escalation_lookup_scans_only_its_own_workstreams_resolvers(self):
+        from factonio import trail
+        from factonio.trail import audit
+
+        n, k = 12, 3
+        with isolated_hermes_home(), _no_worker_env():
+            for i in range(n):
+                ws = f"ws-{i}"
+                trail.log_decision("mechanical_verify", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
+                                   why="blocked", evidence={"pr_number": 1}, result="fail")
+                for _ in range(k):  # later passes for another PR: each is a same-workstream candidate that never closes
+                    trail.log_decision("verify_diff", workstream=ws, repo_slug=REPO, phase="verify", card_id=f"t_{i}",
+                                       why="passed", evidence={"pr_number": 2}, result="pass")
+            iterated: list[int] = []
+
+            class _Counting(list):
+                def __iter__(self) -> Iterator[Any]:
+                    for r in super().__iter__():
+                        iterated.append(1)
+                        yield r
+
+            real = audit._active_resolvers
+
+            def counting_index(*a: Any) -> dict[str, list[Any]]:
+                return {ws: _Counting(rs) for ws, rs in real(*a).items()}
+
+            with mock.patch.object(audit, "_active_resolvers", side_effect=counting_index), \
+                    mock.patch.object(audit, "_same_target", wraps=audit._same_target) as same, \
+                    mock.patch.object(audit, "_scope_resolves", wraps=audit._scope_resolves) as scope:
+                self.assertEqual(len(self._unclosed(trail.audit_trail_evidence())), n)
+            self.assertEqual((same.call_count, scope.call_count, len(iterated)), (n * k, 0, n * k),
+                             "each escalation visits only its own workstream's resolvers, never all n * k")
 
 
 # --- CLI ------------------------------------------------------------------------------------------------

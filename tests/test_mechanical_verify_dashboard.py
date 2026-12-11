@@ -195,6 +195,33 @@ class TestCardsMechanicalVerifications(unittest.TestCase):
             out = {g["pr_number"]: g["blackbox_mode"] for g in trail.mechanical_verify_from_trail(["t1"])["t1"]}
             self.assertEqual(out, {7: "mechanical_only", 8: None, 10: None})
 
+    def test_receipts_dedupe_before_scrubbing_and_a_newer_rejected_receipt_falls_through(self):
+        from unittest import mock
+
+        from factonio import trail
+        from factonio.trail import decisions
+
+        with isolated_hermes_home():
+            oldest = _log_receipt(trail, _receipt())
+            older = _log_receipt(trail, _receipt())
+            _log_receipt(trail, {**_receipt(), "head_sha": "abc123"})  # malformed: not a full SHA
+            tainted = _log_receipt(trail, _receipt())
+            kept8 = _log_receipt(trail, _receipt(pr_number=8))
+            _log_receipt(trail, {**_receipt(pr_number=8), "status": "bogus"})
+            only9 = _log_receipt(trail, _receipt(pr_number=9))
+            _log_receipt(trail, _receipt(pr_number=9), workstream="unwanted")
+            real = decisions.public_gate
+
+            def gate(row: Any) -> Any:  # a barrier-tainted receipt is one `public_gate` rejects
+                return None if row["id"] == tainted["id"] else real(row)
+
+            with mock.patch.object(decisions, "public_gate", side_effect=gate) as calls:
+                out = trail.mechanical_verify_from_trail(["t1"])
+            self.assertEqual({g["pr_number"]: g["decision_id"] for g in out["t1"]},
+                             {7: older["id"], 8: kept8["id"], 9: only9["id"]})
+            self.assertEqual(calls.call_count, 3 + 3, "3 accepted keys + 3 rejected rows; `oldest` is never scrubbed")
+            self.assertNotIn(oldest["id"], {c.args[0]["id"] for c in calls.call_args_list})
+
     def test_fast_path_requires_receipt_id_or_full_matching_head_sha(self):
         from factonio import trail
 
