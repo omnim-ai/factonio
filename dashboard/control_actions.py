@@ -14,7 +14,7 @@ _arena = importlib.import_module(f"{bootstrap.PKG_NAME}.arena.arena")
 _config = importlib.import_module(f"{bootstrap.PKG_NAME}.config.config")
 _harness = importlib.import_module(f"{bootstrap.PKG_NAME}.harness")
 _orchestrator = importlib.import_module(f"{bootstrap.PKG_NAME}.orchestrator")
-_projection_workstreams = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.workstreams")
+_projection_actions = importlib.import_module(f"{bootstrap.PKG_NAME}.projections.actions")
 _repos = importlib.import_module(f"{bootstrap.PKG_NAME}.repos")
 
 
@@ -121,7 +121,7 @@ def approve_repo_harness(slug: str, payload: Any) -> Any:
     return _approval_public(res, repo_slug)
 
 
-PANEL_ID_RE = _projection_workstreams.actions.PANEL_ID_RE
+PANEL_ID_RE = _projection_actions.PANEL_ID_RE
 
 
 PANEL_EVALUATE_FIELDS = ("panel_id", "workstream", "pr_number", "branch", "confirmed")

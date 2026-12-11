@@ -1,0 +1,393 @@
+"""`/v2` workstream unit detail (pure): `WorkstreamFacts`, stage flow, Merge Gate / checks / rounds / panel / Change
+views of one delivery unit. Zero I/O: unit states, holds and panels come from `metrics.workstream_summary`.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Optional, Sequence
+
+from ..foundation.vocabulary import duration_or_none
+from ..metrics.workstream_summary import (
+    PANEL_SEVERITY,
+    chrono_key,
+    is_superseded_verdict,
+    norm_phase,
+    publish_target,
+    strip_tags,
+    ts_seconds,
+    unit_head,
+    unit_rounds,
+    verdict_tone,
+)
+from . import taxonomy
+from .served import TITLE_MAX_CHARS, served_text
+
+
+Card = Mapping[str, Any]
+Policy = tuple[str, Optional[str], Optional[str]]  # (effective merge_policy, merge_method, registered repo slug)
+
+
+UNIT_STAGES: tuple[tuple[str, str], ...] = taxonomy.STAGES[1:]  # build .. merge_gate (Define/Design is framing)
+
+
+_CARD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
+# Fail-closed verdict fold of one phase in one round: reject > inconclusive > any other non-pass verdict > pass.
+_VERDICT_SEVERITY: dict[Optional[str], int] = {"reject": 3, "warn": 2, None: 1, "pass": 0}
+_CARD_STAGE = {"running": "running", "done": "pass", "blocked": "fail", "triage": "fail"}
+_CHECK_STAGE = {"pass": "pass", "fail": "fail", "pending": "pending", "skipped": "skipped", "running": "running",
+                "queued": "running"}
+
+
+# --- pure helpers ---------------------------------------------------------------------------------------------
+
+
+def epoch_ms(seconds: Any) -> Optional[int]:
+    """Epoch seconds (a finite positive number or an ISO-8601 string) as integer epoch milliseconds."""
+    value = ts_seconds(value=seconds) if not isinstance(seconds, bool) else None
+    return int(value * 1000) if value is not None and 0 < value < 1e13 else None
+
+
+def safe_card_id(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and _CARD_ID_RE.fullmatch(value) else None
+
+
+def workstream_title(workstream: str, name: Any, start_why: Any, cards: Sequence[Card],
+                     roots: Sequence[str] = ()) -> str:
+    """Never a truncated slug: the ready `summaries.db` name, else the ``start_workstream`` ``why`` first line, else
+    the earliest Define card title without its ``[tag]`` prefix, else the slug (served whole up to 200 chars)."""
+    why = start_why.strip().splitlines()[0] if isinstance(start_why, str) and start_why.strip() else None
+    defines = sorted((c for c in cards if norm_phase(c) == "define"), key=chrono_key)
+    define = strip_tags(defines[0].get("title")) if defines else None
+    for candidate in (name, why, define):
+        title = served_text(candidate, TITLE_MAX_CHARS, roots)
+        if title:
+            return title
+    return workstream
+
+
+def vendor_of(card: Card, roots: Sequence[str] = ()) -> dict[str, Optional[str]]:
+    """``{vendor, model_short}``: the card's server-inferred vendor (`config.infer_model_vendor`, panel stamp first)
+    and its model id after the last ``/``."""
+    model = card.get("model")
+    short = model.strip().rsplit("/", 1)[-1] if isinstance(model, str) else None
+    return {"vendor": served_text(card.get("vendor"), 40, roots), "model_short": served_text(short, 80, roots)}
+
+
+def _epoch(value: Any) -> Optional[float]:
+    return float(value) if type(value) in (int, float) and 0 < value < 1e11 else None
+
+
+def run_timer(runs: Sequence[tuple[Any, Any]], running: bool) -> tuple[Optional[int], Optional[int]]:
+    """``(active_seconds, anchor_epoch_ms)`` of one card from its ``(started_at, ended_at)`` runs: the floored sum of
+    its closed runs (``None`` when no run started) and, for a running card, the start of its open run (clients add
+    ``now - anchor`` so a memoized value never goes stale). An open run of a card that is not running counts 0."""
+    total, seen, anchor = 0.0, False, None
+    for started, ended in runs:
+        start, end = _epoch(started), _epoch(ended)
+        if start is None:
+            continue
+        seen = True
+        if end is not None:
+            total += max(0.0, end - start)
+        elif running:
+            anchor = int(start * 1000)
+    return (int(total) if seen else None), anchor
+
+
+# --- unit detail ----------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class WorkstreamFacts:
+    """Everything `project_workstream` reads, already loaded (no I/O in the core)."""
+
+    workstream: str
+    cards: list[dict[str, Any]]
+    meta: Mapping[str, Any]
+    arenas: list[Mapping[str, Any]] = field(default_factory=list)
+    start_why: Optional[str] = None
+    timers: Mapping[str, tuple[Optional[int], Optional[int]]] = field(default_factory=dict)
+    merge_policy: str = "ask"  # these 3: the `Policy` of the workstream repository (``meta["repo"]``)
+    merge_method: Optional[str] = None
+    registered_repo: Optional[str] = None  # registry slug of the workstream repository
+    changes: Mapping[tuple[str, int], Mapping[str, Any]] = field(default_factory=dict)
+    version: str = "k0"
+    repo_policies: Mapping[str, Policy] = field(default_factory=dict)  # lowercase unit repo -> its `Policy`
+    host_roots: tuple[str, ...] = ()  # absolute host prefixes no served text may contain
+    block_reasons: Mapping[str, Any] = field(default_factory=dict)  # card id -> latest `blocked` event reason
+    audit: Sequence[Mapping[str, Any]] = ()  # this workstream's open `trail --audit` rows (`ledger.flagged_on`)
+    gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
+
+
+def stage_row(stage: str, label: str, status: str, started: Optional[int] = None,
+           ended: Optional[int] = None) -> dict[str, Any]:
+    """One `StageV2`; a pair whose end precedes its start is served as both ``None`` (never a negative span)."""
+    if started is not None and ended is not None and ended < started:
+        started = ended = None
+    return {"stage": stage, "label": label, "status": status, "started_ms": started, "ended_ms": ended}
+
+
+def _build_stage(cards: Sequence[Card]) -> tuple[str, Optional[int], Optional[int]]:
+    builds = [c for c in cards if norm_phase(c) == "build"]
+    if not builds:
+        return "pending", None, None
+    status = _CARD_STAGE.get(str(builds[-1].get("status")), "pending")
+    ended = epoch_ms(builds[-1].get("completed_at")) if status == "pass" else None
+    return status, epoch_ms(builds[0].get("created_at")), ended
+
+
+def _verify_status(unit: Mapping[str, Any], verify: Sequence[Card]) -> str:
+    if any(c.get("status") == "running" for c in verify):
+        return "running"
+    if unit["countersigned"]:
+        return "warn"
+    tones = {verdict_tone(c.get("verdict")) for c in verify if not is_superseded_verdict(c, unit["cards"])}
+    if unit["panel_hold"] == "reject" or "reject" in tones or any(_CARD_STAGE.get(str(c.get("status"))) == "fail"
+                                                                    for c in verify):
+        return "fail"
+    if unit["panel_hold"] == "inconclusive" or "warn" in tones:
+        return "warn"
+    done = all(c.get("status") == "done" for c in verify)
+    return "pass" if done and not unit["panel_hold"] else "pending"
+
+
+def _ai_stage(unit: Mapping[str, Any], rounds: Sequence[Sequence[Card]]) -> tuple[str, Optional[int], Optional[int]]:
+    verify = [c for c in rounds[-1] if norm_phase(c) != "build"] if rounds else []
+    if not verify:
+        return ("skipped" if unit["merged"] else "pending"), None, None
+    status = _verify_status(unit, verify)
+    ends = [epoch_ms(c.get("completed_at")) for c in verify]
+    ended = max(e for e in ends if e is not None) if status != "running" and all(ends) else None
+    return status, min((m for c in verify if (m := epoch_ms(c.get("created_at")))), default=None), ended
+
+
+def _gate_stage(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> str:
+    if unit["merged"]:
+        return "pass"
+    if gate is None or gate["stale"]:
+        return "pending"
+    if gate["snapshot"].get("ok") is not True:
+        return "warn"
+    if gate["ci"] == "fail":
+        return "fail"
+    if gate["ci"] in ("running", "pending"):
+        return "running"
+    return "pass" if gate_green(gate) else "pending"
+
+
+def gate_green(gate: Optional[Mapping[str, Any]]) -> bool:
+    """A stored Merge Gate snapshot pinned to the unit's current head that the forge reports ready to merge."""
+    return (gate is not None and not gate["stale"] and gate["snapshot"].get("ok") is True
+            and gate["ci"] in ("pass", "none") and gate["snapshot"].get("ready_to_merge") is True)
+
+
+def mv_receipt(unit: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The governing Mechanical Verification receipt of the unit (`unit_checks` ``receipt``), ``{}`` when none."""
+    return _mapping(_mapping(unit["checks"]).get("receipt"))
+
+
+def _mv_times(receipt: Mapping[str, Any]) -> tuple[Optional[int], Optional[int]]:
+    """``(started_ms, ended_ms)`` of a recorded receipt: its recorded time, minus its wall ``duration_s`` when that is
+    a finite number >= 0 shorter than ``ended`` in milliseconds (a huge ``1e308`` leaves ``started_ms`` ``None``);
+    a live progress entry is not a recorded receipt (both ``None``)."""
+    ended = None if receipt.get("live") is True else epoch_ms(receipt.get("ts"))
+    duration = duration_or_none(receipt.get("duration_s"))
+    if ended is None or duration is None or duration * 1000 >= ended:
+        return None, ended
+    return ended - round(duration * 1000), ended
+
+
+def _gate_ended(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], status: str) -> Optional[int]:
+    """The Merge Gate snapshot time once the gate settled (``pass`` / ``fail``) or the unit merged, else ``None``."""
+    settled = status in ("pass", "fail") or unit["merged"]
+    return epoch_ms(_mapping(gate["snapshot"]).get("checked_at")) if gate is not None and settled else None
+
+
+def stage_flow(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The unit's 4 stages (`taxonomy.STAGES` after Define/Design) with a `STAGE_STATES` status each; Mechanical
+    Verification is timed by its receipt and the Merge Gate from the end of AI Verification to its settled snapshot."""
+    cards = sorted(unit["cards"], key=chrono_key)
+    checks = unit["checks"]
+    mechanical = ("skipped" if unit["merged"] else "pending") if checks is None else \
+        _CHECK_STAGE.get(str(checks.get("status")), "pending")
+    (build, b_label), (mv, mv_label), (ai, ai_label), (mg, mg_label) = UNIT_STAGES
+    ai_status, ai_started, ai_ended = _ai_stage(unit, unit_rounds(cards))
+    gate_status = _gate_stage(unit, gate)
+    return [
+        stage_row(build, b_label, *_build_stage(cards)),
+        stage_row(mv, mv_label, mechanical, *_mv_times(mv_receipt(unit))),
+        stage_row(ai, ai_label, ai_status, ai_started, ai_ended),
+        stage_row(mg, mg_label, gate_status, ai_ended, _gate_ended(unit, gate, gate_status)),
+    ]
+
+
+def featured_stage(flow: Sequence[Mapping[str, Any]]) -> str:
+    """The stage a unit is shown at: the first ``running`` stage, else the first ``fail``, else the first ``warn``,
+    else the furthest stage that is neither ``pending`` nor ``skipped``, else ``build``."""
+    for status in ("running", "fail", "warn"):
+        hit = next((s["stage"] for s in flow if s["status"] == status), None)
+        if hit is not None:
+            return str(hit)
+    reached = [s["stage"] for s in flow if s["status"] not in ("pending", "skipped")]
+    return str(reached[-1]) if reached else "build"
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+_CI_CELL = {"pass": ("ok", "Passed"), "none": ("ok", "No checks"), "fail": ("bad", "Failed"),
+            "running": ("info", "Running"), "pending": ("info", "Running")}
+
+
+def gate_cells(snap: Mapping[str, Any], ci: str) -> list[dict[str, Optional[str]]]:
+    """The CI, Reviews and Branch cells of a Merge Gate snapshot: a tone ``state`` and a ``value`` word each."""
+    reviews, branch = _mapping(snap.get("reviews")), _mapping(snap.get("branch"))
+    ci_tone, ci_word = _CI_CELL.get(ci, ("warn", None))
+    review_tone, review_word = ("ok", "Approved") if reviews.get("clear_confirmed") is True else \
+        ("warn", "Pending") if reviews.get("review_decision") == "REVIEW_REQUIRED" else \
+        ("bad", "Changes requested") if reviews.get("approved") is False else ("warn", "Pending")
+    branch_tone, branch_word = ("bad", "Conflicts") if branch.get("conflicts") is True else \
+        ("warn", "Behind") if branch.get("behind") is True else \
+        ("ok", "Up to date") if branch.get("mergeable") is True else ("muted", None)
+    return [{"key": "ci", "label": "CI", "state": ci_tone, "value": ci_word},
+            {"key": "reviews", "label": "Reviews", "state": review_tone, "value": review_word},
+            {"key": "branch", "label": "Branch", "state": branch_tone, "value": branch_word}]
+
+
+def merge_gate_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]], method: Optional[str]
+                    ) -> Optional[dict[str, Any]]:
+    if gate is None:
+        return None
+    snap = gate["snapshot"]
+    return {"state": _gate_stage(unit, gate), "method": method, "head_sha": gate["head_sha"],
+            "cells": gate_cells(snap, gate["ci"]), "snapshot_ms": epoch_ms(snap.get("checked_at")),
+            "stale": gate["stale"] is True}
+
+
+_URL_MAX_CHARS = 2048
+
+
+def _https_url(value: Any, roots: Sequence[str]) -> Optional[str]:
+    """A forge-reported ``https:`` link served whole (never clipped, never another scheme), else ``None``."""
+    ok = isinstance(value, str) and value.startswith("https://") and len(value) <= _URL_MAX_CHARS
+    return value if ok and served_text(value, _URL_MAX_CHARS, roots) == value else None
+
+
+def _formal_rows(receipt: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The receipt's formal outcome as one ``Formal`` row, only when it records one."""
+    status = receipt.get("formal_spec")
+    if not isinstance(status, str) or not status:
+        return []
+    return [{"name": "Formal", "status": status,
+             "duration_s": _mapping(receipt.get("check_group_durations")).get("formal")}]
+
+
+def checks_view(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]] = None, roots: Sequence[str] = ()
+                ) -> list[dict[str, Any]]:
+    """``harness`` rows (path-free hook names and statuses) of the one repo-scoped, retry-filtered Mechanical
+    Verification receipt the unit's stage was decided from (`unit_checks` ``receipt``), its ``formal`` outcome row,
+    then ``ci`` rows of the forge checks in the unit's Merge Gate snapshot when it is pinned to the unit's current
+    head (never a stale one). Each row carries its wall ``duration_seconds``; a CI row its forge ``https:`` link.
+    shortcut: ``repro_command`` stays ``None`` because neither the public receipt nor a snapshot this projection
+    reads carries hook commands; serve it once one does."""
+    receipt = mv_receipt(unit)
+    ci = _mapping(_mapping(gate["snapshot"]).get("ci")).get("checks") or () if gate and not gate["stale"] else ()
+    rows = []
+    for group, items in (("harness", receipt.get("hooks") or ()), ("formal", _formal_rows(receipt)), ("ci", ci)):
+        for item in map(_mapping, items if isinstance(items, (list, tuple)) else ()):
+            name = served_text(item.get("name"), 120, roots)
+            if name:
+                rows.append({"group": group, "name": name, "repro_command": None,
+                             "url": _https_url(item.get("url"), roots) if group == "ci" else None,
+                             "duration_seconds": duration_or_none(item.get("duration_s")),
+                             "state": _CHECK_STAGE.get(str(item.get("status")), "pending")})
+    return rows
+
+
+def card_view(card: Card, timers: Mapping[str, tuple[Optional[int], Optional[int]]],
+              roots: Sequence[str] = ()) -> dict[str, Any]:
+    cid = safe_card_id(card.get("id")) or "unknown"
+    active, anchor = timers.get(cid, (None, None))
+    return {
+        "id": cid, "phase": served_text(norm_phase(card), 40, roots),
+        "title": served_text(strip_tags(card.get("title")), roots=roots) or cid,
+        "status": served_text(card.get("status"), 40, roots) or "unknown",
+        "verdict": served_text(card.get("verdict"), 40, roots), **vendor_of(card, roots), "active_seconds": active,
+        "anchor_epoch_ms": anchor, "panel_id": safe_card_id(card.get("panel_id")),
+    }
+
+
+def round_verdicts(rnd: Sequence[Card], unit_cards: Sequence[Card], roots: Sequence[str] = ()) -> dict[str, str]:
+    """``{verify phase: verdict}`` of one round, folded fail-closed per phase (`_VERDICT_SEVERITY`; the newest wins
+    a tie): a passing lane never hides a rejecting or inconclusive lane of the same phase. Superseded verdicts
+    (`is_superseded_verdict`) are left out."""
+    out: dict[str, tuple[int, str]] = {}
+    for card in sorted(rnd, key=chrono_key):
+        verdict = served_text(card.get("verdict"), 40, roots)
+        phase = str(norm_phase(card))
+        if phase == "build" or not verdict or is_superseded_verdict(card, unit_cards):
+            continue
+        severity = _VERDICT_SEVERITY[verdict_tone(verdict)]
+        if severity >= out.get(phase, (-1, ""))[0]:
+            out[phase] = (severity, verdict)
+    return {phase: verdict for phase, (_, verdict) in out.items()}
+
+
+def rounds_view(cards: Sequence[Card], timers: Mapping[str, tuple[Optional[int], Optional[int]]],
+                roots: Sequence[str] = ()) -> list[dict[str, Any]]:
+    """Every round oldest first with its cards, fail-closed verdict per verify phase and integer wall duration; each
+    round's verdicts fold only its own cards (a same-round rerun supersedes, a later round never erases them)."""
+    out = []
+    for index, rnd in enumerate(unit_rounds(cards), start=1):
+        started = min((m for c in rnd if (m := epoch_ms(c.get("created_at")))), default=None)
+        ends = [epoch_ms(c.get("completed_at")) if c.get("status") == "done" else None for c in rnd]
+        ended = max(e for e in ends if e is not None) if ends and all(ends) else None
+        out.append({"index": index, "started_ms": started, "ended_ms": ended,
+                    "duration_seconds": (ended - started) // 1000 if started and ended and ended >= started else None,
+                    "verdicts": round_verdicts(rnd, rnd, roots), "cards": [card_view(c, timers, roots) for c in rnd]})
+    return out
+
+
+def _panel_rank(panel: Mapping[str, Any]) -> int:
+    """`PANEL_SEVERITY` of a panel's consensus; an unknown consensus ranks as ``inconclusive`` (fail closed)."""
+    return PANEL_SEVERITY.get(str(panel.get("consensus")), PANEL_SEVERITY["inconclusive"])
+
+
+def served_panel_id(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]]) -> Optional[str]:
+    """The id of the panel `panel_view` serves (the most severe active one), else ``None``."""
+    known = [p for p in unit["panel_ids"] if p in panels and safe_card_id(p)]
+    return max(known, key=lambda p: _panel_rank(panels[p]), default=None)
+
+
+def panel_view(unit: Mapping[str, Any], panels: Mapping[str, Mapping[str, Any]], roots: Sequence[str] = ()
+               ) -> Optional[dict[str, Any]]:
+    """The unit's most severe active panel (reject > inconclusive > pending > pass; the first listed on a tie)."""
+    pid = served_panel_id(unit, panels)
+    if pid is None:
+        return None
+    panel = panels[pid]
+    lanes = [c for c in unit["cards"] if c.get("panel_id") == pid]
+    return {"id": pid, "consensus": str(panel["consensus"]), "has_disagreement": panel["has_disagreement"] is True,
+            "dissent_lead": served_text(panel.get("dissent_lead"), roots=roots),
+            "lanes": [{"card_id": safe_card_id(c.get("id")) or "unknown", "phase": served_text(norm_phase(c), 40, roots),
+                       "status": served_text(c.get("status"), 40, roots) or "unknown",
+                       "verdict": served_text(c.get("verdict"), 40, roots), **vendor_of(c, roots)} for c in lanes]}
+
+
+def change_view(unit: Mapping[str, Any], facts: WorkstreamFacts) -> Optional[dict[str, Any]]:
+    """``{forge, change_id, url, head_sha}`` of a PR unit (forge / URL from the registry) or a local unit's branch."""
+    if unit["kind"] == "pr" and unit["number"] is not None:
+        hit = facts.changes.get((str(unit["repo"]).lower(), unit["number"])) or {}
+        return {"forge": hit.get("forge"), "change_id": unit["number"], "url": hit.get("url"),
+                "head_sha": unit_head(unit["cards"])}
+    if unit["kind"] != "local":
+        return None
+    heads = [t[2] for c in sorted(unit["cards"], key=chrono_key) if (t := publish_target(c))]
+    branch = served_text(str(unit["key"])[len("local:"):], 200, facts.host_roots)
+    return {"forge": "local", "change_id": branch, "url": None, "head_sha": heads[-1] if heads else None} \
+        if branch else None

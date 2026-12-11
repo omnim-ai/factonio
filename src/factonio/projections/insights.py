@@ -18,7 +18,7 @@ from typing import Any, NamedTuple, Optional
 
 from ..foundation.store_kanban import read_snapshot
 from ..foundation.vocabulary import VERIFY_PHASES, WORKER_PROFILE
-from ..metrics.cards import resolve_workstream_repo
+from ..metrics.card_repos import resolve_workstream_repo
 from ..metrics.kpi import metric_runs, metric_tasks, percentile, phase_active_seconds, unit_executions, verdict_key
 from ..trail.decisions import workstream_repos_on_conn
 from ..verification.panel import card_targets, card_verdict, classify_phase, parse_unit_slug
