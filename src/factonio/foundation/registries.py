@@ -11,6 +11,7 @@ import dataclasses
 import re
 from typing import Any, Generic, Iterable, Mapping, Optional, TypeVar
 
+from .journey_contract import JourneyContract, validate_journeys
 from .ports import (
     MAX_QUARANTINE_HORIZON_DAYS as MAX_QUARANTINE_HORIZON_DAYS, MAX_QUARANTINED_TESTS, EnvRunner, EnvRunnerConfig,
     FormalBackend, FormalBackendConfig, ForgeAdapter, QuarantinedTest, ReportConfig, ReportParser,
@@ -93,7 +94,7 @@ REPORT_PARSER_REGISTRY: Registry[ReportParser] = Registry("report_parser", id_re
 FORMAL_BACKEND_REGISTRY: Registry[FormalBackend] = Registry("formal_backend")
 
 REPORT_CONFIG_KEYS: tuple[str, ...] = (
-    "parser", "path", "thresholds", "required_attributes", "required_events", "quarantined_tests")
+    "parser", "path", "thresholds", "required_attributes", "required_events", "quarantined_tests", "journeys")
 QUARANTINED_TEST_KEYS: frozenset[str] = frozenset({"test", "owner", "expires_at", "reason"})
 MAX_REQUIRED_ATTRIBUTES = 32
 MAX_REQUIRED_EVENTS = 16
@@ -320,8 +321,8 @@ def validate_report_parser(parser: Any) -> ReportParser:
     """``parser`` unchanged when its metadata is well formed, else ``ValueError``: a `STACK_PACK_ID_RE` id, unique
     lowercase ``.ext`` suffixes and known hook kinds (at least one each), a positive integer ``max_bytes`` and
     uniquely keyed `ReportThreshold` records whose defaults are valid bounds; an optional
-    ``supports_required_attributes`` / ``supports_required_events`` / ``supports_quarantined_tests`` must be a
-    ``bool``."""
+    ``supports_required_attributes`` / ``supports_required_events`` / ``supports_quarantined_tests`` /
+    ``supports_journeys`` must be a ``bool``."""
     _require(isinstance(parser, ReportParser), "report parser must implement ports.ReportParser")
     pid = parser.id
     _require(isinstance(pid, str) and STACK_PACK_ID_RE.fullmatch(pid) is not None,
@@ -339,7 +340,8 @@ def validate_report_parser(parser: Any) -> ReportParser:
              f"report parser {pid!r} thresholds must be a tuple of uniquely keyed ReportThreshold")
     for threshold in thresholds:
         _report_bound(threshold, threshold.default, f"report parser {pid!r} threshold {threshold.key} default")
-    for flag in ("supports_required_attributes", "supports_required_events", "supports_quarantined_tests"):
+    for flag in ("supports_required_attributes", "supports_required_events", "supports_quarantined_tests",
+                 "supports_journeys"):
         _require(not hasattr(parser, flag) or type(getattr(parser, flag)) is bool,
                  f"report parser {pid!r} {flag} must be a boolean")
     return parser
@@ -431,23 +433,34 @@ def _quarantined_tests(parser: ReportParser, value: Mapping[str, Any]) -> tuple[
     return tuple(sorted(tests, key=lambda q: q.test))
 
 
+def _journeys(parser: ReportParser, value: Mapping[str, Any]) -> tuple[JourneyContract, ...]:
+    """The ``journeys`` of a ``report`` object (`journey_contract.validate_journeys`): required by a parser whose
+    ``supports_journeys`` is ``True`` and rejected by every other one."""
+    supports = getattr(parser, "supports_journeys", False) is True
+    if not supports:
+        _require("journeys" not in value, f"report parser {parser.id!r} does not support journeys")
+        return ()
+    _require("journeys" in value, f"report parser {parser.id!r} requires journeys")
+    return validate_journeys(value["journeys"])
+
+
 def validate_report_config(value: Any, *, hook_kind: str) -> ReportConfig:
     """The `ReportConfig` of a Harness hook ``report`` object on a ``hook_kind`` hook, with every threshold the
     parser publishes filled from its default unless given (an explicit ``null`` unbounds it).
 
     ``RuntimeError`` when no parser is registered (the package ``__init__`` never ran); ``ValueError`` on a
     non-mapping, a key other than ``parser`` / ``path`` / ``thresholds`` / ``required_attributes`` /
-    ``required_events`` / ``quarantined_tests``, an unregistered
+    ``required_events`` / ``quarantined_tests`` / ``journeys``, an unregistered
     parser, a hook kind the parser does not support, a path `validators.validate_runner_rel_path` rejects (``.git`` /
     ``.factonio`` included) or without the parser's suffix, an unknown threshold, an invalid bound or invalid
     ``required_attributes`` (`_required_attributes`), ``required_events`` (`_required_events`) or
-    ``quarantined_tests`` (`_quarantined_tests`)."""
+    ``quarantined_tests`` (`_quarantined_tests`) or ``journeys`` (`_journeys`)."""
     ids = REPORT_PARSER_REGISTRY.ids()
     if not ids:
         raise RuntimeError("no report_parser adapter is registered; import the factonio package first")
     _require(isinstance(value, Mapping) and all(k in REPORT_CONFIG_KEYS for k in value),
              "report must be a mapping with parser, path and optional thresholds / required_attributes / "
-             "required_events / quarantined_tests keys")
+             "required_events / quarantined_tests / journeys keys")
     parser_id = value.get("parser")
     _require(isinstance(parser_id, str) and REPORT_PARSER_REGISTRY.has(parser_id),
              f"report.parser must be one of {', '.join(ids)}")
@@ -457,7 +470,7 @@ def validate_report_config(value: Any, *, hook_kind: str) -> ReportConfig:
     path = validate_runner_rel_path(value.get("path"), "report.path", allowed_suffixes=parser.suffixes)
     return ReportConfig(parser_id, path, _effective_thresholds(parser, value.get("thresholds", {})),
                         _required_attributes(parser, value), _required_events(parser, value),
-                        _quarantined_tests(parser, value))
+                        _quarantined_tests(parser, value), _journeys(parser, value))
 
 
 def validate_formal_config(value: Any) -> FormalBackendConfig:

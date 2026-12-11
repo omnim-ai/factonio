@@ -1596,7 +1596,7 @@ class TestGateLoosening(unittest.TestCase):
             res = detect_harness_gate_loosening(repo)
             self.assertEqual(_index_fingerprint(repo), before_index)
             self.assertEqual(_git(repo, "status", "--porcelain"), before_status)
-            self.assertEqual(set(res), {
+            self.assertEqual(set(res), {"loosened_journeys",
                 "checked", "loosened", "base_ref", "base_commit", "baseline_source", "findings", "removed_required_hooks",
                 "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks", "loosened_formal_hooks",
                 "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes", "loosened_gap_waivers",

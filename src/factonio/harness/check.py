@@ -9,6 +9,7 @@ from typing import Any, Optional
 from ..foundation.ports import EnvRunnerError, EnvSession
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .read_only_probes import read_only_commands, run_read_only_probes
+from .reports import EVALUATION_UNAVAILABLE, journey_unavailable
 from .loosening import (
     audit_formal_invariants,
     detect_harness_gate_loosening,
@@ -30,6 +31,7 @@ from .runtime import (
     get_root_hermes_home_path,
     invariant_files,
     is_git_repo_path,
+    is_real_file_under,
     is_v3_plus_manifest,
     resolve_repo,
     run_harness_hooks,
@@ -53,6 +55,7 @@ from .schema import (
     normalize_setup_receipt,
     normalize_setup_steps,
     str_feature_map,
+    validate_hooks,
     validate_manifest,
     watched_file_warnings,
 )
@@ -113,6 +116,7 @@ def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
         errors.append(info["manifest_error"])
     elif info["manifest"] is not None:
         manifest_errors = validate_manifest(info["manifest"])
+        manifest_errors += [] if manifest_errors else journey_probe_errors(root, info["hooks"])
         errors.extend(manifest_errors)
         globs = find_dead_globs(root, info["manifest"])
         warnings.extend(globs["warnings"])
@@ -121,6 +125,20 @@ def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
     elif info["present"]:
         warnings.append(f"No {HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}; using hand-authored verify.md only")
     return manifest_errors, globs
+
+
+def journey_probe_errors(root: Path, hooks: Any) -> list[str]:
+    """One error per journey contract of ``hooks`` whose ``probe`` is not an existing regular file reached through
+    real directories (no symlink anywhere) in the checkout ``root``; ``[]`` when ``hooks`` do not validate (their
+    schema errors are reported elsewhere)."""
+    try:
+        valid = validate_hooks(hooks)
+    except ValueError:
+        return []
+    return [f"hook {hook['name']!r} journey {journey['id']!r} probe {journey['probe']!r} is not a regular, "
+            "non-symlink file in the checkout"
+            for hook in valid for journey in (hook.get("report") or {}).get("journeys", [])
+            if not is_real_file_under(root, journey["probe"])]
 
 
 def check_run_read_only_probes(root: Path, info: dict[str, Any], errors: list[str],
@@ -340,6 +358,40 @@ def check_harness(
         "storage": check_storage(root, info["manifest"], approval_key or resolve_approval_key(repo_spec),
                                  schema_invalid),
     }
+
+
+def list_journeys(repo_spec: str, evidence: Optional[str] = None) -> dict[str, Any]:
+    """`harness journeys`: every journey contract the Harness declares (``[{hook, ...canonical contract}]`` sorted
+    by id), read-only: it runs no command and needs no owner approval. ``ok`` is ``False`` with the ``errors`` and
+    no journeys when the Harness is missing or invalid (`check_sections`, `check_manifest`, verify.md hooks).
+    With ``evidence`` (never read yet) the result is `_unavailable_evaluation`."""
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    info = discover_harness(root)
+    errors: list[str] = []
+    check_sections(info, errors, [])
+    check_manifest(root, info, errors, [])
+    errors += verify_md_hook_errors(info)
+    journeys: list[dict[str, Any]] = []
+    if not errors:
+        journeys = sorted(({"hook": hook["name"], **journey} for hook in validate_hooks(info["hooks"])
+                           for journey in (hook.get("report") or {}).get("journeys", [])), key=lambda j: j["id"])
+    result = {"ok": not errors, "repo": target["repo"], "repo_path": str(root), "journeys": journeys,
+              "errors": errors}
+    return result if evidence is None or errors else {**result, **_unavailable_evaluation(journeys, evidence)}
+
+
+def _unavailable_evaluation(journeys: list[dict[str, Any]], evidence: str) -> dict[str, Any]:
+    """`harness journeys --evidence` before evidence evaluation exists: fail closed, never reading ``evidence`` (an
+    error when no journey is contracted, else every journey ``failed`` with one `EVALUATION_UNAVAILABLE` violation,
+    the same one a ``journey_perf`` hook gets)."""
+    if not journeys:
+        error = "no journey contract is declared in the Harness, so there is nothing to evaluate the evidence against"
+        return {"ok": False, "evidence": evidence, "error": error, "errors": [error], "journeys": []}
+    results = [{"id": j["id"], "hook": j["hook"], "verdict": "failed", "violations": [
+        {"code": EVALUATION_UNAVAILABLE, "message": journey_unavailable(j["id"])}]} for j in journeys]
+    return {"ok": False, "evidence": evidence, "journeys": results,
+            "errors": [v["message"] for j in results for v in j["violations"]]}
 
 
 def check_storage(root: Path, manifest: Any, approval_key: str, schema_invalid: bool) -> dict[str, Any]:

@@ -482,5 +482,27 @@ class TestFlakeRunsSchema(unittest.TestCase):
             hs.migrate_manifest({**base, "schema_version": 2, "hooks": hooks[:2]})
 
 
+class TestJourneyHookRulesHardening(unittest.TestCase):
+    """`journey_perf` hook rules: schema-v4 only (an int ``4``, never ``3``) and one owner per journey id."""
+
+    def test_journey_contracts_need_exactly_schema_version_4(self) -> None:
+        from tests.test_journey_contracts import hook
+
+        want = "hooks[0].report parser 'journey_perf' requires a schema_version 4 harness.json"
+        self.assertNotIn(want, hs.hook_report_version_errors({"schema_version": 4}, [hook()]))
+        for version in (3, "4", None):
+            with self.subTest(version=version):
+                self.assertIn(want, hs.hook_report_version_errors({"schema_version": version}, [hook()]))
+
+    def test_each_journey_id_has_one_owner_hook(self) -> None:
+        from tests.test_journey_contracts import hook, journey, report
+
+        first = hook("first", report=report(journey(id="a"), journey(id="b"), path="build/a.json"))
+        self.assertEqual([h["name"] for h in hs.validate_hooks([first])], ["first"])
+        clash = hook("second", report=report(journey(id="b"), path="build/b.json"))
+        with self.assertRaisesRegex(ValueError, "^hooks 'first' and 'second' both declare journey 'b'$"):
+            hs.validate_hooks([first, clash])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -812,7 +812,7 @@ class TestReadmeStackSupportMatrix(unittest.TestCase):
     def test_delivered_readme_matches_the_live_registries(self) -> None:
         self.assertEqual(set(REPORT_PARSER_REGISTRY.ids()),
                          {"sarif", "mutation_v2", "code_health", "junit", "lcov", "coverage_py", "flag_audit",
-                          "otel_traces", "cobertura", "jacoco"})
+                          "otel_traces", "cobertura", "jacoco", "journey_perf"})
         self.assertIn("| Capability | Python (`python`) | JS/TS (`js_ts`) | Go (`go`) | Rust (`rust`) |", self.readme)
         self.assertIn("(#stack-support-matrix)", self.readme)
         self.assertEqual(self.errors(self.readme), [])

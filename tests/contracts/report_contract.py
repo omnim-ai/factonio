@@ -3,7 +3,7 @@ against every built-in parser.
 
 Mix `ReportContractTests` into a ``unittest.TestCase`` and set ``parser_id``, ``valid_reports`` (well-formed JSON
 object reports, at least one) and ``malformed_reports`` (format-specific bytes ``parse`` must reject: wrong version,
-missing or mistyped fields). The parser is looked up in `registries.REPORT_PARSER_REGISTRY` at call time, so a
+missing or mistyped fields); a parser requiring config keys sets them, already canonical, in ``required_config``. The parser is looked up in `registries.REPORT_PARSER_REGISTRY` at call time, so a
 self-test may patch in a fresh registry. Every case is pure: bytes in, an immutable `ports.ReportSummary` out.
 """
 
@@ -42,6 +42,7 @@ class ReportContractTests:
     parser_id: str
     valid_reports: tuple[bytes, ...]
     malformed_reports: tuple[Any, ...] = ()
+    required_config: dict[str, Any] = {}
 
     # Provided by unittest.TestCase.
     assertEqual: Any
@@ -68,7 +69,7 @@ class ReportContractTests:
         for kind in self.parser.hook_kinds:
             for suffix in self.parser.suffixes:
                 with self.subTest(kind=kind, suffix=suffix):
-                    raw = {"parser": self.parser_id, "path": f"reports/out{suffix}"}
+                    raw = {"parser": self.parser_id, "path": f"reports/out{suffix}", **self.required_config}
                     config = registries.validate_report_config(raw, hook_kind=kind)
                     self.assertEqual(config.to_dict(), {**raw, "thresholds": defaults})
 

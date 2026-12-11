@@ -1652,7 +1652,8 @@ class TestRequiredEventsConfig(unittest.TestCase):
                     ValueError, f"^report parser '{raw['parser']}' does not support required_events$"):
                 validate_report_config({**raw, "required_events": [{"name": "e"}]}, hook_kind=kind)
         with self.assertRaisesRegex(ValueError, "^report must be a mapping with parser, path and optional thresholds / "
-                                                "required_attributes / required_events / quarantined_tests keys$"):
+                                                "required_attributes / required_events / quarantined_tests / journeys "
+                                                "keys$"):
             validate_report_config({**self.RAW, "required_event": []}, hook_kind="o11y_check")
 
     def test_opt_in_is_a_boolean_class_attribute(self) -> None:
@@ -1775,11 +1776,60 @@ class TestQuarantinedTestsConfig(unittest.TestCase):
         self.assertEqual(ReportConfig("junit", "a.xml", {}, (), (), (a, b)).quarantined_tests, (a, b))
 
 
+def evidence(*journeys: dict[str, Any], **top: Any) -> bytes:
+    sample = {"outcome": "success", "duration_ms": 12.5, "signal": "rows.rendered"}
+    entry = {"id": "app.open", "scope": "proxy", "phase": "completion", "cache": "cold", "concurrency": 1,
+             "warmup": 0, "workload_scale": {"rows": 3}, "samples": [sample, {"outcome": "timeout", "duration_ms": 9}]}
+    doc = {"schema_version": 1, "head_sha": "a" * 40, "journeys": list(journeys) or [entry], **top}
+    return _dump({k: v for k, v in doc.items() if v is not None})
+
+
+_ENTRY = json.loads(evidence())["journeys"][0]
+_CONTRACT = {"id": "app.open", "trigger": "t", "end_boundary": {"description": "d", "signal": "rows.rendered"},
+             "scope": "end_to_end", "provider": "real", "phase": "completion", "cache": "cold", "metric": "latency",
+             "statistic": "max", "unit": "ms", "target": 1, "workload": {"description": "w", "scale": {"rows": 3}},
+             "concurrency": 1, "environment": "e", "samples": {"min": 1, "warmup": 0, "max_failures": 0,
+                                                               "timeout_ms": 5}, "probe": "p.py", "fixtures": []}
+
+
+class TestJourneyPerfParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "journey_perf"
+    required_config = {"journeys": [validate_report_config(
+        {"parser": "journey_perf", "path": "a.json", "journeys": [_CONTRACT]}, hook_kind="custom").journeys[0].to_dict()]}
+    valid_reports = (evidence(), evidence(journeys=[]), evidence(head_sha="b" * 64, extra={"ignored": True}),
+                     evidence({**_ENTRY, "id": "b", "samples": []}, {**_ENTRY, "id": "a", "unknown": 1}))
+    malformed_reports = (
+        evidence(schema_version=2), evidence(schema_version="1"), evidence(schema_version=None),
+        evidence(head_sha="A" * 40), evidence(head_sha="a" * 39), evidence(head_sha=None), evidence(journeys={}),
+        evidence(_ENTRY, _ENTRY), evidence({**_ENTRY, "id": "Bad Id"}), evidence({**_ENTRY, "scope": None}),
+        evidence({**_ENTRY, "concurrency": True}), evidence({**_ENTRY, "warmup": -1}),
+        evidence({**_ENTRY, "concurrency": 1.5}), evidence({**_ENTRY, "workload_scale": {"rows": "3"}}),
+        evidence({**_ENTRY, "workload_scale": []}), evidence({**_ENTRY, "samples": {}}),
+        evidence({**_ENTRY, "samples": [{"outcome": "ok", "duration_ms": 1}]}),
+        evidence({**_ENTRY, "samples": [{"outcome": "success", "duration_ms": -1}]}),
+        evidence({**_ENTRY, "samples": [{"outcome": "success", "duration_ms": "1"}]}),
+        evidence({**_ENTRY, "samples": [{"outcome": "success", "duration_ms": True}]}),
+        evidence({**_ENTRY, "samples": [{"outcome": "success", "duration_ms": 10**400}]}),
+        evidence({**_ENTRY, "samples": [{"outcome": "success", "duration_ms": 1, "signal": "Spinner Shown"}]}),
+        evidence({**_ENTRY, "samples": [{"outcome": "success", "duration_ms": 1, "signal": None}]}),
+        evidence({**_ENTRY, "samples": [1]}), "{}".encode("utf-16"), evidence().decode().encode("utf-32"),
+    )
+
+    def test_the_summary_counts_journeys_and_samples_and_keeps_raw_samples(self) -> None:
+        from factonio.adapters.reports.journey_perf import parse_journey_evidence
+
+        self.assertEqual(dict(_parse("journey_perf", evidence()).metrics), {"journeys": 1, "samples": 2})
+        parsed = parse_journey_evidence(evidence({**_ENTRY, "id": "b"}, _ENTRY))
+        self.assertEqual([e.id for e in parsed.journeys], ["app.open", "b"])
+        self.assertEqual([(s.outcome, s.duration_ms, s.signal) for s in parsed.journeys[0].samples],
+                         [("success", 12.5, "rows.rendered"), ("timeout", 9.0, None)])
+
+
 class TestBuiltinReportParsers(unittest.TestCase):
     def test_registered_in_order_with_published_metadata(self) -> None:
         self.assertEqual(registries.REPORT_PARSER_REGISTRY.ids(),
                          ("sarif", "mutation_v2", "code_health", "junit", "lcov", "coverage_py", "flag_audit",
-                          "otel_traces", "cobertura", "jacoco"))
+                          "otel_traces", "cobertura", "jacoco", "journey_perf"))
         expected = {
             "sarif": ((".sarif", ".sarif.json"), ("static_check", "architecture", "code_health", "custom",
                                                   "property_test"),
@@ -1804,6 +1854,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
                           {"min_line_coverage": None, "min_changed_line_coverage": None}),
             "jacoco": ((".xml",), ("code_health", "property_test", "custom"),
                        {"min_line_coverage": None, "min_branch_coverage": None}),
+            "journey_perf": ((".json",), ("custom",), {}),
         }
         for pid, (suffixes, kinds, thresholds) in expected.items():
             parser = registries.REPORT_PARSER_REGISTRY.get(pid)
@@ -1816,6 +1867,7 @@ class TestBuiltinReportParsers(unittest.TestCase):
                 self.assertIs(getattr(parser, "supports_required_attributes", False), pid == "otel_traces")
                 self.assertIs(getattr(parser, "supports_required_events", False), pid == "otel_traces")
                 self.assertIs(getattr(parser, "supports_quarantined_tests", False), pid == "junit")
+                self.assertIs(getattr(parser, "supports_journeys", False), pid == "journey_perf")
 
     def test_findings_are_capped_with_the_true_count(self) -> None:
         cases = {

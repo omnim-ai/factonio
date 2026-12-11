@@ -898,7 +898,8 @@ class TestRequiredEventsHardening(unittest.TestCase):
         legacy.supports_required_events = True  # type: ignore[attr-defined]  # a bool opt-in passes metadata checks
         self.assertIs(validate_report_parser(legacy), legacy)
         with self.assertRaisesRegex(ValueError, "^report must be a mapping with parser, path and optional thresholds / "
-                                                "required_attributes / required_events / quarantined_tests keys$"):
+                                                "required_attributes / required_events / quarantined_tests / journeys "
+                                                "keys$"):
             validate_report_config({**self.RAW, "extra": 1}, hook_kind="o11y_check")
 
     def test_presence_value_types(self) -> None:

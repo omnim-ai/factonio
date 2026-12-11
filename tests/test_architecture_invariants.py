@@ -234,8 +234,10 @@ class TestImportGraph(unittest.TestCase):
             "foundation.git_cli": set(),
             "foundation.validators": {"foundation.vocabulary"},
             "foundation.store_kanban": {"foundation.vocabulary"},
-            "foundation.ports": set(),
-            "foundation.registries": {"foundation.ports", "foundation.validators", "foundation.vocabulary"},
+            "foundation.journey_contract": set(),
+            "foundation.ports": {"foundation.journey_contract"},
+            "foundation.registries": {"foundation.journey_contract", "foundation.ports", "foundation.validators",
+                                      "foundation.vocabulary"},
         }
         for mod, deps in allowed.items():
             edges = set(SCANS[mod].top) | set(SCANS[mod].lazy)
@@ -1218,7 +1220,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "harness_read_only_probes", "harness_exclusive_hooks", "mv_checkout_slots", "dep_cache",
               "storage_diagnostics", "harness_schema_v4", "harness_schema_v4_core", "starter_helpers",
               "stateful_core_audit", "harness_gap_report", "feature_flags",
-              "o11y_starters", "python_architecture_rules"),
+              "o11y_starters", "python_architecture_rules", "journey_contracts"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "publish_promote_and_trail_path_scrub", "recall_and_principles",
