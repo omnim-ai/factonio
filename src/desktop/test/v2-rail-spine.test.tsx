@@ -1,5 +1,5 @@
 // A unit's Signal Spine opened in place from its rail disclosure row (two columns from 560px): the featured stage
-// detail (remembered across remounts), the need strip and served actions, workstream and unit Decisions, Show unit,
+// detail (remembered across remounts), the need strip and served actions, workstream Decisions, Show unit,
 // rollout skew, live framing from the summary and the Define / Design rows (served `framing_steps`), the pointer to the
 // `Needs you` stack and the counted Decisions.
 // Split from v2-rail.test.tsx. No JSX: views load after ./harness mocks the jsx-runtime.
@@ -174,12 +174,12 @@ describe('unit Signal Spine', () => {
       expect(detailQueries()).toBe(1)
       const body = get(tree, byAttr('id', 'fc2-ub-alpha-pr_3a_1'))
       expect([body.props['data-layout'], get(section(tree, 'alpha'), n => n.props['aria-controls'] === 'fc2-ub-alpha-pr_3a_1').props['data-unit']]).toEqual([width >= 560 ? 'side' : undefined, 'pr:1'])
-      // Four stage rows, each named by its served label and state for screen readers; served cells only (one dot per
-      // harness check, served verdicts, served Merge Gate words); the served featured stage's detail is open.
+      // Four stage rows, each named by its served label and state for screen readers; served cells only (one Harness
+      // summary cell, served verdicts, served Merge Gate words); the served featured stage's detail is open.
       const stages = findAll(body, byAttr('data-action', 'stage')).map(h => h.node)
       expect(stages.map(n => get(n, byAttr('role', 'img')).props['aria-label'])).toEqual(['Build passed', 'Mechanical Verification passed', 'AI Verification passed', 'Merge Gate running'])
-      expect(stages.map(normText)).toEqual(['Build 2 rounds 1m 30s sonnet', 'Mechanical Verification 1m 8s Harness', 'AI Verification 42s Code Check Pass Behavior Check Pass', 'Merge Gate CI Running Reviews Approved Branch Up to date'])
-      expect(findAll(stages[1], hasCls('fc2-dots')).flatMap(h => findAll(h.node, byAttr('role', 'img')).map(g => g.node.props['aria-label']))).toEqual(['h1 passed', 'h2 passed'])
+      expect(stages.map(normText)).toEqual(['Build 2 rounds 1m 30s sonnet', 'Mechanical Verification 1m 8s Harness 2/2', 'AI Verification 42s Code Check Pass Behavior Check Pass', 'Merge Gate CI Running Reviews Approved Branch Up to date'])
+      expect(findAll(get(stages[1], hasCls('fc2-sp-cells')), byAttr('role', 'img')).map(g => g.node.props['aria-label'])).toEqual(['Harness passed'])
       expect([stages.map(n => n.props['aria-expanded']), get(body, hasCls('fc2-sp-peek')).props['data-stage']]).toEqual([['false', 'false', 'false', 'true'], 'merge_gate'])
       // A running or failing stage shows its live strip without a click: the CI checks that are not green.
       expect(findAll(get(body, hasCls('fc2-sp-live')), hasCls('fc2-ck')).map(h => normText(h.node))).toEqual(['e2e', 'unit 1m 15s Open the run'])
@@ -302,28 +302,55 @@ describe('unit Signal Spine', () => {
     }
   })
 
-  test('Decisions: closed until opened, then the unit\'s rows from GET /v2/trail?workstream=&unit= (newest first), Show more pages by keyset', async () => {
-    const m = mountRail({ answers: sessionAnswers({ 'trail/unit/alpha/pr:1/5': page([row('d3', 'Countersigned'), row('d2', 'Approved design')], 'cur1') }), rest: () => page([row('d1', 'Requested revision')], null) })
-    m.render()
+  test('an open unit has no Decisions of its own at 320px and 600px, and reads no unit Ledger rows', () => {
+    for (const width of [320, 600]) {
+      const m = mountRail({ width })
+      m.render()
+      toggle(m, 'pr:1')
+      const body = get(m.render(), byAttr('id', 'fc2-ub-alpha-pr_3a_1'))
+      expect([width, find(body, hasCls('fc2-u-dec')), find(body, byAttr('data-note', 'decisions')), normText(body).includes('Decisions'), trailReads()]).toEqual([width, null, null, false, []])
+    }
+  })
+
+  test('merged and done rows lead with a Completed dot; a merged row and footer show the merge icon, not the word', () => {
+    const extra = [unit('m7', 'merged'), unit('d7', 'done', 'Done one', { badge: 'Done', status_line: 'Done' }), unit('q7', 'queued')]
+    const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream === 'alpha' ? { ...w, units: [...w.units, ...extra] } : w)) }
+    const merged = DETAIL(NOW, { units: DETAIL(NOW).units.map(u => (u.key === 'pr:1' ? { ...u, state: 'merged', need: null } : u)) })
+    const m = mountRail({ width: 320, answers: sessionAnswers({ [`workstreams/session/${S}`]: list, 'workstream/alpha': merged }) })
+    const alpha = section(m.render(), 'alpha')
+    const row = (key: string) => get(alpha, n => n.props['data-unit'] === key && n.props['data-action'] === 'toggle-unit')
+    const dot = (key: string) => findAll(get(row(key), hasCls('fc2-urow-title')), byAttr('aria-label', 'Completed')).map(h => [h.node.props['data-glyph'], h.node.props['role']])
+    expect(['m7', 'd7', 'q7', 'pr:1', 'pr:2'].map(dot)).toEqual([[['dot', 'img']], [['dot', 'img']], [], [], []])
+    expect(get(get(row('m7'), hasCls('fc2-urow-title')), hasCls('fc2-spine-step')).props['data-tone']).toBe('ok')
+    // The merged row's right slot: the named merge icon, never the word; other rows keep their served badge word.
+    const icon = get(row('m7'), byAttr('data-glyph', 'merge'))
+    expect([normText(row('m7')), icon.props['role'], icon.props['aria-label'], get(row('m7'), hasCls('fc2-merge')).props['title']]).toEqual(['Unit m7', 'img', 'Merged', 'Merged'])
+    expect([normText(row('d7')), normText(row('q7')), find(row('d7'), byAttr('data-glyph', 'merge'))]).toEqual(['Done one Done', 'Unit q7 Queued', null])
     toggle(m, 'pr:1')
-    const dec = () => get(get(m.render(), byAttr('id', 'fc2-ub-alpha-pr_3a_1')), hasCls('fc2-u-dec'))
-    expect([get(dec(), hasCls('fc2-disc-btn')).props['aria-expanded'], normText(get(dec(), hasCls('fc2-disc-btn'))), trailReads()]).toEqual(['false', 'Decisions', []])
-    fire(find(dec(), hasCls('fc2-disc-btn')))
-    const tree = m.render()
-    expect(trailReads().map(q => (q.key as unknown[]).join('/'))).toEqual(['factonio/v2/trail/unit/alpha/pr:1/5'])
-    await trailReads()[0]?.fn?.({} as never)
-    expect(m.rests.map(r => r.path)).toContain('/v2/trail?limit=5&preset=human&workstream=alpha&unit=pr%3A1')
-    expect(findAll(get(tree, hasCls('fc2-u-dec')), hasCls('fc2-decision')).map(h => normText(h.node))).toEqual(['Countersigned Accepted owner · 1h 0m ago why d3', 'Approved design Accepted owner · 1h 0m ago why d2'])
-    fire(find(dec(), byAttr('data-action', 'more-decisions')))
-    await settle()
-    expect(m.rests.map(r => r.path)).toContain('/v2/trail?limit=5&before=cur1&preset=human&workstream=alpha&unit=pr%3A1')
-    expect([findAll(dec(), hasCls('fc2-decision')).map(h => h.node.props['data-id']), find(dec(), byAttr('data-action', 'more-decisions')), env.navigations]).toEqual([['d3', 'd2', 'd1'], null, []])
-    // Empty: the calm line; an older backend without v2_trail: the capability notice instead of a request.
-    const empty = mountRail({ answers: sessionAnswers({ 'trail/unit/alpha/pr:1/5': page([], null) }) })
-    empty.render()
-    toggle(empty, 'pr:1')
-    fire(find(get(empty.render(), hasCls('fc2-u-dec')), hasCls('fc2-disc-btn')))
-    expect(normText(get(empty.render(), hasCls('fc2-u-dec')))).toContain('No one has had to decide anything on this unit.')
+    const foot = get(get(m.render(), byAttr('id', 'fc2-ub-alpha-pr_3a_1')), hasCls('fc2-u-foot'))
+    expect([normText(get(foot, hasCls('fc2-facts'))), get(foot, byAttr('data-glyph', 'merge')).props['aria-label']]).toEqual(['#41 abcdef123456 squash', 'Merged'])
+    expect(STYLES).toContain('.fc2-u-main { min-width: 0; overflow: hidden; }')
+    expect([STYLES.includes('.fc2-dots'), STYLES.includes('.fc2-u-dec')]).toEqual([false, false])
+  })
+
+  test('the Harness cell is one glyph and passed/total: fail, else running, else warn, else waiting, else passed', () => {
+    const cell = (states: string[]) => {
+      const checks = states.map((s, i) => check('harness', `h${i}`, s))
+      const answers = sessionAnswers({ 'workstream/alpha': DETAIL(NOW, { units: DETAIL(NOW).units.map(u => (u.key === 'pr:1' ? { ...u, checks } : u)) }) })
+      const m = mountRail({ width: 600, answers })
+      m.render()
+      toggle(m, 'pr:1')
+      const mech = get(get(m.render(), byAttr('id', 'fc2-ub-alpha-pr_3a_1')), n => n.props['data-action'] === 'stage' && n.props['data-stage'] === 'mechanical_verification')
+      const cells = get(mech, hasCls('fc2-sp-cells'))
+      return [normText(cells), findAll(cells, byAttr('role', 'img')).map(h => h.node.props['aria-label']).join('|')]
+    }
+    expect(cell(['pass', 'warn', 'pending', 'running', 'fail'])).toEqual(['Harness 1/5', 'Harness failed'])
+    expect(cell(['pass', 'warn', 'pending', 'running'])).toEqual(['Harness 1/4', 'Harness running'])
+    expect(cell(['pass', 'pending', 'warn'])).toEqual(['Harness 1/3', 'Harness needs attention'])
+    expect(cell(['skipped', 'pending', 'pass'])).toEqual(['Harness 1/3', 'Harness waiting'])
+    expect(cell(['pass', 'skipped'])).toEqual(['Harness 1/2', 'Harness passed'])
+    expect(cell(Array<string>(25).fill('pass'))).toEqual(['Harness 25/25', 'Harness passed'])
+    expect(cell([])).toEqual(['', ''])
   })
 
   test('the chosen stage detail survives a remount at 320px and 560px; closing it is remembered; closing the unit forgets it', () => {
@@ -399,14 +426,14 @@ describe('unit Signal Spine', () => {
     tree = m.render()
     // gamma (done: filtered out by Active, closed by default) is listed and opened; its unit's spine is open in place.
     expect([wsIds(tree), get(section(tree, 'gamma'), byAttr('data-action', 'toggle-ws')).props['aria-expanded'], expanded(section(tree, 'gamma'))]).toEqual([['alpha', 'beta', 'gamma'], 'true', ['m4']])
-    expect([storage.data['rail.open'], m.focusLog.at(-1), env.scrolls.at(-1), env.navigations]).toEqual([['gamma\u0000m4'], 'Unit m4 Merged', 'Unit m4 Merged', []])
+    expect([storage.data['rail.open'], m.focusLog.at(-1), env.scrolls.at(-1), env.navigations]).toEqual([['gamma\u0000m4'], 'Unit m4', 'Unit m4', []])
     expect(env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled).map(q => q.key[3])).toEqual(['gamma'])
     // A merged unit behind the fold: the fold opens so the row can take focus.
     showFrom('fyi:8')
     m.render()
     await settle()
     tree = m.render()
-    expect([get(section(tree, 'beta'), byAttr('data-action', 'fold-merged')).props['aria-expanded'], expanded(section(tree, 'beta')), m.focusLog.at(-1)]).toEqual(['true', ['m2'], 'Unit m2 Merged'])
+    expect([get(section(tree, 'beta'), byAttr('data-action', 'fold-merged')).props['aria-expanded'], expanded(section(tree, 'beta')), m.focusLog.at(-1)]).toEqual(['true', ['m2'], 'Unit m2'])
     // Needs you items that name a unit offer it too.
     fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'toggle-item')))
     fire(find(stackItem(m.render(), 'land:1'), byAttr('data-action', 'show-unit')))
@@ -647,11 +674,11 @@ describe('Define and Design rows', () => {
     expect([normText(get(far, hasCls('fc2-rws-need'))), find(far, hasCls('fc2-u-pointer'))]).toEqual(['Approve design Open in Work ↗', null])
   })
 
-  test('Decisions is counted when served and subordinate (12px, weight 400, --fc2-fg-2) at workstream and unit level', () => {
+  test('Decisions is counted when served and subordinate (12px, weight 400, --fc2-fg-2) at workstream level', () => {
     const summary = (w: Rec) => normText(get(get(section(mountRail({ answers: answers(w) }).render(), 'alpha'), hasCls('fc2-rws-dec')), hasCls('fc2-disc-btn')))
     expect([summary(framed(RUNNING, { human_decision_count: 7 })), summary(framed(RUNNING, { human_decision_count: 0 })), summary(framed(RUNNING, { human_decision_count: null })), summary(framed(RUNNING))])
       .toEqual(['Decisions · 7', 'Decisions · 0', 'Decisions', 'Decisions'])
-    expect(STYLES).toContain(':is(.fc2-rws-dec, .fc2-u-dec) .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }')
+    expect(STYLES).toContain('.fc2-rws-dec .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }')
     expect(STYLES).toMatch(/\n\.fc2-rws-dec \{[^}]*font-size: var\(--fc2-t12\)/)
   })
 

@@ -995,6 +995,11 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-urow-sub > .fc2-spine { height: 16px; }
 .fc2-urow-phase { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .fc2-urow-pr { flex: none; color: var(--fc2-fg-1); }
+/* A merged or done unit's completed dot leads its title (the finished Define / Design rows' dot). */
+.fc2-urow-title > .fc2-spine-step { margin-right: 6px; vertical-align: -1px; }
+/* The merge icon (row right slot, footer facts): the 11px glyph box in the surrounding text colour. */
+.fc2-merge { display: inline-flex; align-items: center; color: inherit; }
+.fc2-merge .fc2-g-s { stroke-width: 1.2; }
 .fc2-u-open { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; margin: 2px 2px 0 0; border-radius: var(--fc2-r2); color: var(--fc2-fg-1); text-decoration: none; }
 .fc2-u-open:hover { background: var(--fc2-bg-2); color: var(--fc2-fg-0); }
 .fc2-u-open[aria-current="page"] { background: var(--fc2-sel); color: var(--fc2-fg-0); }
@@ -1003,10 +1008,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-need { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin: 0 2px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 40%, transparent); border-radius: var(--fc2-r2); background: color-mix(in srgb, var(--fc2-warn) 8%, transparent); font-size: var(--fc2-t12); line-height: 16px; }
 .fc2-u-need > p { margin: 0; }
 .fc2-rws-body > .fc2-u-need { margin: 0 8px 6px 34px; }
-.fc2-dots { display: inline-flex; align-items: center; gap: 2px; }
-.fc2-u-dec { padding: 0 4px 0 24px; font-size: var(--fc2-t12); }
 .fc2-rws-dec { padding: 2px 8px 4px 28px; font-size: var(--fc2-t12); }
-.fc2-u-dec .fc2-decisions, .fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
+.fc2-rws-dec .fc2-decisions { margin: 0; padding: 0; list-style: none; }
 .fc2-sp { margin: 0; padding: 0; list-style: none; }
 .fc2-sp-stage { position: relative; }
 .fc2-sp-stage:not(:last-child)::before { content: ""; position: absolute; left: 10px; top: 23px; bottom: -5px; width: 1px; background: var(--fc2-line-2); }
@@ -1051,6 +1054,8 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-u-body > .fc2-u-pointer { grid-column: 1 / -1; }
 .fc2-rws-live { padding: 0 8px 4px 34px; }
 .fc2-u-body[data-layout="side"] { grid-template-columns: minmax(0, 300px) minmax(0, 1fr); column-gap: 16px; align-items: start; }
+/* The spine column clips its own overflow, so a long check list never paints over the side column. */
+.fc2-u-main { min-width: 0; overflow: hidden; }
 .fc2-u-side { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 4px 4px 0 0; }
 .fc2-u-side .fc2-u-need { margin: 0; }
 .fc2-u-side .fc2-sp-peek { margin: 0; padding: 0 0 8px; border-bottom: 1px solid var(--fc2-line); }
@@ -1079,7 +1084,7 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 .fc2-chip-vendor { white-space: pre; }
 @container fc2rail (max-width: 399px) { .fc2-sp--framing .fc2-chip-vendor { display: none; } }
 /* Decisions: subordinate to the Define and Design rows and to the workstream chevron. */
-:is(.fc2-rws-dec, .fc2-u-dec) .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
+.fc2-rws-dec .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
 
 /* == fc2:watermark == Idle states (the empty Inbox and Workstreams, the no-session rail, an empty session list)
    carry the faint Factonio hand-and-orb: the generated logo mask painted in the theme foreground, framed by a
@@ -1538,6 +1543,44 @@ function Spinner({ label }) {
         strokeWidth: 1.6
       }, "a")
     ]
+  });
+}
+function MergeIcon() {
+  return /* @__PURE__ */ jsx("span", {
+    className: "fc2-merge",
+    title: "Merged",
+    children: /* @__PURE__ */ jsxs("svg", {
+      className: "fc2-g",
+      "data-glyph": "merge",
+      viewBox: "0 0 11 11",
+      focusable: "false",
+      role: "img",
+      "aria-label": "Merged",
+      children: [
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 3,
+          cy: 2.2,
+          r: 1.3
+        }, "a"),
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 3,
+          cy: 8.8,
+          r: 1.3
+        }, "b"),
+        /* @__PURE__ */ jsx("circle", {
+          className: "fc2-g-s",
+          cx: 8.6,
+          cy: 6.2,
+          r: 1.3
+        }, "c"),
+        /* @__PURE__ */ jsx("path", {
+          className: "fc2-g-s",
+          d: "M3 3.5v4M3 3.5c0 1.7 1.7 2.7 4.3 2.7"
+        }, "p")
+      ]
+    })
   });
 }
 function Glyph({ kind, label }) {
@@ -7615,24 +7658,6 @@ function WorkstreamDecisions({ id, count, ...p }) {
     })
   });
 }
-function UnitDecisions({ id, unitKey, ...p }) {
-  return /* @__PURE__ */ jsx32("div", {
-    className: "fc2-u-dec",
-    "data-note": "decisions",
-    children: /* @__PURE__ */ jsx32(Disclosure, {
-      id,
-      summary: "Decisions",
-      children: /* @__PURE__ */ jsx32(Gated, {
-        ctx: p.ctx,
-        surface: "Unit decisions",
-        children: () => /* @__PURE__ */ jsx32(UnitDecisionPages, {
-          ...p,
-          unitKey
-        })
-      })
-    })
-  });
-}
 
 // src/desktop/api/clock.ts
 function createSharedClock(intervalMs = LIVE_TICK_MS) {
@@ -8048,18 +8073,19 @@ function chips(unit, stage) {
     return aiChips(unit);
   return unit.merge_gate?.stale === true ? ["Stale"] : [];
 }
+var HARNESS_ORDER = ["fail", "running", "warn", "pending"];
+var harnessState = (checks) => HARNESS_ORDER.find((s) => checks.some((c) => c.state === s)) ?? "pass";
 function MechCells({ unit }) {
   const harness = checksOf(unit, "harness");
+  const state = harnessState(harness);
   return [
     harness.length > 0 ? /* @__PURE__ */ jsx36(Cell, {
-      glyph: /* @__PURE__ */ jsx36("span", {
-        className: "fc2-dots",
-        children: harness.map((c) => /* @__PURE__ */ jsx36(StateGlyph, {
-          state: c.state,
-          label: `${c.name} ${stageStateWord(c.state)}`
-        }, c.name))
+      glyph: /* @__PURE__ */ jsx36(StateGlyph, {
+        state,
+        label: `Harness ${stageStateWord(state)}`
       }),
-      label: "Harness"
+      label: "Harness",
+      value: `${harness.filter(isPass).length}/${harness.length}`
     }, "h") : null,
     ...checksOf(unit, "formal").map((c) => /* @__PURE__ */ jsx36(Cell, {
       glyph: /* @__PURE__ */ jsx36(StateGlyph, {
@@ -8498,7 +8524,7 @@ function Foot2({ ctx, workstream, unit, stage }) {
         className: "fc2-facts",
         children: [
           unit.state === "merged" ? /* @__PURE__ */ jsx36("span", {
-            children: "Merged"
+            children: /* @__PURE__ */ jsx36(MergeIcon, {})
           }, "m") : null,
           unit.change ? /* @__PURE__ */ jsx36("span", {
             children: /* @__PURE__ */ jsx36(ChangeLink, {
@@ -8571,12 +8597,6 @@ function UnitSpine(p) {
     unit: p.unit,
     item: p.item
   }, "n");
-  const decisions = /* @__PURE__ */ jsx36(UnitDecisions, {
-    ctx: p.ctx,
-    workstream: p.workstream,
-    unitKey: p.unit.key,
-    id: `${p.bodyId}-dec`
-  }, "dec");
   const foot = /* @__PURE__ */ jsx36(Foot2, {
     ctx: p.ctx,
     workstream: p.workstream,
@@ -8591,7 +8611,6 @@ function UnitSpine(p) {
         line,
         need,
         stages,
-        decisions,
         foot
       ]
     });
@@ -8610,7 +8629,6 @@ function UnitSpine(p) {
         children: [
           need,
           detail,
-          decisions,
           foot
         ]
       }, "s")
@@ -9353,7 +9371,7 @@ function Recap({ ctx, unit }) {
   });
 }
 var UNIT_DECISIONS_PAGE = 20;
-function UnitDecisions2({ ctx, ws, unit }) {
+function UnitDecisions({ ctx, ws, unit }) {
   const { status } = useStatusQuery(ctx);
   return /* @__PURE__ */ jsxs35("section", {
     className: "fc2-sec",
@@ -9727,7 +9745,7 @@ function UnitSections({ ctx, detail, unit }) {
       /* @__PURE__ */ jsx39(RoundsHistory, {
         rounds: unit.rounds
       }, "hist"),
-      /* @__PURE__ */ jsx39(UnitDecisions2, {
+      /* @__PURE__ */ jsx39(UnitDecisions, {
         ctx,
         ws: detail.workstream,
         unit
@@ -10557,6 +10575,7 @@ var CHEVRON4 = /* @__PURE__ */ jsx45("svg", {
   })
 });
 var isQuiet = (u) => u.state === "queued" || u.state === "merged";
+var isComplete = (u) => u.state === "merged" || u.state === "done";
 var text = (v) => typeof v === "string" ? v.trim() : "";
 var lineOf = (u) => text(u.status_line) || text(u.badge);
 var hasTimer = (u) => typeof u.active_seconds === "number" && Array.isArray(u.live_anchors_ms);
@@ -10591,6 +10610,11 @@ function RightSlot({ unit }) {
     return /* @__PURE__ */ jsx45(Badge, {
       tone: "warn",
       children: "Needs you"
+    });
+  if (unit.state === "merged")
+    return /* @__PURE__ */ jsx45("span", {
+      className: "fc2-urow-muted",
+      children: /* @__PURE__ */ jsx45(MergeIcon, {})
     });
   const badge = text(unit.badge);
   return badge !== "" && (isQuiet(unit) || !lineOf(unit).includes(badge)) ? /* @__PURE__ */ jsx45("span", {
@@ -10659,9 +10683,15 @@ function UnitRow2(p) {
             onClick: toggle,
             children: [
               CHEVRON4,
-              /* @__PURE__ */ jsx45("span", {
+              /* @__PURE__ */ jsxs40("span", {
                 className: "fc2-urow-title",
-                children: p.unit.title
+                children: [
+                  isComplete(p.unit) ? /* @__PURE__ */ jsx45(StateGlyph, {
+                    state: "pass",
+                    label: "Completed"
+                  }, "d") : null,
+                  p.unit.title
+                ]
               }, "t"),
               /* @__PURE__ */ jsx45(RightSlot, {
                 unit: p.unit
