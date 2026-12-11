@@ -3,7 +3,7 @@
 // rollout skew, live framing from the summary and the Define / Design rows (served `framing_steps`), the pointer to the
 // `Needs you` stack and the counted Decisions.
 // Split from v2-rail.test.tsx. No JSX: views load after ./harness mocks the jsx-runtime.
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
@@ -32,7 +32,9 @@ const unit = (key: string, state: string, title = `Unit ${key}`, o: Rec = {}) =>
   key, title, state, spine: ['pass', 'pass', state === 'running' ? 'running' : 'pending', 'pending'], badge: BADGE[state] ?? state, tone: 'info',
   change: null, featured_stage: state === 'running' ? 'ai_verification' : 'merge_gate', status_line: BADGE[state] ?? state, active_seconds: 0, live_anchors_ms: [], need: null, ...o,
 })
-const LIVE_ANCHOR = Date.now() - 30_000
+// A fixed clock: every anchor and every exact timer below reads this instant, however long the run takes.
+const NOW = 1_800_000_000_000
+const LIVE_ANCHOR = NOW - 30_000
 const ws = (workstream: string, status: string, units: Rec[], o: Rec = {}) => ({
   workstream, title: `WS ${workstream}`, repo: 'acme', mode: 'feature', status, status_label: status === 'needs_you' ? 'Needs you' : status, tone: 'warn',
   framing: { define: 'done', design: 'done' }, planned_units: units.length, done_units: 0, running_count: 0, needs_you_count: 0,
@@ -100,10 +102,14 @@ function serve(answers: Answers) {
 }
 const sessionAnswers = (o: Answers = {}): Answers => ({
   status: status(ATT(5)), 'meta/taxonomy': TAXONOMY, [`workstreams/session/${S}`]: WORKSTREAMS, [`inbox/session/${S}`]: SESSION_INBOX,
-  'workstream/alpha': DETAIL(Date.now() - 30_000), ...o,
+  'workstream/alpha': DETAIL(NOW - 30_000), ...o,
 })
 
+let clock: ReturnType<typeof spyOn<DateConstructor, 'now'>> | null = null
+beforeEach(() => { clock = spyOn(Date, 'now').mockReturnValue(NOW) })
 afterEach(() => {
+  clock?.mockRestore()
+  clock = null
   env.queryData = {}
   env.navigations.length = 0
   Reflect.deleteProperty(globalThis, 'ResizeObserver')
@@ -143,7 +149,7 @@ const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, n
 const cockpit = (o: Answers = {}) => sessionAnswers({ [`inbox/session/${S}`]: COCKPIT_INBOX, ...o })
 const stackItem = (tree: unknown, id: string) => get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
 const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
-const row = (id: string, label: string) => ({ id, ts: new Date(Date.now() - 3_600_000).toISOString(), ts_ms: null, code: 'c', canonical_code: 'c', label, category: 'human', importance: 'key', kind: 'decision', result: null, result_label: 'Accepted', result_tone: 'ok', actor: 'owner', actor_kind: 'human', workstream: 'alpha', repo: 'acme', repo_registered: true, card_id: null, phase: null, why: `why ${id}`, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [] })
+const row = (id: string, label: string) => ({ id, ts: new Date(NOW - 3_600_000).toISOString(), ts_ms: null, code: 'c', canonical_code: 'c', label, category: 'human', importance: 'key', kind: 'decision', result: null, result_label: 'Accepted', result_tone: 'ok', actor: 'owner', actor_kind: 'human', workstream: 'alpha', repo: 'acme', repo_registered: true, card_id: null, phase: null, why: `why ${id}`, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [] })
 const page = (items: Rec[], next: string | null) => ({ items, next_cursor: next, has_more: next !== null, total_count: 3, facets: { by_category: {} } })
 const trailReads = () => env.queries.filter(q => String(q.key[2]) === 'trail' && q.enabled)
 
@@ -230,7 +236,7 @@ describe('unit Signal Spine', () => {
     const rejected = item('rej:2', 'review_rejection', true, { unit_key: 'pr:2', sentence: 'Code Check rejected round 1.', actions: [COUNTERSIGN] })
     const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream !== 'alpha' ? w : { ...w, units: w.units.map(u => (u.key === 'pr:2' ? { ...u, need: { item_id: 'rej:2', kind: 'review_rejection' } } : u)) })) }
     const PUBLISH_UNIT = { ...LAND, kind: 'publish_change', label: 'Publish change', endpoint: '/changes/publish', pins: { expected_digest: '0123abcd99' }, accepts_idempotency_key: false }
-    const base = DETAIL(Date.now() - 30_000)
+    const base = DETAIL(NOW - 30_000)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [LAND, PUBLISH_UNIT, { ...PUBLISH_UNIT, kind: 'countersign', enabled: false }] } : u)) }
     const m = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [...SESSION_INBOX.items, rejected] }, 'workstream/alpha': detail }) })
     m.render()
@@ -265,7 +271,7 @@ describe('unit Signal Spine', () => {
     const none = { enabled: true, disabled_reason: null, method: 'POST', inputs: [], confirmation: 'none', accepts_idempotency_key: false }
     const REFRESH = { ...none, kind: 'refresh_gate', label: 'Refresh gate', consequence_label: 'Re-reads the CI and review state of change 41 from the forge.', endpoint: '/changes/acme/41/refresh-gate', pins: { expected_head_sha: 'abcdef1234567890', workstream: 'alpha' } }
     const RECHECK = { ...none, kind: 'recheck_panel', label: 'Re-check panel', consequence_label: 'Re-aggregates the verification panel.', endpoint: '/panels/evaluate', pins: { panel_id: 'vp_0123abcd', workstream: 'alpha' } }
-    const base = DETAIL(Date.now())
+    const base = DETAIL(NOW)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [REFRESH, RECHECK] } : u)) }
     for (const width of [320, 600]) {
       env.navigations.length = 0
@@ -405,7 +411,7 @@ describe('unit Signal Spine', () => {
   test('an opened Mechanical Verification or Merge Gate detail lists the failing checks past the live strip\'s three, with their run links', async () => {
     const fails = (group: string) => [1, 2, 3, 4, 5].map(n => check(group, `${group}${n}`, 'fail', { url: `https://ci.example/${group}/${n}`, duration_seconds: n }))
     const flow = [stage('build', 'Build', 'pass', 0, 1), stage('mechanical_verification', 'Mechanical Verification', 'fail', 1, 2), stage('ai_verification', 'AI Verification', 'pass', 2, 3), stage('merge_gate', 'Merge Gate', 'fail', 3, 4)]
-    const base = DETAIL(Date.now())
+    const base = DETAIL(NOW)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, checks: [...fails('harness'), ...fails('ci')], stage_flow: flow } : u)) }
     for (const width of [320, 600]) for (const [code, group] of [['mechanical_verification', 'harness'], ['merge_gate', 'ci']] as const) {
       const opened: string[] = []
@@ -433,7 +439,7 @@ describe('unit Signal Spine', () => {
     const RAIL = ['status_line', 'active_seconds', 'live_anchors_ms', 'need']
     const SUMMARY = ['badge', 'tone', 'change', 'featured_stage', ...RAIL]
     const legacyList = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => drop({ ...w, units: w.units.map(u => drop(u, SUMMARY)) }, ['needs', 'audit_count'])) }
-    const base = DETAIL(Date.now())
+    const base = DETAIL(NOW)
     const legacyUnit = (u: Rec) => ({
       ...drop(u, [...SUMMARY, 'fast_path', 'retry']),
       checks: (u['checks'] as Rec[]).map(c => drop(c, ['duration_seconds'])),
@@ -463,7 +469,7 @@ describe('unit Signal Spine', () => {
   })
 
   test('distinct unit keys keep distinct disclosure ids; a completed Build card is Done, not Waiting; a formal-only Mechanical Verification failure is shown', () => {
-    const base = DETAIL(Date.now())
+    const base = DETAIL(NOW)
     const [land] = base.units as Rec[]
     const flow = [stage('build', 'Build', 'pass', 0, 1), stage('mechanical_verification', 'Mechanical Verification', 'fail', 1, 2), stage('ai_verification', 'AI Verification', 'pending'), stage('merge_gate', 'Merge Gate', 'pending')]
     const keys = ['local:feat/x', 'local:feat-x']
@@ -494,14 +500,14 @@ describe('unit Signal Spine', () => {
   })
 
   test('a detail payload without units renders its rows and an open unit calmly instead of throwing', () => {
-    const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': DETAIL(Date.now(), { units: null }) }) })
+    const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': DETAIL(NOW, { units: null }) }) })
     expect(rows(section(m.render(), 'alpha'))).toEqual(['pr:1', 'pr:2'])
     toggle(m, 'pr:1')
     expect(normText(section(m.render(), 'alpha'))).toContain('That unit is not in this workstream.')
   })
 
   test('older gateway (no framing_steps): the live Define row ticks, the design need points at the stack; closed units read no detail', async () => {
-    const anchor = Date.now() - 65_000
+    const anchor = NOW - 65_000
     const ACTIVE = { phase: 'define', label: 'Define', vendor: 'acme', model_short: 'opus', active_seconds: 10, anchor_epoch_ms: anchor }
     const framing = ws('alpha', 'in_progress', [], { framing: { define: 'running', design: null }, planned_units: null, framing_active: ACTIVE, framing_need: null })
     const running = ws('beta', 'in_progress', [unit('pr:7', 'running', 'Live one', { status_line: 'Build · opus', active_seconds: 5, live_anchors_ms: [anchor] })])
@@ -538,7 +544,7 @@ describe('Define and Design rows', () => {
   const STEP = (phase: string, label: string, status: string, o: Rec = {}) => ({
     phase, label, status, card_count: 0, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0, ...o,
   })
-  const anchor = Date.now() - 65_000
+  const anchor = NOW - 65_000
   const LATEST = { card_id: 't_d1', title: '[define] Spec', status: 'running', vendor: 'anthropic', model_short: 'opus', active_seconds: 10, anchor_epoch_ms: anchor }
   const RUNNING = [STEP('define', 'Define', 'running', { card_count: 2, latest: LATEST, arena_count: 1 }), STEP('design', 'Design', 'pending')]
   const framed = (steps: Rec[], o: Rec = {}) => ws('alpha', 'in_progress', [], { framing: { define: 'running', design: null }, planned_units: null, framing_steps: steps, framing_active: null, framing_need: null, ...o })
@@ -566,7 +572,17 @@ describe('Define and Design rows', () => {
 
   test('a row: label, state word, vendor / model chip (vendor foldable, full title) and the ticking time of a running step, else its wall time', () => {
     const steps = [RUNNING[0] ?? {}, STEP('design', 'Design', 'pass', { card_count: 1, wall_seconds: 754, latest: { ...LATEST, card_id: 't_g1', status: 'done', anchor_epoch_ms: null, vendor: null, model_short: 'gpt-6.1' } })]
-    const tree = mountRail({ answers: answers(framed(steps)) }).render()
+    // Capture the shared 1s card clock's tick so the clock advances on demand, not in real time.
+    const ticks: (() => void)[] = []
+    const interval = spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void) => { ticks.push(fn); return 0 }) as unknown as typeof setInterval)
+    let m: Mounted
+    let tree: unknown
+    try {
+      m = mountRail({ answers: answers(framed(steps)) })
+      tree = m.render()
+    } finally {
+      interval.mockRestore()
+    }
     const define = stepRow(tree, 'define')
     expect([normText(get(define, hasCls('fc2-sp-name'))), get(define, byAttr('data-chip', 'vendor')).props['title'], normText(get(define, hasCls('fc2-chip-vendor')))])
       .toEqual(['Define running anthropic · opus', 'anthropic · opus', 'anthropic ·'])
@@ -575,6 +591,11 @@ describe('Define and Design rows', () => {
     expect([normText(design), find(design, hasCls('fc2-chip-vendor')), get(design, hasCls('fc2-timer')).props['data-live']]).toEqual(['Design done gpt-6.1 12m 34s', null, 'false'])
     // The old line and running row are gone; nothing reads the workstream detail while every row is closed.
     expect([find(section(tree, 'alpha'), hasCls('fc2-frame')), find(section(tree, 'alpha'), byAttr('aria-label', 'Framing in progress')), detailReads()]).toEqual([null, null, 0])
+    // The clock advances 5s: the running Define ticks to exactly 1m 20s; Design's wall time stays put.
+    clock?.mockReturnValue(NOW + 5_000)
+    for (const t of ticks) t()
+    tree = m.render()
+    expect([ticks.length, normText(get(stepRow(tree, 'define'), hasCls('fc2-sp-time'))), normText(get(stepRow(tree, 'design'), hasCls('fc2-timer')))]).toEqual([1, '1m 20s', '12m 34s'])
   })
 
   test('a row opens in place: its cards (one row from latest until the detail arrives), Arenas, the idle line and its Inspector link', () => {

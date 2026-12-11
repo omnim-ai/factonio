@@ -3,7 +3,7 @@
 // DESIGN V4); the Inspector's breadcrumb, header, stepper, all five stage panels with their served stage actions, merged
 // recap, rounds history, server-filtered unit decisions, an investigation's report, the sticky owner bar (V3),
 // not-found states and the throttled POST /v2/refresh {workstream}.
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
 import { atLocation, byAttr, env, find, findAll, fire, get, hasCls, keydown, mountArea, normText, tick } from './harness'
@@ -40,7 +40,8 @@ const action = (over: Rec = {}) => ({
   kind: 'land_change', label: 'Land change', consequence_label: 'Merges change 42.', enabled: true, disabled_reason: null, endpoint: '/land-change',
   method: 'POST', pins: { change_id: 42 }, inputs: [], confirmation: 'none', accepts_idempotency_key: false, ...over,
 })
-const NOW = Date.now()
+// A fixed clock: every anchor and every exact timer below reads this instant, however long the run takes.
+const NOW = 1_800_000_000_000
 const card = (id: string, phase: string, over: Rec = {}) => ({
   id, phase, title: `[${phase}] ${id}`, status: 'done', verdict: null, vendor: 'anthropic', model_short: 'opus', active_seconds: 600, anchor_epoch_ms: null, panel_id: null, ...over,
 })
@@ -117,11 +118,17 @@ const queryPath = async (m: Mounted, pred: (o: Opts) => boolean) => {
   return m.rests.map(r => r.path)
 }
 
+let clock: ReturnType<typeof spyOn<DateConstructor, 'now'>> | null = null
 beforeEach(() => {
+  clock = spyOn(Date, 'now').mockReturnValue(NOW)
   env.navigations.length = 0
   env.notifications.length = 0
 })
-afterEach(() => { env.queryData = {} })
+afterEach(() => {
+  clock?.mockRestore()
+  clock = null
+  env.queryData = {}
+})
 
 describe('Workstreams list', () => {
   test('status seg: All + the taxonomy labels with a served count above zero; filters write the route and the query', async () => {
@@ -483,7 +490,7 @@ describe('Unit Inspector', () => {
     const tree = at(m, `${INSPECT}&unit=pr%3A42`)
     const st = steps(tree)
     expect([st.length, st.slice(0, 2).map(x => x[0]), st[1]?.[1]]).toEqual([6, ['define', 'design'], 'Design queued'])
-    expect(st[0]?.[1]).toMatch(/^Define running · 1m 1[5-7]s$/)
+    expect(st[0]?.[1]).toBe('Define running · 1m 15s')
     const defineTab = get(tree, n => n.props['role'] === 'tab' && n.props['data-stage'] === 'define')
     expect([get(defineTab, byAttr('data-glyph', 'spinner')).props['aria-label'], get(defineTab, hasCls('fc2-timer')).props['data-live']]).toEqual(['Define running', 'true'])
     const def = stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=define`))
