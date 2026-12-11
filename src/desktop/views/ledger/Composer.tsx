@@ -190,11 +190,7 @@ export function Composer({ mode, target, phases, phaseFeed, scope, base, initial
     host.notify({ kind: 'success', message: SAVED[draft.kind] ?? 'Decision recorded' })
     onSaved(saved)
   }
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key !== 'Escape') return
-    e.preventDefault?.()
-    requestClose()
-  }
+  const onKeyDown = onEscape(requestClose)
   return <form className="fc2-led-composer" data-mode={mode} aria-labelledby="fc2-led-composer-title" noValidate onKeyDown={onKeyDown} onSubmit={(e: FormEvent) => { void submit(e) }}>
     <h3 key="h" id="fc2-led-composer-title" className="fc2-led-composer-title">{TITLES[mode]}</h3>
     <p key="s" className="fc2-help">{SUBS[mode]}</p>
@@ -211,9 +207,23 @@ export function Composer({ mode, target, phases, phaseFeed, scope, base, initial
     {error === null ? null : <p key="err" className="fc2-err" role="alert">{error}</p>}
     {guard
       ? <GuardBar key="guard" setGuard={setGuard} onClose={onClose} />
-      : <div key="row" className="fc2-act-row">
-          <button key="ok" type="submit" className="fc2-btn fc2-btn--pri" data-action="save" disabled={busy || waiting} aria-busy={busy ? 'true' : 'false'} onClick={(e: FormEvent) => { void submit(e) }}>{submitLabel(draft)}</button>
-          <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={busy} onClick={requestClose}>{'Cancel'}</button>
-        </div>}
+      : actionRow(submitLabel(draft), busy, waiting, submit, requestClose)}
   </form>
+}
+
+/** A keydown handler running `action` on Escape. */
+function onEscape(action: () => void): (e: KeyboardEvent) => void {
+  return (e: KeyboardEvent) => {
+    if (e.key !== 'Escape') return
+    e.preventDefault?.()
+    action()
+  }
+}
+
+/** The Save / Cancel row of the composer (Save also waits for the phase list). */
+function actionRow(label: string, busy: boolean, waiting: boolean, submit: (e?: FormEvent) => Promise<void>, requestClose: () => void) {
+  return <div key="row" className="fc2-act-row">
+    <button key="ok" type="submit" className="fc2-btn fc2-btn--pri" data-action="save" disabled={busy || waiting} aria-busy={busy ? 'true' : 'false'} onClick={(e: FormEvent) => { void submit(e) }}>{label}</button>
+    <button key="no" type="button" className="fc2-btn" data-action="cancel" disabled={busy} onClick={requestClose}>{'Cancel'}</button>
+  </div>
 }

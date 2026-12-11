@@ -3241,12 +3241,7 @@ function Composer({ mode, target, phases, phaseFeed, scope, base, initial, resto
     host.notify({ kind: "success", message: SAVED[draft.kind] ?? "Decision recorded" });
     onSaved(saved);
   };
-  const onKeyDown = (e) => {
-    if (e.key !== "Escape")
-      return;
-    e.preventDefault?.();
-    requestClose();
-  };
+  const onKeyDown = onEscape(requestClose);
   return /* @__PURE__ */ jsxs13("form", {
     className: "fc2-led-composer",
     "data-mode": mode,
@@ -3329,32 +3324,43 @@ function Composer({ mode, target, phases, phaseFeed, scope, base, initial, resto
       guard ? /* @__PURE__ */ jsx15(GuardBar, {
         setGuard,
         onClose
-      }, "guard") : /* @__PURE__ */ jsxs13("div", {
-        className: "fc2-act-row",
-        children: [
-          /* @__PURE__ */ jsx15("button", {
-            type: "submit",
-            className: "fc2-btn fc2-btn--pri",
-            "data-action": "save",
-            disabled: busy || waiting,
-            "aria-busy": busy ? "true" : "false",
-            onClick: (e) => {
-              submit(e);
-            },
-            children: submitLabel(draft)
-          }, "ok"),
-          /* @__PURE__ */ jsx15("button", {
-            type: "button",
-            className: "fc2-btn",
-            "data-action": "cancel",
-            disabled: busy,
-            onClick: requestClose,
-            children: "Cancel"
-          }, "no")
-        ]
-      }, "row")
+      }, "guard") : actionRow(submitLabel(draft), busy, waiting, submit, requestClose)
     ]
   });
+}
+function onEscape(action) {
+  return (e) => {
+    if (e.key !== "Escape")
+      return;
+    e.preventDefault?.();
+    action();
+  };
+}
+function actionRow(label, busy, waiting, submit, requestClose) {
+  return /* @__PURE__ */ jsxs13("div", {
+    className: "fc2-act-row",
+    children: [
+      /* @__PURE__ */ jsx15("button", {
+        type: "submit",
+        className: "fc2-btn fc2-btn--pri",
+        "data-action": "save",
+        disabled: busy || waiting,
+        "aria-busy": busy ? "true" : "false",
+        onClick: (e) => {
+          submit(e);
+        },
+        children: label
+      }, "ok"),
+      /* @__PURE__ */ jsx15("button", {
+        type: "button",
+        className: "fc2-btn",
+        "data-action": "cancel",
+        disabled: busy,
+        onClick: requestClose,
+        children: "Cancel"
+      }, "no")
+    ]
+  }, "row");
 }
 
 // src/desktop/api/locks.ts
@@ -5659,6 +5665,32 @@ function SaveBar({ count, saving, onClose }) {
     ]
   });
 }
+function fieldControls(repo, edits, setEdits, setGuard) {
+  return servedPolicyFields(repo).map(([spec, field]) => {
+    const live = liveChoice(spec, field);
+    const value = edits[spec.key] ?? live;
+    return /* @__PURE__ */ jsx25(FieldControl, {
+      slug: repo.slug,
+      spec,
+      field,
+      value,
+      dirty: spec.key in edits,
+      onChange: (v) => {
+        setEdits((prev) => applyEdit(prev, spec.key, v, live));
+        setGuard(false);
+      }
+    }, spec.key);
+  });
+}
+function closeOnEscape(close) {
+  return (e) => {
+    if (e.key !== "Escape")
+      return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  };
+}
 function RepoPolicyEditor({ ctx, repo, name, onClose }) {
   const client = useQueryClient();
   const [edits, setEdits] = useState({});
@@ -5702,13 +5734,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
     setEdits({});
     onClose();
   };
-  const onKeyDown = (e) => {
-    if (e.key !== "Escape")
-      return;
-    e.preventDefault();
-    e.stopPropagation();
-    close();
-  };
+  const onKeyDown = closeOnEscape(close);
   return /* @__PURE__ */ jsxs21("form", {
     className: "fc2-drawer fc2-editor",
     "data-editor": repo.slug,
@@ -5723,21 +5749,7 @@ function RepoPolicyEditor({ ctx, repo, name, onClose }) {
       /* @__PURE__ */ jsx25("fieldset", {
         className: "fc2-form-grid",
         disabled: saving,
-        children: servedPolicyFields(repo).map(([spec, field]) => {
-          const live = liveChoice(spec, field);
-          const value = edits[spec.key] ?? live;
-          return /* @__PURE__ */ jsx25(FieldControl, {
-            slug: repo.slug,
-            spec,
-            field,
-            value,
-            dirty: spec.key in edits,
-            onChange: (v) => {
-              setEdits((prev) => applyEdit(prev, spec.key, v, live));
-              setGuard(false);
-            }
-          }, spec.key);
-        })
+        children: fieldControls(repo, edits, setEdits, setGuard)
       }, "f"),
       error === null ? null : /* @__PURE__ */ jsx25("p", {
         className: "fc2-err",
@@ -9935,81 +9947,91 @@ function SettingsPage({ ctx }) {
 
 // src/desktop/index.tsx
 import { jsx as jsx46 } from "react/jsx-runtime";
+function injectStyles(ctx) {
+  const style = document.createElement("style");
+  style.textContent = STYLES;
+  document.head.appendChild(style);
+  ctx.onDispose(() => style.remove());
+}
+function pageContributions(ctx) {
+  return [
+    {
+      id: "page",
+      area: ROUTES_AREA,
+      data: { path: ROUTE_PATH },
+      render: () => /* @__PURE__ */ jsx46(FactonioPage, {
+        ctx
+      })
+    },
+    {
+      id: "nav",
+      area: SIDEBAR_NAV_AREA,
+      order: 52,
+      data: { codicon: "circuit-board", label: "Factonio", path: ROUTE_PATH }
+    },
+    {
+      id: "open",
+      area: PALETTE_AREA,
+      data: {
+        id: "factonio.open",
+        label: "Open Factonio",
+        keywords: ["factonio", "factory", "metrics", "pipeline", "verify"],
+        run: () => host.navigate(ROUTE_PATH)
+      }
+    },
+    {
+      id: "show-pane",
+      area: PALETTE_AREA,
+      data: {
+        id: "factonio.showPane",
+        label: "Show Factonio Sidebar",
+        keywords: ["factonio", "sidebar", "pane", "cards", "workstreams"],
+        run: revealSidebar
+      }
+    }
+  ];
+}
+function sidebarContributions(ctx) {
+  return [
+    {
+      id: "pane",
+      area: PANES_AREA,
+      title: "Factonio",
+      data: {
+        placement: "right",
+        width: "320px",
+        collapsible: true,
+        hideOnly: true,
+        dock: { pane: "files", pos: "center", enforce: true }
+      },
+      render: () => /* @__PURE__ */ jsx46(RailPane, {
+        ctx
+      })
+    },
+    {
+      id: "status-pill",
+      area: STATUSBAR_AREAS.right,
+      order: 72,
+      render: () => /* @__PURE__ */ jsx46(Beacon, {
+        ctx
+      })
+    },
+    {
+      id: "your-turn",
+      area: TRANSCRIPT_DIRECTIVE_AREA,
+      data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx46(YourTurnCard, {
+        ...props,
+        ctx
+      }) }
+    }
+  ];
+}
 var desktop_default = {
   id: "factonio",
   name: "Factonio",
   register(ctx) {
-    const style = document.createElement("style");
-    style.textContent = STYLES;
-    document.head.appendChild(style);
-    ctx.onDispose(() => style.remove());
-    ctx.registerMany([
-      {
-        id: "page",
-        area: ROUTES_AREA,
-        data: { path: ROUTE_PATH },
-        render: () => /* @__PURE__ */ jsx46(FactonioPage, {
-          ctx
-        })
-      },
-      {
-        id: "nav",
-        area: SIDEBAR_NAV_AREA,
-        order: 52,
-        data: { codicon: "circuit-board", label: "Factonio", path: ROUTE_PATH }
-      },
-      {
-        id: "open",
-        area: PALETTE_AREA,
-        data: {
-          id: "factonio.open",
-          label: "Open Factonio",
-          keywords: ["factonio", "factory", "metrics", "pipeline", "verify"],
-          run: () => host.navigate(ROUTE_PATH)
-        }
-      },
-      {
-        id: "show-pane",
-        area: PALETTE_AREA,
-        data: {
-          id: "factonio.showPane",
-          label: "Show Factonio Sidebar",
-          keywords: ["factonio", "sidebar", "pane", "cards", "workstreams"],
-          run: revealSidebar
-        }
-      },
-      {
-        id: "pane",
-        area: PANES_AREA,
-        title: "Factonio",
-        data: {
-          placement: "right",
-          width: "320px",
-          collapsible: true,
-          hideOnly: true,
-          dock: { pane: "files", pos: "center", enforce: true }
-        },
-        render: () => /* @__PURE__ */ jsx46(RailPane, {
-          ctx
-        })
-      },
-      {
-        id: "status-pill",
-        area: STATUSBAR_AREAS.right,
-        order: 72,
-        render: () => /* @__PURE__ */ jsx46(Beacon, {
-          ctx
-        })
-      },
-      {
-        id: "your-turn",
-        area: TRANSCRIPT_DIRECTIVE_AREA,
-        data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx46(YourTurnCard, {
-          ...props,
-          ctx
-        }) }
-      }
-    ]);
+    injectStyles(ctx);
+    ctx.registerMany([...pageContributions(ctx), ...sidebarContributions(ctx)]);
     ctx.registerSettingsPage?.({
       id: "settings",
       title: "Factonio",
