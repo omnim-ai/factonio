@@ -1355,6 +1355,36 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertFalse((data / "pr-gates").exists())
             self.assertEqual(leaked_threads(threads), [])
 
+    def test_concurrent_cold_reads_project_each_workstream_once(self):
+        with _home() as home:
+            _seed(home)
+            projected, started, release = [], threading.Event(), threading.Event()
+            waiting, real_project, real_await = threading.Event(), ws._project_batch, memo.Batch._await_others
+
+            def project(names: list[str], *args: Any) -> Any:
+                projected.extend(names)
+                started.set()
+                self.assertTrue(release.wait(10))  # the leader holds its flights until the follower waits on them
+                return real_project(names, *args)
+
+            reads: list[Any] = []
+            with mock.patch.object(ws, "_project_batch", side_effect=project), \
+                    mock.patch.object(memo.Batch, "_await_others", lambda b: (b._waits and waiting.set(), real_await(b))):
+                leader = threading.Thread(target=lambda: reads.append(ws.load_scope(None)), daemon=True)
+                leader.start()
+                self.assertTrue(started.wait(10))
+                follower = threading.Thread(target=lambda: reads.append(ws.load_scope(None)), daemon=True)
+                follower.start()
+                self.assertTrue(waiting.wait(10))
+                release.set()
+                leader.join(10)
+                follower.join(10)
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(sorted(projected), sorted({*projected}))
+            self.assertGreaterEqual(len(projected), 2)
+            self.assertEqual(reads[0].views, reads[1].views)
+            self.assertEqual(memo._FLIGHTS, {})
+
     def test_one_connection_and_snapshot_per_store_under_a_concurrent_writer(self):
         for active_wal in (True, False):  # False: an idle store read immutable=1 and re-read whole after a checkpoint
             with self.subTest(active_wal=active_wal), _home() as home:
