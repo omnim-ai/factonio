@@ -373,7 +373,8 @@ export function railDetail({ needs: _needs, framing_need: _framingNeed, framing_
         stage_flow: RAIL_STAGES.map(([stage, label], i) => ({ stage, label, status: u.spine[i],
           started_ms: u.spine[i] === 'pending' ? null : V2_NOW - starts[i] * 60000,
           ended_ms: ['pending', 'running'].includes(u.spine[i]) ? null : V2_NOW - (starts[i + 1] ?? 4) * 60000 })),
-        fast_path: false, retry: null, checks: [], merge_gate: null, rounds: [], panel: null, countersign: null, actions: [], wall_seconds: t.wall ?? 2400,
+        fast_path: false, retry: null, checks: [], merge_gate: u.state === 'merged' ? railSettledGate(u.change?.head_sha ?? null) : null,
+        rounds: [], panel: null, countersign: null, actions: [], wall_seconds: t.wall ?? 2400,
         anchor_epoch_ms: u.live_anchors_ms[0] ?? null, ...t.served };
     }),
   };
@@ -400,6 +401,8 @@ export const railCi = (state) => ['test-core', 'test-desktop', 'lint', 'mutation
 export const railGate = (state, head) => ({ state, method: 'squash', head_sha: head, snapshot_ms: V2_NOW - 45000, stale: false, cells: [
   { key: 'ci', label: 'CI', state: 'ok', value: 'Passed' }, { key: 'reviews', label: 'Reviews', state: 'ok', value: 'Approved' },
   { key: 'branch', label: 'Branch', state: 'ok', value: 'Up to date' }] });
+/** The served Merge Gate of a merged unit without a pinned snapshot: settled `pass`, no cells, never stale. */
+const railSettledGate = (head) => ({ state: 'pass', method: 'squash', head_sha: head, cells: [], snapshot_ms: null, stale: false });
 export const railInbox = (scope, items, outside = 0) => {
   const need = items.filter(i => i.needs_you);
   return { scope, version: `ri-${items.length}`, items, summary: { need_you_count: need.length, running_count: 0, audit_count: 0, preview: need.slice(0, 5).map(i => ({ kind: i.kind, title: i.title })),

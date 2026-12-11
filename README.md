@@ -45,7 +45,7 @@ A zero-build Hermes Desktop UI (`desktop/plugin.js`) docks a **Factonio** sideba
 
 | Docked Factonio sidebar | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio sidebar: This chat / All chats switch, Needs you with inline Land, Approve design and Reply in chat, a unit's Signal Spine open in place, workstream Decisions](docs/images/sidebar.png) | ![Settings, Plugins, Factonio: Factory policy and Doctor above Agent settings](docs/images/settings.png) |
+| ![Factonio sidebar: one top bar with Active / All workstreams and a quiet This chat / All scope switch, Needs you with inline Land, Approve design and Reply in chat, a unit's Signal Spine open in place, workstream Decisions](docs/images/sidebar.png) | ![Settings, Plugins, Factonio: Factory policy and Doctor above Agent settings](docs/images/settings.png) |
 
 ![Work tab: Needs you, Being handled and workstreams beside the selected unit's Inspector](docs/images/dashboard.png)
 
