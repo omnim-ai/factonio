@@ -68,6 +68,7 @@ def _check_disabled_reason(enabled: bool, reason: Optional[str]) -> None:
 
 InboxKindV2 = Literal["land_change", "approve_design", "approve_harness", "reply_blocked", "review_rejection",
                       "publish_change", "audit_finding"]
+InboxLaneV2 = Literal["needs_you", "handled", "maintenance"]
 INBOX_PREVIEW_MAX: Final = 5
 
 
@@ -76,19 +77,17 @@ class AttentionPreviewV2(_Wire):
 
 
 class AttentionSummaryV2(_Wire):
-    """What needs the owner: the needs-you item count, live running cards, the open audit findings in scope (never
-    needs-you items) and the first needs-you items."""
+    """Needs-you item count, live running cards, open audit findings in scope (never needs-you), first needs-you items."""
 
-    need_you_count: int
-    running_count: int
+    need_you_count: int = Field(ge=0)
+    running_count: int = Field(ge=0)
     audit_count: int = Field(ge=0)
     preview: list[AttentionPreviewV2]
     outside_need_you_count: Optional[int] = Field(ge=0)  # session scope: global needs-you minus this session's
+    maintenance_count: int = Field(ge=0)  # ``maintenance`` lane items (never needs-you)
 
     @model_validator(mode="after")
     def _bounded(self) -> "AttentionSummaryV2":
-        if self.need_you_count < 0 or self.running_count < 0:
-            raise ValueError("need_you_count and running_count must be non-negative")
         if len(self.preview) != min(self.need_you_count, INBOX_PREVIEW_MAX):
             raise ValueError(f"preview holds the first min(need_you_count, {INBOX_PREVIEW_MAX}) needs-you items")
         return self
@@ -142,16 +141,9 @@ class ActionInputV2(_Wire):
     label: str
     type: Literal["text", "multiline"]
     required: bool
-    max_length: int
+    max_length: int = Field(ge=1)
 
     _text = field_validator("name", "label")(staticmethod(_non_blank_text))
-
-    @field_validator("max_length")
-    @classmethod
-    def _positive(cls, value: int) -> int:
-        if value < 1:
-            raise ValueError("max_length must be positive")
-        return value
 
 
 class ActionV2(_Wire):
@@ -221,6 +213,7 @@ class TaxonomyResponse(_Wire):
     stages: list[TaxonomyEntry]
     workstream_statuses: list[TaxonomyEntry]
     inbox_kinds: list[TaxonomyEntry]
+    inbox_lanes: list[TaxonomyEntry]  # `InboxLaneV2` codes in inbox order and their labels
     phases: list[TaxonomyPhase]  # exactly the phases `POST /v2/trail/decisions` accepts
     card_phases: list[TaxonomyEntry]  # every card phase code (`define` .. `verify-formal`) and its label
     evidence_keys: list[str]  # the evidence keys that name a verifiable artifact (one closes a finding)
@@ -384,8 +377,7 @@ class DoctorSummaryV2(_Wire):
 
 
 class OtlpEndpointV2(_Wire):
-    """The global OTLP collector: ``value`` only when valid (an invalid one is never echoed), ``effective`` its traces
-    URL."""
+    """Global OTLP collector: ``value`` only when valid (an invalid one is never echoed), ``effective`` its traces URL."""
 
     value: Optional[str]
     effective: Optional[str]
@@ -406,8 +398,7 @@ class TelemetryPolicyV2(_Wire):
 
 
 class PolicyResponse(_Wire):
-    """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog, trace export and
-    Doctor."""
+    """`GET /v2/policy`: global defaults, phase models, Verification Panel, precedence, watchdog, trace export, Doctor."""
 
     defaults: PolicyDefaultsV2; phase_models: dict[str, ModelFieldV2]; verify_panel: VerifyPanelV2
     precedence: list[str]; watchdog: WatchdogPolicyV2; telemetry: TelemetryPolicyV2; doctor: DoctorSummaryV2
@@ -591,6 +582,7 @@ class FramingV2(_Wire):
 
 class ChangeV2(_Wire):
     forge: Optional[str]; change_id: int | str; url: Optional[str]; head_sha: Optional[str]
+    state: Literal["open", "merged", "closed", "unknown"]  # as last confirmed (stored Merge Gate state or landing)
 
 
 STATUS_LINE_MAX: Final = 80
@@ -709,6 +701,7 @@ class _WorkstreamFieldsV2(_Wire):
     done_units: int
     running_count: int
     needs_you_count: int
+    active: bool  # not closed and at least one live (running / ready / todo / blocked / triage) card
     audit_count: int = Field(ge=0)  # this workstream's open audit findings (never counted in needs_you_count)
     latest_activity_ms: Optional[int]
     created_ms: Optional[int]
@@ -857,7 +850,7 @@ class UnitDetailV2(_UnitFieldsV2):
     countersign: Optional[CountersignV2]
     actions: list[ActionV2]
     active_seconds: int
-    wall_seconds: int
+    wall_seconds: int = Field(ge=0)
     anchor_epoch_ms: Optional[int]
     live_anchors_ms: list[int]
     status_line: str  # the served phase sentence (non-blank, <= 80 chars), the unit summary's own
@@ -865,15 +858,11 @@ class UnitDetailV2(_UnitFieldsV2):
 
     @model_validator(mode="after")
     def _consistent(self) -> "UnitDetailV2":
-        if [s.stage for s in self.stage_flow] != list(_UNIT_STAGES) or [s.status for s in self.stage_flow] != \
-                self.spine:
+        if [(s.stage, s.status) for s in self.stage_flow] != list(zip(_UNIT_STAGES, self.spine, strict=True)):
             raise ValueError("stage_flow must be the 4 unit stages in order and spine their statuses")
-        _non_negative(self.active_seconds, "active_seconds")
-        _non_negative(self.wall_seconds, "wall_seconds")
-        if self.live_anchors_ms != sorted(self.live_anchors_ms) or \
-                self.anchor_epoch_ms != (self.live_anchors_ms[0] if self.live_anchors_ms else None):
-            raise ValueError("live_anchors_ms must ascend and anchor_epoch_ms be its first entry (else null)")
-        _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)
+        if self.anchor_epoch_ms != (self.live_anchors_ms[0] if self.live_anchors_ms else None):
+            raise ValueError("anchor_epoch_ms must be the first live_anchors_ms entry (else null)")
+        _check_unit_line(self.status_line, self.active_seconds, self.live_anchors_ms)  # ascending anchors, seconds >= 0
         return self
 
 
@@ -895,7 +884,9 @@ class InboxItemV2(_Wire):
 
     id: str
     kind: InboxKindV2
-    needs_you: bool
+    needs_you: bool  # exactly ``lane == "needs_you"``
+    lane: InboxLaneV2  # derived from ``needs_you`` when absent (an older item: ``needs_you`` or ``handled``)
+    lane_reason: Optional[str] = None  # why an item does not need you, else null
     title: str
     sentence: str
     context: Optional[str]
@@ -911,6 +902,15 @@ class InboxItemV2(_Wire):
     _text = field_validator("id", "title", "sentence")(staticmethod(_non_blank_text))
     _relative_link = field_validator("deep_link")(staticmethod(_check_endpoint))
 
+    @model_validator(mode="before")
+    @classmethod
+    def _lane(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get("needs_you"), bool):
+            data = {"lane": "needs_you" if data["needs_you"] else "handled", **data}
+            if data["needs_you"] != (data["lane"] == "needs_you"):
+                raise ValueError('needs_you must equal lane == "needs_you"')
+        return data
+
 
 class InboxResponse(_Wire):
     """`GET /v2/inbox`: every attention item in scope (needs-you first) and its summary."""
@@ -925,6 +925,8 @@ class InboxResponse(_Wire):
         needs = [i for i in self.items if i.needs_you]
         if self.summary.need_you_count != len(needs):
             raise ValueError("summary.need_you_count must equal the number of needs-you items")
+        if self.summary.maintenance_count != sum(1 for i in self.items if i.lane == "maintenance"):
+            raise ValueError("summary.maintenance_count must equal the number of maintenance items")
         first = [(i.kind, i.title) for i in needs[:INBOX_PREVIEW_MAX]]
         if [(p.kind, p.title) for p in self.summary.preview] != first:
             raise ValueError("summary.preview must list the first needs-you items in order")

@@ -13,16 +13,19 @@ import json
 import sys
 import threading
 import unittest
+from datetime import datetime, timezone
 from typing import Any, Iterator, Sequence
 from unittest import mock
 
 from tests import test_v2_workstreams as fx
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
+from tests._mechanical_verify import _register
+from tests.test_mechanical_verify_dashboard import GATE_HEAD, _gate_result
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.projections import actions, inbox, memo  # noqa: E402
+from factonio.projections import actions, inbox, memo, taxonomy  # noqa: E402
 from factonio.projections import repos as proj_repos  # noqa: E402
 from factonio.projections import workstreams as ws  # noqa: E402
 
@@ -140,20 +143,43 @@ class TestWorkstreamItems(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.assert_parity(_view(fx._verified_pr_unit(), **kw)), [])
 
-    def test_review_rejection_needs_you_unless_a_build_retry_runs(self):
-        [item] = self.assert_parity(_view(_rejected()))
-        self.assertEqual((item["kind"], item["needs_you"], item["context"]), ("review_rejection", True, "Rejected"))
+    def test_review_rejection_needs_you_only_on_an_open_change_without_a_build_retry(self):
+        [item] = self.assert_parity(_view(_rejected(), meta=fx.OPEN))
+        self.assertEqual((item["kind"], item["needs_you"], item["lane"], item["lane_reason"], item["context"]),
+                         ("review_rejection", True, "needs_you", None, "Rejected"))
         self.assertEqual(item["sentence"], inbox.SENTENCES["review_rejection"])
         [sign] = item["actions"]
         self.assertEqual((sign["kind"], sign["enabled"]), ("countersign", True))
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
-        [item] = self.assert_parity(_view(retry))
+        [item] = self.assert_parity(_view(retry, meta=fx.OPEN))
         self.assertEqual((item["kind"], item["needs_you"], item["context"], item["sentence"]),
                          ("review_rejection", False, "Retry 2 of 4 is running", "Retry 2 of 4 is running."))
+        self.assertEqual((item["lane"], item["lane_reason"]), ("handled", "Retry 2 of 4 is running."))
         [sign] = item["actions"]
         self.assertEqual((sign["enabled"], sign["disabled_reason"]), (False, "Retry 2 of 4 is running"))
         [unknown] = inbox.workstream_items(_view(retry, meta={"max_retries": None}))
         self.assertEqual((unknown["context"], unknown["sentence"]), ("Retry 2 is running", "Retry 2 is running."))
+
+    def test_review_rejection_of_a_settled_or_unconfirmed_change_is_maintenance_with_its_action(self):
+        cases = {"merged": ([fx._gate() | {"state": "merged"}], "Change #7 was merged on the forge without a countersign."),
+                 "closed": ([fx._gate() | {"state": "closed"}], "Change #7 was closed on the forge."),
+                 "no snapshot": ([], "Change #7 is not confirmed open on the forge yet; a refresh re-checks it.")}
+        for name, (gates, reason) in cases.items():
+            with self.subTest(name):
+                view = _view(_rejected(), meta={"change_gates": gates})
+                [item] = self.assert_parity(view)
+                self.assertEqual((item["needs_you"], item["lane"], item["lane_reason"]), (False, "maintenance", reason))
+                self.assertEqual([(a["kind"], a["enabled"]) for a in item["actions"]], [("countersign", True)])
+                self.assertEqual((view[0]["status"], view[0]["needs_you_count"]), ("attention", 0))
+                self.assertEqual(ws.with_attention(view[0], inbox.workstream_refs(view)["units"])["units"][0][
+                    "status_line"], reason)
+        error = fx._gate(at="2027-02-01T00:00:00+00:00", ok=False) | {"state": None}  # a forge outage never demotes
+        [item] = self.assert_parity(_view(_rejected(), meta={"change_gates": [fx._gate(), error]}))
+        self.assertEqual(item["lane"], "needs_you")
+        closed = _view(_rejected(), meta={**fx.OPEN, "closed": True})
+        [item] = self.assert_parity(closed)
+        self.assertEqual((item["lane"], item["lane_reason"], closed[0]["active"]),
+                         ("maintenance", inbox.CLOSED_REASON, False))
 
     def test_an_unregistered_repository_has_no_review_rejection_item(self):
         self.assertEqual(self.assert_parity(_view(_rejected(), registered_repo=None)), [])
@@ -182,14 +208,17 @@ class TestWorkstreamItems(unittest.TestCase):
 
 class TestHarnessItems(unittest.TestCase):
     def test_approve_harness_pins_the_live_digest_and_is_disabled_for_workers(self):
-        [item] = inbox.harness_items(_harness_payload(), lambda _r: True)
+        [item] = inbox.harness_items(_harness_payload(), lambda _r: True, active={"acme/svc"})
         self.assertEqual((item["kind"], item["needs_you"], item["repo"], item["deep_link"]),
                          ("approve_harness", True, "acme-svc", "/v2/repos/acme-svc/harness"))
         self.assertEqual(item["context"], "no owner approval is recorded")
         [approve] = item["actions"]
         self.assertEqual((approve["pins"], approve["enabled"]), ({"expected_digest": DIGEST}, True))
-        [worker] = inbox.harness_items(_harness_payload(worker=True), lambda _r: True)
+        [worker] = inbox.harness_items(_harness_payload(worker=True), lambda _r: True, active={"acme-svc"})
         self.assertTrue(worker["needs_you"])
+        [idle] = inbox.harness_items(_harness_payload(), lambda _r: True, active={"acme/api"})
+        self.assertEqual((idle["needs_you"], idle["lane"], idle["lane_reason"], idle["actions"][0]["enabled"]),
+                         (False, "maintenance", inbox.IDLE_HARNESS_REASON, True))
         self.assertEqual(worker["actions"][0]["enabled"], False)
         self.assertIn("owner-only", worker["actions"][0]["disabled_reason"])
         self.assertEqual(inbox.harness_items(_harness_payload(), lambda _r: False), [])
@@ -201,12 +230,13 @@ class TestHarnessItems(unittest.TestCase):
 class TestBuildInbox(unittest.TestCase):
     def _views(self) -> list[ws.WorkstreamView]:
         running = [fx._card("t_r", "build", "running", T0 + 50, pr=fx._pr(8))]
-        return [_view(_rejected()), _view([*running, *fx._verified_pr_unit()], meta={"change_gates": [fx._gate()]}),
+        return [_view(_rejected(), meta=fx.OPEN), _view([*running, *fx._verified_pr_unit()], meta=fx.OPEN),
                 _view([fx._card("t_ds", "design", "done", T0 + 40)])]
 
     def test_order_summary_preview_and_version(self):
         flagged = [_flagged(f"d_{i}", ts_ms=1000 + i) for i in range(6)]
-        body = inbox.build_inbox("global", self._views(), _harness_payload(), flagged, 1)
+        payload = {"repos": [*_harness_payload()["repos"], *_harness_payload(slug="acme-api", repo="acme/api")["repos"]]}
+        body = inbox.build_inbox("global", self._views(), payload, flagged, 1)
         _schemas().InboxResponse.model_validate(body)
         items = body["items"]
         needs = [i for i in items if i["needs_you"]]
@@ -218,15 +248,24 @@ class TestBuildInbox(unittest.TestCase):
         dated = [i["created_ms"] for i in needs if i["created_ms"] is not None]
         self.assertEqual(dated, sorted(dated, reverse=True))
         self.assertEqual(needs[-1]["kind"], "approve_harness")  # undated needs-you items sort last
-        self.assertEqual(body["version"], inbox.build_inbox("global", self._views(), _harness_payload(), flagged, 1)[
-            "version"])
+        self.assertEqual(needs[-1]["repo"], "acme-api")  # a running workstream waits on it; acme-svc is idle
+        self.assertEqual([(i["kind"], i["lane"], i["repo"]) for i in items[len(needs):]],
+                         [("approve_harness", "maintenance", "acme-svc")])
+        self.assertEqual((body["summary"]["need_you_count"], body["summary"]["maintenance_count"]), (4, 1))
+        self.assertEqual(body["version"], inbox.build_inbox("global", self._views(), payload, flagged, 1)["version"])
         self.assertEqual(len({i["id"] for i in items}), len(items))
         retry = [*_rejected(), fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None)]
-        later = inbox.build_inbox("global", [_view(retry), *self._views()[2:]], {"repos": []}, [], 1)
+        later = inbox.build_inbox("global", [_view(retry, meta=fx.OPEN), *self._views()[2:]], {"repos": []}, [], 1)
         self.assertEqual([i["needs_you"] for i in later["items"]], [True, False])
+        mixed = [inbox.make_item("reply_blocked", (n,), title="t", deep_link="/x", lane=lane, created_ms=ms)
+                 for n, (lane, ms) in enumerate([("maintenance", 9), ("handled", 5), ("needs_you", 1), ("handled", 7)])]
+        self.assertEqual([(i["lane"], i["created_ms"]) for i in inbox.order_items(mixed)],
+                         [("needs_you", 1), ("handled", 7), ("handled", 5), ("maintenance", 9)])
+        with self.assertRaises(ValueError):
+            inbox.make_item("reply_blocked", (0,), title="t", deep_link="/x", lane="later")
 
     def test_session_scope_keeps_only_its_repositories_and_workstreams(self):
-        views = [_view(_rejected(), audit=[_flagged("d_in")]), *self._views()[1:]]
+        views = [_view(_rejected(), meta=fx.OPEN, audit=[_flagged("d_in")]), *self._views()[1:]]
         flagged = [_flagged("d_in"), _flagged("d_out", workstream="ws-other")]
         payload = {"repos": [*_harness_payload()["repos"], *_harness_payload(slug="acme-api", repo="acme/api")["repos"]]}
         body = inbox.build_inbox("session", views, payload, flagged, 0)
@@ -237,7 +276,8 @@ class TestBuildInbox(unittest.TestCase):
         empty = inbox.build_inbox("session", [], payload, flagged, 0)
         self.assertEqual((empty["items"], empty["summary"]), ([], {"need_you_count": 0, "running_count": 0,
                                                                    "audit_count": 0, "preview": [],
-                                                                   "outside_need_you_count": None}))
+                                                                   "outside_need_you_count": None,
+                                                                   "maintenance_count": 0}))
         everything = inbox.build_inbox("global", [], payload, flagged, 0)
         self.assertEqual((len(everything["items"]), everything["summary"]["audit_count"]), (2, 2))
         merged = inbox.build_inbox("global", views, payload, flagged, 0)
@@ -263,6 +303,221 @@ class TestBuildInbox(unittest.TestCase):
             body = inbox.build_inbox(scope, [view], {"repos": []}, [_flagged()], 0)
             self.assertEqual((body["items"], body["summary"]["need_you_count"], body["summary"]["audit_count"]),
                              ([], 0, 1))
+
+
+# --- lanes: honest needs-you ---------------------------------------------------------------------------------------
+
+_LIFECYCLES: dict[str, list[dict[str, Any]]] = {
+    "open": [fx._gate()], "merged": [fx._gate() | {"state": "merged"}], "closed": [fx._gate() | {"state": "closed"}],
+    "unknown": [], "error": [fx._gate(ok=False) | {"state": None}]}
+
+
+def _lane_view(index: int, lifecycle: str, closed: bool, active: bool, retry: bool) -> ws.WorkstreamView:
+    """A workstream with one rejected unit on Change #7 whose stored state is ``lifecycle``."""
+    cards = _rejected()
+    if retry:
+        cards.append(fx._card("t_b2", "build", "running", T0 + 30, pr=fx._pr(), completed_at=None))
+    if active:
+        cards.append(fx._card("t_df", "define", "ready", T0 + 40))
+    meta = {"change_gates": _LIFECYCLES[lifecycle], "closed": closed}
+    return ws.project_view(dataclasses.replace(fx._facts(cards, meta=meta), workstream=f"ws-{index}"))
+
+
+def _rejection_lane(lifecycle: str, closed: bool, retry: bool) -> str:
+    if closed or lifecycle in ("merged", "closed"):
+        return "maintenance"
+    return "handled" if retry else "needs_you" if lifecycle == "open" else "maintenance"
+
+
+def _owner_view(number: int, gates: list[dict[str, Any]]) -> ws.WorkstreamView:
+    """A finished workstream (no live card) whose Change ``number`` holds an uncountersigned rejection."""
+    pr = fx._pr(number)
+    cards = [fx._card("t_b1", "build", "done", T0, pr=pr),
+             fx._card("t_vc", "verify-code", "done", T0 + 10, pr=pr, parents=["t_b1"], verdict="reject"),
+             fx._card("t_vb", "verify-behavior", "done", T0 + 11, pr=pr, parents=["t_b1"], verdict="pass")]
+    facts = fx._facts(cards, meta={"change_gates": [g | {"change_id": number} for g in gates]},
+                      gate_targets=[fx._target(change_id=number)])
+    return ws.project_view(dataclasses.replace(facts, workstream=f"ws-{number}"))
+
+
+def _owner_store() -> list[ws.WorkstreamView]:
+    """The owner store of the diagnosis: #307 / #314 forge-merged, #52 / #14 without a stored snapshot."""
+    merged = _LIFECYCLES["merged"]
+    return [_owner_view(307, merged), _owner_view(314, merged), _owner_view(52, []), _owner_view(14, [])]
+
+
+class TestLanes(unittest.TestCase):
+    def test_the_owner_store_needs_nothing_and_lists_five_maintenance_items(self):
+        payload = _harness_payload(slug="tozes-factonio", repo="tozes/factonio")  # no workstream on that repo
+        body = inbox.build_inbox("global", _owner_store(), payload, [], 0)
+        _schemas().InboxResponse.model_validate(body)
+        summary = body["summary"]
+        self.assertEqual((summary["need_you_count"], summary["maintenance_count"], summary["preview"]), (0, 5, []))
+        self.assertEqual({i["lane"] for i in body["items"]}, {"maintenance"})
+        self.assertEqual({i["lane_reason"] for i in body["items"] if i["kind"] == "approve_harness"},
+                         {inbox.IDLE_HARNESS_REASON})
+        self.assertIn("Change #307 was merged on the forge without a countersign.",
+                      {i["lane_reason"] for i in body["items"]})
+        self.assertTrue(all(i["actions"][0]["enabled"] for i in body["items"]))  # every action stays served
+        self.assertEqual({d["status"] for d, _ in _owner_store()}, {"attention"})
+        self.assertEqual([t["change_id"] for t in inbox.countersign_refresh_targets(_owner_store())], [307, 314, 52, 14])
+        confirmed = _owner_view(52, _LIFECYCLES["open"])  # the refresh confirmed #52 still open: promoted
+        self.assertEqual([t["change_id"] for t in inbox.countersign_refresh_targets([confirmed])], [52])  # due later
+        promoted = inbox.build_inbox("global", [*_owner_store()[:2], confirmed], payload, [], 0)
+        self.assertEqual((promoted["summary"]["need_you_count"], promoted["summary"]["maintenance_count"]), (1, 3))
+
+    def test_wire_lane_defaults_from_needs_you_and_must_agree_with_it(self):
+        schemas = _schemas()
+        item = inbox.make_item("reply_blocked", ("x",), title="t", deep_link="/x")
+        old = {k: v for k, v in item.items() if k not in ("lane", "lane_reason")}  # an older gateway's item
+        self.assertEqual(schemas.InboxItemV2.model_validate(old).lane, "needs_you")
+        self.assertEqual(schemas.InboxItemV2.model_validate({**old, "needs_you": False}).lane, "handled")
+        for bad in ({**item, "lane": "maintenance"}, {**item, "needs_you": False}, {**item, "lane": "later"}):
+            with self.subTest(bad=bad["lane"]), self.assertRaises(ValueError):
+                schemas.InboxItemV2.model_validate(bad)
+        body = inbox.build_inbox("global", [], _harness_payload(), [], 0)
+        schemas.InboxResponse.model_validate(body)
+        for summary in ({**body["summary"], "maintenance_count": 0}, {**body["summary"], "maintenance_count": -1}):
+            with self.subTest(summary=summary), self.assertRaises(ValueError):
+                schemas.InboxResponse.model_validate({**body, "summary": summary})
+        payload = taxonomy.taxonomy_payload()
+        schemas.TaxonomyResponse.model_validate(payload)
+        self.assertEqual([(e["code"], e["label"]) for e in payload["inbox_lanes"]],
+                         [("needs_you", "Needs you"), ("handled", "Being handled"), ("maintenance", "Maintenance")])
+
+    def test_bare_refresh_offers_every_countersign_change_to_the_ttl_selector(self):
+        with _home():
+            api, client = fx._client()
+            views = [*_owner_store(), _owner_view(400, _LIFECYCLES["open"])]
+            with mock.patch.object(api._projection_workstreams, "load_views", return_value=views), \
+                    mock.patch.object(api._repos, "kick_gate_refresh_if_due", return_value=object()) as gate:
+                res = client.post(f"{API}/v2/refresh", json={})
+            self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, True))
+            self.assertEqual([t["change_id"] for t in gate.call_args.args[0]], [307, 314, 52, 14, 400])
+            down = api._projection_watermark.StoreUnavailableError("store unavailable")
+            with mock.patch.object(api._projection_workstreams, "load_views", side_effect=down), \
+                    mock.patch.object(api._repos, "kick_gate_refresh_if_due") as gate:
+                res = client.post(f"{API}/v2/refresh", json={})
+            self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, False))
+            gate.assert_not_called()
+
+
+_PR7 = {"repo": "acme/sample", "pr_number": 7, "head_sha": GATE_HEAD}
+
+
+def _seed_rejection(home: Any) -> None:
+    """Registered ``acme/sample``: a finished Build of Change #7 whose Code Check rejected it (no live card)."""
+    _register(home)
+    _insert(home, "ws-r", [
+        {"id": "t_b", "title": "[build] Unit", "status": "done", "skill": "factonio:build", "offset": 1, "meta": _PR7},
+        {"id": "t_vc", "title": "[verify:code] Unit", "status": "done", "skill": "factonio:verify-code", "offset": 2,
+         "meta": {**_PR7, "verdict": "reject"}},
+        {"id": "t_vb", "title": "[verify:behavior] Unit", "status": "done", "skill": "factonio:verify-behavior",
+         "offset": 3, "meta": {**_PR7, "verdict": "pass"}}], links=[("t_b", "t_vc"), ("t_b", "t_vb")])
+
+
+def _capture(gate: dict[str, Any], at: Any = None) -> Any:
+    from factonio.repos.pr_gate import capture_change_gate_snapshot
+
+    with mock.patch("factonio.trail.gate_snapshots.datetime") as clock:
+        clock.now.return_value = at or datetime.now(timezone.utc)
+        return capture_change_gate_snapshot("acme/sample", 7, gate, source="change_gate")
+
+
+def _fresh_reads() -> dict[str, Any]:
+    """``/v2/inbox``, ``/status`` and both workstream reads of a freshly started API (empty projection memo)."""
+    memo.clear()
+    _, client = fx._client()
+    return {path: client.get(f"{API}{path}").json()
+            for path in ("/v2/inbox", "/status", "/v2/workstreams", "/v2/workstreams/ws-r")}
+
+
+class TestStoredChangeLifecycle(unittest.TestCase):
+    """The real snapshot write -> disk -> projection path (only the forge is stubbed)."""
+
+    def assert_needs_you(self, reads: dict[str, Any], lane: str, state: str) -> None:
+        inbox_body, detail = reads["/v2/inbox"], reads["/v2/workstreams/ws-r"]
+        [item] = inbox_body["items"]
+        needs = int(lane == "needs_you")
+        self.assertEqual((item["kind"], item["lane"], detail["units"][0]["change"]["state"]),
+                         ("review_rejection", lane, state))
+        summary = inbox_body["summary"]
+        self.assertEqual((summary["need_you_count"], summary["maintenance_count"], len(summary["preview"])),
+                         (needs, 1 - needs, needs))
+        self.assertEqual(reads["/status"]["attention"], summary)
+        self.assertEqual((reads["/v2/workstreams"]["workstreams"][0]["needs_you_count"], detail["needs_you_count"]),
+                         (needs, needs))
+
+    def test_a_failed_forge_read_keeps_the_stored_open_state_across_restarts(self):
+        from factonio.trail import read_gate_snapshot
+
+        with _home() as home:
+            _seed_rejection(home)
+            self.assert_needs_you(_fresh_reads(), "maintenance", "unknown")
+            _capture(_gate_result(), datetime(2027, 1, 1, tzinfo=timezone.utc))
+            self.assert_needs_you(_fresh_reads(), "needs_you", "open")
+            _capture({"ok": False, "error": "connection timed out"}, datetime(2027, 1, 2, tzinfo=timezone.utc))
+            stored = read_gate_snapshot("acme-sample", 7)
+            self.assertEqual((stored["ok"], stored["error_kind"], stored["state"], stored["checked_at"],
+                              stored["last_ok_at"], stored["head_sha"], stored["ci"]["checks"]),
+                             (False, "unreachable", "open", "2027-01-02T00:00:00.000000Z", "2027-01-01T00:00:00.000000Z",
+                              None, []))
+            self.assert_needs_you(_fresh_reads(), "needs_you", "open")
+            self.assertTrue((home / "plugin-data" / "factonio" / "pr-gates").is_dir())
+
+    def test_bare_refresh_rechecks_a_due_open_countersign_change_and_demotes_it_once_settled(self):
+        import factonio.repos as repos_facade
+        from factonio.repos import gate_refresh
+
+        for forge_state in ("MERGED", "CLOSED"):
+            with self.subTest(forge_state), _home() as home:
+                _seed_rejection(home)
+                _capture(_gate_result())  # fresh: the TTL throttles it
+                api, client = fx._client()
+                live = mock.Mock(return_value=_gate_result(state=forge_state))
+                with mock.patch.object(repos_facade, "inspect_pr_gate", live):
+                    res = client.post(f"{API}/v2/refresh", json={})
+                    self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, False))
+                    _capture(_gate_result(), datetime(2020, 1, 1, tzinfo=timezone.utc))  # overdue
+                    self.assert_needs_you(_fresh_reads(), "needs_you", "open")
+                    res = client.post(f"{API}/v2/refresh", json={})
+                    self.assertEqual((res.status_code, res.json()["gate_refresh_kicked"]), (202, True))
+                    gate_refresh._WORKER["thread"].join(10)
+                self.assertEqual(live.call_count, 1)
+                self.assert_needs_you(_fresh_reads(), "maintenance", forge_state.lower())
+                [item] = _fresh_reads()["/v2/inbox"]["items"]
+                self.assertTrue(item["lane_reason"].startswith(f"Change #7 was {forge_state.lower()} on the forge"))
+
+
+@unittest.skipIf(given is None, "Hypothesis is not installed (the property-tests hook runs these)")
+class TestLaneProperties(unittest.TestCase):
+    if given is not None:
+        @settings(max_examples=120, deadline=None, derandomize=True, database=None)
+        @given(st.lists(st.tuples(st.sampled_from(sorted(_LIFECYCLES)), st.booleans(), st.booleans(), st.booleans()),
+                        min_size=1, max_size=4))
+        def test_lanes_counts_and_status_over_lifecycle_closed_active_and_retry(self, raw):
+            views = [_lane_view(i, *row) for i, row in enumerate(raw)]
+            payload = {"repos": [*_harness_payload(slug="acme-api", repo="acme/api")["repos"], *_harness_payload()["repos"]]}
+            running = sum(d["running_count"] for d, _ in views)
+            body = inbox.build_inbox("global", views, payload, [], running)  # pure: the hook runs without pydantic
+            items = body["items"]
+            self.assertTrue(all(i["needs_you"] == (i["lane"] == "needs_you") for i in items))
+            self.assertEqual(items, inbox.order_items(reversed(items)))
+            for (detail, _), (lifecycle, closed, active, retry) in zip(views, raw, strict=True):
+                mine = [i for i in items if i["workstream"] == detail["workstream"]]
+                [rejection] = [i for i in mine if i["kind"] == "review_rejection"]
+                self.assertEqual(rejection["lane"], _rejection_lane(lifecycle, closed, retry))
+                self.assertEqual(rejection["lane_reason"] is None, rejection["lane"] == "needs_you")
+                self.assertEqual(rejection["actions"][0]["kind"], "countersign")
+                self.assertEqual(detail["needs_you_count"], sum(1 for i in mine if i["needs_you"]))
+                self.assertEqual(detail["status"] == "needs_you", detail["needs_you_count"] > 0)
+                self.assertEqual(detail["active"], not closed and (active or retry))
+            harness = {i["repo"]: i["lane"] for i in items if i["kind"] == "approve_harness"}
+            waiting = "needs_you" if any(d["active"] for d, _ in views) else "maintenance"
+            self.assertEqual(harness, {"acme-api": waiting, "acme-svc": "maintenance"})
+            self.assertEqual(body["summary"]["maintenance_count"], sum(1 for i in items if i["lane"] == "maintenance"))
+            read = ws.ScopeRead(views, running, [], [], None)  # `/status.attention` is this global summary
+            self.assertEqual(inbox.scope_inbox(read, False, payload)["summary"], body["summary"])
 
 
 def _cards_and_rows() -> Any:
@@ -365,7 +620,7 @@ class TestV2InboxRoutes(unittest.TestCase):
             body = self._get(client).json()
             self.assertEqual((body["scope"], body["items"], body["summary"]),
                              ("global", [], {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
-                                             "outside_need_you_count": None}))
+                                             "outside_need_you_count": None, "maintenance_count": 0}))
             self.assertEqual(self._get(client, "/status").json()["attention"], body["summary"])
 
     def test_items_status_attention_and_workstream_counts_agree(self):
@@ -662,7 +917,7 @@ class TestV2InboxRoutes(unittest.TestCase):
             boom.assert_not_called()
             self.assertEqual(fx._changed(before, fx.enrichment_snapshot(home)), set())
             self.assertFalse((home / "plugin-data" / "factonio" / "pr-gates").exists())
-            self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
+            self.assertEqual(leaked_threads(threads), [])
 
     def test_barrier_terms_and_host_paths_never_leave(self):
         from factonio import trail

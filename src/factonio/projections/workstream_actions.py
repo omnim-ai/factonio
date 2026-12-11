@@ -37,6 +37,8 @@ def land_block_reason(unit: Mapping[str, Any], gate: Optional[Mapping[str, Any]]
         return f"The unit is not ready to land ({unit['badge']})."
     if gate is None:
         return "No Merge Gate snapshot at the unit's head yet."
+    if (state := gate["snapshot"].get("state")) in ("merged", "closed"):
+        return f"The Change was {state} on the forge."
     if gate["stale"]:
         return "The Merge Gate snapshot is not pinned to the unit's current head."
     if not gate_green(gate):

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._env import PLUGIN_ROOT, isolated_hermes_home, leaked_threads
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -317,7 +317,7 @@ class TestV2Schemas(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValidationError):
                 s.FramingActiveV2.model_validate({**active, **bad})
         summary = {"need_you_count": 0, "running_count": 0, "audit_count": 0, "preview": [],
-                   "outside_need_you_count": None}
+                   "outside_need_you_count": None, "maintenance_count": 0}
         item = {"id": "land_change-0", "kind": "land_change", "needs_you": False, "title": "T", "sentence": "S",
                 "context": None, "workstream": None, "unit_key": None, "repo": None, "card_id": None,
                 "created_ms": None, "deep_link": "/v2/inbox", "actions": [], "in_session": None}
@@ -839,7 +839,7 @@ class TestV2Routes(unittest.TestCase):
             self.assertEqual({k for k in set(before) | set(after) if before.get(k) != after.get(k)
                               and not k.endswith(("-wal", "-shm"))}, set())
             self.assertIn("plugin-data/factonio/trail.db", after)
-            self.assertEqual({t.ident for t in threading.enumerate()} - threads, set())
+            self.assertEqual(leaked_threads(threads), [])
             boom.assert_not_called()
 
 

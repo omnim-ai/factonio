@@ -1027,18 +1027,24 @@ class TestGateSnapshotCore(unittest.TestCase):
         clear = _build(_gh_gate(review_decision=None))["reviews"]
         self.assertEqual((clear["approved"], clear["clear_confirmed"]), (None, True))
 
-    def test_error_snapshot_clears_checks_classifies_and_keeps_last_ok_at(self):
+    def test_error_snapshot_clears_checks_classifies_and_keeps_last_ok_at_and_state(self):
         from factonio.trail.gate_snapshots import classify_gate_error
 
         previous = _build(_gh_gate(), checked_at=_iso(NOW - timedelta(minutes=5)))
         err = _build({"ok": False, "repo": "acme/sample", "pr_number": 7,
                       "error": "dial tcp: lookup api.github.com at /home/me/.hermes: no such host"}, previous=previous)
         self.assertEqual((err["ok"], err["error_kind"], err["head_sha"], err["state"], err["ready_to_merge"]),
-                         (False, "unreachable", None, None, False))
+                         (False, "unreachable", None, "open", False))  # a forge outage never erases the state
         self.assertEqual((err["ci"]["checks"], err["ci"]["checks_passed"], err["ci"]["checks_pending"]), ([], 0, 0))
+        again = _build({"ok": False, "repo": "acme/sample", "error": "timed out"}, previous=err)
+        self.assertEqual((again["state"], again["last_ok_at"]), ("open", previous["checked_at"]))
+        merged = _build({"ok": False, "repo": "acme/sample", "error": "x"}, previous={**previous, "state": "merged"})
+        self.assertEqual(merged["state"], "merged")
         self.assertEqual((err["checked_at"], err["last_ok_at"]), (_iso(NOW), previous["checked_at"]))
         self.assertNotIn("/home/me", json.dumps(err))
-        self.assertIsNone(_build({"ok": False, "repo": "acme/sample", "error": "x"})["last_ok_at"])
+        first = _build({"ok": False, "repo": "acme/sample", "error": "x"})
+        self.assertEqual((first["last_ok_at"], first["state"]), (None, None))
+        self.assertIsNone(_build({"ok": False, "repo": "acme/sample", "error": "x"}, previous={"state": "OPEN"})["state"])
         self.assertEqual([classify_gate_error(m) for m in (
             "Could not resolve to a PullRequest", "HTTP 401: Bad credentials", "gh api graphql failed: timed out",
             "GraphQL error: weird", None)], ["not_found", "auth", "unreachable", "query_error", "query_error"])

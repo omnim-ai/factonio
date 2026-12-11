@@ -107,6 +107,9 @@ INBOX_KINDS: tuple[tuple[str, str], ...] = (
     ("reply_blocked", "Reply to blocked card"), ("review_rejection", "Review rejection"),
     ("publish_change", "Publish change"), ("audit_finding", "Audit finding"),
 )
+INBOX_LANES: tuple[tuple[str, str], ...] = (  # `GET /v2/inbox` item ``lane``, in inbox order
+    ("needs_you", "Needs you"), ("handled", "Being handled"), ("maintenance", "Maintenance"),
+)
 
 
 def _index(types: tuple[DecisionType, ...]) -> dict[str, DecisionType]:
@@ -199,6 +202,7 @@ def _payload_body() -> dict[str, Any]:
         "stages": _labelled(STAGES),
         "workstream_statuses": _labelled(WORKSTREAM_STATUSES),
         "inbox_kinds": _labelled(INBOX_KINDS),
+        "inbox_lanes": _labelled(INBOX_LANES),
         "phases": _labelled(PHASES),
         "card_phases": _labelled(CARD_PHASES_LABELS),
         "evidence_keys": list(ARTIFACT_KEYS),  # the evidence keys that name a verifiable artifact (close a finding)
