@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import glob
 import http.server
-import mimetypes
 import os
 import shutil
 import socketserver
@@ -78,11 +77,13 @@ class HarnessHandler(http.server.BaseHTTPRequestHandler):
             self._serve_repo_file(path)
 
     def _serve_repo_file(self, path: str) -> None:
-        target = (REPO_ROOT / path.lstrip("/")).resolve()
-        if not str(target).startswith(str(REPO_ROOT)) or not target.is_file():
+        target = _contained_repo_file(path)
+        if target is None:
             self.send_error(404)
             return
-        self._send_bytes(_file_content_type(target), target.read_bytes())
+        with open(target, "rb") as fh:
+            data = fh.read()
+        self._send_bytes(_file_content_type(target), data)
 
     def _send_bytes(self, ctype: str, data: bytes) -> None:
         self.send_response(200)
@@ -93,11 +94,38 @@ class HarnessHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def _file_content_type(target: Path) -> str:
-    guessed, _ = mimetypes.guess_type(str(target))
-    if target.suffix == ".js":
-        return "application/javascript; charset=utf-8"
-    return guessed or "application/octet-stream"
+_REPO_ROOT_STR = os.path.realpath(REPO_ROOT)
+
+# Constant Content-Type values keyed by suffix, so no request bytes ever reach a response header.
+_CONTENT_TYPES: dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".woff2": "font/woff2",
+}
+
+
+def _contained_repo_file(url_path: str) -> str | None:
+    """Return the real path of a regular file under REPO_ROOT for `url_path`, else None."""
+    rel = url_path.lstrip("/")
+    if not rel or "\\" in rel or "\0" in rel:
+        return None
+    fullpath = os.path.realpath(os.path.join(_REPO_ROOT_STR, rel))
+    if not fullpath.startswith(_REPO_ROOT_STR + os.sep):
+        return None
+    return fullpath if os.path.isfile(fullpath) else None
+
+
+def _file_content_type(target: str) -> str:
+    return _CONTENT_TYPES.get(os.path.splitext(target)[1].lower(), "application/octet-stream")
 
 
 def encode_gif(frame_paths: list[Path], durations_s: list[float], out_gif: Path, width: int = 960) -> None:
