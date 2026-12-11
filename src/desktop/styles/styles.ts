@@ -226,7 +226,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-checks, .fc2-rounds, .fc2-cards, .fc2-decisions { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .fc2-check { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 6px 12px; align-items: center; }
 .fc2-check-name { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; }
-.fc2-cells { display: flex; flex-wrap: wrap; gap: 6px; }
+.fc2-cells { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .fc2-round { display: flex; flex-direction: column; gap: 6px; }
 .fc2-round-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .fc2-round-name { font-weight: 600; }
@@ -240,8 +240,22 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-decision { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 28px; }
 .fc2-decision-label { font-weight: 500; }
 .fc2-decision-why { flex: 1 1 100%; color: var(--fc2-fg-1); }
-.fc2-actbar { position: sticky; bottom: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-top: 24px; padding: 10px 16px; border: 1px solid var(--fc2-line-2); border-radius: var(--fc2-r3) var(--fc2-r3) 0 0; background: var(--ui-chat-surface-background, var(--fc2-bg-2)); box-shadow: 0 -4px 12px color-mix(in srgb, var(--fc2-fg-0) 8%, transparent); }
-.fc2-actbar-text { flex: 1 1 240px; min-width: 0; margin: 0; font-size: var(--fc2-t13); text-wrap: pretty; }
+/* The unit's action block, directly under its header, in the normal flow. */
+.fc2-insp-act { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin: 0 0 12px; font-size: var(--fc2-t13); }
+.fc2-insp-act > p { margin: 0; text-wrap: pretty; }
+.fc2-insp-act[data-lane="needs_you"] { padding: 12px 16px; border: 1px solid color-mix(in srgb, var(--fc2-warn) 35%, var(--fc2-line)); border-radius: var(--fc2-r3); background: var(--fc2-bg-1); }
+.fc2-insp-act .fc2-item-act { align-items: flex-start; max-width: none; padding: 0; }
+.fc2-insp-calm { margin: 0 0 12px; color: var(--fc2-fg-2); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-change-state { color: var(--fc2-fg-2); font-size: var(--fc2-t12); }
+/* A Define / Design step panel: its title, then Cards, Arenas and the design decision. */
+.fc2-stage-sub { margin: 0; color: var(--fc2-fg-2); font-size: var(--fc2-t12); font-weight: 600; line-height: 16px; }
+.fc2-stage-group { display: flex; flex-direction: column; gap: 6px; }
+.fc2-stage-group > p { margin: 0; }
+/* A served cell (glyph, label, value): the sidebar Cell, also the Inspector Merge Gate cells. */
+.fc2-cells .fc2-cell { font-size: var(--fc2-t13); line-height: 20px; color: var(--fc2-fg-1); }
+/* The hold help sits tight under its button, and Type SHA instead beside the hold button, at every density. */
+.fc2-act > .fc2-help { margin: 0; }
+.fc2-act > .fc2-act-row { align-items: center; gap: 4px 12px; }
 @container (max-width: 640px) {
   .fc2-stepper { grid-auto-flow: row; }
   .fc2-step { border-left: 0; border-top: 1px solid var(--fc2-line); min-height: 44px; }
@@ -250,7 +264,7 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 }
 @media (forced-colors: active) {
   .fc2-step[aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
-  .fc2-item, .fc2-ws, .fc2-stepper, .fc2-stage-panel, .fc2-recap, .fc2-actbar, .fc2-chip { border-color: CanvasText; }
+  .fc2-item, .fc2-ws, .fc2-stepper, .fc2-stage-panel, .fc2-recap, .fc2-insp-act[data-lane="needs_you"], .fc2-chip { border-color: CanvasText; }
 }
 
 /* == fc2:work == The Work tab: list (gates, workstreams) beside the selected gate or the Inspector from 1100 px. */
@@ -650,6 +664,24 @@ button.fc2-nav-row { width: 100%; border: 0; background: none; font: inherit; fo
 @media (forced-colors: active) { .fc2-u-need { border-color: CanvasText; } .fc2-sp-stage:not(:last-child)::before { background: CanvasText; } }
 .fc2-rail-empty { display: flex; flex-direction: column; gap: 12px; margin: 8px; padding: 28px 16px; }
 .fc2-rail-empty .fc2-help { margin: 4px 0 0; }
+
+/* == fc2:rail-framing == Define and Design as a two-row Signal Spine (the unit stage-row geometry, reused). */
+.fc2-sp--framing { padding: 0 4px 2px 10px; }
+/* The chip follows the state word while it fits and drops to a second line when it does not; glyph, time and
+   chevron stay on the first line either way. */
+.fc2-sp--framing .fc2-sp-row { align-content: center; align-items: start; }
+.fc2-sp--framing .fc2-sp-row > .fc2-spine-step { height: 20px; }
+/* The time column is as wide as its longest reading (23h 59m), so a tick never re-wraps the row. */
+.fc2-sp--framing .fc2-sp-row > .fc2-sp-time { min-width: 7.5ch; line-height: 20px; text-align: right; }
+.fc2-sp--framing .fc2-sp-row > .fc2-chev { margin-top: 3px; }
+.fc2-sp--framing .fc2-sp-name { flex-wrap: wrap; gap: 0 6px; }
+.fc2-sp--framing .fc2-sp-name .fc2-chip { margin: 0 0 2px; }
+.fc2-sp-word { color: var(--fc2-fg-1); font-size: var(--fc2-t12); font-weight: 400; white-space: nowrap; }
+/* vendor · model: the vendor half folds away in a narrow sidebar; the full text stays in the chip's title. */
+.fc2-chip-vendor { white-space: pre; }
+@container fc2rail (max-width: 399px) { .fc2-sp--framing .fc2-chip-vendor { display: none; } }
+/* Decisions: subordinate to the Define and Design rows and to the workstream chevron. */
+:is(.fc2-rws-dec, .fc2-u-dec) .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }
 
 /* == fc2:watermark == Idle states (the empty Inbox and Workstreams, the no-session rail, an empty session list)
    carry the faint Factonio hand-and-orb: the generated logo mask painted in the theme foreground, framed by a

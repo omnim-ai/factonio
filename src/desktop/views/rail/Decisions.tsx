@@ -69,10 +69,14 @@ function Gated({ ctx, surface, children }: { ctx: PluginContext; surface: string
   return <CapabilityGate status={status} requires={['v2_trail']} surface={surface}>{children}</CapabilityGate>
 }
 
-/** A workstream's `Decisions`: its newest five human Ledger rows and `All in Ledger ↗`, scoped to the workstream. */
-export function WorkstreamDecisions({ id, ...p }: Props & { id: string }) {
+/** `Decisions · N` with a served count, else `Decisions`. */
+const decisionsSummary = (count: unknown): string => (typeof count === 'number' && Number.isFinite(count) ? `Decisions · ${count}` : 'Decisions')
+
+/** A workstream's `Decisions` (`· N`: its served `human_decision_count`): its newest five human Ledger rows and
+ * `All in Ledger ↗`, scoped to the workstream. */
+export function WorkstreamDecisions({ id, count, ...p }: Props & { id: string; count: number | null | undefined }) {
   return <div className="fc2-rws-dec" data-note="decisions">
-    <Disclosure id={id} summary="Decisions"><Gated ctx={p.ctx} surface="Workstream decisions">{() => <NewestFive {...p} />}</Gated></Disclosure>
+    <Disclosure id={id} summary={decisionsSummary(count)}><Gated ctx={p.ctx} surface="Workstream decisions">{() => <NewestFive {...p} />}</Gated></Disclosure>
   </div>
 }
 

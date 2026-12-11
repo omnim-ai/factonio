@@ -52,7 +52,7 @@ function useActionRun(ctx: PluginContext, action: ActionV2) {
 const ErrorLine = ({ error }: { error: V2ClientError | null }) =>
   error ? <p className="fc2-err" role="alert">{error.message}</p> : null
 
-/** `compact`: the sidebar's small buttons, with the typed-SHA field of a hold behind a toggle. */
+/** `compact`: the sidebar's small buttons. */
 export type ActionDensity = 'regular' | 'compact'
 
 interface Shared {
@@ -205,23 +205,14 @@ function TypeInstead({ what, onOpen }: { what: string; onOpen: () => void }) {
 /** What a typed prefix must match: the head SHA when pinned, else the digest. */
 const pinWhat = (pins: ActionV2['pins']) => (typeof pins['expected_head_sha'] === 'string' ? 'head SHA' : 'digest')
 
-const holdHelp = (action: ActionV2, what: string, offerTyping: boolean) =>
-  `${action.consequence_label} Press and hold for 1 second${offerTyping ? `, or type the first ${SHA_PREFIX_LEN} characters of the ${what}.` : '.'}`
-
-/** Whether a SHA can be typed, the field shows, and it is an expanded compact field (which takes focus on opening
- * and on a reveal, its typed text kept; otherwise the hold button does). */
-function holdLayout(action: ActionV2, compact: boolean, typing: boolean) {
-  const typed = shaPrefix(action.pins) !== null
-  const showField = typed && (!compact || typing)
-  return { typed, showField, fieldOpen: showField && compact && typing }
-}
-
 function HoldAction({ ctx, action, compact, name, focus }: Shared) {
   const r = useActionRun(ctx, action)
   const hold = useHold(() => { void r.run({}) }, r.busy)
-  // Compact: the typed alternative sits behind "Type SHA instead" so the row stays one button high.
+  // The typed alternative sits behind "Type SHA instead" at every density, so the row stays one button high; the
+  // opened field takes focus (and keeps it on a reveal, its typed text kept), otherwise the hold button does.
   const [typing, setTyping] = useState(false)
-  const { typed, showField, fieldOpen } = holdLayout(action, compact, typing)
+  const typed = shaPrefix(action.pins) !== null
+  const fieldOpen = typed && typing
   const ref = useFocusWhen<Focusable>(focus, fieldOpen)
   const help = domId(action, 'help')
   const what = pinWhat(action.pins)
@@ -230,9 +221,9 @@ function HoldAction({ ctx, action, compact, name, focus }: Shared) {
     {action.label}
   </button>
   return <div className="fc2-act" data-kind={action.kind} data-confirmation="hold_or_sha" data-density={density(compact)}>
-    {compact ? <div key="row" className="fc2-act-row">{holdButton}{typed && !typing ? <TypeInstead key="alt" what={what} onOpen={() => setTyping(true)} /> : null}</div> : holdButton}
-    <p key="h" id={help} className="fc2-help">{holdHelp(action, what, showField && !compact)}</p>
-    {showField ? <ShaField key="s" action={action} what={what} onMatch={() => { void r.run({}) }} inputRef={fieldOpen ? ref : undefined} /> : null}
+    <div key="row" className="fc2-act-row">{holdButton}{typed && !typing ? <TypeInstead key="alt" what={what} onOpen={() => setTyping(true)} /> : null}</div>
+    <p key="h" id={help} className="fc2-help">{`${action.consequence_label} Press and hold for 1 second.`}</p>
+    {fieldOpen ? <ShaField key="s" action={action} what={what} onMatch={() => { void r.run({}) }} inputRef={ref} /> : null}
     <ErrorLine key="e" error={r.error} />
   </div>
 }
@@ -240,7 +231,7 @@ function HoldAction({ ctx, action, compact, name, focus }: Shared) {
 /**
  * One server-served `ActionV2`: label and consequence from the descriptor; `none` posts on click, `confirm`
  * opens an inline confirm step with its `inputs[]`, `hold_or_sha` posts after a 1 s hold or a typed SHA
- * prefix (`density="compact"`: small buttons, the typed field behind a `Type SHA instead` toggle). A disabled
+ * prefix (the typed field behind a `Type SHA instead` toggle; `density="compact"`: small buttons). A disabled
  * action shows its server `disabled_reason`; any unknown confirmation confirms. `target` names what the action
  * acts on in the main button's accessible name; a changed truthy `focus` focuses that button (an open form: its
  * first field, else Confirm).

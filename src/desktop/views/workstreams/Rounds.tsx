@@ -13,10 +13,16 @@ export function CardTime({ active, anchor }: { active: number | null; anchor: nu
   return <span className="fc2-timer" data-live={anchor === null ? 'false' : 'true'}>{fmtDur((active ?? 0) + live)}</span>
 }
 
-/** `vendor · model` as one chip; nothing when the server names neither. */
+const named = (s: string | null): s is string => typeof s === 'string' && s !== ''
+
+/** `vendor · model` as one chip (the vendor half in its own span, so a narrow sidebar can fold it; `title` keeps the
+ * full text); nothing when the server names neither. */
 export function VendorChip({ vendor, model }: { vendor: string | null; model: string | null }) {
-  const text = [vendor, model].filter((s): s is string => typeof s === 'string' && s !== '').join(' · ')
-  return text === '' ? null : <span className="fc2-chip" data-chip="vendor">{text}</span>
+  const text = [vendor, model].filter(named).join(' · ')
+  if (text === '') return null
+  return <span className="fc2-chip" data-chip="vendor" title={text}>
+    {named(vendor) && named(model) ? [<span key="v" className="fc2-chip-vendor">{`${vendor} · `}</span>, model] : text}
+  </span>
 }
 
 /** One card: served status, title, vendor chip, verdict and its timer. */
