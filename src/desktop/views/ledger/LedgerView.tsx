@@ -1,22 +1,24 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { ChangeEvent } from 'react'
+import type { ChangeEvent, ReactNode } from 'react'
 import { useStatusQuery, useV2Query } from '../../api/live'
 import { navigatePage, useRoute } from '../../api/routes'
 import { retryQuery } from '../../api/queries'
 import { useEffect, useQueryClient, useState } from '../../api/runtime'
-import { getRepos, hasCapability, parseV2Error, taxonomyOnce, v2Key } from '../../api/v2'
+import { getRepos, getWorkstream, hasCapability, parseV2Error, postEvidenceDraft, taxonomyOnce, v2Key } from '../../api/v2'
 import { CapabilityGate } from '../../components/Capability'
 import { ScreenState } from '../../components/ScreenState'
 import { Seg } from '../../components/Seg'
 import { dayKeyOfMs, groupBy, plural, trailMs } from '../../pure/formatters'
-import type { LedgerItem, LedgerResponse, ReposResponse, StatusResponse, TaxonomyPhase, TaxonomyResponse } from '../../types/api.generated'
-import { newDraft } from './draft'
+import type { LedgerItem, LedgerResponse, ReposResponse, StatusResponse, TaxonomyPhase, TaxonomyResponse, WorkstreamDetailResponse } from '../../types/api.generated'
+import { useGlobalInbox } from '../inbox/data'
+import { isAnchored, newDraft } from './draft'
 import type { ComposerMode, Draft } from './draft'
 import { Composer } from './Composer'
 import type { PhaseFeed } from './Composer'
+import type { DraftFeature } from './EvidenceDraft'
 import { ledgerComposerFor } from './composerStore'
 import type { OpenComposer } from './composerStore'
-import { OTHER_REPOS, PRESET_OPTIONS, filtersFromRoute, ledgerRoute, presetLabel, trailQuery } from './filters'
+import { OTHER_REPOS, filtersFromRoute, ledgerRoute, presetLabel, presetOptions, trailQuery } from './filters'
 import type { LedgerFilters, LedgerPreset } from './filters'
 import { LedgerRow } from './LedgerRow'
 import type { RowActions } from './LedgerRow'
@@ -63,10 +65,10 @@ function DateInput({ label, name, value, onChange }: { label: string; name: stri
   </label>
 }
 
-function Filters({ filters, repos, apply }: { filters: LedgerFilters; repos: readonly string[]; apply: (f: LedgerFilters) => void }) {
+function Filters({ filters, repos, auditCount, apply }: { filters: LedgerFilters; repos: readonly string[]; auditCount: number | null; apply: (f: LedgerFilters) => void }) {
   const set = (patch: Partial<LedgerFilters>) => apply({ ...filters, ...patch })
   return <div className="fc2-led-filters">
-    <Seg key="p" label="Category" options={PRESET_OPTIONS} value={filters.preset} onChange={v => set({ preset: v as LedgerPreset })} />
+    <Seg key="p" label="Category" options={presetOptions(auditCount)} value={filters.preset} onChange={v => set({ preset: v as LedgerPreset })} />
     <div key="f" className="fc2-led-fields">
       <SearchBox key="q" value={filters.q} onSearch={q => set({ q })} />
       <RepoSelect key="r" value={filters.repo} repos={repos} onChange={repo => set({ repo })} />
@@ -97,6 +99,8 @@ interface RowState {
   readonly flash: string | null
   readonly focus: string | null
   readonly actions: RowActions
+  /** The composer mounted inside row `id` (opened from its finding line), else null. */
+  composerFor(id: string): ReactNode | null
   toggle(id: string): void
 }
 
@@ -106,7 +110,7 @@ function DayGroups({ rows, state }: { rows: readonly LedgerItem[]; state: RowSta
     <h3 key="h" className="fc2-led-day">{dayHeading(items[0] as LedgerItem)}</h3>
     <ul key="l" className="fc2-led-rows">
       {items.map(item => <LedgerRow key={item.id} item={item} taxonomy={state.taxonomy} open={state.open.has(item.id)} flash={state.flash === item.id}
-        focus={state.focus === item.id} actions={state.actions} onToggle={() => state.toggle(item.id)} />)}
+        focus={state.focus === item.id} actions={state.actions} composer={state.composerFor(item.id)} onToggle={() => state.toggle(item.id)} />)}
     </ul>
   </section>)
 }
@@ -170,7 +174,7 @@ function useComposer(ctx: PluginContext, phases: readonly TaxonomyPhase[], scope
 }
 
 /** Row disclosure, jump-to-row and the flash of a newly recorded row. */
-function useRowState(rows: readonly LedgerItem[], taxonomy: TaxonomyResponse | null, compose: RowActions['compose'], busy: boolean): RowState & { setFlash: (id: string) => void } {
+function useRowState(rows: readonly LedgerItem[], taxonomy: TaxonomyResponse | null, compose: RowActions['compose'], busy: boolean): Omit<RowState, 'composerFor'> & { setFlash: (id: string) => void } {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set())
   const [flash, setFlash] = useState<string | null>(null)
   const [focus, setFocus] = useState<string | null>(null)
@@ -225,7 +229,34 @@ function useLedgerMeta(ctx: PluginContext, status: StatusResponse) {
     taxonomy: q.data ?? null,
     phases: q.data?.phases ?? EMPTY_PHASES,
     phaseFeed,
+    evidenceKeys: servedKeys(q.data?.evidence_keys),
   }
+}
+
+/** The served recognized evidence keys; an older taxonomy has none (the key input stays free text). */
+const servedKeys = (keys: unknown): readonly string[] =>
+  (Array.isArray(keys) ? keys.filter((k): k is string => typeof k === 'string' && k.trim() !== '') : [])
+
+/** The served `audit_count` behind `Flagged N`: the scoped workstream's, else the global inbox summary's. */
+function useAuditCount(ctx: PluginContext, status: StatusResponse, workstream: string): number | null {
+  const { inbox } = useGlobalInbox(ctx)
+  const detail = useV2Query<WorkstreamDetailResponse>(ctx, {
+    queryKey: v2Key('workstream', workstream), queryFn: () => getWorkstream(ctx, workstream), enabled: workstream !== '' && hasCapability(status, 'v2_workstreams'),
+  })
+  const n: unknown = workstream === '' ? inbox.data?.summary?.audit_count : detail.query.data?.audit_count
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null
+}
+
+/** `Draft from session`, only when the gateway advertises `v2_evidence_draft`. */
+function draftFeature(ctx: PluginContext, status: StatusResponse, page: LedgerResponse | undefined): DraftFeature | null {
+  if (!hasCapability(status, 'v2_evidence_draft')) return null
+  return { modelConfigured: page?.evidence_draft?.model_configured === true, request: (id: string) => postEvidenceDraft(ctx, id) }
+}
+
+/** The row a finding-line composer sits in, while that row is on screen; otherwise it opens at the top. */
+function anchorOf(open: OpenComposer | null, rows: readonly LedgerItem[]): string | null {
+  const id = open !== null && isAnchored(open.mode) ? open.target?.id ?? null : null
+  return id !== null && rows.some(r => r.id === id) ? id : null
 }
 
 function LedgerSurface({ ctx, status }: { ctx: PluginContext; status: StatusResponse }) {
@@ -233,16 +264,22 @@ function LedgerSurface({ ctx, status }: { ctx: PluginContext; status: StatusResp
   const [filters, apply] = useLedgerFilters()
   const { page, list } = useLedgerPages(ctx, trailQuery(filters))
   const meta = useLedgerMeta(ctx, status)
+  const auditCount = useAuditCount(ctx, status, filters.workstream)
   const c = useComposer(ctx, meta.phases, filters.workstream)
   const compose = canCompose ? c.open : null
-  const rows = useRowState(list?.rows ?? [], meta.taxonomy, compose, c.busy)
+  const shown = list?.rows ?? []
+  const base = useRowState(shown, meta.taxonomy, compose, c.busy)
   const open = c.composer
+  const composer = open === null || compose === null
+    ? null
+    : <Composer key={`c-${open.token}`} mode={open.mode} target={open.target} phases={meta.phases} phaseFeed={meta.phaseFeed} scope={open.scope}
+        evidenceKeys={meta.evidenceKeys} drafting={draftFeature(ctx, status, page.query.data)} {...c.props(open, base.setFlash)} />
+  const anchor = anchorOf(open, shown)
+  const rows: RowState = { ...base, composerFor: (id: string) => (id === anchor ? composer : null) }
   return <div className="fc2-led">
     <LedgerHead key="h" compose={compose} busy={c.busy} />
-    {open === null || compose === null
-      ? null
-      : <Composer key={`c-${open.token}`} mode={open.mode} target={open.target} phases={meta.phases} phaseFeed={meta.phaseFeed} scope={open.scope} {...c.props(open, rows.setFlash)} />}
-    <Filters key="f" filters={filters} repos={meta.repos} apply={apply} />
+    {anchor === null ? composer : null}
+    <Filters key="f" filters={filters} repos={meta.repos} auditCount={auditCount} apply={apply} />
     <ScreenState key="l" query={page.query} paused={page.paused} isEmpty={(d: LedgerResponse) => d.items.length === 0} empty={<NoMatch filters={filters} apply={apply} />}>
       {(data: LedgerResponse) => (list === null ? null : <LedgerContent data={data} list={list} filters={filters} state={rows} />)}
     </ScreenState>

@@ -176,6 +176,50 @@ export const V2_TRAIL = {
   evidence_draft: { model_configured: false },
 };
 
+// ===== v2 fixtures: ledger evidence draft (`?tab=ledger&draft=ready|partial|unconfigured`) =====
+// Three flagged rows (two a correction closes, one reserved), and the read-only `POST /v2/trail/evidence-draft`
+// answer of each state: `ready` drafted with a model, `partial` the model timed out, `unconfigured` no model slot.
+export const V2_DRAFT_STATES = ['ready', 'partial', 'unconfigured'];
+export const V2_DRAFT_TRAIL = {
+  items: [
+    ledgerItem({ id: 'd_draftfixture01', ts_ms: V2_NOW - 600000, canonical_code: 'land_change', label: 'Change landed', result: 'merged', result_label: 'Merged', result_tone: 'ok', card_id: 't_9c9cc2a2', phase: 'merge', why: 'PR #349 merged after every gate passed.', evidence: { merged_pr: 349, pr_url: 'https://github.com/omnim-ai/factonio/pull/349' }, flagged: true, flag_kinds: ['weak_evidence'], finding_resolution: 'correction' }),
+    ledgerItem({ id: 'd_draftfixture02', ts_ms: V2_NOW - 4200000, canonical_code: 'mechanical_verification', label: 'Mechanical Verification', result: 'pass', result_label: 'Passed', result_tone: 'ok', actor: 'factonio', phase: 'verify', why: 'Harness receipt for PR #344.', evidence: { receipt: 'd_bda968de6a29' }, flagged: true, flag_kinds: ['weak_evidence'], finding_resolution: 'note_only' }),
+    ledgerItem({ id: 'd_draftfixture03', ts_ms: V2_NOW - 86400000, canonical_code: 'escalation', label: 'Escalation', result_label: 'Escalated', result_tone: 'warn', actor: 'watchdog', phase: 'build', why: 'Retry limit reached on the Ledger pager unit.', flagged: true, flag_kinds: ['missing_evidence', 'unclosed_escalation'], finding_resolution: 'correction' }),
+  ],
+  next_cursor: null, has_more: false, total_count: 3,
+  facets: { by_category: { gate: 3 }, by_repo: { [V2_REPO]: 3 }, by_result_tone: { ok: 2, warn: 1 }, by_actor_kind: { system: 3 } },
+  evidence_draft: { model_configured: true },
+};
+const draftedRow = (key, value, source, ref, quote, confidence) => ({ key, value, source, ref, quote, confidence });
+const RECORD_ROWS = [
+  draftedRow('pr_number', '349', 'Row evidence', 'merged_pr', 'merged_pr: 349', 'high'),
+  draftedRow('url', 'https://github.com/omnim-ai/factonio/pull/349', 'Row evidence', 'pr_url', 'pr_url: https://github.com/omnim-ai/factonio/pull/349', 'high'),
+];
+const evidenceDraft = (status, rows, why, unverified, session, model) => ({
+  decision_id: 'd_draftfixture01', status, closes_finding: rows.length > 0, draft: { kind: 'correction', phase: 'merge', why, evidence: rows }, unverified,
+  sources: [{ kind: 'trail', available: true, reason: null }, { kind: 'card', available: true, reason: null }, session], model,
+});
+export const V2_EVIDENCE_DRAFTS = {
+  ready: evidenceDraft('drafted', [...RECORD_ROWS, draftedRow('commit', '9c4e1a27d3b5e0f41a6c8d2b7e5f3a9c0d1b2e4f', 'Session', 'sess_7f21', 'landed at 9c4e1a27d3b5e0f41a6c8d2b7e5f3a9c0d1b2e4f after the squash', 'medium')],
+    'PR #349 landed at 9c4e1a27d3b5; the row recorded it under merged_pr and pr_url.', [{ claim: 'CI run link', reason: 'no run URL appears in any excerpt.' }],
+    { kind: 'session', available: true, reason: null }, { slot: 'factonio_evidence', model_short: 'claude-haiku-4-5' }),
+  partial: evidenceDraft('partial', RECORD_ROWS, 'PR #349 is the merged Change; the row recorded it under merged_pr and pr_url.', [],
+    { kind: 'session', available: false, reason: 'the evidence model timed out' }, null),
+  unconfigured: evidenceDraft('drafted', RECORD_ROWS, 'PR #349 is the merged Change; the row recorded it under merged_pr and pr_url.', [],
+    { kind: 'session', available: false, reason: 'no evidence model is set' }, null),
+};
+/** The `draft=<state>` scene: `/status` advertises `v2_evidence_draft`, the Ledger serves the flagged rows. */
+export function v2DraftScene(state) {
+  const status = { ...V2_STATUS, capabilities: [...V2_CAPABILITIES, 'v2_evidence_draft'] };
+  const trail = state === 'unconfigured' ? { ...V2_DRAFT_TRAIL, evidence_draft: { model_configured: false } } : V2_DRAFT_TRAIL;
+  const inbox = { ...V2_INBOX, summary: { ...V2_INBOX.summary, audit_count: V2_DRAFT_TRAIL.items.length } };
+  const answers = { '/status': status, '/v2/trail': trail, '/v2/inbox': inbox, '/v2/trail/evidence-draft': V2_EVIDENCE_DRAFTS[state] };
+  return (route) => answers[route];
+}
+const V2_DRAFT_ROUTES = { '/status': 'StatusResponse', '/v2/trail': 'LedgerResponse', '/v2/inbox': 'InboxResponse', '/v2/trail/evidence-draft': 'EvidenceDraftResponse' };
+/** Fixture path -> model of every `draft=` scene answer: `<route>?draft=<state>` reads that scene. */
+export const V2_DRAFT_SCHEMAS = Object.fromEntries(V2_DRAFT_STATES.flatMap(s => Object.entries(V2_DRAFT_ROUTES).map(([route, model]) => [`${route}?draft=${s}`, model])));
+
 // `GET /v2/trail?workstream=<ws>&unit=pr:352&preset=human&limit=20`: the Inspector's `Decisions on this unit`.
 export const V2_UNIT_TRAIL = { ...V2_TRAIL, total_count: 2, facets: { by_category: { human: 2 }, by_repo: { [V2_REPO]: 2 }, by_result_tone: { ok: 1, info: 1 }, by_actor_kind: { human: 2 } },
   items: [
@@ -542,7 +586,7 @@ export const V2_SCHEMAS = {
   '/v2/inbox': 'InboxResponse', '/v2/workstreams': 'WorkstreamListResponse', [`/v2/workstreams/${V2_WS}`]: 'WorkstreamDetailResponse',
   [`/v2/workstreams/${V2_WS_RATE}`]: 'WorkstreamDetailResponse',
   '/v2/trail': 'LedgerResponse', [`/v2/trail?limit=20&preset=human&workstream=${V2_WS}&unit=pr%3A352`]: 'LedgerResponse', '/v2/insights': 'InsightsResponse', '/v2/repos': 'ReposResponse', [`/v2/repos/${V2_REPO}`]: 'RepoV2', '/v2/policy': 'PolicyResponse',
-  ...V2_RAIL_SCHEMAS,
+  ...V2_RAIL_SCHEMAS, ...V2_DRAFT_SCHEMAS,
 };
 const V2_ROUTES = {
   '/status': () => V2_STATUS, '/v2/meta/taxonomy': () => V2_TAXONOMY, '/v2/refresh': () => V2_REFRESH, '/v2/inbox': () => V2_INBOX,
@@ -554,6 +598,8 @@ const V2_ROUTES = {
 export function v2Fixture(path) {
   const [route, query = ''] = String(path).split('?');
   if (route === '/v2/events') return query.includes('since=') ? new Promise(() => {}) : V2_EVENTS_FIRST;
+  const draft = new URLSearchParams(query).get('draft');
+  if (V2_DRAFT_STATES.includes(draft) && V2_DRAFT_ROUTES[route]) return v2DraftScene(draft)(route);
   const rail = v2RailFixture(route, query);
   if (rail !== undefined) return rail;
   const answer = V2_ROUTES[route];

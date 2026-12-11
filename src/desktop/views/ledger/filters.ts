@@ -14,6 +14,10 @@ export const PRESET_OPTIONS: readonly { value: LedgerPreset; label: string }[] =
   { value: 'overrides', label: 'Overrides & escapes' }, { value: 'flagged', label: 'Flagged' }, { value: 'all', label: 'All' },
 ]
 
+/** The preset segments with the served `audit_count` in the `Flagged` count slot (none when not served). */
+export const presetOptions = (auditCount: number | null): readonly { value: LedgerPreset; label: string; count?: number }[] =>
+  (auditCount === null ? PRESET_OPTIONS : PRESET_OPTIONS.map(o => (o.value === 'flagged' ? { ...o, count: auditCount } : o)))
+
 /** The `<select>` value of "Other repositories" (`repo_scope=other`); never a repo slug (slugs have no `~`). */
 export const OTHER_REPOS = '~other'
 

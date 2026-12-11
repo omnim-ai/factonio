@@ -1,10 +1,16 @@
 // The Ledger composer's draft, its required-field checks and the `POST /v2/trail/decisions` body. Pure.
-import type { LedgerItem, TaxonomyPhase } from '../../types/api.generated'
+import type { EvidenceDraftResponse, EvidenceDraftRowV2, LedgerItem, TaxonomyPhase } from '../../types/api.generated'
 
-export type ComposerMode = 'note' | 'override'
+/** `evidence` / `finding-note`: opened from a flagged row's finding line and mounted inside that row. */
+export type ComposerMode = 'note' | 'override' | 'evidence' | 'finding-note'
 export type DecisionKind = 'note' | 'correction' | 'override'
 
-export interface EvidenceRow { readonly key: string; readonly value: string }
+export const isAnchored = (mode: ComposerMode): boolean => mode === 'evidence' || mode === 'finding-note'
+
+/** Where a drafted row came from, as served by `POST /v2/trail/evidence-draft`. */
+export type Provenance = Pick<EvidenceDraftRowV2, 'source' | 'ref' | 'quote' | 'confidence'>
+
+export interface EvidenceRow { readonly key: string; readonly value: string; readonly prov?: Provenance }
 
 export interface Draft {
   readonly kind: DecisionKind
@@ -17,6 +23,8 @@ export interface Draft {
   readonly evidence: readonly EvidenceRow[]
   /** Override only: the explicit acknowledgement. */
   readonly ack: boolean
+  /** `deterministic` or `model:<model_short>` once a served draft filled the form, else null. */
+  readonly draftedWith: string | null
 }
 
 /** The last post's body signature and `idempotency_key`: a retry of the same body reuses the key. */
@@ -43,16 +51,36 @@ export function withDefaultPhase(draft: Draft, target: Pick<LedgerItem, 'phase'>
   return phase === draft.phase ? draft : { ...draft, phase }
 }
 
+const KINDS: Readonly<Record<ComposerMode, DecisionKind>> = { note: 'correction', override: 'override', evidence: 'correction', 'finding-note': 'note' }
+
 /** Opened from a row, "Add note or correction" starts as a correction superseding that row. */
 export function newDraft(mode: ComposerMode, target: LedgerItem | null, phases: readonly TaxonomyPhase[]): Draft {
   return {
-    kind: mode === 'override' ? 'override' : target === null ? 'note' : 'correction',
+    kind: target === null && mode === 'note' ? 'note' : KINDS[mode],
     why: '',
     phase: defaultPhase(target, phases),
     phaseTouched: false,
     decision: mode === 'override' ? overrideCodes(target)[0] ?? ACCEPT_RISK : '',
-    evidence: mode === 'override' ? [{ key: '', value: '' }] : [],
+    evidence: mode === 'override' || mode === 'evidence' ? [{ key: '', value: '' }] : [],
     ack: false,
+    draftedWith: null,
+  }
+}
+
+/**
+ * `draft` with a served evidence draft applied: the owner's own rows stay, blank and earlier drafted rows go, the
+ * drafted rows follow with their provenance, and an empty Text takes the drafted one. A draft without rows changes
+ * nothing.
+ */
+export function applyEvidenceDraft(draft: Draft, res: Pick<EvidenceDraftResponse, 'draft' | 'model'>): Draft {
+  const drafted = res.draft.evidence.map(({ key, value, ...prov }) => ({ key, value, prov }))
+  if (drafted.length === 0) return draft
+  const own = draft.evidence.filter(r => !blank(r) && r.prov === undefined)
+  return {
+    ...draft,
+    evidence: [...own, ...drafted],
+    why: draft.why.trim() === '' ? res.draft.why : draft.why,
+    draftedWith: res.model === null ? 'deterministic' : `model:${res.model.model_short}`,
   }
 }
 
@@ -105,7 +133,10 @@ export function decisionBody(draft: Draft, target: LedgerItem | null, scope: str
   if (draft.kind === 'correction' && target !== null) body['supersedes_id'] = target.id
   if (draft.kind === 'override') body['decision'] = draft.decision
   const rows = draft.evidence.filter(filled)
-  if (rows.length > 0) body['evidence'] = Object.fromEntries(rows.map(r => [r.key.trim(), r.value.trim()]))
+  const evidence: Record<string, string> = Object.fromEntries(rows.map(r => [r.key.trim(), r.value.trim()]))
+  // Only while a drafted row survives the owner's edits is the correction draft-derived.
+  if (draft.draftedWith !== null && rows.some(r => r.prov !== undefined)) evidence['drafted_with'] = draft.draftedWith
+  if (Object.keys(evidence).length > 0) body['evidence'] = evidence
   body['confirmed'] = true
   return body
 }
