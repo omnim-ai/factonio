@@ -15,7 +15,7 @@ import sys
 from contextlib import closing
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 from ..config.config import get_repo
@@ -32,15 +32,19 @@ from ..foundation.store_kanban import (
 from ..foundation.validators import normalize_repo, validate_default_branch, validate_workstream_slug
 from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, WORKER_PROFILE, scrub_loosening_hints
 from ..foundation.ports import CloseChangeReq, CloseChangeResult
-from .forge import FORGE_ERRORS, inspect_forge_change, is_github, repo_forge, repo_identity
+from .forge import FORGE_ERRORS, entry_checkout, inspect_forge_change, is_github, repo_forge, repo_identity
 from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
+from .worktree_housekeeping import prune_owned_worktree_metadata  # direct edge keeps the engine below `worktrees` (SDP)
+from .worktree_ownership import WorktreeCleanup, empty_cleanup, note_error
+from .worktrees import housekeep_branch, sweep_archived_cards
 
 # Patch seams (`factonio.repos._run_gh`, `_require_clean_str`) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
 
 TaskRuns = Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]
 
-_TASK_COLUMNS = ("id", "title", "assignee", "status", "workstream", "skills", "body", "result", "created_at")
+_TASK_COLUMNS = ("id", "title", "assignee", "status", "workstream", "skills", "body", "result", "created_at",
+                 "workspace_path", "branch_name")
 _DB_ERRORS = (sqlite3.Error, OSError, RuntimeError)
 
 
@@ -404,6 +408,28 @@ def _echo(value: Any) -> Optional[str]:
     return value[:200].encode("utf-8", "replace").decode("utf-8").replace("\x00", "")
 
 
+# --- implicit worktree cleanup (after the primary operation succeeded; never flips it) --------------------
+
+
+def _cleanup_failed(error: Any) -> WorktreeCleanup:
+    out = empty_cleanup()
+    note_error(out, None, None, None, error)
+    return out
+
+
+def _isolated_cleanup(cleanup: Callable[[], WorktreeCleanup]) -> WorktreeCleanup:
+    try:
+        return cleanup()
+    except Exception as exc:  # the Change is closed / the cards are archived already: report only
+        return _cleanup_failed(exc)
+
+
+def _with_cleanup(evidence: dict[str, Any], res: Mapping[str, Any]) -> dict[str, Any]:
+    if "worktree_cleanup" in res:
+        evidence["worktree_cleanup"] = res["worktree_cleanup"]
+    return evidence
+
+
 # --- archive_workstream ---------------------------------------------------------------------------------
 
 
@@ -470,11 +496,11 @@ def _record_archive(res: dict[str, Any], *, result: str, why: Optional[str], act
     _record(
         "archive_workstream", phase="gate", repo_slug=str(res.get("repo") or ""),
         why=f"{default}: {why}" if why else default, fallback=f"workstream {result}",
-        evidence={
+        evidence=_with_cleanup({
             "workstream": res["workstream"], "archived_card_ids": res["archived_card_ids"], "archived_count": count,
             "running_card_ids": res["running_card_ids"], "change_ids": res["pr_numbers"],
             "gate": {"check": "no_running_cards", "archived_count": count, "running_count": len(res["running_card_ids"])},
-        },
+        }, res),
         result=result, workstream=res["workstream"], card_id=None, actor=actor,
     )
 
@@ -487,11 +513,25 @@ def _refuse_running(res: dict[str, Any], running: list[str], *, why: Optional[st
     return res
 
 
+def _archive_cleanup(res: Mapping[str, Any], cards: TaskRuns, path: Path, board: Optional[str]) -> WorktreeCleanup:
+    """Sweep every archived Factonio card of the workstream (newly or previously archived, so a rerun retries held
+    items) in ``res["repo"]``'s checkout; cards are matched by ``workspace_path`` / ``branch_name``."""
+    entry = get_repo(res["repo"]) if res.get("repo") else None
+    if entry is None:
+        return _cleanup_failed("the workstream's repository is unresolvable or not registered")
+    done = set(res["archived_card_ids"])
+    rows = [{**t, "status": "archived"} if _card_id(t) in done else dict(t) for t, _runs in cards]
+    return sweep_archived_cards(entry, rows, kanban_db_path=path, board=board)
+
+
 def _archive_planned(
-    res: dict[str, Any], path: Path, plan: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool,
+    res: dict[str, Any], path: Path, plan: dict[str, Any], sweep: Callable[[Mapping[str, Any]], WorktreeCleanup], *,
+    why: Optional[str], actor: str, record_trail: bool,
 ) -> dict[str, Any]:
     if plan["already_archived"]:
-        return {**res, "ok": True, "archived": True, "already_archived": True}
+        res.update(ok=True, archived=True, already_archived=True)
+        res["worktree_cleanup"] = _isolated_cleanup(lambda: sweep(res))
+        return res
     outcome = _archive_outcome(path, workstream=res["workstream"], card_workstreams=None)
     archived = outcome["archived_card_ids"]
     res.update(archived_card_ids=archived, archived_count=len(archived))
@@ -503,6 +543,7 @@ def _archive_planned(
     if outcome["refused"]:
         return _refuse_running(res, outcome["running_card_ids"], why=why, actor=actor, record_trail=record_trail)
     res.update(ok=True, archived=True, already_archived=not archived)
+    res["worktree_cleanup"] = _isolated_cleanup(lambda: sweep(res))
     if archived and record_trail:
         _record_archive(res, result="archived", why=why, actor=actor)
     return res
@@ -523,7 +564,8 @@ def archive_workstream(
     ``not_found`` when ``kanban.db`` is absent (never created) or holds no Factonio card for ``workstream``;
     ``db_error`` when it is unreadable or corrupt; idempotent ``already_archived`` when nothing is left.
     Archiving, running-card refusals and mid-archive ``db_error`` failures (reporting the cards archived
-    so far) append one ``archive_workstream`` row (phase ``gate``).
+    so far) append one ``archive_workstream`` row (phase ``gate``). Once archived (or already archived) the
+    workstream's archived cards are swept (`sweep_archived_cards`) into ``worktree_cleanup``, also in that row.
     """
     res = _archive_result(workstream)
     try:
@@ -543,7 +585,11 @@ def archive_workstream(
     res["repo"] = _workstream_repo(clean_workstream, clean_repo, repos)
     if plan["refused"]:
         return _refuse_running(res, plan["running_card_ids"], why=clean_why, actor=clean_actor, record_trail=record_trail)
-    return _archive_planned(res, path, plan, why=clean_why, actor=clean_actor, record_trail=record_trail)
+
+    def sweep(done: Mapping[str, Any]) -> WorktreeCleanup:
+        return _archive_cleanup(done, cards or [], path, board)
+
+    return _archive_planned(res, path, plan, sweep, why=clean_why, actor=clean_actor, record_trail=record_trail)
 
 
 # --- close_pr -------------------------------------------------------------------------------------------
@@ -568,6 +614,7 @@ class _CloseRun:
     def __init__(self, res: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool) -> None:
         self.res, self.why, self.actor, self.record_trail = res, why, actor, record_trail
         self.scope: dict[str, Any] = {}
+        self.head: tuple[str, bool] = ("", False)  # (head branch, provably same-repository) once read back CLOSED
 
     def finish(self, outcome: str, check: str, error: Optional[str] = None) -> dict[str, Any]:
         res = self.res
@@ -596,6 +643,7 @@ class _CloseRun:
         if res.get("superseded_by_pr"):
             evidence["superseded_by_change"] = res["superseded_by_pr"]
         evidence["gate"] = {"check": check, "state": res.get("state"), "running_card_ids": res["running_card_ids"]}
+        _with_cleanup(evidence, res)
         _record(
             "close_change", phase="merge", repo_slug=str(res.get("repo") or ""),
             why=f"{default}: {self.why}" if self.why and outcome in CLOSE_CHANGE_REASONS else default,
@@ -662,6 +710,10 @@ def _gh_closed_branch_refusal(full_repo: str, live: Mapping[str, Any], host: Opt
     return "" if "HTTP 404" in detail else f"cannot confirm branch {branch!r} is gone: {detail}"
 
 
+def _live_head(live: Mapping[str, Any]) -> tuple[str, bool]:
+    return str(live.get("headRefName") or ""), live.get("isCrossRepository") is False
+
+
 def _apply_live(res: dict[str, Any], live: Mapping[str, Any]) -> str:
     res["url"] = str(live.get("url") or "") or None
     res["head_sha"] = str(live.get("headRefOid") or "").lower() or None
@@ -700,6 +752,7 @@ def _close_live_pr(
         if failure:
             res["delete_branch"] = False
             return run.finish("error", "pr_close_partial", f"PR #{pr_number} is closed, but {failure}")
+        run.head = _live_head(live)
         return None
     if state != "OPEN":
         return run.finish("error", "pr_state_unknown", f"PR #{pr_number} has unexpected state {state or '?'}")
@@ -711,6 +764,7 @@ def _close_live_pr(
         observed = detail or res.get("state") or "?"
         return run.finish("error", "readback_failed", f"gh pr close exited 0 but live state is {observed}, not CLOSED")
     res["pr_closed"] = True
+    run.head = _live_head(readback)
     return None
 
 
@@ -723,6 +777,7 @@ def _close_via_forge(run: _CloseRun, entry: dict[str, Any], number: int, reason:
     except FORGE_ERRORS as exc:
         return run.finish("error", "pr_view_failed", f"cannot read change {number}: {exc}")
     res.update(url=state.url, head_sha=state.head_sha, state=state.state.upper())
+    run.head = (state.head_branch, state.is_cross_repository is False)
     if state.state == "merged":
         return run.finish("refused", "pr_merged", f"Change {number} is already MERGED; refusing to close or archive it")
     if state.state == "closed":
@@ -769,11 +824,12 @@ def _plan_close(run: _CloseRun, path: Path, clean: dict[str, Any], full_repo: st
     return None
 
 
-def _archive_scope(run: _CloseRun, path: Path, clean: dict[str, Any]) -> dict[str, Any]:
+def _archive_scope(run: _CloseRun, path: Path, clean: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Archive the planned cards; a returned dict is the finished refusal / error."""
     res, plan = run.res, run.scope
     ws = clean["archive_workstream"]
     if not (plan["archivable_card_ids"] or ws):
-        return run.finish(clean["reason"], "closed")
+        return None
     outcome = _archive_outcome(path, workstream=plan["workstream"], card_workstreams=None if ws else plan["archivable_card_workstreams"])
     res.update(archived_card_ids=outcome["archived_card_ids"], archived_count=len(outcome["archived_card_ids"]))
     if outcome["db_error"]:
@@ -783,7 +839,24 @@ def _archive_scope(run: _CloseRun, path: Path, clean: dict[str, Any]) -> dict[st
     if outcome["refused"]:
         res["running_card_ids"] = outcome["running_card_ids"]
         return run.finish("refused", "no_running_cards", f"PR closed but {outcome['error']}; other cards left unarchived")
-    return run.finish(clean["reason"], "closed")
+    return None
+
+
+def _close_cleanup(run: _CloseRun, entry: Optional[Mapping[str, Any]], path: Path, board: Optional[str],
+                   ) -> WorktreeCleanup:
+    """Release owned worktrees on the closed Change's same-repository head branch at its exact head SHA and
+    compare-and-delete the worker branch; a fork or unknown-provenance head (a same-named local branch is not
+    its branch) only prunes dead owned registrations."""
+    if entry is None:
+        return _cleanup_failed("the repository is not registered; no local checkout to clean")
+    (branch, same_repo), sha = run.head, run.res.get("head_sha")
+    if same_repo and branch and sha:
+        return housekeep_branch(entry, branch, sha, trigger="close", delete_branch=True, kanban_db_path=path,
+                                board=board)
+    checkout = entry_checkout(entry)
+    if checkout is None:
+        return _cleanup_failed("the repository checkout is missing")
+    return prune_owned_worktree_metadata(checkout, board=board, kanban_db_path=path, out=empty_cleanup())
 
 
 def close_pr(
@@ -809,7 +882,8 @@ def close_pr(
     writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent once a requested ``delete_branch`` has
     removed (or confirmed absent) its head branch, ``OPEN`` is closed via
     ``gh pr close`` and must read back ``CLOSED``); then archive the scoped cards (a mid-archive failure reports the cards archived so far). Sibling PR
-    cards stay untouched unless ``archive_workstream``. Appends one ``close_change`` row (phase ``merge``).
+    cards stay untouched unless ``archive_workstream``. Once closed and archived, owned worktrees and the worker branch
+    are released (`_close_cleanup`) into ``worktree_cleanup``. Appends one ``close_change`` row (phase ``merge``).
     """
     res = _close_result(repo_spec, pr_number, reason, superseded_by_pr)
     run = _CloseRun(res, why=None, actor=_echo(actor) or "orchestrator", record_trail=bool(record_trail))
@@ -840,4 +914,8 @@ def close_pr(
         stop = _close_live_pr(run, full_repo, clean["pr_number"], clean["delete_branch"], host)
     if stop is not None:
         return stop
-    return _archive_scope(run, path, clean)
+    stop = _archive_scope(run, path, clean)
+    if stop is not None:
+        return stop
+    res["worktree_cleanup"] = _isolated_cleanup(lambda: _close_cleanup(run, entry or get_repo(full_repo), path, board))
+    return run.finish(clean["reason"], "closed")

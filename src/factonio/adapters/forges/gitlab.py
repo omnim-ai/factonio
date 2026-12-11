@@ -157,14 +157,18 @@ def _listed_mr(mr: Mapping[str, Any]) -> ChangeSummary:
     cross-repository unless its source and target project ids are the same positive integer."""
     heads = {v for v in (mr.get("sha"), dict_field(mr, "diff_refs").get("head_sha")) if v is not None}
     head = heads.pop() if len(heads) == 1 else None
-    ids = [mr.get(key) for key in ("source_project_id", "target_project_id")]
-    same = all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids) and ids[0] == ids[1]
     try:
         sha = validate_full_sha(head, "sha")
     except ValueError:
         sha = ""
     return replace(_mr_summary(mr), head_sha=sha, state=_LISTED_MR_STATES.get(text_field(mr, "state"), "open"),
-                   is_cross_repository=not same)
+                   is_cross_repository=_mr_cross_project(mr))
+
+
+def _mr_cross_project(mr: Mapping[str, Any]) -> bool:
+    """Fail closed: cross-project (a fork) unless source and target project ids are the same positive integer."""
+    ids = [mr.get(key) for key in ("source_project_id", "target_project_id")]
+    return not (all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids) and ids[0] == ids[1])
 
 
 def _source_branch_path(mr: Mapping[str, Any], iid: int) -> str:
@@ -279,6 +283,7 @@ class GitLabForgeAdapter:
                                  for t in threads_from_discussion(d)),
             url=summary.url or self.change_url(repo, iid),
             had_previous_passing_ci=self._had_previous_passing_ci(repo, iid, head_sha),
+            is_cross_repository=_mr_cross_project(mr),
         )
 
     def _had_previous_passing_ci(self, repo: RepoIdentity, iid: int, head_sha: str) -> bool:
