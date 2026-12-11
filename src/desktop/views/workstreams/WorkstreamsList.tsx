@@ -59,7 +59,7 @@ function useLoadMore(ctx: PluginContext, f: ListFilters, first: WorkstreamListRe
 }
 
 function StatusSeg({ taxonomy, counts, value, onChange }: { taxonomy: TaxonomyResponse | undefined; counts: WorkstreamListResponse | undefined; value: string | null; onChange: (v: string | null) => void }) {
-  const codes = statusCodes(taxonomy, counts)
+  const codes = statusCodes(taxonomy, counts).filter(code => code === value || (counts?.counts[code] ?? 0) > 0)
   const options = [
     { value: ALL, label: 'All', count: counts?.total_count ?? null },
     ...codes.map(code => ({ value: code, label: taxonomyLabel(taxonomy, 'workstream_statuses', code), count: counts?.counts[code] ?? null })),
@@ -67,7 +67,7 @@ function StatusSeg({ taxonomy, counts, value, onChange }: { taxonomy: TaxonomyRe
   return <Seg label="Status" options={options} value={value ?? ALL} onChange={v => onChange(v === ALL ? null : v)} />
 }
 
-/** The five served status codes: taxonomy order, else the response's `counts` keys. */
+/** The served status codes: taxonomy order, else the response's `counts` keys. The filter shows those above zero plus the selected one. */
 const statusCodes = (taxonomy: TaxonomyResponse | undefined, counts: WorkstreamListResponse | undefined): string[] =>
   taxonomy?.workstream_statuses.map(e => e.code) ?? Object.keys(counts?.counts ?? {})
 

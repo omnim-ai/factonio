@@ -8,7 +8,7 @@ import type { HostNode, Mounted, QueryResult, RecordedQuery } from './harness'
 import { byAttr, env, find, findAll, get, hasCls, makeEvent, mountArea, must, normText, setLocation } from './harness'
 import type { InsightsBucket, InsightsResponse, InsightsTile } from '../types/api.generated'
 
-const { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tileValue } = await import('../views/insights/tiles')
+const { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tilePrevious, tileValue } = await import('../views/insights/tiles')
 
 type Opts = UseQueryOptions<unknown>
 
@@ -80,6 +80,8 @@ describe('insights tile presentation (pure)', () => {
       .toEqual(['0.28 retries per unit', '18', '1.23', '—', '—'])
     expect([tileDelta('code_check_pass_rate', 0.08), tileDelta('behavior_check_pass_rate', -0.05000000000000004), tileDelta('avg_retries', 0), tileDelta('workstreams_count', 3), tileDelta('escape_rate', null)])
       .toEqual(['+8 pts', '−5 pts', '±0.00', '+3', '—'])
+    expect([tilePrevious('avg_retries', 0.14), tilePrevious('code_check_pass_rate', 0.86), tilePrevious('workstreams_count', 18), tilePrevious('avg_retries', null)])
+      .toEqual(['0.14', '86%', '18', '—'])
     expect([tileFraction(TILES[0] as InsightsTile), tileFraction(TILES[3] as InsightsTile), tileFraction(TILES[4] as InsightsTile)]).toEqual(['22 of 25', '7 retries over 25 units', null])
   })
 
@@ -112,13 +114,24 @@ describe('Insights surface', () => {
     const tree = m.at()
     expect(findAll(tree, n => n.type === 'article').map(h => h.node.props['data-key'])).toEqual(TILES.map(t => t.key))
     const read = (key: string) => { const t = tileNode(tree, key); return [fieldText(t, 'value'), fieldText(t, 'delta'), fieldText(t, 'previous')] }
-    expect(read('code_check_pass_rate')).toEqual(['88%', '+8 pts', 'vs 80% the previous 30 days'])
-    expect(read('behavior_check_pass_rate')).toEqual(['80%', '−5 pts', 'vs 85% the previous 30 days'])
-    expect(read('escape_rate')).toEqual(['—', '—', 'vs 5% the previous 30 days'])
-    expect(read('avg_retries')).toEqual(['0.28 retries per unit', '±0.00', 'vs 0.28 retries per unit the previous 30 days'])
-    expect(read('workstreams_count')).toEqual(['18', '+3', 'vs 15 the previous 30 days'])
+    expect(read('code_check_pass_rate')).toEqual(['88%', '+8 pts', 'from 80%'])
+    expect(read('behavior_check_pass_rate')).toEqual(['80%', '−5 pts', 'from 85%'])
+    expect(read('escape_rate')).toEqual(['—', '—', 'from 5%'])
+    expect(read('avg_retries')).toEqual(['0.28 retries per unit', '±0.00', 'from 0.28'])
+    expect(read('workstreams_count')).toEqual(['18', '+3', 'from 15'])
+    expect(normText(get(tree, byAttr('data-field', 'comparison')))).toBe('Each change is against the previous 30 days.')
+    expect(normText(get(get(tree, hasCls('fc2-ins-head')), hasCls('fc2-sub')))).toBe('How the factory performed over the chosen range.')
     expect(normText(tileNode(tree, 'code_check_pass_rate'))).toContain('22 of 25')
     expect(await requestOf(m, lastInsights())).toBe('/v2/insights?range=30d')
+  })
+
+  test('the comparison sentence names the chosen range once and is absent when no tile has an earlier period', () => {
+    v2Env(CAPS, ok({ ...INSIGHTS, range: '7d' }))
+    expect(normText(get(mountInsights('&range=7d').at(), byAttr('data-field', 'comparison')))).toBe('Each change is against the previous 7 days.')
+    v2Env(CAPS, ok({ ...INSIGHTS, range: 'all', tiles: TILES.map(t => ({ ...t, previous: null, delta: null })) }))
+    const tree = mountInsights('&range=all').at()
+    expect(find(tree, byAttr('data-field', 'comparison'))).toBeNull()
+    expect(fieldText(tileNode(tree, 'workstreams_count'), 'previous')).toBe('· no earlier period')
   })
 
   test('per-tile sparklines plot one point per bucket and break at a bucket without data', () => {

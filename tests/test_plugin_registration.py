@@ -294,8 +294,12 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         for term in ("Define", "Build", "Verify", "Code Check", "Behavior Check", "Repository"):
             self.assertIn(term, description)
         self.assertEqual(schema["default_max_retries"]["label"], "Default max retries")
-        self.assertIn("Merge Gate", schema["default_merge_policy"]["label"])
-        self.assertIn("Merge Gate", schema["default_merge_method"]["label"])
+        labels = {"default_merge_policy": "Default merge policy", "default_merge_method": "Default merge method",
+                  "default_publish_policy": "Default publish policy", "design_approval": "Design approval",
+                  "default_rigor": "Default rigor", "default_gate_verify_on_ci": "Default CI pre-gate",
+                  "default_overlap_rebase_policy": "Default overlap-rebase policy"}
+        self.assertEqual({k: schema[k]["label"] for k in labels}, labels)
+        self.assertIn("Merge Gate", schema["default_merge_policy"]["description"])
         self.assertIn("Repository", schema["default_merge_method"]["description"])
         for key in ("default_merge_policy", "default_rigor"):
             self.assertIn("Code Check", schema[key]["description"])

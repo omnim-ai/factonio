@@ -399,8 +399,8 @@ class TestGitLabAdapter(unittest.TestCase):
                         (GLAB_API + ["projects/grp%2Fsub%2Fsvc/pipelines/9/jobs?per_page=100&page=1"], jobs),
                         (GLAB_API + [MR + "/discussions?per_page=100&page=1"], discussions), PIPELINES)
         state = script.run(self.gl.inspect_change, self.repo, 7)
-        self.assertEqual((state.state, state.draft, state.mergeable, state.approved, state.head_branch),
-                         ("open", True, False, False, "feat"))
+        self.assertEqual((state.state, state.draft, state.mergeable, state.approved, state.head_branch,
+                          state.is_cross_repository), ("open", True, False, False, "feat", False))
         self.assertEqual([(c.name, c.status) for c in state.checks],
                          [("unit", "pass"), ("lint", "fail"), ("flaky", "skipped"), ("e2e", "pending"),
                           ("deploy", "pending"), ("opt-deploy", "skipped"), ("gate", "pending")])
@@ -482,6 +482,7 @@ class TestGitLabAdapter(unittest.TestCase):
                                 (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES)
                 state = script.run(self.gl.inspect_change, self.repo, 7)
                 self.assertEqual([(c.name, c.status) for c in state.checks], [("unit", "pass")])
+                self.assertIs(state.is_cross_repository, True)  # a fork MR's head is never a same-named local branch
                 self.assertTrue(all(kw["env"]["GITLAB_HOST"] == "gitlab.internal:8443" for _, kw in script.calls))
         mr = _mr(head_pipeline={"id": 42, "sha": SHA, "project_id": None})
         script = Script((GLAB_API + [MR], mr), (GLAB_API + [MR + "/approvals"], {"approved": True}),

@@ -60,19 +60,19 @@ config_schema:
     type: str
     choices: [auto, ask]
     default: ask
-    label: "Default Merge Gate policy"
+    label: "Default merge policy"
     description: "auto merges (with the Repository's merge method) once the Merge Gate sees green CI plus a passing Code Check and Behavior Check; ask (default) waits for human approval."
   default_merge_method:
     type: str
     choices: [squash, merge, rebase]
     default: squash
-    label: "Default Merge Gate merge method"
+    label: "Default merge method"
     description: "Strategy `factonio_land_change` lands a Change with (squash, merge or rebase) when neither the call nor the Repository's merge_method sets one."
   default_publish_policy:
     type: str
     choices: [auto, ask]
     default: ask
-    label: "Default PR publish policy"
+    label: "Default publish policy"
     description: "auto lets Build push branches and open Changes (GitHub PRs / GitLab MRs); ask (default) keeps Build and Verify on local branches until an explicit factonio_publish_change / `hermes factonio publish-change`."
   default_max_retries:
     type: int
@@ -89,7 +89,7 @@ config_schema:
     type: str
     choices: [ask, auto]
     default: ask
-    label: "Design approval policy"
+    label: "Design approval"
     description: "ask pauses after Design to present previews and artifacts before Build; auto proceeds immediately."
   watchdog_interval_minutes:
     type: int
@@ -115,19 +115,19 @@ config_schema:
     type: str
     choices: [standard, high]
     default: standard
-    label: "Default Verify rigor"
+    label: "Default rigor"
     description: "standard runs one Code Check + Behavior Check pair per Unit; high fans out a multi-vendor Verification Panel (one pair per panel model) and merges only on unanimous pass."
   default_gate_verify_on_ci:
     type: str
     choices: [auto, always, never]
     default: auto
-    label: "Default CI pre-gate before Verify"
+    label: "Default CI pre-gate"
     description: "auto requires green remote CI before spawning a high-rigor Verification Panel on published PRs (standard runs in parallel with CI); always requires green CI before any AI Code Check or Behavior Check; never runs only the local deterministic checks (the Merge Gate still enforces CI). Unpublished local branches always skip the remote CI pre-gate."
   default_overlap_rebase_policy:
     type: str
     choices: [strict, conflicts_only]
     default: strict
-    label: "Default Merge Gate trunk-overlap policy"
+    label: "Default overlap-rebase policy"
     description: "strict blocks the Merge Gate under the conflicts category whenever trunk and the PR touched the same file (overlap_rebase_required); conflicts_only allows that overlap only when GitHub reports the PR MERGEABLE and not DIRTY/CONFLICTING. Actual conflicts, workflow_rebase_required and unknown mergeability always block."
   verify_panel:
     type: list
