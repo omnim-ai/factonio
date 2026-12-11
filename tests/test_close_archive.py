@@ -92,8 +92,10 @@ class FakeGh:
     """`factonio.repos._run_gh` stand-in with a tiny live PR state machine."""
 
     def __init__(self, states: Optional[dict[int, str]] = None, *, close_rc: int = 0, stuck_open: bool = False,
-                 ref_err: str = "", live: Optional[dict[str, Any]] = None) -> None:
+                 ref_err: str = "", live: Optional[dict[str, Any]] = None,
+                 listed: Optional[list[dict[str, Any]]] = None) -> None:
         self.states = dict(states or {21: "OPEN"})
+        self.listed = listed or []  # `gh pr list --state all` rows (the archive sweep's finished-Change lookup)
         self.close_rc = close_rc
         self.stuck_open = stuck_open
         self.ref_err = ref_err  # the head ref probe's stderr; "" means the ref still exists
@@ -106,6 +108,10 @@ class FakeGh:
             return subprocess.CompletedProcess(["gh", *args], int(bool(self.ref_err)), "{}", self.ref_err)
         if args[:3] == ["api", "--method", "DELETE"]:
             return subprocess.CompletedProcess(["gh", *args], 0, "", "")
+        if args[:2] == ["pr", "list"]:
+            heads = [a[len("--head="):] for a in args if a.startswith("--head=")]
+            rows = [r for r in self.listed if not heads or r["headRefName"] == heads[0]]
+            return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(rows), "")
         number = int(args[2])
         if args[:2] == ["pr", "view"]:
             out = {"state": self.states[number], "url": f"https://github.com/{REPO}/pull/{number}",
@@ -1165,6 +1171,298 @@ class TestCli(_Base):
         self.assertEqual(code, 1)
         self.assertIn("No Factonio cards", err)
         self.assertEqual(_rows("archive_workstream")[0]["actor"], "cli")
+
+# --- implicit worktree cleanup (`worktree_cleanup`) ------------------------------------------------------------
+
+CLEANUP_KEYS = {"removed", "detached", "pruned_metadata", "branches_deleted", "held", "errors"}
+BRANCH = "acme/t_0a1b-build-x"
+WT = ".worktrees/t_0a1b"
+DEAD = ".worktrees/t_0e"
+
+
+class _Checkout:
+    """A registered real-git checkout with owned `.worktrees/t_<hex>` worktrees; every git argv is recorded."""
+
+    def __init__(self, home: Path, repo: str = "acme/sample") -> None:
+        from factonio.repos import add_repo, git_ops
+        from tests._repo_fixtures import _commit, _git
+
+        self.git, self.commit, self.real, self.calls = _git, _commit, git_ops.run_git_default, []
+        self.path = home / "work" / "sample"
+        self.path.mkdir(parents=True)
+        _git(self.path, "init", "-q", "-b", "main")
+        _commit(self.path, {"README.md": "hi\n", ".gitignore": ".env\n"}, "init")
+        (self.path / ".git" / "info" / "exclude").write_text(".worktrees/\n", encoding="utf-8")
+        add_repo(repo, local_path=str(self.path), clone=False, inspect_remote=False)
+        self.git(self.path, "worktree", "add", "-q", "--detach", str(self.path / DEAD), "main")
+        import shutil
+
+        shutil.rmtree(self.path / DEAD)  # a dead owned registration
+
+    def run_git(self, args: list[str], **kw: Any) -> subprocess.CompletedProcess:
+        self.calls.append(list(args))
+        return self.real(args, **kw)
+
+    def worktree(self, rel: str = WT, branch: str = BRANCH) -> tuple[Path, str]:
+        path = self.path / rel
+        self.git(self.path, "worktree", "add", "-q", "-b", branch, str(path), "main")
+        return path, self.commit(path, {f"{path.name}.txt": "work\n"}, "work")
+
+    def sha(self, branch: str = BRANCH) -> str:
+        return self.git(self.path, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}")
+
+    def admin(self) -> set[str]:
+        admin = self.path / ".git" / "worktrees"
+        return {p.name for p in admin.iterdir()} if admin.is_dir() else set()
+
+    def assert_safe(self, case: unittest.TestCase, out: dict[str, Any], home: Path) -> None:
+        """Exact six keys, path-free labels, never `--force` and never a repository-wide `git worktree prune`."""
+        case.assertEqual(set(out), CLEANUP_KEYS)
+        case.assertNotIn(str(home), json.dumps(out))
+        case.assertFalse([c for c in self.calls if "--force" in c or "-f" in c or c[:2] == ["worktree", "prune"]])
+
+
+def _empty(**over: Any) -> dict[str, Any]:
+    return {**{k: [] for k in CLEANUP_KEYS}, **over}
+
+
+def _workspace(card_id: str, path: Path, branch: str) -> None:
+    with contextlib.closing(sqlite3.connect(_board())) as conn, conn:
+        conn.execute("UPDATE tasks SET workspace_kind = 'dir', workspace_path = ?, branch_name = ? WHERE id = ?",
+                     (str(path), branch, card_id))
+
+
+class _CleanupBase(_Base):
+    REPO_SPEC = "acme/sample"
+
+    def setUp(self) -> None:
+        from tests._repo_fixtures import _git_env
+
+        super().setUp()
+        self.enterContext(_git_env())
+        self.co = _Checkout(self.home, self.REPO_SPEC)
+        self.enterContext(mock.patch("factonio.repos._run_git", self.co.run_git))
+
+
+class TestCloseWorktreeCleanup(_CleanupBase):
+    def test_confirmed_close_releases_worktrees_and_compare_deletes_the_branch_once(self):
+        _seed([("t_imp21", "[implement] a", WS, "done", _pr(21))])
+        path, sha = self.co.worktree()
+        res, _gh = self._close(gh=FakeGh(live={"headRefName": BRANCH, "headRefOid": sha}), delete_branch=True)
+        self.assertEqual((res["ok"], res["closed"], res["archived_card_ids"]), (True, True, ["t_imp21"]), res)
+        out = res["worktree_cleanup"]
+        self.co.assert_safe(self, out, self.home)
+        self.assertEqual(out, _empty(removed=[{"worktree": WT, "branch": BRANCH}],
+                                     branches_deleted=[{"branch": BRANCH, "sha": sha}],
+                                     pruned_metadata=[{"worktree": DEAD, "admin": "t_0e"}]))
+        self.assertEqual((path.exists(), self.co.sha(), self.co.admin()), (False, "", set()))
+        self.assertIn(["update-ref", "--no-deref", "-m", "factonio: housekeeping (close)", "-d", f"refs/heads/{BRANCH}",
+                       sha], self.co.calls)
+        (row,) = _rows("close_change")
+        self.assertEqual(row["evidence"]["worktree_cleanup"], out)
+        again, _gh = self._close(gh=FakeGh({21: "CLOSED"}, live={"headRefName": BRANCH, "headRefOid": sha}))
+        self.assertEqual((again["ok"], again["pr_already_closed"], again["worktree_cleanup"]), (True, True, _empty()))
+
+    def test_already_closed_detaches_ignored_data_byte_identical_and_deletes_the_branch(self):
+        _seed([("t_imp21", "[implement] a", WS, "done", _pr(21))])
+        path, sha = self.co.worktree()
+        (path / ".env").write_bytes(b"SECRET=1\n")
+        before = {p.name: p.read_bytes() for p in path.iterdir() if p.is_file()}
+        res, _gh = self._close(gh=FakeGh({21: "CLOSED"}, live={"headRefName": BRANCH, "headRefOid": sha.upper()}))
+        self.assertEqual((res["ok"], res["pr_already_closed"]), (True, True), res)
+        out = res["worktree_cleanup"]
+        self.co.assert_safe(self, out, self.home)
+        self.assertEqual([(d["worktree"], d["branch"], d["sha"]) for d in out["detached"]], [(WT, BRANCH, sha)])
+        self.assertEqual((out["removed"], out["branches_deleted"], out["errors"]), ([], [{"branch": BRANCH, "sha": sha}], []))
+        self.assertEqual({p.name: p.read_bytes() for p in path.iterdir() if p.is_file()}, before)
+        self.assertEqual((self.co.git(path, "rev-parse", "HEAD"), self.co.sha()), (sha, ""))
+        self.assertEqual(_rows("close_change")[-1]["evidence"]["worktree_cleanup"], out)
+
+    def test_a_fork_or_unknown_provenance_head_never_touches_the_same_named_local_branch(self):
+        _seed([("t_imp21", "[implement] a", WS, "done", _pr(21))])
+        path, sha = self.co.worktree()
+        for cross in (True, None):
+            with self.subTest(cross=cross):
+                live = {"headRefName": BRANCH, "headRefOid": sha, "isCrossRepository": cross}
+                res, _gh = self._close(gh=FakeGh({21: "CLOSED"}, live=live))
+                self.assertTrue(res["ok"], res)
+                self.co.assert_safe(self, res["worktree_cleanup"], self.home)
+                self.assertEqual((res["worktree_cleanup"]["removed"], res["worktree_cleanup"]["branches_deleted"]),
+                                 ([], []))
+                self.assertEqual((path.is_dir(), self.co.sha(), self.co.git(path, "symbolic-ref", "HEAD")),
+                                 (True, sha, f"refs/heads/{BRANCH}"))
+        self.assertEqual(self.co.admin(), {"t_0a1b"})  # the dead owned registration was still pruned
+
+    def test_refused_errored_or_local_only_close_carries_no_worktree_cleanup(self):
+        from factonio.repos import add_repo, close_pr
+
+        _seed([("t_imp21", "[implement] a", WS, "done", _pr(21)), ("t_run", "[implement] r", WS, "running", None)])
+        path, sha = self.co.worktree()
+        live = {"headRefName": BRANCH, "headRefOid": sha}
+        cases = [({"gh": FakeGh({21: "MERGED"}, live=live)}, "refused"), ({"gh": FakeGh(close_rc=1, live=live)}, "error"),
+                 ({"gh": FakeGh(live=live), "archive_workstream": True}, "refused")]
+        for kw, result in cases:
+            with self.subTest(result=result):
+                res, _gh = self._close(**kw)
+                self.assertFalse(res["ok"], res)
+                self.assertNotIn("worktree_cleanup", res)
+                self.assertEqual(_rows("close_change")[-1]["result"], result)
+                self.assertNotIn("worktree_cleanup", _rows("close_change")[-1]["evidence"])
+        loc = self.home / "work" / "loc"
+        loc.mkdir()
+        self.co.git(loc, "init", "-q", "-b", "main")
+        add_repo("local/loc", local_path=str(loc))
+        res = close_pr("local-loc", 3)
+        self.assertEqual((res["refused"], "worktree_cleanup" in res), (True, False))
+        self.assertEqual((path.is_dir(), self.co.sha(), self.co.admin()), (True, sha, {"t_0a1b", "t_0e"}))
+
+    def test_a_raising_cleanup_is_reported_and_never_flips_the_close(self):
+        _seed([("t_imp21", "[implement] a", WS, "done", _pr(21))])
+        with mock.patch("factonio.repos.close_archive.housekeep_branch", side_effect=RuntimeError("boom")), \
+                mock.patch("factonio.repos._run_gh", FakeGh(live={"headRefName": BRANCH})):
+            code, out, _err = _cli("close-change", REPO, "21", "--json")
+        res = json.loads(out)
+        self.assertEqual((code, res["ok"], res["closed"], res["archived_card_ids"]), (0, True, True, ["t_imp21"]))
+        self.assertEqual(res["worktree_cleanup"],
+                         _empty(errors=[{"worktree": None, "branch": None, "error": "RuntimeError: boom"}]))
+        self.assertEqual(_rows("close_change")[-1]["evidence"]["worktree_cleanup"], res["worktree_cleanup"])
+
+
+class TestGitLabCloseWorktreeCleanup(_CleanupBase):
+    REPO_SPEC = "https://gitlab.com/grp/sub/app"
+
+    def test_gitlab_close_releases_only_a_same_project_head(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.foundation.ports import ChangeState, CloseChangeResult
+        from factonio.repos import close_pr
+
+        _seed([("t_gl3", "[implement] gl", WS, "done", {"repo": "grp/sub/app", "pr_number": 3})])
+        path, sha = self.co.worktree()
+        for cross in (True, None, False):
+            live = ChangeState(forge="gitlab", change_id=3, state="closed", head_sha=sha, head_branch=BRANCH,
+                               base_branch="main", is_cross_repository=cross)
+            with self.subTest(cross=cross), \
+                    mock.patch.object(GitLabForgeAdapter, "inspect_change", side_effect=[live]), \
+                    mock.patch.object(GitLabForgeAdapter, "close_change", side_effect=[
+                        CloseChangeResult(ok=True, change_id=3, closed=True, head_sha=sha)]), \
+                    mock.patch("factonio.repos._run_gh", side_effect=AssertionError("gh")):
+                res = close_pr("grp-sub-app", 3)
+            self.assertTrue(res["ok"], res)
+            out = res["worktree_cleanup"]
+            self.co.assert_safe(self, out, self.home)
+            self.assertEqual(out["branches_deleted"], [{"branch": BRANCH, "sha": sha}] if cross is False else [])
+            self.assertEqual((path.exists(), bool(self.co.sha())), (cross is not False, cross is not False))
+            self.assertEqual(_rows("close_change")[-1]["evidence"]["worktree_cleanup"], out)
+
+    def test_gitlab_cleanup_uses_the_closed_readback_head_not_the_precheck_head(self):
+        """Real adapter, faked ``glab`` only: an MR moved A -> B during close holds the local work at A; an
+        unmoved one (the control) releases it."""
+        from factonio.repos import close_pr
+
+        _seed([("t_gl3", "[implement] gl", WS, "done", {"repo": "grp/sub/app", "pr_number": 3})])
+        path, sha_a = self.co.worktree()
+        for closed_sha in ("b" * 40, sha_a):
+            mr = {"iid": 3, "state": "opened", "sha": sha_a, "source_branch": BRANCH, "target_branch": "main",
+                  "source_project_id": 42, "target_project_id": 42}
+
+            def glab(args: list[str], mr: dict[str, Any] = mr, closed_sha: str = closed_sha,
+                     **_kw: Any) -> subprocess.CompletedProcess:
+                method, endpoint = args[2], args[3]
+                if method == "PUT":
+                    mr.update(state="closed", sha=closed_sha)
+                body = "[]" if endpoint.split("?")[0].endswith(("/discussions", "/pipelines")) else json.dumps(mr)
+                return subprocess.CompletedProcess(args, 0, "{}" if endpoint.endswith("/approvals") else body, "")
+
+            with self.subTest(moved=closed_sha != sha_a), \
+                    mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=glab), \
+                    mock.patch("factonio.repos._run_gh", side_effect=AssertionError("gh")):
+                res = close_pr("grp-sub-app", 3)
+                self.assertEqual((res["ok"], res["closed"], res["state"], res["head_sha"]),
+                                 (True, True, "CLOSED", closed_sha), res)
+                out = res["worktree_cleanup"]
+                self.co.assert_safe(self, out, self.home)
+                released = closed_sha == sha_a
+                self.assertEqual((bool(out["removed"]), out["branches_deleted"]),
+                                 (released, [{"branch": BRANCH, "sha": sha_a}] if released else []))
+                self.assertEqual((path.is_dir(), self.co.sha()), (not released, "" if released else sha_a))
+
+
+class TestArchiveWorktreeCleanup(_CleanupBase):
+    def test_sweep_releases_merged_or_finished_work_holds_local_only_and_retries_on_rerun(self):
+        from factonio.repos import archive_workstream
+
+        merged, merged_sha = self.co.worktree(".worktrees/t_0a", "acme/t_0a-x")
+        self.co.git(self.co.path, "merge", "-q", "--ff-only", "acme/t_0a-x")
+        closed, closed_sha = self.co.worktree(".worktrees/t_0b", "acme/t_0b-y")
+        local, local_sha = self.co.worktree(".worktrees/t_0c", "acme/t_0c-z")
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[implement] b", WS, "blocked", _pr(22)),
+               ("t_c", "[implement] c", WS, "archived", None), ("t_o", "[implement] o", OTHER_WS, "done", None)])
+        for card, path, branch in (("t_a", merged, "acme/t_0a-x"), ("t_b", closed, "acme/t_0b-y"),
+                                   ("t_c", local, "acme/t_0c-z"), ("t_o", local, "acme/t_0c-z")):
+            _workspace(card, path, branch)
+        gh = FakeGh(listed=[{"number": 22, "state": "CLOSED", "headRefName": "acme/t_0b-y", "headRefOid": closed_sha,
+                             "isCrossRepository": False, "url": "u"}])
+        with mock.patch("factonio.repos._run_gh", gh):
+            res = archive_workstream(WS)
+        self.assertEqual((res["ok"], res["archived"], res["archived_card_ids"]), (True, True, ["t_a", "t_b"]), res)
+        out = res["worktree_cleanup"]
+        self.co.assert_safe(self, out, self.home)
+        unmerged = "not merged into base and no merged/closed Change"
+        self.assertEqual(out, _empty(
+            removed=[{"worktree": ".worktrees/t_0a", "branch": "acme/t_0a-x"},
+                     {"worktree": ".worktrees/t_0b", "branch": "acme/t_0b-y"}],
+            branches_deleted=[{"branch": "acme/t_0a-x", "sha": merged_sha}, {"branch": "acme/t_0b-y", "sha": closed_sha}],
+            pruned_metadata=[{"worktree": DEAD, "admin": "t_0e"}],
+            held=[{"worktree": ".worktrees/t_0c", "branch": "acme/t_0c-z", "reason": unmerged},
+                  {"worktree": None, "branch": "acme/t_0c-z", "reason": unmerged}]))
+        self.assertEqual((merged.exists(), closed.exists(), local.is_dir(), self.co.sha("acme/t_0c-z")),
+                         (False, False, True, local_sha))
+        (row,) = _rows("archive_workstream")
+        self.assertEqual(row["evidence"]["worktree_cleanup"], out)
+        self.co.git(self.co.path, "merge", "-q", "--no-edit", "acme/t_0c-z")  # the held work lands later
+        with mock.patch("factonio.repos._run_gh", gh):
+            rerun = archive_workstream(WS)
+            self.assertEqual((rerun["ok"], rerun["already_archived"]), (True, True))
+            self.assertEqual(rerun["worktree_cleanup"], _empty(
+                removed=[{"worktree": ".worktrees/t_0c", "branch": "acme/t_0c-z"}],
+                branches_deleted=[{"branch": "acme/t_0c-z", "sha": local_sha}]))
+            self.assertEqual(archive_workstream(WS)["worktree_cleanup"], _empty())
+        self.assertEqual((len(_rows("archive_workstream")), local.exists(), self.co.admin()), (1, False, set()))
+        self.co.assert_safe(self, rerun["worktree_cleanup"], self.home)
+
+    def test_unresolvable_repo_or_missing_checkout_is_one_error_and_archive_still_succeeds(self):
+        import shutil
+
+        from factonio.repos import archive_workstream
+
+        _seed([("t_a", "[implement] a", WS, "done", None), ("t_b", "[implement] b", OTHER_WS, "done", _pr(21))])
+        res = archive_workstream(WS)
+        self.assertEqual((res["ok"], res["archived"], res["repo"]), (True, True, None))
+        self.assertEqual(res["worktree_cleanup"], _empty(errors=[{
+            "worktree": None, "branch": None, "error": "the workstream's repository is unresolvable or not registered"}]))
+        shutil.rmtree(self.co.path)
+        res = archive_workstream(OTHER_WS)
+        self.assertEqual((res["ok"], res["archived"], len(res["worktree_cleanup"]["errors"])), (True, True, 1), res)
+        self.assertIn("checkout is missing", res["worktree_cleanup"]["errors"][0]["error"])
+        self.assertEqual(_rows("archive_workstream")[-1]["evidence"]["worktree_cleanup"], res["worktree_cleanup"])
+
+    def test_a_raising_sweep_is_reported_and_never_flips_the_archive(self):
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21))])
+        with mock.patch("factonio.repos.close_archive.sweep_archived_cards", side_effect=RuntimeError("boom")):
+            code, out, _err = _cli("archive", WS, "--json")
+        res = json.loads(out)
+        self.assertEqual((code, res["ok"], res["archived"], res["archived_card_ids"]), (0, True, True, ["t_a"]))
+        self.assertEqual(res["worktree_cleanup"]["errors"],
+                         [{"worktree": None, "branch": None, "error": "RuntimeError: boom"}])
+        self.assertEqual(_rows("archive_workstream")[-1]["evidence"]["worktree_cleanup"], res["worktree_cleanup"])
+
+    def test_refused_archive_carries_no_worktree_cleanup(self):
+        from factonio.repos import archive_workstream
+
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_r", "[implement] r", WS, "running", None)])
+        res = archive_workstream(WS)
+        self.assertEqual((res["refused"], "worktree_cleanup" in res), (True, False))
+        self.assertNotIn("worktree_cleanup", _rows("archive_workstream")[-1]["evidence"])
 
 
 class TestOrchestratorGuardrail(unittest.TestCase):
