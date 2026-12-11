@@ -61,7 +61,7 @@ from ..metrics.otlp import (
     trace_id_for,
     validate_otlp_endpoint,
 )
-from ..metrics.cards import resolve_workstream_repo
+from ..metrics.card_repos import resolve_workstream_repo
 from ..repos.forge import repo_forge, repo_identity
 from ..trail.decisions import workstream_modes_from_trail, workstream_repos_on_conn
 from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists, workstream_column
