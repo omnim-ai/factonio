@@ -157,14 +157,18 @@ def _listed_mr(mr: Mapping[str, Any]) -> ChangeSummary:
     cross-repository unless its source and target project ids are the same positive integer."""
     heads = {v for v in (mr.get("sha"), dict_field(mr, "diff_refs").get("head_sha")) if v is not None}
     head = heads.pop() if len(heads) == 1 else None
-    ids = [mr.get(key) for key in ("source_project_id", "target_project_id")]
-    same = all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids) and ids[0] == ids[1]
     try:
         sha = validate_full_sha(head, "sha")
     except ValueError:
         sha = ""
     return replace(_mr_summary(mr), head_sha=sha, state=_LISTED_MR_STATES.get(text_field(mr, "state"), "open"),
-                   is_cross_repository=not same)
+                   is_cross_repository=_mr_cross_project(mr))
+
+
+def _mr_cross_project(mr: Mapping[str, Any]) -> bool:
+    """Fail closed: cross-project (a fork) unless source and target project ids are the same positive integer."""
+    ids = [mr.get(key) for key in ("source_project_id", "target_project_id")]
+    return not (all(isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids) and ids[0] == ids[1])
 
 
 def _source_branch_path(mr: Mapping[str, Any], iid: int) -> str:
@@ -279,6 +283,7 @@ class GitLabForgeAdapter:
                                  for t in threads_from_discussion(d)),
             url=summary.url or self.change_url(repo, iid),
             had_previous_passing_ci=self._had_previous_passing_ci(repo, iid, head_sha),
+            is_cross_repository=_mr_cross_project(mr),
         )
 
     def _had_previous_passing_ci(self, repo: RepoIdentity, iid: int, head_sha: str) -> bool:
@@ -400,7 +405,9 @@ class GitLabForgeAdapter:
         if mr.get("state") == "closed":
             failure = self._closed_branch_refusal(req.repo, mr, iid) if req.delete_branch else None
             return CloseChangeResult(ok=True, change_id=iid, closed=False, already_closed=True, head_sha=head,
-                                     error=None if failure is None else f"already closed, but {failure}")
+                                     error=None if failure is None else f"already closed, but {failure}",
+                                     head_branch=text_field(mr, "source_branch") or None,
+                                     is_cross_repository=_mr_cross_project(mr))
         if mr.get("state") != "opened":
             return CloseChangeResult(ok=False, change_id=iid, closed=False, head_sha=head,
                                      error=f"!{iid} is {text_field(mr, 'state') or 'unknown'}; nothing to close")
@@ -440,14 +447,18 @@ class GitLabForgeAdapter:
 
     def _close_readback(self, req: CloseChangeReq, iid: int, head: Optional[str],
                         failure: Optional[str]) -> CloseChangeResult:
-        """A failed or timed-out close request can still have closed, so the outcome is the read-back state."""
+        """A failed or timed-out close request can still have closed, so the outcome is the read-back state, with
+        the read-back head identity (the MR may have moved since ``head`` was read)."""
         try:
-            closed = self._mr(req.repo, iid).get("state") == "closed"
+            mr = self._mr(req.repo, iid)
         except ForgeError as exc:
             prefix = f"{failure}; " if failure else ""
             return CloseChangeResult(ok=False, change_id=iid, closed=False, head_sha=head,
                                      error=f"{prefix}close state unverified, check !{iid}: {exc}")
-        return close_outcome(iid, closed, head, failure, f"glab api close readback: !{iid} is not closed")
+        outcome = close_outcome(iid, mr.get("state") == "closed", text_field(mr, "sha").lower() or None, failure,
+                                f"glab api close readback: !{iid} is not closed")
+        return replace(outcome, head_branch=text_field(mr, "source_branch") or None,
+                       is_cross_repository=_mr_cross_project(mr))
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None:
         iid = self._iid(change_id)

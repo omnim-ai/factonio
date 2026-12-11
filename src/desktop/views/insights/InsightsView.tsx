@@ -10,7 +10,7 @@ import { Seg } from '../../components/Seg'
 import { SPARK, fmtDur, sparkPath, sparkPoints } from '../../pure/formatters'
 import type { InsightsBucket, InsightsPhaseDuration, InsightsResponse, InsightsTile, ReposResponse, StatusResponse } from '../../types/api.generated'
 import { NavLink } from '../rail/NavLink'
-import { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tileValue } from './tiles'
+import { bucketCell, bucketSeries, seriesDomain, tileDelta, tileFraction, tilePrevious, tileValue } from './tiles'
 
 export type InsightRange = (typeof INSIGHT_RANGES)[number]
 
@@ -59,14 +59,14 @@ function Sparkline({ tile, buckets }: { tile: InsightsTile; buckets: readonly In
   </svg>
 }
 
-function Tile({ tile, buckets, range }: { tile: InsightsTile; buckets: readonly InsightsBucket[]; range: InsightRange }) {
+function Tile({ tile, buckets }: { tile: InsightsTile; buckets: readonly InsightsBucket[] }) {
   const id = `fc2-ins-tile-${tile.key.replace(/[^A-Za-z0-9_-]+/g, '-')}`
   return <article className="fc2-ins-tile" data-key={tile.key} aria-labelledby={id}>
     <h4 key="h" id={id} className="fc2-ins-tile-h">{tile.label}</h4>
     <p key="v" className="fc2-ins-val" data-field="value">{tileValue(tile.key, tile.value)}</p>
     <p key="d" className="fc2-ins-delta">
       <span key="d" data-field="delta">{tileDelta(tile.key, tile.delta)}</span>
-      <span key="p" className="fc2-help" data-field="previous">{tile.previous === null ? ' · no earlier period' : ` vs ${tileValue(tile.key, tile.previous)} the previous ${rangeLabel(range)}`}</span>
+      <span key="p" className="fc2-help" data-field="previous">{tile.previous === null ? ' · no earlier period' : ` from ${tilePrevious(tile.key, tile.previous)}`}</span>
     </p>
     {tileFraction(tile) === null ? null : <p key="f" className="fc2-help fc2-ins-frac">{tileFraction(tile)}</p>}
     <Sparkline key="s" tile={tile} buckets={buckets} />
@@ -111,8 +111,9 @@ function PhaseTable({ rows }: { rows: readonly InsightsPhaseDuration[] }) {
 function InsightsContent({ data, range }: { data: InsightsResponse; range: InsightRange }) {
   const [table, setTable] = useState(false)
   return [
+    data.tiles.some(t => t.previous !== null) ? <div key="cmp" className="fc2-help" data-field="comparison">{`Each change is against the previous ${rangeLabel(range)}.`}</div> : null,
     <div key="tiles" className="fc2-ins-tiles">
-      {data.tiles.map(t => <Tile key={t.key} tile={t} buckets={data.buckets} range={range} />)}
+      {data.tiles.map(t => <Tile key={t.key} tile={t} buckets={data.buckets} />)}
     </div>,
     <div key="tbl" className="fc2-ins-sec">
       <button key="b" type="button" className="fc2-btn fc2-btn--sm" data-action="toggle-table" aria-expanded={table ? 'true' : 'false'} aria-controls="fc2-ins-buckets" onClick={() => setTable(t => !t)}>
@@ -143,7 +144,7 @@ function InsightsSurface({ ctx, status }: { ctx: PluginContext; status: StatusRe
   return <div className="fc2-ins">
     <header key="h" className="fc2-ins-head">
       <h2 key="t" className="fc2-ins-title">{'Insights'}</h2>
-      <p key="s" className="fc2-sub">{'How the factory performed: every number below is served for the chosen range.'}</p>
+      <p key="s" className="fc2-sub">{'How the factory performed over the chosen range.'}</p>
     </header>
     {hasCapability(status, 'v2_policy') ? <PolicyLink key="r" /> : null}
     <section key="s" className="fc2-ins-scope" aria-labelledby="fc2-ins-scope-h">

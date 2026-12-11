@@ -124,12 +124,12 @@ beforeEach(() => {
 afterEach(() => { env.queryData = {} })
 
 describe('Workstreams list', () => {
-  test('status seg: All + the 5 taxonomy labels with served counts; filters write the route and the query', async () => {
+  test('status seg: All + the taxonomy labels with a served count above zero; filters write the route and the query', async () => {
     v2Env({ workstreams: o => ok(listOf([summary('ws-a')], o.queryKey[4] === 'counts' ? {} : { total_count: 11 })) })
     const m = mountArea('page')
     let tree = at(m, '#/factonio?tab=work')
     expect(segOf(tree)).toEqual([
-      ['all', 'All 11', 'true'], ['needs_you', 'Needs you 2', 'false'], ['attention', 'Attention 0', 'false'],
+      ['all', 'All 11', 'true'], ['needs_you', 'Needs you 2', 'false'],
       ['in_progress', 'In progress 5', 'false'], ['waiting', 'Waiting 1', 'false'], ['done', 'Done 3', 'false'],
     ])
     expect(await queryPath(m, o => o.queryKey[2] === 'workstreams' && o.enabled !== false)).toEqual(['/v2/workstreams?scope=global'])
@@ -139,11 +139,13 @@ describe('Workstreams list', () => {
     expect(env.navigations.at(-1)).toBe('/factonio?tab=work&status=in_progress')
     // Filtered: the list asks for the status; the counts come from one status-less response (All = its total).
     expect(segOf(tree)[0]).toEqual(['all', 'All 1', 'false'])
-    expect(segOf(tree)[3]?.[2]).toBe('true')
+    expect([segOf(tree)[2]?.[0], segOf(tree)[2]?.[2]]).toEqual(['in_progress', 'true'])
     const keys = seen.filter(o => o.queryKey[2] === 'workstreams').map(o => [JSON.stringify(o.queryKey), o.enabled !== false])
     expect(new Set(keys.map(k => k.join(' ')))).toEqual(new Set(['["factonio","v2","workstreams","global","in_progress",""] true', '["factonio","v2","workstreams","global","counts",""] true']))
     expect(await queryPath(m, o => o.queryKey[4] === 'counts')).toEqual(['/v2/workstreams?scope=global&limit=1'])
     expect(await queryPath(m, o => o.queryKey[4] === 'in_progress')).toEqual(['/v2/workstreams?scope=global&status=in_progress'])
+    // A selected status keeps its option at zero; other zero-count statuses stay hidden.
+    expect(segOf(at(m, '#/factonio?tab=work&status=attention')).map(o => o[1])).toEqual(['All 1', 'Needs you 2', 'Attention 0', 'In progress 5', 'Waiting 1', 'Done 3'])
     // An unknown ?status= is ignored (never sent).
     v2Env({ workstreams: ok(listOf([])) })
     at(mountArea('page'), '#/factonio?tab=work&status=bogus')

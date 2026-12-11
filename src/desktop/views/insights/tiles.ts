@@ -37,6 +37,11 @@ export function tileValue(key: string, v: number | null | undefined): string {
   return finite(v) ? SHOW[unitOf(key)](v) : '—'
 }
 
+/** A served `previous` as the change line's reference (`86%`, `0.14`, `18`); the tile's value already names the unit. */
+export function tilePrevious(key: string, v: number | null | undefined): string {
+  return unitOf(key) === 'retries' && finite(v) ? twoDp(v) : tileValue(key, v)
+}
+
 const DELTA: Readonly<Record<Unit, (abs: number) => string>> = {
   rate: abs => `${Math.round(abs * 100)} pts`,
   retries: abs => twoDp(abs),
