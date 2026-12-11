@@ -38,6 +38,9 @@ HolderFn = Callable[[Mapping[str, Any], str, Path], dict[str, Any]]  # (porcelai
 
 _KEPT_IGNORED = "holds ignored data outside regenerable paths; kept with its branch"
 _OTHER_HOLDER = "another worktree holding the branch is kept"
+_BASE_BRANCH = "is the repository's base/default branch"
+_DETACH_RAISED = "a holder's detach raised; the branch is kept"
+_Settle = tuple[Optional[str], Optional[dict[str, Any]]]  # (worktree label, its `detached` entry or None)
 
 
 class _Job(NamedTuple):
@@ -72,17 +75,20 @@ def _live_reason(scope: Scope, job: _Job, path: str) -> tuple[Optional[str], str
 
 
 def _release_one(scope: Scope, job: _Job, path: str, reason: Optional[str], kept: Optional[str],
-                 out: WorktreeCleanup) -> Optional[dict[str, Any]]:
+                 out: WorktreeCleanup) -> Optional[_Settle]:
     """Release one holder of ``job.branch`` unless ``reason`` (or its live re-judgment) holds it; an ignored-data
-    holder is only detached when ``kept`` (why the branch stays) is ``None``, else it is held. Its ``detached``
-    entry when it was detached."""
+    holder is only detached when ``kept`` (why the branch stays) is ``None``, else it is held; a base/default
+    branch's holders are never removed. What
+    `_settle_detached` must reconcile when the branch is not deleted: its label and ``detached`` entry when it was
+    detached, or ``None`` as the entry when its detach raised (the HEAD may or may not have moved)."""
     label = owned_worktree_label(path, scope.root, scope.workspaces)
     action, detail = "remove", None
     problem: Optional[str | Exception] = None
     try:
         if reason is None:
             reason, action, detail = _live_reason(scope, job, path)
-            reason = reason or (kept if action == "detach" else None)
+            base = _BASE_BRANCH if job.branch in job.protected else None  # the base branch keeps its worktrees
+            reason = reason or (kept if action == "detach" else base)
         problem = None if reason else _release_worktree(scope.root, path, job.branch, job.sha, action)
     except Exception as exc:  # one worktree's failure never stops the others
         reason, problem = None, exc
@@ -90,10 +96,12 @@ def _release_one(scope: Scope, job: _Job, path: str, reason: Optional[str], kept
         note_held(out, scope, label, job.branch, reason)
     elif problem:
         note_error(out, scope, label, job.branch, problem)
+        if action == "detach" and isinstance(problem, Exception):
+            return label, None
     elif action == "detach":
         out["detached"].append({"worktree": label, "branch": job.branch, "sha": job.sha,
                                 "reason": scrub(scope, detail)})
-        return out["detached"][-1]
+        return label, out["detached"][-1]
     else:
         out["removed"].append({"worktree": label, "branch": job.branch})
     return None
@@ -105,7 +113,7 @@ def _branch_block(job: _Job) -> Optional[str]:
     if not job.protected:
         return "the repository's default branch could not be established"
     if job.branch in job.protected:
-        return "is the repository's base/default branch"
+        return _BASE_BRANCH
     if job.trigger == "archive" and job.facts.get("merged") is not True:
         return "not merged into base and no merged/closed Change"
     return None
@@ -136,31 +144,45 @@ def _housekeep(scope: Scope, job: _Job, out: WorktreeCleanup) -> None:
     decisions = release_decision(holders, scope.root, job.sha, owners, job.trigger)
     kept = _kept_reason(scope, job, decisions) if decisions else None
     settled = len(out["held"]) + len(out["errors"])
-    detached: list[tuple[str, dict[str, Any]]] = []
-    for path, reason, _action in sorted(decisions, key=lambda d: d[2] == "detach"):
-        if kept is None and len(out["held"]) + len(out["errors"]) != settled:
-            kept = f"{_KEPT_IGNORED} ({_OTHER_HOLDER})"  # a holder kept on the way: the branch stays
-        if (entry := _release_one(scope, job, path, reason, kept, out)) is not None:
-            detached.append((path, entry))
-    if job.delete_branch:
-        delete_worker_branch(scope, job.branch, job.sha, job.trigger, _branch_block(job), out)
-    if detached and {"branch": job.branch, "sha": job.sha} not in out["branches_deleted"]:
-        for path, entry in detached:
-            _settle_detached(scope, job, path, entry, out)
-
-
-def _settle_detached(scope: Scope, job: _Job, path: str, entry: dict[str, Any], out: WorktreeCleanup) -> None:
-    """The branch delete did not commit after ``path`` was detached for it: put the worktree back on ``job.branch``
-    when both are still exactly ``job.sha`` and report it ``held``; a branch gone meanwhile leaves it detached."""
-    why = ref_reason(scope, job.branch, job.sha)
-    if why == BRANCH_GONE:
-        return
-    out["detached"].remove(entry)
+    detached: list[tuple[str, _Settle]] = []
     try:
+        for path, reason, _action in sorted(decisions, key=lambda d: d[2] == "detach"):
+            if kept is None and len(out["held"]) + len(out["errors"]) != settled:
+                kept = f"{_KEPT_IGNORED} ({_OTHER_HOLDER})"  # a holder kept on the way: the branch stays
+            if (settle := _release_one(scope, job, path, reason, kept, out)) is not None:
+                detached.append((path, settle))
+        if job.delete_branch:
+            raised = any(entry is None for _p, (_l, entry) in detached)
+            delete_worker_branch(scope, job.branch, job.sha, job.trigger,
+                                 _branch_block(job) or (_DETACH_RAISED if raised else None), out)
+    except Exception as exc:  # a raising branch delete still reconciles every detached holder below
+        note_error(out, scope, None, job.branch, exc)
+    if {"branch": job.branch, "sha": job.sha} not in out["branches_deleted"]:
+        for path, settle in detached:
+            _settle_detached(scope, job, path, settle, out)
+
+
+def _settle_detached(scope: Scope, job: _Job, path: str, settle: _Settle, out: WorktreeCleanup) -> None:
+    """The branch delete did not commit after ``path`` was detached for it: put the worktree back on ``job.branch``
+    when both are still exactly ``job.sha`` and report it ``held``; a branch gone meanwhile leaves it detached. A
+    holder whose detach raised (no entry) is left alone while its HEAD is still symbolic. A raising git call here is
+    reported in ``errors`` and leaves the holder's entry as it was."""
+    label, entry = settle
+    try:
+        if entry is None and _facade._run_git_ro(["symbolic-ref", "-q", "HEAD"], cwd=Path(path)).returncode == 0:
+            return
+        why = ref_reason(scope, job.branch, job.sha)
+        if why == BRANCH_GONE:
+            return
         why = why or reattach_head(Path(path), job.branch, job.sha, job.trigger)
-    except Exception as exc:  # report honestly; the worktree's files were never touched
-        why = f"{type(exc).__name__}: {exc}"
-    note_held(out, scope, entry["worktree"], job.branch,
+    except Exception as exc:  # one holder's failure never stops the others; its files were never touched
+        note_error(out, scope, label, job.branch, exc)
+        return
+    if entry is not None:
+        out["detached"].remove(entry)
+    elif why is None:
+        return  # the raising detach is undone; its error is already reported
+    note_held(out, scope, label, job.branch,
               f"{_KEPT_IGNORED} (the branch delete did not commit)" if why is None else
               f"left detached at {job.sha[:12]}, its branch was kept: {why}")
 
@@ -193,7 +215,7 @@ def housekeep_branch(
         scope = housekeep_scope(_checkout_of(entry_or_checkout), kanban_db_path, board)
         facts: dict[str, Any] = {"pushed": _sha_pushed(scope.root, sha)} if trigger == "card_exit" else \
             {"merged": merged}
-        protected = protected_branches(entry_or_checkout) | default_branches(scope.root)
+        protected = protected_branches(scope.root, entry_or_checkout) | default_branches(scope.root)
         _housekeep(scope, _Job(branch, sha, trigger, facts, delete_branch, protected, holder), out)
         prune_owned(scope, out)
     except Exception as exc:  # housekeeping never breaks the primary operation
@@ -257,7 +279,8 @@ def sweep_archived_cards(
         scope = housekeep_scope(_checkout_of(entry), kanban_db_path, board)
         default = str(entry.get("default_branch") or "main")
         _sweep(scope, entry, cards, (resolve_base_ref(scope.root, default, base_ref),
-                                     protected_branches(entry, base_ref) | default_branches(scope.root)), holder, out)
+                                     protected_branches(scope.root, entry, base_ref) | default_branches(scope.root)),
+               holder, out)
         prune_owned(scope, out)
     except Exception as exc:  # archiving already happened: report only
         note_error(out, scope, None, None, exc)

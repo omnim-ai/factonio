@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from ..foundation.git_cli import git_err
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
@@ -166,9 +166,27 @@ def match_active_card(cards: list[dict[str, Any]], wt_path: Path, branch: Option
         return nested
     if branch:
         for card in cards:
-            if card.get("branch_name") and str(card["branch_name"]) == branch:
+            if branch in local_branch_names(card.get("branch_name")):
                 return card
     return None
+
+
+def local_branch_names(ref: Any, remotes: Iterable[str] = ("origin",)) -> frozenset[str]:
+    """Pure: ``ref`` plus every local branch name it may qualify (``refs/heads/<b>``, ``heads/<b>``,
+    ``refs/remotes/<remote>/<b>``, ``remotes/<remote>/<b>``, and ``<remote>/<b>`` for a ``remotes`` name), so no
+    qualified spelling slips past a branch-name comparison; empty for a non-string or empty ``ref``."""
+    if not isinstance(ref, str) or not ref:
+        return frozenset()
+    names = {ref}
+    for prefix in ("refs/heads/", "heads/"):
+        if ref.startswith(prefix):
+            names.add(ref[len(prefix):])
+    for prefix in ("refs/remotes/", "remotes/", ""):
+        if ref.startswith(prefix):
+            tail = ref[len(prefix):]
+            known = {*remotes, tail.split("/", 1)[0]} if prefix else set(remotes)
+            names.update(tail[len(r) + 1:] for r in known if r and tail.startswith(f"{r}/"))
+    return frozenset(n for n in names if n)
 
 
 def origin_full_repo(main_path: Path) -> Optional[str]:

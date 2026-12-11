@@ -835,5 +835,134 @@ class TestRetry2BranchGuards(unittest.TestCase):
                     self.assertEqual((_git(path, "rev-parse", "HEAD"), fx.branch_sha()), (sha, moved))
 
 
+def _raising_git(real: Any, args_match: Any, exc: BaseException, *, run_first: bool = False) -> Any:
+    """A `_run_git` raising ``exc`` on the git call ``args_match`` accepts (after really running it with
+    ``run_first``); every other git call is real."""
+    def run(args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if args_match(args):
+            if run_first:
+                real(args, **kw)
+            raise exc
+        return real(args, **kw)
+
+    return run
+
+
+def _branch_delete(args: list[str]) -> bool:
+    return args[:2] == ["update-ref", "--no-deref"] and "-d" in args
+
+
+def _head_detach(args: list[str]) -> bool:
+    return args[:2] == ["update-ref", "--no-deref"] and "HEAD" in args and "-d" not in args
+
+
+class TestRetry3ExceptionSafeReconciliation(unittest.TestCase):
+    def test_a_raising_branch_delete_still_reattaches_the_detached_holder(self) -> None:
+        from factonio.repos.worktrees import housekeep_branch
+
+        for name in ("timeout", "oserror"):
+            with self.subTest(name), _scratch() as (fx, spy):
+                path, sha = fx.worktree()
+                (path / ".env").write_bytes(b"KEEP=1\n")
+                before = _snapshot(path)
+                exc: BaseException = subprocess.TimeoutExpired(["git", "update-ref"], 120) if name == "timeout" \
+                    else OSError(f"spawn failed in {fx.repo}")
+                spy.real = _raising_git(spy.real, _branch_delete, exc)
+                out = housekeep_branch(str(fx.repo), BRANCH, sha, trigger="land", delete_branch=True)
+                self.assertEqual((out["detached"], out["branches_deleted"], _snapshot(path)), ([], [], before))
+                self.assertEqual(out["held"], [{"worktree": WT, "branch": BRANCH, "reason":
+                                 "holds ignored data outside regenerable paths; kept with its branch (the branch "
+                                 "delete did not commit)"}])
+                (err,) = out["errors"]
+                self.assertEqual((err["worktree"], err["branch"]), (None, BRANCH))
+                self.assertTrue(err["error"].startswith("TimeoutExpired: " if name == "timeout" else
+                                                        "OSError: spawn failed in <checkout>"), err)
+                self.assertNotIn(str(fx.home), json.dumps(out))
+                self.assertEqual((_git(path, "symbolic-ref", "HEAD"), fx.branch_sha()), (f"refs/heads/{BRANCH}", sha))
+
+    def test_a_raising_detach_blocks_the_branch_delete_and_is_undone(self) -> None:
+        from factonio.repos.worktrees import housekeep_branch
+
+        for run_first in (True, False):
+            with self.subTest(run_first=run_first), _scratch() as (fx, spy):
+                path, sha = fx.worktree()
+                (path / ".env").write_bytes(b"KEEP=1\n")
+                before = _snapshot(path)
+                spy.real = _raising_git(spy.real, _head_detach, subprocess.TimeoutExpired(["git"], 120),
+                                        run_first=run_first)
+                out = housekeep_branch(str(fx.repo), BRANCH, sha, trigger="land", delete_branch=True)
+                self.assertEqual((out["detached"], out["branches_deleted"], _snapshot(path)), ([], [], before))
+                self.assertEqual([(e["worktree"], e["error"][:16]) for e in out["errors"]], [(WT, "TimeoutExpired: ")])
+                self.assertEqual(out["held"], [{"worktree": None, "branch": BRANCH,
+                                                "reason": "a holder's detach raised; the branch is kept"}])
+                self.assertEqual((_git(path, "symbolic-ref", "HEAD"), fx.branch_sha()), (f"refs/heads/{BRANCH}", sha))
+
+    def test_a_raising_reconciliation_is_reported_per_holder(self) -> None:
+        from factonio.repos import worktree_housekeeping as engine
+        from factonio.repos.worktrees import housekeep_branch
+
+        with _scratch() as (fx, spy):
+            path, sha = fx.worktree()
+            (path / ".env").write_bytes(b"KEEP=1\n")
+            spy.real = _raising_git(spy.real, _branch_delete, OSError("delete boom"))
+            with mock.patch.object(engine, "reattach_head", side_effect=OSError("reattach boom")):
+                out = housekeep_branch(str(fx.repo), BRANCH, sha, trigger="land", delete_branch=True)
+            self.assertEqual([(e["worktree"], e["error"]) for e in out["errors"]],
+                             [(None, "OSError: delete boom"), (WT, "OSError: reattach boom")])
+            self.assertEqual([d["worktree"] for d in out["detached"]], [WT])  # honestly still detached
+            self.assertEqual((_git(path, "rev-parse", "HEAD"), fx.branch_sha()), (sha, sha))
+
+    def test_a_raising_metadata_prune_never_stops_the_others(self) -> None:
+        from factonio.repos import worktree_ownership
+        from factonio.repos.worktrees import empty_cleanup, prune_owned_worktree_metadata
+
+        with _scratch() as (fx, _spy):
+            _dead(fx)
+            real = worktree_ownership._prune_registration
+            calls: list[str] = []
+
+            def flaky(main: Path, admin: dict[str, Any]) -> Any:
+                calls.append(admin["worktree"])
+                if len(calls) == 1:
+                    raise subprocess.TimeoutExpired(["git"], 120)
+                return real(main, admin)
+
+            with mock.patch.object(worktree_ownership, "_prune_registration", flaky):
+                out = prune_owned_worktree_metadata(fx.repo, out=empty_cleanup())
+            self.assertEqual((len(calls), len(out["pruned_metadata"]), len(out["errors"])), (2, 1, 1))
+            self.assertTrue(out["errors"][0]["error"].startswith("TimeoutExpired: "))
+
+
+class TestRetry3QualifiedBaseRefs(unittest.TestCase):
+    def test_a_qualified_base_ref_protects_its_local_branch_and_worktrees(self) -> None:
+        from factonio.repos.worktrees import sweep_archived_cards
+
+        stack = "acme/stack-01"
+        for base_ref in (f"refs/heads/{stack}", f"origin/{stack}", f"refs/remotes/origin/{stack}"):
+            with self.subTest(base_ref), _scratch() as (fx, spy):
+                path, sha = fx.worktree(".worktrees/t_0a", stack)
+                _git(fx.repo, "update-ref", f"refs/remotes/origin/{stack}", sha)  # no push: the origin lacks it
+                entry = {"path": str(fx.repo), "default_branch": "main", "repo": None}
+                cards = [{"status": "archived", "workspace_path": str(path), "branch_name": stack}]
+                out = sweep_archived_cards(entry, cards, base_ref=base_ref)
+                self.assertEqual((out["removed"], out["detached"], out["branches_deleted"], out["errors"]),
+                                 ([], [], [], []))
+                base = "is the repository's base/default branch"
+                self.assertEqual(out["held"], [{"worktree": ".worktrees/t_0a", "branch": stack, "reason": base},
+                                               {"worktree": None, "branch": stack, "reason": base}])
+                self.assertEqual((path.is_dir(), fx.branch_sha(stack)), (True, sha))
+                spy.assert_never_forced_or_pruned(self)
+
+    def test_local_branch_names_strips_every_qualified_spelling(self) -> None:
+        from factonio.repos.worktree_cards import local_branch_names
+
+        b = "acme/stack-01"
+        for ref in (b, f"refs/heads/{b}", f"heads/{b}", f"origin/{b}", f"refs/remotes/origin/{b}",
+                    f"remotes/up/{b}", f"refs/remotes/up/{b}", f"fork/x/{b}"):
+            self.assertIn(b, local_branch_names(ref, ("origin", "fork/x")), ref)
+        self.assertNotIn(b, local_branch_names(f"up/{b}"))  # not a configured remote: a local branch name
+        self.assertEqual((local_branch_names(""), local_branch_names(None)), (frozenset(), frozenset()))
+
+
 if __name__ == "__main__":
     unittest.main()

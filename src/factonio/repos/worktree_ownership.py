@@ -19,8 +19,8 @@ from ..foundation.git_cli import git_err
 from ..foundation.store_kanban import get_root_hermes_home_path, resolve_kanban_db_path
 from ..foundation.validators import validate_change_id, validate_full_sha
 from .worktree_cards import (
-    MANAGED_WORKTREE_RE, default_kanban_db_path, live_worktree_listing, match_active_card, query_active_cards,
-    release_board,
+    MANAGED_WORKTREE_RE, default_kanban_db_path, live_worktree_listing, local_branch_names, match_active_card,
+    query_active_cards, release_board,
 )
 from .worktree_size import human_size, is_real_dir
 
@@ -191,9 +191,20 @@ def default_branches(root: Path) -> frozenset[str]:
     return frozenset(names)
 
 
-def protected_branches(entry_or_checkout: Any, *extra: Optional[str]) -> frozenset[str]:
+def protected_branches(root: Path, entry_or_checkout: Any, *extra: Optional[str]) -> frozenset[str]:
+    """Every local branch name the entry's ``default_branch`` and each ``extra`` ref (a ``base_ref``) may spell:
+    raw, with qualified prefixes stripped for ``root``'s configured remotes (`local_branch_names`), and its
+    ``rev-parse --symbolic-full-name`` resolution stripped the same way."""
     default = entry_or_checkout.get("default_branch") if isinstance(entry_or_checkout, Mapping) else None
-    return frozenset(str(b) for b in (default, *extra) if b)
+    listed = _facade._run_git_ro(["remote"], cwd=root)
+    remotes = {"origin", *(listed.stdout.split() if listed.returncode == 0 else ())}
+    names: set[str] = set()
+    for ref in (str(b) for b in (default, *extra) if b):
+        names |= local_branch_names(ref, remotes)
+        if not ref.startswith("-"):
+            full = _facade._run_git_ro(["rev-parse", "--verify", "-q", "--symbolic-full-name", ref], cwd=root)
+            names |= local_branch_names(full.stdout.strip(), remotes) if full.returncode == 0 else frozenset()
+    return frozenset(names)
 
 
 def _home_bases() -> list[tuple[Path, str]]:
@@ -301,7 +312,10 @@ def prune_owned(scope: Scope, out: WorktreeCleanup) -> None:
     for admin in candidates:
         label = owned_worktree_label(admin["worktree"], *roots)
         reason = metadata_prune_decision(admin, roots, owners)
-        problem = None if reason else _prune_registration(scope.root, admin)
+        try:
+            problem: Optional[str | Exception] = None if reason else _prune_registration(scope.root, admin)
+        except Exception as exc:  # one registration's failure never stops the others
+            problem = exc
         if reason:
             note_held(out, scope, label, None, reason)
         elif problem:
@@ -373,7 +387,7 @@ def branch_owner_reason(scope: Scope, branch: str, sha: str) -> Optional[str]:
     """Why ``branch`` must stay per a fresh Kanban read (an active card owns it, or the board is unreadable) or its
     live ref (`ref_reason`)."""
     cards, kanban_err = query_active_cards(scope.board[0], required=scope.board[1])
-    card = next((c for c in cards if str(c.get("branch_name") or "") == branch), None)
+    card = next((c for c in cards if branch in local_branch_names(c.get("branch_name"))), None)
     if kanban_err or card:
         return f"is the branch of active card {card.get('id')}" if card else \
             "ownership could not be verified (Kanban unreadable)"
