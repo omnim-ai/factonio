@@ -17,9 +17,11 @@ from typing import Any, Mapping, Optional
 
 CI_STATUSES = ("green", "pending", "failing", "error")
 HEAD_STATUSES = ("exact", "stale")
-VERIFY_STATES = ("pass", "countersigned", "missing", "pending", "reject", "inconclusive", "stale_head")
+VERIFY_STATES = ("pass", "countersigned", "untracked", "missing", "pending", "reject", "inconclusive", "stale_head")
 # `countersigned`: a reject / inconclusive failing set covered by an owner countersign pinned to the exact head.
-LANDABLE_VERIFY_STATES = frozenset({"pass", "countersigned"})
+# `untracked`: a legacy Change with no Verify cards and no active ``spawn_verify`` round; nothing was verified, so it
+# lands only at ``standard`` rigor.
+LANDABLE_VERIFY_STATES = frozenset({"pass", "countersigned", "untracked"})
 PANEL_CONSENSUS = ("pass", "reject", "inconclusive", "pending", "none")
 APPROVALS = ("none", "exact_head", "stale_head")
 # Decision codes in evaluation order; ``ok`` is the only allowing one.
@@ -68,8 +70,9 @@ def land_authorization(
     merge_policy: Any, approval: Any,
 ) -> GateDecision:
     """Whether a Change may land: the live head equal to the verified one, a green Merge Gate (``ci_status``) without
-    conflicts or rebase-required drift, a passing (or exact-head countersigned) Verify verdict, ``pass`` Panel
-    consensus for any rigor but ``standard`` unless an exact-head owner countersign covers it, and under any
+    conflicts or rebase-required drift, a passing (or exact-head countersigned) Verify verdict or an ``untracked``
+    legacy Change at ``standard`` rigor only, ``pass`` Panel consensus for any rigor but ``standard`` unless an
+    exact-head owner countersign covers it, and under any
     ``merge_policy`` but ``auto`` an exact-head human approval. The first failing rule (`LAND_CHECKS` order) refuses."""
     if head_status != "exact":
         return _refuse("head_mismatch", "the live head differs from the verified head")
@@ -79,6 +82,9 @@ def land_authorization(
         return _refuse("conflict", "the Change conflicts with (or must be rebased onto) its base")
     if verify_state not in LANDABLE_VERIFY_STATES:
         return _refuse("verify_state", f"the Verify verdict is {_label(verify_state, VERIFY_STATES)}")
+    if rigor != "standard" and verify_state == "untracked":
+        return _refuse("panel_consensus", "a high-rigor Change needs pass Verification Panel consensus; it has no "
+                                          "tracked Verification round")
     if rigor != "standard" and panel_consensus != "pass" and verify_state != "countersigned":
         return _refuse("panel_consensus", "a high-rigor Change needs pass Verification Panel consensus; it is "
                                           f"{_label(panel_consensus, PANEL_CONSENSUS)}")
@@ -150,11 +156,12 @@ def forge_gate_facts(gate: Mapping[str, Any], sha: str, *, landed: bool) -> dict
 
 
 def verify_facts(outcome: VerifyOutcome, *, countersigned: bool) -> dict[str, str]:
-    """The Verify facts of ``outcome``: ``pass`` without a refusal; ``countersigned`` when an exact-head owner
+    """The Verify facts of ``outcome``: ``untracked`` for an `VerifyOutcome.untracked` Change (nothing verified),
+    ``pass`` for any other outcome without a refusal; ``countersigned`` when an exact-head owner
     countersign covers its failing set; the failing verdict / consensus of a countersignable one; else ``missing`` (no
     landable verdict is proven). A Verification Panel round is ``high`` rigor with its consensus."""
     if outcome.refusal is None:
-        state = "pass"
+        state = "untracked" if outcome.untracked else "pass"
     elif not outcome.countersignable:
         state = "missing"
     elif countersigned:
@@ -252,7 +259,9 @@ class VerifyOutcome:
     set: failing Code / Behavior Check ``verdicts`` (card id -> ``reject`` / ``inconclusive``) or the failing
     ``panel_id`` with its ``panel_consensus``, the round's recorded head and the failing cards' Workstreams. ``hold``
     names a Mechanical Verification failure that no countersign covers (the outcome then carries no failing set);
-    ``panel_round`` is the consensus of the Verification Panel round that decided it (``None``: a standard round)."""
+    ``panel_round`` is the consensus of the Verification Panel round that decided it (``None``: a standard round).
+    ``untracked`` (only with no ``refusal``) marks a Change with no Verify cards and no active ``spawn_verify`` round:
+    nothing refuses it, but nothing proved it either."""
 
     refusal: Optional[str]
     hold: Optional[str] = None
@@ -262,6 +271,7 @@ class VerifyOutcome:
     round_head_sha: Optional[str] = None
     workstreams: tuple[str, ...] = ()
     panel_round: Optional[str] = None
+    untracked: bool = False
 
     @property
     def failing_card_ids(self) -> list[str]:

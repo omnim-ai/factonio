@@ -269,6 +269,7 @@ def _publish_merge_jobs() -> dict[str, tuple[str, ...]]:
         "pm_broken_replay": (*cfg, *broken, "--skip-model-check"),
         "pm_never_lands": (*cfg, "--invariant", "never_lands"),
         "pm_never_publishes": (*cfg, "--invariant", "never_publishes"),
+        "pm_never_lands_untracked": (*cfg, "--invariant", "never_lands_untracked"),
     }
 
 
@@ -1610,6 +1611,12 @@ PUBLISH_MERGE_CHECKS = {
         ("merge_gate", "local_verification"), ("merge_gate", "local_verification"), ("verify_state", "local_verification"),
         ("ok", "ok"), ("panel_consensus", "ok"), ("panel_consensus", "ok"), ("panel_consensus", "ok"), ("ok", "ok"),
         ("panel_consensus", "ok"), ("ok", "ok"), ("ok", "ok")],
+    "untracked_lands_only_at_standard_rigor_with_approval": [
+        ("merge_gate", "local_verification"), ("verify_state", "local_verification"),
+        ("verify_state", "local_verification"), ("ok", "local_verification"), ("merge_policy", "local_verification"),
+        ("merge_policy", "local_verification"), ("ok", "local_verification"), ("panel_consensus", "local_verification"),
+        ("panel_consensus", "local_verification"), ("panel_consensus", "local_verification"),
+        ("ok", "local_verification"), ("verify_state", "local_verification")],
 }
 
 
@@ -1622,7 +1629,7 @@ class TestPublishMergeTraces(unittest.TestCase):
         cfg = fv.validate_trace_config(json.loads((PLUGIN_ROOT / PUBLISH_MERGE_CONFIG_REL).read_text(encoding="utf-8")))
         text = tool.emit_publish_merge_traces()
         parsed = fv.parse_and_validate_trace(text, allowed_events=cfg["event_actions"], state_vars=cfg["state_vars"])
-        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (5, 44))
+        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (6, 56))
         records = [json.loads(line) for line in text.splitlines()]
         checks: dict[str, list[tuple[str, str]]] = {}
         for record in records:
@@ -1669,7 +1676,7 @@ class TestPublishMergeTraces(unittest.TestCase):
             self.assertEqual(path.read_text(encoding="utf-8"), tool.emit_publish_merge_traces())
         receipt = json.loads(out.getvalue())
         self.assertEqual((receipt["module"], receipt["trace_count"], receipt["record_count"]),
-                         ("verification.land_gate", 5, 44))
+                         ("verification.land_gate", 6, 56))
 
 
 @unittest.skipUnless(HAS_NPX, "npx (Node 22) is required to run Quint")
@@ -1681,7 +1688,7 @@ class TestPublishMergeQuint(unittest.TestCase):
                          (".factonio/formal/publish_merge.qnt", "publish_merge", True, ["safety_inv"]))
         tv = res["trace_validation"]
         self.assertEqual((tv["ok"], tv["trace_path"], tv["trace_count"], tv["record_count"]),
-                         (True, "<self-trace-publish-merge>", 5, 44))
+                         (True, "<self-trace-publish-merge>", 6, 56))
         self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
         self.assertEqual(leftovers, [])
 
@@ -1691,10 +1698,12 @@ class TestPublishMergeQuint(unittest.TestCase):
         self.assertTrue(any("Invariant violated" in e for e in res["errors"]), res["errors"])
         code, res, _ = _quint("pm_broken_replay")
         self.assertEqual((code, res["trace_validation"]["exit_code"]), (1, 1), res)
-        self.assertTrue(any("QNT508" in e and "trace_2_Test failed" in e for e in res["errors"]), res["errors"])
+        # The stale-head approvals of traces 2 and 6 fail the broken model's replay.
+        self.assertTrue(any("QNT508" in e and "--match=trace_2_Test" in e and "--match=trace_6_Test" in e
+                            for e in res["errors"]), res["errors"])
 
     def test_simulation_reaches_allowed_landings_and_publishes(self):
-        for name in ("pm_never_lands", "pm_never_publishes"):
+        for name in ("pm_never_lands", "pm_never_publishes", "pm_never_lands_untracked"):
             code, res, _ = _quint(name)
             self.assertEqual((code, res["model_check"]["exit_code"]), (1, 1), (name, res))
 

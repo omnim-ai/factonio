@@ -23,7 +23,7 @@ rejecting an invalid trace before any process starts. The checkout is never writ
 `verification.aggregate_panel_verdicts`.
 `--self-trace-fast-path` replays `$FACTONIO_FAST_PATH_TRACE_JSONL` when set, else 5 real traces emitted from
 `formal_verification.evaluate_verification_fast_path`; it never reads the panel-scoped `$FACTONIO_FORMAL_TRACE_JSONL`.
-`--self-trace-publish-merge` likewise replays `$FACTONIO_PUBLISH_MERGE_TRACE_JSONL`, else 5 real traces emitted from
+`--self-trace-publish-merge` likewise replays `$FACTONIO_PUBLISH_MERGE_TRACE_JSONL`, else 6 real traces emitted from
 `verification.land_gate.land_authorization` / `publish_authorization`. `--spec publish-merge` (a named preset, not a
 path) is `--config .factonio/formal/publish_merge_trace.json --self-trace-publish-merge` (an explicit `--trace` or
 `--config` still wins).
@@ -204,6 +204,14 @@ PUBLISH_MERGE_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]
         ("set_rigor", {"level": "high", "consensus": "pass"}),
         ("set_rigor", {"level": "standard", "consensus": "none"}),
     )),
+    ("untracked_lands_only_at_standard_rigor_with_approval", (
+        ("set_gate", _GREEN), ("approve", {"land": "exact_head", "publish": "none"}),
+        ("set_verify", {"state": "untracked", "verified": False}), ("approve", {"land": "none", "publish": "none"}),
+        ("approve", {"land": "stale_head", "publish": "none"}), ("approve", {"land": "exact_head", "publish": "none"}),
+        ("set_rigor", {"level": "high", "consensus": "pass"}), ("set_rigor", {"level": "high", "consensus": "none"}),
+        ("set_rigor", {"level": "bogus", "consensus": "none"}), ("set_rigor", {"level": "standard", "consensus": "none"}),
+        ("set_verify", {"state": "missing", "verified": False}),
+    )),
 )
 # Event argument -> the `land_gate` input it sets; the initial inputs mirror `publish_merge.qnt`'s `init`.
 PUBLISH_MERGE_INPUTS: dict[str, dict[str, str]] = {
@@ -369,7 +377,7 @@ def _publish_merge_state(gate: types.ModuleType, inputs: dict[str, Any]) -> dict
 
 
 def emit_publish_merge_traces() -> str:
-    """5 real multi-step JSONL traces: every state's outputs are what `verification.land_gate` decides."""
+    """6 real multi-step JSONL traces: every state's outputs are what `verification.land_gate` decides."""
     gate = _load("verification.land_gate")
     lines: list[str] = []
     for trace_id, steps in PUBLISH_MERGE_SCENARIOS:
@@ -422,10 +430,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "formal_verification.evaluate_verification_fast_path.")
     p.add_argument("--emit-fast-path-trace", metavar="PATH", help="Write the 5 real fast-path traces to PATH and exit.")
     p.add_argument("--self-trace-publish-merge", action="store_true",
-                   help="Replay $FACTONIO_PUBLISH_MERGE_TRACE_JSONL, else 5 real traces emitted from "
+                   help="Replay $FACTONIO_PUBLISH_MERGE_TRACE_JSONL, else 6 real traces emitted from "
                         "verification.land_gate.")
     p.add_argument("--emit-publish-merge-trace", metavar="PATH",
-                   help="Write the 5 real publish / land-gate traces to PATH and exit.")
+                   help="Write the 6 real publish / land-gate traces to PATH and exit.")
     p.add_argument("--skip-model-check", action="store_true", help="Only parse, typecheck and replay the trace.")
     p.add_argument("--max-samples", type=_positive)
     p.add_argument("--max-steps", type=_positive)

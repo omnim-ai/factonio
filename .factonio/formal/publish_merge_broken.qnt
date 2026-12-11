@@ -1,14 +1,16 @@
 // DELIBERATELY BROKEN variant (mutation_proof) of the formal model of `verification.land_gate.land_authorization` / `publish_authorization` (fail-closed land / publish).
 //
 // Bounds: Merge Gate green / pending / failing / error; conflict or rebase-required drift; live head exact / stale;
-// Verify verdict pass / countersigned / missing / pending / reject / inconclusive / stale_head; rigor standard /
+// Verify verdict pass / countersigned / untracked / missing / pending / reject / inconclusive / stale_head; rigor
+// standard /
 // high / bogus (unknown); Panel consensus pass / reject / inconclusive / pending / none; merge / publish policy
 // auto / ask / bogus (unknown); human approval none / exact_head / stale_head; local verification. Checked with
 // `npx --yes @informalsystems/quint@0.35.0 run --backend typescript --invariant safety_inv`.
 module publish_merge_broken {
   pure val CI_STATUSES = Set("green", "pending", "failing", "error")
   pure val HEAD_STATUSES = Set("exact", "stale")
-  pure val VERIFY_STATES = Set("pass", "countersigned", "missing", "pending", "reject", "inconclusive", "stale_head")
+  pure val VERIFY_STATES = Set("pass", "countersigned", "untracked", "missing", "pending", "reject", "inconclusive",
+                               "stale_head")
   pure val RIGORS = Set("standard", "high", "bogus")
   pure val PANEL_CONSENSUS = Set("pass", "reject", "inconclusive", "pending", "none")
   pure val POLICIES = Set("auto", "ask", "bogus")
@@ -39,12 +41,14 @@ module publish_merge_broken {
   pure def approved(policy: str, approval: str): bool = policy == "auto" or approval != "none"
 
   // The first refusing rule in code order: head, Merge Gate, conflict, Verify verdict, Panel, merge policy. An
-  // exact-head owner countersign (`countersigned`) covers a failing verdict or Panel consensus.
+  // exact-head owner countersign (`countersigned`) covers a failing verdict or Panel consensus; an `untracked` legacy
+  // Change (no Verify cards, no active round: nothing verified) lands only at `standard` rigor.
   pure def land_check_of(ci: str, cf: bool, hs: str, vs: str, rg: str, pc: str, mp: str, la: str): str =
     if (hs != "exact") "head_mismatch"
     else if (ci != "green") "merge_gate"
     else if (cf) "conflict"
-    else if (not(Set("pass", "countersigned").contains(vs))) "verify_state"
+    else if (not(Set("pass", "countersigned", "untracked").contains(vs))) "verify_state"
+    else if (rg != "standard" and vs == "untracked") "panel_consensus"
     else if (rg != "standard" and pc != "pass" and vs != "countersigned") "panel_consensus"
     else if (not(approved(mp, la))) "merge_policy"
     else "ok"
@@ -142,7 +146,7 @@ module publish_merge_broken {
   action clean_step = any {
     set_gate("green", false),
     set_head("exact"),
-    nondet vs = Set("pass", "countersigned").oneOf()
+    nondet vs = Set("pass", "countersigned", "untracked").oneOf()
     set_verify(vs, true),
     set_rigor("high", "pass"),
   }
@@ -177,7 +181,10 @@ module publish_merge_broken {
   val inv_land_needs_green_conflict_free_gate = land_allowed implies (ci_status == "green" and not(conflict))
   val inv_land_needs_exact_head = land_allowed implies head_status == "exact"
   val inv_land_needs_passing_verdict =
-    land_allowed implies (verify_state == "pass" or verify_state == "countersigned")
+    land_allowed implies (verify_state == "pass" or verify_state == "countersigned" or verify_state == "untracked")
+  val inv_missing_never_lands = verify_state == "missing" implies not(land_allowed)
+  val inv_untracked_lands_only_at_standard_rigor = (land_allowed and verify_state == "untracked") implies
+    rigor == "standard"
   val inv_land_ask_needs_exact_head_approval = (land_allowed and merge_policy != "auto") implies
     land_approval == "exact_head"
   val inv_high_rigor_needs_panel_pass = (land_allowed and rigor != "standard") implies
@@ -192,6 +199,8 @@ module publish_merge_broken {
     inv_land_needs_green_conflict_free_gate,
     inv_land_needs_exact_head,
     inv_land_needs_passing_verdict,
+    inv_missing_never_lands,
+    inv_untracked_lands_only_at_standard_rigor,
     inv_land_ask_needs_exact_head_approval,
     inv_high_rigor_needs_panel_pass,
     inv_publish_needs_verified_exact_head,
@@ -201,4 +210,5 @@ module publish_merge_broken {
   // Non-vacuity probes (expected to be violated): the simulation really reaches allowed landings and publishes.
   val never_lands = not(land_allowed)
   val never_publishes = not(publish_allowed)
+  val never_lands_untracked = not(land_allowed and verify_state == "untracked")
 }

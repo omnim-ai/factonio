@@ -63,7 +63,7 @@ class TestMergePrObeysLandAuthorization(unittest.TestCase):
         self.assertTrue(res["merged"], res)
         self.assertEqual(len(_merges(gh)), 1)
         self.assertEqual(spy.call_args.kwargs, {
-            "head_status": "exact", "ci_status": "green", "conflict": False, "verify_state": "pass",
+            "head_status": "exact", "ci_status": "green", "conflict": False, "verify_state": "untracked",
             "rigor": "standard", "panel_consensus": "none", "merge_policy": "auto", "approval": "none"})
 
     def test_every_land_authorization_refusal_stops_the_merge(self):
@@ -146,6 +146,62 @@ class TestMergePrObeysLandAuthorization(unittest.TestCase):
         with mock.patch(f"{PM}.verify_gate", return_value=("d_cs", panel)):
             res, gh, _ = self._merge()
         self.assertTrue(res["merged"], res)  # an exact-head owner countersign covers the failing consensus
+
+
+class TestUntrackedChangesAreNeverPass(unittest.TestCase):
+    """No Verify cards and no active ``spawn_verify`` round is ``untracked`` (never ``pass``): it lands only at
+    ``standard`` rigor with a green gate and, under ``ask``, the exact-head approval."""
+
+    setUp = ask_suite.TestMergePrMethod.setUp
+
+    def test_no_cards_and_no_round_is_untracked_and_lands_only_at_standard_rigor(self):
+        from factonio.repos.publish_verify import verify_state_outcome
+
+        outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
+        self.assertEqual((outcome.refusal, outcome.untracked), (None, True))
+        facts = land_gate.verify_facts(outcome, countersigned=False)
+        self.assertEqual(facts, {"verify_state": "untracked", "rigor": "standard", "panel_consensus": "none"})
+        gate = {"ci_status": "green", "conflict": False, "head_status": "exact"}
+
+        def check(**kw: Any) -> str:
+            return land_gate.land_authorization(**{**gate, **facts, "merge_policy": "auto", "approval": "none", **kw}).check
+
+        self.assertEqual(check(), "ok")
+        self.assertEqual(check(merge_policy="ask"), "merge_policy")
+        self.assertEqual(check(merge_policy="ask", approval="stale_head"), "merge_policy")
+        self.assertEqual(check(merge_policy="ask", approval="exact_head"), "ok")
+        for consensus in ("pass", "none"):
+            self.assertEqual(check(rigor="high", panel_consensus=consensus), "panel_consensus")
+        self.assertEqual(check(ci_status="failing"), "merge_gate")
+
+    def test_merge_pr_lands_an_untracked_change_only_with_the_ask_approval(self):
+        from factonio.repos import merge_pr
+
+        for kw, merged in (({}, True), ({"merge_policy": "ask"}, False),
+                           ({"merge_policy": "ask", "approved_head_sha": SHA}, True)):
+            gh = FakeGh()
+            with self.subTest(**kw), mock.patch("factonio.repos._run_gh", gh), \
+                    _spy(PM, "land_authorization") as spy:
+                res = merge_pr(REPO, 21, expected_head_sha=SHA, **kw)
+                self.assertEqual((res["merged"], len(_merges(gh))), (merged, int(merged)), res)
+                self.assertEqual(spy.call_args.kwargs["verify_state"], "untracked")
+
+    def test_passing_verify_cards_are_pass_and_a_round_without_cards_is_not_untracked(self):
+        from factonio.repos.publish_verify import verify_state_outcome
+        from tests._repo_fixtures import _complete
+        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+
+        _spawn_row(verify_code_task_id="t_gone", verify_behavior_task_id="t_lost", head_sha=SHA)
+        outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
+        self.assertEqual((outcome.untracked, land_gate.verify_facts(outcome, countersigned=False)["verify_state"]),
+                         (False, "missing"))
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        _complete(code, "pass")
+        _complete(behavior, "pass")
+        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA)
+        outcome = verify_state_outcome(REPO, 21, head_sha=SHA)
+        self.assertEqual((outcome.refusal, outcome.untracked), (None, False))
+        self.assertEqual(land_gate.verify_facts(outcome, countersigned=False)["verify_state"], "pass")
 
 
 class TestLocalLandingObeysLandAuthorization(unittest.TestCase):

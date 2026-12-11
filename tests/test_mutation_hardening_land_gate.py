@@ -82,6 +82,19 @@ class TestLandAuthorization(unittest.TestCase):
                          "a high-rigor Change needs pass Verification Panel consensus; it is unknown")
         self.assertTrue(land(rigor="standard", panel_consensus="reject").allowed)
 
+    def test_untracked_lands_only_at_standard_rigor(self):
+        self.assertEqual(land(verify_state="untracked"), lg.GateDecision(True, "ok", "every land-gate rule passes"))
+        refusal = lg.GateDecision(False, "panel_consensus", "a high-rigor Change needs pass Verification Panel "
+                                                            "consensus; it has no tracked Verification round")
+        for rigor in ("high", "bogus", None):
+            for consensus in lg.PANEL_CONSENSUS:
+                self.assertEqual(land(verify_state="untracked", rigor=rigor, panel_consensus=consensus), refusal)
+        self.assertEqual(land(verify_state="untracked", merge_policy="ask").check, "merge_policy")
+        self.assertEqual(land(verify_state="untracked", merge_policy="ask", approval="exact_head").check, "ok")
+        self.assertEqual(land(verify_state="untracked", ci_status="pending").check, "merge_gate")
+        self.assertIn("untracked", lg.VERIFY_STATES)
+        self.assertEqual(lg.LANDABLE_VERIFY_STATES, frozenset({"pass", "countersigned", "untracked"}))
+
     def test_merge_policy_ask_or_unknown_needs_an_exact_head_approval(self):
         for policy, label in (("ask", "ask"), ("bogus", "unknown"), (None, "unknown")):
             self.assertEqual(land(merge_policy=policy), lg.GateDecision(
@@ -199,6 +212,9 @@ class TestShellFacts(unittest.TestCase):
         standard = {"rigor": "standard", "panel_consensus": "none"}
         self.assertEqual(facts(lg.VerifyOutcome(None)), {"verify_state": "pass", **standard})
         self.assertEqual(facts(lg.VerifyOutcome(None), True), {"verify_state": "pass", **standard})
+        for countersigned in (False, True):
+            self.assertEqual(facts(lg.VerifyOutcome(None, untracked=True), countersigned),
+                             {"verify_state": "untracked", **standard})
         self.assertEqual(facts(lg.VerifyOutcome("no"), True), {"verify_state": "missing", **standard})
         rejected = lg.VerifyOutcome("no", verdicts={"t1": "inconclusive", "t2": "reject"})
         self.assertEqual(facts(rejected), {"verify_state": "reject", **standard})
@@ -314,6 +330,8 @@ class TestForgeGateRefusals(unittest.TestCase):
 class TestVerifyOutcome(unittest.TestCase):
     def test_countersignable_needs_a_refusal_and_a_failing_set(self):
         self.assertFalse(lg.VerifyOutcome(None).countersignable)
+        self.assertFalse(lg.VerifyOutcome(None).untracked)
+        self.assertFalse(lg.VerifyOutcome(None, untracked=True).countersignable)
         self.assertFalse(lg.VerifyOutcome(None, verdicts={"t1": "reject"}).countersignable)
         self.assertFalse(lg.VerifyOutcome("no").countersignable)
         self.assertTrue(lg.VerifyOutcome("no", verdicts={"t1": "reject"}).countersignable)
