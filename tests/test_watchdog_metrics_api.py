@@ -2072,7 +2072,7 @@ class TestInvestigationReportApi(unittest.TestCase):
                     (runs / "ws-a").symlink_to(outside / "ws-a", target_is_directory=True)
                 return real_open(path, flags, *args, **kwargs)
 
-            with mock.patch.object(_os, "open", side_effect=swapping_open):
+            with mock.patch.object(mod.os, "open", side_effect=swapping_open):
                 r = _client(mod).get(f"{_CP}/workstreams/ws-a/report")
             self.assertEqual(r.status_code, 403, r.text)
             self.assertNotIn("SECRET", r.text)

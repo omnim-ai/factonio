@@ -12,6 +12,7 @@ import importlib
 import importlib.machinery
 import importlib.util
 import json
+import os as os  # facade: tests patch plugin_api.os (same stdlib module report.py uses)
 import re
 import sqlite3
 import sys
