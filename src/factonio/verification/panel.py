@@ -3,6 +3,10 @@
 Card phase classification, verification panel / arena / workstream-mode stamp parsing, card targets
 and verdicts, fail-closed panel consensus, and local-branch verification status. `metrics` and
 `orchestrator` re-export these names unchanged.
+
+This module keeps every rule that reads Foundation, store or trail names and is the facade of the stdlib-only
+`panel_parts/` (`stamps`: card stamps and phases; `consensus`: lane evidence and consensus; `refs`: Change references
+and Retry keys), re-exporting every public name they define.
 """
 
 from __future__ import annotations
@@ -15,96 +19,46 @@ from typing import Any, Mapping, Optional
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
 from ..foundation.store_kanban import (
-    load_runs_by_task as load_runs_by_task,
-    open_kanban_ro as open_kanban_ro,
-    query_local_verify_cards as query_local_verify_cards,
-    query_panel_tasks as query_panel_tasks,
-)
-from ..trail import (
-    query_decisions as _trail_query_decisions,
-    query_decisions as query_decisions,
-    query_decisions_by_name_safe as query_decisions_by_name_safe,
-    query_decisions_safe as query_decisions_safe,
+    load_runs_by_task as load_runs_by_task, open_kanban_ro as open_kanban_ro,
+    query_local_verify_cards as query_local_verify_cards, query_panel_tasks as query_panel_tasks,
 )
 from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, validate_unit_slug
 from ..foundation.vocabulary import (
-    ARENA_TARGETS,
-    BEHAVIOR_CHECK_MODE_FULL as BEHAVIOR_CHECK_MODE_FULL,  # public re-export (orchestrator, metrics)
-    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
-    BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
-    INACTIVE_CARD_STATUSES,
-    INCONCLUSIVE_VERDICTS,
-    PASS_VERDICTS,
-    REJECT_VERDICTS,
-    VERIFY_PHASES,
-    WORKER_PROFILE,
-    WORKSTREAM_MODES,
-    canonical_glossary_phase,
-    canonical_or_legacy,
-    contains_holdout_reference,
-    mechanical_check_failed_flags,
-    normalize_card_phase,
+    ARENA_TARGETS, BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, BEHAVIOR_CHECK_MODE_FULL as BEHAVIOR_CHECK_MODE_FULL,
+    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, INACTIVE_CARD_STATUSES, INCONCLUSIVE_VERDICTS, PASS_VERDICTS, REJECT_VERDICTS,
+    VERIFY_PHASES, WORKER_PROFILE, WORKSTREAM_MODES, canonical_glossary_phase, canonical_or_legacy,
+    contains_holdout_reference, mechanical_check_failed_flags, normalize_card_phase,
+)
+from ..trail import (
+    query_decisions as _trail_query_decisions, query_decisions as query_decisions,
+    query_decisions_by_name_safe as query_decisions_by_name_safe, query_decisions_safe as query_decisions_safe,
+)
+from .panel_parts.stamps import (
+    ARENA_ROLES as _ARENA_ROLES, ARENA_TAG_RE as _ARENA_TAG_RE, BEHAVIOR_TASK_KEYS as _BEHAVIOR_TASK_KEYS,
+    card_header_block as _card_header_block, classify_phase, CODE_TASK_KEYS as _CODE_TASK_KEYS,
+    evidence_id as _evidence_id, has_pr_metadata as _has_pr_metadata, KANBAN_UNAVAILABLE as _KANBAN_UNAVAILABLE,
+    mechanical_checks_row_matches as _mechanical_checks_row_matches, MODE_HEADINGS as _MODE_HEADINGS,
+    MODE_LINE_RE as _MODE_LINE_RE, PANEL_MODEL_RE as _PANEL_MODEL_RE, parse_json_list as parse_json_list,
+    parse_panel_tag, phase_passed as _phase_passed, REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
+    status_result as _status_result, UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
+)
+from .panel_parts.consensus import (
+    collect_lane_evidence as _collect_lane_evidence, group_panels as _group_panels, known_vendor as _known_vendor,
+    lane_label as _lane_label, lane_matches_filters as _lane_matches_filters, panel_consensus as _panel_consensus,
+    panel_disagreement as _panel_disagreement, require_expected_lanes as _require_expected_lanes,
+    text_or_none as text_or_none,
+)
+from .panel_parts.refs import (
+    card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
+    closure as _closure, counted_cards as _counted_cards, extract_pr_ref, merged_keys as _merged_keys, parse_json_dict,
+    positive_int as _positive_int, pr_ref_from_text, retry_entry as _retry_entry, task_run_count as _run_count,
 )
 
-# A Change target keeps its complete repository path (`owner/repo` or a GitLab `group/subgroup/.../repo`); a
-# `path#N` / `path!N` reference starts a token, so it never matches the tail of a longer path. It is only searched
-# before a token's first `://`, so it never matches inside a URL's path, query or fragment either.
-_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)[#!]([1-9][0-9]{0,17})(?![0-9])")
-# Structured `published_pr` / `pr_url` values must be exactly one GitHub PR or GitLab MR URL (fullmatch).
-_PR_URL_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"),
-    re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]{0,17})"),
-)
-# Free text is scanned token by token: a whitespace-delimited token, or a markdown link `[label](target)` that
-# starts one. Only a token / link target that, once its outer wrappers are stripped, is exactly one PR URL counts,
-# so a PR URL embedded in another URL's path or query string never does.
-_TEXT_TOKEN_RE = re.compile(r"(?<!\S)[(<{\"'`*_~]*\[[^\]\n]*\]\(([^\s()]+)\)|\S+")
-_TOKEN_WRAPPERS = "()<>[]{}\"'`*_~.,;:!?"
 
-# Panel identity (id, rigor, vendor) is parsed independently of the free-form display `model=` label,
-# so no label content can make a lane vanish from aggregation.
-_PANEL_TAG_RE = re.compile(r"Verification panel: `(vp_[a-z0-9]+)` \(rigor=`([^`\n]+)`, vendor=`([^`\n]+)`")
-_PANEL_MODEL_RE = re.compile(r", model=`([^\n]*)`\)")
-# Arena identity is parsed independently of the free-form `model=` tail (see `_PANEL_TAG_RE`).
-_ARENA_TAG_RE = re.compile(
-    r"- Arena: `(ar_[0-9a-f]{6,32})` \(role=`([^`\n]+)`, target=`([^`\n]+)`(?:, slot=`([^`\n]+)`)?, vendor=`([^`\n]+)`"
-)
-_ARENA_ROLES: tuple[str, ...] = ("candidate", "judge")
-# Generated cards stamp both the canonical ``- Workstream Mode:`` field and the ``- Mode:`` line; either parses.
-_MODE_LINE_RE = re.compile(r"^- (?:Workstream )?Mode: `([a-z]+)`$", re.MULTILINE)
-_REPORT_LINE_RE = re.compile(r"^- Investigation report path: `([^`\n]+)`$", re.MULTILINE)
-# Mode contract headings stamped by `orchestrator.mode_contract_section` (incl. skip_define cards).
-_MODE_HEADINGS: tuple[tuple[str, str], ...] = (
-    ("## Investigation Contract (read-only)", "investigate"),
-    ("## Refactor Contract (behavior preservation)", "refactor"),
-    ("## Behavior-Preservation Contract (refactor)", "refactor"),
-    ("## Performance Contract (benchmark-checklist)", "perf"),
-)
 # Orchestrator-written stamp of an unpublished local-branch verification target (spawn_verification_pair).
 _LOCAL_TARGET_RE = re.compile(
     r"^- Local branch target: `([^`\n]+)` \(base=`([^`\n]+)`, head=`(" + FULL_SHA_LOWER_PATTERN + r")`\)$", re.MULTILINE
 )
-_REPO_LINE_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
-# `Unit` stamps: the orchestrator-written backticked line, or a strict single-token line (no prose).
-_UNIT_STAMP_RE = re.compile(r"^- Unit: `([^`\n]*)`[ \t\r]*$", re.MULTILINE)
-_UNIT_BARE_RE = re.compile(r"^- Unit: ([^\s`]+)[ \t\r]*$", re.MULTILINE)
-# Any level-2 Markdown heading line, however indented and whether `##` is followed by spaces, a tab or nothing.
-_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
-# Free-text sections a card body may carry; a body that opens with one has no trusted header at all.
-_UNTRUSTED_HEADING_RE = re.compile(
-    r"[ \t]*##[ \t]+(?:Request|Unit|Brief|Description|Problem|Instructions|Prior Institutional Memory)", re.IGNORECASE
-)
-# Evidence keys naming a spawned Code Check / Behavior Check card: canonical first, then legacy.
-_CODE_TASK_KEYS: tuple[str, ...] = ("verify_code_task_id", "verify_diff_task_id")
-_BEHAVIOR_TASK_KEYS: tuple[str, ...] = ("verify_behavior_task_id", "verify_blackbox_task_id")
-_BEHAVIOR_CARD_KEYS: tuple[str, ...] = (*_BEHAVIOR_TASK_KEYS, "behavior_card_id", "blackbox_card_id")
-
-
-def text_or_none(value: Any) -> Optional[str]:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
 
 
 def _metadata_verdict(runs: list[dict[str, Any]]) -> Optional[str]:
@@ -145,64 +99,6 @@ def card_verdict(phase: str, status: str, runs: list[dict[str, Any]]) -> Optiona
     if verdict:
         return verdict
     return "pass" if status == "done" else None
-
-
-def parse_json_list(raw: Any) -> list[str]:
-    if isinstance(raw, list):
-        return [str(x) for x in raw]
-    if isinstance(raw, str) and raw.strip():
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, list):
-                return [str(x) for x in parsed]
-        except ValueError:
-            pass
-    return []
-
-
-def parse_json_dict(raw: Any) -> dict[str, Any]:
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str) and raw.strip():
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return parsed
-        except ValueError:
-            pass
-    return {}
-
-
-def _card_header_block(body: Any) -> str:
-    """The orchestrator-written card header: everything before the first ``##`` heading after the leading one.
-
-    Card stamps live in this header; free text (``## Request``, ``## Unit``, ``## Brief``, ...) follows it, so
-    stamp parsers read only the header and untrusted prose can never forge a stamp. A body that opens with
-    such a free-text heading has no header, and non-strings read as ``""`` too. CRLF and bare CR line endings
-    are normalized to LF first, so a ``##\\r\\n`` heading ends the header exactly like ``##\\n``.
-    """
-    if not isinstance(body, str):
-        return ""
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
-    if _UNTRUSTED_HEADING_RE.match(text):
-        return ""
-    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(text) if m.start() > 0), len(text))
-    return text[:cut]
-
-
-def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
-    """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card header stamp."""
-    text = _card_header_block(body)
-    m = _PANEL_TAG_RE.search(text)
-    if not m:
-        return None
-    model = _PANEL_MODEL_RE.match(text, m.end())
-    return {
-        "panel_id": m.group(1),
-        "rigor": m.group(2),
-        "vendor": m.group(3),
-        "model": model.group(1) if model else None,
-    }
 
 
 def parse_arena_tag(body: Any) -> Optional[dict[str, Optional[str]]]:
@@ -287,11 +183,6 @@ def parse_unit_slug(body: Any) -> Optional[str]:
     return unit_slug_anywhere(_card_header_block(body))
 
 
-def _known_vendor(vendor: Any) -> Optional[str]:
-    text = str(vendor or "").strip().lower()
-    return text if text and text not in ("unknown", "none") else None
-
-
 def verdict_bucket(verdict: Optional[str]) -> Optional[str]:
     """Bucket a lane verdict; any unrecognized completed verdict is `inconclusive` (never a pass)."""
     if verdict is None:
@@ -304,55 +195,6 @@ def verdict_bucket(verdict: Optional[str]) -> Optional[str]:
     if norm in PASS_VERDICTS:
         return "pass"
     return "inconclusive"
-
-
-def _lane_label(lane: dict[str, Any]) -> str:
-    phase = str(lane.get("phase") or "lane")
-    vendor = lane.get("vendor") or "unknown"
-    task_id = lane.get("task_id")
-    return f"{phase}/{vendor}" + (f" ({task_id})" if task_id else "")
-
-
-_EVIDENCE_TEXT_KEYS = ("issue", "title", "message", "summary", "description", "repro")
-_EVIDENCE_MAX_ITEMS = 4
-_EVIDENCE_MAX_CHARS = 160
-
-
-def _evidence_text(item: Any) -> Optional[str]:
-    """One-line human-readable excerpt of a finding / disclosed limit (dict or string)."""
-    if isinstance(item, dict):
-        text = next((str(item[k]) for k in _EVIDENCE_TEXT_KEYS if text_or_none(item.get(k))), None)
-        if text is None:
-            text = json.dumps(item, sort_keys=True, default=str) if item else None
-    else:
-        text = str(item) if item is not None else None
-    text = " ".join((text or "").split())
-    if not text:
-        return None
-    return text if len(text) <= _EVIDENCE_MAX_CHARS else text[: _EVIDENCE_MAX_CHARS - 3].rstrip() + "..."
-
-
-def _lane_items(lane: dict[str, Any], key: str) -> list[Any]:
-    items = lane.get(key)
-    if isinstance(items, (list, tuple)):
-        return list(items)
-    return [items] if items else []
-
-
-def _dissent_evidence(lanes: list[dict[str, Any]]) -> str:
-    """Bounded excerpts of findings / disclosed limits from non-pass (reject, inconclusive) lanes."""
-    excerpts: list[str] = []
-    for lane in lanes:
-        if lane.get("bucket") not in ("reject", "inconclusive"):
-            continue
-        for key, kind in (("findings", "finding"), ("disclosed_limits", "limit")):
-            for item in _lane_items(lane, key):
-                text = _evidence_text(item)
-                if text:
-                    excerpts.append(f"[{lane['label']}] {kind}: {text}")
-    shown = excerpts[:_EVIDENCE_MAX_ITEMS]
-    extra = len(excerpts) - len(shown)
-    return "; ".join(shown) + (f" (+{extra} more)" if extra > 0 else "")
 
 
 def _normalize_panel_lane(raw: Any) -> dict[str, Any]:
@@ -368,48 +210,6 @@ def _normalize_panel_lane(raw: Any) -> dict[str, Any]:
         "label": _lane_label(lane),
     })
     return lane
-
-
-def _collect_lane_evidence(
-    lane: dict[str, Any], findings: list[dict[str, Any]], limits: list[dict[str, Any]]
-) -> None:
-    for key, sink in (("findings", findings), ("disclosed_limits", limits)):
-        for item in _lane_items(lane, key):
-            sink.append({"lane": lane["label"], "vendor": lane.get("vendor"), "phase": lane.get("phase"), "item": item})
-
-
-def _panel_consensus(
-    norm_lanes: list[dict[str, Any]], buckets: dict[str, list[str]], vendors: list[str]
-) -> tuple[str, str]:
-    """Precedence mirrors ``panel_consensus.qnt``: reject > inconclusive > pending > pass > degenerate."""
-    if buckets["reject"]:
-        return "reject", f"{len(buckets['reject'])} lane(s) rejected"
-    if buckets["inconclusive"]:
-        return "inconclusive", f"{len(buckets['inconclusive'])} lane(s) inconclusive"
-    if any(not lane["complete"] for lane in norm_lanes):
-        return "pending", f"{len(buckets['pending'])} lane(s) still pending"
-    if len(norm_lanes) >= 2 and len(vendors) >= 2:
-        return "pass", f"all {len(norm_lanes)} lanes passed across {len(vendors)} vendor families"
-    return "inconclusive", (
-        f"degenerate panel: {len(norm_lanes)} lane(s) across {len(vendors)} known vendor famil"
-        f"{'y' if len(vendors) == 1 else 'ies'}; a pass needs >= 2 lanes and >= 2 vendors"
-    )
-
-
-def _panel_disagreement(
-    norm_lanes: list[dict[str, Any]], buckets: dict[str, list[str]]
-) -> tuple[bool, Optional[str]]:
-    decided = [b for b in ("pass", "reject", "inconclusive") if buckets[b]]
-    if len(decided) <= 1:
-        return False, None
-    parts = [f"{b}: {', '.join(buckets[b])}" for b in decided]
-    summary = "Panel lanes disagree -- " + "; ".join(parts)
-    evidence = _dissent_evidence(norm_lanes)
-    if evidence:
-        summary += ". Dissenting evidence: " + evidence
-    if buckets["pending"]:
-        summary += f" ({len(buckets['pending'])} lane(s) still pending)"
-    return True, summary + "."
 
 
 def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -470,10 +270,6 @@ def local_target_from_body(body: Any) -> Optional[dict[str, Any]]:
         "head_sha": m.group(3),
         "source": "card",
     }
-
-
-def _has_pr_metadata(meta: Mapping[str, Any]) -> bool:
-    return bool(meta.get("pr_number") or meta.get("published_pr") or meta.get("pr_url"))
 
 
 def local_target_from_metadata(meta: Mapping[str, Any]) -> Optional[dict[str, Any]]:
@@ -571,29 +367,6 @@ def panel_lane(task: dict[str, Any], runs: list[dict[str, Any]], tag: dict[str, 
     }
 
 
-def _require_expected_lanes(agg: dict[str, Any], lanes: list[dict[str, Any]], expected: list[str]) -> list[str]:
-    """Fail closed when spawned lanes are absent from ``lanes`` (missing card or unparseable stamp)."""
-    observed = {str(lane.get("task_id")) for lane in lanes if lane.get("task_id")}
-    missing = [tid for tid in dict.fromkeys(str(t) for t in expected if t) if tid not in observed]
-    if not missing:
-        return missing
-    note = (
-        f"{len(missing)} of {len(set(expected))} spawned panel lane(s) missing or unparseable: "
-        f"{', '.join(missing)}; the panel cannot pass without every lane"
-    )
-    if agg["consensus"] != "reject":
-        agg["consensus"] = "inconclusive"
-        agg["reason"] = note
-    agg["merge_allowed"] = False
-    prior = agg.get("disagreement_summary")
-    agg["disagreement_summary"] = f"{prior} {note}." if prior else f"{note}."
-    for tid in missing:
-        agg["disclosed_limits"].append(
-            {"lane": tid, "vendor": None, "phase": None, "item": f"Expected panel lane {tid} missing or unparseable"}
-        )
-    return missing
-
-
 def summarize_panel(
     panel_id: str, lanes: list[dict[str, Any]], *, expected_lane_ids: Optional[list[str]] = None
 ) -> dict[str, Any]:
@@ -617,15 +390,6 @@ def summarize_panel(
         "expected_lane_count": len(set(expected_lane_ids)) if expected_lane_ids else None,
         "missing_lane_ids": missing,
     }
-
-
-def _lane_matches_filters(lane: dict[str, Any], *, pr_number: Optional[int], branch: Optional[str]) -> bool:
-    if pr_number is not None and int((lane.get("pr") or {}).get("number") or -1) != int(pr_number):
-        return False
-    if branch is None:
-        return True
-    local = lane.get("local_target") or {}
-    return lane.get("pr") is None and local.get("source") == "card" and local.get("branch") == branch
 
 
 def load_panel_lanes(
@@ -655,26 +419,6 @@ def load_panel_lanes(
         if _lane_matches_filters(lane, pr_number=pr_number, branch=branch):
             grouped.setdefault(tag["panel_id"], []).append(lane)
     return grouped
-
-
-_KANBAN_UNAVAILABLE = {
-    "missing": "kanban.db not found: no local verification recorded.",
-    "unreadable": "kanban.db unreadable: local verification cannot be confirmed.",
-}
-
-
-def _status_result(**fields: Any) -> dict[str, Any]:
-    base: dict[str, Any] = {
-        "verified": False,
-        "mode": "none",
-        "consensus": "none",
-        "reason": "",
-        "panel_id": None,
-        "base_branch": None,
-        "lanes": [],
-    }
-    base.update(fields)
-    return base
 
 
 def _match_local_verify_cards(
@@ -746,16 +490,6 @@ def valid_mechanical_checks_receipt(receipt: Any) -> bool:
     return not contains_holdout_reference(json.dumps(receipt, sort_keys=True, default=str))
 
 
-def _evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
-    """First non-``None`` evidence value among ``keys`` (canonical keys listed before legacy ones)."""
-    return next((ev[key] for key in keys if ev.get(key) is not None), None)
-
-
-def _mechanical_checks_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:
-    return (_evidence_id(ev, _BEHAVIOR_CARD_KEYS) is None
-            and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha))
-
-
 def _spawn_verify_rows(
     workstream: Optional[str], db_path: Optional[Path], *, include_superseded: Optional[bool] = None
 ) -> Optional[list[dict[str, Any]]]:
@@ -798,10 +532,6 @@ def _mechanical_only_status(
     return "none"
 
 
-def _phase_passed(cards: list[dict[str, Any]], phase: str) -> bool:
-    return any(c["phase"] == phase and c["status"] == "done" and c["verdict"] == "pass" for c in cards)
-
-
 def _apply_standard_status(
     out: dict[str, Any],
     standard: list[dict[str, Any]],
@@ -834,16 +564,6 @@ def _apply_standard_status(
     missing = [p for p, ok in (("verify-code", code_ok), ("verify-behavior", behavior_ok)) if not ok]
     detail = f"missing a done explicit pass for {', '.join(missing)}" if missing else "a card is not done with an explicit pass"
     out.update(consensus="pending", reason=f"Local verification incomplete: {detail}.")
-
-
-def _group_panels(
-    matched: list[tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]],
-) -> dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]]:
-    panels: dict[str, list[tuple[dict[str, Any], list[dict[str, Any]]]]] = {}
-    for task, runs, lane in matched:
-        if lane["panel_id"]:
-            panels.setdefault(lane["panel_id"], []).append((task, runs))
-    return panels
 
 
 def local_branch_verification_status(
@@ -906,84 +626,6 @@ def local_branch_verification_status(
                            mechanical_checks=mechanical_checks)
     return out
 
-
-# Exact precedence order: skills win over titles; first match wins within each table.
-# Historical skills and title prefixes (implement, verify-diff, verify-blackbox) classify into the canonical phases.
-_SKILL_PHASE_ORDER: tuple[tuple[str, str], ...] = (
-    ("factonio:verify-diff", "verify-code"),
-    ("factonio:verify-code", "verify-code"),
-    ("factonio:verify-blackbox", "verify-behavior"),
-    ("factonio:verify-behavior", "verify-behavior"),
-    ("factonio:define", "define"),
-    ("factonio:design", "design"),
-    ("factonio:implement", "build"),
-    ("factonio:build", "build"),
-)
-_TITLE_PHASE_RULES: tuple[tuple[str, Optional[str], str], ...] = (
-    ("[define]", "definition:", "define"),
-    ("[design]", "design:", "design"),
-    ("[verify:diff]", "diff check", "verify-code"),
-    ("[verify:code]", "code check", "verify-code"),
-    ("[verify:blackbox]", "black-box", "verify-behavior"),
-    ("[verify:behavior]", "behavior check", "verify-behavior"),
-    ("[implement]", None, "build"),
-    ("[build]", None, "build"),
-)
-
-
-def classify_phase(task: dict[str, Any]) -> str:
-    """Classify a Factonio Kanban card into its pipeline phase."""
-    skill_set = {s.lower() for s in parse_json_list(task.get("skills"))}
-    for skill, phase in _SKILL_PHASE_ORDER:
-        if skill in skill_set:
-            return phase
-    title = str(task.get("title") or "").lower()
-    for prefix, needle, phase in _TITLE_PHASE_RULES:
-        if title.startswith(prefix) or (needle is not None and needle in title):
-            return phase
-    return "other"
-
-
-def _change_target(repo: str, number: int, url: Optional[str]) -> dict[str, Any]:
-    """A numbered Change target; ``url`` only when the card carried a real forge URL (never synthesized here, so a
-    non-GitHub target never gets a github.com link; shells resolve it through ``ForgeAdapter.change_url``)."""
-    return {"repo": repo, "number": number, "change_id": number, "url": url}
-
-
-def _change_url_target(text: str) -> Optional[dict[str, Any]]:
-    for pattern in _PR_URL_RES:
-        m = pattern.fullmatch(text)
-        if m:
-            return _change_target(m.group(1), int(m.group(2)), m.group(0))
-    return None
-
-
-def extract_pr_ref(task: dict[str, Any], runs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    for r in reversed(runs):
-        meta = parse_json_dict(r.get("metadata"))
-        pr_url = meta.get("published_pr") or meta.get("pr_url")
-        found = _change_url_target(pr_url) if isinstance(pr_url, str) else None
-        if found:
-            return found
-        pr_num = _positive_int(meta.get("pr_number"))
-        pr_repo = meta.get("repo")
-        if pr_num is not None and pr_repo:
-            return _change_target(str(pr_repo), pr_num, None)
-    return pr_ref_from_text(task)
-
-
-def pr_ref_from_text(task: dict[str, Any]) -> Optional[dict[str, Any]]:
-    blob = f"{task.get('title') or ''}\n{task.get('body') or ''}\n{task.get('result') or ''}"
-    for tok in _TEXT_TOKEN_RE.finditer(blob):
-        found = _change_url_target((tok.group(1) or tok.group(0)).strip(_TOKEN_WRAPPERS))
-        if found:
-            return found
-    for word in blob.split():
-        m_ref = _PR_REF_RE.search(word.partition("://")[0])
-        if m_ref:
-            return _change_target(m_ref.group(1), int(m_ref.group(2)), None)
-    return None
-
 def expected_panel_lane_ids(
     panel_id: str, lanes: list[dict[str, Any]], *, db_path: Optional[Path] = None
 ) -> Optional[list[str]]:
@@ -1008,45 +650,6 @@ def expected_panel_lane_ids(
 
 
 # --- Unit, Retry and Workstream closure (pure projections; no new tables) --------------------------
-
-
-def _positive_int(value: Any) -> Optional[int]:
-    return value if type(value) is int and value >= 1 else None
-
-
-def _run_count(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
-    runs = runs_by_task.get(task_id)
-    return len(runs) if isinstance(runs, (list, tuple)) else 0
-
-
-def _retry_entry(workstream: str, unit: str, card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int]) -> dict[str, Any]:
-    run_count = sum(_run_count(runs, tid) for tid in card_ids)
-    executions = sum(max(_run_count(runs, tid), 1) for tid in card_ids)
-    retries = max(0, executions - 1)
-    return {
-        "workstream": workstream,
-        "unit": unit,
-        "card_ids": [str(tid) for tid in card_ids],
-        "card_count": len(card_ids),
-        "run_count": run_count,
-        "executions": executions,
-        "retries": retries,
-        "max_retries": limit,
-        "retries_remaining": max(0, limit - retries) if limit is not None else None,
-        "budget_exhausted": retries >= limit if limit is not None else None,
-    }
-
-
-def _counted_cards(tasks: Any, runs_by_task: Mapping[Any, Any]) -> list[Mapping[str, Any]]:
-    """Mapping tasks with an id, minus cancelled cards that never ran (a card that ran always counts)."""
-    out: list[Mapping[str, Any]] = []
-    for task in tasks if isinstance(tasks, (list, tuple)) else []:
-        if not isinstance(task, Mapping) or task.get("id") is None:
-            continue
-        if _card_status(task) == "cancelled" and _run_count(runs_by_task, task["id"]) == 0:
-            continue
-        out.append(task)
-    return out
 
 
 def summarize_unit_retries(
@@ -1090,29 +693,6 @@ def summarize_unit_retries(
     }
 
 
-def check_unit_retry_budget(existing_unit_entry: Optional[Mapping[str, Any]], max_retries: Optional[int]) -> tuple[bool, str]:
-    """May another Build card be spawned for a Unit? ``(allowed, reason)``, fail closed.
-
-    No prior entry (or zero executions) is the initial Build: allowed. Otherwise the new card is retry
-    number ``executions``; it needs a positive-int ``max_retries`` and ``executions <= max_retries``.
-    """
-    if existing_unit_entry is None:
-        return True, ""
-    executions = existing_unit_entry.get("executions") if isinstance(existing_unit_entry, Mapping) else None
-    if type(executions) is not int or executions < 0:
-        return False, "Unit retry summary is malformed (executions must be a non-negative integer)."
-    if executions == 0:
-        return True, ""
-    limit = _positive_int(max_retries)
-    if limit is None:
-        return False, (f"Retry budget unknown: max_retries {max_retries!r} is not a positive integer "
-                       f"({executions} execution(s) so far).")
-    if executions > limit:
-        return False, (f"Retry budget exhausted: {executions - 1} of {limit} retries used; "
-                       f"another Build would be retry {executions}.")
-    return True, ""
-
-
 def classify_phase_from_card(card: Mapping[str, Any]) -> str:
     """A card's canonical phase: its own valid ``phase`` field (canonical or legacy), else `classify_phase`."""
     phase = card.get("phase")
@@ -1124,38 +704,10 @@ def classify_phase_from_card(card: Mapping[str, Any]) -> str:
     return classify_phase(dict(card))
 
 
-def _card_status(card: Mapping[str, Any]) -> str:
-    return str(card.get("status") or "").strip().lower()
-
-
 def _card_unit(card: Mapping[str, Any]) -> Optional[str]:
     if "unit" in card:
         return _unit_or_none(card["unit"]) if isinstance(card["unit"], str) else None
     return parse_unit_slug(card.get("body"))
-
-
-def _card_pr_key(card: Mapping[str, Any]) -> Optional[tuple[str, int]]:
-    pr = card.get("pr")
-    number = _positive_int(pr.get("number")) if isinstance(pr, Mapping) else None
-    if number is None:
-        return None
-    repo = pr.get("repo") if isinstance(pr, Mapping) else None
-    return (repo.strip().lower() if isinstance(repo, str) else "", number)
-
-
-def _merged_keys(merged_prs: Any) -> tuple[set[tuple[str, int]], set[int]]:
-    keyed: set[tuple[str, int]] = set()
-    repo_less: set[int] = set()
-    for m in merged_prs if isinstance(merged_prs, (list, tuple)) else []:
-        number = _positive_int(m.get("number")) if isinstance(m, Mapping) else None
-        if number is None:
-            continue
-        repo = m.get("repo")
-        if repo is None:
-            repo_less.add(number)
-        elif isinstance(repo, str) and repo.strip():
-            keyed.add((repo.strip().lower(), number))
-    return keyed, repo_less
 
 
 def _build_unit_key(card: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -1164,11 +716,6 @@ def _build_unit_key(card: Mapping[str, Any]) -> tuple[Any, ...]:
         return ("unit", unit)
     pr = _card_pr_key(card)
     return ("pr", *pr) if pr is not None else ("card", str(card.get("id")))
-
-
-def _closure(closed: bool, reason: str, *, units_total: int, merged_units: int, active: int) -> dict[str, Any]:
-    return {"closed": closed, "reason": reason if closed else None, "units_total": units_total,
-            "merged_units": merged_units, "active_cards": active}
 
 
 def _investigation_closed(cards: list[Mapping[str, Any]], report_exists: Any) -> bool:
