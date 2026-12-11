@@ -85,7 +85,7 @@ def _jsonl(*records: Any) -> str:
 # never the cwd).
 _FIXTURE_FILES = ("tools/formal_trace_check.py", *(f"src/factonio/foundation/{m}.py" for m in (
     "vocabulary", "validators", "store_kanban", "ports", "registries", "git_cli")),
-    "src/factonio/verification/panel.py", "src/factonio/verification/formal.py", "src/factonio/config/config.py")
+    "src/factonio/verification/panel.py", "src/factonio/verification/formal.py")
 
 
 def _formal_fixture(root: Path) -> Path:
@@ -94,7 +94,7 @@ def _formal_fixture(root: Path) -> Path:
     for rel in _FIXTURE_FILES:
         (fixture / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PLUGIN_ROOT / rel, fixture / rel)
-    for pkg in ("trail", "adapters"):
+    for pkg in ("trail", "adapters", "config/config"):
         shutil.copytree(PLUGIN_ROOT / "src/factonio" / pkg, fixture / "src/factonio" / pkg, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(FORMAL, fixture / ".factonio" / "formal")
     return fixture

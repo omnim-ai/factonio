@@ -1602,7 +1602,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
             with self.subTest(file=path.relative_to(PLUGIN_ROOT).as_posix()):
                 self.assertEqual(sorted(found - registered), [])
         self.assertTrue(package_found, "expected at least one factonio:<skill> reference in orchestrator/")
-        for rel in ("src/factonio/arena/arena.py",):
+        for rel in ("src/factonio/arena/arena/cards.py",):
             text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
             found = sorted(set(re.findall(r"factonio:[a-z][a-z0-9-]*", text)))
             with self.subTest(file=rel):
@@ -1814,7 +1814,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
     def test_production_code_imports_only_public_hermes_yaml_names(self):
         import ast
 
-        for rel in ("src/factonio/__init__.py", "src/factonio/config/config.py", "src/factonio/setup/profile_setup.py"):
+        for rel in ("src/factonio/__init__.py", *sorted(PLUGIN_ROOT.glob("src/factonio/config/config/*.py")), "src/factonio/setup/profile_setup.py"):
             tree = ast.parse(self._read(rel))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
