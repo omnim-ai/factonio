@@ -121,6 +121,7 @@ class WorkstreamFacts:
     block_reasons: Mapping[str, Any] = field(default_factory=dict)  # card id -> latest `blocked` event reason
     audit: Sequence[Mapping[str, Any]] = ()  # this workstream's open `trail --audit` rows (`ledger.flagged_on`)
     gate_targets: Sequence[Mapping[str, Any]] = ()  # `metrics.open_gate_targets` of the workstream's remote Changes
+    human_decisions: Optional[int] = None  # `ledger.human_counts_on` of the workstream (``None``: no trail store)
 
 
 def stage_row(stage: str, label: str, status: str, started: Optional[int] = None,
