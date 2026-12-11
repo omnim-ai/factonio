@@ -534,6 +534,24 @@ export const V2_RAIL_SCHEMAS = {
   '/v2/workstreams?scope=global&status=in_progress': 'WorkstreamListResponse', [RAIL_TRAIL_PATH]: 'LedgerResponse',
   ...Object.fromEntries(Object.keys(RAIL_DETAILS).map(p => [p, 'WorkstreamDetailResponse'])),
 };
+/** A `/status` from a backend without the rail's routes (`?status=legacy`). */
+export const RAIL_LEGACY_STATUS = { ...RAIL_STATUS, capabilities: V2_CAPABILITIES.filter(c => c !== 'v2_workstreams' && c !== 'v2_inbox') };
+const RAIL_LIST_ROUTES = ['/v2/workstreams', '/v2/inbox'];
+const httpReject = (status, message) => Promise.reject({ status, body: { detail: { code: status === 404 ? 'not_found' : 'server_error', message } } });
+/**
+ * The sidebar's `?status=pending|legacy|error` and `?v2=missing|error` answers: `/status` never settles, omits the
+ * rail capabilities or rejects as `500`; the rail's `/v2/workstreams` and `/v2/inbox` reads reject as `404` or `500`.
+ * Undefined for any other path or param (the fixtures answer).
+ */
+export const railFault = (status, v2) => (path) => {
+  const route = String(path).split('?')[0];
+  if (route === '/status' && status === 'pending') return new Promise(() => {});
+  if (route === '/status' && status === 'legacy') return Promise.resolve(RAIL_LEGACY_STATUS);
+  if (route === '/status' && status === 'error') return httpReject(500, 'Factonio answered HTTP 500.');
+  if (RAIL_LIST_ROUTES.includes(route) && v2 === 'missing') return httpReject(404, 'Not Found');
+  if (RAIL_LIST_ROUTES.includes(route) && v2 === 'error') return httpReject(500, 'Factonio answered HTTP 500.');
+  return undefined;
+};
 /** Unit 6 answers: the scene override first, then the session-scoped and running reads and their details. */
 export function v2RailFixture(route, query) {
   const scene = typeof globalThis.__fcV2Scene === 'function' ? globalThis.__fcV2Scene(route, query) : undefined;
@@ -644,6 +662,8 @@ export async function bootPlugin(restHandler, stored = {}) {
   const ctx = {
     rest: (path, opts) => {
       restLog.push({ at: Date.now(), method: (opts && opts.method) || 'GET', path, body: opts && opts.body !== undefined ? opts.body : null });
+      const fault = typeof globalThis.__fcRestFault === 'function' ? globalThis.__fcRestFault(path) : undefined;
+      if (fault !== undefined) return fault;
       const v2 = v2Fixture(path);
       // The SDK's `rest` always answers with a promise.
       return Promise.resolve(v2 === undefined ? restHandler(path, opts) : v2);

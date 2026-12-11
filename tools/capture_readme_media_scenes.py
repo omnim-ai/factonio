@@ -158,7 +158,7 @@ SIDEBAR_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, laneScene, RAIL_GLOBAL_INBOX, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, laneScene, railFault, RAIL_GLOBAL_INBOX, RAIL_OPEN, RAIL_SESSION, RAIL_STATUS, RAIL_TAXONOMY }} from '/__harness/mock-data.js';
 
     // Global reads of this scene: 4 need you across chats (3 here), with the real inbox-kind labels.
     window.__fcV2Scene = (route, query) => {{
@@ -170,8 +170,10 @@ SIDEBAR_HTML = f"""<!doctype html>
     // QA-only: `?pane=260|280|480|560` render narrow and wide panes (the registered default is 320px); `?archive=1` opens the first workstream's Archive confirmation; `?popover=1` opens the
     // Beacon; `?idle=1` focuses no session over an empty store (the idle watermark); `?session=none` focuses no chat;
     // `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items and nothing blocking, so no warn tone and
-    // no hold control; blocking: the blockers, one hold control in the sidebar, then the same five).
+    // no hold control; blocking: the blockers, one hold control in the sidebar, then the same five);
+    // `?status=pending|legacy|error` and `?v2=missing|error` fail the `/status` and rail list reads (`railFault`).
     const qs = new URLSearchParams(location.search);
+    window.__fcRestFault = railFault(qs.get('status'), qs.get('v2'));
     const lanes = laneScene(qs.get('scene'), 'sidebar');
     if (lanes) {{
       const base = window.__fcV2Scene;

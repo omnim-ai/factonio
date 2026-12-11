@@ -331,19 +331,19 @@ export function useQuery({ queryKey, queryFn, enabled = true }) {
         res.then((val) => {
           cache.set(key, { data: val, version: state.__version, isLoading: false, isError: false, updated: Date.now() });
           __rerender();
-        }).catch(() => {
-          cache.set(key, { data: prev, version: state.__version, isLoading: false, isError: true, updated: Date.now() });
+        }).catch((error) => {
+          cache.set(key, { data: prev, version: state.__version, isLoading: false, isError: true, error, updated: Date.now() });
           __rerender();
         });
       } else {
         cache.set(key, { data: res, version: state.__version, isLoading: false, isError: false, updated: Date.now() });
       }
-    } catch {
-      cache.set(key, { data: undefined, version: state.__version, isLoading: false, isError: true, updated: Date.now() });
+    } catch (error) {
+      cache.set(key, { data: undefined, version: state.__version, isLoading: false, isError: true, error, updated: Date.now() });
     }
   }
   const hit = cache.get(key);
-  return { data: hit.data, isLoading: hit.isLoading, isError: hit.isError, dataUpdatedAt: hit.updated };
+  return { data: hit.data, isLoading: hit.isLoading, isError: hit.isError, error: hit.error ?? null, dataUpdatedAt: hit.updated };
 }
 
 export function useQueryClient() {

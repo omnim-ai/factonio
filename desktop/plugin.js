@@ -11089,6 +11089,14 @@ function useScope2(ctx, focused, focus, cancelReveal) {
   const wanted = pending === null ? chosen : pending.scope;
   return [focused === null ? "global" : wanted, choose];
 }
+var refusedRoute = (query, capability) => {
+  const code = query.isError ? parseV2Error(query.error).status : null;
+  return code === 404 || code === 405 ? [capability] : [];
+};
+function railMissing(status, ws, inbox) {
+  const advertised = status === undefined ? [] : missingCapabilities(status, RAIL_REQUIRES);
+  return advertised.length > 0 ? advertised : [...refusedRoute(ws, "v2_workstreams"), ...refusedRoute(inbox, "v2_inbox")];
+}
 function ScopedRail({ ctx, focused, wide }) {
   const { status } = useStatusQuery(ctx);
   const { focus, done } = useRailFocus(ctx);
@@ -11099,6 +11107,12 @@ function ScopedRail({ ctx, focused, wide }) {
   const absent = useAbsentReveal(focus, inbox.query);
   const session = useSessionInbox(ctx, focused ?? "", focused !== null);
   const taxonomy = useTaxonomy(ctx);
+  const missing = railMissing(status.data, ws.query, inbox.query);
+  if (missing.length > 0)
+    return /* @__PURE__ */ jsx47(CapabilityNotice, {
+      surface: "The Factonio rail",
+      missing
+    });
   return [
     /* @__PURE__ */ jsxs42("header", {
       className: "fc2-rail-head",
@@ -11152,7 +11166,6 @@ function ScopedRail({ ctx, focused, wide }) {
 }
 function RailPane({ ctx }) {
   const session = useValue(focusedSessionAtom());
-  const { status } = useStatusQuery(ctx);
   const pane = usePaneWidth();
   const wide = pane.width >= TWO_COLUMN_MIN_PX;
   const focused = typeof session === "string" && session.trim() !== "" ? session : null;
@@ -11160,15 +11173,10 @@ function RailPane({ ctx }) {
     ref: pane.ref,
     className: "fc2-root fc2-rail",
     "data-wide": wide ? "true" : "false",
-    children: /* @__PURE__ */ jsx47(CapabilityGate, {
-      status,
-      requires: RAIL_REQUIRES,
-      surface: "The Factonio rail",
-      children: () => /* @__PURE__ */ jsx47(ScopedRail, {
-        ctx,
-        focused,
-        wide
-      })
+    children: /* @__PURE__ */ jsx47(ScopedRail, {
+      ctx,
+      focused,
+      wide
     })
   });
 }

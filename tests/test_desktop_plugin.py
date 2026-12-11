@@ -59,19 +59,19 @@ try {
   out.plugin = { ok: typeof plugin.default?.register === 'function' || typeof plugin.register === 'function' }; out.id = plugin.default?.id ?? null
 } catch (e) { out.plugin = { ok: false, error: String(e) } }
 // useMemo caching across real shim re-renders (per-slot, Object.is deps).
-let runs = 0
-const deps = { a: 1, b: NaN }, counts = []
+let runs = 0; const deps = { a: 1, b: NaN }, counts = []
 function Probe() { React.useMemo(() => { runs++; return {} }, [deps.a, deps.b]); return '' }
 React.__mount({ replaceChildren() {} }, () => ({ type: Probe, props: {}, key: null })); counts.push(runs)
-React.__rerender(); counts.push(runs); deps.a = 2; React.__rerender(); counts.push(runs); React.__rerender(); counts.push(runs)
-out.memoRuns = counts
+React.__rerender(); counts.push(runs); deps.a = 2; React.__rerender(); counts.push(runs); React.__rerender(); counts.push(runs); out.memoRuns = counts
 // The `?theme=` switch every harness page runs in <head>, against composed query strings.
 out.themes = JSON.parse(process.env.FC_SEARCHES).map(search => { const location = { search }, document = { documentElement: { dataset: {} } }; eval(process.env.FC_THEME_JS); return document.documentElement.dataset.theme ?? null })
-// The capture harness /v2 fixtures and bootPlugin's REST log (`window.__fcRestLog`).
+// The capture harness /v2 fixtures, bootPlugin's REST log (`window.__fcRestLog`) and the sidebar's `?status=` / `?v2=` faults (`railFault`).
 const mock = await import('mock-data')
-out.v2 = Object.fromEntries([...Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]), ...mock.laneSceneFixtures()])
+out.v2 = Object.fromEntries([...Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]), ...mock.laneSceneFixtures(), ['status=legacy /status', ['StatusResponse', mock.RAIL_LEGACY_STATUS]]])
 const { ctx } = await mock.bootPlugin(() => 'scene')
 out.restLog = [await ctx.rest('/repos/acme/harness/audit', { method: 'POST', body: {} }), await ctx.rest('/v2/refresh', { method: 'POST', body: {} }), window.__fcRestLog.map(({ at, ...r }) => [typeof at, r])]
+const settled = (p) => Promise.race([p.then(() => 'ok', e => `err ${e.status}`), new Promise(r => setTimeout(() => r('pending'), 20))]), paths = ['/status', '/v2/workstreams?scope=session', '/v2/inbox', '/v2/workstreams/ws1', '/v2/meta/taxonomy']
+out.faults = { legacy: mock.RAIL_LEGACY_STATUS.capabilities.filter(c => c === 'v2_workstreams' || c === 'v2_inbox') }; for (const m of ['pending/', 'legacy/', 'error/', '/missing', '/error']) { globalThis.__fcRestFault = mock.railFault(...m.split('/')); out.faults[m] = (await Promise.all(paths.map(p => settled(ctx.rest(p))))).join('|') }; out.faults.logged = window.__fcRestLog.length
 process.stdout.write(JSON.stringify(out))
 """
 
@@ -89,8 +89,7 @@ def _shim_probe() -> dict:
     """Import the committed bundle under the README capture harness shims (once per run)."""
     mod = _capture_module("capture_readme_media")
     shims = {"react": mod.REACT_SHIM_JS, "react/jsx-runtime": mod.JSX_RUNTIME_SHIM_JS, "@hermes/plugin-sdk": mod.PLUGIN_SDK_SHIM_JS, "mock-data": mod.SHARED_MOCK_DATA_JS}
-    env = {"PATH": os.environ.get("PATH", ""), "FC_PLUGIN_URL": PLUGIN_JS.as_uri(), "FC_SHIMS": json.dumps(shims), "FC_SEARCHES": json.dumps(THEME_SEARCHES),
-           "FC_THEME_JS": mod.THEME_BOOT_JS}
+    env = {"PATH": os.environ.get("PATH", ""), "FC_PLUGIN_URL": PLUGIN_JS.as_uri(), "FC_SHIMS": json.dumps(shims), "FC_SEARCHES": json.dumps(THEME_SEARCHES), "FC_THEME_JS": mod.THEME_BOOT_JS}
     proc = subprocess.run(["node", "--input-type=module"], input=CAPTURE_SHIM_SCRIPT, capture_output=True, text=True, timeout=60, env=env)
     if proc.returncode != 0:
         raise AssertionError(f"capture shim probe failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
@@ -244,6 +243,7 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
         self.assertEqual(_shim_probe()["restLog"], ["scene", {"summaries_kicked": True, "gate_refresh_kicked": False}, log])
         lanes = {p.split(" ")[0]: (v[1]["summary"]["need_you_count"], v[1]["summary"]["maintenance_count"]) for p, v in _shim_probe()["v2"].items() if p.endswith(" /v2/inbox?scope=global")}
         self.assertEqual(lanes, {"calm/sidebar": (0, 5), "calm/dashboard": (0, 5), "blocking/sidebar": (4, 5), "blocking/dashboard": (4, 5)})
+        self.assertEqual(_shim_probe()["faults"], {"pending/": "pending|ok|ok|ok|ok", "legacy/": "ok|ok|ok|ok|ok", "error/": "err 500|ok|ok|ok|ok", "/missing": "ok|err 404|err 404|ok|ok", "/error": "ok|err 500|err 500|ok|ok", "logged": 27, "legacy": []})
 
 
 if __name__ == "__main__":
