@@ -312,7 +312,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
     const TITLE = 'Token-bucket rate limiting for /v1/events';
     const P = 'pass', W = 'pending', R = 'running';
     const HEAD = 'f8b30d9a41c27e5b6d0f3a9c8e7b1d2f4a6c5e90';
-    const CHANGE = {{ forge: 'github', change_id: 42, url: null, head_sha: HEAD }};
+    const CHANGE = {{ forge: 'github', change_id: 42, url: null, head_sha: HEAD, state: 'open' }};
     const UNIT = 'Token-bucket middleware & UI quota badge';
     // Served framing cards (Define, then Design) and per-step detail of PR #42: its rounds, checks and Merge Gate.
     const DEFINE_RUN = railCard('t_def42', 'define', 'running', 'claude-opus-5-5', {{ title: 'spec.md', active_seconds: 95, agoSecs: 132 }});
@@ -393,7 +393,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
             <div><strong>Shipped!</strong> PR #42 passed CI, independent Code Check and hidden Behavior Check on commit <code>f8b30d9</code> and was squash-merged to <code>main</code>.</div>
             <div style="color:var(--ui-text-secondary);">Open any unit in the Factonio sidebar to read its stages, verdicts and timings in place.</div>`),
         status: 'done', all: true, wide: true, open: true, served: SERVED.merged, units: [railUnit('pr:42', UNIT, 'merged', [P, P, P, P], {{ badge: 'Merged', tone: 'ok',
-          active_seconds: 3749, change: CHANGE }})] }},
+          active_seconds: 3749, change: {{ ...CHANGE, state: 'merged' }} }})] }},
     ];
 
     let current = STEPS[0];
@@ -414,7 +414,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       if (route === '/status') return {{ ok: true, repos_count: 1, counts: {{}}, models: {{}}, cross_model_warning: null, api_version: 1,
         capabilities: ['v2_events', 'v2_inbox', 'v2_meta_taxonomy', 'v2_refresh', 'v2_workstreams'],
         attention: {{ need_you_count: needs.length, running_count: runningOf(current), audit_count: 0,
-          preview: needs.map(i => ({{ kind: i.kind, title: i.title }})), outside_need_you_count: null }} }};
+          preview: needs.map(i => ({{ kind: i.kind, title: i.title }})), outside_need_you_count: null, maintenance_count: 0 }} }};
       if (route === '/v2/meta/taxonomy') return RAIL_TAXONOMY;
       if (route === '/v2/inbox') return railInbox(query.includes('scope=session') ? 'session' : 'global', items);
       if (route === '/v2/workstreams') {{

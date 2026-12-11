@@ -9,8 +9,9 @@ import contextlib
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterator
 from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +25,19 @@ def _join_gate_refresher() -> None:
             worker = getattr(module, "_WORKER", {}).get("thread")
             if worker is not None:
                 worker.join()
+
+
+ANYIO_WORKER = "AnyIO worker thread"  # TestClient runs sync routes on it; it exits when its request loop closes
+
+
+def leaked_threads(before: set[Any], timeout: float = 10.0) -> list[str]:
+    """Names of the threads started since ``before`` (thread idents) that are still alive: each `ANYIO_WORKER` is
+    first joined (its stop is asynchronous to the request returning); any other new thread counts at once."""
+    new = [t for t in threading.enumerate() if t.ident not in before]
+    for thread in new:
+        if thread.name == ANYIO_WORKER:
+            thread.join(timeout)
+    return sorted(t.name for t in new if t.name != ANYIO_WORKER or t.is_alive())
 
 
 @contextlib.contextmanager
