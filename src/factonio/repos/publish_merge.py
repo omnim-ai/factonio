@@ -488,7 +488,7 @@ def _merge_pr(
         return stacked
     facts = {**pr_gate_facts(gate, expected_head_sha=expected_head_sha, allow_patch_continuity=allow_patch_continuity),
              "merge_policy": merge_policy,
-             "approval": approval_status(approved_head_sha, expected_head_sha or gate.get("head_sha"))}
+             "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
     decision = land_authorization(**facts, **UNREAD_VERIFY)
     countersign_id = verify_refusal = None
     if decision.check not in GATE_CHECKS:
@@ -672,7 +672,7 @@ def _land_via_forge(
     landed_before = bool(local and delete_branch and gate.get("ok") and gate.get("state") == "MERGED"
                          and gate.get("head_sha") == sha)
     facts = {**forge_gate_facts(gate, sha, landed=landed_before), "merge_policy": merge_policy,
-             "approval": approval_status(approved_head_sha, sha)}
+             "approval": approval_status(approved_head_sha, gate.get("head_sha"))}
     refusal = base_refusal(gate, expected_base_branch) or gate_refusal(
         land_authorization(**facts, **UNREAD_VERIFY), gate, sha, allow_stacked_merge, landed=landed_before,
     ) or _bind_local_workstream(res, entry, gate, sha) or _authorization_refusal(res, entry, gate, sha, facts)

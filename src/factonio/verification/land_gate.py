@@ -107,8 +107,8 @@ def publish_authorization(*, head_status: Any, local_verified: Any, publish_poli
 
 
 def approval_status(approved_head_sha: Any, head_sha: Any) -> str:
-    """The human approval fact: ``none`` without one, ``exact_head`` when it names exactly ``head_sha`` (the verified
-    head being landed / published), else ``stale_head``."""
+    """The human approval fact: ``none`` without one, ``exact_head`` when it names exactly ``head_sha`` (the live head
+    being landed, or the commit being pushed; never a merely patch-continuous verified head), else ``stale_head``."""
     if approved_head_sha is None:
         return "none"
     return "exact_head" if isinstance(head_sha, str) and approved_head_sha == head_sha else "stale_head"

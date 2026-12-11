@@ -90,6 +90,28 @@ class TestMergePrObeysLandAuthorization(unittest.TestCase):
         self.assertTrue(res["merged"], res)
         self.assertEqual(spy.call_args.kwargs["approval"], "exact_head")
 
+    def test_ask_approval_binds_the_live_head_not_the_patch_continuous_verified_head(self):
+        # Verified + approved head OTHER; the live PR head SHA carries the same patch. Continuity may satisfy the
+        # head rule, but the human approval names OTHER, not the commit `gh pr merge` would land.
+        from factonio.repos import inspect_pr_gate
+
+        def continuous_gate(*args: Any, **kw: Any) -> dict[str, Any]:
+            return {**inspect_pr_gate(*args, **kw), "patch_continuity": {"continuous": True}, "blockers": [],
+                    "blocker_categories": {}, "ready_to_merge": True}
+
+        with mock.patch(f"{PM}.inspect_pr_gate", side_effect=continuous_gate), \
+                mock.patch(f"{PM}.verify_gate", return_value=(None, VerifyOutcome(None))):
+            res, gh, spy = self._merge(expected=OTHER, merge_policy="ask", approved_head_sha=OTHER,
+                                       allow_patch_continuity=True)
+            self._refused(res, gh, "the human approval to land names another head")
+            self.assertEqual((res["check"], spy.call_args.kwargs["head_status"], spy.call_args.kwargs["approval"]),
+                             ("merge_policy", "exact", "stale_head"))
+            res, gh, spy = self._merge(expected=OTHER, merge_policy="ask", approved_head_sha=SHA,
+                                       allow_patch_continuity=True)
+        self.assertTrue(res["merged"], res)
+        self.assertEqual(spy.call_args.kwargs["approval"], "exact_head")
+        self.assertIn(f"--match-head-commit {SHA}", " ".join(_merges(gh)[0]))
+
     def test_land_change_routes_the_consent_facts_on_github(self):
         from factonio.repos import land_change
 
@@ -160,6 +182,27 @@ class TestLocalLandingObeysLandAuthorization(unittest.TestCase):
             self.assertEqual(_git(repo, "show", "main:x.txt").strip(), "x")
             self.assertEqual(gh.calls, [])
 
+    def test_local_ask_approval_of_the_verified_head_does_not_cover_a_moved_branch(self):
+        from factonio.repos import add_repo, land_change
+
+        with isolated_hermes_home() as home:
+            repo = _local_git(home, branch="main")
+            with _git_env():
+                _git(repo, "checkout", "-q", "-b", "feat/x")
+                sha = _commit(repo, {"x.txt": "x\n"}, "feat")
+                _commit(repo, {"y.txt": "y\n"}, "unapproved")
+                _git(repo, "checkout", "-q", "main")
+            add_repo("local/app", local_path=str(repo))
+            seed_local_verification("local/app", "feat/x", sha, "main")
+            base = _git(repo, "rev-parse", "refs/heads/main").strip()
+            with mock.patch("factonio.repos._run_gh", _NoGh()), _git_env(), _spy(PM, "land_authorization") as spy:
+                res = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False,
+                                  workstream="t-pub", merge_policy="ask", approved_head_sha=sha)
+            self.assertEqual((res["merged"], res["refused"]), (False, True), res)
+            self.assertEqual({k: spy.call_args.kwargs[k] for k in ("head_status", "approval")},
+                             {"head_status": "stale", "approval": "stale_head"})
+            self.assertEqual(_git(repo, "rev-parse", "refs/heads/main").strip(), base)
+
 
 class TestPublishPrObeysPublishAuthorization(unittest.TestCase):
     def _publish(self, fx: PublishFixture, decision: GateDecision | None = None,
@@ -183,6 +226,16 @@ class TestPublishPrObeysPublishAuthorization(unittest.TestCase):
                                      (False, False, True, "publish_policy", []), res)
                     self.assertIn(needle, res["error"])
                     self.assertIsNone(fx.origin_ref("feat/x"))
+            approved = fx.sha  # approval of the verified head never pushes a branch that moved past it
+            with _git_env():
+                _git(fx.local, "checkout", "-q", "feat/x")
+                moved = _commit(fx.local, {"y.txt": "y\n"}, "unapproved")
+                res, gh, _ = self._publish(fx, publish_policy="ask", approved_head_sha=approved)
+                self.assertEqual((res["check"], res["head_sha"], res["pushed"], gh.calls),
+                                 ("head_drift", moved, False, []), res)
+                self.assertIsNone(fx.origin_ref("feat/x"))
+                _git(fx.local, "reset", "-q", "--hard", approved)
+                _git(fx.local, "checkout", "-q", "main")
             res, gh, spy = self._publish(fx, publish_policy="ask", approved_head_sha=fx.sha)
             self.assertTrue(res["published"], res)
             self.assertEqual(spy.call_args.kwargs, {"head_status": "exact", "local_verified": True,
