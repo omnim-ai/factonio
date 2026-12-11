@@ -153,6 +153,15 @@ function isLegacyNullishFallback(node: Node): boolean {
   return left !== undefined && right !== undefined && LEGACY_NULLISH_PAIRS.get(left) === right;
 }
 
+/**
+ * The child that TypeScript merges into `node`'s span: `typeof import(…)` is one ImportTypeNode and
+ * `export import x = require(…)` one ImportEqualsDeclaration, so diagnostics start at the prefix.
+ */
+function prefixedChild(node: Node): Node | undefined {
+  if (node.type === "TSTypeQuery") return node.exprName.type === "TSImportType" ? node.exprName : undefined;
+  return node.type === "ExportNamedDeclaration" && node.declaration?.type === "TSImportEqualsDeclaration" ? node.declaration : undefined;
+}
+
 /** Violations in one src/desktop/ file; `file` is the repo-relative POSIX path. Throws when it does not parse. */
 export function sdkViolations(file: string, text: string): Violation[] {
   const program = parseModule(file, text);
@@ -161,8 +170,11 @@ export function sdkViolations(file: string, text: string): Violation[] {
   const checkPureTest = PURE_RE.test(file) && TEST_RE.test(file);
   const checkLegacyNullish = !TEST_RE.test(file);
   const seededBindings = checkPureTest ? collectSeededBindings(program) : new Set<string>();
+  const merged = new Set<Node>();
   walk(program, node => {
-    const use = sdkUse(node);
+    const child = prefixedChild(node);
+    if (child !== undefined) merged.add(child);
+    const use = merged.has(node) ? undefined : sdkUse(child ?? node);
     const rule = use !== undefined
       ? ruleFor(file, use)
       : (checkPureTest ? pureTestViolation(node, seededBindings) : (checkLegacyNullish && isLegacyNullishFallback(node) ? "no-legacy-nullish-fallback" : undefined));

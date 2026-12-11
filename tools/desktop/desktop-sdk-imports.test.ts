@@ -81,6 +81,27 @@ describe("sdkViolations", () => {
     ]);
   });
 
+  test.each([
+    [`type X = typeof import("@hermes/plugin-sdk");`, `typeof import("@hermes/plugin-sdk")`],
+    [`type X = typeof\n  import("@hermes/plugin-sdk").host<string>;`, "typeof"],
+    [`export import x = require("@hermes/plugin-sdk");`, `export import x = require("@hermes/plugin-sdk");`],
+    [`export\n import x = require("@hermes/plugin-sdk");`, "export"],
+    [`export import type x = require("@hermes/plugin-sdk");`, `export import type x = require("@hermes/plugin-sdk");`],
+    [`export\nimport type x = require("@hermes/plugin-sdk");`, "export"],
+  ])("reports one hit spanning the typeof/export prefix like TypeScript: %s", (code, text) => {
+    expect(sdkViolations("src/desktop/pure/Leak.ts", code)).toEqual([{ file: "src/desktop/pure/Leak.ts", line: 1, rule: "sdk-free-pure-core", text }]);
+  });
+
+  test("an exported runtime import-equals keeps its export prefix outside api/", () => {
+    expect(sdkViolations("src/desktop/components/Forms.ts", `export import sdk = require("@hermes/plugin-sdk");\n`)).toEqual([
+      { file: "src/desktop/components/Forms.ts", line: 1, rule: "sdk-runtime-only-in-api", text: `export import sdk = require("@hermes/plugin-sdk");` },
+    ]);
+    expect(sdkViolations("src/desktop/components/Forms.ts", `// lead\nexport\n import sdk = require("@hermes/plugin-sdk");\n`)).toEqual([
+      { file: "src/desktop/components/Forms.ts", line: 2, rule: "sdk-runtime-only-in-api", text: "export" },
+    ]);
+    expect(sdkViolations("src/desktop/components/Forms.ts", `export import type sdk = require("@hermes/plugin-sdk");\n`)).toEqual([]);
+  });
+
   test("finds nested dynamic imports and parses TSX", () => {
     const text = `export const C = () => <div onClick={() => void import("@hermes/plugin-sdk")} />;\n`;
     expect(rules("src/desktop/views/x/C.tsx", text)).toEqual(["sdk-runtime-only-in-api"]);
