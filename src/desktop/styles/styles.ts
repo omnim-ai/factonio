@@ -351,10 +351,39 @@ textarea.fc2-in { width: 100%; min-height: 64px; resize: vertical; }
 .fc2-led-ev[aria-invalid="true"] .fc2-in { border-color: var(--fc2-bad); }
 .fc2-led-ev > .fc2-btn { align-self: flex-start; }
 .fc2-led .fc2-check { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; font-size: var(--fc2-t13); }
+/* A flagged row's finding line: what is wrong in words, whether a correction closes it, and the way to act. */
+.fc2-led-finding { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 0 12px 8px 66px; }
+.fc2-led-finding-text { flex: 1 1 280px; min-width: 0; margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; text-wrap: pretty; }
+/* The composer opened from a row sits in that row, on the title column. */
+.fc2-led-row[data-composing="true"] { background: color-mix(in srgb, var(--fc2-bg-2) 62%, transparent); }
+.fc2-led-row > .fc2-led-composer { max-width: 720px; margin: 0 12px 12px 66px; }
+.fc2-led-draft { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.fc2-led-draft .fc2-help { flex: 1 1 260px; margin: 0; }
+.fc2-led-draft .fc2-help .fc2-nav-link { display: inline; min-height: 0; }
+.fc2-led-draft-status { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-led-sources { display: flex; flex-wrap: wrap; align-items: center; gap: 0 12px; margin: 0; color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 20px; }
+.fc2-led-sources > span { display: inline-flex; align-items: center; gap: 4px; }
+.fc2-led-ev-row[data-drafted="true"] { row-gap: 2px; }
+.fc2-led-prov { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin: 0 0 4px; padding-left: 8px; border-left: 2px solid color-mix(in srgb, var(--fc2-info) 55%, var(--fc2-line)); color: var(--fc2-fg-1); font-size: var(--fc2-t12); line-height: 20px; }
+@media (forced-colors: active) { .fc2-led-prov { border-color: CanvasText; } }
+.fc2-led-prov-h { font-weight: 600; color: var(--fc2-fg-0); }
+.fc2-led-prov q { min-width: 0; color: var(--fc2-fg-0); overflow-wrap: anywhere; quotes: "\\201C" "\\201D"; }
+.fc2-led-unv-group { display: flex; flex-direction: column; gap: 6px; }
+.fc2-led-unv-group > :is(h4, p) { margin: 0; }
+.fc2-led-unv { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: var(--fc2-t12); line-height: 16px; }
+.fc2-led-unv-reason { color: var(--fc2-fg-2); }
+.fc2-led-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.fc2-led-foot .fc2-help { margin: 0; }
 @container (max-width: 720px) {
   .fc2-led-main { grid-template-columns: 44px minmax(0, 1fr) auto; }
   .fc2-led-actor, .fc2-led-repo { display: none; }
   .fc2-led-detail { padding-left: 12px; }
+  .fc2-led-finding { padding-left: 12px; }
+  .fc2-led-row > .fc2-led-composer { margin-left: 12px; }
+  /* Narrow: the key keeps a readable width; its value takes the next line. */
+  .fc2-led-ev-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .fc2-led-ev-row > .fc2-in:nth-of-type(2) { grid-column: 1 / -1; grid-row: 2; }
+  .fc2-led-ev-row > .fc2-led-prov { grid-row: 3; }
 }
 @media (prefers-reduced-motion: reduce) { .fc2-led-row[data-flash="true"] { animation: none; background: var(--fc2-sel); } }
 @media (forced-colors: active) { .fc2-led-row[data-flash="true"] { outline: 2px solid Highlight; outline-offset: -2px; } }

@@ -3,7 +3,7 @@
 // capability gate, the session taxonomy cache and the throttled `POST /v2/refresh`.
 import type { PluginContext, PluginRestOptions, QueryKey } from '@hermes/plugin-sdk'
 import type {
-  EventsResponse, InboxResponse, InsightsResponse, LedgerResponse, PolicyResponse, RepoHarnessV2, RepoV2, ReposResponse,
+  EventsResponse, EvidenceDraftResponse, InboxResponse, InsightsResponse, LedgerResponse, PolicyResponse, RepoHarnessV2, RepoV2, ReposResponse,
   StatusResponse, TaxonomyResponse, TrailDecisionResponseV2, V2RefreshResponse, WorkstreamDetailResponse, WorkstreamListResponse,
 } from '../types/api.generated'
 
@@ -134,6 +134,9 @@ export const getInbox = (ctx: Rest, query?: InboxQuery) => ctx.rest<InboxRespons
 export const getTrail = (ctx: Rest, query?: TrailQuery) => ctx.rest<LedgerResponse>(withQuery('/v2/trail', QUERY_PARAMS.trail, query))
 export const postTrailDecision = (ctx: Rest, body: Record<string, unknown>) =>
   ctx.rest<TrailDecisionResponseV2>('/v2/trail/decisions', { method: 'POST', body })
+/** Read-only: an editable evidence draft for a flagged row; it records nothing. */
+export const postEvidenceDraft = (ctx: Rest, decisionId: string) =>
+  ctx.rest<EvidenceDraftResponse>('/v2/trail/evidence-draft', { method: 'POST', body: { decision_id: decisionId } })
 /** `GET /workstreams/{ws}/report` (v1 route, no capability): an investigation's barrier-scrubbed `investigation.md`. */
 export interface ReportResponse {
   readonly exists: boolean

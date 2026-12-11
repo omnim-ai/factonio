@@ -295,7 +295,7 @@ describe('Ledger surface', () => {
 })
 
 describe('Ledger rows', () => {
-  test('disclosure: category, code, result badge, actor, repo + not registered, evidence, flags and the supersede chain', () => {
+  test('disclosure: category, code, result badge, actor, repo + not registered, evidence and the supersede chain; the finding is in words', () => {
     v2Env()
     const m = mountLedger()
     let tree = m.at()
@@ -306,9 +306,11 @@ describe('Ledger rows', () => {
     tree = m.at()
     const kv = get(row(tree, 'd_b'), n => n.type === 'dl')
     const terms = findAll(kv, n => n.type === 'dt').map(h => normText(h.node))
-    expect(terms.filter(t => t !== 'Recorded')).toEqual(['Category', 'Type code', 'Result', 'Actor', 'Repository', 'Workstream', 'Card', 'Phase', 'Evidence', 'Flags', 'Supersedes'])
+    expect(terms.filter(t => t !== 'Recorded')).toEqual(['Category', 'Type code', 'Result', 'Actor', 'Repository', 'Workstream', 'Card', 'Phase', 'Evidence', 'Supersedes'])
     const text = normText(kv)
-    for (const s of ['Category Human', 'Type code correction', 'Actor human', 'Repository elsewhere (not registered)', 'Phase Verify', 'Evidence None recorded', 'Flags missing_evidence']) expect(text).toContain(s)
+    for (const s of ['Category Human', 'Type code correction', 'Actor human', 'Repository elsewhere (not registered)', 'Phase Verify', 'Evidence None recorded']) expect(text).toContain(s)
+    expect([normText(row(tree, 'd_b')).includes('missing_evidence'), normText(get(row(tree, 'd_b'), byAttr('className', 'fc2-led-finding-text')))])
+      .toEqual([false, 'No evidence was recorded. A correction with evidence closes it.'])
     click(get(row(tree, 'd_a'), byAttr('data-action', 'toggle-row')))
     tree = m.at()
     expect(normText(get(row(tree, 'd_a'), n => n.type === 'dl'))).toContain('Evidence change_id 351 head_sha 06c2ff04')

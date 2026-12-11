@@ -52,13 +52,21 @@ DASHBOARD_HTML = f"""<!doctype html>
   </div>
   <script type="module">
     import {{ __mount }} from 'react';
-    import {{ bootPlugin, laneScene }} from '/__harness/mock-data.js';
+    import {{ bootPlugin, laneScene, V2_DRAFT_STATES, v2DraftScene }} from '/__harness/mock-data.js';
 
     window.__fcMock = {{ sessionId: 'sess_dash', visible: true, __version: 1 }};
     // QA-only: `?scene=calm|blocking` serves inbox lanes (calm: five maintenance items, nothing blocking; blocking: the
     // blockers, then the same five); calm lands on the Work list with nothing selected.
     const lanes = laneScene(new URLSearchParams(location.search).get('scene'), 'dashboard');
     if (lanes) window.__fcV2Scene = lanes;
+    // QA-only: `?tab=ledger&draft=ready|partial|unconfigured` opens `Add evidence` on the first flagged row and
+    // drafts it (`ready` with a model, `partial` the model timed out, `unconfigured` no evidence model).
+    const draftState = new URLSearchParams(location.search).get('draft');
+    const drafting = V2_DRAFT_STATES.includes(draftState);
+    if (drafting) {{
+      const scene = v2DraftScene(draftState);
+      window.__fcV2Scene = (route, query) => scene(route) ?? (lanes ? lanes(route, query) : undefined);
+    }}
 
     const {{ regs }} = await bootPlugin((path, opts) => {{
       if (path.startsWith('/repos/') && path.endsWith('/harness/audit')) return {{
@@ -75,9 +83,16 @@ DASHBOARD_HTML = f"""<!doctype html>
     // dashboard.png is the Work tab with PR #352 open in the Inspector beside the list, unless the URL names a tab
     // (`?tab=work&item=` is inbox.png: the selected gate). The status-bar Beacon reads GET /status.attention.
     if (!new URLSearchParams(location.search).has('tab')) history.replaceState(null, '', location.pathname + (lanes && location.search.includes('scene=calm') ? '?tab=work' : '?tab=work&ws=omnim-ai-factonio-ui-v2-w2-thin-desktop-ui&unit=pr%3A352'));
+    if (drafting && !new URLSearchParams(location.search).has('preset')) history.replaceState(null, '', `${{location.pathname}}${{location.search}}&preset=flagged`);
     __mount(document.getElementById('page-mount'), () => regs.page.render());
     __mount(document.getElementById('pill-mount'), () => regs['status-pill'].render());
     await new Promise(r => setTimeout(r, 80));
+    if (drafting) {{
+      document.querySelector('[data-action="add-evidence"]')?.click();
+      await new Promise(r => setTimeout(r, 40));
+      document.querySelector('[data-action="draft-evidence"]')?.click();
+      await new Promise(r => setTimeout(r, 80));
+    }}
     window.__ready = true;
   </script>
 </body>
