@@ -11,7 +11,7 @@ from typing import Any, NoReturn, Optional
 from xml.parsers import expat
 
 from ...foundation.ports import MAX_REPORT_FINDINGS, ReportParseError, ReportSummary, ReportThreshold
-from .common import MAX_REPORT_BYTES, Findings
+from .common import MAX_REPORT_BYTES, Findings, FindingsDigest
 
 ROOTS: tuple[str, ...] = ("testsuites", "testsuite")
 # A testcase's classifying child, in precedence order; the first two are findings.
@@ -51,13 +51,15 @@ class _Testcase:
 class _Collector:
     """expat element handlers: a stack of open elements (a `_Testcase` or ``None``), never a tree. A testcase's
     outcome is known only at its end tag, so findings are kept in a bounded max-heap on start-tag index: the
-    `MAX_REPORT_FINDINGS` earliest in document order survive even when testcases nest."""
+    `MAX_REPORT_FINDINGS` earliest in document order survive even when testcases nest, while ``digest`` hashes every
+    failed or errored testcase's full identity (outcome, raw classname, name, message, file and line)."""
 
     def __init__(self) -> None:
         self.stack: list[Optional[_Testcase]] = []
         self.counts = dict.fromkeys(("passed", *OUTCOMES), 0)
         self.started = self.finding_count = 0
         self.earliest: list[tuple[int, str, _Testcase]] = []  # (-index, outcome, case)
+        self.digest = FindingsDigest()
 
     def start(self, name: str, attrs: dict[str, str]) -> None:
         if not self.stack and name not in ROOTS:
@@ -79,6 +81,8 @@ class _Collector:
         self.counts[outcome] += 1
         if outcome in OUTCOMES[:2]:
             self.finding_count += 1
+            self.digest.add(outcome, case.attrs.get("classname"), case.attrs.get("name"), case.messages.get(outcome),
+                            case.attrs.get("file"), case.line)
             heapq.heappush(self.earliest, (-case.index, outcome, case))
             if len(self.earliest) > MAX_REPORT_FINDINGS:
                 heapq.heappop(self.earliest)
@@ -87,7 +91,7 @@ class _Collector:
         findings = Findings()
         for _, outcome, case in sorted(self.earliest, reverse=True):
             findings.add(outcome, "error", case.label(outcome), case.attrs.get("file"), case.line)
-        findings.count = self.finding_count
+        findings.count, findings.digest = self.finding_count, self.digest
         return findings
 
 

@@ -29,6 +29,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.adapters.reports.cobertura import CoberturaReportParser
+from factonio.adapters.reports.common import Findings
 from factonio.adapters.reports.coverage_py import CoveragePyReportParser
 from factonio.adapters.reports.flag_audit import FlagAuditReportParser
 from factonio.adapters.reports.jacoco import JacocoReportParser
@@ -108,6 +109,44 @@ class TestJunitMutationHardening(unittest.TestCase):
         flat = "".join(f"<testcase name='f{i}'><failure/></testcase>" for i in range(21))
         self.assertEqual([f.message for f in parse(f"<testsuite>{flat}</testsuite>")[1]], [f"f{i}" for i in range(20)])
 
+    def test_findings_digest_hashes_every_failing_case_identity_in_any_order(self) -> None:
+        def digest(*cases: str) -> Optional[str]:
+            return PARSER.parse(f"<testsuite>{''.join(cases)}</testsuite>".encode()).findings_digest
+
+        head = [f"<testcase name='t{i}'><failure/></testcase>" for i in range(20)]
+        base = "<testcase classname='C' name='n' file='f.py' line='3'><failure message='m'/></testcase>"
+        variants = (base.replace("'C'", "'D'"), base.replace("'n'", "'o'"), base.replace("'m'", "'x'"),
+                    base.replace("'f.py'", "'g.py'"), base.replace("'3'", "'4'"), base.replace("failure", "error"),
+                    "<testcase classname='C.n' file='f.py' line='3'><failure message='m'/></testcase>")
+        want = digest(*head, base)
+        self.assertRegex(want or "", "^[0-9a-f]{64}$")
+        self.assertEqual(digest(base, *reversed(head)), want)
+        for other in variants:
+            with self.subTest(other=other):
+                self.assertNotEqual(digest(*head, other), want)
+        self.assertNotEqual(digest(*head, base, base), want)
+        self.assertNotEqual(digest(*head), want)
+        self.assertIsNone(digest("<testcase name='ok'/>", "<testcase name='s'><skipped/></testcase>"))
+        self.assertEqual(digest(base, "<testcase name='ok'/>", "<testcase name='s'><skipped/></testcase>"), digest(base))
+
+    def test_findings_helper_digests_raw_items_past_the_cap(self) -> None:
+        def summary(*items: tuple[Any, ...]) -> ReportSummary:
+            findings = Findings()
+            for item in items:
+                findings.add(*item)
+            return findings.summary("p", {})
+
+        items = [("r", "error", f"m{i}", "f", i + 1) for i in range(21)]
+        want = summary(*items)
+        self.assertEqual((want.finding_count, len(want.findings)), (21, 20))
+        self.assertEqual(summary(*reversed(items)).findings_digest, want.findings_digest)
+        self.assertNotEqual(summary(*items[:20], ("r", "error", "other", "f", 21)).findings_digest, want.findings_digest)
+        raw, scrubbed = summary(("r", "error", "a\nb")), summary(("r", "error", "a b"))
+        self.assertEqual(raw.findings, scrubbed.findings)
+        self.assertNotEqual(raw.findings_digest, scrubbed.findings_digest)
+        self.assertIsNone(summary().findings_digest)
+        self.assertNotEqual(summary(("r", "error", {1}),).findings_digest, summary(("r", "error", {2}),).findings_digest)
+
     def test_byte_cap_and_type(self) -> None:
         body = b"<testsuite/>"
         self.assertEqual(PARSER.parse(body + b" " * (PARSER.max_bytes - len(body))).metrics["tests"], 0)
@@ -150,6 +189,17 @@ class TestLineCoveragePortHardening(unittest.TestCase):
         for covered, missed in bad:
             with self.subTest(covered=covered, missed=missed), self.assertRaises(ValueError):
                 FileLineCoverage(covered, missed)
+
+    def test_summary_findings_digest_is_none_or_lowercase_sha256_hex(self) -> None:
+        for good in (None, "0" * 64, "0123456789abcdef" * 4):
+            with self.subTest(good=good):
+                self.assertEqual(ReportSummary("p", {}, (), 0, findings_digest=good).findings_digest, good)
+        self.assertIsNone(ReportSummary("p", {}, (), 0).findings_digest)
+        bads: tuple[Any, ...] = ("A" * 64, "a" * 63, "a" * 65, "g" * 64, "", " " + "a" * 63, "a" * 64 + "\n",
+                                 b"a" * 64, 0)
+        for bad in bads:
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "findings_digest"):
+                ReportSummary("p", {}, (), 0, findings_digest=bad)
 
     def test_summary_line_coverage_is_none_or_a_read_only_path_mapping(self) -> None:
         cov = FileLineCoverage(frozenset({1}), frozenset())
@@ -955,6 +1005,15 @@ class TestChangedLineCoreHardening(unittest.TestCase):
                                                         "changed line is not covered", p, n)
                                           for p, n in (("a.py", 3), ("b.py", 5), ("b.py", 6)))))
         self.assertEqual((out.parser, out.finding_count, out.line_coverage), ("lcov", 6, base.line_coverage))
+        digested = ReportSummary("lcov", {}, (), 1, base.line_coverage, findings_digest="a" * 64)
+        changed: dict[str, Optional[frozenset[int]]] = {"a.py": frozenset({1, 2, 3, 9}), "b.py": None, "d.py": None}
+        want = hr.apply_changed_line_coverage(digested, changed, ("/r",)).findings_digest
+        self.assertIsNotNone(out.findings_digest)
+        self.assertRegex(want or "", "^[0-9a-f]{64}$")
+        self.assertNotIn(want, (out.findings_digest, "a" * 64,
+                                hr.apply_changed_line_coverage(digested, {"a.py": None}, ("/r",)).findings_digest))
+        self.assertEqual(hr.apply_changed_line_coverage(digested, {"c.py": frozenset({1})}, ("/r",)).findings_digest,
+                         "a" * 64)
         none = hr.apply_changed_line_coverage(base, {"c.py": frozenset({3}), "z.py": None}, ("/r",))
         self.assertEqual({k: none.metrics[k] for k in ("changed_line_coverage", "changed_coverable_line_count",
                                                        "changed_covered_line_count")}, {
@@ -1022,6 +1081,23 @@ class TestChangedLineShellHardening(unittest.TestCase):
                          ("-p", "must not start with")):
             with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, why):
                 hr.changed_lines(self.repo, bad, paths)
+
+    def test_gate_report_hands_the_findings_digest_to_outcome_meta_only(self) -> None:
+        xml = "<testsuite><testcase name='a'><failure/></testcase></testsuite>"
+        config = validate_report_config({"parser": "junit", "path": "out/j.xml"}, hook_kind="custom")
+        (self.repo / "out").mkdir(exist_ok=True)
+        for text, timed_out, want in ((xml, False, {"findings_digest": PARSER.parse(xml.encode()).findings_digest}),
+                                      ("<testsuite><testcase name='a'/></testsuite>", False, {"findings_digest": None}),
+                                      (xml, True, {}), ("<bad", False, {}), (None, False, {})):
+            with self.subTest(text=text, timed_out=timed_out):
+                if text is not None:
+                    (self.repo / "out" / "j.xml").write_text(text, encoding="utf-8")
+                meta: dict[str, Any] = {}
+                gated = hr.gate_report(self.repo, config, timed_out=timed_out, outcome_meta=meta)
+                self.assertEqual(meta, want)
+                self.assertNotIn("findings_digest", gated)
+                self.assertFalse(os.path.lexists(self.repo / "out" / "j.xml"))
+        self.assertRegex(PARSER.parse(xml.encode()).findings_digest or "", "^[0-9a-f]{64}$")
 
     def _gate(self, text: Optional[str], thresholds: dict[str, Any], base: Optional[str] = None,
               timed_out: bool = False) -> dict[str, Any]:

@@ -13,6 +13,8 @@ re-running is idempotent. They never run inside a runner session.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import os
 import re
 import stat
@@ -401,8 +403,10 @@ def apply_changed_line_coverage(summary: ReportSummary, changed: Mapping[str, Op
     metrics = {**summary.metrics, "changed_coverable_line_count": coverable,
                "changed_covered_line_count": covered_count,
                "changed_line_coverage": 100.0 if coverable == 0 else 100.0 * covered_count / coverable}
+    digest = summary.findings_digest if not uncovered else hashlib.sha256(json.dumps(
+        [summary.findings_digest, uncovered]).encode("ascii")).hexdigest()
     return ReportSummary(summary.parser, metrics, findings[:MAX_REPORT_FINDINGS],
-                         summary.finding_count + len(uncovered), summary.line_coverage)
+                         summary.finding_count + len(uncovered), summary.line_coverage, findings_digest=digest)
 
 
 def report_failure(config: ReportConfig, error_code: str, error: str) -> dict[str, Any]:
@@ -534,8 +538,8 @@ def _with_changed_lines(root: Path, config: ReportConfig, summary: ReportSummary
             f"cannot compute the changed lines since {base_ref or 'HEAD'}: {exc}"))
 
 
-def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool,
-                             base_ref: Optional[str] = None, as_of: Optional[date] = None) -> dict[str, Any]:
+def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool, base_ref: Optional[str],
+                             as_of: Optional[date], outcome_meta: dict[str, Any]) -> dict[str, Any]:
     if timed_out:
         return report_failure(config, "not_run", "the hook command timed out, so its report was not parsed")
     parser = REPORT_PARSER_REGISTRY.get(config.parser)
@@ -559,6 +563,7 @@ def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool,
     if not isinstance(gated, ReportSummary):
         return gated
     evaluation = evaluate_report(config, gated, as_of)
+    outcome_meta["findings_digest"] = gated.findings_digest
     quarantine: dict[str, Any] = {key: evaluation[key] for key in ("as_of", "quarantined_tests") if key in evaluation}
     return {"parser": config.parser, "path": config.path, "ok": evaluation.pop("ok"), "error_code": None,
             "metrics": evaluation["metrics"], "thresholds": evaluation["thresholds"],
@@ -567,14 +572,17 @@ def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool,
 
 
 def gate_report(root: Path, config: ReportConfig, *, timed_out: bool, base_ref: Optional[str] = None,
-                as_of: Optional[date] = None) -> dict[str, Any]:
+                as_of: Optional[date] = None, outcome_meta: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """After the hook command ran (on the host checkout, never inside a runner session): the report result of the
     file the hook created at ``config.path`` (``not_run`` when the command ``timed_out``; ``missing`` /
     ``unreadable`` / ``too_large`` / ``invalid`` when it cannot be evaluated; ``diff_unavailable`` when a bounded
     ``min_changed_line_coverage`` cannot diff against ``base_ref``, default ``HEAD``), then that entry is removed when
     it is a regular file or a symlink (never following it). `check_preexisting_report` must have found nothing there
-    before the command ran. ``as_of`` is the host UTC day a ``quarantined_tests`` config needs (`evaluate_report`)."""
+    before the command ran. ``as_of`` is the host UTC day a ``quarantined_tests`` config needs (`evaluate_report`).
+    An evaluated report sets ``outcome_meta["findings_digest"]`` (`ports.ReportSummary.findings_digest`), kept out
+    of the bounded public result so flake detection compares every finding."""
     try:
-        return _evaluate_created_report(Path(root), config, timed_out, base_ref, as_of)
+        return _evaluate_created_report(Path(root), config, timed_out, base_ref, as_of,
+                                        {} if outcome_meta is None else outcome_meta)
     finally:
         _remove_created_report(Path(root), config.path)

@@ -423,10 +423,45 @@ class TestFlakeRuns(unittest.TestCase):
                               entry["flake_runs"]["flaky"]), (False, "stale", 2, False))
             self.assertEqual(Path(hook["command"][2]).read_text(), "0")
 
+    def test_flake_compares_every_failing_test_beyond_the_findings_cap(self) -> None:
+        head = [f"<testcase classname='suite' name='t{i:02d}'><failure message='boom'/></testcase>" for i in range(20)]
+
+        def xml(*cases: str) -> str:
+            return "<testsuite>" + "".join(cases) + "</testsuite>"
+
+        tail_a, tail_b = (f"<testcase classname='suite' name='tail_{x}'><failure message='boom'/></testcase>"
+                          for x in "AB")
+        same, reordered = xml(*head, tail_a), xml(tail_a, *reversed(head))
+        cases = (((same, xml(*head, tail_b), same), 2, True), ((same, reordered, same), 3, False),
+                 ((same, same, same), 3, False))
+        with isolated_hermes_home() as home:
+            repo, _ = self._repo(home)
+            script = home / "replay.py"
+            script.write_text("import pathlib, shutil, sys\nstate = pathlib.Path(sys.argv[1])\n"
+                              "n = int(state.read_text())\nstate.write_text(str(n + 1))\n"
+                              "pathlib.Path(sys.argv[2]).parent.mkdir(exist_ok=True)\n"
+                              "shutil.copyfile(sys.argv[3 + n], sys.argv[2])\n", encoding="utf-8")
+            for i, (xmls, executed, flaky) in enumerate(cases):
+                with self.subTest(i=i):
+                    state, files = home / f"replay-{i}", [home / f"replay-{i}-{n}.xml" for n in range(3)]
+                    state.write_text("0")
+                    for path, text in zip(files, xmls, strict=True):
+                        path.write_text(text, encoding="utf-8")
+                    entry = self._run(repo, {
+                        "name": "props", "kind": "property_test", "flake_runs": 3,
+                        "command": [sys.executable, str(script), str(state), JUNIT_REL, *map(str, files)],
+                        "report": {"parser": "junit", "path": JUNIT_REL, "thresholds": {"max_failures": 21}}})
+                    flake = entry["flake_runs"]
+                    self.assertEqual((flake["executed"], flake["flaky"], entry["ok"]), (executed, flaky, not flaky))
+                    self.assertEqual((entry["report"]["finding_count"], len(entry["report"]["findings"])), (21, 20))
+                    self.assertNotIn("findings_digest", entry["report"])
+
     def test_attempt_outcome_signature(self) -> None:
         report = {"ok": False, "metrics": {"failures": 2, "errors": 0},
                   "findings": [{"message": "b"}, {"message": "a"}, "junk"]}
         self.assertEqual(hr.attempt_outcome({"ok": False}, report), (False, 2, 0, ("a", "b")))
+        self.assertEqual(hr.attempt_outcome({"ok": False}, report, "d" * 64),
+                         (False, 2, 0, (f"findings_digest:{'d' * 64}",)))
         self.assertEqual(hr.attempt_outcome({"ok": True}, None), (True, None, None, ()))
         self.assertEqual(hr.attempt_outcome({"ok": True}, {"ok": False, "metrics": None, "findings": None}),
                          (False, None, None, ()))

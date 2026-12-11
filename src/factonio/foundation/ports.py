@@ -619,13 +619,18 @@ def _frozen_event_presence(values: Any) -> Optional[Mapping[str, EventPresence]]
     return MappingProxyType(dict(values))
 
 
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
 @dataclass(frozen=True)
 class ReportSummary:
     """A parsed report: read-only ``metrics`` (``None`` when undefined, e.g. a score over zero mutants), at most
     `MAX_REPORT_FINDINGS` ``findings`` and ``finding_count``, the true number of actionable items; a coverage parser
     also sets the read-only per-file ``line_coverage`` and an attribute-aware parser the read-only
     ``attribute_presence`` (attribute key -> number of items carrying it) and ``event_presence`` (span event name ->
-    `EventPresence`); all three are ``None`` for every other parser."""
+    `EventPresence`); all three are ``None`` for every other parser. ``findings_digest`` is the lowercase hex
+    order-independent multiset hash of every actionable item before truncation (``None`` when the parser computes
+    none), so two reports with the same capped ``findings`` still differ when any later item does."""
 
     parser: str
     metrics: Mapping[str, Optional[float]] = field(hash=False)  # MappingProxyType is unhashable
@@ -634,9 +639,13 @@ class ReportSummary:
     line_coverage: Optional[Mapping[str, FileLineCoverage]] = field(default=None, hash=False)
     attribute_presence: Optional[Mapping[str, int]] = field(default=None, hash=False)
     event_presence: Optional[Mapping[str, EventPresence]] = field(default=None, hash=False)
+    findings_digest: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require_text(self.parser, "report parser")
+        if self.findings_digest is not None and (
+                not isinstance(self.findings_digest, str) or _SHA256_HEX_RE.fullmatch(self.findings_digest) is None):
+            raise ValueError("report findings_digest must be None or a 64-character lowercase hex string")
         object.__setattr__(self, "metrics", _frozen_bounds(self.metrics, "report metric"))
         _require_tuple_of(self.findings, ReportFinding, "report findings")
         if len(self.findings) > MAX_REPORT_FINDINGS:
