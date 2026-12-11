@@ -685,7 +685,7 @@ class TestMergePrHardening(unittest.TestCase):
         _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=head)
 
     def test_an_active_round_binds_its_verdict_to_the_live_pr_head(self):
-        from factonio.repos import pr_gate, publish_merge
+        from factonio.repos import pr_gate, publish_verify
 
         self._round_for(SHA.upper())
         self.assertTrue(self._merge(workstream="t-m")[0]["merged"], "verified head == live head")
@@ -700,7 +700,7 @@ class TestMergePrHardening(unittest.TestCase):
             proof = {"ok": True, "continuous": continuous, "reason": "patch-id mismatch"}
             with self.subTest(continuous=continuous), \
                     mock.patch.object(pr_gate, "_local_formal_spec_gate", return_value=None), \
-                    mock.patch.object(publish_merge, "verify_patch_continuity", return_value=proof) as prove:
+                    mock.patch.object(publish_verify, "verify_patch_continuity", return_value=proof) as prove:
                 res, _ = self._merge(workstream="t-m", allow_patch_continuity=True)
                 self.assertEqual(res["merged"], merged, res)
                 self.assertEqual(prove.call_args.args[1:], ("b" * 40, SHA))
@@ -715,7 +715,7 @@ class TestMergePrHardening(unittest.TestCase):
         res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, f"Verify card {code}: the verdict was recorded for head {'b' * 40}")
         order = {code: 1.0}
-        newest_first = mock.patch("factonio.repos.publish_merge._created_at",
+        newest_first = mock.patch("factonio.repos.publish_verify._created_at",
                                   side_effect=lambda t: order.get(str(t.get("id")), 0.0))
         rerun = _verify_card("code")
         _complete(rerun, "pass", head_sha="c" * 40)  # a head recorded only in the run metadata binds too
@@ -740,7 +740,7 @@ class TestMergePrHardening(unittest.TestCase):
             order[code] = float(len(order) + 1)
             return code
 
-        newest_last = mock.patch("factonio.repos.publish_merge._created_at",
+        newest_last = mock.patch("factonio.repos.publish_verify._created_at",
                                  side_effect=lambda t: order.get(str(t.get("id")), 0.0))
         newest_last.start()
         self.addCleanup(newest_last.stop)
@@ -774,14 +774,14 @@ class TestMergePrHardening(unittest.TestCase):
                 self.assertEqual(publish_merge._card_header(body), verification._card_header_block(body))
 
     def test_a_legacy_head_is_read_only_from_the_run_that_supplied_the_verdict(self):
-        from factonio.repos import publish_merge
+        from factonio.repos import publish_verify
         from tests._repo_fixtures import _complete
 
         old_head = "b" * 40
         code = _verify_card("code")
         _complete(code, "reject", head_sha=old_head)
         _complete(_verify_card("behavior"), "pass")
-        real_read = publish_merge._read_verify_cards
+        real_read = publish_verify._read_verify_cards
 
         def rerun(meta: dict[str, Any]) -> Any:
             def read() -> Any:
@@ -790,7 +790,7 @@ class TestMergePrHardening(unittest.TestCase):
                     if task["id"] == code:
                         runs.append({"metadata": json.dumps(meta), "outcome": "completed"})
                 return cards
-            return mock.patch.object(publish_merge, "_read_verify_cards", side_effect=read)
+            return mock.patch.object(publish_verify, "_read_verify_cards", side_effect=read)
 
         with rerun({"verdict": "pass"}):  # run #2 passes without a head: run #1's old head never binds it
             self.assertTrue(self._merge(workstream="t-m")[0]["merged"])

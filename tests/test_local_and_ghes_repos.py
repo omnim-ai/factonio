@@ -920,7 +920,7 @@ class TestForgeRouting(unittest.TestCase):
         with isolated_hermes_home() as home:
             _checkout, remote, sha = self._gitlab_publish_fixture(home)
             _set_repo_field("grp-sub-app", forge="bitbucket")
-            with mock.patch("factonio.repos.publish_merge._publish_push") as push:
+            with mock.patch("factonio.repos.publish_change._publish_push") as push:
                 pub = publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
             push.assert_not_called()
             self.assertEqual((pub["ok"], pub["refused"], pub["pushed"], pub["check"]),

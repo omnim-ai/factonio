@@ -64,7 +64,8 @@ from .git_ops import (
     verify_patch_continuity,
 )
 from .pr_gate import inspect_pr_gate, inspect_stack_gate
-from .publish_merge import inspect_change_gate, land_change, merge_pr, publish_pr
+from .publish_change import publish_pr
+from .publish_merge import inspect_change_gate, land_change, merge_pr
 from .countersign import (
     COUNTERSIGN_OWNER_ONLY_ERROR,
     CountersignConflictError,

@@ -269,6 +269,54 @@ class TestSchemaV4Harness(unittest.TestCase):
                             self.assertEqual({p: p.read_bytes() for p in (repo / ".factonio").iterdir()}, files)
 
 
+class TestDogfoodSchemaV4Harness(unittest.TestCase):
+    """The committed `omnim-ai/factonio` harness dogfoods schema v4: its structure, formal and o11y gates are
+    required, report through the host parsers, ship the bundled kits verbatim and `verify.md` is its exact render."""
+
+    def setUp(self) -> None:
+        self.factonio = PLUGIN_ROOT / ".factonio"
+        self.manifest = json.loads((self.factonio / "harness.json").read_text(encoding="utf-8"))
+        self.hooks = {h["name"]: h for h in self.manifest["hooks"]}
+
+    def test_report_hooks_are_required_v4_gates_and_build_is_regenerable(self) -> None:
+        self.assertEqual(self.manifest["schema_version"], 4)
+        self.assertEqual(hs.validate_manifest(self.manifest), [])
+        reported = {n: (h["kind"], h["optional"], h["report"]) for n, h in self.hooks.items() if "report" in h}
+        self.assertEqual(reported, {
+            "python-file-structure": ("static_check", False, {"parser": "sarif", "path": "build/factonio/structure.sarif"}),
+            "desktop-structure": ("static_check", False, {"parser": "sarif", "path": "build/factonio/structure-js.sarif"}),
+            "o11y-traces": ("o11y_check", False, {"parser": "otel_traces", "path": "build/factonio/o11y/spans.json",
+                                                  "required_attributes": ["service.name", "factonio.phase"]}),
+        })
+        self.assertIn("build", self.manifest["regenerable_dirs"])
+
+    def test_publish_merge_formal_spec_and_its_sensitivity_probe(self) -> None:
+        hook = self.hooks["publish-merge-formal"]
+        self.assertEqual((hook["kind"], hook["optional"], hook["command"], hook["covers"], hook["trace_config"]), (
+            "formal_spec", False, "python3 tools/formal_trace_check.py --spec publish-merge --json",
+            ["src/factonio/verification/land_gate.py"], ".factonio/formal/publish_merge_trace.json"))
+        self.assertIn("--spec .factonio/formal/publish_merge_broken.qnt --module publish_merge_broken",
+                      hook["mutation_proof"]["command"])
+        self.assertEqual(hook["mutation_proof"]["exit_code"], 1)
+        probe = {p["name"]: p for p in self.manifest["sensitivity_probes"]}["publish-merge-trace-sensitivity"]
+        self.assertIn("--trace .factonio/formal/publish_merge_invalid_trace.jsonl", probe["negative_command"])
+        self.assertTrue((self.factonio / "formal" / "publish_merge_invalid_trace.jsonl").is_file())
+
+    def test_structure_kit_matches_the_bundled_templates(self) -> None:
+        templates = PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates"
+        for name in ("structure_check.py", "oxlint-structure.json"):
+            self.assertEqual((self.factonio / name).read_bytes(), (templates / name).read_bytes(), name)
+        config = json.loads((self.factonio / "structure.json").read_text(encoding="utf-8"))
+        self.assertEqual((config["max_file_loc"], config["include"]),
+                         (1000, ["src/factonio/**/*.py", "dashboard/**/*.py", "tools/**/*.py"]))
+        self.assertIn("src/factonio/harness/templates/**", config["exclude"])
+
+    def test_verify_md_is_the_exact_render_of_harness_json(self) -> None:
+        from factonio.harness import render_verify_md
+
+        self.assertEqual((self.factonio / "verify.md").read_text(encoding="utf-8"), render_verify_md(self.manifest))
+
+
 class TestV3AndV4BehaveIdentically(unittest.TestCase):
     """Every "has v3 features" site goes through `is_v3_plus_manifest`, so a v4 manifest keeps every v3 gate."""
 

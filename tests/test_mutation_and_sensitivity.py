@@ -73,7 +73,7 @@ PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
     "adapters/reports/cobertura.py", "adapters/reports/jacoco.py",
     "harness/markdown.py", "summaries/core.py", "harness/dep_policy.py", "harness/reports.py", "harness/gaps.py",
     "harness/flags.py", "harness/o11y_starter.py", "harness/arch_starter.py",
-    "harness/structure_starter.py", "metrics/otlp.py")]
+    "harness/structure_starter.py", "metrics/otlp.py", "verification/land_gate.py")]
 _HARDENING_TARGETS = [*PURE_CORE_TARGETS[1:6], *(p for p in PURE_CORE_TARGETS if "/panel_parts/" in p)]
 # Dependency-rule suite (`architecture_linters` rows, Rust workspace hint), mutated against `harness/profiles*` only.
 _ARCH_RULES = "tests.test_mutation_hardening_arch_rules"
@@ -1031,7 +1031,8 @@ class TestMutationManifestWiring(unittest.TestCase):
                           ["tests.test_o11y_starters"] if p.endswith("harness/o11y_starter.py") else
                           ["tests.test_python_architecture_rules"] if p.endswith("harness/arch_starter.py") else
                           ["tests.test_starter_helpers"] if p.endswith("harness/structure_starter.py") else
-                          ["tests.test_otlp_core"] if p.endswith("metrics/otlp.py") else [
+                          ["tests.test_otlp_core"] if p.endswith("metrics/otlp.py") else
+                          ["tests.test_mutation_hardening_land_gate"] if p.endswith("verification/land_gate.py") else [
                              *(reports if p in _REPORT_PORT_TARGETS else []),
                              *(["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                                else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
@@ -1042,8 +1043,8 @@ class TestMutationManifestWiring(unittest.TestCase):
         probes = validate_sensitivity_probes(manifest["sensitivity_probes"])
         self.assertEqual([p["name"] for p in probes],
                          ["eval-skills-bloat-sensitivity", "panel-consensus-trace-sensitivity",
-                          "fast-path-trace-sensitivity", "desktop-arch-purity-sensitivity",
-                          "desktop-arch-sdk-sensitivity"])
+                          "fast-path-trace-sensitivity", "publish-merge-trace-sensitivity",
+                          "desktop-arch-purity-sensitivity", "desktop-arch-sdk-sensitivity"])
         for desktop in probes[-2:]:
             self.assertEqual(desktop["command"], "bun run desktop:arch")
             self.assertIn('bun "$d/tools/desktop/desktop-gate.ts" arch', desktop["negative_command"])

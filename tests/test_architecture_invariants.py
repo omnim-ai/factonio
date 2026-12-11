@@ -748,6 +748,7 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness.arch_starter": frozenset(),
     "harness.structure_starter": frozenset(),
     "metrics.otlp": frozenset(),
+    "verification.land_gate": frozenset(),
 }
 
 
@@ -1208,7 +1209,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles", "mutation_hardening_dep_cache", "mutation_hardening_reports",
-              "mutation_hardening_arch_rules"),
+              "mutation_hardening_arch_rules", "mutation_hardening_land_gate"),
     **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
@@ -1227,7 +1228,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("plugin", "plugin_registration"),
     **_domain("repo-tooling", "repo_integrity", "run_tests"),
     **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
-              "local_landing_release", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
+              "land_gate_wiring", "local_landing_release", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "repos_facade", "stacked_prs", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc"),
     **_domain("setup", "profile_and_models"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code"),

@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "spec_path": ".factonio/formal/publish_merge.qnt",
+  "module": "publish_merge",
+  "invariants": [
+    "safety_inv"
+  ],
+  "stutter_action": "stutter",
+  "state_vars": [
+    "ci_status",
+    "conflict",
+    "head_status",
+    "verify_state",
+    "rigor",
+    "panel_consensus",
+    "merge_policy",
+    "land_approval",
+    "local_verified",
+    "publish_policy",
+    "publish_approval",
+    "land_allowed",
+    "land_check",
+    "publish_allowed",
+    "publish_check"
+  ],
+  "set_vars": [],
+  "event_actions": {
+    "init": [],
+    "set_gate": [
+      "ci",
+      "has_conflict"
+    ],
+    "set_head": [
+      "status"
+    ],
+    "set_verify": [
+      "state",
+      "verified"
+    ],
+    "set_rigor": [
+      "level",
+      "consensus"
+    ],
+    "set_policies": [
+      "merge",
+      "publish"
+    ],
+    "approve": [
+      "land",
+      "publish"
+    ]
+  },
+  "max_samples": 500,
+  "max_steps": 12,
+  "seed": 42
+}

@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "repo": "omnim-ai/factonio",
   "generated_at": "2026-11-28T21:30:15Z",
   "base_commit": null,
@@ -34,6 +34,7 @@
       "bun run build:desktop -- --check",
       "bun run desktop:typecheck",
       "bun run desktop:lint",
+      "bun run desktop:structure",
       "bun run desktop:arch",
       "bun run desktop:test",
       "bun run desktop:health",
@@ -44,6 +45,9 @@
       "python3 tools/mutation_check.py --all --json",
       "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
       "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json",
+      "python3 tools/formal_trace_check.py --spec publish-merge --json",
+      "mkdir -p build/factonio && python3 .factonio/structure_check.py --no-base --sarif build/factonio/structure.sarif --json",
+      "mkdir -p build/factonio/o11y && python3 tools/emit_self_traces.py --out build/factonio/o11y/spans.json --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness check \"$PWD\" --run-doctor --run-hooks --run-read-only-probes --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness audit \"$PWD\" --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio --json models",
@@ -213,15 +217,17 @@
       "paths": [
         "src/factonio/verification/formal.py",
         "src/factonio/verification/formal_parts/**",
+        "src/factonio/verification/land_gate.py",
         "tools/formal_trace_check.py"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_formal_verification tests.test_mechanical_verify_gate -v",
         "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
-        "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json"
+        "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json",
+        "python3 tools/formal_trace_check.py --spec publish-merge --json"
       ],
       "scenarios": [
-        "Quint formal specs under `.factonio/formal/` (`panel_consensus.qnt`, `panel_consensus_broken.qnt`, `panel_consensus_trace.json`, `panel_consensus_invalid_trace.jsonl`, `fast_path.qnt`, `fast_path_broken.qnt`, `fast_path_trace.json`, `fast_path_invalid_trace.jsonl`) pass model checks, broken-variant negative controls, and live JSONL trace replay.",
+        "Quint formal specs under `.factonio/formal/` (`panel_consensus.qnt`, `panel_consensus_broken.qnt`, `panel_consensus_trace.json`, `panel_consensus_invalid_trace.jsonl`, `fast_path.qnt`, `fast_path_broken.qnt`, `fast_path_trace.json`, `fast_path_invalid_trace.jsonl`, `publish_merge.qnt`, `publish_merge_broken.qnt`, `publish_merge_trace.json`, `publish_merge_invalid_trace.jsonl`) pass model checks, broken-variant negative controls, and live JSONL trace replay.",
         "Earned fast-path eligibility fails closed unless rigor is `standard`, no UI is touched, formal specs are in sync, Mechanical Checks passed, and zero holdouts exist."
       ]
     },
@@ -339,6 +345,7 @@
         "node --check desktop/plugin.js",
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_desktop_plugin -v",
         "bun run desktop:lint",
+        "bun run desktop:structure",
         "bun run desktop:arch",
         "bun run desktop:test",
         "bun run desktop:health",
@@ -349,7 +356,8 @@
         "Sidebar pipeline and `/factonio` tabs use GLOSSARY copy, host CSS theme tokens, and fail-closed state rendering.",
         "Sidebar Signal Spine: compact `All` / `Active` header, framing strip, semantic Git icons, a static spine with one contextual detail strip, and Archive confirmation stay clean from 260px to 560px.",
         "Sidebar is strictly scoped to the focused session: one `/cards?session_id=<encoded id>` query from the pure `sidebarCardsRequest`, never an unscoped `/cards` request (no, blank or whitespace focused session, a focused session with 0 cards, a legacy `sidebar.scope = \"all\"` or a failed request), and an empty `No Factonio cards yet` state with no All sessions toggle.",
-        "Repositories table (900px minimum, right-edge scroll fade, quiet inherited text vs solid override pills, aligned Merge Gate grid), the harness `AuditDrawer` (pass strip, humanized codes, `<code>` + Copy) and the Decision Trail inspector, filters and Log decision modal render GLOSSARY copy with no `trail.db` or `trail --audit` leaks."
+        "Repositories table (900px minimum, right-edge scroll fade, quiet inherited text vs solid override pills, aligned Merge Gate grid), the harness `AuditDrawer` (pass strip, humanized codes, `<code>` + Copy) and the Decision Trail inspector, filters and Log decision modal render GLOSSARY copy with no `trail.db` or `trail --audit` leaks.",
+        "`bun run desktop:structure` (oxlint with `.factonio/oxlint-structure.json`: max-params 5, max-depth 4, max-lines-per-function 50) reports 0 violations over production `src/desktop/` code and writes SARIF 2.1.0 to `build/factonio/structure-js.sarif`."
       ]
     },
     {
@@ -379,11 +387,14 @@
       "commands": [
         "uv run --with pyyaml python tools/check_repo_integrity.py",
         "uvx ruff check .",
-        "uvx mypy"
+        "uvx mypy",
+        "mkdir -p build/factonio && python3 .factonio/structure_check.py --no-base --sarif build/factonio/structure.sarif --json",
+        "mkdir -p build/factonio/o11y && python3 tools/emit_self_traces.py --out build/factonio/o11y/spans.json --json"
       ],
       "scenarios": [
         "`tools/check_repo_integrity.py`, `ruff`, and `mypy` pass across the repository, including local Markdown links under `docs/`.",
-        "README.md, AGENTS.md and SECURITY.md document the Mechanical Verification (Harness + Formal Check on the exact `head_sha`, `mechanical_verify` receipt, fail-fast), the `gate_verify_on_ci` `auto` / `always` / `never` CI pre-gate matrix and zero-duplicate AI Verification, with every local doc link resolving (`tools/check_repo_integrity.py`)"
+        "README.md, AGENTS.md and SECURITY.md document the Mechanical Verification (Harness + Formal Check on the exact `head_sha`, `mechanical_verify` receipt, fail-fast), the `gate_verify_on_ci` `auto` / `always` / `never` CI pre-gate matrix and zero-duplicate AI Verification, with every local doc link resolving (`tools/check_repo_integrity.py`)",
+        "No tracked `src/factonio/`, `dashboard/` or `tools/` Python file exceeds 1,000 LOC (`.factonio/structure_check.py` per `.factonio/structure.json`), and `tools/emit_self_traces.py` writes a deterministic OTLP/JSON self-trace with zero error / orphan spans and `service.name` / `factonio.phase` on every span."
       ]
     },
     {
@@ -422,6 +433,17 @@
       "command": "uvx mypy",
       "optional": false,
       "description": "Incremental mypy over the typed core modules listed in pyproject.toml [tool.mypy] files."
+    },
+    {
+      "name": "python-file-structure",
+      "kind": "static_check",
+      "command": "mkdir -p build/factonio && python3 .factonio/structure_check.py --no-base --sarif build/factonio/structure.sarif",
+      "optional": false,
+      "description": "Git-relative file-LOC structure gate (.factonio/structure_check.py, byte-identical to the bundled structure-starter template; stdlib only): no tracked src/factonio/, dashboard/ or tools/ Python file over max_file_loc 1000 per .factonio/structure.json (--no-base: no ratchet, every oversized file fails); SARIF 2.1.0 read by the host sarif Report Parser.",
+      "report": {
+        "parser": "sarif",
+        "path": "build/factonio/structure.sarif"
+      }
     },
     {
       "name": "architecture-invariants",
@@ -502,6 +524,27 @@
       "covered_sha256": "1f23b73ff7be76272bd3595b5ba5e7dd2a194061b2ac22f30e5fc1f6898775de"
     },
     {
+      "name": "publish-merge-formal",
+      "kind": "formal_spec",
+      "command": "python3 tools/formal_trace_check.py --spec publish-merge --json",
+      "optional": false,
+      "timeout": 600,
+      "description": "Quint model of verification.land_gate.land_authorization / publish_authorization (pinned @informalsystems/quint@0.35.0, --backend typescript, no Java) model-checked for safety_inv, then real JSONL traces replayed: $FACTONIO_PUBLISH_MERGE_TRACE_JSONL when set, else 6 traces emitted from the real code.",
+      "covers": [
+        "src/factonio/verification/land_gate.py"
+      ],
+      "sync_commit": "4eaed71c1b7143c787b506e710426a0439ad8c62",
+      "bounds": "Merge Gate CI green/pending/failing/error x conflict; head exact/stale; Verify verdict pass/countersigned/untracked/missing/pending/reject/inconclusive/stale_head; rigor standard/high/bogus x Panel consensus pass/reject/inconclusive/pending/none; merge and publish policy auto/ask/bogus; land and publish approval none/exact_head/stale_head; local verification true/false; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
+      "mutation_proof": {
+        "command": "python3 tools/formal_trace_check.py --config .factonio/formal/publish_merge_trace.json --spec .factonio/formal/publish_merge_broken.qnt --module publish_merge_broken --json",
+        "verified_commit": "4eaed71c1b7143c787b506e710426a0439ad8c62",
+        "verified_at": "2026-12-11T10:20:56Z",
+        "exit_code": 1
+      },
+      "trace_config": ".factonio/formal/publish_merge_trace.json",
+      "covered_sha256": "dd6e333aeefd3d47901727d5b52618c9f944d52cf7323fba5919e45a23ab31da"
+    },
+    {
       "name": "desktop-syntax",
       "kind": "static_check",
       "command": "node --check desktop/plugin.js",
@@ -544,6 +587,17 @@
       "description": "oxlint --deny-warnings over src/desktop/ and tools/desktop/ with .oxlintrc.json: eslint/complexity <= 10, react/rules-of-hooks, react/exhaustive-deps and typescript/no-explicit-any are errors."
     },
     {
+      "name": "desktop-structure",
+      "kind": "static_check",
+      "command": "bun run desktop:structure",
+      "optional": false,
+      "description": "oxlint -c .factonio/oxlint-structure.json (byte-identical to the bundled structure-starter template) --deny-warnings over production src/desktop/ code (src/desktop/test/** and *.test.ts(x) ignored): eslint/max-params 5, max-depth 4, max-lines-per-function 50; SARIF 2.1.0 written to build/factonio/structure-js.sarif and read by the host sarif Report Parser.",
+      "report": {
+        "parser": "sarif",
+        "path": "build/factonio/structure-js.sarif"
+      }
+    },
+    {
       "name": "desktop-arch",
       "kind": "architecture",
       "command": "bun run desktop:arch",
@@ -574,6 +628,21 @@
       "min_kill_rate": 80,
       "changed_only": true,
       "timeout": 300
+    },
+    {
+      "name": "o11y-traces",
+      "kind": "o11y_check",
+      "command": "mkdir -p build/factonio/o11y && python3 tools/emit_self_traces.py --out build/factonio/o11y/spans.json",
+      "optional": false,
+      "description": "Hermetic OTLP/JSON self-traces (tools/emit_self_traces.py: the real metrics.otlp span builders over a synthetic define -> build -> verify -> land_gate Workstream, landing authorized by the real verification.land_gate) read by the host otel_traces Report Parser: spans present, zero error / orphan spans, service.name and factonio.phase on every span.",
+      "report": {
+        "parser": "otel_traces",
+        "path": "build/factonio/o11y/spans.json",
+        "required_attributes": [
+          "service.name",
+          "factonio.phase"
+        ]
+      }
     },
     {
       "name": "tests-python",
@@ -619,6 +688,16 @@
       "description": "The Quint trace replay passes on 5 real formal_verification.evaluate_verification_fast_path traces and rejects a forged trace claiming fast_path / Exploratory Checks skipped with subflag_bad Mechanical Checks (read-only, temp dir only).",
       "verified_commit": "c99022fff97958e2cbb5fd5e51fd870a9931e7ef",
       "verified_at": "2026-12-03T14:00:43Z",
+      "exit_code": 1
+    },
+    {
+      "name": "publish-merge-trace-sensitivity",
+      "command": "python3 tools/formal_trace_check.py --config .factonio/formal/publish_merge_trace.json --self-trace-publish-merge --json",
+      "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/publish_merge_trace.json --skip-model-check --trace .factonio/formal/publish_merge_invalid_trace.jsonl --json",
+      "timeout": 300,
+      "description": "The Quint trace replay passes on 6 real verification.land_gate traces and rejects a forged trace claiming a landing is allowed while the Verify verdict is missing (read-only, temp dir only).",
+      "verified_commit": "4eaed71c1b7143c787b506e710426a0439ad8c62",
+      "verified_at": "2026-12-11T10:20:56Z",
       "exit_code": 1
     },
     {
@@ -736,7 +815,8 @@
     "tools/check_repo_integrity.py",
     "tools/eval_skills.py",
     "tools/formal_trace_check.py",
-    "tools/generate_arch_map.py"
+    "tools/generate_arch_map.py",
+    "tools/emit_self_traces.py"
   ],
   "cache_env": {
     "RUFF_CACHE_DIR": "{cache_dir}/ruff",
@@ -755,6 +835,7 @@
     ".stryker-tmp",
     "htmlcov",
     "dist",
-    "coverage"
+    "coverage",
+    "build"
   ]
 }
