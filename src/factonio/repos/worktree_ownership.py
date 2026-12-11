@@ -271,12 +271,16 @@ def _admin_entry(admin_root: Path, name: str) -> dict[str, Any]:
             "target_exists": os.path.lexists(worktree) if worktree else True}
 
 
-def _admin_entries(main: Path) -> list[dict[str, Any]]:
-    """Every ``<common dir>/worktrees/<name>`` registration of ``main``'s repository (`_admin_entry`)."""
+def _admin_root(main: Path) -> Path:
     common = _facade._run_git_ro(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=main)
     if common.returncode != 0 or not common.stdout.strip():
         raise OSError(f"cannot resolve the git common dir: {git_err(common, 'rev-parse')}")
-    admin_root = Path(common.stdout.strip()) / "worktrees"
+    return Path(common.stdout.strip()) / "worktrees"
+
+
+def _admin_entries(main: Path) -> list[dict[str, Any]]:
+    """Every ``<common dir>/worktrees/<name>`` registration of ``main``'s repository (`_admin_entry`)."""
+    admin_root = _admin_root(main)
     if not is_real_dir(admin_root):
         return []
     return [_admin_entry(admin_root, name) for name in sorted(os.listdir(admin_root))]
@@ -304,15 +308,21 @@ def _prune_registration(main: Path, admin: Mapping[str, Any]) -> Optional[str]:
 
 
 def prune_owned(scope: Scope, out: WorktreeCleanup) -> None:
-    """Prune every dead owned registration that passes `metadata_prune_decision` into ``out``."""
+    """Prune every dead owned registration that passes `metadata_prune_decision` into ``out``, each judged on its
+    admin files and Kanban ownership re-read right before its own removal (never a snapshot from before the loop).
+    """
     roots = (scope.root, scope.workspaces)
     candidates = [a for a in _admin_entries(scope.root)
                   if a["worktree"] and a["target_exists"] is False and owned_worktree_label(a["worktree"], *roots)]
-    owners = _registration_owners(candidates, scope.board) if candidates else {}
-    for admin in candidates:
-        label = owned_worktree_label(admin["worktree"], *roots)
-        reason = metadata_prune_decision(admin, roots, owners)
+    admin_root = _admin_root(scope.root) if candidates else scope.root
+    for candidate in candidates:
+        label = owned_worktree_label(candidate["worktree"], *roots)
+        reason: Optional[str] = None
         try:
+            admin = _admin_entry(admin_root, str(candidate["name"]))
+            owners = _registration_owners([admin], scope.board) if admin["worktree"] else {}
+            reason = "changed since it was listed" if admin["worktree"] != candidate["worktree"] else \
+                metadata_prune_decision(admin, roots, owners)
             problem: Optional[str | Exception] = None if reason else _prune_registration(scope.root, admin)
         except Exception as exc:  # one registration's failure never stops the others
             problem = exc

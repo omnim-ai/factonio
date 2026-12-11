@@ -6,7 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from ..config.config import get_repo
 from .forge import FORGE_ERRORS, is_github, repo_forge, repo_identity
@@ -55,10 +55,15 @@ def worktree_age_days(wt_path: Path, now_ts: float) -> Optional[float]:
 
 
 _PR_STATE_RANK = {"OPEN": 0, "MERGED": 1, "CLOSED": 2}
+_PR_LIST_LIMIT = 200
+_BRANCH_PR_LIMIT = 100
 
 
-def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
-    """``gh pr list`` JSON for ``full_repo`` (routed to its GitHub Enterprise host), or the error message."""
+def _gh_pr_list(full_repo: str, *, head: Optional[str] = None, limit: int = _PR_LIST_LIMIT,
+                complete: bool = False) -> tuple[Any, Optional[str]]:
+    """``gh pr list`` JSON for ``full_repo`` (routed to its GitHub Enterprise host; with ``head`` only that head
+    branch's pull requests), or the error message. ``complete`` refuses a listing that reached ``limit``: it may be
+    truncated."""
     entry = get_repo(full_repo) or {"repo": full_repo}
     if is_local_only_repo(entry):
         return None, "local-only repository: no pull requests to look up"
@@ -68,7 +73,8 @@ def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
         host = repo_host(entry)
         proc = _facade._run_gh(
             ["pr", "list", "--repo", gh_repo_arg(full_repo, host), "--state", "all",
-             "--json", "number,state,isDraft,headRefName,headRefOid,isCrossRepository,url", "--limit", "200"],
+             *([f"--head={head}"] if head else []),
+             "--json", "number,state,isDraft,headRefName,headRefOid,isCrossRepository,url", "--limit", str(limit)],
             **gh_call_kwargs(host, timeout=30),
         )
     except ValueError as exc:
@@ -78,9 +84,12 @@ def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
     if proc.returncode != 0:
         return None, f"gh pr list failed: {(proc.stderr or proc.stdout or '').strip()[:200]}"
     try:
-        return json.loads(proc.stdout or "[]"), None
+        items = json.loads(proc.stdout or "[]")
     except ValueError:
         return None, "gh pr list returned invalid JSON"
+    if complete and (not isinstance(items, list) or len(items) >= limit):
+        return None, f"gh pr list reached its {limit}-pull-request limit; refusing a partial list"
+    return items, None
 
 
 def _forge_change_list(entry: dict[str, Any]) -> tuple[Any, Optional[str]]:
@@ -113,16 +122,26 @@ def list_prs_by_branch(full_repo: Optional[str]) -> tuple[dict[str, dict[str, An
     return by_branch, None
 
 
-def finished_change_heads(full_repo: Optional[str]) -> tuple[dict[str, set[str]], Optional[str]]:
-    """``{head branch: {lower-case full head SHA of each MERGED / CLOSED Change}}`` from the forge listing; a Change
-    without an authoritative full ``headRefOid`` or from a fork (``isCrossRepository`` not ``False``) contributes
-    nothing, and a branch with any ``OPEN`` Change is never finished (``OPEN`` > ``MERGED`` > ``CLOSED``)."""
+def finished_change_heads(full_repo: Optional[str], branches: Optional[Iterable[str]] = None,
+                          ) -> tuple[dict[str, set[str]], Optional[str]]:
+    """``{head branch: {lower-case full head SHA of each MERGED / CLOSED Change}}`` from the forge listing (on
+    GitHub one ``--head`` query per ``branches`` entry, else one repository-wide query); a Change without an
+    authoritative full ``headRefOid`` or from a fork (``isCrossRepository`` not ``False``) contributes nothing, and
+    a branch with any ``OPEN`` Change is never finished. Fail closed: any lookup error, or a GitHub listing that
+    reached its limit (possibly truncated), yields ``({}, error)``, never a partial answer."""
     if not full_repo:
         return {}, "no GitHub repository known"
-    items, error = _gh_pr_list(full_repo)
-    if error is not None:
-        return {}, error
-    prs = [pr for pr in (items if isinstance(items, list) else []) if isinstance(pr, dict)]
+    wanted = None if branches is None else set(branches)
+    # shortcut: a non-GitHub forge re-lists every Change per branch; filter by source branch if sweeps grow large.
+    queries: list[tuple[Optional[str], int]] = \
+        [(None, _PR_LIST_LIMIT)] if wanted is None else [(b, _BRANCH_PR_LIMIT) for b in sorted(wanted)]
+    prs: list[dict[str, Any]] = []
+    for head, limit in queries:
+        items, error = _gh_pr_list(full_repo, head=head, limit=limit, complete=True)
+        if error is not None:
+            return {}, error
+        prs += [pr for pr in (items if isinstance(items, list) else []) if isinstance(pr, dict)
+                and (wanted is None or pr.get("headRefName") in wanted)]
     live = {pr.get("headRefName") for pr in prs if str(pr.get("state") or "").upper() not in ("MERGED", "CLOSED")}
     heads: dict[str, set[str]] = {}
     for pr in prs:

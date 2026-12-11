@@ -187,6 +187,15 @@ def _settle_detached(scope: Scope, job: _Job, path: str, settle: _Settle, out: W
               f"left detached at {job.sha[:12]}, its branch was kept: {why}")
 
 
+def _prune_first(scope: Scope, out: WorktreeCleanup) -> None:
+    """Prune dead owned registrations before releasing a branch, so a dead registration on it neither holds the
+    branch nor its ignored-data siblings; a raising prune is reported and never blocks the release."""
+    try:
+        prune_owned(scope, out)
+    except Exception as exc:  # pruning is best-effort; branch housekeeping still runs
+        note_error(out, scope, None, None, exc)
+
+
 def _checkout_of(entry_or_checkout: Mapping[str, Any] | str | Path) -> Path:
     checkout = entry_checkout(entry_or_checkout) if isinstance(entry_or_checkout, Mapping) else \
         Path(entry_or_checkout)
@@ -203,9 +212,9 @@ def housekeep_branch(
     """Implicit housekeeping of ``branch`` at exactly ``sha`` after ``trigger`` succeeded: owned worktrees holding it
     are removed (clean) or detached (ignored data, only when the branch is about to be deleted, else held) per
     `release_decision`; with ``delete_branch`` a Factonio worker branch (`is_factonio_worker_branch`, never the
-    default branch) no worktree or active card holds is compare-and-deleted at ``sha``; dead owned registrations
-    are pruned. ``merged`` is the ``archive`` trigger's merge fact. Never raises: every failure lands in ``errors``;
-    re-running is a no-op."""
+    default branch) no worktree or active card holds is compare-and-deleted at ``sha``, after dead owned
+    registrations are pruned. ``merged`` is the ``archive`` trigger's merge fact. Never raises: every failure lands
+    in ``errors``; re-running is a no-op."""
     out = empty_cleanup()
     scope = loose_scope(entry_or_checkout)
     try:
@@ -216,8 +225,8 @@ def housekeep_branch(
         facts: dict[str, Any] = {"pushed": _sha_pushed(scope.root, sha)} if trigger == "card_exit" else \
             {"merged": merged}
         protected = protected_branches(scope.root, entry_or_checkout) | default_branches(scope.root)
+        _prune_first(scope, out)
         _housekeep(scope, _Job(branch, sha, trigger, facts, delete_branch, protected, holder), out)
-        prune_owned(scope, out)
     except Exception as exc:  # housekeeping never breaks the primary operation
         note_error(out, scope, None, None, exc)
     return out
@@ -271,17 +280,17 @@ def sweep_archived_cards(
     """After `archive_workstream`: for each ``archived`` card in ``cards`` (rows with ``status``,
     ``workspace_path``, ``branch_name``), release its live workspace worktree and compare-and-delete its Factonio
     worker branch only when its exact current SHA is an ancestor of the resolved base ref or is the recorded head
-    of a ``MERGED`` / ``CLOSED`` Change for that branch (else ``held``); then prune dead owned registrations.
+    of a ``MERGED`` / ``CLOSED`` Change for that branch (else ``held``), after pruning dead owned registrations.
     Never raises."""
     out = empty_cleanup()
     scope = loose_scope(entry)
     try:
         scope = housekeep_scope(_checkout_of(entry), kanban_db_path, board)
         default = str(entry.get("default_branch") or "main")
-        _sweep(scope, entry, cards, (resolve_base_ref(scope.root, default, base_ref),
-                                     protected_branches(scope.root, entry, base_ref) | default_branches(scope.root)),
-               holder, out)
-        prune_owned(scope, out)
+        base = (resolve_base_ref(scope.root, default, base_ref),
+                protected_branches(scope.root, entry, base_ref) | default_branches(scope.root))
+        _prune_first(scope, out)
+        _sweep(scope, entry, cards, base, holder, out)
     except Exception as exc:  # archiving already happened: report only
         note_error(out, scope, None, None, exc)
     return out
@@ -293,7 +302,7 @@ def _sweep(scope: Scope, entry: Mapping[str, Any], cards: Sequence[Mapping[str, 
     if err:
         raise OSError(err)
     by_path = {Path(str(e["path"])).resolve(): e for e in listing[1:] if e.get("branch") and not e.get("bare")}
-    heads: dict[str, dict[str, set[str]]] = {}
+    heads: dict[str, set[str]] = {}
     seen: set[str] = set()
     for card in cards:
         try:
@@ -326,13 +335,14 @@ def _archived_target(scope: Scope, card: Mapping[str, Any], by_path: Mapping[Pat
 
 
 def _landed(scope: Scope, entry: Mapping[str, Any], target: tuple[str, str], base: Optional[str],
-            heads: dict[str, dict[str, set[str]]]) -> bool:
+            heads: dict[str, set[str]]) -> bool:
     """Whether ``target``'s exact sha is in ``base``, or is the recorded head SHA of a ``MERGED`` / ``CLOSED``
-    Change for its branch (`finished_change_heads`, looked up once). A branch-name-only match never counts: new
-    local commits on a branch whose earlier Change closed stay unmerged."""
+    Change for its branch (`finished_change_heads` of that branch, looked up once; a failed or possibly truncated
+    lookup finds none). A branch-name-only match never counts: new local commits on a branch whose earlier Change
+    closed stay unmerged."""
     branch, sha = target
     if base and _facade._run_git_ro(["merge-base", "--is-ancestor", sha, base], cwd=scope.root).returncode == 0:
         return True
-    if "by_branch" not in heads:
-        heads["by_branch"] = finished_change_heads(entry.get("repo"))[0]
-    return bool(sha) and sha.lower() in heads["by_branch"].get(branch, set())
+    if branch not in heads:
+        heads[branch] = finished_change_heads(entry.get("repo"), [branch])[0].get(branch, set())
+    return bool(sha) and sha.lower() in heads[branch]

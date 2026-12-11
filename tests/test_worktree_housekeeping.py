@@ -489,7 +489,8 @@ class TestCardExitAndArchiveSweep(unittest.TestCase):
 
 
 class _FakeGh:
-    """``gh pr list --json ...`` returning ``items``; records every argv."""
+    """``gh pr list --json ...`` over ``items`` (newest first) like GitHub: ``--head=<branch>`` filters and
+    ``--limit`` caps; records every argv."""
 
     def __init__(self, items: list[dict[str, Any]]) -> None:
         self.items = items
@@ -497,8 +498,167 @@ class _FakeGh:
 
     def __call__(self, args: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(args))
-        return subprocess.CompletedProcess(args, 0, json.dumps(self.items), "")
+        heads = [a[len("--head="):] for a in args if a.startswith("--head=")]
+        rows = [i for i in self.items if not heads or i.get("headRefName") == heads[0]]
+        return subprocess.CompletedProcess(args, 0, json.dumps(rows[:int(args[args.index("--limit") + 1])]), "")
 
+
+def _pr(number: int, state: str, sha: str, branch: str = BRANCH) -> dict[str, Any]:
+    return {"number": number, "state": state, "headRefName": branch, "headRefOid": sha, "url": "u",
+            "isCrossRepository": False}
+
+
+def _after_first_prune(spy: _GitSpy, then: Any) -> None:
+    """Run ``then(<removed path>)`` right after the first successful ``git worktree remove``."""
+    real, done = spy.real, []
+
+    def run(args: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        proc = real(args, **kw)
+        if args[:2] == ["worktree", "remove"] and proc.returncode == 0 and not done:
+            done.append(args[2])
+            then(args[2])
+        return proc
+
+    spy.real = run
+
+
+class TestRetry6PanelRegressions(unittest.TestCase):
+    """Verification panel `vp_8ed0e301a8`: complete Change discovery, per-candidate ownership, prune first."""
+
+    def _archive(self, fx: _Fixture, path: Path, items: list[dict[str, Any]]) -> tuple[dict[str, Any], _FakeGh]:
+        from factonio.repos.worktrees import sweep_archived_cards
+
+        gh = _FakeGh(items)
+        entry = {"path": str(fx.repo), "default_branch": "main", "repo": "acme/app"}
+        with mock.patch("factonio.repos._run_gh", gh):
+            out = sweep_archived_cards(entry, [{"status": "archived", "workspace_path": str(path)}])
+        self.assertEqual(out["errors"], [])
+        return dict(out), gh
+
+    def test_an_open_change_beyond_the_first_200_pull_requests_holds_the_branch(self) -> None:
+        from factonio.repos.worktree_remote import finished_change_heads
+
+        for open_pr in (True, False):
+            with self.subTest(open_pr=open_pr), _scratch() as (fx, spy):
+                path, sha = fx.worktree()
+                others = [_pr(n, "MERGED", "a" * 40, f"acme/t_{n:x}-o") for n in range(249, 1, -1)]
+                items = [_pr(250, "CLOSED", sha), *others, *([_pr(1, "OPEN", sha)] if open_pr else [])]
+                with mock.patch("factonio.repos._run_gh", _FakeGh(items)):
+                    heads, err = finished_change_heads("acme/app")  # repository-wide: capped, so refused
+                self.assertEqual((heads, err), ({}, "gh pr list reached its 200-pull-request limit; refusing a "
+                                                    "partial list"))
+                out, gh = self._archive(fx, path, items)
+                self.assertIn(f"--head={BRANCH}", gh.calls[0])
+                if open_pr:
+                    self.assertEqual((out["removed"], out["branches_deleted"]), ([], []))
+                    self.assertIn({"worktree": WT, "branch": BRANCH,
+                                   "reason": "not merged into base and no merged/closed Change"}, out["held"])
+                    self.assertEqual((path.is_dir(), fx.branch_sha()), (True, sha))
+                else:  # the same >200-PR repository still releases a branch whose only Change closed
+                    self.assertEqual(out["branches_deleted"], [{"branch": BRANCH, "sha": sha}])
+                    self.assertEqual((out["held"], path.exists()), ([], False))
+                spy.assert_never_forced_or_pruned(self)
+
+    def test_a_branch_listing_that_reaches_its_limit_fails_closed(self) -> None:
+        with _scratch() as (fx, spy):
+            path, sha = fx.worktree()
+            before = _snapshot(path)
+            out, _gh = self._archive(fx, path, [_pr(n, "CLOSED", sha) for n in range(100, 0, -1)])
+            self.assertEqual((out["removed"], out["detached"], out["branches_deleted"]), ([], [], []))
+            self.assertIn({"worktree": None, "branch": BRANCH,
+                           "reason": "not merged into base and no merged/closed Change"}, out["held"])
+            self.assertEqual((_snapshot(path), fx.branch_sha()), (before, sha))
+            spy.assert_never_forced_or_pruned(self)
+
+    def test_ownership_is_reread_before_each_metadata_prune(self) -> None:
+        for how in ("kanban vanished", "card claims it"):
+            with self.subTest(how), _scratch() as (fx, spy):
+                self._prune_while(fx, spy, how)
+                spy.assert_never_forced_or_pruned(self)
+
+    def _prune_while(self, fx: _Fixture, spy: _GitSpy, how: str) -> None:
+        """Two dead owned registrations; right after the first is pruned, Kanban vanishes or a card claims the other."""
+        from factonio.repos.worktrees import empty_cleanup, prune_owned_worktree_metadata
+
+        dead = [fx.repo / ".worktrees" / "t_0e", fx.ws_root / "t_0f" / "review"]
+        for p in dead:
+            _git(fx.repo, "worktree", "add", "-q", "--detach", str(p), "main")
+            shutil.rmtree(p)
+        db, seen = Path(os.environ["HERMES_KANBAN_DB"]), {}
+
+        def claim(first: str) -> None:
+            (seen["second"],) = [p for p in dead if str(p) != first]
+            if how == "kanban vanished":
+                db.unlink()
+            else:
+                seen["card"] = _card(seen["second"])
+
+        _after_first_prune(spy, claim)
+        before = fx.admin_dirs()
+        out = prune_owned_worktree_metadata(fx.repo, out=empty_cleanup())
+        reason = "ownership could not be verified (Kanban unreadable)" if how == "kanban vanished" else \
+            f"is the workspace of active card {seen['card']}"
+        label = ".worktrees/t_0e" if seen["second"] == dead[0] else "kanban-workspaces/t_0f/review"
+        self.assertEqual(out["held"], [{"worktree": label, "branch": None, "reason": reason}])
+        self.assertEqual((len(out["pruned_metadata"]), out["errors"]), (1, []))
+        (left,) = fx.admin_dirs()
+        self.assertEqual(before - {left}, {out["pruned_metadata"][0]["admin"]})
+        gitdir = (fx.repo / ".git" / "worktrees" / left / "gitdir").read_text(encoding="utf-8").strip()
+        self.assertEqual(gitdir, f"{seen['second']}/.git")
+
+    def test_a_dead_owned_registration_on_the_branch_is_pruned_before_landing(self) -> None:
+        from factonio.repos.worktrees import housekeep_branch
+
+        for sibling in (False, True):
+            with self.subTest(sibling=sibling), _scratch() as (fx, spy):
+                path, sha = fx.worktree()
+                _git(fx.repo, "merge", "-q", "--ff-only", BRANCH)
+                if sibling:  # a live ignored-data worktree plus a dead Kanban review registration on the branch
+                    (path / ".env").write_bytes(b"KEEP=1\n")
+                    dead, label, admin = fx.ws_root / "t_0f" / "review", "kanban-workspaces/t_0f/review", "review"
+                    _git(fx.repo, "worktree", "add", "-q", "--force", str(dead), BRANCH)
+                else:
+                    dead, label, admin = path, WT, "t_0a1b2c"
+                shutil.rmtree(dead)
+                land = {"trigger": "land", "delete_branch": True}
+                out = housekeep_branch(str(fx.repo), BRANCH, sha, **land)
+                self.assertEqual(out["pruned_metadata"], [{"worktree": label, "admin": admin}])
+                self.assertEqual((out["branches_deleted"], out["held"], out["errors"], out["removed"]),
+                                 ([{"branch": BRANCH, "sha": sha}], [], [], []))
+                self.assertEqual([d["worktree"] for d in out["detached"]], [WT] if sibling else [])
+                self.assertEqual((fx.branch_sha(), fx.admin_dirs()), ("", {"t_0a1b2c"} if sibling else set()))
+                self.assertEqual(housekeep_branch(str(fx.repo), BRANCH, sha, **land), {k: [] for k in CLEANUP_KEYS})
+                spy.assert_never_forced_or_pruned(self)
+
+    def test_a_dead_owned_registration_on_an_archived_branch_is_pruned_before_the_sweep(self) -> None:
+        from factonio.repos.worktrees import sweep_archived_cards
+
+        with _scratch() as (fx, spy):
+            path, sha = fx.worktree()
+            _git(fx.repo, "merge", "-q", "--ff-only", BRANCH)
+            shutil.rmtree(path)
+            entry = {"path": str(fx.repo), "default_branch": "main", "repo": None}
+            cards = [{"status": "archived", "workspace_path": str(path), "branch_name": BRANCH}]
+            out = sweep_archived_cards(entry, cards)
+            self.assertEqual(out["pruned_metadata"], [{"worktree": WT, "admin": "t_0a1b2c"}])
+            self.assertEqual((out["branches_deleted"], out["held"], out["errors"]),
+                             ([{"branch": BRANCH, "sha": sha}], [], []))
+            self.assertEqual((fx.branch_sha(), fx.admin_dirs()), ("", set()))
+            self.assertEqual(sweep_archived_cards(entry, cards), {k: [] for k in CLEANUP_KEYS})
+            spy.assert_never_forced_or_pruned(self)
+
+    def test_a_raising_prune_never_blocks_branch_housekeeping(self) -> None:
+        from factonio.repos import worktree_housekeeping as engine
+        from factonio.repos.worktrees import housekeep_branch
+
+        with _scratch() as (fx, _spy):
+            path, sha = fx.worktree()
+            with mock.patch.object(engine, "prune_owned", side_effect=OSError("prune boom")):
+                out = housekeep_branch(str(fx.repo), BRANCH, sha, trigger="land", delete_branch=True)
+            self.assertEqual(out["errors"], [{"worktree": None, "branch": None, "error": "OSError: prune boom"}])
+            self.assertEqual((out["removed"], out["branches_deleted"]),
+                             ([{"worktree": WT, "branch": BRANCH}], [{"branch": BRANCH, "sha": sha}]))
+            self.assertFalse(path.exists())
 
 
 def _dead(fx: _Fixture) -> dict[str, Path]:
@@ -1003,6 +1163,25 @@ class TestGitLabFinishedChanges(unittest.TestCase):
                 self.assertEqual(out["branches_deleted"], [{"branch": BRANCH, "sha": sha}])
                 self.assertEqual((path.exists(), fx.branch_sha()), (False, ""))
                 spy.assert_never_forced_or_pruned(self)
+
+    def test_an_overflowing_mr_listing_fails_closed(self) -> None:
+        from factonio.adapters.forges.common import ForgeError
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.repos import add_repo
+        from factonio.repos.worktree_remote import finished_change_heads
+        from factonio.repos.worktrees import sweep_archived_cards
+
+        with _scratch() as (fx, spy):
+            path, sha = fx.worktree()
+            entry = add_repo("https://gitlab.com/grp/app", local_path=str(fx.repo), clone=False,
+                             inspect_remote=False)["repo"]
+            with mock.patch.object(GitLabForgeAdapter, "_paged", side_effect=ForgeError("exceeds 50 pages")):
+                heads, err = finished_change_heads(entry["repo"], [BRANCH])
+                out = sweep_archived_cards(entry, [{"status": "archived", "workspace_path": str(path)}])
+            self.assertEqual((heads, err), ({}, "change listing failed: exceeds 50 pages"))
+            self.assertEqual((out["removed"], out["branches_deleted"]), ([], []))
+            self.assertEqual((path.is_dir(), fx.branch_sha()), (True, sha))
+            spy.assert_never_forced_or_pruned(self)
 
     def test_open_stale_fork_or_unauthoritative_mrs_hold(self) -> None:
         cases: dict[str, Any] = {
