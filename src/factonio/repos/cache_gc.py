@@ -36,7 +36,7 @@ from ..harness.dep_snapshot import store_entries
 from ..harness.schema import cache_env_subpaths
 from ..harness.work_root import SLOT_COUNT
 from .registry import RepoNotFoundError
-from .worktrees import SIZE_NOTE, human_size, logical_size
+from .worktree_size import SIZE_NOTE, human_size, logical_size
 
 SELECTORS = ("deps", "orphans", "work", "tool_caches")
 OWNER_ONLY_ERROR = ("`hermes factonio cache prune` is owner-only: run it outside the factonio worker profile and "

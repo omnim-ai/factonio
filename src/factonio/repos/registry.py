@@ -2,38 +2,25 @@
 
 from __future__ import annotations
 
-import json
-import os
 import sys
-from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional
-from urllib.parse import urlsplit
+from typing import Any, Optional
 
 from ..config.config import (
     DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS,
-    MERGE_POLICIES,
-    PUBLISH_POLICIES,
-    RIGOR_LEVELS,
     get_repo,
     list_repos,
     load_settings,
     repos_store_lock,
-    resolve_default_max_retries,
     resolve_publish_policy,
     save_settings,
-    strict_gate_verify_on_ci,
-    strict_generated_rebuild_command,
-    strict_merge_method,
-    strict_overlap_rebase_policy,
 )
 from ..foundation.ports import ForgeError, RepoIdentity
 from ..foundation.registries import FORGE_REGISTRY, infer_forge_from_url_host, resolve_repo_forge_id
 from ..foundation.validators import (
     LOCAL_REPO_OWNER,
     derive_local_repo_name,
-    DEFAULT_GITHUB_HOST,
     DEFAULT_GITLAB_HOST,
     parse_forge_repo_spec,
     has_local_owner,
@@ -41,11 +28,48 @@ from ..foundation.validators import (
     is_network_remote_url,
     normalize_repo,
     validate_default_branch,
-    validate_opt_in,
     validate_retry_limit,
 )
-from ..foundation.vocabulary import FORGE_IDS, REPO_OPT_IN_FIELDS
-from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo
+from ..foundation.vocabulary import FORGE_IDS
+from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo
+from .repo_origin import (
+    forge_name as _forge_name, git_origin_url as _git_origin_url, parse_github_origin,
+    refuse_malformed_network_origin as _refuse_malformed_network_origin, same_repo as _same_repo,
+    stored_host as _stored_host,
+)
+from .repo_checkout import (
+    assert_checkout_unclaimed as _assert_checkout_unclaimed, canonical_path as _canonical_path,
+    choose_default_checkout_path as choose_default_checkout_path, local_checkout as _local_checkout,
+    other_checkout_paths as _other_registered_paths, resolve_checkout as _resolve_checkout,
+    saved_checkout as _saved_checkout,
+)
+from .repo_github import (
+    extract_required_checks as extract_required_checks, fetch_required_checks,
+    inspect_github_repo as inspect_github_repo, web_url as _web_url,
+)
+from .repo_fields import (
+    AGENT_EDITABLE_REPO_FIELDS as AGENT_EDITABLE_REPO_FIELDS, CLEARABLE_REPO_FIELDS, EDITABLE_REPO_FIELDS,
+    OWNER_ONLY_REPO_FIELDS as OWNER_ONLY_REPO_FIELDS, default_max_retries as _default_max_retries,
+    existing_max_retries as _existing_max_retries, owner_only_fields_error as owner_only_fields_error,
+    validate_design_override as _validate_design_override, validate_editable_fields as _validate_editable_fields,
+    validate_gate_verify_on_ci_override as validate_gate_verify_on_ci_override,
+    validate_generated_rebuild_command_override as validate_generated_rebuild_command_override,
+    validate_merge_method_override as validate_merge_method_override, validate_merge_policy as _validate_merge_policy,
+    validate_overlap_rebase_policy_override as validate_overlap_rebase_policy_override, validate_publish_policy,
+)
+# Public names importable from this module before the split.
+from ..config.config import (
+    MERGE_POLICIES as MERGE_POLICIES, PUBLISH_POLICIES as PUBLISH_POLICIES, RIGOR_LEVELS as RIGOR_LEVELS,
+    resolve_default_max_retries as resolve_default_max_retries, strict_gate_verify_on_ci as strict_gate_verify_on_ci,
+    strict_generated_rebuild_command as strict_generated_rebuild_command, strict_merge_method as strict_merge_method,
+    strict_overlap_rebase_policy as strict_overlap_rebase_policy,
+)
+from ..foundation.validators import DEFAULT_GITHUB_HOST as DEFAULT_GITHUB_HOST, validate_opt_in as validate_opt_in
+from ..foundation.vocabulary import REPO_OPT_IN_FIELDS as REPO_OPT_IN_FIELDS
+from .git_ops import gh_api_args as gh_api_args
+
+_parse_github_origin = parse_github_origin
+_fetch_required_checks = fetch_required_checks
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -56,258 +80,6 @@ class RepoNotFoundError(LookupError):
 
 
 _UNSET: Any = object()
-
-EDITABLE_REPO_FIELDS: tuple[str, ...] = (
-    "merge_policy",
-    "merge_method",
-    "publish_policy",
-    "max_retries",
-    "default_branch",
-    "design_provider",
-    "design_approval",
-    "default_rigor",
-    "gate_verify_on_ci",
-    "overlap_rebase_policy",
-    "generated_rebuild_command",
-    *REPO_OPT_IN_FIELDS,
-)
-
-# Safety/policy fields only the owner may set (owner CLI and Dashboard `PATCH /repos/{slug}`); agent tools and
-# worker-profile CLI runs refuse them. Every other EDITABLE_REPO_FIELDS entry stays agent-editable.
-OWNER_ONLY_REPO_FIELDS: frozenset[str] = frozenset({
-    "merge_policy", "publish_policy", "generated_rebuild_command", "gate_verify_on_ci", "overlap_rebase_policy",
-    "default_rigor", "design_approval", *REPO_OPT_IN_FIELDS,
-})
-AGENT_EDITABLE_REPO_FIELDS: tuple[str, ...] = (
-    "merge_method", "max_retries", "default_branch", "design_provider",
-)
-
-
-def owner_only_fields_error(fields: Any) -> Optional[str]:
-    """Actionable refusal naming the owner-only fields present in ``fields`` (``None`` when there are none)."""
-    found = sorted(OWNER_ONLY_REPO_FIELDS.intersection(fields))
-    if not found:
-        return None
-    return (
-        f"Owner-only field(s) {', '.join(found)} cannot be set by an agent or from the factonio worker profile: "
-        "the owner sets them with `hermes factonio add|update <repo>` (outside the worker profile) or the "
-        "Dashboard Repository settings (PATCH /repos/{slug}). Agent-editable fields: "
-        f"{', '.join(AGENT_EDITABLE_REPO_FIELDS)}."
-    )
-
-
-# Fields whose `None` (inherit) value removes the per-repo override instead of storing null.
-CLEARABLE_REPO_FIELDS = frozenset(
-    {
-        "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "overlap_rebase_policy",
-        "generated_rebuild_command", "merge_method",
-    }
-)
-
-_INHERIT_TOKENS = frozenset({"", "inherit", "default"})
-
-
-def _validate_merge_policy(value: Any) -> str:
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in MERGE_POLICIES:
-            return norm
-    raise ValueError(f"merge_policy must be one of {', '.join(MERGE_POLICIES)}; got {value!r}")
-
-
-def validate_publish_policy(value: Any) -> str:
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in PUBLISH_POLICIES:
-            return norm
-    raise ValueError(f"publish_policy must be one of {', '.join(PUBLISH_POLICIES)}; got {value!r}")
-
-
-def _existing_max_retries(existing: dict[str, Any]) -> Any:
-    """The entry's own Retry limit: a present ``max_retries`` wins and must be valid (fail closed), else the
-    historical persisted ``max_fix_rounds`` (``None`` when the entry has neither)."""
-    if "max_retries" in existing:
-        return validate_retry_limit(existing["max_retries"])
-    return existing.get("max_fix_rounds")
-
-
-def _default_max_retries() -> int:
-    """Global Retry limit (``default_max_retries`` > historical ``default_max_fix_rounds`` > 3) read strictly from the
-    root config.yaml; an explicit invalid value (including ``null``) or an unreadable file fails closed."""
-    limit = resolve_default_max_retries()
-    if limit is None:
-        raise ValueError("default_max_retries must be an integer >= 1 in a readable config.yaml; "
-                         "pass max_retries explicitly")
-    return limit
-
-
-def _validate_design_override(field: str, value: Any, allowed: tuple[str, ...]) -> Optional[str]:
-    """Validate a per-repo design override; returns None when the override should be cleared."""
-    if value is None:
-        return None
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in _INHERIT_TOKENS:
-            return None
-        if norm in allowed:
-            return norm
-    raise ValueError(
-        f"{field} must be one of {', '.join(allowed)} (or 'inherit'/null to use the global default); got {value!r}"
-    )
-
-
-def _validate_rigor_override(value: Any) -> Optional[str]:
-    """Validate a per-repo ``default_rigor``; returns None when the override should be cleared."""
-    return _validate_design_override("default_rigor", value, RIGOR_LEVELS)
-
-
-def validate_gate_verify_on_ci_override(value: Any) -> Optional[str]:
-    """Validate a per-repo ``gate_verify_on_ci``; ``None`` (or ``"inherit"``) clears the override.
-
-    Unlike the design overrides, ``""`` is not an inherit token: it, non-strings and unknown policies raise
-    ``ValueError`` so a blank form field can never silently drop the CI pre-gate override.
-    """
-    if value is None or (isinstance(value, str) and value.strip().lower() == "inherit"):
-        return None
-    return strict_gate_verify_on_ci(value, source="gate_verify_on_ci")
-
-
-def validate_overlap_rebase_policy_override(value: Any) -> Optional[str]:
-    """Validate a per-repo ``overlap_rebase_policy``; ``None`` (or ``"inherit"``) clears the override.
-
-    ``""``, ``"default"``, non-strings and unknown policies raise ``ValueError`` so a blank form field can never
-    silently change how the Merge Gate treats trunk overlap.
-    """
-    if value is None or (isinstance(value, str) and value.strip().lower() == "inherit"):
-        return None
-    return strict_overlap_rebase_policy(value, source="overlap_rebase_policy")
-
-
-def validate_merge_method_override(value: Any) -> Optional[str]:
-    """Validate a per-repo ``merge_method``; ``None`` (or ``"inherit"``) clears the override.
-
-    ``""``, ``"default"``, non-strings and unknown methods raise ``ValueError`` so a blank form field can never
-    silently change how the Merge Gate merges.
-    """
-    if value is None or (isinstance(value, str) and value.strip().lower() == "inherit"):
-        return None
-    return strict_merge_method(value, source="merge_method")
-
-
-def validate_generated_rebuild_command_override(value: Any) -> Optional[list[str]]:
-    """Validate a per-repo ``generated_rebuild_command`` argv; only ``None`` clears it.
-
-    ``""``, ``[]``, a bare string, ``"inherit"`` and any invalid element raise ``ValueError``.
-    """
-    if value is None:
-        return None
-    return strict_generated_rebuild_command(value, source="generated_rebuild_command")
-
-
-_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
-    "merge_policy": _validate_merge_policy,
-    "merge_method": validate_merge_method_override,
-    "publish_policy": validate_publish_policy,
-    "max_retries": validate_retry_limit,
-    "default_branch": validate_default_branch,
-    "design_provider": lambda v: _validate_design_override("design_provider", v, DESIGN_PROVIDERS),
-    "design_approval": lambda v: _validate_design_override("design_approval", v, DESIGN_APPROVAL_POLICIES),
-    "default_rigor": _validate_rigor_override,
-    "gate_verify_on_ci": validate_gate_verify_on_ci_override,
-    "overlap_rebase_policy": validate_overlap_rebase_policy_override,
-    "generated_rebuild_command": validate_generated_rebuild_command_override,
-    **{field: partial(validate_opt_in, source=field) for field in REPO_OPT_IN_FIELDS},
-}
-
-
-def _validate_editable_fields(fields: dict[str, Any]) -> dict[str, Any]:
-    """Validate supplied editable fields; returns normalized values (None = clear override)."""
-    validated: dict[str, Any] = {}
-    for field, value in fields.items():
-        validator = _FIELD_VALIDATORS.get(field)
-        if validator is None:
-            raise ValueError(f"Unknown editable repository field {field!r}")
-        validated[field] = validator(value)
-    return validated
-
-
-def _parse_json_object(text: str) -> Any:
-    try:
-        return json.loads(text)
-    except ValueError:
-        return {}
-
-
-def _gh_json_dict(args: list[str], host: Optional[str] = None) -> Any:
-    """Run a `gh` command and parse its JSON stdout; `{}` on failure or empty output."""
-    proc = _facade._run_gh(gh_api_args(args, host), **gh_call_kwargs(host))
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return {}
-    return _parse_json_object(proc.stdout)
-
-
-def _web_url(full_repo: str, host: Optional[str]) -> str:
-    return f"https://{host or 'github.com'}/{full_repo}"
-
-
-def _fetch_repo_metadata(full_repo: str, host: Optional[str] = None) -> tuple[str, str, Optional[bool]]:
-    data = _gh_json_dict(["repo", "view", gh_repo_arg(full_repo, host), "--json", "defaultBranchRef,url,isPrivate"], host)
-    branch_ref = data.get("defaultBranchRef")
-    # The remote name is untrusted: validate it before any `gh api .../branches/<name>/...` call or repos.json write.
-    default_branch = validate_default_branch(branch_ref["name"]) \
-        if isinstance(branch_ref, dict) and branch_ref.get("name") else "main"
-    repo_url = str(data["url"]) if data.get("url") else _web_url(full_repo, host)
-    is_private = bool(data["isPrivate"]) if "isPrivate" in data else None
-    return default_branch, repo_url, is_private
-
-
-def _context_names(items: Any, key: Optional[str] = None) -> list[str]:
-    """Non-empty string names from a list of strings (``key is None``) or of ``{key: name}`` objects."""
-    if not isinstance(items, list):
-        return []
-    values = items if key is None else [item.get(key) for item in items if isinstance(item, dict)]
-    return [v for v in values if isinstance(v, str) and v.strip()]
-
-
-def extract_required_checks(protection_payload: Any, rules_payload: Any) -> list[str]:
-    """Required status-check names from legacy branch protection, then Repository Rulesets (deduped, in order).
-
-    ``protection_payload`` is the ``.../protection/required_status_checks`` object; ``rules_payload`` is the
-    ``.../rules/branches/<branch>`` list. Any other shape contributes nothing.
-    """
-    names: list[str] = []
-    if isinstance(protection_payload, dict):
-        names += _context_names(protection_payload.get("contexts"))
-        names += _context_names(protection_payload.get("checks"), "context")
-    if isinstance(rules_payload, list):
-        for rule in rules_payload:
-            if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
-                params = rule.get("parameters")
-                if isinstance(params, dict):
-                    names += _context_names(params.get("required_status_checks"), "context")
-    return list(dict.fromkeys(names))
-
-
-def _fetch_required_checks(full_repo: str, default_branch: str, host: Optional[str] = None) -> list[str]:
-    pdata = _gh_json_dict(
-        ["api", f"repos/{full_repo}/branches/{default_branch}/protection/required_status_checks"], host
-    )
-    rdata = _gh_json_dict(["api", f"repos/{full_repo}/rules/branches/{default_branch}"], host)
-    return extract_required_checks(pdata, rdata)
-
-
-def inspect_github_repo(full_repo: str, host: Optional[str] = None) -> dict[str, Any]:
-    """Query default branch and required status checks via `gh api` (best-effort; ``host`` = GitHub Enterprise)."""
-    default_branch, repo_url, is_private = _fetch_repo_metadata(full_repo, host)
-    required_checks = _fetch_required_checks(full_repo, default_branch, host)
-    return {
-        "repo": full_repo,
-        "url": repo_url,
-        "is_private": is_private,
-        "default_branch": default_branch,
-        "required_checks": required_checks,
-        "has_required_checks": bool(required_checks),
-    }
 
 
 def _ensure_hermes_project(slug: str, full_repo: str, local_path: Path) -> Optional[str]:
@@ -379,136 +151,6 @@ def _resolve_design_updates(design_provider: Any, design_approval: Any) -> dict[
     return design_updates
 
 
-# Origin URL schemes git reaches a forge through -> ``user[:password]@`` userinfo before the host: allowed (None),
-# required (True: GitHub's SSH transport needs a user) or refused (False: ``git://`` has no userinfo).
-_ORIGIN_USERINFO: dict[str, Optional[bool]] = {"https": None, "http": None, "ssh": True, "git": False}
-
-
-def _split_url_origin(raw: str) -> Optional[tuple[str, str]]:
-    """``(host[:port], path)`` of an ``http(s)://`` / ``ssh://`` / ``git://`` URL; userinfo dropped."""
-    try:
-        parts = urlsplit(raw)
-        _ = parts.port  # raises ValueError on a malformed port
-    except ValueError:
-        return None
-    if parts.scheme not in _ORIGIN_USERINFO or parts.query or parts.fragment:
-        return None
-    return parts.netloc.rpartition("@")[2], parts.path.removeprefix("/")
-
-
-def _userinfo_fits_scheme(raw: str) -> bool:
-    """Whether a URL origin's userinfo presence matches :data:`_ORIGIN_USERINFO` (SCP-like origins always fit)."""
-    scheme, sep, rest = raw.partition("://")
-    policy = _ORIGIN_USERINFO.get(scheme.lower()) if sep else None
-    return policy is None or policy == ("@" in rest.partition("/")[0])
-
-
-def _split_origin(raw: str) -> Optional[tuple[str, str]]:
-    """``(host, path)`` of a URL or SCP-like ``[user@]host:path`` origin, else ``None`` (never coerced)."""
-    if not raw.isprintable() or any(ch.isspace() for ch in raw):
-        return None
-    if "://" in raw:
-        return _split_url_origin(raw)
-    head, colon, path = raw.partition(":")
-    return (head.rpartition("@")[2], path) if colon and "/" not in head else None
-
-
-def _origin_host(url: str) -> Optional[str]:
-    """The lowercased ASCII ``host[:port]`` of a network origin URL (never its userinfo, path or query), else
-    ``None``."""
-    split = _split_origin(url.strip())
-    return split[0].lower() if split is not None and split[0].isascii() else None
-
-
-def _parse_github_origin(url: str, *, host: Optional[str] = None) -> Optional[str]:
-    """``owner/repo`` for an HTTPS / ``git://`` / SCP-SSH / ``ssh://`` remote URL on exactly ``host``, else ``None``.
-
-    ``host`` defaults to ``github.com``; the URL host is compared ASCII-only and case-insensitively (a non-ASCII
-    host such as ``\u212a.example.com`` never folds onto ``k.example.com``). Userinfo is ignored, and so is an
-    origin's port unless ``host`` itself carries one (a GHES ``host:port`` needs exactly that origin port).
-    """
-    raw = url.strip() if isinstance(url, str) else ""
-    split = _split_origin(raw)
-    expected, origin = host or DEFAULT_GITHUB_HOST, _origin_host(raw) or ""
-    on_host = origin == expected or (":" not in expected and origin.partition(":")[0] == expected)
-    if split is None or not on_host or not _userinfo_fits_scheme(raw):
-        return None
-    try:
-        if host is None:
-            return normalize_repo("https://github.com/" + split[1])[0]
-        return parse_forge_repo_spec(
-            f"https://{host}/{split[1]}", default_host=DEFAULT_GITHUB_HOST, host=host, max_segments=2,
-        )[0]
-    except ValueError:
-        return None
-
-
-def _git_origin_url(path: Path) -> Optional[str]:
-    """The checkout's raw ``origin`` URL (``None`` when not a checkout or no ``origin`` remote)."""
-    if not (path / ".git").exists():
-        return None
-    proc = _facade._run_git_ro(["remote", "get-url", "origin"], cwd=path)
-    if proc.returncode != 0:
-        return None
-    return (proc.stdout or "").strip() or None
-
-
-def _git_origin_owner_repo(path: Path, host: Optional[str] = None) -> Optional[str]:
-    """``owner/repo`` of the checkout's ``origin`` remote on ``host`` (``None`` when absent or another forge)."""
-    url = _git_origin_url(path)
-    return None if url is None else _parse_github_origin(url, host=host)
-
-
-def _assert_origin_on_host(checkout: Path, host: Optional[str]) -> None:
-    """A checkout's network ``origin`` must live on exactly ``host`` (github.com when ``None``).
-
-    A GitHub Enterprise checkout's ``origin`` (when it has one) must always parse on ``host``; on github.com a
-    filesystem-path origin (e.g. a local bare mirror) stays allowed, while a network origin must parse as a
-    repository on github.com (a host-only match such as ``https://github.com/../x`` is refused, as is any foreign or
-    lookalike forge).
-    """
-    url = _git_origin_url(checkout)
-    if url is None or (host is None and not is_network_remote_url(url)):
-        return
-    if _parse_github_origin(url, host=host) is None:
-        # Never echo ``url``: its userinfo may carry a password or token.
-        raise ValueError(
-            f"Checkout path {checkout} has an origin remote that is not a repository on {host or DEFAULT_GITHUB_HOST}"
-        )
-
-
-def _refuse_malformed_network_origin(checkout: Path) -> None:
-    """Path-only registration (no repo, no explicit ``local_only``) infers a local-only repository only for a
-    checkout without a network ``origin`` (none, or a filesystem mirror) or with a github.com repository origin; a
-    malformed network origin such as ``https://github.com/not-a-repository`` fails closed instead of downgrading."""
-    url = _git_origin_url(checkout)
-    if url is not None and is_network_remote_url(url) and _parse_github_origin(url) is None:
-        # Never echo ``url``: its userinfo may carry a password or token.
-        raise ValueError(
-            f"Checkout path {checkout} has a network origin remote that is not a repository on {DEFAULT_GITHUB_HOST}; "
-            "pass the repository explicitly (with --host for GitHub Enterprise) or request a local-only registration"
-        )
-
-
-def _same_repo(candidate: Any, full_repo: str) -> bool:
-    """Case-insensitive ``owner/repo`` identity; anything that is not a string never matches."""
-    return isinstance(candidate, str) and candidate.strip().lower() == full_repo.lower()
-
-
-def _stored_host(entry: Any) -> Optional[str]:
-    """The entry's non-default ``host`` lowercased (``None`` for github.com, local-only or no host)."""
-    raw = entry.get("host") if isinstance(entry, dict) else None
-    host = raw.strip().lower() if isinstance(raw, str) else None
-    return None if not host or host == "github.com" else host
-
-
-def _forge_name(host: Optional[str], local_only: bool, forge: Optional[str] = None) -> str:
-    if local_only:
-        return "local-only"
-    default = DEFAULT_GITLAB_HOST if forge == "gitlab" else DEFAULT_GITHUB_HOST
-    return f"{forge} ({host or default})" if forge and forge != "github" else host or default
-
-
 def _stored_forge(entry: Any) -> Optional[str]:
     try:
         return resolve_repo_forge_id(entry)
@@ -546,126 +188,6 @@ def _assert_registry_identity(
     for other_slug, entry in repos.items():
         if other_slug != slug and isinstance(entry, dict) and _same_repo(entry.get("repo"), full_repo):
             raise ValueError(f"Repository {full_repo} is already registered under slug {other_slug!r}")
-
-
-def _assert_origin_consistent(checkout: Path, origin: Optional[str], full_repo: str) -> None:
-    """A checkout whose GitHub ``origin`` names another repository is never adopted (no clone would fix it)."""
-    if origin is not None and not _same_repo(origin, full_repo):
-        raise ValueError(f"Checkout path {checkout} has origin {origin}, not {full_repo}")
-
-
-def _canonical_path(path: Any) -> Path:
-    """Absolute path with every symlinked component resolved; never raises on loops or missing targets."""
-    return Path(os.path.realpath(Path(path).expanduser()))
-
-
-def _claimed(path: Path, other_registered_paths: Any) -> bool:
-    """Whether ``path`` *or any symlink alias of it* is the canonical checkout of another Repository."""
-    return _canonical_path(path) in other_registered_paths
-
-
-def _split_checkout_name(full_repo: str) -> tuple[str, str]:
-    owner, _, name = full_repo.partition("/")
-    for part in (owner, name):
-        if part in ("", ".", "..") or "/" in part or "\\" in part:
-            raise ValueError(f"Invalid repository {full_repo!r} for a checkout path (path traversal)")
-    return owner, name
-
-
-def _saved_checkout(existing_entry: Any, other_registered_paths: Any) -> Optional[Path]:
-    saved = existing_entry.get("path") if isinstance(existing_entry, dict) else None
-    if not isinstance(saved, str) or not saved.strip():
-        return None
-    resolved = _canonical_path(saved)
-    return None if _claimed(resolved, other_registered_paths) else resolved
-
-
-def choose_default_checkout_path(
-    full_repo: str,
-    repos_root: Path,
-    *,
-    explicit_local_path: Optional[str] = None,
-    existing_entry: Optional[dict[str, Any]] = None,
-    other_registered_paths: Any = frozenset(),
-    legacy_exists: bool = False,
-    legacy_origin: Optional[str] = None,
-    qualified_exists: bool = False,
-    qualified_origin: Optional[str] = None,
-) -> Path:
-    """Decide the local checkout for ``full_repo``; raise ``ValueError`` instead of colliding.
-
-    Order: explicit ``local_path`` > the entry's saved ``path`` > an existing ``<repos_root>/<name>`` whose
-    ``origin`` is this repository > ``<repos_root>/<owner>/<name>``. A path whose canonical (symlink-resolved)
-    form is claimed by another registered Repository is never returned, and the qualified default fails closed
-    when occupied by an unrelated checkout, directory, file or dangling symlink.
-    """
-    owner, name = _split_checkout_name(full_repo)
-    if explicit_local_path:
-        target = _canonical_path(explicit_local_path)
-        if _claimed(target, other_registered_paths):
-            raise ValueError(f"Checkout path {target} is already registered to another Repository")
-        return target
-    saved = _saved_checkout(existing_entry, other_registered_paths)
-    if saved is not None:
-        return saved
-    legacy = repos_root / name
-    if legacy_exists and _same_repo(legacy_origin, full_repo) and not _claimed(legacy, other_registered_paths):
-        return legacy
-    qualified = repos_root / owner / name
-    if _claimed(qualified, other_registered_paths):
-        raise ValueError(f"Checkout path {qualified} is already registered to another Repository")
-    if qualified_exists and not _same_repo(qualified_origin, full_repo):
-        raise ValueError(f"Checkout path {qualified} is occupied by an unrelated checkout, directory or file")
-    return qualified
-
-
-def _other_registered_paths(repos: dict[str, Any], slug: str) -> frozenset[Path]:
-    paths: set[Path] = set()
-    for other_slug, entry in repos.items():
-        raw = entry.get("path") if isinstance(entry, dict) else None
-        if other_slug != slug and isinstance(raw, str) and raw.strip():
-            paths.add(_canonical_path(raw))
-    return frozenset(paths)
-
-
-def _probe_checkout(path: Path, host: Optional[str] = None) -> tuple[bool, Optional[str]]:
-    exists = path.exists() or path.is_symlink()
-    return exists, (_git_origin_owner_repo(path, host) if exists else None)
-
-
-def _resolve_checkout(
-    full_repo: str, local_path: Optional[str], settings: dict[str, Any], repos: dict[str, Any], slug: str,
-    host: Optional[str] = None,
-) -> Path:
-    """Probe the filesystem/``origin`` remotes and delegate to :func:`choose_default_checkout_path`."""
-    repos_root = _canonical_path(str(settings.get("repos_root") or "~/dev"))
-    owner, name = _split_checkout_name(full_repo)
-    probes: dict[str, Any] = {}
-    if not local_path:
-        legacy_exists, legacy_origin = _probe_checkout(repos_root / name, host)
-        qualified_exists, qualified_origin = _probe_checkout(repos_root / owner / name, host)
-        probes = {
-            "legacy_exists": legacy_exists, "legacy_origin": legacy_origin,
-            "qualified_exists": qualified_exists, "qualified_origin": qualified_origin,
-        }
-    existing = repos.get(slug)
-    checkout = choose_default_checkout_path(
-        full_repo,
-        repos_root,
-        explicit_local_path=local_path,
-        existing_entry=existing if isinstance(existing, dict) else None,
-        other_registered_paths=_other_registered_paths(repos, slug),
-        **probes,
-    )
-    _assert_origin_on_host(checkout, host)
-    _assert_origin_consistent(checkout, _git_origin_owner_repo(checkout, host), full_repo)
-    return checkout
-
-
-def _assert_checkout_unclaimed(checkout: Path, repos: dict[str, Any], slug: str) -> None:
-    """Re-check under ``repos_store_lock()`` that no other Repository claimed ``checkout`` meanwhile."""
-    if _claimed(checkout, _other_registered_paths(repos, slug)):
-        raise ValueError(f"Checkout path {checkout} is already registered to another Repository")
 
 
 def _ensure_local_clone(full_repo: str, checkout: Path, clone: bool, host: Optional[str] = None) -> bool:
@@ -796,22 +318,6 @@ def resolve_add_identity(
             f"the '{LOCAL_REPO_OWNER}/' owner is reserved for local-only repositories; refusing remote {spec!r}"
         )
     return full_repo, slug, resolved_host, False, forge
-
-
-def _is_git_checkout(path: Path) -> bool:
-    if not path.is_dir() or not (path / ".git").exists():
-        return False
-    proc = _facade._run_git_ro(["rev-parse", "--is-inside-work-tree"], cwd=path)
-    return proc.returncode == 0 and (proc.stdout or "").strip() == "true"
-
-
-def _local_checkout(local_path: Optional[str], repos: dict[str, Any], slug: str) -> Path:
-    checkout = _canonical_path(local_path)
-    if _claimed(checkout, _other_registered_paths(repos, slug)):
-        raise ValueError(f"Checkout path {checkout} is already registered to another Repository")
-    if not _is_git_checkout(checkout):
-        raise ValueError(f"local_path {checkout} is not an existing Git repository")
-    return checkout
 
 
 def _local_remote_info(full_repo: str, checkout: Path) -> dict[str, Any]:
