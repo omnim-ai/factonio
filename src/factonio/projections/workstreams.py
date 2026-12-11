@@ -736,6 +736,7 @@ class _Grain(NamedTuple):
 
 _UNSURE = object()
 _GRAINS: dict[str, _Grain] = {}
+_RACES = [0]  # bumped per projection a gate / summary write raced: a fresh version never repeats a raced one's
 _GRAINS_LOCK = threading.Lock()
 
 
@@ -754,15 +755,18 @@ def _read_tokens(sets: Mapping[str, ReadSet]) -> dict[str, Hashable]:
 def _grain_versions(bases: Mapping[str, Hashable], grain: Hashable) -> dict[str, Hashable]:
     """The memo version of each workstream: the version its last projection was stored under while that projection's
     read set is unchanged (re-checked in one batched pass only for those last validated at another ``grain``), else
-    a fresh one, so an unrelated gate / summary write keeps every other workstream cached."""
+    a fresh one, so an unrelated gate / summary write keeps every other workstream cached. A raced projection
+    (`_UNSURE`) is never reused and bumps `_RACES`, so a later fresh version never repeats its key even once the
+    read state (and the ``pr-gates/`` listing in ``grain``) is back to the one it was selected at."""
     with _GRAINS_LOCK:
         known = {n: g for n in bases if (g := _GRAINS.get(n)) is not None and g.base == bases[n]}
-    now = _read_tokens({n: g.reads for n, g in known.items() if g.grain != grain})
+        races = _RACES[0]
+    now = _read_tokens({n: g.reads for n, g in known.items() if g.grain != grain and g.token is not _UNSURE})
     out: dict[str, Hashable] = {}
     for name, base in bases.items():
         g = known.get(name)
-        if g is None or (g.grain != grain and now[name] != g.token):
-            out[name] = (base, now.get(name, grain))
+        if g is None or g.token is _UNSURE or (g.grain != grain and now[name] != g.token):
+            out[name] = (base, now.get(name, grain), races)
             continue
         out[name] = g.version
         with _GRAINS_LOCK:
@@ -775,7 +779,7 @@ def _project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Ma
                      grain: Hashable, project: Callable[[list[str], dict[str, ReadSet]], dict[str, WorkstreamView]]
                      ) -> dict[str, WorkstreamView]:
     """``project(own)``, recording each name's `_Grain`. Its token is read before the projection when the name's
-    previous read set predicts this one, else after it, which only holds when ``grain`` did not move meanwhile."""
+    previous read set predicts this one, else after it; either only holds when ``grain`` did not move meanwhile."""
     with _GRAINS_LOCK:
         predicted = {n: g.reads for n in own if (g := _GRAINS.get(n)) is not None}
     before, reads = _read_tokens(predicted), dict[str, ReadSet]()
@@ -784,11 +788,12 @@ def _project_grained(own: list[str], bases: Mapping[str, Hashable], versions: Ma
     steady = _grain_token() == grain
     with _GRAINS_LOCK:
         for name, read in reads.items():
-            token = before[name] if read == predicted.get(name) else after[name] if steady else _UNSURE
+            token = (before[name] if read == predicted.get(name) else after[name]) if steady else _UNSURE
             _GRAINS.pop(name, None)
             _GRAINS[name] = _Grain(bases[name], versions[name], read, token, grain)
         while len(_GRAINS) > memo.MAX_ENTRIES:
             del _GRAINS[next(iter(_GRAINS))]
+        _RACES[0] += not steady
     return views
 
 
