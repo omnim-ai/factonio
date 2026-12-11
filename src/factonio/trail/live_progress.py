@@ -11,6 +11,9 @@ Pure core: `normalize_live_snapshot`, `apply_progress_event`, `max_stale_s`, `is
 and `merge_live_gates`. Shell: `LiveCheckTracker`, `write_live_check_progress`, `clear_live_check_progress` and
 `read_live_check_progress`. Snapshots hold only public hook names, hook kinds, statuses, ISO timestamps, positive
 integer timeouts and finite non-negative durations: never commands, paths, output or scenario names.
+
+The trail-side twin of `live_gate_entry` lives here too: `public_gate` summarizes one recorded `mechanical_verify`
+receipt row into the same public gate entry shape (`decisions.mechanical_verify_from_trail` reads the rows).
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import time
@@ -35,14 +39,17 @@ from ..foundation.vocabulary import (
     MECHANICAL_CHECK_GROUPS,
     MECHANICAL_CHECK_STATES,
     MECHANICAL_HOOK_STATUSES,
+    MECHANICAL_VERIFY_STATUSES,
     canonical_or_legacy,
     contains_holdout_reference,
     duration_or_none,
     is_public_hook_name,
     is_utf8_text,
+    mechanical_check_failed_flags,
     scrub_public,
     timeout_or_none,
 )
+from .store import row_to_dict
 
 logger = logging.getLogger(__name__)
 
@@ -579,3 +586,240 @@ class LiveCheckTracker:
 
 def _now_iso() -> str:
     return iso_utc(datetime.now(timezone.utc))
+
+
+_RESULT_STATUSES = tuple(s for s in MECHANICAL_VERIFY_STATUSES if s != "skipped")
+
+
+def _status_of(value: Any) -> Optional[str]:
+    status = value.get("status") if isinstance(value, Mapping) else None
+    return status if isinstance(status, str) and status in MECHANICAL_VERIFY_STATUSES else None
+
+
+def _list_len(value: Any) -> int:
+    return len(value) if isinstance(value, list) else 0
+
+
+def _int_count(value: Any) -> int:
+    return value if type(value) is int and value >= 0 else 0
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _mechanical_checks(ev: Mapping[str, Any]) -> Any:
+    """A receipt's ``mechanical_checks`` block, or a historical row's ``local_layer_a`` when it is absent."""
+    return canonical_or_legacy(ev, "mechanical_checks", "local_layer_a")
+
+
+def _historical_cqs_failed(local: Mapping[str, Any]) -> bool:
+    """A historical ``cqs_ok`` that is present but not exactly ``True`` (the receipt validator rejects it)."""
+    return "cqs_ok" in local and local["cqs_ok"] is not True
+
+
+def _mechanical_checks_status(local: Mapping[str, Any]) -> Optional[str]:
+    """The block's status, failed closed when it carries a non-empty or malformed ``failed_sub_checks`` or a
+    historical ``cqs_ok`` other than exactly ``True`` (as the receipt validator rejects both) even beside a
+    contradictory ``pass``."""
+    if local.get("failed_sub_checks", []) != [] or _historical_cqs_failed(local):
+        return "fail"
+    return _status_of(local)
+
+
+# Failing non-hook Mechanical Checks sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
+# ``cqs_ok`` / ``cqs`` are historical `trail.db` names of the read-only probes flag, read only.
+_MECHANICAL_CHECKS_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
+    ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("read_only_probes_ok", "read_only_probes"),
+    ("cqs_ok", "read_only_probes"), ("formal_specs_in_sync", "formal_specs_in_sync"),
+)
+_MECHANICAL_CHECKS_COMMON_FLAGS: tuple[tuple[str, str], ...] = (("scripts_ok", "scripts"), ("repo_clean", "repo_clean"))
+_MECHANICAL_CHECKS_TOKEN_ORDER: tuple[str, ...] = (
+    "harness_valid", "doctor", "read_only_probes", "formal_specs_in_sync", "scripts", "repo_clean", "not_run", "other",
+)
+_MECHANICAL_CHECKS_HARNESS_TOKENS = frozenset(token for _, token in _MECHANICAL_CHECKS_HARNESS_FLAGS)
+_MECHANICAL_CHECKS_TOKEN_MAP: dict[str, str] = {
+    **{flag: token for flag, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
+    **{token: token for _, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
+    "cqs": "read_only_probes",
+}
+_MECHANICAL_CHECKS_KNOWN_BOOL_KEYS = frozenset({
+    "ran", "ok", "hooks_ok", "harness_valid", "doctor_ok", "read_only_probes_ok", "cqs_ok", "formal_specs_in_sync",
+    "scripts_ok", "repo_clean",
+})
+
+
+def _sub_check_token(entry: Any, harness_present: bool) -> str:
+    token = _MECHANICAL_CHECKS_TOKEN_MAP.get(entry, "other") if isinstance(entry, str) else "other"
+    return "other" if token in _MECHANICAL_CHECKS_HARNESS_TOKENS and not harness_present else token
+
+
+def _failed_sub_check_tokens(local: Mapping[str, Any], harness_present: bool) -> list[str]:
+    if "failed_sub_checks" not in local:
+        return []
+    extra = local["failed_sub_checks"]
+    if not isinstance(extra, list):
+        return ["other"]
+    return [_sub_check_token(entry, harness_present) for entry in extra]
+
+
+def _mechanical_checks_failed(ev: Mapping[str, Any]) -> list[str]:
+    """Allowlisted tokens naming each failing non-hook Mechanical Checks sub-check of a failing receipt (``[]`` otherwise).
+
+    Unknown or malformed sub-checks fail closed to ``"other"``; raw keys never reach the public summary."""
+    local = _as_mapping(_mechanical_checks(ev))
+    if _mechanical_checks_status(local) != "fail":
+        return []
+    failed = set(mechanical_check_failed_flags(local))
+    if "ran" in failed:
+        return ["not_run"]
+    harness_present = ev.get("harness_present") is True
+    pairs = (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS) if harness_present else _MECHANICAL_CHECKS_COMMON_FLAGS
+    found = {token for flag, token in pairs if flag in failed}
+    found.update(_failed_sub_check_tokens(local, harness_present))
+    if failed - _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS or (not harness_present and _historical_cqs_failed(local)):
+        found.add("other")
+    return [token for token in _MECHANICAL_CHECKS_TOKEN_ORDER if token in found]
+
+
+def _script_counts(ev: Mapping[str, Any]) -> dict[str, int]:
+    local = _as_mapping(_mechanical_checks(ev))
+    run = _int_count(local.get("scripts_run"))
+    return {"scripts_passed": min(_int_count(local.get("scripts_passed")), run), "scripts_run": run} if run else {}
+
+
+def _gate_counts(ev: Mapping[str, Any]) -> dict[str, int]:
+    """Bare counts for the Desktop Mechanical Verification view: Harness hooks, Formal Check hooks, GitHub CI checks and,
+    when any ran, verification scripts."""
+    hooks = ev.get("hook_results")
+    entries = hooks if isinstance(hooks, list) else []
+    formal, ci, gate = (_as_mapping(ev.get(k)) for k in ("formal_spec", "ci_gate", "gate_loosening"))
+    return {
+        "harness_passed": sum(1 for h in entries if isinstance(h, Mapping) and h.get("ok") is True),
+        "harness_total": len(entries),
+        "formal_hooks": _int_count(formal.get("hook_count")),
+        "formal_stale": _int_count(formal.get("stale_count")),
+        "ci_passed": _int_count(ci.get("checks_passed")),
+        "ci_failed": _int_count(ci.get("checks_failed")),
+        "ci_pending": _int_count(ci.get("checks_pending")),
+        "gate_loosening_findings": _list_len(gate.get("findings")),
+        **_script_counts(ev),
+    }
+
+
+def gate_target(ev: Mapping[str, Any]) -> Optional[tuple[str, Any]]:
+    """``(target_mode, pr_number | branch)`` of a well-typed receipt, else ``None``."""
+    mode, pr, branch = ev.get("target_mode"), ev.get("pr_number"), ev.get("branch")
+    if mode == "pr" and type(pr) is int and pr > 0:
+        return mode, pr
+    if mode == "local" and _display_text(branch):
+        return mode, branch
+    return None
+
+
+def _display_text(value: Any) -> bool:
+    """A non-blank string that encodes to UTF-8 and is printable (no control characters or unpaired surrogates)."""
+    return is_utf8_text(value) and bool(value.strip()) and value.isprintable()
+
+
+def repo_key(raw: Any) -> str:
+    """Canonical ``owner-repo`` slug of a row's ``repo_slug`` (``acme/api`` == ``acme-api``); ``""`` when absent."""
+    return canonical_repo_key(raw)
+
+
+def _public_hook(res: Any, required: Mapping[str, Any], *, optional: bool) -> Optional[dict[str, Any]]:
+    if not isinstance(res, Mapping) or not is_public_hook_name(res.get("name")):
+        return None
+    req = required.get(res["name"], {})
+    kind = next((k for k in (res.get("kind"), req.get("kind")) if isinstance(k, str) and k in HOOK_KINDS), None)
+    return {"name": res["name"], "kind": kind, "optional": optional or req.get("optional") is True,
+            "status": "pass" if res.get("ok") is True else "fail",
+            "duration_s": duration_or_none(res.get("duration_s")), "timeout_s": timeout_or_none(res.get("timeout_s"))}
+
+
+def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results`` then its
+    executed ``optional_hook_results`` (``optional: true``; a name already listed is not repeated); ``kind`` and
+    ``optional`` fall back to the matching ``required_hooks`` entry. Strictly typed: no commands, output or errors."""
+    required_raw = ev.get("required_hooks")
+    required = {h["name"]: h for h in (required_raw if isinstance(required_raw, list) else [])
+                if isinstance(h, Mapping) and is_public_hook_name(h.get("name"))}
+    out: list[dict[str, Any]] = []
+    for key, optional in (("hook_results", False), ("optional_hook_results", True)):
+        results = ev.get(key)
+        for res in results if isinstance(results, list) else []:
+            hook = _public_hook(res, required, optional=optional)
+            if hook is not None and all(h["name"] != hook["name"] for h in out):
+                out.append(hook)
+    return out
+
+
+def _check_group_durations(ev: Mapping[str, Any]) -> dict[str, Optional[float]]:
+    """``{harness, formal, ci}`` wall durations of a receipt's ``mechanical_checks`` / ``formal_spec`` / ``ci_gate``."""
+    blocks = (("harness", _mechanical_checks(ev)), ("formal", ev.get("formal_spec")), ("ci", ev.get("ci_gate")))
+    return {group: duration_or_none(_as_mapping(block).get("duration_s")) for group, block in blocks}
+
+
+def _consistent_status(status: Any, mechanical_checks: Optional[str], harness_present: Any) -> Any:
+    """A receipt's outer ``status``, degraded from ``pass`` unless its resolved Mechanical Checks also passed, or
+    were legitimately ``skipped`` on a repository with no harness (``harness_present is False``); ``pending`` stays
+    ``pending``; failed, absent or malformed checks, or skipped checks on a harnessed repository, fail closed."""
+    if status != "pass" or mechanical_checks == "pass":
+        return status
+    if mechanical_checks == "skipped" and harness_present is False:
+        return status
+    return "pending" if mechanical_checks == "pending" else "fail"
+
+
+def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
+    mechanical_checks = _mechanical_checks_status(_as_mapping(_mechanical_checks(ev)))
+    status = _consistent_status(ev["status"], mechanical_checks, ev.get("harness_present"))
+    raw_ci = ev.get("ci_gate")
+    ci: Mapping[str, Any] = raw_ci if isinstance(raw_ci, Mapping) else {}
+    policy = ci.get("policy")
+    gate = ev.get("gate_loosening")
+    return {
+        "decision_id": str(row["id"]),
+        "ts": str(row["ts"]),
+        "repo": str(row["repo_slug"] or "") or None,
+        "repo_slug": repo_key(row["repo_slug"]) or None,
+        "target_mode": ev["target_mode"],
+        "pr_number": ev.get("pr_number") if ev["target_mode"] == "pr" else None,
+        "branch": ev["branch"] if _display_text(ev.get("branch")) else None,
+        "base_branch": ev["base_branch"] if _display_text(ev.get("base_branch")) else None,
+        "head_sha": str(ev["head_sha"]).lower(),
+        "status": status,
+        "ok": status == "pass" and ev.get("ok") is True,
+        "harness_present": ev.get("harness_present") is True,
+        "mechanical_checks": mechanical_checks,
+        "mechanical_checks_failed": _mechanical_checks_failed(ev),
+        "formal_spec": _status_of(ev.get("formal_spec")),
+        "ci_gate": {
+            "policy": policy if isinstance(policy, str) and policy in GATE_VERIFY_ON_CI_POLICIES else None,
+            "required": ci.get("required") is True,
+            "status": _status_of(ci),
+        },
+        "gate_loosening": not isinstance(gate, Mapping) or gate.get("loosened") is not False,
+        "formal_in_sync": _as_mapping(ev.get("formal_spec")).get("in_sync") is True,
+        "counts": _gate_counts(ev),
+        "blackbox_mode": None,
+        "scenario_count": _list_len(ev.get("scenarios")),
+        "public_error_count": _list_len(ev.get("public_errors")),
+        "scenario_symptom_error_count": _list_len(ev.get("scenario_symptom_errors")),
+        "live": False,
+        "duration_s": duration_or_none(ev.get("duration_s")),
+        "check_group_durations": _check_group_durations(ev),
+        "hooks": _public_hooks(ev),
+    }
+
+
+def public_gate(row: sqlite3.Row) -> Optional[tuple[tuple[str, Any], dict[str, Any]]]:
+    """``(target_key, summary)`` of one receipt row; ``None`` when malformed or still barrier-tainted."""
+    ev = row_to_dict(row)["evidence"]
+    target = gate_target(ev)
+    if target is None or ev.get("status") not in _RESULT_STATUSES or not is_full_sha(ev.get("head_sha")):
+        return None
+    summary = scrub_public(_gate_summary(row, ev))
+    if contains_holdout_reference(json.dumps(summary, sort_keys=True, ensure_ascii=False)):
+        return None
+    return target, summary

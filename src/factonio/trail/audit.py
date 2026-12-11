@@ -1,4 +1,7 @@
-"""`trail --audit`: deterministic, read-only pre-handoff evidence audit over active decisions."""
+"""`trail --audit`: deterministic, read-only pre-handoff evidence audit over active decisions.
+
+Also the read-only `trail.db` Change readers below `decisions`: merged / published Changes and Mechanical
+Verification receipt lookups (`decisions` re-exports them)."""
 
 from __future__ import annotations
 
@@ -9,17 +12,39 @@ import sqlite3
 import stat
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple, Optional
+from typing import Any, Iterable, Mapping, NamedTuple, Optional, Union
 
+from ..foundation.validators import (
+    OWNER_REPO_RE,
+    parse_forge_repo_spec,
+    require_clean_str,
+    validate_default_branch,
+    validate_full_sha,
+    validate_pr_number,
+    validate_repo_path,
+    validate_unit_slug,
+)
 from ..foundation.vocabulary import (
     AUDIT_FINDING_KINDS,
     CLOSE_CHANGE_REASONS,
     MECHANICAL_VERIFY_DECISIONS,
     GATE_LOOSENING_TOKENS,
     canonical_or_legacy,
+    contains_holdout_reference,
     norm_token_text,
 )
-from .store import facade, filter_sql, read_trail_snapshot, resolve_db_path, row_to_dict, row_workstream, workstream_column
+from .store import (
+    facade,
+    filter_sql,
+    query_trail_ro,
+    read_trail_snapshot,
+    resolve_db_path,
+    resolve_repo_slug,
+    row_to_dict,
+    row_workstream,
+    trail_db_exists,
+    workstream_column,
+)
 
 _HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
 _OVERRIDE_DECISION_TOKENS = ("override", "countersign")
@@ -495,3 +520,337 @@ def audit_trail_on_conn(
         "findings": findings,
         "filters": filters,
     }
+
+
+# Change numbers are bounded to 18 digits so ``int()`` never hits the 4300-digit conversion limit; the URL is the
+# forge's own (GitHub ``/pull/<n>`` or GitLab ``/-/merge_requests/<n>``, nested group paths included).
+_REPO_PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
+_PR_URL_RE = re.compile(
+    r"\Ahttps://[a-z0-9.:-]+/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/(?:pull|-/merge_requests)/([0-9]{1,18})(?![0-9])"
+)
+_MERGED_PRS_SQL = (
+    "SELECT d.{ws} AS workstream, d.decision, d.repo_slug, d.evidence_json FROM decisions d "
+    "WHERE d.decision IN ('land_change', 'merge_pr') AND d.result = 'merged' "
+    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
+    "ORDER BY d.ts DESC, d.rowid DESC"
+)
+
+
+def wanted_workstreams(workstreams: Iterable[Any]) -> list[str]:
+    return sorted({t for t in workstreams if isinstance(t, str) and t})
+
+
+def read_rows_ro(path: Path, sql: str, params: list[Any],
+                  conn: Optional[sqlite3.Connection] = None) -> Optional[list[sqlite3.Row]]:
+    """Rows from a read-only `trail.db` (never created or migrated), or ``None`` when absent/unreadable.
+
+    ``sql`` spells the `decisions` Workstream column ``{ws}`` (`workstream_column`, so a pre-v4 store reads as is).
+    A borrowed ``conn`` (the caller's open `trail.db` and read snapshot) is read instead: never closed, and its
+    ``sqlite3.Error`` propagates so the caller fails closed."""
+    if conn is not None:
+        return list(conn.execute(sql.format(ws=workstream_column(conn, "decisions")), params).fetchall())
+    if not path.is_file():
+        return None
+    try:
+        with closing(facade()._open_trail_ro(path)) as conn:
+            return conn.execute(sql.format(ws=workstream_column(conn, "decisions")), params).fetchall()
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def _canonical_repo(raw_slug: str, url: Any, number: int, aliases: Mapping[str, str]) -> Optional[str]:
+    """Repository path for a ``land_change`` row: registry alias, else an ``owner/repo`` slug, else the change URL."""
+    candidate: Optional[str] = None
+    if raw_slug.lower() in aliases:
+        candidate = aliases[raw_slug.lower()]
+    elif OWNER_REPO_RE.match(raw_slug):
+        candidate = raw_slug
+    elif isinstance(url, str):
+        m = _PR_URL_RE.search(url)
+        if m and int(m.group(2)) == number:
+            candidate = aliases.get(m.group(1).lower(), m.group(1))
+    if candidate is None or contains_holdout_reference(candidate) or not _REPO_PATH_RE.fullmatch(candidate):
+        return None
+    return candidate
+
+
+def _landed_local_branch(ev: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """``{"repo", "number": None, "change_id", "head_sha", "base_branch"}`` of a merged local branch Change: its
+    repository path, branch, exact landed head and destination; ``None`` unless every field is valid."""
+    try:
+        branch = validate_default_branch(ev.get("change_id"))
+        base = validate_default_branch(ev.get("base_branch"))
+        head = validate_full_sha(ev.get("head_sha")).lower()
+        repo = validate_repo_path(ev.get("repo"))
+    except (TypeError, ValueError):
+        return None
+    return {"repo": repo, "number": None, "change_id": branch, "head_sha": head, "base_branch": base}
+
+
+def extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: Mapping[str, str]) -> Optional[dict[str, Any]]:
+    """``{"repo": path | None, "number": int}`` from one merged numbered ``land_change`` row, or a merged local
+    branch Change (`_landed_local_branch`, ``number`` ``None``); ``None`` when malformed.
+
+    A historical read-only ``merge_pr`` row (pre-rename) settles only a positive integer ``change_id`` /
+    ``pr_number``, never a local branch."""
+    try:
+        ev = json.loads(row["evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(ev, dict):
+        return None
+    historical = "decision" in row.keys() and row["decision"] == "merge_pr"
+    number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
+    if isinstance(number, str) and not historical:
+        return _landed_local_branch(ev)
+    if type(number) is not int or number < 1:
+        return None
+    raw_slug = str(row["repo_slug"] or "").strip()
+    return {"repo": _canonical_repo(raw_slug, ev.get("url"), number, repo_aliases), "number": number}
+
+
+def _card_pr_aliases(
+    card_prs: Iterable[tuple[str, int]], repo_aliases: Mapping[str, str]
+) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
+    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on one workstream's cards."""
+    canonical: set[tuple[str, int]] = set()
+    alias: set[tuple[str, int]] = set()
+    for item in card_prs:
+        repo, number = item if isinstance(item, tuple) and len(item) == 2 else (None, None)
+        if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number < 1:
+            continue
+        key = repo.strip().lower()
+        canonical.add((key, number))
+        alias.add((key, number))
+        alias.update((a, number) for a, full in repo_aliases.items() if full.lower() == key)
+        try:
+            alias.add((parse_forge_repo_spec(repo.strip(), default_host=None)[1], number))
+        except ValueError:
+            pass
+    return canonical, alias
+
+
+def _merge_pr_matches(
+    row_ws: str, raw_slug: str, entry: Mapping[str, Any], workstream: str,
+    canonical: set[tuple[str, int]], alias: set[tuple[str, int]],
+) -> bool:
+    """A merged row belongs to ``workstream`` by its own ``workstream`` or by a PR present on the workstream's cards."""
+    if row_ws == workstream:
+        return True
+    repo, number = entry["repo"], entry["number"]
+    if repo is not None:
+        return (repo.lower(), number) in canonical
+    return bool(raw_slug) and (raw_slug.lower(), number) in alias
+
+
+def _dedupe_merged(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One entry per ``(repo, number)``; a repo-less entry is dropped when the same number has a repo. Landed local
+    branches (``number`` ``None``) follow, one per ``(repo, change_id, head_sha, base_branch)``."""
+    by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    local: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for e in entries:
+        if e["number"] is None:
+            local.setdefault((e["repo"].lower(), e["change_id"], e["head_sha"], e["base_branch"]), e)
+        else:
+            by_key.setdefault(((e["repo"] or "").lower(), e["number"]), e)
+    numbered = {n for r, n in by_key if r}
+    kept = [e for (r, n), e in by_key.items() if r or n not in numbered]
+    return sorted(kept, key=lambda e: ((e["repo"] or "").lower(), e["number"])) + [local[k] for k in sorted(local)]
+
+
+def merged_prs_from_trail(
+    workstreams: Iterable[str],
+    *,
+    card_prs_by_workstream: Optional[Mapping[str, Iterable[tuple[str, int]]]] = None,
+    repo_aliases: Optional[Mapping[str, str]] = None,
+    db_path: Optional[Path] = None,
+    conn: Optional[sqlite3.Connection] = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """``{workstream: [{"repo", "number"}, ...]}`` from non-superseded ``land_change`` rows with ``result = 'merged'``,
+    then the workstream's own landed local branches (``number`` ``None``, see `_landed_local_branch`).
+
+    A row matches a workstream by its ``workstream`` column or by ``(repo, change_id)`` against the PRs on that
+    workstream's cards (``repo_aliases`` maps lowercase slugs / ``owner/repo`` to canonical ``owner/repo``).
+    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``. Barrier-tainted repos become ``None``.
+    """
+    wanted = wanted_workstreams(workstreams)
+    if not wanted:
+        return {}
+    rows = read_rows_ro(resolve_db_path(db_path), _MERGED_PRS_SQL, [], conn)
+    if rows is None:
+        return {}
+    aliases = {str(k).lower(): str(v) for k, v in (repo_aliases or {}).items()}
+    by_card = card_prs_by_workstream or {}
+    keys = {t: _card_pr_aliases(by_card.get(t) or (), aliases) for t in wanted}
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
+    for row in rows:
+        entry = extract_merged_pr(row, aliases)
+        if entry is None:
+            continue
+        row_ws, raw_slug = str(row["workstream"] or ""), str(row["repo_slug"] or "").strip()
+        for t in wanted:
+            if _merge_pr_matches(row_ws, raw_slug, entry, t, *keys[t]):
+                out[t].append(dict(entry))
+    return {t: _dedupe_merged(v) for t, v in out.items()}
+
+
+_PUBLISHED_CHANGES_SQL = (
+    "SELECT d.{ws} AS workstream, d.decision, d.evidence_json FROM decisions d "
+    "WHERE d.decision IN ('publish_change', 'publish_pr') AND d.result = 'published' "
+    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
+    "ORDER BY d.ts DESC, d.rowid DESC"
+)
+
+
+def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """``{"repo", "branch", "base_branch", "head_sha", "change_id", "url"}`` of one published ``publish_change`` (or
+    historical ``publish_pr``) row; ``None`` unless the change id is a positive int and repo / branch / head are valid.
+
+    ``base_branch`` is ``None`` when absent or invalid; ``url`` is kept only when it is the forge URL of that change."""
+    try:
+        ev = json.loads(row["evidence_json"] or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(ev, dict):
+        return None
+    historical = row["decision"] == "publish_pr"
+    number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
+    if type(number) is not int or number < 1:
+        return None
+    try:
+        repo = validate_repo_path(ev.get("repo"))
+        branch = validate_default_branch(ev.get("branch"))
+        head = validate_full_sha(ev.get("head_sha")).lower()
+    except (TypeError, ValueError):
+        return None
+    try:
+        base: Optional[str] = validate_default_branch(ev.get("base_branch"))
+    except (TypeError, ValueError):
+        base = None
+    url = ev.get("url")
+    m = _PR_URL_RE.match(url) if isinstance(url, str) else None
+    return {"repo": repo, "branch": branch, "base_branch": base, "head_sha": head, "change_id": number,
+            "url": url if m and int(m.group(2)) == number else None}
+
+
+def published_changes_from_trail(
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
+) -> dict[str, list[dict[str, Any]]]:
+    """``{workstream: [published entry, ...]}`` (`_published_entry`) from non-superseded ``publish_change`` /
+    historical ``publish_pr`` rows with ``result = 'published'``, newest first, one per ``(repo, branch, head_sha)``.
+
+    A row belongs to a workstream by its own ``workstream`` column or, when that is blank (a CLI publish without
+    ``--workstream``), to every requested workstream; consumers still require an exact target match. Strictly
+    read-only: an absent or unreadable `trail.db` yields ``{}``.
+    """
+    wanted = wanted_workstreams(workstreams)
+    if not wanted:
+        return {}
+    rows = read_rows_ro(resolve_db_path(db_path), _PUBLISHED_CHANGES_SQL, [], conn)
+    if rows is None:
+        return {}
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
+    seen: dict[str, set[tuple[str, str, str]]] = {t: set() for t in wanted}
+    for row in rows:
+        entry = _published_entry(row)
+        if entry is None:
+            continue
+        row_ws = str(row["workstream"] or "").strip()
+        key = (entry["repo"].lower(), entry["branch"], entry["head_sha"])
+        for t in [row_ws] if row_ws else wanted:
+            if t in seen and key not in seen[t]:
+                seen[t].add(key)
+                out[t].append(dict(entry))
+    return out
+
+
+# --- Mechanical Verification `mechanical_verify` receipts (read-only) ----------------------------------------
+
+ACTIVE_DV_SQL = (
+    "SELECT d.* FROM decisions d WHERE d.decision IN ({decisions}) {where} "
+    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY d.ts DESC, d.rowid DESC"
+)
+RECEIPT_DECISIONS = ",".join("?" for _ in MECHANICAL_VERIFY_DECISIONS)
+GateKey = tuple[str, str, tuple[str, Any]]  # (workstream, canonical repo slug, (target_mode, pr_number | branch))
+
+
+def _receipt_lookup_target(
+    target_mode: Any, head_sha: Any, pr_number: Any, branch: Any, base_branch: Any, unit: Any = None
+) -> dict[str, Any]:
+    """Validated exact-target filter for a receipt lookup; ``ValueError`` on any malformed input.
+
+    ``unit`` always filters: a scoped receipt matches only its own unit and ``None`` only unscoped (legacy) receipts."""
+    if target_mode not in ("pr", "local"):
+        raise ValueError(f"target_mode must be 'pr' or 'local'; got {target_mode!r}")
+    target: dict[str, Any] = {"target_mode": target_mode, "head_sha": validate_full_sha(head_sha, "head_sha")}
+    if target_mode == "pr":
+        target["pr_number"] = validate_pr_number(pr_number)
+    else:
+        require_clean_str(branch, "branch", non_empty=True)
+        target["branch"] = branch
+    require_clean_str(base_branch, "base_branch", optional=True, non_empty=True)
+    if base_branch is not None:
+        target["base_branch"] = base_branch
+    target["unit"] = None if unit is None else validate_unit_slug(unit)
+    return target
+
+
+def find_mechanical_verify_receipt(
+    *,
+    workstream: str,
+    repo_slug: str,
+    target_mode: str,
+    head_sha: str,
+    pr_number: Optional[int] = None,
+    branch: Optional[str] = None,
+    base_branch: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    unit: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """The newest non-superseded ``mechanical_verify`` row for exactly ``(workstream, repo, target, head_sha, unit)``.
+
+    Its ``evidence`` is the Mechanical Verification receipt; whether it *passes* is for
+    `formal_verification.validate_mechanical_verify_receipt`. Strictly read-only (``mode=ro``): an absent or
+    unreadable `trail.db` yields ``None`` and is never created. ``unit`` matches strictly: a ``unit="a"`` lookup never
+    returns a ``"b"`` or unscoped receipt, and ``unit=None`` only an unscoped one. ``ValueError`` on a malformed
+    workstream / repo / target / unit.
+    """
+    require_clean_str(workstream, "workstream", non_empty=True)
+    require_clean_str(repo_slug, "repo_slug", non_empty=True)
+    target = _receipt_lookup_target(target_mode, head_sha, pr_number, branch, base_branch, unit)
+    raw_slug = repo_slug.strip()
+    rows = read_rows_ro(
+        resolve_db_path(db_path),
+        ACTIVE_DV_SQL.format(decisions=RECEIPT_DECISIONS, where="AND d.{ws} = ? AND d.repo_slug IN (?, ?)"),
+        [*MECHANICAL_VERIFY_DECISIONS, workstream.strip(), raw_slug, resolve_repo_slug(raw_slug)],
+    )
+    for row in rows or []:
+        found = row_to_dict(row)
+        evidence = found["evidence"]
+        if all(evidence.get(k) == v for k, v in target.items()):
+            return {**found, "superseded_by": [], "is_superseded": False}
+    return None
+
+
+def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """The newest non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every workstream, or ``None``.
+
+    Selected at the storage boundary (decision, repository spellings and supersession in SQL, the PR over every
+    remaining row) with no display cap, so unrelated trail rows can never push the authoritative round out of view.
+    Read-only (``mode=ro``): only a genuinely missing `trail.db` yields ``None``; a dangling symlink or non-regular
+    file raises ``OSError`` and ``sqlite3.Error`` / ``OSError`` propagate so the caller can fail closed. ``ValueError`` on a malformed repo or PR number.
+    """
+    require_clean_str(repo, "repo", non_empty=True)
+    pr = validate_pr_number(pr_number)
+    path = resolve_db_path(db_path)
+    if not trail_db_exists(path):
+        return None
+    raw = repo.strip()
+    slugs = [raw, resolve_repo_slug(raw), parse_forge_repo_spec(raw, default_host=None)[1]]
+    with closing(query_trail_ro(path)) as conn:
+        cursor = conn.execute(ACTIVE_DV_SQL.format(decisions="?", where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])
+        for row in cursor:
+            found = row_to_dict(row)
+            if found["evidence"].get("pr_number") == pr:
+                return {**found, "superseded_by": [], "is_superseded": False}
+    return None
