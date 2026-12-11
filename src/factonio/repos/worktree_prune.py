@@ -133,6 +133,9 @@ def prune_single_candidate(
     if not os.path.lexists(wt_path):  # only the admin dir is left: targeted prune, never --force
         prune_missing(wt, main_path, hold=hold, removed=removed, errors=errors)
         return True
+    if wt.get("exists") is False:  # audited missing, restored since: never `--force` over unaudited contents
+        hold(wt, "review", "worktree changed since audit: its missing directory reappeared")
+        return False
     proc = _facade._run_git(["worktree", "remove", "--force", str(wt_path)], cwd=main_path, timeout=120)
     method: Optional[str] = "git worktree remove"
     if proc.returncode != 0 or wt_path.exists():

@@ -68,7 +68,7 @@ def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
         host = repo_host(entry)
         proc = _facade._run_gh(
             ["pr", "list", "--repo", gh_repo_arg(full_repo, host), "--state", "all",
-             "--json", "number,state,isDraft,headRefName,headRefOid,url", "--limit", "200"],
+             "--json", "number,state,isDraft,headRefName,headRefOid,isCrossRepository,url", "--limit", "200"],
             **gh_call_kwargs(host, timeout=30),
         )
     except ValueError as exc:
@@ -117,18 +117,21 @@ def list_prs_by_branch(full_repo: Optional[str]) -> tuple[dict[str, dict[str, An
 
 def finished_change_heads(full_repo: Optional[str]) -> tuple[dict[str, set[str]], Optional[str]]:
     """``{head branch: {lower-case full head SHA of each MERGED / CLOSED Change}}`` from the forge listing; a Change
-    without an authoritative full ``headRefOid`` contributes nothing (non-GitHub forges list open Changes only)."""
+    without an authoritative full ``headRefOid`` or from a fork (``isCrossRepository`` not ``False``) contributes
+    nothing, and a branch with any ``OPEN`` Change is never finished (``OPEN`` > ``MERGED`` > ``CLOSED``).
+    Non-GitHub forges list open Changes only."""
     if not full_repo:
         return {}, "no GitHub repository known"
     items, error = _gh_pr_list(full_repo)
     if error is not None:
         return {}, error
+    prs = [pr for pr in (items if isinstance(items, list) else []) if isinstance(pr, dict)]
+    live = {pr.get("headRefName") for pr in prs if str(pr.get("state") or "").upper() not in ("MERGED", "CLOSED")}
     heads: dict[str, set[str]] = {}
-    for pr in items if isinstance(items, list) else []:
-        if not isinstance(pr, dict) or str(pr.get("state") or "").upper() not in ("MERGED", "CLOSED"):
-            continue
+    for pr in prs:
         branch, oid = pr.get("headRefName"), full_sha(pr.get("headRefOid"))
-        if isinstance(branch, str) and branch and oid:
+        finished = str(pr.get("state") or "").upper() in ("MERGED", "CLOSED") and pr.get("isCrossRepository") is False
+        if finished and isinstance(branch, str) and branch and branch not in live and oid:
             heads.setdefault(branch, set()).add(oid.lower())
     return heads, None
 

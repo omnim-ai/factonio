@@ -62,7 +62,7 @@ from .worktree_housekeeping import (
     housekeep_branch as _housekeep_branch, housekeep_card_exit as _housekeep_card_exit,
     is_factonio_worker_branch as is_factonio_worker_branch, kanban_workspaces_root as kanban_workspaces_root,
     metadata_prune_decision as metadata_prune_decision, owned_worktree_label as owned_worktree_label,
-    prune_leftover_registrations as _prune_leftover_registrations, prune_missing_candidate as _prune_missing_candidate,
+    prune_missing_candidate as _prune_missing_candidate,
     prune_owned_worktree_metadata as prune_owned_worktree_metadata, sweep_archived_cards as _sweep_archived_cards,
     workspace_roots as _workspace_roots,
 )
@@ -475,18 +475,14 @@ def _prune_repo_candidates(
         return db_required
     # PR state is re-read too; a lookup failure only demotes closed-PR candidates to review.
     prs = _list_prs_by_branch(repo_out.get("repo"))[0] if check_pr else {}
-    touched = False
-    for wt in candidates:
+    for wt in candidates:  # never a closing repository-wide `git worktree prune`: it drops held registrations too
         if db_path is not None and db_path.exists():
             db_required = True
         recheck = partial(_recheck_before_removal, repo_out=repo_out, prs=prs, db_path=db_path, db_required=db_required)
-        attempted = _prune_single_candidate(
+        _prune_single_candidate(
             wt, main_path, recheck, db_path=db_path, db_required=db_required, hold=hold,
             note_kanban_error=note_kanban_error, removed=removed, errors=errors, prune_missing=_prune_missing_candidate,
         )
-        touched = touched or attempted
-    if touched:  # never a repository-wide `git worktree prune`: it also drops held (`review`) registrations
-        _prune_leftover_registrations(main_path, (db_path, db_required), removed, errors)
     return db_required
 
 

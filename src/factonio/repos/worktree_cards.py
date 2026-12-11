@@ -100,7 +100,8 @@ def query_active_cards(
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
             if not {"id", "status"} <= cols:
                 return [], f"{kanban_db_path} has no tasks(id, status) table"
-            select = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("id", "status", "workspace_path", "branch_name"))
+            select = ", ".join(c if c in cols else f"NULL AS {c}"
+                               for c in ("id", "status", "workspace_path", "workspace_kind", "branch_name"))
             placeholders = ", ".join("?" for _ in INACTIVE_CARD_STATUSES)
             rows = conn.execute(
                 f"SELECT {select} FROM tasks WHERE status NOT IN ({placeholders})",
@@ -140,14 +141,26 @@ def is_within(inner: str | Path, outer: str | Path, *, strict: bool = False) -> 
     return any(i.is_relative_to(o) for i in inner_forms for o in outer_forms)
 
 
+def _managed_workspace(card: dict[str, Any]) -> bool:
+    """Whether ``card``'s workspace is a Kanban-managed one (a ``scratch`` workspace or a ``t_<hex>`` directory such
+    as ``<repo>/.worktrees/t_<hex>``) that owns everything below it; never a repository checkout (a ``dir`` card on
+    ``<repo>`` owns only ``<repo>`` itself)."""
+    ws = Path(str(card.get("workspace_path")))
+    managed = card.get("workspace_kind") == "scratch" or bool(MANAGED_WORKTREE_RE.fullmatch(ws.name))
+    return managed and not (ws / ".git").is_dir()
+
+
 def match_active_card(cards: list[dict[str, Any]], wt_path: Path, branch: Optional[str]) -> Optional[dict[str, Any]]:
-    """Active card whose workspace is ``wt_path`` or lies anywhere inside it (else matching branch)."""
+    """Active card whose workspace is ``wt_path``, lies anywhere inside it, or is a managed workspace
+    (`_managed_workspace`) containing it (else matching branch)."""
     nested: Optional[dict[str, Any]] = None
     for card in cards:
         ws = card.get("workspace_path")
         if ws and is_within(str(ws), wt_path):
             if not is_within(str(ws), wt_path, strict=True):
                 return card
+            nested = nested or card
+        elif ws and is_within(wt_path, str(ws), strict=True) and _managed_workspace(card):
             nested = nested or card
     if nested is not None:
         return nested

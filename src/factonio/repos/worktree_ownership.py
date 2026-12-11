@@ -159,9 +159,36 @@ def _main_checkout(path: Path) -> Path:
 
 
 def housekeep_scope(checkout: Path, kanban_db_path: Optional[str | Path], board: Optional[str]) -> Scope:
+    """The run's `Scope`. Implicit housekeeping always requires a readable resolved Kanban DB (named, ``board``,
+    ``HERMES_KANBAN_DB`` or the default): a missing or vanished one fails closed, never reads as zero active cards."""
+    if not Path(checkout).is_dir():
+        raise OSError("the repository checkout is missing")
     db = kanban_db_path or (resolve_kanban_db_path(board) if board else None)
     return Scope(_main_checkout(checkout), workspace_roots(board),
-                  release_board(Path(db) if db else default_kanban_db_path(), bool(db)))
+                  release_board(Path(db) if db else default_kanban_db_path(), True))
+
+
+def loose_scope(checkout: Any) -> Optional[Scope]:
+    """A best-effort `Scope` naming only the caller's checkout argument, used to scrub errors raised before
+    `housekeep_scope` resolved; ``None`` when ``checkout`` names no absolute path. Never raises."""
+    raw: Any = checkout.get("path") if isinstance(checkout, Mapping) else checkout
+    try:
+        path = Path(os.path.expanduser(os.fspath(raw)))
+        return Scope(path, workspace_roots(), (None, True)) if path.is_absolute() else None
+    except Exception:  # unusable argument: only the home folds of `scrub` apply
+        return None
+
+
+def default_branches(root: Path) -> frozenset[str]:
+    """The repository's default branch names known locally: ``refs/remotes/origin/HEAD``'s target and the main
+    checkout's current branch (no network)."""
+    names: set[str] = set()
+    for ref, prefix in (("refs/remotes/origin/HEAD", "refs/remotes/origin/"), ("HEAD", "refs/heads/")):
+        proc = _facade._run_git_ro(["symbolic-ref", "-q", ref], cwd=root)
+        target = proc.stdout.strip() if proc.returncode == 0 else ""
+        if target.startswith(prefix) and target[len(prefix):]:
+            names.add(target[len(prefix):])
+    return frozenset(names)
 
 
 def protected_branches(entry_or_checkout: Any, *extra: Optional[str]) -> frozenset[str]:
@@ -169,15 +196,26 @@ def protected_branches(entry_or_checkout: Any, *extra: Optional[str]) -> frozens
     return frozenset(str(b) for b in (default, *extra) if b)
 
 
+def _home_bases() -> list[tuple[Path, str]]:
+    bases: list[tuple[Path, str]] = []
+    for resolve, label in ((get_root_hermes_home_path, "<hermes-home>"), (Path.home, "~")):
+        try:
+            bases.append((resolve(), label))
+        except Exception:  # unresolvable home: nothing to fold
+            pass
+    return bases
+
+
 def scrub(scope: Optional[Scope], text: Any) -> str:
-    """``text`` with the checkout and workspace roots folded into path-free labels, bounded to 200 chars."""
+    """``text`` with the checkout, workspace roots, Hermes home and user home folded into path-free labels (most
+    specific first), bounded to 200 chars."""
     out = str(text)
-    if scope is not None:
-        bases = [(scope.root / ".worktrees", ".worktrees"), *((w, "kanban-workspaces") for w in scope.workspaces),
-                 (scope.root, "<checkout>")]
-        for base, label in bases:
-            for form in sorted({str(base), os.path.realpath(base)}, key=len, reverse=True):
-                out = out.replace(form, label)
+    bases = [(scope.root / ".worktrees", ".worktrees"), *((w, "kanban-workspaces") for w in scope.workspaces),
+             (scope.root, "<checkout>")] if scope is not None else []
+    forms = {(form, label) for base, label in (*bases, *_home_bases())
+             for form in (str(base), os.path.realpath(base)) if form != os.sep}
+    for form, label in sorted(forms, key=lambda f: len(f[0]), reverse=True):
+        out = out.replace(form, label)
     return _bounded(out)
 
 
@@ -215,8 +253,11 @@ def _admin_entry(admin_root: Path, name: str) -> dict[str, Any]:
     real_dir = is_real_dir(admin)
     gitdir = _read_nofollow(admin / "gitdir") if real_dir else None
     worktree = _gitdir_worktree(gitdir)
+    head = _read_nofollow(admin / "HEAD") if real_dir else None
+    branch = head[len("ref: refs/heads/"):] if head and head.startswith("ref: refs/heads/") else None
     return {"name": name, "real_dir": real_dir, "locked": os.path.lexists(admin / "locked"), "gitdir": gitdir,
-            "worktree": worktree, "target_exists": os.path.lexists(worktree) if worktree else True}
+            "worktree": worktree, "branch": branch,
+            "target_exists": os.path.lexists(worktree) if worktree else True}
 
 
 def _admin_entries(main: Path) -> list[dict[str, Any]]:
@@ -230,12 +271,15 @@ def _admin_entries(main: Path) -> list[dict[str, Any]]:
     return [_admin_entry(admin_root, name) for name in sorted(os.listdir(admin_root))]
 
 
-def _registration_owners(paths: Sequence[str], board: tuple[Optional[Path], bool]) -> Optional[dict[str, str]]:
-    """``{path: active card id}`` (fail closed: ``None`` when a board that should exist cannot be read)."""
+def _registration_owners(registrations: Sequence[Mapping[str, Any]], board: tuple[Optional[Path], bool],
+                         ) -> Optional[dict[str, str]]:
+    """``{recorded path: active card id}`` matching each registration's path and checked-out branch
+    (`match_active_card`); fail closed: ``None`` when a board that should exist cannot be read."""
     cards, err = query_active_cards(board[0], required=board[1])
     if err:
         return None
-    return {p: str(card.get("id")) for p in paths if (card := match_active_card(cards, Path(p), None))}
+    return {a["worktree"]: str(card.get("id")) for a in registrations
+            if (card := match_active_card(cards, Path(a["worktree"]), a.get("branch")))}
 
 
 def _prune_registration(main: Path, admin: Mapping[str, Any]) -> Optional[str]:
@@ -253,7 +297,7 @@ def prune_owned(scope: Scope, out: WorktreeCleanup) -> list[str]:
     roots = (scope.root, scope.workspaces)
     candidates = [a for a in _admin_entries(scope.root)
                   if a["worktree"] and a["target_exists"] is False and owned_worktree_label(a["worktree"], *roots)]
-    owners = _registration_owners([a["worktree"] for a in candidates], scope.board) if candidates else {}
+    owners = _registration_owners(candidates, scope.board) if candidates else {}
     pruned: list[str] = []
     for admin in candidates:
         label = owned_worktree_label(admin["worktree"], *roots)
@@ -276,10 +320,12 @@ def prune_owned_worktree_metadata(
     """Prune ``checkout``'s dead owned registrations into ``out`` (`metadata_prune_decision`), one targeted
     ``git worktree remove <missing path>`` each, never a repository-wide prune. Never raises: failures land in
     ``out["errors"]``."""
+    scope = loose_scope(checkout)
     try:
-        prune_owned(housekeep_scope(Path(checkout), kanban_db_path, board), out)
+        scope = housekeep_scope(Path(checkout), kanban_db_path, board)
+        prune_owned(scope, out)
     except Exception as exc:  # housekeeping never breaks its caller
-        note_error(out, None, None, None, exc)
+        note_error(out, scope, None, None, exc)
     return out
 
 
@@ -308,22 +354,6 @@ def prune_missing_candidate(
         removed.append(_metadata_removed(wt["path"], wt["branch"]))
 
 
-def prune_leftover_registrations(
-    main_path: Path, board: tuple[Optional[Path], bool], removed: list[dict[str, Any]], errors: list[dict[str, Any]],
-) -> None:
-    """`--prune-safe`'s closing step: the targeted pruner over the remaining dead owned registrations (each pruned
-    one is reported in ``removed``), instead of a repository-wide `git worktree prune`."""
-    out = empty_cleanup()
-    try:
-        paths = prune_owned(Scope(_main_checkout(main_path), workspace_roots(), board), out)
-    except Exception as exc:  # report, never lose the removals already made
-        errors.append({"path": str(main_path), "error": _bounded(f"{type(exc).__name__}: {exc}")})
-        return
-    removed.extend(_metadata_removed(p, None) for p in paths)
-    errors.extend({"path": e["worktree"], "error": e["error"]} for e in out["errors"])
-
-
-
 def validate_target(branch: Any, sha: Any = None) -> None:
     """Fail closed before any git call: ``branch`` a valid local branch name, ``sha`` (when given) a full SHA."""
     validate_change_id(branch, forge="local", field="branch")
@@ -332,10 +362,13 @@ def validate_target(branch: Any, sha: Any = None) -> None:
 
 
 def ref_reason(scope: Scope, branch: str, sha: str) -> Optional[str]:
-    """`BRANCH_GONE`, ``moved off <sha>`` or ``None`` when ``refs/heads/<branch>`` is exactly ``sha``."""
+    """`BRANCH_GONE`, ``is a symbolic ref``, ``moved off <sha>`` or ``None`` when ``refs/heads/<branch>`` is a
+    direct ref at exactly ``sha``."""
     ref = _facade._run_git_ro(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], cwd=scope.root)
     if ref.returncode != 0:
         return BRANCH_GONE
+    if _facade._run_git_ro(["symbolic-ref", "-q", f"refs/heads/{branch}"], cwd=scope.root).returncode == 0:
+        return "is a symbolic ref"
     return None if ref.stdout.strip().lower() == sha.lower() else f"moved off {sha[:12]}"
 
 
@@ -360,6 +393,18 @@ def _branch_live_reason(scope: Scope, branch: str, sha: str) -> Optional[str]:
     return branch_owner_reason(scope, branch, sha)
 
 
+def reattach_head(path: Path, branch: str, sha: str, trigger: str) -> Optional[str]:
+    """Put the detached worktree ``path`` back on ``refs/heads/<branch>`` when its HEAD is still exactly ``sha``;
+    why it was not, else ``None``."""
+    head = _facade._run_git_ro(["rev-parse", "--verify", "-q", "HEAD"], cwd=path)
+    if _facade._run_git_ro(["symbolic-ref", "-q", "HEAD"], cwd=path).returncode == 0 or \
+            head.stdout.strip().lower() != sha.lower():
+        return "its HEAD moved since it was detached"
+    proc = _facade._run_git(["symbolic-ref", "-m", f"factonio: housekeeping ({trigger}) reattach", "HEAD",
+                             f"refs/heads/{branch}"], cwd=path, timeout=120)
+    return None if proc.returncode == 0 else f"could not be reattached: {git_err(proc, 'symbolic-ref')}"
+
+
 def delete_worker_branch(scope: Scope, branch: str, sha: str, trigger: str, block: Optional[str],
                          out: WorktreeCleanup) -> None:
     """Compare-and-delete ``refs/heads/<branch>`` at exactly ``sha`` once nothing holds it, unless ``block`` (a
@@ -371,8 +416,8 @@ def delete_worker_branch(scope: Scope, branch: str, sha: str, trigger: str, bloc
     if reason:
         note_held(out, scope, None, branch, reason)
         return
-    proc = _facade._run_git(["update-ref", "-m", f"factonio: housekeeping ({trigger})", "-d", f"refs/heads/{branch}",
-                             sha], cwd=scope.root, timeout=120)
+    proc = _facade._run_git(["update-ref", "--no-deref", "-m", f"factonio: housekeeping ({trigger})", "-d",
+                             f"refs/heads/{branch}", sha], cwd=scope.root, timeout=120)
     if proc.returncode == 0:
         out["branches_deleted"].append({"branch": branch, "sha": sha})
         return

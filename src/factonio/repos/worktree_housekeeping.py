@@ -15,16 +15,16 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
 from .forge import entry_checkout
-from .worktree_cards import live_worktree_entry, live_worktree_listing
+from .worktree_cards import MANAGED_WORKTREE_RE, live_worktree_entry, live_worktree_listing
 from .worktree_ownership import (
-    Scope, WorktreeCleanup, branch_owner_reason, delete_worker_branch, empty_cleanup, housekeep_scope,
-    is_factonio_worker_branch, note_error, note_held, owned_worktree_label, protected_branches, prune_owned, scrub,
-    validate_target,
+    BRANCH_GONE, Scope, WorktreeCleanup, branch_owner_reason, default_branches, delete_worker_branch, empty_cleanup,
+    housekeep_scope, is_factonio_worker_branch, loose_scope, note_error, note_held, owned_worktree_label,
+    protected_branches, prune_owned, reattach_head, ref_reason, scrub, validate_target,
 )
 # The ownership boundary's public names, re-exported so `worktrees` reaches both modules through one import edge.
 from .worktree_ownership import (
     kanban_workspaces_root as kanban_workspaces_root, metadata_prune_decision as metadata_prune_decision,
-    prune_leftover_registrations as prune_leftover_registrations, prune_missing_candidate as prune_missing_candidate,
+    prune_missing_candidate as prune_missing_candidate,
     prune_owned_worktree_metadata as prune_owned_worktree_metadata, workspace_roots as workspace_roots,
 )
 from .worktree_release import TRIGGERS, Trigger, moved_during_scan, release_decision, release_owners, release_worktree
@@ -48,6 +48,7 @@ class _Job(NamedTuple):
     delete_branch: bool
     protected: frozenset[str]
     holder: HolderFn
+    only: Optional[Path] = None  # card exit: the exiting card's resolved workspace, the one holder it may release
 
 
 def _sha_pushed(root: Path, sha: str) -> bool:
@@ -71,9 +72,10 @@ def _live_reason(scope: Scope, job: _Job, path: str) -> tuple[Optional[str], str
 
 
 def _release_one(scope: Scope, job: _Job, path: str, reason: Optional[str], kept: Optional[str],
-                 out: WorktreeCleanup) -> None:
+                 out: WorktreeCleanup) -> Optional[dict[str, Any]]:
     """Release one holder of ``job.branch`` unless ``reason`` (or its live re-judgment) holds it; an ignored-data
-    holder is only detached when ``kept`` (why the branch stays) is ``None``, else it is held."""
+    holder is only detached when ``kept`` (why the branch stays) is ``None``, else it is held. Its ``detached``
+    entry when it was detached."""
     label = owned_worktree_label(path, scope.root, scope.workspaces)
     action, detail = "remove", None
     problem: Optional[str | Exception] = None
@@ -91,13 +93,17 @@ def _release_one(scope: Scope, job: _Job, path: str, reason: Optional[str], kept
     elif action == "detach":
         out["detached"].append({"worktree": label, "branch": job.branch, "sha": job.sha,
                                 "reason": scrub(scope, detail)})
+        return out["detached"][-1]
     else:
         out["removed"].append({"worktree": label, "branch": job.branch})
+    return None
 
 
 def _branch_block(job: _Job) -> Optional[str]:
     if not is_factonio_worker_branch(job.branch):
         return "is not a Factonio worker branch"
+    if not job.protected:
+        return "the repository's default branch could not be established"
     if job.branch in job.protected:
         return "is the repository's base/default branch"
     if job.trigger == "archive" and job.facts.get("merged") is not True:
@@ -123,27 +129,48 @@ def _housekeep(scope: Scope, job: _Job, out: WorktreeCleanup) -> None:
     listing, err = live_worktree_listing(scope.root)
     if err:
         raise OSError(err)
-    holders = [{**job.holder(e, job.sha, scope.root), **job.facts}
-               for e in listing if e.get("branch") == job.branch and not e.get("bare")]
+    holders = [{**job.holder(e, job.sha, scope.root), **job.facts} for e in listing
+               if e.get("branch") == job.branch and not e.get("bare")
+               and (job.only is None or Path(str(e["path"])).resolve() == job.only)]
     owners = release_owners(holders, job.branch, scope.board) if holders else {}
     decisions = release_decision(holders, scope.root, job.sha, owners, job.trigger)
     kept = _kept_reason(scope, job, decisions) if decisions else None
     settled = len(out["held"]) + len(out["errors"])
+    detached: list[tuple[str, dict[str, Any]]] = []
     for path, reason, _action in sorted(decisions, key=lambda d: d[2] == "detach"):
         if kept is None and len(out["held"]) + len(out["errors"]) != settled:
             kept = f"{_KEPT_IGNORED} ({_OTHER_HOLDER})"  # a holder kept on the way: the branch stays
-        _release_one(scope, job, path, reason, kept, out)
+        if (entry := _release_one(scope, job, path, reason, kept, out)) is not None:
+            detached.append((path, entry))
     if job.delete_branch:
         delete_worker_branch(scope, job.branch, job.sha, job.trigger, _branch_block(job), out)
+    if detached and {"branch": job.branch, "sha": job.sha} not in out["branches_deleted"]:
+        for path, entry in detached:
+            _settle_detached(scope, job, path, entry, out)
+
+
+def _settle_detached(scope: Scope, job: _Job, path: str, entry: dict[str, Any], out: WorktreeCleanup) -> None:
+    """The branch delete did not commit after ``path`` was detached for it: put the worktree back on ``job.branch``
+    when both are still exactly ``job.sha`` and report it ``held``; a branch gone meanwhile leaves it detached."""
+    why = ref_reason(scope, job.branch, job.sha)
+    if why == BRANCH_GONE:
+        return
+    out["detached"].remove(entry)
+    try:
+        why = why or reattach_head(Path(path), job.branch, job.sha, job.trigger)
+    except Exception as exc:  # report honestly; the worktree's files were never touched
+        why = f"{type(exc).__name__}: {exc}"
+    note_held(out, scope, entry["worktree"], job.branch,
+              f"{_KEPT_IGNORED} (the branch delete did not commit)" if why is None else
+              f"left detached at {job.sha[:12]}, its branch was kept: {why}")
 
 
 def _checkout_of(entry_or_checkout: Mapping[str, Any] | str | Path) -> Path:
-    if isinstance(entry_or_checkout, Mapping):
-        checkout = entry_checkout(entry_or_checkout)
-        if checkout is None:
-            raise OSError("the repository checkout is missing")
-        return checkout
-    return Path(entry_or_checkout)
+    checkout = entry_checkout(entry_or_checkout) if isinstance(entry_or_checkout, Mapping) else \
+        Path(entry_or_checkout)
+    if checkout is None or not checkout.is_dir():
+        raise OSError("the repository checkout is missing")
+    return checkout
 
 
 def housekeep_branch(
@@ -158,15 +185,16 @@ def housekeep_branch(
     are pruned. ``merged`` is the ``archive`` trigger's merge fact. Never raises: every failure lands in ``errors``;
     re-running is a no-op."""
     out = empty_cleanup()
-    scope: Optional[Scope] = None
+    scope = loose_scope(entry_or_checkout)
     try:
         if trigger not in TRIGGERS:
             raise ValueError(f"unknown housekeeping trigger {trigger!r}")
+        validate_target(branch, sha)
         scope = housekeep_scope(_checkout_of(entry_or_checkout), kanban_db_path, board)
         facts: dict[str, Any] = {"pushed": _sha_pushed(scope.root, sha)} if trigger == "card_exit" else \
             {"merged": merged}
-        _housekeep(scope, _Job(branch, sha, trigger, facts, delete_branch, protected_branches(entry_or_checkout),
-                               holder), out)
+        protected = protected_branches(entry_or_checkout) | default_branches(scope.root)
+        _housekeep(scope, _Job(branch, sha, trigger, facts, delete_branch, protected, holder), out)
         prune_owned(scope, out)
     except Exception as exc:  # housekeeping never breaks the primary operation
         note_error(out, scope, None, None, exc)
@@ -177,16 +205,18 @@ def housekeep_card_exit(
     task_row: Mapping[str, Any], *, board: Optional[str] = None, kanban_db_path: Optional[str | Path] = None,
     holder: HolderFn,
 ) -> WorktreeCleanup:
-    """Card exit of a ``done`` / ``archived`` card: its ``<checkout>/.worktrees/t_<hex>`` workspace is removed when
-    clean and its exact HEAD is on an origin remote ref (the local branch is kept), then the checkout's dead owned
-    registrations are pruned. Any other workspace is never touched. Never raises."""
+    """Card exit of a ``done`` / ``archived`` card: its ``<checkout>/.worktrees/t_<hex>`` workspace (exactly that
+    one, never another worktree on the same branch) is removed when clean and its exact HEAD is on an origin remote
+    ref (the local branch is kept), then the checkout's dead owned registrations are pruned. Any other workspace is
+    never touched (no git call at all). Never raises."""
     out = empty_cleanup()
-    scope: Optional[Scope] = None
+    ws = task_row.get("workspace_path")
+    if task_row.get("status") not in ("done", "archived") or not isinstance(ws, str) or not os.path.isabs(ws) \
+            or Path(ws).parent.name != ".worktrees" or not MANAGED_WORKTREE_RE.fullmatch(Path(ws).name) \
+            or not os.path.isdir(ws) or os.path.islink(ws):
+        return out
+    scope = loose_scope(str(Path(ws).parent.parent))
     try:
-        ws = task_row.get("workspace_path")
-        if task_row.get("status") not in ("done", "archived") or not isinstance(ws, str) or not os.path.isdir(ws) \
-                or os.path.islink(ws):
-            return out
         scope = housekeep_scope(Path(ws), kanban_db_path, board)
         label = owned_worktree_label(ws, scope.root, ())
         if label is None:
@@ -207,8 +237,9 @@ def _card_exit_workspace(scope: Scope, real: Path, label: str, holder: HolderFn,
         note_held(out, scope, label, None, "is not a registered worktree on a branch")
         return
     sha = str(entry.get("head_sha") or "")
+    validate_target(str(entry["branch"]), sha)
     _housekeep(scope, _Job(str(entry["branch"]), sha, "card_exit", {"pushed": _sha_pushed(scope.root, sha)}, False,
-                           frozenset(), holder), out)
+                           frozenset(), holder, real), out)
 
 
 def sweep_archived_cards(
@@ -221,12 +252,12 @@ def sweep_archived_cards(
     of a ``MERGED`` / ``CLOSED`` Change for that branch (else ``held``); then prune dead owned registrations.
     Never raises."""
     out = empty_cleanup()
-    scope: Optional[Scope] = None
+    scope = loose_scope(entry)
     try:
         scope = housekeep_scope(_checkout_of(entry), kanban_db_path, board)
         default = str(entry.get("default_branch") or "main")
         _sweep(scope, entry, cards, (resolve_base_ref(scope.root, default, base_ref),
-                                     protected_branches(entry, base_ref)), holder, out)
+                                     protected_branches(entry, base_ref) | default_branches(scope.root)), holder, out)
         prune_owned(scope, out)
     except Exception as exc:  # archiving already happened: report only
         note_error(out, scope, None, None, exc)
