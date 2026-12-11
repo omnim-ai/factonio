@@ -9,7 +9,7 @@ This document names what Factonio protects, where trust changes hands, which inp
 | The OS user account and its `gh` / `glab` authentication tokens | Kanban workers run as the OS user with `approvals.mode: off` ([`profile_setup.py`](../src/factonio/setup/profile_setup.py)), so a hijacked worker can push, open pull / merge requests and run any command the user can. |
 | Registered Repositories and their default branches | The Merge Gate can land verified Changes (pull / merge requests, or `local` branches onto the default branch); a bypass ships unreviewed code. |
 | `holdout/` scenarios | Hidden **Holdouts** keep **Behavior Check** honest; leaking them to **Build** or **Code Check** lets a **Unit** overfit the judge. |
-| `<HERMES_HOME>/plugin-data/factonio/repos.json` and settings | Per-Repository `publish_policy`, `merge_policy` and `merge_method` decide what reaches the forge, and the persisted `forge` / `host` decide which CLI and host receive it ([`config.py`](../src/factonio/config/config.py), [`registries.py`](../src/factonio/foundation/registries.py)). |
+| `<HERMES_HOME>/plugin-data/factonio/repos.json` and settings | Per-Repository `publish_policy`, `merge_policy` and `merge_method` decide what reaches the forge, and the persisted `forge` / `host` decide which CLI and host receive it ([`config/config/`](../src/factonio/config/config/), [`registries.py`](../src/factonio/foundation/registries.py)). |
 | `kanban.db` and the **Decision Trail** (`trail.db`) | Board state and the append-only record of every Merge Gate, publish and **Harness** decision ([`store_kanban.py`](../src/factonio/foundation/store_kanban.py), [`trail/store.py`](../src/factonio/trail/store.py)). |
 
 ## Trust Boundaries

@@ -6,48 +6,44 @@ import copy
 import hashlib
 import json
 import logging
-import re
 import sqlite3
 import uuid
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Union
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
 from ..config.config import WORKSTREAM_MODES
 from ..foundation.validators import (
-    OWNER_REPO_RE,
     decision_request_fingerprint,
     is_full_sha,
-    parse_forge_repo_spec,
-    require_clean_str,
-    validate_default_branch,
-    validate_full_sha,
     validate_idempotency_key,
-    validate_pr_number,
-    validate_repo_path,
-    validate_unit_slug,
 )
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
-    GATE_VERIFY_ON_CI_POLICIES,
     HOLDOUT_REDACTED,
-    HOOK_KINDS,
     MECHANICAL_VERIFY_DECISIONS,
-    MECHANICAL_VERIFY_STATUSES,
     TRAIL_SIGNALS,
     canonical_or_legacy,
     contains_holdout_reference,
-    duration_or_none,
-    is_public_hook_name,
-    is_utf8_text,
-    mechanical_check_failed_flags,
     scrub_public,
-    timeout_or_none,
 )
-from .audit import audit_trail_evidence, audit_trail_on_conn
-from .live_progress import canonical_repo_key
+from .audit import (
+    ACTIVE_DV_SQL,
+    RECEIPT_DECISIONS,
+    GateKey,
+    audit_trail_evidence,
+    audit_trail_on_conn,
+    extract_merged_pr,
+    find_active_spawn_verify as find_active_spawn_verify,
+    find_mechanical_verify_receipt as find_mechanical_verify_receipt,
+    merged_prs_from_trail as merged_prs_from_trail,
+    published_changes_from_trail as published_changes_from_trail,
+    read_rows_ro,
+    wanted_workstreams,
+)
+from .live_progress import gate_target, public_gate, repo_key
 from .store import (
     DEFAULT_LIMIT,
     clamp_limit,
@@ -65,6 +61,8 @@ from .store import (
     with_retry,
     workstream_column,
 )
+
+_extract_merged_pr = extract_merged_pr  # legacy private name
 
 logger = logging.getLogger("factonio.trail")
 
@@ -711,7 +709,7 @@ def workstream_modes_from_trail(workstreams: Iterable[str], *, db_path: Optional
     is read as is (never closed) and its ``sqlite3.Error`` propagates.
     """
     wanted = sorted({str(t) for t in workstreams if t})
-    rows = _read_rows_ro(
+    rows = read_rows_ro(
         resolve_db_path(db_path),
         "SELECT {ws} AS workstream, evidence_json FROM decisions WHERE decision = 'start_workstream' "
         f"AND {{ws}} IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
@@ -734,42 +732,6 @@ def workstream_modes_from_trail(workstreams: Iterable[str], *, db_path: Optional
     return modes
 
 
-# Change numbers are bounded to 18 digits so ``int()`` never hits the 4300-digit conversion limit; the URL is the
-# forge's own (GitHub ``/pull/<n>`` or GitLab ``/-/merge_requests/<n>``, nested group paths included).
-_REPO_PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
-_PR_URL_RE = re.compile(
-    r"\Ahttps://[a-z0-9.:-]+/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/(?:pull|-/merge_requests)/([0-9]{1,18})(?![0-9])"
-)
-_MERGED_PRS_SQL = (
-    "SELECT d.{ws} AS workstream, d.decision, d.repo_slug, d.evidence_json FROM decisions d "
-    "WHERE d.decision IN ('land_change', 'merge_pr') AND d.result = 'merged' "
-    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
-    "ORDER BY d.ts DESC, d.rowid DESC"
-)
-
-
-def _wanted_workstreams(workstreams: Iterable[Any]) -> list[str]:
-    return sorted({t for t in workstreams if isinstance(t, str) and t})
-
-
-def _read_rows_ro(path: Path, sql: str, params: list[Any],
-                  conn: Optional[sqlite3.Connection] = None) -> Optional[list[sqlite3.Row]]:
-    """Rows from a read-only `trail.db` (never created or migrated), or ``None`` when absent/unreadable.
-
-    ``sql`` spells the `decisions` Workstream column ``{ws}`` (`workstream_column`, so a pre-v4 store reads as is).
-    A borrowed ``conn`` (the caller's open `trail.db` and read snapshot) is read instead: never closed, and its
-    ``sqlite3.Error`` propagates so the caller fails closed."""
-    if conn is not None:
-        return list(conn.execute(sql.format(ws=workstream_column(conn, "decisions")), params).fetchall())
-    if not path.is_file():
-        return None
-    try:
-        with closing(facade()._open_trail_ro(path)) as conn:
-            return conn.execute(sql.format(ws=workstream_column(conn, "decisions")), params).fetchall()
-    except (sqlite3.Error, OSError):
-        return None
-
-
 def workstream_repos_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None, fail_closed: bool = False,
     conn: Optional[sqlite3.Connection] = None,
@@ -780,10 +742,10 @@ def workstream_repos_from_trail(
     slugs are skipped, or with ``fail_closed`` a tainted newest non-empty slug maps to ``HOLDOUT_REDACTED`` so no
     older row stands in for it.
     """
-    wanted = _wanted_workstreams(workstreams)
+    wanted = wanted_workstreams(workstreams)
     if not wanted:
         return {}
-    return _newest_repo_slugs(_read_rows_ro(resolve_db_path(db_path), _start_repos_sql(wanted), wanted, conn),
+    return _newest_repo_slugs(read_rows_ro(resolve_db_path(db_path), _start_repos_sql(wanted), wanted, conn),
                              fail_closed)
 
 
@@ -793,7 +755,7 @@ def workstream_repos_on_conn(
     """`workstream_repos_from_trail` on an open read-only ``conn`` holding a ``decisions`` table; ``sqlite3.Error``
     (a missing column, a corrupt page) propagates instead of reading as ``{}``, even for no ``workstreams``.
     ``any_decision`` falls back to the newest slug of any decision when no ``start_workstream`` row has one."""
-    wanted = _wanted_workstreams(workstreams)
+    wanted = wanted_workstreams(workstreams)
     sql = (_any_repos_sql if any_decision else _start_repos_sql)(wanted).format(ws=workstream_column(conn, "decisions"))
     return _newest_repo_slugs(conn.execute(sql, wanted).fetchall(), fail_closed)
 
@@ -820,212 +782,6 @@ def _newest_repo_slugs(rows: Optional[Iterable[Any]], fail_closed: bool) -> dict
         elif fail_closed:
             repos[workstream] = HOLDOUT_REDACTED
     return repos
-
-
-def _canonical_repo(raw_slug: str, url: Any, number: int, aliases: Mapping[str, str]) -> Optional[str]:
-    """Repository path for a ``land_change`` row: registry alias, else an ``owner/repo`` slug, else the change URL."""
-    candidate: Optional[str] = None
-    if raw_slug.lower() in aliases:
-        candidate = aliases[raw_slug.lower()]
-    elif OWNER_REPO_RE.match(raw_slug):
-        candidate = raw_slug
-    elif isinstance(url, str):
-        m = _PR_URL_RE.search(url)
-        if m and int(m.group(2)) == number:
-            candidate = aliases.get(m.group(1).lower(), m.group(1))
-    if candidate is None or contains_holdout_reference(candidate) or not _REPO_PATH_RE.fullmatch(candidate):
-        return None
-    return candidate
-
-
-def _landed_local_branch(ev: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-    """``{"repo", "number": None, "change_id", "head_sha", "base_branch"}`` of a merged local branch Change: its
-    repository path, branch, exact landed head and destination; ``None`` unless every field is valid."""
-    try:
-        branch = validate_default_branch(ev.get("change_id"))
-        base = validate_default_branch(ev.get("base_branch"))
-        head = validate_full_sha(ev.get("head_sha")).lower()
-        repo = validate_repo_path(ev.get("repo"))
-    except (TypeError, ValueError):
-        return None
-    return {"repo": repo, "number": None, "change_id": branch, "head_sha": head, "base_branch": base}
-
-
-def _extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: Mapping[str, str]) -> Optional[dict[str, Any]]:
-    """``{"repo": path | None, "number": int}`` from one merged numbered ``land_change`` row, or a merged local
-    branch Change (`_landed_local_branch`, ``number`` ``None``); ``None`` when malformed.
-
-    A historical read-only ``merge_pr`` row (pre-rename) settles only a positive integer ``change_id`` /
-    ``pr_number``, never a local branch."""
-    try:
-        ev = json.loads(row["evidence_json"] or "{}")
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(ev, dict):
-        return None
-    historical = "decision" in row.keys() and row["decision"] == "merge_pr"
-    number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
-    if isinstance(number, str) and not historical:
-        return _landed_local_branch(ev)
-    if type(number) is not int or number < 1:
-        return None
-    raw_slug = str(row["repo_slug"] or "").strip()
-    return {"repo": _canonical_repo(raw_slug, ev.get("url"), number, repo_aliases), "number": number}
-
-
-def _card_pr_aliases(
-    card_prs: Iterable[tuple[str, int]], repo_aliases: Mapping[str, str]
-) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
-    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on one workstream's cards."""
-    canonical: set[tuple[str, int]] = set()
-    alias: set[tuple[str, int]] = set()
-    for item in card_prs:
-        repo, number = item if isinstance(item, tuple) and len(item) == 2 else (None, None)
-        if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number < 1:
-            continue
-        key = repo.strip().lower()
-        canonical.add((key, number))
-        alias.add((key, number))
-        alias.update((a, number) for a, full in repo_aliases.items() if full.lower() == key)
-        try:
-            alias.add((parse_forge_repo_spec(repo.strip(), default_host=None)[1], number))
-        except ValueError:
-            pass
-    return canonical, alias
-
-
-def _merge_pr_matches(
-    row_ws: str, raw_slug: str, entry: Mapping[str, Any], workstream: str,
-    canonical: set[tuple[str, int]], alias: set[tuple[str, int]],
-) -> bool:
-    """A merged row belongs to ``workstream`` by its own ``workstream`` or by a PR present on the workstream's cards."""
-    if row_ws == workstream:
-        return True
-    repo, number = entry["repo"], entry["number"]
-    if repo is not None:
-        return (repo.lower(), number) in canonical
-    return bool(raw_slug) and (raw_slug.lower(), number) in alias
-
-
-def _dedupe_merged(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One entry per ``(repo, number)``; a repo-less entry is dropped when the same number has a repo. Landed local
-    branches (``number`` ``None``) follow, one per ``(repo, change_id, head_sha, base_branch)``."""
-    by_key: dict[tuple[str, int], dict[str, Any]] = {}
-    local: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for e in entries:
-        if e["number"] is None:
-            local.setdefault((e["repo"].lower(), e["change_id"], e["head_sha"], e["base_branch"]), e)
-        else:
-            by_key.setdefault(((e["repo"] or "").lower(), e["number"]), e)
-    numbered = {n for r, n in by_key if r}
-    kept = [e for (r, n), e in by_key.items() if r or n not in numbered]
-    return sorted(kept, key=lambda e: ((e["repo"] or "").lower(), e["number"])) + [local[k] for k in sorted(local)]
-
-
-def merged_prs_from_trail(
-    workstreams: Iterable[str],
-    *,
-    card_prs_by_workstream: Optional[Mapping[str, Iterable[tuple[str, int]]]] = None,
-    repo_aliases: Optional[Mapping[str, str]] = None,
-    db_path: Optional[Path] = None,
-    conn: Optional[sqlite3.Connection] = None,
-) -> dict[str, list[dict[str, Any]]]:
-    """``{workstream: [{"repo", "number"}, ...]}`` from non-superseded ``land_change`` rows with ``result = 'merged'``,
-    then the workstream's own landed local branches (``number`` ``None``, see `_landed_local_branch`).
-
-    A row matches a workstream by its ``workstream`` column or by ``(repo, change_id)`` against the PRs on that
-    workstream's cards (``repo_aliases`` maps lowercase slugs / ``owner/repo`` to canonical ``owner/repo``).
-    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``. Barrier-tainted repos become ``None``.
-    """
-    wanted = _wanted_workstreams(workstreams)
-    if not wanted:
-        return {}
-    rows = _read_rows_ro(resolve_db_path(db_path), _MERGED_PRS_SQL, [], conn)
-    if rows is None:
-        return {}
-    aliases = {str(k).lower(): str(v) for k, v in (repo_aliases or {}).items()}
-    by_card = card_prs_by_workstream or {}
-    keys = {t: _card_pr_aliases(by_card.get(t) or (), aliases) for t in wanted}
-    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
-    for row in rows:
-        entry = _extract_merged_pr(row, aliases)
-        if entry is None:
-            continue
-        row_ws, raw_slug = str(row["workstream"] or ""), str(row["repo_slug"] or "").strip()
-        for t in wanted:
-            if _merge_pr_matches(row_ws, raw_slug, entry, t, *keys[t]):
-                out[t].append(dict(entry))
-    return {t: _dedupe_merged(v) for t, v in out.items()}
-
-
-_PUBLISHED_CHANGES_SQL = (
-    "SELECT d.{ws} AS workstream, d.decision, d.evidence_json FROM decisions d "
-    "WHERE d.decision IN ('publish_change', 'publish_pr') AND d.result = 'published' "
-    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
-    "ORDER BY d.ts DESC, d.rowid DESC"
-)
-
-
-def _published_entry(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Optional[dict[str, Any]]:
-    """``{"repo", "branch", "base_branch", "head_sha", "change_id", "url"}`` of one published ``publish_change`` (or
-    historical ``publish_pr``) row; ``None`` unless the change id is a positive int and repo / branch / head are valid.
-
-    ``base_branch`` is ``None`` when absent or invalid; ``url`` is kept only when it is the forge URL of that change."""
-    try:
-        ev = json.loads(row["evidence_json"] or "{}")
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(ev, dict):
-        return None
-    historical = row["decision"] == "publish_pr"
-    number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
-    if type(number) is not int or number < 1:
-        return None
-    try:
-        repo = validate_repo_path(ev.get("repo"))
-        branch = validate_default_branch(ev.get("branch"))
-        head = validate_full_sha(ev.get("head_sha")).lower()
-    except (TypeError, ValueError):
-        return None
-    try:
-        base: Optional[str] = validate_default_branch(ev.get("base_branch"))
-    except (TypeError, ValueError):
-        base = None
-    url = ev.get("url")
-    m = _PR_URL_RE.match(url) if isinstance(url, str) else None
-    return {"repo": repo, "branch": branch, "base_branch": base, "head_sha": head, "change_id": number,
-            "url": url if m and int(m.group(2)) == number else None}
-
-
-def published_changes_from_trail(
-    workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
-) -> dict[str, list[dict[str, Any]]]:
-    """``{workstream: [published entry, ...]}`` (`_published_entry`) from non-superseded ``publish_change`` /
-    historical ``publish_pr`` rows with ``result = 'published'``, newest first, one per ``(repo, branch, head_sha)``.
-
-    A row belongs to a workstream by its own ``workstream`` column or, when that is blank (a CLI publish without
-    ``--workstream``), to every requested workstream; consumers still require an exact target match. Strictly
-    read-only: an absent or unreadable `trail.db` yields ``{}``.
-    """
-    wanted = _wanted_workstreams(workstreams)
-    if not wanted:
-        return {}
-    rows = _read_rows_ro(resolve_db_path(db_path), _PUBLISHED_CHANGES_SQL, [], conn)
-    if rows is None:
-        return {}
-    out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
-    seen: dict[str, set[tuple[str, str, str]]] = {t: set() for t in wanted}
-    for row in rows:
-        entry = _published_entry(row)
-        if entry is None:
-            continue
-        row_ws = str(row["workstream"] or "").strip()
-        key = (entry["repo"].lower(), entry["branch"], entry["head_sha"])
-        for t in [row_ws] if row_ws else wanted:
-            if t in seen and key not in seen[t]:
-                seen[t].add(key)
-                out[t].append(dict(entry))
-    return out
 
 
 # Every panel / design / publish / merge decision the workstream summary reads: the exact `spawn_verify` /
@@ -1067,7 +823,7 @@ def governing_decisions_from_trail(
     workstream and is never created (or migrated); an unreadable, non-regular or corrupt one yields ``None`` per
     workstream (trail unknown). A borrowed ``conn`` is read as is (never closed; its ``sqlite3.Error`` propagates).
     """
-    wanted = _wanted_workstreams(workstreams)
+    wanted = wanted_workstreams(workstreams)
     if not wanted:
         return {}
     out: dict[str, Optional[list[dict[str, Any]]]] = {t: [] for t in wanted}
@@ -1093,333 +849,6 @@ def _governing_by_workstream(out: dict[str, Optional[list[dict[str, Any]]]], ite
     return out
 
 
-# --- Mechanical Verification `mechanical_verify` receipts (read-only) ----------------------------------------
-
-_ACTIVE_DV_SQL = (
-    "SELECT d.* FROM decisions d WHERE d.decision IN ({decisions}) {where} "
-    "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY d.ts DESC, d.rowid DESC"
-)
-_RECEIPT_DECISIONS = ",".join("?" for _ in MECHANICAL_VERIFY_DECISIONS)
-_RESULT_STATUSES = tuple(s for s in MECHANICAL_VERIFY_STATUSES if s != "skipped")
-_GateKey = tuple[str, str, tuple[str, Any]]  # (workstream, canonical repo slug, (target_mode, pr_number | branch))
-
-
-def _receipt_lookup_target(
-    target_mode: Any, head_sha: Any, pr_number: Any, branch: Any, base_branch: Any, unit: Any = None
-) -> dict[str, Any]:
-    """Validated exact-target filter for a receipt lookup; ``ValueError`` on any malformed input.
-
-    ``unit`` always filters: a scoped receipt matches only its own unit and ``None`` only unscoped (legacy) receipts."""
-    if target_mode not in ("pr", "local"):
-        raise ValueError(f"target_mode must be 'pr' or 'local'; got {target_mode!r}")
-    target: dict[str, Any] = {"target_mode": target_mode, "head_sha": validate_full_sha(head_sha, "head_sha")}
-    if target_mode == "pr":
-        target["pr_number"] = validate_pr_number(pr_number)
-    else:
-        require_clean_str(branch, "branch", non_empty=True)
-        target["branch"] = branch
-    require_clean_str(base_branch, "base_branch", optional=True, non_empty=True)
-    if base_branch is not None:
-        target["base_branch"] = base_branch
-    target["unit"] = None if unit is None else validate_unit_slug(unit)
-    return target
-
-
-def find_mechanical_verify_receipt(
-    *,
-    workstream: str,
-    repo_slug: str,
-    target_mode: str,
-    head_sha: str,
-    pr_number: Optional[int] = None,
-    branch: Optional[str] = None,
-    base_branch: Optional[str] = None,
-    db_path: Optional[Path] = None,
-    unit: Optional[str] = None,
-) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``mechanical_verify`` row for exactly ``(workstream, repo, target, head_sha, unit)``.
-
-    Its ``evidence`` is the Mechanical Verification receipt; whether it *passes* is for
-    `formal_verification.validate_mechanical_verify_receipt`. Strictly read-only (``mode=ro``): an absent or
-    unreadable `trail.db` yields ``None`` and is never created. ``unit`` matches strictly: a ``unit="a"`` lookup never
-    returns a ``"b"`` or unscoped receipt, and ``unit=None`` only an unscoped one. ``ValueError`` on a malformed
-    workstream / repo / target / unit.
-    """
-    require_clean_str(workstream, "workstream", non_empty=True)
-    require_clean_str(repo_slug, "repo_slug", non_empty=True)
-    target = _receipt_lookup_target(target_mode, head_sha, pr_number, branch, base_branch, unit)
-    raw_slug = repo_slug.strip()
-    rows = _read_rows_ro(
-        resolve_db_path(db_path),
-        _ACTIVE_DV_SQL.format(decisions=_RECEIPT_DECISIONS, where="AND d.{ws} = ? AND d.repo_slug IN (?, ?)"),
-        [*MECHANICAL_VERIFY_DECISIONS, workstream.strip(), raw_slug, resolve_repo_slug(raw_slug)],
-    )
-    for row in rows or []:
-        found = row_to_dict(row)
-        evidence = found["evidence"]
-        if all(evidence.get(k) == v for k, v in target.items()):
-            return {**found, "superseded_by": [], "is_superseded": False}
-    return None
-
-
-def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every workstream, or ``None``.
-
-    Selected at the storage boundary (decision, repository spellings and supersession in SQL, the PR over every
-    remaining row) with no display cap, so unrelated trail rows can never push the authoritative round out of view.
-    Read-only (``mode=ro``): only a genuinely missing `trail.db` yields ``None``; a dangling symlink or non-regular
-    file raises ``OSError`` and ``sqlite3.Error`` / ``OSError`` propagate so the caller can fail closed. ``ValueError`` on a malformed repo or PR number.
-    """
-    require_clean_str(repo, "repo", non_empty=True)
-    pr = validate_pr_number(pr_number)
-    path = resolve_db_path(db_path)
-    if not trail_db_exists(path):
-        return None
-    raw = repo.strip()
-    slugs = [raw, resolve_repo_slug(raw), parse_forge_repo_spec(raw, default_host=None)[1]]
-    with closing(query_trail_ro(path)) as conn:
-        cursor = conn.execute(_ACTIVE_DV_SQL.format(decisions="?", where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])
-        for row in cursor:
-            found = row_to_dict(row)
-            if found["evidence"].get("pr_number") == pr:
-                return {**found, "superseded_by": [], "is_superseded": False}
-    return None
-
-
-def _status_of(value: Any) -> Optional[str]:
-    status = value.get("status") if isinstance(value, Mapping) else None
-    return status if isinstance(status, str) and status in MECHANICAL_VERIFY_STATUSES else None
-
-
-def _list_len(value: Any) -> int:
-    return len(value) if isinstance(value, list) else 0
-
-
-def _int_count(value: Any) -> int:
-    return value if type(value) is int and value >= 0 else 0
-
-
-def _as_mapping(value: Any) -> Mapping[str, Any]:
-    return value if isinstance(value, Mapping) else {}
-
-
-def _mechanical_checks(ev: Mapping[str, Any]) -> Any:
-    """A receipt's ``mechanical_checks`` block, or a historical row's ``local_layer_a`` when it is absent."""
-    return canonical_or_legacy(ev, "mechanical_checks", "local_layer_a")
-
-
-def _historical_cqs_failed(local: Mapping[str, Any]) -> bool:
-    """A historical ``cqs_ok`` that is present but not exactly ``True`` (the receipt validator rejects it)."""
-    return "cqs_ok" in local and local["cqs_ok"] is not True
-
-
-def _mechanical_checks_status(local: Mapping[str, Any]) -> Optional[str]:
-    """The block's status, failed closed when it carries a non-empty or malformed ``failed_sub_checks`` or a
-    historical ``cqs_ok`` other than exactly ``True`` (as the receipt validator rejects both) even beside a
-    contradictory ``pass``."""
-    if local.get("failed_sub_checks", []) != [] or _historical_cqs_failed(local):
-        return "fail"
-    return _status_of(local)
-
-
-# Failing non-hook Mechanical Checks sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
-# ``cqs_ok`` / ``cqs`` are historical `trail.db` names of the read-only probes flag, read only.
-_MECHANICAL_CHECKS_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
-    ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("read_only_probes_ok", "read_only_probes"),
-    ("cqs_ok", "read_only_probes"), ("formal_specs_in_sync", "formal_specs_in_sync"),
-)
-_MECHANICAL_CHECKS_COMMON_FLAGS: tuple[tuple[str, str], ...] = (("scripts_ok", "scripts"), ("repo_clean", "repo_clean"))
-_MECHANICAL_CHECKS_TOKEN_ORDER: tuple[str, ...] = (
-    "harness_valid", "doctor", "read_only_probes", "formal_specs_in_sync", "scripts", "repo_clean", "not_run", "other",
-)
-_MECHANICAL_CHECKS_HARNESS_TOKENS = frozenset(token for _, token in _MECHANICAL_CHECKS_HARNESS_FLAGS)
-_MECHANICAL_CHECKS_TOKEN_MAP: dict[str, str] = {
-    **{flag: token for flag, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
-    **{token: token for _, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
-    "cqs": "read_only_probes",
-}
-_MECHANICAL_CHECKS_KNOWN_BOOL_KEYS = frozenset({
-    "ran", "ok", "hooks_ok", "harness_valid", "doctor_ok", "read_only_probes_ok", "cqs_ok", "formal_specs_in_sync",
-    "scripts_ok", "repo_clean",
-})
-
-
-def _sub_check_token(entry: Any, harness_present: bool) -> str:
-    token = _MECHANICAL_CHECKS_TOKEN_MAP.get(entry, "other") if isinstance(entry, str) else "other"
-    return "other" if token in _MECHANICAL_CHECKS_HARNESS_TOKENS and not harness_present else token
-
-
-def _failed_sub_check_tokens(local: Mapping[str, Any], harness_present: bool) -> list[str]:
-    if "failed_sub_checks" not in local:
-        return []
-    extra = local["failed_sub_checks"]
-    if not isinstance(extra, list):
-        return ["other"]
-    return [_sub_check_token(entry, harness_present) for entry in extra]
-
-
-def _mechanical_checks_failed(ev: Mapping[str, Any]) -> list[str]:
-    """Allowlisted tokens naming each failing non-hook Mechanical Checks sub-check of a failing receipt (``[]`` otherwise).
-
-    Unknown or malformed sub-checks fail closed to ``"other"``; raw keys never reach the public summary."""
-    local = _as_mapping(_mechanical_checks(ev))
-    if _mechanical_checks_status(local) != "fail":
-        return []
-    failed = set(mechanical_check_failed_flags(local))
-    if "ran" in failed:
-        return ["not_run"]
-    harness_present = ev.get("harness_present") is True
-    pairs = (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS) if harness_present else _MECHANICAL_CHECKS_COMMON_FLAGS
-    found = {token for flag, token in pairs if flag in failed}
-    found.update(_failed_sub_check_tokens(local, harness_present))
-    if failed - _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS or (not harness_present and _historical_cqs_failed(local)):
-        found.add("other")
-    return [token for token in _MECHANICAL_CHECKS_TOKEN_ORDER if token in found]
-
-
-def _script_counts(ev: Mapping[str, Any]) -> dict[str, int]:
-    local = _as_mapping(_mechanical_checks(ev))
-    run = _int_count(local.get("scripts_run"))
-    return {"scripts_passed": min(_int_count(local.get("scripts_passed")), run), "scripts_run": run} if run else {}
-
-
-def _gate_counts(ev: Mapping[str, Any]) -> dict[str, int]:
-    """Bare counts for the Desktop Mechanical Verification view: Harness hooks, Formal Check hooks, GitHub CI checks and,
-    when any ran, verification scripts."""
-    hooks = ev.get("hook_results")
-    entries = hooks if isinstance(hooks, list) else []
-    formal, ci, gate = (_as_mapping(ev.get(k)) for k in ("formal_spec", "ci_gate", "gate_loosening"))
-    return {
-        "harness_passed": sum(1 for h in entries if isinstance(h, Mapping) and h.get("ok") is True),
-        "harness_total": len(entries),
-        "formal_hooks": _int_count(formal.get("hook_count")),
-        "formal_stale": _int_count(formal.get("stale_count")),
-        "ci_passed": _int_count(ci.get("checks_passed")),
-        "ci_failed": _int_count(ci.get("checks_failed")),
-        "ci_pending": _int_count(ci.get("checks_pending")),
-        "gate_loosening_findings": _list_len(gate.get("findings")),
-        **_script_counts(ev),
-    }
-
-
-def _gate_target(ev: Mapping[str, Any]) -> Optional[tuple[str, Any]]:
-    """``(target_mode, pr_number | branch)`` of a well-typed receipt, else ``None``."""
-    mode, pr, branch = ev.get("target_mode"), ev.get("pr_number"), ev.get("branch")
-    if mode == "pr" and type(pr) is int and pr > 0:
-        return mode, pr
-    if mode == "local" and _display_text(branch):
-        return mode, branch
-    return None
-
-
-def _display_text(value: Any) -> bool:
-    """A non-blank string that encodes to UTF-8 and is printable (no control characters or unpaired surrogates)."""
-    return is_utf8_text(value) and bool(value.strip()) and value.isprintable()
-
-
-def _repo_key(raw: Any) -> str:
-    """Canonical ``owner-repo`` slug of a row's ``repo_slug`` (``acme/api`` == ``acme-api``); ``""`` when absent."""
-    return canonical_repo_key(raw)
-
-
-def _public_hook(res: Any, required: Mapping[str, Any], *, optional: bool) -> Optional[dict[str, Any]]:
-    if not isinstance(res, Mapping) or not is_public_hook_name(res.get("name")):
-        return None
-    req = required.get(res["name"], {})
-    kind = next((k for k in (res.get("kind"), req.get("kind")) if isinstance(k, str) and k in HOOK_KINDS), None)
-    return {"name": res["name"], "kind": kind, "optional": optional or req.get("optional") is True,
-            "status": "pass" if res.get("ok") is True else "fail",
-            "duration_s": duration_or_none(res.get("duration_s")), "timeout_s": timeout_or_none(res.get("timeout_s"))}
-
-
-def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Per-hook ``{name, kind, optional, status, duration_s, timeout_s}`` of a receipt's ``hook_results`` then its
-    executed ``optional_hook_results`` (``optional: true``; a name already listed is not repeated); ``kind`` and
-    ``optional`` fall back to the matching ``required_hooks`` entry. Strictly typed: no commands, output or errors."""
-    required_raw = ev.get("required_hooks")
-    required = {h["name"]: h for h in (required_raw if isinstance(required_raw, list) else [])
-                if isinstance(h, Mapping) and is_public_hook_name(h.get("name"))}
-    out: list[dict[str, Any]] = []
-    for key, optional in (("hook_results", False), ("optional_hook_results", True)):
-        results = ev.get(key)
-        for res in results if isinstance(results, list) else []:
-            hook = _public_hook(res, required, optional=optional)
-            if hook is not None and all(h["name"] != hook["name"] for h in out):
-                out.append(hook)
-    return out
-
-
-def _check_group_durations(ev: Mapping[str, Any]) -> dict[str, Optional[float]]:
-    """``{harness, formal, ci}`` wall durations of a receipt's ``mechanical_checks`` / ``formal_spec`` / ``ci_gate``."""
-    blocks = (("harness", _mechanical_checks(ev)), ("formal", ev.get("formal_spec")), ("ci", ev.get("ci_gate")))
-    return {group: duration_or_none(_as_mapping(block).get("duration_s")) for group, block in blocks}
-
-
-def _consistent_status(status: Any, mechanical_checks: Optional[str], harness_present: Any) -> Any:
-    """A receipt's outer ``status``, degraded from ``pass`` unless its resolved Mechanical Checks also passed, or
-    were legitimately ``skipped`` on a repository with no harness (``harness_present is False``); ``pending`` stays
-    ``pending``; failed, absent or malformed checks, or skipped checks on a harnessed repository, fail closed."""
-    if status != "pass" or mechanical_checks == "pass":
-        return status
-    if mechanical_checks == "skipped" and harness_present is False:
-        return status
-    return "pending" if mechanical_checks == "pending" else "fail"
-
-
-def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
-    mechanical_checks = _mechanical_checks_status(_as_mapping(_mechanical_checks(ev)))
-    status = _consistent_status(ev["status"], mechanical_checks, ev.get("harness_present"))
-    raw_ci = ev.get("ci_gate")
-    ci: Mapping[str, Any] = raw_ci if isinstance(raw_ci, Mapping) else {}
-    policy = ci.get("policy")
-    gate = ev.get("gate_loosening")
-    return {
-        "decision_id": str(row["id"]),
-        "ts": str(row["ts"]),
-        "repo": str(row["repo_slug"] or "") or None,
-        "repo_slug": _repo_key(row["repo_slug"]) or None,
-        "target_mode": ev["target_mode"],
-        "pr_number": ev.get("pr_number") if ev["target_mode"] == "pr" else None,
-        "branch": ev["branch"] if _display_text(ev.get("branch")) else None,
-        "base_branch": ev["base_branch"] if _display_text(ev.get("base_branch")) else None,
-        "head_sha": str(ev["head_sha"]).lower(),
-        "status": status,
-        "ok": status == "pass" and ev.get("ok") is True,
-        "harness_present": ev.get("harness_present") is True,
-        "mechanical_checks": mechanical_checks,
-        "mechanical_checks_failed": _mechanical_checks_failed(ev),
-        "formal_spec": _status_of(ev.get("formal_spec")),
-        "ci_gate": {
-            "policy": policy if isinstance(policy, str) and policy in GATE_VERIFY_ON_CI_POLICIES else None,
-            "required": ci.get("required") is True,
-            "status": _status_of(ci),
-        },
-        "gate_loosening": not isinstance(gate, Mapping) or gate.get("loosened") is not False,
-        "formal_in_sync": _as_mapping(ev.get("formal_spec")).get("in_sync") is True,
-        "counts": _gate_counts(ev),
-        "blackbox_mode": None,
-        "scenario_count": _list_len(ev.get("scenarios")),
-        "public_error_count": _list_len(ev.get("public_errors")),
-        "scenario_symptom_error_count": _list_len(ev.get("scenario_symptom_errors")),
-        "live": False,
-        "duration_s": duration_or_none(ev.get("duration_s")),
-        "check_group_durations": _check_group_durations(ev),
-        "hooks": _public_hooks(ev),
-    }
-
-
-def _public_gate(row: sqlite3.Row) -> Optional[tuple[tuple[str, Any], dict[str, Any]]]:
-    """``(target_key, summary)`` of one receipt row; ``None`` when malformed or still barrier-tainted."""
-    ev = row_to_dict(row)["evidence"]
-    target = _gate_target(ev)
-    if target is None or ev.get("status") not in _RESULT_STATUSES or not is_full_sha(ev.get("head_sha")):
-        return None
-    summary = scrub_public(_gate_summary(row, ev))
-    if contains_holdout_reference(json.dumps(summary, sort_keys=True, ensure_ascii=False)):
-        return None
-    return target, summary
-
-
 def mechanical_verify_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None, conn: Optional[sqlite3.Connection] = None
 ) -> dict[str, list[dict[str, Any]]]:
@@ -1432,13 +861,13 @@ def mechanical_verify_from_trail(
     names) and `scrub_public`-cleaned; barrier-tainted workstreams are omitted and tainted values redacted.
     Strictly read-only (``mode=ro``): an absent or unreadable `trail.db` yields ``{}`` and is never created.
     """
-    wanted = [t for t in _wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
+    wanted = [t for t in wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
     if not wanted:
         return {}
     path = resolve_db_path(db_path)
-    rows = _read_rows_ro(
+    rows = read_rows_ro(
         path,
-        _ACTIVE_DV_SQL.format(decisions=_RECEIPT_DECISIONS,
+        ACTIVE_DV_SQL.format(decisions=RECEIPT_DECISIONS,
                               where=f"AND d.{{ws}} IN ({','.join('?' for _ in wanted)})"),
         [*MECHANICAL_VERIFY_DECISIONS, *wanted], conn,
     )
@@ -1446,13 +875,13 @@ def mechanical_verify_from_trail(
         return {}
     spawns = _fast_path_spawns(path, wanted, conn)
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
-    seen: set[_GateKey] = set()
+    seen: set[GateKey] = set()
     for row in rows:
-        gate = _public_gate(row)
+        gate = public_gate(row)
         workstream = str(row_workstream(row))
         if gate is None or workstream not in out:
             continue
-        key = (workstream, _repo_key(row["repo_slug"]), gate[0])
+        key = (workstream, repo_key(row["repo_slug"]), gate[0])
         if key in seen:
             continue
         seen.add(key)
@@ -1463,20 +892,20 @@ def mechanical_verify_from_trail(
 
 
 def _fast_path_spawns(path: Path, workstreams: list[str],
-                      conn: Optional[sqlite3.Connection] = None) -> dict[_GateKey, dict[str, Any]]:
+                      conn: Optional[sqlite3.Connection] = None) -> dict[GateKey, dict[str, Any]]:
     """``{(workstream, repo_key, target): newest active spawn_verify}`` (``ts``, ``blackbox_mode``, ``head_sha``, id)."""
-    rows = _read_rows_ro(
+    rows = read_rows_ro(
         path,
-        _ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.{{ws}} IN ({','.join('?' for _ in workstreams)})"),
+        ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.{{ws}} IN ({','.join('?' for _ in workstreams)})"),
         ["spawn_verify", *workstreams], conn,
     )
-    out: dict[_GateKey, dict[str, Any]] = {}
+    out: dict[GateKey, dict[str, Any]] = {}
     for row in rows or []:
         ev = row_to_dict(row)["evidence"]
         pr, branch = ev.get("pr_number"), ev.get("branch")
         mode = "pr" if type(pr) is int and pr > 0 else "local" if isinstance(branch, str) and branch.strip() else None
-        target = _gate_target({**ev, "target_mode": mode})
-        key = (str(row_workstream(row)), _repo_key(row["repo_slug"]), target) if target is not None else None
+        target = gate_target({**ev, "target_mode": mode})
+        key = (str(row_workstream(row)), repo_key(row["repo_slug"]), target) if target is not None else None
         if key is None or key in out:
             continue
         out[key] = {"ts": str(row["ts"]), "blackbox_mode": ev.get("blackbox_mode"), "head_sha": ev.get("head_sha"),

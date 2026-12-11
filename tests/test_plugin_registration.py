@@ -1593,21 +1593,16 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
 
     def test_orchestrator_and_arena_only_reference_registered_skills(self):
         registered = {f"factonio:{name}" for name in self.CANONICAL}
-        package = sorted((PLUGIN_ROOT / "src/factonio/orchestrator").glob("*.py"))
-        self.assertTrue(package, "expected the orchestrator/ package")
-        package_found: set[str] = set()
-        for path in package:
-            found = set(re.findall(r"factonio:[a-z][a-z0-9-]*", path.read_text(encoding="utf-8")))
-            package_found |= found
-            with self.subTest(file=path.relative_to(PLUGIN_ROOT).as_posix()):
-                self.assertEqual(sorted(found - registered), [])
-        self.assertTrue(package_found, "expected at least one factonio:<skill> reference in orchestrator/")
-        for rel in ("src/factonio/arena/arena.py",):
-            text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
-            found = sorted(set(re.findall(r"factonio:[a-z][a-z0-9-]*", text)))
-            with self.subTest(file=rel):
-                self.assertTrue(found, f"expected at least one factonio:<skill> reference in {rel}")
-                self.assertEqual(sorted(set(found) - registered), [])
+        for pkg in ("orchestrator", "arena/arena"):
+            package = sorted((PLUGIN_ROOT / "src/factonio" / pkg).glob("*.py"))
+            self.assertTrue(package, f"expected the {pkg}/ package")
+            package_found: set[str] = set()
+            for path in package:
+                found = set(re.findall(r"factonio:[a-z][a-z0-9-]*", path.read_text(encoding="utf-8")))
+                package_found |= found
+                with self.subTest(file=path.relative_to(PLUGIN_ROOT).as_posix()):
+                    self.assertEqual(sorted(found - registered), [])
+            self.assertTrue(package_found, f"expected at least one factonio:<skill> reference in {pkg}/")
 
     def test_orchestrator_prompt_uses_glossary_terms_and_keeps_tool_names(self):
         import factonio
@@ -1814,7 +1809,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
     def test_production_code_imports_only_public_hermes_yaml_names(self):
         import ast
 
-        for rel in ("src/factonio/__init__.py", "src/factonio/config/config.py", "src/factonio/setup/profile_setup.py"):
+        for rel in ("src/factonio/__init__.py", *sorted(PLUGIN_ROOT.glob("src/factonio/config/config/*.py")), "src/factonio/setup/profile_setup.py"):
             tree = ast.parse(self._read(rel))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
