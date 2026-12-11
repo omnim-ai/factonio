@@ -185,7 +185,8 @@
       "surface": "PR gate, merge, stacked PRs & worktrees",
       "paths": [
         "src/factonio/repos/**",
-        "src/factonio/adapters/**"
+        "src/factonio/adapters/**",
+        "src/factonio/runtime/worktree_hooks.py"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_pr_gate_and_git tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_watchdog_metrics_api tests.test_forge_contracts -v"
