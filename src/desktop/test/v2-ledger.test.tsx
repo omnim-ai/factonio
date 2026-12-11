@@ -27,18 +27,19 @@ function item(id: string, o: Partial<LedgerItem> = {}): LedgerItem {
     id, ts: new Date(DAY1).toISOString(), ts_ms: DAY1, code: 'land_change', canonical_code: 'land_change', label: 'Change landed', category: 'gate',
     importance: 'key', kind: 'land_change', result: 'merged', result_label: 'Merged', result_tone: 'ok', actor: 'orchestrator', actor_kind: 'system',
     workstream: WS, repo: 'omnim-ai-factonio', repo_registered: true, card_id: 't_1', phase: 'merge', why: `Row ${id}.`,
-    evidence: { change_id: 351, head_sha: '06c2ff04' }, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [], ...o,
+    evidence: { change_id: 351, head_sha: '06c2ff04' }, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [], finding_resolution: null, ...o,
   }
 }
 
 const ROWS: LedgerItem[] = [
   item('d_a'),
-  item('d_b', { label: 'Correction', category: 'human', canonical_code: 'correction', actor: 'human', actor_kind: 'human', result: null, result_label: 'Recorded', result_tone: 'info', supersedes_id: 'd_c', repo: 'elsewhere', repo_registered: false, phase: 'verify', flagged: true, flag_kinds: ['missing_evidence'], evidence: {} }),
+  item('d_b', { label: 'Correction', category: 'human', canonical_code: 'correction', actor: 'human', actor_kind: 'human', result: null, result_label: 'Recorded', result_tone: 'info', supersedes_id: 'd_c', repo: 'elsewhere', repo_registered: false, phase: 'verify', flagged: true, flag_kinds: ['missing_evidence'], finding_resolution: 'correction', evidence: {} }),
   item('d_c', { ts: new Date(DAY0).toISOString(), ts_ms: DAY0, superseded_by: ['d_b'], is_superseded: true, result: 'reject', result_label: 'Rejected', result_tone: 'bad' }),
 ]
 
 const page = (items: LedgerItem[], o: Partial<LedgerResponse> = {}): LedgerResponse => ({
-  items, next_cursor: null, has_more: false, total_count: items.length, facets: { by_category: {}, by_repo: {}, by_result_tone: {}, by_actor_kind: {} }, ...o,
+  items, next_cursor: null, has_more: false, total_count: items.length, facets: { by_category: {}, by_repo: {}, by_result_tone: {}, by_actor_kind: {} },
+  evidence_draft: { model_configured: false }, ...o,
 })
 
 const TAXONOMY = {

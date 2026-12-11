@@ -12,7 +12,7 @@ import json
 from collections.abc import Mapping
 from typing import Any, NamedTuple, Optional
 
-from ..foundation.vocabulary import CARD_PHASES, TRAIL_PHASES
+from ..foundation.vocabulary import ARTIFACT_KEYS, CARD_PHASES, TRAIL_PHASES
 
 CATEGORIES: tuple[tuple[str, str], ...] = (
     ("human", "Human"), ("gate", "Gate"), ("lifecycle", "Lifecycle"), ("verification", "Verification"),
@@ -205,6 +205,7 @@ def _payload_body() -> dict[str, Any]:
         "inbox_lanes": _labelled(INBOX_LANES),
         "phases": _labelled(PHASES),
         "card_phases": _labelled(CARD_PHASES_LABELS),
+        "evidence_keys": list(ARTIFACT_KEYS),  # the evidence keys that name a verifiable artifact (close a finding)
     }
 
 

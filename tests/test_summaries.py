@@ -83,7 +83,8 @@ class TestSummaryModelSlot(unittest.TestCase):
         by_key = {s["key"]: s for s in AUX_TASK_SPECS}
         self.assertEqual(by_key["factonio_summary"]["phase"], "summary")
         self.assertEqual(by_key["factonio_watchdog"]["phase"], "watchdog")
-        self.assertEqual(len(AUX_TASK_SPECS), 6)
+        self.assertEqual(by_key["factonio_evidence"]["phase"], "evidence")
+        self.assertEqual(len(AUX_TASK_SPECS), 7)
         self.assertIn("summary", PHASES)
         self.assertEqual(OPT_IN_PHASES, frozenset({"summary"}))
 

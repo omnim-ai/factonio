@@ -64,6 +64,7 @@ _report = importlib.import_module(f"{_DASHBOARD}.dashboard.report")
 _control_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.control_actions")
 _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_actions")
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
+_evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 
 # Names tests (and older callers) reach on this module.
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
@@ -105,6 +106,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
     "workstream_archive": ("POST", "/workstreams/{workstream}/archive"),
     "workstream_report": ("GET", "/workstreams/{workstream}/report"),
     "v2_events": ("GET", "/v2/events"),
+    "v2_evidence_draft": ("POST", "/v2/trail/evidence-draft"),
     "v2_inbox": ("GET", "/v2/inbox"),
     "v2_insights": ("GET", "/v2/insights"),
     "v2_meta_taxonomy": ("GET", "/v2/meta/taxonomy"),
@@ -407,10 +409,10 @@ _EVENTS_POLL_S = 0.5
 _WAIT_RE = re.compile(r"0|[1-9][0-9]?")
 
 
-def _v2_error(status: int, code: str, message: str) -> HTTPException:
+def _v2_error(status: int, code: str, message: str, headers: Optional[dict[str, str]] = None) -> HTTPException:
     """The `/v2` error envelope ``{"detail": {"code", "message"}}`` (validated through `schemas.V2Error`)."""
     body = _schemas.V2Error.model_validate({"detail": {"code": code, "message": _validation.scrub_public(message)}})
-    return HTTPException(status_code=status, detail=body.model_dump(mode="json")["detail"])
+    return HTTPException(status_code=status, detail=body.model_dump(mode="json")["detail"], headers=headers)
 
 
 def _v2_query(request: Request, allowed: tuple[str, ...]) -> dict[str, str]:
@@ -567,6 +569,7 @@ def v2_trail(request: Request):
         body = _projection_ledger.load_ledger(query, registered)
     except _projection_watermark.StoreUnavailableError as exc:
         raise _v2_error(503, "store_unavailable", str(exc)) from None
+    body["evidence_draft"] = {"model_configured": _config.resolve_explicit_evidence_model() is not None}
     return _v2_public(_schemas.LedgerResponse, body)
 
 
@@ -648,6 +651,30 @@ def v2_trail_decision(request: Request, response: Response, payload: Any = Depen
         raise _v2_error(503, "store_unavailable", "trail.db is unavailable: the recorded decision cannot be read.")
     response.status_code = 200 if replayed else 201
     return _v2_public(_schemas.TrailDecisionResponseV2, {"ok": True, "decision": item, "replayed": replayed})
+
+
+@router.post("/v2/trail/evidence-draft")
+def v2_trail_evidence_draft(request: Request, payload: Any = Depends(_v2_json_body)):
+    """Read-only draft of the evidence a correction of one flagged decision could cite: ``{decision_id}`` only.
+    Never writes a store and is not idempotency-keyed. ``200`` (``drafted`` / ``partial`` / ``nothing_found``);
+    ``404`` unknown id; ``409`` not flagged or superseded; ``422`` bad body; ``429`` (``Retry-After``) while the
+    evidence model drafts another decision; ``503`` store unavailable."""
+    _v2_query(request, ())
+    with _as_v2_error():
+        decision_id = _v2_writes.evidence_draft_decision_id(_validation.require_json_object(payload))
+    registered = _v2_registry()
+    try:
+        body = _evidence_drafter.draft(decision_id, registered)
+    except _evidence_drafter.DraftNotFound:
+        raise _v2_error(404, "not_found", "No decision has that id.") from None
+    except _evidence_drafter.DraftConflict:
+        raise _v2_error(409, "conflict", "The decision is not flagged, or a later decision supersedes it.") from None
+    except _evidence_drafter.DraftBusy:
+        raise _v2_error(429, "busy", "Another evidence draft is in progress. Try again in a few seconds.",
+                        {"Retry-After": str(_evidence_drafter.RETRY_AFTER_S)}) from None
+    except _projection_watermark.StoreUnavailableError as exc:
+        raise _v2_error(503, "store_unavailable", str(exc)) from None
+    return _v2_public(_schemas.EvidenceDraftResponse, body)
 
 
 _V2_REFRESH_FIELDS = ("workstream",)
