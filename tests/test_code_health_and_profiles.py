@@ -1909,7 +1909,11 @@ class TestVerificationSkillContracts(unittest.TestCase):
                 "**Scale, cache grain, and bootstrap:**", "seed a realistic multi-parent growing history",
                 "After one unrelated write, other cached reads stay warm",
                 "N concurrent reads right after an invalidation finish in ~1x one read, not Nx", "no stampede",
-                "with the global status/bootstrap aggregate slow or pending, scoped views still render their content")),
+                "with the global status/bootstrap aggregate slow or pending, scoped views still render their content",
+                "**Growing-store complexity:**", "read latency tracks its own rows, not the total entity count",
+                "never a per-row scan over another growing collection", "deduplication before expensive per-row transforms",
+                "**Shared-read failures are never cached:**", "every waiting caller gets the error",
+                "the next read recomputes and succeeds rather than replaying the cached error")),
             ("skills/onboard/references/onboard-reference.md", "### Scale budgets", (
                 "existing `otel_traces` parser (no new report parser)", "an `o11y_check` hook runs a seeded-scale probe",
                 "emits OTLP spans", '"parser": "otel_traces"', '"max_p95_duration_ms": 500', '"max_duration_ms": 2000',
