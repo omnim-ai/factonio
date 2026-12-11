@@ -19,7 +19,7 @@ SUBMODULES = (
 )
 SEAMS = {
     "_run_gh", "_run_git", "_run_git_ro", "_graphql_sleep", "_require_clean_str",
-    "inspect_github_repo", "audit_worktrees", "_dirty_inventory", "tempfile",
+    "inspect_github_repo", "audit_worktrees", "_dirty_inventory", "_guarded_cleanup", "_branch_housekeeping", "tempfile",
 }
 LEGACY_PRIVATE = {
     "_CLEARABLE_REPO_FIELDS", "_validate_publish_policy", "_PR_GATE_QUERY", "_GateQueryError",

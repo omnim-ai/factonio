@@ -159,18 +159,22 @@ def workstream_needs(view: WorkstreamView, roots: Sequence[str] = ()) -> list[di
 def workstream_refs(view: WorkstreamView, roots: Sequence[str] = ()) -> dict[str, Any]:
     """What a workstream summary / detail links to in `GET /v2/inbox`, from one `order_items` pass: ``needs``
     (`workstream_needs`), ``units`` (unit key -> its first item, needs-you first: `workstreams.with_attention`) and
-    ``framing_need`` (``{item_id, kind}`` of the first needs-you item outside every unit, else ``None``)."""
+    ``framing_need`` (``{item_id, kind}`` of the first needs-you item outside every unit, else ``None``) and
+    ``framing_items`` (``{item_id, kind, card_id}`` of every needs-you item outside every unit, in order:
+    `workstreams.with_attention`)."""
     items = order_items(workstream_items(view, roots))
     needs = [i for i in items if i["lane"] == "needs_you"]
     units: dict[str, Item] = {}
     for item in items:
         if item["unit_key"] is not None:
             units.setdefault(item["unit_key"], item)
-    framing = next((i for i in needs if i["unit_key"] is None), None)
+    loose = [i for i in needs if i["unit_key"] is None]
+    framing = loose[0] if loose else None
     return {"needs": [{"item_id": i["id"], "kind": i["kind"], "title": i["title"], "unit_key": i["unit_key"]}
                       for i in needs[:NEEDS_MAX]],
             "units": units, "framing_need": None if framing is None else {"item_id": framing["id"],
-                                                                           "kind": framing["kind"]}}
+                                                                           "kind": framing["kind"]},
+            "framing_items": [{"item_id": i["id"], "kind": i["kind"], "card_id": i["card_id"]} for i in loose]}
 
 
 def _repo_names(repo: Mapping[str, Any]) -> set[str]:

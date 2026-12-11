@@ -43,7 +43,7 @@ from ..metrics.workstream_summary import (
     workstream_projection,
 )
 from ..repos.forge import change_url, repo_forge_id
-from . import actions as actions, ledger, memo, taxonomy
+from . import actions as actions, framing, ledger, memo, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
 from .watermark import (
     STORE_UNAVAILABLE,
@@ -261,13 +261,16 @@ def unit_need(item: Optional[Mapping[str, Any]]) -> Optional[dict[str, str]]:
     return {"item_id": item["id"], "kind": item["kind"]} if item is not None and item["needs_you"] else None
 
 
-def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+def with_attention(detail: Mapping[str, Any], unit_items: Mapping[str, Mapping[str, Any]],
+                   framing_items: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
     """``detail`` with each unit's ``need`` and `status_line` decided by its first inbox item in ``unit_items``
     (unit key -> item, needs-you first: `inbox.workstream_refs`, which the caller builds; this module never imports
-    `inbox`); a unit without one keeps its own."""
+    `inbox`); a unit without one keeps its own. Each ``framing_steps`` entry links its first needs-you item of
+    ``framing_items`` (`framing.with_needs`)."""
     return {**detail, "units": [u if (item := unit_items.get(u["key"])) is None else
                                 {**u, "need": unit_need(item), "status_line": status_line(u, item)}
-                                for u in detail["units"]]}
+                                for u in detail["units"]],
+            "framing_steps": framing.with_needs(detail["framing_steps"], detail["framing_cards"], framing_items)}
 
 
 def _unit_detail(unit: Mapping[str, Any], facts: WorkstreamFacts, panels: Any) -> dict[str, Any]:
@@ -355,6 +358,8 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
     needs = needs_you_counts(unit_rows, facts.cards, rows, closed=closed, snapshots=facts.meta.get("change_gates"))
     status = workstream_status(summary, unit_rows, needs)
     planned = summary.get("planned_units")
+    framing_raw = _framing_raw(facts, unit_rows)
+    detail_arenas = [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None]
     detail = {
         "workstream": facts.workstream,
         "title": workstream_title(facts.workstream, facts.meta.get("display_name"), facts.start_why, facts.cards,
@@ -370,8 +375,11 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "audit_count": len(facts.audit),
         "latest_activity_ms": epoch_ms(summary["latest_activity_at"]), "created_ms": epoch_ms(summary["created_at"]),
         "version": facts.version,
-        "arenas": [a for a in (_arena_view(x, facts.host_roots) for x in facts.arenas) if a is not None],
-        "framing_cards": framing_cards(facts, unit_rows), "actions": design_actions(facts, rows),
+        "arenas": detail_arenas,
+        "framing_cards": [card_view(c, facts.timers, facts.host_roots) for c in framing_raw],
+        "actions": design_actions(facts, rows), "human_decision_count": facts.human_decisions,
+        "framing_steps": framing.framing_steps(summary["framing"], framing_raw, detail_arenas, facts.timers,
+                                               has_units=bool(units), roots=facts.host_roots),
     }
     return detail, {**attention_facts(facts, unit_rows, rows), "closed": closed}
 
@@ -383,16 +391,16 @@ def unit_card_ids(detail: Mapping[str, Any], unit_key: str) -> frozenset[str]:
                      if safe_card_id(c["id"]))
 
 
-def framing_cards(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """`card_view` of every Define / Design card outside every unit, oldest first."""
+def _framing_raw(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]]) -> list[Card]:
+    """Every Define / Design card outside every unit, oldest first."""
     owned = {id(c) for u in unit_rows for c in u["cards"]}
-    return [card_view(c, facts.timers, facts.host_roots) for c in sorted(facts.cards, key=chrono_key)
-            if norm_phase(c) in ("define", "design") and id(c) not in owned]
+    return [c for c in sorted(facts.cards, key=chrono_key) if norm_phase(c) in ("define", "design") and id(c) not in owned]
 
 
 SUMMARY_KEYS: tuple[str, ...] = (
     "workstream", "title", "repo", "mode", "status", "status_label", "tone", "framing", "planned_units", "done_units",
     "running_count", "needs_you_count", "active", "audit_count", "latest_activity_ms", "created_ms", "version",
+    "human_decision_count", "framing_steps",
 )
 
 
@@ -661,7 +669,8 @@ def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[
 
 def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
            runs: Mapping[str, list[tuple[Any, Any]]], version: str, roots: tuple[str, ...],
-           reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]]) -> Optional[WorkstreamFacts]:
+           reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int]
+           ) -> Optional[WorkstreamFacts]:
     cards = [c for c in result.get("cards") or () if isinstance(c, dict) and c.get("workstream") == ws]
     if not cards:
         return None
@@ -672,7 +681,7 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
     return WorkstreamFacts(ws, cards, meta, arenas, whys.get(ws), timers, policy, method, slug,
                            _changes(cards, registry), version,
                            {repo.lower(): _policy(registry, repo) for repo in _card_repos(cards)}, roots, reasons,
-                           audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)))
+                           audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)), human)
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
@@ -685,9 +694,11 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                                   live_checks=live)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
     reasons = _block_reasons(kconn, [c for c in result.get("cards") or () if isinstance(c, dict)])
+    humans = ledger.human_counts_on(tconn, names)
     out = {}
     for ws in names:
-        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()))
+        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
+                       None if humans is None else humans[ws])
         if facts is not None:
             out[ws] = project_view(facts)
     return out

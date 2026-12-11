@@ -705,7 +705,7 @@ def v2_insights(request: Request):
 def _v2_attention_view(view: Any, roots: tuple[str, ...]) -> tuple[dict[str, Any], dict[str, Any]]:
     """``(detail with unit needs and status lines, inbox refs)`` of one `workstreams.project_view` pair."""
     refs = _projection_inbox.workstream_refs(view, roots)
-    return _projection_workstreams.with_attention(view[0], refs["units"]), refs
+    return _projection_workstreams.with_attention(view[0], refs["units"], refs["framing_items"]), refs
 
 
 @router.get("/v2/workstreams")
