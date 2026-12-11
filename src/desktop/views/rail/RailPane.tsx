@@ -113,7 +113,7 @@ function Workstreams({ ctx, scope, data, taxonomy, wide, items, open, shown }: W
   const [filter, setFilter] = usePersistedChoice(ctx, 'rail.filter', FILTERS, 'active')
   const list = data.workstreams.filter(ws => filter === 'all' || ACTIVE_STATUSES.has(ws.status) || ws.workstream === shown?.workstream)
   const options = [{ value: 'active', label: 'Active', count: activeCount(data.counts) }, { value: 'all', label: 'All', count: data.total_count }]
-  const section = (ws: WorkstreamSummaryV2) => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={items} taxonomy={taxonomy} open={open} wide={wide} shown={shown} />
+  const section = (ws: WorkstreamSummaryV2) => <RailWorkstream key={ws.workstream} ctx={ctx} ws={ws} items={items} scope={scope} taxonomy={taxonomy} open={open} wide={wide} shown={shown} />
   const group = (label: string, rows: readonly WorkstreamSummaryV2[]) => (rows.length === 0 ? [] : [<h4 key={label} className="fc2-rail-group">{label}</h4>, ...rows.map(section)])
   const body = scope === 'global' && isMarked(list)
     ? [...group('In this chat', list.filter(w => w.in_session === true)), ...group('Other chats', list.filter(w => w.in_session !== true))]

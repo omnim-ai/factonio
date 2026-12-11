@@ -323,6 +323,12 @@ describe('ActionControl', () => {
   test('hold_or_sha: typing the first 7 hex chars of expected_head_sha (else expected_digest) posts; a mismatch never does', async () => {
     const m = mountControl(action({ confirmation: 'hold_or_sha' }))
     let tree = m.render()
+    // The field hides behind `Type SHA instead` at every density; the help line keeps only the hold.
+    expect([find(tree, byAttr('data-action', 'sha')), normText(button(tree, 'type-sha')), normText(get(tree, n => String(n.props['className']) === 'fc2-help'))])
+      .toEqual([null, 'Type SHA instead', `${action().consequence_label} Press and hold for 1 second.`])
+    press(button(tree, 'type-sha'), 'onClick')
+    tree = m.render()
+    expect(find(tree, byAttr('data-action', 'type-sha'))).toBeNull()
     type(button(tree, 'sha'), 'a1b2c3')
     tree = m.render()
     expect(find(tree, byAttr('role', 'alert'))).toBeNull()

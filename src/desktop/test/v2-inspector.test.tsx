@@ -56,7 +56,7 @@ const UNIT = {
     { group: 'python', name: 'tests', state: 'fail', url: 'https://ci.example/run/7', repro_command: 'python3 tools/run_tests.py' },
     { group: 'desktop', name: 'lint', state: 'pass', url: null, repro_command: null },
   ],
-  merge_gate: { state: 'running', method: 'squash', head_sha: 'abcdef0123456789abcdef', cells: [{ key: 'ci', label: 'CI', state: 'ok' }, { key: 'reviews', label: 'Reviews', state: 'warn' }], snapshot_ms: null, stale: true },
+  merge_gate: { state: 'running', method: 'squash', head_sha: 'abcdef0123456789abcdef', cells: [{ key: 'ci', label: 'CI', state: 'ok', value: 'Passed' }, { key: 'reviews', label: 'Reviews', state: 'warn', value: 'Changes requested' }], snapshot_ms: null, stale: true },
   rounds: [
     { index: 1, started_ms: null, ended_ms: null, duration_seconds: 900, verdicts: { 'verify-code': 'reject' }, cards: [card('t_build1', 'build'), card('t_code1', 'verify-code', { verdict: 'reject', vendor: 'openai', model_short: 'gpt-5' })] },
     { index: 2, started_ms: null, ended_ms: null, duration_seconds: null, verdicts: {}, cards: [card('t_build2', 'build', { status: 'running', active_seconds: 60, anchor_epoch_ms: NOW - 120_000 })] },
@@ -269,14 +269,14 @@ describe('Workstreams list', () => {
 describe('Unit Inspector', () => {
   const env3 = (detail: QueryResult = ok(detailOf()), caps?: string[]) => v2Env({ workstream: detail, trail: ok(TRAIL), inbox: ok(INBOX) }, caps)
 
-  test('breadcrumb, header and the stepper: Define/Design + stage_flow oldest → newest, routable via &stage=', () => {
+  test('breadcrumb, header and the stepper: Define, Design + stage_flow oldest → newest, routable via &stage=', () => {
     env3()
     const m = mountArea('page')
     let tree = at(m, `${INSPECT}&unit=pr%3A42`)
     expect(normText(get(tree, byAttr('aria-label', 'Breadcrumb')))).toBe(`Work / Title of ${WS} / Retry budget`)
     expect(normText(get(tree, hasCls('fc2-insp-head')))).toBe('Retry budget Ready to land #42 acme/api')
     expect(steps(tree)).toEqual([
-      ['framing', 'Define / Design Define done · Design awaiting your approval', 'false'], ['build', 'Build passed · 30m 0s', 'false'],
+      ['define', 'Define done', 'false'], ['design', 'Design awaiting your approval', 'false'], ['build', 'Build passed · 30m 0s', 'false'],
       ['mechanical_verification', 'Mechanical Verification passed', 'false'], ['ai_verification', 'AI Verification passed', 'false'],
       ['merge_gate', 'Merge Gate running', 'true'],
     ])
@@ -288,10 +288,15 @@ describe('Unit Inspector', () => {
     const stepper = get(tree, byAttr('aria-label', 'Stages, oldest to newest'))
     expect([keydown(stepper, 'ArrowLeft').prevented, keydown(stepper, 'a').prevented]).toEqual([true, false])
     tree = again(m)
-    expect([stagePanel(tree).props['data-stage'], env.navigations.at(-1)]).toEqual(['framing', `/factonio?tab=work&ws=${WS}&unit=pr%3A42&stage=framing`])
+    expect([stagePanel(tree).props['data-stage'], env.navigations.at(-1)]).toEqual(['design', `/factonio?tab=work&ws=${WS}&unit=pr%3A42&stage=design`])
+    keydown(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), 'ArrowLeft')
+    tree = again(m)
+    expect(stagePanel(tree).props['data-stage']).toBe('define')
     keydown(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), 'ArrowLeft')
     tree = again(m)
     expect(stagePanel(tree).props['data-stage']).toBe('merge_gate')
+    // An old `stage=framing` link is an unknown stage: the default selection.
+    expect(stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=framing`)).props['data-stage']).toBe('merge_gate')
     fire(find(get(tree, byAttr('aria-label', 'Breadcrumb')), byAttr('data-action', 'crumb-ws')))
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}`)
     tree = again(m)
@@ -306,21 +311,21 @@ describe('Unit Inspector', () => {
     expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&status=done&ws=${WS}`)
     fire(find(tree, n => n.props['role'] === 'tab' && n.props['data-tab'] === 'work'))
     expect([env.navigations.at(-1), find(again(m), hasCls('fc2-inspector'))]).toEqual(['/factonio?tab=work', null])
-    // Workstream level: only Define/Design, its units, and a stage param that does not exist falls back.
+    // Workstream level: only Define and Design, its units, and a stage param that does not exist falls back.
     const ws = at(mountArea('page'), `${INSPECT}&stage=build`)
     expect(normText(get(ws, byAttr('aria-label', 'Breadcrumb')))).toBe(`Work / Title of ${WS}`)
-    expect(steps(ws).map(s => s[0])).toEqual(['framing'])
+    expect(steps(ws).map(s => s[0])).toEqual(['define', 'design'])
     expect(findAll(get(ws, byAttr('data-section', 'units')), hasCls('fc2-unit')).map(h => h.node.props['data-unit'])).toEqual(['pr:42', 'pr:40'])
   })
 
-  test('stage panels: Define/Design, Build, Mechanical Verification, AI Verification, Merge Gate', () => {
+  test('stage panels: Define, Design, Build, Mechanical Verification, AI Verification, Merge Gate', () => {
     env3()
     const opened: string[] = []
     const m = mountArea('page', { ctx: { os: { openExternal: async (u: string) => { opened.push(u); return true } } } })
     const show = (s: string) => stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=${s}`))
-    const framing = show('framing')
-    expect(normText(framing)).toContain('Define done Design awaiting your approval Mode feature')
-    expect(findAll(framing, hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['approve_design'])
+    expect([normText(show('define')), findAll(show('define'), hasCls('fc2-act')).length]).toEqual(['Define Mode: feature', 0])
+    const design = show('design')
+    expect([normText(get(design, hasCls('fc2-stage-title'))), findAll(design, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['Design', ['approve_design']])
     const build = show('build')
     expect(findAll(build, hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_build1', 't_build2'])
     const live = findAll(build, hasCls('fc2-timer')).map(h => [h.node.props['data-live'], normText(h.node)])
@@ -340,7 +345,9 @@ describe('Unit Inspector', () => {
     const gate = show('merge_gate')
     expect(normText(get(gate, byAttr('role', 'status')))).toBe('This Merge Gate snapshot is stale; a refresh is under way.')
     expect(normText(gate)).toContain('State running Method squash Head abcdef012345')
-    expect(findAll(gate, hasCls('fc2-badge')).map(h => [normText(h.node), h.node.props['data-tone']])).toEqual([['CI', 'ok'], ['Reviews', 'warn']])
+    // Merge Gate cells are the rail's Cell: state glyph, label and served value (no badges).
+    expect([findAll(gate, hasCls('fc2-cell')).map(h => [normText(h.node), get(h.node, hasCls('fc2-tone')).props['data-tone']]), find(gate, hasCls('fc2-badge'))])
+      .toEqual([[['CI Passed', 'ok'], ['Reviews Changes requested', 'warn']], null])
     return tick().then(() => expect(opened).toEqual(['https://ci.example/run/7']))
   })
 
@@ -351,7 +358,7 @@ describe('Unit Inspector', () => {
     const recap = get(tree, byAttr('aria-label', 'Merge recap'))
     expect(normText(recap)).toBe('Merged #42 · squash abcdef012345')
     expect(find(tree, byAttr('data-action', 'show-stages'))).toBeNull()
-    expect([steps(tree).length, stagePanel(tree).props['data-stage']]).toEqual([5, 'merge_gate'])
+    expect([steps(tree).length, stagePanel(tree).props['data-stage']]).toEqual([6, 'merge_gate'])
     expect(stagePanel(at(m, `${INSPECT}&unit=pr%3A40&stage=build`)).props['data-stage']).toBe('build')
     fire(find(get(tree, byAttr('aria-label', 'Stages, oldest to newest')), byAttr('data-stage', 'ai_verification')))
     expect(stagePanel(again(m)).props['data-stage']).toBe('ai_verification')
@@ -399,34 +406,112 @@ describe('Unit Inspector', () => {
     expect(normText(get(dec(ok(TRAIL), CAPS.filter(c => c !== 'v2_trail')), byAttr('data-state', 'unsupported')))).toStartWith('Unit decisions needs a newer Factonio backend.')
   })
 
-  test('sticky owner bar: served actions + the matching inbox item, else "Nothing needed from you"', () => {
+  /** The action block's own sentence (an unclassed `p`; a disabled action's reason has its own class). */
+  const sentence = (n: unknown) => find(n, x => x.type === 'p' && x.props['className'] === undefined)?.node ?? null
+
+  test('owner action block under the header: a needs-you item\'s sentence alone and its actions (first filled), else "Nothing needed from you"', () => {
     env3()
-    const bar = (hash: string) => get(at(mountArea('page'), hash), byAttr('aria-label', 'Owner action'))
-    const unit = bar(`${INSPECT}&unit=pr%3A42`)
-    expect([normText(get(unit, hasCls('fc2-actbar-text'))), findAll(unit, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual(['A verified Change waits for you to land it. Acme retries', ['land_change']])
-    const ws = bar(INSPECT)
-    expect([find(ws, hasCls('fc2-actbar-text')), findAll(ws, hasCls('fc2-act')).map(h => h.node.props['data-kind'])]).toEqual([null, ['approve_design']])
-    expect(normText(bar(`${INSPECT}&unit=pr%3A40`))).toBe('Nothing needed from you')
+    const tree = at(mountArea('page'), `${INSPECT}&unit=pr%3A42`)
+    const unit = get(tree, byAttr('aria-label', 'Owner action'))
+    expect([unit.props['className'], unit.props['data-lane'], unit.props['role'], normText(sentence(unit)), get(unit, hasCls('fc2-acts')).props['data-emphasis']])
+      .toEqual(['fc2-insp-act', 'needs_you', 'region', 'A verified Change waits for you to land it.', 'primary'])
+    expect(findAll(unit, hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['land_change'])
+    // Breadcrumb, header, action block, stepper, step panel, History, Decisions on this unit; no sticky bar.
+    const order = [hasCls('fc2-bc'), hasCls('fc2-insp-head'), hasCls('fc2-insp-act'), hasCls('fc2-stepper'), hasCls('fc2-stage-panel'), byAttr('data-section', 'history'), byAttr('data-section', 'decisions')]
+    const all = findAll(tree, () => true).map(h => h.node)
+    const at0 = order.map(pred => all.findIndex(pred))
+    expect([at0.every(i => i >= 0), at0.every((i, k) => k === 0 || i > (at0[k - 1] ?? -1)), find(tree, hasCls('fc2-actbar'))]).toEqual([true, true, null])
+    const calm = get(at(mountArea('page'), `${INSPECT}&unit=pr%3A40`), hasCls('fc2-insp-calm'))
+    expect([calm.type, normText(calm)]).toEqual(['p', 'Nothing needed from you'])
   })
 
-  test('V3: a being-handled unit bar shows its served actions only (each disabled reason once); without one, its sentence once', () => {
+  test('a design awaiting approval: its decision sits in the Design step (filled Approve); other steps point there', () => {
+    const design = { ...INBOX.items[0], id: 'approve_design-1', kind: 'approve_design', title: 'Approve design', sentence: 'The design waits for your approval.', unit_key: null, actions: [DESIGN] }
+    v2Env({ workstream: ok(detailOf()), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [...INBOX.items, design] }) })
+    const m = mountArea('page')
+    let tree = at(m, INSPECT)
+    expect([stagePanel(tree).props['data-stage'], find(tree, byAttr('aria-label', 'Owner action')), find(tree, hasCls('fc2-insp-calm'))]).toEqual(['design', null, null])
+    const decide = get(stagePanel(tree), byAttr('data-lane', 'needs_you'))
+    expect([normText(sentence(decide)), get(decide, hasCls('fc2-acts')).props['data-emphasis'], findAll(decide, hasCls('fc2-act')).map(h => h.node.props['data-kind'])])
+      .toEqual(['The design waits for your approval.', 'primary', ['approve_design']])
+    tree = at(m, `${INSPECT}&stage=define`)
+    const pointer = get(tree, byAttr('aria-label', 'Owner action'))
+    expect([normText(pointer), findAll(tree, hasCls('fc2-act')).length]).toEqual(['The design waits for your approval. Open the Design step', 0])
+    fire(find(pointer, byAttr('data-action', 'open-design')))
+    expect(env.navigations.at(-1)).toBe(`/factonio?tab=work&ws=${WS}&stage=design`)
+    // No served workstream action: the Design step offers its item's served actions.
+    v2Env({ workstream: ok(detailOf({ actions: [] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [{ ...design, actions: [DESIGN, { ...DESIGN, kind: 'request_design_revision', label: 'Request revision' }] }] }) })
+    const own = get(stagePanel(at(mountArea('page'), INSPECT)), byAttr('data-lane', 'needs_you'))
+    expect(findAll(own, hasCls('fc2-act')).map(h => h.node.props['data-kind'])).toEqual(['approve_design', 'request_design_revision'])
+  })
+
+  test('V3: a being-handled unit shows its served actions only (each disabled reason once); without one, its sentence once; a maintenance item its reason first', () => {
     const SAME = 'A Build retry is running.'
     const handled = { id: 'review_rejection-1', kind: 'review_rejection', needs_you: false, title: 'Retry budget', sentence: SAME, context: SAME, workstream: WS, unit_key: 'pr:42', repo: 'acme-api', card_id: null, created_ms: null, deep_link: '', actions: [] }
     const countersign = action({ kind: 'countersign', label: 'Countersign', enabled: false, disabled_reason: SAME, endpoint: '/countersign' })
-    const bar = (actions: unknown[]) => {
-      v2Env({ workstream: ok(detailOf({ units: [{ ...UNIT, tone: 'warn', actions }] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [handled] }) })
+    const bar = (actions: unknown[], item: Rec = handled) => {
+      v2Env({ workstream: ok(detailOf({ units: [{ ...UNIT, tone: 'warn', actions }] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [item] }) })
       return get(at(mountArea('page'), `${INSPECT}&unit=pr%3A42`), byAttr('aria-label', 'Owner action'))
     }
     const acting = bar([countersign])
-    expect([find(acting, hasCls('fc2-actbar-text')), findAll(acting, hasCls('fc2-act')).map(h => h.node.props['data-state']), normText(acting).split(SAME).length - 1]).toEqual([null, ['disabled'], 1])
-    expect(normText(get(bar([]), hasCls('fc2-actbar-text')))).toBe(SAME)
+    expect([sentence(acting), acting.props['data-lane'], findAll(acting, hasCls('fc2-act')).map(h => h.node.props['data-state']), normText(acting).split(SAME).length - 1]).toEqual([null, undefined, ['disabled'], 1])
+    expect(normText(sentence(bar([])))).toBe(SAME)
+    const why = 'Change #42 was merged on the forge without a countersign.'
+    const maint = bar([action({ kind: 'countersign', label: 'Countersign', endpoint: '/countersign' })], { ...handled, lane: 'maintenance', lane_reason: why })
+    expect([maint.props['data-lane'], normText(get(maint, hasCls('fc2-lane-reason'))), get(maint, hasCls('fc2-acts')).props['data-emphasis'], sentence(maint)]).toEqual(['maintenance', why, undefined, null])
   })
 
-  test('the owner bar of a blocked unit offers Reply in chat beside the served sentence', () => {
+  test('the action block of a blocked unit offers Reply in chat under the served sentence alone', () => {
     const blocked = { ...INBOX.items[0], id: 'reply_blocked-1', kind: 'reply_blocked', title: 'Which budget?', sentence: 'A worker is blocked and waits for your reply.', context: 'Blocked: 3 or 5?' }
     v2Env({ workstream: ok(detailOf({ units: [{ ...UNIT, actions: [] }] })), trail: ok(TRAIL), inbox: ok({ ...INBOX, items: [blocked] }) })
     const bar = get(at(mountArea('page'), `${INSPECT}&unit=pr%3A42`), byAttr('aria-label', 'Owner action'))
-    expect([normText(get(bar, hasCls('fc2-actbar-text'))), find(bar, byAttr('data-action', 'reply-in-chat')) !== null]).toEqual(['A worker is blocked and waits for your reply. Blocked: 3 or 5?', true])
+    expect([normText(sentence(bar)), find(bar, byAttr('data-action', 'reply-in-chat')) !== null]).toEqual(['A worker is blocked and waits for your reply.', true])
+  })
+
+  const STEP = (phase: string, label: string, status: string, over: Rec = {}) => ({
+    phase, label, status, card_count: 0, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0, ...over,
+  })
+
+  test('served framing_steps: Define and Design are two steps (a running Define never reads queued; its time ticks); each panel lists its cards and Arenas', () => {
+    const anchor = NOW - 65_000
+    const latest = { card_id: 't_def1', title: '[define] Spec', status: 'running', vendor: 'anthropic', model_short: 'opus', active_seconds: 10, anchor_epoch_ms: anchor }
+    const framing_steps = [STEP('define', 'Define', 'running', { card_count: 2, latest, arena_count: 1 }), STEP('design', 'Design', 'pending')]
+    const framing_cards = [card('t_def0', 'define'), card('t_def1', 'define', { status: 'running', active_seconds: 10, anchor_epoch_ms: anchor })]
+    const arenas = [{ arena_id: 'a1', title: 'Spec shoot-out', status: 'judging', target: 'define', created_ms: null, candidate_count: 3 }, { arena_id: 'a2', title: 'Look', status: 'open', target: 'design', created_ms: null, candidate_count: 2 }]
+    env3(ok(detailOf({ framing: { define: 'running', design: null }, framing_steps, framing_cards, arenas, actions: [] })))
+    const m = mountArea('page')
+    const tree = at(m, `${INSPECT}&unit=pr%3A42`)
+    const st = steps(tree)
+    expect([st.length, st.slice(0, 2).map(x => x[0]), st[1]?.[1]]).toEqual([6, ['define', 'design'], 'Design queued'])
+    expect(st[0]?.[1]).toMatch(/^Define running · 1m 1[5-7]s$/)
+    const defineTab = get(tree, n => n.props['role'] === 'tab' && n.props['data-stage'] === 'define')
+    expect([get(defineTab, byAttr('data-glyph', 'spinner')).props['aria-label'], get(defineTab, hasCls('fc2-timer')).props['data-live']]).toEqual(['Define running', 'true'])
+    const def = stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=define`))
+    expect([normText(get(def, hasCls('fc2-facts'))), findAll(def, hasCls('fc2-stage-sub')).map(h => normText(h.node))]).toEqual(['Mode: feature', ['Cards', 'Arenas']])
+    expect(findAll(get(def, hasCls('fc2-stage-group')), hasCls('fc2-card')).map(h => h.node.props['data-id'])).toEqual(['t_def0', 't_def1'])
+    expect([findAll(def, n => n.props['data-arena'] !== undefined).map(h => normText(h.node))]).toEqual([['judging Spec shoot-out 3 candidates']])
+    const des = stagePanel(at(m, `${INSPECT}&unit=pr%3A42&stage=design`))
+    expect(normText(des)).toBe('Design Starts when Define finishes. Arenas open Look 2 candidates')
+    // Skipped Design with no card: its one idle line, no Mode.
+    env3(ok(detailOf({ framing_steps: [STEP('define', 'Define', 'pass', { card_count: 1, wall_seconds: 754 }), STEP('design', 'Design', 'skipped')], actions: [] })))
+    const ws = at(mountArea('page'), `${INSPECT}&stage=design`)
+    expect([steps(ws).map(x => x[1]), normText(stagePanel(ws))]).toEqual([['Define done · 12m 34s', 'Design skipped'], 'Design Skipped: this workstream changes no user interface.'])
+  })
+
+  test('header: the served merged / closed change.state word; a hold action offers Type SHA instead at page density', () => {
+    const hold = action({ label: 'Land #42', confirmation: 'hold_or_sha', pins: { expected_head_sha: 'abcdef0123456789' } })
+    const closed = { ...UNIT, key: 'pr:43', change: { ...UNIT.change, state: 'closed' } }
+    env3(ok(detailOf({ units: [{ ...UNIT, change: { ...UNIT.change, state: 'open' }, actions: [hold] }, closed] })))
+    const m = mountArea('page')
+    const state = (key: string) => find(get(at(m, `${INSPECT}&unit=${key}`), hasCls('fc2-insp-head')), hasCls('fc2-change-state'))
+    expect([state('pr%3A42'), normText(state('pr%3A43')?.node)]).toEqual([null, 'closed'])
+    const block = () => get(at(m, `${INSPECT}&unit=pr%3A42`), byAttr('aria-label', 'Owner action'))
+    expect([find(block(), n => n.type === 'input'), normText(get(block(), byAttr('data-action', 'type-sha'))), normText(get(block(), hasCls('fc2-help')))])
+      .toEqual([null, 'Type SHA instead', 'Merges change 42. Press and hold for 1 second.'])
+    fire(find(block(), byAttr('data-action', 'type-sha')))
+    const shaId = String(get(block(), byAttr('data-action', 'sha')).props['id'])
+    expect([find(block(), byAttr('data-action', 'type-sha')), normText(get(block(), hasCls('fc2-label'))), m.focusLog.at(-1)])
+      .toEqual([null, 'First 7 characters of the head SHA', shaId])
   })
 
   test('served Refresh gate and Re-check panel render in their stage panels (not the owner bar), also before a gate snapshot', () => {
@@ -477,7 +562,7 @@ describe('Unit Inspector', () => {
       const tree = at(mountArea('page'), `${INSPECT}&unit=${key}`)
       expect([find(tree, byAttr('aria-label', 'Owner action')), normText(tree).includes('Nothing needed from you')]).toEqual([null, false])
     }
-    expect(normText(get(at(mountArea('page'), `${INSPECT}&unit=pr%3A40`), byAttr('aria-label', 'Owner action')))).toBe('Nothing needed from you')
+    expect(normText(get(at(mountArea('page'), `${INSPECT}&unit=pr%3A40`), hasCls('fc2-insp-calm')))).toBe('Nothing needed from you')
   })
 
   test('the default stage is the served featured_stage; &stage= still wins; an unknown one falls back to the furthest reached', () => {

@@ -1,31 +1,22 @@
-// The Unit Inspector's five stage panels: Define/Design framing, Build, Mechanical Verification, AI
+// The Unit Inspector's stage panels: Define and Design (one per phase), Build, Mechanical Verification, AI
 // Verification and Merge Gate, each rendering only served fields.
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ReactNode } from 'react'
 import { actionId } from '../../api/actions'
 import { openExternalUrl } from '../../api/host'
 import { ActionControl } from '../../components/ActionControl'
-import { Badge } from '../../components/Badge'
+import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
 import { KeyValue } from '../../components/KeyValue'
 import { Spine, stageStateWord } from '../../components/Spine'
-import { fmtAgo, fmtDur, shortSha } from '../../pure/formatters'
-import type { ActionV2, CheckV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
-import { RoundList, VendorChip } from './Rounds'
-import { stateWords } from './UnitRow'
+import { fmtAgo, fmtDur, plural, shortSha } from '../../pure/formatters'
+import type { ActionV2, CheckV2, FramingStepV2, InboxItemV2, MergeGateV2, PanelV2, StageV2, UnitDetailV2, WorkstreamDetailResponse } from '../../types/api.generated'
+import { framingIdle } from '../rail/FramingRows'
+import { CardRow, RoundList, VendorChip } from './Rounds'
 
-type StageState = StageV2['status']
-
-/** A served framing code (`done`, `awaiting`, …) as words; none yet reads "not started". */
-const FRAMING_WORDS: Readonly<Record<string, string>> = { awaiting: 'awaiting your approval', attention: 'needs attention' }
-export const framingWord = (code: string | null): string => (code === null ? 'not started' : FRAMING_WORDS[code] ?? stateWords(code))
-
-/** The glyph state of a served framing code (presentation only; unknown codes show as waiting). */
-const FRAMING_GLYPH: Readonly<Record<string, StageState>> = { done: 'pass', running: 'running', awaiting: 'warn', attention: 'fail', skipped: 'skipped' }
-export const framingGlyph = (code: string | null): StageState => (code === null ? 'pending' : FRAMING_GLYPH[code] ?? 'pending')
-
-export const Actions = ({ ctx, actions }: { ctx: PluginContext; actions: readonly ActionV2[] }) =>
-  <div className="fc2-acts">{actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} />)}</div>
+/** Served actions; `emphasis`: the first is the one filled button (the selected needs-you item's). */
+export const Actions = ({ ctx, actions, emphasis = false }: { ctx: PluginContext; actions: readonly ActionV2[]; emphasis?: boolean }) =>
+  <div className="fc2-acts" data-emphasis={emphasis ? 'primary' : undefined}>{actions.map(a => <ActionControl key={actionId(a)} ctx={ctx} action={a} />)}</div>
 
 /** Served unit action kinds that render in their stage panel (not in the owner bar), by stage. */
 const STAGE_ACTIONS: Readonly<Record<string, string>> = { recheck_panel: 'ai_verification', refresh_gate: 'merge_gate' }
@@ -47,12 +38,41 @@ export function stageSub(stage: Pick<StageV2, 'status' | 'started_ms' | 'ended_m
   return stage.started_ms !== null && stage.ended_ms !== null ? `${word} · ${fmtDur((stage.ended_ms - stage.started_ms) / 1000)}` : word
 }
 
-function FramingPanel({ ctx, detail }: { ctx: PluginContext; detail: WorkstreamDetailResponse }) {
-  const rows: [string, string][] = [['Define', framingWord(detail.framing.define)], ['Design', framingWord(detail.framing.design)]]
-  if (detail.mode) rows.push(['Mode', detail.mode])
+const Group = ({ title, children }: { title: string; children: ReactNode }) =>
+  <div className="fc2-stage-group"><h4 key="h" className="fc2-stage-sub">{title}</h4>{children}</div>
+
+/** The design decision: the workstream's served actions (else its item's); while its item needs you, its sentence and
+ * the filled first action. */
+function DesignDecision({ ctx, actions, item }: { ctx: PluginContext; actions: readonly ActionV2[]; item: InboxItemV2 | undefined }) {
+  const needs = item?.needs_you === true
+  const acts = actions.length > 0 ? actions : item?.actions ?? []
+  if (!needs && acts.length === 0) return null
+  return <div className="fc2-stage-group" data-lane={needs ? 'needs_you' : undefined}>
+    {needs ? <p key="s">{item.sentence}</p> : null}
+    {acts.length > 0 ? <Actions key="a" ctx={ctx} actions={acts} emphasis={needs} /> : null}
+  </div>
+}
+
+export interface FramingPanelProps { ctx: PluginContext; detail: WorkstreamDetailResponse; step: FramingStepV2; item: InboxItemV2 | undefined }
+
+/** A Define or Design panel: `Mode` (Define), its served cards and Arenas (else the idle line), and on Design its decision. */
+function FramingPanel({ ctx, detail, step, item }: FramingPanelProps) {
+  const cards = (detail.framing_cards ?? []).filter(c => c.phase === step.phase)
+  const arenas = (detail.arenas ?? []).filter(a => a.target === step.phase)
+  const idle = framingIdle(step)
   return <>
-    <KeyValue key="kv" rows={rows} />
-    {detail.actions.length > 0 ? <Actions key="a" ctx={ctx} actions={detail.actions} /> : null}
+    {step.phase === 'define' && detail.mode ? <p key="m" className="fc2-facts"><span>{`Mode: ${detail.mode}`}</span></p> : null}
+    {cards.length > 0
+      ? <Group key="c" title="Cards"><ul className="fc2-cards">{cards.map(c => <CardRow key={c.id} card={c} />)}</ul></Group>
+      : idle === null ? null : <NotStarted key="i">{idle}</NotStarted>}
+    {arenas.length > 0 ? <Group key="a" title="Arenas"><ul className="fc2-cards" aria-label="Arenas">
+      {arenas.map(a => <li key={a.arena_id} className="fc2-card" data-arena={a.arena_id} data-status={a.status}>
+        <span key="s" className="fc2-card-status">{a.status}</span>
+        <span key="t" className="fc2-card-title">{a.title ?? a.arena_id}</span>
+        <span key="n" className="fc2-help">{plural(a.candidate_count, 'candidate', 'candidates')}</span>
+      </li>)}
+    </ul></Group> : null}
+    {step.phase === 'design' ? <DesignDecision key="d" ctx={ctx} actions={detail.actions} item={item} /> : null}
   </>
 }
 
@@ -124,7 +144,7 @@ function GatePanel({ ctx, unit }: { ctx: PluginContext; unit: UnitDetailV2 }) {
     {acts}
     {gate.stale ? <p key="stale" className="fc2-note" data-tone="warn" role="status">{'This Merge Gate snapshot is stale; a refresh is under way.'}</p> : null}
     <GateFacts key="f" gate={gate} />
-    <div key="cells" className="fc2-cells">{gate.cells.map(c => <Badge key={c.key} tone={c.state}>{c.label}</Badge>)}</div>
+    <div key="cells" className="fc2-cells">{gate.cells.map(c => <Cell key={c.key} glyph={<ToneGlyph tone={c.state} />} label={c.label} value={c.value} />)}</div>
   </>
 }
 
@@ -137,11 +157,15 @@ const PANELS: Readonly<Record<string, (p: PanelProps & { unit: UnitDetailV2 }) =
   merge_gate: GatePanel,
 }
 
-/** The selected stage's panel (`role="tabpanel"` of the stepper). */
-export function StagePanel({ stage, title, ...p }: PanelProps & { stage: string; title: string }) {
-  const Panel = p.unit === null ? undefined : PANELS[stage]
+type StagePanelProps = PanelProps & { stage: string; title: string; framing: readonly FramingStepV2[]; designItem: InboxItemV2 | undefined }
+
+/** The selected step's panel (`role="tabpanel"` of the stepper): a Define / Design step, else a unit stage. */
+export function StagePanel({ stage, title, framing, designItem, ...p }: StagePanelProps) {
+  const step = framing.find(s => s.phase === stage)
+  const Panel = p.unit === null || !Object.hasOwn(PANELS, stage) ? undefined : PANELS[stage]
   return <section className="fc2-stage-panel" id="fc2-stage-panel" role="tabpanel" aria-labelledby={`fc2-step-${stage}`} data-stage={stage}>
     <h3 key="h" className="fc2-stage-title">{title}</h3>
-    {Panel === undefined || p.unit === null ? <FramingPanel key="b" ctx={p.ctx} detail={p.detail} /> : <Panel key="b" {...p} unit={p.unit} />}
+    {step !== undefined ? <FramingPanel key="b" ctx={p.ctx} detail={p.detail} step={step} item={designItem} />
+      : Panel !== undefined && p.unit !== null ? <Panel key="b" {...p} unit={p.unit} /> : null}
   </section>
 }

@@ -13,7 +13,8 @@ export const TAB_ALIASES: Readonly<Record<string, PageTab>> = {
   inbox: 'work', workstreams: 'work', overview: 'insights', decisions: 'ledger', repos: 'settings', repositories: 'settings',
 }
 
-export const INSPECTOR_STAGES = ['framing', 'build', 'mechanical_verification', 'ai_verification', 'merge_gate'] as const
+/** Inspector steps: Define and Design, then the four unit stages (an old `stage=framing` reads as absent). */
+export const INSPECTOR_STAGES = ['define', 'design', 'build', 'mechanical_verification', 'ai_verification', 'merge_gate'] as const
 export const LEDGER_PRESETS = ['mine', 'human', 'merges', 'overrides', 'flagged', 'all'] as const
 export const LEDGER_REPO_SCOPES = ['all', 'registered', 'other'] as const
 export const INSIGHT_RANGES = ['7d', '30d', 'all'] as const
