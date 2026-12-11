@@ -81,13 +81,14 @@ export function newDraft(mode: ComposerMode, target: LedgerItem | null, phases: 
 export function applyEvidenceDraft(draft: Draft, res: Pick<EvidenceDraftResponse, 'draft' | 'model'>): Draft {
   if (res.draft.evidence.length === 0) return draft
   const own = draft.evidence.filter(r => !blank(r) && (r.prov === undefined || r.edited === true))
-  const taken = new Set(own.map(r => r.key.trim()).filter(k => k !== ''))
+  const owned = new Set(own.map(r => r.key.trim()).filter(k => k !== ''))
+  const taken = new Set(owned)
   const kept: string[] = []
   const drafted: EvidenceRow[] = []
   const drafter = res.model === null ? 'deterministic' : `model:${res.model.model_short}`
   for (const { key, value, ...prov } of res.draft.evidence) {
     const k = key.trim()
-    if (taken.has(k)) { kept.push(k); continue }
+    if (taken.has(k)) { if (owned.has(k) && !kept.includes(k)) kept.push(k); continue }
     taken.add(k)
     drafted.push({ key, value, prov: { ...prov, drafter } })
   }

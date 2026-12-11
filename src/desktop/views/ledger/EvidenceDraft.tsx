@@ -100,7 +100,9 @@ const CHECK = 'Check each one before you add the correction.'
 /** Proposed keys the owner's rows already held: their values were kept, nothing was replaced. */
 const keptText = (applied: DraftApplied | null) => (applied === null || applied.kept.length === 0 ? '' : ` Kept your ${applied.kept.join(', ')}.`)
 
-function statusText(res: EvidenceDraftResponse, applied: DraftApplied | null) {
+function statusText(res: EvidenceDraftResponse, last: DraftApplied | null) {
+  // A response without rows applied nothing: what an earlier draft applied is not its outcome.
+  const applied = res.draft.evidence.length === 0 ? null : last
   if (res.status === 'nothing_found') return ['Nothing to propose: no pull request, commit or proof was found for this row. Add a row yourself if you have one.']
   const kept = keptText(applied)
   if (res.status === 'partial') return [`Partial draft: only records already on file were used.${kept} ${CHECK}`]

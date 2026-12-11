@@ -3028,14 +3028,16 @@ function applyEvidenceDraft(draft, res) {
   if (res.draft.evidence.length === 0)
     return draft;
   const own = draft.evidence.filter((r) => !blank(r) && (r.prov === undefined || r.edited === true));
-  const taken = new Set(own.map((r) => r.key.trim()).filter((k) => k !== ""));
+  const owned = new Set(own.map((r) => r.key.trim()).filter((k) => k !== ""));
+  const taken = new Set(owned);
   const kept = [];
   const drafted = [];
   const drafter = res.model === null ? "deterministic" : `model:${res.model.model_short}`;
   for (const { key, value, ...prov } of res.draft.evidence) {
     const k = key.trim();
     if (taken.has(k)) {
-      kept.push(k);
+      if (owned.has(k) && !kept.includes(k))
+        kept.push(k);
       continue;
     }
     taken.add(k);
@@ -3220,7 +3222,8 @@ function StripHelp({ modelConfigured }) {
 }
 var CHECK = "Check each one before you add the correction.";
 var keptText = (applied) => applied === null || applied.kept.length === 0 ? "" : ` Kept your ${applied.kept.join(", ")}.`;
-function statusText(res, applied) {
+function statusText(res, last) {
+  const applied = res.draft.evidence.length === 0 ? null : last;
   if (res.status === "nothing_found")
     return ["Nothing to propose: no pull request, commit or proof was found for this row. Add a row yourself if you have one."];
   const kept = keptText(applied);

@@ -151,6 +151,12 @@ describe('pure: findings in words, Flagged count and applying a draft', () => {
     // An edited drafted row still makes the correction draft-derived.
     expect(decisionBody({ ...out, phase: 'merge' }, must(ROWS[0]), '')['evidence']).toEqual({ pr_number: '777', commit: 'mine', drafted_with: 'model:claude-haiku-4-5' })
     expect(() => decisionBody({ ...out, evidence: [...evidence, { key: 'pr_number', value: '1' }] }, must(ROWS[0]), '')).toThrow('duplicate evidence keys')
+    // Only keys an owner row holds count as kept, once each; a key the response repeats is dropped, not "kept".
+    const res = draftRes()
+    const [pr, commit] = res.draft.evidence as [typeof res.draft.evidence[0], typeof res.draft.evidence[0]]
+    const twice = { ...res, draft: { ...res.draft, evidence: [pr, { ...pr, value: '350' }, commit, { ...commit, value: 'other' }] } }
+    const again = applyEvidenceDraft({ ...newDraft('evidence', must(ROWS[0]), TAXONOMY.phases), evidence: [{ key: 'pr_number', value: '777' }] }, twice)
+    expect([again.evidence.map(r => [r.key, r.value]), again.applied]).toEqual([[['pr_number', '777'], ['commit', '9c4e1a27d3b5']], { added: 1, kept: ['pr_number'] }])
   })
 
   test('drafted_with comes from the surviving drafted rows: a retry never relabels a kept row, and no model is ever dropped', () => {
@@ -447,6 +453,20 @@ describe('Draft from session', () => {
     click(act(l.at(), 'save'))
     await settle()
     expect(postsTo(l.m, '/v2/trail/decisions')[0]?.['evidence']).toEqual({ pr_number: '777', commit: '9c4e1a27d3b5', drafted_with: 'model:claude-haiku-4-5' })
+  })
+
+  test('a later answer without rows never repeats what an earlier draft kept', async () => {
+    let next: unknown = draftRes()
+    const l = openEvidence(() => next)
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 key')), 'pr_number')
+    change(get(l.at(), byAttr('aria-label', 'Evidence 1 value')), '777')
+    click(act(l.at(), 'draft-evidence'))
+    await settle()
+    expect(normText(byClass(form(l.at()), 'fc2-led-draft-status'))).toContain('Kept your pr_number.')
+    next = draftRes({ status: 'partial', draft: { kind: 'correction', phase: 'merge', why: 'x', evidence: [] } })
+    click(act(l.at(), 'draft-evidence'))
+    await settle()
+    expect(normText(byClass(form(l.at()), 'fc2-led-draft-status'))).toBe('Partial draft: only records already on file were used. Check each one before you add the correction.')
   })
 
   test('drafting again keeps drafted rows the owner edited, before or during the request, and replaces only untouched ones', async () => {
