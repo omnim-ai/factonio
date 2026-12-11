@@ -1056,7 +1056,7 @@ class TestGraphRatchet(unittest.TestCase):
                 self.assertIn(pattern, err)
         self.assertEqual((os.listdir(locked), outside.exists()), ([], False))
         self.assertEqual(repo.run("--write-baseline")[0], 0)
-        self.assertEqual(stat.S_IMODE(repo.baseline.stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(repo.baseline.stat().st_mode), 0o600)
 
 
 def _sarif(repo: _GraphRepo, *extra: str) -> tuple[int, str, dict[str, Any]]:
@@ -1127,6 +1127,20 @@ class TestGraphSarif(unittest.TestCase):
                 self.assertEqual((code, out), (2, ""))
                 self.assertRegex(err, f"^architecture_graph_check: .*{pattern}")
         self.assertEqual((os.listdir(outside.name), victim.read_text(encoding="utf-8")), ([], "keep"))
+
+    def test_intermediate_symlinks_below_the_root_are_refused(self):
+        repo = _GraphRepo(self, "rust", CARGO_META)
+        (repo.root / "real" / "sub").mkdir(parents=True)
+        (repo.root / "alias").symlink_to("real")
+        (repo.root / "real" / "self").symlink_to(".")
+        for args in (("--sarif", "alias/sub/nested.sarif"), ("--sarif", "real/self/sub/nested.sarif"),
+                     ("--baseline", "alias/sub/base.json", "--write-baseline")):
+            with self.subTest(args=args):
+                code, out, err = repo.run(*(str(repo.root / a) if "/" in a else a for a in args))
+                self.assertEqual((code, out), (2, ""))
+                self.assertRegex(err, "^architecture_graph_check: .*Errno")
+        self.assertEqual(os.listdir(repo.root / "real" / "sub"), [])
+        self.assertEqual(repo.run("--sarif", str(repo.root / "real" / "sub" / "nested.sarif"))[0], 0)
 
 
 @unittest.skipUnless(shutil.which("go"), "go is not on PATH")

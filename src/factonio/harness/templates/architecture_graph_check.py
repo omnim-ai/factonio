@@ -32,7 +32,7 @@ Usage:
 
 Exit 0 when clean or only baselined violations remain; exit 1 on any new violation or ratchet failure; exit 2 on a
 usage, config, tool, build or write error. ``--write-baseline`` atomically re-records the current violations (a
-regular file inside ``--root``, parent must exist) and keeps every rule key verbatim (review the diff: it may only
+mode 0o600 regular file inside ``--root``, parent must exist) and keeps every rule key verbatim (review the diff: it may only
 shrink in a healthy PR).
 
 ``--base REF`` (default ``FACTONIO_BASE_REF``; skipped when neither is set or with ``--no-base``) is a shrink-only
@@ -669,15 +669,28 @@ def read_base(real_root: str, ref: str, rel: str, source: str) -> Optional[dict[
     return parse_baseline(shown.stdout, f"{rel} at {ref}", source)
 
 
-def _open_parent(real_root: str, path: str) -> tuple[int, str]:
-    """An ``O_NOFOLLOW`` directory fd for the existing parent of ``path`` inside the root, and the file name."""
+def _root_parts(real_root: str, path: str) -> list[str]:
+    """Lexical components of ``path`` below its shortest ancestor resolving to the root (never ``..``)."""
     _inside(real_root, path)
-    parent = os.path.dirname(os.path.abspath(path))
-    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
-    if not os.path.samestat(os.fstat(fd), os.stat(os.path.realpath(parent))):
-        os.close(fd)
-        raise ValueError(f"{path!r}: its parent directory changed while opening it")
-    return fd, os.path.basename(os.path.abspath(path))
+    parts = Path(os.path.abspath(path)).parts
+    for end in range(1, len(parts)):
+        if os.path.realpath(os.path.join(*parts[:end])) == real_root:
+            return list(parts[end:])
+    raise ValueError(f"{path!r} is outside the root {real_root!r}")
+
+
+def _open_parent(real_root: str, path: str) -> tuple[int, str]:
+    """A directory fd for the parent of ``path``, walked from the root one ``O_NOFOLLOW`` component at a time."""
+    *dirs, name = _root_parts(real_root, path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(real_root, flags)
+    for part in dirs:
+        try:
+            child = os.open(part, flags, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = child
+    return fd, name
 
 
 def _refuse_non_regular(name: str, dir_fd: int) -> None:
@@ -689,15 +702,15 @@ def _refuse_non_regular(name: str, dir_fd: int) -> None:
         raise ValueError(f"{name!r} exists and is not a regular file (symlinks are refused)")
 
 
-def write_atomic(real_root: str, path: str, text: str, mode: int = 0o600) -> None:
-    """Atomically replace ``path`` (inside the root, parent must exist) with ``text``, ``mode``."""
+def write_atomic(real_root: str, path: str, text: str) -> None:
+    """Atomically replace ``path`` (inside the root, parent must exist, no symlinks) with ``text``, mode 0o600."""
     dir_fd, name = _open_parent(real_root, path)
     tmp = f".{name}.{os.getpid()}.tmp"
     try:
         _refuse_non_regular(name, dir_fd)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode, dir_fd=dir_fd)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=dir_fd)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            os.fchmod(handle.fileno(), mode)
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(text)
         os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
@@ -758,7 +771,7 @@ def _write_baseline(real_root: str, path: Path, baseline: Mapping[str, Any], sou
     kept = {key: baseline[key] for key in RULE_KEYS if key in baseline}
     doc = {"schema_version": 1, "source": source, **kept, **current}
     try:
-        write_atomic(real_root, str(path), json.dumps(doc, indent=2, sort_keys=True) + "\n", 0o644)
+        write_atomic(real_root, str(path), json.dumps(doc, indent=2, sort_keys=True) + "\n")
     except (ValueError, OSError) as exc:
         return _fail(exc)
     return 0
