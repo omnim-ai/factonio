@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -963,3 +964,338 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                     self.assertIsNone(query_local_build_title(db, repo="local/app", branch="feat/x"))
                 finally:
                     db.chmod(0o600)
+
+
+_PM = "factonio.repos.publish_merge"
+_WORKER = "tozes-factonio/t_0a1b2c-build-x"
+
+
+def _cleanup(**kw: Any) -> dict[str, Any]:
+    return {k: kw.get(k, []) for k in ("removed", "detached", "pruned_metadata", "branches_deleted", "held", "errors")}
+
+
+def _dead_registration(repo: Path, name: str = "t_dead01") -> str:
+    """A dead owned registration: ``.worktrees/<name>`` added detached, then its directory deleted."""
+    import shutil
+
+    with _git_env():
+        _git(repo, "worktree", "add", "-q", "--detach", str(repo / ".worktrees" / name), "HEAD")
+    shutil.rmtree(repo / ".worktrees" / name)
+    return name
+
+
+def _git_spy(calls: list[list[str]]) -> Any:
+    from factonio import repos
+
+    real_git, real_ro = repos._run_git, repos._run_git_ro
+
+    def spy(real: Any) -> Any:
+        def run(cmd: list[str], **kw: Any) -> Any:
+            calls.append(list(cmd))
+            return real(cmd, **kw)
+        return run
+
+    return mock.patch.multiple("factonio.repos", _run_git=spy(real_git), _run_git_ro=spy(real_ro))
+
+
+class TestImplicitCleanupOnPublishAndLand(unittest.TestCase):
+    """`publish_change` / `land_change` (GitHub, GitLab, local) run implicit housekeeping only after the primary
+    operation is confirmed, report it as ``worktree_cleanup`` in the result and the operation's existing trail row,
+    and never let it flip ``ok`` / ``published`` / ``merged`` or the CLI exit code."""
+
+    WT = TestLocalLandingReleasesBuildWorktree.WT
+    _local_fixture = TestLocalLandingReleasesBuildWorktree._fixture
+    _snapshot = TestLocalLandingReleasesBuildWorktree._snapshot
+
+    def _no_force_or_prune(self, calls: list[list[str]]) -> None:
+        self.assertTrue(any(c[:2] == ["worktree", "remove"] for c in calls), calls)
+        self.assertFalse([c for c in calls if "--force" in c or "-f" in c[:3] or c[:2] == ["worktree", "prune"]])
+
+    def _assert_recorded(self, decision: str, res: dict[str, Any], home: Path) -> None:
+        from tests._repo_fixtures import _trail_rows
+
+        (row,) = _trail_rows(decision)
+        self.assertEqual(row["evidence"]["worktree_cleanup"], res["worktree_cleanup"])
+        self.assertNotIn(str(home), json.dumps(res["worktree_cleanup"]))
+
+    # --- publish_change ----------------------------------------------------------------------------------------
+
+    def _publish(self, fx: Any, gh: Any, calls: list[list[str]], **kw: Any) -> dict[str, Any]:
+        from factonio import repos
+
+        args = {"expected_head_sha": fx.sha, "title": "Add x", "body": "b", "workstream": "t-pub", **kw}
+        with mock.patch("factonio.repos._run_gh", gh), _git_spy(calls):
+            return repos.publish_pr("acme/sample", "feat/x", **args)
+
+    def _publish_fixture(self, home: Path, *, ignored: bool = False) -> tuple[Any, Path]:
+        from tests._repo_fixtures import PublishFixture
+
+        fx = PublishFixture(home)
+        (fx.local / ".git" / "info" / "exclude").write_text(".worktrees/\n.env\n", encoding="utf-8")
+        path = fx.local / self.WT
+        _git(fx.local, "worktree", "add", "-q", str(path), "feat/x")
+        if ignored:
+            (path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        _dead_registration(fx.local)
+        return fx, path
+
+    def test_publish_removes_clean_owned_worktrees_keeps_the_branch_and_records_cleanup(self):
+        from tests._repo_fixtures import PublishGh
+
+        with isolated_hermes_home() as home, _git_env():
+            fx, path = self._publish_fixture(home)
+            calls: list[list[str]] = []
+            res = self._publish(fx, PublishGh(head=fx.sha), calls)
+            self.assertEqual((res["ok"], res["published"]), (True, True), res)
+            self.assertEqual(res["worktree_cleanup"], _cleanup(
+                removed=[{"worktree": self.WT, "branch": "feat/x"}],
+                pruned_metadata=[{"worktree": ".worktrees/t_dead01", "admin": "t_dead01"}]))
+            self.assertFalse(path.exists())
+            self.assertEqual(_git(fx.local, "rev-parse", "refs/heads/feat/x"), fx.sha)  # local branch kept
+            self.assertFalse((fx.local / ".git" / "worktrees" / "t_dead01").exists())
+            self._assert_recorded("publish_change", res, home)
+            self._no_force_or_prune(calls)
+
+    def test_publish_holds_an_ignored_data_worktree_byte_identical(self):
+        from tests._repo_fixtures import PublishGh
+
+        with isolated_hermes_home() as home, _git_env():
+            fx, path = self._publish_fixture(home, ignored=True)
+            before = self._snapshot(path)
+            res = self._publish(fx, PublishGh(head=fx.sha), [])
+            self.assertEqual((res["ok"], res["published"]), (True, True), res)
+            cleanup = res["worktree_cleanup"]
+            self.assertEqual((cleanup["removed"], cleanup["detached"], cleanup["errors"]), ([], [], []))
+            self.assertEqual([(h["worktree"], h["branch"]) for h in cleanup["held"]], [(self.WT, "feat/x")])
+            self.assertEqual((self._snapshot(path), _git(path, "symbolic-ref", "HEAD")), (before, "refs/heads/feat/x"))
+
+    def test_refused_or_failed_publish_omits_cleanup_and_touches_nothing(self):
+        from tests._repo_fixtures import PublishGh
+
+        with isolated_hermes_home() as home, _git_env():
+            fx, path = self._publish_fixture(home)
+            for label, gh, kw in (("refused head drift", PublishGh(head=fx.sha), {"expected_head_sha": fx.base_sha}),
+                                  ("readback failed", PublishGh(head=fx.sha, view_rc=1), {}),
+                                  ("readback mismatch", PublishGh(head=fx.base_sha), {})):
+                with self.subTest(label):
+                    res = self._publish(fx, gh, [], **kw)
+                    self.assertFalse(res["published"], res)
+                    self.assertNotIn("worktree_cleanup", res)
+                    self.assertTrue(path.is_dir())
+                    self.assertTrue((fx.local / ".git" / "worktrees" / "t_dead01").is_dir())
+
+    def test_a_raising_publish_cleanup_is_an_error_entry_never_a_failed_publish(self):
+        from tests._repo_fixtures import PublishGh
+
+        with isolated_hermes_home() as home, _git_env():
+            fx, path = self._publish_fixture(home)
+            boom = RuntimeError(f"boom in {fx.local}")
+            with mock.patch("factonio.repos._branch_housekeeping", side_effect=boom):
+                res = self._publish(fx, PublishGh(head=fx.sha), [])
+            self.assertEqual((res["ok"], res["published"], res["refused"]), (True, True, False), res)
+            self.assertEqual(res["worktree_cleanup"], _cleanup(
+                errors=[{"worktree": None, "branch": "feat/x", "error": "RuntimeError: boom in <checkout>"}]))
+            self.assertTrue(path.is_dir())
+            self._assert_recorded("publish_change", res, home)
+
+    # --- land_change: local forge ------------------------------------------------------------------------------
+
+    def _land_local(self, sha: str, **kw: Any) -> dict[str, Any]:
+        from factonio.repos import land_change
+
+        with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
+            return land_change("local-app", "feat/x", expected_head_sha=sha, workstream="t-pub", **kw)
+
+    def test_local_landing_folds_the_release_and_prunes_dead_owned_metadata(self):
+        from factonio.config.config import get_repo
+        from factonio.repos.worktrees import release_local_cleanup
+
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._local_fixture(home)
+            _dead_registration(repo)
+            calls: list[list[str]] = []
+            with _git_spy(calls):
+                out = self._land_local(sha)
+            self.assertEqual((out["ok"], out["merged"], out["error"]), (True, True, None), out)
+            self.assertEqual(out["worktree_cleanup"], _cleanup(
+                removed=[{"worktree": self.WT, "branch": "feat/x"}],
+                pruned_metadata=[{"worktree": ".worktrees/t_dead01", "admin": "t_dead01"}],
+                branches_deleted=[{"branch": "feat/x", "sha": sha}]))
+            self.assertFalse(path.exists())
+            self._assert_recorded("land_change", out, home)
+            self._no_force_or_prune(calls)
+            entry = get_repo("local-app")
+            assert entry is not None
+            with _git_env():  # a replay finds nothing left to do
+                self.assertEqual(release_local_cleanup(entry, "feat/x", sha, base_branch="main", landed_sha=out["landed_sha"]),
+                                 (None, [], _cleanup()))
+                _git(repo, "branch", "old", "main~1")
+                _git(repo, "branch", "feat/x", sha)
+                kept, _, cleanup = release_local_cleanup(entry, "feat/x", sha, base_branch="old", landed_sha=out["landed_sha"])
+            self.assertIn("'old' no longer contains", kept or "")  # base-ancestry refusal kept
+            self.assertEqual(cleanup, _cleanup(held=[{"worktree": None, "branch": "feat/x", "reason": kept}]))
+            self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/x"), sha)
+
+    def test_local_landing_reports_detached_and_held_worktrees_path_free(self):
+        land = TestLocalLandingReleasesBuildWorktree
+        with isolated_hermes_home() as home:
+            repo, path, _ = self._local_fixture(home)
+            sha = land._ignore_and_fill(self, path, ".env\n", {".env": "SECRET=1\n"})
+            before = self._snapshot(path)
+            out = self._land_local(sha)
+            self.assertEqual(out["release_notes"], [f"worktree '{path.resolve()}' was kept, detached at {sha[:12]}: "
+                                                    "it holds 1 ignored file(s) outside regenerable paths, e.g. .env"])
+            self.assertEqual(out["worktree_cleanup"], _cleanup(
+                detached=[{"worktree": self.WT, "branch": "feat/x", "sha": sha,
+                           "reason": "1 ignored file(s) outside regenerable paths, e.g. .env"}],
+                branches_deleted=[{"branch": "feat/x", "sha": sha}]))
+            self.assertEqual(self._snapshot(path), before)
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._local_fixture(home)
+            (path / "notes.txt").write_text("wip\n", encoding="utf-8")
+            out = self._land_local(sha)
+            self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+            self.assertEqual(out["worktree_cleanup"], _cleanup(held=[{
+                "worktree": None, "branch": "feat/x",
+                "reason": "branch 'feat/x' was kept: worktree '.worktrees/t_0a1b2c' has 1 untracked file(s), "
+                          "e.g. notes.txt"}]))
+            self.assertEqual((_git(repo, "rev-parse", "refs/heads/feat/x"), (path / "notes.txt").exists()), (sha, True))
+
+    def test_local_keep_branch_or_refusal_touches_nothing_and_errors_never_flip_the_exit(self):
+        from tests._repo_fixtures import _cli
+
+        with isolated_hermes_home() as home:
+            repo, path, sha = self._local_fixture(home)
+            _dead_registration(repo)
+            for label, kw in (("keep branch", {"delete_branch": False}), ("refused", {"expected_head_sha": "c" * 40})):
+                with self.subTest(label):
+                    out = self._land_local(kw.pop("expected_head_sha", sha), **kw)
+                    self.assertNotIn("worktree_cleanup", out)
+                    self.assertTrue(path.is_dir())
+                    self.assertTrue((repo / ".git" / "worktrees" / "t_dead01").is_dir())
+                    self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/x"), sha)
+            with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()), \
+                    mock.patch(f"{_PM}.release_local_cleanup", side_effect=RuntimeError("boom")):
+                code, stdout, _ = _cli()("land-change", "local-app", "feat/x", "--expected-head-sha", sha,
+                                         "--workstream", "t-pub", "--json")
+            out = json.loads(stdout)
+            self.assertEqual((code, out["ok"], out["merged"]), (0, True, True), out)
+            self.assertEqual(out["worktree_cleanup"]["errors"],
+                             [{"worktree": None, "branch": "feat/x", "error": "RuntimeError: boom"}])
+
+    # --- land_change: GitHub and GitLab --------------------------------------------------------------------------
+
+    def _forge_fixture(self, home: Path, branch: str = _WORKER, *, ignored: bool = False) -> tuple[Any, Path, str]:
+        from tests._repo_fixtures import PublishFixture
+
+        with _git_env():
+            fx = PublishFixture(home)
+            (fx.local / ".git" / "info" / "exclude").write_text(".worktrees/\n.env\n", encoding="utf-8")
+            path = fx.local / self.WT
+            _git(fx.local, "worktree", "add", "-q", "-b", branch, str(path), "main")
+            sha = _commit(path, {"w.txt": "w\n"}, "work")
+        if ignored:
+            (path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        _dead_registration(fx.local)
+        return fx, path, sha
+
+    def _merge_github(self, branch: str, sha: str, *, state: str = "MERGED", expected: str = "", **kw: Any) -> Any:
+        from factonio.repos import land_change
+        from tests import test_merge_method_and_ask_defaults as ask
+
+        class Gh(ask.FakeGh):
+            def __call__(self, args: list[str], **kwargs: Any) -> Any:
+                if args[:2] == ["api", "graphql"]:
+                    node = {**ask._pr_node(), "headRefName": branch, "headRefOid": sha}
+                    node["commits"]["nodes"][0]["commit"]["oid"] = sha
+                    out = {"data": {"repository": {"pullRequest": node, "defaultBranchRef": {"name": "main"}}}}
+                    return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(out), "")
+                if args[:2] == ["pr", "view"] and state != "MERGED":
+                    return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(
+                        {"state": state, "mergedAt": None, "baseRefName": "main"}), "")
+                return super().__call__(args, **kwargs)
+
+        with _git_env(), mock.patch("factonio.repos._run_gh", Gh()), \
+                mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):
+            return land_change("acme/sample", 21, expected_head_sha=expected or sha, check_trunk_drift=False, **kw)
+
+    def test_github_merge_releases_owned_worktrees_and_deletes_the_worker_branch(self):
+        for ignored in (False, True):
+            with self.subTest(ignored=ignored), isolated_hermes_home() as home:
+                fx, path, sha = self._forge_fixture(home, ignored=ignored)
+                before = self._snapshot(path)
+                res = self._merge_github(_WORKER, sha)
+                self.assertEqual((res["ok"], res["merged"]), (True, True), res)
+                gone = {"worktree": self.WT, "branch": _WORKER}
+                self.assertEqual(res["worktree_cleanup"], _cleanup(
+                    removed=[] if ignored else [gone],
+                    detached=[{**gone, "sha": sha, "reason": "1 ignored file(s) outside regenerable paths, e.g. .env"}]
+                    if ignored else [],
+                    pruned_metadata=[{"worktree": ".worktrees/t_dead01", "admin": "t_dead01"}],
+                    branches_deleted=[{"branch": _WORKER, "sha": sha}]))
+                self.assertEqual(_git(fx.local, "branch", "--list", _WORKER), "")
+                self.assertEqual(path.exists(), ignored)
+                if ignored:
+                    self.assertEqual((self._snapshot(path), _git(path, "rev-parse", "HEAD")), (before, sha))
+                self._assert_recorded("land_change", res, home)
+
+    def test_github_merge_holds_non_worker_or_moved_branches_and_skips_unconfirmed_merges(self):
+        with isolated_hermes_home() as home:
+            fx, path, sha = self._forge_fixture(home, "feature/custom")
+            res = self._merge_github("feature/custom", sha)
+            self.assertEqual(res["worktree_cleanup"]["held"],
+                             [{"worktree": None, "branch": "feature/custom", "reason": "is not a Factonio worker branch"}])
+            self.assertEqual(_git(fx.local, "rev-parse", "refs/heads/feature/custom"), sha)
+        with isolated_hermes_home() as home:
+            fx, path, sha = self._forge_fixture(home)
+            with _git_env():
+                moved = _commit(path, {"later.txt": "l\n"}, "later")
+            res = self._merge_github(_WORKER, sha)
+            self.assertEqual((res["merged"], res["worktree_cleanup"]["branches_deleted"]), (True, []), res)
+            self.assertEqual((_git(fx.local, "rev-parse", f"refs/heads/{_WORKER}"), path.is_dir()), (moved, True))
+            _dead_registration(fx.local, "t_dead02")
+            for label, kw in (("queued", {"state": "OPEN"}), ("refused", {"expected": "c" * 40}),
+                              ("keep branch", {"delete_branch": False})):
+                with self.subTest(label):
+                    res = self._merge_github(_WORKER, moved, **kw)
+                    self.assertNotIn("worktree_cleanup", res)
+                    self.assertTrue(path.is_dir() and (fx.local / ".git" / "worktrees" / "t_dead02").is_dir())
+            with mock.patch(f"{_PM}.housekeep_branch", side_effect=RuntimeError("boom")):
+                res = self._merge_github(_WORKER, moved)
+            self.assertEqual((res["ok"], res["merged"]), (True, True), res)
+            self.assertEqual(res["worktree_cleanup"], _cleanup(
+                errors=[{"worktree": None, "branch": _WORKER, "error": "RuntimeError: boom"}]))
+
+    def test_gitlab_landing_releases_the_merge_request_head_branch(self):
+        from factonio.repos import add_repo, land_change, remove_repo
+        from factonio.verification.land_gate import GateDecision
+
+        for merged in (True, False):
+            with self.subTest(merged=merged), isolated_hermes_home() as home:
+                fx, path, sha = self._forge_fixture(home)
+                remove_repo("acme/sample")
+                add_repo("https://gitlab.com/grp/svc", local_path=str(fx.local), clone=False, inspect_remote=False)
+                gate = {"ok": True, "forge": "gitlab", "repo": "grp/svc", "change_id": 3, "pr_number": 3,
+                        "head_sha": sha, "head_branch": _WORKER, "base_branch": "main", "url": "u", "state": "OPEN"}
+
+                def landed(res: dict[str, Any], *_a: Any, merged: bool = merged) -> bool:
+                    res.update(ok=True, merged=merged, queued=not merged, refused=False, landed_sha=None, error=None)
+                    return True
+
+                with _git_env(), mock.patch(f"{_PM}.inspect_forge_gate", return_value=gate), \
+                        mock.patch(f"{_PM}.land_authorization", return_value=GateDecision(True, "ok", "")), \
+                        mock.patch(f"{_PM}.forge_gate_facts", return_value={}), \
+                        mock.patch(f"{_PM}.gate_refusal", return_value=None), \
+                        mock.patch(f"{_PM}._authorization_refusal", return_value=None), \
+                        mock.patch(f"{_PM}._land_with_adapter", side_effect=landed):
+                    res = land_change("grp-svc", 3, expected_head_sha=sha)
+                self.assertEqual((res["ok"], res["merged"]), (True, merged), res)
+                if not merged:
+                    self.assertNotIn("worktree_cleanup", res)
+                    self.assertTrue(path.is_dir())
+                    continue
+                self.assertEqual(res["worktree_cleanup"], _cleanup(
+                    removed=[{"worktree": self.WT, "branch": _WORKER}],
+                    pruned_metadata=[{"worktree": ".worktrees/t_dead01", "admin": "t_dead01"}],
+                    branches_deleted=[{"branch": _WORKER, "sha": sha}]))
+                self._assert_recorded("land_change", res, home)

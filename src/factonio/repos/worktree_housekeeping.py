@@ -18,12 +18,13 @@ from .forge import entry_checkout
 from .worktree_cards import MANAGED_WORKTREE_RE, live_worktree_entry, live_worktree_listing
 from .worktree_ownership import (
     BRANCH_GONE, Scope, WorktreeCleanup, branch_owner_reason, default_branches, delete_worker_branch, empty_cleanup,
-    housekeep_scope, is_factonio_worker_branch, loose_scope, note_error, note_held, owned_worktree_label,
-    protected_branches, prune_owned, reattach_head, ref_reason, scrub, validate_target,
+    housekeep_scope, is_factonio_worker_branch, note_held, owned_worktree_label,
+    protected_branches, prune_owned, reattach_head, ref_reason, validate_target,
 )
 # The ownership boundary's public names, re-exported so `worktrees` reaches both modules through one import edge.
 from .worktree_ownership import (
-    kanban_workspaces_root as kanban_workspaces_root, metadata_prune_decision as metadata_prune_decision,
+    kanban_workspaces_root as kanban_workspaces_root, loose_scope as loose_scope,
+    metadata_prune_decision as metadata_prune_decision, note_error as note_error, scrub as scrub,
     prune_missing_candidate as prune_missing_candidate,
     prune_owned_worktree_metadata as prune_owned_worktree_metadata, workspace_roots as workspace_roots,
 )

@@ -61,10 +61,10 @@ from .worktree_housekeeping import (
     WorktreeCleanup as WorktreeCleanup, empty_cleanup as empty_cleanup,
     housekeep_branch as _housekeep_branch, housekeep_card_exit as _housekeep_card_exit,
     is_factonio_worker_branch as is_factonio_worker_branch, kanban_workspaces_root as kanban_workspaces_root,
-    metadata_prune_decision as metadata_prune_decision, owned_worktree_label as owned_worktree_label,
-    prune_missing_candidate as _prune_missing_candidate,
-    prune_owned_worktree_metadata as prune_owned_worktree_metadata, sweep_archived_cards as _sweep_archived_cards,
-    workspace_roots as _workspace_roots,
+    loose_scope as _loose_scope, metadata_prune_decision as metadata_prune_decision, note_error as _note_error,
+    owned_worktree_label as owned_worktree_label, prune_missing_candidate as _prune_missing_candidate,
+    prune_owned_worktree_metadata as prune_owned_worktree_metadata, scrub as _scrub,
+    sweep_archived_cards as _sweep_archived_cards, workspace_roots as _workspace_roots,
 )
 from .worktree_release import TRIGGERS as TRIGGERS, Trigger as Trigger
 # Public names importable from this module before the split (sourced via siblings to keep the import graph flat).
@@ -884,3 +884,75 @@ def _release_local_branch(
 housekeep_branch = partial(_housekeep_branch, holder=_release_holder)
 housekeep_card_exit = partial(_housekeep_card_exit, holder=_release_holder)
 sweep_archived_cards = partial(_sweep_archived_cards, holder=_release_holder)
+
+
+def guarded_cleanup(entry_or_checkout: Any, branch: Any, run: Callable[[], WorktreeCleanup]) -> WorktreeCleanup:
+    """``run()``'s cleanup, or one scrubbed, bounded ``errors`` entry when it raised: the operation that triggered
+    it already succeeded, so cleanup can never flip that result."""
+    try:
+        return run()
+    except Exception as exc:  # cleanup never breaks the primary operation
+        out = empty_cleanup()
+        _note_error(out, _loose_scope(entry_or_checkout), None, branch if isinstance(branch, str) else None, exc)
+        return out
+
+
+_BranchState = tuple[dict[str, Optional[str]], Optional[str]]  # ({worktree path: its branch}, branch tip or None)
+
+
+def _branch_state(checkout: Path, branch: str) -> _BranchState:
+    listing, err = _live_worktree_listing(checkout)
+    if err:
+        raise OSError(err)
+    ref = _facade._run_git_ro(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], cwd=checkout)
+    return ({str(e["path"]): e.get("branch") for e in listing if not e.get("bare")},
+            ref.stdout.strip().lower() if ref.returncode == 0 else None)
+
+
+def release_local_cleanup(
+    entry: Mapping[str, Any], branch: str, sha: str, *, base_branch: Any, landed_sha: Optional[str] = None,
+    kanban_db_path: Optional[str | Path] = None,
+) -> tuple[Optional[str], list[str], WorktreeCleanup]:
+    """`release_local_branch` (unchanged semantics) after a targeted prune of the checkout's dead owned
+    registrations, with its outcome folded into a `WorktreeCleanup`: holders gone afterwards are ``removed``, holders
+    left off the branch ``detached``, a kept branch ``held`` (its scrubbed warning) and a branch at ``sha`` before
+    and gone after ``branches_deleted``. Returns ``(warning, release notes, cleanup)``; never raises."""
+    out, scope, checkout = empty_cleanup(), _loose_scope(entry), entry_checkout(entry)
+    before: Optional[_BranchState] = None
+    try:
+        validate_change_id(branch, forge="local", field="branch")  # fail closed before any git call
+        if checkout is not None:
+            prune_owned_worktree_metadata(checkout, kanban_db_path=kanban_db_path, out=out)
+            before = _branch_state(checkout, branch)
+    except Exception as exc:  # the landing already happened: the release below still decides alone
+        _note_error(out, scope, None, None, exc)
+    try:
+        warning, notes = release_local_branch(entry, branch, sha, base_branch=base_branch, landed_sha=landed_sha,
+                                              kanban_db_path=kanban_db_path)
+    except Exception as exc:  # an unexpected failure keeps the branch and never loses the landing's trail row
+        warning, notes = _scrub(scope, f"branch {branch!r} was kept: {type(exc).__name__}: {exc}"), []
+    try:
+        if before is not None and checkout is not None:
+            _fold_release(out, scope, branch, sha, before, _branch_state(checkout, branch), notes, warning)
+        elif warning:
+            out["held"].append({"worktree": None, "branch": branch, "reason": _scrub(scope, warning)})
+    except Exception as exc:  # reporting only
+        _note_error(out, scope, None, branch, exc)
+    return warning, notes, out
+
+
+def _fold_release(out: WorktreeCleanup, scope: Any, branch: str, sha: str, before: _BranchState,
+                  after: _BranchState, notes: Sequence[str], warning: Optional[str]) -> None:
+    root = next(iter(before[0]), None)  # the main worktree is listed first
+    for path in (p for p, b in before[0].items() if b == branch):
+        label = owned_worktree_label(path, root, _workspace_roots()) if root else None
+        if path not in after[0]:
+            out["removed"].append({"worktree": label, "branch": branch})
+        elif after[0][path] != branch:
+            note = next((n for n in notes if n.startswith(f"worktree '{path}'")), "")
+            out["detached"].append({"worktree": label, "branch": branch, "sha": sha,
+                                    "reason": _scrub(scope, note.partition(": it holds ")[2] or "detached")})
+    if warning:
+        out["held"].append({"worktree": None, "branch": branch, "reason": _scrub(scope, warning)})
+    elif before[1] == sha and after[1] is None:
+        out["branches_deleted"].append({"branch": branch, "sha": sha})
