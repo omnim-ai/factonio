@@ -15,10 +15,10 @@ import json
 import sqlite3
 import sys
 import time
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 from ..config.config import infer_model_vendor
 from ..foundation.store_kanban import (
@@ -32,6 +32,7 @@ from ..foundation.store_kanban import (
     read_snapshot,
 )
 from ..trail import merge_live_gates
+from ..trail.store import query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 from ..foundation.validators import is_full_sha
 from ..verification.panel import (
     card_targets,
@@ -593,30 +594,46 @@ def _workstream_key_cards(conn: sqlite3.Connection, keys: list[str], assignee: s
     return cards
 
 
+@contextmanager
+def _strict_trail(trail_db: Optional[Path], strict: bool) -> Iterator[Optional[sqlite3.Connection]]:
+    """``strict``: the open `trail.db` (one read snapshot) lent to every trail reader so its ``sqlite3.Error`` /
+    ``OSError`` propagates; ``None`` when absent or not ``strict`` (each reader then degrades on its own)."""
+    path = resolve_db_path(trail_db)
+    if not strict or not trail_db_exists(path):
+        yield None
+        return
+    with closing(query_trail_ro(path)) as tconn, read_trail_snapshot(tconn):
+        yield tconn
+
+
 def _status_unresolved(
     conn: sqlite3.Connection, db_path: Path, keys: list[str], *, assignee: str,
-    repos: Optional[Mapping[str, Any]], trail_db: Optional[Path],
+    repos: Optional[Mapping[str, Any]], trail_db: Optional[Path], strict: bool,
 ) -> int:
     """`_unresolved_attention_count` over every live card of the attention ``keys`` groups, merged PR units settled
-    from `trail.db` (read only when a named workstream needs attention)."""
+    from `trail.db` (read only when a named workstream needs attention). ``strict`` raises where a nested store read
+    (workstream snapshots, `trail.db`, `repos.json`) would otherwise degrade."""
     cards = _workstream_key_cards(conn, keys, assignee)
     named = [k for k in keys if k]
     merged: Mapping[str, Sequence[Any]] = {}
     if named:
-        snapshots = _load_snapshots(conn, db_path, named, assignee)
+        snapshots = _load_snapshots(conn, db_path, named, assignee, strict=strict)
         snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
-        promote_published_groups(named, trail_db, cards, snapshot_rows)
-        registry = repos if repos is not None else (registry_snapshot()[0] or {})
-        merged = _facade().merged_prs_from_trail(
-            named, card_prs_by_workstream=collect_card_prs_by_workstream([*cards, *snapshot_rows]),
-            repo_aliases=registered_repo_aliases(registry), db_path=trail_db,
-        )
+        registry = repos if repos is not None else registry_snapshot()[0]
+        if registry is None and strict:
+            raise OSError("repos.json is unreadable")
+        with _strict_trail(trail_db, strict) as tconn:
+            promote_published_groups(named, trail_db, cards, snapshot_rows, trail_conn=tconn)
+            merged = _facade().merged_prs_from_trail(
+                named, card_prs_by_workstream=collect_card_prs_by_workstream([*cards, *snapshot_rows]),
+                repo_aliases=registered_repo_aliases(registry or {}), db_path=trail_db, **lent_trail_conn(tconn),
+            )
     return _unresolved_attention_count(cards, merged_prs_by_workstream=merged)
 
 
 def _status_counts_on_conn(
     conn: sqlite3.Connection, db_path: Path, *, assignee: str, repos: Optional[Mapping[str, Any]],
-    trail_db: Optional[Path],
+    trail_db: Optional[Path], strict: bool,
 ) -> dict[str, int]:
     counts = status_tally(conn, assignee)
     if not counts["total"]:
@@ -627,7 +644,7 @@ def _status_counts_on_conn(
     keys |= held_workstream_keys(conn, assignee)
     if keys:
         counts["unresolved_attention"] = _status_unresolved(
-            conn, db_path, sorted(keys), assignee=assignee, repos=repos, trail_db=trail_db
+            conn, db_path, sorted(keys), assignee=assignee, repos=repos, trail_db=trail_db, strict=strict
         )
     return counts
 
@@ -646,14 +663,32 @@ def status_counts(
     load their cards (and read `trail.db` merged PRs, ``repos`` registry aliases) for ``unresolved_attention``;
     no `summaries.db`, arena or live-progress I/O ever. A missing, unreadable or corrupt `kanban.db` yields zeros.
     """
-    conn = _open_ro_safe(db_path)
-    if conn is None:
-        return empty_counts()
     try:
-        with closing(conn), read_snapshot(conn):
-            return _status_counts_on_conn(conn, db_path, assignee=assignee, repos=repos, trail_db=trail_db)
+        return _status_counts(db_path, assignee=assignee, repos=repos, trail_db=trail_db, strict=False)
     except sqlite3.Error:
         return empty_counts()
+
+
+def status_counts_or_raise(
+    db_path: Path,
+    *,
+    assignee: str = WORKER_PROFILE,
+    repos: Optional[Mapping[str, Any]] = None,
+    trail_db: Optional[Path] = None,
+) -> dict[str, int]:
+    """`status_counts`, raising ``sqlite3.Error`` / ``OSError`` wherever any store read (`kanban.db`, its workstream
+    snapshots, `trail.db`, `repos.json`) would yield zeros or degraded counts, so a memo only stores complete reads."""
+    return _status_counts(db_path, assignee=assignee, repos=repos, trail_db=trail_db, strict=True)
+
+
+def _status_counts(
+    db_path: Path, *, assignee: str, repos: Optional[Mapping[str, Any]], trail_db: Optional[Path], strict: bool,
+) -> dict[str, int]:
+    conn = _open_ro_safe(db_path)
+    if conn is None:
+        raise sqlite3.OperationalError("kanban.db is missing or unreadable")
+    with closing(conn), read_snapshot(conn):
+        return _status_counts_on_conn(conn, db_path, assignee=assignee, repos=repos, trail_db=trail_db, strict=strict)
 
 
 def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], assignee: str = WORKER_PROFILE
