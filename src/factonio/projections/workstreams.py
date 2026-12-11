@@ -361,7 +361,7 @@ def project_view(facts: WorkstreamFacts) -> WorkstreamView:
         "version": facts.version,
         "arenas": detail_arenas,
         "framing_cards": [card_view(c, facts.timers, facts.host_roots) for c in framing_raw],
-        "actions": design_actions(facts, rows), "human_decision_count": human_decision_count(rows),
+        "actions": design_actions(facts, rows), "human_decision_count": facts.human_decisions,
         "framing_steps": framing.framing_steps(summary["framing"], framing_raw, detail_arenas, facts.timers,
                                                has_units=bool(units), roots=facts.host_roots),
     }
@@ -379,20 +379,6 @@ def _framing_raw(facts: WorkstreamFacts, unit_rows: Sequence[Mapping[str, Any]])
     """Every Define / Design card outside every unit, oldest first."""
     owned = {id(c) for u in unit_rows for c in u["cards"]}
     return [c for c in sorted(facts.cards, key=chrono_key) if norm_phase(c) in ("define", "design") and id(c) not in owned]
-
-
-def human_decision_count(rows: Any) -> Optional[int]:
-    """Active (non-superseded) human-category rows (`taxonomy.classify`) of the workstream's governing trail rows,
-    ``None`` when the trail is unknown.
-
-    shortcut: counts only the governing rows `project_view` already holds (design approvals / revisions and
-    countersigns); a note, correction, risk acceptance or override outside that set is not counted. Serve a count
-    from the trail read itself once the rail needs every human row."""
-    if not isinstance(rows, list):
-        return None
-    return sum(1 for r in rows if isinstance(r, Mapping) and not r.get("is_superseded")
-               and isinstance(r.get("decision"), str) and r["decision"].strip()
-               and taxonomy.classify(r["decision"], r.get("actor")).category == "human")
 
 
 SUMMARY_KEYS: tuple[str, ...] = (
@@ -667,7 +653,8 @@ def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[
 
 def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
            runs: Mapping[str, list[tuple[Any, Any]]], version: str, roots: tuple[str, ...],
-           reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]]) -> Optional[WorkstreamFacts]:
+           reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int]
+           ) -> Optional[WorkstreamFacts]:
     cards = [c for c in result.get("cards") or () if isinstance(c, dict) and c.get("workstream") == ws]
     if not cards:
         return None
@@ -678,7 +665,7 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
     return WorkstreamFacts(ws, cards, meta, arenas, whys.get(ws), timers, policy, method, slug,
                            _changes(cards, registry), version,
                            {repo.lower(): _policy(registry, repo) for repo in _card_repos(cards)}, roots, reasons,
-                           audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)))
+                           audit, metrics.open_gate_targets(meta, metrics.change_gate_targets(cards, registry)), human)
 
 
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
@@ -691,9 +678,11 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                                   live_checks=live)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
     reasons = _block_reasons(kconn, [c for c in result.get("cards") or () if isinstance(c, dict)])
+    humans = ledger.human_counts_on(tconn, names)
     out = {}
     for ws in names:
-        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()))
+        facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
+                       None if humans is None else humans[ws])
         if facts is not None:
             out[ws] = project_view(facts)
     return out

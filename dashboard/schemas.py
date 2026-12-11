@@ -734,7 +734,7 @@ class _WorkstreamFieldsV2(_Wire):
     latest_activity_ms: Optional[int]
     created_ms: Optional[int]
     version: str
-    human_decision_count: Optional[int] = Field(ge=0)  # active human-category governing trail rows
+    human_decision_count: Optional[int] = Field(ge=0)  # unsuperseded `GET /v2/trail?preset=human` rows of the ws
     framing_steps: list[FramingStepV2]  # exactly Define, then Design
 
     @model_validator(mode="after")

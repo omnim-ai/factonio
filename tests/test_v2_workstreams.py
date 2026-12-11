@@ -918,16 +918,10 @@ class TestFramingSteps(unittest.TestCase):
         bare = ws.project_workstream(_facts([_card("t_ds", "design", "done", T0)]))
         self.assertIsNone(_steps(bare)["design"]["need"])
 
-    def test_human_decision_count_counts_active_human_governing_rows(self):
-        rows = [{"decision": "approve_design", "card_id": "t_ds", "is_superseded": False},
-                {"decision": "request_design_revision", "card_id": "t_ds", "is_superseded": True},
-                {"decision": "countersign_rejection", "actor": "human", "is_superseded": False},
-                {"decision": "spawn_design", "is_superseded": False}, {"decision": "verify_panel_consensus"},
-                {"decision": "design_notes", "is_superseded": False}, {"decision": None}, {"decision": " "}, "junk"]
-        detail, summary = _attached([_card("t_ds", "design", "done", T0)], meta={"governing_trail": rows})
+    def test_human_decision_count_is_the_loaded_ledger_count(self):
+        detail, summary = _attached([_card("t_ds", "design", "done", T0)], human_decisions=2)
         self.assertEqual((detail["human_decision_count"], summary["human_decision_count"]), (2, 2))
-        self.assertEqual(_attached([])[0]["human_decision_count"], 0)
-        self.assertIsNone(_attached([], meta={"governing_trail": None})[0]["human_decision_count"])
+        self.assertIsNone(_attached([])[0]["human_decision_count"])
 
     def test_schema_rejects_malformed_framing_steps(self):
         detail, summary = _attached([_card("t_df", "define", "running", T0)])
@@ -1359,6 +1353,40 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             tracker.clear()
             self.assertEqual(state(), ("waiting", "pending"))
             self.assertGreater(memo.size(), 0)  # never cleared: every transition re-keyed the warm entry
+
+    def test_human_decision_count_matches_the_active_human_ledger_rows(self):
+        from factonio import trail
+
+        with _home() as home:
+            _fixtures()[1]._insert_cards(home / "kanban.db", "ws-hd", [
+                {"id": "t_d", "title": "[define] Plan", "status": "done", "skill": "factonio:define", "offset": 0}])
+            _, client = _client()
+
+            def counts() -> tuple[Any, Any]:
+                listed = self._get(client, "/v2/workstreams").json()["workstreams"]
+                return listed[0]["human_decision_count"], self._get(client, "/v2/workstreams/ws-hd").json()[
+                    "human_decision_count"]
+
+            self.assertEqual(counts(), (None, None))  # no trail.db yet
+            note = {"kind": "note", "phase": "define", "workstream": "ws-hd", "why": "checkpoint", "confirmed": True}
+
+            def post(body: dict[str, Any]) -> str:
+                res = client.post(f"{API}/v2/trail/decisions", json=body)
+                self.assertEqual(res.status_code, 201, res.text)
+                return str(res.json()["decision"]["id"])
+
+            first = post(note)
+            self.assertEqual(counts(), (1, 1))
+            post({**note, "kind": "correction", "supersedes_id": first, "why": "corrected"})
+            post({**note, "kind": "override", "decision": "accept_risk", "evidence": {"reason": "known flake"}})
+            post({**note, "workstream": "ws-other"})
+            trail.log_decision("spawn_design", workstream="ws-hd", actor="factonio", why="auto")
+            trail.log_decision("approve_design", workstream="ws-hd", card_id="t_d", actor="human", why="ok")
+            ledger = client.get(f"{API}/v2/trail", params={"workstream": "ws-hd", "preset": "human"}).json()
+            active = [i["code"] for i in ledger["items"] if not i["is_superseded"]]
+            self.assertEqual(sorted(active), ["accept_risk", "approve_design", "correction"])
+            self.assertEqual(ledger["total_count"], len(active) + 1)  # the superseded note
+            self.assertEqual(counts(), (3, 3))
 
     def test_an_unreadable_trail_column_is_503_never_a_partial_200(self):
         from factonio import trail

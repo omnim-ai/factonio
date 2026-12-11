@@ -15,7 +15,7 @@ import os
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -226,14 +226,20 @@ def ts_ms(ts: Any) -> Optional[int]:
         return None
 
 
+def classify_row(code: str, actor: str, evidence: Mapping[str, Any]) -> tuple[str, taxonomy.Classification]:
+    """``(kind, taxonomy classification)`` of one stored row exactly as the ledger serves it (``category`` drives the
+    `human` preset)."""
+    kind = decision_kind(code, evidence)
+    return kind, taxonomy.classify(code, actor, {"decision_kind": kind} if kind in DECISION_KINDS else None)
+
+
 def build_item(row: Mapping[str, Any], *, superseded_by: Iterable[str], registered: Iterable[str],
                flags: Mapping[str, Iterable[str]]) -> dict[str, Any]:
     """One ledger item of a `row_to_dict` row (evidence host paths dropped; see `redact_host_paths` for the rest)."""
     code, actor = str(row.get("decision") or ""), str(row.get("actor") or "")
     raw_evidence = row.get("evidence")
     evidence: dict[str, Any] = dict(raw_evidence) if isinstance(raw_evidence, Mapping) else {}
-    kind = decision_kind(code, evidence)
-    cls = taxonomy.classify(code, actor, {"decision_kind": kind} if kind in DECISION_KINDS else None)
+    kind, cls = classify_row(code, actor, evidence)
     result = _opt(row.get("result"))
     result_label, result_tone = taxonomy.classify_result(result)
     repo, kinds = _opt(row.get("repo_slug")), sorted(set(flags.get(str(row["id"]), ())))
@@ -453,6 +459,26 @@ def flagged_on(conn: Optional[sqlite3.Connection], registered: Mapping[str, Mapp
                     "is_override": is_override_row(row["decision"], row["evidence"]),
                     "is_reserved": str(row["decision"] or "").strip().lower() in trail.RESERVED_SYSTEM_DECISIONS})
     return sorted(out, key=lambda i: (i["ts"], i["id"]))
+
+
+def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) -> Optional[dict[str, int]]:
+    """``{workstream: n}`` for ``names``: its `GET /v2/trail?workstream=&preset=human` rows that no row supersedes,
+    read in one bounded query over the caller's lent `trail.db` connection inside its read snapshot (``None`` without
+    a store; ``0`` each without a ``decisions`` table; any ``sqlite3.Error`` propagates)."""
+    if conn is None:
+        return None
+    out = dict.fromkeys(names, 0)
+    if not out or not has_table(conn, "decisions"):
+        return out
+    col = trail.workstream_column(conn, "decisions")
+    sql = (f"SELECT d.* FROM decisions d WHERE d.{col} IN ({{placeholders}}) "
+           "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id)")
+    for raw in chunked_in_query(conn, sql, list(out)):
+        row = row_to_dict(raw)
+        if classify_row(str(row.get("decision") or ""), str(row.get("actor") or ""),
+                        row["evidence"])[1].category == "human":
+            out[str(row["workstream"])] += 1
+    return out
 
 
 _ORDER = " ORDER BY ts DESC, id DESC"
