@@ -36,6 +36,9 @@ _COLOR_LITERAL_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?)\(")
 # `bun run build:desktop` lowers module-scope `const` to `var`.
 _STYLES_OPEN_RE = re.compile(r"(?:const|var)\s+STYLES\s*=\s*`")
 
+THEME_SEARCHES = ["?pane=320&scene=calm&popover=1&theme=light", "?tab=ledger&draft=partial&theme=light", "?theme=light", "", "?theme=dark", "?scene=blocking&draft=ready"]
+LIGHT_TOKENS = {"color-scheme": "light", "--ui-base": "#1f2328", "--ui-accent": "#2ea043", "--ui-bg-chrome": "color-mix(in srgb, #ffffff 92%, #f3f3f3)",
+                "--ui-bg-sidebar": "#f6f8fa", "--ui-bg-elevated": "color-mix(in srgb, #ffffff 28%, #fcfcfc)", "--ui-success": "#12a66d", "--dt-destructive": "#cf222e"}
 CAPTURE_SHIM_SCRIPT = r"""
 import { registerHooks } from 'node:module'
 const SHIMS = JSON.parse(process.env.FC_SHIMS)
@@ -45,10 +48,7 @@ registerHooks({
     if (specifier === '/desktop/plugin.js') return nextResolve(process.env.FC_PLUGIN_URL, context)
     return nextResolve(specifier, context)
   },
-  load(url, context, nextLoad) {
-    if (url.startsWith('shim:')) return { format: 'module', source: SHIMS[url.slice(5)], shortCircuit: true }
-    return nextLoad(url, context)
-  }
+  load: (url, context, nextLoad) => url.startsWith('shim:') ? { format: 'module', source: SHIMS[url.slice(5)], shortCircuit: true } : nextLoad(url, context)
 })
 globalThis.window = globalThis
 globalThis.document = { createTextNode: t => ({ t }), createElement: () => ({ remove() {} }), head: { appendChild() {} } }
@@ -56,25 +56,17 @@ const React = await import('react')
 const out = { exports: Object.keys(React).sort(), defaultKeys: Object.keys(React.default).sort() }
 try {
   const plugin = await import(process.env.FC_PLUGIN_URL)
-  out.plugin = { ok: typeof plugin.default?.register === 'function' || typeof plugin.register === 'function' }
-  out.id = plugin.default?.id ?? null
-} catch (e) {
-  out.plugin = { ok: false, error: String(e) }
-}
+  out.plugin = { ok: typeof plugin.default?.register === 'function' || typeof plugin.register === 'function' }; out.id = plugin.default?.id ?? null
+} catch (e) { out.plugin = { ok: false, error: String(e) } }
 // useMemo caching across real shim re-renders (per-slot, Object.is deps).
 let runs = 0
-const deps = { a: 1, b: NaN }
-function Probe() {
-  React.useMemo(() => { runs++; return {} }, [deps.a, deps.b])
-  return ''
-}
-const counts = []
-React.__mount({ replaceChildren() {} }, () => ({ type: Probe, props: {}, key: null }))
-counts.push(runs)
-React.__rerender(); counts.push(runs)
-deps.a = 2; React.__rerender(); counts.push(runs)
-React.__rerender(); counts.push(runs)
+const deps = { a: 1, b: NaN }, counts = []
+function Probe() { React.useMemo(() => { runs++; return {} }, [deps.a, deps.b]); return '' }
+React.__mount({ replaceChildren() {} }, () => ({ type: Probe, props: {}, key: null })); counts.push(runs)
+React.__rerender(); counts.push(runs); deps.a = 2; React.__rerender(); counts.push(runs); React.__rerender(); counts.push(runs)
 out.memoRuns = counts
+// The `?theme=` switch every harness page runs in <head>, against composed query strings.
+out.themes = JSON.parse(process.env.FC_SEARCHES).map(search => { const location = { search }, document = { documentElement: { dataset: {} } }; eval(process.env.FC_THEME_JS); return document.documentElement.dataset.theme ?? null })
 // The capture harness /v2 fixtures and bootPlugin's REST log (`window.__fcRestLog`).
 const mock = await import('mock-data')
 out.v2 = Object.fromEntries([...Object.entries(mock.V2_SCHEMAS).map(([path, model]) => [path, [model, mock.v2Fixture(path)]]), ...mock.laneSceneFixtures()])
@@ -96,16 +88,10 @@ def _capture_module(name: str):
 def _shim_probe() -> dict:
     """Import the committed bundle under the README capture harness shims (once per run)."""
     mod = _capture_module("capture_readme_media")
-    shims = {"react": mod.REACT_SHIM_JS, "react/jsx-runtime": mod.JSX_RUNTIME_SHIM_JS, "@hermes/plugin-sdk": mod.PLUGIN_SDK_SHIM_JS,
-             "mock-data": mod.SHARED_MOCK_DATA_JS}
-    proc = subprocess.run(
-        ["node", "--input-type=module"],
-        input=CAPTURE_SHIM_SCRIPT,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env={"PATH": os.environ.get("PATH", ""), "FC_PLUGIN_URL": PLUGIN_JS.as_uri(), "FC_SHIMS": json.dumps(shims)},
-    )
+    shims = {"react": mod.REACT_SHIM_JS, "react/jsx-runtime": mod.JSX_RUNTIME_SHIM_JS, "@hermes/plugin-sdk": mod.PLUGIN_SDK_SHIM_JS, "mock-data": mod.SHARED_MOCK_DATA_JS}
+    env = {"PATH": os.environ.get("PATH", ""), "FC_PLUGIN_URL": PLUGIN_JS.as_uri(), "FC_SHIMS": json.dumps(shims), "FC_SEARCHES": json.dumps(THEME_SEARCHES),
+           "FC_THEME_JS": mod.THEME_BOOT_JS}
+    proc = subprocess.run(["node", "--input-type=module"], input=CAPTURE_SHIM_SCRIPT, capture_output=True, text=True, timeout=60, env=env)
     if proc.returncode != 0:
         raise AssertionError(f"capture shim probe failed ({proc.returncode}):\n{proc.stderr}\n{proc.stdout}")
     return json.loads(proc.stdout)
@@ -160,9 +146,7 @@ class TestDesktopBundle(unittest.TestCase):
         self.assertEqual(_shim_probe()["id"], manifest["name"])
         schema = manifest.get("config_schema")
         self.assertIsInstance(schema, dict)
-        self.assertTrue(schema, "config_schema must remain present")
-        for k in ("repos_root", "max_concurrent_workers", "default_merge_policy", "default_max_retries", "watchdog_interval_minutes", "stale_heartbeat_minutes", "blocked_reminder_minutes", "repos"):
-            self.assertIn(k, schema)
+        self.assertLessEqual({"repos_root", "max_concurrent_workers", "default_merge_policy", "default_max_retries", "watchdog_interval_minutes", "stale_heartbeat_minutes", "blocked_reminder_minutes", "repos"}, set(schema))
 
 
 class TestCaptureStaticTargets(unittest.TestCase):
@@ -178,16 +162,12 @@ class TestCaptureStaticTargets(unittest.TestCase):
 
         mod.capture_url = fake_capture
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
-            out = Path(tmp)
-            mod._capture_static("chrome", "http://h", out, targets, qa_dir and out)
+            mod._capture_static("chrome", "http://h", Path(tmp), targets, qa_dir and Path(tmp))
             return calls
 
     def test_static_targets_capture_their_own_page_and_viewport(self):
-        self.assertEqual(self._run(["dashboard", "settings", "sidebar"]), [
-            ("http://h/__harness/dashboard.html", "dashboard.png", 1440, 1160, 2),
-            ("http://h/__harness/sidebar.html", "sidebar.png", 1100, 1740, 2),
-            ("http://h/__harness/settings.html", "settings.png", 980, 1610, 2),
-        ])
+        self.assertEqual(self._run(["dashboard", "settings", "sidebar"]), [("http://h/__harness/dashboard.html", "dashboard.png", 1440, 1160, 2),
+                         ("http://h/__harness/sidebar.html", "sidebar.png", 1100, 1740, 2), ("http://h/__harness/settings.html", "settings.png", 980, 1660, 2)])
 
     def test_sidebar_and_workflow_scenes_render_the_v2_rail_without_v1_card_fixtures(self):
         mod = _capture_module("capture_readme_media_rail")
@@ -198,9 +178,8 @@ class TestCaptureStaticTargets(unittest.TestCase):
 
     def test_unrequested_targets_are_skipped_and_qa_dir_adds_architecture_preview(self):
         self.assertEqual(self._run(["repo-editor"]), [])
-        calls = self._run(["settings"], qa_dir=True)
-        self.assertEqual([c[1] for c in calls], ["settings.png", "architecture.png"])
-        self.assertEqual(calls[1][0], "http://h/docs/images/architecture.svg")
+        self.assertEqual([c[:2] for c in self._run(["settings"], qa_dir=True)], [("http://h/__harness/settings.html", "settings.png"),
+                         ("http://h/__harness/settings.html?theme=light", "settings-light.png"), ("http://h/docs/images/architecture.svg", "architecture.png")])
 
     def test_qa_dir_adds_narrow_wide_and_archive_strip_sidebar_variants_only_when_requested(self):
         self.assertEqual([c[1] for c in self._run(["sidebar"])], ["sidebar.png"])
@@ -208,12 +187,30 @@ class TestCaptureStaticTargets(unittest.TestCase):
         self.assertEqual([c[1] for c in calls], [
             "sidebar.png", "sidebar-260.png", "sidebar-280.png", "sidebar-480.png", "sidebar-560.png",
             "sidebar-260-archive.png", "sidebar-280-archive.png", "sidebar-320-archive.png", "sidebar-480-archive.png",
-            "sidebar-560-archive.png", "sidebar-320-calm.png", "sidebar-560-calm.png", "sidebar-320-blocking.png", "sidebar-560-blocking.png", "architecture.png",
+            "sidebar-560-archive.png", "sidebar-320-calm.png", "sidebar-560-calm.png", "sidebar-320-blocking.png", "sidebar-560-blocking.png",
+            "sidebar-320-calm-light.png", "sidebar-320-blocking-light.png", "architecture.png",
         ])
-        self.assertEqual([c[1] for c in self._run(["dashboard"], qa_dir=True)], ["dashboard.png", "dashboard-calm.png", "dashboard-blocking.png", "architecture.png"])
+        dash = self._run(["dashboard"], qa_dir=True)
+        self.assertEqual([c[1] for c in dash], ["dashboard.png", "dashboard-calm.png", "dashboard-blocking.png", "dashboard-blocking-light.png", "dashboard-ledger-ready-light.png", "architecture.png"])
+        self.assertIn(("http://h/__harness/dashboard.html?tab=ledger&draft=ready&theme=light", "dashboard-ledger-ready-light.png", 1440, 1160, 2), dash)
+        self.assertIn(("http://h/__harness/sidebar.html?pane=320&scene=calm&popover=1&theme=light", "sidebar-320-calm-light.png", 1100, 1560, 2), calls)
         self.assertIn(("http://h/__harness/sidebar.html?pane=280", "sidebar-280.png", 1060, 1560, 2), calls)
         self.assertIn(("http://h/__harness/sidebar.html?pane=560", "sidebar-560.png", 1340, 1560, 2), calls)
         self.assertIn(("http://h/__harness/sidebar.html?pane=260&archive=1", "sidebar-260-archive.png", 1040, 1560, 2), calls)
+
+    def test_theme_light_overrides_the_dark_default_tokens_on_every_page_and_settings_show_plugin_yaml_defaults(self):
+        mod = _capture_module("capture_readme_media_theme")
+        dark, rest = mod.DESKTOP_SHELL_CSS.split("}", 1)
+        light = rest.split(':root[data-theme="light"] {', 1)[1].split("}", 1)[0]
+        self.assertEqual({k.strip(): v.strip() for k, _, v in (d.partition(":") for d in light.split(";") if d.strip())}, LIGHT_TOKENS)
+        self.assertIn("color-scheme: dark;\n  --ui-base: #e6edf3;", dark)
+        self.assertIn(f"<script>{mod.THEME_BOOT_JS}</script>", mod.BOOT_SNIPPET)
+        self.assertEqual([p for p in ("sidebar", "dashboard", "settings") if mod.BOOT_SNIPPET not in mod.VIRTUAL_ROUTES[f"/__harness/{p}.html"][1]], [])
+        schema = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
+        keys = ("repos_root", "max_concurrent_workers", "default_merge_policy", "default_merge_method", "default_publish_policy", "default_max_retries", "design_provider", "design_approval")
+        rows = re.findall(r'<div class="hd-kv"><span>([^<]+)</span><code>([^<]+)</code></div>', mod.SETTINGS_HTML)
+        self.assertEqual(rows, [(schema[k]["label"], str(schema[k]["default"])) for k in keys])
+        self.assertLessEqual({("Default merge policy", "ask"), ("Design provider", "hermes")}, set(rows))
 
 
 @unittest.skipUnless(_HAS_NODE, "node is required for desktop plugin checks")
@@ -233,6 +230,9 @@ class TestCaptureHarnessReactShim(unittest.TestCase):
 
     def test_shim_use_memo_caches_until_deps_change(self):
         self.assertEqual(_shim_probe()["memoRuns"], [1, 1, 2, 2])
+
+    def test_theme_light_param_composes_with_every_other_harness_param(self):
+        self.assertEqual(_shim_probe()["themes"], ["light", "light", "light", None, None, None])
 
     def test_v2_fixtures_match_the_wire_schemas_and_boot_logs_every_rest_call(self):
         from dashboard import schemas
