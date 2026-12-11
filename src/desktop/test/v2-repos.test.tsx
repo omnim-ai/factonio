@@ -239,6 +239,9 @@ describe('read-only harness drawer', () => {
     answer()
     const m = mountRepos('&repo=acme-api&harness=1', () => ({ ok: true }))
     let tree = m.tree()
+    click(tree, btn(must(drawerOf(tree)), 'type-sha'))
+    tree = m.render()
+    expect(normText(btn(must(drawerOf(tree)), 'hold'))).toBe('Approve harness')
     const sha = get(must(drawerOf(tree)), byAttr('data-action', 'sha'))
     ;(sha.props['onChange'] as (e: unknown) => void)({ target: { value: DIGEST.slice(0, 7) } })
     await tick()
@@ -337,7 +340,10 @@ describe('pending repository mutations stay single-flight across drawer, editor 
     answer()
     const gate = deferred<unknown>()
     const m = mountRepos('', () => gate.promise)
-    const typeSha = (tree: unknown) => { (get(must(drawerOf(tree)), byAttr('data-action', 'sha')).props['onChange'] as (e: unknown) => void)({ target: { value: DIGEST.slice(0, 7) } }) }
+    const typeSha = (tree: unknown) => {
+      click(tree, btn(must(drawerOf(tree)), 'type-sha'))
+      ;(get(must(drawerOf(m.render())), byAttr('data-action', 'sha')).props['onChange'] as (e: unknown) => void)({ target: { value: DIGEST.slice(0, 7) } })
+    }
     const hold = () => btn(must(drawerOf(m.render())), 'hold').props['disabled']
     typeSha(openDrawer(m))
     expect(hold()).toBe(true)

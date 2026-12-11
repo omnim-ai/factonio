@@ -1,0 +1,18 @@
+import type { ReactNode } from 'react'
+import { TONE_GLYPH } from './Badge'
+import type { Tone } from './Badge'
+import { Glyph } from './Glyph'
+
+/** A served tone as its shape glyph; decorative unless `label` names it. */
+export function ToneGlyph({ tone, label }: { tone: Tone; label?: string | undefined }) {
+  return <span className="fc2-tone" data-tone={tone}><Glyph kind={TONE_GLYPH[tone] ?? 'ring'} label={label} /></span>
+}
+
+/** One served cell: its state glyph, label and served value (rail stage rows, Inspector Merge Gate). */
+export function Cell({ glyph, label, value }: { glyph: ReactNode; label: string; value?: string | null }) {
+  return <span className="fc2-cell">
+    {glyph}
+    <span key="l">{label}</span>
+    {value ? <span key="v" className="fc2-cell-v">{value}</span> : null}
+  </span>
+}

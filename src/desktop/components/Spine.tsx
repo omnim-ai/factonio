@@ -1,4 +1,4 @@
-import type { UnitSummaryV2 } from '../types/api.generated'
+import type { FramingStepV2, UnitSummaryV2 } from '../types/api.generated'
 import { Glyph } from './Glyph'
 import type { GlyphKind } from './Glyph'
 
@@ -15,6 +15,36 @@ const STATE_VIEW: Readonly<Record<StageState, { glyph: GlyphKind; tone: string; 
 
 /** The words of one served stage state (`pass` → `passed`); unknown states read as waiting. */
 export const stageStateWord = (state: StageState): string => (STATE_VIEW[state] ?? STATE_VIEW.pending).word
+
+type FramingStatus = FramingStepV2['status']
+type View = Readonly<{ glyph: GlyphKind; tone: string; word: string }>
+
+const FRAMING_VIEW: Readonly<Record<FramingStatus, View>> = {
+  pending: { glyph: 'ring', tone: 'muted', word: 'queued' },
+  running: { glyph: 'spin', tone: 'info', word: 'running' },
+  pass: { glyph: 'dot', tone: 'ok', word: 'done' },
+  awaiting: { glyph: 'half', tone: 'warn', word: 'awaiting your approval' },
+  warn: { glyph: 'dia', tone: 'warn', word: 'needs attention' },
+  fail: { glyph: 'x', tone: 'bad', word: 'blocked' },
+  skipped: { glyph: 'dash', tone: 'muted', word: 'skipped' },
+}
+
+/** Glyph, tone and word of one served Define / Design step status; unknown statuses read as queued. */
+export const framingStepView = (status: string): View => (Object.hasOwn(FRAMING_VIEW, status) ? FRAMING_VIEW[status as FramingStatus] : FRAMING_VIEW.pending)
+
+const LEGACY_FRAMING: Readonly<Record<string, FramingStatus>> = { done: 'pass', queued: 'pending', attention: 'warn' }
+
+/** An older gateway's served `framing` code (`done`, `queued`, `attention`, …) as a step status; none yet is queued. */
+export const legacyFramingStatus = (code: string | null): string =>
+  (code === null ? 'pending' : Object.hasOwn(LEGACY_FRAMING, code) ? LEGACY_FRAMING[code] ?? code : code)
+
+/** One served Define / Design step status as its tone-coloured glyph, named `<label> <word>`. */
+export function FramingGlyph({ status, label }: { status: string; label: string }) {
+  const v = framingStepView(status)
+  return <span className="fc2-spine-step" data-tone={v.tone} data-state={status}>
+    <Glyph kind={v.glyph} label={`${label} ${v.word}`} />
+  </span>
+}
 
 /** One served state as its tone-coloured shape glyph; decorative unless `label` names it. */
 export function StateGlyph({ state, label }: { state: StageState; label?: string | undefined }) {

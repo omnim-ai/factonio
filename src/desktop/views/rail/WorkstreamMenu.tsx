@@ -5,6 +5,7 @@ import { usePendingLocks } from '../../api/locks'
 import { inspectorHref } from '../../api/routes'
 import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { V2_KEY, parseV2Error } from '../../api/v2'
+import { framingStepView, legacyFramingStatus } from '../../components/Spine'
 import { plural } from '../../pure/formatters'
 import type { FramingV2, WorkstreamDetailResponse, WorkstreamSummaryV2 } from '../../types/api.generated'
 
@@ -117,14 +118,10 @@ function ArchiveLink({ ctx, ws }: ArchiveProps) {
   return <button type="button" className="fc2-link" data-action="ws-archive" disabled={archive.busy} onClick={() => { archive.reset(); setConfirming(true) }}>{'Archive workstream…'}</button>
 }
 
-const FRAMING_WORD: Readonly<Record<string, string>> = {
-  done: 'done', running: 'running', queued: 'queued', attention: 'needs attention', awaiting: 'awaiting your approval', skipped: 'skipped',
-}
-
-/** "Define · done → Design · awaiting your approval → 3 units": the served framing steps, oldest first. */
+/** "Define · done → Design · awaiting your approval → 3 units": an older gateway's served framing codes, oldest first. */
 export function FramingLine({ ws }: { ws: WorkstreamSummaryV2 }) {
   const steps: string[] = []
-  const word = (code: string) => FRAMING_WORD[code] ?? code
+  const word = (code: string) => framingStepView(legacyFramingStatus(code)).word
   if (ws.framing.define !== null) steps.push(`Define · ${word(ws.framing.define)}`)
   if (ws.framing.design !== null) steps.push(`Design · ${word(ws.framing.design)}`)
   const units = ws.planned_units ?? ws.units.length

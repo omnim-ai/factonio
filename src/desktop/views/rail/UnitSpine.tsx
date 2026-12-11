@@ -12,8 +12,8 @@ import { gateHref, inspectorHref } from '../../api/routes'
 import { useRef } from '../../api/runtime'
 import { taxonomyLabel } from '../../api/v2'
 import { ActionControl } from '../../components/ActionControl'
-import { TONE_GLYPH } from '../../components/Badge'
 import type { Tone } from '../../components/Badge'
+import { Cell, ToneGlyph } from '../../components/Cell'
 import { CopyCommand } from '../../components/CopyCommand'
 import { Glyph } from '../../components/Glyph'
 import { StateGlyph, stageStateWord } from '../../components/Spine'
@@ -56,18 +56,6 @@ const verdictLabel = (taxonomy: Tax, verdict: string) => taxonomyLabel(taxonomy,
 /** The served card-phase label (the raw code until the taxonomy loads or for an unknown phase). */
 const phaseName = (taxonomy: Tax, phase: string) => taxonomy?.card_phases?.find(p => p.code === phase)?.label ?? phase
 
-function ToneGlyph({ tone, label }: { tone: Tone; label?: string | undefined }) {
-  return <span className="fc2-tone" data-tone={tone}><Glyph kind={TONE_GLYPH[tone] ?? 'ring'} label={label} /></span>
-}
-
-function Cell({ glyph, label, value }: { glyph: ReactNode; label: string; value?: string | null }) {
-  return <span className="fc2-cell">
-    {glyph}
-    <span key="l">{label}</span>
-    {value ? <span key="v" className="fc2-cell-v">{value}</span> : null}
-  </span>
-}
-
 function LaneGlyph({ card, taxonomy }: { card: CardV2; taxonomy: Tax }) {
   if (card.status === 'running') return <span className="fc2-tone" data-tone="info"><Glyph kind="spin" label="Running" /></span>
   if (card.verdict) return <ToneGlyph tone={verdictTone(taxonomy, card.verdict)} label={verdictLabel(taxonomy, card.verdict)} />
@@ -75,12 +63,13 @@ function LaneGlyph({ card, taxonomy }: { card: CardV2; taxonomy: Tax }) {
   return <ToneGlyph tone="muted" label="Waiting" />
 }
 
-/** One served card as a lane: verdict glyph or spinner, model, verdict and its live or final timer. */
-function Lane({ card, taxonomy }: { card: CardV2; taxonomy: Tax }) {
+/** One served card as a lane: verdict glyph or spinner, model, verdict (`status`: else its served status word) and
+ * its live or final timer. */
+export function Lane({ card, taxonomy, status = false }: { card: CardV2; taxonomy: Tax; status?: boolean }) {
   return <li className="fc2-ln" data-id={card.id} data-status={card.status}>
     <LaneGlyph key="g" card={card} taxonomy={taxonomy} />
     <code key="m" className="fc2-mono fc2-ln-model">{card.model_short ?? card.vendor ?? card.title}</code>
-    <span key="v" className="fc2-ln-verdict">{card.verdict ? verdictLabel(taxonomy, card.verdict) : ''}</span>
+    <span key="v" className="fc2-ln-verdict">{card.verdict ? verdictLabel(taxonomy, card.verdict) : status ? card.status : ''}</span>
     <CardTime key="t" active={card.active_seconds} anchor={card.anchor_epoch_ms} />
   </li>
 }

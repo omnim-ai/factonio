@@ -1,12 +1,15 @@
 // A unit's Signal Spine opened in place from its rail disclosure row (two columns from 560px): the featured stage
 // detail (remembered across remounts), the need strip and served actions, workstream and unit Decisions, Show unit,
-// rollout skew and live framing from the summary.
+// rollout skew, live framing from the summary and the Define / Design rows (served `framing_steps`), the pointer to the
+// `Needs you` stack and the counted Decisions.
 // Split from v2-rail.test.tsx. No JSX: views load after ./harness mocks the jsx-runtime.
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Mounted, QueryResult } from './harness'
 import type { Storage } from './harness'
 import { byAttr, env, find, findAll, fire, get, hasCls, keydown, makeStorage, mountArea, normText, tick } from './harness'
+
+const { STYLES } = await import('../styles/styles')
 
 type Rec = Record<string, unknown>
 type Opts = UseQueryOptions<unknown>
@@ -29,7 +32,9 @@ const unit = (key: string, state: string, title = `Unit ${key}`, o: Rec = {}) =>
   key, title, state, spine: ['pass', 'pass', state === 'running' ? 'running' : 'pending', 'pending'], badge: BADGE[state] ?? state, tone: 'info',
   change: null, featured_stage: state === 'running' ? 'ai_verification' : 'merge_gate', status_line: BADGE[state] ?? state, active_seconds: 0, live_anchors_ms: [], need: null, ...o,
 })
-const LIVE_ANCHOR = Date.now() - 30_000
+// A fixed clock: every anchor and every exact timer below reads this instant, however long the run takes.
+const NOW = 1_800_000_000_000
+const LIVE_ANCHOR = NOW - 30_000
 const ws = (workstream: string, status: string, units: Rec[], o: Rec = {}) => ({
   workstream, title: `WS ${workstream}`, repo: 'acme', mode: 'feature', status, status_label: status === 'needs_you' ? 'Needs you' : status, tone: 'warn',
   framing: { define: 'done', design: 'done' }, planned_units: units.length, done_units: 0, running_count: 0, needs_you_count: 0,
@@ -97,10 +102,14 @@ function serve(answers: Answers) {
 }
 const sessionAnswers = (o: Answers = {}): Answers => ({
   status: status(ATT(5)), 'meta/taxonomy': TAXONOMY, [`workstreams/session/${S}`]: WORKSTREAMS, [`inbox/session/${S}`]: SESSION_INBOX,
-  'workstream/alpha': DETAIL(Date.now() - 30_000), ...o,
+  'workstream/alpha': DETAIL(NOW - 30_000), ...o,
 })
 
+let clock: ReturnType<typeof spyOn<DateConstructor, 'now'>> | null = null
+beforeEach(() => { clock = spyOn(Date, 'now').mockReturnValue(NOW) })
 afterEach(() => {
+  clock?.mockRestore()
+  clock = null
   env.queryData = {}
   env.navigations.length = 0
   Reflect.deleteProperty(globalThis, 'ResizeObserver')
@@ -140,7 +149,7 @@ const COCKPIT_INBOX = { ...SESSION_INBOX, summary: { ...SESSION_INBOX.summary, n
 const cockpit = (o: Answers = {}) => sessionAnswers({ [`inbox/session/${S}`]: COCKPIT_INBOX, ...o })
 const stackItem = (tree: unknown, id: string) => get(get(tree, hasCls('fc2-needs')), n => n.type === 'li' && n.props['data-id'] === id, `item ${id}`)
 const settle = async () => { for (let i = 0; i < 5; i++) await tick() }
-const row = (id: string, label: string) => ({ id, ts: new Date(Date.now() - 3_600_000).toISOString(), ts_ms: null, code: 'c', canonical_code: 'c', label, category: 'human', importance: 'key', kind: 'decision', result: null, result_label: 'Accepted', result_tone: 'ok', actor: 'owner', actor_kind: 'human', workstream: 'alpha', repo: 'acme', repo_registered: true, card_id: null, phase: null, why: `why ${id}`, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [] })
+const row = (id: string, label: string) => ({ id, ts: new Date(NOW - 3_600_000).toISOString(), ts_ms: null, code: 'c', canonical_code: 'c', label, category: 'human', importance: 'key', kind: 'decision', result: null, result_label: 'Accepted', result_tone: 'ok', actor: 'owner', actor_kind: 'human', workstream: 'alpha', repo: 'acme', repo_registered: true, card_id: null, phase: null, why: `why ${id}`, evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, flagged: false, flag_kinds: [] })
 const page = (items: Rec[], next: string | null) => ({ items, next_cursor: next, has_more: next !== null, total_count: 3, facets: { by_category: {} } })
 const trailReads = () => env.queries.filter(q => String(q.key[2]) === 'trail' && q.enabled)
 
@@ -227,7 +236,7 @@ describe('unit Signal Spine', () => {
     const rejected = item('rej:2', 'review_rejection', true, { unit_key: 'pr:2', sentence: 'Code Check rejected round 1.', actions: [COUNTERSIGN] })
     const list = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => (w.workstream !== 'alpha' ? w : { ...w, units: w.units.map(u => (u.key === 'pr:2' ? { ...u, need: { item_id: 'rej:2', kind: 'review_rejection' } } : u)) })) }
     const PUBLISH_UNIT = { ...LAND, kind: 'publish_change', label: 'Publish change', endpoint: '/changes/publish', pins: { expected_digest: '0123abcd99' }, accepts_idempotency_key: false }
-    const base = DETAIL(Date.now() - 30_000)
+    const base = DETAIL(NOW - 30_000)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [LAND, PUBLISH_UNIT, { ...PUBLISH_UNIT, kind: 'countersign', enabled: false }] } : u)) }
     const m = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: list, [`inbox/session/${S}`]: { ...SESSION_INBOX, items: [...SESSION_INBOX.items, rejected] }, 'workstream/alpha': detail }) })
     Object.assign(detail.units[1] ?? {}, { need: { item_id: 'rej:2', kind: 'review_rejection' } })
@@ -269,7 +278,7 @@ describe('unit Signal Spine', () => {
     const none = { enabled: true, disabled_reason: null, method: 'POST', inputs: [], confirmation: 'none', accepts_idempotency_key: false }
     const REFRESH = { ...none, kind: 'refresh_gate', label: 'Refresh gate', consequence_label: 'Re-reads the CI and review state of change 41 from the forge.', endpoint: '/changes/acme/41/refresh-gate', pins: { expected_head_sha: 'abcdef1234567890', workstream: 'alpha' } }
     const RECHECK = { ...none, kind: 'recheck_panel', label: 'Re-check panel', consequence_label: 'Re-aggregates the verification panel.', endpoint: '/panels/evaluate', pins: { panel_id: 'vp_0123abcd', workstream: 'alpha' } }
-    const base = DETAIL(Date.now())
+    const base = DETAIL(NOW)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, actions: [REFRESH, RECHECK] } : u)) }
     for (const width of [320, 600]) {
       env.navigations.length = 0
@@ -409,7 +418,7 @@ describe('unit Signal Spine', () => {
   test('an opened Mechanical Verification or Merge Gate detail lists the failing checks past the live strip\'s three, with their run links', async () => {
     const fails = (group: string) => [1, 2, 3, 4, 5].map(n => check(group, `${group}${n}`, 'fail', { url: `https://ci.example/${group}/${n}`, duration_seconds: n }))
     const flow = [stage('build', 'Build', 'pass', 0, 1), stage('mechanical_verification', 'Mechanical Verification', 'fail', 1, 2), stage('ai_verification', 'AI Verification', 'pass', 2, 3), stage('merge_gate', 'Merge Gate', 'fail', 3, 4)]
-    const base = DETAIL(Date.now())
+    const base = DETAIL(NOW)
     const detail = { ...base, units: base.units.map(u => (u.key === 'pr:1' ? { ...u, checks: [...fails('harness'), ...fails('ci')], stage_flow: flow } : u)) }
     for (const width of [320, 600]) for (const [code, group] of [['mechanical_verification', 'harness'], ['merge_gate', 'ci']] as const) {
       const opened: string[] = []
@@ -437,7 +446,7 @@ describe('unit Signal Spine', () => {
     const RAIL = ['status_line', 'active_seconds', 'live_anchors_ms', 'need']
     const SUMMARY = ['badge', 'tone', 'change', 'featured_stage', ...RAIL]
     const legacyList = { ...WORKSTREAMS, workstreams: WORKSTREAMS.workstreams.map(w => drop({ ...w, units: w.units.map(u => drop(u, SUMMARY)) }, ['needs', 'audit_count'])) }
-    const base = DETAIL(Date.now())
+    const base = DETAIL(NOW)
     const legacyUnit = (u: Rec) => ({
       ...drop(u, [...SUMMARY, 'fast_path', 'retry']),
       checks: (u['checks'] as Rec[]).map(c => drop(c, ['duration_seconds'])),
@@ -467,7 +476,7 @@ describe('unit Signal Spine', () => {
   })
 
   test('distinct unit keys keep distinct disclosure ids; a completed Build card is Done, not Waiting; a formal-only Mechanical Verification failure is shown', () => {
-    const base = DETAIL(Date.now())
+    const base = DETAIL(NOW)
     const [land] = base.units as Rec[]
     const flow = [stage('build', 'Build', 'pass', 0, 1), stage('mechanical_verification', 'Mechanical Verification', 'fail', 1, 2), stage('ai_verification', 'AI Verification', 'pending'), stage('merge_gate', 'Merge Gate', 'pending')]
     const keys = ['local:feat/x', 'local:feat-x']
@@ -498,14 +507,14 @@ describe('unit Signal Spine', () => {
   })
 
   test('a detail payload without units renders its rows and an open unit calmly instead of throwing', () => {
-    const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': DETAIL(Date.now(), { units: null }) }) })
+    const m = mountRail({ answers: sessionAnswers({ 'workstream/alpha': DETAIL(NOW, { units: null }) }) })
     expect(rows(section(m.render(), 'alpha'))).toEqual(['pr:1', 'pr:2'])
     toggle(m, 'pr:1')
     expect(normText(section(m.render(), 'alpha'))).toContain('That unit is not in this workstream.')
   })
 
-  test('framing from the summary alone: the live Define row ticks, the design need acts inline; closed units read no detail', async () => {
-    const anchor = Date.now() - 65_000
+  test('older gateway (no framing_steps): the live Define row ticks, the design need points at the stack; closed units read no detail', async () => {
+    const anchor = NOW - 65_000
     const ACTIVE = { phase: 'define', label: 'Define', vendor: 'acme', model_short: 'opus', active_seconds: 10, anchor_epoch_ms: anchor }
     const framing = ws('alpha', 'in_progress', [], { framing: { define: 'running', design: null }, planned_units: null, framing_active: ACTIVE, framing_need: null })
     const running = ws('beta', 'in_progress', [unit('pr:7', 'running', 'Live one', { status_line: 'Build · opus', active_seconds: 5, live_anchors_ms: [anchor] })])
@@ -522,20 +531,136 @@ describe('unit Signal Spine', () => {
       try { await q.fn?.({} as never) } catch { /* a stub answer is enough */ }
     }
     expect([m.rests.map(r => r.path).filter(p => /^\/v2\/workstreams\/[^?]/.test(p)), env.queries.filter(q => String(q.key[2]) === 'workstream' && q.enabled)]).toEqual([[], []])
-    // A design awaiting approval: its served need item acts in place (Approve design, Request revision), no link out.
+    // A design awaiting approval whose item sits in the stack: one pointer line, never a second control.
     const awaiting = ws('alpha', 'needs_you', [], { framing: { define: 'done', design: 'awaiting' }, framing_need: { item_id: 'design:a', kind: 'approve_design' } })
     const box = { ...SESSION_INBOX, items: [item('design:a', 'approve_design', true, { unit_key: null, sentence: 'The design waits for you.', actions: [APPROVE, REVISE] })] }
     const d = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [awaiting] }, [`inbox/session/${S}`]: box }) })
-    const need = () => get(section(d.render(), 'alpha'), hasCls('fc2-u-need'))
-    expect([normText(get(need(), n => n.type === 'p')), findAll(need(), byAttr('data-action', 'open-confirm')).map(h => normText(h.node)), find(need(), n => n.type === 'a')]).toEqual(['The design waits for you.', ['Approve design', 'Request revision'], null])
-    fire(find(need(), byAttr('data-action', 'open-confirm')))
-    expect([find(need(), byAttr('name', 'reason')) !== null, env.navigations]).toEqual([true, []])
-    expect(normText(section(d.render(), 'alpha'))).toContain('Units appear when the design is approved.')
+    const alpha = section(d.render(), 'alpha')
+    expect([normText(get(alpha, hasCls('fc2-u-pointer'))), find(alpha, hasCls('fc2-u-need')), find(alpha, byAttr('data-action', 'open-confirm'))]).toEqual(['In Needs you above · Jump to action', null, null])
+    expect(normText(alpha)).toContain('Units appear when the design is approved.')
     // A need whose item the inbox in scope lacks: its served kind and the one way out (↗).
     tree = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [{ ...awaiting, framing_need: { item_id: 'design:x', kind: 'approve_design' } }] } }) }).render()
     const far = get(section(tree, 'alpha'), hasCls('fc2-rws-need'))
     expect([normText(far), get(far, n => n.type === 'a').props['href']]).toEqual(['Approve design Open in Work ↗', '/factonio?tab=work&item=design%3Ax'])
     tree = mountRail({ answers: sessionAnswers({ [`workstreams/session/${S}`]: { ...list, workstreams: [{ ...framing, framing: { define: 'done', design: null }, framing_active: null }] } }) }).render()
     expect(normText(section(tree, 'alpha'))).toContain('No delivery units yet.')
+  })
+})
+
+describe('Define and Design rows', () => {
+  const STEP = (phase: string, label: string, status: string, o: Rec = {}) => ({
+    phase, label, status, card_count: 0, latest: null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0, ...o,
+  })
+  const anchor = NOW - 65_000
+  const LATEST = { card_id: 't_d1', title: '[define] Spec', status: 'running', vendor: 'anthropic', model_short: 'opus', active_seconds: 10, anchor_epoch_ms: anchor }
+  const RUNNING = [STEP('define', 'Define', 'running', { card_count: 2, latest: LATEST, arena_count: 1 }), STEP('design', 'Design', 'pending')]
+  const framed = (steps: Rec[], o: Rec = {}) => ws('alpha', 'in_progress', [], { framing: { define: 'running', design: null }, planned_units: null, framing_steps: steps, framing_active: null, framing_need: null, ...o })
+  const answers = (w: Rec, o: Answers = {}) => sessionAnswers({ [`workstreams/session/${S}`]: { ...WORKSTREAMS, workstreams: [w] }, ...o })
+  const spine = (tree: unknown) => get(section(tree, 'alpha'), byAttr('aria-label', 'Define and Design, oldest to newest'))
+  const isRow = (phase: string) => (n: { props: Rec }) => n.props['data-action'] === 'framing-step' && n.props['data-stage'] === phase
+  const stepRow = (tree: unknown, phase: string) => get(spine(tree), isRow(phase), `row ${phase}`)
+  const toggle = (tree: unknown, phase: string) => fire(find(spine(tree), isRow(phase)))
+  const detailReads = () => env.queries.filter(q => (q.key as unknown[]).join('/') === 'factonio/v2/workstream/alpha' && q.enabled).length
+
+  test('every served status has its glyph, tone and word (the shared framingStepView); queued and skipped rows are quiet', () => {
+    const want: [string, string, string, string][] = [
+      ['pending', 'ring', 'muted', 'queued'], ['running', 'spinner', 'info', 'running'], ['pass', 'dot', 'ok', 'done'],
+      ['awaiting', 'half', 'warn', 'awaiting your approval'], ['warn', 'dia', 'warn', 'needs attention'], ['fail', 'x', 'bad', 'blocked'], ['skipped', 'dash', 'muted', 'skipped'],
+    ]
+    for (const [status, glyph, tone, word] of want) {
+      const tree = mountRail({ answers: answers(framed([STEP('define', 'Define', status), STEP('design', 'Design', 'pending')])) }).render()
+      const li = get(spine(tree), n => n.type === 'li' && n.props['data-stage'] === 'define')
+      const g = get(li, n => n.props['data-glyph'] !== undefined)
+      expect([li.props['className'], li.props['data-status'], g.props['data-glyph'], get(li, hasCls('fc2-spine-step')).props['data-tone'], g.props['aria-label'], normText(get(li, hasCls('fc2-sp-word')))])
+        .toEqual(['fc2-sp-stage', status, glyph, tone, `Define ${word}`, word])
+    }
+    expect(STYLES).toContain('.fc2-sp-stage:is([data-status="pending"], [data-status="skipped"]) .fc2-sp-name { color: var(--fc2-fg-1); font-weight: 400; }')
+  })
+
+  test('a row: label, state word, vendor / model chip (vendor foldable, full title) and the ticking time of a running step, else its wall time', () => {
+    const steps = [RUNNING[0] ?? {}, STEP('design', 'Design', 'pass', { card_count: 1, wall_seconds: 754, latest: { ...LATEST, card_id: 't_g1', status: 'done', anchor_epoch_ms: null, vendor: null, model_short: 'gpt-6.1' } })]
+    // Capture the shared 1s card clock's tick so the clock advances on demand, not in real time.
+    const ticks: (() => void)[] = []
+    const interval = spyOn(globalThis, 'setInterval').mockImplementation(((fn: () => void) => { ticks.push(fn); return 0 }) as unknown as typeof setInterval)
+    let m: Mounted
+    let tree: unknown
+    try {
+      m = mountRail({ answers: answers(framed(steps)) })
+      tree = m.render()
+    } finally {
+      interval.mockRestore()
+    }
+    const define = stepRow(tree, 'define')
+    expect([normText(get(define, hasCls('fc2-sp-name'))), get(define, byAttr('data-chip', 'vendor')).props['title'], normText(get(define, hasCls('fc2-chip-vendor')))])
+      .toEqual(['Define running anthropic · opus', 'anthropic · opus', 'anthropic ·'])
+    expect([normText(get(define, hasCls('fc2-sp-time'))), get(define, hasCls('fc2-timer')).props['data-live']]).toEqual(['1m 15s', 'true'])
+    const design = stepRow(tree, 'design')
+    expect([normText(design), find(design, hasCls('fc2-chip-vendor')), get(design, hasCls('fc2-timer')).props['data-live']]).toEqual(['Design done gpt-6.1 12m 34s', null, 'false'])
+    // The old line and running row are gone; nothing reads the workstream detail while every row is closed.
+    expect([find(section(tree, 'alpha'), hasCls('fc2-frame')), find(section(tree, 'alpha'), byAttr('aria-label', 'Framing in progress')), detailReads()]).toEqual([null, null, 0])
+    // The clock advances 5s: the running Define ticks to exactly 1m 20s; Design's wall time stays put.
+    clock?.mockReturnValue(NOW + 5_000)
+    for (const t of ticks) t()
+    tree = m.render()
+    expect([ticks.length, normText(get(stepRow(tree, 'define'), hasCls('fc2-sp-time'))), normText(get(stepRow(tree, 'design'), hasCls('fc2-timer')))]).toEqual([1, '1m 20s', '12m 34s'])
+  })
+
+  test('a row opens in place: its cards (one row from latest until the detail arrives), Arenas, the idle line and its Inspector link', () => {
+    const detail = { ...DETAIL(anchor), framing_steps: RUNNING, framing_cards: [card('t_d0', 'define', 'done', null, 'sonnet'), card('t_d1', 'define', 'running', null, 'opus', { anchor_epoch_ms: anchor })],
+      arenas: [{ arena_id: 'a1', title: 'Spec shoot-out', status: 'judging', target: 'define', created_ms: null, candidate_count: 3 }, { arena_id: 'a2', title: 'Look', status: 'open', target: 'design', created_ms: null, candidate_count: 2 }] }
+    const loading = mountRail({ answers: answers(framed(RUNNING), { 'workstream/alpha': undefined }) })
+    let tree = loading.render()
+    toggle(tree, 'define')
+    tree = loading.render()
+    const row = stepRow(tree, 'define')
+    const peek = get(section(tree, 'alpha'), byAttr('aria-label', 'Define detail'))
+    expect([row.props['aria-expanded'], row.props['aria-controls'], peek.props['id'], peek.props['role'], detailReads() > 0, env.navigations]).toEqual(['true', peek.props['id'], row.props['aria-controls'], 'group', true, []])
+    expect([findAll(get(peek, byAttr('aria-label', 'Define cards')), n => n.type === 'li').map(h => normText(h.node)), findAll(peek, hasCls('fc2-facts')).map(h => normText(h.node))])
+      .toEqual([['opus running 1m 15s'], ['1 Arena']])
+    const m = mountRail({ answers: answers(framed(RUNNING), { 'workstream/alpha': detail }) })
+    toggle(m.render(), 'define')
+    let open = get(section(m.render(), 'alpha'), byAttr('aria-label', 'Define detail'))
+    expect([findAll(get(open, byAttr('aria-label', 'Define cards')), n => n.type === 'li').map(h => h.node.props['data-id']), findAll(open, hasCls('fc2-facts')).map(h => normText(h.node))])
+      .toEqual([['t_d0', 't_d1'], ['Spec shoot-out judging 3 candidates']])
+    expect([normText(get(open, n => n.type === 'a')), get(open, n => n.type === 'a').props['href']]).toEqual(['Open Define in Inspector ↗', '/factonio?tab=work&ws=alpha&stage=define'])
+    // One row open at a time: Design replaces Define; its queued idle line; Escape closes it.
+    toggle(m.render(), 'design')
+    open = get(section(m.render(), 'alpha'), byAttr('aria-label', 'Design detail'))
+    expect([find(section(m.render(), 'alpha'), byAttr('aria-label', 'Define detail')), normText(open)]).toEqual([null, 'Look open 2 candidates Starts when Define finishes. Open Design in Inspector ↗'])
+    keydown(open, 'Escape')
+    expect([stepRow(m.render(), 'design').props['aria-expanded'], find(section(m.render(), 'alpha'), byAttr('role', 'group'))]).toEqual(['false', null])
+  })
+
+  test('a step need held by the stack is one pointer whose Jump to action reveals it in place; otherwise Open in Work ↗', () => {
+    const steps = [STEP('define', 'Define', 'pass', { card_count: 1 }), STEP('design', 'Design', 'awaiting', { card_count: 1, need: { item_id: 'design:a', kind: 'approve_design' } })]
+    const box = { ...SESSION_INBOX, items: [item('design:a', 'approve_design', true, { unit_key: null, actions: [APPROVE, REVISE] })] }
+    const storage = makeStorage()
+    const m = mountRail({ storage, answers: answers(framed(steps, { status: 'needs_you', framing: { define: 'done', design: 'awaiting' } }), { [`inbox/session/${S}`]: box }) })
+    const alpha = section(m.render(), 'alpha')
+    const pointer = get(alpha, hasCls('fc2-u-pointer'))
+    const jump = get(pointer, byAttr('data-action', 'jump-to-need'))
+    expect([normText(pointer), jump.props['aria-label'], findAll(alpha, byAttr('data-action', 'open-confirm')).length]).toEqual(['In Needs you above · Jump to action', 'Jump to Approve design in Needs you', 0])
+    fire(find(pointer, byAttr('data-action', 'jump-to-need')))
+    expect([(storage.data['rail.focus'] as Rec | undefined)?.['itemId'], (storage.data['rail.focus'] as Rec | undefined)?.['scope'], env.navigations]).toEqual(['design:a', 'session', []])
+    const elsewhere = [steps[0] ?? {}, { ...steps[1], need: { item_id: 'design:x', kind: 'approve_design' } }]
+    const far = section(mountRail({ answers: answers(framed(elsewhere)) }).render(), 'alpha')
+    expect([normText(get(far, hasCls('fc2-rws-need'))), find(far, hasCls('fc2-u-pointer'))]).toEqual(['Approve design Open in Work ↗', null])
+  })
+
+  test('Decisions is counted when served and subordinate (12px, weight 400, --fc2-fg-2) at workstream and unit level', () => {
+    const summary = (w: Rec) => normText(get(get(section(mountRail({ answers: answers(w) }).render(), 'alpha'), hasCls('fc2-rws-dec')), hasCls('fc2-disc-btn')))
+    expect([summary(framed(RUNNING, { human_decision_count: 7 })), summary(framed(RUNNING, { human_decision_count: 0 })), summary(framed(RUNNING, { human_decision_count: null })), summary(framed(RUNNING))])
+      .toEqual(['Decisions · 7', 'Decisions · 0', 'Decisions', 'Decisions'])
+    expect(STYLES).toContain(':is(.fc2-rws-dec, .fc2-u-dec) .fc2-disc-btn { color: var(--fc2-fg-2); font-weight: 400; }')
+    expect(STYLES).toMatch(/\n\.fc2-rws-dec \{[^}]*font-size: var\(--fc2-t12\)/)
+  })
+
+  test('Unit 5 styles add no motion of their own; reduced motion and a paused renderer zero every transition; the sticky bar is gone', () => {
+    const section5 = STYLES.slice(STYLES.indexOf('/* == fc2:rail-framing =='), STYLES.indexOf('/* == fc2:watermark =='))
+    const inspector = STYLES.slice(STYLES.indexOf('/* == fc2:inspector =='), STYLES.indexOf('/* == fc2:work =='))
+    expect([section5.length > 0, /transition|animation|@keyframes/.test(section5), /fc2-insp-act[^}]*transition/.test(inspector)]).toEqual([true, false, false])
+    expect(STYLES).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\n {2}:is\(\.fc2-page, \.fc2-beacon-wrap, \.fc2-root\) \*, [^\n]*transition-duration: 0ms !important; \}/)
+    expect(STYLES).toContain(':root[data-renderer-animations-paused] :is(.fc2-page, .fc2-beacon-wrap, .fc2-root) :is(*, *::before) { transition-duration: 0ms !important; }')
+    expect([/fc2-actbar/.test(STYLES), /querySelector/.test(STYLES)]).toEqual([false, false])
   })
 })

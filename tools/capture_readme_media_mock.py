@@ -378,6 +378,25 @@ const designAction = (kind, label, consequence_label, workstream) => v2Action({ 
 export const railDesignActions = (workstream) => [
   designAction('approve_design', 'Approve design', 'Records the design as approved; Build may start.', workstream),
   designAction('request_design_revision', 'Request revision', 'Records a design revision request; the design is reworked before Build.', workstream)];
+// ===== v2 fixtures: Define and Design rows (UI-v2.2 Unit 5) =====
+// Served `framing_steps` with cards, latest timers, Arenas and a need, `framing_cards` / `arenas` in the details, and
+// `human_decision_count`: a running Define (queued Design) and a Design awaiting approval.
+const RW_EVID = 'omnim-ai-factonio-evidence-drafting';
+const frameLatest = (c) => ({ card_id: c.id, title: c.title, status: c.status, vendor: c.vendor, model_short: c.model_short,
+  active_seconds: c.active_seconds, anchor_epoch_ms: c.anchor_epoch_ms });
+const frameStep = (phase, status, cards, o = {}) => ({ phase, label: phase === 'define' ? 'Define' : 'Design', status, card_count: cards.length,
+  latest: cards.length ? frameLatest(cards[cards.length - 1]) : null, wall_seconds: null, started_ms: null, ended_ms: null, need: null, arena_count: 0, ...o });
+const frameArena = (arena_id, title, status, target, candidate_count) => ({ arena_id, title, status, target, created_ms: V2_NOW - 3600000, candidate_count });
+const RF_EVID_CARDS = [railCard('t_def_evid_a', 'define', 'done', 'gpt-6.1', { active_seconds: 410 }),
+  railCard('t_def_evid_b', 'define', 'running', 'claude-opus-5-5', { active_seconds: 600, agoSecs: 124 })];
+const RF_EVID_ARENAS = [frameArena('arena_evid_spec', 'Evidence drafting spec', 'judging', 'define', 2)];
+const RF_PILL_CARDS = [railCard('t_def_pill', 'define', 'done', 'claude-opus-5-5', { active_seconds: 754 }),
+  railCard('t_des_pill', 'design', 'done', 'claude-opus-5-5', { active_seconds: 1630 })];
+const RF_PILL_ARENAS = [frameArena('arena_pill_look', 'Status-bar pill look', 'decided', 'design', 3)];
+const RAIL_FRAMING_DETAIL = {
+  [RW_EVID]: { framing_cards: RF_EVID_CARDS, arenas: RF_EVID_ARENAS },
+  [RW_PILL]: { framing_cards: RF_PILL_CARDS, arenas: RF_PILL_ARENAS },
+};
 export const RAIL_WORKSTREAMS = railList('session', [
   railWs(RW_UI, 'UI-v2 Wave 2: thin desktop UI', 'needs_you', [
     railUnit('pr:352', 'Client foundation: live feed and executor', 'gate_wait', [P, P, P, P], { badge: 'Ready to land', tone: 'warn',
@@ -388,10 +407,17 @@ export const RAIL_WORKSTREAMS = railList('session', [
     railUnit('pr:355', 'Ledger and Insights', 'running', ['running', 'pending', 'pending', 'pending'], { live: 610,
       status_line: 'Build · claude-sonnet-5-5' }),
     railUnit('branch:repos', 'Repositories and policy', 'queued', ['pending', 'pending', 'pending', 'pending'], { badge: 'Queued', tone: 'muted' }),
-  ], { needs_you_count: 1, needs: [{ item_id: RAIL_LAND_ID, kind: 'land_change', title: 'PR #352 is ready to land', unit_key: 'pr:352' }] }),
+  ], { needs_you_count: 1, needs: [{ item_id: RAIL_LAND_ID, kind: 'land_change', title: 'PR #352 is ready to land', unit_key: 'pr:352' }],
+    human_decision_count: 3 }),
   railWs(RW_PILL, 'Status-bar pill redesign', 'needs_you', [], { framing: { define: 'done', design: 'awaiting' }, planned_units: null,
     needs_you_count: 1, needs: [{ item_id: RAIL_DESIGN_ID, kind: 'approve_design', title: 'Status-bar pill design', unit_key: null }],
-    framing_need: { item_id: RAIL_DESIGN_ID, kind: 'approve_design' } }),
+    framing_need: { item_id: RAIL_DESIGN_ID, kind: 'approve_design' }, human_decision_count: 1, framing_steps: [
+      frameStep('define', 'pass', RF_PILL_CARDS.slice(0, 1), { wall_seconds: 754, started_ms: V2_NOW - 5400000, ended_ms: V2_NOW - 4646000 }),
+      frameStep('design', 'awaiting', RF_PILL_CARDS.slice(1), { wall_seconds: 1630, started_ms: V2_NOW - 4500000, ended_ms: V2_NOW - 2870000,
+        need: { item_id: RAIL_DESIGN_ID, kind: 'approve_design' }, arena_count: 1 })] }),
+  railWs(RW_EVID, 'Assisted evidence drafting', 'in_progress', [], { framing: { define: 'running', design: null }, planned_units: null,
+    human_decision_count: 2, framing_steps: [frameStep('define', 'running', RF_EVID_CARDS, { started_ms: V2_NOW - 1134000, arena_count: 1 }),
+      frameStep('design', 'pending', [])] }),
   railWs(RW_CHK, 'Idempotent checkout retries', 'attention', [
     railUnit('pr:68', 'Retry declined card captures', 'attention', [P, P, 'fail', 'pending'], { badge: 'Retry 2 of 4', tone: 'bad',
       status_line: RAIL_RETRY_LINE, change: { forge: 'github', change_id: 68, url: null, head_sha: V2_HEAD, state: 'open' } }),
@@ -447,7 +473,7 @@ export const RAIL_DETAILS = Object.fromEntries(RAIL_WORKSTREAMS.workstreams.map(
     rounds: [railRound(1, [railBuilt('t_e686e4e3', 'claude-sonnet-5-5', 2280),
       railCard('t_7ab97755', 'verify-code', 'done', 'gpt-6.1', { verdict: 'pass', active_seconds: 352 }),
       railCard('t_9eca521d', 'verify-behavior', 'running', 'gemini-4-pro', { active_seconds: 0, agoSecs: 252 })], [96, null])] } },
-})]));
+}, RAIL_FRAMING_DETAIL[w.workstream])]));
 // `GET /v2/trail?workstream=<UI-v2 W2>&preset=human&limit=5`: the workstream's `Decisions` disclosure.
 export const RAIL_TRAIL = { ...V2_TRAIL, total_count: 3, facets: { by_category: { human: 3 }, by_repo: { [V2_REPO]: 3 }, by_result_tone: { ok: 2, info: 1 }, by_actor_kind: { human: 3 } },
   items: [
