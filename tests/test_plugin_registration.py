@@ -1704,8 +1704,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
             "`factonio:build`", "`factonio:verify-code`", "`factonio:verify-behavior`",
             "`[build]`", "`[verify:code]`", "`[verify:behavior]`", "`factonio_build`", "`factonio_spawn_build`",
             "`verify_code_task_id` / `verify_behavior_task_id` / `code_model` / `behavior_model`",
-            "all 17 agent tool names", "all 24 CLI subcommands", "historical `trail.db` rows",
-            "Historical read compatibility (read-only)", "`default_max_fix_rounds`", "`factonio_implement`",
+            "historical `trail.db` rows", "Historical read compatibility (read-only)", "`default_max_fix_rounds`", "`factonio_implement`",
         ))]
         arch = "\n".join(docs[rel] for rel in docs if rel.startswith("docs/architecture/"))
         if arch:
@@ -1835,6 +1834,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         self.assertEqual(len(tools), 17)
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
+        self.assertIn(f"all {len(tools)} agent tool names (including `factonio_spawn_build`) and all {len(COMMAND_SPECS)} CLI subcommands", readme)
 
     def test_cli_guide_rows_list_every_live_flag_and_positional_choice(self):
         import argparse
