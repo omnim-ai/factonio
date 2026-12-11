@@ -132,3 +132,5 @@ Repo-defined checks (`static_check`, `architecture`, `code_health`, `property_te
 - **desktop-property-tests** (`property_test`, required): `bun run desktop:test`
 - **desktop-code-health** (`code_health`, required): `bun run desktop:health` [max_clone_percent: `5`]
 - **desktop-mutation** (`mutation`, required): `bun run desktop:mutation` [changed_only: `true`; min_kill_rate: `80`]
+- **tests-python** (`custom`, required): `python3 tools/run_tests.py tests.test_foundation_layer tests.test_report_parser_contracts tests.test_harness_schema_v4_core tests.test_starter_helpers`
+- **tests-js** (`custom`, required): `bun run desktop:test`

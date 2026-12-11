@@ -567,6 +567,20 @@
       "min_kill_rate": 80,
       "changed_only": true,
       "timeout": 300
+    },
+    {
+      "name": "tests-python",
+      "kind": "custom",
+      "command": "python3 tools/run_tests.py tests.test_foundation_layer tests.test_report_parser_contracts tests.test_harness_schema_v4_core tests.test_starter_helpers",
+      "optional": false,
+      "description": "Fast clean-room Python unit-test gate via tools/run_tests.py over foundation, report-parser contracts, harness schema v4 core and starter kits (full sharded suite runs in CI)."
+    },
+    {
+      "name": "tests-js",
+      "kind": "custom",
+      "command": "bun run desktop:test",
+      "optional": false,
+      "description": "Desktop TypeScript unit, property and rendered UI test gate via tools/desktop/desktop-gate.ts (staged out-of-tree when node_modules is absent)."
     }
   ],
   "sensitivity_probes": [
