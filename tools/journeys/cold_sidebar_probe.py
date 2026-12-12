@@ -51,8 +51,7 @@ KINDS = {
 }
 # Untimed interpreter start and router import allowance on top of a sample's timeout before the child is killed.
 IMPORT_ALLOWANCE_S = 120.0
-_HERMES_ENV = ("HERMES_PROFILE", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE",
-               "FACTONIO_JOURNEY_CONTRACTS", "FACTONIO_HEAD_SHA")
+_HOOK_ENV = ("FACTONIO_JOURNEY_CONTRACTS", "FACTONIO_HEAD_SHA")
 
 
 class ProbeError(RuntimeError):
@@ -63,8 +62,9 @@ class ProbeError(RuntimeError):
 
 
 def home_env(home: Path) -> dict[str, str]:
-    """The environment of a process confined to the synthetic ``home`` (``<home>/.hermes``)."""
-    env = {k: v for k, v in os.environ.items() if k not in _HERMES_ENV and not k.startswith("HERMES_SESSION_")}
+    """The environment of a process confined to the synthetic ``home`` (``<home>/.hermes``): no inherited ``HERMES_*``
+    variable (profile, board, Kanban task or delegation fence) reaches it."""
+    env = {k: v for k, v in os.environ.items() if k not in _HOOK_ENV and not k.startswith("HERMES_")}
     hermes = home / ".hermes"
     env.update(HOME=str(home), HERMES_HOME=str(hermes), HERMES_KANBAN_DB=str(hermes / "kanban.db"),
                HERMES_KANBAN_WORKSPACES_ROOT=str(hermes / "kanban" / "workspaces"), PYTHONDONTWRITEBYTECODE="1",
@@ -182,7 +182,8 @@ def run_trial(kind: str, concurrency: int, expected: Mapping[str, int]) -> dict[
     except Exception:
         ok = False
     elapsed = (time.perf_counter() - start) * 1000.0
-    return {"outcome": "success", "duration_ms": round(elapsed, 3), "signal": signal if ok else "sidebar.incomplete"}
+    return {"outcome": "success" if ok else "failure", "duration_ms": round(elapsed, 3),
+            "signal": signal if ok else "sidebar.incomplete"}
 
 
 # --- the parent: contracts, seeding, fresh processes, evidence ------------------------------------------------------
@@ -278,7 +279,7 @@ def probe(out: Path, smoke: bool) -> dict[str, Any]:
 def _summary(evidence: Mapping[str, Any]) -> str:
     lines = []
     for j in evidence["journeys"]:
-        ok = [s["duration_ms"] for s in j["samples"] if s["outcome"] == "success" and s.get("signal") != "sidebar.incomplete"]
+        ok = [s["duration_ms"] for s in j["samples"] if s["outcome"] == "success"]
         worst = f"max {max(ok):.1f} ms" if ok else "no successful sample"
         lines.append(f"{j['id']}: {worst} over {len(ok)}/{len(j['samples'])} samples, scale {j['workload_scale']}")
     return "\n".join(lines)

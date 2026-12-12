@@ -1228,7 +1228,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("orchestrator", "define_executable_tests", "mechanical_verify_gate", "orchestrator_and_repos",
               "orchestrator_facade", "orchestrator_unit_guards", "verify_panel", "workstream_modes"),
     **_domain("plugin", "plugin_registration"),
-    **_domain("repo-tooling", "repo_integrity", "run_tests"),
+    **_domain("repo-tooling", "repo_integrity", "run_tests", "journey_dogfood"),
     **_domain("repos", "close_archive", "countersign", "generated_drift_restack", "local_and_ghes_repos",
               "land_gate_wiring", "local_landing_release", "merge_method_and_ask_defaults", "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
               "repos_facade", "stacked_prs", "worktree_audit", "worktree_housekeeping", "forge_contracts", "cache_gc"),

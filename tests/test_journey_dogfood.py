@@ -156,9 +156,10 @@ class TestColdSidebarProbe(unittest.TestCase):
                                           "--expected", json.dumps({"workstreams": 3})], cwd=tmp, env=_env(**env),
                                          capture_output=True, text=True, timeout=300, check=False)
                     self.assertEqual(run.returncode, 0, run.stderr)
-                    self.assertEqual(json.loads(run.stdout)["signal"], "sidebar.incomplete")
+                    sample = json.loads(run.stdout)
+                    self.assertEqual((sample["outcome"], sample["signal"]), ("failure", "sidebar.incomplete"))
 
-    def test_contracts_come_from_the_hook_env_and_unknown_journeys_fail_closed(self) -> None:
+    def test_contracts_come_from_the_hook_env_unknown_journeys_fail_closed_and_the_home_is_isolated(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factonio-dogfood-env-") as tmp:
             out = Path(tmp) / "e.json"
             unknown = [{**_proposal()["report"]["journeys"][0], "id": "app.other"}]
@@ -167,9 +168,12 @@ class TestColdSidebarProbe(unittest.TestCase):
             self.assertEqual((run.returncode, out.exists()), (1, False))
             self.assertIn("does not measure journey(s) ['app.other']", run.stderr)
             one = [_proposal()["report"]["journeys"][0]]
+            real = Path(tmp) / "real-home"
             run = _probe("--scale", "smoke", "--out", str(out), FACTONIO_JOURNEY_CONTRACTS=json.dumps(one),
-                         FACTONIO_HEAD_SHA="e" * 40)
+                         FACTONIO_HEAD_SHA="e" * 40, HERMES_HOME=str(real), HERMES_KANBAN_DB=str(real / "kanban.db"),
+                         HERMES_DELEGATED_CHILD_CONTEXT="1")
             self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertFalse(real.exists(), "the probe seeds and reads only its own synthetic home")
             raw = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual((raw["head_sha"], [j["id"] for j in raw["journeys"]]), ("e" * 40, [one[0]["id"]]))
 
