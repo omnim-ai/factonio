@@ -1,7 +1,9 @@
-"""Define Card guardrails: identify the worker's Define Card and check its declared outputs before `kanban_complete`.
+"""Define Card guardrails: identify the worker's Define Card, refuse its tool calls while a checkout it can see holds
+a modified tracked file (role drift), and check its declared outputs before `kanban_complete`.
 
-Core: `define_card_from_row`, `define_handoff_failures` and `handoff_message` are pure. Shell: `load_define_card`
-reads the Card row once per process (read-only) and `read_handoff_state` reads the declared output paths.
+Core: `define_card_from_row`, `define_handoff_failures`, `handoff_message` and the `role_drift_*` formatters are
+pure. Shell: `load_define_card` reads the Card row once per process (read-only), `read_handoff_state` reads the
+declared output paths and `role_drift_findings` runs read-only `git status` in the Card's checkouts.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..foundation.git_cli import clean_git_env, git_err, parse_status_z, run_git_ro
 from ..foundation.store_kanban import get_hermes_home_path, open_kanban_ro, resolve_kanban_db_path, task_workstream
 from ..foundation.vocabulary import contains_holdout_reference
 from ..verification.panel import classify_phase, parse_arena_tag, parse_workstream_mode
@@ -34,6 +37,12 @@ _SECTION_END_RE = re.compile(r"^#{1,2}[ \t]", re.MULTILINE)
 _UNIT_LINE_RE = re.compile(r"^\s*(\d+\.|[-*])\s+`[a-z0-9][a-z0-9-]*`", re.MULTILINE)
 _SAFE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
 HANDOFF_PREFIX = "BLOCKED: kanban_complete define handoff:"
+ROLE_DRIFT_PREFIX = "BLOCKED: role_drift:"
+ROLE_DRIFT_SCRATCH_DEPTH = 3
+ROLE_DRIFT_MAX_FILES = 10
+_WALK_SKIP_DIRS = frozenset({"node_modules"})
+# One checkout that reports modified tracked files: ``(checkout path, sorted paths relative to it)``.
+DriftFinding = tuple[Path, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -277,3 +286,76 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
         report_ok=_nonempty_readable(card.report_path),
         scenario_entries=_scan_scenarios(card.scenario_dir),
     )
+
+
+# --- pure role-drift messages ----------------------------------------------------------------------------------
+
+
+def _drift_entry(checkout: Path, files: tuple[str, ...]) -> str:
+    more = len(files) - ROLE_DRIFT_MAX_FILES
+    return f"{checkout}: {', '.join(files[:ROLE_DRIFT_MAX_FILES])}" + (f" (+{more} more)" if more > 0 else "")
+
+
+def role_drift_reason(findings: tuple[DriftFinding, ...]) -> str:
+    """The ``kanban_block`` reason the refusal hands the worker."""
+    return "role_drift: " + "; ".join(_drift_entry(checkout, files) for checkout, files in findings)
+
+
+def role_drift_message(findings: tuple[DriftFinding, ...]) -> str:
+    total = sum(len(files) for _, files in findings)
+    lines = "\n".join(f"- {_drift_entry(checkout, files)}" for checkout, files in findings)
+    return (f"{ROLE_DRIFT_PREFIX} this Define Card's checkouts hold {total} modified tracked file(s). Editing tracked "
+            f"files is Build work.\n{lines}\n"
+            'Stop now. Call kanban_block with kind "needs_input" and this reason:\n'
+            f"{role_drift_reason(findings)}\n"
+            "Every tool except kanban_block stays refused while these files are modified.")
+
+
+def role_drift_evidence(findings: tuple[DriftFinding, ...]) -> dict[str, Any]:
+    """Decision Trail ``evidence`` of a ``role_drift`` row (files capped like the refusal, ``count`` uncapped)."""
+    return {"checkouts": [{"path": str(checkout), "files": list(files[:ROLE_DRIFT_MAX_FILES]), "count": len(files)}
+                          for checkout, files in findings],
+            "total": sum(len(files) for _, files in findings)}
+
+
+# --- shell: read the Card's checkouts --------------------------------------------------------------------------
+
+
+def scratch_checkouts(scratch: Path) -> list[Path]:
+    """Every directory at depth 0 to `ROLE_DRIFT_SCRATCH_DEPTH` under ``scratch`` holding a ``.git`` entry (of any
+    type, so a broken one fails `git status` closed). The walk never descends into a checkout or ``node_modules`` and
+    never follows a symlink; an absent ``scratch`` (or a directory removed mid-walk) yields nothing, any other
+    `OSError` propagates."""
+    found: list[Path] = []
+    pending = [(scratch, 0)]
+    while pending:
+        directory, depth = pending.pop()
+        try:
+            with os.scandir(directory) as listing:
+                entries = list(listing)
+        except FileNotFoundError:
+            continue
+        if any(entry.name == ".git" for entry in entries):
+            found.append(directory)
+        elif depth < ROLE_DRIFT_SCRATCH_DEPTH:
+            pending.extend((Path(entry.path), depth + 1) for entry in entries
+                           if entry.name not in _WALK_SKIP_DIRS and entry.is_dir(follow_symlinks=False))
+    return sorted(found)
+
+
+def _modified_tracked_files(checkout: Path) -> tuple[str, ...]:
+    # The ceiling keeps git from walking up to an enclosing repository when ``checkout`` itself is not one.
+    env = {**clean_git_env(), "GIT_CEILING_DIRECTORIES": str(checkout.parent)}
+    proc = run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=no"], cwd=checkout, env=env)
+    if proc.returncode != 0:
+        raise RuntimeError(git_err(proc, f"status in {checkout}"))
+    return tuple(sorted({path for _, path in parse_status_z(proc.stdout)}))
+
+
+def role_drift_findings(card: DefineCard) -> tuple[DriftFinding, ...]:
+    """Each of the Card's checkouts (its workspace, then `scratch_checkouts`) whose ``git status`` reports a
+    modified or staged tracked file. A non-zero git exit raises."""
+    checkouts = [card.workspace] if card.workspace is not None else []
+    checkouts += [c for c in scratch_checkouts(card.scratch) if c not in checkouts]
+    findings = ((checkout, _modified_tracked_files(checkout)) for checkout in checkouts)
+    return tuple((checkout, files) for checkout, files in findings if files)
