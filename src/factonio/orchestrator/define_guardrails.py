@@ -12,6 +12,7 @@ import functools
 import os
 import re
 import stat
+import threading
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +42,7 @@ ROLE_DRIFT_PREFIX = "BLOCKED: role_drift:"
 ROLE_DRIFT_SCRATCH_DEPTH = 3
 ROLE_DRIFT_MAX_FILES = 10
 _WALK_SKIP_DIRS = frozenset({"node_modules"})
+_CARD_LOAD_LOCK = threading.Lock()
 # One checkout that reports modified tracked files: ``(checkout path, sorted paths relative to it)``.
 DriftFinding = tuple[Path, tuple[str, ...]]
 
@@ -106,8 +108,10 @@ def define_card_from_row(row: Mapping[str, Any], *, scratch_root: Path) -> Optio
 
 def load_define_card(card_id: str) -> Optional[DefineCard]:
     """The worker's Define Card, read once per process from ``kanban.db`` (read-only). ``None`` when the database
-    file or the row is absent or the Card is not a Define Card; any other error propagates (not cached)."""
-    return _cached_define_card(str(resolve_kanban_db_path()), str(get_hermes_home_path()), card_id)
+    file or the row is absent or the Card is not a Define Card; any other error propagates (not cached). Lookups are
+    serialised so concurrent first calls (parallel tool calls, delegated children) read the row once."""
+    with _CARD_LOAD_LOCK:
+        return _cached_define_card(str(resolve_kanban_db_path()), str(get_hermes_home_path()), card_id)
 
 
 @functools.lru_cache(maxsize=64)

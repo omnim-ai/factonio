@@ -954,6 +954,35 @@ class TestRoleDriftGuard(unittest.TestCase):
             self.tools._tool_log_decision({"decision": "note", "supersedes_id": row["id"]})
         self.assertEqual(len(trail.query_decisions(card_id=card)), before + 1)
 
+    def test_concurrent_first_detections_read_the_row_once_and_append_one_trail_row(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        card, n = self._start(), 8
+        (self.workspace / "README.md").write_text("edited\n")
+        real_log = self.tools.log_decision
+
+        def slow_log(*args: Any, **kwargs: Any) -> Any:
+            time.sleep(0.05)  # widens the check-then-append window every concurrent first detection races through
+            return real_log(*args, **kwargs)
+
+        barrier = threading.Barrier(n)
+
+        def detect(_: int) -> Any:
+            barrier.wait(timeout=10)
+            return self.hook(tool_name="read_file", args={})  # `_call` patches os.environ, which is not thread-safe
+
+        with mock.patch.object(self.tools, "log_decision", side_effect=slow_log), \
+                mock.patch.object(self.dg, "open_kanban_ro", wraps=self.dg.open_kanban_ro) as opened, \
+                mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card}), ThreadPoolExecutor(n) as pool:
+            results = list(pool.map(detect, range(n)))
+        self.assertEqual([r["action"] for r in results], ["block"] * n)
+        self.assertTrue(all(r["message"].startswith("BLOCKED: role_drift:") for r in results))
+        self.assertEqual(len(self._rows(card)), 1)
+        self.assertEqual(opened.call_count, 1)
+
     def test_guard_fails_closed_and_kanban_block_always_passes(self):
         import sqlite3
         from unittest import mock

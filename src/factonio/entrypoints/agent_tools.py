@@ -370,8 +370,25 @@ def define_handoff_directive() -> Optional[dict[str, Any]]:
 
 
 ROLE_DRIFT_EXEMPT_TOOL = "kanban_block"
-# Card ids whose first `role_drift` detection in this process is already on the Decision Trail.
+# Card ids whose first `role_drift` detection in this process is already on the Decision Trail. Read and written
+# under `_ROLE_DRIFT_LOCK`: parallel tool calls and delegated children run the hook on concurrent threads.
 _ROLE_DRIFT_LOGGED: set[str] = set()
+_ROLE_DRIFT_LOCK = threading.Lock()
+
+
+def _log_role_drift_once(card: define_guardrails.DefineCard,
+                         findings: tuple[define_guardrails.DriftFinding, ...]) -> None:
+    """Append the Card's one ``role_drift`` row for this process; the Card is marked only after the append succeeds."""
+    if card.card_id in _ROLE_DRIFT_LOGGED:
+        return
+    with _ROLE_DRIFT_LOCK:
+        if card.card_id in _ROLE_DRIFT_LOGGED:
+            return
+        log_decision("role_drift", phase="define", actor="worker", card_id=card.card_id,
+                     workstream=card.workstream or None, result="blocked",
+                     why="A Define Card's checkout holds modified tracked files; editing them is Build work.",
+                     evidence=define_guardrails.role_drift_evidence(findings))
+        _ROLE_DRIFT_LOGGED.add(card.card_id)
 
 
 def role_drift_directive(card_id: str) -> Optional[dict[str, Any]]:
@@ -384,15 +401,10 @@ def role_drift_directive(card_id: str) -> Optional[dict[str, Any]]:
     findings = define_guardrails.role_drift_findings(card)
     if not findings:
         return None
-    if card.card_id not in _ROLE_DRIFT_LOGGED:
-        try:
-            log_decision("role_drift", phase="define", actor="worker", card_id=card.card_id,
-                         workstream=card.workstream or None, result="blocked",
-                         why="A Define Card's checkout holds modified tracked files; editing them is Build work.",
-                         evidence=define_guardrails.role_drift_evidence(findings))
-            _ROLE_DRIFT_LOGGED.add(card.card_id)
-        except Exception:  # the Trail row is evidence, not the gate: the block below stands either way
-            logger.warning("role_drift Decision Trail write failed for %s", card.card_id, exc_info=True)
+    try:
+        _log_role_drift_once(card, findings)
+    except Exception:  # the Trail row is evidence, not the gate: the block below stands either way
+        logger.warning("role_drift Decision Trail write failed for %s", card.card_id, exc_info=True)
     return {"action": "block", "message": define_guardrails.role_drift_message(findings)}
 
 
