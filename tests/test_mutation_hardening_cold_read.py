@@ -5,8 +5,12 @@ general path it short-circuits. Re-exported by the `mutation-core` modules that 
 
 from __future__ import annotations
 
+import itertools
+import math
+import re
 import sys
 import unittest
+from types import MappingProxyType
 
 from tests._env import PLUGIN_ROOT
 
@@ -29,6 +33,61 @@ class TestColdReadFastPathHardening(unittest.TestCase):
         for container in (tuple, list):
             self.assertEqual(vocabulary.scrub_public(container(["holdout/s1.md", "ok", 1])),
                              [vocabulary.HOLDOUT_REDACTED, "ok", 1])
+
+    def test_scrub_public_every_type_branch(self):
+        class Text(str):
+            pass
+
+        class Items(list):  # a list subclass that is not exactly `list`
+            pass
+
+        red, ok_text = vocabulary.HOLDOUT_REDACTED, Text("ok")
+        cases = [
+            ("ok", "ok"), ("holdout/a", red), ("é ok", "é ok"), ("tab\tok", "tab\tok"), ("ho\x1b[31mldout", red),
+            ("bad\ud800", "bad?"), (ok_text, ok_text), (Text("holdout/a"), red), (7, 7), (True, True), (None, None),
+            (1.5, 1.5), (math.inf, None), (-math.inf, None), (math.nan, None), (b"holdout", b"holdout"),
+            (MappingProxyType({"holdout_path": 1, "k": "holdout/x", "\ud800": 2, "n": 3}), {"k": red, "n": 3}),
+            ({"holdout": 1, 2: ["holdout/b", "ok"]}, {2: [red, "ok"]}), (Items(["holdout/c", 1]), [red, 1]),
+            (("ok", "holdout/d"), ["ok", red]), ((), []), ({}, {}),
+        ]
+        for value, want in cases:
+            got = vocabulary.scrub_public(value)
+            self.assertEqual((type(got), got), (type(want), want), repr(value))
+
+    def test_heading_cut_matches_multiline_regex_on_every_small_hash_text(self):
+        heading = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
+        for size in range(8):
+            for chars in itertools.product("#\n x\t", repeat=size):
+                text = "".join(chars)
+                want = next((m.start() for m in heading.finditer(text) if m.start() > 0), len(text))
+                self.assertEqual(stamps._first_heading_after_start(text), want, repr(text))
+
+    def test_heading_cut_scans_hash_heavy_lines_linearly(self):
+        class Counted(str):
+            """Counts the characters each `find` / `rfind` examines."""
+            work = 0
+
+            def find(self, sub, start=0, end=None):  # type: ignore[override]
+                end = len(self) if end is None else end
+                i = str.find(self, sub, start, end)
+                Counted.work += (end if i == -1 else i + len(sub)) - start
+                return i
+
+            def rfind(self, sub, start=0, end=None):  # type: ignore[override]
+                end = len(self) if end is None else end
+                i = str.rfind(self, sub, start, end)
+                Counted.work += end - (start if i == -1 else i)
+                return i
+
+        for body in ("x" + "##" * 4000, "a\nx" + "##" * 4000, ("x" + "##" * 200 + "\n") * 40,
+                     "a\n" + " " * 4000 + "x##", "a\n" + "b\n" * 4000 + "## Cut\n- c"):
+            Counted.work = 0
+            text = Counted(body)
+            want = next((m.start() for m in re.finditer(r"^[ \t]*##(?:[ \t]|$)", body, re.MULTILINE)
+                         if m.start() > 0), len(body))
+            self.assertEqual(stamps._first_heading_after_start(text), want)
+            self.assertLessEqual(Counted.work, 3 * len(body) + 3, (body[:12], Counted.work))
+            self.assertEqual(stamps.card_header_block(body), body[:want])
 
     def test_pr_ref_prefilters_keep_url_and_short_references(self):
         def ref(text: str) -> object:

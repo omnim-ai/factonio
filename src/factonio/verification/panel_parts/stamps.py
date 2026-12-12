@@ -80,13 +80,19 @@ def card_header_block(body: Any) -> str:
 
 def _first_heading_after_start(text: str) -> int:
     """Start of the first level-2 heading line after the first line (else ``len(text)``) of an LF-only text, found
-    by scanning for ``##`` instead of trying a multiline regex at every position."""
-    i = text.find("##", 1)
-    while i != -1:
-        start = text.rfind("\n", 0, i) + 1
-        if start > 0 and not text[start:i].strip(" \t") and text[i + 2:i + 3] in ("", " ", "\t", "\n"):
+    by scanning for ``##`` instead of trying a multiline regex at every position.
+
+    One forward pass: every ``rfind`` stays inside the span the preceding ``find`` already scanned, and a failed
+    candidate skips to the next line (any later ``##`` on it follows non-blank text), so the work is linear."""
+    pos = text.find("\n") + 1  # the first line never holds the cut
+    while pos:
+        i = text.find("##", pos)
+        if i == -1:
+            break
+        start = text.rfind("\n", pos - 1, i) + 1
+        if not text[start:i].strip(" \t") and text[i + 2:i + 3] in ("", " ", "\t", "\n"):
             return start
-        i = text.find("##", i + 1)
+        pos = text.find("\n", i) + 1
     return len(text)
 
 

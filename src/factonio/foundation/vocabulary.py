@@ -603,13 +603,9 @@ def scrub_public(value: Any) -> Any:
     cannot encode to UTF-8 (an unpaired surrogate) has each such code point replaced with ``?`` and such a key is
     dropped, so a public JSON response never fails to encode.
     """
-    kind = type(value)  # exact-type dispatch first: the hot JSON shapes skip the ABC checks below
+    kind = type(value)  # exact-type dispatch first: the hot JSON shapes skip the `Mapping` ABC check below
     if kind is str and value.isascii() and value.isprintable():  # UTF-8, and both barrier readings are `value`
         return HOLDOUT_REDACTED if HOLDOUT_RE.search(value) else value
-    if kind is dict:
-        return {k: scrub_public(v) for k, v in value.items() if _public_key(k)}
-    if kind is list or kind is tuple:
-        return [scrub_public(v) for v in value]
     if kind is int or kind is bool or value is None:
         return value
     if isinstance(value, str):
@@ -618,7 +614,7 @@ def scrub_public(value: Any) -> Any:
         return value if is_utf8_text(value) else value.encode("utf-8", "replace").decode("utf-8")
     if isinstance(value, float) and not math.isfinite(value):
         return None
-    if isinstance(value, Mapping):
+    if kind is dict or kind is not list and kind is not tuple and isinstance(value, Mapping):
         return {k: scrub_public(v) for k, v in value.items() if _public_key(k)}
     if isinstance(value, (list, tuple)):
         return [scrub_public(v) for v in value]
