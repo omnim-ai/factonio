@@ -599,6 +599,9 @@ def _changes(cards: Sequence[Card], registry: Mapping[str, Any]) -> dict[tuple[s
         pr = card.get("pr")
         if not isinstance(pr, Mapping) or not isinstance(pr.get("repo"), str) or type(pr.get("number")) is not int:
             continue
+        key = (pr["repo"].lower(), pr["number"])
+        if key in out:  # the value depends only on the key: `_registry_entry` matches case-insensitively
+            continue
         hit = _registry_entry(registry, pr["repo"])
         entry = dict(hit[1], slug=hit[0]) if hit else None
         try:
@@ -606,7 +609,7 @@ def _changes(cards: Sequence[Card], registry: Mapping[str, Any]) -> dict[tuple[s
         except ValueError:
             forge = None
         url = change_url(entry, pr["number"]) if entry else None
-        out[(pr["repo"].lower(), pr["number"])] = {"forge": forge, "url": url}
+        out[key] = {"forge": forge, "url": url}
     return out
 
 

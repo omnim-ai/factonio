@@ -14,7 +14,8 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from collections.abc import Mapping
+from typing import Any, Optional
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
@@ -120,7 +121,8 @@ def parse_arena_tag(body: Any) -> Optional[dict[str, Optional[str]]]:
     return {k: None if v is None or contains_holdout_reference(v) else v for k, v in tag.items()}
 
 
-def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str, Any]]] = None) -> Optional[dict[str, Any]]:
+def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str, Any]]] = None, *,
+                          header: Optional[str] = None) -> Optional[dict[str, Any]]:
     """``{mode, report_path}`` stamped on a workstream card, or ``None`` for cards without mode data.
 
     Sources, in order: the first ``- Workstream Mode:`` / ``- Mode:`` header line, the ``[define] [investigate]`` title tag, then a
@@ -128,14 +130,14 @@ def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str,
     ``- Investigation report path:`` line, else the latest run's ``metadata.report_path``.
     """
     body = str(task.get("body") or "")
-    header = _card_header_block(body)
+    header = _card_header_block(body) if header is None else header  # a caller's header is of this same body
     mode: Optional[str] = None
     m = _MODE_LINE_RE.search(header)
     if m and m.group(1) in WORKSTREAM_MODES:
         mode = m.group(1)
     elif "[define] [investigate]" in str(task.get("title") or "").lower():
         mode = "investigate"
-    else:
+    elif "Contract (" in body:  # every `_MODE_HEADINGS` heading contains it
         lines = {line.rstrip() for line in body.splitlines()}
         mode = next((k for heading, k in _MODE_HEADINGS if heading in lines), None)
     if mode is None:
@@ -257,8 +259,8 @@ def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def local_target_from_body(body: Any) -> Optional[dict[str, Any]]:
-    text = _card_header_block(body)
+def local_target_from_body(body: Any, *, header: Optional[str] = None) -> Optional[dict[str, Any]]:
+    text = _card_header_block(body) if header is None else header
     m = _LOCAL_TARGET_RE.search(text)
     if not m:
         return None
@@ -319,7 +321,8 @@ def extract_local_target(task: dict[str, Any], runs: list[dict[str, Any]]) -> Op
     return None
 
 
-def card_targets(task: dict[str, Any], runs: list[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+def card_targets(task: dict[str, Any], runs: list[dict[str, Any]], *, header: Optional[str] = None
+                 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """``(pr, local_target)``; at most one is set.
 
     A stamped local card has no PR, even if its branch name looks like ``a/b#1``. Verification cards
@@ -328,7 +331,7 @@ def card_targets(task: dict[str, Any], runs: list[dict[str, Any]]) -> tuple[Opti
     carrying a structured target (PR or local handoff) wins; free-text ``owner/repo#N`` mentions in the
     title/body/result (e.g. ``- GitHub Issue:`` or ``- Stack parent PR:`` lines) are only a fallback.
     """
-    stamped = local_target_from_body(task.get("body"))
+    stamped = local_target_from_body(task.get("body"), header=header)
     if stamped is not None:
         return None, stamped
     if classify_phase(task) in VERIFY_PHASES:

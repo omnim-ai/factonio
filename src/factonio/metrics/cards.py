@@ -47,7 +47,8 @@ from ..verification.panel import (
     text_or_none,
 )
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
-from .card_memo import CardMemo, decode_run_metadata, targets_once, workstream_mode_once
+from .card_memo import (CardMemo, decode_run_metadata, header_once, known_cards, remember_cards, targets_once,
+                        workstream_mode_once)
 from .card_summaries import WorkstreamKeys, enrich_with_summaries, latest_run_starts
 from .workstream_summary import (
     barrier_str,
@@ -222,7 +223,7 @@ def _load_snapshots(
                                                        memo=memo)}
     else:
         status, tasks, runs = query_workstreams_cards(db_path, workstreams=workstream_ids, assignee=assignee,
-                                                      conn=conn)
+                                                      conn=conn, known=known_cards(memo))
         decode_run_metadata(runs, memo)
         out = {t: ([_snapshot_row(r, runs.get(r["id"], []), memo) for r in tasks.get(t, [])], runs)
                if status == "ok" else None for t in workstream_ids}
@@ -811,7 +812,8 @@ def _thread_card(
     phase = classify_phase(r)
     verdict = card_verdict(phase, st, runs)
     # Each stamp parser reads only `card_header_block(body)`, which is idempotent: cut the header once per card.
-    header = card_header_block(r.get("body"))
+    header = header_once(r, memo)
+    header = card_header_block(r.get("body")) if header is None else header
     panel_tag = parse_panel_tag(header) if phase in VERIFY_PHASES else None
     arena_tag = parse_arena_tag(header)
     pr_ref, local_target = targets_once(r, runs, memo)
@@ -977,6 +979,7 @@ def _thread_card_page(
         if task_ids:
             runs_by_task = decode_run_metadata(load_runs_by_task(conn, task_ids), memo)
             parents_by_child = _card_parents(conn, task_ids)
+            remember_cards(rows, runs_by_task, memo)
         card_modes = _stamp_card_modes(rows, runs_by_task, memo)
         built = _build_thread_cards(rows, runs_by_task, parents_by_child, memo)
         return built, card_modes, latest_run_starts(runs_by_task), set(workstream_ids)

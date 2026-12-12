@@ -29,7 +29,8 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Optional
+from collections.abc import Iterable, Mapping
+from typing import Any, Callable, Optional
 
 from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from ..foundation.validators import SLUG_RE, is_full_sha

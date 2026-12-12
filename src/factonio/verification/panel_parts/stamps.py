@@ -65,11 +65,12 @@ def card_header_block(body: Any) -> str:
     """
     if not isinstance(body, str):
         return ""
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    text = body.replace("\r\n", "\n").replace("\r", "\n") if "\r" in body else body
     if _UNTRUSTED_HEADING_RE.match(text):
         return ""
-    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(text) if m.start() > 0), len(text))
-    return text[:cut]
+    # From index 1, `^` still only matches at a real line start, so this is the first heading after offset 0.
+    cut = _SECTION_HEADING_RE.search(text, 1)
+    return text if cut is None else text[:cut.start()]
 
 
 def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:

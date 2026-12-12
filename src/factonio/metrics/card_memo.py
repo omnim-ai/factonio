@@ -10,7 +10,9 @@ from __future__ import annotations
 from functools import partial
 from typing import Any, Callable, Optional
 
+from ..foundation.store_kanban import CARD_KEYS, KnownCards
 from ..verification.panel import card_targets, parse_json_dict, parse_workstream_mode
+from ..verification.panel_parts.stamps import card_header_block
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
 # ``(kind, card or run id)`` -> parse result of one read.
@@ -25,17 +27,28 @@ def _once(memo: Optional[CardMemo], key: tuple[str, Any], compute: Callable[[], 
     return memo[key]
 
 
+def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]:
+    """`card_header_block` of a ``str`` card body, cut at most once per card per read; ``None`` (callers cut their
+    own) for any other body."""
+    body = task.get("body")
+    if not isinstance(body, str):
+        return None
+    header: str = _once(memo, ("header", task["id"]), partial(card_header_block, body))
+    return header
+
+
 def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]) -> Targets:
     """`card_targets` resolved at most once per card per read; every caller gets its own ``pr`` / ``local_target``
     dict copies (they are embedded in, and may be stamped on, distinct card rows)."""
-    pr, local = _once(memo, ("targets", task["id"]), lambda: card_targets(task, runs))
+    pr, local = _once(memo, ("targets", task["id"]), lambda: card_targets(task, runs, header=header_once(task, memo)))
     return (None if pr is None else dict(pr), None if local is None else dict(local))
 
 
 def workstream_mode_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]
                          ) -> Optional[dict[str, Any]]:
     """`parse_workstream_mode` parsed at most once per card per read (callers only read the result)."""
-    mode: Optional[dict[str, Any]] = _once(memo, ("mode", task["id"]), lambda: parse_workstream_mode(task, runs))
+    mode: Optional[dict[str, Any]] = _once(memo, ("mode", task["id"]), lambda: parse_workstream_mode(
+        task, runs, header=header_once(task, memo)))
     return mode
 
 
@@ -47,3 +60,16 @@ def decode_run_metadata(runs_by_task: dict[str, list[dict[str, Any]]], memo: Opt
         for run in runs:
             run["metadata"] = _once(memo, ("metadata", run["id"]), partial(parse_json_dict, run.get("metadata")))
     return runs_by_task
+
+
+def remember_cards(rows: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]],
+                   memo: Optional[CardMemo]) -> None:
+    """Record each read card row (its `CARD_KEYS` values, copied now) and its runs for `known_cards`."""
+    if memo is not None:
+        for row in rows:
+            memo[("card", row["id"])] = ({k: row[k] for k in CARD_KEYS}, runs_by_task.get(row["id"], []))
+
+
+def known_cards(memo: Optional[CardMemo]) -> KnownCards:
+    """Every card `remember_cards` recorded in this read, keyed by task id."""
+    return {key[1]: value for key, value in (memo or {}).items() if key[0] == "card"}

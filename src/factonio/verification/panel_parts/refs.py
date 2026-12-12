@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping, Optional
+from collections.abc import Mapping
+from typing import Any, Optional
 
 
 # A Change target keeps its complete repository path (`owner/repo` or a GitLab `group/subgroup/.../repo`); a
@@ -22,6 +23,10 @@ _PR_URL_RES: tuple[re.Pattern[str], ...] = (
 # so a PR URL embedded in another URL's path or query string never does.
 _TEXT_TOKEN_RE = re.compile(r"(?<!\S)[(<{\"'`*_~]*\[[^\]\n]*\]\(([^\s()]+)\)|\S+")
 _TOKEN_WRAPPERS = "()<>[]{}\"'`*_~.,;:!?"
+# Necessary (never sufficient) conditions: every `_PR_URL_RES` match contains ``https://`` and every `_PR_REF_RE`
+# match ends ``/<segment>#<1-9>`` (or ``!``), so text without them skips that scan (exact prefilters).
+_URL_HINT = "https://"
+_REF_HINT_RE = re.compile(r"/[A-Za-z0-9_.-]+[#!][1-9]")
 
 
 def parse_json_dict(raw: Any) -> dict[str, Any]:
@@ -67,10 +72,12 @@ def extract_pr_ref(task: dict[str, Any], runs: list[dict[str, Any]]) -> Optional
 
 def pr_ref_from_text(task: dict[str, Any]) -> Optional[dict[str, Any]]:
     blob = f"{task.get('title') or ''}\n{task.get('body') or ''}\n{task.get('result') or ''}"
-    for tok in _TEXT_TOKEN_RE.finditer(blob):
+    for tok in _TEXT_TOKEN_RE.finditer(blob) if _URL_HINT in blob else ():
         found = _change_url_target((tok.group(1) or tok.group(0)).strip(_TOKEN_WRAPPERS))
         if found:
             return found
+    if _REF_HINT_RE.search(blob) is None:
+        return None
     for word in blob.split():
         m_ref = _PR_REF_RE.search(word.partition("://")[0])
         if m_ref:

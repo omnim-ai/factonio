@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Container, Iterable, Mapping, Optional, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any, Container, Optional
 
 from ...foundation.validators import FULL_SHA_RE
 from ...foundation.vocabulary import canonical_or_legacy

@@ -11,7 +11,8 @@ import uuid
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
+from collections.abc import Iterable, Mapping
+from typing import Any, Callable, Iterator, Optional
 
 from ..config.config import WORKSTREAM_MODES
 from ..foundation.validators import (

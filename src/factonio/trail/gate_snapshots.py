@@ -393,7 +393,11 @@ def is_gate_snapshot_due(snapshot: Optional[Mapping[str, Any]], now: datetime, *
 def public_gate_snapshot(snapshot: Any) -> Optional[dict[str, Any]]:
     """The `scrub_public`-cleaned normalized snapshot, or ``None`` when it does not normalize or still carries a
     barrier reference anywhere."""
-    clean = normalize_gate_snapshot(snapshot)
+    return _public_normalized(normalize_gate_snapshot(snapshot))
+
+
+def _public_normalized(clean: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """`public_gate_snapshot` of an already normalized snapshot (`normalize_gate_snapshot` is idempotent)."""
     if clean is None:
         return None
     public = scrub_public(clean)
@@ -453,7 +457,7 @@ def read_gate_snapshots_for_targets(targets: Iterable[Any]) -> list[dict[str, An
         if key is None or key in seen:
             continue
         seen.add(key)
-        public = public_gate_snapshot(_load_gate_file(directory, key))
+        public = _public_normalized(_load_gate_file(directory, key))
         if public is not None:
             out.append(public)
     return out

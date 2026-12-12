@@ -504,7 +504,7 @@ def clip_line(value: Any, limit: int) -> Optional[str]:
     if not isinstance(value, str) or contains_holdout_reference(value):
         return None
     if value.isascii():  # every ASCII whitespace or control character is a C0 control, DEL or the space itself
-        folded = value.translate(_ASCII_CONTROLS_TO_SPACE)
+        folded = value if value.isprintable() else value.translate(_ASCII_CONTROLS_TO_SPACE)
     else:
         folded = "".join(" " if ch.isspace() or unicodedata.category(ch)[0] == "C" else ch for ch in value)
     s = (re.sub(" +", " ", folded) if "  " in folded else folded).strip()
