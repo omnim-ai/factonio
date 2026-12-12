@@ -26,7 +26,6 @@ from collections.abc import Mapping
 from typing import Any, Callable, Hashable, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
-from ..metrics.card_scope import StatusShare
 from ..config import config
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
@@ -50,7 +49,6 @@ from ..metrics.workstream_summary import (
 from ..repos.forge import change_url, repo_forge_id
 from . import actions as actions, framing, ledger, memo, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
-from .status_shares import status_shares_key, status_version
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -62,6 +60,8 @@ from .watermark import (
     open_kanban,
     open_trail,
     read_fingerprints,
+    status_shares_key,
+    status_version,
     store_identities,
     trail_anchors,
     watermark_on,
@@ -709,7 +709,7 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
                    reads: Optional[dict[str, ReadSet]] = None,
-                   shares: Optional[dict[str, StatusShare]] = None) -> dict[str, WorkstreamView]:
+                   shares: Optional[dict[str, metrics.StatusShare]] = None) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
@@ -953,7 +953,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
                     json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
             grained = _grain_versions(bases, grain)
-            shares: dict[str, StatusShare] = {}
+            shares: dict[str, metrics.StatusShare] = {}
 
             def compute(own: list[str]) -> dict[str, Any]:
                 names_own = [n for n in own if n != _STATUS_SHARES]

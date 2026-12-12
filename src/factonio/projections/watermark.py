@@ -20,7 +20,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Hashable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -361,3 +361,13 @@ def decode_cursor(text: Any) -> Watermark:
     if encode_cursor(mark) != text:
         raise ValueError("cursor is not in canonical form")
     return mark
+
+
+def status_shares_key(paths: tuple[str, str]) -> tuple[str, str, str]:
+    """Memo key of the per-workstream `GET /status` shares (resolved store paths)."""
+    return ("status_shares", paths[0], paths[1])
+
+
+def status_version(mark: Watermark) -> Hashable:
+    """The `GET /status` ``counts`` memo version: `kanban.db` / `trail.db` watermark, lineage and registry."""
+    return (mark.k, mark.t, mark.lin, mark.fingerprints()["r"])

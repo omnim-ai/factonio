@@ -4,24 +4,14 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from typing import Optional
 
 from .. import trail
 from ..foundation.store_kanban import resolve_kanban_db_path
 from ..metrics.card_scope import StatusShare
 from . import memo
-from .watermark import Watermark
-
-
-def status_shares_key(paths: tuple[str, str]) -> tuple[str, str, str]:
-    """Memo key of the per-workstream `GET /status` shares (resolved store paths)."""
-    return ("status_shares", paths[0], paths[1])
-
-
-def status_version(mark: Watermark) -> Hashable:
-    """The `GET /status` ``counts`` memo version: `kanban.db` / `trail.db` watermark, lineage and registry."""
-    return (mark.k, mark.t, mark.lin, mark.fingerprints()["r"])
+from .watermark import Watermark, status_shares_key, status_version
 
 
 def status_shares(mark: Watermark) -> Optional[Mapping[str, StatusShare]]:
