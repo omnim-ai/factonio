@@ -61,6 +61,11 @@ The Card body carries the full contract for these modes; follow it on top of the
   7. acceptable cost and stop condition.
   Name a seeded-scale benchmark (a realistic multi-parent growing history) and, for API/store-backed Repositories, an `o11y_check` latency budget (`otel_traces` `max_p95_duration_ms` / `max_duration_ms`, Onboard reference `### Scale budgets`).
   Put the exact before/after benchmark command under Verification commands. Every Unit follows the 7 measurement mantras: identical inputs, warmup, repeated runs with variance, one change at a time, and no correctness regression.
+  When a journey contract covers the optimized journey, its `probe` is the benchmark and its contract target the bar; never pick a different number.
+- **Journey contracts (any mode):** the Card's `## Journey Contracts in Force` lists the owner's contracts (id, trigger, boundary signal, statistic, target, ceiling).
+  1. Inherit: name every journey the Units affect in `spec.md` (Technical approach) and add its evaluation (`hermes factonio harness journeys . --evidence <file> --json`) under Verification commands. A contract the Card withholds or marks invalid is an owner question (`needs_input`): never look it up in `harness journeys` (with or without `--evidence`) or `.factonio/harness.json`, which show it unfiltered.
+  2. Surface gaps: a user-facing journey the work changes with no contract, or a contract whose probe no longer reaches the real end boundary, becomes an owner question (`needs_input`, one question plus a recommended option), never an invented target.
+  3. Never weaken: never plan a raised target, an added or extended ceiling, a removed journey or an edited `probe` / `fixtures` to make work fit; a contract change is an owner Harness upgrade, outside the Task DAG.
 - **`investigate` (read-only):** a forensic / root-cause mode. Write only the investigation report at the path in the Card (`investigation.md`); do not write `spec.md`, a Task DAG, or Holdouts. Never edit, commit, or push source files, create branches, or open pull requests; run probes in a scratch directory. Speculative fixes are forbidden: recommend a follow-up `bug`, `feature`, `refactor`, or `perf` Workstream instead, and complete with `report_path` and `root_cause` in metadata.
 
 ## Core vs. Shell and Verification Rung (long form)

@@ -110,6 +110,20 @@ Never `pass` with these under `disclosed_limits`.
 
 `--run-read-only-probes` runs each read-only command twice. A git status, index or file mutation, a failure, or diverging output means a query has side effects: `verdict: "reject"`.
 
+### Journey contracts (`journey_perf`)
+
+The Card lists each journey contract in force. Where the probe is reachable from your checkout, re-run it and evaluate the evidence yourself with `hermes factonio harness journeys . --evidence <file> --json` (Factonio computes the statistic from raw samples; never trust a number the probe prints). A `failed` journey is `reject`; `within_ceiling` passes but goes in `summary`; a probe you cannot run (hardware, credentials, network) goes under `disclosed_limits` with the command and output (the required `journey_perf` hook still gates it in Mechanical Verification). Never edit a contract, probe or fixture to make it pass. Under a pinned receipt its `journey_results` are the hook's result: never re-run the hook command as declared; re-run the probe only as an Exploratory Check from your own fresh state, as evidence for the fidelity review below.
+
+**Independent fidelity review (code-blind).** A met statistic counts only if it measures the user's journey. Judge every journey from the Card's contract, the raw evidence and your own drive of the public entrypoint (never the probe source or the diff). Mechanical Verification already proved the mechanical rules (schema, stale or missing evidence, echoed fields, sample counts, loosening), so never repeat them:
+
+| Check | Reject when |
+| --- | --- |
+| Real user outcome | driving the journey yourself, the `end_boundary` signal fires before the useful result a user sees (a spinner, an empty list, a 202 or a first byte), or samples report success while the surface still shows a loading state |
+| Proxy vs end-to-end honesty | an `end_to_end` journey runs against a simulated provider, skips render or covers only a sub-path you can observe, `proxy_of` claims more than the run exercises, or a proxy number is presented as the end-to-end outcome |
+| Realistic workload | the run you observe is not the declared workload even though echoed fields match: a cold journey on a warm process or cache, a dataset far smaller than `workload.description`, or concurrent requests that are serialized |
+
+A fidelity failure is `reject`, described as inputs, observed and expected behavior (never probe source). Fidelity you cannot reach (no public surface, hardware, credentials or a real provider) goes under `disclosed_limits` as `journey-fidelity-unverified: <journey id> — <check> -> <command> -> <observed output>` and is stated in `summary`.
+
 ## Driving from the user's point of view (long form)
 
 Before each scenario, establish the preconditions a real user or caller would have, and avoid the gotchas that make a probe lie:

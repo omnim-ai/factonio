@@ -20,6 +20,7 @@ from ..foundation.store_kanban import create_workstream_task, resolve_calling_se
 from ..summaries import enqueue_best_effort
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
 from ..foundation.validators import make_workstream, validate_workstream_slug
+from .contracts import format_journey_section
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -290,6 +291,9 @@ def start_workstream(
             ctx, mode=canon_mode, spec_path=spec_path, holdout_dir=holdout_dir,
             report_path=report_path, acceptance_path=acceptance_path, repro_dir=repro_dir,
         )
+        journey_section = format_journey_section(repo_path)
+        if journey_section:
+            card_body += "\n" + journey_section
         recall_section, recall_count = definition_recall([full_repo, slug], request, workstream)
         if recall_section:
             card_body += "\n" + recall_section

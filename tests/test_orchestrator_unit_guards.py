@@ -724,5 +724,182 @@ class TestToolNullFlags(unittest.TestCase):
             self.assertIs(ok.get("ok"), True, ok)  # an omitted flag keeps its False default
 
 
+class TestJourneyContractPropagation(unittest.TestCase):
+    """Unit 6 (`journey-phase-workflow`): Define, Build and both Verify Card bodies list the journey contracts in
+    force with the no-weakening line; journey-free repositories render exactly as before."""
+
+    CEILING = {"value": 1200.25, "owner": "Owner Name", "reason": "private reason", "review_by": "2027-01-31"}
+
+    def _hooks(self, **overrides: Any) -> list[dict[str, Any]]:
+        from tests.test_journey_contracts import hook, journey, report
+
+        warm = journey(id="app.warm", cache="warm", statistic="p95", target=800.5, target_comparison=None,
+                       samples={"min": 20, "warmup": 0, "max_failures": 0, "timeout_ms": 5000}, ceiling=self.CEILING)
+        return [{"name": "lint", "kind": "static_check", "command": "true", "optional": False},
+                hook(report=report(journey(**overrides), warm))]
+
+    def test_lines_render_contract_fields_and_never_owner_text(self):
+        from factonio.orchestrator.contracts import (JOURNEY_BLIND_LINE, JOURNEY_NO_WEAKENING_LINE,
+                                                     contract_journey_lines)
+
+        lines = contract_journey_lines(self._hooks(), forbid_holdout=False)
+        self.assertEqual(contract_journey_lines(self._hooks()), [*lines[:-1], JOURNEY_BLIND_LINE])
+        self.assertEqual(lines, [
+            "- Journey `app.cold-open` (hook `journeys`): trigger `user opens the sidebar`; ends at signal "
+            "`sidebar.rows`; `max` < 2000 ms (proxy, first_useful_result, cold); no ceiling",
+            "- Journey `app.warm` (hook `journeys`): trigger `user opens the sidebar`; ends at signal `sidebar.rows`; "
+            "`p95` <= 800.5 ms (proxy, first_useful_result, warm); ceiling 1200.25 ms until 2027-01-31",
+            JOURNEY_NO_WEAKENING_LINE])
+        self.assertNotIn("Owner Name", "".join(lines))
+        self.assertNotIn("private reason", "".join(lines))
+        for phrase in ("never edit, remove or move a journey", "`needs_input`", "harness journeys . --json"):
+            self.assertIn(phrase, JOURNEY_NO_WEAKENING_LINE)
+
+    def test_legacy_invalid_and_unsafe_contracts_fail_closed(self):
+        from factonio.orchestrator.contracts import contract_journey_lines
+
+        legacy = [{"name": "lint", "kind": "static_check", "command": "true"}, "junk", {"report": "x"},
+                  {"name": "junit", "kind": "custom", "report": {"parser": "junit", "path": "r.xml"}}]
+        self.assertEqual(contract_journey_lines(legacy), [])
+        self.assertEqual(contract_journey_lines([]), [])
+        invalid = self._hooks(statistic="p99")  # p99 needs samples.min >= 100: never rendered as if valid
+        self.assertEqual(contract_journey_lines(invalid, forbid_holdout=False)[0], (
+            "- Journey hook `journeys`: invalid contract (`hermes factonio harness check . --json` lists the errors); "
+            "never relax it to pass."))
+        self.assertEqual(contract_journey_lines(invalid)[0], (
+            "- Journey hook `journeys`: invalid contract (ask the owner (`needs_input`)); never relax it to pass."))
+        self.assertNotIn("app.warm", "".join(contract_journey_lines(invalid)))
+        hidden = self._hooks(trigger="replays holdout/s1.md")
+        strict, relaxed = contract_journey_lines(hidden), contract_journey_lines(hidden, forbid_holdout=False)
+        self.assertIn("- Journey `app.cold-open` (hook `journeys`): trigger (withheld);", strict[0])
+        self.assertIn("trigger `replays holdout/s1.md`", relaxed[0])
+        self.assertIn("trigger (withheld)", contract_journey_lines(self._hooks(trigger="a `b` c"))[0])
+        unnamed = self._hooks()
+        unnamed[1]["name"] = "holdout-perf"
+        ticked = self._hooks()
+        ticked[1]["name"] = "a`b"
+        self.assertEqual(contract_journey_lines(ticked, forbid_holdout=False)[0], (
+            "- 2 journey contract(s) withheld from this card (unsafe text): list them with `hermes factonio harness "
+            "journeys . --json`."))
+        self.assertTrue(contract_journey_lines(unnamed)[0].startswith(
+            "- 2 journey contract(s) withheld from this card: never look them up"))
+
+    def test_blind_cards_never_point_at_an_unfiltered_lookup(self):
+        """Withholding is not undone by a footer, the invalid-contract fallback or the evidence pointer: blind
+        lines never direct a lookup that prints the withheld contract (synthetic restricted strings only)."""
+        from factonio.orchestrator.contracts import (JOURNEY_BLIND_LINE, JOURNEY_RULE, JOURNEY_WITHHELD_BLIND_LINE,
+                                                     contract_journey_lines)
+
+        unnamed = self._hooks()
+        unnamed[1]["name"] = "holdout-perf"
+        cases = {"withheld_id": (self._hooks(id="holdout.s1"), 1), "withheld_signal": (
+            self._hooks(end_boundary={"description": "row rendered", "signal": "holdout.rows"}), 1), "withheld_hook": (unnamed, 2),
+            "invalid": (self._hooks(statistic="p99", trigger="replays holdout/s1.md"), 0)}
+        for case, (hooks, count) in cases.items():
+            with self.subTest(case=case):
+                lines = contract_journey_lines(hooks)
+                text = "\n".join(lines)
+                self.assertEqual(lines[-1], JOURNEY_RULE)
+                for leak in ("holdout", "List them with", "--evidence <file>", "harness check . --json"):
+                    self.assertNotIn(leak, text.replace(JOURNEY_WITHHELD_BLIND_LINE.format(count=count), ""))
+                self.assertEqual(JOURNEY_WITHHELD_BLIND_LINE.format(count=count) in lines, bool(count))
+        safe = contract_journey_lines(self._hooks(trigger="replays holdout/s1.md"))
+        self.assertEqual(safe[-1], JOURNEY_BLIND_LINE)  # only the trigger is withheld; evidence never prints it
+        self.assertNotIn("List them with", "\n".join(safe))
+        for phrase in ("never look them up", "`--evidence`", "`.factonio/harness.json`", "(`needs_input`)"):
+            self.assertIn(phrase, JOURNEY_WITHHELD_BLIND_LINE)
+        for ref in ("build/references/workflow-reference.md", "define/references/spec-and-modes-reference.md"):
+            text = (PLUGIN_ROOT / "skills" / ref).read_text(encoding="utf-8")
+            self.assertIn("withholds", text.split("--evidence <file> --json`", 1)[1].split("\n", 1)[0], ref)
+
+    def _harness(self, home: Path, hooks: list[dict[str, Any]]) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        res = bootstrap_verify_harness(str(_register(home)), hooks=hooks)
+        self.assertTrue(res["written"], res)
+
+    def _bodies(self) -> dict[str, str]:
+        from factonio.orchestrator import spawn_build_card, spawn_verification_pair, start_workstream
+
+        ids = {"define": start_workstream(REPO, "Plan it")["task_id"],
+               "build": spawn_build_card(REPO, WS, "Unit A", "Do A")["task_id"]}
+        pair = spawn_verification_pair(REPO, WS, 5)
+        ids.update(code=pair["verify_code_task_id"], behavior=pair["verify_behavior_task_id"])
+        return {phase: _tasks()[tid]["body"] for phase, tid in ids.items()}
+
+    def test_every_phase_card_inherits_the_contracts(self):
+        with isolated_hermes_home() as home:
+            self._harness(home, self._hooks())
+            bodies = self._bodies()
+        for phase, body in bodies.items():
+            with self.subTest(phase=phase):
+                self.assertIn("- Journey `app.cold-open` (hook `journeys`)", body)
+                self.assertIn("`p95` <= 800.5 ms (proxy, first_useful_result, warm); ceiling 1200.25 ms", body)
+                self.assertEqual(body.count("- Journey contracts are the owner's yardstick"), 1)
+        for phase in ("define", "code"):
+            self.assertIn("## Journey Contracts in Force\n- Journey `app.cold-open`", bodies[phase])
+        self.assertLess(bodies["build"].index("## Repo Verification Contract"), bodies["build"].index("- Journey"))
+        self.assertLess(bodies["behavior"].index("## Repo Verification Harness"),
+                        bodies["behavior"].index("- Journey"))
+
+    def test_journey_free_harness_cards_carry_no_journey_text(self):
+        with isolated_hermes_home() as home:
+            self._harness(home, self._hooks()[:1])
+            bodies = self._bodies()
+        for phase, body in bodies.items():
+            with self.subTest(phase=phase):
+                self.assertNotIn("Journey", body)
+        self.assertIn("## Repo Verification Contract", bodies["build"])
+
+    def test_holdout_text_never_reaches_holdout_blind_cards(self):
+        with isolated_hermes_home() as home:
+            self._harness(home, self._hooks(trigger="replays holdout/s1.md"))
+            bodies = self._bodies()
+        for phase in ("define", "build", "code"):
+            self.assertIn("trigger (withheld)", bodies[phase])
+        self.assertIn("trigger `replays holdout/s1.md`", bodies["behavior"])
+        self.assertIn("## Repo Verification Contract", bodies["build"])
+
+    def test_withheld_contracts_are_not_looked_up_by_blind_cards(self):
+        with isolated_hermes_home() as home:
+            self._harness(home, self._hooks(id="holdout.s1"))
+            bodies = self._bodies()
+        for phase in ("define", "build", "code"):
+            with self.subTest(phase=phase):
+                self.assertIn("- 1 journey contract(s) withheld from this card: never look them up", bodies[phase])
+                for leak in ("holdout.s1", "List them with", "journeys . --evidence"):
+                    self.assertNotIn(leak, bodies[phase])
+        self.assertIn("- Journey `holdout.s1`", bodies["behavior"])
+        self.assertIn("List them with `hermes factonio harness journeys . --json`", bodies["behavior"])
+
+
+class TestBehaviorJourneyFidelityReview(unittest.TestCase):
+    """Unit 6: the Behavior Check workflow itself (not Code Check) judges journey fidelity code-blind."""
+
+    SKILL_DIR = PLUGIN_ROOT / "skills" / "verify-behavior"
+
+    def test_reference_requires_all_three_fidelity_checks_with_rerun(self):
+        ref = (self.SKILL_DIR / "references" / "harness-and-verdict-reference.md").read_text(encoding="utf-8")
+        journey = ref.split("### Journey contracts (`journey_perf`)", 1)[1].split("\n## ", 1)[0]
+        review = journey.split("**Independent fidelity review", 1)[1]
+        for check in ("| Real user outcome |", "| Proxy vs end-to-end honesty |", "| Realistic workload |"):
+            self.assertGreater(len(review.split(check, 1)[1].split("\n", 1)[0].strip(" |")), 40, check)
+        for needle in ("harness journeys . --evidence <file> --json", "never trust a number the probe prints",
+                       "your own drive of the public entrypoint", "never the probe source or the diff",
+                       "never repeat them", "`journey-fidelity-unverified: <journey id>", "`disclosed_limits`",
+                       "in `summary`", "A fidelity failure is `reject`", "its `journey_results` are the hook's result",
+                       "never re-run the hook command as declared"):
+            self.assertIn(needle, journey)
+        for needle in ("spinner", "simulated provider", "`proxy_of`", "cold", "concurrent"):
+            self.assertIn(needle, review)
+
+    def test_skill_step_points_to_fidelity_review(self):
+        skill = (self.SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        step = skill.split("- **Journey contracts:**", 1)[1].split("\n", 1)[0]
+        for needle in ("re-run each journey `probe`", "never trust a probe's statistic",
+                       "Judge fidelity (reference): real outcome, honest proxy, realistic workload."):
+            self.assertIn(needle, step)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,10 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             " invariant; assign enforceable rules to executable rungs (types, lints, AST/architecture checks, tests, or"
             " `.factonio/` hooks) and delete superseded prose.",
         )),
+        ("journey_contracts_inherited", "Inherits journey contracts; never proposes relaxing one", (
+            "**Journey contracts:** inherit the Card's journeys, list affected ones in `spec.md`, ask the owner"
+            " about coverage gaps, never propose relaxing one; `perf` benchmarks with its `probe`.",
+        )),
     ),
     "build": (
         ("executable_guards_over_prose", "Prefers executable guards over growing agent-facing prose", (
@@ -31,6 +35,10 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
         ("fail_closed_validation_and_keys", "Scrubs validation errors and never masks canonical null with legacy keys", (
             "; never echo raw untrusted/sensitive inputs in validation errors unscrubbed or let nullish-coalescing (`??`)"
             " fallbacks onto retired/legacy keys mask explicit canonical `null`/invalid values.",
+        )),
+        ("journey_contracts_never_edited", "Never edits journey contracts, probes or fixtures", (
+            "**Journey contracts:** never edit one, its `probe` or `fixtures` (no Specification authorizes it);"
+            " block `needs_input` instead.",
         )),
     ),
     "verify-code": (
@@ -51,6 +59,11 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             " architecture markdown) restating code/types/file layouts or documenting a mechanically enforceable rule"
             " instead of encoding it in executable checks.",
         )),
+        ("journey_probe_fidelity", "Judges journey probe fidelity beyond mechanical loosening", (
+            "**Journey probe fidelity:** a changed journey `probe`/`fixtures` must observe the real end boundary,"
+            " label proxies honestly and use a realistic workload; weakening a contract is `reject` absent an"
+            " owner `accepted_journey_loosening`.",
+        )),
     ),
     "verify-behavior": (
         ("exploratory_checks_only", "Runs only Exploratory Checks under a pinned Mechanical Verification receipt", (
@@ -62,6 +75,13 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             "with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or isolated inputs",
             "a scenario is never `inconclusive` merely because it runs a test command", "UI/visual fidelity",
             "`blackbox_mode: mechanical_only`", "Behavior Check is skipped entirely", "`mechanical_verify_receipt`",
+        )),
+        ("journey_independent_evaluation", "Evaluates journey evidence independently where reachable", (
+            "**Journey contracts:** where reachable, re-run each journey `probe` and evaluate its evidence"
+            " yourself (`harness journeys . --evidence <file>`); never trust a probe's statistic.",
+        )),
+        ("journey_fidelity_review", "Judges journey fidelity code-blind: real outcome, proxy honesty, workload", (
+            "Judge fidelity (reference): real outcome, honest proxy, realistic workload.",
         )),
     ),
     "orchestrator": (
@@ -88,6 +108,10 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             " Repository tool, scaffold the Factonio default starter, migrate to the recommended Top-4 toolkit, or"
             " record a schema-v4 `gap_waiver` with the owner's rationale; nothing in the Repository is edited without that"
             " answer.",
+        )),
+        ("journey_discover_ask_adopt", "Discovers journeys and asks the owner; never invents budgets", (
+            "**Journey contracts:** find existing latency expectations and probes, ask the owner in the 3b batch,"
+            " never invent a target or budget (reference §8).",
         )),
     ),
 }

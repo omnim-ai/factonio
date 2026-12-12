@@ -44,6 +44,7 @@ from .verify_cards import (
     verify_models,
     verify_task_ids,
 )
+from .contracts import format_journey_section
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 
 
@@ -104,6 +105,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
     stamps = mechanical_verify_sections(gate)
     proven = bool(stamps[0]) and mapping_or_empty((gate or {}).get("receipt")).get("harness_present") is True
     hint_section, harness_section = verify_harness_hint(repo_path, local, run_hint, proven)
+    journeys = format_journey_section(repo_path)
     target_why = (
         f"Local branch {local['branch']} (base {local['base_branch']}) at {local['head_sha'][:12]}"
         if local
@@ -129,6 +131,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "mv_stamps": stamps,
         "mv_evidence": {"mechanical_verify_decision_id": gate.get("decision_id"), "mechanical_verify": mv_summary(gate)} if gate else {},
         "diff_forge": diff_forge_kwargs(repo, pr),
+        "code_journeys": f"\n{journeys}" if journeys else "",
         "common": {
             "full_repo": full_repo,
             "repo_path": repo_path,
@@ -203,7 +206,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     code_lane_model = phase_model_kwargs("verify", ctx["slug"], subphase="verify_code")
     behavior_lane_model = None if receipt is not None else phase_model_kwargs("verify", ctx["slug"], subphase="verify_behavior")
     bb_id: Optional[str] = None
-    diff_body = diff_card_body(**ctx["common"], **ctx["diff_forge"]) + diff_suffix
+    diff_body = diff_card_body(**ctx["common"], **ctx["diff_forge"]) + ctx["code_journeys"] + diff_suffix
     bb_body = None if behavior_lane_model is None else blackbox_card_body(
         **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
         acceptance_path=ctx["acceptance_path"]) + bb_suffix
@@ -262,7 +265,8 @@ def panel_lane_bodies(ctx: dict[str, Any], panel_id: str, entry: dict[str, Any],
                       suffixes: tuple[str, str]) -> tuple[str, str]:
     panel_line = panel_card_line(panel_id, entry)
     diff_body = (
-        diff_card_body(**ctx["common"], **ctx["diff_forge"], panel_line=panel_line) + PANEL_LANE_NOTE + suffixes[0]
+        diff_card_body(**ctx["common"], **ctx["diff_forge"], panel_line=panel_line) + ctx["code_journeys"]
+        + PANEL_LANE_NOTE + suffixes[0]
     )
     bb_body = (
         blackbox_card_body(**ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],

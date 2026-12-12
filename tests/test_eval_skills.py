@@ -1872,10 +1872,10 @@ class TestSkillContractRubric(unittest.TestCase):
     """Mechanical Verification, `.factonio/formal/` gate-integrity and executable-over-prose skill contracts."""
 
     CONTRACT_SKILLS = {
-        "define": ["executable_checks_over_prose"], "verify-behavior": ["exploratory_checks_only"],
-        "build": ["executable_guards_over_prose", "fail_closed_validation_and_keys"],
-        "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity", "agent_prose_bloat_audit"],
-        "orchestrator": ["mechanical_verification_gate"], "onboard": ["adopt_first", "owner_approval_before_execution", "gap_upgrade_via_clarify"],
+        "define": ["executable_checks_over_prose", "journey_contracts_inherited"], "verify-behavior": ["exploratory_checks_only", "journey_independent_evaluation", "journey_fidelity_review"],
+        "build": ["executable_guards_over_prose", "fail_closed_validation_and_keys", "journey_contracts_never_edited"],
+        "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity", "agent_prose_bloat_audit", "journey_probe_fidelity"],
+        "orchestrator": ["mechanical_verification_gate"], "onboard": ["adopt_first", "owner_approval_before_execution", "gap_upgrade_via_clarify", "journey_discover_ask_adopt"],
     }
 
     @staticmethod
