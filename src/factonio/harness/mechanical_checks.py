@@ -281,6 +281,18 @@ def public_error(text: str, hidden: tuple[str, ...]) -> str:
     return redact_holdout_text(text)
 
 
+def public_gate(gate: Mapping[str, Any], removed: Sequence[str], hidden: tuple[str, ...]) -> dict[str, Any]:
+    """``gate`` (a `detect_harness_gate_loosening` result) as public ``{checked, loosened, findings}`` (fail closed:
+    ``removed`` harness files or a non-``False`` ``loosened`` count as loosened), plus its scrubbed structured
+    ``loosened_journeys`` only when there are some, so a journey-free result keeps its legacy bytes."""
+    findings = [*removed, *(public_error(str(f), hidden) for f in gate.get("findings") or [])]
+    out = {"checked": bool(gate.get("checked") or removed),
+           "loosened": bool(removed) or gate.get("loosened") is not False, "findings": findings}
+    journeys = [{k: public_error(str(e.get(k, "")), hidden) for k in ("hook", "journey", "reason")}
+                for e in gate.get("loosened_journeys") or [] if isinstance(e, Mapping)]
+    return {**out, "loosened_journeys": journeys} if journeys else out
+
+
 def _inventory(holdout_dir: Optional[str | Path], unit: Optional[str]
                ) -> tuple[Optional[list[dict[str, Any]]], tuple[str, ...]]:
     """``(holdout_scenarios, hidden)``: the read-only prose inventory, or ``None`` (unclassified, so Exploratory Checks are
@@ -331,6 +343,7 @@ def run_mechanical_checks(
     flags = harness_flags(chk)
     ok = all(flags.values())
     required_hooks, hook_results = hook_evidence(chk, worktree_paths=_path_spellings(target["path"]), hidden=hidden)
+    gate = public_gate(chk.get("gate_loosening") or {}, (), hidden)
     return {
         "ok": ok,
         "ran": True,
@@ -342,4 +355,5 @@ def run_mechanical_checks(
         "holdout_scenarios": scenarios,
         "errors": [public_error(str(e), hidden) for e in chk.get("errors") or []],
         **({} if clean_unit is None else {"unit": clean_unit}),
+        **({"gate_loosening": gate} if "loosened_journeys" in gate else {}),
     }

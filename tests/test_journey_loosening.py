@@ -245,24 +245,77 @@ class TestJourneyLooseningGate(unittest.TestCase):
             self.assertEqual(merged["findings"], gate["findings"])
             self.assertEqual(merge_gate(unchecked_gate(None), gate)["loosened_journeys"], gate["loosened_journeys"])
 
-    def test_mechanical_verify_fails_closed_on_journey_loosening(self) -> None:
-        from factonio.harness import run_mechanical_verify_local
+    def test_mechanical_verify_and_run_mechanical_checks_report_structured_journeys(self) -> None:
+        from factonio.harness import run_mechanical_checks, run_mechanical_verify_local
         from factonio.repos import add_repo
 
+        entry = {"hook": "journeys", "journey": "app.cold-open", "reason": "raises `target` from 2000 to 2500 ms"}
         with isolated_hermes_home() as home:
             repo = _journey_repo(home, _hooks())
             base = _git(repo, "rev-parse", "HEAD")
-            self._edit(repo, samples={"min": 5, "warmup": 1, "max_failures": 2, "timeout_ms": 10000})
-            head = _commit_all(repo, "tolerate failures")
+            self._edit(repo, target=2500)
+            head = _commit_all(repo, "relax the target")
             add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
             approve_test_repo("acme/svc")
             res = run_mechanical_verify_local("acme/svc", head_sha=head, base_ref=base)
+            self.assertEqual((res["mechanical_checks"]["status"], res["gate_loosening"]["loosened"]), ("fail", True))
+            self.assertEqual(res["gate_loosening"]["loosened_journeys"], [entry])
+            self.assertIn(f"Gate loosening: journey 'app.cold-open' of hook 'journeys' raises `target` from 2000 to "
+                          f"2500 ms (vs {base[:12]})", res["gate_loosening"]["findings"])
+            mech = run_mechanical_checks("acme/svc", base_ref=base)
+            self.assertFalse(mech["ok"])
+            self.assertEqual((mech["gate_loosening"]["loosened"], mech["gate_loosening"]["loosened_journeys"]),
+                             (True, [entry]))
+            _git(repo, "rm", "-rq", ".factonio")
+            gone = _commit_all(repo, "drop the harness")
+            res = run_mechanical_verify_local("acme/svc", head_sha=gone, base_ref=base)
             self.assertEqual(res["mechanical_checks"]["status"], "fail")
-            self.assertTrue(res["gate_loosening"]["loosened"])
-            self.assertIn("journey 'app.cold-open' of hook 'journeys' raises `samples.max_failures` from 0 to 2",
-                          " ".join(res["gate_loosening"]["findings"]))
-            self.assertNotIn("loosened_journeys", res["gate_loosening"])
+            self.assertEqual(res["gate_loosening"]["loosened_journeys"],
+                             [{"hook": "journeys", "journey": "app.cold-open", "reason": "removes the journey"}])
+            self.assertIn("Gate loosening: .factonio/harness.json committed at the base was removed",
+                          res["gate_loosening"]["findings"])
 
+    def test_journey_free_mechanical_results_keep_their_legacy_shape(self) -> None:
+        from factonio.harness import run_mechanical_checks, run_mechanical_verify_local
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            repo = _journey_repo(home, [{"name": "lint", "kind": "static_check", "command": "true"}])
+            base = _git(repo, "rev-parse", "HEAD")
+            add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+            approve_test_repo("acme/svc")
+            res = run_mechanical_verify_local("acme/svc", head_sha=base, base_ref=base)
+            self.assertEqual(res["gate_loosening"], {"checked": True, "loosened": False, "findings": []})
+            self.assertNotIn("gate_loosening", run_mechanical_checks("acme/svc", base_ref=base))
+
+    def test_setup_tamper_merge_and_scrub_keep_public_journey_entries(self) -> None:
+        from factonio.harness import mechanical_verify as mv
+        from factonio.harness.mechanical_checks import public_gate
+
+        hidden = ("/secret/holdout",)
+        raw = {"checked": True, "loosened": True, "findings": ["Gate loosening: x"], "loosened_journeys": [
+            {"hook": "journeys", "journey": "app.cold-open", "reason": "changes /secret/holdout/a.json"}, "junk"]}
+        scrubbed = {"hook": "journeys", "journey": "app.cold-open", "reason": "changes [scenario-dir]/a.json"}
+        self.assertEqual(public_gate(raw, ["removed"], hidden), {
+            "checked": True, "loosened": True, "findings": ["removed", "Gate loosening: x"],
+            "loosened_journeys": [scrubbed]})
+        legacy = {"checked": True, "loosened": False, "findings": [], "loosened_journeys": []}
+        self.assertEqual(public_gate(legacy, [], ()), {"checked": True, "loosened": False, "findings": []})
+        second = {**raw, "loosened_journeys": [*raw["loosened_journeys"], {"hook": "h", "journey": "j", "reason": "r"}]}
+        facade = mock.Mock()
+        facade.return_value.detect_harness_gate_loosening.side_effect = [raw, second]
+        with mock.patch.object(mv, "facade", facade), mock.patch.object(mv, "_removed_harness_files", return_value=[]):
+            merged = mv._tamper_gate(Path("/w"), ("base", "head", "base"), hidden)
+        self.assertEqual(merged["loosened_journeys"], [scrubbed, {"hook": "h", "journey": "j", "reason": "r"}])
+        self.assertEqual(merged["findings"], ["Gate loosening: x"])
+        facade.return_value.detect_harness_gate_loosening.side_effect = OSError("broken /w")
+        with mock.patch.object(mv, "facade", facade):
+            self.assertNotIn("loosened_journeys", mv._tamper_gate(Path("/w"), ("base",), hidden))
+        result = {"public_errors": [], "formal_spec": {"errors": []}, "git_advisories": {},
+                  "gate_loosening": {"findings": [], "loosened_journeys": [
+                      {"hook": "h", "journey": "j", "reason": "changes /tmp/clone-1/x.json"}]}}
+        out = mv._scrub_worktree_paths(result, ("/tmp/clone-1",), ())
+        self.assertNotIn("/tmp/clone-1", json.dumps(out["gate_loosening"]))
 
 if __name__ == "__main__":
     unittest.main()

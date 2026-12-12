@@ -24,6 +24,7 @@ from .mechanical_checks import (
     hook_evidence,
     optional_hook_evidence,
     public_error,
+    public_gate as _gate,
     remove_temp_dir,
     resolve_holdout_scope,
     supported_kwargs,
@@ -511,12 +512,6 @@ def _removed_harness_files(work: Path, base_ref: str) -> list[str]:
             for rel in names if existed_at(work, base_ref, rel) and not os.path.lexists(work / rel)]
 
 
-def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> dict[str, Any]:
-    findings = [*removed, *(public_error(str(f), hidden) for f in gate.get("findings") or [])]
-    return {"checked": bool(gate.get("checked") or removed),
-            "loosened": bool(removed) or gate.get("loosened") is not False, "findings": findings}
-
-
 def failing_hook_error(entry: Mapping[str, Any]) -> Optional[str]:
     """The public error line of one failing ``hook_results`` entry (with its `failing_hook_diagnostics`), ``None``
     for a passing one: ``Required hook '<name>' exited <code>: <excerpt>`` (or ``timed out after <n>s``), ending
@@ -706,8 +701,10 @@ def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> 
     """Strictly read-only gate loosening of the setup-tampered ``work`` against each of ``refs`` (the base, and the
     target commit so setup-only removals of gates the target added are named too), merged without duplicates."""
     gates = [_ref_tamper_gate(work, ref, hidden) for ref in dict.fromkeys(refs)]
-    return {"checked": any(g["checked"] for g in gates), "loosened": any(g["loosened"] for g in gates),
-            "findings": list(dict.fromkeys(f for g in gates for f in g["findings"]))}
+    merged = {"checked": any(g["checked"] for g in gates), "loosened": any(g["loosened"] for g in gates),
+              "findings": list(dict.fromkeys(f for g in gates for f in g["findings"]))}
+    journeys = {json.dumps(j, sort_keys=True): j for g in gates for j in g.get("loosened_journeys") or []}
+    return {**merged, "loosened_journeys": list(journeys.values())} if journeys else merged
 
 
 def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gate: dict[str, Any]) -> dict[str, Any]:
@@ -973,10 +970,14 @@ def _worktree_paths(run: RunDir, wt: Path) -> PathSpellings:
 
 
 def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: tuple[str, ...]) -> dict[str, Any]:
-    """No temp clone path or hidden scenario reference in ``public_errors``, ``gate_loosening.findings``,
-    ``formal_spec.errors`` or the ``git_advisories`` path lists and hints."""
+    """No temp clone path or hidden scenario reference in ``public_errors``, ``gate_loosening.findings`` /
+    ``loosened_journeys``, ``formal_spec.errors`` or the ``git_advisories`` path lists and hints."""
     advisories = result["git_advisories"]
     for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"),
                         (result["formal_spec"], "errors"), *((advisories, k) for k in _ADVISORY_LISTS)):
         holder[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in holder.get(key) or []]
+    gate = result["gate_loosening"]
+    if "loosened_journeys" in gate:
+        gate["loosened_journeys"] = [{k: public_error(scrub_worktree_paths(str(v), paths), hidden) for k, v in j.items()}
+                                     for j in gate["loosened_journeys"]]
     return result
