@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import gc
 import json
 import shutil
 import sqlite3
@@ -1668,6 +1669,30 @@ class TestColdReadWorkCounts(unittest.TestCase):
             totals = [sum(work[key]) for work in (small, mid, large)]
             self.assertEqual(totals[2] - totals[1], totals[1] - totals[0], (key, totals))
         self.assertEqual(large["all_cuts"] - mid["all_cuts"], mid["all_cuts"] - small["all_cuts"])
+
+    def test_the_cold_projection_triggers_no_cyclic_collection(self):
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        self.addCleanup(gc.set_threshold, *gc.get_threshold())
+        gc.enable()
+        gc.set_threshold(1)  # any container allocation collects, unless the collector is paused
+        collections: list[int] = []
+        project = ws._project_batch
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            def on_gc(phase: str, info: dict[str, Any]) -> None:
+                if phase == "start":
+                    collections.append(info["generation"])
+
+            gc.callbacks.append(on_gc)
+            try:
+                return project(*args, **kwargs)
+            finally:
+                gc.callbacks.remove(on_gc)
+
+        with _home() as home, mock.patch.object(ws, "_project_batch", side_effect=counted) as batches:
+            _seed_scale(home, 6)
+            self.assertEqual(len(ws.load_scope(None).views), 6)
+        self.assertEqual((batches.call_count, len(collections), gc.isenabled()), (1, 0, True))
 
     def test_status_share_race_falls_back_without_memoizing_mixed_counts(self):
         with _home() as home:

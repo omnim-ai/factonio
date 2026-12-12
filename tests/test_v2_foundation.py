@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import gc
 import itertools
 import json
 import sqlite3
@@ -541,6 +542,33 @@ class TestMemo(unittest.TestCase):
         leader.join(10)
         self.assertEqual((claimed, out), ([["y", "z"]], {"x": "a", "y": "computed", "h": "h"}))
         self.assertEqual((memo.get_or_compute("z", 1, lambda: "later"), memo._FLIGHTS), ("later", {}))
+
+    def test_a_computation_runs_without_automatic_gc_and_restores_the_collector(self):
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        gc.enable()
+        seen: list[bool] = []
+        self.assertEqual(memo.get_or_compute("g", 1, lambda: seen.append(gc.isenabled()) or "v"), "v")
+        with self.assertRaises(KeyError):
+            memo.get_or_compute("g", 2, lambda: seen.append(gc.isenabled()) or {}["missing"])
+        self.assertEqual((seen, gc.isenabled()), ([False, False], True))
+        with memo.Batch[str]() as batch:  # a batch pauses only while it computes, never while serving hits
+            batch.claim({"h": ("g", 1)}, lambda own: self.fail("recomputed a hit"))
+            self.assertTrue(gc.isenabled())
+        gc.disable()  # a collector disabled before the first computation stays disabled
+        memo.get_or_compute("g", 3, lambda: seen.append(gc.isenabled()) or "v")
+        self.assertFalse(gc.isenabled())
+
+    def test_overlapping_computations_keep_gc_paused_until_the_last_one_ends(self):
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        gc.enable()
+        self.results, calls = [], []
+        leader, release = self._leader("v1", "a", calls)
+        self.assertFalse(gc.isenabled())
+        self.assertEqual(memo.get_or_compute("other", 1, gc.isenabled), False)  # nested pause across threads
+        self.assertFalse(gc.isenabled())  # the leader still computes
+        release.set()
+        leader.join(10)
+        self.assertEqual((self.results, gc.isenabled(), memo._gc_pauses), (["a"], True, 0))
 
 
 class TestWatermark(unittest.TestCase):

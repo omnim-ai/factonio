@@ -5,11 +5,13 @@ for its value or its exception; an exception is never stored."""
 
 from __future__ import annotations
 
+import gc
 import threading
 from collections import OrderedDict
 from collections.abc import Hashable, Mapping
+from contextlib import contextmanager
 from types import TracebackType
-from typing import Any, Callable, Generic, Optional, TypeVar
+from typing import Any, Callable, Generic, Iterator, Optional, TypeVar
 
 MAX_ENTRIES = 512
 _T = TypeVar("_T")
@@ -32,6 +34,32 @@ class _Flight:
 
 
 _FLIGHTS: dict[tuple[Hashable, Hashable], _Flight] = {}
+_GC_LOCK = threading.Lock()
+_gc_pauses = 0  # memo computations running now (`gc_paused`)
+_gc_resume = False  # the collector was enabled when the first of them started
+
+
+@contextmanager
+def gc_paused() -> Iterator[None]:
+    """No automatic cyclic garbage collection while any memo computation runs (nestable, thread-safe): a cold
+    projection allocates hundreds of thousands of long-lived containers, and the collections they trigger rescan all
+    of them. The collector is re-enabled when the last one ends, only if it was enabled when the first one started.
+
+    shortcut: process-wide (`gc` has no per-thread switch), so other threads' cyclic garbage also waits for the last
+    computation to end; a `gc.disable()` elsewhere during a pause is undone at its end."""
+    global _gc_pauses, _gc_resume
+    with _GC_LOCK:
+        if _gc_pauses == 0:
+            _gc_resume = gc.isenabled()
+            gc.disable()
+        _gc_pauses += 1
+    try:
+        yield
+    finally:
+        with _GC_LOCK:
+            _gc_pauses -= 1
+            if _gc_pauses == 0 and _gc_resume:
+                gc.enable()
 
 
 class Batch(Generic[_N]):
@@ -76,7 +104,8 @@ class Batch(Generic[_N]):
                 else:
                     self._waits.append((name, flight))
         if own:
-            values = compute(own)
+            with gc_paused():
+                values = compute(own)
             self._computed = {name: values[name] for name in own if name in values}
 
     def __exit__(self, exc_type: Optional[type[BaseException]], exc: Optional[BaseException],
