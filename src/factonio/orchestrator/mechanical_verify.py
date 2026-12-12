@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import time
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -15,6 +16,9 @@ from ..verification.formal import (
     evaluate_ci_pre_gate,
     mechanical_verify_blocking_reasons,
     validate_mechanical_verify_receipt,
+)
+from ..harness.journey_receipt import (
+    JOURNEY_RECEIPT_KEYS, is_journey_receipt, journey_receipt_errors, journey_receipt_shape_errors, receipt_base_ref,
 )
 from ..foundation.git_cli import run_git
 from ..repos.forge import change_head_refspec
@@ -169,7 +173,35 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
     receipt["unit"] = t["unit"]
     receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
     receipt["watched_file_changes"] = public_watched_files(fields.get("watched_file_changes"))
+    return with_journey_fields(receipt, fields)
+
+
+def with_journey_fields(receipt: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+    """``receipt`` plus the scrubbed `JOURNEY_RECEIPT_KEYS` of ``fields`` (none: the legacy receipt, unchanged); a
+    malformed or inconsistent journey field fails the receipt closed with its reasons in ``public_errors``."""
+    journey = {k: fields[k] for k in JOURNEY_RECEIPT_KEYS if k in fields}
+    if not journey:
+        return receipt
+    receipt.update(scrub_public(journey))
+    errors = journey_receipt_shape_errors(receipt)
+    if errors:
+        receipt.update(public_errors=[*receipt["public_errors"], *errors], status="fail", ok=False)
     return receipt
+
+
+def utc_today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def mv_journey_errors(t: dict[str, Any], receipt: Any) -> list[str]:
+    """Why a stored journey ``receipt`` may not be reused today against the base commit ``t``'s base ref resolves
+    to now in the registered checkout (`journey_receipt.journey_receipt_errors`); ``[]`` for a legacy receipt."""
+    if not is_journey_receipt(receipt):
+        return []
+    path = t["path"]
+    base = git_ok(path, ["rev-parse", "--verify", "-q", f"{mv_base_ref(t)}^{{commit}}"]) \
+        if t["base_branch"] and path and Path(path).is_dir() else None
+    return journey_receipt_errors(receipt, as_of=utc_today(), base_sha=base)
 
 
 MAX_INLINE_WATCHED_FILES = 50
@@ -199,14 +231,15 @@ def _display_paths(paths: list[str]) -> list[str]:
 
 
 def mv_base_ref(t: dict[str, Any]) -> str:
-    return f"refs/heads/{t['base_branch']}" if t["local"] else f"origin/{t['base_branch']}"
+    return receipt_base_ref(t["target_mode"], t["base_branch"])
 
 
 def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[str, dict[str, Any], bool]]:
     """``(decision_id, receipt, fresh)`` from a passing receipt on this exact target and head, else ``None``.
 
     A receipt whose local checks passed but whose CI pre-gate was ``skipped`` / ``pending`` is re-evaluated with the
-    live CI result (``fresh``: a new receipt row must be logged) instead of re-running the local checks."""
+    live CI result (``fresh``: a new receipt row must be logged) instead of re-running the local checks. A journey
+    receipt is reused only while `mv_journey_errors` finds it fresh (today, the current base commit)."""
     row = find_mechanical_verify_receipt(
         workstream=t["workstream"], repo_slug=t["slug"], target_mode=t["target_mode"], head_sha=t["head_sha"],
         pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"], unit=t["unit"],
@@ -215,6 +248,8 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
     receipt = canonical_receipt(raw)
     if row is None or mapping_or_empty(receipt).get("unit") != t["unit"]:
         return None  # defense in depth: never reuse another unit's (or an unscoped) receipt
+    if mv_journey_errors(t, raw):
+        return None  # journey evidence binds the receipt to today and the current base commit: run it again
     kw = {"target_mode": t["target_mode"], "head_sha": t["head_sha"], "pr_number": t["pr"], "branch": t["branch"],
           "base_branch": t["base_branch"]}
     # Validate the raw stored row (not its canonical view) so a stray legacy block is barrier-checked too.
