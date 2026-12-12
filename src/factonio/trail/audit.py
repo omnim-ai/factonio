@@ -344,6 +344,11 @@ def _escalation_closed(raw: sqlite3.Row, row: dict[str, Any], evidence: Any, res
     )
 
 
+def _is_escalation(family: str, result_l: str) -> bool:
+    """A row `_unclosed_escalation_finding` checks against later resolvers (an escape row or escalation result)."""
+    return (family == "escape" or result_l in _ESCALATION_RESULTS) and result_l not in _RESOLVING_RESULTS
+
+
 def _unclosed_escalation_finding(
     raw: sqlite3.Row,
     row: dict[str, Any],
@@ -353,7 +358,7 @@ def _unclosed_escalation_finding(
     resolvers: _ResolverIndex,
     head: _Head,
 ) -> Optional[dict[str, Any]]:
-    if not (family == "escape" or result_l in _ESCALATION_RESULTS) or result_l in _RESOLVING_RESULTS:
+    if not _is_escalation(family, result_l):
         return None
     if _escalation_closed(raw, row, evidence, resolvers):
         return None
@@ -535,18 +540,14 @@ _RESOLVER_PARAMS = (*sorted(_RESOLVING_RESULTS), *sorted(_ARCHIVING_RESULTS), *_
 
 
 def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any],
-                      decoded: Optional[dict[int, tuple[sqlite3.Row, dict[str, Any]]]] = None) -> _ResolverIndex:
+                      built: Optional[list[_Resolver]] = None) -> _ResolverIndex:
     """Active resolving rows grouped by audit workstream (``r.scope[0]``), each list in ``(ts, seq)`` order.
 
-    ``decoded`` (``{rowid: (row, row_to_dict(row))}`` of EVERY active row, read in the same snapshot) lets the
-    resolving rows be picked by ``rowid`` alone and reuse each row's one decode."""
+    ``built``: those rows' resolvers, already in ``(ts, seq)`` order (read in the caller's snapshot)."""
     index: _ResolverIndex = {}
-    if decoded is not None:  # `decoded` already iterates in (ts, rowid) order
-        picked = {seq for (seq,) in conn.execute(f"SELECT rowid FROM decisions{_RESOLVER_WHERE}", _RESOLVER_PARAMS)}
-        for seq, (raw, row) in decoded.items():
-            if seq in picked and raw["id"] not in superseded:
-                r = _resolver(raw, row)
-                index.setdefault(r.scope[0], []).append(r)
+    if built is not None:
+        for r in built:
+            index.setdefault(r.scope[0], []).append(r)
         return {ws: _ordered(rs) for ws, rs in index.items()}
     for raw in conn.execute(f"SELECT rowid AS _seq, * FROM decisions{_RESOLVER_WHERE} ORDER BY ts ASC, rowid ASC",
                             _RESOLVER_PARAMS).fetchall():
@@ -554,6 +555,28 @@ def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any],
             r = _resolver(raw)
             index.setdefault(r.scope[0], []).append(r)
     return {ws: _ordered(rs) for ws, rs in index.items()}
+
+
+def _streamed_findings(conn: sqlite3.Connection, superseded: set[Any], active: list[sqlite3.Row],
+                       picked: set[int]) -> list[dict[str, Any]]:
+    """Every finding of the unfiltered audit's ``active`` rows (which include every resolving row, ``picked`` by
+    rowid) in one streaming pass: each row is decoded once and only what outlives it is kept — its resolver, its
+    findings, or the row itself when its escalation needs the complete resolver index."""
+    built: list[_Resolver] = []
+    slots: list[Any] = []  # per row with findings, in row order: its findings, or `(raw, row)` until resolved
+    for raw in active:
+        row = row_to_dict(raw)
+        if raw["_seq"] in picked:
+            built.append(_resolver(raw, row))
+        if _is_escalation(phase_family(row["phase"]), str(row["result"] or "").strip().lower()):
+            slots.append((raw, row))
+        elif found := _row_findings(raw, {}, row):  # not an escalation: the resolvers are never consulted
+            slots.append(found)
+    resolvers = _active_resolvers(conn, superseded, built)
+    findings: list[dict[str, Any]] = []
+    for slot in slots:
+        findings.extend(_row_findings(slot[0], resolvers, slot[1]) if type(slot) is tuple else slot)
+    return findings
 
 
 def audit_trail_on_conn(
@@ -584,27 +607,24 @@ def audit_trail_on_conn(
         superseded = {
             r[0] for r in conn.execute("SELECT supersedes_id FROM decisions WHERE supersedes_id IS NOT NULL")
         }
-        # Unfiltered, `rows` already holds every resolving row: decode each active row once for both uses. A
-        # superseded row is never decoded (its evidence is retired, possibly undecodable).
-        decoded = None if where_sql else {
-            raw["_seq"]: (raw, row_to_dict(raw)) for raw in rows if raw["id"] not in superseded
-        }
-        resolvers = _active_resolvers(conn, superseded, decoded)
+        picked = None if where_sql else {
+            seq for (seq,) in conn.execute(f"SELECT rowid FROM decisions{_RESOLVER_WHERE}", _RESOLVER_PARAMS)}
+        resolvers = _active_resolvers(conn, superseded) if picked is None else None
 
+    active = [raw for raw in rows if raw["id"] not in superseded]
     findings: list[dict[str, Any]] = []
-    active = 0
-    for raw in rows:
-        if raw["id"] in superseded:
-            continue
-        active += 1
-        findings.extend(_row_findings(raw, resolvers, None if decoded is None else decoded[raw["_seq"]][1]))
+    if resolvers is not None:
+        for raw in active:
+            findings.extend(_row_findings(raw, resolvers))
+    else:
+        findings = _streamed_findings(conn, superseded, active, picked or set())
 
     counts = {kind: sum(1 for f in findings if f["kind"] == kind) for kind in AUDIT_FINDING_KINDS}
     return {
         "ok": True,
         "clean": not findings,
         "inspected": len(rows),
-        "active_inspected": active,
+        "active_inspected": len(active),
         "counts": counts,
         "findings": findings,
         "filters": filters,
