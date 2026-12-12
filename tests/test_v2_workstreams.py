@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import atexit
 import contextlib
-import gc
 import json
+import os
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1687,29 +1688,16 @@ class TestColdReadWorkCounts(unittest.TestCase):
             self.assertEqual(totals[2] - totals[1], totals[1] - totals[0], (key, totals))
         self.assertEqual(large["all_cuts"] - mid["all_cuts"], mid["all_cuts"] - small["all_cuts"])
 
-    def test_the_cold_projection_triggers_no_cyclic_collection(self):
-        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
-        self.addCleanup(gc.set_threshold, *gc.get_threshold())
-        gc.enable()
-        gc.set_threshold(1)  # any container allocation collects, unless the collector is paused
-        collections: list[int] = []
-        project = ws._project_batch
-
-        def counted(*args: Any, **kwargs: Any) -> Any:
-            def on_gc(phase: str, info: dict[str, Any]) -> None:
-                if phase == "start":
-                    collections.append(info["generation"])
-
-            gc.callbacks.append(on_gc)
-            try:
-                return project(*args, **kwargs)
-            finally:
-                gc.callbacks.remove(on_gc)
-
-        with _home() as home, mock.patch.object(ws, "_project_batch", side_effect=counted) as batches:
-            _seed_scale(home, 6)
-            self.assertEqual(len(ws.load_scope(None).views), 6)
-        self.assertEqual((batches.call_count, len(collections), gc.isenabled()), (1, 0, True))
+    def test_stalled_overlapping_reads_never_touch_the_process_collector(self):
+        for initially in ("enabled", "disabled"):  # each in its own process: thresholds and rlimits stay there
+            with self.subTest(gc=initially), isolated_hermes_home():
+                env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+                proc = subprocess.run([sys.executable, "-c", _ISOLATION_CHILD, initially], env=env, cwd=PLUGIN_ROOT,
+                                      capture_output=True, text=True, timeout=180)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout.splitlines()[-1]), {
+                "views": [3, 3], "failed": "boom", "state": [initially == "enabled"] * 3, "threshold": [50, 5, 5],
+                "reclaimed": initially == "enabled", "collections": initially == "enabled", "fd_errors": 0})
 
     def test_status_share_race_falls_back_without_memoizing_mixed_counts(self):
         with _home() as home:
@@ -1745,6 +1733,67 @@ class TestColdReadWorkCounts(unittest.TestCase):
         self.assertEqual(after, alone)
         self.assertEqual((alone["rejected"], alone["blocked"], alone["unresolved_attention"] >= 1), (4, 1, True))
         self.assertEqual(verdicts.call_count, 2)  # only the 2 workstream-less candidate cards are re-decided
+
+
+# One process (`TestColdReadWorkCounts`): a memo-cold `load_scope(None)` stalled inside its projection, a second read
+# coalesced onto it and a failing memo computation overlap unrelated work whose unreachable cycles each own a file,
+# under a low descriptor limit. The caller's collector state and thresholds hold throughout, and cycles keep being
+# reclaimed while the reads stall (only when the caller left the collector enabled).
+_ISOLATION_CHILD = """
+import gc, json, os, resource, sys, threading, weakref
+from unittest import mock
+from factonio.projections import memo, workstreams as ws
+from tests.test_v2_workstreams import _home, _seed_scale
+
+enabled = sys.argv[1] == "enabled"
+gc.enable() if enabled else gc.disable()
+gc.set_threshold(50, 5, 5)
+collections, state, views = [], [gc.isenabled()], []
+gc.callbacks.append(lambda phase, info: phase == "start" and collections.append(info["generation"]))
+entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+project, await_others = ws._project_batch, memo.Batch._await_others
+
+def stalled(*args, **kwargs):
+    entered.set()
+    assert release.wait(60)
+    return project(*args, **kwargs)
+
+class FileCycle:
+    def __init__(self):
+        self.cycle, self.file = self, open(os.devnull, "rb")
+
+with _home() as home, mock.patch.object(ws, "_project_batch", side_effect=stalled), \\
+        mock.patch.object(memo.Batch, "_await_others", lambda b: waiting.set() or await_others(b)):
+    _seed_scale(home, 3)
+    readers = [threading.Thread(target=lambda: views.append(len(ws.load_scope(None).views))) for _ in range(2)]
+    readers[0].start()
+    assert entered.wait(60)
+    readers[1].start()
+    assert waiting.wait(60)
+    try:
+        memo.get_or_compute("isolation-fail", 1, lambda: {}["boom"])
+    except KeyError as exc:
+        failed = exc.args[0]
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (len(os.listdir("/proc/self/fd")) + 200, hard))
+    del collections[:]
+    refs, fd_errors = [], 0
+    try:
+        for _ in range(2000 if enabled else 100):
+            refs.append(weakref.ref(FileCycle()))
+    except OSError:
+        fd_errors += 1
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    state.append(gc.isenabled())
+    reclaimed, during = sum(r() is None for r in refs) > 0, bool(collections)
+    release.set()
+    for reader in readers:
+        reader.join(60)
+    state.append(gc.isenabled())
+print(json.dumps({"views": views, "failed": failed, "state": state, "threshold": list(gc.get_threshold()),
+                  "reclaimed": reclaimed, "collections": during, "fd_errors": fd_errors}))
+"""
 
 
 def _grain_read() -> tuple[list[str], dict[str, Any]]:

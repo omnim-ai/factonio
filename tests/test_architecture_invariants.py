@@ -383,6 +383,14 @@ class TestSingleSources(unittest.TestCase):
         self.assertEqual(_factonio_imports("import os\nimport factonio.x\nfrom . import y\nfrom factonio import z\n"
                                            "from os import path\n"), [2, 3, 4])
 
+    def test_no_production_module_changes_process_wide_collector_state(self):
+        # `gc` has no per-thread switch: disabling or retuning it in a read path stalls unrelated work's reclamation.
+        mutators = re.compile(r"\bgc\.(?:disable|enable|freeze|unfreeze|set_threshold|set_debug)\b|\bfrom\s+gc\s+import\b")
+        self.assertEqual(sorted(m for m in MODULES if mutators.search(_source(m))), [])
+        for text in ("gc.disable()", "gc.set_threshold(1)", "from gc import disable", "gc.freeze()"):
+            self.assertTrue(mutators.search(text), text)
+        self.assertFalse(mutators.search("gc.isenabled() or gc.collect()"))
+
     def test_schema_version_is_never_compared_to_an_integer_literal(self):
         # A hard-coded `schema_version == 3` silently drops every v3 gate for v4: "has v3 features" decisions go
         # through `vocabulary.is_v3_plus_manifest`, the single source of `V3_PLUS_SCHEMA_VERSIONS`.

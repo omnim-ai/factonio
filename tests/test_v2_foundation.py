@@ -543,32 +543,23 @@ class TestMemo(unittest.TestCase):
         self.assertEqual((claimed, out), ([["y", "z"]], {"x": "a", "y": "computed", "h": "h"}))
         self.assertEqual((memo.get_or_compute("z", 1, lambda: "later"), memo._FLIGHTS), ("later", {}))
 
-    def test_a_computation_runs_without_automatic_gc_and_restores_the_collector(self):
+    def test_computations_leave_the_callers_collector_state_alone(self):
         self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
-        gc.enable()
         seen: list[bool] = []
-        self.assertEqual(memo.get_or_compute("g", 1, lambda: seen.append(gc.isenabled()) or "v"), "v")
-        with self.assertRaises(KeyError):
-            memo.get_or_compute("g", 2, lambda: seen.append(gc.isenabled()) or {}["missing"])
-        self.assertEqual((seen, gc.isenabled()), ([False, False], True))
-        with memo.Batch[str]() as batch:  # a batch pauses only while it computes, never while serving hits
-            batch.claim({"h": ("g", 1)}, lambda own: self.fail("recomputed a hit"))
-            self.assertTrue(gc.isenabled())
-        gc.disable()  # a collector disabled before the first computation stays disabled
-        memo.get_or_compute("g", 3, lambda: seen.append(gc.isenabled()) or "v")
-        self.assertFalse(gc.isenabled())
-
-    def test_overlapping_computations_keep_gc_paused_until_the_last_one_ends(self):
-        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
-        gc.enable()
+        for initially in (True, False):
+            gc.enable() if initially else gc.disable()
+            seen.clear()
+            self.assertEqual(memo.get_or_compute(("g", initially), 1, lambda: seen.append(gc.isenabled()) or "v"), "v")
+            with self.assertRaises(KeyError):
+                memo.get_or_compute(("g", initially), 2, lambda: seen.append(gc.isenabled()) or {}["missing"])
+            self.assertEqual((seen, gc.isenabled()), ([initially] * 2, initially))
         self.results, calls = [], []
-        leader, release = self._leader("v1", "a", calls)
-        self.assertFalse(gc.isenabled())
-        self.assertEqual(memo.get_or_compute("other", 1, gc.isenabled), False)  # nested pause across threads
-        self.assertFalse(gc.isenabled())  # the leader still computes
+        gc.enable()
+        leader, release = self._leader("v1", "a", calls)  # a caller's own toggle mid-computation is kept
+        gc.disable()
         release.set()
         leader.join(10)
-        self.assertEqual((self.results, gc.isenabled(), memo._gc_pauses), (["a"], True, 0))
+        self.assertEqual((self.results, gc.isenabled()), (["a"], False))
 
 
 class TestWatermark(unittest.TestCase):
