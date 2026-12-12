@@ -8,6 +8,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -42,13 +43,14 @@ from ..verification.panel import (
     verdict_bucket,
 )
 from ..verification.formal import validate_mechanical_verify_receipt
+from ..harness.journey_receipt import is_journey_receipt, journey_receipt_errors, receipt_base_ref
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INACTIVE_CARD_STATUSES,
     VERIFY_PHASES,
     canonical_or_legacy,
 )
-from .git_ops import verify_patch_continuity
+from .git_ops import verify_commit, verify_patch_continuity
 from ..verification.land_gate import VerifyOutcome
 
 
@@ -509,12 +511,49 @@ def countersign_acceptance(
     return None
 
 
+def utc_today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any], base_branch: Optional[str],
+                            cwd: Optional[Path]) -> Optional[str]:
+    """Why the latest journey Mechanical Verification receipt of (repo, Change) at one of ``heads`` forbids landing
+    today against the commit ``base_branch`` resolves to now in ``cwd`` (`journey_receipt_errors`: stale, malformed
+    or failed journey evidence, or an unresolvable base); unreadable receipts refuse. ``None`` when every such
+    receipt is fresh or none carries journey evidence (legacy receipts are never judged)."""
+    journey: list[dict[str, Any]] = []
+    for head in dict.fromkeys(str(h).lower() for h in heads if is_full_sha(h)):
+        try:
+            rows = latest_mechanical_verify_receipts(full_repo, change_id, head)
+        except ValueError:
+            rows = None
+        if rows is None:
+            return f"the Mechanical Verification receipts at {head} could not be read"
+        journey += [row for row in rows if is_journey_receipt(row.get("evidence"))]
+    if not journey:
+        return None
+    mode = "local" if isinstance(change_id, str) else "pr"
+    base = verify_commit(cwd, receipt_base_ref(mode, base_branch)) if cwd is not None and base_branch else None
+    for row in journey:
+        errors = journey_receipt_errors(row["evidence"], as_of=utc_today(), base_sha=base)
+        if errors:
+            return f"Mechanical Verification receipt {row['id']} cannot land: {errors[0]}"
+    return None
+
+
 def verify_gate(
     full_repo: str, change_id: int, *, live_head: str, allow_patch_continuity: bool, cwd: Optional[Path],
     base_branch: Optional[str],
 ) -> tuple[Optional[str], VerifyOutcome]:
     """``(countersign id, outcome)`` of a numbered Change's Verify gate at ``live_head``: the outcome's refusal stands
-    unless an owner countersign (its id) covers exactly its rejected / inconclusive failing set."""
+    unless an owner countersign (its id) covers exactly its rejected / inconclusive failing set. A stale journey
+    receipt at the live head or the active round's head (`journey_receipt_refusal`) refuses first; no countersign
+    covers it."""
+    _, row = _latest_spawn_verify(full_repo, change_id)
+    round_head = row["evidence"].get("head_sha") if row is not None else None
+    journey = journey_receipt_refusal(full_repo, change_id, [live_head, round_head], base_branch, cwd)
+    if journey is not None:
+        return None, VerifyOutcome(journey)
     bind = head_binding(live_head, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
     outcome = verify_state_outcome(full_repo, change_id, head_sha=live_head,
                                    allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
