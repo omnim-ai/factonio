@@ -43,7 +43,7 @@ Sketch **2 candidate shapes** (types, state, boundaries).
 
 **API & client work:** when a Workstream adds or modifies an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, load [references/api-and-client-design.md](references/api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add `### API & Client Contract` to `spec.md`, and pair it with observable `acceptance.md` checks and prose edge-case Holdouts.
 
-**Done when** `spec.md` records the chosen shape, the rejected one and why.
+**Done when** `spec.md` (or the report) records the chosen shape, the rejected one and why.
 
 ### 1c. Mode-Specific Contracts (refactor, perf, investigate)
 

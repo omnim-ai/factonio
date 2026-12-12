@@ -577,7 +577,7 @@ class TestSkillContracts(unittest.TestCase):
         own = "`spec.md` (or the report)"
         self.assertEqual(steps, {
             "1": f"**Done when** {own} names the files in scope and the command that tests each.",
-            "1b": "**Done when** `spec.md` records the chosen shape, the rejected one and why.",
+            "1b": f"**Done when** {own} records the chosen shape, the rejected one and why.",
             "1c": f"**Done when** {own} carries each item of the Card's mode.",
             "1d": "**Done when** each non-trivial Unit in `spec.md` names its core, shell and enforcing hook or test.",
             "2": "**Done when** `spec.md` holds those sections in order and the Phase receiving each acceptance criterion "
