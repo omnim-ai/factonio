@@ -324,10 +324,10 @@ def role_drift_evidence(findings: tuple[DriftFinding, ...]) -> dict[str, Any]:
 def scratch_checkouts(scratch: Path) -> list[Path]:
     """Every directory at depth 0 to `ROLE_DRIFT_SCRATCH_DEPTH` under ``scratch`` holding a ``.git`` entry (of any
     type, so a broken one fails `git status` closed). The walk never descends into a checkout or ``node_modules`` and
-    never follows a symlink; an absent ``scratch`` (or a directory removed mid-walk) yields nothing, any other
-    `OSError` propagates."""
+    never follows a symlink, ``scratch`` itself included; an absent ``scratch`` (or a directory removed mid-walk)
+    yields nothing, any other `OSError` propagates."""
     found: list[Path] = []
-    pending = [(scratch, 0)]
+    pending = [] if scratch.is_symlink() else [(scratch, 0)]
     while pending:
         directory, depth = pending.pop()
         try:

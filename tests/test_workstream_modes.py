@@ -979,14 +979,52 @@ class TestRoleDriftGuard(unittest.TestCase):
         (broken / ".git").unlink()
         self.assertIsNone(self._call(card))
         # A workspace that is not itself a checkout fails closed, even inside another (clean) repository.
-        for not_a_checkout in (self.home / "not-a-checkout", self.workspace / "sub"):
-            not_a_checkout.mkdir()
+        # A removed workspace fails closed too (docs/pipeline.md: restore the workspace, remove only scratch clones).
+        for not_a_checkout in (self.home / "not-a-checkout", self.workspace / "sub", self.home / "removed"):
+            if not_a_checkout.name != "removed":
+                not_a_checkout.mkdir()
             with connect_closing() as conn:
                 conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(not_a_checkout), card))
                 conn.commit()
             self.dg.clear_define_card_cache()
             self.assertIn("role_drift guard failed closed", self._call(card)["message"])
             self.assertIsNone(self._call(card, "kanban_block"))
+
+    def test_a_symlinked_scratch_root_is_not_followed(self):
+        card = self._start()
+        outside = self.workspace.parent / "outside"
+        (_checkout(outside / "clone") / "README.md").write_text("drift outside the scratch tree\n")
+        scratch = self.home / "cache" / "scratch" / card
+        scratch.parent.mkdir(parents=True, exist_ok=True)
+        scratch.symlink_to(outside, target_is_directory=True)
+        self.assertEqual(self.dg.scratch_checkouts(scratch), [])
+        self.assertIsNone(self._call(card))
+
+    def test_inherited_git_location_variables_redirect_neither_the_fixture_nor_the_guard(self):
+        from unittest import mock
+
+        from factonio.foundation.git_cli import GIT_LOCATION_ENV_VARS
+        from tests._harness_fixtures import _git
+
+        caller = _checkout(self.home / "caller")
+        head = _git(caller, "rev-parse", "HEAD")
+        hook_env = {"GIT_DIR": str(caller / ".git"), "GIT_WORK_TREE": str(caller),
+                    "GIT_INDEX_FILE": str(caller / ".git" / "index")}
+        self.assertLessEqual(set(hook_env), GIT_LOCATION_ENV_VARS)
+        with mock.patch.dict(os.environ, hook_env):
+            fixture = _checkout(self.home / "fixture")
+        self.assertTrue((fixture / ".git").is_dir())
+        self.assertEqual(_git(caller, "rev-parse", "HEAD"), head)
+        self.assertEqual(_git(caller, "status", "--porcelain"), "")
+        card = self._start()
+        (caller / "README.md").write_text("dirty caller\n")
+        with mock.patch.dict(os.environ, hook_env):
+            self.assertIsNone(self._call(card))
+        (self.workspace / "README.md").write_text("edited\n")
+        clean = {"GIT_DIR": str(fixture / ".git"), "GIT_WORK_TREE": str(fixture),
+                 "GIT_INDEX_FILE": str(fixture / ".git" / "index")}
+        with mock.patch.dict(os.environ, clean):
+            self._assert_drift(card, {self.workspace: ["README.md"]})
 
     def test_other_cards_and_sessions_run_no_git_and_read_the_row_once(self):
         from unittest import mock
