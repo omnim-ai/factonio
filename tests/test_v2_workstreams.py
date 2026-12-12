@@ -1563,14 +1563,14 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
 
     def test_a_corrected_undecodable_trail_row_keeps_every_startup_route_200(self):
         from factonio import trail
+        from tests.test_v2_trail_ledger import DEEP_EVIDENCE, undecodable
 
-        with _home() as home:
+        with _home() as home, undecodable(DEEP_EVIDENCE):
             _seed(home)
             trail.log_decision("start_workstream", workstream="retired-ws", why="Plan")
-            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:  # nested past the decoder's limit
+            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
                 conn.execute("INSERT INTO decisions(id, ts, workstream, decision, why, result, evidence_json) VALUES"
-                             " ('d_old', '2026-01-01', 'retired-ws', 'note', 'recorded', 'ok', ?)",
-                             ("[" * 1100 + "0" + "]" * 1100,))
+                             " ('d_old', '2026-01-01', 'retired-ws', 'note', 'recorded', 'ok', ?)", (DEEP_EVIDENCE,))
                 conn.commit()
             trail.log_decision("correction", workstream="retired-ws", why="corrected", result="ok",
                                evidence={"decision_kind": "correction"}, supersedes_id="d_old")
