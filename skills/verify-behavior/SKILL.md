@@ -38,7 +38,7 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
    Verify `git rev-parse HEAD` equals the Card's `head_sha` (else `inconclusive`), then run the `.factonio/` Harness as usual; never run `git diff`, `git log -p`, or read source in the clone; never push, open a PR, or call `factonio_publish_change`. Report `branch` and `head_sha` (with `pr_number: null`).
 3. **Pin an isolated Hermes home only when verifying Hermes Agent or a Hermes plugin**. On other Repositories skip it and use the target Repository's own temp directory, test DB, or env vars.
    ```bash
-   export HERMES_HOME="$(mktemp -d)"   # own line: later exports need the NEW home
+   export HERMES_HOME="$(mktemp -d)"   # own line: later exports read it
    export HERMES_KANBAN_DB="$HERMES_HOME/kanban.db"
    export HERMES_KANBAN_WORKSPACES_ROOT="$HERMES_HOME/kanban/workspaces"
    mkdir -p "$HERMES_HOME/plugins" && ln -s "$PWD" "$HERMES_HOME/plugins/factonio"   # only when probing Factonio itself
@@ -55,15 +55,15 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
    - **Repository Harness:** with a `## Repo Verification Harness` section (or `.factonio/verify.md`), run `Launch -> Doctor -> Drive -> Evidence -> Cleanup`. A failing Doctor is `inconclusive`, never `pass`. A failing required hook is a `reject`; a failing optional hook goes under `disclosed_limits`.
    - **Live Harness pass:** (already proven under a pinned receipt) run `hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json` and `hermes factonio harness audit . --json`: a gate that cannot run is a Harness gap (`inconclusive`); `gate_loosening` findings are findings, never the bar to `pass`.
    - Frozen `visual_diff` baselines are never regenerated or loosened (mismatch is `reject`); a stale required `formal_spec` or dead `covers` glob is `reject`, an unresolved `sync_commit` or unrunnable formal spec `inconclusive`; a read-only probe side effect is `reject`.
-   - **Journey contracts:** where reachable, re-run each journey `probe` and evaluate its evidence yourself (`harness journeys . --evidence <file>`); never trust a probe's statistic.
+   - **Journey contracts:** where reachable, re-run each journey `probe` and evaluate its evidence yourself (`harness journeys . --evidence <file>`); never trust a probe's statistic. Judge fidelity (reference): real outcome, honest proxy, realistic workload.
 4. **Drive from the user's point of view.** No probes that lie:
-   - **Fresh state:** clean checkout, isolated state, no cached build.
-   - **Real entrypoints only:** documented CLI, HTTP API, or UI; no internals.
-   - **Observe, don't assume:** confirm exit codes, response bodies, files on disk and rendered UI.
+   - **Fresh state:** clean, isolated, no cached build.
+   - **Real entrypoints only:** documented CLI, API or UI only.
+   - **Observe, don't assume:** check exit codes, bodies, files, rendered UI.
    - **API and client flows (conditional):** for API or client data flows, run `## API and Client Behavioral Probes` (`skill_view(name="factonio:verify-behavior", file_path="references/harness-and-verdict-reference.md")`).
    - **Common gotchas:** inherited env vars (`HERMES_HOME` on Hermes Repositories), stale `PATH`, missing `--json`, wrong directory.
 5. **Prose Holdouts only:** Holdouts are prose `.md` scenarios you drive through public entrypoints; never execute a file from `holdout/`. Report only the observable behavioral failure, never scenario text or file names. For `rigor: high` lanes (and acceptance commands with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
-6. Drive every holdout scenario and acceptance check, capturing commands, exit codes and output; compare UI to approved `design/` previews.
+6. Drive every holdout scenario and acceptance check, capturing commands, exit codes, output; compare UI to approved `design/` previews.
 7. **Mechanical Checks / Exploratory Checks split (`## Behavior Check Execution`):** Mechanical Checks (Repository Harness Drive/hooks and acceptance commands) always run, in Mechanical Verification when a receipt is pinned. `Exploratory Checks ...: skipped` (zero Holdouts) lets them be skipped (note it in `disclosed_limits`); `required` (or no section) means run every scenario. A Mechanical Checks failure is a `reject` either way.
 8. Stop your servers.
 
@@ -77,7 +77,7 @@ Exactly one Verdict:
 | `reject` | Any scenario fails, crashes, or disagrees with expected observable behavior (except `pre-existing-scenario-mismatch`). | Triggers a Build Retry. |
 | `inconclusive` | Required scenarios/surfaces could not run, or only a `pre-existing-scenario-mismatch` failed. | Blocks auto-merge. |
 
-- A skipped **required** scenario is never `pass`. Describe failures as **inputs, observed behavior and expected behavior**.
+- A skipped **required** scenario is never `pass`. Describe failures as **inputs, observed and expected behavior**.
 - `inconclusive` must never silently pass: always mention it and any non-empty `disclosed_limits` in `summary`; list **every** skipped or unrunnable surface under `disclosed_limits`.
 - **`verified-unreachable` reporting rule:** a required surface proven unreachable goes in `disclosed_limits` as `verified-unreachable: <scenario or surface> — <command> -> <observed output>` and makes the Verdict `verdict: "inconclusive"`, never `pass`. It is outranked by `reject`. "I did not try" is not `verified-unreachable`.
 - **Owner-only surfaces:** never bypass an owner-only guard (`harness approve`, `cache prune`, `countersign`); verify its worker-context refusal and every worker-reachable/read-only surface. A refusal the contract asks for (owner-side runs covered by Mechanical Verification / CI tests) passes, not `verified-unreachable`; a scenario requiring the owner-only run stays `verified-unreachable` (`inconclusive`).

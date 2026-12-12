@@ -80,6 +80,9 @@ SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             "**Journey contracts:** where reachable, re-run each journey `probe` and evaluate its evidence"
             " yourself (`harness journeys . --evidence <file>`); never trust a probe's statistic.",
         )),
+        ("journey_fidelity_review", "Judges journey fidelity code-blind: real outcome, proxy honesty, workload", (
+            "Judge fidelity (reference): real outcome, honest proxy, realistic workload.",
+        )),
     ),
     "orchestrator": (
         ("mechanical_verification_gate", "Runs zero-LLM Mechanical Verification before AI Verification", (

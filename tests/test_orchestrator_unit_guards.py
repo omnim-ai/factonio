@@ -825,5 +825,32 @@ class TestJourneyContractPropagation(unittest.TestCase):
         self.assertIn("## Repo Verification Contract", bodies["build"])
 
 
+class TestBehaviorJourneyFidelityReview(unittest.TestCase):
+    """Unit 6: the Behavior Check workflow itself (not Code Check) judges journey fidelity code-blind."""
+
+    SKILL_DIR = PLUGIN_ROOT / "skills" / "verify-behavior"
+
+    def test_reference_requires_all_three_fidelity_checks_with_rerun(self):
+        ref = (self.SKILL_DIR / "references" / "harness-and-verdict-reference.md").read_text(encoding="utf-8")
+        journey = ref.split("### Journey contracts (`journey_perf`)", 1)[1].split("\n## ", 1)[0]
+        review = journey.split("**Independent fidelity review", 1)[1]
+        for check in ("| Real user outcome |", "| Proxy vs end-to-end honesty |", "| Realistic workload |"):
+            self.assertGreater(len(review.split(check, 1)[1].split("\n", 1)[0].strip(" |")), 40, check)
+        for needle in ("harness journeys . --evidence <file> --json", "never trust a number the probe prints",
+                       "your own drive of the public entrypoint", "never the probe source or the diff",
+                       "never repeat them", "`journey-fidelity-unverified: <journey id>", "`disclosed_limits`",
+                       "in `summary`", "A fidelity failure is `reject`"):
+            self.assertIn(needle, journey)
+        for needle in ("spinner", "simulated provider", "`proxy_of`", "cold", "concurrent"):
+            self.assertIn(needle, review)
+
+    def test_skill_step_points_to_fidelity_review(self):
+        skill = (self.SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+        step = skill.split("- **Journey contracts:**", 1)[1].split("\n", 1)[0]
+        for needle in ("re-run each journey `probe`", "never trust a probe's statistic",
+                       "Judge fidelity (reference): real outcome, honest proxy, realistic workload."):
+            self.assertIn(needle, step)
+
+
 if __name__ == "__main__":
     unittest.main()
