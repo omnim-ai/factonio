@@ -36,7 +36,6 @@ from ..foundation.registries import (
     MAX_QUARANTINE_HORIZON_DAYS, REPORT_PARSER_REGISTRY, scrub_public, validate_report_config,
 )
 from .journey_eval import evaluate_journeys
-from .schema_parts.glob_fields import any_match
 
 @dataclass(frozen=True)
 class JourneyRun:
@@ -470,10 +469,13 @@ def pinned_paths(*contracts: Optional[JourneyContract]) -> list[str]:
     return list(dict.fromkeys(p for c in contracts if c is not None for p in (c.probe, *c.fixtures)))
 
 
-def _pinned_reason(patterns: Sequence[str], changed_paths: Optional[Sequence[str]]) -> list[str]:
+PathMatcher = Callable[[Sequence[str], str], bool]
+
+
+def _pinned_reason(patterns: Sequence[str], changed_paths: Optional[Sequence[str]], match: PathMatcher) -> list[str]:
     if changed_paths is None:
         return ["cannot compare its pinned `probe` / `fixtures` files with the base"]
-    hits = sorted({p for p in changed_paths if any_match(patterns, p)})
+    hits = sorted({p for p in changed_paths if match(patterns, p)})
     if not hits:
         return []
     more = f" (+{len(hits) - MAX_JOURNEY_LISTED_PATHS} more)" if len(hits) > MAX_JOURNEY_LISTED_PATHS else ""
@@ -481,11 +483,12 @@ def _pinned_reason(patterns: Sequence[str], changed_paths: Optional[Sequence[str
 
 
 def journey_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any],
-                      changed_paths: Optional[Sequence[str]]) -> list[dict[str, str]]:
+                      changed_paths: Optional[Sequence[str]], *, match: PathMatcher) -> list[dict[str, str]]:
     """``[{hook, journey, reason}]`` (committed hook name, journey id) sorted by journey, for every committed valid
     journey the live hooks weaken (the rules above) and every committed journey whose base or live ``probe`` /
     ``fixtures`` matches one of ``changed_paths`` (added, modified, deleted or either side of a rename since the base);
-    ``changed_paths`` ``None`` (the comparison failed) flags every committed journey."""
+    ``changed_paths`` ``None`` (the comparison failed) flags every committed journey. ``match(globs, path)`` is the
+    schema's glob matcher (`schema_parts.glob_fields.any_match`), injected so this module stays stable."""
     base, _, _ = declared_journeys(base_hooks)
     live, invalid, duplicates = declared_journeys(live_hooks)
     out: list[dict[str, str]] = []
@@ -499,7 +502,7 @@ def journey_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any],
         else:
             reasons = [f"moves the journey to hook {current[0]!r}"] if current[0] != hook else []
             reasons += contract_loosening(contract, current[1])
-        reasons += _pinned_reason(pinned_paths(contract, current[1] if current else None), changed_paths)
+        reasons += _pinned_reason(pinned_paths(contract, current[1] if current else None), changed_paths, match)
         out.extend({"hook": hook, "journey": journey_id, "reason": why} for why in reasons)
     return out
 

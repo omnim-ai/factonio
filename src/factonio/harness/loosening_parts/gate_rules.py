@@ -318,7 +318,7 @@ def gate_journey_findings(result: dict[str, Any], baseline_hooks: list[Any], liv
     when that comparison failed) is only called when a journey is committed, so legacy gates run no extra git probe."""
     if not declared_journeys(baseline_hooks)[0]:
         return
-    for finding in journey_loosening(baseline_hooks, live_hooks, changed_paths()):
+    for finding in journey_loosening(baseline_hooks, live_hooks, changed_paths(), match=any_match):
         result["loosened_journeys"].append(finding)
         result["findings"].append(f"Gate loosening: journey {finding['journey']!r} of hook {finding['hook']!r} "
                                   f"{finding['reason']} (vs {short})")

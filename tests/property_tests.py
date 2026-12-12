@@ -2635,6 +2635,7 @@ class TestTlcFormalBackendProperties(unittest.TestCase):
 
 
 harness_reports = _load("harness.reports")
+any_match = _load("harness.schema_parts.glob_fields").any_match
 MUTATION_KEYS = ("min_mutation_score", "max_pending_count", "max_survived_count", "max_no_coverage_count")
 BOUND = st.one_of(st.none(), st.integers(min_value=0, max_value=100), st.floats(min_value=0, max_value=100))
 
@@ -2761,7 +2762,7 @@ class TestJourneyLooseningProperties(unittest.TestCase):
                      "report": {"parser": "journey_perf", "path": "j.json", "journeys": [journey]}}]
 
         b, lv = pair
-        found = harness_reports.journey_loosening(hooks(b), hooks(lv), [])
+        found = harness_reports.journey_loosening(hooks(b), hooks(lv), [], match=any_match)
         bs, ls, bc, lc = b["samples"], lv["samples"], b.get("ceiling"), lv.get("ceiling")
         weaker = {
             "identity": any(b[k] != lv[k] for k in ("trigger", "end_boundary", "cache")),
@@ -2776,9 +2777,9 @@ class TestJourneyLooseningProperties(unittest.TestCase):
         }
         self.assertEqual(found == [], not any(weaker.values()), (found, weaker))
         self.assertTrue(all(set(f) == {"hook", "journey", "reason"} and f["hook"] == "h" for f in found))
-        self.assertEqual(harness_reports.journey_loosening(hooks(b), hooks(b), []), [])
+        self.assertEqual(harness_reports.journey_loosening(hooks(b), hooks(b), [], match=any_match), [])
         # Pinned paths: a change to the probe is always one more finding, whatever the contract edit.
-        pinned = harness_reports.journey_loosening(hooks(b), hooks(lv), ["tools/probe.py"])
+        pinned = harness_reports.journey_loosening(hooks(b), hooks(lv), ["tools/probe.py"], match=any_match)
         self.assertEqual(len(pinned), len(found) + 1)
 
 

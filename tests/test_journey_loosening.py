@@ -21,7 +21,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.harness.reports import journey_loosening
 from factonio.harness.loosening import detect_harness_gate_loosening, merge_gate
-from factonio.harness.schema import unchecked_gate
+from factonio.harness.schema import any_match, unchecked_gate
 
 
 _journey_repo, hook, journey, report = jc._journey_repo, jc.hook, jc.journey, jc.report
@@ -32,7 +32,7 @@ def _hooks(**overrides: Any) -> list[dict[str, Any]]:
 
 
 def _reasons(base: list[dict[str, Any]], live: list[dict[str, Any]], changed: Any = ()) -> list[str]:
-    return [f["reason"] for f in journey_loosening(base, live, None if changed is None else list(changed))]
+    return [f["reason"] for f in journey_loosening(base, live, None if changed is None else list(changed), match=any_match)]
 
 
 def _ceiling(**overrides: Any) -> dict[str, Any]:
@@ -119,12 +119,12 @@ class TestJourneyLooseningRules(unittest.TestCase):
 
     def test_removed_moved_invalid_and_duplicated_journeys(self) -> None:
         base = _hooks()
-        self.assertEqual(journey_loosening(base, [hook(report=report(journey(id="app.other")))], []),
+        self.assertEqual(journey_loosening(base, [hook(report=report(journey(id="app.other")))], [], match=any_match),
                          [{"hook": "journeys", "journey": "app.cold-open", "reason": "removes the journey"}])
         self.assertEqual(_reasons(base, [{"name": "journeys", "kind": "custom", "command": "true"}]),
                          ["removes the journey"])
         moved = [hook(report=report(journey(id="app.other"))), hook(name="perf", report=report(journey()))]
-        self.assertEqual(journey_loosening(base, moved, []),
+        self.assertEqual(journey_loosening(base, moved, [], match=any_match),
                          [{"hook": "journeys", "journey": "app.cold-open", "reason": "moves the journey to hook 'perf'"}])
         invalid = "replaces hook 'journeys''s journey contracts with invalid ones"
         for live in (_hooks(target=0), _hooks(statistic="p99"), [hook(optional=True)], [hook(report="junk")]):
@@ -136,7 +136,7 @@ class TestJourneyLooseningRules(unittest.TestCase):
         for base in (_hooks(target=0), [hook(optional=True)], [{"name": "x", "kind": "custom", "command": "true"}],
                      [{"name": "j", "kind": "custom", "command": "t", "report": {"parser": "junit", "path": "r.xml"}}],
                      ["not a hook", {"name": " "}], [{**hook(), "name": " "}]):
-            self.assertEqual(journey_loosening(base, [], None), [], base)
+            self.assertEqual(journey_loosening(base, [], None, match=any_match), [], base)
 
     def test_pinned_probe_and_fixture_changes_cover_both_rename_sides(self) -> None:
         base = _hooks()
