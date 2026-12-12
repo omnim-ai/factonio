@@ -7,13 +7,12 @@ workstream snapshots and the coverage cards. The memo is a plain dict owned by o
 
 from __future__ import annotations
 
-import re
 from functools import partial
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
-from ..verification.panel import card_targets, parse_json_dict, parse_workstream_mode
-from ..verification.panel_parts.stamps import card_header_block
+from ..verification.panel import card_targets, may_hold_pr_ref, parse_json_dict, parse_workstream_mode
+from ..verification.panel_parts.stamps import MODE_HEADING_HINT, card_header_block
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
 # ``(kind, card or run id)`` -> parse result of one read.
@@ -38,13 +37,6 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
     return header if body.startswith(header) else None
 
 
-# shortcut: restates necessary conditions of two `verification` parsers because that formally covered package cannot
-# change in this Unit: a `refs.pr_ref_from_text` match needs ``https://`` (PR URL token) or a ``/<segment>#<1-9>``
-# reference, and a `parse_workstream_mode` contract heading contains ``Contract (``. A property test pins both cuts
-# against the full-body parsers. Upgrade: move these prefilters into the parsers at the next panel-consensus re-proof.
-_REF_HINT_RE = re.compile(r"/[A-Za-z0-9_.-]+[#!][1-9]")
-
-
 def _header_task(task: dict[str, Any], memo: Optional[CardMemo], keeps: Callable[[str], bool]) -> dict[str, Any]:
     """``task`` with its body cut to its header when the cut-off tail (it starts on a heading line) ``keeps`` nothing
     the caller's parser could match; the parser then reads the same header and the same matches."""
@@ -54,18 +46,15 @@ def _header_task(task: dict[str, Any], memo: Optional[CardMemo], keeps: Callable
     return {**task, "body": header}
 
 
-def _may_ref(tail: str) -> bool:
-    return "https://" in tail or _REF_HINT_RE.search(tail) is not None
-
-
 def _may_mode(tail: str) -> bool:
-    return "Contract (" in tail
+    return MODE_HEADING_HINT in tail
 
 
 def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]) -> Targets:
     """`card_targets` resolved at most once per card per read; every caller gets its own ``pr`` / ``local_target``
     dict copies (they are embedded in, and may be stamped on, distinct card rows)."""
-    pr, local = _once(memo, ("targets", task["id"]), lambda: card_targets(_header_task(task, memo, _may_ref), runs))
+    pr, local = _once(memo, ("targets", task["id"]), lambda: card_targets(
+        _header_task(task, memo, may_hold_pr_ref), runs))
     return (None if pr is None else dict(pr), None if local is None else dict(local))
 
 

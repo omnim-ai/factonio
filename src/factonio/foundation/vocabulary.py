@@ -649,6 +649,10 @@ def is_host_path_value(value: Any) -> bool:
     """A string evidence value that is, or embeds, a host filesystem path (never raises; non-strings are ``False``)."""
     if not isinstance(value, str):
         return False
+    if value.isascii() and "/" not in value and "\\" not in value:  # every pattern but the markers needs one
+        low = value.lower()
+        if "hermes" not in low and "plugin-data" not in low:
+            return False
     return _HOST_PATH_ANY_RE.search(value.strip()) is not None
 
 

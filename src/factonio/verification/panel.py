@@ -37,7 +37,8 @@ from .panel_parts.stamps import (
     ARENA_ROLES as _ARENA_ROLES, ARENA_TAG_RE as _ARENA_TAG_RE, BEHAVIOR_TASK_KEYS as _BEHAVIOR_TASK_KEYS,
     card_header_block as _card_header_block, classify_phase, CODE_TASK_KEYS as _CODE_TASK_KEYS,
     evidence_id as _evidence_id, has_pr_metadata as _has_pr_metadata, KANBAN_UNAVAILABLE as _KANBAN_UNAVAILABLE,
-    mechanical_checks_row_matches as _mechanical_checks_row_matches, MODE_HEADINGS as _MODE_HEADINGS,
+    mechanical_checks_row_matches as _mechanical_checks_row_matches, MODE_HEADING_HINT as _MODE_HEADING_HINT,
+    MODE_HEADINGS as _MODE_HEADINGS,
     MODE_LINE_RE as _MODE_LINE_RE, PANEL_MODEL_RE as _PANEL_MODEL_RE, parse_json_list as parse_json_list,
     parse_panel_tag, phase_passed as _phase_passed, REPO_LINE_RE as _REPO_LINE_RE, REPORT_LINE_RE as _REPORT_LINE_RE,
     status_result as _status_result, UNIT_BARE_RE as _UNIT_BARE_RE, UNIT_STAMP_RE as _UNIT_STAMP_RE,
@@ -50,7 +51,8 @@ from .panel_parts.consensus import (
 )
 from .panel_parts.refs import (
     card_pr_key as _card_pr_key, card_status as _card_status, check_unit_retry_budget as check_unit_retry_budget,
-    closure as _closure, counted_cards as _counted_cards, extract_pr_ref, merged_keys as _merged_keys, parse_json_dict,
+    closure as _closure, counted_cards as _counted_cards, extract_pr_ref, may_hold_pr_ref as may_hold_pr_ref,
+    merged_keys as _merged_keys, parse_json_dict,
     positive_int as _positive_int, pr_ref_from_text, retry_entry as _retry_entry, task_run_count as _run_count,
 )
 
@@ -135,7 +137,7 @@ def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str,
         mode = m.group(1)
     elif "[define] [investigate]" in str(task.get("title") or "").lower():
         mode = "investigate"
-    else:
+    elif _MODE_HEADING_HINT in body:
         lines = {line.rstrip() for line in body.splitlines()}
         mode = next((k for heading, k in _MODE_HEADINGS if heading in lines), None)
     if mode is None:
@@ -165,7 +167,7 @@ def unit_slug_anywhere(text: Any) -> Optional[str]:
     (malformed, control characters, Information Barrier reference) or two stamps naming different Units.
     Card generation uses this to refuse any stray stamp; reading a card uses `parse_unit_slug`.
     """
-    if not isinstance(text, str):
+    if not isinstance(text, str) or "- Unit: " not in text:  # both stamp patterns start with it
         return None
     raws = [m.group(1) for regex in (_UNIT_STAMP_RE, _UNIT_BARE_RE) for m in regex.finditer(text)]
     slugs = {_unit_or_none(raw) for raw in raws}

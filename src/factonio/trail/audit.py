@@ -120,6 +120,8 @@ _LOOSENING_RES = tuple(
 )
 # One word every match of each token contains (its longest): a text without any of them matches no token.
 _LOOSENING_ANCHORS = tuple(sorted({max(norm.split("_"), key=len) for _, norm in _NORM_LOOSENING_TOKENS}))
+# Matches wherever any `_LOOSENING_RES` pattern does.
+_ANY_LOOSENING_RE = re.compile("|".join(pattern.pattern for _, pattern in _LOOSENING_RES))
 
 
 def _is_nullish(value: Any) -> bool:
@@ -383,7 +385,7 @@ def _gate_loosening_tokens(row: dict[str, Any], evidence: Mapping[str, Any], dec
         return _override_keys(evidence)
     if raw_evidence is not None:
         text = f"{str(row['decision'] or '')} {str(row['why'] or '')} {str(row['result'] or '')}\n".lower() + raw_evidence
-        if not any(word in text for word in _LOOSENING_ANCHORS):
+        if not any(word in text for word in _LOOSENING_ANCHORS) or _ANY_LOOSENING_RE.search(text) is None:
             return []
     # False/None evidence values record that a gate was *not* loosened; leave them out.
     asserted = {k: v for k, v in evidence.items() if v is not None and v is not False}
@@ -392,6 +394,8 @@ def _gate_loosening_tokens(row: dict[str, Any], evidence: Mapping[str, Any], dec
          json.dumps(asserted, sort_keys=True, default=str)]
     )
     lowered = text.lower()
+    if _ANY_LOOSENING_RE.search(lowered) is None:
+        return []
     return [token for token, pattern in _LOOSENING_RES if pattern.search(lowered)]
 
 
