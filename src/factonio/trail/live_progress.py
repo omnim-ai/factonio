@@ -814,9 +814,11 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def public_gate(row: sqlite3.Row) -> Optional[tuple[tuple[str, Any], dict[str, Any]]]:
-    """``(target_key, summary)`` of one receipt row; ``None`` when malformed or still barrier-tainted."""
-    ev = row_to_dict(row)["evidence"]
+def public_gate(row: sqlite3.Row, ev: Optional[Mapping[str, Any]] = None
+                ) -> Optional[tuple[tuple[str, Any], dict[str, Any]]]:
+    """``(target_key, summary)`` of one receipt row; ``None`` when malformed or still barrier-tainted. ``ev``: the
+    row's already decoded ``evidence`` (`row_to_dict`), else decoded here."""
+    ev = row_to_dict(row)["evidence"] if ev is None else ev
     target = gate_target(ev)
     if target is None or ev.get("status") not in _RESULT_STATUSES or not is_full_sha(ev.get("head_sha")):
         return None

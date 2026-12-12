@@ -883,9 +883,10 @@ def mechanical_verify_from_trail(
             continue
         # Dedupe before scrubbing; `seen` grows only on acceptance, so a newer rejected receipt falls through.
         repo = repo_key(row["repo_slug"])
-        if (workstream, repo, gate_target(row_to_dict(row)["evidence"])) in seen:
+        ev = row_to_dict(row)["evidence"]
+        if (workstream, repo, gate_target(ev)) in seen:
             continue
-        gate = public_gate(row)
+        gate = public_gate(row, ev)
         if gate is None:
             continue
         key = (workstream, repo, gate[0])
