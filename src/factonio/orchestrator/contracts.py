@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from ..config.config import repro_dir_path
+from ..foundation.journey_contract import JourneyContract, format_ms, validate_journeys
 from ..foundation.vocabulary import is_v3_plus_manifest
 from ..harness import HARNESS_DIR_NAME, validate_runtime
+from ..harness.schema_parts.hook_rules import JOURNEY_PARSER
 from ..trail import contains_holdout_reference
 from .common import facade, shell_block
 
@@ -177,6 +179,56 @@ def contract_setup_lines(manifest: Any) -> list[str]:
     return [SETUP_CONTRACT_LINE] if isinstance(steps, list) and steps else []
 
 
+JOURNEY_NO_WEAKENING_LINE = (
+    "- Journey contracts are the owner's yardstick: never edit, remove or move a journey, its `probe` or `fixtures`, "
+    "raise a target or add / extend a ceiling to pass. A miss, a needed contract change or missing journey coverage "
+    "is an owner question (`needs_input`). List them with `hermes factonio harness journeys . --json`; evaluate "
+    "evidence with `hermes factonio harness journeys . --evidence <file> --json`.")
+
+
+def journey_contract_line(journey: JourneyContract, hook: str, token: Callable[[Any], Optional[str]]) -> Optional[str]:
+    """Pure: one ``- Journey`` line (id, trigger, boundary signal, statistic, target, ceiling); ``None`` when its id or
+    signal fails ``token``. An unsafe trigger is withheld, never rendered partially."""
+    jid, signal = token(journey.id), token(journey.end_boundary_signal)
+    if not jid or not signal:
+        return None
+    trigger = token(journey.trigger)
+    bound = "<" if journey.target_comparison == "lt" else "<="
+    ceiling = journey.ceiling
+    return (f"- Journey `{jid}` (hook `{hook}`): trigger {f'`{trigger}`' if trigger else '(withheld)'}; ends at "
+            f"signal `{signal}`; `{journey.statistic}` {bound} {format_ms(journey.target)} ms "
+            f"({journey.scope}, {journey.phase}, {journey.cache})"
+            + (f"; ceiling {format_ms(ceiling.value)} ms until {ceiling.review_by}" if ceiling else "; no ceiling"))
+
+
+def contract_journey_lines(hooks: list[dict[str, Any]], *, forbid_holdout: bool = True) -> list[str]:
+    """Pure: the journey contracts in force (one line per valid ``journey_perf`` journey) plus the no-weakening line;
+    ``[]`` when no hook declares one. An invalid contract renders as invalid (never guessed), and journeys whose
+    id / signal / hook name fail the token check (`contract_token`, or `safe_inline_token` when not
+    ``forbid_holdout``) are counted as withheld."""
+    token = contract_token if forbid_holdout else safe_inline_token
+    lines: list[str] = []
+    withheld = 0
+    for hook in hooks:
+        report = hook.get("report") if isinstance(hook, dict) else None
+        if not isinstance(report, dict) or report.get("parser") != JOURNEY_PARSER:
+            continue
+        name = token(hook.get("name"))
+        try:
+            journeys = validate_journeys(report.get("journeys"))
+        except ValueError:
+            lines.append(f"- Journey hook `{name or '?'}`: invalid contract (`hermes factonio harness check . --json` "
+                         "lists the errors); never relax it to pass.")
+            continue
+        rendered = [journey_contract_line(j, name, token) if name else None for j in journeys]
+        withheld += rendered.count(None)
+        lines += [line for line in rendered if line]
+    if withheld:
+        lines.append(f"- {withheld} journey contract(s) withheld from this card (unsafe text): list them with "
+                     "`hermes factonio harness journeys . --json`.")
+    return [*lines, JOURNEY_NO_WEAKENING_LINE] if lines else []
+
+
 def render_impl_verification_contract(
     info: Mapping[str, Any],
     formal_entries: list[FormalContractEntry],
@@ -200,6 +252,7 @@ def render_impl_verification_contract(
     specs = [s for s in (contract_relpath(p) for p in extra_formal_specs) if s]
     if specs:
         lines.append(f"- Formal models: {', '.join(f'`{s}`' for s in specs)}")
+    lines += contract_journey_lines(hooks)
     lines += contract_runtime_lines(info.get("manifest"))
     lines += contract_setup_lines(info.get("manifest"))
     lines += [
@@ -305,6 +358,22 @@ def format_impl_verification_contract(repo_path: str | Path) -> str:
     except Exception as exc:  # disclosure is advisory: a broken harness must never block spawning a card
         facade().logger.warning("factonio verification contract skipped for %s: %s", repo_path, exc)
         return ""
+
+
+JOURNEY_SECTION_HEADING = "## Journey Contracts in Force"
+
+
+def format_journey_section(repo_path: str | Path) -> str:
+    """Thin shell: the holdout-free `JOURNEY_SECTION_HEADING` section of a Define or Code Check card (``""`` when
+    the Harness is absent, declares no journey contract, or the rendered block still references a holdout)."""
+    try:
+        info = facade().discover_harness(repo_path)
+    except Exception as exc:  # disclosure is advisory: a broken harness must never block spawning a card
+        facade().logger.warning("factonio journey contracts skipped for %s: %s", repo_path, exc)
+        return ""
+    lines = contract_journey_lines(list(info.get("hooks") or [])) if info.get("present") else []
+    rendered = "\n".join([JOURNEY_SECTION_HEADING, *lines]) + "\n"
+    return rendered if lines and not contains_holdout_reference(rendered) else ""
 
 
 REPRO_MAX_FILES = 16

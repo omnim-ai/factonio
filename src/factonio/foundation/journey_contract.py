@@ -92,6 +92,11 @@ def positive_ms(value: Any, what: str) -> float:
     return number
 
 
+def format_ms(value: float) -> str:
+    """A declared bound exactly as declared (shortest round-trip repr; ``2000`` for a whole number), never rounded."""
+    return str(int(value)) if float(value).is_integer() else repr(float(value))
+
+
 def _object(value: Any, what: str, keys: frozenset[str], optional: frozenset[str] = frozenset()) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         _fail(f"{what} must be an object")

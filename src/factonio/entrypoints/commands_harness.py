@@ -24,6 +24,7 @@ from ..harness import (
     scaffold_o11y_starter,
     verify_formal_trace,
 )
+from ..foundation.journey_contract import format_ms
 from ..harness.structure_starter import STRUCTURE_STARTER_STACKS
 
 
@@ -124,17 +125,12 @@ def _print_harness_show(res: dict[str, Any]) -> None:
         print(f"(manifest: {res['harness_json']}, schema_version={(res.get('manifest') or {}).get('schema_version')})")
 
 
-def _ms(value: float) -> str:
-    """A declared bound exactly as declared (shortest round-trip repr; ``2000`` for a whole number), never rounded."""
-    return str(int(value)) if float(value).is_integer() else repr(float(value))
-
-
 def _print_journey_results(evaluation: dict[str, Any], indent: str = "  ") -> None:
     """One ``journey <id>: <stat> <value> ms vs target <t> ms (<verdict>)`` line per evaluated journey, then a
     separate ``target misses:`` line when any journey missed its target."""
     for j in evaluation.get("journeys") or []:
-        value = "none" if j["value_ms"] is None else _ms(j["value_ms"])
-        print(f"{indent}journey {j['id']}: {j['statistic']} {value} ms vs target {_ms(j['target_ms'])} ms "
+        value = "none" if j["value_ms"] is None else format_ms(j["value_ms"])
+        print(f"{indent}journey {j['id']}: {j['statistic']} {value} ms vs target {format_ms(j['target_ms'])} ms "
               f"({j['verdict']})")
     if evaluation.get("target_misses"):
         print(f"{indent}target misses: {', '.join(evaluation['target_misses'])}")
@@ -150,9 +146,9 @@ def _print_harness_journeys(res: dict[str, Any]) -> None:
         print(f"journeys: {len(res['journeys'])}")
     for j in res.get("journeys") or []:
         bound = "<" if j["target_comparison"] == "lt" else "<="
-        ceiling = (f", ceiling {_ms(j['ceiling']['value'])} ms until {j['ceiling']['review_by']}"
+        ceiling = (f", ceiling {format_ms(j['ceiling']['value'])} ms until {j['ceiling']['review_by']}"
                    if "ceiling" in j else "")
-        print(f"  {j['id']} [{j['hook']}]: {j['statistic']} {bound} {_ms(j['target'])} ms ({j['scope']}, "
+        print(f"  {j['id']} [{j['hook']}]: {j['statistic']} {bound} {format_ms(j['target'])} ms ({j['scope']}, "
               f"{j['phase']}, {j['cache']}, signal {j['end_boundary']['signal']}{ceiling})")
 
 

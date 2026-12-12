@@ -110,6 +110,10 @@ Never `pass` with these under `disclosed_limits`.
 
 `--run-read-only-probes` runs each read-only command twice. A git status, index or file mutation, a failure, or diverging output means a query has side effects: `verdict: "reject"`.
 
+### Journey contracts (`journey_perf`)
+
+The Card lists each journey contract in force. Where the probe is reachable from your checkout, re-run it and evaluate the evidence yourself with `hermes factonio harness journeys . --evidence <file> --json` (Factonio computes the statistic from raw samples; never trust a number the probe prints). A `failed` journey is `reject`; `within_ceiling` passes but goes in `summary`; a probe you cannot run (hardware, credentials, network) goes under `disclosed_limits` with the command and output (the required `journey_perf` hook still gates it in Mechanical Verification). Never edit a contract, probe or fixture to make it pass.
+
 ## Driving from the user's point of view (long form)
 
 Before each scenario, establish the preconditions a real user or caller would have, and avoid the gotchas that make a probe lie:

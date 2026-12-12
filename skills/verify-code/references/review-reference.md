@@ -126,6 +126,19 @@ Formal models are gates too, and they are easiest to weaken quietly alongside a 
 
 Updating a model to match an intentional, Specification-authorized promise change is fine when the diff also re-proves it; say so in `dropped`.
 
+### Journey probe fidelity
+
+Journey contracts (`journey_perf` hooks, listed on the Card under `## Journey Contracts in Force`) are owner yardsticks. Mechanical Verification flags their mechanical loosening; judge what it cannot:
+
+| Check | Reject when |
+| --- | --- |
+| Real end boundary | the probe stops timing before the contract's `end_boundary` (a spinner, a 202, a first byte when the boundary is the rendered result) or reports success under another signal |
+| Proxy honesty | a probe that simulates a provider, skips render or measures a sub-path is labeled `end_to_end`, or `proxy_of` overstates what it covers |
+| Realistic workload | fixtures or `workload.scale` shrink, warm caches leak into a `cold` journey, or concurrency is serialized |
+| Statistic integrity | the probe pre-aggregates, drops failed or timed-out samples, or retries until fast |
+
+A weakened contract or probe is `reject` unless the Mechanical Verification receipt records the owner's `accepted_journey_loosening`; Specification text and countersign rows never authorize it.
+
 ### Mode-specific checks
 
 - `bug` (`## Failing Regression Test`): Define authored one failing regression test under `runs/<workstream>/repro/` and recorded its artifact path, Repository destination, command, and base exit code in `spec.md`.

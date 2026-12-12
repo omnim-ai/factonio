@@ -167,3 +167,13 @@ Add one question per entry still `off` to the step 3b `clarify` batch; recommend
 - "Feature Flags (`flag_audit`) is off; detected: <signals or none>. Advise gaps for flag hygiene?" choices: `on` (`hermes factonio update <repo> --flag-audit on` or the `Dashboard Repo Policy Settings`), `off`.
 
 Respect `off`: an agent never runs those commands (owner-only; worker CLIs refuse them), never re-asks after an `off` answer in the same session, and never scaffolds an `o11y_check` / `flag_audit` starter or waiver for a category left `off`. An unregistered Repository is registered first (step 1). A setting changes only `gap_report` advice: committed `o11y_check` / `flag_audit` hooks always run.
+
+## 8. Journey Contracts
+
+A journey contract is the owner's latency expectation for one user journey, declared on a required schema-v4 `custom` hook as `report: {"parser": "journey_perf", "path": "<repo-rel>.json", "journeys": [...]}` (fields: `docs/configuration.md` `### Journey contracts`). Factonio computes the statistic from raw samples; the probe only measures.
+
+1. **Discover:** list the journeys users feel (open, search, submit, first token, page load) and every existing expectation: README or SLO docs, issue budgets, CI timing gates and benchmark suites (pytest-benchmark, k6, hyperfine, Lighthouse CI, criterion, `go test -bench`). Record each source `file:line`.
+2. **Ask:** in the step 3b `clarify` batch, one question per journey: which ones matter, the consequence of a slow one, the trigger and end boundary, cold vs warm, the statistic and the owner's target; one per gap (a journey with no probe or no stated target). Recommend adopting an existing probe first.
+3. **Never invent numbers:** a `target`, `samples.min`, workload scale or ceiling comes only from the owner's answer or an existing Repository budget; with no answer, record the journey as an open gap in the report, never a placeholder contract.
+4. **Label honestly:** `scope: proxy` with `proxy_of` whenever the probe measures less than the real journey (simulated provider, API without render); `production_slo` is reference text only.
+5. **Propose as an upgrade:** write the confirmed contract and its probe as a Harness change the owner reviews and approves (`hermes factonio harness approve <repo>`); list it with `hermes factonio harness journeys <repo> --json`. Never add, raise or extend a ceiling on your own.
