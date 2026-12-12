@@ -281,8 +281,9 @@ def latest_mechanical_verify_receipts(
 ) -> Optional[list[dict[str, Any]]]:
     """The newest Mechanical Verification receipt row (active or superseded, enriched) per (workstream, unit) whose
     evidence names exactly ``repo`` (case-insensitive), ``change_id`` and ``head_sha``; whether each passes is for
-    `formal.validate_mechanical_verify_receipt`. Strictly read-only: an absent `trail.db` yields ``[]``, an unreadable
-    one ``None`` (callers fail closed). ``ValueError`` on a malformed repo, Change id or head SHA."""
+    `formal.validate_mechanical_verify_receipt`. Strictly read-only: an absent `trail.db` or one without its
+    ``decisions`` table yet yields ``[]``, an unreadable one ``None`` (callers fail closed). ``ValueError`` on a
+    malformed repo, Change id or head SHA."""
     wanted_repo = validate_repo_path(repo)
     wanted_change = validate_change_id(change_id, forge="local" if isinstance(change_id, str) else "github")
     sha = validate_full_sha(head_sha, "head_sha").lower()
@@ -292,6 +293,9 @@ def latest_mechanical_verify_receipts(
             return []
         with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
             rows = enrich(conn, conn.execute(_RECEIPTS_SQL, MECHANICAL_VERIFY_DECISIONS).fetchall())
+    except sqlite3.OperationalError as exc:
+        # A `trail.db` whose schema is not created yet holds no receipt; any other error is unreadable.
+        return [] if str(exc) == "no such table: decisions" else None
     except (sqlite3.Error, OSError):
         return None
     latest: dict[str, dict[str, Any]] = {}
