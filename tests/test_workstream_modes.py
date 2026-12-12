@@ -1091,19 +1091,50 @@ class TestRoleDriftGuard(unittest.TestCase):
                 edited.write_text("edited\n")
                 self._assert_drift(card, {clone: expected})
 
-    def test_control_characters_in_paths_cannot_split_the_refusal(self):
+    def test_no_line_boundary_in_a_path_can_split_the_refusal(self):
         from tests._harness_fixtures import _commit_all
 
+        breaks = [chr(c) for c in range(0x110000) if len(f"a{chr(c)}b".splitlines()) == 2]
+        names = sorted(f"{ord(ch):x}{ch}.txt" for ch in breaks)
         card = self._start()
         clone = self._scratch(card, "line\nbreak")
-        (clone / "evil\nname.txt").write_text("x\n")
-        _commit_all(clone, "odd name")
-        (clone / "evil\nname.txt").write_text("y\n")
-        out = self._call(card)
-        shown = f"{str(clone).replace(chr(10), chr(92) + 'x0a')}: evil\\x0aname.txt"
-        self.assertEqual(out["message"].splitlines()[1], f"- {shown}")
-        self.assertIn(f"\nrole_drift: {shown}\n", out["message"])
-        self.assertEqual(len(out["message"].splitlines()), 5)
+        plain = self._scratch(card, "café-日本")
+        for checkout, files in ((clone, names), (plain, ["naïve-ü-文件.txt"])):
+            for name in files:
+                (checkout / name).write_text("x\n")
+            _commit_all(checkout, "odd names")
+            for name in files:
+                (checkout / name).write_text("y\n")
+
+        def escaped(text: str) -> str:
+            return "".join(ch if ch not in breaks else f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else
+                           f"\\u{ord(ch):04x}" for ch in text)
+
+        entries = [f"{escaped(str(clone))}: {', '.join(map(escaped, names))}", f"{plain}: naïve-ü-文件.txt"]
+        message = self._call(card)["message"]
+        self.assertEqual(message.splitlines()[1:3], [f"- {entry}" for entry in sorted(entries)])
+        self.assertIn(f"\nrole_drift: {'; '.join(sorted(entries))}\n", message)
+        self.assertEqual(len(message.splitlines()), 6)
+        self.assertIn("\\u2028", message)
+
+    def test_the_documented_recovery_clears_a_drifted_submodule(self):
+        import re
+        import shlex
+
+        from tests._harness_fixtures import _git
+
+        twin = _checkout(self.home / "twin")
+        _git(self.workspace, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(twin), "m")
+        _git(self.workspace, "commit", "-qm", "submodule")
+        card = self._start()
+        (self.workspace / "m" / "README.md").write_text("edited\n")
+        (self.workspace / "README.md").write_text("edited\n")
+        self._assert_drift(card, {self.workspace: ["README.md", "m"]})
+        bullet = next(line for line in (PLUGIN_ROOT / "docs" / "pipeline.md").read_text().splitlines()
+                      if line.startswith("- **`role_drift` block:**"))
+        command = shlex.split(re.search(r"restore the listed checkout \(`(git restore [^`]+)`", bullet).group(1))
+        _git(self.workspace, *command[1:])
+        self.assertIsNone(self._call(card))
 
     def test_a_symlinked_scratch_root_is_not_followed(self):
         card = self._start()

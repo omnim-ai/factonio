@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..foundation.git_cli import clean_git_env, git_err, parse_status_z, run_git_ro
+from ..foundation.git_cli import clean_git_env, parse_status_z, run_git_ro
 from ..foundation.store_kanban import get_hermes_home_path, open_kanban_ro, resolve_kanban_db_path, task_workstream
 from ..foundation.vocabulary import contains_holdout_reference
 from ..verification.panel import classify_phase, parse_arena_tag, parse_workstream_mode
@@ -37,7 +37,7 @@ _TASK_DAG_HEADING_RE = re.compile(r"^##[ \t]+Task DAG\b.*$", re.MULTILINE)
 _SECTION_END_RE = re.compile(r"^#{1,2}[ \t]", re.MULTILINE)
 _UNIT_LINE_RE = re.compile(r"^\s*(\d+\.|[-*])\s+`[a-z0-9][a-z0-9-]*`", re.MULTILINE)
 _SAFE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 HANDOFF_PREFIX = "BLOCKED: kanban_complete define handoff:"
 ROLE_DRIFT_PREFIX = "BLOCKED: role_drift:"
 ROLE_DRIFT_SCRATCH_DEPTH = 3
@@ -297,8 +297,10 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
 
 
 def _shown(text: str) -> str:
-    """``text`` with each control character escaped as ``\\xNN``, so a path can never split a refusal line."""
-    return _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+    """``text`` with each C0/C1 control, DEL and Unicode line or paragraph separator escaped (``\\xNN``, or
+    ``\\uNNNN`` above U+00FF), so a path can never split a refusal line, ``str.splitlines()`` included."""
+    return _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group()):02x}" if ord(m.group()) < 0x100
+                                else f"\\u{ord(m.group()):04x}", text)
 
 
 def _drift_entry(checkout: Path, files: tuple[str, ...]) -> str:
@@ -368,10 +370,12 @@ def _modified_tracked_files(checkout: Path) -> tuple[str, ...]:
         raise RuntimeError(f"{checkout} is not a git checkout (no .git entry)") from None
     proc = run_git_ro(["-c", "core.fsmonitor=false", f"--git-dir={checkout / '.git'}", f"--work-tree={checkout}",
                        "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=untracked"],
-                      cwd=checkout, env=clean_git_env())
+                      cwd=checkout, env=clean_git_env(), text=False)
     if proc.returncode != 0:
-        raise RuntimeError(git_err(proc, f"status in {checkout}"))
-    return tuple(sorted({path for _, path in parse_status_z(proc.stdout)}))
+        detail = proc.stderr.decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"git status in {checkout} failed: {detail}")
+    # Bytes, not text mode: universal newlines would report a carriage return in a file name as a newline.
+    return tuple(sorted({path for _, path in parse_status_z(proc.stdout.decode("utf-8"))}))
 
 
 def role_drift_findings(card: DefineCard) -> tuple[DriftFinding, ...]:
