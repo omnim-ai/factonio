@@ -839,7 +839,8 @@ class TestBehaviorJourneyFidelityReview(unittest.TestCase):
         for needle in ("harness journeys . --evidence <file> --json", "never trust a number the probe prints",
                        "your own drive of the public entrypoint", "never the probe source or the diff",
                        "never repeat them", "`journey-fidelity-unverified: <journey id>", "`disclosed_limits`",
-                       "in `summary`", "A fidelity failure is `reject`"):
+                       "in `summary`", "A fidelity failure is `reject`", "its `journey_results` are the hook's result",
+                       "never re-run the hook command as declared"):
             self.assertIn(needle, journey)
         for needle in ("spinner", "simulated provider", "`proxy_of`", "cold", "concurrent"):
             self.assertIn(needle, review)
