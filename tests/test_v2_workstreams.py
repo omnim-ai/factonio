@@ -1669,6 +1669,26 @@ class TestColdReadWorkCounts(unittest.TestCase):
             self.assertEqual(totals[2] - totals[1], totals[1] - totals[0], (key, totals))
         self.assertEqual(large["all_cuts"] - mid["all_cuts"], mid["all_cuts"] - small["all_cuts"])
 
+    def test_status_share_race_falls_back_without_memoizing_mixed_counts(self):
+        with _home() as home:
+            _seed_scale(home, 1)
+            api, _client_unused = _client()
+            ws.load_scope(None)
+            real = api._metrics.status_counts_or_raise
+
+            def race(*args: Any, **kwargs: Any) -> Any:
+                with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
+                    conn.execute("UPDATE tasks SET status = 'archived' WHERE tenant = 'scale-0'")
+                    conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_0_0', 'edited', 2)")
+                    conn.commit()
+                return real(*args, **kwargs)
+
+            with mock.patch.object(api._metrics, "status_counts_or_raise", side_effect=race):
+                raced, repos = api._status_counts()
+            fresh = api._metrics.status_counts(home / "kanban.db", repos=repos)
+            self.assertEqual(raced, fresh)
+            self.assertEqual(api._status_counts()[0], fresh)
+
     def test_status_counts_are_identical_before_and_after_the_cold_sidebar_read(self):
         from factonio.metrics import card_scope
 

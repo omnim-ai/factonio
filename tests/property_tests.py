@@ -3204,10 +3204,8 @@ class TestColdReadFastPathProperties(unittest.TestCase):
         text = body if isinstance(body, str) else ""
         task = {"id": "t1", "title": title, "body": text, "result": result, "skills": skills}
         self.assertEqual(refs.pr_ref_from_text(task), _base_pr_ref_from_text(task))
-        if not refs.may_hold_pr_ref(text):
-            self.assertIsNone(_base_pr_ref_from_text({"body": text}))
         self.assertEqual(verification.parse_workstream_mode(task), _base_parse_workstream_mode(task))
-        # The per-read memo cuts each body to its header only when the cut-off tail holds nothing a parser matches.
+        # Reusing a header must preserve the full-body fallback parsers.
         runs = [{"id": 1, "metadata": json.dumps({"verdict": result})}]
         self.assertEqual(card_memo.targets_once(task, runs, {}), verification.card_targets(task, runs))
         self.assertEqual(card_memo.workstream_mode_once(task, runs, {}), verification.parse_workstream_mode(task, runs))
@@ -3256,6 +3254,20 @@ class TestColdReadFastPathProperties(unittest.TestCase):
         found = audit._gate_loosening_finding({"evidence_json": raw_json}, row, decoded, decision_l, result_l,
                                               lambda: {"decision_id": "d1"})
         self.assertEqual(found["tokens"] if found else [], _base_gate_loosening_tokens(row, decoded, decision_l, result_l))
+
+    @BOUNDED
+    @given(extra=COLD_EVIDENCE, result=COLD_RESULTS, ascii_only=st.booleans())
+    def test_receipt_key_prefilter_preserves_nested_and_escaped_tokens(self, extra: dict[str, Any], result: str,
+                                                                      ascii_only: bool) -> None:
+        for extra_fields in (extra, {"nested": extra}, {"gate_loosening_text": "gate_loosening"},
+                             {"nested": {"gate_loosening": True}}, {"x": "skip\\ttest"}):
+            evidence = {**extra_fields, "gate_loosening": {"loosened": False}}
+            raw = json.dumps(evidence, ensure_ascii=ascii_only)
+            row = {"id": "d1", "decision": "mechanical_verify", "why": "checked", "result": result}
+            found = audit._gate_loosening_finding({"evidence_json": raw}, row, evidence,
+                                                  "mechanical_verify", result.strip().lower(), lambda: {})
+            self.assertEqual(found["tokens"] if found else [],
+                             _base_gate_loosening_tokens(row, evidence, "mechanical_verify", result.strip().lower()))
 
     @BOUNDED
     @given(rows=st.lists(st.tuples(st.sampled_from(["w1", "w2", "w3"]), COLD_DECISIONS,

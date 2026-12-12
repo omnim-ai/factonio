@@ -155,10 +155,15 @@ def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
     key = ("status_counts", os.path.realpath(db), os.path.realpath(_trail.trail_db_path()))
     version = _projection_status_shares.status_version(mark)
     shares = _projection_status_shares.status_shares(mark)  # decided by a read of this exact store state, if any
+    def compute() -> dict[str, int]:
+        counts = _metrics.status_counts_or_raise(db, repos=repos, shares=shares)
+        if shares is not None and _projection_status_shares.status_version(_projection_watermark.read_watermark()) != version:
+            raise _projection_watermark.StoreChangedError("status shares changed during the counts read")
+        return counts
+
     try:
-        counts = _projection_memo.get_or_compute(key, version, lambda: _metrics.status_counts_or_raise(
-            db, repos=repos, shares=shares))
-    except (sqlite3.Error, OSError):
+        counts = _projection_memo.get_or_compute(key, version, compute)
+    except (sqlite3.Error, OSError, _projection_watermark.StoreUnavailableError):
         return _metrics.status_counts(db, repos=repos), repos
     return dict(counts), repos
 

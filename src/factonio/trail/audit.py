@@ -120,6 +120,8 @@ _LOOSENING_RES = tuple(
 )
 # One word every match of each token contains (its longest): a text without any of them matches no token.
 _LOOSENING_ANCHORS = tuple(sorted({max(norm.split("_"), key=len) for _, norm in _NORM_LOOSENING_TOKENS}))
+_ANCHOR_RE = re.compile("|".join(map(re.escape, _LOOSENING_ANCHORS)))
+_LOOSENING_NORMS = frozenset(norm for _, norm in _NORM_LOOSENING_TOKENS)
 # Matches wherever any `_LOOSENING_RES` pattern does.
 _ANY_LOOSENING_RE = re.compile("|".join(pattern.pattern for _, pattern in _LOOSENING_RES))
 
@@ -145,7 +147,11 @@ def _truthy_flag(value: Any) -> bool:
 
 def _override_keys(evidence: Mapping[str, Any]) -> list[str]:
     """Gate-loosening tokens named by a truthy top-level evidence *key* (an explicit override)."""
-    keys = {norm_token_text(str(k)) for k, v in evidence.items() if _truthy_flag(v)}
+    keys = set()
+    for k, v in evidence.items():
+        norm = norm_token_text(str(k))
+        if norm in _LOOSENING_NORMS and norm not in keys and _truthy_flag(v):
+            keys.add(norm)
     return [t for t, norm in _NORM_LOOSENING_TOKENS if norm in keys]
 
 
@@ -381,11 +387,15 @@ def _gate_loosening_tokens(row: dict[str, Any], evidence: Mapping[str, Any], dec
     none of their anchor words occurs in ``decision`` / ``why`` / ``result`` or that text."""
     if _receipt_gate_check_exempt(evidence, decision_l, result_l):
         evidence = {k: v for k, v in evidence.items() if k != "gate_loosening"}
+        # Only the exempt top-level key is removed. Repeated/nested spellings retain the conservative slow path;
+        # its value stays in the prefilter so this cannot hide another token in the serialized asserted evidence.
+        if raw_evidence is not None and raw_evidence.count('"gate_loosening"') == 1:
+            raw_evidence = raw_evidence.replace('"gate_loosening"', '""')
     if _is_non_enacting(decision_l.strip(), result_l):
         return _override_keys(evidence)
     if raw_evidence is not None:
         text = f"{str(row['decision'] or '')} {str(row['why'] or '')} {str(row['result'] or '')}\n".lower() + raw_evidence
-        if not any(word in text for word in _LOOSENING_ANCHORS) or _ANY_LOOSENING_RE.search(text) is None:
+        if _ANCHOR_RE.search(text) is None or _ANY_LOOSENING_RE.search(text) is None:
             return []
     # False/None evidence values record that a gate was *not* loosened; leave them out.
     asserted = {k: v for k, v in evidence.items() if v is not None and v is not False}

@@ -11,7 +11,7 @@ from functools import partial
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
-from ..verification.panel import card_targets, may_hold_pr_ref, parse_json_dict, parse_unit_slug, parse_workstream_mode
+from ..verification.panel import card_targets, parse_json_dict, parse_unit_slug, parse_workstream_mode
 from ..verification.panel_parts.stamps import card_header_block
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
@@ -37,21 +37,12 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
     return header if body.startswith(header) else None
 
 
-def _text_task(task: dict[str, Any], header: Optional[str]) -> dict[str, Any]:
-    """``task`` with its body cut to its ``header`` when the cut-off tail (it starts on a heading line) holds no PR
-    reference `pr_ref_from_text` could match (`may_hold_pr_ref`): the free-text scan then finds the same reference."""
-    body = task["body"]
-    if header is None or len(header) == len(body) or may_hold_pr_ref(body[len(header):]):
-        return task
-    return {**task, "body": header}
-
-
 def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]) -> Targets:
     """`card_targets` resolved at most once per card per read; every caller gets its own ``pr`` / ``local_target``
     dict copies (they are embedded in, and may be stamped on, distinct card rows)."""
     def resolve() -> Targets:
         header = header_once(task, memo)
-        return card_targets(_text_task(task, header), runs, header=header)
+        return card_targets(task, runs, header=header)
 
     pr, local = _once(memo, ("targets", task["id"]), resolve)
     return (None if pr is None else dict(pr), None if local is None else dict(local))

@@ -30,11 +30,15 @@ class TestColdReadFastPathHardening(unittest.TestCase):
             self.assertEqual(vocabulary.scrub_public(container(["holdout/s1.md", "ok", 1])),
                              [vocabulary.HOLDOUT_REDACTED, "ok", 1])
 
-    def test_pr_url_alone_may_hold_a_pr_ref(self):
-        for text in ("see https://github.com/o/r/pull/7", "https://gl.example/g/r/-/merge_requests/3", "o/r#12"):
-            self.assertTrue(refs.may_hold_pr_ref(text), text)
+    def test_pr_ref_prefilters_keep_url_and_short_references(self):
+        def ref(text: str) -> object:
+            return refs.pr_ref_from_text({"title": "", "body": text, "result": ""})
+
+        self.assertEqual((ref("see https://github.com/o/r/pull/7") or {}).get("number"), 7)
+        self.assertEqual((ref("https://gl.example/g/r/-/merge_requests/3") or {}).get("number"), 3)
+        self.assertEqual((ref("fixes o/r#12") or {}).get("number"), 12)
         for text in ("https://github.com/o/r", "/pull/7", "https://x/-/issues/3", "o/r#0", "#5", ""):
-            self.assertFalse(refs.may_hold_pr_ref(text), text)
+            self.assertIsNone(ref(text), text)
 
     def test_single_string_json_list_fast_path_keeps_escapes_and_quotes_exact(self):
         self.assertEqual(stamps.parse_json_list('["factonio:build"]'), ["factonio:build"])

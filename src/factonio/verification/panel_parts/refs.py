@@ -72,12 +72,6 @@ def _may_hold_url(text: str) -> bool:
     return any(scheme in text and path in text for scheme, path in _URL_HINTS)
 
 
-def may_hold_pr_ref(text: str) -> bool:
-    """``False`` only when no PR URL token or ``path#N`` reference that `pr_ref_from_text` matches lies within
-    ``text`` (a cheap necessary-substring test)."""
-    return _may_hold_url(text) or _REF_HINT_RE.search(text) is not None
-
-
 def pr_ref_from_text(task: dict[str, Any]) -> Optional[dict[str, Any]]:
     blob = f"{task.get('title') or ''}\n{task.get('body') or ''}\n{task.get('result') or ''}"
     if _may_hold_url(blob):
