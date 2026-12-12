@@ -48,16 +48,18 @@ importable, and writes nothing outside `--out` and its temporary directory.
 
 ## Measured on current main (reported target misses)
 
-Probe at `09b52068`, dashboard API code identical to `main` @ `8488af7f`; evaluated with `harness journeys --evidence`
-on a scratch clone with the proposal adopted (as of 2026-12-12). Host: Linux aarch64, 32 Neoverse-V2 cores, 62 GiB,
-Python 3.14.9, shared with other workers (load average 6-17 during the run).
+Probe at `a0d3ea19`, dashboard API code identical to `main` @ `8488af7f`; evaluated with `harness journeys --evidence`
+on a scratch clone with the proposal adopted (as of 2026-12-12, exit 1). Host: Linux aarch64, 32 Neoverse-V2 cores,
+62 GiB, Python 3.14.9, shared with other workers (load average 7-18 during the run).
 
 | journey | max (ms) | samples (ms, min-max) | verdict |
 | --- | --- | --- | --- |
-| `factonio.sidebar.cold.first-useful` | 1083.9 | 916.7-1083.9 | met |
-| `factonio.sidebar.cold.complete` | 1172.9 | 1005.3-1172.9 | met |
-| `factonio.sidebar.cold.concurrent-batch` | 4925.7 | 4675.9-4925.7 | **target missed** |
+| `factonio.sidebar.cold.first-useful` | 1297.8 | 1054.2-1297.8 | met |
+| `factonio.sidebar.cold.complete` | 1359.0 | 1150.1-1359.0 | met |
+| `factonio.sidebar.cold.concurrent-batch` | 5134.7 | 4970.5-5134.7 | **target missed** |
 
-An earlier run on the same host under higher load measured 1333.4, 1196.1 and 5358.7 ms. The whole concurrent batch
-misses the 2 s bound by about 2.5x today, so adopting the proposal now would fail the hook until the sidebar reads
-get faster or the owner adds a dated ceiling. CI runners are typically slower than this host.
+Two earlier runs of the same workload on this host (probe `09b52068`, same timing code) measured maxima of
+1083.9 / 1172.9 / 4925.7 ms and 1333.4 / 1196.1 / 5358.7 ms. The single-client journeys meet the bound with little
+margin under load; the whole concurrent batch misses it by about 2.5x, so adopting the proposal now would fail the
+hook until the sidebar reads get faster or the owner adds a dated ceiling. CI runners are typically slower than this
+host.
