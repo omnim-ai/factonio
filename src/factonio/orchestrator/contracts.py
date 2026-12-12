@@ -179,11 +179,20 @@ def contract_setup_lines(manifest: Any) -> list[str]:
     return [SETUP_CONTRACT_LINE] if isinstance(steps, list) and steps else []
 
 
-JOURNEY_NO_WEAKENING_LINE = (
+JOURNEY_RULE = (
     "- Journey contracts are the owner's yardstick: never edit, remove or move a journey, its `probe` or `fixtures`, "
     "raise a target or add / extend a ceiling to pass. A miss, a needed contract change or missing journey coverage "
-    "is an owner question (`needs_input`). List them with `hermes factonio harness journeys . --json`; evaluate "
-    "evidence with `hermes factonio harness journeys . --evidence <file> --json`.")
+    "is an owner question (`needs_input`).")
+JOURNEY_NO_WEAKENING_LINE = (
+    f"{JOURNEY_RULE} List them with `hermes factonio harness journeys . --json`; evaluate evidence with "
+    "`hermes factonio harness journeys . --evidence <file> --json`.")
+JOURNEY_BLIND_LINE = (
+    f"{JOURNEY_RULE} Evaluate evidence with `hermes factonio harness journeys . --evidence <file> --json`; never "
+    "list the contracts (`harness journeys . --json` prints them unfiltered).")
+JOURNEY_WITHHELD_BLIND_LINE = (
+    "- {count} journey contract(s) withheld from this card: never look them up (`harness journeys`, with or without "
+    "`--evidence`, and `.factonio/harness.json` show them unfiltered); ask the owner (`needs_input`) when your work "
+    "depends on one.")
 
 
 def journey_contract_line(journey: JourneyContract, hook: str, token: Callable[[Any], Optional[str]]) -> Optional[str]:
@@ -205,10 +214,12 @@ def contract_journey_lines(hooks: list[dict[str, Any]], *, forbid_holdout: bool 
     """Pure: the journey contracts in force (one line per valid ``journey_perf`` journey) plus the no-weakening line;
     ``[]`` when no hook declares one. An invalid contract renders as invalid (never guessed), and journeys whose
     id / signal / hook name fail the token check (`contract_token`, or `safe_inline_token` when not
-    ``forbid_holdout``) are counted as withheld."""
+    ``forbid_holdout``) are counted as withheld. Holdout-blind cards (``forbid_holdout``) never point at an
+    unfiltered lookup: no listing ever, and no evidence evaluation or error listing once a contract is withheld or
+    invalid, since those print it unfiltered."""
     token = contract_token if forbid_holdout else safe_inline_token
     lines: list[str] = []
-    withheld = 0
+    withheld = invalid = 0
     for hook in hooks:
         report = hook.get("report") if isinstance(hook, dict) else None
         if not isinstance(report, dict) or report.get("parser") != JOURNEY_PARSER:
@@ -217,16 +228,22 @@ def contract_journey_lines(hooks: list[dict[str, Any]], *, forbid_holdout: bool 
         try:
             journeys = validate_journeys(report.get("journeys"))
         except ValueError:
-            lines.append(f"- Journey hook `{name or '?'}`: invalid contract (`hermes factonio harness check . --json` "
-                         "lists the errors); never relax it to pass.")
+            invalid += 1
+            where = ("ask the owner (`needs_input`)" if forbid_holdout
+                     else "`hermes factonio harness check . --json` lists the errors")
+            lines.append(f"- Journey hook `{name or '?'}`: invalid contract ({where}); never relax it to pass.")
             continue
         rendered = [journey_contract_line(j, name, token) if name else None for j in journeys]
         withheld += rendered.count(None)
         lines += [line for line in rendered if line]
-    if withheld:
-        lines.append(f"- {withheld} journey contract(s) withheld from this card (unsafe text): list them with "
-                     "`hermes factonio harness journeys . --json`.")
-    return [*lines, JOURNEY_NO_WEAKENING_LINE] if lines else []
+    if not lines and not withheld:
+        return []
+    if not forbid_holdout:
+        footer = ([f"- {withheld} journey contract(s) withheld from this card (unsafe text): list them with "
+                   "`hermes factonio harness journeys . --json`."] if withheld else [])
+        return [*lines, *footer, JOURNEY_NO_WEAKENING_LINE]
+    footer = [JOURNEY_WITHHELD_BLIND_LINE.format(count=withheld)] if withheld else []
+    return [*lines, *footer, JOURNEY_BLIND_LINE if not (withheld or invalid) else JOURNEY_RULE]
 
 
 def render_impl_verification_contract(
