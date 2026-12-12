@@ -20,7 +20,8 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Hashable, Mapping, NamedTuple, Optional, Sequence
+from collections.abc import Mapping
+from typing import Any, Callable, Hashable, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
 from ..config import config
@@ -53,12 +54,12 @@ from .watermark import (
     Watermark,
     format_version,
     has_table,
-    kanban_anchor,
+    kanban_anchors,
     open_kanban,
     open_trail,
     read_fingerprints,
     store_identities,
-    trail_anchor,
+    trail_anchors,
     watermark_on,
     workstream_maxima,
 )
@@ -682,8 +683,9 @@ def audit_by_workstream(flagged: Sequence[Mapping[str, Any]]) -> dict[str, list[
 def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys: Mapping[str, str],
            runs: Mapping[str, list[tuple[Any, Any]]], version: str, roots: tuple[str, ...],
            reasons: Mapping[str, Any], audit: Sequence[Mapping[str, Any]], human: Optional[int],
-           policies: Optional[dict[str, Policy]] = None) -> Optional[WorkstreamFacts]:
-    cards = [c for c in result.get("cards") or () if isinstance(c, dict) and c.get("workstream") == ws]
+           policies: Optional[dict[str, Policy]] = None, mine: Optional[Sequence[Card]] = None) -> Optional[WorkstreamFacts]:
+    cards = [c for c in (result.get("cards") if mine is None else mine) or ()
+             if isinstance(c, dict) and c.get("workstream") == ws]
     if not cards:
         return None
     meta = (result.get("workstreams") or {}).get(ws) or {}
@@ -704,18 +706,23 @@ def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapp
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
     name's gate targets and `summaries.db` keys (`ReadSet`)."""
     gates: dict[str, list[dict[str, Any]]] = {}
+    keys: dict[str, Any] = {}
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
-                                  live_checks=live, gate_targets=gates)
+                                  live_checks=live, gate_targets=gates, summary_keys=keys)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
+    by_ws: dict[Any, list[dict[str, Any]]] = {}
+    for card in cards:
+        by_ws.setdefault(card.get("workstream"), []).append(card)
     reasons, policies = _block_reasons(kconn, cards), dict[str, Policy]()
     humans = ledger.human_counts_on(tconn, names)
     out = {}
     for ws in names:
+        mine = by_ws.get(ws, [])
         if reads is not None:
-            reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(cards, ws))
+            reads[ws] = (tuple(gates.get(ws, ())), metrics.summary_read_set(mine, ws, keys.get(ws)))
         facts = _facts(ws, result, registry, whys, runs, versions[ws], roots, reasons, audits.get(ws, ()),
-                       None if humans is None else humans[ws], policies)
+                       None if humans is None else humans[ws], policies, mine)
         if facts is not None:
             out[ws] = project_view(facts)
     return out
@@ -916,8 +923,10 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             live = metrics.read_live_check_progress(names_all)
             flagged = _flagged(tconn, registry, mark, paths[1], token)
             audits = audit_by_workstream(flagged)
+            kanchors = kanban_anchors(kconn, (maxima[n][0] for n in names_all))
+            tanchors = trail_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
             bases: dict[str, Hashable] = {
-                n: (versions[n], kanban_anchor(kconn, maxima[n][0]), trail_anchor(tconn, maxima[n][1] or 0), extra,
+                n: (versions[n], kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0], extra,
                     json.dumps(live.get(n, []), sort_keys=True),
                     json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
             grained = _grain_versions(bases, grain)

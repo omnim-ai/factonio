@@ -12,7 +12,8 @@ import sqlite3
 import stat
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Iterable, Mapping, NamedTuple, Optional, Union
+from collections.abc import Mapping
+from typing import Any, Iterable, NamedTuple, Optional, Union
 
 from ..foundation.validators import (
     OWNER_REPO_RE,
@@ -87,7 +88,17 @@ _ResolverIndex = dict[str, list[_Resolver]]  # audit workstream -> its active re
 
 def phase_family(phase: Any) -> str:
     """``verify-diff`` / ``verify:blackbox`` / ``verify_panel`` all belong to ``verify``."""
-    return re.split(r"[-:_./ ]", str(phase or "").strip().lower(), maxsplit=1)[0]
+    text = str(phase or "").strip().lower()
+    return text if text.isalpha() else re.split(r"[-:_./ ]", text, maxsplit=1)[0]
+
+
+_NORM_LOOSENING_TOKENS = tuple((token, norm_token_text(token)) for token in GATE_LOOSENING_TOKENS)
+# `norm_token_text(text)` lowercases and turns each maximal ``[\s-]+`` run into ``_``, so a normalized token
+# (letter words joined by single ``_``) occurs in it exactly when its words occur in ``text.lower()`` joined by a
+# literal ``_`` or one separator run: one search over the lowercased text, without rewriting it.
+_LOOSENING_RES = tuple(
+    (token, re.compile(r"(?:_|[\s\-]+)".join(map(re.escape, norm.split("_"))))) for token, norm in _NORM_LOOSENING_TOKENS
+)
 
 
 def _is_nullish(value: Any) -> bool:
@@ -112,7 +123,7 @@ def _truthy_flag(value: Any) -> bool:
 def _override_keys(evidence: Mapping[str, Any]) -> list[str]:
     """Gate-loosening tokens named by a truthy top-level evidence *key* (an explicit override)."""
     keys = {norm_token_text(str(k)) for k, v in evidence.items() if _truthy_flag(v)}
-    return [t for t in GATE_LOOSENING_TOKENS if norm_token_text(t) in keys]
+    return [t for t, norm in _NORM_LOOSENING_TOKENS if norm in keys]
 
 
 def _evidence_pr_number(evidence: Any) -> Optional[int]:
@@ -332,13 +343,12 @@ def _gate_loosening_tokens(row: dict[str, Any], evidence: Mapping[str, Any], dec
         return _override_keys(evidence)
     # False/None evidence values record that a gate was *not* loosened; leave them out.
     asserted = {k: v for k, v in evidence.items() if v is not None and v is not False}
-    haystack = norm_token_text(
-        " ".join(
-            [str(row["decision"] or ""), str(row["why"] or ""), str(row["result"] or ""),
-             json.dumps(asserted, sort_keys=True, default=str)]
-        )
+    text = " ".join(
+        [str(row["decision"] or ""), str(row["why"] or ""), str(row["result"] or ""),
+         json.dumps(asserted, sort_keys=True, default=str)]
     )
-    return [t for t in GATE_LOOSENING_TOKENS if norm_token_text(t) in haystack]
+    lowered = text.lower()
+    return [token for token, pattern in _LOOSENING_RES if pattern.search(lowered)]
 
 
 def _gate_loosening_finding(

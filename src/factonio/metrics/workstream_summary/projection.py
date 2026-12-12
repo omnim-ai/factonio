@@ -9,7 +9,8 @@ import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from collections.abc import Mapping
+from typing import Any, Iterable, Optional, Sequence
 
 from ...foundation.validators import WORKSTREAM_RE
 from ...foundation.vocabulary import canonical_or_legacy, contains_holdout_reference

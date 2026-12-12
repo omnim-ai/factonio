@@ -25,7 +25,7 @@ from ..foundation.store_kanban import chunked_in_query
 from ..foundation.validators import validate_workstream_slug
 from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_host_paths, scrub_public
 from ..trail.audit import audit_trail_on_conn, is_non_enacting_kind
-from ..trail.store import COLUMNS, read_trail_snapshot, row_to_dict
+from ..trail.store import COLUMNS, read_trail_snapshot, row_to_dict, row_workstream
 from .. import trail
 from . import memo, taxonomy
 from .evidence import finding_resolution
@@ -496,10 +496,15 @@ def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) ->
     sql = (f"SELECT d.* FROM decisions d WHERE d.{col} IN ({{placeholders}}) "
            "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id)")
     for raw in chunked_in_query(conn, sql, list(out)):
-        row = row_to_dict(raw)
-        if classify_row(str(row.get("decision") or ""), str(row.get("actor") or ""),
-                        row["evidence"])[1].category == "human":
-            out[str(row["workstream"])] += 1
+        evidence_json = raw["evidence_json"]
+        # Only a top-level ``decision_kind`` evidence key affects `classify_row`: JSON text that cannot spell that
+        # key (not even through a ``\u`` escape) is never decoded.
+        if isinstance(evidence_json, str) and "decision_kind" not in evidence_json and "\\u" not in evidence_json:
+            evidence: Mapping[str, Any] = {}
+        else:
+            evidence = row_to_dict(raw)["evidence"]
+        if classify_row(str(raw["decision"] or ""), str(raw["actor"] or ""), evidence)[1].category == "human":
+            out[str(row_workstream(raw))] += 1
     return out
 
 

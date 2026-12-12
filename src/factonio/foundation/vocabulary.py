@@ -9,8 +9,9 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, Mapping, Optional
+from typing import Any, Optional
 
 PLUGIN_ID = "factonio"
 WORKER_PROFILE = "factonio"
@@ -210,11 +211,17 @@ def normalize_phase(phase: Any) -> str:
 
 def normalize_card_phase(phase: Any) -> str:
     """Card / eval phase in any canonical, legacy or separator spelling -> one of `CARD_PHASES`."""
+    if type(phase) is str and phase in _CANONICAL_CARD_PHASES:
+        return phase
     key = _phase_key(phase, "phase")
     key = CARD_PHASE_ALIASES.get(key, key)
     if key not in CARD_PHASES:
         raise ValueError(f"unknown phase {phase!r}; expected one of {', '.join(CARD_PHASES)}")
     return key
+
+
+# Phases `normalize_card_phase` maps to themselves (already stripped, lowercase and unaliased).
+_CANONICAL_CARD_PHASES = frozenset(p for p in CARD_PHASES if CARD_PHASE_ALIASES.get(p.strip().lower(), p) == p)
 
 
 def normalize_verify_subphase_keys(subphase: Any) -> tuple[str, ...]:
@@ -489,6 +496,9 @@ def fold_text_plain(text: str) -> str:
 def has_holdout_reference(text: str, folded: Optional[str] = None) -> bool:
     # Fail closed if EITHER reading names holdout: stripping a sequence must never hide a marker
     # that byte-deletion alone would have exposed (e.g. an unterminated OSC swallowing the path).
+    if folded is None and type(text) is str and text.isascii() and "\x1b" not in text:
+        # ASCII without ESC holds no escape sequence and is NFKC-stable: both readings are the ASCII control fold.
+        return HOLDOUT_RE.search(text.translate(_ASCII_DROP_TABLE)) is not None
     folded = fold_text(text) if folded is None else folded
     return bool(HOLDOUT_RE.search(folded) or HOLDOUT_RE.search(fold_text_plain(text)))
 
@@ -553,6 +563,8 @@ def is_utf8_text(value: Any) -> bool:
     """A ``str`` that encodes to UTF-8: no unpaired UTF-16 surrogate (e.g. ``"\\ud800"`` from a JSON escape)."""
     if not isinstance(value, str):
         return False
+    if value.isascii():
+        return True
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
@@ -580,6 +592,13 @@ def scrub_public(value: Any) -> Any:
     cannot encode to UTF-8 (an unpaired surrogate) has each such code point replaced with ``?`` and such a key is
     dropped, so a public JSON response never fails to encode.
     """
+    kind = type(value)  # exact-type dispatch first: the hot JSON shapes skip the ABC checks below
+    if kind is dict:
+        return {k: scrub_public(v) for k, v in value.items() if _public_key(k)}
+    if kind is list or kind is tuple:
+        return [scrub_public(v) for v in value]
+    if kind is int or kind is bool or value is None:
+        return value
     if isinstance(value, str):
         if contains_holdout_reference(value):
             return HOLDOUT_REDACTED
@@ -632,7 +651,10 @@ _TOKEN_SEP_RE = re.compile(r"[\s\-]+")
 
 def norm_token_text(text: str) -> str:
     # "skip test", "skip-test" and "skip_test" all name the same gate change.
-    return _TOKEN_SEP_RE.sub("_", text.lower())
+    low = text.lower()
+    if low.isascii() and low.replace("_", "").isalnum():  # an identifier: no separator run to collapse
+        return low
+    return _TOKEN_SEP_RE.sub("_", low)
 
 
 def scrub_loosening_hints(why: str, fallback: str) -> str:
