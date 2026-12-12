@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import copy
 import importlib
 import importlib.util
 import io
@@ -2708,6 +2709,77 @@ class TestReportGateProperties(unittest.TestCase):
             hit = {path: {n: h or (n == line and harness_reports.report_rel_path(path, ("/repo",)) == rel)
                           for n, h in lines.items()} for path, lines in files.items()}
             self.assertGreater(run(hit).metrics["changed_line_coverage"], pct)
+
+
+FIXTURE_POOL = ("fixtures/a/**", "fixtures/b.json", "data/*.csv")
+JOURNEY_VARIED_KEYS = ("cache", "ceiling", "end_boundary", "fixtures", "samples", "target", "target_comparison",
+                       "trigger", "workload")
+
+
+@st.composite
+def _journey_contract(draw: Any) -> dict[str, Any]:
+    """A valid `statistic: max` journey over small field domains (so equal, tighter and looser edits all occur)."""
+    raw: dict[str, Any] = {
+        "id": "j", "trigger": draw(st.sampled_from(("open", "reopen"))),
+        "end_boundary": {"description": "rows", "signal": draw(st.sampled_from(("rows", "spinner")))},
+        "scope": "proxy", "proxy_of": "desktop", "provider": "none", "phase": "completion",
+        "cache": draw(st.sampled_from(("cold", "warm"))), "metric": "latency", "statistic": "max", "unit": "ms",
+        "target": draw(st.sampled_from((500, 999.5, 1000))), "target_comparison": draw(st.sampled_from(("le", "lt"))),
+        "workload": {"description": "home", "scale": {"rows": draw(st.integers(1, 3))}}, "concurrency": 1,
+        "environment": "ci", "probe": "tools/probe.py",
+        "samples": {"min": draw(st.integers(1, 3)), "warmup": 0, "max_failures": draw(st.integers(0, 2)),
+                    "timeout_ms": draw(st.sampled_from((100, 100.5, 200)))},
+        "fixtures": sorted(draw(st.sets(st.sampled_from(FIXTURE_POOL)))),
+    }
+    if draw(st.booleans()):
+        raw["ceiling"] = {"value": draw(st.sampled_from((2000, 2500))), "owner": draw(st.sampled_from(("a", "b"))),
+                          "reason": "r", "review_by": draw(st.sampled_from(("2027-01-01", "2027-02-01")))}
+    return raw
+
+
+@st.composite
+def _journey_pair(draw: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A base journey and a live one redrawing one or two of its varied top-level fields, so single weakenings and
+    tightenings are common."""
+    base, other = draw(_journey_contract()), draw(_journey_contract())
+    live = copy.deepcopy(base)
+    for key in draw(st.sets(st.sampled_from(JOURNEY_VARIED_KEYS), min_size=1, max_size=2)):
+        if key in other:
+            live[key] = other[key]
+        else:
+            live.pop(key, None)
+    return base, live
+
+
+class TestJourneyLooseningProperties(unittest.TestCase):
+    @settings(max_examples=500, deadline=None, derandomize=True, database=None)
+    @given(pair=_journey_pair())
+    def test_no_finding_iff_identity_is_equal_and_no_bound_is_weaker(
+            self, pair: tuple[dict[str, Any], dict[str, Any]]) -> None:
+        def hooks(journey: dict[str, Any]) -> list[dict[str, Any]]:
+            return [{"name": "h", "kind": "custom", "command": "x",
+                     "report": {"parser": "journey_perf", "path": "j.json", "journeys": [journey]}}]
+
+        b, lv = pair
+        found = harness_reports.journey_loosening(hooks(b), hooks(lv), [])
+        bs, ls, bc, lc = b["samples"], lv["samples"], b.get("ceiling"), lv.get("ceiling")
+        weaker = {
+            "identity": any(b[k] != lv[k] for k in ("trigger", "end_boundary", "cache")),
+            "target": lv["target"] > b["target"],
+            "comparison": (b["target_comparison"], lv["target_comparison"]) == ("lt", "le"),
+            "samples": (ls["min"] < bs["min"] or ls["max_failures"] > bs["max_failures"]
+                        or ls["timeout_ms"] > bs["timeout_ms"]),
+            "scale": lv["workload"]["scale"]["rows"] < b["workload"]["scale"]["rows"],
+            "fixtures": not set(b["fixtures"]) <= set(lv["fixtures"]),
+            "ceiling": lc is not None and (bc is None or lc["value"] > bc["value"]
+                                           or lc["review_by"] > bc["review_by"]),
+        }
+        self.assertEqual(found == [], not any(weaker.values()), (found, weaker))
+        self.assertTrue(all(set(f) == {"hook", "journey", "reason"} and f["hook"] == "h" for f in found))
+        self.assertEqual(harness_reports.journey_loosening(hooks(b), hooks(b), []), [])
+        # Pinned paths: a change to the probe is always one more finding, whatever the contract edit.
+        pinned = harness_reports.journey_loosening(hooks(b), hooks(lv), ["tools/probe.py"])
+        self.assertEqual(len(pinned), len(found) + 1)
 
 
 dep_policy = _load("harness.dep_policy")
