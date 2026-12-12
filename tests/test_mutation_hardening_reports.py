@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1279,6 +1280,115 @@ class TestJunitQuarantineMutationHardening(unittest.TestCase):
         moved = reasons(self.JUNIT, {**with_a, "path": "out/k.xml"})
         self.assertEqual((len(moved), moved[0].startswith("quarantines test `a`")), (2, True))
         self.assertEqual(hr.report_loosening([hook()], [{**hook(with_a), "name": "q"}]), [])
+
+
+class TestJourneyReportHardening(unittest.TestCase):
+    """`harness/reports.py` journey seams: the evaluation hand-off (`_journey_violations`, `with_unevaluated_journeys`,
+    `gate_report` ``journey``), the bounded `read_evidence_file` and `ReportSummary.journey_evidence`."""
+
+    HEAD = "c" * 40
+
+    def setUp(self) -> None:
+        from tests.test_journey_contracts import entry, evidence_doc, journey, report
+
+        self.config = validate_report_config(report(journey(), journey(id="app.warm")), hook_kind="custom")
+        self.doc = evidence_doc(entry(), entry(id="app.warm"), head=self.HEAD)
+        self.run_ = hr.JourneyRun("journeys", date(2027, 1, 10), self.HEAD)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _write(self, text: str, rel: str = "build/journeys.json") -> Path:
+        path = self.tmp / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_summary_journey_evidence_is_typed(self) -> None:
+        from factonio.foundation.journey_contract import JourneyEvidence
+
+        evidence = JourneyEvidence(self.HEAD, ())
+        self.assertIs(ReportSummary("journey_perf", {}, (), 0, journey_evidence=evidence).journey_evidence, evidence)
+        self.assertIsNone(ReportSummary("journey_perf", {}, (), 0).journey_evidence)
+        for bad in ("x", {}, (), 0):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "journey_evidence must be None"):
+                ReportSummary("journey_perf", {}, (), 0, journey_evidence=bad)  # type: ignore[arg-type]  # bad input
+
+    def test_violations_come_from_the_evaluation_or_fail_closed(self) -> None:
+        summary = ReportSummary("journey_perf", {"journeys": 2, "samples": 10}, (), 0)
+        self.assertEqual(hr.evaluate_report(self.config, summary)["violations"], [hr.JOURNEYS_NOT_EVALUATED])
+        evaluation = {"journeys": [{"violations": [{"message": "a"}, {"message": "b"}]}, {"violations": []},
+                                   {"violations": [{"message": "c"}]}]}
+        res = hr.evaluate_report(self.config, summary, date(2027, 1, 10), evaluation)
+        self.assertEqual((res["ok"], res["violations"]), (False, ["a", "b", "c"]))
+        self.assertTrue(hr.evaluate_report(self.config, summary, None, {"journeys": [{"violations": []}]})["ok"])
+        plain = validate_report_config({"parser": "sarif", "path": "o/l.sarif"}, hook_kind="static_check")
+        self.assertEqual(hr._journey_violations(plain, None), [])
+
+    def test_unevaluated_reports_fail_every_journey_as_invalid(self) -> None:
+        failed = {"ok": False, "errors": ["first", "second"]}
+        res = hr.with_unevaluated_journeys(self.config, failed, self.run_)
+        self.assertEqual(set(res) - set(failed), {"journeys"})
+        self.assertEqual([j["violations"] for j in res["journeys"]["journeys"]],
+                         [[{"code": "invalid_evidence", "message": "invalid_evidence: first; second"}]] * 2)
+        self.assertNotIn("ok", res["journeys"])
+        self.assertEqual((res["journeys"]["as_of"], res["journeys"]["head_sha"]), ("2027-01-10", self.HEAD))
+        self.assertIs(hr.with_unevaluated_journeys(self.config, failed, None), failed)
+        done = {**failed, "journeys": {}}
+        self.assertIs(hr.with_unevaluated_journeys(self.config, done, self.run_), done)
+        plain = validate_report_config({"parser": "sarif", "path": "o/l.sarif"}, hook_kind="static_check")
+        self.assertIs(hr.with_unevaluated_journeys(plain, failed, self.run_), failed)
+        with self.assertRaises(AttributeError):  # frozen: a run's HEAD cannot change after the hook started
+            self.run_.head_sha = None  # type: ignore[misc]  # the frozen-dataclass write under test
+        with self.assertRaisesRegex(ValueError, "needs the host UTC as_of date"):
+            hr.with_unevaluated_journeys(self.config, failed, hr.JourneyRun("j", datetime(2027, 1, 10), None))
+
+    def test_gate_report_evaluates_journeys_on_the_run(self) -> None:
+        self._write(json.dumps(self.doc))
+        res = hr.gate_report(self.tmp, self.config, timed_out=False, journey=self.run_)
+        self.assertEqual((res["ok"], res["error_code"], res["violations"]), (True, None, []))
+        self.assertEqual([(j["hook"], j["verdict"]) for j in res["journeys"]["journeys"]], [("journeys", "met")] * 2)
+        self.assertFalse((self.tmp / "build" / "journeys.json").exists())
+        self._write(json.dumps(self.doc))
+        stale = hr.gate_report(self.tmp, self.config, timed_out=False,
+                               journey=hr.JourneyRun("journeys", date(2027, 1, 10), "d" * 40))
+        self.assertEqual([v.split(":")[0] for v in stale["violations"]], ["stale_evidence"] * 2)
+        self._write(json.dumps(self.doc))
+        blind = hr.gate_report(self.tmp, self.config, timed_out=False)
+        self.assertEqual((blind["ok"], blind["violations"], "journeys" in blind),
+                         (False, [hr.JOURNEYS_NOT_EVALUATED], False))
+        self._write(json.dumps(self.doc))
+        timed = hr.gate_report(self.tmp, self.config, timed_out=True, journey=self.run_)
+        self.assertEqual((timed["error_code"], timed["journeys"]["journeys"][0]["violations"][0]["code"]),
+                         ("not_run", "invalid_evidence"))
+
+    def test_evidence_files_are_bounded_regular_files(self) -> None:
+        path = self._write("x" * 10, "e.json")
+        self.assertEqual(hr.read_evidence_file(str(path), 10), b"x" * 10)
+        with self.assertRaisesRegex(OSError, "exceeds 9 bytes"):
+            hr.read_evidence_file(str(path), 9)
+        (self.tmp / "link.json").symlink_to(path)
+        (self.tmp / "dir.json").mkdir()
+        for name in ("link.json", "dir.json", "absent.json"):
+            with self.subTest(name=name), self.assertRaises(OSError):
+                hr.read_evidence_file(str(self.tmp / name), 10)
+
+    def test_evidence_file_evaluation_reports_why_it_failed(self) -> None:
+        good = self._write(json.dumps(self.doc), "good.json")
+        pairs = [("journeys", self.config)]
+        res = hr.evaluate_evidence_file(pairs, str(good), date(2027, 1, 10), self.HEAD)
+        self.assertEqual((res["ok"], [j["id"] for j in res["journeys"]]), (True, ["app.cold-open", "app.warm"]))
+        bad = self._write("{", "bad.json")
+        for path, why in ((bad, "invalid_evidence: the evidence file is not valid journey evidence: "),
+                          (self.tmp / "absent.json", "invalid_evidence: the evidence file cannot be read: No such")):
+            with self.subTest(why=why):
+                res = hr.evaluate_evidence_file(pairs, str(path), date(2027, 1, 10), self.HEAD)
+                self.assertFalse(res["ok"])
+                self.assertTrue(res["journeys"][1]["violations"][0]["message"].startswith(why), res)
+        nothing = ReportSummary("journey_perf", {}, (), 0)
+        with mock.patch.object(type(hr.REPORT_PARSER_REGISTRY.get("journey_perf")), "parse", return_value=nothing):
+            res = hr.evaluate_evidence_file(pairs, str(good), date(2027, 1, 10), self.HEAD)
+        self.assertEqual(res["journeys"][0]["violations"][0]["message"],
+                         "invalid_evidence: the journey_perf parser returned no journey evidence")
 
 
 if __name__ == "__main__":

@@ -129,12 +129,22 @@ def _ms(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else repr(float(value))
 
 
+def _print_journey_results(evaluation: dict[str, Any], indent: str = "  ") -> None:
+    """One ``journey <id>: <stat> <value> ms vs target <t> ms (<verdict>)`` line per evaluated journey, then a
+    separate ``target misses:`` line when any journey missed its target."""
+    for j in evaluation.get("journeys") or []:
+        value = "none" if j["value_ms"] is None else _ms(j["value_ms"])
+        print(f"{indent}journey {j['id']}: {j['statistic']} {value} ms vs target {_ms(j['target_ms'])} ms "
+              f"({j['verdict']})")
+    if evaluation.get("target_misses"):
+        print(f"{indent}target misses: {', '.join(evaluation['target_misses'])}")
+
+
 def _print_harness_journeys(res: dict[str, Any]) -> None:
     for err in res.get("errors") or []:
         print(f"  error: {err}")
     if "evidence" in res:
-        for j in res["journeys"]:
-            print(f"  {j['id']} [{j['hook']}]: {j['verdict']}")
+        _print_journey_results(res)
         return
     if res.get("ok"):
         print(f"journeys: {len(res['journeys'])}")
@@ -156,6 +166,7 @@ def _print_harness_check(res: dict[str, Any]) -> None:
         for r in (block or {}).get("results", []):
             name = r.get("name") or r["command"]
             print(f"  {label}: [{'OK  ' if r['ok'] else 'FAIL'}] {name} (exit {r['exit_code']})")
+            _print_journey_results((r.get("report") or {}).get("journeys") or {}, "    ")
     for inv in (res.get("formal_invariants") or {}).get("invariants") or []:
         since = f" since {str(inv.get('sync_commit'))[:12]}" if inv.get("sync_commit") else ""
         print(f"  formal_spec: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
@@ -489,8 +500,9 @@ def build_harness_parser(p: Any) -> Any:
                    "is never touched) instead of the working tree.")
     p.add_argument("--revoke", action="store_true", help="approve: clear the Repository's active approval.")
     p.add_argument("--evidence", default=None,
-                   help="journeys: journey evidence file to evaluate against the contracts (this version fails "
-                   "closed: exit 1, every contracted journey evaluation_unavailable).")
+                   help="journeys: evaluate this journey_perf evidence file (a regular, non-symlink file of at most "
+                   "16 MiB) against the contracts on the checkout HEAD and host UTC day, running nothing; exit 0 "
+                   "only when every contracted journey passes.")
     p.add_argument("--stack", default=None,
                    help="formal-starter / o11y-starter (required): python, js_ts, go or rust (the emitter's or "
                    "capture's language); arch-starter (required): go or rust (the architecture graph source); "

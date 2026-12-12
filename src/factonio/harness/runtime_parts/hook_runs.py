@@ -10,7 +10,7 @@ import threading
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ...foundation.git_cli import minimal_subprocess_env
-from ...foundation.ports import QUARANTINED_TESTS_ENV
+from ...foundation.ports import HEAD_SHA_ENV, JOURNEY_CONTRACTS_ENV, QUARANTINED_TESTS_ENV, ReportConfig
 
 
 HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -27,13 +27,23 @@ CHANGED_FILES_FILE_ENV = "FACTONIO_CHANGED_FILES_FILE"
 CHANGED_FILES_FILE_NAME = "changed_files.txt"
 
 
+def journey_env(config: ReportConfig, head_sha: Optional[str]) -> dict[str, str]:
+    """The variables a ``journey_perf`` hook measures against: its canonical contracts as the compact, key-sorted
+    ASCII JSON array `JOURNEY_CONTRACTS_ENV` and the checkout ``head_sha`` as `HEAD_SHA_ENV` (omitted when
+    unresolvable)."""
+    contracts = json.dumps([journey.to_dict() for journey in config.journeys], sort_keys=True,
+                           separators=(",", ":"), allow_nan=False)
+    return {JOURNEY_CONTRACTS_ENV: contracts, **({} if head_sha is None else {HEAD_SHA_ENV: head_sha})}
+
+
 def hook_env(hook: dict[str, Any], base_ref: Optional[str],
              quarantined_tests: Optional[Sequence[str]] = None,
-             changed_files_file: Optional[str] = None) -> dict[str, str]:
+             changed_files_file: Optional[str] = None, journeys: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     """The hook's minimal environment: declared thresholds reach the committed command as `FACTONIO_*` variables,
-    the active ``quarantined_tests`` ids of a hook declaring any as the JSON array `QUARANTINED_TESTS_ENV`, and a
-    non-empty ``changed_files_file`` as `CHANGED_FILES_FILE_ENV` (never inherited from the caller's environment)."""
-    extra: dict[str, str] = {}
+    the active ``quarantined_tests`` ids of a hook declaring any as the JSON array `QUARANTINED_TESTS_ENV`, a
+    non-empty ``changed_files_file`` as `CHANGED_FILES_FILE_ENV` and a ``journey_perf`` hook's `journey_env`
+    ``journeys`` (never inherited from the caller's environment)."""
+    extra: dict[str, str] = dict(journeys or {})
     if quarantined_tests is not None:
         extra[QUARANTINED_TESTS_ENV] = json.dumps(list(quarantined_tests))
     if changed_files_file:

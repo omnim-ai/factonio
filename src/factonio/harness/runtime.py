@@ -40,7 +40,10 @@ from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..foundation.registries import ENV_RUNNER_REGISTRY
 from ..config.config import get_root_hermes_home_path
 from .approval import HarnessApprovalError, enforce_harness_approval, resolve_approval_key
-from .reports import active_quarantined_tests, check_preexisting_report, gate_report, report_config
+from .reports import (
+    JourneyRun, active_quarantined_tests, check_preexisting_report, gate_report, report_config,
+    with_unevaluated_journeys,
+)
 from .schema import (
     DEFAULT_HOOK_TIMEOUT, DEFAULT_SETUP_TIMEOUT, HARNESS_DIR_NAME, INVARIANT_SKIP_DIRS, MAX_DEPTH, MAX_OUTPUT_CHARS,
     MAX_SCAN_FILES, SKIP_DIRS, VERIFY_MD_NAME, cache_env_subpaths, is_v3_plus_manifest as is_v3_plus_manifest,
@@ -72,7 +75,7 @@ from .runtime_parts.git_repo import (
 )
 from .runtime_parts.hook_runs import (
     CHANGED_FILES_FILE_NAME, MAX_PARALLEL_HOOKS, PARALLEL_HOOKS_ENV, ProgressCallback, hook_cache_env, hook_env,
-    hook_public, hook_schedule, resolve_parallel_hooks, run_flake_attempts, serialized_progress,
+    hook_public, journey_env, hook_schedule, resolve_parallel_hooks, run_flake_attempts, serialized_progress,
     summarize_hook_results, CHANGED_FILES_FILE_ENV as CHANGED_FILES_FILE_ENV, HOOK_CACHE_ENV as HOOK_CACHE_ENV,
     HOOK_ENV_VARS as HOOK_ENV_VARS, attempt_outcome as attempt_outcome,
 )
@@ -633,9 +636,10 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   caches: tuple[str, Optional[str], Optional[Mapping[str, str]], Optional[Collection[str]]],
                   session: Optional[EnvSession], opt_outs: Collection[str] = (),
                   quarantined_tests: Optional[Sequence[str]] = None,
-                  changed_files_file: Optional[str] = None) -> dict[str, Any]:
-    """The command result of ``hook`` run in ``session`` (`hook_env`, ``quarantined_tests`` and
-    ``changed_files_file`` exported) with its own
+                  changed_files_file: Optional[str] = None,
+                  journeys: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+    """The command result of ``hook`` run in ``session`` (`hook_env`, ``quarantined_tests``,
+    ``changed_files_file`` and `journey_env` ``journeys`` exported) with its own
     throwaway `hook_cache_env` below
     ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
     ``(scratch_dir, cache_root, cache_env, slotted)``) and every ``opt_outs`` name unset (`without_opt_outs`); a failed hook
@@ -648,7 +652,7 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
             return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
                     "stderr": f"hook did not run: {exc}"}
         scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
-        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests, changed_files_file), scratch), **cache_vars},
+        env = without_opt_outs({**hook_cache_env(hook_env(hook, base_ref, quarantined_tests, changed_files_file, journeys), scratch), **cache_vars},
                                opt_outs)
         return session_command(session, hook["command"], root, hook_timeout, env, opt_outs)
 
@@ -664,20 +668,29 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     report declaring ``quarantined_tests`` hands the ids active on the host UTC day ``as_of`` to the command
     (`hook_env`) and is gated on that same day; the exit code stays authoritative. A hook declaring ``flake_runs``
     runs `run_flake_attempts` (each attempt with the full ``hook_timeout``, report re-checked and consumed every
-    time); it passes only when no attempt diverged and the attempts passed, and its result gains ``flake_runs``."""
+    time); it passes only when no attempt diverged and the attempts passed, and its result gains ``flake_runs``.
+    A report declaring ``journeys`` gets `journey_env` (contracts and the checkout ``HEAD`` resolved once, read-only,
+    before any attempt) and is judged on that ``HEAD`` and ``as_of`` (`reports.JourneyRun`)."""
     public = hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
     config = report_config(hook)
     quarantined = active_quarantined_tests(config, as_of) if config is not None and config.quarantined_tests else None
+    journey: Optional[JourneyRun] = None
+    if config is not None and config.journeys:
+        journey = JourneyRun(hook["name"], as_of or datetime.now(timezone.utc).date(), head_commit(root))
+    journeys = None if config is None or journey is None else journey_env(config, journey.head_sha)
 
     def attempt() -> tuple[dict[str, Any], Optional[dict[str, Any]], Optional[str]]:
         blocked = check_preexisting_report(root, config) if config is not None else None
         res = _hook_command(hook, root, hook_timeout, base_ref, (*cache_dirs, cache_env, slotted), session,
-                            opt_outs, quarantined, changed_files_file) if blocked is None else {
+                            opt_outs, quarantined, changed_files_file, journeys) if blocked is None else {
             "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
         meta: dict[str, Any] = {}
-        report = blocked if blocked is not None or config is None else gate_report(
-            root, config, timed_out=res["timed_out"] is True, base_ref=base_ref, as_of=as_of, outcome_meta=meta)
+        report: Optional[dict[str, Any]] = None
+        if config is not None:
+            report = with_unevaluated_journeys(config, blocked, journey) if blocked is not None else gate_report(
+                root, config, timed_out=res["timed_out"] is True, base_ref=base_ref, as_of=as_of, outcome_meta=meta,
+                journey=journey)
         return res, report, meta.get("findings_digest")
 
     started = time.monotonic()
