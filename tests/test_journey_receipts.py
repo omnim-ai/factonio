@@ -160,12 +160,51 @@ class TestJourneyReceiptShape(unittest.TestCase):
             "valid_through extended": top(journey_valid_through="2027-03-01"),
             "valid_through null": top(journey_valid_through=None),
             "missing base": top(journey_base_sha=...), "short base": top(journey_base_sha="abc123"),
+            "oversized value": result(value_ms=10**400), "oversized target": result(target_ms=10**400),
+            "oversized ceiling": result(ceiling_ms=10**400, review_by="2027-01-01"),
+            "target met above the target": result(value_ms=2000.5),
+            "target missed below the target": result(value_ms=1999.5, target_met=False, verdict="failed"),
+            "within_ceiling without a value": result(verdict="within_ceiling", value_ms=None, target_met=False,
+                                                     ceiling_ms=3000, review_by="2027-01-01"),
+            "within_ceiling above the ceiling": result(verdict="within_ceiling", value_ms=3000.5, target_met=False,
+                                                       ceiling_ms=3000, review_by="2027-01-01"),
+            "met with an overdue ceiling": result(ceiling_ms=3000, review_by="2026-12-11"),
         }
         for label, receipt in cases.items():
             with self.subTest(label):
                 self.assertTrue(jr.is_journey_receipt(receipt))
                 self.assertNotEqual(jr.journey_receipt_shape_errors(receipt), [])
                 self.assertNotEqual(jr.journey_receipt_errors(receipt, as_of=TODAY, base_sha=BASE), [])
+
+    def test_a_value_equal_to_its_target_or_ceiling_is_consistent_under_lt_and_le(self):
+        cases = {
+            "le met": _journey("a", value_ms=2000),
+            "lt missed": _journey("a", verdict="failed", value_ms=2000.0, target_met=False),
+            "le within the ceiling": _journey("a", verdict="within_ceiling", value_ms=3000, target_met=False,
+                                              ceiling_ms=3000, review_by="2027-01-01"),
+            "lt beyond the ceiling": _journey("a", verdict="failed", value_ms=3000, target_met=False, ceiling_ms=3000,
+                                              review_by="2027-01-01"),
+            "review due today": _journey("a", ceiling_ms=3000, review_by=TODAY.isoformat()),
+            "overdue and failed": _journey("a", verdict="failed", ceiling_ms=3000, review_by="2026-12-11"),
+        }
+        for label, journey in cases.items():
+            with self.subTest(label):
+                self.assertEqual(jr.journey_receipt_shape_errors(_fields(_hook_result(journey))), [])
+
+    def test_contradictions_and_oversized_numbers_name_their_field_without_raising(self):
+        def errors(**over: Any) -> list[str]:
+            return jr.journey_receipt_shape_errors(_fields(_hook_result(_journey("a", **over))))
+
+        self.assertEqual(errors(value_ms=2500.0), ["journey_results[0] has an invalid target_met"])
+        self.assertEqual(errors(target_ms=10**400), ["journey_results[0] has an invalid target_ms"])
+        self.assertEqual(errors(verdict="within_ceiling", value_ms=3500.0, target_met=False, ceiling_ms=3000,
+                                review_by="2027-01-01"), ["journey_results[0] has an invalid verdict"])
+        self.assertEqual(errors(ceiling_ms=3000, review_by="2026-12-11"),
+                         ["journey_results[0] has a ceiling overdue on journey_as_of but is not failed"])
+        receipt = _fields(_hook_result(_journey("a")))
+        receipt["journey_results"][0]["value_ms"] = 10**400
+        self.assertEqual(jr.journey_receipt_errors(receipt, as_of=TODAY, base_sha=BASE),
+                         ["journey_results[0] has an invalid value_ms"])
 
     def test_a_lone_journey_key_marks_a_journey_receipt_that_fails_closed(self):
         for key in jr.JOURNEY_RECEIPT_KEYS:
@@ -247,6 +286,18 @@ class TestJourneyReceiptBuild(unittest.TestCase):
         receipt = _journey_receipt(_fields(_hook_result(_journey("holdout-probe"))))
         self.assertFalse(contains_holdout_reference(json.dumps(receipt)))
         self.assertEqual(receipt["status"], "pass")
+
+    def test_distinct_redacted_journey_ids_stay_distinct_and_target_misses_follow_them(self):
+        from factonio.foundation.vocabulary import contains_holdout_reference
+
+        miss = _journey("holdout-probe2", verdict="within_ceiling", value_ms=2500.0, target_met=False,
+                        ceiling_ms=3000, review_by="2027-01-10")
+        receipt = _journey_receipt(_fields(_hook_result(_journey("holdout-probe"), miss, _journey("app.cold"))))
+        self.assertEqual((receipt["status"], receipt["ok"]), ("pass", True), receipt["public_errors"])
+        self.assertFalse(contains_holdout_reference(json.dumps(receipt)))
+        self.assertEqual([r["id"] for r in receipt["journey_results"]], ["app.cold", "[redacted]-1", "[redacted]-2"])
+        self.assertEqual(receipt["target_misses"], ["[redacted]-2"])
+        self.assertEqual(jr.journey_receipt_errors(receipt, as_of=TODAY, base_sha=BASE), [])
 
 
 # --- real git + a real `journey_perf` hook --------------------------------------------------------------------
@@ -485,6 +536,34 @@ class TestJourneyReceiptLanding(unittest.TestCase):
         with mock.patch("factonio.repos.publish_verify.latest_mechanical_verify_receipts") as rows:
             self.assertIsNone(journey_receipt_refusal("acme/sample", 7, ["abc", None], "main", None))
         rows.assert_not_called()
+
+
+    def test_a_numbered_change_lands_only_against_the_forge_base_not_an_unfetched_origin_ref(self):
+        from factonio.repos import publish_verify as pv
+
+        with isolated_hermes_home() as home:
+            seed = _make_repo(home, "seed")
+            first = _git(seed, "rev-parse", "HEAD")
+            origin = home / "origin.git"
+            _git(home, "clone", "-q", "--bare", str(seed), str(origin))
+            clone = home / "clone"
+            _git(home, "clone", "-q", str(origin), str(clone))
+            _write(seed, "README.md", "moved\n")
+            moved = _commit_all(seed, "base moves")
+            _git(seed, "push", "-q", str(origin), "main")
+            self.assertEqual(_git(clone, "rev-parse", "origin/main"), first)  # never fetched
+
+            def refusal(base_sha: str) -> Optional[str]:
+                row = {"id": "d_mv", "evidence": _journey_receipt(_fields(_hook_result(
+                    _journey("app.cold"), as_of=_today().isoformat()), base=base_sha))}
+                with mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[row]):
+                    return pv.journey_receipt_refusal("acme/sample", 7, [SHA], "main", clone)
+
+            self.assertIn(f"measured against base {first[:12]}, the base is now {moved[:12]}", refusal(first) or "")
+            self.assertIsNone(refusal(moved))
+            self.assertEqual(_git(clone, "rev-parse", "origin/main"), first)  # read-only: no ref was updated
+            _git(clone, "remote", "set-url", "origin", str(home / "gone.git"))
+            self.assertIn("the base commit could not be resolved", refusal(moved) or "")
 
 
 class TestJourneyReceiptMergePr(unittest.TestCase):

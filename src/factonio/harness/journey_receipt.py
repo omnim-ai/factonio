@@ -13,6 +13,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.journey_contract import parse_review_date
 from ..foundation.validators import is_full_sha
+from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
 
 JOURNEY_RECEIPT_KEYS = ("journey_results", "target_misses", "journey_as_of", "journey_valid_through",
                         "journey_base_sha")
@@ -74,10 +75,38 @@ def journey_receipt_fields(hook_results: Any, base_sha: str) -> dict[str, Any]:
     return fields
 
 
+def distinct_redacted_ids(fields: Mapping[str, Any]) -> dict[str, Any]:
+    """``fields`` with each distinct holdout-referencing journey ``id`` (in ``journey_results`` and
+    ``target_misses`` alike) replaced by its own ``[redacted]-<n>`` label, so barrier redaction never merges two
+    journeys into one id. Journey ids never contain ``[``, so a label cannot collide with a real id."""
+    results = fields.get("journey_results")
+    labels: dict[str, str] = {}
+    for r in _list(results):
+        rid = r.get("id") if isinstance(r, Mapping) else None
+        if isinstance(rid, str) and rid not in labels and contains_holdout_reference(rid):
+            labels[rid] = f"{HOLDOUT_REDACTED}-{len(labels) + 1}"
+    if not labels:
+        return dict(fields)
+
+    def label(value: Any) -> Any:
+        return labels.get(value, value) if isinstance(value, str) else value
+
+    out = dict(fields)
+    out["journey_results"] = [{**r, "id": label(r.get("id"))} if isinstance(r, Mapping) else r for r in _list(results)]
+    if isinstance(fields.get("target_misses"), list):
+        out["target_misses"] = [label(m) for m in fields["target_misses"]]
+    return out
+
+
 def _number(value: Any, *, positive: bool) -> bool:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    """A finite number representable as a float (an oversized JSON integer such as ``10**400`` is not)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return value > 0 if positive else value >= 0
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(number) and (number > 0 if positive else number >= 0)
 
 
 def _count(value: Any) -> bool:
@@ -90,7 +119,7 @@ def _result_errors(index: int, r: Any) -> list[str]:
     if not isinstance(r, Mapping) or set(r) != set(JOURNEY_RESULT_KEYS):
         return [f"{where} must be an object with exactly the keys {', '.join(JOURNEY_RESULT_KEYS)}"]
     ceiling = (r["ceiling_ms"], r["review_by"])
-    checks = (
+    checks: tuple[tuple[str, bool], ...] = (
         ("id", isinstance(r["id"], str) and bool(r["id"])), ("hook", isinstance(r["hook"], str) and bool(r["hook"])),
         ("verdict", r["verdict"] in _VERDICTS), ("statistic", r["statistic"] in _STATISTICS),
         ("value_ms", r["value_ms"] is None or _number(r["value_ms"], positive=False)),
@@ -101,14 +130,29 @@ def _result_errors(index: int, r: Any) -> list[str]:
         ("verdict", r["verdict"] != "met" or r["target_met"] is True),
         ("verdict", r["verdict"] != "within_ceiling" or (r["target_met"] is False and ceiling[0] is not None)),
         ("target_met", r["target_met"] is False or r["value_ms"] is not None),
+        ("verdict", r["verdict"] != "within_ceiling" or r["value_ms"] is not None),
     )
-    return list(dict.fromkeys(f"{where} has an invalid {name}" for name, ok in checks if not ok))
+    errors = list(dict.fromkeys(f"{where} has an invalid {name}" for name, ok in checks if not ok))
+    return errors or _relation_errors(where, r)
+
+
+def _relation_errors(where: str, r: Mapping[str, Any]) -> list[str]:
+    """Why a well-typed result contradicts its own numbers. The receipt does not record ``lt`` / ``le``, so a value
+    equal to its target (or ceiling) is consistent either way."""
+    value = r["value_ms"]
+    if value is None:
+        return []
+    checks = (
+        ("target_met", value <= r["target_ms"] if r["target_met"] else value >= r["target_ms"]),
+        ("verdict", r["verdict"] != "within_ceiling" or value <= r["ceiling_ms"]),
+    )
+    return [f"{where} has an invalid {name}" for name, ok in checks if not ok]
 
 
 def journey_receipt_shape_errors(receipt: Mapping[str, Any]) -> list[str]:
     """Why the journey fields of ``receipt`` are malformed or inconsistent (``[]`` for a legacy receipt): every
     result well formed with a unique ``id``, ``target_misses`` and ``journey_valid_through`` exactly as the results
-    imply on ``journey_as_of``, and a full ``journey_base_sha``. Every required field must be present."""
+    imply on ``journey_as_of`` (where an overdue ceiling fails its journey), and a full ``journey_base_sha``. Every required field must be present."""
     if not is_journey_receipt(receipt):
         return []
     results = receipt.get("journey_results")
@@ -125,8 +169,13 @@ def journey_receipt_shape_errors(receipt: Mapping[str, Any]) -> list[str]:
     as_of = parse_review_date(receipt.get("journey_as_of"))
     if as_of is None:
         errors.append("journey_as_of must be a YYYY-MM-DD date")
-    elif receipt.get("journey_valid_through") != _valid_through(results, as_of):
-        errors.append("journey_valid_through must be the earliest active ceiling review_by (absent when none)")
+    else:
+        if receipt.get("journey_valid_through") != _valid_through(results, as_of):
+            errors.append("journey_valid_through must be the earliest active ceiling review_by (absent when none)")
+        reviews = [parse_review_date(r["review_by"]) for r in results]
+        overdue = [i for i, (r, day) in enumerate(zip(results, reviews, strict=True))
+                   if r["verdict"] != "failed" and day is not None and day < as_of]
+        errors += [f"journey_results[{i}] has a ceiling overdue on journey_as_of but is not failed" for i in overdue]
     if "journey_valid_through" in receipt and receipt["journey_valid_through"] is None:
         errors.append("journey_valid_through must be absent, not null, when no ceiling is active")
     if not is_full_sha(receipt.get("journey_base_sha")):

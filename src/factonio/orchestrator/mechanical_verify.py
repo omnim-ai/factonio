@@ -18,7 +18,8 @@ from ..verification.formal import (
     validate_mechanical_verify_receipt,
 )
 from ..harness.journey_receipt import (
-    JOURNEY_RECEIPT_KEYS, is_journey_receipt, journey_receipt_errors, journey_receipt_shape_errors, receipt_base_ref,
+    JOURNEY_RECEIPT_KEYS, distinct_redacted_ids, is_journey_receipt, journey_receipt_errors,
+    journey_receipt_shape_errors, receipt_base_ref,
 )
 from ..foundation.git_cli import run_git
 from ..repos.forge import change_head_refspec
@@ -182,7 +183,7 @@ def with_journey_fields(receipt: dict[str, Any], fields: Mapping[str, Any]) -> d
     journey = {k: fields[k] for k in JOURNEY_RECEIPT_KEYS if k in fields}
     if not journey:
         return receipt
-    receipt.update(scrub_public(journey))
+    receipt.update(scrub_public(distinct_redacted_ids(journey)))
     errors = journey_receipt_shape_errors(receipt)
     if errors:
         receipt.update(public_errors=[*receipt["public_errors"], *errors], status="fail", ok=False)
