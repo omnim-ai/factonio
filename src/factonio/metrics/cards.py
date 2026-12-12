@@ -773,13 +773,18 @@ def _stamp_card_modes(
     rows: list[dict[str, Any]], runs_by_task: dict[str, list[dict[str, Any]]], memo: Optional[CardMemo] = None
 ) -> dict[str, dict[str, Any]]:
     card_modes: dict[str, dict[str, Any]] = {}
+    settled: set[str] = set()  # no later card can change these (only `investigate` stamps carry a report path)
     # Oldest first, so a workstream's root card stamps its mode before any follow-up card.
     for r in reversed(rows):
-        mode = workstream_mode_once(r, runs_by_task.get(r["id"], []), memo) if r.get("workstream") else None
+        if not r.get("workstream") or str(r["workstream"]) in settled:
+            continue
+        mode = workstream_mode_once(r, runs_by_task.get(r["id"], []), memo)
         if mode is not None:
             workstream_modes = card_modes.setdefault(str(r["workstream"]), {"mode": mode["mode"], "report_path": None})
             if workstream_modes["mode"] == mode["mode"] and not workstream_modes["report_path"]:
                 workstream_modes["report_path"] = mode["report_path"]
+            if workstream_modes["report_path"] or workstream_modes["mode"] != "investigate":
+                settled.add(str(r["workstream"]))
     return card_modes
 
 
@@ -811,11 +816,11 @@ def _thread_card(
         elapsed = max(0, int(end - float(created)))
     phase = classify_phase(r)
     verdict = card_verdict(phase, st, runs)
-    # Each stamp parser reads only `card_header_block(body)`: cut it once per card per read.
+    # Each stamp parser reads only `card_header_block(body)`, which is idempotent: cut the header once per card.
     header = header_once(r, memo)
     header = card_header_block(r.get("body")) if header is None else header
-    panel_tag = parse_panel_tag(r.get("body"), header=header) if phase in VERIFY_PHASES else None
-    arena_tag = parse_arena_tag(r.get("body"), header=header)
+    panel_tag = parse_panel_tag(header) if phase in VERIFY_PHASES else None
+    arena_tag = parse_arena_tag(header)
     pr_ref, local_target = targets_once(r, runs, memo)
     if pr_ref is not None:
         pr_ref = {**pr_ref, "head_sha": _newest_run_head_sha(runs)}
@@ -835,7 +840,7 @@ def _thread_card(
         "local_target": local_target,
         "runs": len(runs),
         "retries": max(0, len(runs) - 1),
-        "unit": parse_unit_slug(r.get("body"), header=header),
+        "unit": parse_unit_slug(header),
         "elapsed_seconds": elapsed,
         "created_at": created,
         "completed_at": completed,

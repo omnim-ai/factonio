@@ -55,6 +55,7 @@ _projection_memo = importlib.import_module(f"{_PKG_NAME}.projections.memo")
 _projection_taxonomy = importlib.import_module(f"{_PKG_NAME}.projections.taxonomy")
 _projection_watermark = importlib.import_module(f"{_PKG_NAME}.projections.watermark")
 _projection_workstreams = importlib.import_module(f"{_PKG_NAME}.projections.workstreams")
+_projection_status_shares = importlib.import_module(f"{_PKG_NAME}.projections.status_shares")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
 _validators = importlib.import_module(f"{_PKG_NAME}.foundation.validators")
@@ -152,8 +153,8 @@ def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
         return _metrics.status_counts(_kanban_db(), repos=repos), repos
     repos, db = _validation.registered_repos(), _kanban_db()
     key = ("status_counts", os.path.realpath(db), os.path.realpath(_trail.trail_db_path()))
-    version = _projection_workstreams.status_version(mark)
-    shares = _projection_workstreams.status_shares(mark)  # decided by a read of this exact store state, if any
+    version = _projection_status_shares.status_version(mark)
+    shares = _projection_status_shares.status_shares(mark)  # decided by a read of this exact store state, if any
     try:
         counts = _projection_memo.get_or_compute(key, version, lambda: _metrics.status_counts_or_raise(
             db, repos=repos, unresolved_by_workstream=shares))
@@ -781,10 +782,10 @@ def v2_workstreams(request: Request):
             summaries.append(_projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member))
         return _v2_public(_schemas.WorkstreamListResponse, _projection_workstreams.page_summaries(summaries, parsed))
 
-    # Identical concurrent requests over the very same memoized view objects share one page build: the running build
-    # keeps its views alive, so an equal id tuple names those same objects, and nothing outlives the build.
-    focus = None if read.focus is None else read.focus.names
-    return dict(_projection_memo.coalesce(("v2_workstreams", parsed, roots, focus, tuple(map(id, read.views))), page))
+    if read.focus is not None:
+        return page()
+    # Equal view versions name the very same memoized views: one page build (and body) serves them all.
+    return JSONResponse(_projection_memo.get_or_compute(("v2_workstreams_page", parsed, roots), read.versions, page))
 
 
 @router.get("/v2/inbox")

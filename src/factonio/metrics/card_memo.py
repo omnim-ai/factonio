@@ -7,6 +7,7 @@ workstream snapshots and the coverage cards. The memo is a plain dict owned by o
 
 from __future__ import annotations
 
+import re
 from functools import partial
 from typing import Any, Callable, Optional
 
@@ -28,19 +29,43 @@ def _once(memo: Optional[CardMemo], key: tuple[str, Any], compute: Callable[[], 
 
 
 def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]:
-    """`card_header_block` of a ``str`` card body, cut at most once per card per read; ``None`` (callers cut their
-    own) for any other body."""
+    """`card_header_block` of a ``str`` body without ``\\r`` (then a prefix of it), cut once per card per read; else
+    ``None`` (callers cut their own)."""
     body = task.get("body")
-    if not isinstance(body, str):
+    if not isinstance(body, str) or "\r" in body:
         return None
     header: str = _once(memo, ("header", task["id"]), partial(card_header_block, body))
-    return header
+    return header if body.startswith(header) else None
+
+
+# shortcut: restates necessary conditions of two `verification` parsers because that formally covered package cannot
+# change in this Unit: a `refs.pr_ref_from_text` match needs ``https://`` (PR URL token) or a ``/<segment>#<1-9>``
+# reference, and a `parse_workstream_mode` contract heading contains ``Contract (``. A property test pins both cuts
+# against the full-body parsers. Upgrade: move these prefilters into the parsers at the next panel-consensus re-proof.
+_REF_HINT_RE = re.compile(r"/[A-Za-z0-9_.-]+[#!][1-9]")
+
+
+def _header_task(task: dict[str, Any], memo: Optional[CardMemo], keeps: Callable[[str], bool]) -> dict[str, Any]:
+    """``task`` with its body cut to its header when the cut-off tail (it starts on a heading line) ``keeps`` nothing
+    the caller's parser could match; the parser then reads the same header and the same matches."""
+    header = header_once(task, memo)
+    if header is None or len(header) == len(task["body"]) or keeps(task["body"][len(header):]):
+        return task
+    return {**task, "body": header}
+
+
+def _may_ref(tail: str) -> bool:
+    return "https://" in tail or _REF_HINT_RE.search(tail) is not None
+
+
+def _may_mode(tail: str) -> bool:
+    return "Contract (" in tail
 
 
 def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]) -> Targets:
     """`card_targets` resolved at most once per card per read; every caller gets its own ``pr`` / ``local_target``
     dict copies (they are embedded in, and may be stamped on, distinct card rows)."""
-    pr, local = _once(memo, ("targets", task["id"]), lambda: card_targets(task, runs, header=header_once(task, memo)))
+    pr, local = _once(memo, ("targets", task["id"]), lambda: card_targets(_header_task(task, memo, _may_ref), runs))
     return (None if pr is None else dict(pr), None if local is None else dict(local))
 
 
@@ -48,7 +73,7 @@ def workstream_mode_once(task: dict[str, Any], runs: list[dict[str, Any]], memo:
                          ) -> Optional[dict[str, Any]]:
     """`parse_workstream_mode` parsed at most once per card per read (callers only read the result)."""
     mode: Optional[dict[str, Any]] = _once(memo, ("mode", task["id"]), lambda: parse_workstream_mode(
-        task, runs, header=header_once(task, memo)))
+        _header_task(task, memo, _may_mode), runs))
     return mode
 
 

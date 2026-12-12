@@ -65,18 +65,16 @@ def card_header_block(body: Any) -> str:
     """
     if not isinstance(body, str):
         return ""
-    text = body.replace("\r\n", "\n").replace("\r", "\n") if "\r" in body else body
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
     if _UNTRUSTED_HEADING_RE.match(text):
         return ""
-    # From index 1, `^` still only matches at a real line start, so this is the first heading after offset 0.
-    cut = _SECTION_HEADING_RE.search(text, 1)
-    return text if cut is None else text[:cut.start()]
+    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(text) if m.start() > 0), len(text))
+    return text[:cut]
 
 
-def parse_panel_tag(body: Any, *, header: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card header stamp
-    (``header``: the caller's `card_header_block` of ``body``)."""
-    text = card_header_block(body) if header is None else header
+def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
+    """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card header stamp."""
+    text = card_header_block(body)
     m = _PANEL_TAG_RE.search(text)
     if not m:
         return None

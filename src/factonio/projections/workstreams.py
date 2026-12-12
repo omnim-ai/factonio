@@ -49,6 +49,7 @@ from ..metrics.workstream_summary import (
 from ..repos.forge import change_url, repo_forge_id
 from . import actions as actions, framing, ledger, memo, taxonomy
 from .served import TITLE_MAX_CHARS, served_text
+from .status_shares import status_shares_key, status_version
 from .watermark import (
     STORE_UNAVAILABLE,
     StoreChangedError,
@@ -838,6 +839,7 @@ class ScopeRead(NamedTuple):
     loose_replies: list[dict[str, Any]]  # `loose_replies` of the scope's workstream-less cards (none with ``only``)
     flagged: list[dict[str, Any]]  # every open `trail --audit` row (`ledger.flagged_on`), the views' audits included
     focus: Optional[FocusRead] = None  # chat ``focus_session``'s scope from the same read, when one is given
+    versions: tuple[tuple[str, Hashable], ...] = ()  # ``(name, memo version)`` of each of ``views``: equal, same views
 
 
 def load_scope(session_id: Optional[str] = None, only: Optional[str] = None,
@@ -914,44 +916,18 @@ def _flagged(tconn: Optional[sqlite3.Connection], registry: Mapping[str, Any], m
 _STATUS_SHARES = ""
 
 
-def status_shares_key(paths: tuple[str, str]) -> tuple[str, str, str]:
-    """Memo key of the per-workstream `GET /status` ``unresolved_attention`` shares (resolved store paths)."""
-    return ("status_unresolved", paths[0], paths[1])
-
-
-def status_version(mark: Watermark) -> Hashable:
-    """The `GET /status` ``counts`` memo version: `kanban.db` / `trail.db` watermark, lineage and registry."""
-    return (mark.k, mark.t, mark.lin, mark.fingerprints()["r"])
-
-
-def status_shares(mark: Watermark) -> Optional[Mapping[str, int]]:
-    """``{workstream: unresolved_attention}`` a read decided at exactly ``mark``'s store state, else ``None``."""
-    paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
-    shares: Optional[Mapping[str, int]] = memo.peek(status_shares_key(paths), status_version(mark))
-    return shares
-
-
 def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
-                 paths: tuple[str, str], roots: tuple[str, ...], flagged: Sequence[Mapping[str, Any]],
                  session_id: Optional[str], only: Optional[str], focus_session: Optional[str]) -> tuple[Any, ...]:
-    """``(names, focused, names_all, versions, live, audits, bases)`` of one scope at ``mark``: the workstreams, their
-    ``k``/``t`` versions, live progress, audit rows and memo key bases (see `load_scope`)."""
-    fp, lin = mark.fingerprints(), mark.lineage()
-    extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
+    """``(names, focused, names_all, versions, anchors)`` of one scope at ``mark`` (a pure function of the two read
+    snapshots): the workstreams, their ``k``/``t`` versions and each one's anchoring rows (see `load_scope`)."""
     names = _scope_names(kconn, session_id, only)
     focused = _scope_names(kconn, focus_session, only) if focus_session is not None else None
     names_all = sorted({*names, *(focused or ())})
     maxima = workstream_maxima(kconn, names_all, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
-    versions = {n: format_version(*maxima[n]) for n in names_all}
-    live = metrics.read_live_check_progress(names_all)
-    audits = audit_by_workstream(flagged)
     kanchors = kanban_anchors(kconn, (maxima[n][0] for n in names_all))
     tanchors = trail_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
-    bases: dict[str, Hashable] = {
-        n: (versions[n], kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0], extra,
-            json.dumps(live.get(n, []), sort_keys=True),
-            json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
-    return names, focused, names_all, versions, live, audits, bases
+    return (names, focused, names_all, {n: format_version(*maxima[n]) for n in names_all},
+            {n: (kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0]) for n in names_all})
 
 
 def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None) -> ScopeRead:
@@ -965,11 +941,16 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             roots = host_roots(registry)
             grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
             flagged = _flagged(tconn, registry, mark, paths[1], token)
-            # Concurrent reads of one exact store state (watermark, paths, roots, scope) share one scope read.
+            # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
             scope_key = (mark, paths, roots, session_id, only, focus_session)
-            names, focused, names_all, versions, live, audits, bases = memo.coalesce(
-                ("v2_scope", *scope_key), lambda: _scope_reads(kconn, tconn, mark, paths, roots, flagged, session_id,
-                                                               only, focus_session))
+            names, focused, names_all, versions, anchors = memo.coalesce(
+                ("v2_scope", *scope_key), lambda: _scope_reads(kconn, tconn, mark, session_id, only, focus_session))
+            fp, lin = mark.fingerprints(), mark.lineage()
+            extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
+            live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
+            bases: dict[str, Hashable] = {
+                n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
+                    json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
             grained = _grain_versions(bases, grain)
             unresolved: dict[str, int] = {}
 
@@ -994,4 +975,5 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     cached = batch.values  # stored only once both snapshots closed unchanged; waited-on names included
     focus = None if focused is None or focus_extras is None else \
         FocusRead(frozenset(focused), [cached[n] for n in focused if n in cached], *focus_extras)
-    return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus)
+    return ScopeRead([cached[n] for n in names if n in cached], running, loose, flagged, focus,
+                     tuple((n, grained[n]) for n in names if n in cached))
