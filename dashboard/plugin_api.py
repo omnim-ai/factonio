@@ -157,7 +157,7 @@ def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
     shares = _projection_status_shares.status_shares(mark)  # decided by a read of this exact store state, if any
     try:
         counts = _projection_memo.get_or_compute(key, version, lambda: _metrics.status_counts_or_raise(
-            db, repos=repos, unresolved_by_workstream=shares))
+            db, repos=repos, shares=shares))
     except (sqlite3.Error, OSError):
         return _metrics.status_counts(db, repos=repos), repos
     return dict(counts), repos

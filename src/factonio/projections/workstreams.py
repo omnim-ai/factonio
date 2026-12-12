@@ -26,6 +26,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Hashable, NamedTuple, Optional, Sequence
 
 from .. import metrics, summaries, trail
+from ..metrics.card_scope import StatusShare
 from ..config import config
 from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
@@ -707,16 +708,16 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
-                   reads: Optional[dict[str, ReadSet]] = None, unresolved: Optional[dict[str, int]] = None
-                   ) -> dict[str, WorkstreamView]:
+                   reads: Optional[dict[str, ReadSet]] = None,
+                   shares: Optional[dict[str, StatusShare]] = None) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
-    name's gate targets and `summaries.db` keys (`ReadSet`), ``unresolved`` each name's `GET /status`
-    ``unresolved_attention`` share (`metrics.thread_cards` ``status_unresolved``)."""
+    name's gate targets and `summaries.db` keys (`ReadSet`), ``shares`` each name's `GET /status` share
+    (`metrics.thread_cards` ``status_shares``)."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys: dict[str, Any] = {}
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
-                                  live_checks=live, gate_targets=gates, summary_keys=keys, status_unresolved=unresolved)
+                                  live_checks=live, gate_targets=gates, summary_keys=keys, status_shares=shares)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
     by_ws: dict[Any, list[dict[str, Any]]] = {}
@@ -952,15 +953,15 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
                 n: (versions[n], *anchors[n], extra, json.dumps(live.get(n, []), sort_keys=True),
                     json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
             grained = _grain_versions(bases, grain)
-            unresolved: dict[str, int] = {}
+            shares: dict[str, StatusShare] = {}
 
             def compute(own: list[str]) -> dict[str, Any]:
                 names_own = [n for n in own if n != _STATUS_SHARES]
                 out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
-                    o, registry, versions, roots, kconn, tconn, live, audits, reads, unresolved)) \
+                    o, registry, versions, roots, kconn, tconn, live, audits, reads, shares)) \
                     if kconn is not None and names_own else {}
-                if _STATUS_SHARES in own and unresolved:  # published with the views: only a clean read stores it
-                    out[_STATUS_SHARES] = MappingProxyType(dict(unresolved))
+                if _STATUS_SHARES in own and shares:  # published with the views: only a clean read stores it
+                    out[_STATUS_SHARES] = MappingProxyType(dict(shares))
                 return out
 
             batch.claim({**{n: (("v2_workstream", n), grained[n]) for n in names_all},

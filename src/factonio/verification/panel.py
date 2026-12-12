@@ -65,7 +65,10 @@ _LOCAL_TARGET_RE = re.compile(
 
 def _metadata_verdict(runs: list[dict[str, Any]]) -> Optional[str]:
     last = runs[-1] if runs else {}
-    verdict = str(parse_json_dict(last.get("metadata")).get("verdict") or "").strip().lower()
+    raw = last.get("metadata")
+    if isinstance(raw, str) and '"verdict"' not in raw and "\\u" not in raw:  # no `verdict` key decodes from it
+        return None
+    verdict = str(parse_json_dict(raw).get("verdict") or "").strip().lower()
     if verdict in INCONCLUSIVE_VERDICTS:
         return "inconclusive"
     return verdict or None

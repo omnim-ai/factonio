@@ -493,16 +493,20 @@ def human_counts_on(conn: Optional[sqlite3.Connection], names: Sequence[str]) ->
     if not out or not has_table(conn, "decisions"):
         return out
     col = trail.workstream_column(conn, "decisions")
+    plain: dict[tuple[str, str], bool] = {}  # ``(code, actor)`` -> human, for rows without ``decision_kind``
     sql = (f"SELECT d.{col} AS workstream, d.decision, d.actor, d.evidence_json FROM decisions d "
            f"WHERE d.{col} IN ({{placeholders}}) AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id)")
     for workstream, decision, actor, evidence_json in chunked_in_query(conn, sql, list(out)):
         # Only a top-level ``decision_kind`` evidence key affects `classify_row`: JSON text that cannot spell that
-        # key (not even through a ``\u`` escape) is never decoded.
+        # key (not even through a ``\u`` escape) is never decoded, and its row classifies by code and actor alone.
+        code, who = str(decision or ""), str(actor or "")
         if isinstance(evidence_json, str) and "decision_kind" not in evidence_json and "\\u" not in evidence_json:
-            evidence: Mapping[str, Any] = {}
+            if (code, who) not in plain:
+                plain[(code, who)] = classify_row(code, who, {})[1].category == "human"
+            human = plain[(code, who)]
         else:
-            evidence = decode_evidence(evidence_json)
-        if classify_row(str(decision or ""), str(actor or ""), evidence)[1].category == "human":
+            human = classify_row(code, who, decode_evidence(evidence_json))[1].category == "human"
+        if human:
             out[str(workstream)] += 1
     return out
 

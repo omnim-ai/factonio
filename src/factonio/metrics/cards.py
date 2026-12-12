@@ -87,6 +87,9 @@ from .card_scope import (
     scope_workstream_ids as scope_workstream_ids,
     session_scope,
     status_tally,
+    StatusShare,
+    verdict_counts,
+    verdict_tally,
 )
 
 
@@ -495,7 +498,7 @@ def thread_cards(
     trail_conn: Optional[sqlite3.Connection] = None,
     live_checks: Optional[Mapping[str, list[dict[str, Any]]]] = None,
     summary_keys: Optional[dict[str, WorkstreamKeys]] = None,
-    status_unresolved: Optional[dict[str, int]] = None,
+    status_shares: Optional[dict[str, StatusShare]] = None,
 ) -> dict[str, Any]:
     """Return Factonio Kanban cards for a chat session, one ``workstream`` (or all active cards if omitted).
 
@@ -511,8 +514,9 @@ def thread_cards(
     every store read (no other connection is opened; neither is closed) and any ``sqlite3.Error`` on them propagates.
     A lent ``live_checks`` (`read_live_check_progress`) is the live Mechanical Verification progress read. An optional
     ``summary_keys`` dict receives each workstream's `summaries.db` keys (`enrich_with_summaries` ``keys_out``), and an
-    optional ``status_unresolved`` dict each workstream's `GET /status` ``unresolved_attention`` share (merged PR units
-    settled, no countersign coverage: exactly `status_counts` on the same live cards and merged PRs).
+    optional ``status_shares`` dict each named workstream's `GET /status` `StatusShare` (``unresolved_attention`` with
+    merged PR units settled and no countersign coverage, then the verdict tallies: exactly `status_counts` on the same
+    live cards and merged PRs).
     """
     result, metas, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
@@ -527,9 +531,11 @@ def thread_cards(
         governing_by_workstream={t: entry.get("governing_trail") for t, entry in metas.items()},
         coverage_by_workstream=complete,
     )
-    if status_unresolved is not None:
-        status_unresolved.update(_unresolved_attention_by_workstream(
-            result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in metas.items()}))
+    if status_shares is not None:
+        unresolved = _unresolved_attention_by_workstream(
+            result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in metas.items()})
+        verdicts = verdict_counts(result["cards"])
+        status_shares.update({t: (n, *verdicts[t]) for t, n in unresolved.items() if t})
     result["arenas"] = arena_summaries(workstream_ids, db_path, conn)
     enrich_with_summaries(result["cards"], metas, run_starts, summary_keys)
     return result
@@ -573,35 +579,6 @@ def session_workstreams(
     return {"session_id": sid, "workstreams": ordered, "counts": session_counts(ordered)}
 
 
-# Latest run of every live card whose verdict could be reject / inconclusive: any non-empty run metadata (parsed
-# by `card_verdict`'s exact JSON parser, so an escaped ``verdict`` key still counts) or a fail-closed run outcome
-# (`explicit_verify_verdict`). `card_verdict` re-decides each candidate exactly.
-_VERDICT_OUTCOMES = tuple(sorted({"changes_requested", *INCONCLUSIVE_VERDICTS}))
-_VERDICT_CANDIDATES_SQL = (
-    f"SELECT t.id, t.title, t.status, t.{WORKSTREAM_SELECT}, t.skills, r.outcome, r.metadata FROM tasks t "
-    "JOIN task_runs r ON r.id = (SELECT MAX(r2.id) FROM task_runs r2 WHERE r2.task_id = t.id) "
-    "WHERE t.assignee = ? AND t.status != 'archived' AND (coalesce(r.metadata, '') != ''"
-    + "".join(" OR instr(lower(coalesce(r.outcome, '')), ?) > 0" for _ in _VERDICT_OUTCOMES) + ")"
-)
-
-
-def _verdict_tally(conn: sqlite3.Connection, assignee: str) -> tuple[int, int, set[str]]:
-    """``(rejected, inconclusive, their workstream keys)`` over every live card's latest-run verdict."""
-    rejected = inconclusive = 0
-    keys: set[str] = set()
-    for r in conn.execute(_VERDICT_CANDIDATES_SQL, (assignee, *_VERDICT_OUTCOMES)):
-        row = dict(r)
-        verdict = card_verdict(classify_phase(row), str(row["status"] or ""), [row])
-        if verdict in REJECT_VERDICTS:
-            rejected += 1
-        elif verdict in INCONCLUSIVE_VERDICTS:
-            inconclusive += 1
-        else:
-            continue
-        keys.add(str(row["workstream"] or ""))
-    return rejected, inconclusive, keys
-
-
 def _workstream_key_cards(conn: sqlite3.Connection, keys: list[str], assignee: str,
                           memo: Optional[CardMemo] = None) -> list[dict[str, Any]]:
     """Every live Thread Card of the ``keys`` groups (``""``: the workstream-less cards), unclipped."""
@@ -638,12 +615,12 @@ def _strict_trail(trail_db: Optional[Path], strict: bool) -> Iterator[Optional[s
 def _status_unresolved(
     conn: sqlite3.Connection, db_path: Path, keys: list[str], *, assignee: str,
     repos: Optional[Mapping[str, Any]], trail_db: Optional[Path], strict: bool,
-    known: Optional[Mapping[str, int]] = None,
+    known: Optional[Mapping[str, StatusShare]] = None,
 ) -> int:
     """`_unresolved_attention_count` over every live card of the attention ``keys`` groups, merged PR units settled
     from `trail.db` (read only when a named workstream needs attention). ``strict`` raises where a nested store read
     (workstream snapshots, `trail.db`, `repos.json`) would otherwise degrade. ``known``: named workstreams' shares
-    already decided on this exact store state (`thread_cards` ``status_unresolved``); only the other keys are read."""
+    already decided on this exact store state (`thread_cards` ``status_shares``); only the other keys are read."""
     known = known or {}
     named = [k for k in keys if k]
     fresh = [k for k in keys if not k or k not in known]  # every group no `known` share decides
@@ -664,18 +641,18 @@ def _status_unresolved(
                     fresh_named, card_prs_by_workstream=collect_card_prs_by_workstream([*cards, *snapshot_rows]),
                     repo_aliases=registered_repo_aliases(registry or {}), db_path=trail_db, **lent_trail_conn(tconn),
                 )
-    reused = sum(int(known[k]) for k in named if k in known)
+    reused = sum(int(known[k][0]) for k in named if k in known)
     return reused + _unresolved_attention_count(cards, merged_prs_by_workstream=merged)
 
 
 def _status_counts_on_conn(
     conn: sqlite3.Connection, db_path: Path, *, assignee: str, repos: Optional[Mapping[str, Any]],
-    trail_db: Optional[Path], strict: bool, known: Optional[Mapping[str, int]] = None,
+    trail_db: Optional[Path], strict: bool, known: Optional[Mapping[str, StatusShare]] = None,
 ) -> dict[str, int]:
     counts = status_tally(conn, assignee)
     if not counts["total"]:
         return counts
-    rejected, inconclusive, keys = _verdict_tally(conn, assignee)
+    rejected, inconclusive, keys = verdict_tally(conn, assignee, known)
     counts["rejected"], counts["inconclusive"] = rejected, inconclusive
     counts["attention"] = counts["blocked"] + counts["triage"] + rejected + inconclusive
     keys |= held_workstream_keys(conn, assignee)
@@ -712,19 +689,18 @@ def status_counts_or_raise(
     assignee: str = WORKER_PROFILE,
     repos: Optional[Mapping[str, Any]] = None,
     trail_db: Optional[Path] = None,
-    unresolved_by_workstream: Optional[Mapping[str, int]] = None,
+    shares: Optional[Mapping[str, StatusShare]] = None,
 ) -> dict[str, int]:
     """`status_counts`, raising ``sqlite3.Error`` / ``OSError`` wherever any store read (`kanban.db`, its workstream
     snapshots, `trail.db`, `repos.json`) would yield zeros or degraded counts, so a memo only stores complete reads.
-    ``unresolved_by_workstream``: named workstreams' ``unresolved_attention`` shares a read of the same store state
-    already decided (`thread_cards` ``status_unresolved``); their cards are not re-read."""
-    return _status_counts(db_path, assignee=assignee, repos=repos, trail_db=trail_db, strict=True,
-                          known=unresolved_by_workstream)
+    ``shares``: named workstreams' `StatusShare` a read of the same store state already decided (`thread_cards`
+    ``status_shares``); their cards are not re-read."""
+    return _status_counts(db_path, assignee=assignee, repos=repos, trail_db=trail_db, strict=True, known=shares)
 
 
 def _status_counts(
     db_path: Path, *, assignee: str, repos: Optional[Mapping[str, Any]], trail_db: Optional[Path], strict: bool,
-    known: Optional[Mapping[str, int]] = None,
+    known: Optional[Mapping[str, StatusShare]] = None,
 ) -> dict[str, int]:
     conn = _open_ro_safe(db_path)
     if conn is None:
