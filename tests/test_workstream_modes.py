@@ -1019,6 +1019,92 @@ class TestRoleDriftGuard(unittest.TestCase):
             self.assertIn("role_drift guard failed closed", self._call(card)["message"])
             self.assertIsNone(self._call(card, "kanban_block"))
 
+    def _set_workspace(self, card_id: str, workspace: Path | str) -> None:
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with connect_closing() as conn:
+            conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(workspace), card_id))
+            conn.commit()
+        self.dg.clear_define_card_cache()
+
+    def test_a_non_checkout_workspace_fails_closed_whatever_its_path_holds(self):
+        from unittest import mock
+
+        from tests._harness_fixtures import _git
+
+        card = self._start()
+        enclosing = _checkout(self.home / "enclosing")
+        for rel in ("foo:bar/notrepo", "plain/notrepo", "a\nb/notrepo", "-lead/notrepo", "g*[?]/notrepo"):
+            not_a_checkout = enclosing / rel
+            not_a_checkout.mkdir(parents=True)
+            self._set_workspace(card, not_a_checkout)
+            for state in ("clean", "dirty"):
+                (enclosing / "README.md").write_text("drift\n" if state == "dirty" else "# sample\n")
+                with self.subTest(rel=rel, state=state):
+                    out = self._call(card)
+                    self.assertIsNotNone(out, "a non-checkout workspace passed the guard")
+                    self.assertTrue(out["message"].startswith("BLOCKED: role_drift guard failed closed: "), out)
+                    with mock.patch.object(self.dg, "run_git_ro", side_effect=AssertionError("git ran")):
+                        self.assertIn("is not a git checkout (no .git entry)", self._call(card)["message"])
+                    self.assertIsNone(self._call(card, "kanban_block"))
+        self._set_workspace(card, "dev/sample")
+        self.assertIn("is not absolute", self._call(card)["message"])
+        # A linked worktree and a submodule checkout (`.git` is a file) report their own files, under a colon path too.
+        _git(self.workspace, "worktree", "add", "-q", str(self.home / "wt:x" / "linked"))
+        sub = self.home / "super:y"
+        _checkout(sub)
+        _git(sub, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(self.workspace), "m")
+        _git(sub, "commit", "-qm", "submodule")
+        for checkout in (self.home / "wt:x" / "linked", sub / "m"):
+            self.assertTrue((checkout / ".git").is_file())
+            self._set_workspace(card, checkout)
+            (enclosing / "README.md").write_text("# sample\n")
+            self.assertIsNone(self._call(card))
+            (checkout / "README.md").write_text("edited\n")
+            self._assert_drift(card, {checkout: ["README.md"]})
+
+    def test_checkout_config_neither_redirects_nor_hides_status(self):
+        from tests._harness_fixtures import _git
+
+        hook = self.home / "fsmonitor.sh"
+        hook.write_text("#!/bin/sh\nprintf 'token\\0'\n")  # v2 hook reporting no changed path
+        hook.chmod(0o755)
+        twin = _checkout(self.home / "twin")
+        cases = {"core.worktree": [("core.worktree", str(twin))],
+                 "core.fsmonitor": [("core.fsmonitor", str(hook)), ("core.fsmonitorHookVersion", "2")],
+                 "submodule.ignore": [("submodule.m.ignore", "all")], "diff.ignoreSubmodules": [
+                     ("diff.ignoreSubmodules", "all")]}
+        for n, (label, settings) in enumerate(cases.items(), start=2):
+            with self.subTest(label):
+                card = self._start(n=n)
+                clone = self._scratch(card)
+                if label.endswith("ignore") or label.endswith("Submodules"):
+                    _git(clone, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(twin), "m")
+                    _git(clone, "commit", "-qm", "submodule")
+                    edited, expected = clone / "m" / "README.md", ["m"]
+                else:
+                    edited, expected = clone / "README.md", ["README.md"]
+                for key, value in settings:
+                    _git(clone, "config", key, value)
+                if label == "core.fsmonitor":
+                    _git(clone, "status")  # caches the hook's token in the index, so git trusts the hook from now on
+                edited.write_text("edited\n")
+                self._assert_drift(card, {clone: expected})
+
+    def test_control_characters_in_paths_cannot_split_the_refusal(self):
+        from tests._harness_fixtures import _commit_all
+
+        card = self._start()
+        clone = self._scratch(card, "line\nbreak")
+        (clone / "evil\nname.txt").write_text("x\n")
+        _commit_all(clone, "odd name")
+        (clone / "evil\nname.txt").write_text("y\n")
+        out = self._call(card)
+        shown = f"{str(clone).replace(chr(10), chr(92) + 'x0a')}: evil\\x0aname.txt"
+        self.assertEqual(out["message"].splitlines()[1], f"- {shown}")
+        self.assertIn(f"\nrole_drift: {shown}\n", out["message"])
+        self.assertEqual(len(out["message"].splitlines()), 5)
+
     def test_a_symlinked_scratch_root_is_not_followed(self):
         card = self._start()
         outside = self.workspace.parent / "outside"

@@ -37,6 +37,7 @@ _TASK_DAG_HEADING_RE = re.compile(r"^##[ \t]+Task DAG\b.*$", re.MULTILINE)
 _SECTION_END_RE = re.compile(r"^#{1,2}[ \t]", re.MULTILINE)
 _UNIT_LINE_RE = re.compile(r"^\s*(\d+\.|[-*])\s+`[a-z0-9][a-z0-9-]*`", re.MULTILINE)
 _SAFE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,10}")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 HANDOFF_PREFIX = "BLOCKED: kanban_complete define handoff:"
 ROLE_DRIFT_PREFIX = "BLOCKED: role_drift:"
 ROLE_DRIFT_SCRATCH_DEPTH = 3
@@ -295,9 +296,15 @@ def read_handoff_state(card: DefineCard) -> HandoffState:
 # --- pure role-drift messages ----------------------------------------------------------------------------------
 
 
+def _shown(text: str) -> str:
+    """``text`` with each control character escaped as ``\\xNN``, so a path can never split a refusal line."""
+    return _CONTROL_CHAR_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+
+
 def _drift_entry(checkout: Path, files: tuple[str, ...]) -> str:
     more = len(files) - ROLE_DRIFT_MAX_FILES
-    return f"{checkout}: {', '.join(files[:ROLE_DRIFT_MAX_FILES])}" + (f" (+{more} more)" if more > 0 else "")
+    shown = ", ".join(_shown(f) for f in files[:ROLE_DRIFT_MAX_FILES])
+    return f"{_shown(str(checkout))}: {shown}" + (f" (+{more} more)" if more > 0 else "")
 
 
 def role_drift_reason(findings: tuple[DriftFinding, ...]) -> str:
@@ -348,9 +355,20 @@ def scratch_checkouts(scratch: Path) -> list[Path]:
 
 
 def _modified_tracked_files(checkout: Path) -> tuple[str, ...]:
-    # The ceiling keeps git from walking up to an enclosing repository when ``checkout`` itself is not one.
-    env = {**clean_git_env(), "GIT_CEILING_DIRECTORIES": str(checkout.parent)}
-    proc = run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=no"], cwd=checkout, env=env)
+    """``git status`` of ``checkout`` itself: an absolute directory holding its own ``.git`` entry (a gitfile for a
+    linked worktree or submodule). Git is pointed at it explicitly, so neither parent discovery nor the checkout's
+    ``core.worktree`` / ``core.bare`` can make it read another tree, and the command line overrides the checkout's
+    ``core.fsmonitor`` hook and submodule ``ignore`` settings, which could hide a modification. Anything else raises
+    before git runs."""
+    if not checkout.is_absolute():
+        raise RuntimeError(f"checkout path {checkout} is not absolute")
+    try:
+        os.lstat(checkout / ".git")
+    except FileNotFoundError:
+        raise RuntimeError(f"{checkout} is not a git checkout (no .git entry)") from None
+    proc = run_git_ro(["-c", "core.fsmonitor=false", f"--git-dir={checkout / '.git'}", f"--work-tree={checkout}",
+                       "status", "--porcelain=v1", "-z", "--untracked-files=no", "--ignore-submodules=untracked"],
+                      cwd=checkout, env=clean_git_env())
     if proc.returncode != 0:
         raise RuntimeError(git_err(proc, f"status in {checkout}"))
     return tuple(sorted({path for _, path in parse_status_z(proc.stdout)}))
