@@ -670,6 +670,30 @@ class TestKindAwareAudit(unittest.TestCase):
             found = self._findings()
         self.assertEqual(set(found), {target.json()["decision"]["id"]})
 
+    def test_superseded_evidence_is_never_decoded_but_active_evidence_still_is(self):
+        from factonio import trail
+
+        deep = "[" * 1100 + "0" + "]" * 1100  # valid JSON nested past the decoder's recursion limit
+        with isolated_hermes_home():
+            _insert([
+                (*_row("d_old", _ts(0), "pivot", why="", phase="merge", workstream="w")[:9], deep, "", None),
+                _row("d_fix", _ts(1), "correction", why="skip tests", phase="merge", workstream="w",
+                     evidence={"decision_kind": "correction"}, supersedes="d_old"),
+                _row("d_gate", _ts(2), "override_gate", why="skip tests", phase="merge", workstream="w",
+                     evidence={"p": 1}),
+            ])
+            audits = [trail.audit_trail_evidence(), trail.audit_trail_evidence(workstream="w"),
+                      trail.audit_trail_evidence(phase="merge")]
+            for audit in audits:
+                self.assertEqual((audit["ok"], audit["inspected"], audit["active_inspected"]), (True, 3, 2), audit)
+                self.assertEqual(audit["findings"], audits[0]["findings"])
+            self.assertEqual({(f["decision_id"], f["kind"]) for f in audits[0]["findings"]},
+                             {("d_gate", "weak_evidence"), ("d_gate", "gate_loosening")})
+            _insert([(*_row("d_live", _ts(3), "pivot", workstream="w")[:9], deep, "", None)])
+            for workstream in (None, "w"):  # active evidence is decoded as before: no swallowed error
+                with self.assertRaises(RecursionError):
+                    trail.audit_trail_evidence(workstream=workstream)
+
 
 # --- keyset reachability under concurrent appends ---------------------------------------------------------------
 

@@ -538,8 +538,8 @@ def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any],
                       decoded: Optional[dict[int, tuple[sqlite3.Row, dict[str, Any]]]] = None) -> _ResolverIndex:
     """Active resolving rows grouped by audit workstream (``r.scope[0]``), each list in ``(ts, seq)`` order.
 
-    ``decoded`` (``{rowid: (row, row_to_dict(row))}`` of EVERY row, read in the same snapshot) lets the resolving
-    rows be picked by ``rowid`` alone and reuse each row's one decode."""
+    ``decoded`` (``{rowid: (row, row_to_dict(row))}`` of EVERY active row, read in the same snapshot) lets the
+    resolving rows be picked by ``rowid`` alone and reuse each row's one decode."""
     index: _ResolverIndex = {}
     if decoded is not None:  # `decoded` already iterates in (ts, rowid) order
         picked = {seq for (seq,) in conn.execute(f"SELECT rowid FROM decisions{_RESOLVER_WHERE}", _RESOLVER_PARAMS)}
@@ -584,8 +584,11 @@ def audit_trail_on_conn(
         superseded = {
             r[0] for r in conn.execute("SELECT supersedes_id FROM decisions WHERE supersedes_id IS NOT NULL")
         }
-        # Unfiltered, `rows` already holds every resolving row: decode each row once for both uses.
-        decoded = None if where_sql else {raw["_seq"]: (raw, row_to_dict(raw)) for raw in rows}
+        # Unfiltered, `rows` already holds every resolving row: decode each active row once for both uses. A
+        # superseded row is never decoded (its evidence is retired, possibly undecodable).
+        decoded = None if where_sql else {
+            raw["_seq"]: (raw, row_to_dict(raw)) for raw in rows if raw["id"] not in superseded
+        }
         resolvers = _active_resolvers(conn, superseded, decoded)
 
     findings: list[dict[str, Any]] = []

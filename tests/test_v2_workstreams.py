@@ -1560,6 +1560,23 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
                     self.assertEqual((res.status_code, res.json()["detail"]["code"]), (503, "store_unavailable"))
                     self.assertNotIn(str(home), res.text)
 
+    def test_a_corrected_undecodable_trail_row_keeps_every_startup_route_200(self):
+        from factonio import trail
+
+        with _home() as home:
+            _seed(home)
+            trail.log_decision("start_workstream", workstream="retired-ws", why="Plan")
+            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:  # nested past the decoder's limit
+                conn.execute("INSERT INTO decisions(id, ts, workstream, decision, why, result, evidence_json) VALUES"
+                             " ('d_old', '2026-01-01', 'retired-ws', 'note', 'recorded', 'ok', ?)",
+                             ("[" * 1100 + "0" + "]" * 1100,))
+                conn.commit()
+            trail.log_decision("correction", workstream="retired-ws", why="corrected", result="ok",
+                               evidence={"decision_kind": "correction"}, supersedes_id="d_old")
+            _, client = _client()
+            for route in ("/v2/workstreams?scope=global", "/v2/inbox?scope=global", "/status"):
+                self.assertEqual(client.get(f"{API}{route}").status_code, 200, route)
+
     def test_a_store_recreated_at_the_same_path_never_serves_a_stale_memo(self):
         for same_identity in (False, True):  # True: the OS reused the inode, only the row anchor tells them apart
             with self.subTest(same_identity=same_identity), _home() as home:
