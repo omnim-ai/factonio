@@ -23,7 +23,8 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.harness import journey_receipt as jr  # noqa: E402
-from tests._harness_fixtures import _commit_all, _git, _make_repo, _write, start_approval_stub  # noqa: E402
+from tests._harness_fixtures import (  # noqa: E402
+    _commit_all, _git, _make_repo, _write, approve_test_repo, start_approval_stub)
 from tests._mechanical_verify import SHA, WORKSTREAM, _receipt, _register_repo  # noqa: E402
 from tests import test_merge_method_and_ask_defaults as ask_suite  # noqa: E402
 
@@ -366,6 +367,32 @@ class TestJourneyReceiptReuse(unittest.TestCase):
                              [("failed", 2500.0, False)])
             self.assertEqual(res["verification_mode"], None)
 
+
+    def test_a_loosened_journey_fails_before_evaluation_and_the_receipt_keeps_the_legacy_gate_shape(self):
+        with isolated_hermes_home() as home:
+            repo, _, _ = _journey_feature_repo(home)
+            _git(repo, "checkout", "-q", "feat")
+            path = repo / ".factonio/harness.json"
+            path.write_text(path.read_text().replace('"target": 2000', '"target": 2500'))
+            head = _commit_all(repo, "relax the target")
+            _register_repo(repo)
+            approve_test_repo("acme/svc")
+            _git(repo, "checkout", "-q", "main")
+            raw: list[dict[str, Any]] = []
+
+            class Recorder(_RunnerSpy):
+                def __call__(self, repo_spec: str, **kw: Any) -> dict[str, Any]:
+                    raw.append(copy.deepcopy(super().__call__(repo_spec, **kw)))
+                    return raw[-1]
+
+            res = self._run(Recorder(), head)
+            entry = {"hook": "journeys", "journey": "app.cold-open", "reason": "raises `target` from 2000 to 2500 ms"}
+            self.assertEqual(raw[0]["gate_loosening"]["loosened_journeys"], [entry])
+            receipt = res["receipt"]
+            self.assertEqual((res["status"], receipt["gate_loosening"]["loosened"]), ("fail", True))
+            self.assertEqual(set(receipt["gate_loosening"]), {"checked", "loosened", "findings"})
+            self.assertTrue(any("journey 'app.cold-open'" in f for f in receipt["gate_loosening"]["findings"]))
+            self.assertFalse(jr.is_journey_receipt(receipt))
 
 class TestJourneyReceiptLanding(unittest.TestCase):
     """`land_change` (local path) and `merge_pr` (forge path) refuse a stale journey receipt at the landed head."""
