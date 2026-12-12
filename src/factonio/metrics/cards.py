@@ -48,7 +48,7 @@ from ..verification.panel import (
 )
 from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, PLUGIN_ID, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
 from .card_memo import (CardMemo, decode_run_metadata, header_once, known_cards, remember_cards, targets_once,
-                        workstream_mode_once)
+                        with_units, workstream_mode_once)
 from .card_summaries import WorkstreamKeys, enrich_with_summaries, latest_run_starts
 from .workstream_summary import (
     barrier_str,
@@ -256,6 +256,12 @@ def _open_ro_safe(db_path: Optional[Path]) -> Optional[sqlite3.Connection]:
         return None
 
 
+def _header_or_body(task: dict[str, Any], memo: Optional[CardMemo]) -> Any:
+    """The card's memoized header (stamp parsers cut it to itself), else its body."""
+    header = header_once(task, memo)
+    return task.get("body") if header is None else header
+
+
 def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo] = None
                   ) -> dict[str, Any]:
     pr, local_target = targets_once(task, runs, memo)
@@ -269,11 +275,12 @@ def _unit_projection(
     report_exists: bool,
     max_retries: Optional[int],
     merged_prs: Sequence[Mapping[str, Any]],
+    memo: Optional[CardMemo] = None,
 ) -> dict[str, Any]:
     """``{closed, closed_reason, units}`` over a full workstream snapshot; ``None`` fails closed (never ``closed``)."""
     if snapshot is None:
         return {"closed": False, "closed_reason": None, "units": {}}
-    rows, runs = snapshot
+    rows, runs = with_units(snapshot[0], memo), snapshot[1]
     closure = evaluate_workstream_closure(mode, rows, merged_prs, report_exists=report_exists)
     by_unit = summarize_unit_retries(rows, runs, max_retries=max_retries)["by_unit"]
     return {
@@ -294,14 +301,15 @@ def _workstream_card_mode(snapshot: WorkstreamSnapshot, page_mode: Optional[Mapp
     return next(iter(_stamp_card_modes(live_newest_first, runs, memo).values()), {})
 
 
-def _define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str]) -> Optional[int]:
+def _define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str], memo: Optional[CardMemo] = None
+                          ) -> Optional[int]:
     """``planned_units`` from the latest done canonical (non-Arena-candidate) ``define`` card's latest run;
     ``None`` fails closed (unreadable snapshot, ``investigate``, or an absent / non-positive-int value)."""
     if snapshot is None or mode == "investigate":
         return None
     rows, runs_by_task = snapshot
     row = next((r for r in reversed(rows) if r.get("status") == "done" and classify_phase(r) == "define"
-                and (parse_arena_tag(r.get("body")) or {}).get("role") != "candidate"), None)
+                and (parse_arena_tag(_header_or_body(r, memo)) or {}).get("role") != "candidate"), None)
     runs = runs_by_task.get(row["id"], []) if row is not None else []
     if not runs:
         return None
@@ -387,9 +395,9 @@ def _resolve_workstreams(
         entry["mechanical_verifications"] = merge_live_gates(gates.get(workstream, []), live.get(workstream, []))
         entry.update(_unit_projection(
             snapshot, mode=mode, report_exists=entry["report_exists"],
-            max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],
+            max_retries=entry["max_retries"], merged_prs=entry["merged_prs"], memo=memo,
         ))
-        entry["planned_units"] = _define_planned_units(snapshot, mode)
+        entry["planned_units"] = _define_planned_units(snapshot, mode, memo)
         rows = governing.get(workstream, [])
         entry["governing_trail"] = None if rows is None else [public_governing_row(r) for r in rows]
         gate_cards = [*page_by_workstream.get(workstream, []), *(snapshot[0] if snapshot is not None else [])]
@@ -724,7 +732,7 @@ def scope_loose_held_cards(conn: sqlite3.Connection, session_id: Optional[str], 
     rows = [dict(r) for r in conn.execute(
         f"SELECT {_task_columns(conn)} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC", params)]
     ids = [r["id"] for r in rows]
-    runs = load_runs_by_task(conn, ids) if ids else {}
+    runs = decode_run_metadata(load_runs_by_task(conn, ids)) if ids else {}
     cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, _card_parents(conn, ids) if ids else {})["cards"]
     return cards
 
@@ -908,7 +916,9 @@ def _build_thread_cards(
     parents_by_child: dict[str, list[str]],
     memo: Optional[CardMemo] = None,
 ) -> dict[str, Any]:
-    """``{cards, counts}`` with status, rejected/inconclusive verdict, and attention counts."""
+    """``{cards, counts}`` with status, rejected/inconclusive verdict, and attention counts (each card's parses shared
+    through ``memo``, else through a memo of this call)."""
+    memo = {} if memo is None else memo
     counts = empty_counts()
     cards: list[dict[str, Any]] = []
     now_ts = time.time()

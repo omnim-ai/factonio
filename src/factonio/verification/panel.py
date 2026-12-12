@@ -125,15 +125,17 @@ def parse_arena_tag(body: Any) -> Optional[dict[str, Optional[str]]]:
     return {k: None if v is None or contains_holdout_reference(v) else v for k, v in tag.items()}
 
 
-def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str, Any]]] = None) -> Optional[dict[str, Any]]:
+def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str, Any]]] = None, *,
+                          header: Optional[str] = None) -> Optional[dict[str, Any]]:
     """``{mode, report_path}`` stamped on a workstream card, or ``None`` for cards without mode data.
 
     Sources, in order: the first ``- Workstream Mode:`` / ``- Mode:`` header line, the ``[define] [investigate]`` title tag, then a
     mode contract heading anywhere in the body. ``report_path`` is only set for ``investigate``: the header's
-    ``- Investigation report path:`` line, else the latest run's ``metadata.report_path``.
+    ``- Investigation report path:`` line, else the latest run's ``metadata.report_path``. A caller that already cut
+    the body's `card_header_block` passes it as ``header``.
     """
     body = str(task.get("body") or "")
-    header = _card_header_block(body)
+    header = _card_header_block(body) if header is None else header
     mode: Optional[str] = None
     m = _MODE_LINE_RE.search(header)
     if m and m.group(1) in WORKSTREAM_MODES:
@@ -324,16 +326,18 @@ def extract_local_target(task: dict[str, Any], runs: list[dict[str, Any]]) -> Op
     return None
 
 
-def card_targets(task: dict[str, Any], runs: list[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+def card_targets(task: dict[str, Any], runs: list[dict[str, Any]], *, header: Optional[str] = None
+                 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """``(pr, local_target)``; at most one is set.
 
     A stamped local card has no PR, even if its branch name looks like ``a/b#1``. Verification cards
     only ever take their target from the orchestrator stamp: worker-reported ``branch`` / ``head_sha``
     metadata on a PR-target lane must never turn it into a local-branch lane. Otherwise the newest run
     carrying a structured target (PR or local handoff) wins; free-text ``owner/repo#N`` mentions in the
-    title/body/result (e.g. ``- GitHub Issue:`` or ``- Stack parent PR:`` lines) are only a fallback.
+    title/body/result (e.g. ``- GitHub Issue:`` or ``- Stack parent PR:`` lines) are only a fallback. A caller that
+    already cut the body's `card_header_block` passes it as ``header``.
     """
-    stamped = local_target_from_body(task.get("body"))
+    stamped = local_target_from_body(task.get("body") if header is None else header)
     if stamped is not None:
         return None, stamped
     if classify_phase(task) in VERIFY_PHASES:

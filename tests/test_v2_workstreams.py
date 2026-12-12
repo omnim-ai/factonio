@@ -1589,6 +1589,102 @@ class TestV2WorkstreamRoutes(unittest.TestCase):
             self.assertNotIn("/workspaces/acme-api", text)
 
 
+def _seed_scale(home: Any, n: int) -> tuple[dict[str, str], list[str]]:
+    """``n`` workstreams of 3 cards (define, a Unit-stamped Build, a rejecting Code Check), each run with its own
+    metadata, plus 2 workstream-less cards (one rejected, one blocked); ``(bodies by card id, run metadata texts)``."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    bodies: dict[str, str] = {}
+    metas: list[str] = []
+    phases = (("define", "", ""), ("build", "- Unit: `u-1`\n", ""), ("verify-code", "", "reject"))
+    cards = [(f"scale-{w}", w, k, phase) for w in range(n) for k, phase in enumerate(phases)]
+    cards += [(None, n, 0, ("verify-code", "", "reject")), (None, n + 1, 0, ("build", "", ""))]
+    with connect_closing(db_path=home / "kanban.db") as conn:
+        for workstream, w, k, (phase, stamp, verdict) in cards:
+            tid = f"t_{w}_{k}"
+            bodies[tid] = (f"- Repository: `acme/api` ({tid})\n{stamp}\n## Unit\nSee https://github.com/acme/api/pull/{w + 1} "
+                           f"and acme/api#{w + 1}.\n")
+            status = "blocked" if workstream is None and phase == "build" else "done"
+            conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at, body) "
+                         "VALUES (?, ?, 'factonio', ?, ?, ?, ?, ?)",
+                         (tid, f"[{phase}] scale {w}", status, workstream, json.dumps([f"factonio:{phase}"]),
+                          T0 + 10 * w + k, bodies[tid]))
+            for r, meta in enumerate(({"repo": "acme/api", "pr_number": w + 1}, {"verdict": verdict} if verdict else {})):
+                metas.append(json.dumps({**meta, "run": f"{tid}-{r}"}))
+                conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
+                             "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                             (tid, T0 + r, T0 + r + 5, metas[-1]))
+    return bodies, metas
+
+
+def _cold_work(n: int) -> dict[str, Any]:
+    """Deterministic work counts of one memo-cold `load_scope(None)` over `_seed_scale` (no timing)."""
+    from factonio.metrics import card_summaries
+    from factonio.verification import panel
+    from factonio.verification.panel_parts import stamps
+
+    with _home() as home:
+        bodies, metas = _seed_scale(home, n)
+        cuts: list[str] = []
+        decodes: list[str] = []
+        key_reads: list[int] = []
+        heading, loads, keys = stamps._UNTRUSTED_HEADING_RE, json.loads, card_summaries._workstream_keys
+        spy = mock.Mock(match=lambda text, *a: (cuts.append(text), heading.match(text, *a))[1])
+        targets = mock.Mock(side_effect=panel.local_target_from_body)
+
+        def decode(text: Any, *args: Any, **kwargs: Any) -> Any:
+            decodes.append(text)
+            return loads(text, *args, **kwargs)
+
+        def workstream_keys(cards: Any, workstream: Any) -> Any:
+            key_reads.append(len(cards))
+            return keys(cards, workstream)
+
+        with mock.patch.object(stamps, "_UNTRUSTED_HEADING_RE", spy), mock.patch("json.loads", side_effect=decode), \
+                mock.patch.object(panel, "local_target_from_body", targets), \
+                mock.patch.object(card_summaries, "_workstream_keys", side_effect=workstream_keys):
+            views = ws.load_scope(None).views
+    resolved = [c.args[0] for c in targets.call_args_list]
+    return {"views": len(views), "targets": [sum(1 for text in resolved if text and body.startswith(text))
+                                             for body in bodies.values()], "key_reads": key_reads,
+            "body_cuts": [cuts.count(b) for b in bodies.values() if b in cuts],
+            "meta_decodes": [decodes.count(m) for m in metas if m in decodes], "all_cuts": len(cuts)}
+
+
+class TestColdReadWorkCounts(unittest.TestCase):
+    """Per memo-cold read every card's target, header and runs are decided once and work scales linearly."""
+
+    def test_each_card_and_run_is_parsed_at_most_once_per_read(self):
+        work = _cold_work(3)
+        self.assertEqual(work["views"], 3)
+        self.assertEqual(max(work["targets"]), 1, work["targets"])  # every card, the workstream-less ones included
+        self.assertTrue(work["body_cuts"] and max(work["body_cuts"]) == 1, work["body_cuts"])
+        self.assertTrue(work["meta_decodes"] and max(work["meta_decodes"]) == 1, work["meta_decodes"])
+        self.assertEqual(work["key_reads"], [3, 3, 3])  # once per workstream, over that workstream's cards only
+
+    def test_per_card_work_scales_linearly_with_workstream_count(self):
+        small, mid, large = (_cold_work(n) for n in (2, 4, 6))
+        for key in ("targets", "body_cuts", "meta_decodes", "key_reads"):
+            totals = [sum(work[key]) for work in (small, mid, large)]
+            self.assertEqual(totals[2] - totals[1], totals[1] - totals[0], (key, totals))
+        self.assertEqual(large["all_cuts"] - mid["all_cuts"], mid["all_cuts"] - small["all_cuts"])
+
+    def test_status_counts_are_identical_before_and_after_the_cold_sidebar_read(self):
+        from factonio.metrics import card_scope
+
+        with _home() as home:
+            _seed_scale(home, 3)
+            _api, client = _client()
+            alone = client.get(f"{API}/status").json()["counts"]
+            memo.clear()
+            self.assertEqual(client.get(f"{API}/v2/workstreams").status_code, 200)
+            with mock.patch.object(card_scope, "card_verdict", side_effect=card_scope.card_verdict) as verdicts:
+                after = client.get(f"{API}/status").json()["counts"]
+        self.assertEqual(after, alone)
+        self.assertEqual((alone["rejected"], alone["blocked"], alone["unresolved_attention"] >= 1), (4, 1, True))
+        self.assertEqual(verdicts.call_count, 2)  # only the 2 workstream-less candidate cards are re-decided
+
+
 def _grain_read() -> tuple[list[str], dict[str, Any]]:
     """One `load_scope(None)`: the workstreams it re-projected (sorted) and every served detail by workstream."""
     projected: list[str] = []

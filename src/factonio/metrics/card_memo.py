@@ -11,8 +11,8 @@ from functools import partial
 from typing import Any, Callable, Optional
 
 from ..foundation.store_kanban import CARD_KEYS, KnownCards
-from ..verification.panel import card_targets, may_hold_pr_ref, parse_json_dict, parse_workstream_mode
-from ..verification.panel_parts.stamps import MODE_HEADING_HINT, card_header_block
+from ..verification.panel import card_targets, may_hold_pr_ref, parse_json_dict, parse_unit_slug, parse_workstream_mode
+from ..verification.panel_parts.stamps import card_header_block
 
 Targets = tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]
 # ``(kind, card or run id)`` -> parse result of one read.
@@ -37,24 +37,23 @@ def header_once(task: dict[str, Any], memo: Optional[CardMemo]) -> Optional[str]
     return header if body.startswith(header) else None
 
 
-def _header_task(task: dict[str, Any], memo: Optional[CardMemo], keeps: Callable[[str], bool]) -> dict[str, Any]:
-    """``task`` with its body cut to its header when the cut-off tail (it starts on a heading line) ``keeps`` nothing
-    the caller's parser could match; the parser then reads the same header and the same matches."""
-    header = header_once(task, memo)
-    if header is None or len(header) == len(task["body"]) or keeps(task["body"][len(header):]):
+def _text_task(task: dict[str, Any], header: Optional[str]) -> dict[str, Any]:
+    """``task`` with its body cut to its ``header`` when the cut-off tail (it starts on a heading line) holds no PR
+    reference `pr_ref_from_text` could match (`may_hold_pr_ref`): the free-text scan then finds the same reference."""
+    body = task["body"]
+    if header is None or len(header) == len(body) or may_hold_pr_ref(body[len(header):]):
         return task
     return {**task, "body": header}
-
-
-def _may_mode(tail: str) -> bool:
-    return MODE_HEADING_HINT in tail
 
 
 def targets_once(task: dict[str, Any], runs: list[dict[str, Any]], memo: Optional[CardMemo]) -> Targets:
     """`card_targets` resolved at most once per card per read; every caller gets its own ``pr`` / ``local_target``
     dict copies (they are embedded in, and may be stamped on, distinct card rows)."""
-    pr, local = _once(memo, ("targets", task["id"]), lambda: card_targets(
-        _header_task(task, memo, may_hold_pr_ref), runs))
+    def resolve() -> Targets:
+        header = header_once(task, memo)
+        return card_targets(_text_task(task, header), runs, header=header)
+
+    pr, local = _once(memo, ("targets", task["id"]), resolve)
     return (None if pr is None else dict(pr), None if local is None else dict(local))
 
 
@@ -62,8 +61,22 @@ def workstream_mode_once(task: dict[str, Any], runs: list[dict[str, Any]], memo:
                          ) -> Optional[dict[str, Any]]:
     """`parse_workstream_mode` parsed at most once per card per read (callers only read the result)."""
     mode: Optional[dict[str, Any]] = _once(memo, ("mode", task["id"]), lambda: parse_workstream_mode(
-        _header_task(task, memo, _may_mode), runs))
+        task, runs, header=header_once(task, memo)))
     return mode
+
+
+def with_units(rows: list[dict[str, Any]], memo: Optional[CardMemo]) -> list[dict[str, Any]]:
+    """``rows`` with each memoized header's `parse_unit_slug` as a copied row's ``unit``: exactly the slug the Unit
+    readers (`summarize_unit_retries`, `evaluate_workstream_closure`) parse from its body (`validate_unit_slug` is
+    idempotent), without cutting the body again. Rows that already carry ``unit``, or whose header is not memoized
+    (``\\r`` bodies), are kept as they are."""
+    if memo is None:
+        return rows
+    out = []
+    for row in rows:
+        header = None if "unit" in row else header_once(row, memo)
+        out.append(row if header is None else {**row, "unit": parse_unit_slug(header)})
+    return out
 
 
 def decode_run_metadata(runs_by_task: dict[str, list[dict[str, Any]]], memo: Optional[CardMemo] = None
