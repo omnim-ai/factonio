@@ -5,11 +5,13 @@ for its value or its exception; an exception is never stored."""
 
 from __future__ import annotations
 
+import gc
 import threading
 from collections import OrderedDict
 from collections.abc import Hashable, Mapping
+from contextlib import contextmanager
 from types import TracebackType
-from typing import Any, Callable, Generic, Optional, TypeVar
+from typing import Any, Callable, Generic, Iterator, Optional, TypeVar
 
 MAX_ENTRIES = 512
 _T = TypeVar("_T")
@@ -32,6 +34,32 @@ class _Flight:
 
 
 _FLIGHTS: dict[tuple[Hashable, Hashable], _Flight] = {}
+_GC_LOCK = threading.Lock()
+_gc_pauses = 0  # memo computations running now (`gc_paused`)
+_gc_resume = False  # the collector was enabled when the first of them started
+
+
+@contextmanager
+def gc_paused() -> Iterator[None]:
+    """No automatic cyclic garbage collection while any memo computation runs (nestable, thread-safe): a cold
+    projection allocates hundreds of thousands of long-lived containers, and the collections they trigger rescan all
+    of them. The collector is re-enabled when the last one ends, only if it was enabled when the first one started.
+
+    shortcut: process-wide (`gc` has no per-thread switch), so other threads' cyclic garbage also waits for the last
+    computation to end; a `gc.disable()` elsewhere during a pause is undone at its end."""
+    global _gc_pauses, _gc_resume
+    with _GC_LOCK:
+        if _gc_pauses == 0:
+            _gc_resume = gc.isenabled()
+            gc.disable()
+        _gc_pauses += 1
+    try:
+        yield
+    finally:
+        with _GC_LOCK:
+            _gc_pauses -= 1
+            if _gc_pauses == 0 and _gc_resume:
+                gc.enable()
 
 
 class Batch(Generic[_N]):
@@ -76,7 +104,8 @@ class Batch(Generic[_N]):
                 else:
                     self._waits.append((name, flight))
         if own:
-            values = compute(own)
+            with gc_paused():
+                values = compute(own)
             self._computed = {name: values[name] for name in own if name in values}
 
     def __exit__(self, exc_type: Optional[type[BaseException]], exc: Optional[BaseException],
@@ -117,6 +146,42 @@ def get_or_compute(key: Hashable, version: Hashable, fn: Callable[[], _T]) -> _T
         batch.claim({key: (key, version)}, lambda _own: {key: fn()})
     value: _T = batch.values[key]
     return value
+
+
+_INFLIGHT: dict[Hashable, _Flight] = {}
+
+
+def coalesce(key: Hashable, fn: Callable[[], _T]) -> _T:
+    """``fn()``, shared with every concurrent caller of the same ``key`` while it runs (its value or exception);
+    nothing is stored: a call after it finished runs ``fn()`` again. ``key`` must pin every input of ``fn``."""
+    with _LOCK:
+        flight = _INFLIGHT.get(key)
+        leader = flight is None
+        if flight is None:
+            flight = _INFLIGHT[key] = _Flight()
+    if not leader:
+        flight.done.wait()
+        if flight.error is not None:
+            raise flight.error
+        shared: _T = flight.value
+        return shared
+    try:
+        value = flight.value = fn()
+        return value
+    except BaseException as exc:
+        flight.error = exc
+        raise
+    finally:
+        with _LOCK:
+            del _INFLIGHT[key]
+        flight.done.set()
+
+
+def peek(key: Hashable, version: Hashable) -> Any:
+    """The value memoized for ``key`` at exactly ``version``, else ``None`` (never computes, waits or reorders)."""
+    with _LOCK:
+        hit = _ENTRIES.get(key)
+    return hit[1] if hit is not None and hit[0] == version else None
 
 
 def clear() -> None:
