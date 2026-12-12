@@ -36,7 +36,8 @@ from .stateful_core import (
 from .storage import storage_commands, storage_repo_facts, warm_cache_facts
 from .loosening_parts.gate_rules import (
     canonical_runtime, canonical_setup, dep_tree_loosening, gate_code_health_hook_findings, gate_doctor_findings,
-    gate_flake_runs_findings, gate_formal_hook_findings, gate_hook_command_findings, gate_mutation_hook_findings,
+    gate_flake_runs_findings, gate_formal_hook_findings, gate_hook_command_findings, gate_journey_findings,
+    gate_mutation_hook_findings,
     gate_report_hook_findings, gate_required_hook_findings, gate_runtime_findings, gate_sensitivity_probe_findings,
     gate_setup_command_findings, gate_visual_hook_findings, gate_watched_files_findings,
     changed_only_narrowing as changed_only_narrowing, code_health_loosening as code_health_loosening,
@@ -324,6 +325,14 @@ def watched_file_changes(root: Path, sha: str, baseline: dict[str, Any], live_ma
     return watched_file_matches(patterns, changed_files(root, sha))
 
 
+def _changed_or_none(root: Path, sha: str) -> Optional[list[str]]:
+    """Every path changed since ``sha`` (`changed_files`: committed and working tree, ``--no-renames`` so both sides
+    of a rename, `.factonio/` included), or ``None`` when a git probe failed."""
+    failures: list[str] = []
+    changed = changed_files(root, sha, include_harness_dir=True, failed=failures)
+    return None if failures else changed
+
+
 def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str] = None) -> dict[str, Any]:
     """Strictly read-only: flag required hooks removed or downgraded to optional, dropped Doctor commands,
     committed `visual_diff` hooks whose command is edited, `max_diff` raised/removed/invalidated, or baseline
@@ -375,6 +384,8 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     committed_gate_findings(result, baseline, live, sha[:12],
                             renames=committed_renames(root, sha) if ref is not None else None,
                             old_present=lambda p: (root / p).exists() or (root / p).is_symlink())
+    gate_journey_findings(result, baseline["hooks"], live_hooks, sha[:12],
+                          lambda: _changed_or_none(root, sha))
     result["watched_file_changes"] = watched_file_changes(root, sha, baseline, live["manifest"])
     # A live hook may freeze more files than the committed one (or be new): its existing baselines count too.
     frozen = collect_frozen_globs(baseline["hooks"], live_hooks)

@@ -2,7 +2,8 @@
 meets every effective threshold.
 
 Pure core: `evaluate_report` (thresholds and required attributes against parsed metrics), `canonical_report` and `report_loosening` (a
-committed report config weakened by the live one), and the changed-line coverage core (`report_rel_path`,
+committed report config weakened by the live one), `journey_loosening` (committed journey contracts weakened or their
+pinned probe / fixture files changed), and the changed-line coverage core (`report_rel_path`,
 `hunk_added_lines`, `apply_changed_line_coverage`). Thin host-only shell: `check_preexisting_report` before the hook
 command, `gate_report` after it and `changed_lines`, the git diff a bounded ``min_changed_line_coverage`` needs. Both walk the report path from the real Repository root one component at a
 time with ``O_NOFOLLOW`` (never following a symlink anywhere below the root), read at most the parser's byte cap and
@@ -21,13 +22,13 @@ import stat
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Collection, Iterable, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Sequence, Union
 
 from ..foundation.git_cli import clean_git_env, run_git_ro
 from ..foundation.journey_contract import JourneyEvidence
 from ..foundation.ports import (
-    MAX_REPORT_FINDINGS, EventPresence, FileLineCoverage, ReportConfig, ReportFinding, ReportParseError,
-    ReportSummary, ReportThreshold, RequiredEvent,
+    MAX_REPORT_FINDINGS, EventPresence, FileLineCoverage, JourneyContract, ReportConfig, ReportFinding,
+    ReportParseError, ReportSummary, ReportThreshold, RequiredEvent,
 )
 # `scrub_public` comes through `registries` (its documented re-export) so this module keeps the Stable Dependencies
 # balance with `runtime` after adding `git_cli` for `changed_lines`.
@@ -359,6 +360,150 @@ def report_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> li
         reasons = _report_reasons(hook, current) if "report" in hook else (
             _added_report_reasons(current) if "report" in current else [])
         out.extend({"name": name, "reason": why} for why in reasons)
+    return out
+
+
+# Journey-contract loosening: every way the live ``journey_perf`` contracts weaken the ones committed at the trusted
+# base, plus the committed journeys' pinned ``probe`` / ``fixtures`` files changed since then. A committed journey is
+# matched by ``id`` across all live hooks: removing it, moving it to another hook, replacing its hook's contracts with
+# invalid ones (an optional hook included) or declaring its id twice is loosening, and so is any identity edit
+# (`JOURNEY_IDENTITY_FIELDS`) and every directional edit toward a weaker bound (`contract_loosening`). Tightening, a
+# new journey and a new ``journey_perf`` hook are free, and a new journey's paths are never pinned (it has no committed
+# yardstick yet). Findings never echo free text (``trigger``, ``reason``, ``owner``, ...).
+
+MAX_JOURNEY_LISTED_PATHS = 5
+
+# Fields that define *what* is measured: any edit makes the committed target meaningless, so it is loosening.
+JOURNEY_IDENTITY_FIELDS: tuple[tuple[str, Callable[[JourneyContract], Any]], ...] = (
+    ("trigger", lambda j: j.trigger),
+    ("end_boundary", lambda j: (j.end_boundary_description, j.end_boundary_signal)),
+    ("scope", lambda j: j.scope), ("proxy_of", lambda j: j.proxy_of), ("provider", lambda j: j.provider),
+    ("phase", lambda j: j.phase), ("cache", lambda j: j.cache), ("metric", lambda j: j.metric),
+    ("statistic", lambda j: j.statistic), ("unit", lambda j: j.unit),
+    ("workload.description", lambda j: j.workload_description),
+    ("workload.scale", lambda j: tuple(key for key, _ in j.workload_scale)),
+    ("concurrency", lambda j: j.concurrency), ("environment", lambda j: j.environment),
+    ("production_slo", lambda j: j.production_slo), ("samples.warmup", lambda j: j.samples_warmup),
+    ("probe", lambda j: j.probe),
+)
+
+_Located = tuple[str, JourneyContract]
+
+
+def _hook_contracts(hook: Any) -> Optional[tuple[JourneyContract, ...]]:
+    """The validated journeys of a required hook's ``report``, ``()`` when it declares none (or no journeys), ``None``
+    when its declared ``report`` is not a valid one or sits on an optional hook."""
+    if not isinstance(hook, Mapping) or "report" not in hook:
+        return ()
+    try:
+        config = report_config(hook)
+    except ValueError:
+        return None
+    return None if config is None or hook.get("optional") is True else config.journeys
+
+
+def declared_journeys(hooks: Iterable[Any]) -> tuple[dict[str, _Located], set[str], set[str]]:
+    """``(by_id, invalid_hooks, duplicate_ids)``: every valid journey as ``id -> (hook name, contract)`` (first hook
+    of a name and first id win), the names of hooks whose journey report is invalid, and ids declared twice."""
+    by_id: dict[str, _Located] = {}
+    invalid: set[str] = set()
+    duplicates: set[str] = set()
+    seen: set[str] = set()
+    for hook in hooks:
+        name = str(hook.get("name") or "").strip() if isinstance(hook, Mapping) else ""
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        contracts = _hook_contracts(hook)
+        if contracts is None:
+            invalid.add(name)
+            continue
+        for contract in contracts:
+            if contract.id in by_id:
+                duplicates.add(contract.id)
+            by_id.setdefault(contract.id, (name, contract))
+    return by_id, invalid, duplicates
+
+
+def _raised(field: str, base: float, live: float, unit: str = "") -> list[str]:
+    return [f"raises `{field}` from {_num(base)} to {_num(live)}{unit}"] if live > base else []
+
+
+def _lowered(field: str, base: float, live: float) -> list[str]:
+    return [f"lowers `{field}` from {_num(base)} to {_num(live)}"] if live < base else []
+
+
+def _ceiling_loosening(base: JourneyContract, live: JourneyContract) -> list[str]:
+    if live.ceiling is None:
+        return []
+    if base.ceiling is None:
+        return ["adds a `ceiling`"]
+    reasons = _raised("ceiling.value", base.ceiling.value, live.ceiling.value, " ms")
+    if live.ceiling.review_by > base.ceiling.review_by:  # validated YYYY-MM-DD strings order like dates
+        reasons.append(f"moves `ceiling.review_by` later from {base.ceiling.review_by} to {live.ceiling.review_by}")
+    return reasons
+
+
+def contract_loosening(base: JourneyContract, live: JourneyContract) -> list[str]:
+    """Every way ``live`` weakens the committed ``base`` contract of the same journey: an identity edit, a raised
+    ``target`` or ``samples.max_failures`` / ``samples.timeout_ms``, ``target_comparison`` ``lt`` -> ``le``, a lowered
+    ``samples.min`` or ``workload.scale`` value, a dropped ``fixtures`` glob, or an added / raised / later
+    ``ceiling``. ``[]`` means every field is equal or tighter."""
+    reasons = [f"changes its identity field `{label}`" for label, get in JOURNEY_IDENTITY_FIELDS if get(base) != get(live)]
+    reasons += _raised("target", base.target, live.target, " ms")
+    if base.target_comparison == "lt" and live.target_comparison == "le":
+        reasons.append("relaxes `target_comparison` from `lt` to `le`")
+    reasons += _lowered("samples.min", base.samples_min, live.samples_min)
+    live_scale = dict(live.workload_scale)
+    for key, value in base.workload_scale:
+        if key in live_scale:
+            reasons += _lowered(f"workload.scale.{key}", value, live_scale[key])
+    reasons += _raised("samples.max_failures", base.samples_max_failures, live.samples_max_failures)
+    reasons += _raised("samples.timeout_ms", base.samples_timeout_ms, live.samples_timeout_ms, " ms")
+    reasons += [f"drops its `fixtures` glob `{glob}`" for glob in base.fixtures if glob not in live.fixtures]
+    return reasons + _ceiling_loosening(base, live)
+
+
+def pinned_paths(*contracts: Optional[JourneyContract]) -> list[str]:
+    """The ``probe`` and ``fixtures`` globs of ``contracts`` (``None`` skipped), deduplicated in order."""
+    return list(dict.fromkeys(p for c in contracts if c is not None for p in (c.probe, *c.fixtures)))
+
+
+PathMatcher = Callable[[Sequence[str], str], bool]
+
+
+def _pinned_reason(patterns: Sequence[str], changed_paths: Optional[Sequence[str]], match: PathMatcher) -> list[str]:
+    if changed_paths is None:
+        return ["cannot compare its pinned `probe` / `fixtures` files with the base"]
+    hits = sorted({p for p in changed_paths if match(patterns, p)})
+    if not hits:
+        return []
+    more = f" (+{len(hits) - MAX_JOURNEY_LISTED_PATHS} more)" if len(hits) > MAX_JOURNEY_LISTED_PATHS else ""
+    return [f"changes its pinned `probe` / `fixtures` file(s) {', '.join(hits[:MAX_JOURNEY_LISTED_PATHS])}{more}"]
+
+
+def journey_loosening(base_hooks: Iterable[Any], live_hooks: Iterable[Any],
+                      changed_paths: Optional[Sequence[str]], *, match: PathMatcher) -> list[dict[str, str]]:
+    """``[{hook, journey, reason}]`` (committed hook name, journey id) sorted by journey, for every committed valid
+    journey the live hooks weaken (the rules above) and every committed journey whose base or live ``probe`` /
+    ``fixtures`` matches one of ``changed_paths`` (added, modified, deleted or either side of a rename since the base);
+    ``changed_paths`` ``None`` (the comparison failed) flags every committed journey. ``match(globs, path)`` is the
+    schema's glob matcher (`schema_parts.glob_fields.any_match`), injected so this module stays stable."""
+    base, _, _ = declared_journeys(base_hooks)
+    live, invalid, duplicates = declared_journeys(live_hooks)
+    out: list[dict[str, str]] = []
+    for journey_id, (hook, contract) in sorted(base.items()):
+        current = live.get(journey_id)
+        if current is None:
+            reasons = [f"replaces hook {hook!r}'s journey contracts with invalid ones" if hook in invalid
+                       else "removes the journey"]
+        elif journey_id in duplicates:
+            reasons = ["declares the journey more than once"]
+        else:
+            reasons = [f"moves the journey to hook {current[0]!r}"] if current[0] != hook else []
+            reasons += contract_loosening(contract, current[1])
+        reasons += _pinned_reason(pinned_paths(contract, current[1] if current else None), changed_paths, match)
+        out.extend({"hook": hook, "journey": journey_id, "reason": why} for why in reasons)
     return out
 
 

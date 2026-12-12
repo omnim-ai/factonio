@@ -8,7 +8,7 @@ import functools
 import json
 from typing import Any, Callable, Iterable, Mapping, Optional, TypeGuard
 
-from ..reports import report_loosening
+from ..reports import declared_journeys, journey_loosening, report_loosening
 from ..schema import (
     any_match, frozen_baseline_globs, normalize_setup_steps, positive_int, str_list, valid_flake_runs, valid_max_diff,
     valid_percent, valid_positive_number, validate_runtime,
@@ -309,6 +309,19 @@ def gate_report_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
         if name not in result["loosened_report_hooks"]:
             result["loosened_report_hooks"].append(name)
         result["findings"].append(f"Gate loosening: hook {name!r} {finding['reason']} (vs {short})")
+
+
+def gate_journey_findings(result: dict[str, Any], baseline_hooks: list[Any], live_hooks: list[Any], short: str,
+                          changed_paths: Callable[[], Optional[list[str]]]) -> None:
+    """Record `reports.journey_loosening` of the journeys committed in ``baseline_hooks`` as ``loosened_journeys``
+    ``{hook, journey, reason}`` entries plus findings; ``changed_paths`` (the paths changed since the base, ``None``
+    when that comparison failed) is only called when a journey is committed, so legacy gates run no extra git probe."""
+    if not declared_journeys(baseline_hooks)[0]:
+        return
+    for finding in journey_loosening(baseline_hooks, live_hooks, changed_paths(), match=any_match):
+        result["loosened_journeys"].append(finding)
+        result["findings"].append(f"Gate loosening: journey {finding['journey']!r} of hook {finding['hook']!r} "
+                                  f"{finding['reason']} (vs {short})")
 
 
 def gate_flake_runs_findings(result: dict[str, Any], baseline_hooks: list[Any],

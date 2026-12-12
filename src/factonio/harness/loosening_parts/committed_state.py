@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import os
 import re
 import stat
@@ -29,7 +30,10 @@ def merge_gate(gate: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
         return gate
     merged = dict(gate) if gate.get("checked") else dict(later)
     for key in (*GATE_LIST_KEYS, "findings"):
-        merged[key] = list(dict.fromkeys([*(gate.get(key) or []), *(later.get(key) or [])]))
+        # `loosened_journeys` entries are `{hook, journey, reason}` objects: deduplicate them by canonical JSON.
+        items = [*(gate.get(key) or []), *(later.get(key) or [])]
+        merged[key] = list({(json.dumps(i, sort_keys=True), 1) if isinstance(i, dict) else (i, 0): i
+                            for i in items}.values())
     merged["watched_file_changes"] = sorted({*(gate.get("watched_file_changes") or []),
                                              *(later.get("watched_file_changes") or [])})
     merged["visual_baseline_changes"] = merge_baseline_changes(

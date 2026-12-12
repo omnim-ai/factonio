@@ -1391,5 +1391,10 @@ class TestJourneyReportHardening(unittest.TestCase):
                          "invalid_evidence: the journey_perf parser returned no journey evidence")
 
 
+# The pure journey-loosening rules (`reports.journey_loosening`) are pinned case by case in their owning suite; importing
+# the class here makes `tools/mutation_check.py` run them against every `reports.py` mutant.
+from tests.test_journey_loosening import TestJourneyLooseningRules  # noqa: E402,F401  (collected by unittest)
+
+
 if __name__ == "__main__":
     unittest.main()
