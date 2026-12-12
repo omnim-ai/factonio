@@ -12,6 +12,7 @@ titles and the batched `thread_cards` read of the workstreams whose version is n
 from __future__ import annotations
 
 import base64
+import copy
 import binascii
 import json
 import os
@@ -20,6 +21,7 @@ import sqlite3
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from collections.abc import Mapping
 from typing import Any, Callable, Hashable, NamedTuple, Optional, Sequence
 
@@ -701,14 +703,16 @@ def _facts(ws: str, result: Mapping[str, Any], registry: Mapping[str, Any], whys
 def _project_batch(names: list[str], registry: Mapping[str, Any], versions: Mapping[str, str],
                    roots: tuple[str, ...], kconn: sqlite3.Connection, tconn: Optional[sqlite3.Connection],
                    live: Mapping[str, list[dict[str, Any]]], audits: Mapping[str, Sequence[Mapping[str, Any]]],
-                   reads: Optional[dict[str, ReadSet]] = None) -> dict[str, WorkstreamView]:
+                   reads: Optional[dict[str, ReadSet]] = None, unresolved: Optional[dict[str, int]] = None
+                   ) -> dict[str, WorkstreamView]:
     """Project ``names`` over the request's open stores (each already inside its read snapshot), its one live
     Mechanical Verification progress read ``live`` and its open audit rows ``audits``; ``reads`` receives each
-    name's gate targets and `summaries.db` keys (`ReadSet`)."""
+    name's gate targets and `summaries.db` keys (`ReadSet`), ``unresolved`` each name's `GET /status`
+    ``unresolved_attention`` share (`metrics.thread_cards` ``status_unresolved``)."""
     gates: dict[str, list[dict[str, Any]]] = {}
     keys: dict[str, Any] = {}
     result = metrics.thread_cards(resolve_kanban_db_path(), workstreams=names, conn=kconn, trail_conn=tconn,
-                                  live_checks=live, gate_targets=gates, summary_keys=keys)
+                                  live_checks=live, gate_targets=gates, summary_keys=keys, status_unresolved=unresolved)
     whys, runs = _start_whys(tconn, names), _runs(kconn, names)
     cards = [c for c in result.get("cards") or () if isinstance(c, dict)]
     by_ws: dict[Any, list[dict[str, Any]]] = {}
@@ -903,6 +907,50 @@ def _flagged(tconn: Optional[sqlite3.Connection], registry: Mapping[str, Any], m
     return flagged
 
 
+# Batch name of the `GET /status` ``unresolved_attention`` shares a cold read decides (never a workstream slug).
+_STATUS_SHARES = ""
+
+
+def status_shares_key(paths: tuple[str, str]) -> tuple[str, str, str]:
+    """Memo key of the per-workstream `GET /status` ``unresolved_attention`` shares (resolved store paths)."""
+    return ("status_unresolved", paths[0], paths[1])
+
+
+def status_version(mark: Watermark) -> Hashable:
+    """The `GET /status` ``counts`` memo version: `kanban.db` / `trail.db` watermark, lineage and registry."""
+    return (mark.k, mark.t, mark.lin, mark.fingerprints()["r"])
+
+
+def status_shares(mark: Watermark) -> Optional[Mapping[str, int]]:
+    """``{workstream: unresolved_attention}`` a read decided at exactly ``mark``'s store state, else ``None``."""
+    paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
+    shares: Optional[Mapping[str, int]] = memo.peek(status_shares_key(paths), status_version(mark))
+    return shares
+
+
+def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
+                 paths: tuple[str, str], roots: tuple[str, ...], flagged: Sequence[Mapping[str, Any]],
+                 session_id: Optional[str], only: Optional[str], focus_session: Optional[str]) -> tuple[Any, ...]:
+    """``(names, focused, names_all, versions, live, audits, bases)`` of one scope at ``mark``: the workstreams, their
+    ``k``/``t`` versions, live progress, audit rows and memo key bases (see `load_scope`)."""
+    fp, lin = mark.fingerprints(), mark.lineage()
+    extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
+    names = _scope_names(kconn, session_id, only)
+    focused = _scope_names(kconn, focus_session, only) if focus_session is not None else None
+    names_all = sorted({*names, *(focused or ())})
+    maxima = workstream_maxima(kconn, names_all, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
+    versions = {n: format_version(*maxima[n]) for n in names_all}
+    live = metrics.read_live_check_progress(names_all)
+    audits = audit_by_workstream(flagged)
+    kanchors = kanban_anchors(kconn, (maxima[n][0] for n in names_all))
+    tanchors = trail_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
+    bases: dict[str, Hashable] = {
+        n: (versions[n], kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0], extra,
+            json.dumps(live.get(n, []), sort_keys=True),
+            json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
+    return names, focused, names_all, versions, live, audits, bases
+
+
 def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Optional[str] = None) -> ScopeRead:
     paths = (os.path.realpath(resolve_kanban_db_path()), os.path.realpath(trail.trail_db_path()))
     try:
@@ -912,29 +960,30 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             mark = watermark_on(kconn, tconn, identities)
             registry = _registry()  # read after the "r" fingerprint: a later change re-keys the next request
             roots = host_roots(registry)
-            fp, lin = mark.fingerprints(), mark.lineage()
-            grain = (fp["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
-            extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
-            names = _scope_names(kconn, session_id, only)
-            focused = _scope_names(kconn, focus_session, only) if focus_session is not None else None
-            names_all = sorted({*names, *(focused or ())})
-            maxima = workstream_maxima(kconn, names_all, until_k=mark.k, until_t=mark.t, trail_conn=tconn)
-            versions = {n: format_version(*maxima[n]) for n in names_all}
-            live = metrics.read_live_check_progress(names_all)
+            grain = (mark.fingerprints()["g"], _stat_token(summaries.summaries_db_path()))  # before any gate / summary read
             flagged = _flagged(tconn, registry, mark, paths[1], token)
-            audits = audit_by_workstream(flagged)
-            kanchors = kanban_anchors(kconn, (maxima[n][0] for n in names_all))
-            tanchors = trail_anchors(tconn, (maxima[n][1] or 0 for n in names_all))
-            bases: dict[str, Hashable] = {
-                n: (versions[n], kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0], extra,
-                    json.dumps(live.get(n, []), sort_keys=True),
-                    json.dumps(audits.get(n, []), sort_keys=True, default=str)) for n in names_all}
+            # Concurrent reads of one exact store state (watermark, paths, roots, scope) share one scope read.
+            scope_key = (mark, paths, roots, session_id, only, focus_session)
+            names, focused, names_all, versions, live, audits, bases = memo.coalesce(
+                ("v2_scope", *scope_key), lambda: _scope_reads(kconn, tconn, mark, paths, roots, flagged, session_id,
+                                                               only, focus_session))
             grained = _grain_versions(bases, grain)
-            batch.claim({n: (("v2_workstream", n), grained[n]) for n in names_all}, lambda own: _project_grained(
-                own, bases, grained, grain, lambda o, reads: _project_batch(
-                    o, registry, versions, roots, kconn, tconn, live, audits, reads)) if kconn is not None else {})
-            running, loose = _scope_extras(kconn, session_id, only, roots)
-            focus_extras = _scope_extras(kconn, focus_session, only, roots) if focused is not None else None
+            unresolved: dict[str, int] = {}
+
+            def compute(own: list[str]) -> dict[str, Any]:
+                names_own = [n for n in own if n != _STATUS_SHARES]
+                out: dict[str, Any] = _project_grained(names_own, bases, grained, grain, lambda o, reads: _project_batch(
+                    o, registry, versions, roots, kconn, tconn, live, audits, reads, unresolved)) \
+                    if kconn is not None and names_own else {}
+                if _STATUS_SHARES in own and unresolved:  # published with the views: only a clean read stores it
+                    out[_STATUS_SHARES] = MappingProxyType(dict(unresolved))
+                return out
+
+            batch.claim({**{n: (("v2_workstream", n), grained[n]) for n in names_all},
+                         _STATUS_SHARES: (status_shares_key(paths), status_version(mark))}, compute)
+            (running, loose), focus_extras = copy.deepcopy(memo.coalesce(("v2_scope_extras", *scope_key), lambda: (
+                _scope_extras(kconn, session_id, only, roots),
+                _scope_extras(kconn, focus_session, only, roots) if focused is not None else None)))
     except StoreChangedError:
         raise
     except (sqlite3.Error, OSError) as exc:

@@ -123,6 +123,7 @@ _CAPABILITY_ROUTES: dict[str, tuple[str, str]] = {
 @router.get("/status")
 def status(profile: Optional[str] = Query(None)):
     """High-level status pill and readiness summary, validated through `schemas.StatusResponse`."""
+    attention = _status_attention()  # first: joins the cold sidebar read whose per-workstream shares `counts` reuses
     counts, repos = _status_counts()
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
@@ -134,7 +135,7 @@ def status(profile: Optional[str] = Query(None)):
         "cross_model_warning": warning,
         "api_version": _schemas.API_VERSION,
         "capabilities": sorted(_CAPABILITY_ROUTES),
-        "attention": _status_attention(),
+        "attention": attention,
     }
     return _schemas.StatusResponse.model_validate(payload).model_dump(mode="json")
 
@@ -151,9 +152,11 @@ def _status_counts() -> tuple[dict[str, int], dict[str, Any]]:
         return _metrics.status_counts(_kanban_db(), repos=repos), repos
     repos, db = _validation.registered_repos(), _kanban_db()
     key = ("status_counts", os.path.realpath(db), os.path.realpath(_trail.trail_db_path()))
-    version = (mark.k, mark.t, mark.lin, mark.fingerprints()["r"])
+    version = _projection_workstreams.status_version(mark)
+    shares = _projection_workstreams.status_shares(mark)  # decided by a read of this exact store state, if any
     try:
-        counts = _projection_memo.get_or_compute(key, version, lambda: _metrics.status_counts_or_raise(db, repos=repos))
+        counts = _projection_memo.get_or_compute(key, version, lambda: _metrics.status_counts_or_raise(
+            db, repos=repos, unresolved_by_workstream=shares))
     except (sqlite3.Error, OSError):
         return _metrics.status_counts(db, repos=repos), repos
     return dict(counts), repos
@@ -769,12 +772,19 @@ def v2_workstreams(request: Request):
     read = _v2_store(lambda: _projection_workstreams.load_scope(parsed.session_id,
                                                                 focus_session=parsed.focus_session))
     roots = _projection_workstreams.host_roots(registry)
-    summaries = []
-    for view in read.views:
-        detail, refs = _v2_attention_view(view, roots)
-        member = None if read.focus is None else detail["workstream"] in read.focus.names
-        summaries.append(_projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member))
-    return _v2_public(_schemas.WorkstreamListResponse, _projection_workstreams.page_summaries(summaries, parsed))
+
+    def page() -> dict[str, Any]:
+        summaries = []
+        for view in read.views:
+            detail, refs = _v2_attention_view(view, roots)
+            member = None if read.focus is None else detail["workstream"] in read.focus.names
+            summaries.append(_projection_workstreams.summary_of(detail, refs["needs"], refs["framing_need"], member))
+        return _v2_public(_schemas.WorkstreamListResponse, _projection_workstreams.page_summaries(summaries, parsed))
+
+    # Identical concurrent requests over the very same memoized view objects share one page build: the running build
+    # keeps its views alive, so an equal id tuple names those same objects, and nothing outlives the build.
+    focus = None if read.focus is None else read.focus.names
+    return dict(_projection_memo.coalesce(("v2_workstreams", parsed, roots, focus, tuple(map(id, read.views))), page))
 
 
 @router.get("/v2/inbox")
