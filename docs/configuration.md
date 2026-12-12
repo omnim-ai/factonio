@@ -662,13 +662,17 @@ A journey receipt holds only for today (UTC) and the exact base commit it was me
 - A Mechanical Verification receipt of a head whose `journey_perf` hooks were evaluated (passing or failing) also records `journey_results`, `target_misses`, `journey_as_of`, `journey_valid_through` and `journey_base_sha`.
   - `journey_results`: per journey `id`, `hook`, `verdict`, `statistic`, `value_ms`, `target_ms`, `target_met`, `ceiling_ms`, `review_by`, `successes` and `failures`, never violation text.
   - `journey_as_of` is the earliest host UTC evaluation day, and `journey_valid_through` the earliest active ceiling `review_by` (absent when none).
-  - `journey_base_sha` is the exact base commit the run pinned.
+  - `journey_base_sha` is the exact base commit the run pinned. Journey ids that reference a holdout are recorded as distinct `[redacted]-<n>` labels.
 - Receipts without journey hooks carry none of these keys and are unchanged.
-- Receipt reuse (`harness/journey_receipt.py`, pure) and landing (`land-change` on every forge, local branches included) refuse a journey receipt in three cases.
+- Receipt reuse (`harness/journey_receipt.py`, pure) and landing (`land-change` on every forge, local branches included) refuse a journey receipt in four cases.
   - Its `journey_valid_through` precedes today (UTC), or its `journey_as_of` is later than today.
-  - Its `journey_base_sha` differs from the commit the base ref (`refs/heads/<base>` for a local branch, else `origin/<base>`) resolves to now in the registered checkout, or the base does not resolve.
-  - Its journey fields are malformed or inconsistent, or it records a failed journey.
-- Mechanical Verification then runs again, and no countersign covers a refused landing.
+  - Its `journey_base_sha` differs from the current base commit, or the base does not resolve.
+  - Its journey fields are malformed or inconsistent. That includes a non-failed journey whose ceiling was overdue on `journey_as_of`, and a `target_met` / `within_ceiling` that contradicts its numbers.
+  - It records a failed journey.
+- The current base commit is `refs/heads/<base>` in the registered checkout for a local branch.
+  - For reuse of a numbered Change it is `origin/<base>` after Mechanical Verification's base fetch.
+  - For its landing it is the forge's `<base>` read live (`git ls-remote origin`), so an unfetched `origin/<base>` never passes stale evidence.
+- A refused reuse simply runs Mechanical Verification again. A refused landing stays refused (no countersign covers it) until Mechanical Verification is rerun for the head and records a fresh passing journey receipt.
 
 ### Exclusive hooks
 

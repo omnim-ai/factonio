@@ -50,7 +50,7 @@ from ..foundation.vocabulary import (
     VERIFY_PHASES,
     canonical_or_legacy,
 )
-from .git_ops import verify_commit, verify_patch_continuity
+from .git_ops import remote_branch_commit, verify_commit, verify_patch_continuity
 from ..verification.land_gate import VerifyOutcome
 
 
@@ -515,10 +515,20 @@ def utc_today() -> date:
     return datetime.now(timezone.utc).date()
 
 
+def _current_base_commit(local: bool, base_branch: Optional[str], cwd: Optional[Path]) -> Optional[str]:
+    """The base commit a journey receipt must match at landing: a local branch's ``refs/heads/<base>``, else the
+    forge's ``<base>`` read live from ``origin`` (never the possibly unfetched ``origin/<base>``); ``None`` fails
+    closed."""
+    if cwd is None or not base_branch:
+        return None
+    return verify_commit(cwd, receipt_base_ref("local", base_branch)) if local \
+        else remote_branch_commit(cwd, "origin", base_branch)
+
+
 def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any], base_branch: Optional[str],
                             cwd: Optional[Path]) -> Optional[str]:
     """Why the latest journey Mechanical Verification receipt of (repo, Change) at one of ``heads`` forbids landing
-    today against the commit ``base_branch`` resolves to now in ``cwd`` (`journey_receipt_errors`: stale, malformed
+    today against the current base commit (`_current_base_commit`, from ``cwd``) (`journey_receipt_errors`: stale, malformed
     or failed journey evidence, or an unresolvable base); unreadable receipts refuse. ``None`` when every such
     receipt is fresh or none carries journey evidence (legacy receipts are never judged)."""
     journey: list[dict[str, Any]] = []
@@ -532,8 +542,7 @@ def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any]
         journey += [row for row in rows if is_journey_receipt(row.get("evidence"))]
     if not journey:
         return None
-    mode = "local" if isinstance(change_id, str) else "pr"
-    base = verify_commit(cwd, receipt_base_ref(mode, base_branch)) if cwd is not None and base_branch else None
+    base = _current_base_commit(isinstance(change_id, str), base_branch, cwd)
     for row in journey:
         errors = journey_receipt_errors(row["evidence"], as_of=utc_today(), base_sha=base)
         if errors:
