@@ -3278,7 +3278,7 @@ class TestColdReadFastPathProperties(unittest.TestCase):
                 conn.execute("INSERT INTO decisions VALUES (?, ?, 'other', 'note', 'owner', '', '', '{}', ?)",
                              (f"s{i}", str(i), f"d{i}"))
         base = dict.fromkeys(["w1", "w2", "w3"], 0)
-        for i, (ws, decision, actor, evidence_json, superseded) in enumerate(rows):
+        for ws, decision, actor, evidence_json, superseded in rows:
             category = ledger.classify_row(decision, actor, trail_store.decode_evidence(evidence_json))[1].category
             base[ws] += not superseded and category == "human"
         self.assertEqual(ledger.human_counts_on(conn, ["w1", "w2", "w3"]), base)
