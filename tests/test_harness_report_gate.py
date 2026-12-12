@@ -46,6 +46,18 @@ def _v3_repo(home: Path) -> Path:
     return repo
 
 
+def _v4_root(root: Path, *, git: bool = True) -> Path:
+    """A minimal schema-v4 `.factonio/harness.json` (no hooks) in a committed `_make_repo` or, without ``git``, in a
+    plain directory: explicit ``journey_perf`` hooks may run on it."""
+    phases = {key: [] for key in ("launch", "doctor", "drive", "evidence", "cleanup")}
+    repo = _make_repo(root) if git else root / "plain"
+    _write(repo, ".factonio/harness.json", json.dumps({"schema_version": 4, "phases": phases, "feature_map": [],
+                                                       "hooks": []}))
+    if git:
+        _commit_all(repo, "v4 harness")
+    return repo
+
+
 def _quarantine(test: str, expires_at: str) -> dict[str, str]:
     return {"test": test, "owner": "team-core", "expires_at": expires_at, "reason": "flaky on CI"}
 
@@ -337,6 +349,110 @@ class TestReportHookGate(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(container_env({key: '["pkg.test_path[foo/../bar]"]'}), {})
                 self.assertEqual(container_env({key: "a/../b"}), {})
+
+    def _journey_hook(self, *, durations: str = "[5.0] * 5", head: str = "os.environ['FACTONIO_HEAD_SHA']",
+                      exit_code: int = 0) -> dict[str, Any]:
+        """A ``journey_perf`` hook whose probe echoes its contracts from `FACTONIO_JOURNEY_CONTRACTS`, records both
+        journey variables in ``out/env.json`` and writes ``durations`` as successful samples bound to ``head``."""
+        from tests.test_journey_contracts import hook as journey_hook, journey, report
+
+        code = ("import json, os, sys; os.makedirs('out', exist_ok=True); env = {k: os.environ.get(k) for k in "
+                "('FACTONIO_JOURNEY_CONTRACTS', 'FACTONIO_HEAD_SHA')}; json.dump(env, open('out/env.json', 'w')); "
+                "c = json.loads(env['FACTONIO_JOURNEY_CONTRACTS']); "
+                "j = [{'id': x['id'], 'scope': x['scope'], 'phase': x['phase'], 'cache': x['cache'], "
+                "'concurrency': x['concurrency'], 'warmup': x['samples']['warmup'], "
+                "'workload_scale': x['workload']['scale'], 'samples': [{'outcome': 'success', 'duration_ms': d, "
+                f"'signal': x['end_boundary']['signal']}} for d in {durations}]}} for x in c]; "
+                f"json.dump({{'schema_version': 1, 'head_sha': {head}, 'journeys': j}}, "
+                f"open('out/journeys.json', 'w')); sys.exit({exit_code})")
+        return journey_hook(command=[sys.executable, "-c", code],
+                            report=report(journey(), journey(id="app.warm"), path="out/journeys.json"))
+
+    def test_journey_hook_gets_its_contracts_and_head_and_is_judged_on_them(self):
+        from unittest import mock
+
+        from factonio.foundation.registries import validate_report_config
+
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {"FACTONIO_HEAD_SHA": "f" * 40,
+                                                                          "FACTONIO_JOURNEY_CONTRACTS": "[]"}):
+            repo = _v4_root(home)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True,
+                                  check=True).stdout.strip()
+            hook = self._journey_hook()
+            res = self._run(repo, hook)
+            entry, report = res["results"][0], res["results"][0]["report"]
+            self.assertEqual((res["ok"], entry["ok"], report["ok"], report["violations"], report["error_code"]),
+                             (True, True, True, [], None))
+            env = json.loads((repo / "out" / "env.json").read_text())
+            canonical = validate_report_config(hook["report"], hook_kind="custom").to_dict()["journeys"]
+            self.assertEqual((env["FACTONIO_HEAD_SHA"], json.loads(env["FACTONIO_JOURNEY_CONTRACTS"])), (head, canonical))
+            self.assertEqual(env["FACTONIO_JOURNEY_CONTRACTS"],
+                             json.dumps(canonical, sort_keys=True, separators=(",", ":")))
+            journeys = report["journeys"]
+            self.assertEqual((journeys["head_sha"], journeys["claim"], journeys["target_misses"], "ok" in journeys),
+                             (head, "ci_reproducibility", [], False))
+            self.assertEqual([(j["id"], j["hook"], j["verdict"], j["value_ms"]) for j in journeys["journeys"]],
+                             [("app.cold-open", "journeys", "met", 5.0), ("app.warm", "journeys", "met", 5.0)])
+            self.assertFalse((repo / "out" / "journeys.json").exists())
+            missed = self._run(repo, self._journey_hook(durations="[2000.0] * 5"))
+            report = missed["results"][0]["report"]
+            self.assertEqual((missed["ok"], report["ok"], report["journeys"]["target_misses"]),
+                             (False, False, ["app.cold-open", "app.warm"]))
+            self.assertEqual([v.split(":")[0] for v in report["violations"]], ["target_missed"] * 2)
+            stale = self._run(repo, self._journey_hook(head="'d' * 40"))["results"][0]["report"]
+            self.assertEqual([[v["code"] for v in j["violations"]] for j in stale["journeys"]["journeys"]],
+                             [["stale_evidence"]] * 2)
+            failing = self._run(repo, self._journey_hook(exit_code=2))
+            self.assertEqual((failing["ok"], failing["results"][0]["report"]["ok"]), (False, True))
+
+    def test_unevaluable_journey_evidence_fails_every_journey_as_invalid(self):
+        with isolated_hermes_home() as home:
+            repo = _v4_root(home)
+            for why, hook in (("malformed", self._journey_hook(head="'not-a-sha'")),
+                              ("missing", {**self._journey_hook(), "command": [sys.executable, "-c", "pass"]})):
+                with self.subTest(why):
+                    report = self._run(repo, hook)["results"][0]["report"]
+                    self.assertEqual((report["ok"], report["error_code"]),
+                                     (False, "invalid" if why == "malformed" else "missing"))
+                    journeys = report["journeys"]["journeys"]
+                    self.assertEqual([[v["code"] for v in j["violations"]] for j in journeys], [["invalid_evidence"]] * 2)
+                    self.assertEqual(journeys[0]["violations"][0]["message"], f"invalid_evidence: {report['errors'][0]}")
+            _write(repo, "out/journeys.json", "{}")
+            (repo / "out" / "env.json").unlink()
+            report = self._run(repo, self._journey_hook())["results"][0]["report"]
+            self.assertEqual((report["error_code"], (repo / "out" / "env.json").exists()), ("stale", False))
+            self.assertEqual([j["verdict"] for j in report["journeys"]["journeys"]], ["failed"] * 2)
+            self.assertTrue((repo / "out" / "journeys.json").exists(), "a pre-existing report is left in place")
+
+    def test_a_journey_hook_outside_a_git_checkout_is_stale_without_a_head(self):
+        with isolated_hermes_home() as home:
+            root = _v4_root(home, git=False)
+            hook = self._journey_hook(head="'a' * 40")
+            report = self._run(root, hook)["results"][0]["report"]
+            env = json.loads((root / "out" / "env.json").read_text())
+            self.assertIsNone(env["FACTONIO_HEAD_SHA"])
+            self.assertEqual((report["ok"], report["journeys"]["head_sha"]), (False, None))
+            self.assertEqual([[v["code"] for v in j["violations"]] for j in report["journeys"]["journeys"]],
+                             [["stale_evidence"]] * 2)
+
+    def test_journey_variables_reach_every_runner_as_data(self):
+        from factonio.adapters.runners.devcontainer import container_env
+        from factonio.foundation.registries import validate_report_config
+        from factonio.harness.runtime import hook_env, journey_env
+        from tests.test_journey_contracts import journey, report
+
+        config = validate_report_config(report(journey(trigger="opens /../ sidebar \u00e9")), hook_kind="custom")
+        env = journey_env(config, "a" * 40)
+        self.assertEqual(sorted(env), ["FACTONIO_HEAD_SHA", "FACTONIO_JOURNEY_CONTRACTS"])
+        self.assertEqual(json.loads(env["FACTONIO_JOURNEY_CONTRACTS"]), [config.journeys[0].to_dict()])
+        self.assertTrue(env["FACTONIO_JOURNEY_CONTRACTS"].isascii())
+        self.assertEqual(journey_env(config, None).keys(), {"FACTONIO_JOURNEY_CONTRACTS"})
+        full = hook_env({"kind": "custom"}, None, journeys=env)
+        self.assertEqual({k: full[k] for k in env}, env)
+        self.assertEqual({k: container_env(full)[k] for k in env}, env)
+        for value in ("[1]", '{"a": 1}', "[", "", '[{"a": 1}, null]', '[{"a": "x\\u0000"}]\n'):
+            with self.subTest(value=value):
+                self.assertEqual(container_env({"FACTONIO_JOURNEY_CONTRACTS": value, "CI": "1"}), {"CI": "1"})
 
     def test_otel_traces_report_gates_an_o11y_check_hook_with_required_attributes(self):
         from tests.test_report_parser_contracts import CHILD_SPAN, ROOT_SPAN, otel, otel_span

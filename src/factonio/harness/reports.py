@@ -18,11 +18,13 @@ import json
 import os
 import re
 import stat
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Collection, Iterable, Mapping, Optional, Union
+from typing import Any, Collection, Iterable, Mapping, Optional, Sequence, Union
 
 from ..foundation.git_cli import clean_git_env, run_git_ro
+from ..foundation.journey_contract import JourneyEvidence
 from ..foundation.ports import (
     MAX_REPORT_FINDINGS, EventPresence, FileLineCoverage, ReportConfig, ReportFinding, ReportParseError,
     ReportSummary, ReportThreshold, RequiredEvent,
@@ -32,6 +34,17 @@ from ..foundation.ports import (
 from ..foundation.registries import (
     MAX_QUARANTINE_HORIZON_DAYS, REPORT_PARSER_REGISTRY, scrub_public, validate_report_config,
 )
+from .journey_eval import evaluate_journeys
+
+@dataclass(frozen=True)
+class JourneyRun:
+    """What a ``journey_perf`` report is judged against: the hook's name, the run's host UTC day and the checkout
+    ``HEAD`` resolved before the command ran (``None``: unresolvable, so every evidence is stale)."""
+
+    hook: str
+    as_of: date
+    head_sha: Optional[str]
+
 
 REPORT_ERROR_CODES: tuple[str, ...] = (
     "missing", "stale", "unreadable", "too_large", "invalid", "not_run", "diff_unavailable")
@@ -119,18 +132,17 @@ def _event_violations(config: ReportConfig, summary: ReportSummary) -> list[str]
     return violations
 
 
-EVALUATION_UNAVAILABLE = "evaluation_unavailable"
+JOURNEYS_NOT_EVALUATED = "journey evidence was not evaluated against the contracts"
 
 
-def journey_unavailable(journey_id: str) -> str:
-    """The `EVALUATION_UNAVAILABLE` violation of one contracted journey."""
-    return f"{EVALUATION_UNAVAILABLE}: journey `{journey_id}` evidence cannot be evaluated by this Factonio version"
-
-
-def _journey_violations(config: ReportConfig) -> list[str]:
-    """Fail closed: this version parses journey evidence but cannot yet evaluate it against the contracts, so every
-    contracted journey is one `EVALUATION_UNAVAILABLE` violation and no ``journey_perf`` hook can pass."""
-    return [journey_unavailable(journey.id) for journey in config.journeys]
+def _journey_violations(config: ReportConfig, journeys: Optional[Mapping[str, Any]]) -> list[str]:
+    """Every violation message of the `journey_eval.evaluate_journeys` result ``journeys``; a contracted ``config``
+    without one fails closed (`JOURNEYS_NOT_EVALUATED`)."""
+    if not config.journeys:
+        return []
+    if journeys is None:
+        return [JOURNEYS_NOT_EVALUATED]
+    return [v["message"] for journey in journeys["journeys"] for v in journey["violations"]]
 
 
 EXPIRED_QUARANTINE = "expired_quarantine"
@@ -139,7 +151,7 @@ QUARANTINE_HORIZON_EXCEEDED = "quarantine_horizon_exceeded"
 
 def _require_as_of(as_of: Any) -> date:
     if not isinstance(as_of, date) or isinstance(as_of, datetime):
-        raise ValueError("a report with quarantined_tests needs the host UTC as_of date")
+        raise ValueError("a report with quarantined_tests or journeys needs the host UTC as_of date")
     return as_of
 
 
@@ -173,7 +185,8 @@ def _quarantine_violations(config: ReportConfig, as_of: date) -> list[str]:
     return violations
 
 
-def evaluate_report(config: ReportConfig, summary: ReportSummary, as_of: Optional[date] = None) -> dict[str, Any]:
+def evaluate_report(config: ReportConfig, summary: ReportSummary, as_of: Optional[date] = None,
+                    journeys: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """``{ok, violations, metrics, thresholds, finding_count, findings}`` of ``summary`` against every effective
     threshold of ``config`` (the parser's ``max`` / ``min`` direction), its ``required_attributes`` and its
     ``required_events``. ``ok`` only without violations: a summary of another parser, an unpublished bounded
@@ -181,8 +194,8 @@ def evaluate_report(config: ReportConfig, summary: ReportSummary, as_of: Optiona
     without span-event data fail closed. At most `ports.MAX_REPORT_FINDINGS` scrubbed
     findings are kept; ``finding_count`` stays the true total. A ``config`` with ``quarantined_tests`` needs the
     host UTC day ``as_of`` (``ValueError`` otherwise), adds ``as_of`` and the ``quarantined_tests`` ids to the result
-    and fails each expired or over-horizon entry (`quarantine_state`); each ``journeys`` contract fails closed
-    (`_journey_violations`)."""
+    and fails each expired or over-horizon entry (`quarantine_state`); a ``journeys`` config adds every violation of
+    its evaluation ``journeys`` (`journey_eval.evaluate_journeys`), failing closed without one."""
     published = _published(config.parser)
     violations = [] if summary.parser == config.parser else [
         f"report was parsed by {report_text(summary.parser)!r}, not {config.parser!r}"]
@@ -191,7 +204,7 @@ def evaluate_report(config: ReportConfig, summary: ReportSummary, as_of: Optiona
         if why is not None:
             violations.append(why)
     violations += (_attribute_violations(config, summary) + _event_violations(config, summary)
-                   + _journey_violations(config))
+                   + _journey_violations(config, journeys))
     quarantine: dict[str, Any] = {}
     if config.quarantined_tests:
         day = _require_as_of(as_of)
@@ -554,8 +567,20 @@ def _with_changed_lines(root: Path, config: ReportConfig, summary: ReportSummary
             f"cannot compute the changed lines since {base_ref or 'HEAD'}: {exc}"))
 
 
+def _journey_evaluation(config: ReportConfig, evidence: Union[JourneyEvidence, str, None],
+                        journey: JourneyRun) -> dict[str, Any]:
+    """`journey_eval.evaluate_journeys` of ``config``'s contracts against the parsed evidence (or the reason there
+    is none) on the run's host UTC day and checkout ``HEAD``, without its ``ok``."""
+    result = evaluate_journeys([(journey.hook, c) for c in config.journeys],
+                               f"the {config.parser} parser returned no journey evidence" if evidence is None
+                               else evidence, _require_as_of(journey.as_of), journey.head_sha)
+    result.pop("ok")
+    return result
+
+
 def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool, base_ref: Optional[str],
-                             as_of: Optional[date], outcome_meta: dict[str, Any]) -> dict[str, Any]:
+                             as_of: Optional[date], outcome_meta: dict[str, Any],
+                             journey: Optional[JourneyRun] = None) -> dict[str, Any]:
     if timed_out:
         return report_failure(config, "not_run", "the hook command timed out, so its report was not parsed")
     parser = REPORT_PARSER_REGISTRY.get(config.parser)
@@ -578,27 +603,73 @@ def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool, 
     gated = _with_changed_lines(root, config, summary, base_ref)
     if not isinstance(gated, ReportSummary):
         return gated
-    evaluation = evaluate_report(config, gated, as_of)
+    journeys = None if journey is None or not config.journeys else _journey_evaluation(config, gated.journey_evidence, journey)
+    evaluation = evaluate_report(config, gated, as_of, journeys)
     outcome_meta["findings_digest"] = gated.findings_digest
-    quarantine: dict[str, Any] = {key: evaluation[key] for key in ("as_of", "quarantined_tests") if key in evaluation}
+    extra: dict[str, Any] = {key: evaluation[key] for key in ("as_of", "quarantined_tests") if key in evaluation}
     return {"parser": config.parser, "path": config.path, "ok": evaluation.pop("ok"), "error_code": None,
             "metrics": evaluation["metrics"], "thresholds": evaluation["thresholds"],
             "violations": evaluation["violations"], "errors": [], "finding_count": evaluation["finding_count"],
-            "findings": evaluation["findings"], **quarantine}
+            "findings": evaluation["findings"], **extra, **({} if journeys is None else {"journeys": journeys})}
+
+
+def with_unevaluated_journeys(config: ReportConfig, result: dict[str, Any],
+                              journey: Optional[JourneyRun]) -> dict[str, Any]:
+    """``result`` plus, for a ``journeys`` config whose report could not be evaluated (``stale``, ``missing``,
+    ``invalid`` ...), ``journeys`` failing every contract as ``invalid_evidence`` with the report's errors."""
+    if journey is None or not config.journeys or "journeys" in result:
+        return result
+    return {**result, "journeys": _journey_evaluation(config, "; ".join(result["errors"]), journey)}
+
+
+def read_evidence_file(path: str, limit: int) -> bytes:
+    """At most ``limit`` bytes of the regular file ``path`` (its last component is never followed: ``O_NOFOLLOW``);
+    `OSError` when it is missing, a symlink, not a regular file or larger than ``limit``."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(f"{path} exceeds {limit} bytes")
+    return data
+
+
+def evaluate_evidence_file(configs: Sequence[tuple[str, ReportConfig]], path: str, as_of: date,
+                           head_sha: Optional[str]) -> dict[str, Any]:
+    """`journey_eval.evaluate_journeys` of every ``(hook, config)`` journey against the ``journey_perf`` evidence
+    file ``path`` (`read_evidence_file`, capped at the parser's byte limit), running nothing; an unreadable or
+    invalid file fails every journey as ``invalid_evidence``."""
+    parser = REPORT_PARSER_REGISTRY.get("journey_perf")
+    evidence: Union[JourneyEvidence, str, None]
+    try:
+        evidence = parser.parse(read_evidence_file(path, parser.max_bytes)).journey_evidence
+    except OSError as exc:
+        evidence = report_text(f"the evidence file cannot be read: {exc.strerror or exc}")
+    except ValueError as exc:
+        evidence = report_text(f"the evidence file is not valid journey evidence: {exc}")
+    contracts = [(hook, journey) for hook, config in configs for journey in config.journeys]
+    return evaluate_journeys(contracts, "the journey_perf parser returned no journey evidence" if evidence is None
+                             else evidence, as_of, head_sha)
 
 
 def gate_report(root: Path, config: ReportConfig, *, timed_out: bool, base_ref: Optional[str] = None,
-                as_of: Optional[date] = None, outcome_meta: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                as_of: Optional[date] = None, outcome_meta: Optional[dict[str, Any]] = None,
+                journey: Optional[JourneyRun] = None) -> dict[str, Any]:
     """After the hook command ran (on the host checkout, never inside a runner session): the report result of the
     file the hook created at ``config.path`` (``not_run`` when the command ``timed_out``; ``missing`` /
     ``unreadable`` / ``too_large`` / ``invalid`` when it cannot be evaluated; ``diff_unavailable`` when a bounded
     ``min_changed_line_coverage`` cannot diff against ``base_ref``, default ``HEAD``), then that entry is removed when
     it is a regular file or a symlink (never following it). `check_preexisting_report` must have found nothing there
     before the command ran. ``as_of`` is the host UTC day a ``quarantined_tests`` config needs (`evaluate_report`).
+    A ``journeys`` config is evaluated against its evidence for the ``journey`` run (hook name, host UTC day and
+    checkout ``HEAD``; omitted: fail closed) and its result gains ``journeys`` (`journey_eval.evaluate_journeys`
+    without ``ok``; every journey ``invalid_evidence`` when the report could not be evaluated).
     An evaluated report sets ``outcome_meta["findings_digest"]`` (`ports.ReportSummary.findings_digest`), kept out
     of the bounded public result so flake detection compares every finding."""
     try:
-        return _evaluate_created_report(Path(root), config, timed_out, base_ref, as_of,
-                                        {} if outcome_meta is None else outcome_meta)
+        return with_unevaluated_journeys(config, _evaluate_created_report(
+            Path(root), config, timed_out, base_ref, as_of, {} if outcome_meta is None else outcome_meta, journey),
+            journey)
     finally:
         _remove_created_report(Path(root), config.path)

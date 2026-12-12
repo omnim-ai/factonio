@@ -80,7 +80,8 @@ def parse_journey_evidence(data: Any, max_bytes: int = MAX_REPORT_BYTES) -> Jour
 
 class JourneyPerfReportParser:
     """`ports.ReportParser` for schema-1 ``journey_perf`` evidence; the hook's ``report.journeys`` hold the
-    contracts, and the summary only counts journeys and samples (the verdict is computed from the samples)."""
+    contracts, and the summary counts journeys and samples and carries the parsed ``journey_evidence`` (the verdict
+    is computed from its samples by `harness.journey_eval`)."""
 
     id = "journey_perf"
     suffixes: tuple[str, ...] = (".json",)
@@ -93,4 +94,4 @@ class JourneyPerfReportParser:
         evidence = parse_journey_evidence(data, self.max_bytes)
         metrics = {"journeys": len(evidence.journeys),
                    "samples": sum(len(entry.samples) for entry in evidence.journeys)}
-        return ReportSummary(self.id, metrics, (), 0)
+        return ReportSummary(self.id, metrics, (), 0, journey_evidence=evidence)

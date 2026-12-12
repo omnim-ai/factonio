@@ -1,15 +1,20 @@
-"""Journey contracts (Unit 1): the strict ``report.journeys`` schema of a required, schema-v4 ``journey_perf`` hook
+"""Journey contracts: the strict ``report.journeys`` schema of a required, schema-v4 ``journey_perf`` hook
 (`foundation/journey_contract.py`, `registries.validate_report_config`, `harness/schema.py`), the canonical config
-round trip, the probe-file rule of `harness check`, the read-only `harness journeys` listing and the fail-closed
-evaluation stub (every contracted journey is ``evaluation_unavailable`` until evidence evaluation lands)."""
+round trip, the probe-file rule of `harness check`, the read-only `harness journeys` listing, the pure evidence
+evaluation (`harness/journey_eval.py`) and `harness journeys --evidence`. Hook-run gating lives in
+`tests/test_harness_report_gate.py`."""
 
 from __future__ import annotations
 
 import copy
+import io
 import json
 import os
+import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,11 +24,13 @@ from tests._harness_fixtures import _commit_all, _make_repo, harness_cli
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
+from factonio.adapters.reports.journey_perf import parse_journey_evidence
 from factonio.foundation.journey_contract import MIN_SAMPLES_FOR, validate_journey, validate_journeys
 from factonio.foundation.ports import ReportSummary
 from factonio.foundation.registries import validate_report_config
 from factonio.harness import schema as hs
-from factonio.harness.reports import evaluate_report
+from factonio.harness.journey_eval import evaluate_journeys, nearest_rank
+from factonio.harness.reports import JOURNEYS_NOT_EVALUATED, evaluate_report
 
 
 def journey(**overrides: Any) -> dict[str, Any]:
@@ -203,14 +210,155 @@ class TestJourneyHookRules(unittest.TestCase):
         self.assertIn(want, hs.hook_report_version_errors(None, [hook()]))
 
 
-class TestEvaluationStub(unittest.TestCase):
-    def test_every_contracted_journey_fails_closed_as_evaluation_unavailable(self) -> None:
-        config = validate_report_config(report(journey(), journey(id="app.warm-open")), hook_kind="custom")
-        res = evaluate_report(config, ReportSummary("journey_perf", {"journeys": 2, "samples": 40}, (), 0))
+HEAD = "c" * 40
+AS_OF = date(2027, 1, 10)
+
+
+def entry(durations: Any = (100.0,) * 5, *, signal: Any = "sidebar.rows", outcome: str = "success",
+          **overrides: Any) -> dict[str, Any]:
+    """An evidence journey echoing `journey()`'s conditions, one sample per duration (``signal=None`` omits it)."""
+    sample: dict[str, Any] = {"outcome": outcome} if signal is None else {"outcome": outcome, "signal": signal}
+    raw: dict[str, Any] = {"id": "app.cold-open", "scope": "proxy", "phase": "first_useful_result", "cache": "cold",
+                           "concurrency": 1, "warmup": 1, "workload_scale": {"workstreams": 177},
+                           "samples": [{**sample, "duration_ms": d} for d in durations]}
+    return {**raw, **overrides}
+
+
+def evidence_doc(*entries: dict[str, Any], head: str = HEAD) -> dict[str, Any]:
+    return {"schema_version": 1, "head_sha": head, "journeys": list(entries) or [entry()]}
+
+
+def evaluate(contract: dict[str, Any], *entries: dict[str, Any], head: Any = HEAD, as_of: date = AS_OF,
+             evidence_head: str = HEAD) -> dict[str, Any]:
+    parsed = parse_journey_evidence(json.dumps(evidence_doc(*entries, head=evidence_head)).encode())
+    return evaluate_journeys([("journeys", validate_journey(contract))], parsed, as_of, head)
+
+
+def codes(result: dict[str, Any]) -> list[list[str]]:
+    return [[v["code"] for v in j["violations"]] for j in result["journeys"]]
+
+
+class TestJourneyEvaluation(unittest.TestCase):
+    def test_a_met_journey_reports_every_result_field(self) -> None:
+        res = evaluate(journey(), entry([120.0, 80.5, 99.0, 1.0, 7.0]))
+        self.assertEqual(res, {
+            "ok": True, "as_of": "2027-01-10", "head_sha": HEAD, "claim": "ci_reproducibility", "target_misses": [],
+            "uncontracted": [], "journeys": [{
+                "id": "app.cold-open", "hook": "journeys", "verdict": "met", "statistic": "max", "value_ms": 120.0,
+                "target_ms": 2000.0, "target_met": True, "ceiling_ms": None, "review_by": None, "successes": 5,
+                "failures": 0, "violations": []}]})
+
+    def test_strict_lt_fails_at_the_target_and_inclusive_le_passes(self) -> None:
+        at_target = entry([2000.0] * 5)
+        strict = evaluate(journey(), at_target)
+        self.assertEqual((strict["ok"], strict["journeys"][0]["target_met"], codes(strict), strict["target_misses"]),
+                         (False, False, [["target_missed"]], ["app.cold-open"]))
+        self.assertIn("max 2000 ms is not < target 2000 ms", strict["journeys"][0]["violations"][0]["message"])
+        inclusive = evaluate(journey(target_comparison="le"), at_target)
+        self.assertEqual((inclusive["ok"], inclusive["journeys"][0]["verdict"], inclusive["target_misses"]),
+                         (True, "met", []))
+        above = evaluate(journey(target_comparison="le"), entry([2000.001] * 5))
+        self.assertEqual((above["ok"], codes(above)), (False, [["target_missed"]]))
+
+    def test_the_statistic_is_the_nearest_rank_of_successful_samples(self) -> None:
+        values = [float(v) for v in range(100, 0, -1)]
+        self.assertEqual([nearest_rank(values, s) for s in ("p50", "p90", "p95", "p99", "max")],
+                         [50.0, 90.0, 95.0, 99.0, 100.0])
+        self.assertEqual([nearest_rank([3.0, 1.0, 2.0], s) for s in ("p50", "max")], [2.0, 3.0])
+        self.assertEqual((nearest_rank([7.0], "p99"), nearest_rank([], "p50")), (7.0, None))
+        p90 = journey(statistic="p90", target=95, samples={"min": 10, "warmup": 1, "max_failures": 0,
+                                                            "timeout_ms": 10000})
+        res = evaluate(p90, entry([float(v) for v in range(10, 101, 10)]))
+        self.assertEqual((res["journeys"][0]["value_ms"], res["ok"]), (90.0, True))
+
+    def test_only_success_with_the_boundary_signal_within_the_timeout_counts(self) -> None:
+        samples = entry([1.0] * 5)["samples"] + [
+            {"outcome": "success", "duration_ms": 1.0, "signal": "sidebar.spinner"},
+            {"outcome": "success", "duration_ms": 1.0},
+            {"outcome": "failure", "duration_ms": 1.0, "signal": "sidebar.rows"},
+            {"outcome": "timeout", "duration_ms": 1.0, "signal": "sidebar.rows"},
+            {"outcome": "success", "duration_ms": 10000.001, "signal": "sidebar.rows"},
+            {"outcome": "success", "duration_ms": 10000, "signal": "sidebar.rows"}]
+        allowed = {"min": 5, "warmup": 1, "max_failures": 5, "timeout_ms": 10000}
+        res = evaluate(journey(target=20000, samples=allowed), entry(samples=samples))
+        self.assertEqual((res["ok"], res["journeys"][0]["successes"], res["journeys"][0]["failures"]), (True, 6, 5))
+        self.assertEqual(res["journeys"][0]["value_ms"], 10000.0, "the over-timeout sample is excluded")
+        strict = evaluate(journey(target=20000, samples={**allowed, "max_failures": 4}), entry(samples=samples))
+        self.assertEqual(codes(strict), [["too_many_failures"]])
+        self.assertIn("5 failed samples, more than max_failures 4", strict["journeys"][0]["violations"][0]["message"])
+
+    def test_too_few_successes_fail_and_none_leaves_no_value(self) -> None:
+        few = evaluate(journey(), entry([1.0] * 4))
+        self.assertEqual((codes(few), few["journeys"][0]["value_ms"]), ([["insufficient_samples"]], 1.0))
+        spinner = evaluate(journey(), entry([1.0] * 5, signal="sidebar.spinner"))
+        self.assertEqual(codes(spinner), [["too_many_failures", "insufficient_samples"]])
+        self.assertEqual((spinner["journeys"][0]["value_ms"], spinner["journeys"][0]["target_met"],
+                          spinner["target_misses"]), (None, False, []))
+
+    def test_a_miss_inside_an_active_ceiling_passes_but_is_still_a_target_miss(self) -> None:
+        ceiling = {"value": 3000, "owner": "sidebar owner", "reason": "projection rewrite", "review_by": "2027-02-01"}
+        within = evaluate(journey(ceiling=ceiling), entry([2500.0] * 5))
+        j = within["journeys"][0]
+        self.assertEqual((within["ok"], j["verdict"], j["target_met"], j["ceiling_ms"], j["review_by"],
+                          within["target_misses"]), (True, "within_ceiling", False, 3000.0, "2027-02-01",
+                                                      ["app.cold-open"]))
+        over = evaluate(journey(ceiling=ceiling), entry([3000.0] * 5))
+        self.assertEqual((over["ok"], codes(over)), (False, [["target_missed"]]))
+        met = evaluate(journey(ceiling=ceiling), entry([10.0] * 5))
+        self.assertEqual((met["journeys"][0]["verdict"], met["target_misses"]), ("met", []))
+
+    def test_an_overdue_or_over_horizon_ceiling_fails_even_a_met_target(self) -> None:
+        def ceiling(review_by: str) -> dict[str, Any]:
+            return journey(ceiling={"value": 3000, "owner": "o", "reason": "r", "review_by": review_by})
+
+        for review_by, want in (("2027-01-09", "ceiling_review_overdue"), ("2027-04-11", "ceiling_horizon_exceeded")):
+            for durations in ([10.0] * 5, [2500.0] * 5):
+                with self.subTest(review_by=review_by, durations=durations[0]):
+                    res = evaluate(ceiling(review_by), entry(durations))
+                    self.assertEqual((res["ok"], codes(res)[0][0]), (False, want))
+                    if durations[0] > 2000:
+                        self.assertEqual(codes(res), [[want, "target_missed"]])
+        for review_by in ("2027-01-10", "2027-04-10"):
+            with self.subTest(active=review_by):
+                res = evaluate(ceiling(review_by), entry([2500.0] * 5))
+                self.assertEqual(res["journeys"][0]["verdict"], "within_ceiling")
+
+    def test_stale_evidence_fails_on_another_head_or_an_unresolvable_checkout(self) -> None:
+        res = evaluate(journey(), entry(), evidence_head="d" * 40)
+        self.assertEqual((res["ok"], codes(res)), (False, [["stale_evidence"]]))
+        self.assertIn(f"evidence measured {'d' * 40}, not the checkout HEAD {HEAD}",
+                      res["journeys"][0]["violations"][0]["message"])
+        unresolvable = evaluate(journey(), entry(), head=None)
+        self.assertEqual((unresolvable["head_sha"], codes(unresolvable)), (None, [["stale_evidence"]]))
+
+    def test_invalid_missing_and_uncontracted_evidence(self) -> None:
+        contracts = [("journeys", validate_journey(journey())), ("other", validate_journey(journey(id="b.warm")))]
+        invalid = evaluate_journeys(contracts, "not json", AS_OF, HEAD)
+        self.assertEqual((invalid["ok"], codes(invalid), invalid["journeys"][0]["violations"][0]["message"]),
+                         (False, [["invalid_evidence"]] * 2, "invalid_evidence: not json"))
+        parsed = parse_journey_evidence(json.dumps(evidence_doc(entry(), entry(id="zz.extra"))).encode())
+        res = evaluate_journeys(contracts, parsed, AS_OF, HEAD)
+        self.assertEqual(([(j["id"], j["hook"]) for j in res["journeys"]], codes(res), res["uncontracted"]),
+                         ([("app.cold-open", "journeys"), ("b.warm", "other")], [[], ["missing_evidence"]],
+                          ["zz.extra"]))
         self.assertFalse(res["ok"])
-        self.assertEqual(res["violations"], [
-            f"evaluation_unavailable: journey `{j}` evidence cannot be evaluated by this Factonio version"
-            for j in ("app.cold-open", "app.warm-open")])
+
+    def test_echoed_conditions_must_match_the_contract(self) -> None:
+        for field, value in (("scope", "end_to_end"), ("phase", "completion"), ("cache", "warm"), ("concurrency", 2),
+                             ("warmup", 0), ("workload_scale", {"workstreams": 176}),
+                             ("workload_scale", {"workstreams": 177, "cards": 1})):
+            with self.subTest(field=field, value=value):
+                res = evaluate(journey(), entry(**{field: value}))
+                self.assertEqual(codes(res), [["evidence_mismatch"]])
+                self.assertTrue(res["journeys"][0]["violations"][0]["message"].endswith(f"in {field}"))
+
+    def test_a_contracted_report_without_an_evaluation_fails_closed(self) -> None:
+        config = validate_report_config(report(journey(), journey(id="app.warm-open")), hook_kind="custom")
+        summary = ReportSummary("journey_perf", {"journeys": 2, "samples": 40}, (), 0)
+        self.assertEqual(evaluate_report(config, summary)["violations"], [JOURNEYS_NOT_EVALUATED])
+        evaluation = evaluate(journey(), entry([2000.0] * 5))
+        self.assertEqual(evaluate_report(config, summary, journeys=evaluation)["violations"],
+                         [evaluation["journeys"][0]["violations"][0]["message"]])
 
 
 def _journey_repo(home: Path, hooks: list[dict[str, Any]]) -> Path:
@@ -304,7 +452,12 @@ class TestJourneyCheckAndListing(unittest.TestCase):
             self.assertIn("ceiling 2500.0000125 ms until 2027-01-01", text)
 
 
-class TestJourneyEvidenceStubAndCompatibility(unittest.TestCase):
+def _head(repo: Path) -> str:
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+class TestJourneyEvidenceCli(unittest.TestCase):
     def test_evidence_without_any_journey_contract_fails_with_a_json_error(self) -> None:
         run = harness_cli()
         with isolated_hermes_home() as home:
@@ -323,28 +476,86 @@ class TestJourneyEvidenceStubAndCompatibility(unittest.TestCase):
             code, out, _ = run("harness", "check", str(repo), "--evidence", "build/journeys.json", "--json")
             self.assertEqual((code, json.loads(out)["ok"]), (1, False))
 
-    def test_evidence_for_declared_journeys_fails_closed_as_evaluation_unavailable(self) -> None:
+    def test_evidence_is_evaluated_on_the_checkout_head_without_running_anything(self) -> None:
         run = harness_cli()
+        review_by = (datetime.now(timezone.utc).date() + timedelta(days=30)).isoformat()
+        ceiling = {"value": 3000, "owner": "o", "reason": "r", "review_by": review_by}
         with isolated_hermes_home() as home:
             repo = _journey_repo(home, [hook(report=report(journey(id="app.warm"), journey()))])
-            evidence = repo / "build" / "journeys.json"
-            evidence.parent.mkdir()
-            evidence.write_text(json.dumps({"schema_version": 1, "head_sha": "a" * 40, "journeys": []}),
-                                encoding="utf-8")
-            code, out, _ = run("harness", "journeys", str(repo), "--evidence", str(evidence), "--json")
-            payload = json.loads(out)
-            self.assertEqual((code, payload["ok"]), (1, False))
-            self.assertEqual([(j["id"], j["hook"], j["verdict"], [v["code"] for v in j["violations"]])
-                              for j in payload["journeys"]],
-                             [("app.cold-open", "journeys", "failed", ["evaluation_unavailable"]),
-                              ("app.warm", "journeys", "failed", ["evaluation_unavailable"])])
-            self.assertEqual(payload["errors"], [v["message"] for j in payload["journeys"] for v in j["violations"]])
-            code, text, _ = run("harness", "journeys", str(repo), "--evidence", str(evidence))
-            self.assertEqual(code, 1)
-            self.assertIn("evaluation_unavailable: journey `app.warm`", text)
-            code, out, _ = run("harness", "journeys", str(repo), "--json")
-            self.assertEqual((code, json.loads(out)["ok"], len(json.loads(out)["journeys"])), (0, True, 2))
+            path, head = home / "evidence.json", _head(repo)
+            before = sorted((str(p), p.stat().st_mtime_ns) for p in repo.rglob("*"))
 
+            def evaluate_cli(*entries: dict[str, Any], evidence_head: str = head) -> tuple[int, dict[str, Any], str]:
+                path.write_text(json.dumps(evidence_doc(*entries, head=evidence_head)), encoding="utf-8")
+                code, out, _ = run("harness", "journeys", str(repo), "--evidence", str(path), "--json")
+                return code, json.loads(out), run("harness", "journeys", str(repo), "--evidence", str(path))[1]
+
+            code, payload, text = evaluate_cli(entry(), entry(id="app.warm", durations=[1999.5] * 5))
+            self.assertEqual((code, payload["ok"], payload["errors"], payload["head_sha"], payload["claim"]),
+                             (0, True, [], head, "ci_reproducibility"))
+            self.assertEqual([(j["id"], j["hook"], j["verdict"], j["value_ms"]) for j in payload["journeys"]],
+                             [("app.cold-open", "journeys", "met", 100.0), ("app.warm", "journeys", "met", 1999.5)])
+            self.assertIn("  journey app.warm: max 1999.5 ms vs target 2000 ms (met)\n", text)
+            self.assertNotIn("target misses", text)
+            code, payload, text = evaluate_cli(entry(), entry(id="app.warm", durations=[2000] * 5))
+            self.assertEqual((code, payload["ok"], payload["target_misses"]), (1, False, ["app.warm"]))
+            self.assertEqual(payload["errors"], ["target_missed: journey `app.warm` max 2000 ms is not < target "
+                                                 "2000 ms"])
+            self.assertIn("journey app.warm: max 2000 ms vs target 2000 ms (failed)", text)
+            self.assertIn("  target misses: app.warm\n", text)
+            code, payload, _ = evaluate_cli(entry(), entry(id="app.warm"), evidence_head="d" * 40)
+            self.assertEqual((code, [j["violations"][0]["code"] for j in payload["journeys"]]),
+                             (1, ["stale_evidence"] * 2))
+            code, payload, _ = evaluate_cli(entry())
+            self.assertEqual((code, [[v["code"] for v in j["violations"]] for j in payload["journeys"]]),
+                             (1, [[], ["missing_evidence"]]))
+            self.assertEqual(sorted((str(p), p.stat().st_mtime_ns) for p in repo.rglob("*")), before)
+            within = _journey_repo(home / "ceiling", [hook(report=report(journey(ceiling=ceiling)))])
+            path.write_text(json.dumps(evidence_doc(entry([2500.0] * 5), head=_head(within))), encoding="utf-8")
+            code, out, _ = run("harness", "journeys", str(within), "--evidence", str(path), "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["journeys"][0]["verdict"], payload["target_misses"]),
+                             (0, "within_ceiling", ["app.cold-open"]))
+
+    def test_unreadable_or_malformed_evidence_files_fail_closed(self) -> None:
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo = _journey_repo(home, [hook()])
+            good = home / "good.json"
+            good.write_text(json.dumps(evidence_doc(head=_head(repo))), encoding="utf-8")
+            (home / "link.json").symlink_to(good)
+            (home / "dir.json").mkdir()
+            (home / "bad.json").write_text("{not json", encoding="utf-8")
+            (home / "dup.json").write_text(json.dumps(evidence_doc(entry(), entry(), head=_head(repo))),
+                                           encoding="utf-8")
+            with open(home / "huge.json", "wb") as fh:
+                fh.truncate(16 * 1024 * 1024 + 1)
+            code, out, _ = run("harness", "journeys", str(repo), "--evidence", str(good), "--json")
+            self.assertEqual((code, json.loads(out)["ok"]), (0, True))
+            for name in ("link.json", "dir.json", "bad.json", "dup.json", "huge.json", "absent.json"):
+                with self.subTest(name=name):
+                    code, out, _ = run("harness", "journeys", str(repo), "--evidence", str(home / name), "--json")
+                    payload = json.loads(out)
+                    self.assertEqual((code, payload["ok"]), (1, False))
+                    self.assertEqual([v["code"] for v in payload["journeys"][0]["violations"]], ["invalid_evidence"])
+                    self.assertEqual(payload["evidence"], str(home / name))
+
+    def test_check_text_prints_one_line_per_journey_and_the_target_misses(self) -> None:
+        from factonio.entrypoints.commands_harness import print_harness
+
+        evaluation = evaluate(journey(), entry([2000.25] * 5))
+        res = {"ok": False, "repo": "r", "mode": "hooks", "errors": [], "warnings": [], "hook_results": {"results": [
+            {"name": "journeys", "ok": False, "exit_code": 0, "report": {"journeys": evaluation}},
+            {"name": "lint", "ok": True, "exit_code": 0}]}}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            print_harness("check", res)
+        self.assertEqual(out.getvalue().splitlines()[1:], [
+            "  Hooks: [FAIL] journeys (exit 0)", "    journey app.cold-open: max 2000.25 ms vs target 2000 ms (failed)",
+            "    target misses: app.cold-open", "  Hooks: [OK  ] lint (exit 0)"])
+
+
+class TestJourneyCompatibility(unittest.TestCase):
     def test_check_and_audit_always_report_an_empty_loosened_journeys_list(self) -> None:
         run = harness_cli()
         with isolated_hermes_home() as home:

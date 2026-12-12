@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from ..foundation.ports import EnvRunnerError, EnvSession
+from ..foundation.ports import EnvRunnerError, EnvSession, ReportConfig
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .read_only_probes import read_only_commands, run_read_only_probes
-from .reports import EVALUATION_UNAVAILABLE, journey_unavailable
+from .reports import evaluate_evidence_file, report_config
 from .loosening import (
     audit_formal_invariants,
     detect_harness_gate_loosening,
@@ -29,6 +30,7 @@ from .runtime import (
     facade,
     find_dead_globs,
     get_root_hermes_home_path,
+    head_commit,
     invariant_files,
     is_git_repo_path,
     is_real_file_under,
@@ -364,7 +366,7 @@ def list_journeys(repo_spec: str, evidence: Optional[str] = None) -> dict[str, A
     """`harness journeys`: every journey contract the Harness declares (``[{hook, ...canonical contract}]`` sorted
     by id), read-only: it runs no command and needs no owner approval. ``ok`` is ``False`` with the ``errors`` and
     no journeys when the Harness is missing or invalid (`check_sections`, `check_manifest`, verify.md hooks).
-    With ``evidence`` (never read yet) the result is `_unavailable_evaluation`."""
+    With ``evidence`` the result is `_evidence_evaluation` instead."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
     info = discover_harness(root)
@@ -372,26 +374,26 @@ def list_journeys(repo_spec: str, evidence: Optional[str] = None) -> dict[str, A
     check_sections(info, errors, [])
     check_manifest(root, info, errors, [])
     errors += verify_md_hook_errors(info)
-    journeys: list[dict[str, Any]] = []
+    configs: list[tuple[str, ReportConfig]] = []
     if not errors:
-        journeys = sorted(({"hook": hook["name"], **journey} for hook in validate_hooks(info["hooks"])
-                           for journey in (hook.get("report") or {}).get("journeys", [])), key=lambda j: j["id"])
+        configs = [(hook["name"], config) for hook in validate_hooks(info["hooks"])
+                   for config in (report_config(hook),) if config is not None and config.journeys]
+    journeys = sorted(({"hook": name, **journey.to_dict()} for name, config in configs for journey in config.journeys),
+                      key=lambda j: j["id"])
     result = {"ok": not errors, "repo": target["repo"], "repo_path": str(root), "journeys": journeys,
               "errors": errors}
-    return result if evidence is None or errors else {**result, **_unavailable_evaluation(journeys, evidence)}
+    return result if evidence is None or errors else {**result, **_evidence_evaluation(root, configs, evidence)}
 
 
-def _unavailable_evaluation(journeys: list[dict[str, Any]], evidence: str) -> dict[str, Any]:
-    """`harness journeys --evidence` before evidence evaluation exists: fail closed, never reading ``evidence`` (an
-    error when no journey is contracted, else every journey ``failed`` with one `EVALUATION_UNAVAILABLE` violation,
-    the same one a ``journey_perf`` hook gets)."""
-    if not journeys:
+def _evidence_evaluation(root: Path, configs: list[tuple[str, ReportConfig]], evidence: str) -> dict[str, Any]:
+    """`harness journeys --evidence`: `reports.evaluate_evidence_file` on the host UTC day and the checkout ``HEAD``,
+    running nothing; an error when no journey is contracted. ``errors`` lists every violation message."""
+    if not configs:
         error = "no journey contract is declared in the Harness, so there is nothing to evaluate the evidence against"
         return {"ok": False, "evidence": evidence, "error": error, "errors": [error], "journeys": []}
-    results = [{"id": j["id"], "hook": j["hook"], "verdict": "failed", "violations": [
-        {"code": EVALUATION_UNAVAILABLE, "message": journey_unavailable(j["id"])}]} for j in journeys]
-    return {"ok": False, "evidence": evidence, "journeys": results,
-            "errors": [v["message"] for j in results for v in j["violations"]]}
+    result = evaluate_evidence_file(configs, evidence, datetime.now(timezone.utc).date(), head_commit(root))
+    return {**result, "evidence": evidence,
+            "errors": [v["message"] for j in result["journeys"] for v in j["violations"]]}
 
 
 def check_storage(root: Path, manifest: Any, approval_key: str, schema_invalid: bool) -> dict[str, Any]:
