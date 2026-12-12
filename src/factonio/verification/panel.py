@@ -102,9 +102,10 @@ def card_verdict(phase: str, status: str, runs: list[dict[str, Any]]) -> Optiona
     return "pass" if status == "done" else None
 
 
-def parse_arena_tag(body: Any) -> Optional[dict[str, Optional[str]]]:
-    """Parse the ``- Arena: `ar_...` (role=..., target=..., [slot=...,] vendor=..., model=...)`` card header stamp."""
-    text = _card_header_block(body)
+def parse_arena_tag(body: Any, *, header: Optional[str] = None) -> Optional[dict[str, Optional[str]]]:
+    """Parse the ``- Arena: `ar_...` (role=..., target=..., [slot=...,] vendor=..., model=...)`` card header stamp
+    (``header``: the caller's `card_header_block` of ``body``)."""
+    text = _card_header_block(body) if header is None else header
     m = _ARENA_TAG_RE.search(text)
     if not m:
         return None
@@ -176,13 +177,13 @@ def unit_slug_anywhere(text: Any) -> Optional[str]:
     return slugs.pop()
 
 
-def parse_unit_slug(body: Any) -> Optional[str]:
+def parse_unit_slug(body: Any, *, header: Optional[str] = None) -> Optional[str]:
     """The `Unit` slug stamped in a card body's trusted header (``- Unit: `<slug>```), or ``None``.
 
     Only `_card_header_block` is read, so a ``- Unit:`` line in free text below it never counts; the header
     itself fails closed like `unit_slug_anywhere`.
     """
-    return unit_slug_anywhere(_card_header_block(body))
+    return unit_slug_anywhere(_card_header_block(body) if header is None else header)
 
 
 def verdict_bucket(verdict: Optional[str]) -> Optional[str]:

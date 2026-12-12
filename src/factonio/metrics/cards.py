@@ -811,11 +811,11 @@ def _thread_card(
         elapsed = max(0, int(end - float(created)))
     phase = classify_phase(r)
     verdict = card_verdict(phase, st, runs)
-    # Each stamp parser reads only `card_header_block(body)`, which is idempotent: cut the header once per card.
+    # Each stamp parser reads only `card_header_block(body)`: cut it once per card per read.
     header = header_once(r, memo)
     header = card_header_block(r.get("body")) if header is None else header
-    panel_tag = parse_panel_tag(header) if phase in VERIFY_PHASES else None
-    arena_tag = parse_arena_tag(header)
+    panel_tag = parse_panel_tag(r.get("body"), header=header) if phase in VERIFY_PHASES else None
+    arena_tag = parse_arena_tag(r.get("body"), header=header)
     pr_ref, local_target = targets_once(r, runs, memo)
     if pr_ref is not None:
         pr_ref = {**pr_ref, "head_sha": _newest_run_head_sha(runs)}
@@ -835,7 +835,7 @@ def _thread_card(
         "local_target": local_target,
         "runs": len(runs),
         "retries": max(0, len(runs) - 1),
-        "unit": parse_unit_slug(header),
+        "unit": parse_unit_slug(r.get("body"), header=header),
         "elapsed_seconds": elapsed,
         "created_at": created,
         "completed_at": completed,

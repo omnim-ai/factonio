@@ -5,15 +5,16 @@ Verification receipt lookups (`decisions` re-exports them)."""
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
-import bisect
 import re
 import sqlite3
 import stat
+from collections.abc import Callable, Mapping
 from contextlib import closing
+from functools import partial
 from pathlib import Path
-from collections.abc import Mapping
 from typing import Any, Iterable, NamedTuple, Optional, Sequence, Union
 
 from ..foundation.validators import (
@@ -248,12 +249,20 @@ def _empty_audit(filters: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _finding(kind: str, head: dict[str, Any], message: str, **extra: Any) -> dict[str, Any]:
-    return {"kind": kind, **head, "message": message, **extra}
+# A finding's row head, built only when a finding is (most rows have none).
+_Head = Callable[[], dict[str, Any]]
+
+
+def _row_head(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {"decision_id": row["id"], **{k: row[k] for k in _BASE_KEYS}}
+
+
+def _finding(kind: str, head: _Head, message: str, **extra: Any) -> dict[str, Any]:
+    return {"kind": kind, **head(), "message": message, **extra}
 
 
 def _missing_evidence_finding(
-    row: dict[str, Any], evidence: Mapping[str, Any], head: dict[str, Any]
+    row: dict[str, Any], evidence: Mapping[str, Any], head: _Head
 ) -> Optional[dict[str, Any]]:
     gaps = []
     if not str(row["why"] or "").strip():
@@ -266,7 +275,7 @@ def _missing_evidence_finding(
 
 
 def _weak_evidence_finding(
-    decision_l: str, family: str, evidence: Mapping[str, Any], head: dict[str, Any]
+    decision_l: str, family: str, evidence: Mapping[str, Any], head: _Head
 ) -> Optional[dict[str, Any]]:
     override = any(tok in decision_l for tok in _OVERRIDE_DECISION_TOKENS)
     if not (family in _HIGH_STAKES_PHASES or override):
@@ -334,7 +343,7 @@ def _unclosed_escalation_finding(
     family: str,
     result_l: str,
     resolvers: _ResolverIndex,
-    head: dict[str, Any],
+    head: _Head,
 ) -> Optional[dict[str, Any]]:
     if not (family == "escape" or result_l in _ESCALATION_RESULTS) or result_l in _RESOLVING_RESULTS:
         return None
@@ -388,7 +397,7 @@ def _gate_loosening_tokens(row: dict[str, Any], evidence: Mapping[str, Any], dec
 
 def _gate_loosening_finding(
     raw: sqlite3.Row, row: dict[str, Any], evidence: Mapping[str, Any], decision_l: str, result_l: str,
-    head: dict[str, Any],
+    head: _Head,
 ) -> Optional[dict[str, Any]]:
     raw_json = raw["evidence_json"]
     raw_evidence = raw_json.lower() if type(raw_json) is str and raw_json.isascii() and "\\u" not in raw_json else None
@@ -419,7 +428,7 @@ def _row_findings(raw: sqlite3.Row, resolvers: _ResolverIndex, row: Optional[dic
     decision_l = str(row["decision"] or "").lower()
     result_l = str(row["result"] or "").strip().lower()
     family = phase_family(row["phase"])
-    head = {"decision_id": row["id"], **{k: row[k] for k in _BASE_KEYS}}
+    head = partial(_row_head, row)
     candidates = [
         _missing_evidence_finding(row, evidence, head),
         _weak_evidence_finding(decision_l, family, evidence, head),
@@ -507,7 +516,6 @@ _RESOLVER_WHERE = (
     f" WHERE lower(trim(result)) IN ({', '.join('?' for _ in _RESOLVING_RESULTS)})"
     f" OR (trim(decision) IN ({', '.join('?' for _ in _ARCHIVING_RESULTS)})"
     f" AND lower(trim(result)) IN ({', '.join('?' for _ in _PARTIAL_ARCHIVE_RESULTS)}))"
-    " ORDER BY ts ASC, rowid ASC"
 )
 _RESOLVER_PARAMS = (*sorted(_RESOLVING_RESULTS), *sorted(_ARCHIVING_RESULTS), *_PARTIAL_ARCHIVE_RESULTS)
 
@@ -519,14 +527,15 @@ def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any],
     ``decoded`` (``{rowid: (row, row_to_dict(row))}`` of EVERY row, read in the same snapshot) lets the resolving
     rows be picked by ``rowid`` alone and reuse each row's one decode."""
     index: _ResolverIndex = {}
-    if decoded is not None:
-        for (seq,) in conn.execute(f"SELECT rowid FROM decisions{_RESOLVER_WHERE}", _RESOLVER_PARAMS).fetchall():
-            raw, row = decoded[seq]
-            if raw["id"] not in superseded:
+    if decoded is not None:  # `decoded` already iterates in (ts, rowid) order
+        picked = {seq for (seq,) in conn.execute(f"SELECT rowid FROM decisions{_RESOLVER_WHERE}", _RESOLVER_PARAMS)}
+        for seq, (raw, row) in decoded.items():
+            if seq in picked and raw["id"] not in superseded:
                 r = _resolver(raw, row)
                 index.setdefault(r.scope[0], []).append(r)
         return {ws: _ordered(rs) for ws, rs in index.items()}
-    for raw in conn.execute(f"SELECT rowid AS _seq, * FROM decisions{_RESOLVER_WHERE}", _RESOLVER_PARAMS).fetchall():
+    for raw in conn.execute(f"SELECT rowid AS _seq, * FROM decisions{_RESOLVER_WHERE} ORDER BY ts ASC, rowid ASC",
+                            _RESOLVER_PARAMS).fetchall():
         if raw["id"] not in superseded:
             r = _resolver(raw)
             index.setdefault(r.scope[0], []).append(r)

@@ -639,13 +639,17 @@ _HOST_PATH_TOKEN_RE = re.compile(
 )
 
 
+# `_HOST_PATH_START_RE` (anchored), `_HOST_PATH_MARKER_RE` (case-insensitive) or `_HOST_PATH_TOKEN_RE`, in one scan.
+_HOST_PATH_ANY_RE = re.compile(
+    rf"\A(?:{_HOST_PATH_START_RE.pattern})|(?i:{_HOST_PATH_MARKER_RE.pattern})|(?:{_HOST_PATH_TOKEN_RE.pattern})"
+)
+
+
 def is_host_path_value(value: Any) -> bool:
     """A string evidence value that is, or embeds, a host filesystem path (never raises; non-strings are ``False``)."""
     if not isinstance(value, str):
         return False
-    text = value.strip()
-    return bool(_HOST_PATH_START_RE.match(text) or _HOST_PATH_MARKER_RE.search(text)
-                or _HOST_PATH_TOKEN_RE.search(text))
+    return _HOST_PATH_ANY_RE.search(value.strip()) is not None
 
 
 def scrub_host_paths(value: Any) -> Any:

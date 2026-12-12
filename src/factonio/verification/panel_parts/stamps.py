@@ -73,9 +73,10 @@ def card_header_block(body: Any) -> str:
     return text if cut is None else text[:cut.start()]
 
 
-def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
-    """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card header stamp."""
-    text = card_header_block(body)
+def parse_panel_tag(body: Any, *, header: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card header stamp
+    (``header``: the caller's `card_header_block` of ``body``)."""
+    text = card_header_block(body) if header is None else header
     m = _PANEL_TAG_RE.search(text)
     if not m:
         return None
