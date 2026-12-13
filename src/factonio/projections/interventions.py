@@ -28,7 +28,7 @@ BOUND_DECISIONS: tuple[str, ...] = (REQUEST_DECISION, ROLE_DRIFT_DECISION)
 REQUEST_SCHEMA = 1
 SENTENCES: dict[str, str] = {
     "decision": "A worker needs your decision to continue.",
-    "blocker": "A guard stopped this card. Nobody is waiting for a reply.",
+    "blocker": "A guard stopped this card. No one is waiting for an answer.",
     "message": "A worker is blocked and left a message.",
 }
 EFFECT = "Puts this draft in the chat composer. Nothing is sent or changed until you send it."
@@ -40,13 +40,14 @@ GATE_WHO: dict[str, str] = {
     "review_rejection": "The Repository owner, by countersigning the round.",
     "approve_harness": "The Repository owner. Workers cannot approve a harness.",
 }
-ROLE_DRIFT_TEXT: dict[bool, tuple[str, str]] = {  # copies found -> (headline, why)
-    False: ("A guard stopped this card after it found modified tracked files in its checkout",
-            "A Define card may not edit the Repository. While tracked files are modified, the guard refuses every "
-            "tool call, so the card cannot continue."),
-    True: ("A guard stopped this card after it found a copy of a registered Repository without .git",
-           "A Define card may not edit the Repository, and git status cannot see edits in a copy. While the copy "
-           "exists, the guard refuses every tool call, so the card cannot continue."),
+ROLE_DRIFT_TEXT: dict[bool, tuple[str, str]] = {  # copies reported -> (headline, why), both about the past report
+    False: ("A guard stopped this card after it reported modified tracked files in its checkout",
+            "A Define card may not edit the Repository. When the guard ran, it reported modified tracked files and "
+            "refused the card's tool calls. That report has not been re-checked: the checkout may have changed since."),
+    True: ("A guard stopped this card after it reported a copy of a registered Repository without .git",
+           "A Define card may not edit the Repository, and git status cannot see edits in a copy. When the guard ran, "
+           "it reported the copy and refused the card's tool calls. That report has not been re-checked: the copy "
+           "may have changed since."),
 }
 ROLE_DRIFT_WHO = ("The Repository owner, or whoever changed files in that checkout. Factonio changes nothing "
                   "there.")
@@ -221,7 +222,9 @@ def _structured(request: Request, roots: Sequence[str], card_id: Optional[str], 
     options, rec = request["options"], request["recommendation"]
     texts = [request["headline"], request["why"], *(t for o in options for t in (o["label"], o["consequence"]))]
     served = _served_all([*texts, *([rec["why"]] if rec else [])], roots)
-    if served is None:
+    # Completeness is a property of the whole request: a withheld attempt or evidence line withholds the brief too.
+    support = [t for key in ("attempts", "evidence") for row in request[key] for t in row.values()]
+    if served is None or _served_all(support, roots) is None:
         return _base("message", "unavailable", unavailable_reason="withheld",
                      responses=message_responses(card_id, title))
     headline, why, *rest = served

@@ -142,6 +142,26 @@ class TestBindAndBrief(unittest.TestCase):
                           roots=("/srv/x",))
         self.assertEqual(withheld["unavailable_reason"], "withheld")
 
+    def test_withheld_supporting_text_withholds_the_whole_request(self):
+        attempt, evidence = {"what": "Ran the cold probe", "result": "Rebuild 2x took 2.4 s"}, {"label": "Probe",
+                                                                                                 "detail": "20 runs"}
+        cases = {"attempts[].what": {"attempts": [{**attempt, "what": "[redacted]"}]},
+                 "attempts[].result": {"attempts": [attempt, {**attempt, "result": "See the holdout scenario"}]},
+                 "evidence[].label": {"evidence": [{**evidence, "label": "[redacted]"}]},
+                 "evidence[].detail": {"evidence": [{**evidence, "detail": "Log at /srv/x/run.log"}]},
+                 "blocker attempts[].what": {"kind": "blocker", "options": [], "recommendation": None,
+                                             "attempts": [{**attempt, "what": "[redacted]"}]}}
+        for name, kw in cases.items():
+            with self.subTest(field=name):
+                brief = _brief(_block(1, [_row("intervention_request", _request(1, **kw))]), roots=("/srv/x",))
+                _validate(brief)
+                self.assertEqual((brief["type"], brief["provenance"], brief["unavailable_reason"], brief["headline"],
+                                  brief["options"], brief["recommendation"], [r["id"] for r in brief["responses"]]),
+                                 ("message", "unavailable", "withheld", None, [], None, ["reply"]))
+        complete = _brief(_block(1, [_row("intervention_request", _request(1, attempts=[attempt] * 8,
+                                                                          evidence=[evidence] * 8))]))
+        self.assertEqual((complete["type"], complete["provenance"]), ("decision", "structured"))
+
     def test_role_drift_is_a_blocker_without_reply_wording_or_host_paths(self):
         drift = {"run_id": 3, "copies": False, "checkouts": [{"repo": "acme-api", "files": ["AGENTS.md", "README.md"]}]}
         brief = _brief(_block(3, [_row("intervention_request", _request(3)), _row("role_drift", drift, ts_ms=9_000)],
@@ -153,11 +173,14 @@ class TestBindAndBrief(unittest.TestCase):
                                               "checked_ms": None, "repo": "acme-api",
                                               "facts": ["AGENTS.md", "README.md"]})
         self.assertEqual(brief["parked"], {"code": "block_loop", "recurrences": 2, "limit": 2})
-        text = json.dumps(brief).lower()
-        for word in ("reply", "discard", "revert", "delete"):
-            self.assertNotIn(word, text)
-        self.assertNotIn("reply", iv.sentence(brief).lower().replace("waiting for a reply", ""))
-        self.assertEqual(iv.sentence(brief), "A guard stopped this card. Nobody is waiting for a reply.")
+        self.assertEqual(iv.sentence(brief), "A guard stopped this card. No one is waiting for an answer.")
+        for copies in (False, True):
+            drifted = _brief(_block(3, [_row("role_drift", {**drift, "copies": copies})]))
+            text = json.dumps({**drifted, "sentence": iv.sentence(drifted)}).lower()
+            for word in ("reply", "discard", "revert", "delete", "while ", "every tool call", "cannot continue"):
+                self.assertNotIn(word, text)  # no reply wording; never states the reported files as current
+            self.assertIn("reported", drifted["headline"])
+            self.assertIn("not been re-checked", drifted["why"])
         unknown = _brief(_block(3, [_row("role_drift", {**drift, "checkouts": [{"repo": None, "files": []}]})]))
         self.assertIsNone(unknown["condition"]["repo"])
         copies = _brief(_block(3, [_row("role_drift", {**drift, "copies": True})]))
@@ -294,6 +317,10 @@ class TestInterventionRoutes(unittest.TestCase):
             self.assertEqual(brief["parked"], {"code": "block_loop", "recurrences": 2, "limit": 2})
             self.assertEqual((item["sentence"], item["needs_you"], item["actions"]),
                              (iv.SENTENCES["blocker"], True, []))
+            self.assertFalse((home / "dev" / "sample" / "AGENTS.md").exists())  # the checkout is clean now
+            for text in (item["sentence"], brief["headline"], brief["why"]):
+                self.assertNotIn("reply", text.lower())
+                self.assertNotIn("while tracked files are modified", text.lower())
             body = json.dumps(item)
             for old in ("restart-2x", "Restart at 1x", "cold cases"):
                 self.assertNotIn(old, body)
@@ -328,6 +355,27 @@ class TestInterventionRoutes(unittest.TestCase):
                 self.assertEqual(new, {k: v for k, v in item.items() if k not in ("intervention", "sentence")})
             self.assertEqual(body["summary"]["need_you_count"], before["summary"]["need_you_count"] + 2)
             self.assertEqual(fx._client()[1].get(f"{fx.API}/status").json()["attention"], body["summary"])
+
+    def test_a_barrier_redacted_attempt_stored_in_the_trail_is_served_withheld(self):
+        from factonio import trail
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            run = _seed(home, conn, "t_red")
+            trail.log_decision("intervention_request", card_id="t_red", workstream="ws-iv", actor="worker",
+                               why="ask", result="recorded", evidence=_request(run, attempts=[
+                                   {"what": "Read the holdout scenario first", "result": "Not used"}]))
+            with sqlite3.connect(trail.trail_db_path()) as tc:
+                stored = json.loads(tc.execute("SELECT evidence_json FROM decisions WHERE card_id = 't_red'")
+                                    .fetchone()[0])
+            self.assertEqual(stored["attempts"][0]["what"], "[redacted]")
+            self.assertTrue(kanban_db.block_task(conn, "t_red", reason="Which cases?", kind="needs_input"))
+            item = _items()["t_red"]
+            brief = item["intervention"]
+            self.assertEqual((brief["type"], brief["provenance"], brief["unavailable_reason"], brief["options"],
+                              [r["id"] for r in brief["responses"]], item["sentence"]),
+                             ("message", "unavailable", "withheld", [], ["reply"], iv.SENTENCES["message"]))
+            self.assertNotIn("restart-2x", json.dumps(item))
 
     def test_workstream_less_cards_and_reserved_names_cannot_be_forged(self):
         from factonio import trail
