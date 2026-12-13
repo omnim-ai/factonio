@@ -353,6 +353,13 @@ class TestHistorySidebarProbe(unittest.TestCase):
             raw = json.loads(out.read_text())
             self.assertTrue(raw["probe"]["external_home"])
             self.assertTrue(all(j["workload_scale"]["external_home"] == 1 for j in raw["journeys"]))
+            for command in ("measure", "calibrate"):
+                for target in (home / "evidence.json", Path(tmp) / "linked-output"):
+                    if target.parent != home and not target.is_symlink():
+                        target.symlink_to(home / "evidence.json")
+                    run = subprocess.run([sys.executable, str(self.probe), command, "--home", str(home),
+                                          "--out", str(target)], env=_env(), capture_output=True, text=True, timeout=60)
+                    self.assertEqual((run.returncode, fingerprint()), (2, before))
             calibration = Path(tmp) / "calibration.json"
             self.run_probe("calibrate", "--scale", "smoke", "--home", str(home), "--out", str(calibration))
             paired = json.loads(calibration.read_text())

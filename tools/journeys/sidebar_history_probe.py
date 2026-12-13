@@ -159,6 +159,11 @@ def external_home(home: Path | None) -> Path | None:
     return source
 
 
+def check_output(source: Path | None, out: Path) -> None:
+    if source is not None and out.resolve().is_relative_to(source):
+        raise ValueError("evidence output must be outside the source home")
+
+
 def copy_home(source: Path, target: Path) -> None:
     shutil.copytree(source, target, symlinks=True)
     if any(p.is_symlink() for p in target.rglob("*")):
@@ -233,6 +238,7 @@ def calibrate(args: Any) -> dict[str, Any]:
     if args.home is None or args.out is None or args.scale not in ("smoke", "contract"):
         raise ValueError("calibrate requires --home, --out and --scale smoke|contract")
     source = external_home(args.home)
+    check_output(source, args.out)
     assert source is not None
     started = time.perf_counter()
     count, warmup = (1, 0) if args.scale == "smoke" else (10, 1)
@@ -272,6 +278,7 @@ def measure(args: Any) -> dict[str, Any]:
     if not cases or len(set(cases)) != len(cases) or set(cases) - set(CASES):
         raise ValueError("unsupported measurement case")
     source = external_home(args.home)
+    check_output(source, args.out)
     # SQLite fsync dominates seeding on disk; ephemeral inputs fit in tmpfs.
     parent = "/dev/shm" if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK) else None
     with tempfile.TemporaryDirectory(prefix="factonio-history-", dir=parent) as tmp:
