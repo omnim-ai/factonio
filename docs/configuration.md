@@ -673,6 +673,9 @@ A journey receipt holds only for today (UTC) and the exact base commit it was me
   - For reuse of a numbered Change it is `origin/<base>` after Mechanical Verification's base fetch.
   - For its landing it is the forge's `<base>` read live (`git ls-remote origin`), so an unfetched `origin/<base>` never passes stale evidence.
 - A refused reuse simply runs Mechanical Verification again. A refused landing stays refused (no countersign covers it) until Mechanical Verification is rerun for the head and records a fresh passing journey receipt.
+- The check is scoped to the Change it judges.
+  - A receipt row whose `evidence_json` is not a UTF-8 JSON object names no Change. It never counts as proof, never hides an older readable receipt and never blocks another Change or a legacy landing.
+  - A row that names the Change and head but carries malformed or inconsistent journey fields refuses reuse and landing.
 
 ### Exclusive hooks
 
