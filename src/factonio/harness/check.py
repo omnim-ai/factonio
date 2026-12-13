@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from ..foundation.ports import EnvRunnerError, EnvSession, ReportConfig
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
+from .journey_acceptance import accept_journey_loosening
 from .read_only_probes import read_only_commands, run_read_only_probes
 from .reports import evaluate_evidence_file, report_config
 from .loosening import (
@@ -270,10 +271,11 @@ def check_harness(
     repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
     run_read_only_probes: bool = False, progress_cb: Optional[ProgressCallback] = None, parallel_hooks: bool = False,
     approval_key: Optional[str] = None, run_setup: bool = True, runner_session: Optional[EnvSession] = None,
-    cache_root: Optional[str] = None,
+    cache_root: Optional[str] = None, accepted_journey_loosening: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Validate presence, required sections, manifest schema (v2 / v3), live globs, `formal_spec` staleness and
-    gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks (concurrently with
+    gate loosening vs ``base_ref`` (default ``HEAD``; journey loosening the owner accepted exactly, per
+    `journey_acceptance.accept_journey_loosening` of ``accepted_journey_loosening``, does not block); optionally run Doctor/hooks (concurrently with
     ``parallel_hooks``) and the read-only probes, preceded (``run_setup``) by the schema-v3 ``setup_steps``. Edits to
     ``watched_files`` vs the base are reported as non-blocking ``watched_file_changes`` + a warning.
     ``progress_cb`` receives `run_harness_hooks`'s best-effort
@@ -285,7 +287,7 @@ def check_harness(
     opened by `check_execute`)."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
-    gate = detect_harness_gate_loosening(root, base_ref)
+    gate = accept_journey_loosening(detect_harness_gate_loosening(root, base_ref), accepted_journey_loosening)
     info = discover_harness(root)
     errors: list[str] = []
     warnings: list[str] = []
@@ -324,7 +326,8 @@ def check_harness(
                         errors, warnings, runner_session)
     if executes:
         formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)
-        gate = recheck_gate(root, base_ref, gate, pre_sha, pre_frozen)
+        gate = accept_journey_loosening(recheck_gate(root, base_ref, gate, pre_sha, pre_frozen),
+                                        accepted_journey_loosening)
     if gate["loosened"]:
         errors.extend(gate["findings"])
     watched = watched_file_warnings(gate, warnings)
