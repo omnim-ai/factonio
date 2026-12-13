@@ -675,6 +675,7 @@ hermes factonio harness approve <repo> --ref <full head sha> --base <ref> --acce
   - Its receipt then records `accepted_journey_loosening: {decision_id, findings_digest}`, keeps `gate_loosening.findings` and never earns the fast path.
   - Any other finding, another digest, base or head keeps the gate loosened.
   - The head is the checkout's live `HEAD`, read again after Doctor, hooks and read-only probes ran. A command that moves `HEAD` voids the acceptance.
+  - Every journey `probe` / `fixtures` path pinned at the base, the head or live must match the head commit exactly, before and after those commands ran. A staged, unstaged or hidden edit, a missing, added or symlinked file, or a flipped exec bit voids the acceptance, and so does a comparison that cannot complete.
   - A numbered Change's base is the forge's live base. An acceptance of a stale cached `origin/<base>` never counts.
 - Reuse and landing refuse a receipt with accepted loosening once its acceptance is no longer active for that head or the base moved.
 - Agent tools, `factonio_log_decision`, `POST /trail/decisions`, Specification text and `spec_authorized_*` countersign rows never count. The decision name is reserved.

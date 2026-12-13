@@ -31,7 +31,7 @@ from .mechanical_checks import (
     resolve_holdout_scope,
     supported_kwargs,
 )
-from .loosening import committed_text, existed_at
+from .loosening import accepted_head, committed_text, existed_at
 from .runtime import (
     CONTAINER_RUNNER,
     ProgressCallback,
@@ -700,7 +700,7 @@ def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...],
     except (ValueError, OSError):
         why = f"Gate loosening: could not compare {HARNESS_DIR_NAME}/ against {ref} {stage}"
         return {"checked": False, "loosened": True, "findings": [public_error(why, hidden)]}
-    head = resolve_commit(work, "HEAD") if accepted else None
+    head = accepted_head(work, loosening) if accepted else None
     return _gate(accept_journey_loosening(loosening, accepted, head_sha=head), _removed_harness_files(work, ref), hidden)
 
 

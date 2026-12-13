@@ -13,6 +13,7 @@ from .journey_acceptance import accept_journey_loosening
 from .read_only_probes import read_only_commands, run_read_only_probes
 from .reports import evaluate_evidence_file, report_config
 from .loosening import (
+    accepted_head,
     audit_formal_invariants,
     detect_harness_gate_loosening,
     frozen_contract_gate,
@@ -422,9 +423,10 @@ POST_EXECUTION_GATE_ERROR = (f"Gate loosening: could not re-check {HARNESS_DIR_N
 
 
 def accepted_gate(root: Path, gate: dict[str, Any], accepted: Optional[Mapping[str, Any]]) -> dict[str, Any]:
-    """`accept_journey_loosening` of ``gate`` bound to ``root``'s live ``HEAD`` (read only when there is an
-    acceptance), so execution that moved ``HEAD`` off the accepted head re-loosens the gate."""
-    return accept_journey_loosening(gate, accepted, head_sha=head_commit(root) if accepted else None)
+    """`accept_journey_loosening` of ``gate`` bound to ``root``'s `accepted_head` (read only when there is an
+    acceptance), so execution that moved ``HEAD`` off the accepted head or changed a pinned journey ``probe`` /
+    ``fixtures`` file re-loosens the gate."""
+    return accept_journey_loosening(gate, accepted, head_sha=accepted_head(root, gate) if accepted else None)
 
 
 def recheck_gate(root: Path, base_ref: Optional[str], gate: dict[str, Any], pre_sha: Optional[str],
