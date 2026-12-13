@@ -583,6 +583,7 @@ A hook passes only when its command passes **and** its report meets every thresh
 The owner's latency bound for one user-visible journey ([Manual](https://factonio.omnim.ai/docs/learn/journey-contracts/)).
 
 - Declared on a **required** `custom` hook of a **schema-v4** harness.json whose `report` uses the `journey_perf` parser and lists 1–32 `journeys`.
+- [Journey contracts guide](journey-contracts.md): workflow, roles, limits and validated examples.
 - No global latency default: every bound is the owner's. A Repository without `journey_perf` keeps byte-identical approval digests, receipts and verdicts.
 - `hermes factonio harness journeys <repo> [--json]` lists every contract (sorted by `id`, each with its `hook`), running nothing and needing no owner approval. Exit 0 (`journeys: []` when none), or 1 with `ok: false` and `errors` when the Harness is missing or invalid.
 
