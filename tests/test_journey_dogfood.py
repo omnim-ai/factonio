@@ -405,6 +405,11 @@ class TestHistorySidebarProbe(unittest.TestCase):
                     self.assertEqual(tuple(result[k] for k in ("workstreams", "listed", "cards", "trail_rows")), counts)
                     read = self.run_probe("read", "--dir", str(directory))
                     self.assertEqual((read["outcome"], read["projected_workstreams"]), ("success", counts[1]))
+                    if scale == "calibration":
+                        for _ in range(2):
+                            self.run_probe("mutate", "--dir", str(directory), "--change", "gate-snapshot")
+                            read = self.run_probe("read", "--dir", str(directory))
+                            self.assertEqual(read["outcome"], "success", read)
 
     def test_every_mutation_runs_against_synthetic_history(self) -> None:
         import shutil

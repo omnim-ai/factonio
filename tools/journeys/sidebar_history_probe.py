@@ -315,6 +315,11 @@ def mutate_directory(args: Any, directory: Path, expected: dict[str, Any]) -> di
             expected["status_counts"][key] += 1
     if args.change in ("trail-row", "superseding-row"):
         expected["trail_rows"] += 1
+    mutations = expected.setdefault("mutated", {})
+    if args.change == "gate-snapshot" and expected["inbox"]["maintenance"] and not mutations.get("gate-snapshot"):
+        expected["inbox"]["maintenance"] -= 1
+        expected["inbox"]["needs_you"] += 1
+    mutations[args.change] = True
     (directory / "expected.json").write_text(json.dumps(expected), encoding="utf-8")
     return result
 
