@@ -55,23 +55,27 @@ def journey_findings_digest(entries: Sequence[Mapping[str, Any]]) -> str:
 
 
 def accepted_digests(candidates: Iterable[Any], *, base_sha: str, head_sha: str) -> Optional[dict[str, Any]]:
-    """``{"base_sha", "digests": {findings_digest: decision_id}}`` of the `trail.loosening_acceptance.acceptance_candidate`
-    entries bound to
-    exactly ``base_sha`` and ``head_sha`` (case-insensitive), ``None`` when none is."""
+    """``{"base_sha", "head_sha", "digests": {findings_digest: decision_id}}`` of the
+    `trail.loosening_acceptance.acceptance_candidate` entries bound to exactly ``base_sha`` and ``head_sha``
+    (case-insensitive), ``None`` when none is."""
     base, head = str(base_sha).lower(), str(head_sha).lower()
     digests = {c["findings_digest"]: c["decision_id"] for c in candidates
                if isinstance(c, Mapping) and c.get("base_sha") == base and c.get("head_sha") == head
                and isinstance(c.get("findings_digest"), str) and isinstance(c.get("decision_id"), str)}
-    return {"base_sha": base, "digests": digests} if is_full_sha(base) and digests else None
+    return {"base_sha": base, "head_sha": head, "digests": digests} if is_full_sha(base) and digests else None
 
 
-def accept_journey_loosening(gate: Mapping[str, Any], accepted: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+def accept_journey_loosening(gate: Mapping[str, Any], accepted: Optional[Mapping[str, Any]], *,
+                             head_sha: Optional[str]) -> dict[str, Any]:
     """``gate`` (a raw `detect_harness_gate_loosening` result or its public projection) with ``loosened: False`` and
-    `ACCEPTED_KEY` ``{decision_id, findings_digest}`` when every finding is exactly one of its ``loosened_journeys``
-    against the accepted base and their digest is accepted (`accepted_digests`); otherwise unchanged apart from any
-    stale `ACCEPTED_KEY`. The findings themselves are always kept."""
+    `ACCEPTED_KEY` ``{decision_id, findings_digest}`` when the compared checkout's ``HEAD`` ``head_sha`` is the accepted
+    head, every finding is exactly one of its ``loosened_journeys`` against the accepted base and their digest is
+    accepted (`accepted_digests`); otherwise (a moved or unknown ``HEAD`` included) unchanged apart from any stale
+    `ACCEPTED_KEY`. The findings themselves are always kept."""
     out = {k: v for k, v in gate.items() if k != ACCEPTED_KEY}
     if not accepted or out.get("loosened") is not True or out.get("checked") is not True:
+        return out
+    if not is_full_sha(head_sha) or str(head_sha).lower() != accepted.get("head_sha"):
         return out
     base = accepted["base_sha"]
     if str(out.get("base_commit") or "").lower() != base:

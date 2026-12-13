@@ -275,7 +275,7 @@ def check_harness(
 ) -> dict[str, Any]:
     """Validate presence, required sections, manifest schema (v2 / v3), live globs, `formal_spec` staleness and
     gate loosening vs ``base_ref`` (default ``HEAD``; journey loosening the owner accepted exactly, per
-    `journey_acceptance.accept_journey_loosening` of ``accepted_journey_loosening``, does not block); optionally run Doctor/hooks (concurrently with
+    `accepted_gate` of ``accepted_journey_loosening``, does not block); optionally run Doctor/hooks (concurrently with
     ``parallel_hooks``) and the read-only probes, preceded (``run_setup``) by the schema-v3 ``setup_steps``. Edits to
     ``watched_files`` vs the base are reported as non-blocking ``watched_file_changes`` + a warning.
     ``progress_cb`` receives `run_harness_hooks`'s best-effort
@@ -287,7 +287,7 @@ def check_harness(
     opened by `check_execute`)."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
-    gate = accept_journey_loosening(detect_harness_gate_loosening(root, base_ref), accepted_journey_loosening)
+    gate = accepted_gate(root, detect_harness_gate_loosening(root, base_ref), accepted_journey_loosening)
     info = discover_harness(root)
     errors: list[str] = []
     warnings: list[str] = []
@@ -326,8 +326,7 @@ def check_harness(
                         errors, warnings, runner_session)
     if executes:
         formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)
-        gate = accept_journey_loosening(recheck_gate(root, base_ref, gate, pre_sha, pre_frozen),
-                                        accepted_journey_loosening)
+        gate = accepted_gate(root, recheck_gate(root, base_ref, gate, pre_sha, pre_frozen), accepted_journey_loosening)
     if gate["loosened"]:
         errors.extend(gate["findings"])
     watched = watched_file_warnings(gate, warnings)
@@ -420,6 +419,12 @@ def check_storage(root: Path, manifest: Any, approval_key: str, schema_invalid: 
 POST_EXECUTION_FORMAL_ERROR = "formal_spec post-execution re-check failed: repository files became unreadable"
 POST_EXECUTION_GATE_ERROR = (f"Gate loosening: could not re-check {HARNESS_DIR_NAME}/ against the base after Doctor, "
                              "hooks or read-only probes ran (git metadata or harness files became unreadable)")
+
+
+def accepted_gate(root: Path, gate: dict[str, Any], accepted: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """`accept_journey_loosening` of ``gate`` bound to ``root``'s live ``HEAD`` (read only when there is an
+    acceptance), so execution that moved ``HEAD`` off the accepted head re-loosens the gate."""
+    return accept_journey_loosening(gate, accepted, head_sha=head_commit(root) if accepted else None)
 
 
 def recheck_gate(root: Path, base_ref: Optional[str], gate: dict[str, Any], pre_sha: Optional[str],

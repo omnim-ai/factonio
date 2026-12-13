@@ -700,7 +700,8 @@ def _ref_tamper_gate(work: Path, ref: str, hidden: tuple[str, ...],
     except (ValueError, OSError):
         why = f"Gate loosening: could not compare {HARNESS_DIR_NAME}/ against {ref} {stage}"
         return {"checked": False, "loosened": True, "findings": [public_error(why, hidden)]}
-    return _gate(accept_journey_loosening(loosening, accepted), _removed_harness_files(work, ref), hidden)
+    head = resolve_commit(work, "HEAD") if accepted else None
+    return _gate(accept_journey_loosening(loosening, accepted, head_sha=head), _removed_harness_files(work, ref), hidden)
 
 
 def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> dict[str, Any]:

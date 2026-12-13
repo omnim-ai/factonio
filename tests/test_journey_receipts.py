@@ -306,9 +306,9 @@ class TestJourneyReceiptBuild(unittest.TestCase):
 # --- real git + a real `journey_perf` hook --------------------------------------------------------------------
 
 
-def _probe_command(durations: str = "[5.0] * 5") -> list[str]:
+def _probe_command(durations: str = "[5.0] * 5", *, commit: bool = False) -> list[str]:
     """A probe echoing its contracts from `FACTONIO_JOURNEY_CONTRACTS`, writing ``durations`` as successful samples
-    bound to `FACTONIO_HEAD_SHA`."""
+    bound to `FACTONIO_HEAD_SHA`; with ``commit`` it then commits, moving ``HEAD`` off the verified head."""
     code = ("import json, os; os.makedirs('out', exist_ok=True); "
             "c = json.loads(os.environ['FACTONIO_JOURNEY_CONTRACTS']); "
             "j = [{'id': x['id'], 'scope': x['scope'], 'phase': x['phase'], 'cache': x['cache'], "
@@ -317,11 +317,14 @@ def _probe_command(durations: str = "[5.0] * 5") -> list[str]:
             f"'signal': x['end_boundary']['signal']}} for d in {durations}]}} for x in c]; "
             "json.dump({'schema_version': 1, 'head_sha': os.environ['FACTONIO_HEAD_SHA'], 'journeys': j}, "
             "open('out/journeys.json', 'w'))")
+    if commit:
+        code += ("; import subprocess; subprocess.run(['git', '-c', 'user.name=p', '-c', 'user.email=p@example.com', "
+                 "'-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'hook'], check=True)")
     return [sys.executable, "-c", code]
 
 
-def _journey_feature_repo(home: Path, *, review_by: Optional[str] = None,
-                          durations: str = "[5.0] * 5") -> tuple[Path, str, str]:
+def _journey_feature_repo(home: Path, *, review_by: Optional[str] = None, durations: str = "[5.0] * 5",
+                          commit: bool = False) -> tuple[Path, str, str]:
     """``(repo, base_sha, head_sha)``: a schema-v4 Harness whose required ``journey_perf`` hook runs a real probe on
     ``main``, plus a ``feat`` branch; with ``review_by`` the journey carries a ceiling until that day."""
     from factonio.harness import bootstrap_verify_harness
@@ -331,7 +334,7 @@ def _journey_feature_repo(home: Path, *, review_by: Optional[str] = None,
     _write(repo, "tools/probe.py", "print('probe')\n")
     ceiling = {"ceiling": {"value": 3000, "owner": "perf-team", "reason": "migration", "review_by": review_by}}
     contract = journey(**(ceiling if review_by else {}))
-    res = bootstrap_verify_harness(str(repo), hooks=[hook(command=_probe_command(durations),
+    res = bootstrap_verify_harness(str(repo), hooks=[hook(command=_probe_command(durations, commit=commit),
                                                           report=report(contract, path="out/journeys.json"))])
     assert res["written"], res
     base = _commit_all(repo, "journey harness")
@@ -735,12 +738,13 @@ class TestJourneyAcceptanceCore(unittest.TestCase):
 
     def test_an_exact_match_accepts_and_keeps_the_findings(self):
         gate = _gate(ENTRY)
-        out = ja.accept_journey_loosening(gate, _accepted(ENTRY))
+        out = ja.accept_journey_loosening(gate, _accepted(ENTRY), head_sha=HEAD)
         self.assertEqual((out["loosened"], out["findings"], out["loosened_journeys"]),
                          (False, gate["findings"], [ENTRY]))
         self.assertEqual(out[ja.ACCEPTED_KEY], {"decision_id": "d_000000000001",
                                                 "findings_digest": ja.journey_findings_digest([ENTRY])})
-        public = ja.accept_journey_loosening({k: v for k, v in gate.items() if k != "base_commit"}, _accepted(ENTRY))
+        public = ja.accept_journey_loosening({k: v for k, v in gate.items() if k != "base_commit"}, _accepted(ENTRY),
+                                             head_sha=HEAD)
         self.assertTrue(public["loosened"], "a gate without its base commit is never accepted")
 
     def test_mixed_unmatched_or_rebound_findings_fail_closed(self):
@@ -760,14 +764,21 @@ class TestJourneyAcceptanceCore(unittest.TestCase):
         }
         for label, (gate, accepted) in cases.items():
             with self.subTest(label):
-                out = ja.accept_journey_loosening(gate, accepted)
+                out = ja.accept_journey_loosening(gate, accepted, head_sha=HEAD)
                 self.assertTrue(out["loosened"])
                 self.assertNotIn(ja.ACCEPTED_KEY, out)
         candidate = {"decision_id": "d_1", "base_sha": BASE, "head_sha": HEAD, "findings_digest": "x"}
         self.assertIsNone(ja.accepted_digests([candidate], base_sha=BASE, head_sha="f" * 40))
         self.assertIsNone(ja.accepted_digests([candidate], base_sha="e" * 40, head_sha=HEAD))
-        stale = ja.accept_journey_loosening({**_gate(ENTRY), ja.ACCEPTED_KEY: {"x": 1}}, None)
+        stale = ja.accept_journey_loosening({**_gate(ENTRY), ja.ACCEPTED_KEY: {"x": 1}}, None, head_sha=HEAD)
         self.assertNotIn(ja.ACCEPTED_KEY, stale)
+
+    def test_the_acceptance_binds_the_checked_out_head(self):
+        self.assertFalse(ja.accept_journey_loosening(_gate(ENTRY), _accepted(ENTRY), head_sha=HEAD.upper())["loosened"])
+        for head in ("f" * 40, None, ""):
+            with self.subTest(head=head):
+                out = ja.accept_journey_loosening(_gate(ENTRY), _accepted(ENTRY), head_sha=head)
+                self.assertEqual((out["loosened"], ja.ACCEPTED_KEY in out), (True, False))
 
     def test_only_paths_outside_the_harness_and_pinned_measurement_files_are_violations(self):
         from factonio.harness.schema import any_match
@@ -840,8 +851,8 @@ class TestJourneyAcceptanceMechanicalVerification(unittest.TestCase):
     """A real ``journey_perf`` Harness whose head relaxes the target: owner acceptance, Mechanical Verification,
     reuse and landing (`hermes factonio harness approve --accept-journey-loosening` runs as the owner here)."""
 
-    def _relaxed(self, home: Path) -> tuple[Path, str, str]:
-        repo, base, _ = _journey_feature_repo(home)
+    def _relaxed(self, home: Path, *, commit: bool = False) -> tuple[Path, str, str]:
+        repo, base, _ = _journey_feature_repo(home, commit=commit)
         _register_repo(repo)
         _git(repo, "checkout", "-q", "-b", "relax")
         path = repo / ".factonio/harness.json"
@@ -903,6 +914,66 @@ class TestJourneyAcceptanceMechanicalVerification(unittest.TestCase):
             self.assertIn("is not an active owner acceptance of this head", refusal or "")
             again = self._run(head, spy)
             self.assertEqual((again["reused"], again["status"], spy.calls), (False, "fail", 2))
+
+    def test_a_hook_that_moves_head_voids_the_acceptance(self):
+        with isolated_hermes_home() as home:
+            _, _, head = self._relaxed(home, commit=True)
+            self._accept(head)
+            res = self._run(head)
+            receipt = res["receipt"]
+            self.assertEqual((res["status"], receipt["gate_loosening"]["loosened"]), ("fail", True), res["reasons"])
+            self.assertNotIn(ja.ACCEPTED_KEY, receipt)
+
+    def test_check_harness_accepts_only_on_the_accepted_head_before_and_after_hooks_run(self):
+        from factonio.harness import check_harness
+        from factonio.trail.loosening_acceptance import journey_acceptances
+
+        with isolated_hermes_home() as home:
+            repo, base, head = self._relaxed(home, commit=True)
+            self._accept(head)
+            accepted = ja.accepted_digests(journey_acceptances("acme/svc", head), base_sha=base, head_sha=head)
+            _git(repo, "checkout", "-q", "--detach", head)
+            self.assertTrue(check_harness(str(repo), base_ref="main", accepted_journey_loosening=accepted)["ok"])
+            ran = check_harness(str(repo), base_ref="main", run_hooks=True, accepted_journey_loosening=accepted)
+            moved = _git(repo, "rev-parse", "HEAD")
+            self.assertNotEqual(moved, head, "the hook committed")
+            self.assertEqual((ran["ok"], ran["gate_loosening"]["loosened"]), (False, True), ran["errors"])
+            static = check_harness(str(repo), base_ref="main", accepted_journey_loosening=accepted)
+            self.assertEqual((static["ok"], static["gate_loosening"]["loosened"]), (False, True))
+
+    def test_a_pr_rerun_never_forwards_an_acceptance_of_a_stale_cached_base(self):
+        with isolated_hermes_home() as home:
+            repo, base, head = self._relaxed(home)
+            origin = home / "origin.git"
+            _git(home, "clone", "-q", "--bare", str(repo), str(origin))
+            _git(repo, "remote", "add", "origin", str(origin))
+            _git(repo, "fetch", "-q", "origin")
+            self.assertEqual(self._accept(head, "origin/main")["journey_acceptance"]["base_sha"], base)
+            _git(repo, "checkout", "-q", "-b", "next", "main")
+            _write(repo, "README.md", "the base moves\n")
+            moved = _commit_all(repo, "base moves")
+            _git(repo, "checkout", "-q", "main")
+            _git(repo, "push", "-q", "origin", "next:refs/heads/staging")  # objects only: origin/main stays cached
+            _git(origin, "update-ref", "refs/heads/main", moved)
+            self.assertEqual(_git(repo, "rev-parse", "origin/main"), base)
+            spy = _RunnerSpy()
+            stale = self._pr_run(head, spy)
+            self.assertEqual((stale["status"], spy.calls), ("fail", 1), "an acceptance of the cached base is stale")
+            self.assertNotIn(ja.ACCEPTED_KEY, stale["receipt"])
+            _git(repo, "fetch", "-q", "origin")
+            self.assertEqual(self._accept(head, "origin/main")["journey_acceptance"]["base_sha"], moved)
+            fresh = self._pr_run(head, spy)
+            self.assertEqual((fresh["status"], fresh["receipt"]["journey_base_sha"]), ("pass", moved), fresh["reasons"])
+
+    def _pr_run(self, head: str, spy: _RunnerSpy) -> dict[str, Any]:
+        from factonio.orchestrator import run_mechanical_verify
+
+        def gate(full_repo: str, pr: int, **kw: Any) -> dict[str, Any]:
+            return {"ok": True, "head_sha": head, "base_branch": "main", "checks": {"passed": [], "failed": [],
+                                                                                   "pending": []}}
+
+        return run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, pr_gate_fn=gate,
+                                     run_mechanical_checks_fn=spy)
 
     def test_agent_written_rows_never_accept(self):
         from factonio.trail import log_decision

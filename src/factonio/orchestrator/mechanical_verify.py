@@ -33,11 +33,6 @@ from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, WORK_ROOT_WARNIN
 from .common import facade, mapping_or_empty, optional_unit, unit_field
 from .verify_cards import resolve_verify_target, verification_mode, verify_task_ids
 
-
-# ---------------------------------------------------------------------------
-# Mechanical Verification (local Mechanical Checks + remote CI pre-gate), pinned to head_sha in trail.db
-# ---------------------------------------------------------------------------
-
 MV_RECEIPT_FIELDS = (
     "harness_present", "mechanical_checks", "formal_spec", "gate_loosening", "required_hooks", "hook_results",
     "optional_hook_results", "scenarios", "changed_files", "pure_core_globs", "has_ui", "public_errors",
@@ -185,19 +180,22 @@ def utc_today() -> date:
     return datetime.now(timezone.utc).date()
 
 
+def mv_current_base(t: dict[str, Any]) -> Optional[str]:
+    """The current base commit: a local branch's ``refs/heads/<base>`` in the registered checkout, else the forge's
+    ``<base>`` read live (`remote_branch_commit`, so a failed base fetch never passes stale evidence or acceptance)."""
+    if not (t["base_branch"] and t["path"] and Path(t["path"]).is_dir()):
+        return None
+    return git_ok(t["path"], ["rev-parse", "--verify", "-q", f"{mv_base_ref(t)}^{{commit}}"]) if t["local"] \
+        else remote_branch_commit(Path(t["path"]), "origin", t["base_branch"])
+
+
 def mv_journey_errors(t: dict[str, Any], receipt: Any) -> list[str]:
     """Why a stored journey ``receipt`` (or one recording an owner-accepted journey loosening) may not be reused today
-    against the current base commit (`journey_receipt_errors`, `acceptance_receipt_errors`): a local branch's
-    ``refs/heads/<base>`` in the registered checkout, else the forge's ``<base>`` read live (`remote_branch_commit`, so
-    a failed base fetch never passes stale evidence); ``[]`` for a legacy receipt."""
+    against `mv_current_base` (`journey_receipt_errors`, `acceptance_receipt_errors`); ``[]`` for a legacy receipt."""
     accepted = claims_acceptance(receipt)
     if not is_journey_receipt(receipt) and not accepted:
         return []
-    path = t["path"]
-    base = None
-    if t["base_branch"] and path and Path(path).is_dir():
-        base = git_ok(path, ["rev-parse", "--verify", "-q", f"{mv_base_ref(t)}^{{commit}}"]) if t["local"] \
-            else remote_branch_commit(Path(path), "origin", t["base_branch"])
+    base = mv_current_base(t)
     return journey_receipt_errors(receipt, as_of=utc_today(), base_sha=base) + acceptance_receipt_errors(
         receipt, journey_acceptances(t["full_repo"], t["head_sha"]) if accepted else [], base)
 
@@ -306,9 +304,10 @@ def mv_local(t: dict[str, Any], *, run_mechanical_checks_fn: Any, timeout: int, 
         fetch_pr_commit(t["path"], t["head_refspec"], t["head_sha"], t["base_branch"])
     runner = run_mechanical_checks_fn or run_mechanical_verify_local
     extra = {"progress_cb": progress_cb} if progress_cb is not None and runner_accepts(runner, "progress_cb") else {}
-    accepted = journey_acceptances(t["full_repo"], t["head_sha"])  # the owner's exact accepted journey loosening
+    accepted = journey_acceptances(t["full_repo"], t["head_sha"])  # only of the live base, never a stale cached one
     if accepted and runner_accepts(runner, "accepted_journey_loosening"):
-        extra["accepted_journey_loosening"] = accepted
+        base = str(mv_current_base(t)).lower()
+        extra["accepted_journey_loosening"] = [c for c in accepted if c["base_sha"] == base]
     started = time.monotonic()
     try:
         fields = runner(t["path"] or t["slug"], head_sha=t["head_sha"], base_ref=mv_base_ref(t),
