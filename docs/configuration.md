@@ -683,7 +683,7 @@ hermes factonio harness approve <repo> --ref <full head sha> --base <ref> --acce
 
 #### Receipt freshness
 
-A journey receipt holds only for today (UTC) and the exact base commit it was measured against.
+A journey receipt holds for its exact head and the base commit it was measured against, through the earliest active ceiling `review_by` (inclusive). A UTC day change alone never expires it, and without an active ceiling it has no date expiry.
 
 - A Mechanical Verification receipt of a head whose `journey_perf` hooks were evaluated (passing or failing) also records `journey_results`, `target_misses`, `journey_as_of`, `journey_valid_through` and `journey_base_sha`.
   - `journey_results`: per journey `id`, `hook`, `verdict`, `statistic`, `value_ms`, `target_ms`, `target_met`, `ceiling_ms`, `review_by`, `successes` and `failures`, never violation text.

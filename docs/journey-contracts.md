@@ -27,7 +27,7 @@ Factonio has no global latency default. Every number on this page is an example 
 4. **Approve.** The owner reviews the printed command list and runs `hermes factonio harness approve <repo>`. Workers are refused (`owner-only`).
 5. **Inherit.** Define, Build and both Verify Cards list each journey in force with its trigger, boundary signal, statistic, target and ceiling, plus a no-weakening instruction.
 6. **Measure.** Mechanical Verification runs the hook at the exact head. The probe writes raw samples, and Factonio judges them on the host UTC day.
-7. **Land.** A journey receipt holds only for that UTC day and the exact base commit it was measured against. Reuse or landing on another day or base reruns Mechanical Verification first.
+7. **Land.** A journey receipt holds only while the head and the resolved base commit still match the ones it measured. A UTC day change alone never forces remeasurement. With a ceiling, the receipt also expires after the earliest active ceiling `review_by` day (that day included). Without one, it has no date expiry. A new head, a moved base or an expired ceiling reruns Mechanical Verification first ([Receipt freshness](configuration.md#receipt-freshness)).
 
 Check any evidence file by hand without running anything:
 
