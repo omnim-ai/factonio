@@ -658,7 +658,7 @@ Every weakening of a committed journey blocks ([Manual](https://factonio.omnim.a
 
 A hook that cannot share the machine runs alone first ([Manual](https://factonio.omnim.ai/docs/guides/fast-builds/#parallel-and-exclusive-hooks)).
 
-- `"exclusive": true` on schema-v3 hooks only (default `false`), e.g. a heavy build or a daemon-spawning tool. Any non-boolean is a schema error, and v2 / verify.md hooks may not declare it.
+- `"exclusive": true` on schema-v3+ hooks (default `false`), e.g. a heavy build or a daemon-spawning tool. Any non-boolean is a schema error, and v2 / verify.md hooks may not declare it.
 - With parallel hooks (`--parallel-hooks`, `FACTONIO_PARALLEL_HOOKS=1` or Mechanical Verification), each exclusive hook runs alone first, in manifest order, then the others share the bounded pool. Without parallel hooks nothing changes.
 - The report keeps manifest order. `exclusive` never changes the owner approval digest, and toggling it is not gate loosening.
 
