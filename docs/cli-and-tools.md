@@ -158,7 +158,7 @@ The `/factonio` page has four tabs: **Work**, **Ledger**, **Insights** and **Set
 
 - Each policy field shows its value and source: `set here`, `inherited from global` / `default`, or a fail-closed `Invalid value · using …`.
 - **Edit policy** offers `Inherit (global: …)` on optional overrides. `merge_policy`, `publish_policy` and `max_retries` stay explicit per-repository values, never cleared.
-- It sends `PATCH /repos/{slug}` with only changed fields. Edits survive refreshes, and closing with unsaved edits asks first.
+- `PATCH /repos/{slug}` sends only changed fields. Background refreshes keep edits, and closing with unsaved ones asks first.
 - **Harness status** (`?repo=<slug>&harness=1`) is a read-only drawer (approval, live vs approved digest, commands, diff, approve / revoke) that sends no request on open.
 - **Run audit** adds one `harness_audit` Ledger row.
 - **Factory policy & Doctor** (`?section=policy`, from `GET /v2/policy`) shows defaults, phase models, the Verification Panel, watchdog timings and the Doctor, read-only.
