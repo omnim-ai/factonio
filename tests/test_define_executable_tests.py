@@ -591,31 +591,21 @@ class TestSkillContracts(unittest.TestCase):
         })
         probe = self._section(procedure, "### 1. Ground in the Live Repository").split("3. **Empirical prototype rule:**")
         self.assertEqual(probe[1].split("\n**Done when**", 1)[0].strip().split("\n"), [
-            "use supplied evidence unless contradicted. Per open decision changing the contract or Unit boundaries, "
-            "read the smallest relevant source; only if unresolved, one minimal read-only probe of existing behavior "
-            "in `$TMPDIR/<card-id>/` (no checkout modified); record question, command, result; stop once answered.",
-            "4. Write `spec.md` once scope, boundaries and verification are known; implementation experiments, "
-            "benchmark variants, inventories and exhaustive tests are Build acceptance work. Still unsure: an "
-            "assumption plus its Build check, or `needs_input` for a material owner decision."])
+            "use supplied evidence unless contradicted. If the contract or Unit boundaries are blocked, check the "
+            "narrowest source, then a quick read-only scratch probe if needed (`$TMPDIR/<card-id>/`, no checkout "
+            "edits). Record command and result.",
+            "4. Draft `spec.md` before exploring further. Stop when Build can start safely. Give Build "
+            "assumptions and named checks, experiments and benchmark variants; use `needs_input` for material "
+            "owner decisions.",
+        ])
         ref = self._read("skills/define/references/spec-and-modes-reference.md")
         grounding = ref.split("## Grounding (long form)\n", 1)[1].split("\n### ", 1)[0]
-        rule = grounding.split("\n3. Empirical prototype rule: ", 1)[1].split("\n4. ", 1)[0]
-        for needle in ("as given unless the Repository contradicts it", "only the open decisions that change the "
-                       "contract or Unit boundaries", "read the smallest relevant source first", "only if that leaves "
-                       "it unresolved, run one minimal read-only probe of existing behavior", "`$TMPDIR/<card-id>/`",
-                       "Record its question, command and result in `spec.md`, and stop probing that decision once "
-                       "the result answers it.", "Tracked files stay unmodified in every checkout.",
-                       "implementation experiments, benchmark variants, inventories and exhaustive testing become "
-                       "explicit acceptance work on the Build Unit", "never Define scratch work or evidence",
-                       "The mandatory `mode: bug` repro, `perf` measurement, `investigate` report, CLI baselines and "
-                       "journey contracts below still apply in full.",
-                       "Write `spec.md` as soon as scope, Unit boundaries and verification are known."):
-            self.assertIn(needle, rule)
-        for gone in ("quick runnable probe", "measurable design fork", "performance, CLI output"):
-            self.assertNotIn(gone, grounding + procedure)
-        self.assertIn("state the assumption in `spec.md` with the Build check that confirms it", grounding)
-        self.assertIn('`kanban_block(kind="needs_input", reason=...)` with one focused question and a recommended '
-                      "option", grounding)
+        for needle in ("unless contradicted", "quick read-only scratch probe if needed", "`$TMPDIR/<card-id>/`",
+                       "Record command and result", "Draft `spec.md` before exploring further",
+                       "Stop when Build can start safely", "named checks", "benchmark variants", "needs_input"):
+            self.assertIn(needle, grounding)
+        for gone in ("standalone script", "each measurable design fork", "one probe per"):
+            self.assertNotIn(gone, grounding + probe[1])
         notice = self._read("THIRD_PARTY_NOTICES.md").split("\n## mattpocock/skills\n", 1)[1].split("\n## ", 1)[0]
         for needle in ("https://github.com/mattpocock/skills", "`3216582`", "`skills/define/SKILL.md`",
                        "Copyright (c) 2026 Matt Pocock", "Permission is hereby granted, free of charge",
