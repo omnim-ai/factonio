@@ -1523,7 +1523,7 @@ function Spinner({ label }) {
     viewBox: "0 0 10 10",
     focusable: "false",
     style: { animationDelay: delay },
-    ...a11y(label || "Running"),
+    ...a11y(label === null ? null : label || "Running"),
     children: [
       /* @__PURE__ */ jsx("circle", {
         cx: 5,
@@ -2391,7 +2391,8 @@ function Badge({ tone = "muted", size = "sm", glyph, children }) {
     "data-tone": tone,
     children: [
       kind ? /* @__PURE__ */ jsx9(Glyph, {
-        kind
+        kind,
+        label: null
       }, "g") : null,
       children
     ]
@@ -10763,6 +10764,7 @@ function Meta({ ws }) {
     children: [
       /* @__PURE__ */ jsx46(Badge, {
         tone: ws.tone,
+        glyph: ws.status === "in_progress" ? "spin" : undefined,
         children: ws.status_label
       }, "s"),
       total === 0 ? null : /* @__PURE__ */ jsx46("span", {
