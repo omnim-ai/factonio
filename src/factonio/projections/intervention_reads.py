@@ -54,17 +54,23 @@ def _replies_since(conn: sqlite3.Connection, ids: list[str]) -> dict[str, int]:
 
 
 def _repo_of(path: Any, registry: Mapping[str, Any]) -> Optional[str]:
-    """The registered slug whose checkout ``path`` is (or contains, e.g. a ``.worktrees/`` checkout), else ``None``."""
+    """The registered slug whose checkout ``path`` is (or contains, e.g. a ``.worktrees/`` checkout), else ``None``.
+    The deepest matching root wins whatever the slug order (a checkout nested in another registered one is its own);
+    two slugs tied at that root are ambiguous and fail closed to ``None``."""
     if not isinstance(path, str) or not os.path.isabs(path):
         return None
-    for slug, entry in sorted(registry.items()):
+    target = os.path.normpath(path)
+    depth: dict[str, int] = {}
+    for slug, entry in registry.items():
         root = entry.get("path") if isinstance(entry, Mapping) else None
         if not isinstance(root, str) or not root.strip():
             continue
         for base in {os.path.normpath(os.path.expanduser(root.strip())), os.path.realpath(os.path.expanduser(root))}:
-            if os.path.normpath(path) == base or os.path.normpath(path).startswith(base.rstrip(os.sep) + os.sep):
-                return str(slug)
-    return None
+            if target == base or target.startswith(base.rstrip(os.sep) + os.sep):
+                depth[str(slug)] = max(depth.get(str(slug), -1), len(base.rstrip(os.sep)))
+    deepest = max(depth.values(), default=-1)
+    best = [slug for slug, n in depth.items() if n == deepest]
+    return best[0] if len(best) == 1 else None
 
 
 def _evidence(decision: str, evidence: Any, registry: Mapping[str, Any]) -> Any:

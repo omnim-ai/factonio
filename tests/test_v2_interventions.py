@@ -163,6 +163,22 @@ class TestBindAndBrief(unittest.TestCase):
         copies = _brief(_block(3, [_row("role_drift", {**drift, "copies": True})]))
         self.assertIsNone(copies["condition"]["repo"])
 
+    def test_nested_checkouts_attribute_to_the_deepest_registered_root_whatever_the_slug_order(self):
+        from factonio.projections.intervention_reads import _repo_of
+        for outer, inner in (("a-outer", "z-inner"), ("z-outer", "a-inner")):
+            registry = {outer: {"path": "/repos/project"}, inner: {"path": "/repos/project/vendor/inner/"}}
+            for reg in (registry, dict(reversed(list(registry.items())))):
+                self.assertEqual(_repo_of("/repos/project/vendor/inner", reg), inner)
+                self.assertEqual(_repo_of("/repos/project/vendor/inner/.worktrees/t_1", reg), inner)
+                self.assertEqual(_repo_of("/repos/project/.worktrees/t_1", reg), outer)
+                self.assertEqual(_repo_of("/repos/project/vendor/innerx", reg), outer)
+                self.assertIsNone(_repo_of("/repos/other", reg))
+        tied = {"a": {"path": "/repos/project"}, "b": {"path": "/repos/project/"}, "c": {"path": "/repos"}}
+        self.assertIsNone(_repo_of("/repos/project/.worktrees/t_1", tied))
+        self.assertEqual(_repo_of("/repos/x", tied), "c")
+        for bad in (None, "", "repos/project", 3):
+            self.assertIsNone(_repo_of(bad, tied))
+
     def test_parked_whatever_the_type_and_replies_since(self):
         for block in (None, _block(1, [_row("intervention_request", _request(1))], replies=2)):
             brief = _brief(block, status="triage")
