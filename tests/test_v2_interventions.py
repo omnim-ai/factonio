@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import importlib.util
 import json
 import sqlite3
 import sys
@@ -28,6 +29,7 @@ from factonio.projections import inbox, interventions as iv, taxonomy  # noqa: E
 from factonio.projections import workstreams as ws  # noqa: E402
 
 given, settings, st = fx.given, fx.settings, fx.st
+_HAS_API = all(importlib.util.find_spec(name) is not None for name in ("fastapi", "pydantic"))
 
 OPTIONS = [{"id": "restart-1x", "label": "Restart at 1x only", "consequence": "One contract, about 20 seconds."},
            {"id": "restart-2x", "label": "Restart at 1x and 2x, rebuild at 1x",
@@ -204,7 +206,8 @@ class TestInterventionProperties(unittest.TestCase):
             brief = _brief(_block(current, trail))
             if not eligible:
                 self.assertEqual((brief["type"], brief["provenance"]), ("message", "legacy"))
-            self.assertEqual(ti._schemas().InterventionV2.model_validate(brief).model_dump(mode="json"), brief)
+            if _HAS_API:  # the property-tests hook runs without fastapi / pydantic; the Hermes venv round-trips
+                self.assertEqual(ti._schemas().InterventionV2.model_validate(brief).model_dump(mode="json"), brief)
 
 
 # --- read shell over real stores -----------------------------------------------------------------------------------
