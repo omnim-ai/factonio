@@ -13,7 +13,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..foundation.journey_contract import parse_review_date
 from ..foundation.validators import is_full_sha
-from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
+from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, scrub_public
 
 JOURNEY_RECEIPT_KEYS = ("journey_results", "target_misses", "journey_as_of", "journey_valid_through",
                         "journey_base_sha")
@@ -139,6 +139,8 @@ def _result_errors(index: int, r: Any) -> list[str]:
 def _relation_errors(where: str, r: Mapping[str, Any]) -> list[str]:
     """Why a well-typed result contradicts its own numbers. The receipt does not record ``lt`` / ``le``, so a value
     equal to its target (or ceiling) is consistent either way."""
+    if r["ceiling_ms"] is not None and r["ceiling_ms"] <= r["target_ms"]:
+        return [f"{where} has an invalid ceiling"]  # a contract ceiling is always above its target
     value = r["value_ms"]
     if value is None:
         return []
@@ -181,6 +183,19 @@ def journey_receipt_shape_errors(receipt: Mapping[str, Any]) -> list[str]:
     if not is_full_sha(receipt.get("journey_base_sha")):
         errors.append("journey_base_sha must be a full commit SHA")
     return errors
+
+
+def with_journey_fields(receipt: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+    """``receipt`` plus the barrier-scrubbed `JOURNEY_RECEIPT_KEYS` of ``fields`` (none: the legacy receipt, unchanged);
+    a malformed or inconsistent journey field fails the receipt closed with its reasons in ``public_errors``."""
+    journey = {k: fields[k] for k in JOURNEY_RECEIPT_KEYS if k in fields}
+    if not journey:
+        return receipt
+    receipt.update(scrub_public(distinct_redacted_ids(journey)))
+    errors = journey_receipt_shape_errors(receipt)
+    if errors:
+        receipt.update(public_errors=[*receipt["public_errors"], *errors], status="fail", ok=False)
+    return receipt
 
 
 def journey_receipt_errors(receipt: Any, *, as_of: date, base_sha: Optional[str]) -> list[str]:

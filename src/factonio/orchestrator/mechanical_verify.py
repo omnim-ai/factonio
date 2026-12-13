@@ -17,12 +17,10 @@ from ..verification.formal import (
     mechanical_verify_blocking_reasons,
     validate_mechanical_verify_receipt,
 )
-from ..harness.journey_receipt import (
-    JOURNEY_RECEIPT_KEYS, distinct_redacted_ids, is_journey_receipt, journey_receipt_errors,
-    journey_receipt_shape_errors, receipt_base_ref,
-)
+from ..harness.journey_receipt import is_journey_receipt, journey_receipt_errors, receipt_base_ref, with_journey_fields
 from ..foundation.git_cli import run_git
 from ..repos.forge import change_head_refspec
+from ..repos.git_ops import remote_branch_commit
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
 from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
@@ -177,31 +175,22 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
     return with_journey_fields(receipt, fields)
 
 
-def with_journey_fields(receipt: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
-    """``receipt`` plus the scrubbed `JOURNEY_RECEIPT_KEYS` of ``fields`` (none: the legacy receipt, unchanged); a
-    malformed or inconsistent journey field fails the receipt closed with its reasons in ``public_errors``."""
-    journey = {k: fields[k] for k in JOURNEY_RECEIPT_KEYS if k in fields}
-    if not journey:
-        return receipt
-    receipt.update(scrub_public(distinct_redacted_ids(journey)))
-    errors = journey_receipt_shape_errors(receipt)
-    if errors:
-        receipt.update(public_errors=[*receipt["public_errors"], *errors], status="fail", ok=False)
-    return receipt
-
-
 def utc_today() -> date:
     return datetime.now(timezone.utc).date()
 
 
 def mv_journey_errors(t: dict[str, Any], receipt: Any) -> list[str]:
-    """Why a stored journey ``receipt`` may not be reused today against the base commit ``t``'s base ref resolves
-    to now in the registered checkout (`journey_receipt.journey_receipt_errors`); ``[]`` for a legacy receipt."""
+    """Why a stored journey ``receipt`` may not be reused today against the current base commit
+    (`journey_receipt.journey_receipt_errors`): a local branch's ``refs/heads/<base>`` in the registered checkout,
+    else the forge's ``<base>`` read live (`remote_branch_commit`, so a failed base fetch never passes stale
+    evidence); ``[]`` for a legacy receipt."""
     if not is_journey_receipt(receipt):
         return []
     path = t["path"]
-    base = git_ok(path, ["rev-parse", "--verify", "-q", f"{mv_base_ref(t)}^{{commit}}"]) \
-        if t["base_branch"] and path and Path(path).is_dir() else None
+    base = None
+    if t["base_branch"] and path and Path(path).is_dir():
+        base = git_ok(path, ["rev-parse", "--verify", "-q", f"{mv_base_ref(t)}^{{commit}}"]) if t["local"] \
+            else remote_branch_commit(Path(path), "origin", t["base_branch"])
     return journey_receipt_errors(receipt, as_of=utc_today(), base_sha=base)
 
 

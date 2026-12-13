@@ -667,15 +667,15 @@ A journey receipt holds only for today (UTC) and the exact base commit it was me
 - Receipt reuse (`harness/journey_receipt.py`, pure) and landing (`land-change` on every forge, local branches included) refuse a journey receipt in four cases.
   - Its `journey_valid_through` precedes today (UTC), or its `journey_as_of` is later than today.
   - Its `journey_base_sha` differs from the current base commit, or the base does not resolve.
-  - Its journey fields are malformed or inconsistent. That includes a non-failed journey whose ceiling was overdue on `journey_as_of`, and a `target_met` / `within_ceiling` that contradicts its numbers.
+  - Its journey fields are malformed or inconsistent. That includes a non-failed journey whose ceiling was overdue on `journey_as_of`, a ceiling not above its target, and a `target_met` / `within_ceiling` that contradicts its numbers.
   - It records a failed journey.
 - The current base commit is `refs/heads/<base>` in the registered checkout for a local branch.
-  - For reuse of a numbered Change it is `origin/<base>` after Mechanical Verification's base fetch.
-  - For its landing it is the forge's `<base>` read live (`git ls-remote origin`), so an unfetched `origin/<base>` never passes stale evidence.
+  - For reuse and landing of a numbered Change it is the forge's `<base>` read live (`git ls-remote origin`), so an unfetched `origin/<base>` never passes stale evidence.
 - A refused reuse simply runs Mechanical Verification again. A refused landing stays refused (no countersign covers it) until Mechanical Verification is rerun for the head and records a fresh passing journey receipt.
 - The check is scoped to the Change it judges.
   - A receipt row whose `evidence_json` is not a UTF-8 JSON object names no Change. It never counts as proof, never hides an older readable receipt and never blocks another Change or a legacy landing.
   - A row that names the Change and head but carries malformed or inconsistent journey fields refuses reuse and landing.
+  - Landing judges the newest journey receipt of each Workstream and Unit at the head. A newer row without journey fields (a CI-blocked rerun) never hides it.
 
 ### Exclusive hooks
 

@@ -201,6 +201,9 @@ class TestJourneyReceiptShape(unittest.TestCase):
                                 review_by="2027-01-01"), ["journey_results[0] has an invalid verdict"])
         self.assertEqual(errors(ceiling_ms=3000, review_by="2026-12-11"),
                          ["journey_results[0] has a ceiling overdue on journey_as_of but is not failed"])
+        for ceiling in (1000, 2000):  # a contract ceiling is always above its target
+            self.assertEqual(errors(ceiling_ms=ceiling, review_by="2027-01-01"),
+                             ["journey_results[0] has an invalid ceiling"])
         receipt = _fields(_hook_result(_journey("a")))
         receipt["journey_results"][0]["value_ms"] = 10**400
         self.assertEqual(jr.journey_receipt_errors(receipt, as_of=TODAY, base_sha=BASE),
@@ -387,13 +390,14 @@ class TestJourneyReceiptReuse(unittest.TestCase):
             repo, base, head = _journey_feature_repo(home)
             _register_repo(repo)
             spy = _RunnerSpy()
+            before = _today()
             first = self._run(spy, head)
             receipt = first["receipt"]
             self.assertEqual((first["status"], first["reused"]), ("pass", False), first.get("public_errors"))
+            self.assertIn(receipt["journey_as_of"], {before.isoformat(), _today().isoformat()})
             self.assertEqual([(r["id"], r["hook"], r["verdict"], r["value_ms"], r["successes"])
                               for r in receipt["journey_results"]], [("app.cold-open", "journeys", "met", 5.0, 5)])
-            self.assertEqual((receipt["target_misses"], receipt["journey_base_sha"], receipt["journey_as_of"]),
-                             ([], base, _today().isoformat()))
+            self.assertEqual((receipt["target_misses"], receipt["journey_base_sha"]), ([], base))
             self.assertNotIn("journey_valid_through", receipt)
             again = self._run(spy, head)
             self.assertEqual((again["reused"], again["decision_id"], spy.calls), (True, first["decision_id"], 1))
@@ -425,11 +429,38 @@ class TestJourneyReceiptReuse(unittest.TestCase):
             spy = _RunnerSpy()
             first = self._run(spy, head)
             self.assertEqual((first["status"], first["receipt"]["journey_valid_through"]), ("pass", review_by))
-            later = _today() + timedelta(days=10)
+            later = date.fromisoformat(review_by)  # the inclusive boundary itself, whatever the clock did meanwhile
             with mock.patch("factonio.orchestrator.mechanical_verify.utc_today", return_value=later):
                 self.assertEqual((self._run(spy, head)["reused"], spy.calls), (True, 1))
             with mock.patch("factonio.orchestrator.mechanical_verify.utc_today", return_value=later + timedelta(days=1)):
                 self.assertEqual((self._run(spy, head)["reused"], spy.calls), (False, 2))
+
+    def test_a_numbered_change_reuses_only_against_the_live_forge_base_never_an_unfetched_ref(self):
+        from factonio.orchestrator import mechanical_verify as omv
+
+        with isolated_hermes_home() as home:
+            seed = _make_repo(home, "seed")
+            first = _git(seed, "rev-parse", "HEAD")
+            origin = home / "origin.git"
+            _git(home, "clone", "-q", "--bare", str(seed), str(origin))
+            clone = home / "clone"
+            _git(home, "clone", "-q", str(origin), str(clone))
+            _write(seed, "README.md", "moved\n")
+            moved = _commit_all(seed, "base moves")
+            _git(seed, "push", "-q", str(origin), "main")  # the base fetch "failed": origin/main stays on `first`
+            t = {"workstream": WORKSTREAM, "slug": "acme-sample", "target_mode": "pr", "head_sha": SHA, "pr": 7,
+                 "branch": None, "base_branch": "main", "unit": None, "ci_required": False, "local": None,
+                 "path": str(clone)}
+
+            def reused(base_sha: str) -> bool:
+                receipt = {**_journey_receipt(_fields(_hook_result(_journey("app.cold"), as_of=_today().isoformat()),
+                                                      base=base_sha)), "unit": None}
+                with mock.patch.object(omv, "find_mechanical_verify_receipt",
+                                       return_value={"id": "d_1", "evidence": receipt}):
+                    return omv.mv_reuse(t, None) is not None
+
+            self.assertEqual((reused(first), reused(moved)), (False, True))
+            self.assertEqual(_git(clone, "rev-parse", "origin/main"), first)  # read-only: no ref was updated
 
     def test_a_failing_journey_hook_records_its_results_and_target_misses(self):
         with isolated_hermes_home() as home:
@@ -525,7 +556,7 @@ class TestJourneyReceiptLanding(unittest.TestCase):
 
         other, seen = "c" * 40, []
 
-        def rows(_repo: str, _change: Any, head: str) -> list[dict[str, Any]]:
+        def rows(_repo: str, _change: Any, head: str, **_kw: Any) -> list[dict[str, Any]]:
             seen.append(head)
             return [{"id": "d_round", "evidence": _journey_receipt()}] if head == other else []
 
@@ -535,6 +566,11 @@ class TestJourneyReceiptLanding(unittest.TestCase):
             accepted, outcome = pv.verify_gate("acme/sample", 7, live_head=SHA, allow_patch_continuity=True, cwd=None,
                                                base_branch="main")
         self.assertEqual((seen, accepted, outcome.countersignable), ([SHA, other], None, False))
+        with mock.patch.object(pv, "_latest_spawn_verify", return_value=(True, None)) as spawn, \
+                mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[]), \
+                mock.patch.object(pv, "_read_verify_cards", return_value=[]):
+            pv.verify_gate("acme/sample", 7, live_head=SHA, allow_patch_continuity=True, cwd=None, base_branch="main")
+        self.assertEqual(spawn.call_count, 1, "the journey check and the verdict judge one round read")
         self.assertEqual(outcome.refusal, "Mechanical Verification receipt d_round cannot land: journey evidence "
                                           "cannot be bound: the base commit could not be resolved")
         state.assert_not_called()
@@ -586,6 +622,27 @@ class TestJourneyReceiptLanding(unittest.TestCase):
             with mock.patch("factonio.repos.publish_verify._current_base_commit", return_value=BASE):
                 refused = journey_receipt_refusal("acme/sample", 7, [SHA], "main", None)
             self.assertIn("target_misses must list exactly", refused or "")
+
+    def test_a_newer_receipt_without_journey_fields_never_hides_a_stale_journey_receipt(self):
+        from factonio.repos.publish_verify import journey_receipt_refusal
+
+        with isolated_hermes_home():
+            fields = _fields(_hook_result(_journey("app.cold"), as_of=_today().isoformat()))
+            self._log(_journey_receipt(fields, repo="acme/sample", pr_number=7, head_sha=SHA))
+            blocked = _receipt(repo="acme/sample", pr_number=7, head_sha=SHA)  # a newer rerun without journey fields
+            self._log({**blocked, "status": "fail", "ok": False})
+            with mock.patch("factonio.repos.publish_verify._current_base_commit", return_value="c" * 40):
+                refused = journey_receipt_refusal("acme/sample", 7, [SHA], "main", None)
+            self.assertIn("stale journey evidence: measured against base bbbbbbbbbbbb", refused or "")
+
+    def test_an_unusable_checkout_refuses_instead_of_raising(self):
+        from factonio.repos import publish_verify as pv
+
+        row = {"id": "d_mv", "evidence": _journey_receipt()}
+        with mock.patch.object(pv, "latest_mechanical_verify_receipts", return_value=[row]), \
+                mock.patch.object(pv, "verify_commit", side_effect=FileNotFoundError("gone")):
+            refusal = pv.journey_receipt_refusal("acme/sample", "feat/x", [SHA], "main", Path("/nonexistent"))
+        self.assertIn("the base commit could not be resolved", refusal or "")
 
     def test_a_numbered_change_lands_only_against_the_forge_base_not_an_unfetched_origin_ref(self):
         from factonio.repos import publish_verify as pv

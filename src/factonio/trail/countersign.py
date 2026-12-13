@@ -13,7 +13,7 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from ..foundation.validators import (
     is_full_sha,
@@ -282,12 +282,14 @@ def _names_target(ev: Any, repo: str, change_id: Any, head_sha: str) -> bool:
 
 def latest_mechanical_verify_receipts(
     repo: Any, change_id: Any, head_sha: Any, *, db_path: Optional[Path] = None,
+    only: Optional[Callable[[Mapping[str, Any]], bool]] = None,
 ) -> Optional[list[dict[str, Any]]]:
     """The newest Mechanical Verification receipt row (active or superseded, enriched) per (workstream, unit) whose
     evidence names exactly ``repo`` (case-insensitive), ``change_id`` and ``head_sha``; whether each passes is for
     `formal.validate_mechanical_verify_receipt`. A row whose ``evidence_json`` is not a strict UTF-8 JSON object
     names no Change: it is skipped, so it neither counts nor hides an older readable receipt nor blocks another
-    Change. Strictly read-only: an absent `trail.db` or one without its ``decisions`` table yet yields ``[]``, an
+    Change. ``only`` restricts the candidates first (a newer row it rejects never hides an older one it keeps).
+    Strictly read-only: an absent `trail.db` or one without its ``decisions`` table yet yields ``[]``, an
     unreadable one ``None`` (callers fail closed). ``ValueError`` on a malformed repo, Change id or head SHA."""
     wanted_repo = validate_repo_path(repo)
     wanted_change = validate_change_id(change_id, forge="local" if isinstance(change_id, str) else "github")
@@ -298,7 +300,8 @@ def latest_mechanical_verify_receipts(
             return []
         with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
             named = evidence_rowids(conn, _RECEIPT_EVIDENCE_SQL, MECHANICAL_VERIFY_DECISIONS,
-                                    lambda ev: _names_target(ev, wanted_repo, wanted_change, sha))
+                                    lambda ev: _names_target(ev, wanted_repo, wanted_change, sha)
+                                    and (only is None or (ev is not None and only(ev))))
             rows = enrich(conn, conn.execute(_ROWS_BY_ROWID_SQL, (json.dumps(named),)).fetchall()) if named else []
     except sqlite3.OperationalError as exc:
         # A `trail.db` whose schema is not created yet holds no receipt; any other error is unreadable.

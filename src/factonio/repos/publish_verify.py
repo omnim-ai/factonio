@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import subprocess
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timezone
@@ -374,6 +375,7 @@ def verify_state_refusal(
 def verify_state_outcome(
     full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
     cwd: Optional[Path] = None, base_branch: Optional[str] = None,
+    spawn: Optional[tuple[bool, Optional[dict[str, Any]]]] = None,
 ) -> VerifyOutcome:
     """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
     or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller workstream.
@@ -384,9 +386,10 @@ def verify_state_outcome(
     ``untracked`` outcome (no refusal, nothing verified). A verdict that records a head SHA (the round's ``head_sha``, a legacy card's stamp or run metadata) must
     match the live ``head_sha`` unless ``allow_patch_continuity`` proves a mechanical rebase in ``cwd``. Unreadable
     state refuses. Strictly read-only. Only the newest active round's rejected / inconclusive verdict or consensus
-    carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none."""
+    carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none. ``spawn`` is a
+    `_latest_spawn_verify` result the caller already read (``None``: read it here)."""
     cards = _read_verify_cards()
-    readable, row = _latest_spawn_verify(full_repo, pr_number)
+    readable, row = spawn if spawn is not None else _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
         return VerifyOutcome("Verification state for this PR could not be read; refusing to merge")
     key = full_repo.lower()
@@ -521,25 +524,29 @@ def _current_base_commit(local: bool, base_branch: Optional[str], cwd: Optional[
     closed."""
     if cwd is None or not base_branch:
         return None
-    return verify_commit(cwd, receipt_base_ref("local", base_branch)) if local \
-        else remote_branch_commit(cwd, "origin", base_branch)
+    try:
+        return verify_commit(cwd, receipt_base_ref("local", base_branch)) if local \
+            else remote_branch_commit(cwd, "origin", base_branch)
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def journey_receipt_refusal(full_repo: str, change_id: Any, heads: Sequence[Any], base_branch: Optional[str],
                             cwd: Optional[Path]) -> Optional[str]:
     """Why the latest journey Mechanical Verification receipt of (repo, Change) at one of ``heads`` forbids landing
     today against the current base commit (`_current_base_commit`, from ``cwd``) (`journey_receipt_errors`: stale, malformed
-    or failed journey evidence, or an unresolvable base); unreadable receipts refuse. ``None`` when every such
-    receipt is fresh or none carries journey evidence (legacy receipts are never judged)."""
+    or failed journey evidence, or an unresolvable base); unreadable receipts refuse. A newer receipt without journey
+    fields (a CI-blocked rerun) never hides it. ``None`` when every such receipt is fresh or none carries journey
+    evidence (legacy receipts are never judged)."""
     journey: list[dict[str, Any]] = []
     for head in dict.fromkeys(str(h).lower() for h in heads if is_full_sha(h)):
         try:
-            rows = latest_mechanical_verify_receipts(full_repo, change_id, head)
+            rows = latest_mechanical_verify_receipts(full_repo, change_id, head, only=is_journey_receipt)
         except ValueError:
             rows = None
         if rows is None:
             return f"the Mechanical Verification receipts at {head} could not be read"
-        journey += [row for row in rows if is_journey_receipt(row.get("evidence"))]
+        journey += rows
     if not journey:
         return None
     base = _current_base_commit(isinstance(change_id, str), base_branch, cwd)
@@ -558,14 +565,14 @@ def verify_gate(
     unless an owner countersign (its id) covers exactly its rejected / inconclusive failing set. A stale journey
     receipt at the live head or the active round's head (`journey_receipt_refusal`) refuses first; no countersign
     covers it."""
-    _, row = _latest_spawn_verify(full_repo, change_id)
-    round_head = row["evidence"].get("head_sha") if row is not None else None
+    spawn = _latest_spawn_verify(full_repo, change_id)  # read once: the journey check and the verdict share it
+    round_head = spawn[1]["evidence"].get("head_sha") if spawn[1] is not None else None
     journey = journey_receipt_refusal(full_repo, change_id, [live_head, round_head], base_branch, cwd)
     if journey is not None:
         return None, VerifyOutcome(journey)
     bind = head_binding(live_head, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
-    outcome = verify_state_outcome(full_repo, change_id, head_sha=live_head,
-                                   allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
+    outcome = verify_state_outcome(full_repo, change_id, head_sha=live_head, allow_patch_continuity=allow_patch_continuity,
+                                   cwd=cwd, base_branch=base_branch, spawn=spawn)
     if outcome.refusal is None:
         return None, outcome
     return countersign_acceptance(outcome, full_repo=full_repo, change_id=change_id, live_head=live_head,
