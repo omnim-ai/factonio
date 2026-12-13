@@ -352,13 +352,16 @@ describe('session watch rail', () => {
     // Every other served status keeps its badge as before: no spinner (gamma's running unit row keeps its own).
     expect(['gamma', 'delta', 'eps', 'zeta'].map(w => find(badge(w), byAttr('data-glyph', 'spinner')))).toEqual([null, null, null, null])
     expect(['gamma', 'delta', 'eps', 'zeta'].map(w => find(badge(w), n => n.type === 'svg')?.node.props['data-glyph'] ?? null)).toEqual([null, 'x', 'dia', 'dot'])
+    // Only a running title ellipsizes (real-browser geometry: tests/test_cli_and_tools.py), so only it carries the full title on hover.
+    expect(['alpha', 'gamma', 'zeta'].map(w => get(head(w), hasCls('fc2-rws-name')).props['title'])).toEqual(['WS alpha', undefined, undefined])
     // Synchronized: a later render keeps the mount phase; the shared .fc2-spin rule owns pause and reduced motion.
     now.mockReturnValue(5_000)
     tree = m.render()
     expect(get(badge('alpha'), byAttr('data-glyph', 'spinner')).props['style']).toEqual({ animationDelay: '-100ms' })
     now.mockRestore()
     const rule = (sel: string) => must(STYLES.split('\n').find(l => l.startsWith(`${sel} {`)), sel)
-    // Layout: the badge keeps its 20px height with its 4px glyph gap; the title truncates/shrinks while meta never does.
+    // Layout (rule shape only; the geometry runs in Chromium): the badge keeps its 20px height with its 4px glyph gap; the
+    // title shrinks while meta never does.
     expect([rule('.fc2-badge'), rule('.fc2-g'), rule('.fc2-rws-title'), rule('.fc2-rws-meta')].map(r => [r.includes('height: 20px;'), r.includes('gap: 4px;'), r.includes('min-width: 0;'), r.includes('flex: none;')]))
       .toEqual([[true, true, false, true], [false, false, false, true], [false, false, true, false], [false, false, false, true]])
   })

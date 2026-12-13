@@ -92,7 +92,7 @@ export function RailWorkstream(p: SectionProps) {
       <h3 key="t" className="fc2-rws-title">
         <button type="button" className="fc2-rws-toggle" data-action="toggle-ws" aria-expanded={open ? 'true' : 'false'} onClick={() => setOpen(o => !o)}>
           {CHEVRON}
-          <span key="t" className="fc2-rws-name">{p.ws.title}</span>
+          <span key="t" className="fc2-rws-name" title={p.ws.status === 'in_progress' ? p.ws.title : undefined}>{p.ws.title}</span>
         </button>
       </h3>
       <Meta key="s" ws={p.ws} />
