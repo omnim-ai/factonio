@@ -25,6 +25,7 @@ from ...config.config import PLUGIN_ID, WORKER_PROFILE, get_repo, single_line, s
 from ...foundation.store_kanban import (
     auto_subscribe_task,
     create_workstream_task,
+    pause_hold_open,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
@@ -33,7 +34,7 @@ from ...trail.pause import latest_pause_rows
 from ...foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
 from ...foundation.validators import make_workstream, stamp_token, validate_workstream_slug
 from ...foundation.vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
-from ...verification.pause import refusal_for
+from ...verification.pause import gate_refusal
 from .cards import (
     MANIFEST_JUDGE_KEYS,
     candidate_body,
@@ -272,14 +273,16 @@ def _notify_evaluated(
     _notify(_EVALUATE_LISTENERS, event)
 
 
-def _guard_not_paused(workstream: str) -> None:
-    """Refuse an Arena on a paused (or pause-unreadable) Workstream before any directory or Card exists."""
+def _guard_not_paused(workstream: str, board: Optional[str]) -> None:
+    """Refuse an Arena on a paused (or resume-incomplete, or pause-unreadable) Workstream before any directory or Card
+    exists."""
     try:
-        latest = latest_pause_rows([workstream])
+        row = latest_pause_rows([workstream]).get(workstream)
+        hold_open = row is not None and pause_hold_open(workstream, board)
     except Exception as exc:
         raise ValueError(f"Refusing to spawn an Arena on workstream {workstream!r}: the pause state cannot be read "
                          f"({exc}).") from None
-    refusal = refusal_for(latest, workstream, "spawn an Arena")
+    refusal = gate_refusal(workstream, row, hold_open=hold_open, action="spawn an Arena")
     if refusal is not None:
         raise ValueError(refusal)
 
@@ -310,7 +313,7 @@ def spawn_arena(
 
     workstream = optional_workstream(workstream)
     if workstream:
-        _guard_not_paused(workstream)
+        _guard_not_paused(workstream, board)
     spec = validate_spawn_arena(
         repo_spec,
         target=target,

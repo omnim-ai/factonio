@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -45,7 +46,7 @@ from .verify_cards import (
     verify_task_ids,
 )
 from .contracts import format_journey_section
-from .guards import guard_paused_workstream
+from .guards import guard_paused_workstream, paused_spawn_lock
 from .mechanical_verify import mv_blocked, mv_spawn_inputs, mv_spawned, mv_summary, mechanical_verify_sections
 from .specialists import policy_reviewers, spawn_specialist_cards, specialist_plan
 
@@ -74,8 +75,17 @@ def mechanical_only_receipt(
     return scrub_mechanical_checks_receipt(fast_path)
 
 
+def _seeded(ctx: Mapping[str, Any], *parts: Any) -> Optional[str]:
+    """A digest of the round's ``idempotency_seed`` (set only for a resume's own start) and ``parts``, else ``None``."""
+    seed = ctx.get("idempotency_seed")
+    return hashlib.sha256("\0".join(map(str, (seed, *parts))).encode()).hexdigest() if seed else None
+
+
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
                        model: dict[str, Any]) -> str:
+    """One Verification Card. Under a seeded round each Card has an idempotency key, so repeating an interrupted round
+    returns the Cards that already exist and creates only the missing ones."""
+    key = _seeded(ctx, title, skill, model["model_override"], model["provider_override"])
     return create_workstream_task(
         conn,
         title=title,
@@ -94,6 +104,7 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
         session_id=ctx["session_id"],
         board=ctx["board"],
         completion_contract="local-only",
+        **({"idempotency_key": f"factonio-verify:{key[:32]}"} if key else {}),
     )
 
 
@@ -323,7 +334,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
     """One Code Check + Behavior Check pair per panel member under a shared ``panel_id`` (rigor=high)."""
     from hermes_cli.kanban_db_connect import connect_closing
 
-    panel_id = f"vp_{uuid.uuid4().hex[:10]}"
+    panel_id = f"vp_{(_seeded(ctx, 'panel') or uuid.uuid4().hex)[:10]}"
     diff_suffix, bb_suffix = mode_sections(mode)
     suffixes = (ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix)
     bodies = [panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
@@ -391,6 +402,7 @@ def spawn_verification_pair(
     run_mechanical_checks_fn: Any = None,
     pr_gate_fn: Any = None,
     unit: Optional[str] = None,
+    resume_of: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run the Mechanical Verification, then spawn isolated parallel Verification cards (Diff + Black-Box).
 
@@ -434,9 +446,14 @@ def spawn_verification_pair(
     ``spawn_verify`` row gains the ``specialists`` roster and the result gains ``specialists`` (``policy_revision``,
     ``reviewers[]`` of ``id``, ``role``, ``card_id``, ``status`` ``pending`` / ``not_started``, ``model``) and
     ``specialist_cards``; ``spawned_cards`` still lists only built-in Cards. No reviewer: no new key, no extra Card.
+
+    A paused Workstream, or one whose resume is incomplete, refuses (``ValueError``) before the gate and again under
+    `kanban_spawn_lock` right before any Card is created. ``resume_of`` (the owner's resume finishing its own start)
+    passes its incomplete resume and keys every Card by that resume, Build Card and head, so a repeat creates only
+    the Cards an interrupted round is missing.
     """
     validate_workstream_slug(workstream)
-    guard_paused_workstream(workstream, "start Verification")
+    guard_paused_workstream(workstream, "start Verification", board=board, resume_of=resume_of)
     clean_unit = optional_unit(unit)
     require_supplied_unit_stamp(clean_unit, workstream, run_hint)
     repo = facade().get_repo(repo_spec)
@@ -472,8 +489,10 @@ def spawn_verification_pair(
     ctx = verify_context(repo, workstream, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
                          unit=clean_unit)
+    ctx["idempotency_seed"] = f"{resume_of}:{impl_card_id}:{pinned}" if resume_of is not None else None
     plan = specialist_plan(ctx, reviewers, local["base_branch"] if local is not None else gate.get("base_branch"))
-    if panel is not None:
-        return mv_spawned(spawn_panel_verify(ctx, panel, mode, plan), gate)
-    receipt = mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
-    return mv_spawned(spawn_standard_verify(ctx, mode, receipt, plan), gate)
+    receipt = None if panel is not None else mechanical_only_receipt(panel, effective_rigor, mode, evidence, pinned)
+    with paused_spawn_lock(workstream, "start Verification", board=board, resume_of=resume_of):
+        if panel is not None:
+            return mv_spawned(spawn_panel_verify(ctx, panel, mode, plan), gate)
+        return mv_spawned(spawn_standard_verify(ctx, mode, receipt, plan), gate)

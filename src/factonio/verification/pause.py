@@ -49,11 +49,48 @@ def pause_refusal(workstream: str, decision_id: Any, action: str) -> str:
             f"runs `hermes factonio resume {workstream}`.")
 
 
-def refusal_for(latest: Mapping[str, Mapping[str, Any]], workstream: str, action: str) -> Optional[str]:
-    """The `pause_refusal` for ``action`` when ``latest`` (`trail.pause.latest_pause_rows`) says ``workstream`` is
-    paused, else ``None``."""
-    state = pause_state([latest[workstream]] if workstream in latest else [])
-    return pause_refusal(workstream, state["decision"]["id"], action) if state["paused"] else None
+RESUME_INCOMPLETE = "Resume incomplete"
+
+
+def pause_status(row: Optional[Mapping[str, Any]], hold_open: bool) -> Optional[str]:
+    """``Paused`` while the newest pause / resume ``row`` is a pause; `RESUME_INCOMPLETE` while it is a resume whose
+    hold Card is still open (``hold_open``: the owner's resume has not finished); else ``None``."""
+    if row is None:
+        return None
+    if pause_state([row])["paused"]:
+        return "Paused"
+    return RESUME_INCOMPLETE if hold_open else None
+
+
+def gate_refusal(workstream: str, row: Optional[Mapping[str, Any]], *, hold_open: bool, action: str,
+                 resume_of: Any = None) -> Optional[str]:
+    """The refusal for ``action`` while ``workstream`` is paused or its resume is incomplete, else ``None``. Only the
+    unfinished resume's own finish (``resume_of``: its decision id) passes an incomplete resume, never a pause."""
+    status = pause_status(row, hold_open)
+    if status is None or row is None:
+        return None
+    if status == "Paused":
+        return pause_refusal(workstream, row.get("id"), action)
+    if resume_of is not None and str(resume_of) == str(row.get("id")):
+        return None
+    return (f"Workstream {workstream!r} has an incomplete resume (decision {row.get('id')}): {action} is refused "
+            f"until the owner runs `hermes factonio resume {workstream}` again.")
+
+
+def round_card_ids(evidence: Mapping[str, Any]) -> Optional[list[str]]:
+    """Every Card a recorded Verification round (``spawn_verify`` evidence) requires: the Code Check, the Behavior
+    Check unless a Mechanical Checks receipt replaced it, and both Cards of every Panel lane; ``None`` when one is
+    missing (a partial round never counts as started)."""
+    lanes = evidence.get("panel_lanes")
+    if isinstance(lanes, list) and lanes:
+        pairs = [(lane.get("verify_code_task_id"), lane.get("verify_behavior_task_id"))
+                 for lane in lanes if isinstance(lane, Mapping)]
+        ids = [i for pair in pairs for i in pair] if len(pairs) == len(lanes) else [None]
+    else:
+        ids = [evidence.get("verify_code_task_id")]
+        if evidence.get("blackbox_mode") != "mechanical_only":
+            ids.append(evidence.get("verify_behavior_task_id"))
+    return [str(i) for i in ids] if all(isinstance(i, str) and i for i in ids) else None
 
 
 def _head(value: Any) -> Optional[str]:
@@ -133,8 +170,9 @@ def resume_plan(facts: Mapping[str, Any]) -> dict[str, Any]:
 
     ``facts``: ``readable`` (every store read), ``held`` (``card_id``, ``phase``, ``target_head``,
     ``current_head``), ``finished_builds`` (``card_id``, ``branch``, ``pr_number``, ``current_head``, ...),
-    ``verified`` (``repo``, ``branch`` / ``pr_number``, ``unit``, ``head_sha`` of each live Code Check), ``blocked`` (``card_id``,
-    ``block_reason``) and ``pending_decisions``. Resume approves nothing: pending decisions are only reported.
+    ``verified`` (``repo``, ``branch`` / ``pr_number``, ``unit``, ``head_sha`` of each round whose `round_card_ids`
+    are all live), ``blocked`` (``card_id``, ``block_reason``) and ``pending_decisions``. Resume approves nothing:
+    pending decisions are only reported.
     """
     plan: dict[str, Any] = {"released": [], "invalidated": [], "start": [], "unblock": [], "unknown": [],
                             "next_steps": []}
@@ -163,7 +201,7 @@ def _recovery_verdict(item: Mapping[str, Any], done: set[Any], heads: Mapping[st
         return "gone", f"Build {card} is no longer done; its Verification was not started."
     live = _head(heads.get(str(card)))
     if planned is not None and live is None:
-        return "retry", f"The branch head of build {card} cannot be resolved now; the next dispatch tick retries."
+        return "retry", f"The branch head of build {card} cannot be resolved now; run resume again to retry."
     if planned is None or live != planned:
         return "stale", (f"Build {card} no longer has head {item.get('head_sha')}; no Verification ran for that "
                          "stale commit.")
@@ -227,6 +265,7 @@ def forge_operations(rows: Sequence[Mapping[str, Any]], since: str) -> list[dict
 
 __all__ = [
     "FORGE_DECISIONS", "HEAD_BOUND_PHASES", "INVALIDATED_REASON", "PAUSE_BLOCK_PREFIX", "PAUSE_WORKSTREAM_DECISION",
-    "RESUME_WORKSTREAM_DECISION", "TERMINAL_STATUSES", "forge_operations", "pause_refusal", "pause_state",
-    "recovery_starts", "refusal_for", "resume_plan", "start_outcome", "verification_key",
+    "RESUME_INCOMPLETE", "RESUME_WORKSTREAM_DECISION", "TERMINAL_STATUSES", "forge_operations", "gate_refusal",
+    "pause_refusal", "pause_state", "pause_status", "recovery_starts", "resume_plan", "round_card_ids",
+    "start_outcome", "verification_key",
 ]

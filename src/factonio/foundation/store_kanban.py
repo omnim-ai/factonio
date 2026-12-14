@@ -19,7 +19,13 @@ from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
-from .vocabulary import REASONING_EFFORT_LEVELS, WORKER_PROFILE, canonical_or_legacy, contains_holdout_reference
+from .vocabulary import (
+    PAUSE_HOLD_KEY_PREFIX,
+    REASONING_EFFORT_LEVELS,
+    WORKER_PROFILE,
+    canonical_or_legacy,
+    contains_holdout_reference,
+)
 
 PathLike = Union[str, Path]
 # Hermes Agent's external `kanban.db` contract: its `tasks` column (and `create_task` kwarg / `HERMES_TENANT` env var)
@@ -649,3 +655,17 @@ def auto_subscribe_task(conn: Any, task_id: str, *, session_id: Optional[str] = 
         return True
     except Exception:
         return False
+
+
+def pause_hold_open(workstream: str, board: Optional[str] = None) -> bool:
+    """Read-only: whether ``workstream`` has an open pause hold Card (unassigned, `PAUSE_HOLD_KEY_PREFIX` key). A
+    missing board has none; an unreadable one raises ``sqlite3.Error`` so every gate fails closed."""
+    conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
+    if conn is None:
+        return False
+    with closing(conn):
+        row = conn.execute(
+            f"SELECT 1 FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND idempotency_key LIKE ? "
+            "AND COALESCE(assignee, '') = '' AND status NOT IN ('done', 'archived') LIMIT 1",
+            (workstream, f"{PAUSE_HOLD_KEY_PREFIX}%")).fetchone()
+    return row is not None

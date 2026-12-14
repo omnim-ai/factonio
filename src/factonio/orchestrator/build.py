@@ -260,7 +260,7 @@ def spawn_build_locked(
 
     from ..repos import ensure_worktrees_excluded
 
-    guard_paused_workstream(workstream, "spawn a Build card")
+    guard_paused_workstream(workstream, "spawn a Build card", board=board)
     overrides, replay = spawn_build_guards(workstream, board, repo, clean_unit, allow_overflow, allow_closed,
                                            idempotency_key)
     slug = str(repo["slug"])

@@ -2,10 +2,11 @@
 
 The Decision Trail decides whether a Workstream is paused (`verification.pause.pause_state`); the board enforces it.
 One unassigned, ``blocked`` hold Card per pause (``[pause] <workstream>``) parents every non-running, non-terminal Card
-of the Workstream, so Hermes's own dependency gate keeps them unstarted. Reconciliation (`orchestrator.pause_reconcile`)
-links late Cards on every dispatch tick and Card completion, and the ``kanban_task_claimed`` hook parks a claim that
-slipped through. The board
-is written only through public `hermes_cli.kanban_db` functions; every decision is the pure core's. The owner actions
+of the Workstream, so Hermes's own dependency gate keeps them unstarted. Only the owner's resume completes it, last; a
+hold still open under a resume marks that resume incomplete (`Resume incomplete`), and the Workstream stays held.
+Reconciliation (`orchestrator.pause_reconcile`) links late Cards on every dispatch tick and Card completion, and the
+``kanban_task_claimed`` hook parks a claim that slipped through; neither ever finishes a resume. The board is written
+only through public `hermes_cli.kanban_db` functions; every decision is the pure core's. The owner actions
 (`pause_workstream`, `resume_workstream`) live in `orchestrator.pause_actions`.
 """
 
@@ -19,13 +20,12 @@ from typing import Any, Iterable, Iterator, Mapping, Optional
 
 from ..config.config import PLUGIN_ID, kanban_spawn_lock
 from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, create_workstream_task, resolve_kanban_db_path
+from ..foundation.vocabulary import PAUSE_HOLD_KEY_PREFIX as HOLD_KEY_PREFIX
 from ..trail.pause import all_latest_pause_rows, latest_pause_rows
 from ..trail.store import parse_iso
 from ..verification.panel import classify_phase
-from ..verification.pause import PAUSE_BLOCK_PREFIX, TERMINAL_STATUSES, pause_state
+from ..verification.pause import PAUSE_BLOCK_PREFIX, TERMINAL_STATUSES, pause_state, pause_status
 from .common import facade
-
-HOLD_KEY_PREFIX = "factonio-pause:"
 _COLS = (f"id, title, status, assignee, body, skills, idempotency_key, branch_name, workspace_path, created_at, "
          f"started_at, completed_at, {KANBAN_WORKSTREAM_COLUMN} AS workstream")
 _LOCAL = threading.local()  # set while this thread holds the board lock here: its own hooks must not re-take it
@@ -72,8 +72,16 @@ def hold_ids(tasks: Iterable[Mapping[str, Any]]) -> list[str]:
 
 
 def open_hold_ids(conn: sqlite3.Connection, workstream: str) -> list[str]:
-    """Open hold Cards; under a resumed Workstream one marks a resume that has not finished starting Verification."""
+    """Open hold Cards; under a resumed Workstream one marks a resume the owner has not finished (`Resume incomplete`)."""
     return _open_holds(workstream_tasks(conn, workstream))
+
+
+def holding_decision(conn: sqlite3.Connection, workstream: str, row: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The decision whose hold keeps ``workstream`` held: its pause, or its resume while that resume is incomplete;
+    ``None`` when nothing holds it. ``row`` is the Workstream's newest pause / resume row."""
+    if row is None:
+        return None
+    return str(row["id"]) if pause_state([row])["paused"] or open_hold_ids(conn, workstream) else None
 
 
 def _hold_key(conn: sqlite3.Connection, decision_id: str) -> str:
@@ -134,7 +142,7 @@ def pause_blocked(conn: sqlite3.Connection, tasks: Iterable[Mapping[str, Any]]) 
 def release_holds(conn: sqlite3.Connection, workstream: str, *, summary: str) -> list[str]:
     """Unblock the Cards that stopped with a ``workstream_paused:`` reason, then complete every open hold Card
     (Hermes's compare-and-set: one caller wins); returns the unblocked Card ids. Unblocking first keeps the open hold
-    (and, after it, each remaining pause block) as the durable marker a crash at any step leaves for the next tick."""
+    as the durable `Resume incomplete` marker a crash at any step leaves for the owner's next resume."""
     from hermes_cli import kanban_db
 
     unblocked = [card for card in pause_blocked(conn, workstream_tasks(conn, workstream))
@@ -172,27 +180,30 @@ def running_cards(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def pause_snapshot(workstream: str, *, board: Optional[str] = None) -> Optional[dict[str, Any]]:
-    """The live pause summary of a paused Workstream (``None`` when not paused) without ``pending_decisions``:
-    ``decision_id``, ``paused_at_ms``, ``actor``, ``why``, ``running``, ``held``, ``forge_operations``,
-    ``review_href``. Reads only; ``ValueError`` when the pause state cannot be read."""
+    """The live pause summary of a paused or resume-incomplete Workstream (``None`` otherwise) without
+    ``pending_decisions``: ``status`` (``Paused`` / ``Resume incomplete``), ``decision_id``, ``paused_at_ms``,
+    ``actor``, ``why``, ``running``, ``held``, ``forge_operations``, ``review_href``. Reads only; ``ValueError`` when
+    the pause state cannot be read."""
     from ..foundation.store_kanban import open_kanban_ro
 
     try:
-        state = latest_state(workstream)
+        rows = latest_pause_rows([workstream])
+        conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
+        tasks: list[dict[str, Any]] = []
+        if conn is not None:
+            with closing(conn):
+                conn.row_factory = sqlite3.Row
+                tasks = workstream_tasks(conn, workstream)
     except (sqlite3.Error, OSError) as exc:
         raise ValueError(f"the pause state of {workstream!r} cannot be read: {exc}") from None
-    if not state["paused"]:
+    row = rows.get(workstream)
+    status = pause_status(row, bool(_open_holds(tasks)))
+    if status is None or row is None:
         return None
-    row = state["decision"]
-    conn = open_kanban_ro(resolve_kanban_db_path(board), strict=True)
-    tasks: list[dict[str, Any]] = []
-    if conn is not None:
-        with closing(conn):
-            conn.row_factory = sqlite3.Row
-            tasks = workstream_tasks(conn, workstream)
     raw = row.get("evidence")
     evidence: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
-    return {"decision_id": row["id"], "paused_at_ms": int(parse_iso(str(row["ts"])).timestamp() * 1000),
+    return {"status": status, "decision_id": row["id"],
+            "paused_at_ms": int(parse_iso(str(row["ts"])).timestamp() * 1000),
             "actor": row.get("actor"), "why": row.get("why"), "running": running_cards(tasks),
             "held": [str(t["id"]) for t in holdable(tasks)],
             "forge_operations": list(evidence.get("forge_operations") or []), "review_href": f"/v2/workstreams/{workstream}"}
@@ -201,34 +212,28 @@ def pause_snapshot(workstream: str, *, board: Optional[str] = None) -> Optional[
 # --- reconciliation hooks -----------------------------------------------------------------------------------------
 
 
-def open_hold_workstreams(conn: sqlite3.Connection) -> set[str]:
-    return {str(r[0]) for r in conn.execute(
-        f"SELECT DISTINCT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE idempotency_key LIKE ? "
-        "AND status NOT IN ('done', 'archived')", (f"{HOLD_KEY_PREFIX}%",)).fetchall()}
-
-
 def card_workstream(conn: sqlite3.Connection, task_id: Any) -> str:
     row = conn.execute(f"SELECT {KANBAN_WORKSTREAM_COLUMN} FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return str(row[0] or "") if row is not None else ""
 
 
 def park_claim(task_id: str, run_id: Any, *, board: Optional[str] = None) -> bool:
-    """Return a just-claimed Card of a paused Workstream to ``todo`` under its hold Card before it does any work
-    (its run ends ``blocked`` without counting as a failure). ``True`` when parked."""
+    """Return a just-claimed Card of a paused (or resume-incomplete) Workstream to ``todo`` under its hold Card before
+    it does any work (its run ends ``blocked`` without counting as a failure). ``True`` when parked."""
     from hermes_cli import kanban_db
     from hermes_cli.kanban_db_connect import connect_closing
 
-    if not any(pause_state([row])["paused"] for row in all_latest_pause_rows().values()):
-        return False  # nothing paused: never touch the board
+    if not all_latest_pause_rows():
+        return False  # never paused: never touch the board
     with connect_closing(board=board) as conn:
         workstream = card_workstream(conn, task_id)
         if not workstream:
             return False
-        state = latest_state(workstream)
-        if not state["paused"]:
-            return False
-        decision_id = str(state["decision"]["id"])
+        row = latest_pause_rows([workstream]).get(workstream)
         with board_lock(board):
+            decision_id = holding_decision(conn, workstream, row)
+            if decision_id is None:
+                return False
             hold_id = _ensure_hold(conn, workstream, decision_id)
         kanban_db.link_tasks(conn, hold_id, task_id, expected_child_run_id=int(run_id))
         return bool(kanban_db.block_task(conn, task_id, kind="dependency", expected_run_id=int(run_id),

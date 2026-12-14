@@ -210,9 +210,9 @@ def _settings_lines(res: dict[str, Any]) -> list[str]:
 def _pause_lines(res: dict[str, Any]) -> list[str]:
     pause = res.get("pause")
     if pause:
-        return [f"Paused (decision {pause['decision_id']}): {len(pause['running'])} running, {len(pause['held'])} held, "
-                f"{pause['pending_decisions']} waiting for your decision. Resume: hermes factonio resume "
-                f"{res['workstream']}"]
+        return [f"{pause['status']} (decision {pause['decision_id']}): {len(pause['running'])} running, "
+                f"{len(pause['held'])} held, {pause['pending_decisions']} waiting for your decision. Resume: hermes "
+                f"factonio resume {res['workstream']}"]
     return [f"Warning: {res['pause_error']}"] if res.get("pause_error") else []
 
 
