@@ -8759,13 +8759,15 @@ function UnitSpine(p) {
   const earlier = useEarlier();
   const open = p.unit.stage_flow.find((s) => s.stage === p.stage) ?? null;
   const peekId = (s) => `${p.bodyId}-${s.stage}`;
+  const [refocus, setRefocus] = useState(null);
+  useEffect(() => {
+    if (refocus !== null)
+      rows.current[refocus.stage]?.focus();
+  }, [refocus]);
   const close = () => {
-    const at = p.stage;
+    if (p.stage !== null)
+      setRefocus({ stage: p.stage });
     p.onStage(null);
-    try {
-      if (at !== null)
-        rows.current[at]?.focus();
-    } catch {}
   };
   const common = { ctx: p.ctx, unit: p.unit, taxonomy: p.taxonomy };
   const detail = open === null ? null : /* @__PURE__ */ jsx37(StageDetail, {
@@ -10853,6 +10855,7 @@ function servedUnit(detail, key) {
   const units = detail?.units;
   return Array.isArray(units) ? units.find((u) => u.key === key) : undefined;
 }
+var unitHref = (p, stage) => inspectorHref(p.workstream, p.unit.key, p.open ? null : stage ?? p.unit.featured_stage);
 function UnitRow2(p) {
   const [stage, setStage] = usePersistedEntry(p.ctx, "rail.stage", p.id, STAGE_MAX, STAGES);
   const toggle = () => {
@@ -10909,7 +10912,7 @@ function UnitRow2(p) {
           }, "row"),
           /* @__PURE__ */ jsx46(NavLink, {
             className: "fc2-u-open",
-            href: inspectorHref(p.workstream, key, current ?? p.unit.featured_stage),
+            href: unitHref(p, current),
             label: `Open ${p.unit.title} in the Inspector`,
             current: shown,
             children: null
