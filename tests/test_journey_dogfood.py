@@ -347,8 +347,39 @@ class TestHistorySidebarProbe(unittest.TestCase):
         for j in raw["journeys"]:
             self.assertEqual(len(j["samples"]), 10 if scale == "contract" else 1)
             self.assertTrue(all(s["outcome"] == "success" for s in j["samples"]), j)
-            self.assertTrue(all(s["projected_workstreams"] == j["workload_scale"]["listed"] for s in j["samples"]), j)
+            # A restart reuses the earlier process's stored projections; a rebuild uses none and projects everything.
+            restart = ".restart-" in j["id"]
+            want = (0, None) if restart else (j["workload_scale"]["listed"], 0)
+            for sample in j["samples"]:
+                self.assertEqual(sample["projected_workstreams"], want[0], j)
+                self.assertTrue(sample["store_entries_used"] > 0 if restart else sample["store_entries_used"] == 0, j)
         self.assertLess(raw["probe"]["wall_seconds"], 60)
+
+    def test_precondition_records_a_projecting_restart_or_a_store_using_rebuild_as_a_failure(self) -> None:
+        sys.path.insert(0, str(self.probe.parent))
+        import sidebar_history_probe as probe
+        ok = {"outcome": "success", "duration_ms": 1.0, "projected_workstreams": 0, "store_entries_used": 3,
+              "store_entries_rejected": 0}
+        self.assertEqual(probe.precondition("restart-1x", ok), ok)
+        self.assertEqual(probe.precondition("restart-2x", {**ok, "projected_workstreams": 1})["signal"],
+                         "sidebar.precondition")
+        rebuild = {**ok, "projected_workstreams": 3, "store_entries_used": 0}
+        self.assertEqual(probe.precondition("rebuild-1x", rebuild), rebuild)
+        for found in ({"store_entries_used": 1}, {"store_entries_rejected": 1}):
+            self.assertEqual(probe.precondition("rebuild-1x", {**rebuild, **found})["outcome"], "failure")
+        failed = {**ok, "outcome": "timeout", "projected_workstreams": 9}
+        self.assertEqual(probe.precondition("restart-1x", failed), failed)
+
+    def test_store_controls_pass_on_a_synthetic_home(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factonio-history-controls-") as tmp:
+            out = Path(tmp) / "controls.json"
+            self.assertEqual(self.run_probe("controls", "--scale", "smoke", "--out", str(out))["passed"], True)
+            report = json.loads(out.read_text())
+        checks = {c["check"].split(":")[0].split(" ")[0]: c for c in report["checks"]}
+        self.assertTrue(all(c["pass"] for c in report["checks"]), report)
+        self.assertEqual(len(report["checks"]), 22)
+        self.assertEqual((checks["card-event"]["projected"], checks["unrelated-summary"]["projected"],
+                          checks["registry"]["projected"]), (1, 0, 3))
 
     def test_incomplete_read_sets_never_report_success(self) -> None:
         from unittest.mock import patch

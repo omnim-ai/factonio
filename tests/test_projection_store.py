@@ -1,0 +1,368 @@
+"""Persisted projection store (`projections/store_codec.py` pure core, `projections/store.py` thin shell): exact typed
+strict-JSON entries, header / hash rejection, directory safety and the deterministic restart contract (a restarted
+process projects nothing on an unchanged home, re-projects only what a change touches and serves exactly the bodies
+of an empty store). A "restart" here empties every process-local table the way a fresh interpreter starts."""
+
+from __future__ import annotations
+
+import atexit
+import contextlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Iterator
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
+
+from factonio.projections import memo, store, store_codec as codec  # noqa: E402
+from factonio.projections import workstream_grains as grains  # noqa: E402
+from factonio.projections import workstreams as ws  # noqa: E402
+
+try:
+    from hypothesis import configuration, given, settings
+    from hypothesis import strategies as st
+except ImportError:  # the Hermes venv has no Hypothesis; the `property-tests` hook runs the properties
+    given = settings = st = None  # type: ignore[assignment]  # placeholders, every use is skipped below
+else:
+    _HYPOTHESIS_HOME = tempfile.mkdtemp(prefix="factonio-hypothesis-")  # never a `.hypothesis/` in the checkout
+    atexit.register(shutil.rmtree, _HYPOTHESIS_HOME, True)
+    configuration.set_hypothesis_home_dir(_HYPOTHESIS_HOME)
+
+API = "/api/plugins/factonio"
+HEADER = codec.Header("c" * 64, "3.11", (7, 3), "/home/someone/.hermes")
+
+
+def _restart() -> None:
+    """Forget everything a process keeps in memory (memo, grains, race counter, loaded homes, store counters)."""
+    memo.clear()
+    grains.GRAINS.clear()
+    grains._RACES[0] = 0
+    store._LOADED.clear()
+    store.STATS.update(used=0, rejected=0)
+
+
+@contextlib.contextmanager
+def _home() -> Iterator[Path]:
+    _restart()
+    with isolated_hermes_home() as home:
+        try:
+            yield home
+        finally:
+            _restart()
+
+
+def _seed(home: Path) -> Any:
+    from tests import test_summary_api_enrichment as enrichment
+
+    now = time.time()
+    enrichment._seed_cards(home, now)
+    enrichment._seed_summaries(now)
+    return enrichment
+
+
+def _bodies() -> dict[str, Any]:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from dashboard import plugin_api
+
+    app = FastAPI()
+    app.include_router(plugin_api.router, prefix=API)
+    client = TestClient(app)
+    out = {path: client.get(API + path) for path in ("/status", "/v2/workstreams", "/v2/inbox")}
+    for res in out.values():
+        assert res.status_code == 200, res.text
+    return {"counts": out["/status"].json()["counts"], "list": out["/v2/workstreams"].json(),
+            "inbox": out["/v2/inbox"].json()}
+
+
+def _projected() -> tuple[list[str], dict[str, Any]]:
+    """One `load_scope(None)`: the workstreams it projected and every served detail."""
+    names: list[str] = []
+    real = ws._project_batch
+
+    def spy(own: list[str], *args: Any) -> Any:
+        names.extend(own)
+        return real(own, *args)
+
+    with mock.patch.object(ws, "_project_batch", side_effect=spy):
+        views = ws.load_scope(None).views
+    return sorted(names), {d["workstream"]: d for d, _ in views}
+
+
+def _store_dir() -> Path:
+    from factonio.config.config import get_root_hermes_home_path
+
+    path = store.store_dir(os.path.realpath(get_root_hermes_home_path()))
+    assert path is not None
+    return path
+
+
+class TestCodec(unittest.TestCase):
+    VALUE = {"b": (1, "x", None, True, 2.5), "a": [frozenset({("k", "v"), ("a", "b")}), {"n": -3}], "": ()}
+
+    def test_round_trip_keeps_types_and_key_order(self):
+        entry = codec.Entry(("v2_workstream", "ws-a"), (("k1.t2", "a"), ("g", 0), 4), None, self.VALUE)
+        back = codec.decode_entry(HEADER, codec.encode_entry(HEADER, entry))
+        self.assertEqual(back, entry)
+        self.assertEqual(list(back.payload), ["b", "a", ""])
+        self.assertIs(type(back.payload["b"]), tuple)
+        self.assertIs(type(back.payload["a"][0]), frozenset)
+        self.assertEqual(codec.encode_value(frozenset({"b", "a"})), codec.encode_value(frozenset({"a", "b"})))
+
+    def test_unsupported_values_are_refused_on_encode(self):
+        for bad in (float("nan"), float("inf"), {1: "x"}, {"x"}, b"x", object(), mock.sentinel.x):
+            with self.subTest(bad=bad), self.assertRaises(codec.EntryError):
+                codec.encode_value(bad)
+
+    def test_foreign_damaged_or_malformed_entries_are_rejected(self):
+        raw = codec.encode_entry(HEADER, codec.Entry(("k",), 1, None, ["x"]))
+        foreign = [HEADER._replace(code="d" * 64), HEADER._replace(python="3.14"), HEADER._replace(schemas=(7, 4)),
+                   HEADER._replace(home="/elsewhere")]
+        for other in foreign:
+            with self.subTest(header=other), self.assertRaises(codec.EntryError):
+                codec.decode_entry(other, raw)
+        damaged = [raw[:-1], raw[: len(raw) // 2], raw[:-3] + b"y" + raw[-2:], b"\xff" + raw[1:],
+                   raw.replace(b'"format":1', b'"format":2'), raw + b" ", b"", b"{}"]
+        for bad in damaged:
+            with self.subTest(raw=bad), self.assertRaises(codec.EntryError):
+                codec.decode_entry(HEADER, bad)
+
+    def test_value_decoder_is_strict(self):
+        for bad in (b'{"t":[1],"s":[2]}', b'{"x":[1]}', b'{"t":1}', b'{"s":[1,1]}', b'{"d":[["a",1],["a",2]]}',
+                    b'{"d":[[1,2]]}', b'{"s":[[1]]}', b"NaN", b"[Infinity]", b"1e999", b"[1,]", b"\xc3("):
+            with self.subTest(raw=bad), self.assertRaises(codec.EntryError):
+                codec.decode_value(bad)
+        self.assertEqual(codec.decode_value(b'{"d":[["z",{"t":[]}],["a",{"s":[]}]]}'), {"z": (), "a": frozenset()})
+
+
+class TestRestart(unittest.TestCase):
+    def test_unchanged_restart_projects_nothing_and_serves_empty_store_bodies(self):
+        with _home() as home:
+            enrichment = _seed(home)
+            first = _bodies()
+            listed = {enrichment.WORKSTREAM, enrichment.OTHER}
+            self.assertEqual({p.name for p in _store_dir().iterdir()} >= {codec.entry_name(("v2_workstream", n))
+                                                                          for n in listed}, True)
+            _restart()
+            names, _ = _projected()
+            self.assertEqual(names, [])
+            self.assertGreaterEqual(store.STATS["used"], len(listed))
+            self.assertEqual(_bodies(), first)
+            _restart()
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home.parent / "empty-cache")}):
+                self.assertEqual(_bodies(), first)  # the oracle: a process starting with an empty store
+            self.assertFalse(str(_store_dir()).startswith(str(home)))
+
+    def test_a_card_change_re_projects_only_its_workstream_and_an_unrelated_summary_nothing(self):
+        from factonio import summaries
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli import kanban_db as kb
+
+        with _home() as home:
+            enrichment = _seed(home)
+            _bodies()
+            summaries.put_ready_sync("card_name", "t_unrelated", {"title": "x"}, {"name": "Unrelated"})
+            _restart()
+            self.assertEqual(_projected()[0], [])
+            with connect_closing() as conn:
+                kb.add_comment(conn, "t_def", "tester", "a changed history")
+            _restart()
+            changed, views = _projected()
+            self.assertEqual(changed, [enrichment.WORKSTREAM])
+            _restart()
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home.parent / "oracle")}):
+                self.assertEqual(_projected()[1], views)
+
+    def test_memo_clear_never_reloads_and_a_fresh_version_never_repeats_a_stored_race(self):
+        with _home() as home:
+            _seed(home)
+            _bodies()
+            _restart()
+            ws.load_scope(None)
+            races = grains._RACES[0]
+            self.assertGreaterEqual(races, 1)
+            memo.clear()
+            self.assertEqual(_projected()[0], sorted(grains.GRAINS))  # a memo-cold rebuild, no store reload
+            self.assertEqual(grains._RACES[0], races)
+
+    def test_import_and_process_start_touch_no_store(self):
+        with _home() as home:
+            import importlib
+
+            from dashboard import plugin_api
+
+            importlib.reload(store)
+            importlib.reload(plugin_api)
+            self.assertFalse((home.parent / ".cache").exists())
+            _seed(home)
+            self.assertFalse((home.parent / ".cache").exists())
+
+
+class TestRejection(unittest.TestCase):
+    def _damaged_restart(self, damage: Any) -> None:
+        with _home() as home:
+            enrichment = _seed(home)
+            first = _bodies()
+            target = _store_dir() / codec.entry_name(("v2_workstream", enrichment.WORKSTREAM))
+            damage(target)
+            _restart()
+            names, _ = _projected()
+            self.assertEqual(names, [enrichment.WORKSTREAM])
+            self.assertEqual(store.STATS["rejected"], 1)
+            _restart()
+            self.assertEqual(_bodies(), first)
+            self.assertEqual((store.STATS["rejected"], _projected()[0]), (0, []))  # repaired by the earlier read
+
+    def test_damaged_foreign_or_misplaced_entries_are_rejected_then_repaired(self):
+        def foreign(path: Path) -> None:
+            path.write_bytes(path.read_bytes().replace(b'"python":"', b'"python":"2.', 1))
+
+        def misplaced(path: Path) -> None:
+            other = path.with_name(codec.entry_name(("v2_workstream", "acme-api-other")))
+            path.write_bytes(other.read_bytes())
+
+        def linked(path: Path) -> None:
+            shadow = path.parent.parent / "shadow.json"
+            shadow.write_bytes(path.read_bytes())
+            path.unlink()
+            path.symlink_to(shadow)
+
+        for damage in (lambda p: p.write_bytes(p.read_bytes()[:-9]), foreign, misplaced, linked,
+                       lambda p: p.write_bytes(json.dumps({"format": 1}).encode())):
+            with self.subTest(damage=damage):
+                self._damaged_restart(damage)
+
+    def test_unsafe_store_directories_are_never_used_and_reads_still_succeed(self):
+        def symlinked(path: Path) -> None:
+            moved = path.with_name(path.name + "-real")
+            path.rename(moved)
+            path.symlink_to(moved)
+
+        for unsafe in (lambda p: p.chmod(0o755), lambda p: p.chmod(0o000), symlinked):
+            with self.subTest(unsafe=unsafe), _home() as home:
+                _seed(home)
+                first = _bodies()
+                directory = _store_dir()
+                unsafe(directory)
+                try:
+                    _restart()
+                    self.assertEqual((_bodies(), store.STATS["used"]), (first, 0))
+                finally:
+                    with contextlib.suppress(OSError):
+                        directory.chmod(0o700)
+
+    def test_a_store_inside_the_hermes_home_is_refused(self):
+        with _home() as home, mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home / "cache")}):
+            _seed(home)
+            first = _bodies()
+            self.assertFalse((home / "cache").exists())
+            _restart()
+            self.assertEqual((_bodies(), store.STATS["used"]), (first, 0))
+
+    def test_store_write_failures_never_fail_a_read(self):
+        with _home() as home, mock.patch.object(os, "replace", side_effect=OSError("disk full")):
+            _seed(home)
+            first = _bodies()
+            self.assertEqual([p.name for p in _store_dir().iterdir()], [])  # temp files rolled back
+            _restart()
+            self.assertEqual(_bodies(), first)
+
+    def test_arena_workstreams_are_never_persisted(self):
+        from factonio.arena.arena.manifests import runs_root
+
+        with _home() as home:
+            enrichment = _seed(home)
+            (runs_root() / enrichment.WORKSTREAM / "arena").mkdir(parents=True)
+            _bodies()
+            names = {p.name for p in _store_dir().iterdir()}
+            self.assertNotIn(codec.entry_name(("v2_workstream", enrichment.WORKSTREAM)), names)
+            self.assertIn(codec.entry_name(("v2_workstream", enrichment.OTHER)), names)
+
+
+def _tables() -> tuple[Any, ...]:
+    return (memo._ENTRIES.copy(), dict(grains.GRAINS), grains._RACES[0], set(store._LOADED))
+
+
+def _restore(tables: tuple[Any, ...]) -> None:
+    _restart()
+    memo._ENTRIES.update(tables[0])
+    grains.GRAINS.update(tables[1])
+    grains._RACES[0] = tables[2]
+    store._LOADED.update(tables[3])
+
+
+def _change(home: Path, kind: str, n: int) -> None:
+    """One history change of the restart property (``n`` keeps repeated changes distinct)."""
+    from factonio import summaries, trail
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    if kind == "comment":
+        with connect_closing() as conn:
+            kb.add_comment(conn, "t_def", "tester", f"change {n}")
+    elif kind == "trail":
+        trail.log_decision("approve_design", workstream="acme-api-other", phase="design", why=f"change {n}",
+                           evidence={})
+    elif kind == "summary":
+        summaries.put_ready_sync("card_name", "t_def", {"title": f"x{n}"}, {"name": f"Renamed {n}"})
+    elif kind == "unrelated":
+        summaries.put_ready_sync("card_name", f"t_none_{n}", {"title": "x"}, {"name": "Unrelated"})
+
+
+class TestStoreProperties(unittest.TestCase):
+    if given is not None:
+        _SCALAR = st.one_of(st.none(), st.booleans(), st.integers(), st.text(max_size=8),
+                            st.floats(allow_nan=False, allow_infinity=False))
+        _VALUE = st.recursive(_SCALAR, lambda inner: st.one_of(
+            st.lists(inner, max_size=4), st.lists(inner, max_size=4).map(tuple),
+            st.frozensets(st.one_of(st.integers(), st.text(max_size=4)), max_size=4),
+            st.dictionaries(st.text(max_size=6), inner, max_size=4)), max_leaves=20)
+
+        @settings(max_examples=200, deadline=None, derandomize=True, database=None)
+        @given(_VALUE, st.data())
+        def test_codec_is_total_exact_and_rejects_every_single_byte_change(self, value, data):
+            entry = codec.Entry(("k", 1), (1, ("v",)), None, value)
+            raw = codec.encode_entry(HEADER, entry)
+            back = codec.decode_entry(HEADER, raw)
+            self.assertEqual((back, codec.encode_value(back.payload)), (entry, codec.encode_value(value)))
+            i = data.draw(st.integers(0, len(raw) - 1))
+            flipped = raw[:i] + bytes([raw[i] ^ data.draw(st.integers(1, 255))]) + raw[i + 1:]
+            for bad in (flipped, raw[:data.draw(st.integers(0, len(raw) - 1))]):
+                with self.assertRaises(codec.EntryError):
+                    codec.decode_entry(HEADER, bad)
+
+        @settings(max_examples=12, deadline=None, derandomize=True, database=None)
+        @given(st.lists(st.sampled_from(("comment", "trail", "summary", "unrelated", "none")), min_size=1, max_size=4))
+        def test_restarts_serve_empty_store_bodies_and_project_what_a_live_process_projects(self, steps):
+            with _home() as home:
+                _seed(home)
+                _projected()
+                live = _tables()
+                for n, kind in enumerate(steps):
+                    _change(home, kind, n)
+                    _restart()
+                    restarted, views = _projected()
+                    _restore(live)  # the same history read by a process that never restarted
+                    alive, live_views = _projected()
+                    live = _tables()
+                    _restart()
+                    with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home.parent / f"empty-{n}")}):
+                        empty = _projected()[1]
+                    self.assertEqual((restarted, views), (alive, live_views))
+                    self.assertEqual(views, empty)
+                    if kind in ("unrelated", "none"):
+                        self.assertEqual(restarted, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

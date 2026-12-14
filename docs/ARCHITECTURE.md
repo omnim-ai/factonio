@@ -176,6 +176,11 @@ contract: every label, state, eligibility and change notification a `/v2` client
   `harness_approvals.json` and the root `config.yaml`. It binds each database's lineage (file identity plus the row at
   the cursor's maximum), so a same-path recreation resets. Its opaque base64url cursor is the stateless, restart-safe
   key of `events.py` (`GET /v2/events`, ETag / `304` / long-poll) and of the bounded in-process `memo.py`.
+- `store.py` (thin shell) and `store_codec.py` (pure) persist memoized Workstream views, the open audit rows and the
+  `GET /status` shares as strict-JSON files outside the Hermes home (`docs/configuration.md`, Local storage). The first
+  read of a home in a process seeds `memo.py` with every entry valid for this exact source, Python, store schema and
+  home under its stored version; the normal read then hits or misses as if the writing process had stayed alive, so
+  the store adds no freshness rule. Nothing is loaded at import; `memo.clear()` never reloads.
 - `ledger.py` serves `GET /v2/trail`: a pure opaque `(ts, id)` keyset cursor, presets, taxonomy-driven search and
   facets over one `trail.db` read snapshot (count, facets and page agree). `POST /v2/trail/decisions` records the
   kind in `evidence.decision_kind`. `trail/audit.py` treats a matching `note` / `correction` row as non-enacting.

@@ -1,0 +1,205 @@
+"""Thin shell of the persisted projection store: one strict-JSON file per memo entry (`store_codec`), outside the
+Hermes home, in ``${XDG_CACHE_HOME:-$HOME/.cache}/factonio/projections/<sha256(home)[:16]>/``.
+
+The store never decides freshness: `load` seeds the in-process `memo` with every entry `store_codec` accepts for
+the running `Header` under the version it was stored at, and the normal read then hits or misses exactly as if the
+process that wrote it had stayed alive. It is used only when every directory below the cache base is a real
+(never symlinked) directory owned by the current user, the leaf private (``0700``) and outside the Hermes home;
+every file is opened ``O_NOFOLLOW`` relative to it. Any `OSError` or codec error means "no entry": a rejected file is
+deleted, an unusable directory is an empty store, and a read never fails because of the store.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import re
+import secrets
+import stat
+import sys
+import threading
+from collections.abc import Callable, Iterable
+from pathlib import Path
+from typing import Optional
+
+from ..config.config import get_root_hermes_home_path
+from .store_codec import MAX_ENTRY_BYTES, Entry, EntryError, Header, decode_entry, encode_entry, entry_name
+
+_ENTRY_RE = re.compile(r"[0-9a-f]{32}\.json")
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_SOURCE_ROOTS = (Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[3] / "dashboard")
+_LOCK = threading.Lock()
+_LOADED: set[str] = set()
+_CODE: list[str] = []
+STATS = {"used": 0, "rejected": 0}  # entries this process seeded into the memo / refused (deleted)
+
+
+def source_digest() -> str:
+    """SHA-256 over every ``src/factonio/**/*.py`` and ``dashboard/**/*.py`` (relative path and bytes), once."""
+    if not _CODE:
+        digest = hashlib.sha256()
+        for root in _SOURCE_ROOTS:
+            for path in sorted(root.rglob("*.py")):
+                digest.update(f"{root.name}/{path.relative_to(root).as_posix()}\0".encode())
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+        _CODE.append(digest.hexdigest())
+    return _CODE[0]
+
+
+def header(schemas: tuple[Optional[int], Optional[int]]) -> Optional[Header]:
+    """The running process's `Header` for the given store schema cookies, else ``None`` (sources unreadable)."""
+    try:
+        home = os.path.realpath(get_root_hermes_home_path())
+        return Header(source_digest(), f"{sys.version_info[0]}.{sys.version_info[1]}", schemas, home)
+    except OSError:
+        return None
+
+
+def store_dir(home: str) -> Optional[Path]:
+    """The store directory of ``home`` (not created), else ``None`` when it would lie inside a Hermes home."""
+    base = os.environ.get("XDG_CACHE_HOME") or ""
+    if not os.path.isabs(base):
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+    path = Path(base, "factonio", "projections", hashlib.sha256(home.encode()).hexdigest()[:16])
+    real = os.path.realpath(path)
+    homes = {home, os.path.realpath(os.environ.get("HERMES_HOME") or home)}
+    if any(real == h or real.startswith(h.rstrip(os.sep) + os.sep) for h in homes):
+        return None
+    return path
+
+
+def _open_dir(path: Path, create: bool) -> int:
+    """A descriptor of ``path``: every component below the cache base walked ``O_NOFOLLOW`` (created ``0700`` when
+    ``create``) and owned by the current user, the leaf private; `OSError` otherwise."""
+    base = path.parents[2]
+    if create:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in path.relative_to(base).parts:
+            if create:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            st = os.fstat(fd)
+            if st.st_uid != os.getuid() or not stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.EPERM, "store directory is not owned by the current user")
+        if os.fstat(fd).st_mode & 0o077:
+            raise OSError(errno.EPERM, "store directory is not private")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read(fd: int, name: str) -> bytes:
+    entry = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    try:
+        st = os.fstat(entry)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_ENTRY_BYTES:
+            raise OSError(errno.EINVAL, "not a regular entry file")
+        with os.fdopen(entry, "rb", closefd=False) as fh:
+            return fh.read(MAX_ENTRY_BYTES + 1)
+    finally:
+        os.close(entry)
+
+
+def _unlink(fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=fd)
+    except OSError:
+        pass
+
+
+def _names(fd: int, keep: int) -> list[str]:
+    """Entry file names, newest first; beyond ``keep`` the oldest are deleted."""
+    found = []
+    with os.scandir(fd) as it:
+        for item in it:
+            if _ENTRY_RE.fullmatch(item.name):
+                try:
+                    found.append((item.stat(follow_symlinks=False).st_mtime_ns, item.name))
+                except OSError:
+                    found.append((0, item.name))
+    found.sort(reverse=True)
+    for _, name in found[keep:]:
+        _unlink(fd, name)
+    return [name for _, name in found[:keep]]
+
+
+def load(head: Header, keep: int, seed: Callable[[list[Entry]], int]) -> None:
+    """Once per process and home: decode every entry ``head`` accepts and hand them to ``seed`` (which returns how
+    many it could not use); every refused file is deleted. Never raises for a store problem."""
+    with _LOCK:
+        if head.home in _LOADED:
+            return
+        _LOADED.add(head.home)
+        path = store_dir(head.home)
+        try:
+            if path is None:
+                return
+            fd = _open_dir(path, create=False)
+        except OSError:
+            return
+        try:
+            entries, refused = [], []
+            for name in _names(fd, keep):
+                try:
+                    entry = decode_entry(head, _read(fd, name))
+                    if entry_name(entry.key) != name:
+                        raise EntryError("entry stored under another key")
+                    entries.append(entry)
+                except (OSError, EntryError):
+                    refused.append(name)
+            for name in refused:
+                _unlink(fd, name)
+            unused = seed(entries) if entries else 0
+            STATS["used"] += len(entries) - unused
+            STATS["rejected"] += len(refused) + unused
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def save(head: Header, entries: Iterable[Entry]) -> None:
+    """Write each of ``entries`` atomically (temp file + rename, no fsync, last writer wins); never raises for a
+    store or encoding problem."""
+    path = store_dir(head.home)
+    if path is None:
+        return
+    try:
+        fd = _open_dir(path, create=True)
+    except OSError:
+        return
+    try:
+        for entry in entries:
+            try:
+                raw = encode_entry(head, entry)
+                name = entry_name(entry.key)
+            except EntryError:
+                continue
+            tmp = f".{name}.{secrets.token_hex(6)}.tmp"
+            try:
+                out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                              dir_fd=fd)
+                try:
+                    os.write(out, raw) if len(raw) < 1 << 16 else _write_all(out, raw)
+                finally:
+                    os.close(out)
+                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            except OSError:
+                _unlink(fd, tmp)
+    finally:
+        os.close(fd)
+
+
+def _write_all(fd: int, raw: bytes) -> None:
+    view = memoryview(raw)
+    while view:
+        view = view[os.write(fd, view):]
