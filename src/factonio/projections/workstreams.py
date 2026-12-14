@@ -839,6 +839,24 @@ def _scope_reads(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Co
             {n: (kanchors[maxima[n][0]], tanchors[maxima[n][1] or 0]) for n in names_all})
 
 
+def _scope(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection], mark: Watermark,
+           scope_key: tuple[Any, ...], tokens: tuple[str, str]) -> tuple[Any, ...]:
+    """`_scope_reads` of ``scope_key``, memoized by both stores' `_stat_token` taken before they were opened (the
+    `_flagged` rule: a file that already moved since is read unshared, and a value a torn immutable read stored is
+    only ever met by readers of the same since-changed file). Only the plain global scope is stored (one entry);
+    session, focus and single-workstream scopes are only coalesced, so they never evict views."""
+    _, paths, _, session_id, only, focus_session = scope_key
+
+    def read() -> tuple[Any, ...]:
+        return _scope_reads(kconn, tconn, mark, session_id, only, focus_session)
+
+    if (session_id, only, focus_session) != (None, None, None) \
+            or (_stat_token(Path(paths[0])), _stat_token(Path(paths[1]))) != tokens:
+        return memo.coalesce(("v2_scope", *scope_key), read)
+    scope: tuple[Any, ...] = memo.get_or_compute(("v2_scope", *scope_key[1:]), (mark, tokens), read)
+    return scope
+
+
 def _store_header(kconn: Optional[sqlite3.Connection], tconn: Optional[sqlite3.Connection],
                   identities: tuple[str, str]) -> Optional[Header]:
     """The persisted-store `Header` of this process and its two stores (schema cookies read inside their snapshots,
@@ -853,7 +871,8 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
     fresh_views: dict[str, WorkstreamView] = {}
     fresh_extra: list[Entry] = []  # other freshly computed entries persisted with the views
     try:
-        identities, token = store_identities(), _stat_token(Path(paths[1]))
+        identities, tokens = store_identities(), (_stat_token(Path(paths[0])), _stat_token(Path(paths[1])))
+        token = tokens[1]
         with memo.Batch[str]() as batch, open_kanban() as kconn, open_trail() as tconn, read_snapshot(kconn), \
                 trail.read_trail_snapshot(tconn):
             mark = watermark_on(kconn, tconn, identities)
@@ -865,8 +884,7 @@ def _load_once(session_id: Optional[str], only: Optional[str], focus_session: Op
             flagged = _flagged(tconn, registry, mark, paths[1], token, fresh_extra)
             # Concurrent reads of one exact store state (watermark, paths, scope) share one scope read.
             scope_key = (mark, paths, roots, session_id, only, focus_session)
-            names, focused, names_all, versions, anchors = memo.coalesce(
-                ("v2_scope", *scope_key), lambda: _scope_reads(kconn, tconn, mark, session_id, only, focus_session))
+            names, focused, names_all, versions, anchors = _scope(kconn, tconn, mark, scope_key, tokens)
             fp, lin = mark.fingerprints(), mark.lineage()
             extra = (fp["c"], fp["r"], lin["ki"], lin["ti"], paths, roots)
             live, audits = metrics.read_live_check_progress(names_all), audit_by_workstream(flagged)
