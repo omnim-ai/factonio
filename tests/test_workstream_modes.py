@@ -887,14 +887,18 @@ class TestInterventionProducer(unittest.TestCase):
         return mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": card, "HERMES_KANBAN_RUN_ID": str(run)})
 
     def _request(self, card: str, run: Any, **args: Any) -> dict:
+        with self._env(card, run):
+            return self._dispatch(**args)
+
+    def _dispatch(self, **args: Any) -> dict:
+        """One registered `factonio_request_intervention` call under the current process environment."""
         from tools.registry import registry
 
         body = {"kind": "decision", "headline": "Which cold cases must stay under 2 s?", "why": "The contract gates them.",
                 "options": [{"id": "one", "label": "1x only", "consequence": "One contract."},
                             {"id": "two", "label": "1x and 2x", "consequence": "Three contracts."}],
                 "recommendation": {"option_id": "two", "why": "Covers a loaded host."}, **args}
-        with self._env(card, run):
-            return json.loads(registry.dispatch("factonio_request_intervention", body, scope=self.mgr.scope_key))
+        return json.loads(registry.dispatch("factonio_request_intervention", body, scope=self.mgr.scope_key))
 
     def _block(self, card: str, run: Any, kind: Any = "needs_input") -> list[Any]:
         with self._env(card, run):
@@ -1031,8 +1035,9 @@ class TestInterventionProducer(unittest.TestCase):
             raced.append(run_id)
             return out
 
-        with mock.patch.object(shell["iv"], "request_from_args", together), ThreadPoolExecutor(4) as pool:
-            outs = list(pool.map(lambda n: self._request(card, run, headline=f"Parallel {n}"), range(4)))
+        with self._env(card, run), mock.patch.object(shell["iv"], "request_from_args", together), \
+                ThreadPoolExecutor(4) as pool:  # one environment binding around the pool, never patched per thread
+            outs = list(pool.map(lambda n: self._dispatch(headline=f"Parallel {n}"), range(4)))
         self.assertEqual(raced, [run] * 4)  # the patch reached the registered tool: all four overlapped
         final = self._request(card, run, headline="Final correction")
         rows = self._rows(card)
@@ -1113,16 +1118,18 @@ class TestInterventionProducer(unittest.TestCase):
                 self.assertEqual([(r["id"], r["superseded_by"]) for r in self._rows(card)], [(first["request_id"], [])])
 
     def test_a_resume_waits_for_a_correction_already_inside_its_trail_append(self):
+        import sqlite3
         import threading
         from unittest import mock
 
         from hermes_cli import kanban_db as kb
-        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli.kanban_db_connect import connect_closing, write_txn
 
         card, run, first = self._blocked_with_request()
         shell, inside, release = self._tool(), threading.Event(), threading.Event()
         current = shell["iv"].current_request_id
-        order: list[str] = []
+        contended: list[bool] = []
+        seen_at_lock: list[list[str]] = []
 
         def held(*args: Any) -> Any:  # inside the Trail transaction, under the kanban.db lock
             inside.set()
@@ -1130,24 +1137,53 @@ class TestInterventionProducer(unittest.TestCase):
             return current(*args)
 
         def resume() -> None:
-            self.assertTrue(inside.wait(15))
-            with connect_closing() as conn:
-                self.assertTrue(kb.unblock_task(conn, card))
-                self.assertIsNotNone(kb.claim_task(conn, card))
-            order.append("resumed")
+            try:
+                self.assertTrue(inside.wait(15))
+                with connect_closing() as conn:
+                    conn.execute("PRAGMA busy_timeout=0")
+                    try:  # the resume's writer really meets the correction's lock
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute("ROLLBACK")
+                        contended.append(False)
+                    except sqlite3.OperationalError as exc:
+                        contended.append("locked" in str(exc))
+                    conn.execute("PRAGMA busy_timeout=30000")
+                    release.set()
+                    with write_txn(conn):  # granted only once the correction's Trail row committed
+                        seen_at_lock.append([r["id"] for r in self._rows(card) if not r["is_superseded"]])
+                    self.assertTrue(kb.unblock_task(conn, card))
+                    self.assertIsNotNone(kb.claim_task(conn, card))
+            finally:
+                release.set()
 
         with mock.patch.object(shell["iv"], "current_request_id", held):
             thread = threading.Thread(target=resume)
             thread.start()
-            threading.Timer(0.5, release.set).start()
             fixed = self._request(card, run, headline="Correction in flight")
-            order.append("corrected")
             thread.join(30)
-        self.assertEqual(order, ["corrected", "resumed"])
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(contended, [True])
         self.assertEqual((fixed["ok"], fixed["supersedes_id"]), (True, first["request_id"]))
+        self.assertEqual(seen_at_lock, [[fixed["request_id"]]])
         self.assertEqual(_task(card).status, "running")
         self.assertIn("is not running in run", self._request(card, run, headline="Too late")["error"])
         self.assertEqual([r["id"] for r in self._rows(card) if not r["is_superseded"]], [fixed["request_id"]])
+
+    def test_a_request_never_creates_a_missing_board(self):
+        from unittest import mock
+
+        from factonio import trail
+
+        card, run = self._card()
+        before = trail.query_decisions(card_id=card)
+        missing = self.home / "gone" / "kanban.db"
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(missing)}):
+            out = self._request(card, run)
+        self.assertFalse(out.get("ok"), out)
+        self.assertIn("no Kanban board at", out["error"])
+        self.assertFalse(missing.parent.exists())
+        self.assertEqual(trail.query_decisions(card_id=card), before)
+        self.assertTrue(self._request(card, run)["ok"])  # the live board still accepts the request
 
     _OVERLAP = (
         "import json, sys, threading, time\nfrom concurrent.futures import ThreadPoolExecutor\n"

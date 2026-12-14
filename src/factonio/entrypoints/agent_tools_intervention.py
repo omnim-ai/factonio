@@ -104,11 +104,14 @@ def _locked_window(card_id: str, run_id: int) -> Iterator[tuple[dict[str, Any], 
 
     Reads the Card under a ``kanban.db`` write lock (Hermes ``write_txn``, no Kanban write), kept until the caller's
     Trail append commits, so an unblock, claim or close of the Card waits for it instead of slipping in between.
-    Lock order is always ``kanban.db`` then ``trail.db``. ``PermissionError`` outside the Card's current worker run
-    or its own ``needs_input`` block."""
+    Lock order is always ``kanban.db`` then ``trail.db``. ``PermissionError``, before any open, when the board file
+    is missing, and outside the Card's current worker run or its own ``needs_input`` block."""
     from hermes_cli.kanban_db_connect import connect_closing, write_txn
 
-    with connect_closing(db_path=resolve_kanban_db_path()) as conn, write_txn(conn):
+    path = resolve_kanban_db_path()
+    if not path.is_file():  # Hermes's connect would create and initialize a missing board
+        raise PermissionError(f"{REQUEST_TOOL}: no Kanban board at {path}; nothing was written.")
+    with connect_closing(db_path=path) as conn, write_txn(conn):
         facts = _card_facts(conn, card_id)
         window = iv.request_window(facts[0], facts[1], facts[2], run_id) if facts is not None else None
         if facts is None or window is None:
