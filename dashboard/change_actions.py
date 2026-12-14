@@ -154,14 +154,17 @@ LAND_FIELDS = (
 )
 
 
+def _is_local(entry: dict[str, Any]) -> bool:
+    try:
+        return _repos_forge.repo_forge_id(entry) == "local"
+    except ValueError as exc:
+        raise validation.unprocessable(str(exc)) from None
+
+
 def _require_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
     """A strict positive change number on a numbered forge, or a branch-name string on the local forge (the domain
     validates the branch); any other type is a ``422``."""
-    try:
-        local = _repos_forge.repo_forge_id(entry) == "local"
-    except ValueError as exc:
-        raise validation.unprocessable(str(exc)) from None
-    if local:
+    if _is_local(entry):
         return validation.require_clean_str(body, "change_id", required=True)
     change_id = validation.require_strict_pos_int(body, "change_id")
     if change_id is None:
@@ -251,24 +254,16 @@ COUNTERSIGN_FIELDS = (
 _SPECIALIST_FIELDS = ("specialist_reviewer_ids", "policy_revision", "base_branch")
 
 
-def _specialist_change_id(body: dict[str, Any]) -> Any:
-    """A specialist target: a JSON integer is a numbered Change, a string a branch (never digits only, so the two
-    never alias); the domain validates both."""
-    value = body.get("change_id")
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
+def _specialist_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
+    """A specialist countersign or revocation target. On the local forge every Change is a branch, so this is
+    `_require_change_id` (a digit-only branch included). On a numbered forge a JSON integer is a Change and a string
+    a branch, never digits only, so the two never alias; the domain validates both."""
+    if _is_local(entry) or not isinstance(body.get("change_id"), str):
+        return _require_change_id(body, entry)
     branch = validation.require_clean_str(body, "change_id", required=True)
     if str(branch).isdigit():
         raise validation.unprocessable("change_id: a Change number must be a JSON integer; a string names a branch.")
     return branch
-
-
-def _revoke_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
-    """A revocation's target: as `_require_change_id`, plus a branch string on a numbered forge (a specialist
-    countersign of an unpublished branch)."""
-    if isinstance(body.get("change_id"), str) and _repos_forge.repo_forge_id(entry) != "local":
-        return _specialist_change_id(body)
-    return _require_change_id(body, entry)
 
 
 def _specialist_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[str]) -> dict[str, Any]:
@@ -279,7 +274,7 @@ def _specialist_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[
     sha = validation.require_clean_str(body, "expected_head_sha", required=True)
     base = validation.require_clean_str(body, "base_branch") if "base_branch" in body else None
     return _repos.countersign_specialists(
-        str(entry["slug"]), _specialist_change_id(body), expected_head_sha=sha,
+        str(entry["slug"]), _specialist_change_id(body, entry), expected_head_sha=sha,
         specialist_reviewer_ids=body.get("specialist_reviewer_ids"), policy_revision=body.get("policy_revision"),
         base_branch=base, why=why, actor="human", idempotency_key=key,
     )
@@ -290,7 +285,7 @@ def _countersign_call(body: dict[str, Any], entry: dict[str, Any], key: Optional
     fields exclude the built-in ones)."""
     if "revoke" not in body and any(k in body for k in _SPECIALIST_FIELDS):
         return _specialist_call(body, entry, key)
-    change_id = _revoke_change_id(body, entry) if "revoke" in body else _require_change_id(body, entry)
+    change_id = _specialist_change_id(body, entry) if "revoke" in body else _require_change_id(body, entry)
     why = validation.require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
     if "revoke" in body:
         if any(k in body for k in ("verify_card_ids", "panel_id", "expected_head_sha", *_SPECIALIST_FIELDS)):
