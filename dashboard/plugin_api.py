@@ -69,6 +69,13 @@ _change_actions = importlib.import_module(f"{_DASHBOARD}.dashboard.change_action
 _v2_writes = importlib.import_module(f"{_DASHBOARD}.dashboard.v2_writes")
 _evidence_drafter = importlib.import_module(f"{_DASHBOARD}.dashboard.evidence_drafter")
 
+# The Hermes core modules every sidebar read resolves lazily (`resolve_kanban_db_path`, the worker-profile check),
+# imported once with the router so a cold first request never imports (or compiles) them under the import lock that
+# serializes concurrent readers; absent Hermes keeps the readers' own fallbacks.
+for _hermes_module in ("hermes_cli.kanban_db", "hermes_cli.profiles"):
+    with contextlib.suppress(ImportError):
+        importlib.import_module(_hermes_module)
+
 # Names tests (and older callers) reach on this module.
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _summaries = importlib.import_module(f"{_PKG_NAME}.summaries")
