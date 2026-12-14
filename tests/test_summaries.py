@@ -384,7 +384,7 @@ class TestSummaryStore(unittest.TestCase):
             with mock.patch.object(store, "open_summaries_ro", traced):
                 scanned = summaries.read_set_tokens(many)
             self.assertEqual([s for s in statements if s.startswith("SELECT")], [
-                "SELECT kind, entity_key, input_digest, status, updated_at FROM summaries ORDER BY input_digest"])
+                "SELECT kind, entity_key, input_digest, status, updated_at FROM summaries"])  # no full-table sort
             self.assertEqual({k: scanned[k] for k in keys}, chunked)
             self.assertEqual(len(set(chunked.values())), 3)
             with contextlib.closing(sqlite3.connect(_db(home))) as conn:

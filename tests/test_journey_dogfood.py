@@ -383,6 +383,18 @@ class TestHistorySidebarProbe(unittest.TestCase):
         failed = {**ok, "outcome": "timeout", "projected_workstreams": 9}
         self.assertEqual(probe.precondition("restart-1x", failed), failed)
 
+    def test_a_failed_live_process_read_fails_the_changed_history_control(self) -> None:
+        sys.path.insert(0, str(self.probe.parent))
+        import sidebar_history_probe as probe
+        read = {"outcome": "success", "digests": {"list": "d"}, "projected": ["ws-a"], "projected_workstreams": 1}
+        live = {"before": dict(read), "after": dict(read)}
+        self.assertTrue(probe.matches_live(read, read, live, 1))
+        self.assertTrue(probe.matches_live(read, read, live, None))
+        for side in ("before", "after"):
+            with self.subTest(side=side):
+                self.assertFalse(probe.matches_live(read, read, {**live, side: {**read, "outcome": "failure"}}, 1))
+        self.assertFalse(probe.matches_live(read, read, live, 0))
+
     def test_incomplete_read_sets_never_report_success(self) -> None:
         from unittest.mock import patch
         sys.path.insert(0, str(self.probe.parent))

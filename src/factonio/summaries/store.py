@@ -185,12 +185,15 @@ _TOKEN_SELECT = "SELECT kind, entity_key, input_digest, status, updated_at FROM 
 
 def _token_rows(conn: sqlite3.Connection, wanted: list[tuple[str, str]]) -> dict[tuple[str, str], list[tuple[Any, ...]]]:
     """Every row of each ``wanted`` key, ``input_digest`` order: chunked ``IN``, or one sequential scan once there are
-    at least as many keys as store pages (random row reads of a cold file cost more)."""
+    at least as many keys as store pages (random row reads of a cold file cost more), sorting only the kept rows
+    (``input_digest`` is unique within a key)."""
     rows: dict[tuple[str, str], list[tuple[Any, ...]]] = {k: [] for k in wanted}
     if len(wanted) >= int(conn.execute("PRAGMA page_count").fetchone()[0]):
-        for row in conn.execute(f"{_TOKEN_SELECT} ORDER BY input_digest"):
+        for row in conn.execute(_TOKEN_SELECT):
             if (found := rows.get((row[0], row[1]))) is not None:
                 found.append(tuple(row))
+        for found in rows.values():
+            found.sort(key=lambda r: r[2])
         return rows
     by_kind: dict[str, list[str]] = {}
     for kind, key in wanted:

@@ -20,14 +20,16 @@ WorkstreamView = tuple[dict[str, Any], dict[str, Any]]  # (detail payload, `atte
 
 
 def stat_token(path: Path) -> str:
-    """``os.stat`` token of a SQLite file and its WAL; an empty WAL (a reader just opened it) reads as absent."""
+    """``os.stat`` token of a SQLite file and its WAL; an empty WAL (a reader just opened it) reads as absent. The
+    ctime moves on a permission change too, so a store that became unreadable never matches its earlier token."""
     parts = []
     for p in (path, Path(f"{path}-wal")):
         try:
             st = os.stat(p)
         except (FileNotFoundError, NotADirectoryError):
             st = None
-        parts.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}" if st is not None and st.st_size else "0")
+        parts.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}" if st is not None and st.st_size
+                     else "0")
     return "|".join(parts)
 
 

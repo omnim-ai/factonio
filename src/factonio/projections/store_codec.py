@@ -8,7 +8,9 @@ mode, payload]``. JSON has no tuple or frozenset, so those values are tagged: an
 kept). The key / version / grain triple is always tagged. A payload of only ``dict`` (str keys), ``list`` and scalars
 is plain JSON (mode ``0``), a ``tuple`` of such items a plain array (mode ``2``, every ``(detail, attention)`` view),
 any other payload tagged (mode ``1``). Only ``None``, ``bool``, ``int``, finite ``float`` and ``str`` are scalars;
-anything else (subclasses included) is refused on encode. Every entry is written ASCII-escaped.
+anything else (subclasses included), a string holding a surrogate code point (JSON escapes it like half of a UTF-16
+pair, so it cannot round-trip) and an integer too long to convert are refused on encode. Every entry is written
+ASCII-escaped.
 
 Decoding accepts only an entry of the expected `Header` whose hash matches, and parses it strictly: any other format
 number, source digest, Python, schema cookie or home, a changed byte, a truncation, non-ASCII bytes, a duplicate
@@ -21,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from json.encoder import encode_basestring_ascii
 from typing import Any, Callable, Hashable, NamedTuple, Optional
 
@@ -30,6 +33,7 @@ _SHA_LEN = 64
 _ENTRY_SEP = b'","entry":'
 _PLAIN, _TAGGED, _PAIR = 0, 1, 2
 _ESCAPE = encode_basestring_ascii  # the escaping `json.dumps(ensure_ascii=True)` applies to every string
+_SURROGATE = re.compile("[\ud800-\udfff]")  # escaped like a UTF-16 pair half: a string with one cannot round-trip
 
 
 class EntryError(ValueError):
@@ -59,7 +63,17 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
-_SCALARS = frozenset({str, int, bool})
+_SCALARS = frozenset({int, bool})
+
+
+def _round_trips(value: str) -> bool:
+    return value.isascii() or not _SURROGATE.search(value)
+
+
+def _text(value: str) -> str:
+    if not _round_trips(value):
+        raise EntryError("a string holding a surrogate code point cannot round-trip")
+    return value
 
 
 def _finite_float(value: Any) -> bool:
@@ -85,7 +99,7 @@ def _emit_dict(value: dict[Any, Any], out: list[str]) -> None:
         if type(key) is not str:
             raise EntryError("non-string mapping key")
         out.append(",[" if i else "[")
-        out.append(_ESCAPE(key))
+        out.append(_ESCAPE(_text(key)))
         out.append(",")
         _emit(item, out)
         out.append("]")
@@ -106,7 +120,7 @@ def _ordered(members: frozenset[Any]) -> list[Any]:
 
 
 _EMIT: dict[type, Any] = {
-    str: lambda v, out: out.append(_ESCAPE(v)), bool: lambda v, out: out.append("true" if v else "false"),
+    str: lambda v, out: out.append(_ESCAPE(_text(v))), bool: lambda v, out: out.append("true" if v else "false"),
     int: lambda v, out: out.append(int.__repr__(v)), type(None): lambda v, out: out.append("null"),
     float: _emit_float, list: lambda v, out: _seq("[", v, out), tuple: lambda v, out: _seq('{"t":[', v, out),
     frozenset: lambda v, out: _seq('{"s":[', _ordered(v), out), dict: _emit_dict,
@@ -126,6 +140,8 @@ def _plain_item(value: Any) -> bool:
     kind = type(value)
     if kind in _SCALARS or value is None:
         return True
+    if kind is str:
+        return _round_trips(value)
     if kind is dict or kind is list:
         return _plain(value)
     return _finite_float(value)
@@ -136,12 +152,12 @@ def _plain(value: Any) -> bool:
     kind = type(value)
     if kind is dict:
         for key, item in value.items():
-            if type(key) is not str or not (type(item) in _SCALARS or item is None or _plain_item(item)):
+            if type(key) is not str or not _round_trips(key) or not (item is None or _plain_item(item)):
                 return False
         return True
     if kind is list:
         for item in value:
-            if not (type(item) in _SCALARS or item is None or _plain_item(item)):
+            if not (item is None or _plain_item(item)):
                 return False
         return True
     return _plain_item(value)
@@ -206,10 +222,13 @@ def _parse(decoder: json.JSONDecoder, text: str, at: int = 0) -> tuple[Any, int]
 
 
 def encode_value(value: Any) -> bytes:
-    """Canonical tagged JSON bytes of ``value`` (`EntryError` on an unsupported type)."""
+    """Canonical tagged JSON bytes of ``value`` (`EntryError` on an unsupported type, a string that cannot round-trip
+    or an integer too long to convert)."""
     try:
         return "".join(_emit(value, [])).encode("ascii")
-    except RecursionError as exc:
+    except EntryError:
+        raise
+    except (RecursionError, ValueError) as exc:
         raise EntryError("unencodable value") from exc
 
 

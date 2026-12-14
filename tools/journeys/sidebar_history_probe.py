@@ -378,7 +378,7 @@ DAMAGES = ("truncated", "one-byte", "not-json", "other-format", "other-code", "o
 
 def store_path(cache: Path, home: Path) -> Path:
     import hashlib as _h
-    return cache / "factonio/projections" / _h.sha256(os.path.realpath(home).encode()).hexdigest()[:16]
+    return cache / "factonio/projections" / _h.sha256(os.fsencode(os.path.realpath(home))).hexdigest()[:16]
 
 
 def damage(directory: Path, name: str, kind: str) -> None:
@@ -399,6 +399,15 @@ def damage(directory: Path, name: str, kind: str) -> None:
     if changed == raw:
         raise RuntimeError("damage did not change the entry")
     path.write_bytes(changed)
+
+
+def matches_live(restarted: dict[str, Any], oracle: dict[str, Any], live: dict[str, Any], want: Any) -> bool:
+    """A changed-history restart passes when it, the empty-store oracle and both live-process reads succeeded, it
+    serves the oracle's digests, projects what the live process projected and (when known) ``want`` workstreams."""
+    return (restarted["outcome"] == oracle["outcome"] == live["before"]["outcome"] == live["after"]["outcome"]
+            == "success" and restarted["digests"] == oracle["digests"]
+            and restarted["projected"] == live["after"]["projected"]
+            and (want is None or restarted["projected_workstreams"] == want))
 
 
 def controls(args: Any) -> dict[str, Any]:
@@ -447,10 +456,8 @@ def controls(args: Any) -> dict[str, Any]:
             want = {"card-event": 1, "unrelated-summary": 0, "registry": after["listed"], "replace-store": after["listed"]}
             count = restarted["projected_workstreams"]
             check(f"{change}: restart serves the empty-store digests and projects what a live process projects",
-                  restarted["outcome"] == oracle["outcome"] == "success" and restarted["digests"] == oracle["digests"]
-                  and restarted["projected"] == live["after"]["projected"]
-                  and (change not in want or count == want[change]),
-                  projected=count, live_projected=len(live["after"]["projected"]), expected_projected=want.get(change))
+                  matches_live(restarted, oracle, live, want.get(change)), projected=count,
+                  live_projected=len(live["after"]["projected"]), expected_projected=want.get(change))
         cached = store_path(cache, home)
         target = entry_name(("v2_workstream", first["projected"][0]))
         for kind in DAMAGES:

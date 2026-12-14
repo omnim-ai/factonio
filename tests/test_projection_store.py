@@ -149,6 +149,29 @@ class TestCodec(unittest.TestCase):
         self.assertEqual(codec.decode_value(b'{"d":[["z",{"t":[]}],["a",{"s":[]}]]}'), {"z": (), "a": frozenset()})
 
 
+    def test_strings_that_cannot_round_trip_are_refused(self):
+        lone, pair, astral = "\ud83d", "\ud83d\ude00", "\U0001f600"
+        for bad in (lone, pair, [pair], (pair,), {pair: 1}, {"k": pair}, ({pair: 1},), frozenset({pair})):
+            with self.subTest(bad=bad), self.assertRaises(codec.EntryError):
+                codec.encode_entry(HEADER, codec.Entry(("k",), 1, None, bad))
+        with self.assertRaises(codec.EntryError):
+            codec.encode_entry(HEADER, codec.Entry((pair,), 1, None, None))
+        for good in (astral, {astral: [astral]}, (astral,), {astral: (astral,)}):
+            with self.subTest(good=good):
+                entry = codec.Entry((astral,), 1, None, good)
+                self.assertEqual(codec.decode_entry(HEADER, codec.encode_entry(HEADER, entry)), entry)
+
+    def test_integers_too_long_to_convert_are_refused(self):
+        huge = 10 ** 5000
+        for bad in (huge, (huge, ()), [huge], {"n": huge}, ({"n": huge},)):
+            with self.subTest(type=type(bad)), self.assertRaises(codec.EntryError):
+                codec.encode_entry(HEADER, codec.Entry(("k",), 1, None, bad))
+        for key, version in (((huge,), 1), (("k",), (huge, ()))):
+            with self.assertRaises(codec.EntryError):
+                codec.encode_entry(HEADER, codec.Entry(key, version, None, None))
+        self.assertEqual(codec.encode_value(10 ** 40), b"1" + b"0" * 40)
+
+
 class TestRestart(unittest.TestCase):
     def test_unchanged_restart_projects_nothing_and_serves_empty_store_bodies(self):
         with _home() as home:
@@ -212,6 +235,23 @@ class TestRestart(unittest.TestCase):
             _restart()  # a new process rewrites what it computes again
             ws.load_scope(None)
             self.assertTrue(target.exists())
+
+    def test_a_summary_store_that_loses_read_permission_is_never_served_from_the_store(self):
+        from factonio import summaries
+
+        with _home() as home:
+            _seed(home)
+            _bodies()
+            db = summaries.summaries_db_path()
+            db.chmod(0o000)
+            try:
+                _restart()
+                restarted = _projected()[1]
+                _restart()
+                with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(home.parent / "oracle")}):
+                    self.assertEqual(restarted, _projected()[1])
+            finally:
+                db.chmod(0o600)
 
     def test_import_and_process_start_touch_no_store(self):
         with _home() as home:
@@ -319,6 +359,64 @@ class TestRejection(unittest.TestCase):
             self.assertEqual([p.name for p in _store_dir().iterdir()], [])  # temp files rolled back
             _restart()
             self.assertEqual(_bodies(), first)
+
+    def test_undecodable_path_bytes_are_hashed_without_raising(self):
+        home = os.fsdecode(b"/home/\xff/.hermes")
+        with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": "/cache"}):
+            self.assertEqual(store.store_dir(home), Path("/cache/factonio/projections", __import__("hashlib").sha256(
+                b"/home/\xff/.hermes").hexdigest()[:16]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "src")
+            root.mkdir()
+            (root / os.fsdecode(b"\xff.py")).write_bytes(b"x = 1\n")
+            saved = list(store._CODE)
+            store._CODE.clear()
+            try:
+                with mock.patch.object(store, "_SOURCE_ROOTS", (root,)):
+                    self.assertRegex(store.source_digest(), "^[0-9a-f]{64}$")
+            finally:
+                store._CODE[:] = saved
+
+    def test_a_fifo_entry_is_rejected_without_blocking(self):
+        import threading
+
+        with _home() as home:
+            enrichment = _seed(home)
+            first = _bodies()
+            target = _store_dir() / codec.entry_name(("v2_workstream", enrichment.WORKSTREAM))
+            target.unlink()
+            os.mkfifo(target, 0o600)
+            _restart()
+            result: list[Any] = []
+            reader = threading.Thread(target=lambda: result.append(_projected()[0]), daemon=True)
+            reader.start()
+            reader.join(30)
+            if reader.is_alive():  # unblock the stuck open so the thread ends, then fail
+                os.close(os.open(target, os.O_WRONLY | os.O_NONBLOCK))
+                reader.join(30)
+                self.fail("a FIFO entry blocked the first read")
+            self.assertEqual((result, store.STATS["rejected"]), ([[enrichment.WORKSTREAM]], 1))
+            _restart()
+            self.assertEqual(_bodies(), first)
+
+    def test_short_writes_complete_the_entry_and_a_stalled_write_keeps_the_old_one(self):
+        real = os.write
+        entry = codec.Entry(("k",), 1, None, ["x" * 100])
+
+        def short(fd: int, data: Any) -> int:
+            return real(fd, bytes(data[:7]))
+
+        with _home():
+            head = HEADER._replace(home=os.path.realpath(os.environ["HERMES_HOME"]))
+            with mock.patch.object(os, "write", short):
+                store.save(head, [entry])
+            path = store.store_dir(head.home) / codec.entry_name(("k",))
+            self.assertEqual(codec.decode_entry(head, path.read_bytes()), entry)
+            before = path.read_bytes()
+            store._WRITTEN.clear()
+            with mock.patch.object(os, "write", lambda fd, data: 0):
+                store.save(head, [entry._replace(version=2)])
+            self.assertEqual((path.read_bytes(), [p.name for p in path.parent.iterdir()]), (before, [path.name]))
 
     def test_arena_workstreams_are_never_persisted(self):
         from factonio.arena.arena.manifests import runs_root

@@ -45,7 +45,7 @@ def source_digest() -> str:
             digest = hashlib.sha256()
             for root in _SOURCE_ROOTS:
                 for path in sorted(root.rglob("*.py")):
-                    digest.update(f"{root.name}/{path.relative_to(root).as_posix()}\0".encode())
+                    digest.update(os.fsencode(f"{root.name}/{path.relative_to(root).as_posix()}\0"))
                     digest.update(hashlib.sha256(path.read_bytes()).digest())
             _CODE.append(digest.hexdigest())
         return _CODE[0]
@@ -66,7 +66,7 @@ def store_dir(home: str) -> Optional[Path]:
     base = os.environ.get("XDG_CACHE_HOME") or ""
     if not os.path.isabs(base):
         base = os.path.join(os.path.expanduser("~"), ".cache")
-    path = Path(base, "factonio", "projections", hashlib.sha256(home.encode()).hexdigest()[:16])
+    path = Path(base, "factonio", "projections", hashlib.sha256(os.fsencode(home)).hexdigest()[:16])
     real = os.path.realpath(path)
     homes = {home, os.path.realpath(os.environ.get("HERMES_HOME") or home)}
     if any(real == h or real.startswith(h.rstrip(os.sep) + os.sep) for h in homes):
@@ -110,7 +110,7 @@ def _child(fd: int, part: str, create: bool) -> int:
 
 
 def _read(fd: int, name: str) -> bytes:
-    entry = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    entry = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)  # a FIFO never blocks
     try:
         st = os.fstat(entry)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_ENTRY_BYTES:
@@ -214,7 +214,7 @@ def save(head: Header, entries: Iterable[Entry]) -> None:
                 out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
                               dir_fd=fd)
                 try:
-                    os.write(out, raw) if len(raw) < 1 << 16 else _write_all(out, raw)
+                    _write_all(out, raw)
                 finally:
                     os.close(out)
                 os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
@@ -233,6 +233,10 @@ def _name(key: Hashable) -> Optional[str]:
 
 
 def _write_all(fd: int, raw: bytes) -> None:
+    """Write all of ``raw`` (short writes resumed); `OSError` when a write makes no progress."""
     view = memoryview(raw)
     while view:
-        view = view[os.write(fd, view):]
+        done = os.write(fd, view)
+        if done <= 0:
+            raise OSError(errno.EIO, "entry write made no progress")
+        view = view[done:]
