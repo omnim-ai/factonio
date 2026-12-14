@@ -674,6 +674,52 @@ class TestInterventionDetail(unittest.TestCase):
                     self.assertNotIn(str(home), res.text)
                     path.write_bytes(saved)
 
+    def test_each_prior_block_attributes_only_its_own_interval_up_to_the_current_block(self):
+        def event(eid: int, kind: str, s: int) -> dict[str, Any]:
+            return {"id": eid, "run_id": None, "kind": kind, "created_ms": s * 1000, "payload": {"reason": f"r{eid}"}}
+
+        def pivot(ms: int) -> dict[str, Any]:
+            return {"id": f"d{ms}", "ts_ms": ms, "decision": "pivot", "actor": "orchestrator", "why": f"w{ms}",
+                    "result": "recorded", "superseded": False, "evidence": None}
+
+        def reply(s: int) -> dict[str, Any]:
+            return {"author": "tozes", "body": f"c{s}", "created_ms": s * 1000}
+
+        # A [100 s, 110 s] closed; B [200 s, open) never closed; C, the current block, starts at second 300 (Kanban
+        # seconds; Trail milliseconds: 300_999 is still second 300, 301_000 is after C)
+        decided = (99_999, 105_000, 150_000, 200_000, 250_000, 299_999, 300_999, 301_000, 310_000)
+        facts = {"assignee": "factonio", "runs": [], "rows": [pivot(ms) for ms in decided],
+                 "events": [event(1, "blocked", 100), event(2, "unblocked", 110), event(3, "block_loop_detected", 200),
+                            event(4, "blocked", 300)],
+                 "comments": [reply(s) for s in (105, 150, 250, 299, 300, 310)]}
+        body = iv.detail({"kind": "reply_blocked", "intervention": {}}, facts)
+        self.assertEqual([(p["asked_ms"], [d["ts_ms"] for d in p["decisions"]], [r["text"] for r in p["replies"]])
+                          for p in body["prior"]],
+                         [(200_000, [200_000, 250_000, 299_999, 300_999], ["c250", "c299"]),
+                          (100_000, [105_000, 150_000], ["c105"])])
+        self.assertEqual([c["text"] for c in body["comments"]], ["c250", "c299", "c300", "c310"])
+
+    def test_a_comment_cut_by_the_read_stays_truncated_after_redaction_shortens_it(self):
+        from hermes_cli import kanban_db
+
+        with _store() as (home, conn):
+            _seed(home, conn, "t_cut")
+            self.assertTrue(kanban_db.block_task(conn, "t_cut", reason="Which?", kind="needs_input"))
+            line = f"{home}/dev/sample/AGENTS.md\n"
+            limit = iv.COMMENT_MAX_BYTES + 1  # characters the read keeps
+            whole = line * (limit // len(line)) + "x" * (limit % len(line))
+            for n, body in enumerate((whole, whole + "z", "short")):  # read whole / cut by one / short
+                conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                             ("t_cut", "tozes", body, 1_890_000_000 + n))
+            conn.commit()
+            status, body = _detail(item_id=_items()["t_cut"]["id"])
+            self.assertEqual(status, 200, body)
+            served = body["comments"]
+            self.assertEqual([c["truncated"] for c in served], [False, True, False])
+            self.assertEqual(served[0]["text"], served[1]["text"])
+            self.assertLess(len(served[1]["text"].encode()), iv.COMMENT_MAX_BYTES)
+            self.assertTrue(served[1]["text"].startswith("[path]\n") and str(home) not in json.dumps(body))
+
     def test_detail_queries_are_constant_and_list_reads_never_load_detail(self):
         from hermes_cli import kanban_db
 

@@ -140,12 +140,14 @@ _DETAIL_EVENTS = ", ".join(f"'{kind}'" for kind in DETAIL_EVENT_KINDS)
 
 def _card_rows(kconn: sqlite3.Connection, card_id: str, redact: Callable[[Any], Any]) -> dict[str, Any]:
     """The card's assignee and reason, its block / close events, comments and runs: four card-id-indexed queries
-    whatever the number of rows (a comment body is read to one byte past `COMMENT_MAX_BYTES` characters)."""
+    whatever the number of rows (a comment body is read to one byte past `COMMENT_MAX_BYTES` characters; ``cut``
+    records that the read dropped its suffix, which redaction may shorten the kept prefix to hide)."""
     task = kconn.execute("SELECT assignee, result, status FROM tasks WHERE id = ?", (card_id,)).fetchone()
     events = kconn.execute(f"SELECT id, run_id, kind, payload, created_at FROM task_events WHERE task_id = ? AND kind "
                            f"IN ({_DETAIL_EVENTS}) ORDER BY id", (card_id,)).fetchall()
-    comments = kconn.execute(f"SELECT author, substr(body, 1, {COMMENT_MAX_BYTES + 1}), created_at FROM task_comments "
-                             "WHERE task_id = ? ORDER BY created_at, id", (card_id,)).fetchall() \
+    comments = kconn.execute(f"SELECT author, substr(body, 1, {COMMENT_MAX_BYTES + 1}), created_at, length(body) > "
+                             f"{COMMENT_MAX_BYTES + 1} FROM task_comments WHERE task_id = ? ORDER BY created_at, id",
+                             (card_id,)).fetchall() \
         if has_table(kconn, "task_comments") else []
     summary = "summary" if "summary" in table_columns(kconn, "task_runs", strict=True) else "NULL"
     runs = kconn.execute(f"SELECT id, profile, outcome, started_at, ended_at, {summary} FROM task_runs WHERE task_id = ? "
@@ -155,7 +157,8 @@ def _card_rows(kconn: sqlite3.Connection, card_id: str, redact: Callable[[Any], 
             "reason": redact(task[1]) if task and task[2] in ("blocked", "triage") else None,
             "events": [{"id": e[0], "run_id": e[1], "kind": e[2], "created_ms": epoch_ms(e[4]),
                         "payload": redact(p) if isinstance(p, dict) else {}} for e, p in payloads],
-            "comments": [{"author": a, "body": redact(b), "created_ms": epoch_ms(t)} for a, b, t in comments],
+            "comments": [{"author": a, "body": redact(b), "created_ms": epoch_ms(t), "cut": bool(cut)}
+                         for a, b, t, cut in comments],
             "runs": [{"id": r[0], "profile": r[1], "outcome": r[2], "started_ms": epoch_ms(r[3]),
                       "ended_ms": epoch_ms(r[4]), "summary": redact(r[5])} for r in runs]}
 

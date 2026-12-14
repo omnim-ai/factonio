@@ -445,11 +445,13 @@ def _ms(event: Optional[Mapping[str, Any]]) -> Optional[int]:
 
 
 def _comment(row: Mapping[str, Any], assignee: Optional[str], markers: Sequence[str]) -> dict[str, Any]:
+    """``truncated`` when the read cut the stored body (``cut``) or serving cut it to `COMMENT_MAX_BYTES`."""
     served = _lines(row.get("body"), markers, COMMENT_MAX_BYTES)
     raw = row.get("author")
     author = raw.strip() if isinstance(raw, str) else None
     return {"author": served_text(author, 80), "created_ms": row.get("created_ms"),
-            "text": served.text if served else "", "truncated": bool(served and served.truncated),
+            "text": served.text if served else "",
+            "truncated": row.get("cut") is True or bool(served and served.truncated),
             "by_worker": author is not None and author == assignee}
 
 
@@ -485,11 +487,17 @@ def _asked(event: Mapping[str, Any], rows: Sequence[Mapping[str, Any]], roots: S
 
 
 def _prior(blocks: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]], facts: Mapping[str, Any],
-           roots: Sequence[str], markers: Sequence[str]) -> list[dict[str, Any]]:
+           roots: Sequence[str], markers: Sequence[str], until: Optional[int]) -> list[dict[str, Any]]:
+    """The earlier ``blocks``, newest first: each one's interval ends where the next block starts, the newest one's
+    where the current one starts (``until``).
+    shortcut: Kanban events carry second-resolution times and Trail rows milliseconds, so a decision in the very second
+    the current block started stays on the newest earlier block; bound by event id if the Trail ever gains one."""
     assignee, comments, rows = facts.get("assignee"), facts.get("comments") or (), facts.get("rows") or ()
     out = []
     for n, (event, closed) in enumerate(blocks):
-        start, end = _ms(event), _ms(blocks[n + 1][0]) if n + 1 < len(blocks) else None
+        last = n + 1 == len(blocks)
+        start, end = _ms(event), until if last else _ms(blocks[n + 1][0])
+        decided = end + 1000 if last and end is not None else end
         replies = _between(comments, "created_ms", start, _ms(closed) if closed else end, closed is not None)
         type_, headline = _asked(event, rows, roots)
         message = _lines(event.get("payload", {}).get("reason"), markers)
@@ -497,7 +505,7 @@ def _prior(blocks: Sequence[tuple[Mapping[str, Any], Optional[Mapping[str, Any]]
                     "closed": {"at_ms": _ms(closed), "how": CLOSE_HOW[closed["kind"]]} if closed else None,
                     "replies": [c for c in (_comment(r, assignee, markers) for r in replies)
                                 if not c["by_worker"]][-COMMENTS_MAX:],
-                    "decisions": _decisions(rows, start, end)})
+                    "decisions": _decisions(rows, start, decided)})
     return out[::-1]
 
 
@@ -548,7 +556,8 @@ def detail(item: Mapping[str, Any], facts: Optional[Mapping[str, Any]], roots: S
     body = {"item": dict(item), "message": message, "attempts": attempts, "evidence": evidence,
             "runs": _runs(facts.get("runs") or (), roots),
             "comments": [_comment(c, assignee, markers) for c in comments[-COMMENTS_MAX:]],
-            "comments_total": len(comments), "prior": _prior(earlier, facts, roots, markers)[:PRIOR_MAX],
+            "comments_total": len(comments),
+            "prior": _prior(earlier, facts, roots, markers, _ms(current))[:PRIOR_MAX],
             "prior_total": len(earlier),
             "meta": {"card_id": item.get("card_id"), "run_id": run_id if _int(run_id) else None,
                      "request_id": str(row["id"]) if row is not None else None,
